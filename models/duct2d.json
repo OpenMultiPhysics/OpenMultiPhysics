@@ -1,0 +1,179 @@
+{
+  "name": "Anechoic duct",
+  "description": "A 2 m × 0.3 m duct split into two subdomains. A piston (1 mm/s) at x = 0 and an anechoic termination (Z = ρc) at x = 2 m produce a pure travelling plane wave p = ρc v e^{−jkx}.",
+  "dim": "2D",
+  "fluid": {
+    "c": 340.0,
+    "rho": 1.225,
+    "eta": 0.0
+  },
+  "subdomains": [
+    {
+      "faces": [
+        {
+          "geom": {
+            "type": "Segment",
+            "a": [
+              0.0,
+              0.0
+            ],
+            "b": [
+              1.0,
+              0.0
+            ]
+          },
+          "bc": {
+            "type": "Rigid"
+          }
+        },
+        {
+          "geom": {
+            "type": "Segment",
+            "a": [
+              1.0,
+              0.0
+            ],
+            "b": [
+              1.0,
+              0.3
+            ]
+          },
+          "bc": {
+            "type": "Interface"
+          }
+        },
+        {
+          "geom": {
+            "type": "Segment",
+            "a": [
+              1.0,
+              0.3
+            ],
+            "b": [
+              0.0,
+              0.3
+            ]
+          },
+          "bc": {
+            "type": "Rigid"
+          }
+        },
+        {
+          "geom": {
+            "type": "Segment",
+            "a": [
+              0.0,
+              0.3
+            ],
+            "b": [
+              0.0,
+              0.0
+            ]
+          },
+          "bc": {
+            "type": "Velocity",
+            "vn": [
+              0.001,
+              0.0
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "faces": [
+        {
+          "geom": {
+            "type": "Segment",
+            "a": [
+              1.0,
+              0.0
+            ],
+            "b": [
+              2.0,
+              0.0
+            ]
+          },
+          "bc": {
+            "type": "Rigid"
+          }
+        },
+        {
+          "geom": {
+            "type": "Segment",
+            "a": [
+              2.0,
+              0.0
+            ],
+            "b": [
+              2.0,
+              0.3
+            ]
+          },
+          "bc": {
+            "type": "Absorbing"
+          }
+        },
+        {
+          "geom": {
+            "type": "Segment",
+            "a": [
+              2.0,
+              0.3
+            ],
+            "b": [
+              1.0,
+              0.3
+            ]
+          },
+          "bc": {
+            "type": "Rigid"
+          }
+        },
+        {
+          "geom": {
+            "type": "Segment",
+            "a": [
+              1.0,
+              0.3
+            ],
+            "b": [
+              1.0,
+              0.0
+            ]
+          },
+          "bc": {
+            "type": "Interface"
+          }
+        }
+      ]
+    }
+  ],
+  "exterior": null,
+  "sources": [],
+  "incident": null,
+  "probes": [
+    [
+      1.5,
+      0.15,
+      0.0
+    ]
+  ],
+  "analytic": {
+    "type": "PlaneWaveDuct",
+    "x0": 0.0,
+    "vn": 0.001
+  },
+  "defaults": {
+    "freq": 400.0,
+    "n_trunc": 2.0,
+    "f_min": 20.0,
+    "f_max": 1000.0,
+    "view": [
+      -0.1,
+      -0.4,
+      2.1,
+      0.7
+    ]
+  }
+}

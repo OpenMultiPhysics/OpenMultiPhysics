@@ -1,0 +1,40 @@
+### Rust ###
+/target
+**/*.rs.bk
+*.pdb
+
+### C/C++ ###
+# Build output
+build/
+cmake-build-*/
+out/
+
+# CMake
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+install_manifest.txt
+compile_commands.json
+
+# Compiled object/binary files
+*.o
+*.obj
+*.lo
+*.slo
+*.a
+*.la
+*.lai
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+
+### Editor / OS ###
+.DS_Store
+.idea/
+.vscode/
+
+### References ###
+/_references

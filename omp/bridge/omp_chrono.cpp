@@ -142,6 +142,11 @@
 #include "chrono/fea/ChLinkNodeFrame.h"
 #include "chrono/fea/ChLinkNodeNode.h"
 #include "chrono/fea/ChContactSurfaceMesh.h"
+#include <thread>
+#include <Eigen/SparseLU>
+#ifdef OMP_HAVE_MULTICORE
+    #include "chrono_multicore/physics/ChSystemMulticore.h"
+#endif
 #include "chrono/fea/ChContactSurfaceSegmentSet.h"
 #include "chrono/fea/ChContactSurfaceNodeCloud.h"
 
@@ -213,12 +218,67 @@ std::shared_ptr<ChBody> AsBody(std::shared_ptr<ChBodyFrame> f, const char* what)
 
 // ---------------------------------------------------------------------------- OmpSys
 
-OmpSys::OmpSys(bool use_nsc)
-    : owned(use_nsc ? static_cast<ChSystem*>(new omp::OmpChSystemNSC()) : static_cast<ChSystem*>(new omp::OmpChSystemSMC())),
+#ifdef OMP_HAVE_MULTICORE
+// ChSystemMulticoreSMC exposing the one-time initialization (protected in ChSystem)
+class OmpChSystemMulticoreSMC : public ChSystemMulticoreSMC {
+  public:
+    using ChSystem::Initialize;
+};
+#endif
+
+static ChSystem* MakeSystem(bool use_nsc, bool multicore) {
+#ifdef OMP_HAVE_MULTICORE
+    if (multicore) {
+        if (use_nsc)
+            return new ChSystemMulticoreNSC();
+        return new OmpChSystemMulticoreSMC();
+    }
+#else
+    (void)multicore;
+#endif
+    return use_nsc ? static_cast<ChSystem*>(new omp::OmpChSystemNSC()) : static_cast<ChSystem*>(new omp::OmpChSystemSMC());
+}
+
+OmpSys::OmpSys(bool use_nsc, bool use_multicore)
+    : owned(MakeSystem(use_nsc, use_multicore)),
       sys(*owned),
-      nsc(use_nsc) {
-    sys.SetCollisionSystemType(ChCollisionSystem::Type::BULLET);
+      nsc(use_nsc),
+      multicore(use_multicore) {
+#ifndef OMP_HAVE_MULTICORE
+    multicore = false;
+#endif
     sys.SetGravitationalAcceleration(ChVector3d(0, 0, -9.81));
+#ifdef OMP_HAVE_MULTICORE
+    if (multicore) {
+        // ChSystemMulticore brings its own collision system (ChCollisionSystemMulticore),
+        // iterative solver and half-implicit integrator
+        sys.SetCollisionSystemType(ChCollisionSystem::Type::MULTICORE);
+        auto* mc = static_cast<ChSystemMulticore*>(&sys);
+        auto* st = mc->GetSettings();
+        st->solver.tolerance = 1e-4;
+        st->solver.max_iteration_bilateral = 100;
+        st->solver.clamp_bilaterals = false;
+        st->solver.bilateral_clamp_speed = 1e8;
+        st->collision.narrowphase_algorithm = ChNarrowphase::Algorithm::HYBRID;
+        st->collision.broadphase_grid = ChBroadphase::GridType::FIXED_DENSITY;
+        st->collision.grid_density = 5;
+        if (use_nsc) {
+            st->solver.solver_mode = SolverMode::SLIDING;
+            st->solver.max_iteration_normal = 0;
+            st->solver.max_iteration_sliding = 100;
+            st->solver.max_iteration_spinning = 0;
+            st->solver.alpha = 0;
+            st->solver.contact_recovery_speed = 10;
+            static_cast<ChSystemMulticoreNSC*>(mc)->ChangeSolverType(SolverType::APGD);
+        } else {
+            st->solver.contact_force_model = ChSystemSMC::Hertz;
+            st->solver.tangential_displ_mode = ChSystemSMC::TangentialDisplacementModel::OneStep;
+            st->solver.use_material_properties = true;
+        }
+        return;
+    }
+#endif
+    sys.SetCollisionSystemType(ChCollisionSystem::Type::BULLET);
     auto solver = chrono_types::make_shared<ChSolverSparseLU>();
     solver->UseSparsityPatternLearner(true);
     solver->LockSparsityPattern(false);
@@ -239,6 +299,16 @@ std::shared_ptr<ChContactMaterial> OmpSys::Mat(double friction, double restituti
 void OmpSys::InitializeSystem() {
     if (sys.IsInitialized())
         return;
+#ifdef OMP_HAVE_MULTICORE
+    if (auto m = dynamic_cast<ChSystemMulticoreNSC*>(&sys)) {
+        m->Initialize();
+        return;
+    }
+    if (auto m = dynamic_cast<OmpChSystemMulticoreSMC*>(&sys)) {
+        m->Initialize();
+        return;
+    }
+#endif
     if (auto a = dynamic_cast<omp::OmpChSystemSMC*>(&sys))
         a->Initialize();
     else if (auto b = dynamic_cast<omp::OmpChSystemNSC*>(&sys))
@@ -335,11 +405,31 @@ void OmpSys::ApplyTimeLoads(double t) {
 extern "C" {
 
 OmpSys* omp_create(int nsc) {
+    return omp_create_ex(nsc, 0, 0);
+}
+
+OmpSys* omp_create_ex(int nsc, int multicore, int threads) {
     try {
-        return new OmpSys(nsc != 0);
+        auto* s = new OmpSys(nsc != 0, multicore != 0);
+        // OpenMP threads of Chrono (FEA element loops, collision, Eigen); 0 = all cores
+        int n = threads > 0 ? threads : std::max(1, (int)std::thread::hardware_concurrency());
+        s->sys.SetNumThreads(n, n, n);
+        return s;
     } catch (...) {
         return nullptr;
     }
+}
+
+int omp_multicore_available() {
+#ifdef OMP_HAVE_MULTICORE
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int omp_is_multicore(OmpSys* s) {
+    return s->multicore ? 1 : 0;
 }
 
 void omp_destroy(OmpSys* s) {
@@ -529,7 +619,15 @@ void omp_body_get_ext(OmpSys* s, int body, double out[12]) {
     auto b = s->Body(body);
     auto al = b->GetAngAccParent();
     ChVector3d cf(0), ct(0);
-    if (auto cc = s->sys.GetContactContainer()) {
+    bool contacts_ready = true;
+#ifdef OMP_HAVE_MULTICORE
+    // Chrono::Multicore fills its body → contact-force map only during a step
+    if (s->multicore) {
+        auto* dm = static_cast<ChSystemMulticore*>(&s->sys)->data_manager;
+        contacts_ready = b->GetIndex() < dm->host_data.ct_body_map.size();
+    }
+#endif
+    if (auto cc = s->sys.GetContactContainer(); cc && contacts_ready) {
         cf = cc->GetContactableForce(b.get());
         ct = cc->GetContactableTorque(b.get());
     }
@@ -2481,6 +2579,8 @@ void omp_mp_nodes_get(OmpSys* s, int solid, double* out) {
 // ---------------------------------------------------------------------------- analysis
 
 void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol) {
+    if (s->multicore)
+        return;  // ChSystemMulticore: its own half-implicit time stepping
     switch (type) {
         case 1: s->sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT); break;
         case 2: s->sys.SetTimestepperType(ChTimestepper::Type::HHT); break;
@@ -2500,6 +2600,20 @@ void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol) {
 }
 
 void omp_set_contact(OmpSys* s, int stiff, int model) {
+#ifdef OMP_HAVE_MULTICORE
+    if (s->multicore) {
+        if (s->nsc)
+            return;
+        auto* st = static_cast<ChSystemMulticore*>(&s->sys)->GetSettings();
+        switch (model) {
+            case 1: st->solver.contact_force_model = ChSystemSMC::Hooke; break;
+            case 2: st->solver.contact_force_model = ChSystemSMC::Flores; break;
+            case 3: st->solver.contact_force_model = ChSystemSMC::PlainCoulomb; break;
+            default: st->solver.contact_force_model = ChSystemSMC::Hertz; break;
+        }
+        return;
+    }
+#endif
     auto smc = dynamic_cast<ChSystemSMC*>(&s->sys);
     if (!smc)
         return;  // NSC: no penalty parameters
@@ -2519,6 +2633,16 @@ void omp_set_collision_envelope(double envelope, double margin) {
     ChCollisionModel::SetDefaultSuggestedMargin(margin > 0 ? margin : 0.01);
 }
 
+void omp_set_multicore_envelope(OmpSys* s, double envelope) {
+#ifdef OMP_HAVE_MULTICORE
+    if (s->multicore)
+        static_cast<ChSystemMulticore*>(&s->sys)->GetSettings()->collision.collision_envelope = envelope;
+#else
+    (void)s;
+    (void)envelope;
+#endif
+}
+
 int omp_solver_available(int kind) {
 #if !defined(OMP_HAVE_PARDISOMKL) && !defined(__APPLE__)
     if (kind == 6)
@@ -2533,6 +2657,8 @@ int omp_solver_available(int kind) {
 
 void omp_set_solver(OmpSys* s, int kind) {
     s->solver_kind = kind;
+    if (s->multicore)
+        return;  // ChSystemMulticore: its own iterative solver (APGD for NSC)
 #ifdef OMP_HAVE_PARDISOMKL
     if (kind == 6) {
         // Intel oneMKL Pardiso (Chrono::PardisoMKL): fast multithreaded sparse direct solver
@@ -2861,6 +2987,202 @@ int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase) {
     assembly.Update(s->sys.GetChTime(), UpdateFlags::UPDATE_ALL);
     return 0;
     OMP_CATCH(-1)
+}
+
+int omp_freq_response(OmpSys* s, const double* freqs, int nf, double eta) {
+    OMP_TRY
+    if (s->multicore)
+        throw std::runtime_error("the frequency-domain study needs the standard Chrono system (Run Setup → Multicore: Off)");
+    double t_orig = s->sys.GetChTime();
+    // springs and dampers supply their stiffness / damping Jacobians only when flagged stiff
+    for (auto& l : s->sys.GetLinks()) {
+        if (auto t = std::dynamic_pointer_cast<ChLinkTSDA>(l))
+            t->IsStiff(true);
+        else if (auto r = std::dynamic_pointer_cast<ChLinkRSDA>(l))
+            r->IsStiff(true);
+    }
+    s->ApplyTimeLoads(t_orig);
+    s->InitializeSystem();
+    PeriSetup(s);
+    ReduceModal(s);
+    s->sys.Setup();
+    s->sys.Update(UpdateFlags::UPDATE_ALL);
+    auto& assembly = const_cast<ChAssembly&>(s->sys.GetAssembly());
+    int nv = (int)assembly.GetNumCoordsVelLevel();
+    s->x0.setZero(assembly.GetNumCoordsPosLevel(), nullptr);
+    ChStateDelta v0;
+    v0.setZero(nv, nullptr);
+    double tt;
+    assembly.IntStateGather(0, s->x0, 0, v0, tt);
+    s->have_x0 = true;
+
+    // harmonic load vector: during the frequency study every load is A·sin(2πt + φ), so
+    // F_re = A cos φ = (R(1/4) − R(3/4)) / 2 and F_im = A sin φ = (R(0) − R(1/2)) / 2; all other
+    // forces (gravity, internal forces) cancel in the differences
+    auto residual = [&](double t) {
+        s->sys.SetChTime(t);
+        s->ApplyTimeLoads(t);
+        assembly.Update(t, UpdateFlags::UPDATE_ALL);
+        ChVectorDynamic<> R(nv);
+        R.setZero();
+        assembly.IntLoadResidual_F(0, R, 1.0);
+        return R;
+    };
+    ChVectorDynamic<> r0 = residual(0.0), r1 = residual(0.25), r2 = residual(0.5), r3 = residual(0.75);
+    s->sys.SetChTime(t_orig);
+    s->ApplyTimeLoads(t_orig);
+    assembly.Update(t_orig, UpdateFlags::UPDATE_ALL);
+    Eigen::VectorXcd F(nv);
+    for (int i = 0; i < nv; i++)
+        F(i) = std::complex<double>(0.5 * (r1(i) - r3(i)), 0.5 * (r0(i) - r2(i)));
+
+    // linearized matrices at the current state. (ChSystem::GetMassMatrix & co. insert entries one
+    // by one into an unreserved sparse matrix, which is quadratic in the size of 3D FE models:
+    // learn the sparsity pattern first, as the modal solver does.)
+    s->sys.DescriptorPrepareInject();
+    auto desc = s->sys.GetSystemDescriptor();
+    int nvar = (int)desc->CountActiveVariables(), ncon = (int)desc->CountActiveConstraints();
+    auto krm = [&](double kf, double rf, double mf, ChSparseMatrix& out) {
+        s->sys.LoadKRMMatrices(kf, rf, mf);
+        desc->SetMassFactor(mf);
+        ChSparsityPatternLearner spl(nvar, nvar);
+        desc->PasteMassKRMMatrixInto(spl);
+        out.resize(nvar, nvar);
+        spl.Apply(out);
+        out.setZeroValues();
+        desc->PasteMassKRMMatrixInto(out);
+    };
+    ChSparseMatrix M, K, Rd, Cq;
+    krm(0, 0, 1, M);
+    krm(1, 0, 0, K);
+    krm(0, 1, 0, Rd);
+    {
+        s->sys.LoadConstraintJacobians();
+        ChSparsityPatternLearner spl(ncon, nvar);
+        desc->PasteConstraintsJacobianMatrixInto(spl);
+        Cq.resize(ncon, nvar);
+        spl.Apply(Cq);
+        Cq.setZeroValues();
+        desc->PasteConstraintsJacobianMatrixInto(Cq);
+    }
+    int n = (int)M.rows(), m = (int)Cq.rows();
+    if (n != nv)
+        throw std::runtime_error("frequency response: inconsistent number of DOF (" + std::to_string(n) + " vs " + std::to_string(nv) + ")");
+    // constraint rows scaled to the stiffness level (conditioning), as in the modal solve
+    double kscale = 0;
+    for (int i = 0; i < n; i++)
+        kscale += std::abs(K.coeff(i, i)) + std::abs(M.coeff(i, i));
+    kscale = n > 0 && kscale > 0 ? kscale / n : 1.0;
+    using C = std::complex<double>;
+    using SpC = Eigen::SparseMatrix<C, Eigen::ColMajor>;
+    std::vector<Eigen::Triplet<C>> base;  // pattern of the KKT matrix (values per frequency)
+    auto add = [&](const ChSparseMatrix& A, int r0_, int c0_, std::vector<Eigen::Triplet<double>>& out) {
+        for (int k = 0; k < A.outerSize(); ++k)
+            for (ChSparseMatrix::InnerIterator it(A, k); it; ++it)
+                out.emplace_back(r0_ + (int)it.row(), c0_ + (int)it.col(), it.value());
+    };
+    std::vector<Eigen::Triplet<double>> tK, tM, tR, tC;
+    add(K, 0, 0, tK);
+    add(M, 0, 0, tM);
+    add(Rd, 0, 0, tR);
+    add(Cq, n, 0, tC);
+    std::vector<double> omega(nf);
+    for (int k = 0; k < nf; k++)
+        omega[k] = 2.0 * CH_PI * freqs[k];
+    auto kkt = [&](double w) {
+        std::vector<Eigen::Triplet<C>> t;
+        t.reserve(tK.size() + tM.size() + tR.size() + 2 * tC.size() + n + m);
+        for (auto& e : tK)
+            t.emplace_back(e.row(), e.col(), C(e.value(), e.value() * eta));
+        for (auto& e : tM)
+            t.emplace_back(e.row(), e.col(), C(-w * w * e.value(), 0));
+        for (auto& e : tR)
+            t.emplace_back(e.row(), e.col(), C(0, w * e.value()));
+        for (auto& e : tC) {
+            t.emplace_back(e.row(), e.col(), C(kscale * e.value(), 0));
+            t.emplace_back(e.col(), e.row(), C(kscale * e.value(), 0));
+        }
+        // explicit zeros keep the pattern identical at every frequency (and give a diagonal entry)
+        for (int i = 0; i < n + m; i++)
+            t.emplace_back(i, i, C(0, 0));
+        SpC A(n + m, n + m);
+        A.setFromTriplets(t.begin(), t.end());
+        A.makeCompressed();
+        return A;
+    };
+    Eigen::VectorXcd rhs = Eigen::VectorXcd::Zero(n + m);
+    rhs.head(n) = F;
+    s->eigvects.resize(n, nf);
+    s->resp_omega = omega;
+    // frequencies are independent: solve them in parallel, each thread reusing its symbolic
+    // factorization (the sparsity pattern is the same at every frequency)
+    int nthreads = std::max(1, std::min<int>(nf, (int)std::thread::hardware_concurrency()));
+    std::vector<std::string> errors(nthreads);
+    std::vector<std::thread> pool;
+    for (int th = 0; th < nthreads; th++) {
+        pool.emplace_back([&, th]() {
+            try {
+                Eigen::SparseLU<SpC, Eigen::COLAMDOrdering<int>> lu;
+                bool analyzed = false;
+                for (int k = th; k < nf; k += nthreads) {
+                    SpC A = kkt(omega[k]);
+                    if (!analyzed) {
+                        lu.analyzePattern(A);
+                        analyzed = true;
+                    }
+                    lu.factorize(A);
+                    if (lu.info() != Eigen::Success)
+                        throw std::runtime_error("the linearized system is singular at " + std::to_string(freqs[k]) +
+                                                 " Hz (redundant constraints, or a free rigid-body motion without damping at 0 Hz)");
+                    Eigen::VectorXcd x = lu.solve(rhs);
+                    for (int i = 0; i < n; i++)
+                        s->eigvects(i, k) = x(i);
+                }
+            } catch (std::exception& e) {
+                errors[th] = e.what();
+            }
+        });
+    }
+    for (auto& t : pool)
+        t.join();
+    for (auto& e : errors)
+        if (!e.empty())
+            throw std::runtime_error(e);
+    return n;
+    OMP_CATCH(-1)
+}
+
+int omp_freq_show(OmpSys* s, int k, double phase, double scale) {
+    OMP_TRY
+    if (!s->have_x0 || k < 0 || k >= s->eigvects.cols() || k >= (int)s->resp_omega.size())
+        throw std::runtime_error("no frequency response");
+    auto& assembly = const_cast<ChAssembly&>(s->sys.GetAssembly());
+    int nv = (int)assembly.GetNumCoordsVelLevel();
+    std::complex<double> rot(std::cos(phase), std::sin(phase));
+    std::complex<double> iw(0, s->resp_omega[k]);
+    ChStateDelta dx, v;
+    dx.setZero(nv, nullptr);
+    v.setZero(nv, nullptr);
+    for (int i = 0; i < nv && i < s->eigvects.rows(); i++) {
+        dx(i) = scale * (s->eigvects(i, k) * rot).real();
+        v(i) = scale * (iw * s->eigvects(i, k) * rot).real();
+    }
+    ChState x;
+    x.setZero(assembly.GetNumCoordsPosLevel(), nullptr);
+    assembly.IntStateIncrement(0, x, s->x0, 0, dx);
+    assembly.IntStateScatter(0, x, 0, v, s->sys.GetChTime(), UpdateFlags::UPDATE_ALL);
+    assembly.Update(s->sys.GetChTime(), UpdateFlags::UPDATE_ALL);
+    return 0;
+    OMP_CATCH(-1)
+}
+
+double omp_freq_maxabs(OmpSys* s, int k) {
+    if (k < 0 || k >= s->eigvects.cols())
+        return 0;
+    double m = 0;
+    for (int i = 0; i < s->eigvects.rows(); i++)
+        m = std::max(m, std::abs(s->eigvects(i, k)));
+    return m;
 }
 
 void omp_modal_restore(OmpSys* s) {

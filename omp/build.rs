@@ -39,6 +39,7 @@ fn main() {
         "include/chrono_models/vehicle",
         "include/chrono_peridynamics",
         "include/chrono_pardisomkl",
+        "include/chrono_multicore",
     ] {
         let _ = std::fs::create_dir_all(chrono_dir.join(d));
     }
@@ -56,6 +57,22 @@ fn main() {
     if let Ok(d) = env::var("OMP_OCC_DIR") {
         conf.arg(format!("-DOpenCASCADE_DIR={d}"));
     }
+    // Chrono built with OpenMP (Chrono::Multicore): its CMake config looks for OpenMP again. Apple
+    // clang has no bundled OpenMP runtime, so point CMake at Homebrew's libomp.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let libomp = env::var("OMP_LIBOMP_DIR").map(PathBuf::from).ok().or_else(|| {
+            let out = Command::new("brew").args(["--prefix", "libomp"]).output().ok()?;
+            Some(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+        });
+        if let Some(d) = libomp.filter(|d| d.join("lib/libomp.dylib").exists()) {
+            let inc = d.join("include");
+            conf.arg(format!("-DOpenMP_ROOT={}", d.display()));
+            conf.arg(format!("-DOpenMP_CXX_FLAGS=-Xclang -fopenmp -I{}", inc.display()));
+            conf.arg("-DOpenMP_CXX_LIB_NAMES=omp");
+            conf.arg(format!("-DOpenMP_omp_LIBRARY={}", d.join("lib/libomp.dylib").display()));
+        }
+    }
+    println!("cargo:rerun-if-env-changed=OMP_LIBOMP_DIR");
     let spectra_cmake = chrono_dir.join("share/spectra/cmake");
     if spectra_cmake.exists() {
         conf.arg(format!("-Dspectra_DIR={}", spectra_cmake.display()));

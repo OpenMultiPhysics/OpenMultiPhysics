@@ -2,13 +2,13 @@
 
 A system builder and post-processor for multibody / multiphysics models, written in Rust,
 with **all physics done by [Project Chrono](https://projectchrono.org)** (Chrono::Core,
-Chrono::FEA, Chrono::Modal and Chrono::Vehicle, bundled in `../chrono`) and steady-state
-acoustics by the wave based method (the WBM crate in the repository root).
+Chrono::FEA, Chrono::Modal, Chrono::Multicore, Chrono::Vehicle and Chrono::Peridynamics, bundled
+in `../chrono`) and steady-state acoustics by the wave based method (the WBM crate in `../wbm`).
 
 You place 0D, 1D, 2D and 3D components on a 2D **model map**, wire their ports together, set
-their attributes, and run a transient, static or modal study. Results open in a separate
-**results view** with plots (time or FFT), 3D animation, mode shapes, acoustic spectra and
-summary tables.
+their attributes, and run a transient, static, modal or steady-state frequency-domain study.
+Results open in a separate **results view** with plots (time or FFT), frequency-response and
+acoustic spectra, 3D animation, mode shapes and operating deflection shapes, and summary tables.
 
 ```
 Rust GUI (egui)  ──►  model map / live 3D preview / model check / case & run setup
@@ -20,12 +20,13 @@ validate.rs: connection and model rules     fe/: geometry, meshing, connection a
 assemble.rs: resolves the port network into Chrono objects
       │  (C ABI)
       ▼
-bridge/omp_chrono.cpp, omp_vehicle.cpp  ──►  ChSystemSMC, ChBody*, ChLinkMate*, ChLinkLock*,
-      ChShaft*, all ChElement* types, ChFEModel* (multiphysics), ChModalAssembly,
-      ChModalSolver*, ChHydraulicActuator2, Chrono::Vehicle models / JSON vehicles / terrains
+bridge/omp_chrono.cpp, omp_vehicle.cpp  ──►  ChSystemSMC / NSC, ChSystemMulticoreSMC / NSC,
+      ChBody*, ChLinkMate*, ChLinkLock*, ChShaft*, all ChElement* types, ChFEModel*
+      (multiphysics), ChModalAssembly, ChModalSolver*, ChHydraulicActuator2, Chrono::Vehicle
+      models / JSON vehicles / terrains, frequency response from M, R, K and Cq
       │
       ▼
-run.rs: study + additional analyses (wbm_link.rs → WBM hybrid FE–wave based solver)
+run.rs: study + additional analyses (wbm/link.rs → WBM hybrid FE–wave based solver)
 ```
 
 ## Building
@@ -39,9 +40,16 @@ cargo run --release -p omp --bin omp-cli -- check model.json     # model check o
 cargo test --release -p omp      # end-to-end checks against closed-form solutions, mesher checks
 ```
 
-Requirements: CMake, a C++17 compiler, Eigen3 (`brew install cmake ninja eigen`). `build.rs`
-compiles the C++ bridge with CMake against the Chrono build tree. Set `OMP_CHRONO_DIR` to use
-another Chrono build or install (with the Modal and Vehicle modules).
+Requirements: CMake, a C++17 compiler, Eigen3 and an OpenMP runtime
+(`brew install cmake ninja eigen libomp`). `build.rs` compiles the C++ bridge with CMake against
+the Chrono build tree (on macOS it points CMake at Homebrew's libomp, or `OMP_LIBOMP_DIR`). Set
+`OMP_CHRONO_DIR` to use another Chrono build or install (with the Modal and Vehicle modules;
+Multicore, PardisoMKL and MUMPS are used when present). `scripts/fetch_chrono.sh` downloads the
+prebuilt Chrono package of this platform instead of building it.
+
+`scripts/build_chrono.sh` builds **Chrono::Multicore** with OpenMP and the header-only Thrust
+1.17.2 library (fetched by `scripts/fetch_thrust.sh`, OpenMP back end, no CUDA); set
+`OMP_NO_MULTICORE=1` to build without it.
 
 `scripts/build_chrono.sh` also builds **Chrono::Peridynamics**, and **Chrono::PardisoMKL** /
 **Chrono::MUMPS** when `MKLROOT` (Intel oneMKL) / `MUMPS_DIR` are set. oneMKL does not exist for
@@ -75,13 +83,13 @@ The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it)
 | View | Purpose |
 |---|---|
 | **3D views** | Models, previews, thumbnails and results are rendered by a z-buffered software rasterizer (exact occlusion, smooth shading), with labels, arrows and legends drawn on top. Floors and vehicle terrains are drawn (SCM soil with its ruts, sampled every frame around the vehicle); the "ground" checkbox hides them. |
-| **Model Map** | Component library (left; dimension → category tree, plus a separate **Vehicle** group), canvas and attribute editor (right). **Drag a library item onto the map** (or click it, then click the map). Drag from a port to another port to connect them; drag a port onto a side of its own box (or onto another of its ports) to move it there (ports of a side are spread evenly). Drag a box's bottom-right corner to resize it; right-click → Set image… to show your own PNG / JPEG in the box (embedded in the model). Connections are straight lines: drag anywhere on a line to add a bend point, double-click a bend point to remove it. Right-click for duplicate / delete / straighten / reset ports / notes. **⌘/Ctrl+Z** undo, **⌘/Ctrl+Shift+Z** or **⌘/Ctrl+Y** redo. The **🧊 3D preview** button opens the assembled model in 3D. |
+| **Model Map** | Component library (left; dimension → category tree, plus a separate **Vehicle** group), canvas and attribute editor (right). **Drag a library item onto the map** (or click it, then click the map). **Connecting:** drag from a port (generous pick radius) or from the border of a box and release anywhere on another box — the line attaches where you drew it, on any side of either box; drop on a port to choose that port. In **🔗 Edit connections** mode, click a component and then another one (or drag between them): the line attaches to the facing sides of the two boxes (shortest line, kept facing when the boxes move). The ports are chosen automatically when the pair is clear (e.g. the next free end of a joint), otherwise a popup asks for them. Click a line to edit it in the attribute panel: the port on each component (only compatible ports are offered), the sides it attaches to, bend points. **Tidy lines** attaches every line to facing sides. Drag a port onto a side of its own box to move it; drag a box's bottom-right corner to resize it; right-click → Set image… to show your own PNG / JPEG in the box. Drag a line to add a bend point, double-click a bend point to remove it. Right-click for duplicate / delete / straighten / reset ports / notes. **⌘/Ctrl+Z** undo, **⌘/Ctrl+Shift+Z** or **⌘/Ctrl+Y** redo. The **🧊 3D preview** button opens the assembled model in 3D. |
 | **Model check** | Validation rules run while you edit: issues are badges on the map and listed in the bottom panel; a connection that would create an error is refused with the reason. Runs are blocked while errors remain. |
-| **Example Library** | 114 examples with 3D thumbnails (model-map sketches for 0D models): ports of Project Chrono demos and the 34 original WBM acoustics examples, searchable and grouped by topic. |
+| **Example Library** | 121 examples with 3D thumbnails (model-map sketches for 0D models): ports of Project Chrono demos and the 34 original WBM acoustics examples, searchable and grouped by topic. |
 | **Help** | Every attribute and Run Setup field has an ⓘ info icon (meaning, formula, Chrono class / method). **📖 Component documentation** in the attribute editor opens the reference page of the component; Help → Documentation opens the manual with the full component reference. |
 | **Case Setup** | Parametric cases. Click `[ ]` next to any numeric attribute to turn it into a case parameter `[name]`; each column is a case. Active cases run in parallel. |
-| **Run Setup** | Study type (transient / static / modal), time step, Chrono integrator (Euler implicit linearized, Euler implicit, HHT, Newmark), solver (SparseQR, SparseLU, ADMM, Barzilai-Borwein, APGD, PSOR), gravity, number of modes, damped modes, static pre-load. |
-| **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by displacement, von Mises stress, temperature or scalar field (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); summary with metrics; log; CSV export. |
+| **Run Setup** | Three sections. **Study settings**: study type (transient / static / modal / steady state (frequency domain)) with its time range and step, number of modes, damped modes, frequency sweep (range, number of points, linear or logarithmic, structural loss factor), static pre-load. **Integrator & solver settings**: Chrono integrator (Euler implicit linearized, Euler implicit, HHT, Newmark), solver (SparseQR, SparseLU, Pardiso MKL / Apple Accelerate, MUMPS, ADMM, Barzilai-Borwein, APGD, PSOR), Chrono::Multicore (Auto / On / Off, with the system the model will run on) and OpenMP threads. **Global physics settings**: gravity, contact method and SMC contact model, collision envelope and margin. |
+| **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in a dropdown that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); summary with metrics; log; CSV export. |
 | **Files** | Models are JSON (`.omp.json`); **File → Save with results** writes the model and its results to one compressed `.ompr` file, which File → Open restores (model and results). Unsaved changes are confirmed before New / Open / example / quit. |
 
 ### Library organisation
@@ -121,6 +129,46 @@ The axis can be given absolutely or in either part's frame. The resolved locatio
 the attribute editor, and the 3D preview draws every joint with its axis, highlighting the
 selected joint together with the parts it connects.
 
+## Steady state (frequency domain)
+
+The **Steady State (Frequency Domain)** study computes the response to harmonic loads at each
+frequency of a sweep. The model is linearized at its initial state (or at the static equilibrium
+with *Static pre-load*): Chrono's mass, damping and stiffness matrices M, R, K (springs and
+dampers contribute their Jacobians) and the constraint Jacobian Cq give, at ω = 2πf,
+
+    [K(1 + iη) + iωR − ω²M   Cqᵀ] [x]   [F]
+    [Cq                       0 ] [λ] = [0]
+
+with the structural loss factor η of the Run Setup (a resonance then has a damping ratio ≈ η/2).
+The frequencies are independent and are solved in parallel (complex sparse LU, one symbolic
+analysis per thread).
+
+* **Inputs.** In this study the loads are harmonic: Force / Moment (its vector is the amplitude
+  vector), Pressure (amplitude), Torque Source and Applied Torque (amplitude) take a **phase**;
+  their time histories are hidden. Imposed motions are held at their initial state, contact is not
+  linearized (the model check says so).
+* **Results.** For every displacement, velocity and angle output: amplitude and phase spectra, and
+  acceleration amplitude (ω²|x|) for displacements (Spectra tab). **Operating deflection shapes**
+  at the response peaks appear in the Modes tab.
+* **Acoustics.** An Acoustics (WBM) analysis in radiation mode uses the complex surface velocities
+  of the connected rigid body or FE Solid Part at the study's frequencies (no Fourier transform).
+* Examples: *Harmonic response of a clamped plate*, *Tuned vibration absorber*, *Engine block
+  radiation*, *Ribbed gearbox housing*.
+
+## Chrono::Multicore
+
+Models of many contacting rigid bodies (granular material, mixers, bins) run on
+**ChSystemMulticoreSMC / NSC**: parallel broad- and narrow-phase collision detection and an
+iterative solver. Run Setup → *Multicore*: **Auto** (default) uses it for transient models made
+only of bodies, floors, granular material, kinematic joints, speed motors and probes with at least
+64 colliding bodies; **On** forces it (the model check refuses other components); **Off** never
+uses it. The standard ChSystem is OpenMP-parallel too (FEA element loops, collision); *Threads* = 0
+uses all cores for it, and about one thread per 1250 bodies for Chrono::Multicore (thread
+synchronization dominates on small models). The **Granular Material** component fills a box with
+spheres (each a ChBody) in an optional walled bin and reports bed height, speeds and kinetic
+energy; the *Granular settling* example (after Chrono's `btest_MCORE_settling`, ~1200 spheres)
+runs about 50× faster on Chrono::Multicore than on ChSystemSMC.
+
 ## Finite element parts
 
 **FE Line / Shell / Solid Parts** expose every element type of Chrono::FEA:
@@ -142,6 +190,13 @@ selected joint together with the parts it connects.
   Kuhn lattice refined by Rivara longest-edge bisection towards the boundary, with boundary
   nodes snapped onto the surface (never inverting an element); single boxes / rectangles get
   exact structured meshes; hexahedra are uniform voxels with snapped boundary nodes.
+* **Boundary quality**: tetrahedral meshes are checked for a **jagged boundary** — surface nodes
+  left off the true surface (spikes where a vertex could not be snapped, steps where elements
+  were dropped) when the elements are too large for holes, fillets or thin walls. The mesher
+  removes such spikes, pulls stepped nodes onto the surface, and refines towards the boundary
+  automatically (minimum size halved, up to three times) until the boundary follows the
+  geometry. What cannot be resolved is reported in the FE part editor, the run log and the model
+  check, with a suggested element size (hexahedra are uniform: reduce the size or use tetrahedra).
 * **Connection areas**: painted in the FE part window (brush on the mesh), node lists, inside a
   box / sphere, on a plane, nearest node to a point, or all nodes. Each area is a port.
 * **Contact**: per part, a contact surface of boundary faces (`ChContactSurfaceMesh`, mesh–mesh
@@ -185,9 +240,16 @@ OpenMultiPhysics uses SMC (use a Conveyor).
   impedance / velocity / absorbing conditions, point sources, an incident plane wave and
   microphones; the WBM examples built from them reproduce the WBM application's models
   (regression test).
-* **Acoustics (WBM)**: sound radiated by a connected rigid body (its velocity history is Fourier
-  transformed; the body surface is split into patches with normal velocity (v + ω × r)·n and
-  solved with the hybrid FE–WB method), or any WBM example / model file swept over frequency.
+* **Acoustics (WBM)**: sound radiated by the part wired to its *body* port — a **rigid body** (the
+  body surface is split into patches with velocity v + ω × r) or a **flexible FE Solid Part** (any
+  of its connection areas: the boundary surface of its mesh, outward oriented, split into patches
+  with the area-averaged velocity of its nodes) — from a transient study (velocity histories
+  Fourier transformed) or a frequency-domain study (complex velocity amplitudes); solved with the
+  hybrid FE–WB method, where each voxel face of the surface takes the patch velocity projected
+  on its own normal. Or any WBM example / model file swept over frequency. Frequencies are solved
+  in parallel; the acoustic mesh is built once per sweep.
+* **Microphones**: one point, a typed list of points, a line array or a circular arc array per
+  Microphone component (one SPL spectrum per point).
   Results: SPL at microphones, radiated power and sound power level, and complex pressure fields
   on cut planes and boundary surfaces at selected frequencies. The **Fields** tab (after the WBM
   application's 3D view) shows them as Re / Im / magnitude / SPL / phase with colormaps, automatic
@@ -252,3 +314,13 @@ in their own library group.
 | Thermo-elastic bar | within 25 % | α·ΔT_mean·L |
 | Meshers | positive volumes, area/volume within 3 %, graded sizes | exact geometry |
 | Model rules | invalid connections refused, demos valid, legacy files migrate | — |
+| Free fall, compound pendulum, damped oscillator | z(t), period, log decrement | closed form (≤ 0.5 %) |
+| Sliding / rolling on a slope (SMC contact) | acceleration | g(sin θ − μ cos θ), 5/7 g sin θ (≤ 3 %) |
+| Cantilever, tip load, every beam / shell / solid element | tip deflection | PL³/3EI (+ shear) |
+| Large-deflection cantilever (ANCF 3333 / 3243, Euler, IGA) | δ/L, Δ/L at PL²/EI = 2 | exact elastica (shooting) |
+| Pinned-pinned Euler beam | first two bending frequencies | (n²π/2L²)√(EI/ρA) (≤ 1 %) |
+| Frequency domain: SDOF, cantilever | amplitude, phase, static limit, first peak | exact receptance (≤ 0.1 %), PL³/3EI, f₁ |
+| Oscillating rigid sphere (WBM radiation) | SPL on and off axis | exact dipole ρcU·|h₁(kr)|/|h₁′(ka)| (≤ 1 dB) |
+| Stiff free FE box vs rigid box (radiation) | SPL | same (≤ 1.5 dB) |
+| Chrono benchmark mirrors | pendulum chain, mixer NSC, ANCF / sparse solvers, FEA contact, multicore settling, HMMWV DLC (M113 acceleration: ignored, known issue — the M113 does not propel itself) | constraints / energy, solvers agree, settled bed, path tracking |
+| Meshing a plate with a hole too coarsely | surface nodes on the surface | jagged boundary removed / reported |

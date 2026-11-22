@@ -143,12 +143,12 @@ impl ResultsView {
             let d = (0..3).map(|k| ((l1[k] + h1[k]) - (l0[k] + h0[k])).powi(2) * 0.25).sum::<f64>().sqrt();
             self.view.follow = d > 2.0 * r.size;
         }
-        let has_temp = r.channels.iter().any(|c| c.unit == "K");
-        let has_field = r.frames.first().map(|f| !f.field.is_empty()).unwrap_or(false);
-        self.view.field = if has_field { Field::Scalar } else if has_temp { Field::Temperature } else { Field::Displacement };
+        let avail: Vec<Field> = r_fields(r).into_iter().map(|x| x.0).collect();
+        self.view.field = [Field::Scalar, Field::Temperature, Field::Displacement].into_iter().find(|f| avail.contains(f)).unwrap_or(Field::None);
         self.playing = r.kind == StudyKind::Modal;
         self.tab = match r.kind {
             StudyKind::Modal => RTab::Modes,
+            StudyKind::Frequency => RTab::Spectra,
             StudyKind::Static => RTab::Table,
             StudyKind::Transient => {
                 if r.visuals.is_empty() {
@@ -355,10 +355,19 @@ impl ResultsView {
                     }
                 });
             }
-            ui.label("Color:");
-            for (f, n) in Field::ALL {
-                ui.selectable_value(&mut self.view.field, f, n);
+            // only the quantities this result has data for, by their actual names
+            let avail = r_fields(&results[self.anim_case.min(results.len().saturating_sub(1))]);
+            if !avail.iter().any(|(f, _)| *f == self.view.field) {
+                self.view.field = avail.first().map(|x| x.0).unwrap_or(Field::None);
             }
+            let cur = avail.iter().find(|(f, _)| *f == self.view.field).map(|x| x.1.clone()).unwrap_or_else(|| "none".into());
+            ui.label("Color by");
+            egui::ComboBox::from_id_salt("anim_field").selected_text(cur).width(170.0).show_ui(ui, |ui| {
+                for (f, n) in &avail {
+                    ui.selectable_value(&mut self.view.field, *f, n);
+                }
+                ui.selectable_value(&mut self.view.field, Field::None, "none");
+            });
             let cur = self.view.cmap.map(|c| c.name()).unwrap_or("Default");
             egui::ComboBox::from_id_salt("anim_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
                 if ui.selectable_label(self.view.cmap.is_none(), "Default").clicked() {
@@ -549,7 +558,7 @@ impl ResultsView {
         let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
         let (arrows, vlegend) = if r.arrows.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
-        let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, ..Default::default() };
+        let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
     }
 
@@ -604,7 +613,7 @@ impl ResultsView {
         let snap: &Snapshot = &m.frames[k];
         let reference = r.frames.first().unwrap_or(snap);
         let overlay = format!("{} · mode {} · {:.4} Hz · ζ = {:.4}", r.case_name, self.mode + 1, m.freq, m.damping);
-        let o = DrawOpts { reference: Some(reference), t_range: Self::t_range(r), overlay, ..Default::default() };
+        let o = DrawOpts { reference: Some(reference), t_range: Self::t_range(r), overlay, field_label: r.field_name.clone(), ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
     }
 
@@ -817,4 +826,25 @@ pub fn amplitude_spectrum(t: &[f64], y: &[f64]) -> Vec<[f64; 2]> {
             [k as f64 / (n as f64 * dt), a]
         })
         .collect()
+}
+
+/// Color quantities a result has data for (with their display names): nodal displacement of FE
+/// parts, von Mises stress, multiphysics temperature and the scalar node field.
+fn r_fields(r: &CaseResult) -> Vec<(Field, String)> {
+    let mut v = vec![];
+    let f0 = r.frames.first();
+    let has_nodes = f0.map(|f| !f.nodes.is_empty() || !f.mp.is_empty()).unwrap_or(false);
+    if has_nodes {
+        v.push((Field::Displacement, "displacement |u|".to_string()));
+    }
+    if r.frames.iter().any(|f| f.stress.iter().any(|s| s.iter().any(|x| *x != 0.0))) {
+        v.push((Field::Stress, "von Mises stress".to_string()));
+    }
+    if f0.map(|f| !f.mp.is_empty()).unwrap_or(false) && r.channels.iter().any(|c| c.unit == "K") {
+        v.push((Field::Temperature, "temperature".to_string()));
+    }
+    if f0.map(|f| !f.field.is_empty()).unwrap_or(false) {
+        v.push((Field::Scalar, if r.field_name.is_empty() { "scalar field".to_string() } else { r.field_name.clone() }));
+    }
+    v
 }

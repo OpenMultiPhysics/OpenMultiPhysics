@@ -167,9 +167,17 @@ impl ParamDef {
     }
     /// Whether this attribute applies, given the component's other attributes.
     pub fn visible(&self, comp: &Component) -> bool {
+        self.visible_in(comp, None)
+    }
+
+    /// Whether this attribute applies, given the component's other attributes and the study
+    /// (conditions on the pseudo attribute "@study", e.g. harmonic amplitudes in a frequency-domain
+    /// study instead of time histories).
+    pub fn visible_in(&self, comp: &Component, study: Option<crate::model::StudyKind>) -> bool {
         let test = |c: &Option<(&'static str, &'static [&'static str])>| -> bool {
             match c {
                 None => true,
+                Some(("@study", vals)) => study.is_none_or(|s| vals.contains(&s.key())),
                 Some((k, vals)) => {
                     let v = comp.params.get(*k).cloned().or_else(|| def(&comp.kind).and_then(|d| d.param(k)).map(|p| p.default.clone()));
                     let s = match v {
@@ -200,6 +208,19 @@ pub struct CompDef {
     pub description: &'static str,
     pub ports: Vec<PortDef>,
     pub params: Vec<ParamDef>,
+}
+
+/// Studies in which time histories apply (all but the frequency-domain study).
+pub const TIME_STUDIES: &[&str] = &["Transient", "Static", "Modal"];
+/// The frequency-domain study.
+pub const FREQ_STUDY: &[&str] = &["Frequency"];
+
+/// Loads that become harmonic in a frequency-domain study: (component kind, time-history
+/// attribute, amplitude attribute or "" when the amplitude is in other attributes).
+pub const HARMONIC_LOADS: &[(&str, &str, &str)] = &[("force", "fn", ""), ("pressure", "fn", ""), ("torque_source", "torque", "amp"), ("applied_torque", "torque", "amp")];
+
+fn phase_param() -> ParamDef {
+    num("phase", "Phase", "Main", "deg", 0.0).when("@study", FREQ_STUDY).help("phase of the harmonic load in the frequency-domain study: A·cos(ωt + φ)")
 }
 
 pub fn port(name: &str, domain: Domain, owner: bool, side: Side) -> PortDef {
@@ -436,6 +457,30 @@ fn more_chrono() -> Vec<CompDef> {
                 num("friction", "Friction coefficient", "Contact", "-", 0.4),
                 num("young", "Contact stiffness", "Contact", "Pa", 1e7),
                 int("seed", "Random seed", "Main", 1),
+            ],
+        },
+        CompDef {
+            kind: "granular",
+            name: "Granular Material",
+            dim: Dim::D3,
+            cat: Cat::Rigid,
+            also: &[],
+            icon: "⠿",
+            chrono: "ChBody (spheres) · ChSystemMulticore",
+            description: "A bed of identical rigid spheres generated on a lattice in a box (each sphere is its own ChBody), optionally inside a walled bin. Large granular models run on Chrono::Multicore (Run Setup → Multicore) with parallel collision detection, as in Chrono's btest_MCORE_settling.",
+            ports: vec![],
+            params: vec![
+                vec3("lo", "Fill box min. corner", "Main", "m", [-0.2, -0.2, 0.0]).help("Spheres fill the box layer by layer from this corner upwards, on a lattice of spacing 2.02 radii (slightly jittered)."),
+                vec3("hi", "Fill box max. corner", "Main", "m", [0.2, 0.2, 0.4]),
+                num("radius", "Sphere radius", "Main", "m", 0.02),
+                int("layers", "Max. number of layers", "Main", 8).help("caps the number of layers (0: as many as fit in the box)"),
+                num("density", "Density", "Main", "kg/m³", 2000.0),
+                num("friction", "Friction coefficient", "Contact", "-", 0.4),
+                num("restitution", "Restitution", "Contact", "-", 0.1),
+                num("young", "Contact stiffness", "Contact", "Pa", 2e6),
+                boolean("bin", "Walled bin", "Container", true).help("adds a fixed floor and four walls around the fill box"),
+                num("bin_height", "Wall height", "Container", "m", 0.5),
+                int("seed", "Random seed", "Main", 1).help("seed of the small random offsets that break the lattice symmetry"),
             ],
         },
         CompDef {
@@ -940,7 +985,7 @@ fn build_library() -> Vec<CompDef> {
             chrono: "ChShaftsMotorLoad",
             description: "Applies a torque between output and stator shafts (stator grounded if unconnected). The torque history can be imported from a CSV file.",
             ports: shaft2("out", "stator"),
-            params: vec![func("torque", "Torque", "Main", fx, "N·m", FnSpec::Const { v: 10.0 })],
+            params: vec![func("torque", "Torque", "Main", fx, "N·m", FnSpec::Const { v: 10.0 }).when("@study", TIME_STUDIES), num("amp", "Torque amplitude", "Main", "N·m", 10.0).when("@study", FREQ_STUDY), phase_param()],
         },
         CompDef {
             kind: "applied_torque",
@@ -952,7 +997,7 @@ fn build_library() -> Vec<CompDef> {
             chrono: "ChShaftsAppliedTorque",
             description: "External torque applied to a single shaft (no reaction). The history can be imported from a CSV file.",
             ports: vec![port("shaft", Shaft, false, Left)],
-            params: vec![func("torque", "Torque", "Main", fx, "N·m", FnSpec::Const { v: 10.0 })],
+            params: vec![func("torque", "Torque", "Main", fx, "N·m", FnSpec::Const { v: 10.0 }).when("@study", TIME_STUDIES), num("amp", "Torque amplitude", "Main", "N·m", 10.0).when("@study", FREQ_STUDY), phase_param()],
         },
         CompDef {
             kind: "engine",
@@ -1502,12 +1547,13 @@ fn build_library() -> Vec<CompDef> {
             ports: mech1("to"),
             params: vec![
                 choice("type", "Type", "Main", &["Force", "Moment"], "Force"),
-                choice("mode", "Definition", "Main", &["Direction × f(t)", "Components fx(t), fy(t), fz(t)"], "Direction × f(t)"),
-                vec3("dir", "Direction × magnitude", "Main", "N | N·m", [0.0, 0.0, 1.0]).when("mode", &["Direction × f(t)"]),
-                func("fn", "Time history", "Main", fx, fy, FnSpec::Const { v: 1.0 }).when("mode", &["Direction × f(t)"]),
-                func("fx", "X component", "Main", fx, "N | N·m", FnSpec::Const { v: 0.0 }).when("mode", &["Components fx(t), fy(t), fz(t)"]),
-                func("fy", "Y component", "Main", fx, "N | N·m", FnSpec::Const { v: 0.0 }).when("mode", &["Components fx(t), fy(t), fz(t)"]),
-                func("fz", "Z component", "Main", fx, "N | N·m", FnSpec::Const { v: 1.0 }).when("mode", &["Components fx(t), fy(t), fz(t)"]),
+                choice("mode", "Definition", "Main", &["Direction × f(t)", "Components fx(t), fy(t), fz(t)"], "Direction × f(t)").when("@study", TIME_STUDIES),
+                vec3("dir", "Direction × magnitude", "Main", "N | N·m", [0.0, 0.0, 1.0]).when("mode", &["Direction × f(t)"]).help("force (or moment) vector; in a frequency-domain study its amplitude vector"),
+                func("fn", "Time history", "Main", fx, fy, FnSpec::Const { v: 1.0 }).when("mode", &["Direction × f(t)"]).when("@study", TIME_STUDIES),
+                func("fx", "X component", "Main", fx, "N | N·m", FnSpec::Const { v: 0.0 }).when("mode", &["Components fx(t), fy(t), fz(t)"]).when("@study", TIME_STUDIES),
+                func("fy", "Y component", "Main", fx, "N | N·m", FnSpec::Const { v: 0.0 }).when("mode", &["Components fx(t), fy(t), fz(t)"]).when("@study", TIME_STUDIES),
+                func("fz", "Z component", "Main", fx, "N | N·m", FnSpec::Const { v: 1.0 }).when("mode", &["Components fx(t), fy(t), fz(t)"]).when("@study", TIME_STUDIES),
+                phase_param(),
                 vec3("point", "Application point (bodies)", "Main", "m", [0.0; 3]),
                 boolean("local", "Body-fixed (local) vectors", "Main", false),
                 choice("distribute", "On node sets", "Main", &["Total (split equally)", "Per node"], "Total (split equally)"),
@@ -1523,7 +1569,12 @@ fn build_library() -> Vec<CompDef> {
             chrono: "lumped nodal forces (shell elements, solid boundary faces)",
             description: "Pressure on a shell surface or on the boundary faces of a solid connection area. Positive pressure pushes into the surface (shells: against the normal). The history can be imported from a CSV file.",
             ports: mech1("surface"),
-            params: vec![num("p", "Pressure", "Main", "Pa", 1000.0), func("fn", "Time history", "Main", fx, fy, FnSpec::Const { v: 1.0 }), boolean("flip", "Reverse direction", "Main", false)],
+            params: vec![
+                num("p", "Pressure", "Main", "Pa", 1000.0).help("pressure (amplitude in a frequency-domain study)"),
+                func("fn", "Time history", "Main", fx, fy, FnSpec::Const { v: 1.0 }).when("@study", TIME_STUDIES),
+                phase_param(),
+                boolean("flip", "Reverse direction", "Main", false),
+            ],
         },
         CompDef {
             kind: "temperature_bc",

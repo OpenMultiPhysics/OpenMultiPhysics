@@ -1,0 +1,20 @@
+[package]
+name = "wbm"
+version = "0.1.0"
+edition = "2024"
+description = "Wave based method (WBM) solver for steady-state 2D / 3D acoustics, with a GUI and CLI"
+build = "build.rs"
+
+[dependencies]
+eframe = "0.37"
+egui_plot = "0.38"
+faer = "0.24"
+image = { version = "0.25", default-features = false, features = ["png"] }
+num-complex = { version = "0.4", features = ["serde"] }
+rayon = "1.12.0"
+rfd = "0.18"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[build-dependencies]
+cc = "1"

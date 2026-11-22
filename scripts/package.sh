@@ -173,9 +173,10 @@ if [ -n "$DATA_SRC" ]; then
   [ -d "$DATA_SRC/fonts" ] && cp -R "$DATA_SRC/fonts" "$PKG/data/fonts"
 fi
 mkdir -p "$PKG/models"
-cp "$ROOT"/models/* "$PKG/models/" 2>/dev/null || true
+cp "$ROOT"/wbm/models/* "$PKG/models/" 2>/dev/null || true
 cp README.md "$PKG/README.md"
 cp omp/README.md "$PKG/README-omp.md"
+cp wbm/README.md "$PKG/README-wbm.md"
 if [ -f "$CHRONO/LICENSE-chrono" ]; then
   cp "$CHRONO/LICENSE-chrono" "$PKG/LICENSE-chrono"
 elif [ -f "$CHRONO/LICENSE" ]; then

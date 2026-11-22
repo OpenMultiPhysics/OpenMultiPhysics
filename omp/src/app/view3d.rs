@@ -15,16 +15,6 @@ pub enum Field {
     Scalar,
 }
 
-impl Field {
-    pub const ALL: [(Field, &'static str); 5] = [
-        (Field::Displacement, "displacement"),
-        (Field::Stress, "von Mises stress"),
-        (Field::Temperature, "temperature"),
-        (Field::Scalar, "scalar field"),
-        (Field::None, "none"),
-    ];
-}
-
 pub struct View3D {
     pub yaw: f64,
     pub pitch: f64,
@@ -323,6 +313,8 @@ pub struct DrawOpts<'a> {
     pub comp_colors: Vec<(u32, Color32)>,
     /// extra legend (label, min, max) for quantity coloring
     pub legend: Option<(String, f32, f32)>,
+    /// name of the scalar node field (legend of Field::Scalar)
+    pub field_label: String,
     /// vectors: application point, vector (world units), color, double head (moments)
     pub arrows: Vec<([f64; 3], [f64; 3], Color32, bool)>,
     /// colored surfaces (fields on cut planes / boundaries): vertices, triangles, per-vertex
@@ -644,7 +636,7 @@ impl View3D {
                         }
                         Field::Stress if stress.is_some() => legend = Some(("σ_vM [Pa]", 0.0, smax)),
                         Field::Temperature if has_t => legend = Some(("T [K]", o.t_range.0, o.t_range.1)),
-                        Field::Scalar if *scalar && fhi > flo => legend = Some(("field", flo, fhi)),
+                        Field::Scalar if *scalar && fhi > flo => legend = Some(("\u{1}field", flo, fhi)),
                         _ => {}
                     }
                     if self.show_names && !nodes.is_empty() {
@@ -906,6 +898,8 @@ impl View3D {
         if let Some((lab, lo, hi)) = &o.legend {
             draw_legend(&painter, rect, lab, *lo, *hi, tc, &cm);
         } else if let Some((lab, lo, hi)) = legend {
+            // the scalar field's legend carries the field's own name
+            let lab = if lab == "\u{1}field" { if o.field_label.is_empty() { "field" } else { o.field_label.as_str() } } else { lab };
             draw_legend(&painter, rect, lab, lo, hi, tc, &cm);
         }
         // value tags: stacked boxes at the component, the rest listed in the corner

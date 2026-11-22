@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Builds the bundled Project Chrono sources (Chrono::Core, Chrono::Modal, Chrono::Vehicle with the
-# Chrono vehicle models, Chrono::Peridynamics, and Chrono::PardisoMKL / Chrono::MUMPS when Intel
-# oneMKL (MKLROOT) / MUMPS (MUMPS_DIR) are available) into build/chrono,
+# Chrono vehicle models, Chrono::Peridynamics, Chrono::Multicore, and Chrono::PardisoMKL /
+# Chrono::MUMPS when Intel oneMKL (MKLROOT) / MUMPS (MUMPS_DIR) are available) into build/chrono,
 # which the `omp` crate links against.
 #
-# Requirements: cmake, a C++17 compiler, Eigen3, git (for Spectra), optionally ninja.
-#   macOS:  brew install cmake ninja eigen
+# Requirements: cmake, a C++17 compiler with OpenMP, Eigen3, git (for Spectra), curl (for the
+# Thrust headers), optionally ninja.
+#   macOS:  brew install cmake ninja eigen libomp
 #   Debian: sudo apt install cmake ninja-build libeigen3-dev
+#
+# Chrono::Multicore needs OpenMP and the (header-only) Thrust library. Thrust 1.17.2 is fetched
+# here (as in chrono/contrib/build-scripts/macos/buildThrust.sh) and used with its OpenMP back
+# end, so no CUDA is needed. Set OMP_NO_MULTICORE=1 to build without Chrono::Multicore.
 #
 # Chrono::Modal needs the Krylov-Schur solver that only exists in the *develop* branch of
 # Spectra (see chrono/contrib/build-scripts/linux/buildSpectra.sh), so it is fetched here.
@@ -27,6 +32,23 @@ if [ ! -f "$BUILD/deps/spectra/share/spectra/cmake/spectra-config.cmake" ]; then
   cmake --install "$NBUILD/deps/spectra-build" --prefix "$NBUILD/deps/spectra" >/dev/null
 fi
 
+# Chrono::Multicore: OpenMP + Thrust (header-only; host OpenMP back end)
+MC=()
+if [ -z "${OMP_NO_MULTICORE:-}" ]; then
+  "$ROOT/scripts/fetch_thrust.sh" "$BUILD/deps"
+  NTHRUST="$NBUILD/deps/thrust-1.17.2"
+  MC+=(-DCH_ENABLE_MODULE_MULTICORE=ON -DCH_ENABLE_OPENMP=ON -DThrust_ROOT="$NTHRUST" -DTHRUST_INCLUDE_DIR="$NTHRUST")
+  if [ "$(uname -s)" = "Darwin" ]; then
+    # Apple clang has no bundled OpenMP runtime: use Homebrew's libomp
+    LIBOMP="$(brew --prefix libomp 2>/dev/null || true)"
+    [ -d "$LIBOMP" ] || { echo "Chrono::Multicore needs OpenMP: brew install libomp (or set OMP_NO_MULTICORE=1)" >&2; exit 1; }
+    MC+=(-DOpenMP_ROOT="$LIBOMP"
+         -DOpenMP_CXX_FLAGS="-Xclang -fopenmp -I$LIBOMP/include" -DOpenMP_C_FLAGS="-Xclang -fopenmp -I$LIBOMP/include"
+         -DOpenMP_CXX_LIB_NAMES=omp -DOpenMP_C_LIB_NAMES=omp -DOpenMP_omp_LIBRARY="$LIBOMP/lib/libomp.dylib")
+  fi
+  echo "== building Chrono::Multicore (OpenMP + Thrust $NTHRUST)"
+fi
+
 # optional sparse direct solvers: Intel oneMKL Pardiso (x86_64 only; not available on Apple
 # Silicon) and MUMPS
 OPT=()
@@ -44,7 +66,7 @@ if [ -n "${MUMPS_DIR:-}" ]; then
 fi
 
 echo "== configuring Chrono"
-cmake -S "$NROOT/chrono" -B "$NBUILD/chrono" "${GEN[@]}" ${OPT[@]+"${OPT[@]}"} \
+cmake -S "$NROOT/chrono" -B "$NBUILD/chrono" "${GEN[@]}" ${OPT[@]+"${OPT[@]}"} ${MC[@]+"${MC[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_DEMOS=OFF -DBUILD_TESTING=OFF -DBUILD_BENCHMARKING=OFF \
   -DCH_ENABLE_MODULE_MODAL=ON \

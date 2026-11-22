@@ -35,6 +35,10 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         let mut c = c;
         let mut new_bcs: Vec<(String, Vec<(String, Value)>, String, [f32; 2])> = vec![]; // (kind, params, port on c, offset)
         match c.kind.as_str() {
+            "wbm_acoustics" if matches!(c.params.get("mode"), Some(Value::Choice(m)) if m == "Radiation of the connected rigid body") => {
+                c.params.insert("mode".into(), Value::Choice("Radiation of the connected body (rigid or FE solid)".into()));
+                log.push(format!("{}: analysis mode renamed to 'Radiation of the connected body (rigid or FE solid)'", c.name));
+            }
             "body" => {
                 if let Some(Value::Vec3(sz)) = c.params.get("size").cloned() {
                     match s(&c.params.get("shape").cloned()).as_str() {

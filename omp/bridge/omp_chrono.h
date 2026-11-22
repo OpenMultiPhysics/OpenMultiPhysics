@@ -28,6 +28,21 @@ enum { OMP_REF_GROUND = -1, OMP_REF_BODY = 0, OMP_REF_NODE = 1 };
 // ---- system ------------------------------------------------------------------
 // nsc != 0: ChSystemNSC (non-smooth complementarity contact), else ChSystemSMC (smooth penalty contact)
 OmpSys* omp_create(int nsc);
+// Steady-state frequency response of the system linearized at its current state:
+// [K(1 + i·eta) + iωR − ω²M, Cqᵀ; Cq, 0] [x; λ] = [F; 0] at each frequency (Hz). The harmonic
+// load vector F comes from the load functions, which must be sin(2πt + φ)·A during this call.
+// Responses are kept for omp_freq_show / omp_freq_maxabs. Returns the number of DOF.
+int omp_freq_response(OmpSys* s, const double* freqs, int nf, double eta);
+// state x0 + scale·Re(X_k e^{iφ}), velocity scale·Re(iω X_k e^{iφ})
+int omp_freq_show(OmpSys* s, int k, double phase, double scale);
+double omp_freq_maxabs(OmpSys* s, int k);
+// multicore: ChSystemMulticoreSMC / NSC (Chrono::Multicore) when built with it; threads: OpenMP
+// threads of the system (0 = all cores)
+OmpSys* omp_create_ex(int nsc, int multicore, int threads);
+int omp_multicore_available(void);
+int omp_is_multicore(OmpSys* s);
+// collision envelope of a Chrono::Multicore system (its collision system ignores the global defaults)
+void omp_set_multicore_envelope(OmpSys* s, double envelope);
 void omp_destroy(OmpSys* s);
 const char* omp_last_error(const OmpSys* s);
 const char* omp_chrono_version(void);

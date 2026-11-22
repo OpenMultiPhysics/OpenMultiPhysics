@@ -401,6 +401,8 @@ pub struct Mesh {
     pub tris: Vec<[u32; 3]>,
     pub lines: Vec<[u32; 2]>,
     pub warnings: Vec<String>,
+    /// fraction of surface nodes off the true surface (jagged boundary; 0 for exact meshes)
+    pub jagged: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -674,6 +676,21 @@ impl Mesh {
 }
 
 /// Meshes a part (cached by geometry and settings).
+fn last_warnings() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static W: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn geometry_key(part: &FePart) -> String {
+    serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default()
+}
+
+/// Warnings (jagged boundary, automatic refinement) of the most recent mesh of this geometry,
+/// without meshing; empty if it was not meshed yet.
+pub fn mesh_warnings(part: &FePart) -> Vec<String> {
+    last_warnings().lock().unwrap().get(&geometry_key(part)).cloned().unwrap_or_default()
+}
+
 pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Arc<Mesh>, String> {
     static CACHE: OnceLock<Mutex<HashMap<String, Arc<Mesh>>>> = OnceLock::new();
     let key = format!("{}|{:?}", serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(), p);
@@ -693,6 +710,7 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Arc<Mesh>, String> {
         return Err("meshing produced no elements (geometry smaller than the element size?)".into());
     }
     let m = Arc::new(m);
+    last_warnings().lock().unwrap().insert(geometry_key(part), m.warnings.clone());
     let mut c = cache.lock().unwrap();
     if c.len() > 64 {
         c.clear();

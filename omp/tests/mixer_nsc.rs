@@ -1,0 +1,67 @@
+//! Mirrors Chrono's btest_CH_mixerNSC: spheres, boxes and cylinders dropped into a walled bin
+//! are stirred by a paddle driven at constant speed, with non-smooth (NSC) contact. The motor
+//! holds its speed and no object escapes the bin or falls through the floor.
+
+mod common;
+use common::*;
+
+#[test]
+fn mixer_nsc() {
+    let mut bld = B::new("mixer", "");
+    let mat = |extra: &[(&'static str, Value)]| -> Vec<(&'static str, Value)> {
+        let mut v = vec![("collide", b(true)), ("friction", n(0.4)), ("restitution", n(0.0)), ("density", n(1000.0))];
+        v.extend_from_slice(extra);
+        v
+    };
+    let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
+    // floor and four walls: a 4 × 4 m bin
+    let walls: [(&str, [f64; 3], [f64; 3]); 5] = [
+        ("Floor", [0.0, 0.0, -0.25], [4.5, 4.5, 0.5]),
+        ("WallXm", [-2.25, 0.0, 1.0], [0.5, 4.5, 2.0]),
+        ("WallXp", [2.25, 0.0, 1.0], [0.5, 4.5, 2.0]),
+        ("WallYm", [0.0, -2.25, 1.0], [4.5, 0.5, 2.0]),
+        ("WallYp", [0.0, 2.25, 1.0], [4.5, 0.5, 2.0]),
+    ];
+    for (k, (name, c, s)) in walls.iter().enumerate() {
+        let w = bld.add("body", name, 100.0 * k as f32, 400.0, &mat(&[("size", v3(s[0], s[1], s[2])), ("pos", v3(c[0], c[1], c[2]))]));
+        let fx = bld.add("fixed_joint", &format!("Fix{name}"), 100.0 * k as f32, 500.0, &[]);
+        bld.con(fx, "A", w, "frame");
+        bld.con(fx, "B", gnd, "frame");
+    }
+    let paddle = bld.add("body", "Paddle", 600.0, 100.0, &mat(&[("size", v3(3.0, 0.2, 0.6)), ("pos", v3(0.0, 0.0, 0.35)), ("density", n(4000.0))]));
+    let m = bld.add("motor_rot", "Motor", 600.0, 200.0, &[("mode", ch("Speed")), ("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.35)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", f(FnSpec::Const { v: std::f64::consts::FRAC_PI_2 }))]);
+    bld.con(m, "rotor", paddle, "frame");
+    bld.con(m, "stator", gnd, "frame");
+    let mut objs = vec![];
+    for k in 0..9 {
+        let (x, y) = (-1.2 + 1.2 * (k % 3) as f64, -1.2 + 1.2 * (k / 3) as f64);
+        let z = 1.2 + 0.3 * k as f64;
+        let name = format!("Obj{k}");
+        let shape: Vec<(&'static str, Value)> = match k % 3 {
+            0 => vec![("shape", ch("Sphere")), ("radius", n(0.25))],
+            1 => vec![("size", v3(0.4, 0.4, 0.4))],
+            _ => vec![("shape", ch("Cylinder")), ("radius", n(0.2)), ("length", n(0.4))],
+        };
+        let mut prm = mat(&shape);
+        prm.push(("pos", v3(x, y, z)));
+        bld.add("body", &name, 50.0 * k as f32, 100.0, &prm);
+        objs.push(name);
+    }
+    let mut p = bld.p;
+    p.study.contact_method = omp::model::ContactMethod::Nsc;
+    p.study.solver = Some(omp::model::LinearSolver::BarzilaiBorwein);
+    p.study.max_iters = 50;
+    p.study.t_end = 3.0;
+    p.study.dt = 5e-3;
+    p.study.out_dt = 0.02;
+    let r = run(&p, 0);
+    let w = channel(&r, "Paddle", "angular velocity z");
+    assert!((w.last().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-3, "paddle speed {}", w.last().unwrap());
+    for o in &objs {
+        let (x, y, z) = (channel(&r, o, "position x"), channel(&r, o, "position y"), channel(&r, o, "position z"));
+        for k in 0..x.len() {
+            assert!(x[k].abs() < 2.0 && y[k].abs() < 2.0, "{o} left the bin: ({}, {})", x[k], y[k]);
+            assert!(z[k] > 0.1, "{o} fell through the floor: z = {}", z[k]);
+        }
+    }
+}

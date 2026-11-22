@@ -28,14 +28,123 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         return convert(m, p.shape);
     }
     let solid = Solid::new(&part.features)?;
-    let mut m = match p.shape.linear() {
-        ElemShape::Hex8 => hex_mesh(&solid, p)?,
-        _ => tet_mesh(&solid, p)?,
+    let hex = p.shape.linear() == ElemShape::Hex8;
+    let build = |p: &MeshParams| -> Result<Mesh, String> {
+        let mut m = if hex { hex_mesh(&solid, p)? } else { tet_mesh(&solid, p)? };
+        let h = p.size;
+        m.to_quadratic(p.shape, &|x| Some(solid.project(x, h)));
+        m.finalize();
+        Ok(m)
     };
-    let h = p.size;
-    m.to_quadratic(p.shape, &|x| Some(solid.project(x, h)));
-    m.finalize();
+    // A boundary that is too coarse for the geometry (small holes, thin walls, sharp curvature)
+    // leaves surface nodes off the true surface: a jagged, spiky boundary. Tetrahedral meshes are
+    // then refined towards the boundary automatically (minimum size halved, up to three times,
+    // within an element budget); what remains jagged is reported with a suggested size.
+    let mut pp = *p;
+    let mut m = build(&pp)?;
+    let mut q = jaggedness(&m, &solid);
+    let first_min = p.min_size.min(p.size);
+    let mut tries = 0;
+    let mut trial = pp;
+    let mut used_min = first_min;
+    while !hex && q.frac > JAGGED_FRACTION && tries < 3 && m.elems.len() < 150_000 {
+        trial.min_size = trial.min_size.min(trial.size) * 0.5;
+        // too many elements: keep the best mesh so far (reported below if still jagged)
+        let Ok(m2) = build(&trial) else { break };
+        let q2 = jaggedness(&m2, &solid);
+        if std::env::var("OMP_MESH_VERBOSE").is_ok() {
+            eprintln!("mesh refinement: min size {} → jagged {:.4} ({} of {} outside, {} elements)", trial.min_size, q2.frac, q2.outside, q2.jagged, m2.elems.len());
+        }
+        tries += 1;
+        // worth its extra elements only if it clearly improves the boundary
+        if q2.frac < 0.7 * q.frac {
+            m = m2;
+            q = q2;
+            used_min = trial.min_size;
+        }
+    }
+    pp.min_size = used_min;
+    if used_min < first_min {
+        m.warnings.push(format!(
+            "the boundary was refined automatically to follow the geometry: minimum element size {} → {} (set the minimum size to keep this mesh without the extra passes)",
+            crate::model::fmt_num(first_min),
+            crate::model::fmt_num(pp.min_size)
+        ));
+    }
+    if q.frac > JAGGED_FRACTION {
+        let at = q.worst.map(|w| format!(" (worst near ({}, {}, {}))", crate::model::fmt_num(w[0]), crate::model::fmt_num(w[1]), crate::model::fmt_num(w[2]))).unwrap_or_default();
+        let suggest = crate::model::fmt_num(pp.min_size.min(pp.size) * 0.4);
+        m.warnings.push(format!(
+            "jagged boundary: {} of {} surface nodes lie off the true surface by up to {:.0} % of the local element size{at}. The elements are too large for small features of the geometry (holes, fillets, thin walls). {}",
+            q.jagged,
+            q.boundary,
+            100.0 * q.max_dev,
+            if hex { format!("Hexahedra are uniform: reduce the element size (e.g. ≤ {}) or use tetrahedra, which refine towards the boundary.", crate::model::fmt_num(pp.size * 0.4)) } else { format!("Reduce the minimum size (e.g. ≤ {suggest}) and the growth rate, or the element size.") }
+        ));
+    }
+    m.jagged = q.frac;
     Ok(m)
+}
+
+/// Fraction of surface nodes off the surface above which a mesh counts as jagged (isolated
+/// shallow notches where primitives meet are the normal approximation error of the mesher).
+pub const JAGGED_FRACTION: f64 = 0.04;
+
+/// How far the mesh boundary is from the true surface.
+#[derive(Clone, Debug, Default)]
+pub struct Jaggedness {
+    /// surface nodes, and those off the surface: outside by more than 20 % of their local element
+    /// size (spikes) or inside by more than 50 % (notches)
+    pub boundary: usize,
+    pub jagged: usize,
+    pub frac: f64,
+    /// jagged nodes outside the solid (spikes; the others are inside: voids or steps)
+    pub outside: usize,
+    /// largest distance / local element size
+    pub max_dev: f64,
+    pub worst: Option<V3>,
+}
+
+/// Distance of the boundary nodes from the true surface, relative to the local element size.
+pub fn jaggedness(m: &Mesh, solid: &Solid) -> Jaggedness {
+    let corners = match m.shape.linear() {
+        ElemShape::Hex8 => 8,
+        _ => 4,
+    };
+    let mut hloc = vec![f64::INFINITY; m.nodes.len()];
+    for e in &m.elems {
+        let c = &e[..corners.min(e.len())];
+        for i in 0..c.len() {
+            for j in i + 1..c.len() {
+                let l = dist(m.nodes[c[i] as usize], m.nodes[c[j] as usize]);
+                hloc[c[i] as usize] = hloc[c[i] as usize].min(l);
+                hloc[c[j] as usize] = hloc[c[j] as usize].min(l);
+            }
+        }
+    }
+    let mut q = Jaggedness::default();
+    for (i, b) in m.boundary.iter().enumerate() {
+        if !*b || !hloc[i].is_finite() {
+            continue;
+        }
+        q.boundary += 1;
+        let sd = solid.sdf(m.nodes[i]);
+        let dev = sd.abs() / hloc[i];
+        // spikes: nodes outside the solid; notches: nodes deep inside (shallow steps at concave
+        // edges between primitives are the normal approximation error of the lattice mesher)
+        if (sd > 0.0 && dev > 0.2) || (sd < 0.0 && dev > 0.5) {
+            q.jagged += 1;
+            if sd > 0.0 {
+                q.outside += 1;
+            }
+        }
+        if dev > q.max_dev {
+            q.max_dev = dev;
+            q.worst = Some(m.nodes[i]);
+        }
+    }
+    q.frac = q.jagged as f64 / q.boundary.max(1) as f64;
+    q
 }
 
 /// Converts an imported mesh to the requested element shape where possible.
@@ -351,10 +460,167 @@ fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
         }
         keep.push(t.iter().map(|x| *x).collect::<Vec<u32>>());
     }
+    let mut keep = keep;
+    if exact.is_none() {
+        let mut tets: Vec<[u32; 4]> = keep.iter().map(|t| [t[0], t[1], t[2], t[3]]).collect();
+        cleanup(&mut verts, &mut tets, &mut phi, solid);
+        keep = tets.iter().map(|t| t.to_vec()).collect();
+    }
     let mut m = Mesh { nodes: verts, elems: keep, shape: ElemShape::Tet4, ..Default::default() };
     m.compact();
     m.finalize();
     Ok(m)
+}
+
+/// Removes the spikes and steps of the snapped boundary: tetrahedra still reaching outside the
+/// solid through a vertex that could not be snapped are dropped, and boundary vertices left
+/// inside the solid are pulled onto the surface (never inverting or flattening an element).
+fn cleanup(verts: &mut [V3], tets: &mut Vec<[u32; 4]>, phi: &mut [f64], solid: &Solid) {
+    for _round in 0..3 {
+        // local element size at each vertex
+        let mut hl: HashMap<u32, f64> = HashMap::new();
+        for t in tets.iter() {
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    let l = dist(verts[t[i] as usize], verts[t[j] as usize]);
+                    for k in [t[i], t[j]] {
+                        let e = hl.entry(k).or_insert(f64::INFINITY);
+                        *e = e.min(l);
+                    }
+                }
+            }
+        }
+        let sdf = |phi: &mut [f64], verts: &[V3], v: u32| -> f64 {
+            if phi[v as usize].is_nan() {
+                phi[v as usize] = solid.sdf(verts[v as usize]);
+            }
+            phi[v as usize]
+        };
+        // (0) smooth interior vertices (Laplacian, never inverting) so that blocked snaps of
+        // outside / stepped vertices become possible, then retry snapping the outside ones
+        {
+            let mut faces: HashMap<[u32; 3], u32> = HashMap::new();
+            for t in tets.iter() {
+                for f in [[t[0], t[1], t[2]], [t[0], t[1], t[3]], [t[0], t[2], t[3]], [t[1], t[2], t[3]]] {
+                    let mut k = f;
+                    k.sort_unstable();
+                    *faces.entry(k).or_insert(0) += 1;
+                }
+            }
+            let bset: std::collections::HashSet<u32> = faces.iter().filter(|(_, c)| **c == 1).flat_map(|(f, _)| f.iter().copied()).collect();
+            let mut nb: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut vt: HashMap<u32, Vec<usize>> = HashMap::new();
+            for (i, t) in tets.iter().enumerate() {
+                for a in 0..4 {
+                    vt.entry(t[a]).or_default().push(i);
+                    for b in 0..4 {
+                        if a != b {
+                            nb.entry(t[a]).or_default().push(t[b]);
+                        }
+                    }
+                }
+            }
+            let quality_ok = |verts: &[V3], v: u32| {
+                vt[&v].iter().all(|&ti| {
+                    let p = tets[ti].map(|k| verts[k as usize]);
+                    let l = dist(p[0], p[1]).max(dist(p[2], p[3])).max(dist(p[1], p[2]));
+                    tet_volume(p[0], p[1], p[2], p[3]) > 0.02 * l * l * l
+                })
+            };
+            let ids: Vec<u32> = nb.keys().copied().collect();
+            for _sweep in 0..2 {
+                for &v in &ids {
+                    if bset.contains(&v) {
+                        continue;
+                    }
+                    let mut ns = nb[&v].clone();
+                    ns.sort_unstable();
+                    ns.dedup();
+                    let c = ns.iter().fold([0.0; 3], |a, k| add(a, verts[*k as usize]));
+                    let c = scale(c, 1.0 / ns.len() as f64);
+                    let x0 = verts[v as usize];
+                    verts[v as usize] = c;
+                    if solid.sdf(c) >= 0.0 || !quality_ok(verts, v) {
+                        verts[v as usize] = x0;
+                    } else {
+                        phi[v as usize] = f64::NAN;
+                    }
+                }
+            }
+            // retry snapping the vertices left outside (and stepped boundary vertices)
+            for &v in &ids {
+                let h = hl[&v];
+                let f = sdf(phi, verts, v);
+                if !(f > 0.05 * h || (bset.contains(&v) && f < -0.05 * h)) {
+                    continue;
+                }
+                let x0 = verts[v as usize];
+                let target = solid.project(x0, h);
+                if dist(target, x0) > 1.2 * h {
+                    continue;
+                }
+                for frac in [1.0, 0.75, 0.5] {
+                    verts[v as usize] = add(x0, scale(sub(target, x0), frac));
+                    if quality_ok(verts, v) {
+                        phi[v as usize] = if frac == 1.0 { 0.0 } else { solid.sdf(verts[v as usize]) };
+                        break;
+                    }
+                    verts[v as usize] = x0;
+                }
+            }
+        }
+        // (a) spikes: a vertex well outside the solid
+        let before = tets.len();
+        tets.retain(|t| t.iter().all(|&v| sdf(phi, verts, v) <= 0.2 * hl[&v]));
+        // (b) steps: boundary vertices inside the solid moved onto the surface
+        let mut faces: HashMap<[u32; 3], u32> = HashMap::new();
+        for t in tets.iter() {
+            for f in [[t[0], t[1], t[2]], [t[0], t[1], t[3]], [t[0], t[2], t[3]], [t[1], t[2], t[3]]] {
+                let mut k = f;
+                k.sort_unstable();
+                *faces.entry(k).or_insert(0) += 1;
+            }
+        }
+        let mut bverts: Vec<u32> = faces.iter().filter(|(_, c)| **c == 1).flat_map(|(f, _)| f.iter().copied()).collect();
+        bverts.sort_unstable();
+        bverts.dedup();
+        let mut vt: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, t) in tets.iter().enumerate() {
+            for k in t {
+                vt.entry(*k).or_default().push(i);
+            }
+        }
+        let mut moved = 0;
+        for v in bverts {
+            let h = hl[&v];
+            let f = sdf(phi, verts, v);
+            if f.abs() <= 0.05 * h {
+                continue;
+            }
+            let x0 = verts[v as usize];
+            let target = solid.project(x0, h);
+            if dist(target, x0) > 1.2 * h {
+                continue;
+            }
+            for frac in [1.0, 0.75, 0.5] {
+                verts[v as usize] = add(x0, scale(sub(target, x0), frac));
+                let ok = vt[&v].iter().all(|&ti| {
+                    let p = tets[ti].map(|k| verts[k as usize]);
+                    let l = dist(p[0], p[1]).max(dist(p[2], p[3])).max(dist(p[1], p[2]));
+                    tet_volume(p[0], p[1], p[2], p[3]) > 0.02 * l * l * l
+                });
+                if ok {
+                    phi[v as usize] = if frac == 1.0 { 0.0 } else { solid.sdf(verts[v as usize]) };
+                    moved += 1;
+                    break;
+                }
+                verts[v as usize] = x0;
+            }
+        }
+        if moved == 0 && tets.len() == before {
+            break;
+        }
+    }
 }
 
 /// Snaps vertices of boundary-crossing tetrahedra onto the surface without inverting or

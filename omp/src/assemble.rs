@@ -56,6 +56,9 @@ pub enum Probe {
     Peri(i32, usize),
     /// Chrono::Vehicle output index (see `omp_vehicle_get`)
     Vehicle(i32, usize),
+    /// a set of bodies (granular material): 0 mean z, 1 max z, 2 max speed, 3 kinetic energy,
+    /// 4 mean speed
+    Bodies(Arc<Vec<i32>>, usize),
 }
 
 /// Nodes with reference positions, in the global FEA node numbering or (mp = Some) the
@@ -160,6 +163,8 @@ pub struct AnalysisReq {
     pub comp: u32,
     /// connected rigid body, its shape (as in Visual::Body) and dimensions
     pub body: Option<(i32, u8, [f64; 3])>,
+    /// connected flexible FE solid part (component id): its surface radiates
+    pub fe: Option<u32>,
 }
 
 pub struct Built {
@@ -278,6 +283,10 @@ impl<'a> P<'a> {
         matches!(self.get(key), Value::Bool(true))
     }
     pub fn choice(&self, key: &str) -> String {
+        // harmonic forces are always "direction (amplitude vector) × harmonic"
+        if key == "mode" && self.comp.kind == "force" && self.project.study.kind == crate::model::StudyKind::Frequency {
+            return "Direction × f(t)".into();
+        }
         match self.get(key) {
             Value::Choice(s) | Value::Text(s) => s,
             other => other.display(),
@@ -287,6 +296,16 @@ impl<'a> P<'a> {
         self.choice(key)
     }
     pub fn func(&self, key: &str) -> FnSpec {
+        // frequency-domain study: loads become A·sin(2πt + φ) at 1 Hz, from which the bridge
+        // extracts the complex load vector (cos φ at t = 1/4, sin φ at t = 0); A is 1 when the
+        // amplitude sits in other attributes (force vector, pressure)
+        if self.project.study.kind == crate::model::StudyKind::Frequency {
+            if let Some((_, _, amp)) = library::HARMONIC_LOADS.iter().find(|(k, f, _)| *k == self.comp.kind && (*f == key || (self.comp.kind == "force" && matches!(key, "fx" | "fy" | "fz")))) {
+                let a = if amp.is_empty() { 1.0 } else { self.num(amp).unwrap_or(1.0) };
+                let phase = self.num("phase").unwrap_or(0.0).to_radians();
+                return FnSpec::Sine { amp: a, freq: 1.0, phase, offset: 0.0 };
+            }
+        }
         match self.get(key) {
             Value::Func(f) => f,
             Value::Num(v) => FnSpec::Const { v },
@@ -529,8 +548,10 @@ impl Ctx {
         }
         if s.scalar {
             let nodes = Arc::new(s.nodes.clone());
+            // the scalar field by its name: temperature (heat conduction) or electric potential
+            let (fname, unit) = if s.thermal { ("temperature", "K") } else { ("electric potential", "V") };
             for (k, n) in ["min", "max", "mean"].iter().enumerate() {
-                self.ch(comp, &format!("{label} field {n}"), "K | V", Probe::Field(nodes.clone(), k));
+                self.ch(comp, &format!("{label} {fname} {n}"), unit, Probe::Field(nodes.clone(), k));
             }
         }
     }
@@ -599,10 +620,121 @@ fn body_shape_code(s: &str) -> i32 {
     }
 }
 
+/// Sphere centers of a granular bed: a lattice of spacing 2.02 r filling the box [lo, hi] layer
+/// by layer from the bottom (at most `layers` layers, 0 = no limit), with small deterministic
+/// random offsets (as Chrono's utils::Generator) so the spheres do not stack symmetrically.
+pub fn granular_centers(lo: [f64; 3], hi: [f64; 3], r: f64, layers: usize, seed: u64) -> Vec<[f64; 3]> {
+    let d = 2.02 * r;
+    let count = |a: f64, b: f64| if b - a >= 2.0 * r { ((b - a - 2.0 * r) / d).floor() as usize + 1 } else { 0 };
+    let (nx, ny) = (count(lo[0], hi[0]), count(lo[1], hi[1]));
+    let mut nz = count(lo[2], hi[2]);
+    if layers > 0 {
+        nz = nz.min(layers);
+    }
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut rnd = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+    };
+    let mut out = Vec::with_capacity(nx * ny * nz);
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let jit = 0.005 * r;
+                out.push([lo[0] + r + i as f64 * d + jit * rnd(), lo[1] + r + j as f64 * d + jit * rnd(), lo[2] + r + k as f64 * d]);
+            }
+        }
+    }
+    out
+}
+
+/// Kinds of components a Chrono::Multicore system handles (rigid bodies, contact, kinematic
+/// joints, speed motors, probes).
+const MULTICORE_KINDS: &[&str] = &[
+    "ground", "floor", "body", "granular", "fixed_joint", "revolute", "spherical", "prismatic", "cylindrical", "universal", "motor_rot", "motor_lin", "point_probe", "relative_probe", "energy_probe",
+];
+
+/// Whether the project can run on a Chrono::Multicore system: Ok(number of colliding bodies) or
+/// the reason it cannot.
+pub fn multicore_compatible(project: &Project) -> Result<usize, String> {
+    if project.study.kind != crate::model::StudyKind::Transient {
+        return Err("Chrono::Multicore only integrates transient studies".into());
+    }
+    let mut colliders = 0usize;
+    for c in &project.components {
+        if !MULTICORE_KINDS.contains(&c.kind.as_str()) {
+            let n = library::def(&c.kind).map(|d| d.name).unwrap_or(c.kind.as_str());
+            return Err(format!("{} ({n}) is not supported by Chrono::Multicore (rigid bodies, contact, kinematic joints and speed motors only)", c.name));
+        }
+        let choice = |k: &str| match c.params.get(k) {
+            Some(crate::model::Value::Choice(s)) => s.clone(),
+            _ => library::def(&c.kind).and_then(|d| d.param(k)).map(|p| p.default.display()).unwrap_or_default(),
+        };
+        if matches!(c.kind.as_str(), "motor_rot" | "motor_lin") && choice("mode") != "Speed" {
+            return Err(format!("{}: Chrono::Multicore drives motors in speed mode only", c.name));
+        }
+        match c.kind.as_str() {
+            "floor" => colliders += 1,
+            "body" if matches!(c.params.get("collide"), Some(crate::model::Value::Bool(true))) => colliders += 1,
+            "granular" => {
+                let v = |k: &str| match c.params.get(k) {
+                    Some(crate::model::Value::Vec3(v)) => Some(*v),
+                    _ => None,
+                };
+                let num = |k: &str, d: f64| match c.params.get(k) {
+                    Some(crate::model::Value::Num(v)) => *v,
+                    _ => d,
+                };
+                let layers = match c.params.get("layers") {
+                    Some(crate::model::Value::Int(i)) => (*i).max(0) as usize,
+                    _ => 8,
+                };
+                colliders += granular_centers(v("lo").unwrap_or([-0.2, -0.2, 0.0]), v("hi").unwrap_or([0.2, 0.2, 0.4]), num("radius", 0.02), layers, 1).len();
+            }
+            _ => {}
+        }
+    }
+    Ok(colliders)
+}
+
+/// Minimum number of colliding bodies for which `MulticoreMode::Auto` picks Chrono::Multicore.
+pub const MULTICORE_AUTO_BODIES: usize = 64;
+
+/// Whether the project runs on a Chrono::Multicore system (study setting, compatibility, build).
+pub fn use_multicore(project: &Project) -> bool {
+    use crate::model::MulticoreMode;
+    if !crate::chrono::multicore_available() {
+        return false;
+    }
+    match (project.study.multicore, multicore_compatible(project)) {
+        (MulticoreMode::Off, _) | (_, Err(_)) => false,
+        (MulticoreMode::On, Ok(_)) => true,
+        (MulticoreMode::Auto, Ok(n)) => n >= MULTICORE_AUTO_BODIES,
+    }
+}
+
 /// Builds the Chrono system for case `case` of the project.
 pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
     crate::chrono::set_collision_envelope(project.study.collision_envelope, project.study.collision_margin);
-    let mut sim = Sim::new(project.study.contact_method == crate::model::ContactMethod::Nsc)?;
+    let nsc = project.study.contact_method == crate::model::ContactMethod::Nsc;
+    let multicore = use_multicore(project);
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    // OpenMP threads: the study setting, else all cores for the standard system; Chrono::Multicore
+    // spends more on thread synchronization than it gains below ~1000 bodies per thread
+    // (measured: 1 thread is fastest for 100 spheres, 4 threads for 5000)
+    let threads = if project.study.threads > 0 {
+        project.study.threads
+    } else if multicore {
+        (multicore_compatible(project).unwrap_or(0) / 1250).clamp(1, cores.min(8))
+    } else {
+        cores
+    };
+    let mut sim = Sim::new_ex(nsc, multicore, threads)?;
+    if multicore {
+        // SMC: no envelope; NSC: a small one so contacts are found before they penetrate
+        let env = if project.study.collision_envelope > 0.0 { project.study.collision_envelope } else if nsc { 0.005 } else { 0.0 };
+        sim.set_multicore_envelope(env);
+    }
     sim.set_gravity(project.study.gravity);
     sim.set_solver(project.study.linear_solver().code());
     let mut cx = Ctx {
@@ -628,6 +760,11 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         vehicles: vec![],
     };
     let mut targets: HashMap<(u32, String), Target> = HashMap::new();
+    if multicore {
+        cx.log.push(format!("Chrono::Multicore system ({}), {threads} OpenMP threads", if nsc { "ChSystemMulticoreNSC" } else { "ChSystemMulticoreSMC" }));
+    } else {
+        cx.log.push(format!("Chrono system {} with {threads} OpenMP threads", if nsc { "ChSystemNSC" } else { "ChSystemSMC" }));
+    }
 
     // ------------------------------------------------------------------ pass 1: owners
     for comp in &project.components {
@@ -699,6 +836,52 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 cx.pts.push(p.vec3("lo")?);
                 cx.pts.push(p.vec3("hi")?);
                 cx.visuals.push(Visual::Particles { comp: comp.id, cloud: cx.clouds.len() - 1, radius: r, color: palette(comp.id as usize), name: name.into() });
+            }
+            "granular" => {
+                let (lo, hi, r) = (p.vec3("lo")?, p.vec3("hi")?, p.num("radius")?);
+                if r <= 0.0 {
+                    return Err(format!("{name}: the sphere radius must be positive"));
+                }
+                let (friction, restitution, young) = (p.num("friction")?, p.num("restitution")?, p.num("young")?);
+                let centers = granular_centers(lo, hi, r, p.int("layers")?.max(0) as usize, p.int("seed")? as u64);
+                if centers.is_empty() {
+                    return Err(format!("{name}: the fill box is smaller than one sphere"));
+                }
+                if p.boolean("bin") {
+                    // floor below the fill box and four walls around it (fixed, contact enabled)
+                    let (t, hgt) = (2.0 * r, p.num("bin_height")?.max(hi[2] - lo[2]));
+                    let (cx_, cy_) = (0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]));
+                    let (wx, wy) = (hi[0] - lo[0], hi[1] - lo[1]);
+                    let walls = [
+                        ([cx_, cy_, lo[2] - 0.5 * t], [wx + 2.0 * t, wy + 2.0 * t, t]),
+                        ([lo[0] - 0.5 * t, cy_, lo[2] + 0.5 * hgt], [t, wy + 2.0 * t, hgt]),
+                        ([hi[0] + 0.5 * t, cy_, lo[2] + 0.5 * hgt], [t, wy + 2.0 * t, hgt]),
+                        ([cx_, lo[1] - 0.5 * t, lo[2] + 0.5 * hgt], [wx, t, hgt]),
+                        ([cx_, hi[1] + 0.5 * t, lo[2] + 0.5 * hgt], [wx, t, hgt]),
+                    ];
+                    for (k, (c, d)) in walls.iter().enumerate() {
+                        let id = cx.sim.body_add(&BodySpec { shape: 0, dims: *d, pos: *c, fixed: true, collide: true, friction, restitution, young, ..Default::default() })?;
+                        cx.note_body(id);
+                        // the floor is drawn; the walls stay transparent so the bed is visible
+                        if k == 0 {
+                            cx.visuals.push(Visual::Body { id, comp: comp.id, shape: 0, dims: *d, offset: [0.0; 3], color: [120, 120, 130], name: format!("{name} bin"), surf: None });
+                        }
+                    }
+                }
+                let mut ids = Vec::with_capacity(centers.len());
+                for c in &centers {
+                    let id = cx.sim.body_add(&BodySpec { shape: 1, dims: [r, 0.0, 0.0], pos: *c, density: p.num("density")?, collide: true, friction, restitution, young, ..Default::default() })?;
+                    cx.note_body(id);
+                    cx.visuals.push(Visual::Body { id, comp: comp.id, shape: 1, dims: [r, 0.0, 0.0], offset: [0.0; 3], color: palette(comp.id as usize), name: name.into(), surf: None });
+                    ids.push(id);
+                }
+                cx.pts.push(lo);
+                cx.pts.push(hi);
+                cx.log.push(format!("{name}: {} spheres", ids.len()));
+                let set = Arc::new(ids);
+                for (k, (l, u)) in [("bed mean height", "m"), ("bed max. height", "m"), ("max. speed", "m/s"), ("kinetic energy", "J"), ("mean speed", "m/s")].iter().enumerate() {
+                    cx.ch(name, l, u, Probe::Bodies(set.clone(), k));
+                }
             }
             "conveyor" => {
                 let pos = p.vec3("pos")?;
@@ -2104,16 +2287,24 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             crate::vehicle::connect(cx, def.kind, p, v, veh_terrain)?;
         }
         k if crate::wbm_link::is_wbm(k) => {
+            // the part wired to the 'body' port: a rigid body, or an FE solid part (any of its areas)
+            let fe_part = p
+                .project
+                .connections
+                .iter()
+                .filter_map(|c| if c.a.comp == comp.id && c.a.port == "body" { Some(c.b.comp) } else if c.b.comp == comp.id && c.b.port == "body" { Some(c.a.comp) } else { None })
+                .find(|id| p.project.comp(*id).map(|c| c.kind == "fe_solid").unwrap_or(false));
             let body = match rf("body") {
                 Some(Ref::Frame(FrameRef::Body(b))) => Some(b),
                 Some(Ref::Frame(FrameRef::Ground)) | None => None,
-                Some(_) => return Err("the body port must be connected to a rigid body".into()),
+                Some(_) if fe_part.is_some() => None,
+                Some(_) => return Err("the body port must be connected to a rigid body or to an FE Solid Part".into()),
             };
             let info = body.map(|b| {
                 let (sh, d) = cx.body_shape.get(&b).copied().unwrap_or((0, [0.2; 3]));
                 (b, sh, d)
             });
-            cx.analyses.push(AnalysisReq { comp: comp.id, body: info });
+            cx.analyses.push(AnalysisReq { comp: comp.id, body: info, fe: fe_part });
         }
         _ => {}
     }
@@ -2433,6 +2624,16 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
                 101..=103 => quat_euler([s[3], s[4], s[5], s[6]])[k - 101],
                 104 => (s[10] * s[10] + s[11] * s[11] + s[12] * s[12]).sqrt(),
                 _ => s[*k],
+            }
+        }
+        Probe::Bodies(ids, k) => {
+            let n = ids.len().max(1) as f64;
+            match *k {
+                0 => ids.iter().map(|i| sim.body_get(*i)[2]).sum::<f64>() / n,
+                1 => ids.iter().map(|i| sim.body_get(*i)[2]).fold(f64::NEG_INFINITY, f64::max),
+                2 => ids.iter().map(|i| norm(sim.body_get(*i)[7..10].try_into().unwrap())).fold(0.0, f64::max),
+                3 => ids.iter().map(|i| sim.body_get_ext(*i)[9]).sum(),
+                _ => ids.iter().map(|i| norm(sim.body_get(*i)[7..10].try_into().unwrap())).sum::<f64>() / n,
             }
         }
         Probe::BodyExt(id, k) => {

@@ -9,7 +9,7 @@ mod view3d;
 
 use canvas::{Canvas, Selection};
 use eframe::egui::{self, Color32, RichText};
-use omp::library::{self, Cat, Dim};
+use omp::library::{self, Cat, Dim, Side};
 use omp::model::Project;
 use omp::run::{self, CaseResult, Preview, RunMsg};
 use omp::validate::Issue;
@@ -244,7 +244,13 @@ impl OmpApp {
             window_title: String::new(),
             project,
             path: None,
-            view: View::Map,
+            // OMP_VIEW=run|cases|results: start in that view (scripted checks)
+            view: match std::env::var("OMP_VIEW").as_deref() {
+                Ok("run") => View::RunSetup,
+                Ok("cases") => View::Cases,
+                Ok("results") => View::Results,
+                _ => View::Map,
+            },
             canvas,
             results: vec![],
             results_name: String::new(),
@@ -804,22 +810,7 @@ impl OmpApp {
                 }
             }
             Some(Selection::Conn(i)) => {
-                if let Some(c) = self.project.connections.get(i).cloned() {
-                    let n = |r: &omp::model::PortRef| self.project.comp(r.comp).map(|c| format!("{} : {}", c.name, r.port)).unwrap_or_default();
-                    ui.label(RichText::new("Connection").strong());
-                    ui.label(n(&c.a));
-                    ui.label("↕");
-                    ui.label(n(&c.b));
-                    ui.label(RichText::new(format!("{} bend point(s) — drag the line to add one, double-click one to remove it", c.pts.len())).small().weak());
-                    if !c.pts.is_empty() && ui.button("Straighten").clicked() {
-                        self.project.connections[i].pts.clear();
-                        changed = true;
-                    }
-                    if ui.button("🗑 Delete connection").clicked() {
-                        self.canvas.delete_selected(&mut self.project);
-                        changed = true;
-                    }
-                }
+                changed |= connection_editor(ui, &mut self.project, i, &mut self.canvas);
             }
             Some(Selection::Note(i)) => {
                 if let Some(nt) = self.project.notes.get_mut(i) {
@@ -1108,6 +1099,10 @@ impl OmpApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{label} · {}", mesh.stats())).small());
             });
+            for w in &mesh.warnings {
+                let col = if w.starts_with("jagged") { Color32::from_rgb(240, 170, 50) } else { Color32::GRAY };
+                ui.label(RichText::new(format!("⚠ {w}")).small().color(col));
+            }
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.fe_editor.paint, "🖌 Paint");
                 if part.areas.is_empty() {
@@ -1395,6 +1390,26 @@ impl eframe::App for OmpApp {
                 egui::Panel::left("library").default_size(270.0).resizable(true).show(ui, |ui| self.library_panel(ui));
                 egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| self.props_panel(ui));
                 egui::CentralPanel::default().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let r = ui.toggle_value(&mut self.canvas.edit_conn, RichText::new("🔗 Edit connections")).on_hover_text(
+                            "Click a component, then another one, to connect them (the ports are chosen automatically, or in a popup when several fit). \
+                             The line attaches to the facing sides of the two boxes. Click a line to edit its ports.",
+                        );
+                        if r.changed() {
+                            self.canvas.pick = None;
+                        }
+                        ui.separator();
+                        if ui.button("⊡ Fit").on_hover_text("fit the model map in the window").clicked() {
+                            self.canvas.fit_request = true;
+                        }
+                        if ui.button("Tidy lines").on_hover_text("attach every connection line to the facing sides of its two boxes (shortest lines)").clicked() {
+                            for c in &mut self.project.connections {
+                                c.auto_sides = true;
+                                c.ends = None;
+                            }
+                            self.touch();
+                        }
+                    });
                     let issues = self.issues.clone();
                     if self.canvas.show(ui, &mut self.project, &issues) {
                         self.touch();
@@ -1435,4 +1450,90 @@ impl eframe::App for OmpApp {
             self.window_title = title;
         }
     }
+}
+
+/// Attribute panel of a selected connection: the ports at both ends (only compatible ones are
+/// offered), where the line attaches to the boxes, bend points. Returns true if the model changed.
+fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas: &mut Canvas) -> bool {
+    let mut changed = false;
+    let Some(c) = project.connections.get(i).cloned() else { return false };
+    let (name_a, name_b) = (project.comp(c.a.comp).map(|c| c.name.clone()).unwrap_or_default(), project.comp(c.b.comp).map(|c| c.name.clone()).unwrap_or_default());
+    ui.label(RichText::new("Connection").strong());
+    ui.label(RichText::new(format!("{name_a} ↔ {name_b}")).weak());
+    ui.add_space(6.0);
+    // candidate ports for each end, with the other end fixed (excluding this connection)
+    let mut others = project.clone();
+    others.connections.remove(i);
+    let opts_a: Vec<String> = omp::validate::port_pairs(&others, c.a.comp, None, c.b.comp, Some(&c.b.port)).into_iter().map(|x| x.0).collect();
+    let opts_b: Vec<String> = omp::validate::port_pairs(&others, c.a.comp, Some(&c.a.port), c.b.comp, None).into_iter().map(|x| x.1).collect();
+    egui::Grid::new("conn_ports").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        for (end, cname, port, opts) in [(0, &name_a, c.a.port.clone(), opts_a), (1, &name_b, c.b.port.clone(), opts_b)] {
+            ui.label(format!("{cname} port"));
+            let mut sel = port.clone();
+            egui::ComboBox::from_id_salt(("conn_port", end)).selected_text(sel.clone()).show_ui(ui, |ui| {
+                let mut all = opts.clone();
+                if !all.contains(&port) {
+                    all.insert(0, port.clone());
+                }
+                for o in all {
+                    ui.selectable_value(&mut sel, o.clone(), o);
+                }
+            })
+            .response
+            .on_hover_text("only ports that can be wired to the other end are listed");
+            if sel != port {
+                let cn = &mut project.connections[i];
+                if end == 0 {
+                    cn.a.port = sel;
+                } else {
+                    cn.b.port = sel;
+                }
+                changed = true;
+            }
+            ui.end_row();
+        }
+    });
+    ui.add_space(6.0);
+    let cn = &mut project.connections[i];
+    if ui.checkbox(&mut cn.auto_sides, "Attach to the facing sides (shortest line)").changed() {
+        if cn.auto_sides {
+            cn.ends = None;
+        }
+        changed = true;
+    }
+    if !cn.auto_sides {
+        let mut at_ports = cn.ends.is_none();
+        if ui.checkbox(&mut at_ports, "Attach at the ports").changed() {
+            cn.ends = if at_ports { None } else { Some([omp::model::PortPlace { side: Side::Right, order: 0.5 }, omp::model::PortPlace { side: Side::Left, order: 0.5 }]) };
+            changed = true;
+        }
+        if let Some(ends) = cn.ends.as_mut() {
+            for (k, e) in ends.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(if k == 0 { "Side at A" } else { "Side at B" });
+                    for (sd, lbl) in [(Side::Left, "left"), (Side::Right, "right"), (Side::Top, "top"), (Side::Bottom, "bottom")] {
+                        if ui.selectable_label(e.side == sd, lbl).clicked() {
+                            e.side = sd;
+                            e.order = 0.5;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+        }
+    }
+    ui.label(RichText::new(format!("{} bend point(s) — drag the line to add one, double-click one to remove it", cn.pts.len())).small().weak());
+    let mut delete = false;
+    ui.horizontal(|ui| {
+        if !cn.pts.is_empty() && ui.button("Straighten").clicked() {
+            cn.pts.clear();
+            changed = true;
+        }
+        delete = ui.button("🗑 Delete connection").clicked();
+    });
+    if delete {
+        canvas.delete_selected(project);
+        changed = true;
+    }
+    changed
 }

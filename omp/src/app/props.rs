@@ -302,8 +302,38 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
             _ if xl.starts_with('t') => (0.0, t_end.max(1e-6)),
             _ => (0.0, 1.0),
         };
-        let x1 = if x1 > x0 { x1 } else { x0 + 1.0 };
-        let pts: Vec<[f64; 2]> = (0..=200).map(|i| x0 + (x1 - x0) * i as f64 / 200.0).map(|x| [x, f.eval(x)]).collect();
+        let mut x1 = if x1 > x0 { x1 } else { x0 + 1.0 };
+        // periodic functions: enough samples per period (a fixed 200 samples alias a 100 Hz sine
+        // over 2 s into a jagged, wrong-frequency curve) and at most 20 periods shown
+        let mut note = None;
+        if let FnSpec::Sine { freq, .. } = f {
+            let fr = freq.abs();
+            if fr > 0.0 && (x1 - x0) * fr > 20.0 {
+                x1 = x0 + 20.0 / fr;
+                note = Some(format!("first 20 periods shown ({} s)", omp::model::fmt_num(x1 - x0)));
+            }
+        }
+        let n = match f {
+            FnSpec::Sine { freq, .. } => (((x1 - x0) * freq.abs() * 40.0).ceil() as usize).clamp(200, 4000),
+            _ => 400,
+        };
+        let mut xs: Vec<f64> = (0..=n).map(|i| x0 + (x1 - x0) * i as f64 / n as f64).collect();
+        // sharp corners of pulses / steps / tables exactly at their break points
+        let breaks: Vec<f64> = match f {
+            FnSpec::Pulse { t_on, t_off, .. } => vec![*t_on, *t_off],
+            FnSpec::Step { t0, t1, .. } => vec![*t0, *t1],
+            FnSpec::Table { pts } | FnSpec::File { pts, .. } => pts.iter().map(|p| p[0]).collect(),
+            _ => vec![],
+        };
+        for b in breaks.into_iter().filter(|b| *b > x0 && *b < x1) {
+            xs.push(b - 1e-9 * (x1 - x0));
+            xs.push(b);
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pts: Vec<[f64; 2]> = xs.into_iter().map(|x| [x, f.eval(x)]).collect();
+        if let Some(t) = note {
+            ui.label(egui::RichText::new(t).small().weak());
+        }
         Plot::new(format!("{id}_prev"))
             .height(90.0)
             .allow_drag(false)
@@ -390,7 +420,7 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
         ui.label(RichText::new(format!("↳ {what}: ({:.4}, {:.4}, {:.4}) m", pos[0], pos[1], pos[2])).small().color(Color32::from_rgb(120, 200, 255)));
     }
     for group in def.groups() {
-        let visible: Vec<&library::ParamDef> = def.params.iter().filter(|p| p.group == group && p.visible(&comp)).collect();
+        let visible: Vec<&library::ParamDef> = def.params.iter().filter(|p| p.group == group && p.visible_in(&comp, Some(project.study.kind))).collect();
         if visible.is_empty() {
             continue;
         }
@@ -814,119 +844,207 @@ fn fe_geometry_editor(ui: &mut egui::Ui, comp: &mut omp::model::Component, ctx: 
 
 pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
     let mut changed = false;
+    // which Chrono system this model will run on
+    let mc_status = if !omp::chrono::multicore_available() {
+        "this build has no Chrono::Multicore: standard ChSystem (OpenMP-parallel FEA and collision)".to_string()
+    } else if omp::assemble::use_multicore(project) {
+        "this model runs on ChSystemMulticore (parallel collision detection and solver)".to_string()
+    } else {
+        match omp::assemble::multicore_compatible(project) {
+            Ok(n) => format!("standard ChSystem ({n} colliding bodies; Auto uses Chrono::Multicore from {})", omp::assemble::MULTICORE_AUTO_BODIES),
+            Err(e) => format!("standard ChSystem: {e}"),
+        }
+    };
     let st = &mut project.study;
     ui.heading("Run Setup");
-    ui.label(RichText::new("Analysis type, time control and solver settings shared by all cases.").weak());
-    ui.add_space(8.0);
-    egui::Grid::new("runsetup").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
-        label_info(ui, "Study", omp::docs::study_help("kind"));
-        egui::ComboBox::from_id_salt("study").selected_text(st.kind.name()).show_ui(ui, |ui| {
-            for k in StudyKind::ALL {
-                changed |= ui.selectable_value(&mut st.kind, k, k.name()).changed();
-            }
-        });
-        ui.end_row();
-        label_info(ui, "Gravity", omp::docs::study_help("gravity"));
-        ui.horizontal(|ui| {
-            for k in 0..3 {
-                changed |= num_edit(ui, &mut st.gravity[k]);
-            }
-            ui.label(RichText::new("m/s²").weak());
-        });
-        ui.end_row();
-        label_info(ui, "Solver", omp::docs::study_help("solver"));
-        let cur = st.linear_solver();
-        egui::ComboBox::from_id_salt("lin").selected_text(cur.name()).width(360.0).show_ui(ui, |ui| {
-            for k in omp::model::LinearSolver::ALL {
-                let label = if k.available() { k.name().to_string() } else { format!("{} — not in this build", k.name()) };
-                if ui.selectable_label(cur == k, label).clicked() {
-                    st.solver = Some(k);
-                    st.solver_qr = k == omp::model::LinearSolver::SparseQR;
-                    changed = true;
-                }
-            }
-        });
-        ui.end_row();
-        label_info(ui, "Contact method", omp::docs::study_help("contact_method"));
-        egui::ComboBox::from_id_salt("cmethod").selected_text(st.contact_method.name()).width(360.0).show_ui(ui, |ui| {
-            for m in omp::model::ContactMethod::ALL {
-                if ui.selectable_label(st.contact_method == m, m.name()).clicked() {
-                    st.contact_method = m;
-                    changed = true;
-                }
-            }
-        });
-        ui.end_row();
-        label_info(ui, "Collision envelope / margin", "Envelope: distance at which contacts are detected before touching; margin: inner rounding of the collision shapes (ChCollisionModel::SetDefaultSuggestedEnvelope / Margin). 0 = Chrono defaults (0.03 m / 0.01 m). Small parts need small values (e.g. 0.002 m).");
-        ui.horizontal(|ui| {
-            changed |= ui.add(egui::DragValue::new(&mut st.collision_envelope).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("env ")).changed();
-            changed |= ui.add(egui::DragValue::new(&mut st.collision_margin).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("margin ")).changed();
-            ui.label(RichText::new("m").weak());
-        });
-        ui.end_row();
-        let smc = st.contact_method == omp::model::ContactMethod::Smc;
-        label_info(ui, "Contact (SMC)", "Smooth contact model of all contacts. 'Stiff contact' adds the contact Jacobians to the implicit integrator (ChSystemSMC::SetContactStiff): stiffer, more stable contact with larger time steps, at the cost of a larger system. The normal force model is Hertz (default), Hooke (linear), Flores or plain Coulomb. Not used with NSC.");
-        ui.add_enabled_ui(smc, |ui| ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut st.stiff_contact, "stiff (implicit) contact").changed();
-            egui::ComboBox::from_id_salt("cmodel").selected_text(st.contact_model.name()).show_ui(ui, |ui| {
-                for m in omp::model::ContactModel::ALL {
-                    if ui.selectable_label(st.contact_model == m, m.name()).clicked() {
-                        st.contact_model = m;
-                        changed = true;
-                    }
-                }
-            });
-        }));
-        ui.end_row();
-        match st.kind {
-            StudyKind::Transient => {
-                for (l, k, v) in [("End time", "t_end", &mut st.t_end), ("Time step", "dt", &mut st.dt), ("Output interval", "out_dt", &mut st.out_dt)] {
-                    label_info(ui, l, omp::docs::study_help(k));
-                    ui.horizontal(|ui| {
-                        changed |= num_edit(ui, v);
-                        ui.label("s");
-                    });
-                    ui.end_row();
-                }
-                label_info(ui, "Integrator", omp::docs::study_help("integrator"));
-                egui::ComboBox::from_id_salt("integ").selected_text(st.integrator.name()).show_ui(ui, |ui| {
-                    for k in Integrator::ALL {
-                        changed |= ui.selectable_value(&mut st.integrator, k, k.name()).changed();
+    ui.label(RichText::new("Analysis type, solver and physics settings shared by all cases.").weak());
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical().id_salt("runsetup_scroll").show(ui, |ui| {
+        // ------------------------------------------------------------------ study
+        section(ui, "Study settings", "What is computed: the study type and its time / frequency range or number of modes.", |ui| {
+            egui::Grid::new("rs_study").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                label_info(ui, "Study", omp::docs::study_help("kind"));
+                egui::ComboBox::from_id_salt("study").selected_text(st.kind.name()).width(260.0).show_ui(ui, |ui| {
+                    for k in StudyKind::ALL {
+                        changed |= ui.selectable_value(&mut st.kind, k, k.name()).changed();
                     }
                 });
                 ui.end_row();
-                label_info(ui, "Max. Newton iterations", omp::docs::study_help("max_iters"));
-                changed |= ui.add(egui::DragValue::new(&mut st.max_iters).range(1..=200)).changed();
+                match st.kind {
+                    StudyKind::Transient => {
+                        for (l, k, v) in [("End time", "t_end", &mut st.t_end), ("Time step", "dt", &mut st.dt), ("Output interval", "out_dt", &mut st.out_dt)] {
+                            label_info(ui, l, omp::docs::study_help(k));
+                            ui.horizontal(|ui| {
+                                changed |= num_edit(ui, v);
+                                ui.label("s");
+                            });
+                            ui.end_row();
+                        }
+                        let n = (st.t_end / st.dt.max(1e-12)).ceil();
+                        ui.label("");
+                        ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(1e-12)).ceil())).weak());
+                        ui.end_row();
+                    }
+                    StudyKind::Static => {
+                        label_info(ui, "Nonlinear (Newton)", omp::docs::study_help("static_nonlinear"));
+                        changed |= ui.checkbox(&mut st.static_nonlinear, "DoStaticNonlinear (else DoStaticLinear)").changed();
+                        ui.end_row();
+                    }
+                    StudyKind::Modal => {
+                        label_info(ui, "Number of modes", omp::docs::study_help("n_modes"));
+                        changed |= ui.add(egui::DragValue::new(&mut st.n_modes).range(1..=200)).changed();
+                        ui.end_row();
+                        label_info(ui, "Damped modes", omp::docs::study_help("damped_modal"));
+                        changed |= ui.checkbox(&mut st.damped_modal, "ChModalSolverDamped (complex modes, damping ratios)").changed();
+                        ui.end_row();
+                        label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
+                        changed |= ui.checkbox(&mut st.modal_preload, "solve static equilibrium first (gravity / loads)").changed();
+                        ui.end_row();
+                    }
+                    StudyKind::Frequency => {
+                        label_info(ui, "Frequency range", omp::docs::study_help("f_range"));
+                        ui.horizontal(|ui| {
+                            changed |= num_edit(ui, &mut st.f_min);
+                            ui.label("…");
+                            changed |= num_edit(ui, &mut st.f_max);
+                            ui.label("Hz");
+                        });
+                        ui.end_row();
+                        label_info(ui, "Frequencies", omp::docs::study_help("n_freq"));
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut st.n_freq).range(1..=5000)).changed();
+                            changed |= ui.selectable_value(&mut st.freq_log, false, "linear").changed();
+                            changed |= ui.selectable_value(&mut st.freq_log, true, "logarithmic").changed();
+                        });
+                        ui.end_row();
+                        label_info(ui, "Structural loss factor η", omp::docs::study_help("loss_factor"));
+                        ui.horizontal(|ui| {
+                            changed |= num_edit(ui, &mut st.loss_factor);
+                            ui.label(RichText::new(format!("(≈ damping ratio {} at resonance)", omp::model::fmt_num(st.loss_factor / 2.0))).weak());
+                        });
+                        ui.end_row();
+                        label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
+                        changed |= ui.checkbox(&mut st.modal_preload, "linearize about the static equilibrium (gravity / constant loads)").changed();
+                        ui.end_row();
+                    }
+                }
+            });
+            if st.kind == StudyKind::Frequency {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Loads are harmonic: Force / Moment, Pressure and torque components take an amplitude and a phase. Results: amplitude and phase spectra of every displacement, velocity and angle output, and operating deflection shapes at the response peaks (Modes tab). The complex frequency response is solved with a sparse LU per frequency, in parallel.").small().weak());
+            }
+        });
+        // ------------------------------------------------------------------ integrator / solver
+        section(ui, "Integrator & solver settings", "How Chrono advances and solves the system.", |ui| {
+            egui::Grid::new("rs_solver").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                if st.kind == StudyKind::Transient {
+                    label_info(ui, "Integrator", omp::docs::study_help("integrator"));
+                    egui::ComboBox::from_id_salt("integ").selected_text(st.integrator.name()).show_ui(ui, |ui| {
+                        for k in Integrator::ALL {
+                            changed |= ui.selectable_value(&mut st.integrator, k, k.name()).changed();
+                        }
+                    });
+                    ui.end_row();
+                    label_info(ui, "Max. Newton iterations", omp::docs::study_help("max_iters"));
+                    changed |= ui.add(egui::DragValue::new(&mut st.max_iters).range(1..=200)).changed();
+                    ui.end_row();
+                    label_info(ui, "Abs. tolerance (0 = Chrono default)", omp::docs::study_help("tol"));
+                    changed |= num_edit(ui, &mut st.tol);
+                    ui.end_row();
+                }
+                label_info(ui, "Solver", omp::docs::study_help("solver"));
+                let cur = st.linear_solver();
+                egui::ComboBox::from_id_salt("lin").selected_text(cur.name()).width(360.0).show_ui(ui, |ui| {
+                    for k in omp::model::LinearSolver::ALL {
+                        let label = if k.available() { k.name().to_string() } else { format!("{} — not in this build", k.name()) };
+                        if ui.selectable_label(cur == k, label).clicked() {
+                            st.solver = Some(k);
+                            st.solver_qr = k == omp::model::LinearSolver::SparseQR;
+                            changed = true;
+                        }
+                    }
+                });
                 ui.end_row();
-                label_info(ui, "Abs. tolerance (0 = Chrono default)", omp::docs::study_help("tol"));
-                changed |= num_edit(ui, &mut st.tol);
+                label_info(ui, "Multicore (Chrono::Multicore)", omp::docs::study_help("multicore"));
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("mcore").selected_text(st.multicore.name()).width(260.0).show_ui(ui, |ui| {
+                        for m in omp::model::MulticoreMode::ALL {
+                            changed |= ui.selectable_value(&mut st.multicore, m, m.name()).changed();
+                        }
+                    });
+                    if !omp::chrono::multicore_available() {
+                        ui.label(RichText::new("not in this build").weak());
+                    }
+                });
                 ui.end_row();
-                let n = (st.t_end / st.dt.max(1e-12)).ceil();
                 ui.label("");
-                ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(1e-12)).ceil())).weak());
+                ui.label(RichText::new(&mc_status).small().weak());
                 ui.end_row();
-            }
-            StudyKind::Static => {
-                label_info(ui, "Nonlinear (Newton)", omp::docs::study_help("static_nonlinear"));
-                changed |= ui.checkbox(&mut st.static_nonlinear, "DoStaticNonlinear (else DoStaticLinear)").changed();
+                label_info(ui, "Threads (0 = automatic)", omp::docs::study_help("threads"));
+                changed |= ui.add(egui::DragValue::new(&mut st.threads).range(0..=256)).changed();
                 ui.end_row();
-            }
-            StudyKind::Modal => {
-                label_info(ui, "Number of modes", omp::docs::study_help("n_modes"));
-                changed |= ui.add(egui::DragValue::new(&mut st.n_modes).range(1..=200)).changed();
+            });
+        });
+        // ------------------------------------------------------------------ global physics
+        section(ui, "Global physics settings", "Settings that apply to the whole model: gravity and contact.", |ui| {
+            egui::Grid::new("rs_physics").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                label_info(ui, "Gravity", omp::docs::study_help("gravity"));
+                ui.horizontal(|ui| {
+                    for k in 0..3 {
+                        changed |= num_edit(ui, &mut st.gravity[k]);
+                    }
+                    ui.label(RichText::new("m/s²").weak());
+                });
                 ui.end_row();
-                label_info(ui, "Damped modes", omp::docs::study_help("damped_modal"));
-                changed |= ui.checkbox(&mut st.damped_modal, "ChModalSolverDamped (complex modes, damping ratios)").changed();
+                label_info(ui, "Contact method", omp::docs::study_help("contact_method"));
+                egui::ComboBox::from_id_salt("cmethod").selected_text(st.contact_method.name()).width(360.0).show_ui(ui, |ui| {
+                    for m in omp::model::ContactMethod::ALL {
+                        if ui.selectable_label(st.contact_method == m, m.name()).clicked() {
+                            st.contact_method = m;
+                            changed = true;
+                        }
+                    }
+                });
                 ui.end_row();
-                label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
-                changed |= ui.checkbox(&mut st.modal_preload, "solve static equilibrium first (gravity / loads)").changed();
+                let smc = st.contact_method == omp::model::ContactMethod::Smc;
+                label_info(ui, "Contact (SMC)", "Smooth contact model of all contacts. 'Stiff contact' adds the contact Jacobians to the implicit integrator (ChSystemSMC::SetContactStiff): stiffer, more stable contact with larger time steps, at the cost of a larger system. The normal force model is Hertz (default), Hooke (linear), Flores or plain Coulomb. Not used with NSC.");
+                ui.add_enabled_ui(smc, |ui| {
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut st.stiff_contact, "stiff (implicit) contact").changed();
+                        egui::ComboBox::from_id_salt("cmodel").selected_text(st.contact_model.name()).show_ui(ui, |ui| {
+                            for m in omp::model::ContactModel::ALL {
+                                if ui.selectable_label(st.contact_model == m, m.name()).clicked() {
+                                    st.contact_model = m;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    })
+                });
                 ui.end_row();
-            }
-        }
+                label_info(ui, "Collision envelope / margin", "Envelope: distance at which contacts are detected before touching; margin: inner rounding of the collision shapes (ChCollisionModel::SetDefaultSuggestedEnvelope / Margin). 0 = Chrono defaults (0.03 m / 0.01 m). Small parts need small values (e.g. 0.002 m).");
+                ui.horizontal(|ui| {
+                    changed |= ui.add(egui::DragValue::new(&mut st.collision_envelope).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("env ")).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut st.collision_margin).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("margin ")).changed();
+                    ui.label(RichText::new("m").weak());
+                });
+                ui.end_row();
+            });
+        });
+        ui.add_space(10.0);
+        ui.label(RichText::new("Integrators, linear solvers and eigen solvers are Chrono's own (ChTimestepper, ChDirectSolverLS, Chrono::Modal, Chrono::Multicore). Additional analyses (WBM acoustics) run after the study.").small().weak());
     });
-    ui.add_space(10.0);
-    ui.label(RichText::new("Integrators, linear solvers and eigen solvers are Chrono's own (ChTimestepper, ChDirectSolverLS, Chrono::Modal). Additional analyses (WBM acoustics) run after the study.").small().weak());
     changed
+}
+
+/// A titled, collapsible group of settings.
+fn section(ui: &mut egui::Ui, title: &str, hint: &str, body: impl FnOnce(&mut egui::Ui)) {
+    egui::CollapsingHeader::new(RichText::new(title).strong().size(15.0)).default_open(true).show(ui, |ui| {
+        ui.label(RichText::new(hint).small().weak());
+        ui.add_space(2.0);
+        body(ui);
+    });
+    ui.add_space(6.0);
 }
 
 pub fn case_setup(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String) -> bool {

@@ -24,4 +24,6 @@ pub mod model;
 pub mod run;
 pub mod validate;
 pub mod vehicle;
+/// WBM acoustics as an additional analysis (`wbm/link.rs`).
+#[path = "wbm/link.rs"]
 pub mod wbm_link;

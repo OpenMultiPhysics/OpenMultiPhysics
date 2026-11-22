@@ -106,6 +106,7 @@ fn specific(kind: &str, key: &str) -> Option<&'static str> {
         ("ac_plane_wave", "dir") => "Propagation direction of the incident plane wave (normalized).",
         ("ac_plane_wave", "amp") => "Pressure amplitude of the incident wave.",
         ("ac_mic", "pos") => "Microphone position; SPL there is a result spectrum.",
+        ("ac_mic", "layout") => "How the microphone positions are given: one point, a typed list, a line array or a circular arc array. Each point gives its own SPL spectrum.",
         ("lin_actuator", "offset") => "Base distance d0 of d(t) = d0 + f(t) between the two points; a negative value takes the initial distance.",
         ("particle_cloud", "n") => "Number of particles in the cloud.",
         ("vehicle_terrain", "n") => "Bekker–Wong sinkage exponent n: p = (Kc/b + Kφ)·zⁿ.",
@@ -373,7 +374,12 @@ pub fn component_doc(d: &CompDef) -> CompDoc {
 /// Help of the Run Setup fields.
 pub fn study_help(key: &str) -> &'static str {
     match key {
-        "kind" => "Transient: time integration of the dynamics (ChSystem::DoStepDynamics). Static: equilibrium (DoStaticLinear / DoStaticNonlinear). Modal: natural frequencies and mode shapes with Chrono::Modal (Krylov-Schur eigen solver on the constrained system).",
+        "kind" => "Transient: time integration of the dynamics (ChSystem::DoStepDynamics). Static: equilibrium (DoStaticLinear / DoStaticNonlinear). Modal: natural frequencies and mode shapes with Chrono::Modal (Krylov-Schur eigen solver on the constrained system). Steady State (Frequency Domain): response to harmonic loads at each frequency of a sweep, from the system linearized at its initial (or statically pre-loaded) state: [K(1 + iη) + iωR − ω²M] x = F with the constraints Cq x = 0 (Chrono's mass, damping, stiffness and constraint Jacobian matrices).",
+        "f_range" => "First and last frequency of the frequency-domain sweep.",
+        "n_freq" => "Number of frequencies of the sweep, linearly or logarithmically spaced. Each frequency is an independent complex sparse solve; they run in parallel.",
+        "loss_factor" => "Structural (hysteretic) damping of the frequency-domain study: the stiffness becomes K·(1 + iη), so a resonance peak has a damping ratio ≈ η/2. Material Rayleigh damping and dampers add their own damping matrix R.",
+        "multicore" => "Chrono::Multicore (ChSystemMulticoreSMC / NSC): parallel collision detection and an iterative solver for models of many contacting rigid bodies (granular material, mixers). Auto uses it for transient models of rigid bodies, contact, kinematic joints and speed motors with at least 64 colliding bodies; On forces it (the model check refuses other components); Off always uses the standard ChSystem, which is OpenMP-parallel too (FEA element loops, collision).",
+        "threads" => "OpenMP threads of the Chrono system. 0: all cores for the standard system; for Chrono::Multicore one thread per ~1250 bodies (thread synchronization costs more than it gains on small models).",
         "t_end" => "End time of the transient simulation.",
         "dt" => "Integration time step. Stiff contact, light FE parts and high-frequency dynamics need small steps; implicit integrators stay stable with larger steps but damp high frequencies.",
         "out_dt" => "Output interval: channels and animation frames are recorded every out_dt.",

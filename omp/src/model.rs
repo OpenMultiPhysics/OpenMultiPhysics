@@ -321,6 +321,18 @@ pub struct Connection {
     /// Control points of the (straight-segment) connection line on the model map.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pts: Vec<[f32; 2]>,
+    /// Where the line attaches to the boxes of `a` and `b` (side and position along it). None:
+    /// at the ports themselves. The ports (the logical ends) do not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends: Option<[PortPlace; 2]>,
+    /// Attach the line to the sides of the two boxes that face each other (shortest line),
+    /// recomputed when the boxes move.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_sides: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,17 +340,41 @@ pub enum StudyKind {
     Transient,
     Static,
     Modal,
+    /// steady-state response to harmonic (periodic) loads over a frequency sweep
+    Frequency,
 }
 
 impl StudyKind {
-    pub const ALL: [StudyKind; 3] = [StudyKind::Transient, StudyKind::Static, StudyKind::Modal];
+    pub const ALL: [StudyKind; 4] = [StudyKind::Transient, StudyKind::Static, StudyKind::Modal, StudyKind::Frequency];
     pub fn name(self) -> &'static str {
         match self {
             StudyKind::Transient => "Transient (time domain)",
             StudyKind::Static => "Static equilibrium",
             StudyKind::Modal => "Modal analysis (Chrono::Modal)",
+            StudyKind::Frequency => "Steady State (Frequency Domain)",
         }
     }
+    /// Short name used in attribute visibility conditions ("@study").
+    pub fn key(self) -> &'static str {
+        match self {
+            StudyKind::Transient => "Transient",
+            StudyKind::Static => "Static",
+            StudyKind::Modal => "Modal",
+            StudyKind::Frequency => "Frequency",
+        }
+    }
+}
+
+/// Frequencies of a sweep from `lo` to `hi` (Hz): `n` points, linear or logarithmic.
+pub fn sweep_freqs(lo: f64, hi: f64, n: usize, log: bool) -> Vec<f64> {
+    let n = n.max(1);
+    let (lo, hi) = (lo.max(1e-9), hi.max(lo.max(1e-9)));
+    (0..n)
+        .map(|i| {
+            let s = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
+            if log { lo * (hi / lo).powf(s) } else { lo + (hi - lo) * s }
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +501,38 @@ pub struct Study {
     /// solver choice (overrides `solver_qr` when set)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solver: Option<LinearSolver>,
+    /// Chrono::Multicore system (ChSystemMulticoreSMC / NSC) for rigid-body / contact models
+    #[serde(default)]
+    pub multicore: MulticoreMode,
+    /// OpenMP threads of the Chrono system (0 = all cores)
+    #[serde(default)]
+    pub threads: usize,
+    /// frequency-domain study: sweep from `f_min` to `f_max` (Hz), `n_freq` points
+    #[serde(default = "f_min_default")]
+    pub f_min: f64,
+    #[serde(default = "f_max_default")]
+    pub f_max: f64,
+    #[serde(default = "n_freq_default")]
+    pub n_freq: usize,
+    /// logarithmic frequency spacing
+    #[serde(default)]
+    pub freq_log: bool,
+    /// structural loss factor η (complex stiffness K·(1 + iη)) of the frequency-domain study
+    #[serde(default = "loss_default")]
+    pub loss_factor: f64,
+}
+
+fn f_min_default() -> f64 {
+    1.0
+}
+fn f_max_default() -> f64 {
+    100.0
+}
+fn n_freq_default() -> usize {
+    100
+}
+fn loss_default() -> f64 {
+    0.02
 }
 
 impl Study {
@@ -499,6 +567,13 @@ impl Default for Study {
             stiff_contact: false,
             contact_model: ContactModel::Hertz,
             solver: None,
+            multicore: MulticoreMode::Auto,
+            threads: 0,
+            f_min: f_min_default(),
+            f_max: f_max_default(),
+            n_freq: n_freq_default(),
+            freq_log: false,
+            loss_factor: loss_default(),
         }
     }
 }
@@ -642,7 +717,18 @@ impl Project {
         if ca == cb || self.connections.iter().any(|c| (c.a == ca && c.b == cb) || (c.a == cb && c.b == ca)) {
             return false;
         }
-        self.connections.push(Connection { a: ca, b: cb, pts: vec![] });
+        self.connections.push(Connection { a: ca, b: cb, pts: vec![], ends: None, auto_sides: false });
+        true
+    }
+
+    /// Connects two ports with a line attached to the facing sides of the two boxes.
+    pub fn connect_auto(&mut self, a: (u32, &str), b: (u32, &str)) -> bool {
+        if !self.connect(a, b) {
+            return false;
+        }
+        if let Some(c) = self.connections.last_mut() {
+            c.auto_sides = true;
+        }
         true
     }
 
@@ -718,6 +804,30 @@ impl ContactMethod {
         match self {
             ContactMethod::Smc => "SMC: smooth penalty contact (ChSystemSMC)",
             ContactMethod::Nsc => "NSC: non-smooth complementarity contact (ChSystemNSC)",
+        }
+    }
+}
+
+/// Use of Chrono::Multicore (ChSystemMulticoreSMC / NSC: parallel collision detection and an
+/// iterative solver, for models made of many contacting rigid bodies).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MulticoreMode {
+    /// multicore system for compatible transient models with many colliding bodies
+    #[default]
+    Auto,
+    /// always the multicore system (the model check refuses incompatible models)
+    On,
+    /// never: standard ChSystemSMC / NSC (still multithreaded with OpenMP)
+    Off,
+}
+
+impl MulticoreMode {
+    pub const ALL: [MulticoreMode; 3] = [MulticoreMode::Auto, MulticoreMode::On, MulticoreMode::Off];
+    pub fn name(&self) -> &'static str {
+        match self {
+            MulticoreMode::Auto => "Auto (multicore for many colliding rigid bodies)",
+            MulticoreMode::On => "On (ChSystemMulticore)",
+            MulticoreMode::Off => "Off (ChSystemSMC / NSC)",
         }
     }
 }

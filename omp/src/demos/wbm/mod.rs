@@ -1,0 +1,131 @@
+//! Acoustics (WBM) example models: the original WBM application examples, run as an
+//! additional analysis or rebuilt on the model map from acoustic components.
+
+use super::*;
+
+pub mod wbm_radiation;
+pub mod wbm_example;
+pub mod wbm_cyl_rigid;
+pub mod wbm_cyl_soft;
+pub mod wbm_square_rigid;
+pub mod wbm_two_cylinders;
+pub mod wbm_resonator2d;
+pub mod wbm_sonic_crystal;
+pub mod wbm_barrier;
+pub mod wbm_bassreflex;
+pub mod wbm_pulsating_cyl;
+pub mod wbm_car2d;
+pub mod wbm_duct2d;
+pub mod wbm_sphere_rigid;
+pub mod wbm_sphere_soft;
+pub mod wbm_cube_rigid;
+pub mod wbm_cube_source;
+pub mod wbm_pulsating_sphere;
+pub mod wbm_room;
+pub mod wbm_two_rooms;
+pub mod wbm_cavity3d;
+pub mod wbm_c_shape;
+pub mod wbm_impedance_sphere;
+pub mod wbm_ml_transparent;
+pub mod wbm_ml_crystal;
+pub mod wbm_ml_squares;
+pub mod wbm_ml_spheres;
+pub mod wbm_piston_baffle;
+pub mod wbm_hemisphere_baffle;
+pub mod wbm_slit_baffle;
+pub mod wbm_outdoor_barrier;
+pub mod wbm_engine_block;
+pub mod wbm_gearbox;
+pub mod wbm_cats_eye;
+pub mod wbm_fe_sphere;
+pub mod wbm_fe_monopole;
+
+/// Example model running one of the original WBM application examples (by id) as an
+/// additional analysis: frequency sweep around the example's own frequency range, SPL at its
+/// probes, radiated power and pressure fields for the 3D field viewer.
+pub fn wbm_demo(id: &str) -> Project {
+    let ex = ::wbm::examples::all().into_iter().find(|e| e.id == id).expect("WBM example");
+    let m = (ex.build)();
+    let d = &m.defaults;
+    let (lo, hi) = if d.f_max > d.f_min && d.f_min > 0.0 { (d.f_min, d.f_max) } else { (d.freq * 0.5, d.freq * 1.5) };
+    // microphones at the model's own probe points (else one point beside the model)
+    let mics = if m.probes.is_empty() {
+        let bb = m.prepare().map(|p| p.extent()).ok();
+        let x = bb.map(|b| b.max.x + 0.25 * (b.max.x - b.min.x).abs().max(0.1)).filter(|x| x.is_finite()).unwrap_or(1.5);
+        format!("{x} 0.013 0.011")
+    } else {
+        m.probes.iter().map(|p| format!("{} {} {}", p[0], p[1], p[2])).collect::<Vec<_>>().join("; ")
+    };
+    let mut b = B::new(ex.title, &format!("{} — {} (from the WBM acoustics application). The Acoustics (WBM) component sweeps the model over frequency; Results show SPL at the model's probes, radiated power and the pressure field on cut planes and boundary surfaces (Fields tab).", ex.title, m.description));
+    b.add(
+        "wbm_acoustics",
+        "Acoustics",
+        360.0,
+        200.0,
+        &[("mics", Value::Text(mics)), ("mode", ch("WBM example model")), ("example", ch(ex.title)), ("f_min", n(lo)), ("f_max", n(hi)), ("n_freq", i(6)), ("n_trunc", n(d.n_trunc.max(1.0))), ("field_freqs", i(3)), ("field_res", i(36))],
+    );
+    let s = &mut b.p.study;
+    s.kind = crate::model::StudyKind::Static;
+    s.gravity = [0.0; 3];
+    b.p
+}
+
+/// One component of a map-built acoustic model: (kind, name, attributes).
+pub type AcPart = (&'static str, String, Vec<(&'static str, Value)>);
+
+/// A WBM example rebuilt on the model map from acoustic components (fluid domain, obstacles /
+/// walls, sources, incident wave, microphones) wired to the Acoustics (WBM) analysis; the
+/// frequency range and microphones are those of the WBM application's example `id`.
+pub fn wbm_map(id: &str, domain: Vec<(&'static str, Value)>, parts: Vec<AcPart>) -> Project {
+    let ex = ::wbm::examples::all().into_iter().find(|e| e.id == id).expect("WBM example");
+    let m = (ex.build)();
+    let d = &m.defaults;
+    let (lo, hi) = if d.f_max > d.f_min && d.f_min > 0.0 { (d.f_min, d.f_max) } else { (d.freq * 0.5, d.freq * 1.5) };
+    let mut b = B::new(ex.title, &format!("{} Built on the model map: an Acoustic Fluid Domain with obstacles / walls, sources, incident wave and microphones, analysed by the Acoustics (WBM) component (frequency sweep, SPL at the microphones, pressure fields).", m.description));
+    let dom = b.add("ac_domain", "Fluid", 380.0, 320.0, &domain);
+    let mut all = parts;
+    // all probe points of the original model in one Microphone component
+    match m.probes.len() {
+        0 => {}
+        1 => all.push(("ac_mic", "Mic".into(), vec![("pos", v3(m.probes[0][0], m.probes[0][1], m.probes[0][2]))])),
+        _ => {
+            let pts = m.probes.iter().map(|p| format!("{} {} {}", p[0], p[1], p[2])).collect::<Vec<_>>().join("; ");
+            all.push(("ac_mic", "Microphones".into(), vec![("layout", ch("Point list")), ("points", Value::Text(pts))]));
+        }
+    }
+    let count = all.len().max(1);
+    for (k, (kind, name, prm)) in all.iter().enumerate() {
+        let x = 80.0 + 600.0 * k as f32 / (count as f32 - 1.0).max(1.0);
+        let id = b.add(kind, name, x, 130.0, prm);
+        b.con(id, "domain", dom, "boundaries");
+    }
+    let ac = b.add(
+        "wbm_acoustics",
+        "Acoustics",
+        640.0,
+        320.0,
+        &[("mode", ch("Acoustic model built on the map")), ("f_min", n(lo)), ("f_max", n(hi)), ("n_freq", i(6)), ("n_trunc", n(d.n_trunc.max(1.0))), ("field_freqs", i(3)), ("field_res", i(36))],
+    );
+    b.con(ac, "model", dom, "boundaries");
+    let s = &mut b.p.study;
+    s.kind = crate::model::StudyKind::Static;
+    s.gravity = [0.0; 3];
+    b.p
+}
+
+/// Helpers for map-built acoustic models.
+pub fn ac_dom2(radius: f64) -> Vec<(&'static str, Value)> {
+    vec![("adim", ch("2D")), ("region", ch("Unbounded (radiation / scattering)")), ("radius", n(radius))]
+}
+pub fn ac_dom3(radius: f64) -> Vec<(&'static str, Value)> {
+    vec![("adim", ch("3D")), ("region", ch("Unbounded (radiation / scattering)")), ("radius", n(radius))]
+}
+pub fn ac_circle(name: &str, c: [f64; 3], r: f64, bc: &str) -> AcPart {
+    ("ac_obstacle", name.into(), vec![("shape", ch("Circle / sphere")), ("center", v3(c[0], c[1], c[2])), ("radius", n(r)), ("bc", ch(bc))])
+}
+pub fn ac_box(name: &str, c: [f64; 3], size: [f64; 3], bc: &str) -> AcPart {
+    ("ac_obstacle", name.into(), vec![("shape", ch("Rectangle / box")), ("center", v3(c[0], c[1], c[2])), ("size", v3(size[0], size[1], size[2])), ("bc", ch(bc))])
+}
+pub fn ac_wave(d: [f64; 3]) -> AcPart {
+    ("ac_plane_wave", "Plane wave".into(), vec![("dir", v3(d[0], d[1], d[2])), ("amp", n(1.0))])
+}

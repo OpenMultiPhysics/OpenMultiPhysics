@@ -110,6 +110,9 @@ struct OmpSys {
     std::unique_ptr<chrono::ChSystem> owned;
     chrono::ChSystem& sys;
     bool nsc = false;
+    // Chrono::Multicore system (ChSystemMulticoreSMC / NSC): parallel collision detection and
+    // iterative solver for rigid-body / contact dominated models
+    bool multicore = false;
     std::string err;
     std::vector<std::shared_ptr<chrono::ChFunction>> funcs;
     std::vector<std::shared_ptr<chrono::ChBody>> bodies;
@@ -139,10 +142,12 @@ struct OmpSys {
     bool peri_bonded = false;
     // modal
     chrono::ChMatrixDynamic<std::complex<double>> eigvects;
+    // frequency response: angular frequencies of the columns of `eigvects` (omp_freq_response)
+    std::vector<double> resp_omega;
     chrono::ChState x0;
     bool have_x0 = false;
 
-    explicit OmpSys(bool nsc);
+    OmpSys(bool nsc, bool multicore);
     // contact material of the system's contact method (friction, restitution, SMC Young's modulus)
     std::shared_ptr<chrono::ChContactMaterial> Mat(double friction, double restitution, double young);
     // one-time ChSystem::Initialize (protected in ChSystem)

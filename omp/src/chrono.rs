@@ -14,7 +14,13 @@ struct OmpSys {
 type D = *const c_double;
 
 unsafe extern "C" {
-    fn omp_create(nsc: c_int) -> *mut OmpSys;
+    fn omp_create_ex(nsc: c_int, multicore: c_int, threads: c_int) -> *mut OmpSys;
+    fn omp_multicore_available() -> c_int;
+    fn omp_freq_response(s: *mut OmpSys, freqs: *const f64, nf: c_int, eta: f64) -> c_int;
+    fn omp_freq_show(s: *mut OmpSys, k: c_int, phase: f64, scale: f64) -> c_int;
+    fn omp_freq_maxabs(s: *mut OmpSys, k: c_int) -> f64;
+    fn omp_is_multicore(s: *mut OmpSys) -> c_int;
+    fn omp_set_multicore_envelope(s: *mut OmpSys, envelope: f64);
     fn omp_destroy(s: *mut OmpSys);
     fn omp_last_error(s: *const OmpSys) -> *const c_char;
     fn omp_chrono_version() -> *const c_char;
@@ -268,13 +274,47 @@ fn cs(s: &str) -> CString {
 impl Sim {
     /// New Chrono system: smooth (SMC, penalty) or non-smooth (NSC, complementarity) contact.
     pub fn new(nsc: bool) -> R<Sim> {
-        let p = unsafe { omp_create(nsc as c_int) };
+        Sim::new_ex(nsc, false, 0)
+    }
+
+    /// New Chrono system; `multicore`: ChSystemMulticoreSMC / NSC (Chrono::Multicore, when built
+    /// with it); `threads`: OpenMP threads of the system (0 = all cores).
+    pub fn new_ex(nsc: bool, multicore: bool, threads: usize) -> R<Sim> {
+        let p = unsafe { omp_create_ex(nsc as c_int, multicore as c_int, threads as c_int) };
         if p.is_null() {
             return Err("could not create the Chrono system".into());
         }
         let d = cs(&data_dir());
         unsafe { omp_set_data_path(d.as_ptr()) };
         Ok(Sim { p })
+    }
+
+    /// Steady-state frequency response at `freqs` (Hz) with structural loss factor `eta`;
+    /// returns the number of DOF. Loads must be A·sin(2πt + φ) (see `P::func`).
+    pub fn freq_response(&mut self, freqs: &[f64], eta: f64) -> R<usize> {
+        let r = unsafe { omp_freq_response(self.p, freqs.as_ptr(), freqs.len() as c_int, eta) };
+        self.check(r).map(|n| n as usize)
+    }
+
+    /// Shows the response at frequency index `k`: state x0 + scale·Re(X e^{iφ}).
+    pub fn freq_show(&mut self, k: usize, phase: f64, scale: f64) -> R<()> {
+        let r = unsafe { omp_freq_show(self.p, k as c_int, phase, scale) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Largest |X| of the response at frequency index `k`.
+    pub fn freq_maxabs(&mut self, k: usize) -> f64 {
+        unsafe { omp_freq_maxabs(self.p, k as c_int) }
+    }
+
+    /// True if this system is a Chrono::Multicore system.
+    pub fn is_multicore(&self) -> bool {
+        unsafe { omp_is_multicore(self.p) != 0 }
+    }
+
+    /// Collision envelope of a Chrono::Multicore system.
+    pub fn set_multicore_envelope(&mut self, envelope: f64) {
+        unsafe { omp_set_multicore_envelope(self.p, envelope) }
     }
 
     fn err(&self) -> String {
@@ -873,6 +913,11 @@ pub fn cad_load(path: &str, deflection: f64) -> Result<(Vec<[f64; 3]>, Vec<[u32;
 
 /// True when the linear solver kind of `Sim::set_solver` is compiled in (PardisoMKL = 6,
 /// MUMPS = 7 need Chrono built with those modules).
+/// True if the bridge was built with Chrono::Multicore.
+pub fn multicore_available() -> bool {
+    unsafe { omp_multicore_available() != 0 }
+}
+
 pub fn solver_available(kind: i32) -> bool {
     unsafe { omp_solver_available(kind) != 0 }
 }

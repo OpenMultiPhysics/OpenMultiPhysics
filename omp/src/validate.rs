@@ -279,11 +279,15 @@ pub fn validate(p: &Project) -> Vec<Issue> {
             "point_probe" if !n.connected(c.id, "at") => err(&mut out, id, "is not connected".into()),
             "relative_probe" if !n.connected(c.id, "A") || !n.connected(c.id, "B") => err(&mut out, id, "both ports must be connected to bodies".into()),
             "wbm_acoustics" if choice(c, "mode").starts_with("Radiation") => {
-                if !n.owners(p, c.id, "body").contains(&Owner::Body) {
-                    err(&mut out, id, "body radiation needs the 'body' port connected to a rigid body".into());
+                let fe_solid = p.connections.iter().any(|x| {
+                    let other = if x.a.comp == c.id && x.a.port == "body" { Some(x.b.comp) } else if x.b.comp == c.id && x.b.port == "body" { Some(x.a.comp) } else { None };
+                    other.and_then(|o| p.comp(o)).map(|o| o.kind == "fe_solid").unwrap_or(false)
+                });
+                if !fe_solid && !n.owners(p, c.id, "body").contains(&Owner::Body) {
+                    err(&mut out, id, "radiation needs the 'body' port connected to a rigid body or to a connection area of an FE Solid Part".into());
                 }
-                if p.study.kind != StudyKind::Transient {
-                    err(&mut out, id, "body radiation needs a transient study (the body motion is Fourier transformed)".into());
+                if !matches!(p.study.kind, StudyKind::Transient | StudyKind::Frequency) {
+                    err(&mut out, id, "radiation needs a transient study (the vibration is Fourier transformed) or a frequency-domain study".into());
                 }
             }
             "wbm_acoustics" if choice(c, "mode").contains("file") && choice(c, "file").is_empty() => err(&mut out, id, "choose a WBM model file".into()),
@@ -480,13 +484,54 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     if !solver.available() {
         out.push(Issue { error: false, comp: None, conn: None, msg: format!("{} is not compiled into this build (Chrono without that module): ChSolverSparseLU is used instead", solver.name()) });
     }
+    if st.multicore == crate::model::MulticoreMode::On {
+        if !crate::chrono::multicore_available() {
+            out.push(Issue { error: false, comp: None, conn: None, msg: "Chrono::Multicore is not compiled into this build: the standard Chrono system is used".into() });
+        } else if let Err(e) = crate::assemble::multicore_compatible(p) {
+            err(&mut out, None, format!("Run Setup → Multicore is On, but {e} (set it to Auto or Off)"));
+        }
+    }
+    // frequency-domain study: harmonic inputs and what the linearization leaves out
+    if st.kind == StudyKind::Frequency {
+        let loads = p.components.iter().any(|c| library::HARMONIC_LOADS.iter().any(|(k, _, _)| *k == c.kind));
+        let acoustic_model = p.components.iter().any(|c| c.kind == "wbm_acoustics" && !choice(c, "mode").starts_with("Radiation"));
+        if !loads && !acoustic_model {
+            out.push(Issue { error: false, comp: None, conn: None, msg: "frequency-domain study without a harmonic load (Force / Moment, Pressure, Torque Source, Applied Torque): the response is zero".into() });
+        }
+        if st.f_min <= 0.0 || st.f_max < st.f_min {
+            err(&mut out, None, "frequency-domain study: the frequency range must satisfy 0 < f_min ≤ f_max".into());
+        }
+        for c in &p.components {
+            let msg = match c.kind.as_str() {
+                "prescribed_motion" | "motor_rot" | "motor_lin" | "motor_speed" | "motor_angle" => Some("imposed motions are held at their initial state in the frequency-domain study (they are constraints, not harmonic inputs)"),
+                "floor" | "conveyor" | "particle_cloud" | "granular" => Some("contact is not part of the linearized frequency-domain model"),
+                "peri_solid" => Some("peridynamic matter is not linearized in the frequency-domain study"),
+                k if crate::vehicle::is_vehicle(k) => Some("vehicles (tires, terrain contact, drivers) are not linearized in the frequency-domain study"),
+                _ => None,
+            };
+            if let Some(m) = msg {
+                warn(&mut out, Some(c.id), m.into());
+            }
+        }
+    }
+    // mesh quality of FE parts (from their latest mesh: preview, FE editor or run)
+    for c in p.components.iter().filter(|c| c.kind.starts_with("fe_")) {
+        if let Some(part) = &c.fe {
+            for w in crate::fe::mesh_warnings(part).into_iter().filter(|w| w.starts_with("jagged")) {
+                out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: format!("mesh: {w}") });
+            }
+        }
+    }
     for c in &p.components {
         let slip = matches!(c.kind.as_str(), "clutch" | "brake" | "freewheel") || (c.kind == "vehicle_tracked" || c.kind == "vehicle_json") || (c.kind == "vehicle_wheeled" && choice(c, "brake") == "Shafts");
         if slip && solver.is_direct() && st.kind == StudyKind::Transient {
             warn(&mut out, Some(c.id), "direct solvers treat clutch / brake friction limits as rigid (no slip): choose ChSolverBB, APGD or PSOR in the Run Setup for slipping clutches and brakes (rigid / shaft systems)".into());
         }
         let rigid_vi = matches!(solver, crate::model::LinearSolver::BarzilaiBorwein | crate::model::LinearSolver::Apgd | crate::model::LinearSolver::Psor);
-        let stiff = matches!(c.kind.as_str(), "elastic_gear" | "bushing" | "fe_line" | "fe_shell" | "fe_solid" | "beam" | "cable" | "plate") || crate::vehicle::is_vehicle(&c.kind);
+        // tracked vehicles (kinematic track-shoe joints, no tires), drivers and rigid terrains
+        // run with the VI solvers, as in Chrono's btest_VEH_m113Acc (NSC + PSOR)
+        let veh_rigid = matches!(c.kind.as_str(), "vehicle_tracked" | "vehicle_driver" | "vehicle_metrics") || (c.kind == "vehicle_terrain" && !choice(c, "type").contains("SCM"));
+        let stiff = matches!(c.kind.as_str(), "elastic_gear" | "bushing" | "fe_line" | "fe_shell" | "fe_solid" | "beam" | "cable" | "plate") || (crate::vehicle::is_vehicle(&c.kind) && !veh_rigid);
         if rigid_vi && stiff {
             err(&mut out, Some(c.id), "this component has stiffness matrices (FEA, compliant loads, vehicle tires): ChSolverBB / APGD / PSOR handle rigid systems only — use a direct solver or ChSolverADMM".into());
         }
@@ -560,4 +605,68 @@ pub fn check_connection(p: &Project, a: &PortRef, b: &PortRef) -> Result<(), Str
         Some(m) => Err(m.clone()),
         None => Ok(()),
     }
+}
+
+/// Valid port pairs for a connection between components `a` and `b` (optionally with a fixed
+/// port on either side), best first: unconnected ports before used ones, a connector wired to
+/// an owner before two owners, then library order.
+pub fn port_pairs(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>) -> Vec<(String, String)> {
+    scored_pairs(p, a, pa, b, pb).into_iter().map(|(_, x, y)| (x, y)).collect()
+}
+
+/// (score class, port of a, port of b), best first.
+fn scored_pairs(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>) -> Vec<(i32, String, String)> {
+    if a == b {
+        return vec![];
+    }
+    let used = |c: u32, port: &str| p.connections.iter().any(|x| (x.a.comp == c && x.a.port == port) || (x.b.comp == c && x.b.port == port));
+    let (ports_a, ports_b) = (p.ports(a), p.ports(b));
+    let mut out: Vec<(i32, usize, String, String)> = vec![];
+    for (ia, x) in ports_a.iter().enumerate() {
+        if pa.is_some_and(|n| n != x.name) {
+            continue;
+        }
+        for (ib, y) in ports_b.iter().enumerate() {
+            if pb.is_some_and(|n| n != y.name) {
+                continue;
+            }
+            let (ra, rb) = (PortRef { comp: a, port: x.name.clone() }, PortRef { comp: b, port: y.name.clone() });
+            if p.connections.iter().any(|c| (c.a == ra && c.b == rb) || (c.a == rb && c.b == ra)) || check_connection(p, &ra, &rb).is_err() {
+                continue;
+            }
+            let mut score = 0;
+            // a connector port (joint end, boundary condition) takes one owner: prefer free ones
+            if !used(a, &x.name) || x.owner {
+                score += 4;
+            }
+            if !used(b, &y.name) || y.owner {
+                score += 4;
+            }
+            if x.owner != y.owner {
+                score += 2;
+            }
+            out.push((score, ia + ib, x.name.clone(), y.name.clone()));
+        }
+    }
+    out.sort_by(|u, v| v.0.cmp(&u.0).then(u.1.cmp(&v.1)));
+    out.into_iter().map(|(sc, _, x, y)| (sc, x, y)).collect()
+}
+
+/// The port pair to use without asking: the only valid pair, or the best one when it is better
+/// than all others, or the first free end of a two-ended connector (its "A" end before "B").
+/// None if the user should choose (or nothing fits).
+pub fn obvious_pair(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>) -> Option<(String, String)> {
+    let pairs = scored_pairs(p, a, pa, b, pb);
+    let best = pairs.first()?;
+    let top: Vec<_> = pairs.iter().filter(|x| x.0 == best.0).collect();
+    if top.len() == 1 {
+        return Some((best.1.clone(), best.2.clone()));
+    }
+    let ab = |n: &String| n == "A" || n == "B";
+    let same_a = top.iter().all(|x| x.1 == best.1);
+    let same_b = top.iter().all(|x| x.2 == best.2);
+    if (same_a && top.iter().all(|x| ab(&x.2))) || (same_b && top.iter().all(|x| ab(&x.1))) {
+        return Some((best.1.clone(), best.2.clone()));
+    }
+    None
 }

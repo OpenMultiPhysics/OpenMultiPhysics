@@ -4,6 +4,7 @@
 mod assistant;
 mod canvas;
 mod fields;
+mod harmonic;
 mod props;
 mod results;
 mod view3d;

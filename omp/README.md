@@ -100,7 +100,7 @@ The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it)
 | **Help** | Every attribute and Run Setup field has an ⓘ info icon (meaning, formula, Chrono class / method). **📖 Component documentation** in the attribute editor opens the reference page of the component; Help → Documentation opens the manual with the full component reference. |
 | **Case Setup** | Parametric cases. Click `[ ]` next to any numeric attribute to turn it into a case parameter `[name]`; each column is a case. Active cases run in parallel. A parameter field also accepts an expression of the parameters (`-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)`: `+ - * / ^`, `pi`, `sqrt abs sin cos tan atan atan2 exp ln min max pow eq lt gt if`), and a vector attribute three of them separated by `;`. |
 | **Run Setup** | Three sections. **Study settings**: study type (transient / static / modal / steady state (frequency domain)) with its time range and step, number of modes, damped modes, frequency sweep (range, number of points, linear or logarithmic, structural loss factor), static pre-load. Numbers can be typed in scientific notation (`1e-6`, `2.5×10^3`); the time step and output interval must be at least 1e-8 s. **Integrator & solver settings**: Chrono integrator (Euler implicit linearized, Euler implicit, HHT, Newmark), solver (SparseQR, SparseLU, Pardiso MKL / Apple Accelerate, MUMPS, ADMM, Barzilai-Borwein, APGD, PSOR), Chrono::Multicore (Auto / On / Off, with the system the model will run on) and OpenMP threads. **Global physics settings**: gravity, contact method and SMC contact model, collision envelope and margin. |
-| **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in a dropdown that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); summary with metrics; log; CSV export. |
+| **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in the tree that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); the left tree follows the open tab (channels for plots, spectra for the Spectra tab, field / quantity / frequency / slices for Fields, mode table, color quantity / component / frequency, colormap, range, deformation, display toggles and vectors for the animation; the 3D views themselves keep only play / pause, timeline / frequency / phase scrubbing and camera controls); summary with metrics; log; CSV export. |
 | **Files** | Models are JSON (`.omp.json`); **File → Save with results** writes the model and its results to one compressed `.ompr` file, which File → Open restores (model and results). Unsaved changes are confirmed before New / Open / example / quit. |
 
 ### Library organisation
@@ -164,8 +164,11 @@ analysis per thread).
   their time histories are hidden. Imposed motions are held at their initial state, contact is not
   linearized (the model check says so).
 * **Results.** For every displacement, velocity and angle output: amplitude and phase spectra, and
-  acceleration amplitude (ω²|x|) for displacements (Spectra tab). **Operating deflection shapes**
-  at the response peaks appear in the Modes tab.
+  acceleration amplitude (ω²|x|) for displacements (Spectra tab). The **Animation** tab shows the
+  3D response at every frequency of the sweep: the shape x0 + s·Re(X e^{jωt}) animated over one
+  period (automatic or manual deformation scale), colored by the real / imaginary part, amplitude
+  or phase of the displacement (magnitude or x / y / z), linearized von Mises stress, temperature
+  or scalar field, with the dynamic part of the force vectors.
 * **Acoustics.** An Acoustics (WBM) analysis runs at exactly the study's sweep frequencies (its own
   frequency attributes apply only in a transient study and are hidden here) and stores its
   pressure fields at every one of them. In radiation mode it uses the complex surface velocities
@@ -377,6 +380,10 @@ dissipation without finite elements, and couple circuits to thermal FE parts.
   frequency (*Store pressure fields*). The **Fields** tab (after the WBM
   application's 3D view) shows them as Re / Im / magnitude / SPL / phase with colormaps, automatic
   or manual range and a time-harmonic animation; it is generic for any complex field on a mesh.
+  Fields computed in the current session keep their solutions, so slices can be added, removed and
+  moved (normal to x, y or z, any position and in-plane center, square or circular, any size and
+  resolution); they are evaluated in the background per frequency. Results opened from a file
+  show their stored cut planes.
 * **Point probe**, **relative motion probe**, **energy monitor**, **beam stress monitor** (peak axial + bending stress of the IGA beam parts, from the cut force and moment of every element).
 * Channels include body pose (position, Euler angles, quaternion), velocities, accelerations,
   angular accelerations, contact forces and torques, kinetic and potential energy; joint

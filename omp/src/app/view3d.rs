@@ -368,6 +368,22 @@ pub struct DrawOpts<'a> {
     pub surfaces: Vec<(Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, bool)>,
     /// 3D line segments (outlines)
     pub lines3d: Vec<([f64; 3], [f64; 3], Color32)>,
+    /// mesh coloring by caller-supplied values (replaces the `field` coloring of meshes)
+    pub values: Option<&'a NodeValues>,
+}
+
+/// Caller-supplied values for mesh coloring (e.g. harmonic amplitudes / phases); NaN or
+/// missing entries keep the mesh color.
+#[derive(Default, Clone)]
+pub struct NodeValues {
+    /// per global FE node
+    pub global: Vec<f32>,
+    /// per multiphysics part and node
+    pub mp: Vec<Vec<f32>>,
+    /// per stress part and element (averaged to the nodes); used instead of the node values
+    /// on meshes with stress output when non-empty
+    pub elem: Vec<Vec<f32>>,
+    pub range: (f32, f32),
 }
 
 /// World position of an anchor at `snap`.
@@ -661,9 +677,24 @@ impl View3D {
                         }
                     };
                     let has_t = matches!(src, NodeSrc::Mp(_)) && snap.mp.iter().flatten().any(|p| p[3] != 0.0);
+                    let ext_val = |k: u32| -> Option<f32> {
+                        let nv = o.values?;
+                        let v = match src {
+                            NodeSrc::Global => nv.global.get(id_of(k)).copied(),
+                            NodeSrc::Mp(m) => nv.mp.get(*m).and_then(|x| x.get(id_of(k))).copied(),
+                        }?;
+                        v.is_finite().then_some(v)
+                    };
+                    let ext_t = |v: f32| -> f32 {
+                        let (lo, hi) = o.values.map(|n| n.range).unwrap_or((0.0, 1.0));
+                        (v - lo) / (hi - lo).max(1e-30)
+                    };
                     let vcol = |k: u32| -> Color32 {
                         if fc.is_some() {
                             return base;
+                        }
+                        if o.values.is_some() {
+                            return ext_val(k).map(|v| cm(ext_t(v))).unwrap_or(base);
                         }
                         match field {
                             Field::Displacement => cm(disp(k) / dmax),
@@ -675,8 +706,10 @@ impl View3D {
                     let pos: Vec<[f64; 3]> = (0..nodes.len() as u32).map(|k| mesh_node(snap, *src, nodes, k)).collect();
                     let cn = corner_normals(&pos, tris);
                     // element stresses averaged to the nodes for smooth contours
+                    let ext_elem = o.values.and_then(|nv| stress.and_then(|si| nv.elem.get(si)));
                     let node_stress: Option<Vec<f32>> = match (field, stress) {
-                        (Field::Stress, Some(si)) if fc.is_none() => snap.stress.get(*si).map(|es| {
+                        _ if o.values.is_some() && ext_elem.is_none() => None,
+                        (_, Some(si)) if fc.is_none() && (field == Field::Stress || ext_elem.is_some()) => ext_elem.or(snap.stress.get(*si)).map(|es| {
                             let mut acc = vec![(0.0f32, 0u32); nodes.len()];
                             for (ti, t) in tris.iter().enumerate() {
                                 let e = tri_elem.get(ti).copied().unwrap_or(0) as usize;
@@ -695,6 +728,7 @@ impl View3D {
                     for (ti, t) in tris.iter().enumerate() {
                         let vw = t.map(|k| pos[k as usize]);
                         let cols = match &node_stress {
+                            Some(ns) if ext_elem.is_some() => t.map(|k| ns.get(k as usize).copied().filter(|v| v.is_finite()).map(|v| cm(ext_t(v))).unwrap_or(base)),
                             Some(ns) => t.map(|k| cm(ns.get(k as usize).copied().unwrap_or(0.0) / smax)),
                             None => t.map(vcol),
                         };
@@ -704,10 +738,19 @@ impl View3D {
                     for l in lines.iter() {
                         let a = mesh_node(snap, *src, nodes, l[0]);
                         let bb = mesh_node(snap, *src, nodes, l[1]);
-                        let c = if tris.is_empty() { if field == Field::Displacement { cm(disp(l[0]).max(disp(l[1])) / dmax) } else { base } } else { Color32::from_black_alpha(90) };
+                        let c = if !tris.is_empty() {
+                            Color32::from_black_alpha(90)
+                        } else if o.values.is_some() {
+                            vcol(l[0])
+                        } else if field == Field::Displacement {
+                            cm(disp(l[0]).max(disp(l[1])) / dmax)
+                        } else {
+                            base
+                        };
                         sc.line(&[a, bb], Stroke::new(lw, c));
                     }
                     match field {
+                        _ if o.values.is_some() => {}
                         Field::Displacement => {
                             legend.get_or_insert(("|u| [m]", 0.0, dmax));
                         }

@@ -450,6 +450,35 @@ pub struct FieldResult {
     pub points: Vec<[f32; 3]>,
     /// values[frequency][vertex] = (Re, Im); NaN outside the domain
     pub values: Vec<Vec<[f32; 2]>>,
+    /// evaluator of the field at new points (new slices); kept in memory only
+    #[serde(skip)]
+    pub eval: FieldEval,
+}
+
+/// Evaluates a field at arbitrary points from the solutions of its sweep (one per frequency
+/// of `FieldResult::freqs`). Only results computed in this session have one: results opened
+/// from a file show their stored cut planes.
+#[derive(Clone, Default)]
+pub struct FieldEval(Option<Arc<Vec<wbm::solver::Solution>>>);
+
+impl std::fmt::Debug for FieldEval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FieldEval({} solutions)", self.0.as_ref().map(|s| s.len()).unwrap_or(0))
+    }
+}
+
+impl FieldEval {
+    pub fn available(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Field values (Re, Im) at `pts` for frequency index `k`; NaN outside the fluid or at
+    /// singular points of the wave functions.
+    pub fn eval(&self, k: usize, pts: &[[f64; 3]]) -> Vec<[f32; 2]> {
+        let Some(sol) = self.0.as_ref().and_then(|s| s.get(k)) else { return vec![[f32::NAN; 2]; pts.len()] };
+        let g = FieldGeo { verts: pts.iter().map(|p| v3a(*p)).collect(), src: pts.iter().map(|_| FSrc::Fluid).collect(), tris: vec![], kinds: vec![], lines: vec![], points: vec![] };
+        field_values(sol, &g)
+    }
 }
 
 enum FSrc {
@@ -716,6 +745,24 @@ struct SweepOut {
     spl: Vec<Vec<f64>>,
     power: Vec<f64>,
     fields: Vec<(f64, Vec<[f32; 2]>)>,
+    /// solutions at the picked frequencies (in frequency order), for evaluating new slices
+    sols: Vec<wbm::solver::Solution>,
+}
+
+impl SweepOut {
+    /// The field result of a sweep on geometry `g`.
+    fn field(&mut self, g: &FieldGeo, comp: &str, name: &str) -> FieldResult {
+        let mut fr = FieldResult { comp: comp.into(), name: name.into(), unit: "Pa".into(), verts: g.verts.iter().map(|v| f3(*v)).collect(), tris: g.tris.clone(), kinds: g.kinds.clone(), lines: g.lines.clone(), points: g.points.clone(), ..Default::default() };
+        for (f, v) in std::mem::take(&mut self.fields) {
+            fr.freqs.push(f);
+            fr.values.push(v);
+        }
+        let sols = std::mem::take(&mut self.sols);
+        if sols.len() == fr.freqs.len() {
+            fr.eval = FieldEval(Some(Arc::new(sols)));
+        }
+        fr
+    }
 }
 
 /// Solves a prepared model at every frequency. Frequencies are independent, so they are solved
@@ -724,7 +771,7 @@ struct SweepOut {
 /// surfaces, that frequency's patch velocities).
 fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGeo>, picks: &[usize], prep_at: &(dyn Fn(usize) -> Arc<wbm::model::Prepared> + Sync), cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<SweepOut, String> {
     use rayon::prelude::*;
-    let one = |i: usize| -> Result<(Vec<f64>, f64, Option<Vec<[f32; 2]>>), String> {
+    let one = |i: usize| -> Result<(Vec<f64>, f64, Option<(Vec<[f32; 2]>, wbm::solver::Solution)>), String> {
         let sol = wbm::solver::solve(prep_at(i), &wbm::solver::Settings::new(fs[i], n_trunc))?;
         let fv = match geo {
             Some(g) if picks.contains(&i) => Some(field_values(&sol, g)),
@@ -738,12 +785,13 @@ fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGe
                 _ => f64::NAN,
             })
             .collect();
-        Ok((spl, sol.radiated_power().unwrap_or(f64::NAN), fv))
+        let pw = sol.radiated_power().unwrap_or(f64::NAN);
+        Ok((spl, pw, fv.map(|v| (v, sol))))
     };
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let chunk = rayon::current_num_threads().max(1);
-    let mut out = SweepOut { spl: vec![vec![]; mics.len()], power: vec![], fields: vec![] };
+    let mut out = SweepOut { spl: vec![vec![]; mics.len()], power: vec![], fields: vec![], sols: vec![] };
     let mut err = None;
     for c0 in (0..fs.len()).step_by(chunk) {
         if cancel.load(Ordering::Relaxed) {
@@ -758,8 +806,9 @@ fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGe
                         out.spl[k].push(v);
                     }
                     out.power.push(pw);
-                    if let Some(v) = fv {
+                    if let Some((v, sol)) = fv {
                         out.fields.push((fs[i], v));
+                        out.sols.push(sol);
                     }
                 }
                 Err(e) => err = err.or(Some(e)),
@@ -785,14 +834,9 @@ fn sweep(models: &[Model], fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], comp: &s
     let preps: Vec<Arc<wbm::model::Prepared>> = models.iter().map(|m| m.prepare().map(Arc::new)).collect::<Result<_, _>>()?;
     let picks: Vec<usize> = if store { (0..fs.len()).collect() } else { vec![] };
     let geo = (!picks.is_empty()).then(|| field_geometry(&preps[0], res));
-    let r = solve_freqs(fs, n_trunc, mics, geo.as_ref(), &picks, &|i| preps[if preps.len() == fs.len() { i } else { 0 }].clone(), cancel, progress)?;
+    let mut r = solve_freqs(fs, n_trunc, mics, geo.as_ref(), &picks, &|i| preps[if preps.len() == fs.len() { i } else { 0 }].clone(), cancel, progress)?;
     if let Some(g) = &geo {
-        let mut fr = FieldResult { comp: comp.into(), name: "acoustic pressure".into(), unit: "Pa".into(), verts: g.verts.iter().map(|v| f3(*v)).collect(), tris: g.tris.clone(), kinds: g.kinds.clone(), lines: g.lines.clone(), points: g.points.clone(), ..Default::default() };
-        for (f, v) in r.fields {
-            fr.freqs.push(f);
-            fr.values.push(v);
-        }
-        *field = Some(fr);
+        *field = Some(r.field(g, comp, "acoustic pressure"));
     }
     let mut out = vec![];
     for (k, m) in mics.iter().enumerate() {
@@ -1338,14 +1382,9 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Opti
             let prep0 = model.prepare()?;
             let picks: Vec<usize> = if store { (0..fs.len()).collect() } else { vec![] };
             let geo = (!picks.is_empty()).then(|| field_geometry(&prep0, res));
-            let r = solve_freqs(&fs, n_trunc, &mic, geo.as_ref(), &picks, &|fi| Arc::new(prep0.with_patches(&patches_at(fi))), cancel, progress)?;
+            let mut r = solve_freqs(&fs, n_trunc, &mic, geo.as_ref(), &picks, &|fi| Arc::new(prep0.with_patches(&patches_at(fi))), cancel, progress)?;
             if let Some(g) = &geo {
-                let mut fr = FieldResult { comp: c.name.clone(), name: "radiated pressure".into(), unit: "Pa".into(), verts: g.verts.iter().map(|v| f3(*v)).collect(), tris: g.tris.clone(), kinds: g.kinds.clone(), lines: g.lines.clone(), points: g.points.clone(), ..Default::default() };
-                for (f, v) in r.fields {
-                    fr.freqs.push(f);
-                    fr.values.push(v);
-                }
-                field = Some(fr);
+                field = Some(r.field(g, &c.name, "radiated pressure"));
             }
             let (spl, power) = (r.spl, r.power);
             let mut out = vec![];

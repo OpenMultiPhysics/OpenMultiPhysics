@@ -45,6 +45,125 @@ pub struct Mode {
     pub frames: Vec<Snapshot>,
 }
 
+/// Complex amplitudes (Re, Im) of the visual state at one frequency of a frequency-response
+/// study, in physical units: the state at phase ωt is x0 + Re(X e^{jωt}) with x0 the first
+/// frame of the result. Entries follow the layout of [`Snapshot`].
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Harmonic {
+    pub freq: f64,
+    /// per body: translation (3) [m] and small rotation vector (3, absolute frame) [rad]
+    pub bodies: Vec<[[f32; 2]; 6]>,
+    /// global FE node displacements [m]
+    pub nodes: Vec<[[f32; 2]; 3]>,
+    /// per multiphysics part and node: displacement (3) [m] and temperature [K]
+    pub mp: Vec<Vec<[[f32; 2]; 4]>>,
+    /// scalar node field
+    pub field: Vec<[f32; 2]>,
+    /// von Mises stress per element per stress part (linearized about x0) [Pa]
+    pub stress: Vec<Vec<[f32; 2]>>,
+    /// force (3) and moment (3) of each arrow of `CaseResult::arrows`
+    pub arrows: Vec<[[f32; 2]; 6]>,
+}
+
+/// Visual state in double precision (differences of tiny response states lose everything in f32).
+struct RawState {
+    bodies: Vec<[f64; 7]>,
+    nodes: Vec<f64>,
+    mp: Vec<Vec<f64>>,
+    field: Vec<f64>,
+    stress: Vec<Vec<f64>>,
+    arrows: Vec<[f64; 6]>,
+}
+
+fn raw_state(b: &mut Built) -> RawState {
+    let bodies = (0..b.n_bodies as i32)
+        .map(|i| {
+            let s = b.sim.body_get(i);
+            [s[0], s[1], s[2], s[3], s[4], s[5], s[6]]
+        })
+        .collect();
+    let nn = b.sim.node_count();
+    let nodes = b.sim.nodes_pos(0, nn);
+    let mp = b.mp_solids.clone().iter().map(|s| b.sim.mp_nodes(*s)).collect();
+    let field = if b.has_field { b.sim.nodes_field(0, nn) } else { vec![] };
+    let stress = b.stress_parts.clone().iter().map(|(p, n)| b.sim.fe_part_stress(*p, *n)).collect();
+    let arrows = b
+        .arrows
+        .clone()
+        .iter()
+        .map(|a| match a.src {
+            assemble::ArrowSrc::Item(i) => {
+                let v = b.sim.item_get(i);
+                let g = |k: usize| v.get(k).copied().unwrap_or(0.0);
+                [g(0), g(1), g(2), g(3), g(4), g(5)]
+            }
+            assemble::ArrowSrc::Contact(body) => {
+                let e = b.sim.body_get_ext(body);
+                [e[3], e[4], e[5], e[6], e[7], e[8]]
+            }
+        })
+        .collect();
+    RawState { bodies, nodes, mp, field, stress, arrows }
+}
+
+impl Harmonic {
+    fn zeros(freq: f64, s: &RawState) -> Harmonic {
+        Harmonic {
+            freq,
+            bodies: vec![[[0.0; 2]; 6]; s.bodies.len()],
+            nodes: vec![[[0.0; 2]; 3]; s.nodes.len() / 3],
+            mp: s.mp.iter().map(|m| vec![[[0.0; 2]; 4]; m.len() / 4]).collect(),
+            field: vec![[0.0; 2]; s.field.len()],
+            stress: s.stress.iter().map(|e| vec![[0.0; 2]; e.len()]).collect(),
+            arrows: vec![[[0.0; 2]; 6]; s.arrows.len()],
+        }
+    }
+
+    /// Stores part `part` (0 = Re, 1 = Im) from the state `s` = x0 + sc·X_part.
+    fn set(&mut self, part: usize, s: &RawState, x0: &RawState, sc: f64) {
+        let d = |a: f64, b: f64| ((a - b) / sc) as f32;
+        for (h, (a, b)) in self.bodies.iter_mut().zip(s.bodies.iter().zip(&x0.bodies)) {
+            for k in 0..3 {
+                h[k][part] = d(a[k], b[k]);
+            }
+            // absolute rotation dq = q ⊗ q0⁻¹ ≈ (1, θ/2)
+            let q0i = [b[3], -b[4], -b[5], -b[6]];
+            let mut dq = assemble::qmul([a[3], a[4], a[5], a[6]], q0i);
+            if dq[0] < 0.0 {
+                dq = dq.map(|x| -x);
+            }
+            for k in 0..3 {
+                h[3 + k][part] = (2.0 * dq[1 + k] / sc) as f32;
+            }
+        }
+        for (i, h) in self.nodes.iter_mut().enumerate() {
+            for k in 0..3 {
+                h[k][part] = d(s.nodes[3 * i + k], x0.nodes[3 * i + k]);
+            }
+        }
+        for (hm, (a, b)) in self.mp.iter_mut().zip(s.mp.iter().zip(&x0.mp)) {
+            for (i, h) in hm.iter_mut().enumerate() {
+                for k in 0..4 {
+                    h[k][part] = d(a[4 * i + k], b[4 * i + k]);
+                }
+            }
+        }
+        for (h, (a, b)) in self.field.iter_mut().zip(s.field.iter().zip(&x0.field)) {
+            h[part] = d(*a, *b);
+        }
+        for (hs, (a, b)) in self.stress.iter_mut().zip(s.stress.iter().zip(&x0.stress)) {
+            for (h, (x, y)) in hs.iter_mut().zip(a.iter().zip(b)) {
+                h[part] = d(*x, *y);
+            }
+        }
+        for (h, (a, b)) in self.arrows.iter_mut().zip(s.arrows.iter().zip(&x0.arrows)) {
+            for k in 0..6 {
+                h[k][part] = d(a[k], b[k]);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChannelMeta {
     pub comp: String,
@@ -82,6 +201,10 @@ pub struct CaseResult {
     /// name and unit of the scalar node field of `Snapshot::field` ("" if none)
     #[serde(default)]
     pub field_name: String,
+    /// frequency-domain study: response amplitudes of the visual state at every frequency of
+    /// the sweep (harmonic animation)
+    #[serde(default)]
+    pub harmonics: Vec<Harmonic>,
 }
 
 pub enum RunMsg {
@@ -335,6 +458,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         wall_time: 0.0,
         n_coords: (0, 0, 0),
         field_name: scalar_field_name(project),
+        harmonics: vec![],
     };
     lg.say(format!("{}: {} study of '{}' started", res.case_name, st.kind.name(), project.name));
     lg.say(format!("checking the model ({} components, {} connections) …", project.components.len(), project.connections.len()));
@@ -634,17 +758,24 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 for f in flex.values_mut() {
                     f.harmonic = Some(vec![vec![[num_complex::Complex64::new(0.0, 0.0); 3]; f.ids.len()]; freqs.len()]);
                 }
-                lg.say("extracting amplitudes and phases of the output channels …".into());
+                lg.say("extracting amplitudes and phases of the output channels and the 3D response …".into());
+                let x0 = raw_state(&mut b);
+                let has_3d = !res.visuals.is_empty();
                 let mut ftick = Tick::new(5.0);
                 let mut body_vel: HashMap<i32, Vec<[num_complex::Complex64; 6]>> = tracked.iter().map(|id| (*id, vec![[num_complex::Complex64::new(0.0, 0.0); 6]; freqs.len()])).collect();
                 for k in 0..freqs.len() {
                     stop()?;
                     let mx = b.sim.freq_maxabs(k);
                     peak[k] = mx;
+                    let mut hk = has_3d.then(|| Harmonic::zeros(freqs[k], &x0));
                     if mx > 0.0 {
                         let sc = 1e-6 * b.size.max(1e-3) / mx;
                         for (part, ph) in [(0usize, 0.0), (1, -std::f64::consts::FRAC_PI_2)] {
                             b.sim.freq_show(k, ph, sc)?;
+                            if let Some(h) = hk.as_mut() {
+                                let s = raw_state(&mut b);
+                                h.set(part, &s, &x0, sc);
+                            }
                             let mut v = vec![vec![]; nch];
                             record(&mut b, &mut v);
                             for i in 0..nch {
@@ -683,12 +814,16 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                             }
                         }
                     }
+                    res.harmonics.extend(hk);
                     if ftick.due((k + 1) as f64 / freqs.len() as f64) {
                         lg.say(format!("frequency {}/{} ({} Hz) post-processed", k + 1, freqs.len(), crate::model::fmt_num(freqs[k])));
                     }
                     progress(chrono_frac * (0.05 + 0.75 * (k + 1) as f32 / freqs.len() as f32));
                 }
                 b.sim.modal_restore();
+                if !res.harmonics.is_empty() {
+                    lg.say(format!("3D response amplitudes and phases stored at {} frequencies (Animation tab)", res.harmonics.len()));
+                }
                 for (i, c) in res.channels.iter().enumerate() {
                     if !harmonic_channel(c) {
                         continue;

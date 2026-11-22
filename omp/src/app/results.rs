@@ -40,6 +40,10 @@ pub struct ResultsView {
     pub forces: ForceOpts,
     /// 3D field viewer
     pub fields: super::fields::FieldView,
+    /// harmonic animation of frequency-domain results
+    pub harm: super::harmonic::HarmonicView,
+    /// spectra shown in the Spectra tab: (component, name)
+    pub spec_sel: BTreeSet<(String, String)>,
     /// live log of the run in progress: (case name, time-stamped line)
     pub live: Vec<(String, String)>,
     /// progress of the run in progress: (case name, fraction done)
@@ -108,6 +112,8 @@ impl Default for ResultsView {
             fft: false,
             forces: ForceOpts::default(),
             fields: Default::default(),
+            harm: Default::default(),
+            spec_sel: BTreeSet::new(),
             live: vec![],
             live_progress: vec![],
         }
@@ -161,6 +167,32 @@ impl ResultsView {
                 && let Some(ch) = r.channels.first() {
                     self.selected.insert((ch.comp.clone(), ch.name.clone()));
                 }
+        }
+        // spectra: keep the ones still there, otherwise the spectra of the selected channels and
+        // the acoustic results
+        self.spec_sel.retain(|(c, n)| results.iter().any(|r| r.spectra.iter().any(|s| &s.comp == c && &s.name == n)));
+        if self.spec_sel.is_empty() {
+            let all: Vec<&omp::wbm_link::Spectrum> = results.iter().flat_map(|r| r.spectra.iter()).collect();
+            let mut pick: Vec<(String, String)> = vec![];
+            for s in &all {
+                let key = (s.comp.clone(), s.name.clone());
+                if s.name.ends_with(" phase") || pick.contains(&key) {
+                    continue;
+                }
+                if s.unit == "dB" || self.selected.iter().any(|(c, n)| c == &s.comp && s.name == format!("{n} amplitude")) {
+                    pick.push(key);
+                }
+            }
+            if pick.is_empty() {
+                pick = all.iter().filter(|s| !s.name.ends_with(" phase")).map(|s| (s.comp.clone(), s.name.clone())).take(4).collect();
+            }
+            pick.truncate(8);
+            self.spec_sel.extend(pick);
+        }
+        self.harm.freq = self.harm.freq.min(r.harmonics.len().saturating_sub(1));
+        let hf = super::harmonic::fields(r);
+        if !hf.iter().any(|x| x.0 == self.harm.field) {
+            self.harm.field = hf.first().map(|x| x.0).unwrap_or(super::harmonic::HField::None);
         }
         // follow the model when it travels far (vehicles)
         if let (Some(a), Some(b)) = (r.frames.first(), r.frames.last()) {
@@ -253,8 +285,14 @@ impl ResultsView {
 
     fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.label(RichText::new("Cases").strong());
+        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields);
         for (i, r) in results.iter().enumerate() {
             ui.horizontal(|ui| {
+                if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("case shown in the 3D view").clicked() {
+                    self.anim_case = i;
+                    self.view.fitted = false;
+                    self.fields.view.fitted = false;
+                }
                 ui.checkbox(&mut self.case_on[i], &r.case_name);
                 if let Some(e) = &r.error {
                     ui.colored_label(Color32::from_rgb(230, 90, 70), "⚠").on_hover_text(e);
@@ -264,6 +302,28 @@ impl ResultsView {
             });
         }
         ui.separator();
+        // the selector follows the open view
+        match self.tab {
+            RTab::Spectra => self.spec_tree(ui, results),
+            RTab::Fields => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("fields_tree").show(ui, |ui| self.fields.tree(ui, results, c));
+            }
+            RTab::Animation => {
+                egui::ScrollArea::vertical().id_salt("anim_tree").show(ui, |ui| self.anim_tree(ui, results));
+            }
+            RTab::Modes => {
+                egui::ScrollArea::vertical().id_salt("anim_tree").show(ui, |ui| {
+                    egui::CollapsingHeader::new(RichText::new("Modes").strong()).id_salt("mode_list").default_open(true).show(ui, |ui| self.mode_tree(ui, results));
+                    ui.separator();
+                    self.anim_tree(ui, results);
+                });
+            }
+            _ => self.channel_tree(ui, results),
+        }
+    }
+
+    fn channel_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Channels").strong());
             if ui.small_button("clear").clicked() {
@@ -302,6 +362,196 @@ impl ResultsView {
                 });
             }
         });
+    }
+
+    /// Spectra of all cases grouped by component, with check boxes choosing the plotted ones.
+    fn spec_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let mut all: Vec<(&str, &str, &str)> = vec![];
+        for s in results.iter().flat_map(|r| r.spectra.iter()) {
+            if !all.iter().any(|a| a.0 == s.comp && a.1 == s.name) {
+                all.push((&s.comp, &s.name, &s.unit));
+            }
+        }
+        let f = self.filter.to_lowercase();
+        let hit = |a: &(&str, &str, &str)| f.is_empty() || a.0.to_lowercase().contains(&f) || a.1.to_lowercase().contains(&f);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Spectra").strong());
+            if ui.small_button("all").on_hover_text("select every spectrum matching the filter").clicked() {
+                self.spec_sel.extend(all.iter().filter(|a| hit(a)).map(|a| (a.0.to_string(), a.1.to_string())));
+            }
+            if ui.small_button("clear").clicked() {
+                self.spec_sel.clear();
+            }
+        });
+        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
+        let mut comps: Vec<&str> = vec![];
+        for a in &all {
+            if !comps.contains(&a.0) {
+                comps.push(a.0);
+            }
+        }
+        egui::ScrollArea::vertical().id_salt("spec_tree").show(ui, |ui| {
+            for c in comps {
+                let items: Vec<_> = all.iter().filter(|a| a.0 == c && hit(a)).collect();
+                if items.is_empty() {
+                    continue;
+                }
+                let nsel = items.iter().filter(|a| self.spec_sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
+                let title = if nsel > 0 { format!("{c}  ({nsel})") } else { c.to_string() };
+                egui::CollapsingHeader::new(title).id_salt(format!("spec_{c}")).default_open(nsel > 0 || !f.is_empty()).show(ui, |ui| {
+                    for a in items {
+                        let key = (a.0.to_string(), a.1.to_string());
+                        let mut on = self.spec_sel.contains(&key);
+                        if ui.checkbox(&mut on, format!("{} [{}]", a.1, a.2)).changed() {
+                            if on {
+                                self.spec_sel.insert(key);
+                            } else {
+                                self.spec_sel.remove(&key);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// True when the Animation tab shows the harmonic response of a frequency-domain study.
+    fn harmonic_mode(&self, r: &CaseResult) -> bool {
+        self.tab == RTab::Animation && r.kind == StudyKind::Frequency && !r.harmonics.is_empty() && !r.visuals.is_empty()
+    }
+
+    /// Animation / mode-shape settings: color quantity (and for harmonic results the component,
+    /// quantity and frequency) and the force vectors.
+    fn anim_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        use super::harmonic::{self, HField};
+        let r = &results[self.anim_case.min(results.len() - 1)];
+        // only the quantities this result has data for
+        let avail = r_fields(r);
+        if self.view.field != Field::None && !avail.iter().any(|(f, _)| *f == self.view.field) {
+            self.view.field = avail.first().map(|x| x.0).unwrap_or(Field::None);
+        }
+        ui.label(RichText::new("Color by").strong());
+        if self.harmonic_mode(r) {
+            let h = &mut self.harm;
+            for (f, n) in harmonic::fields(r) {
+                ui.radio_value(&mut h.field, f, n);
+            }
+            ui.radio_value(&mut h.field, HField::None, "none");
+            if h.field == HField::Displacement {
+                ui.separator();
+                ui.label(RichText::new("Component").strong());
+                ui.horizontal(|ui| {
+                    for (i, n) in harmonic::COMPONENTS.iter().enumerate() {
+                        ui.radio_value(&mut h.comp, i, *n);
+                    }
+                });
+            }
+            if h.field != HField::None {
+                ui.separator();
+                ui.label(RichText::new("Quantity").strong());
+                let u = harmonic::unit(h.field, r);
+                let before = h.quantity;
+                for q in harmonic::QUANTITIES {
+                    ui.radio_value(&mut h.quantity, q, q.name(&u));
+                }
+                if before != h.quantity && h.auto_cmap {
+                    self.view.cmap = Some(h.quantity.default_cmap());
+                }
+            }
+            ui.separator();
+            egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", r.harmonics.len())).strong()).id_salt("harm_freqs").default_open(true).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("harm_freq_list").max_height(260.0).show(ui, |ui| {
+                    for (k, hk) in r.harmonics.iter().enumerate() {
+                        ui.selectable_value(&mut self.harm.freq, k, format!("{} Hz", omp::model::fmt_num(hk.freq)));
+                    }
+                });
+            });
+        } else {
+            for (f, n) in &avail {
+                ui.radio_value(&mut self.view.field, *f, n);
+            }
+            ui.radio_value(&mut self.view.field, Field::None, "none");
+        }
+        ui.separator();
+        ui.label(RichText::new("Display").strong());
+        ui.horizontal(|ui| {
+            ui.label("Colormap");
+            let cur = self.view.cmap.map(|c| c.name()).unwrap_or("Default");
+            egui::ComboBox::from_id_salt("anim_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
+                if ui.selectable_label(self.view.cmap.is_none(), "Default").clicked() {
+                    self.view.cmap = None;
+                    self.harm.auto_cmap = false;
+                }
+                for c in wbm::render::Colormap::ALL {
+                    if ui.selectable_label(self.view.cmap == Some(c), c.name()).clicked() {
+                        self.view.cmap = Some(c);
+                        self.harm.auto_cmap = false;
+                    }
+                }
+            });
+        });
+        if self.harmonic_mode(r) {
+            let h = &mut self.harm;
+            ui.checkbox(&mut h.auto_range, "auto range").on_hover_text("color range from this frequency's values (fixed over the cycle while animating)");
+            if !h.auto_range {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut h.range.0).speed(0.01).prefix("min "));
+                    ui.add(egui::DragValue::new(&mut h.range.1).speed(0.01).prefix("max "));
+                });
+            }
+            ui.checkbox(&mut h.auto_scale, "auto deformation").on_hover_text("the largest displacement amplitude at this frequency is drawn as 8 % of the model size × the factor");
+            if h.auto_scale {
+                ui.add(egui::Slider::new(&mut h.factor, 0.0..=10.0).text("× factor"));
+            } else {
+                ui.add(egui::DragValue::new(&mut h.manual).speed(0.1).range(0.0..=1e9).prefix("deformation × ").max_decimals(4)).on_hover_text("factor on the true displacement amplitude (1 = true scale)");
+            }
+        }
+        ui.checkbox(&mut self.view.show_names, "labels");
+        ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("show floors and vehicle terrains (deformable soil included)");
+        ui.checkbox(&mut self.view.show_axes, "joint axes").on_hover_text("show each joint's axis direction");
+        if !r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty()) {
+            ui.separator();
+            let f = &mut self.forces;
+            ui.label(RichText::new("Vectors").strong());
+            ui.checkbox(&mut f.forces, RichText::new("→ forces").color(FORCE_COL)).on_hover_text("joint, motor and spring reaction forces as arrows");
+            ui.checkbox(&mut f.moments, RichText::new("⟳ moments").color(MOMENT_COL)).on_hover_text("joint reaction moments as double-headed arrows");
+            ui.checkbox(&mut f.contacts, RichText::new("● contacts").color(CONTACT_COL)).on_hover_text("contact forces as arrows at the contact points (the strongest ones of each frame), scaled on their own");
+            ui.horizontal(|ui| {
+                ui.label("Show");
+                for (i, n) in ["vector", "x", "y", "z"].iter().enumerate() {
+                    ui.selectable_value(&mut f.component, i, *n);
+                }
+            });
+            ui.checkbox(&mut f.auto, "automatic scale").on_hover_text("the largest vector over the whole animation is drawn a quarter of the model size long (reaction forces, moments and contact forces are scaled separately)");
+            if f.auto {
+                ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale"));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut f.manual).speed(1e-5).range(1e-12..=1e6).max_decimals(8));
+                    ui.label("m per N (N·m)");
+                });
+            }
+            egui::CollapsingHeader::new(format!("individual vectors ({})", r.arrows.len())).id_salt("vec_list").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("all").clicked() {
+                        f.hidden.clear();
+                    }
+                    if ui.small_button("none").clicked() {
+                        f.hidden.extend(r.arrows.iter().map(|a| a.name.clone()));
+                    }
+                });
+                for a in &r.arrows {
+                    let mut on = !f.hidden.contains(&a.name);
+                    if ui.checkbox(&mut on, &a.name).changed() {
+                        if on {
+                            f.hidden.remove(&a.name);
+                        } else {
+                            f.hidden.insert(a.name.clone());
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn cursor_time(&self, results: &[CaseResult]) -> Option<f64> {
@@ -375,98 +625,21 @@ impl ResultsView {
         });
     }
 
+    /// Camera controls of the 3D views (everything else is in the tree on the left).
     fn anim_controls(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.horizontal(|ui| {
-            if results.len() > 1 {
-                egui::ComboBox::from_id_salt("anim_case").selected_text(&results[self.anim_case.min(results.len() - 1)].case_name).show_ui(ui, |ui| {
-                    for (i, r) in results.iter().enumerate() {
-                        ui.selectable_value(&mut self.anim_case, i, &r.case_name);
-                    }
-                });
-            }
-            // only the quantities this result has data for, by their actual names
-            let avail = r_fields(&results[self.anim_case.min(results.len().saturating_sub(1))]);
-            if !avail.iter().any(|(f, _)| *f == self.view.field) {
-                self.view.field = avail.first().map(|x| x.0).unwrap_or(Field::None);
-            }
-            let cur = avail.iter().find(|(f, _)| *f == self.view.field).map(|x| x.1.clone()).unwrap_or_else(|| "none".into());
-            ui.label("Color by");
-            egui::ComboBox::from_id_salt("anim_field").selected_text(cur).width(170.0).show_ui(ui, |ui| {
-                for (f, n) in &avail {
-                    ui.selectable_value(&mut self.view.field, *f, n);
-                }
-                ui.selectable_value(&mut self.view.field, Field::None, "none");
-            });
-            let cur = self.view.cmap.map(|c| c.name()).unwrap_or("Default");
-            egui::ComboBox::from_id_salt("anim_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
-                if ui.selectable_label(self.view.cmap.is_none(), "Default").clicked() {
-                    self.view.cmap = None;
-                }
-                for c in wbm::render::Colormap::ALL {
-                    if ui.selectable_label(self.view.cmap == Some(c), c.name()).clicked() {
-                        self.view.cmap = Some(c);
-                    }
-                }
-            });
-            ui.checkbox(&mut self.view.show_names, "labels");
-            ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("show floors and vehicle terrains (deformable soil included)");
-            ui.checkbox(&mut self.view.show_axes, "joint axes").on_hover_text("show each joint's axis direction");
             if let Some(r) = results.get(self.anim_case.min(results.len() - 1)) {
                 self.view.follow_menu(ui, "anim_follow", &r.visuals);
             }
-            if let Some(r) = results.get(self.anim_case.min(results.len() - 1))
-                && (!r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty())) {
-                    self.force_menu(ui, r);
-                }
-            if ui.button("Fit").clicked() {
+            if ui.button("Fit").on_hover_text("fit the camera to the model").clicked() {
                 self.view.fitted = false;
             }
         });
     }
 
-    /// Settings of the force / moment vectors.
-    fn force_menu(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
-        let f = &mut self.forces;
-        ui.checkbox(&mut f.forces, RichText::new("→ forces").color(FORCE_COL)).on_hover_text("joint, motor and spring reaction forces as arrows");
-        ui.checkbox(&mut f.moments, RichText::new("⟳ moments").color(MOMENT_COL)).on_hover_text("joint reaction moments as double-headed arrows");
-        ui.checkbox(&mut f.contacts, RichText::new("● contacts").color(CONTACT_COL)).on_hover_text("contact forces as arrows at the contact points (the strongest ones of each frame), scaled on their own");
-        ui.menu_button("Vectors ▾", |ui| {
-            ui.set_min_width(320.0);
-            ui.horizontal(|ui| {
-                ui.label("Show");
-                for (i, n) in ["vector", "x", "y", "z"].iter().enumerate() {
-                    ui.selectable_value(&mut f.component, i, *n);
-                }
-            });
-            ui.separator();
-            ui.checkbox(&mut f.auto, "Automatic scale").on_hover_text("the largest vector over the whole animation is drawn a quarter of the model size long (reaction forces, moments and contact forces are scaled separately)");
-            if f.auto {
-                ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale factor"));
-            } else {
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut f.manual).speed(1e-5).range(1e-12..=1e6).max_decimals(8));
-                    ui.label("m per N (N·m), all vectors");
-                });
-            }
-            ui.separator();
-            ui.label(RichText::new("Vectors").strong());
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for a in &r.arrows {
-                    let mut on = !f.hidden.contains(&a.name);
-                    if ui.checkbox(&mut on, &a.name).changed() {
-                        if on {
-                            f.hidden.remove(&a.name);
-                        } else {
-                            f.hidden.insert(a.name.clone());
-                        }
-                    }
-                }
-            });
-        });
-    }
-
-    /// Force / moment / contact arrows of a frame: (point, vector [m], color, moment).
-    fn arrows(&self, r: &CaseResult, snap: &Snapshot) -> (Vec<([f64; 3], [f64; 3], Color32, bool)>, String) {
+    /// Force / moment / contact arrows of a frame: (point, vector [m], color, moment). The
+    /// automatic scale is taken over `frames`.
+    fn arrows(&self, r: &CaseResult, snap: &Snapshot, frames: &[Snapshot]) -> (Vec<([f64; 3], [f64; 3], Color32, bool)>, String) {
         let f = &self.forces;
         let pick = |v: [f32; 3]| -> [f64; 3] {
             match f.component {
@@ -482,7 +655,7 @@ impl ResultsView {
         // automatic scales from the largest vectors of the whole run: reaction forces, reaction
         // moments and contact forces separately (their magnitudes differ by orders of magnitude)
         let (mut fmax, mut mmax, mut cmax) = (0.0f64, 0.0f64, 0.0f64);
-        for fr in &r.frames {
+        for fr in frames {
             for (a, v) in r.arrows.iter().zip(&fr.arrows) {
                 if !shown(a) {
                     continue;
@@ -570,6 +743,10 @@ impl ResultsView {
             ui.label(RichText::new("This model has no 3D geometry (0D power-train models are shown as plots).").weak());
             return;
         }
+        if self.harmonic_mode(r) {
+            self.harmonic_animation(ui, results);
+            return;
+        }
         self.anim_controls(ui, results);
         let n = r.frames.len();
         self.frame = self.frame.min(n - 1);
@@ -609,43 +786,131 @@ impl ResultsView {
         }
         let snap = &r.frames[self.frame];
         let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
-        let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap) };
+        let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
         let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
     }
 
+    /// Harmonic response of a frequency-domain study at any frequency of the sweep: the
+    /// deformed shape x0 + s·Re(X e^{jωt}) animated over one period, colored by the real /
+    /// imaginary part, amplitude or phase of the quantity chosen in the tree.
+    fn harmonic_animation(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        use super::harmonic::{self, HField};
+        let r = &results[self.anim_case];
+        self.anim_controls(ui, results);
+        let nf = r.harmonics.len();
+        self.harm.freq = self.harm.freq.min(nf - 1);
+        ui.horizontal_wrapped(|ui| {
+            let h = &mut self.harm;
+            ui.label("Frequency");
+            let mut k = h.freq;
+            ui.spacing_mut().slider_width = (ui.available_width() - 380.0).clamp(120.0, 600.0);
+            let fr: Vec<f64> = r.harmonics.iter().map(|x| x.freq).collect();
+            ui.add(egui::Slider::new(&mut k, 0..=nf - 1).custom_formatter(|v, _| format!("{} Hz", omp::model::fmt_num(fr[(v as usize).min(nf - 1)]))));
+            h.freq = k;
+            if ui.button(if h.animate { "⏸" } else { "▶" }).on_hover_text("time-harmonic animation over one period: the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked() {
+                h.animate = !h.animate;
+            }
+            ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s"));
+            let mut deg = h.phase.to_degrees();
+            if ui.add(egui::DragValue::new(&mut deg).range(0.0..=360.0).suffix("°").prefix("ωt ")).changed() {
+                h.phase = deg.to_radians();
+                h.animate = false;
+            }
+        });
+        if self.harm.animate {
+            let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
+            self.harm.phase = (self.harm.phase + dt * std::f64::consts::TAU * self.harm.anim_speed as f64) % std::f64::consts::TAU;
+            ui.ctx().request_repaint();
+        }
+        let hk = &r.harmonics[self.harm.freq];
+        let dmax = harmonic::disp_max(hk, r.size);
+        let s = if self.harm.auto_scale {
+            if dmax > 0.0 { 0.08 * r.size.max(1e-6) * self.harm.factor as f64 / dmax } else { 0.0 }
+        } else {
+            self.harm.manual
+        };
+        let snap = harmonic::snapshot(r, hk, self.harm.phase, s);
+        let (nv, body_vals) = harmonic::values(hk, &mut self.harm);
+        let h = &self.harm;
+        let cmap = self.view.cmap;
+        let (lo, hi) = h.range;
+        let cm = |x: f64| -> Color32 {
+            let t = ((x - lo) / (hi - lo).max(1e-300)).clamp(0.0, 1.0);
+            match cmap {
+                Some(c) => {
+                    let v = c.eval(t);
+                    Color32::from_rgb(v[0], v[1], v[2])
+                }
+                None => super::view3d::colormap(t as f32),
+            }
+        };
+        let mut comp_colors = vec![];
+        if h.field == HField::Displacement {
+            for v in &r.visuals {
+                if let omp::assemble::Visual::Body { id, comp, .. } = v
+                    && let Some(x) = body_vals.get(*id as usize).filter(|x| x.is_finite()) {
+                        comp_colors.push((*comp, cm(*x)));
+                    }
+            }
+        }
+        let (arrows, vlegend) = if r.arrows.is_empty() {
+            (vec![], String::new())
+        } else {
+            let amps = harmonic::arrow_amplitudes(hk);
+            self.arrows(r, &snap, std::slice::from_ref(&amps))
+        };
+        let mut overlay = format!("{} · {} Hz · ωt = {:.0}° · deformation ×{}", r.case_name, omp::model::fmt_num(hk.freq), h.phase.to_degrees(), omp::model::fmt_num(s));
+        if dmax > 0.0 {
+            overlay.push_str(&format!("\nmax displacement amplitude {} m", omp::model::fmt_num(dmax)));
+        }
+        if !vlegend.is_empty() {
+            overlay = format!("{overlay}\n{vlegend} (dynamic part)");
+        }
+        let colored = h.field != HField::None;
+        let legend = colored.then(|| (h.quantity.label(&harmonic::unit(h.field, r), h.animate), lo as f32, hi as f32));
+        let o = DrawOpts { reference: r.frames.first(), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), legend, comp_colors, values: Some(&nv), ..Default::default() };
+        // meshes are colored by the harmonic values only (no coloring of their own)
+        let own = self.view.field;
+        self.view.field = Field::None;
+        self.view.show(ui, &r.visuals, &snap, &o);
+        self.view.field = own;
+    }
+
+    /// Mode table of every shown case; clicking a mode animates it.
+    fn mode_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        for (ci, r) in results.iter().enumerate() {
+            if !self.case_on[ci] {
+                continue;
+            }
+            ui.label(RichText::new(&r.case_name).strong());
+            if r.modes.is_empty() {
+                ui.label(RichText::new(r.error.clone().unwrap_or_else(|| "no modes".into())).weak());
+            }
+            egui::Grid::new(format!("modes_{ci}")).striped(true).num_columns(3).show(ui, |ui| {
+                ui.label(RichText::new("Mode").strong());
+                ui.label(RichText::new("Frequency [Hz]").strong());
+                ui.label(RichText::new("Damping ζ").strong());
+                ui.end_row();
+                for (i, m) in r.modes.iter().enumerate() {
+                    let sel = self.anim_case == ci && self.mode == i;
+                    if ui.selectable_label(sel, format!("{}", i + 1)).clicked() {
+                        self.anim_case = ci;
+                        self.mode = i;
+                    }
+                    ui.label(format!("{:.5}", m.freq));
+                    ui.label(format!("{:.4}", m.damping));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+        }
+        ui.label(RichText::new("Computed by Chrono::Modal (Krylov-Schur shift-and-invert on the constrained assembly).").small().weak());
+    }
+
     fn modes(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
-        egui::Panel::left("mode_table").default_size(300.0).resizable(true).show(ui, |ui| {
-            for (ci, r) in results.iter().enumerate() {
-                if !self.case_on[ci] {
-                    continue;
-                }
-                ui.label(RichText::new(&r.case_name).strong());
-                if r.modes.is_empty() {
-                    ui.label(RichText::new(r.error.clone().unwrap_or_else(|| "no modes".into())).weak());
-                }
-                egui::Grid::new(format!("modes_{ci}")).striped(true).num_columns(3).show(ui, |ui| {
-                    ui.label(RichText::new("Mode").strong());
-                    ui.label(RichText::new("Frequency [Hz]").strong());
-                    ui.label(RichText::new("Damping ζ").strong());
-                    ui.end_row();
-                    for (i, m) in r.modes.iter().enumerate() {
-                        let sel = self.anim_case == ci && self.mode == i;
-                        if ui.selectable_label(sel, format!("{}", i + 1)).clicked() {
-                            self.anim_case = ci;
-                            self.mode = i;
-                        }
-                        ui.label(format!("{:.5}", m.freq));
-                        ui.label(format!("{:.4}", m.damping));
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(8.0);
-            }
-            ui.label(RichText::new("Computed by Chrono::Modal (Krylov-Schur shift-and-invert on the constrained assembly).").small().weak());
-        });
         let r = &results[self.anim_case];
         let Some(m) = r.modes.get(self.mode) else { return };
         if r.visuals.is_empty() {
@@ -654,7 +919,9 @@ impl ResultsView {
         }
         self.anim_controls(ui, results);
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.playing, "animate");
+            if ui.button(if self.playing { "⏸" } else { "▶" }).clicked() {
+                self.playing = !self.playing;
+            }
             ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("speed"));
         });
         if self.playing || self.mode_phase == 0.0 {
@@ -671,9 +938,14 @@ impl ResultsView {
     }
 
     fn spectra(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let on = |s: &omp::wbm_link::Spectrum| self.spec_sel.contains(&(s.comp.clone(), s.name.clone()));
+        if !results.iter().flat_map(|r| r.spectra.iter()).any(on) {
+            ui.label(RichText::new("Select spectra in the tree on the left.").weak());
+            return;
+        }
         let mut units: Vec<String> = vec![];
         for r in results {
-            for s in &r.spectra {
+            for s in r.spectra.iter().filter(|s| on(s)) {
                 if !units.contains(&s.unit) {
                     units.push(s.unit.clone());
                 }
@@ -688,7 +960,7 @@ impl ResultsView {
                         if !self.case_on[ci] {
                             continue;
                         }
-                        for s in r.spectra.iter().filter(|s| &s.unit == unit) {
+                        for s in r.spectra.iter().filter(|s| &s.unit == unit && on(s)) {
                             let pts: Vec<[f64; 2]> = s.freq.iter().zip(&s.data).filter(|(_, y)| y.is_finite()).map(|(f, y)| [*f, *y]).collect();
                             let label = if results.len() > 1 { format!("{}: {} — {}", s.comp, s.name, r.case_name) } else { format!("{}: {}", s.comp, s.name) };
                             pu.line(Line::new(label, pts).width(2.0).color(PAL[si % PAL.len()]));

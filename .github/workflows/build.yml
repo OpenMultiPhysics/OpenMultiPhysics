@@ -1,13 +1,13 @@
 name: Build portable packages
 
 # Builds OpenMultiPhysics (Chrono core / modal / vehicle / peridynamics / multicore, the C bridge, the Rust GUI and
-# CLI, WBM acoustics, OpenCASCADE CAD import) for Windows, Linux and macOS on every push and
-# packages it as a self-contained archive (executables + shared libraries + Chrono data).
-# Tags named v* additionally publish the archives as a GitHub Release.
+# CLI, WBM acoustics, OpenCASCADE CAD import) for Windows, Linux and macOS and packages it as a
+# self-contained archive (executables + shared libraries + Chrono data).
+# Runs only when a tag named v* is pushed (which also publishes the archives as a GitHub Release),
+# or manually from the Actions tab (workflow_dispatch; builds and uploads artifacts, no release).
 
 on:
   push:
-    branches: ["**"]
     tags: ["v*"]
   workflow_dispatch:
 

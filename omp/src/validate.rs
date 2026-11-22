@@ -71,7 +71,7 @@ fn owner_of(c: &crate::model::Component, port: &str) -> Option<Owner> {
         }
         _ => match pdef.domain {
             Domain::Shaft => Owner::Shaft,
-            Domain::Vehicle | Domain::Acoustic => Owner::Vehicle,
+            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat => Owner::Vehicle,
             Domain::Mech => Owner::Body,
         },
     })
@@ -176,7 +176,8 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         let issue = |m: String| Issue { error: true, comp: None, conn: Some(i), msg: m };
         match (pa, pb) {
             (Some(a), Some(b)) => {
-                if a.domain != b.domain {
+                let (ka, kb) = (p.comp(con.a.comp).map(|c| c.kind.as_str()).unwrap_or(""), p.comp(con.b.comp).map(|c| c.kind.as_str()).unwrap_or(""));
+                if a.domain != b.domain && !crate::thermal_net::heat_fe_pair(ka, &a, kb, &b) {
                     out.push(issue(format!("connection joins a {} port to a {} port", a.domain.name(), b.domain.name())));
                 }
             }
@@ -337,6 +338,9 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                 if (mm != "From density" || shape == "Point mass") && !pos("mass") {
                     err(&mut out, id, "mass must be positive".into());
                 }
+                if mm == "Given mass, COM and inertia" && shape != "Mesh (OBJ)" {
+                    err(&mut out, id, "the center of mass can only be given for a mesh body (shape 'Mesh (OBJ)')".into());
+                }
                 let bad = match shape.as_str() {
                     "Box" => matches!(c.params.get("size"), Some(Value::Vec3(v)) if v.iter().any(|x| *x <= 0.0)),
                     "Sphere" => !pos("radius"),
@@ -366,16 +370,14 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                 if num(c, "growth").map(|g| g < 1.0).unwrap_or(false) {
                     err(&mut out, id, "growth rate must be ≥ 1".into());
                 }
-                if let (Some(a), Some(b)) = (num(c, "min_size"), num(c, "size")) {
-                    if a > b {
+                if let (Some(a), Some(b)) = (num(c, "min_size"), num(c, "size"))
+                    && a > b {
                         warn(&mut out, id, "minimum size is larger than the element size".into());
                     }
-                }
-                if let Some(nu) = num(c, "nu") {
-                    if !(0.0..0.5).contains(&nu) {
+                if let Some(nu) = num(c, "nu")
+                    && !(0.0..0.5).contains(&nu) {
                         err(&mut out, id, "Poisson ratio must be in [0, 0.5)".into());
                     }
-                }
                 let el = choice(c, "element");
                 let ct = choice(c, "contact");
                 if !ct.is_empty() && ct != "None" {
@@ -426,11 +428,10 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                             err(&mut out, id, "the part has no geometry".into());
                         }
                         for ft in &fe.features {
-                            if let crate::fe::Shape::SurfaceMesh { path, .. } = &ft.shape {
-                                if crate::fe::io::is_cad(path) && !crate::chrono::cad_available() {
+                            if let crate::fe::Shape::SurfaceMesh { path, .. } = &ft.shape
+                                && crate::fe::io::is_cad(path) && !crate::chrono::cad_available() {
                                     err(&mut out, id, "STEP / IGES / BREP import needs OpenCASCADE: install it and rebuild, or export the CAD model to STL / OBJ".into());
                                 }
-                            }
                         }
                         let mut names = HashSet::new();
                         for a in &fe.areas {
@@ -467,10 +468,12 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         if st.t_end <= 0.0 {
             err(&mut out, None, "Run Setup: end time must be positive".into());
         }
-        if st.dt <= 0.0 {
-            err(&mut out, None, "Run Setup: time step must be positive".into());
+        if !st.dt.is_finite() || st.dt < crate::model::MIN_TIME_STEP {
+            err(&mut out, None, format!("Run Setup: time step must be at least {} s (negative, zero and smaller values are not allowed)", crate::model::fmt_sci(crate::model::MIN_TIME_STEP)));
         }
-        if st.out_dt < st.dt {
+        if !st.out_dt.is_finite() || st.out_dt < crate::model::MIN_TIME_STEP {
+            err(&mut out, None, format!("Run Setup: output interval must be at least {} s", crate::model::fmt_sci(crate::model::MIN_TIME_STEP)));
+        } else if st.out_dt < st.dt {
             warn(&mut out, None, "Run Setup: output interval is smaller than the time step".into());
         }
     }
@@ -494,7 +497,7 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     // frequency-domain study: harmonic inputs and what the linearization leaves out
     if st.kind == StudyKind::Frequency {
         let loads = p.components.iter().any(|c| library::HARMONIC_LOADS.iter().any(|(k, _, _)| *k == c.kind));
-        let acoustic_model = p.components.iter().any(|c| c.kind == "wbm_acoustics" && !choice(c, "mode").starts_with("Radiation"));
+        let acoustic_model = p.components.iter().any(|c| c.kind == "wbm_acoustics" && !choice(c, "mode").starts_with("Radiation")) || p.components.iter().any(|c| crate::circuit::is_circuit(&c.kind));
         if !loads && !acoustic_model {
             out.push(Issue { error: false, comp: None, conn: None, msg: "frequency-domain study without a harmonic load (Force / Moment, Pressure, Torque Source, Applied Torque): the response is zero".into() });
         }
@@ -562,6 +565,8 @@ pub fn validate(p: &Project) -> Vec<Issue> {
             err(&mut out, Some(c.id), "ChFeeder works with NSC contact only: select NSC in the Run Setup".into());
         }
     }
+    crate::circuit::link::validate(p, &mut out);
+    crate::thermal_net::validate(p, &mut out);
     for r in p.referenced_params() {
         if !p.cases.params.iter().any(|x| x.name == r) {
             err(&mut out, None, format!("case parameter [{r}] is used but not defined in the Case Setup"));
@@ -582,7 +587,11 @@ pub fn check_connection(p: &Project, a: &PortRef, b: &PortRef) -> Result<(), Str
     let pa = p.comp(a.comp).and_then(|c| library::ports_of(c).into_iter().find(|x| x.name == a.port));
     let pb = p.comp(b.comp).and_then(|c| library::ports_of(c).into_iter().find(|x| x.name == b.port));
     let (Some(pa), Some(pb)) = (pa, pb) else { return Err("unknown port".into()) };
-    if pa.domain != pb.domain {
+    let (ka, kb) = (p.comp(a.comp).map(|c| c.kind.as_str()).unwrap_or(""), p.comp(b.comp).map(|c| c.kind.as_str()).unwrap_or(""));
+    if pa.domain != pb.domain && !crate::thermal_net::heat_fe_pair(ka, &pa, kb, &pb) {
+        if pa.domain == Domain::Heat || pb.domain == Domain::Heat {
+            return Err("a heat port connects to other heat ports or to a painted surface (connection area) of an FE Solid Part".into());
+        }
         return Err(format!("cannot connect a {} port to a {} port", pa.domain.name(), pb.domain.name()));
     }
     if pa.owner && pb.owner {

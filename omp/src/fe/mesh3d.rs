@@ -458,7 +458,7 @@ fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
                 continue;
             }
         }
-        keep.push(t.iter().map(|x| *x).collect::<Vec<u32>>());
+        keep.push(t.to_vec());
     }
     let mut keep = keep;
     if exact.is_none() {

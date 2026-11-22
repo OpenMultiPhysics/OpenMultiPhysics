@@ -63,7 +63,7 @@ pub fn build() -> Project {
         "Acoustics",
         520.0,
         200.0,
-        &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("1 0 0; 0 1 0; 0 0 -1; 0 0 1".into())), ("h", n(0.03)), ("patches", i(4)), ("n_trunc", n(1.5)), ("field_freqs", i(2)), ("field_res", i(36))],
+        &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("1 0 0; 0 1 0; 0 0 -1; 0 0 1".into())), ("h", n(0.03)), ("patches", i(4)), ("n_trunc", n(1.5))],
     );
     m.con(ac, "body", eng, "surface");
     let s = &mut m.p.study;

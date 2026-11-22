@@ -59,6 +59,9 @@ void omp_set_data_path(const char* path);
 //      5 polynomial [c0, c1, ...]; 6 square pulse [t_on, t_off, value]
 int omp_function(OmpSys* s, int kind, const double* p, int np);
 double omp_function_eval(OmpSys* s, int fn, double t);
+// Sets the value of a constant function (kind 0) between steps: loads that read it pick the new
+// value up in their next pre-step update (co-simulation with the lumped thermal network).
+void omp_function_set_const(OmpSys* s, int fn, double v);
 
 // ---- rigid bodies -------------------------------------------------------------
 // shape 0 box [lx, ly, lz]; 1 sphere [r]; 2 cylinder [r, length, axis 0/1/2];
@@ -72,6 +75,8 @@ int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, 
                  double friction, double restitution, double young);
 // out: pos[3], quat[4] (w,x,y,z), vel[3], angvel_abs[3], acc[3]   (16 values)
 void omp_body_get(OmpSys* s, int body, double out[16]);
+int omp_nodes_set_vel(OmpSys* s, int first, int count, const double vel[3]);
+int omp_body_set_com(OmpSys* s, int body, const double com[3]);
 // out: angacc_abs[3], contact force[3], contact torque[3], kinetic energy, mass, potential energy
 void omp_body_get_ext(OmpSys* s, int body, double out[12]);
 // Force (is_torque = 0) or torque (1) applied each step: value = dir * f(t).
@@ -145,7 +150,10 @@ void omp_shaft_get(OmpSys* s, int shaft, double out[3]);
 //      9 elastic gear [ra, rb, internal, k, c] (ChShaftsElasticGear)
 //     10 freewheel [mode 0 jamming / 1 ratcheting, teeth, free reverse] (ChShaftsFreewheel)
 //     11 applied torque on s1 (ChShaftsAppliedTorque, fn1 = torque)
+//     12 externally driven torque on s1 (ChShaftsAppliedTorque, set with omp_shaft_torque_set)
 int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const double* p, int np, int fn1, int fn2);
+// Sets the torque of a type-12 shaft coupling (electric motor torque of the circuit co-simulation).
+void omp_shaft_torque_set(OmpSys* s, int item, double torque);
 // ChShaftBodyRotation (type 0) / ChShaftBodyTranslation (type 1)
 int omp_shaft_body_add(OmpSys* s, int type, int shaft, int body, const double dir[3], const double pos[3]);
 // ChShaftsGearbox (type 0, dir1 = shaft direction) / ChShaftsGearboxAngled (type 1)
@@ -190,6 +198,7 @@ int omp_fe_contact(OmpSys* s, int mesh, int type, double radius, double friction
 int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double friction, double young);
 // von Mises stress per element (corotational solids; 0 for other elements). Returns count.
 int omp_fe_part_stress(OmpSys* s, int part, double* out, int max);
+double omp_beam_stress(OmpSys* s, int part, double c, double area, double inertia);
 int omp_node_count(OmpSys* s);
 // out: pos[3], quat[4] (identity for nodes without rotation)
 void omp_node_get(OmpSys* s, int node, double out[7]);

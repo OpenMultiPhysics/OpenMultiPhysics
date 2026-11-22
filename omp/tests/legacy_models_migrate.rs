@@ -14,9 +14,11 @@ fn legacy_models_migrate() {
     let mut p: Project = serde_json::from_str(json).unwrap();
     let log = omp::migrate::migrate(&mut p);
     assert!(!log.is_empty());
-    assert_eq!(p.components.iter().filter(|c| c.kind == "fixed_support").count(), 2);
+    // the clamped plate edge becomes a Fixed Support; 'fixed' is a body attribute (immovable body) again
+    assert_eq!(p.components.iter().filter(|c| c.kind == "fixed_support").count(), 1);
     let ball = p.components.iter().find(|c| c.name == "Ball").unwrap();
     assert_eq!(ball.params.get("radius"), Some(&omp::model::Value::Num(0.3)));
+    assert_eq!(ball.params.get("fixed"), Some(&omp::model::Value::Bool(true)));
     let r = run(&p, 0);
     assert!(!r.modes.is_empty());
 }

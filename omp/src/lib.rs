@@ -9,19 +9,24 @@
 //! * [`validate`] — model rules checked while editing and before running
 //! * [`run`] — transient / static / modal studies, additional analyses and result collection
 //! * [`vehicle`] — Chrono::Vehicle components
+//! * [`circuit`] — electrical circuits, power electronics and electric drives (`el_*` components)
 //! * [`wbm_link`] — WBM acoustics as an additional analysis
 //! * [`demos`] — example models (one file each)
+//! * [`mcp`] — AI assistant: tool layer, MCP server (`omp-mcp`), LLM client
 //! * [`chrono`] — safe wrapper over the `omp_chrono` C bridge
 
 pub mod assemble;
+pub mod circuit;
 pub mod chrono;
 pub mod demos;
 pub mod docs;
 pub mod fe;
 pub mod library;
+pub mod mcp;
 pub mod migrate;
 pub mod model;
 pub mod run;
+pub mod thermal_net;
 pub mod validate;
 pub mod vehicle;
 /// WBM acoustics as an additional analysis (`wbm/link.rs`).

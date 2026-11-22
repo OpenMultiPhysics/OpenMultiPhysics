@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn omp_set_data_path(p: *const c_char);
     fn omp_function(s: *mut OmpSys, kind: c_int, p: D, np: c_int) -> c_int;
     fn omp_function_eval(s: *mut OmpSys, f: c_int, t: c_double) -> c_double;
+    fn omp_function_set_const(s: *mut OmpSys, f: c_int, v: c_double);
     fn omp_body_add(
         s: *mut OmpSys,
         shape: c_int,
@@ -51,6 +52,9 @@ unsafe extern "C" {
         young: c_double,
     ) -> c_int;
     fn omp_body_get(s: *mut OmpSys, body: c_int, out: *mut c_double);
+    fn omp_nodes_set_vel(s: *mut OmpSys, first: c_int, count: c_int, vel: D) -> c_int;
+    fn omp_body_set_com(s: *mut OmpSys, body: c_int, com: D) -> c_int;
+    fn omp_beam_stress(s: *mut OmpSys, part: c_int, c: c_double, area: c_double, inertia: c_double) -> c_double;
     fn omp_body_get_ext(s: *mut OmpSys, body: c_int, out: *mut c_double);
     fn omp_body_load(s: *mut OmpSys, body: c_int, is_torque: c_int, point: D, dir: D, local: c_int, f: c_int) -> c_int;
     fn omp_energy(s: *mut OmpSys, out: *mut c_double);
@@ -70,6 +74,7 @@ unsafe extern "C" {
     fn omp_shaft_add(s: *mut OmpSys, j: c_double, pos0: c_double, speed0: c_double, fixed: c_int) -> c_int;
     fn omp_shaft_get(s: *mut OmpSys, shaft: c_int, out: *mut c_double);
     fn omp_shaft_couple_add(s: *mut OmpSys, ty: c_int, s1: c_int, s2: c_int, s3: c_int, p: D, np: c_int, f1: c_int, f2: c_int) -> c_int;
+    fn omp_shaft_torque_set(s: *mut OmpSys, item: c_int, torque: c_double);
     fn omp_shaft_body_add(s: *mut OmpSys, ty: c_int, shaft: c_int, body: c_int, dir: D, pos: D) -> c_int;
     fn omp_shaft_gearbox_add(s: *mut OmpSys, ty: c_int, s1: c_int, s2: c_int, body: c_int, ratio: c_double, d1: D, d2: D) -> c_int;
     fn omp_item_get(s: *mut OmpSys, item: c_int, out: *mut c_double, max: c_int) -> c_int;
@@ -213,7 +218,7 @@ pub struct BodySpec {
     pub dims: [f64; 3],
     pub pts: Vec<f64>,
     pub path: String,
-    /// 0 density, 1 mass (scaled inertia), 2 mass and inertia
+    /// 0 density, 1 mass (scaled inertia), 2 mass and inertia, 3 mass, inertia and center of mass
     pub mass_mode: i32,
     pub density: f64,
     pub mass: f64,
@@ -352,6 +357,11 @@ impl Sim {
         unsafe { omp_function_eval(self.p, f, t) }
     }
 
+    /// New value of a constant function created with kind 0 (read by loads at their next pre-step).
+    pub fn function_set_const(&mut self, f: i32, v: f64) {
+        unsafe { omp_function_set_const(self.p, f, v) }
+    }
+
     pub fn body_add(&mut self, b: &BodySpec) -> R<i32> {
         let path = cs(&b.path);
         let r = unsafe {
@@ -387,6 +397,25 @@ impl Sim {
         o
     }
 
+    /// Initial velocity of `count` FE nodes starting at global node `first`.
+    pub fn nodes_set_vel(&mut self, first: i32, count: i32, vel: [f64; 3]) -> R<i32> {
+        let r = unsafe { omp_nodes_set_vel(self.p, first, count, vel.as_ptr()) };
+        self.check(r)
+    }
+
+    /// Places the center of mass of a mesh body (ChBodyAuxRef) at `com` in the reference frame,
+    /// keeping the reference frame in place (ChBodyAuxRef::SetFrameCOMToRef).
+    pub fn body_set_com(&mut self, body: i32, com: [f64; 3]) -> R<i32> {
+        let r = unsafe { omp_body_set_com(self.p, body, com.as_ptr()) };
+        self.check(r)
+    }
+
+    /// Largest |N/A ± M_z·c/I| over the elements of an IGA beam part (cut force N and moment M_z
+    /// of the first Gauss point of every element); NaN for other parts.
+    pub fn beam_stress(&mut self, part: i32, c: f64, area: f64, inertia: f64) -> f64 {
+        unsafe { omp_beam_stress(self.p, part, c, area, inertia) }
+    }
+
     /// angacc[3], contact force[3], contact torque[3], kinetic energy, mass, potential energy
     pub fn body_get_ext(&mut self, body: i32) -> [f64; 12] {
         let mut o = [0.0; 12];
@@ -404,7 +433,7 @@ impl Sim {
     pub fn contacts(&mut self, cap: usize) -> Vec<[f32; 6]> {
         let mut o = vec![0.0f64; 6 * cap];
         let n = unsafe { omp_contacts(self.p, cap as c_int, o.as_mut_ptr()) };
-        o.chunks_exact(6).take(n.max(0) as usize).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, c[4] as f32, c[5] as f32]).collect()
+        o.as_chunks::<6>().0.iter().take(n.max(0) as usize).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, c[4] as f32, c[5] as f32]).collect()
     }
 
     /// kinetic energy of bodies, of shafts, gravitational potential energy, number of contacts
@@ -508,6 +537,11 @@ impl Sim {
     pub fn shaft_couple_add(&mut self, ty: i32, s1: i32, s2: i32, s3: i32, p: &[f64], f1: i32, f2: i32) -> R<i32> {
         let r = unsafe { omp_shaft_couple_add(self.p, ty, s1, s2, s3, p.as_ptr(), p.len() as c_int, f1, f2) };
         self.check(r)
+    }
+
+    /// Sets the torque of an externally driven shaft coupling (type 12 of `shaft_couple_add`).
+    pub fn shaft_torque_set(&mut self, item: i32, torque: f64) {
+        unsafe { omp_shaft_torque_set(self.p, item, torque) }
     }
 
     pub fn shaft_body_add(&mut self, ty: i32, shaft: i32, body: i32, dir: [f64; 3], pos: [f64; 3]) -> R<i32> {

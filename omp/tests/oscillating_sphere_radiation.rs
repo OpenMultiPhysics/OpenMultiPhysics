@@ -23,7 +23,7 @@ fn oscillating_sphere_radiation() {
     let s = bld.add("body", "Ball", 200.0, 100.0, &[("shape", ch("Sphere")), ("radius", n(a)), ("density", n(rho_s))]);
     let f = bld.add("force", "Shaker", 50.0, 100.0, &[("dir", v3(0.0, 0.0, f0))]);
     bld.con(f, "to", s, "frame");
-    let ac = bld.add("wbm_acoustics", "Acoustics", 400.0, 100.0, &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("0 0 1; 0.6 0 0.8".into())), ("h", n(0.02)), ("patches", i(6)), ("c", n(c0)), ("rho", n(rho0)), ("field_freqs", i(0))]);
+    let ac = bld.add("wbm_acoustics", "Acoustics", 400.0, 100.0, &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("0 0 1; 0.6 0 0.8".into())), ("h", n(0.02)), ("patches", i(6)), ("c", n(c0)), ("rho", n(rho0)), ("store_fields", Value::Bool(false))]);
     bld.con(ac, "body", s, "frame");
     let mut p = bld.p;
     p.study.kind = StudyKind::Frequency;

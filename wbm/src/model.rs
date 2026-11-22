@@ -563,11 +563,10 @@ impl Prepared {
         for (i, s) in self.subs.iter().enumerate() {
             match &s.kind {
                 SubKind::Fe => {
-                    if let Some(mesh) = &self.fe {
-                        if p.dist(mesh.center) <= mesh.radius {
+                    if let Some(mesh) = &self.fe
+                        && p.dist(mesh.center) <= mesh.radius {
                             return mesh.locate(p).map(|_| i);
                         }
-                    }
                 }
                 _ => {
                     if s.constraints.iter().all(|c| c.satisfied(p, tol)) {

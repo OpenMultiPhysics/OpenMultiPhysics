@@ -25,19 +25,23 @@ pub struct View3D {
     pub fitted: bool,
     /// keep the camera centered on the model (vehicles, long travels)
     pub follow: bool,
+    /// component the camera follows (None: the whole model); used while `follow` is on
+    pub track: Option<u32>,
     /// color map of field coloring (None: the default blue–red map)
     pub cmap: Option<wbm::render::Colormap>,
     /// z-buffered rendering of the scene
     pub tex: Option<egui::TextureHandle>,
     /// draw floors and vehicle terrains
     pub show_ground: bool,
+    /// draw an axis arrow at each joint
+    pub show_axes: bool,
     /// smoothed corner normals of rigid surface meshes (local frame), by mesh address
     pub normals_cache: std::cell::RefCell<std::collections::HashMap<usize, std::sync::Arc<Vec<[[f64; 3]; 3]>>>>,
 }
 
 impl Default for View3D {
     fn default() -> Self {
-        View3D { yaw: -0.9, pitch: 0.45, dist: 3.0, target: [0.0; 3], field: Field::Displacement, show_names: false, fitted: false, follow: false, cmap: None, tex: None, show_ground: true, normals_cache: Default::default() }
+        View3D { yaw: -0.9, pitch: 0.45, dist: 3.0, target: [0.0; 3], field: Field::Displacement, show_names: false, fitted: false, follow: false, track: None, cmap: None, tex: None, show_ground: true, show_axes: false, normals_cache: Default::default() }
     }
 }
 
@@ -184,15 +188,57 @@ impl<'a> Scene<'a> {
         mul(c, shade_k(n, self.light))
     }
     fn tri(&mut self, a: [f64; 3], b: [f64; 3], c: [f64; 3], col: Color32, shaded: bool) {
-        let (Some(pa), Some(pb), Some(pc)) = (self.cam.p(a), self.cam.p(b), self.cam.p(c)) else { return };
         let color = if shaded { self.shade(col, cross(sub(b, a), sub(c, a))) } else { col };
-        self.tris.push(Tri { p: [pa.0, pb.0, pc.0], w: [a, b, c], d: [pa.1, pb.1, pc.1], colors: [color; 3], comp: self.comp });
+        self.push_clipped([a, b, c], [color; 3]);
     }
     /// smooth-shaded triangle: per-vertex normals and colors
     fn tri_smooth(&mut self, v: [[f64; 3]; 3], n: [[f64; 3]; 3], cols: [Color32; 3]) {
-        let (Some(pa), Some(pb), Some(pc)) = (self.cam.p(v[0]), self.cam.p(v[1]), self.cam.p(v[2])) else { return };
         let colors = [0, 1, 2].map(|i| mul(cols[i], shade_k(n[i], self.light)));
-        self.tris.push(Tri { p: [pa.0, pb.0, pc.0], w: v, d: [pa.1, pb.1, pc.1], colors, comp: self.comp });
+        self.push_clipped(v, colors);
+    }
+    /// Projects a triangle (colors already shaded) into the scene, clipped against the near plane:
+    /// a large triangle (the floor) that reaches behind the camera keeps its visible part instead of
+    /// being dropped whole.
+    fn push_clipped(&mut self, v: [[f64; 3]; 3], colors: [Color32; 3]) {
+        const NEAR: f64 = 0.02;
+        let z = v.map(|p| dot(sub(p, self.cam.eye), self.cam.f));
+        if z.iter().all(|z| *z >= NEAR) {
+            if let (Some(pa), Some(pb), Some(pc)) = (self.cam.p(v[0]), self.cam.p(v[1]), self.cam.p(v[2])) {
+                self.tris.push(Tri { p: [pa.0, pb.0, pc.0], w: v, d: [pa.1, pb.1, pc.1], colors, comp: self.comp });
+            }
+            return;
+        }
+        if z.iter().all(|z| *z < NEAR) {
+            return;
+        }
+        // Sutherland-Hodgman against z = NEAR (world point, color)
+        let lerp = |a: Color32, b: Color32, t: f64| {
+            let (a, b) = (a.to_array(), b.to_array());
+            Color32::from_rgba_premultiplied(
+                (a[0] as f64 + (b[0] as f64 - a[0] as f64) * t) as u8,
+                (a[1] as f64 + (b[1] as f64 - a[1] as f64) * t) as u8,
+                (a[2] as f64 + (b[2] as f64 - a[2] as f64) * t) as u8,
+                (a[3] as f64 + (b[3] as f64 - a[3] as f64) * t) as u8,
+            )
+        };
+        let mut poly: Vec<([f64; 3], Color32)> = vec![];
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            let (zi, zj) = (z[i], z[j]);
+            if zi >= NEAR {
+                poly.push((v[i], colors[i]));
+            }
+            if (zi >= NEAR) != (zj >= NEAR) {
+                let t = (NEAR - zi) / (zj - zi);
+                poly.push((add(v[i], scale(sub(v[j], v[i]), t)), lerp(colors[i], colors[j], t)));
+            }
+        }
+        for k in 1..poly.len().saturating_sub(1) {
+            let (a, b, c) = (poly[0], poly[k], poly[k + 1]);
+            if let (Some(pa), Some(pb), Some(pc)) = (self.cam.p(a.0), self.cam.p(b.0), self.cam.p(c.0)) {
+                self.tris.push(Tri { p: [pa.0, pb.0, pc.0], w: [a.0, b.0, c.0], d: [pa.1, pb.1, pc.1], colors: [a.1, b.1, c.1], comp: self.comp });
+            }
+        }
     }
     fn quad_smooth(&mut self, v: [[f64; 3]; 4], n: [[f64; 3]; 4], col: Color32) {
         self.tri_smooth([v[0], v[1], v[2]], [n[0], n[1], n[2]], [col; 3]);
@@ -330,6 +376,39 @@ pub fn anchor_point(a: &Anchor, snap: &Snapshot) -> [f64; 3] {
 }
 
 impl View3D {
+    /// Camera mode menu: fixed, following the whole model, or following one part.
+    pub fn follow_menu(&mut self, ui: &mut egui::Ui, salt: &str, visuals: &[Visual]) {
+        let mut parts: Vec<(u32, String)> = vec![];
+        for v in visuals {
+            let (comp, name) = match v {
+                Visual::Body { comp, name, .. } | Visual::Mesh { comp, name, .. } | Visual::Particles { comp, name, .. } => (*comp, name),
+                _ => continue,
+            };
+            if !name.is_empty() && !parts.iter().any(|p| p.0 == comp) {
+                parts.push((comp, name.clone()));
+            }
+        }
+        let cur = match (self.follow, self.track) {
+            (false, _) => "fixed".to_string(),
+            (true, None) => "whole model".to_string(),
+            (true, Some(c)) => parts.iter().find(|p| p.0 == c).map(|p| p.1.clone()).unwrap_or_else(|| "whole model".into()),
+        };
+        egui::ComboBox::from_id_salt(salt).selected_text(format!("camera: {cur}")).width(170.0).show_ui(ui, |ui| {
+            if ui.selectable_label(!self.follow, "fixed").on_hover_text("the camera stays where it is").clicked() {
+                self.follow = false;
+            }
+            if ui.selectable_label(self.follow && self.track.is_none(), "follow whole model").on_hover_text("keep the camera centered on the model").clicked() {
+                (self.follow, self.track) = (true, None);
+            }
+            ui.separator();
+            for (c, n) in &parts {
+                if ui.selectable_label(self.follow && self.track == Some(*c), format!("follow {n}")).clicked() {
+                    (self.follow, self.track) = (true, Some(*c));
+                }
+            }
+        });
+    }
+
     /// Fits the camera to a bounding box.
     pub fn fit_box(&mut self, lo: [f64; 3], hi: [f64; 3]) {
         self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
@@ -494,11 +573,10 @@ impl View3D {
                             }
                         }
                     }
-                    if self.show_names && !name.is_empty() {
-                        if let Some(p) = cam.p(x) {
+                    if self.show_names && !name.is_empty()
+                        && let Some(p) = cam.p(x) {
                             sc.labels.push((p.0, name.clone(), tc));
                         }
-                    }
                 }
                 Visual::Floor { .. } | Visual::Terrain { .. } if !self.show_ground => {}
                 Visual::Terrain { comp, dynamic, x0, y0, dx, dy, nx, ny, heights, base, deformable } => {
@@ -565,11 +643,10 @@ impl View3D {
                     sc.comp = *comp;
                     let fc = fixed_col(*comp);
                     let base = if hl(*comp) { hl_col } else { fc.unwrap_or(Color32::from_rgb(color[0], color[1], color[2])) };
-                    if !nodes.is_empty() {
-                        if let Some(p) = cam.p(mesh_node(snap, *src, nodes, (nodes.len() / 2) as u32)) {
+                    if !nodes.is_empty()
+                        && let Some(p) = cam.p(mesh_node(snap, *src, nodes, (nodes.len() / 2) as u32)) {
                             anchors.entry(*comp).or_insert(p.0);
                         }
-                    }
                     let id_of = |k: u32| nodes.get(k as usize).copied().unwrap_or(0).max(0) as usize;
                     let disp = |k: u32| -> f32 {
                         let a = mesh_node(snap, *src, nodes, k);
@@ -639,11 +716,10 @@ impl View3D {
                         Field::Scalar if *scalar && fhi > flo => legend = Some(("\u{1}field", flo, fhi)),
                         _ => {}
                     }
-                    if self.show_names && !nodes.is_empty() {
-                        if let Some(p) = cam.p(mesh_node(snap, *src, nodes, (nodes.len() / 2) as u32)) {
+                    if self.show_names && !nodes.is_empty()
+                        && let Some(p) = cam.p(mesh_node(snap, *src, nodes, (nodes.len() / 2) as u32)) {
                             sc.labels.push((p.0, name.clone(), tc));
                         }
-                    }
                 }
                 Visual::Link { a, b, style, comp } => {
                     let pa = anchor_world(a, snap);
@@ -686,17 +762,19 @@ impl View3D {
                         let sz = if hc { 13.0 } else { 9.0 };
                         sc.lines.push((vec![s.0, s.0 + Vec2::new(0.1, 0.0)], Stroke::new(sz, Color32::from_rgb(230, 230, 230)), 0.0, vec![]));
                         sc.lines.push((vec![s.0, s.0 + Vec2::new(0.1, 0.0)], Stroke::new(sz - 4.0, if hc { hl_col } else { Color32::from_rgb(220, 60, 60) }), 0.0, vec![]));
-                        // axis arrow (body rotation applied for body anchors)
-                        let ax = if at.body >= 0 {
-                            snap.bodies.get(at.body as usize).zip(reference.bodies.get(at.body as usize)).map(|(b, b0)| {
-                                let q0 = [b0[3], -b0[4], -b0[5], -b0[6]];
-                                qrot([b[3], b[4], b[5], b[6]], qrot(q0, *axis))
-                            }).unwrap_or(*axis)
-                        } else {
-                            *axis
-                        };
-                        let len = ext * 0.08;
-                        sc.line(&[p, add(p, scale(norm(ax), len))], Stroke::new(if hc { 3.0 } else { 2.0 }, if hc { hl_col } else { Color32::from_rgb(240, 120, 120) }));
+                        if self.show_axes || hc {
+                            // axis arrow (body rotation applied for body anchors)
+                            let ax = if at.body >= 0 {
+                                snap.bodies.get(at.body as usize).zip(reference.bodies.get(at.body as usize)).map(|(b, b0)| {
+                                    let q0 = [b0[3], -b0[4], -b0[5], -b0[6]];
+                                    qrot([b[3], b[4], b[5], b[6]], qrot(q0, *axis))
+                                }).unwrap_or(*axis)
+                            } else {
+                                *axis
+                            };
+                            let len = ext * 0.08;
+                            sc.line(&[p, add(p, scale(norm(ax), len))], Stroke::new(if hc { 3.0 } else { 2.0 }, if hc { hl_col } else { Color32::from_rgb(240, 120, 120) }));
+                        }
                         if self.show_names || hc {
                             sc.labels.push((s.0, name.clone(), if hc { hl_col } else { tc }));
                         }
@@ -720,22 +798,20 @@ impl View3D {
                             sc.tri(b, a, nz, col, true);
                         }
                     }
-                    if self.show_names {
-                        if let Some(q) = snap.particles.get(*cloud).and_then(|v| v.first()) {
-                            if let Some(p) = cam.p([q[0] as f64, q[1] as f64, q[2] as f64]) {
+                    if self.show_names
+                        && let Some(q) = snap.particles.get(*cloud).and_then(|v| v.first())
+                            && let Some(p) = cam.p([q[0] as f64, q[1] as f64, q[2] as f64]) {
                                 sc.labels.push((p.0, name.clone(), tc));
                             }
-                        }
-                    }
                 }
                 Visual::Marker { at, comp, name, kind } => {
                     let p = anchor_world(at, snap);
                     let hc = hl(*comp);
                     if let Some(s) = cam.p(p) {
                         anchors.entry(*comp).or_insert(s.0);
-                        sc.labels.push((s.0 + Vec2::new(-4.0, 14.0), kind.to_string(), if hc { hl_col } else { Color32::from_rgb(120, 200, 255) }));
+                        sc.labels.push((s.0, kind.to_string(), if hc { hl_col } else { Color32::from_rgb(120, 200, 255) }));
                         if hc || self.show_names {
-                            sc.labels.push((s.0 + Vec2::new(4.0, 14.0), name.clone(), if hc { hl_col } else { tc }));
+                            sc.labels.push((s.0, name.clone(), if hc { hl_col } else { tc }));
                         }
                     }
                 }
@@ -771,7 +847,15 @@ impl View3D {
             self.fit(visuals, reference);
         }
         if self.follow {
-            let (lo, hi) = bbox(visuals, snap);
+            let part: Vec<Visual> = match self.track {
+                Some(c) => visuals
+                    .iter()
+                    .filter(|v| matches!(v, Visual::Body { comp, .. } | Visual::Mesh { comp, .. } | Visual::Particles { comp, .. } if *comp == c))
+                    .cloned()
+                    .collect(),
+                None => vec![],
+            };
+            let (lo, hi) = if part.is_empty() { bbox(visuals, snap) } else { bbox(&part, snap) };
             self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
         }
         let mut ev = ViewEvents::default();
@@ -879,9 +963,7 @@ impl View3D {
                 painter.circle_filled(s.0, *r, *c);
             }
         }
-        for (p, l, c) in sc.labels {
-            painter.text(p + Vec2::new(6.0, -6.0), Align2::LEFT_BOTTOM, l, FontId::proportional(12.0), c);
-        }
+        draw_labels(&painter, rect, sc.labels, dark);
         if !o.overlay.is_empty() {
             painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, &o.overlay, FontId::monospace(13.0), tc);
         }
@@ -1166,4 +1248,61 @@ fn zbuffer_image(tris: &[Tri], lines: &[(Vec<Pos2>, Stroke, f64, Vec<f64>)], ori
         }
     });
     egui::ColorImage { size: [w, h], pixels, source_size: Vec2::new(w as f32, h as f32) }
+}
+
+/// Draws part labels without overlap: each label starts next to its anchor and, if that spot is
+/// taken, moves outwards to the nearest free one. A label that ended up away from its anchor gets
+/// a leader line (and a dot on the part) so it can still be traced back.
+fn draw_labels(painter: &egui::Painter, view: Rect, labels: Vec<(Pos2, String, Color32)>, dark: bool) {
+    if labels.is_empty() {
+        return;
+    }
+    let bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 28, 190) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 200) };
+    let pad = 2.0;
+    // lay out the left-most anchors first so the result does not flicker with the visual order
+    let mut items: Vec<_> = labels.into_iter().map(|(p, t, c)| (p, painter.layout_no_wrap(t, FontId::proportional(12.0), c), c)).collect();
+    items.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
+    let bounds = view.shrink(2.0);
+    let mut placed: Vec<Rect> = vec![];
+    let mut out = vec![];
+    for (anchor, galley, col) in items {
+        let size = galley.size() + Vec2::splat(2.0 * pad);
+        // candidate top-left corners: the default spot (up-right of the anchor), then rings of growing radius
+        let try_at = |tl: Pos2| -> Option<Rect> {
+            let r = Rect::from_min_size(tl, size);
+            (bounds.contains_rect(r) && !placed.iter().any(|q| q.intersects(r.expand(1.0)))).then_some(r)
+        };
+        let base = anchor + Vec2::new(6.0, -6.0 - size.y);
+        let mut spot = try_at(base);
+        let mut ring = 1;
+        while spot.is_none() && ring <= 40 {
+            let rad = 10.0 + 12.0 * ring as f32;
+            let n = 8 + 4 * ring;
+            for k in 0..n {
+                let a = -std::f32::consts::FRAC_PI_4 + std::f32::consts::TAU * k as f32 / n as f32;
+                // label center on the ring around the anchor
+                let c = anchor + Vec2::new(a.cos() * (rad + size.x * 0.5), a.sin() * (rad * 0.6 + size.y * 0.5));
+                if let Some(r) = try_at(c - size * 0.5) {
+                    spot = Some(r);
+                    break;
+                }
+            }
+            ring += 1;
+        }
+        // nothing free (crowded view): keep the default spot
+        let r = spot.unwrap_or_else(|| Rect::from_min_size(base, size));
+        placed.push(r);
+        out.push((anchor, r, galley, col));
+    }
+    for (anchor, r, galley, col) in out {
+        // the point of the label rectangle closest to the anchor
+        let near = Pos2::new(anchor.x.clamp(r.left(), r.right()), anchor.y.clamp(r.top(), r.bottom()));
+        if near.distance(anchor) > 8.0 {
+            let lc = col.gamma_multiply(0.75);
+            painter.line_segment([anchor, near], Stroke::new(1.0, lc));
+            painter.circle_filled(anchor, 2.0, lc);
+        }
+        painter.rect_filled(r, 3.0, bg);
+        painter.galley(r.min + Vec2::splat(pad), galley, col);
+    }
 }

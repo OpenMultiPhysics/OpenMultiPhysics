@@ -18,8 +18,8 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-cfg=wbm_accelerate");
     }
-    if arch == "x86_64" && env::var("WBM_NO_MKL").is_err() {
-        if let Ok(root) = env::var("MKLROOT") {
+    if arch == "x86_64" && env::var("WBM_NO_MKL").is_err()
+        && let Ok(root) = env::var("MKLROOT") {
             let root = PathBuf::from(root);
             let dirs = [root.join("lib/intel64"), root.join("lib"), root.join("lib/x64")];
             let lib = if os == "windows" { "mkl_rt.lib" } else { "libmkl_rt.so" };
@@ -31,5 +31,4 @@ fn main() {
                 println!("cargo:warning=MKLROOT is set but mkl_rt was not found: MKL Pardiso disabled for the FE–WB solver");
             }
         }
-    }
 }

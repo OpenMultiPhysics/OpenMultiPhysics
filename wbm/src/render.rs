@@ -30,6 +30,8 @@ impl Colormap {
     }
 
     /// Colour for `t ∈ [0, 1]`.
+    // colormap control points (one of them happens to equal 1/π)
+    #[allow(clippy::approx_constant)]
     pub fn eval(&self, t: f64) -> [u8; 3] {
         let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
         let stops: &[[f64; 3]] = match self {

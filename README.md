@@ -62,7 +62,7 @@ cargo run --release -p omp --bin omp-cli -- run slider_crank
 cargo run --release -p wbm --bin wbm               # standalone WBM acoustics application
 ```
 
-The GUI opens with the **Example library** (121 models: Chrono demo ports, analytical
+The GUI opens with the **Example library** (141 models: Chrono demo ports, the Nami scooter / steering-column study, analytical
 validation cases, frequency-response and vibro-acoustic models, the WBM acoustics examples).
 
 ## Tests

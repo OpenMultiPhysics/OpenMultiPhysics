@@ -62,11 +62,9 @@ pub fn wbm_demo(id: &str) -> Project {
         "Acoustics",
         360.0,
         200.0,
-        &[("mics", Value::Text(mics)), ("mode", ch("WBM example model")), ("example", ch(ex.title)), ("f_min", n(lo)), ("f_max", n(hi)), ("n_freq", i(6)), ("n_trunc", n(d.n_trunc.max(1.0))), ("field_freqs", i(3)), ("field_res", i(36))],
+        &[("mics", Value::Text(mics)), ("mode", ch("WBM example model")), ("example", ch(ex.title)), ("n_trunc", n(d.n_trunc.max(1.0)))],
     );
-    let s = &mut b.p.study;
-    s.kind = crate::model::StudyKind::Static;
-    s.gravity = [0.0; 3];
+    acoustic_sweep(&mut b.p, lo, hi, 6);
     b.p
 }
 
@@ -104,13 +102,23 @@ pub fn wbm_map(id: &str, domain: Vec<(&'static str, Value)>, parts: Vec<AcPart>)
         "Acoustics",
         640.0,
         320.0,
-        &[("mode", ch("Acoustic model built on the map")), ("f_min", n(lo)), ("f_max", n(hi)), ("n_freq", i(6)), ("n_trunc", n(d.n_trunc.max(1.0))), ("field_freqs", i(3)), ("field_res", i(36))],
+        &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(d.n_trunc.max(1.0)))],
     );
     b.con(ac, "model", dom, "boundaries");
-    let s = &mut b.p.study;
-    s.kind = crate::model::StudyKind::Static;
-    s.gravity = [0.0; 3];
+    acoustic_sweep(&mut b.p, lo, hi, 6);
     b.p
+}
+
+/// Study of an acoustic-only model: a frequency-domain study (no structural DOF) whose sweep
+/// is the acoustic analysis frequencies.
+pub fn acoustic_sweep(p: &mut Project, lo: f64, hi: f64, n: usize) {
+    let s = &mut p.study;
+    s.kind = crate::model::StudyKind::Frequency;
+    s.gravity = [0.0; 3];
+    s.f_min = lo;
+    s.f_max = hi;
+    s.n_freq = n;
+    s.freq_log = false;
 }
 
 /// Helpers for map-built acoustic models.

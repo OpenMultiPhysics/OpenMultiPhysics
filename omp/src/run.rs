@@ -149,6 +149,12 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
 
 fn record(b: &mut Built, data: &mut [Vec<f64>]) {
     let mut cache = EvalCache::default();
+    if let Some(c) = &b.circuit {
+        cache.circuit = c.circuit.out.clone();
+    }
+    if let Some(t) = &b.thermal {
+        cache.thermal = t.out.clone();
+    }
     for (i, ch) in b.channels.iter().enumerate() {
         data[i].push(assemble::eval_probe(&mut b.sim, &mut cache, &ch.probe));
     }
@@ -464,6 +470,18 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
             res.n_coords = n;
             lg.say(format!("Chrono system: {} position coords, {} velocity coords, {} constraints", n.0, n.1, n.2));
         }
+        // electrical circuits: AC sweep of the Steady State study (pure circuits need no Chrono analysis)
+        if st.kind == StudyKind::Frequency && b.circuit.is_some() {
+            res.time.push(0.0);
+            record(&mut b, &mut res.data);
+            res.frames.push(snapshot(&mut b, 0.0));
+            if crate::circuit::link::run_ac(&mut b, st, &mut res, &mut |s| lg.say(s))? {
+                return Ok(());
+            }
+            res.time.clear();
+            res.frames.clear();
+            res.data.iter_mut().for_each(|d| d.clear());
+        }
         match st.kind {
             StudyKind::Transient => {
                 let dt = st.dt.max(1e-9);
@@ -486,7 +504,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                         lg.say(format!("cancelled at t = {:.4} s (step {} of {nsteps})", b.sim.time(), k - 1));
                         break;
                     }
-                    b.sim.step(dt)?;
+                    b.step(dt)?;
                     if tick.due(k as f64 / nsteps as f64) {
                         let e = b.sim.energy();
                         lg.say(format!(
@@ -517,7 +535,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 res.frames.push(snapshot(&mut b, 0.0));
                 lg.say(format!("solving the {} static equilibrium …", if st.static_nonlinear { "nonlinear" } else { "linear" }));
                 let t_s = Instant::now();
-                b.sim.do_static(st.static_nonlinear)?;
+                b.do_static(st.static_nonlinear)?;
                 stop()?;
                 lg.say(format!("static solve finished in {:.2} s", t_s.elapsed().as_secs_f64()));
                 res.time.push(1.0);
@@ -585,6 +603,12 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
                 progress(chrono_frac * 0.05);
+                if res.n_coords.1 == 0 {
+                    // acoustic models alone: the analyses run over the study's sweep
+                    lg.say(format!("no structural degrees of freedom: only the additional analyses run, at the {} sweep frequencies", freqs.len()));
+                    harmonic_freqs = freqs;
+                    return Ok(());
+                }
                 let t1 = Instant::now();
                 lg.say(format!(
                     "solving the frequency response at {} frequencies ({}–{} Hz, {} spacing) …",
@@ -718,6 +742,14 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
     if res.error.is_none() {
         let n0 = res.metrics.len();
         crate::vehicle::metrics(project, case, &mut res);
+        if let Some(rt) = &b.circuit {
+            rt.metrics(&mut res.metrics);
+            lg.say(rt.summary());
+        }
+        if let Some(th) = &b.thermal {
+            th.metrics(&mut res.metrics);
+            lg.say(th.summary());
+        }
         for (c, n, v, u) in &res.metrics[n0..] {
             lg.say(format!("metric {c} / {n}: {} {u}", crate::model::fmt_num(*v)));
         }
@@ -731,7 +763,14 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 lg.say(format!("{name}: WBM analysis skipped ({STOPPED})"));
                 continue;
             }
-            lg.say(format!("{name}: starting the acoustic analysis ({} of {})", i + 1, b.analyses.len()));
+            let fs = crate::wbm_link::analysis_freqs(project, case, a.comp);
+            lg.say(format!(
+                "{name}: starting the acoustic analysis ({} of {}) at {} frequencies {}",
+                i + 1,
+                b.analyses.len(),
+                fs.len(),
+                if st.kind == StudyKind::Transient { "(its own range; vibration and excitations Fourier transformed from the transient run)" } else { "(the study's frequency sweep)" }
+            ));
             let t_a = Instant::now();
             let mut atick = Tick::new(5.0);
             let mut prog = |f: f32| {
@@ -744,10 +783,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
             let rad = if let Some(ft) = a.fe.and_then(|fe| flex.get(&fe)) {
                 surface = match &ft.harmonic {
                     Some(v) => crate::wbm_link::FlexSurface { name: ft.name.clone(), verts: ft.x0.clone(), tris: ft.tris.clone(), freqs: harmonic_freqs.clone(), vel: v.clone() },
-                    None => {
-                        let fs = crate::wbm_link::analysis_freqs(project, case, a.comp);
-                        crate::wbm_link::FlexSurface::from_history(&ft.name, ft.x0.clone(), ft.tris.clone(), &ft.time, &ft.pos, &fs)
-                    }
+                    None => crate::wbm_link::FlexSurface::from_history(&ft.name, ft.x0.clone(), ft.tris.clone(), &ft.time, &ft.pos, &fs, &crate::wbm_link::Fourier::of(project, case, a.comp)),
                 };
                 crate::wbm_link::Radiator::Flexible(&surface)
             } else if let Some((id, shape, dims)) = a.body {
@@ -763,7 +799,9 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
             } else {
                 crate::wbm_link::Radiator::None
             };
-            match crate::wbm_link::run(project, case, a.comp, rad, cancel, &mut prog) {
+            // output histories of a transient run: acoustic excitations may be their Fourier transforms
+            let signals = (st.kind == StudyKind::Transient).then(|| crate::wbm_link::TransientSignals { time: &res.time, channels: &res.channels, data: &res.data, t_end: st.t_end });
+            match crate::wbm_link::run(project, case, a.comp, rad, signals.as_ref(), cancel, &mut prog) {
                 Ok((mut s, field)) => {
                     lg.say(format!("{name}: WBM analysis done in {:.2} s ({} spectra{})", t_a.elapsed().as_secs_f64(), s.len(), if field.is_some() { ", pressure fields" } else { "" }));
                     res.spectra.append(&mut s);

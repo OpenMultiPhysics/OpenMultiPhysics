@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, OnceLock};
 
+// std's EULER_GAMMA is not stable yet
+#[allow(clippy::approx_constant)]
 pub const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
 fn miller_start(nmax: usize, x: f64) -> usize {
@@ -51,8 +53,8 @@ pub fn bessel_jy(nmax: usize, x: f64) -> (Vec<f64>, Vec<f64>) {
     let mut s0 = 0.0;
     let mut s1 = 0.0;
     let mut k = 1usize;
-    while 2 * k + 1 <= m {
-        let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+    while 2 * k < m {
+        let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
         s0 += sign * j[2 * k] / k as f64;
         s1 += sign * (2 * k + 1) as f64 * j[2 * k + 1] / (k * (k + 1)) as f64;
         k += 1;
@@ -247,7 +249,7 @@ impl Legendre {
             dfact *= (2 * m - 1) as f64;
             let sign = if m % 2 == 0 { 1.0 } else { -1.0 };
             q[m * w + m] = sign * dfact * sin_t.powi(m as i32 - 1);
-            if m + 1 <= nmax + 1 {
+            if m < nmax + 1 {
                 q[(m + 1) * w + m] = x * (2 * m + 1) as f64 * q[m * w + m];
             }
             for n in m + 2..=nmax + 1 {

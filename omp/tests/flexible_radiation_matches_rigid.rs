@@ -18,7 +18,7 @@ fn model(flexible: bool) -> Project {
     };
     let f = bld.add("force", "Shaker", 50.0, 100.0, &[("dir", v3(0.0, 0.0, 10.0))]);
     bld.con(f, "to", part.0, part.1);
-    let ac = bld.add("wbm_acoustics", "Acoustics", 400.0, 100.0, &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("0 0 1; 0.6 0 0.8".into())), ("h", n(0.04)), ("patches", i(2)), ("field_freqs", i(0))]);
+    let ac = bld.add("wbm_acoustics", "Acoustics", 400.0, 100.0, &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("0 0 1; 0.6 0 0.8".into())), ("h", n(0.04)), ("patches", i(2)), ("store_fields", Value::Bool(false))]);
     bld.con(ac, "body", part.0, part.1);
     let mut p = bld.p;
     p.study.kind = StudyKind::Frequency;

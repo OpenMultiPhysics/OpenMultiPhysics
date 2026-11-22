@@ -539,13 +539,11 @@ impl Mesh {
                 let key = (a.min(b), a.max(b));
                 let id = *mid.entry(key).or_insert_with(|| {
                     let mut p = scale(add(nodes[a as usize], nodes[b as usize]), 0.5);
-                    if boundary[a as usize] && boundary[b as usize] {
-                        if let Some(q) = project(p) {
-                            if dist(p, q) < 0.25 * dist(nodes[a as usize], nodes[b as usize]) {
+                    if boundary[a as usize] && boundary[b as usize]
+                        && let Some(q) = project(p)
+                            && dist(p, q) < 0.25 * dist(nodes[a as usize], nodes[b as usize]) {
                                 p = q;
                             }
-                        }
-                    }
                     nodes.push(p);
                     (nodes.len() - 1) as u32
                 });

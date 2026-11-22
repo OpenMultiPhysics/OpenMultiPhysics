@@ -20,6 +20,7 @@ compile_commands.json
 # Compiled object/binary files
 *.o
 *.obj
+!omp/assets/**/*.obj
 *.lo
 *.slo
 *.a

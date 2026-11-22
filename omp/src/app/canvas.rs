@@ -478,8 +478,8 @@ impl Canvas {
         let hit_note = |p: Pos2| -> Option<usize> { note_rects.iter().position(|r| r.contains(p)) };
 
         // ---------------------------------------------------------------- interaction
-        if resp.drag_started_by(egui::PointerButton::Primary) {
-            if let Some(p) = resp.interact_pointer_pos() {
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = resp.interact_pointer_pos() {
                 if let Some(i) = hit_port(p) {
                     self.drag = Drag::Wire(ports[i].0.clone(), ports[i].1);
                 } else if let Some(id) = hit_corner(p).filter(|_| !self.edit_conn) {
@@ -508,7 +508,6 @@ impl Canvas {
                     self.drag = Drag::Pan;
                 }
             }
-        }
         if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
             self.pan += resp.drag_delta();
         }
@@ -612,47 +611,42 @@ impl Canvas {
                     }
                 }
                 Drag::Resize(id) => {
-                    if let Some(c) = project.comp_mut(id) {
-                        if let Some(z) = c.size.as_mut() {
+                    if let Some(c) = project.comp_mut(id)
+                        && let Some(z) = c.size.as_mut() {
                             z[0] = (z[0] / 4.0).round() * 4.0;
                             z[1] = (z[1] / 4.0).round() * 4.0;
                         }
-                    }
                 }
                 Drag::Ctrl(ci, k) => {
                     // snap, and drop control points that ended up on the straight line
-                    if let Some(c) = project.connections.get_mut(ci) {
-                        if let Some(p) = c.pts.get_mut(k) {
+                    if let Some(c) = project.connections.get_mut(ci)
+                        && let Some(p) = c.pts.get_mut(k) {
                             p[0] = (p[0] / 5.0).round() * 5.0;
                             p[1] = (p[1] / 5.0).round() * 5.0;
                         }
-                    }
                 }
                 _ => {}
             }
             self.drag = Drag::None;
         }
-        if resp.double_clicked() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                if let Some((ci, k)) = hit_ctrl(p) {
+        if resp.double_clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+                && let Some((ci, k)) = hit_ctrl(p) {
                     project.connections[ci].pts.remove(k);
                     changed = true;
                 }
-            }
-        }
         // components dragged from the library
-        if let Some(kind) = resp.dnd_release_payload::<&'static str>() {
-            if let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+        if let Some(kind) = resp.dnd_release_payload::<&'static str>()
+            && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
                 let cp = self.to_canvas(origin, p);
                 let id = project.add(*kind, [(cp.x / 10.0).round() * 10.0, (cp.y / 10.0).round() * 10.0]);
                 self.selected = Some(Selection::Comp(id));
                 self.placing = None;
                 changed = true;
             }
-        }
         let dnd_hover = resp.dnd_hover_payload::<&'static str>().map(|k| *k);
-        if resp.clicked() || resp.secondary_clicked() {
-            if let Some(p) = resp.interact_pointer_pos() {
+        if (resp.clicked() || resp.secondary_clicked())
+            && let Some(p) = resp.interact_pointer_pos() {
                 if let Some(kind) = self.placing.take().filter(|_| resp.clicked()) {
                     let cp = self.to_canvas(origin, p);
                     let id = project.add(kind, [(cp.x / 10.0).round() * 10.0, (cp.y / 10.0).round() * 10.0]);
@@ -685,7 +679,6 @@ impl Canvas {
                     self.pick = None;
                 }
             }
-        }
         if resp.hovered() {
             let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
             let z = if zd != 1.0 { zd } else if ui.input(|i| i.modifiers.command) { (scroll.y * 0.003).exp() } else { 1.0 };
@@ -846,11 +839,10 @@ impl Canvas {
             }
         }
         if let Drag::Wire(from, start) = &self.drag {
-            if let Some(r) = comp_rects.iter().find(|(id, _)| *id == from.comp).map(|x| x.1) {
-                if pointer.map(|p| r.expand(18.0 * self.zoom).contains(p) && hit_port(p).is_none() && hit_comp(p).is_none_or(|c| c == from.comp)).unwrap_or(false) {
+            if let Some(r) = comp_rects.iter().find(|(id, _)| *id == from.comp).map(|x| x.1)
+                && pointer.map(|p| r.expand(18.0 * self.zoom).contains(p) && hit_port(p).is_none() && hit_comp(p).is_none_or(|c| c == from.comp)).unwrap_or(false) {
                     painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(1.5, Color32::from_rgb(120, 200, 255)), StrokeKind::Outside);
                 }
-            }
             if let Some(p) = pointer {
                 let dom = ports.iter().find(|x| x.0 == *from).map(|x| x.2).unwrap_or(Domain::Mech);
                 painter.line_segment([*start, p], Stroke::new(2.0, rgb(dom.color()).gamma_multiply(0.7)));
@@ -861,17 +853,15 @@ impl Canvas {
             Drag::WireComp(c, _) => Some(*c),
             _ => None,
         };
-        if let Drag::WireComp(_, start) = &self.drag {
-            if let Some(p) = pointer {
+        if let Drag::WireComp(_, start) = &self.drag
+            && let Some(p) = pointer {
                 painter.line_segment([*start, p], Stroke::new(2.0, Color32::from_rgb(120, 200, 255)));
             }
-        }
         // target box of a connection being drawn
-        if let (Some(from), Some(p)) = (wiring_from, pointer) {
-            if let Some(r) = hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
+        if let (Some(from), Some(p)) = (wiring_from, pointer)
+            && let Some(r) = hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
                 painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(2.0, Color32::from_rgb(110, 220, 140)), StrokeKind::Outside);
             }
-        }
         // component picked in edit-connections mode
         if let Some(r) = self.pick.and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
             painter.rect_stroke(r.expand(4.0), 9.0, Stroke::new(2.5, Color32::from_rgb(110, 220, 140)), StrokeKind::Outside);
@@ -981,22 +971,20 @@ impl Canvas {
             let sel = self.selected == Some(Selection::Note(i));
             painter.text(s, Align2::LEFT_TOP, &n.text, FontId::proportional((13.0 * self.zoom).clamp(8.0, 20.0)), if sel { Color32::from_rgb(255, 210, 60) } else { text_col.gamma_multiply(0.75) });
         }
-        if let Some(t) = hovered_port {
-            if let Some(p) = pointer {
+        if let Some(t) = hovered_port
+            && let Some(p) = pointer {
                 let galley = painter.layout_no_wrap(t, FontId::proportional(12.0), text_col);
                 let r = Rect::from_min_size(p + Vec2::new(14.0, 10.0), galley.size() + Vec2::splat(8.0));
                 painter.rect_filled(r, 4.0, if dark { Color32::from_rgb(55, 58, 68) } else { Color32::from_rgb(255, 255, 230) });
                 painter.galley(r.min + Vec2::splat(4.0), galley, text_col);
             }
-        }
-        if let Some(k) = dnd_hover {
-            if let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+        if let Some(k) = dnd_hover
+            && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
                 let r = Rect::from_center_size(p, Vec2::new(BOX_W, BOX_H) * self.zoom);
                 painter.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(120, 170, 255, 40));
                 painter.rect_stroke(r, 8.0, Stroke::new(1.5, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
                 painter.text(r.center(), Align2::CENTER_CENTER, library::def(k).map(|d| d.icon).unwrap_or("?"), FontId::proportional(22.0 * self.zoom), Color32::from_rgb(120, 170, 255));
             }
-        }
         // validation messages of the hovered component, on top of everything and kept inside the map
         if let Some((r, t, err)) = issue_tip {
             let galley = painter.layout(t, FontId::proportional(12.0), text_col, 360.0);
@@ -1046,14 +1034,12 @@ impl Canvas {
             painter.rect_stroke(hr, 4.0, Stroke::new(1.0, hc), StrokeKind::Inside);
         }
         painter.galley(hr.min + Vec2::splat(4.0), hg, hc);
-        if self.placing.is_some() {
-            if let Some(p) = pointer {
-                if rect.contains(p) {
+        if self.placing.is_some()
+            && let Some(p) = pointer
+                && rect.contains(p) {
                     painter.rect_stroke(Rect::from_center_size(p, Vec2::new(BOX_W, BOX_H) * self.zoom), 8.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
-            }
-        }
         changed
     }
 
@@ -1067,11 +1053,10 @@ impl Canvas {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         data.hash(&mut h);
         let key = h.finish();
-        if let Some((k, t)) = self.textures.get(&c.id) {
-            if *k == key {
+        if let Some((k, t)) = self.textures.get(&c.id)
+            && *k == key {
                 return t.clone();
             }
-        }
         let tex = omp::model::base64_decode(data).and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
             let img = img.thumbnail(256, 256).to_rgba8();
             let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());

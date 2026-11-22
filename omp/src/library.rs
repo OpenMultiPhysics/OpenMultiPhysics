@@ -55,10 +55,14 @@ pub enum Cat {
     Boundary,
     Analysis,
     Vehicle,
+    /// electrical circuits, power electronics and drives (`el_*`)
+    Electric,
+    /// lumped heat transfer: thermal masses, conduction, convection, radiation (`th_*`)
+    Thermal,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 6] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle];
+    pub const ALL: [Cat; 8] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Thermal];
     pub fn name(self) -> &'static str {
         match self {
             Cat::Rigid => "Rigid bodies",
@@ -67,6 +71,8 @@ impl Cat {
             Cat::Boundary => "Boundary conditions",
             Cat::Analysis => "Additional analysis",
             Cat::Vehicle => "Vehicle (Chrono::Vehicle)",
+            Cat::Electric => "Electrical circuits, power electronics, drives",
+            Cat::Thermal => "Heat transfer (lumped thermal network)",
         }
     }
 }
@@ -82,6 +88,12 @@ pub enum Domain {
     Vehicle,
     /// acoustic (WBM) model built on the map
     Acoustic,
+    /// electrical pin (circuit node)
+    Electric,
+    /// control signal bundle between a controller, a converter and a machine
+    Signal,
+    /// heat port of the lumped thermal network (also wires to painted surfaces of thermal FE parts)
+    Heat,
 }
 
 impl Domain {
@@ -91,6 +103,9 @@ impl Domain {
             Domain::Shaft => "1D shaft",
             Domain::Vehicle => "vehicle system",
             Domain::Acoustic => "acoustic model (WBM)",
+            Domain::Electric => "electrical pin",
+            Domain::Signal => "control signal",
+            Domain::Heat => "heat",
         }
     }
     pub fn color(self) -> [u8; 3] {
@@ -99,6 +114,9 @@ impl Domain {
             Domain::Shaft => [255, 170, 60],
             Domain::Vehicle => [110, 210, 150],
             Domain::Acoustic => [200, 130, 255],
+            Domain::Electric => [240, 90, 90],
+            Domain::Signal => [150, 150, 160],
+            Domain::Heat => [255, 120, 40],
         }
     }
 }
@@ -172,14 +190,17 @@ impl ParamDef {
 
     /// Whether this attribute applies, given the component's other attributes and the study
     /// (conditions on the pseudo attribute "@study", e.g. harmonic amplitudes in a frequency-domain
-    /// study instead of time histories).
+    /// study instead of time histories). An attribute that does not apply itself counts with its
+    /// default value in the conditions of the attributes depending on it.
     pub fn visible_in(&self, comp: &Component, study: Option<crate::model::StudyKind>) -> bool {
         let test = |c: &Option<(&'static str, &'static [&'static str])>| -> bool {
             match c {
                 None => true,
                 Some(("@study", vals)) => study.is_none_or(|s| vals.contains(&s.key())),
                 Some((k, vals)) => {
-                    let v = comp.params.get(*k).cloned().or_else(|| def(&comp.kind).and_then(|d| d.param(k)).map(|p| p.default.clone()));
+                    let pd = def(&comp.kind).and_then(|d| d.param(k)).filter(|p| p.key != self.key);
+                    let applies = pd.is_none_or(|p| p.visible_in(comp, study));
+                    let v = if applies { comp.params.get(*k).cloned().or_else(|| pd.map(|p| p.default.clone())) } else { pd.map(|p| p.default.clone()) };
                     let s = match v {
                         Some(Value::Choice(s)) | Some(Value::Text(s)) => s,
                         Some(Value::Bool(b)) => b.to_string(),
@@ -705,8 +726,14 @@ fn fe_parts() -> Vec<CompDef> {
         num("yield_n", "Yield force (axial, shear)", "Plasticity", "N", 1e5).when("plastic", &["true"]).when("element", &["IGA beam (Cosserat rod)"]),
         num("yield_m", "Yield moment (bending, torsion)", "Plasticity", "N·m", 1e3).when("plastic", &["true"]).when("element", &["IGA beam (Cosserat rod)"]),
         num("hardening", "Hardening ratio", "Plasticity", "-", 0.0).when("plastic", &["true"]).when("element", &["IGA beam (Cosserat rod)"]).help("post-yield stiffness as a fraction of the elastic stiffness"),
+        num("stress_c", "Outer fibre distance c", "Stress recovery", "m", 0.0)
+            .when("element", &["IGA beam (Cosserat rod)"])
+            .help("Section data of the Beam Stress Monitor: σ = |N/A ± M_z·c/I| from the cut force N and the moment M_z about the section z axis. 0 takes the circular section's own value (c = diameter / 2)."),
+        num("stress_area", "Area A for the axial stress", "Stress recovery", "m²", 0.0).when("element", &["IGA beam (Cosserat rod)"]).help("0: area of the circular section."),
+        num("stress_inertia", "Second moment of area I", "Stress recovery", "m⁴", 0.0).when("element", &["IGA beam (Cosserat rod)"]).help("0: second moment of area of the circular section."),
         num("damping", "Damping coefficient", "Material", "-", 0.05).when("element", &["ANCF beam 3243", "ANCF beam 3333"]),
         boolean("gravity", "Self weight (automatic gravity)", "Material", true),
+        vec3("vel", "Initial velocity", "Initial conditions", "m/s", [0.0; 3]).help("Velocity of every node at t = 0 (a flexible part moving with the rigid bodies it is attached to)."),
     ]);
     p.extend(contact_params());
     p.extend(reduction_params());
@@ -1187,13 +1214,16 @@ fn build_library() -> Vec<CompDef> {
                 vec3("semi", "Semi-axes", "Shape", "m", [0.2, 0.1, 0.1]).when("shape", &["Ellipsoid"]),
                 file("file", "Geometry file", "Shape", "geometry", &["obj", "stl", "step", "stp", "iges", "igs", "brep", "csv", "txt", "dat"]).when("shape", &["Convex hull (points file)", "Mesh (OBJ)"]),
                 num("file_scale", "File scale", "Shape", "-", 1.0).when("shape", &["Convex hull (points file)", "Mesh (OBJ)"]),
-                choice("mass_mode", "Mass properties", "Mass", &["From density", "Given mass (scaled inertia)", "Given mass and inertia"], "From density"),
+                file("vis_file", "Visual mesh (optional)", "Shape", "visual geometry", &["obj", "stl"]).when("shape", &["Box", "Sphere", "Cylinder", "Ellipsoid"]),
+                choice("mass_mode", "Mass properties", "Mass", &["From density", "Given mass (scaled inertia)", "Given mass and inertia", "Given mass, COM and inertia"], "From density"),
                 num("density", "Density", "Mass", "kg/m³", 1000.0).when("mass_mode", &["From density"]),
-                num("mass", "Mass", "Mass", "kg", 1.0).when("mass_mode", &["Given mass (scaled inertia)", "Given mass and inertia"]),
-                vec3("inertia", "Inertia Ixx, Iyy, Izz (about COM)", "Mass", "kg·m²", [0.01, 0.01, 0.01]).when("mass_mode", &["Given mass and inertia"]),
-                vec3("inertia_xy", "Products Ixy, Ixz, Iyz", "Mass", "kg·m²", [0.0; 3]).when("mass_mode", &["Given mass and inertia"]),
+                num("mass", "Mass", "Mass", "kg", 1.0).when("mass_mode", &["Given mass (scaled inertia)", "Given mass and inertia", "Given mass, COM and inertia"]),
+                vec3("com", "Center of mass (reference frame)", "Mass", "m", [0.0; 3]).when("mass_mode", &["Given mass, COM and inertia"]).when("shape", &["Mesh (OBJ)"]),
+                vec3("inertia", "Inertia Ixx, Iyy, Izz (about COM)", "Mass", "kg·m²", [0.01, 0.01, 0.01]).when("mass_mode", &["Given mass and inertia", "Given mass, COM and inertia"]),
+                vec3("inertia_xy", "Products Ixy, Ixz, Iyz", "Mass", "kg·m²", [0.0; 3]).when("mass_mode", &["Given mass and inertia", "Given mass, COM and inertia"]),
                 vec3("pos", "Position", "Placement", "m", [0.0; 3]),
                 vec3("rot", "Orientation (Euler XYZ)", "Placement", "deg", [0.0; 3]),
+                boolean("fixed", "Fixed in space", "Placement", false).help("An immovable body (ChBody::SetFixed): terrain, obstacles and walls for contact-enabled bodies. No joint or ground connection is needed."),
                 vec3("vel", "Initial velocity", "Initial conditions", "m/s", [0.0; 3]),
                 vec3("angvel", "Initial angular velocity", "Initial conditions", "rad/s", [0.0; 3]),
                 boolean("collide", "Contact (SMC)", "Contact", false).help("Enables collision with other contact-enabled bodies and parts"),
@@ -1474,7 +1504,7 @@ fn build_library() -> Vec<CompDef> {
             params: {
                 let mut p = location_params(true, [0.0, 0.0, 1.0]);
                 p.insert(0, choice("mode", "Control", "Main", &["Angle", "Speed", "Torque"], "Speed"));
-                p.push(func("fn", "Set-point", "Main", fx, "rad | rad/s | N·m", FnSpec::Const { v: 3.14159 }));
+                p.push(func("fn", "Set-point", "Main", fx, "rad | rad/s | N·m", FnSpec::Const { v: std::f64::consts::PI }));
                 p.push(choice("guide", "Guide constraint", "Main", &["Revolute", "Cylindrical", "Free"], "Revolute"));
                 p
             },
@@ -1685,10 +1715,24 @@ fn build_library() -> Vec<CompDef> {
             ports: vec![],
             params: vec![],
         },
+        CompDef {
+            kind: "beam_stress",
+            name: "Beam Stress Monitor",
+            dim: Dim::D1,
+            cat: Cat::Analysis,
+            also: &[Dim::D3],
+            icon: "σ",
+            chrono: "ChElementBeamIGA::GetStressN / GetStressM",
+            description: "Peak axial-plus-bending stress |N/A ± M_z·c/I| over all elements of all IGA beam parts (FE Line Part, IGA beam): N and M_z are the cut force and the moment about the section z axis at the first Gauss point of each element, A, c and I the part's stress-recovery section data. Needs no connections.",
+            ports: vec![],
+            params: vec![num("t_skip", "Ignore until", "Main", "s", 0.0).help("Initial transient (settling) during which the stress is reported as zero.")],
+        },
     ];
     v.extend(fe_parts());
     v.extend(more_chrono());
     v.extend(crate::wbm_link::defs());
+    v.extend(crate::circuit::defs());
+    v.extend(crate::thermal_net::defs());
     v.extend(crate::vehicle::defs());
     v
 }
@@ -1723,7 +1767,74 @@ pub fn ports_of(c: &Component) -> Vec<PortDef> {
     v
 }
 
+/// Physics type of a component (library filter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Physics {
+    Acoustics,
+    Electric,
+    Mechanics,
+    Thermal,
+}
+
+impl Physics {
+    /// Alphabetical.
+    pub const ALL: [Physics; 4] = [Physics::Acoustics, Physics::Electric, Physics::Mechanics, Physics::Thermal];
+    pub fn name(self) -> &'static str {
+        match self {
+            Physics::Acoustics => "Acoustics",
+            Physics::Electric => "Electric",
+            Physics::Mechanics => "Mechanics",
+            Physics::Thermal => "Thermal",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            Physics::Acoustics => "♫",
+            Physics::Electric => "⚡",
+            Physics::Mechanics => "⚙",
+            Physics::Thermal => "🌡",
+        }
+    }
+}
+
+/// Thermal boundary conditions and loads.
+const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_bc", "radiation_bc", "heat_source"];
+
 impl CompDef {
+    /// Physics types the component belongs to: acoustic components (`ac_*`, the WBM analysis),
+    /// electrical ones (`el_*` circuits, drives and power electronics, electrostatic potentials;
+    /// motors and other electro-mechanical converters with a shaft or mechanical port count as
+    /// mechanics too), thermal loads and conditions, and mechanics for the rest. FE solid parts
+    /// carry all three of mechanics, thermal and electric (their physics attribute).
+    pub fn physics(&self) -> Vec<Physics> {
+        let k = self.kind;
+        if crate::wbm_link::is_wbm(k) || crate::wbm_link::is_acoustic(k) {
+            return vec![Physics::Acoustics];
+        }
+        if THERMAL_KINDS.contains(&k) || crate::thermal_net::is_thermal(k) {
+            return vec![Physics::Thermal];
+        }
+        if k == "voltage_bc" {
+            return vec![Physics::Electric];
+        }
+        if k == "fe_solid" {
+            return vec![Physics::Electric, Physics::Mechanics, Physics::Thermal];
+        }
+        if k.starts_with("el_") {
+            let mech = self.ports.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Vehicle));
+            let heat = self.ports.iter().any(|p| p.domain == Domain::Heat);
+            let mut v = vec![Physics::Electric];
+            if mech {
+                v.push(Physics::Mechanics);
+            }
+            if heat {
+                v.push(Physics::Thermal);
+            }
+            return v;
+        }
+        vec![Physics::Mechanics]
+    }
+
     pub fn port(&self, name: &str) -> Option<&PortDef> {
         self.ports.iter().find(|p| p.name == name)
     }

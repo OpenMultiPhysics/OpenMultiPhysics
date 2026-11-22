@@ -303,11 +303,10 @@ impl SurfaceMesh {
                         }
                         tri.clear();
                     }
-                    Some("endsolid") => {
-                        if !shell.is_empty() {
+                    Some("endsolid")
+                        if !shell.is_empty() => {
                             m.shells.push(std::mem::take(&mut shell));
                         }
-                    }
                     _ => {}
                 }
             }
@@ -363,7 +362,7 @@ impl SurfaceMesh {
 
     fn shell_contains(&self, shell: &[usize], p: V3) -> bool {
         // ray parity test along a fixed, "generic" direction
-        let d = V3::new(0.5773502691896257, 0.5773502691896258, 0.5773502691896259) + V3::new(1.3e-4, -2.1e-4, 0.7e-4);
+        let d = V3::new(0.5773502691896257, 0.5773502691896258, 0.577_350_269_189_626) + V3::new(1.3e-4, -2.1e-4, 0.7e-4);
         let mut cnt = 0;
         for &t in shell {
             let [a, b, c] = self.tris[t];

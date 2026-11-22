@@ -157,11 +157,10 @@ impl ResultsView {
                     self.selected.insert((ch.comp.clone(), ch.name.clone()));
                 }
             }
-            if self.selected.is_empty() {
-                if let Some(ch) = r.channels.first() {
+            if self.selected.is_empty()
+                && let Some(ch) = r.channels.first() {
                     self.selected.insert((ch.comp.clone(), ch.name.clone()));
                 }
-            }
         }
         // follow the model when it travels far (vehicles)
         if let (Some(a), Some(b)) = (r.frames.first(), r.frames.last()) {
@@ -169,6 +168,7 @@ impl ResultsView {
             let (l1, h1) = super::view3d::bbox(&r.visuals, b);
             let d = (0..3).map(|k| ((l1[k] + h1[k]) - (l0[k] + h0[k])).powi(2) * 0.25).sum::<f64>().sqrt();
             self.view.follow = d > 2.0 * r.size;
+            self.view.track = None;
         }
         let avail: Vec<Field> = r_fields(r).into_iter().map(|x| x.0).collect();
         self.view.field = [Field::Scalar, Field::Temperature, Field::Displacement].into_iter().find(|f| avail.contains(f)).unwrap_or(Field::None);
@@ -316,11 +316,10 @@ impl ResultsView {
         let r0 = &results[0];
         let mut units: Vec<String> = vec![];
         for (c, n) in &self.selected {
-            if let Some(ch) = r0.channels.iter().find(|ch| &ch.comp == c && &ch.name == n) {
-                if !units.contains(&ch.unit) {
+            if let Some(ch) = r0.channels.iter().find(|ch| &ch.comp == c && &ch.name == n)
+                && !units.contains(&ch.unit) {
                     units.push(ch.unit.clone());
                 }
-            }
         }
         let h = ((ui.available_height() - 8.0 * units.len() as f32) / units.len().max(1) as f32).max(140.0);
         let ncases = results.iter().enumerate().filter(|(i, _)| self.case_on[*i]).count();
@@ -366,11 +365,10 @@ impl ResultsView {
                                 si += 1;
                             }
                         }
-                        if let Some(t) = cursor {
-                            if self.tab == RTab::Plots && self.frame > 0 && !self.fft {
+                        if let Some(t) = cursor
+                            && self.tab == RTab::Plots && self.frame > 0 && !self.fft {
                                 pu.vline(VLine::new("cursor", t).color(Color32::from_white_alpha(70)));
                             }
-                        }
                     });
                 ui.add_space(8.0);
             }
@@ -412,12 +410,14 @@ impl ResultsView {
             });
             ui.checkbox(&mut self.view.show_names, "labels");
             ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("show floors and vehicle terrains (deformable soil included)");
-            ui.checkbox(&mut self.view.follow, "follow").on_hover_text("keep the camera centered on the model");
+            ui.checkbox(&mut self.view.show_axes, "joint axes").on_hover_text("show each joint's axis direction");
             if let Some(r) = results.get(self.anim_case.min(results.len() - 1)) {
-                if !r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty()) {
+                self.view.follow_menu(ui, "anim_follow", &r.visuals);
+            }
+            if let Some(r) = results.get(self.anim_case.min(results.len() - 1))
+                && (!r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty())) {
                     self.force_menu(ui, r);
                 }
-            }
             if ui.button("Fit").clicked() {
                 self.view.fitted = false;
             }

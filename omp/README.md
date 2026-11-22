@@ -73,7 +73,7 @@ bridge builds normally and the model check explains that CAD files need OpenCASC
 `.github/workflows/build.yml` builds Chrono, the bridge and both executables for Linux (x86_64),
 Windows (x86_64) and macOS (arm64, x86_64) on every push and uploads one archive per platform
 as a workflow artifact; pushing a tag `v*` also publishes them as a GitHub Release. Each archive is
-self-contained: `omp` / `omp-cli`, `lib/` (Chrono, the bridge, OpenCASCADE and the other shared
+self-contained: `omp` / `omp-cli` / `omp-mcp`, `lib/` (Chrono, the bridge, OpenCASCADE and the other shared
 libraries; next to the executables on Windows) and `data/` (Chrono vehicle data). `scripts/package.sh`
 assembles the package locally after `scripts/build_chrono.sh` and `cargo build --release -p omp --bins`.
 The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it).
@@ -85,9 +85,9 @@ The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it)
 | **3D views** | Models, previews, thumbnails and results are rendered by a z-buffered software rasterizer (exact occlusion, smooth shading), with labels, arrows and legends drawn on top. Floors and vehicle terrains are drawn (SCM soil with its ruts, sampled every frame around the vehicle); the "ground" checkbox hides them. |
 | **Model Map** | Component library (left; dimension → category tree, plus a separate **Vehicle** group), canvas and attribute editor (right). **Drag a library item onto the map** (or click it, then click the map). **Connecting:** drag from a port (generous pick radius) or from the border of a box and release anywhere on another box — the line attaches where you drew it, on any side of either box; drop on a port to choose that port. In **🔗 Edit connections** mode, click a component and then another one (or drag between them): the line attaches to the facing sides of the two boxes (shortest line, kept facing when the boxes move). The ports are chosen automatically when the pair is clear (e.g. the next free end of a joint), otherwise a popup asks for them. Click a line to edit it in the attribute panel: the port on each component (only compatible ports are offered), the sides it attaches to, bend points. **Tidy lines** attaches every line to facing sides. Drag a port onto a side of its own box to move it; drag a box's bottom-right corner to resize it; right-click → Set image… to show your own PNG / JPEG in the box. Drag a line to add a bend point, double-click a bend point to remove it. Right-click for duplicate / delete / straighten / reset ports / notes. **⌘/Ctrl+Z** undo, **⌘/Ctrl+Shift+Z** or **⌘/Ctrl+Y** redo. The **🧊 3D preview** button opens the assembled model in 3D. |
 | **Model check** | Validation rules run while you edit: issues are badges on the map and listed in the bottom panel; a connection that would create an error is refused with the reason. Runs are blocked while errors remain. |
-| **Example Library** | 121 examples with 3D thumbnails (model-map sketches for 0D models): ports of Project Chrono demos and the 34 original WBM acoustics examples, searchable and grouped by topic. |
+| **Example Library** | 141 examples with 3D thumbnails (model-map sketches for 0D models): ports of Project Chrono demos, the *Nami scooter* application (port of `keonjoe/Nami-Simulator`: scooter over a bump, load and stress of the steering column; case parameters `rider_kg`, `speed_kph`, `bump_type`, `bump_h`, `bump_len`) and the 34 original WBM acoustics examples, searchable and grouped by topic. |
 | **Help** | Every attribute and Run Setup field has an ⓘ info icon (meaning, formula, Chrono class / method). **📖 Component documentation** in the attribute editor opens the reference page of the component; Help → Documentation opens the manual with the full component reference. |
-| **Case Setup** | Parametric cases. Click `[ ]` next to any numeric attribute to turn it into a case parameter `[name]`; each column is a case. Active cases run in parallel. |
+| **Case Setup** | Parametric cases. Click `[ ]` next to any numeric attribute to turn it into a case parameter `[name]`; each column is a case. Active cases run in parallel. A parameter field also accepts an expression of the parameters (`-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)`: `+ - * / ^`, `pi`, `sqrt abs sin cos tan atan atan2 exp ln min max pow eq lt gt if`), and a vector attribute three of them separated by `;`. |
 | **Run Setup** | Three sections. **Study settings**: study type (transient / static / modal / steady state (frequency domain)) with its time range and step, number of modes, damped modes, frequency sweep (range, number of points, linear or logarithmic, structural loss factor), static pre-load. **Integrator & solver settings**: Chrono integrator (Euler implicit linearized, Euler implicit, HHT, Newmark), solver (SparseQR, SparseLU, Pardiso MKL / Apple Accelerate, MUMPS, ADMM, Barzilai-Borwein, APGD, PSOR), Chrono::Multicore (Auto / On / Off, with the system the model will run on) and OpenMP threads. **Global physics settings**: gravity, contact method and SMC contact model, collision envelope and margin. |
 | **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in a dropdown that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); summary with metrics; log; CSV export. |
 | **Files** | Models are JSON (`.omp.json`); **File → Save with results** writes the model and its results to one compressed `.ompr` file, which File → Open restores (model and results). Unsaved changes are confirmed before New / Open / example / quit. |
@@ -97,6 +97,10 @@ The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it)
 Each dimension (0D, 1D, 2D, 3D) is split into **Rigid bodies**, **Flexible bodies**,
 **Connections**, **Boundary conditions**, **Additional analysis** and **Vehicle systems**.
 Components that apply to several dimensions (supports, loads, joints) are listed in each.
+The **physics filter** above the tree (All · Acoustics · Electric · Mechanics · Thermal, several
+can be combined) narrows the tree to the components of those physics types; FE Solid Parts count
+for mechanics, thermal and electric (their physics attribute), electro-mechanical machines for
+electric and mechanics.
 
 ### Boundary conditions come from components
 
@@ -150,8 +154,14 @@ analysis per thread).
 * **Results.** For every displacement, velocity and angle output: amplitude and phase spectra, and
   acceleration amplitude (ω²|x|) for displacements (Spectra tab). **Operating deflection shapes**
   at the response peaks appear in the Modes tab.
-* **Acoustics.** An Acoustics (WBM) analysis in radiation mode uses the complex surface velocities
-  of the connected rigid body or FE Solid Part at the study's frequencies (no Fourier transform).
+* **Acoustics.** An Acoustics (WBM) analysis runs at exactly the study's sweep frequencies (its own
+  frequency attributes apply only in a transient study and are hidden here) and stores its
+  pressure fields at every one of them. In radiation mode it uses the complex surface velocities
+  of the connected rigid body or FE Solid Part (no Fourier transform). Every frequency of a
+  radiation analysis solves a hybrid FE–WB model (a sparse factorization of the fluid mesh around
+  the part, seconds each for a large part): with many sweep frequencies the acoustic analysis
+  dominates the run time — the log reports how many frequencies it runs. An acoustic-only model
+  (no structural parts) runs as a frequency-domain study whose sweep is the acoustic frequencies.
 * Examples: *Harmonic response of a clamped plate*, *Tuned vibration absorber*, *Engine block
   radiation*, *Ribbed gearbox housing*.
 
@@ -233,6 +243,97 @@ shafts), `ChParticleCloud`, `ChLoadBodyInertia`, `ChLoadHydrodynamics` (added ma
 mate bushings are components. `ChFeeder` is not offered: it only works with NSC contact, while
 OpenMultiPhysics uses SMC (use a Conveyor).
 
+## Electrical circuits, power electronics and drives
+
+Components of kind `el_*` (library folder *Electrical circuits, power electronics, drives*) are
+simulated by a pure-Rust circuit engine (`omp/src/circuit/`), co-simulated with Chrono:
+
+* **Engine** (`engine.rs`): modified nodal analysis (node voltages plus branch currents of voltage
+  sources, inductor windings, controlled sources, transformers and meters), trapezoidal or backward
+  Euler integration with companion models (the step after a switching event or a source
+  discontinuity uses backward Euler), ideal / piecewise-linear switches and diodes whose on / off
+  states are iterated until consistent with the solution (PESLite style), Newton iteration with
+  junction limiting for Shockley diodes, DC operating point and AC small-signal sweep. The LU
+  factors are reused while the matrix does not change.
+* **Elements**: resistor, capacitor, inductor, coupled inductors, transformer (leakage / magnetizing)
+  and ideal transformer, DC / sine / pulse / PWM / `FnSpec` voltage and current sources, the four
+  controlled sources, diode, ideal switch, MOSFET and IGBT, half bridge, H-bridge and three-phase
+  inverter, DC motor, PMSM, induction motor, FOC / V/Hz / DC-drive controllers, voltmeter,
+  ammeter, impedance probe, circuit setup. Wiring: pins (red) → circuit nodes, the node of an
+  Electrical Ground is 0 V; signal ports (grey) join controllers, converters and machines.
+* **Semiconductors** (`devices.rs`, after transistordatabase): `R_ds,on(Tj)` or `V_ce0(Tj) + r_ce·i`,
+  body / free-wheeling diode `V_f + r_d·i`, switching energies `E_on`, `E_off`, `E_rr` scaled with
+  current, blocking voltage and temperature, a Foster junction-to-case impedance plus a heat-sink
+  stage (junction temperature with feedback), conduction curves linearized by least squares, and
+  generic built-in presets (order-of-magnitude values, not manufacturer data). Channels: `V_ds`,
+  current, `Tj`, conduction loss, average switching / total loss, energies; converters add totals.
+* **Drives** (`machines.rs`, `control.rs`, after motulator): PMSM (dq flux states, saliency),
+  induction machine (inverse-Γ), PM DC machine; they enter the circuit as a Norton equivalent per
+  step (trapezoidal discretization of the linear state equations with the rotor speed held over
+  the step). Carrier PWM with dead time, SPWM / SVPWM / DPWM, averaged or switching converters,
+  FOC (speed PI, MTPA, current PI with decoupling, voltage limit, field weakening), open-loop V/Hz
+  with ramp and boost, cascaded speed / current PI for a DC motor.
+* **Studies**: *Transient* — the circuit advances in sub-steps inside every Chrono step; *Static* —
+  DC operating point; *Steady State* — AC sweep (amplitude, phase and dB spectra of voltages and
+  currents, impedance probes) of the sources' AC magnitude / phase. A model without Chrono parts is
+  a pure circuit simulation.
+* **Coupling**: a motor's shaft port wired to a Chrono shaft creates an externally driven
+  `ChShaftsAppliedTorque` (bridge function `omp_shaft_torque_set`); the mean motor torque of the
+  circuit sub-steps is applied each step and the shaft speed (with its acceleration for
+  prediction) is read back — one Chrono step of lag.
+* **Calculators** (`calc.rs`): Ohm's law, dividers, series / parallel, RC / RL / RLC time constants,
+  resonance and the analytic RLC step response, reactance / impedance, first-order and Butterworth
+  filters, power factor correction, LED resistor, buck / boost sizing, dB.
+* **Examples** (topics *Electrical circuits* / *Electrical drives*): RC step (analytic τ = RC),
+  RLC step (ζ = 0.5, 16.3 % overshoot), RLC AC sweep with impedance probe, buck (24 → 12 V,
+  100 kHz, MOSFET + Schottky losses), boost (12 → 24 V), three-phase inverter with R-L load,
+  bridge rectifier, induction motor V/Hz start-up (1459 rpm), PMSM FOC driving a Chrono flywheel
+  (1500 rpm), DC motor lifting a Chrono arm, plus these drive-control and circuit studies:
+  * *PMSM speed control: load step and reversal*: FOC speed loop rejecting an 8 N·m active
+    (hoist-like) load from a Chrono Torque Source, then reversing with regenerative braking.
+  * *PMSM torque control accelerating a flywheel*: FOC torque mode, α = T/J (29 rad/s after 0.29 s).
+  * *PMSM servo swinging a robot arm*: trapezoidal speed profile through a 10:1 Chrono gear
+    against gravity; the q-axis current follows the arm angle.
+  * *PMSM drive with a switching IGBT inverter*: 10 kHz SVPWM, 1 µs dead time, PWM current
+    ripple, conduction / switching losses and junction temperatures per device.
+  * *DC drive reversing with regenerative braking*: ±3000 rpm, supply current and energy
+    flowing back to the source while braking.
+  * *DC generator braking a flywheel*: ω = ω₀·e^(−t/τ), τ = J·(R_a + R_L)/k², 80 % of the kinetic
+    energy into the load resistor.
+  * *Induction motor V/Hz with a Chrono brake load*: open-loop scalar control, 2.7 % slip at 10 N·m.
+  * *Sallen–Key active low-pass: AC sweep* (op amp as a VCVS; f0 = 1073 Hz, Q = 0.74) and
+    *Wheatstone bridge and diode: DC operating point* (Static study, Newton for the diode).
+* Limitations: PWM edges are quantized to the circuit step (resolved with `Steps per switching
+  period` in Circuit Setup); AC analysis does not include the three-phase machines; the DC
+  operating point of switched converters uses the average gate drive and is meaningful for
+  non-switching circuits only; machine / controller models are linear (no saturation).
+
+## Heat transfer (lumped thermal network)
+
+Components of kind `th_*` (library folder *Heat transfer*, `omp/src/thermal_net.rs`) model heat
+dissipation without finite elements, and couple circuits to thermal FE parts.
+
+* **Components**: Thermal Mass (C, or m·c_p), Fixed Temperature T(t), Heat Flow Source P(t),
+  Conduction (R, G or k·A/L between ports a and b), Convection (h·A to the node on *fluid*, or to
+  T_f(t) when that port is open), Radiation (ε·F·σ·A·(T⁴ − T_env⁴) to the node on *env*, or to
+  T_env(t)). Heat ports (orange) wired together form a node; temperatures are in kelvin.
+* **Electrical loads**: resistors, inductors, diodes, MOSFETs, IGBTs and motors have a heat port.
+  Wired, their losses flow into the node and their temperature (for power devices the case
+  temperature, the junction adds the junction → case Foster stages) comes back from it.
+* **FE coupling**: a heat port wired to a painted surface (connection area) of a multiphysics
+  thermal / thermo-elastic FE Solid Part turns that surface into a node (area-weighted mean
+  temperature). Conduction and convection to it become `ChLoaderHeatConvection` face loads
+  (h = G/A, fluid temperature = the other end), radiation `ChLoaderHeatRadiation`, sources and
+  circuit losses a `ChLoaderHeatFlux` of P/A, a Fixed Temperature fixes the surface nodes. Two
+  FE parts couple through a Conduction between their painted surfaces.
+* **Time stepping**: staggered, one exchange per Run Setup step (FE loads use the network
+  temperatures at the start of the step; the network then takes a backward-Euler step with the
+  new FE surface temperatures and the circuit losses; radiation by Newton iterations). The Static
+  study gives the steady state of a network without FE coupling.
+* **Examples** (topic *Heat transfer*): power resistor on a lumped heat sink (≈ 49 °C sink,
+  86 W convection + 19 W radiation), and a resistor heating an FE aluminium plate through a
+  thermal pad, cooled by convection and radiation from its painted top face.
+
 ## Additional analyses and outputs
 
 * **Acoustic models on the map**: Acoustic Fluid Domain (2D / 3D, unbounded or cavity),
@@ -248,13 +349,23 @@ OpenMultiPhysics uses SMC (use a Conveyor).
   hybrid FE–WB method, where each voxel face of the surface takes the patch velocity projected
   on its own normal. Or any WBM example / model file swept over frequency. Frequencies are solved
   in parallel; the acoustic mesh is built once per sweep.
+  **Frequencies:** in a transient study the component sets its own range (lowest / highest
+  frequency, number, spacing) and the **Fourier window** of the transient signals (*Fourier
+  transform from* t₀ to skip start-up, rectangular or Hann window, mean removed); in every other
+  study it uses the Run Setup frequency sweep.
+  **Excitations from the transient run:** the normal velocity of vibrating obstacles / walls, the
+  strength of point sources and the amplitude of an incident plane wave take *Amplitude from*:
+  a constant, the Fourier transform of a **time history**, or the Fourier transform of a **study
+  output channel** (`Component | channel`, e.g. a body velocity or a load). Each analysis frequency
+  then gets the complex amplitude (magnitude and phase) of the signal at that frequency.
 * **Microphones**: one point, a typed list of points, a line array or a circular arc array per
   Microphone component (one SPL spectrum per point).
   Results: SPL at microphones, radiated power and sound power level, and complex pressure fields
-  on cut planes and boundary surfaces at selected frequencies. The **Fields** tab (after the WBM
+  on cut planes (80 × 80 points per plane by default) and boundary surfaces at every analysis
+  frequency (*Store pressure fields*). The **Fields** tab (after the WBM
   application's 3D view) shows them as Re / Im / magnitude / SPL / phase with colormaps, automatic
   or manual range and a time-harmonic animation; it is generic for any complex field on a mesh.
-* **Point probe**, **relative motion probe**, **energy monitor**.
+* **Point probe**, **relative motion probe**, **energy monitor**, **beam stress monitor** (peak axial + bending stress of the IGA beam parts, from the cut force and moment of every element).
 * Channels include body pose (position, Euler angles, quaternion), velocities, accelerations,
   angular accelerations, contact forces and torques, kinetic and potential energy; joint
   reactions (components and magnitudes) and relative displacements / rotations; spring,
@@ -298,6 +409,89 @@ in their own library group.
 * The undamped modal solve repeats the steps of `ChModalSolverUndamped::Solve(assembly)` without
   merging repeated frequencies; systems with fewer than 40 DOF use a dense QZ solve.
 
+## AI assistant and MCP
+
+OpenMultiPhysics can be driven by a language model in two ways. Both use the same tool layer
+(`src/mcp/`), which is generic over the component library, so new components are available to the
+assistant without any change.
+
+* **Built-in assistant**: the **🤖 Assistant** button in the toolbar opens a chat window (resizable;
+  collapsed tool steps, **■ Stop**, **🗑 Clear**). On its **Settings** tab choose the provider:
+  **Anthropic** (Messages API; default model `claude-sonnet-5-5`, also `claude-opus-5-5` and
+  `claude-haiku-5-5`) or an **OpenAI-compatible** endpoint (OpenAI, **Ollama** `http://localhost:11434/v1`,
+  **LM Studio** `http://localhost:1234/v1`, OpenRouter, vLLM, ...; the model must support tool calls), the
+  model name, base URL and API key. With the key field empty the environment variables
+  `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` (or `OMP_LLM_API_KEY`) are used; local servers need no key.
+  Settings (and a stored key, readable by your user only) live in the user config folder
+  (`~/Library/Application Support/OpenMultiPhysics/assistant.json` on macOS,
+  `~/.config/openmultiphysics/` on Linux, `%APPDATA%\OpenMultiPhysics\` on Windows; `OMP_CONFIG_DIR`
+  moves it), never in model files. The assistant runs its tool loop on a background thread; every edit
+  is applied on the UI thread as an ordinary model change, so it shows on the map at once and **Undo
+  (⌘/Ctrl+Z) reverts it**. A study run by the assistant also opens in the Results view.
+* **MCP server `omp-mcp`**: a [Model Context Protocol](https://modelcontextprotocol.io) server over
+  stdio (JSON-RPC 2.0; protocol revisions 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05; `initialize`,
+  `tools/list`, `tools/call`, `ping`; `notifications/cancelled` stops a running study). It is built with
+  the other binaries (`cargo build --release -p omp --bins`) and shipped next to `omp` in the packages.
+
+### Connecting an MCP client
+
+Replace `/path/to/omp-mcp` by the real path (the **Setup (MCP)** tab of the assistant window shows the
+configuration for your installation with copy buttons; `omp-mcp --print-config` prints it too).
+
+```bash
+# Claude Code
+claude mcp add --scope user openmultiphysics -- /path/to/omp-mcp
+```
+
+```jsonc
+// Claude Desktop: claude_desktop_config.json (Settings > Developer > Edit Config; restart afterwards)
+//   macOS: ~/Library/Application Support/Claude/   Windows: %APPDATA%\Claude\
+// Cursor: ~/.cursor/mcp.json (all projects) or .cursor/mcp.json (one project)
+{
+  "mcpServers": {
+    "openmultiphysics": { "command": "/path/to/omp-mcp", "args": [] }
+  }
+}
+```
+
+Any other MCP client: transport stdio, command `/path/to/omp-mcp`, no arguments.
+
+**Working on the open model.** The running app hosts a localhost-only endpoint (default port 27879, the
+next free one when taken; switch it off or change the port in the assistant's Settings tab). It writes
+its port and a fresh random token, readable by your user only, to `<config folder>/control/`. `omp-mcp`
+looks for the app on every tool call, so the start order does not matter: with the app running, the
+client's edits happen in the open window (visible live, undoable); without it they work on an in-memory
+model (`open_model` / `save_model` move it to and from `.json` / `.ompr` files) and the tool results
+begin with a note saying so. Options: `--headless` (never connect), `--connect PORT`; environment
+`OMP_MCP_PORT`, `OMP_MCP_TOKEN`, `OMP_CONFIG_DIR`. With several app windows running, the one started last
+is found; use `--connect`.
+
+### Tools
+
+| Tool | What it does |
+|---|---|
+| `list_components`, `describe_component` | search the component library; ports (domain, owner / connector) and attributes (type, unit, choices, default, help) of a kind |
+| `model_summary`, `get_component`, `validate_model` | compact model overview (study, cases, components with non-default attributes, connections); one component in full; model-check issues |
+| `add_component`, `remove_component`, `rename_component` | place a component (with attributes and an optional connection in the same call), delete, rename |
+| `set_params`, `set_param` | set attributes: numbers, vectors, booleans, choices (case-insensitive), `"[param]"` case-parameter references, functions (`"sine(1, 5)"`, `{"type":"step",...}`, tables); values are checked against the library before anything changes |
+| `connect`, `disconnect` | wire ports (chosen automatically when unambiguous; domains and model rules checked, valid pairs listed otherwise) |
+| `set_study`, `set_model_info` | study kind, time range, integrator, solver, gravity, modal and frequency-sweep settings, contact settings |
+| `set_case_param`, `remove_case_param`, `add_case`, `update_case`, `remove_case` | parametric cases |
+| `arrange_layout` | tidy the model map |
+| `run_study`, `get_results` | run the active cases (cancellable); compact results: channel final / min / max, modes, spectrum peaks, metrics, errors and log tail; time series on request |
+| `list_examples`, `load_example`, `new_model`, `open_model`, `save_model` | example models and model files |
+
+Results are kept short on purpose (constant channels are counted, not listed; long output is clipped).
+Finite element part geometry and meshing are edited in the app's FE part editor, not through the tools.
+
+### Example prompts
+
+* "Load the slider-crank example, run it, and tell me the piston's maximum velocity."
+* "Build a 2 kg mass on a 5000 N/m spring and a 20 N·s/m damper, released from 0.1 m. Run 2 s and report the oscillation frequency."
+* "Make the damping a case parameter with 10, 20 and 40 N·s/m as three cases, run them and compare the peak displacement."
+* "Find the first five natural frequencies of a 1 m steel cantilever beam, 20 mm square (modal study)."
+* "Check my model for errors and fix them."
+
 ## Validation (`cargo test --release -p omp`)
 
 | Check | Chrono result | Reference |
@@ -323,4 +517,8 @@ in their own library group.
 | Oscillating rigid sphere (WBM radiation) | SPL on and off axis | exact dipole ρcU·|h₁(kr)|/|h₁′(ka)| (≤ 1 dB) |
 | Stiff free FE box vs rigid box (radiation) | SPL | same (≤ 1.5 dB) |
 | Chrono benchmark mirrors | pendulum chain, mixer NSC, ANCF / sparse solvers, FEA contact, multicore settling, HMMWV DLC (M113 acceleration: ignored, known issue — the M113 does not propel itself) | constraints / energy, solvers agree, settled bed, path tracking |
+| RC / RLC step response (circuit engine) | v_C(t), overshoot, ringing frequency | closed form (≤ 0.5 %) |
+| RLC filter AC sweep, impedance probe | amplitude, phase, resonance, \|Z\| | analytic transfer function (≤ 1e-6) |
+| Buck / boost converters, inverter with R-L load, rectifier | V_out, ripple, fundamental current, drops | D·V_in, ΔI_L = (V_in − V_out)·D/(L f), m·V_dc/2 / \|Z\| (a few %) |
+| DC motor, PMSM FOC, induction V/Hz (+ Chrono shafts) | steady speed, hold torque, slip | k·V/R, m·g·L/2 / gear, synchronous speed minus slip |
 | Meshing a plate with a hole too coarsely | surface nodes on the surface | jagged boundary removed / reported |

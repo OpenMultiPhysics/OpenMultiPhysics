@@ -1,5 +1,5 @@
 //! Upgrades models saved by earlier versions:
-//! * rigid bodies: `size` → shape-specific dimensions, `fixed` → Fixed Support component
+//! * rigid bodies: `size` → shape-specific dimensions
 //! * joints and motors with an explicit `pos` → location mode "Absolute"
 //! * boundary conditions and loads stored on objects (plate / solid edges and faces, beam
 //!   tip loads, plate pressure, thermal face conditions) → boundary-condition components
@@ -53,14 +53,12 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         _ => {}
                     }
                 }
-                if let Some(Value::Num(m)) = c.params.get("mass").cloned() {
-                    if m > 0.0 && !c.params.contains_key("mass_mode") {
+                if let Some(Value::Num(m)) = c.params.get("mass").cloned()
+                    && m > 0.0 && !c.params.contains_key("mass_mode") {
                         c.params.insert("mass_mode".into(), Value::Choice("Given mass (scaled inertia)".into()));
                     }
-                }
-                if let Some(Value::Bool(true)) = take(&mut c, "fixed") {
-                    new_bcs.push(("fixed_support".into(), vec![], "frame".into(), [0.0, 90.0]));
-                }
+                // "fixed" (an immovable body) used to become a Fixed Support component; it is a body
+                // attribute again with the same meaning (ChBody::SetFixed), so it stays as it is
             }
             "force" => {
                 if s(&c.params.get("type").cloned()) == "Torque" {
@@ -89,8 +87,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 }
                 let pr = take(&mut c, "pressure");
                 let f = take(&mut c, "pressure_fn");
-                if let Some(Value::Num(v)) = pr {
-                    if v != 0.0 {
+                if let Some(Value::Num(v)) = pr
+                    && v != 0.0 {
                         // old convention: pressure along +Z; new: positive pushes against the normal
                         let mut prm = vec![("p".to_string(), Value::Num(v)), ("flip".to_string(), Value::Bool(true))];
                         if let Some(f) = f {
@@ -98,7 +96,6 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         }
                         new_bcs.push(("pressure".into(), prm, "surface".into(), [0.0, 100.0]));
                     }
-                }
             }
             "solid" | "thermal_solid" => {
                 let o = vec3(&take(&mut c, "origin"), [0.0; 3]);
@@ -154,12 +151,11 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         _ => {}
                     }
                 }
-                if let Some(Value::Num(q)) = take(&mut c, "q_vol") {
-                    if q != 0.0 {
+                if let Some(Value::Num(q)) = take(&mut c, "q_vol")
+                    && q != 0.0 {
                         c.fe.as_mut().unwrap().areas.push(Area { name: "volume".into(), sel: vec![Selector::All], surface_only: false });
                         new_bcs.push(("heat_source".into(), vec![("q".into(), Value::Func(FnSpec::Const { v: q }))], "volume".into(), [0.0, 110.0]));
                     }
-                }
                 let lf = s(&take(&mut c, "load_face"));
                 let load = vec3(&take(&mut c, "load"), [0.0; 3]);
                 let lfn = take(&mut c, "load_fn");
@@ -173,11 +169,10 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 log.push(format!("{}: converted to an FE Solid Part", c.name));
                 c.kind = "fe_solid".into();
             }
-            k if crate::library::def(k).map(|d| d.has_location()).unwrap_or(false) => {
-                if c.params.contains_key("pos") && !c.params.contains_key("loc_mode") {
+            k if crate::library::def(k).map(|d| d.has_location()).unwrap_or(false)
+                && c.params.contains_key("pos") && !c.params.contains_key("loc_mode") => {
                     c.params.insert("loc_mode".into(), Value::Choice("Absolute".into()));
                 }
-            }
             _ => {}
         }
         let changed = p.comp(id) != Some(&c);
@@ -194,5 +189,51 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
             log.push(format!("{}: '{port}' condition moved to a {} component", c.name, crate::library::def(&k).map(|d| d.name).unwrap_or(&k)));
         }
     }
+    wbm_frequencies(p, &mut log);
     log
+}
+
+/// Acoustics (WBM) analyses: pressure fields are stored at every frequency ("store_fields"
+/// replaces the number of field frequencies), and the analysis has its own frequency range only
+/// in a transient study. A static / modal model with one moves that range into the study sweep
+/// (which the analysis now uses), and an acoustic-only model becomes a frequency-domain study.
+fn wbm_frequencies(p: &mut Project, log: &mut Vec<String>) {
+    use crate::model::StudyKind;
+    let mut sweep = None;
+    for c in p.components.iter_mut().filter(|c| c.kind == "wbm_acoustics") {
+        if let Some(v) = c.params.remove("field_freqs") {
+            if v == Value::Int(0) {
+                c.params.insert("store_fields".into(), Value::Bool(false));
+            }
+            log.push(format!("{}: pressure fields are now stored at every analysis frequency", c.name));
+        }
+        if sweep.is_none() && c.params.contains_key("f_min") {
+            let num = |k: &str, d: f64| match c.params.get(k) {
+                Some(Value::Num(v)) => *v,
+                Some(Value::Int(v)) => *v as f64,
+                _ => d,
+            };
+            let log_sp = matches!(c.params.get("spacing"), Some(Value::Choice(s)) if s == "Logarithmic");
+            sweep = Some((c.name.clone(), num("f_min", 50.0), num("f_max", 500.0), num("n_freq", 12.0).max(1.0) as usize, log_sp));
+        }
+    }
+    if !matches!(p.study.kind, StudyKind::Static | StudyKind::Modal) {
+        return;
+    }
+    let Some((name, lo, hi, n, lg)) = sweep else { return };
+    let s = &mut p.study;
+    (s.f_min, s.f_max, s.n_freq, s.freq_log) = (lo, hi, n, lg);
+    // moved, not copied: later edits of the study sweep must survive reloading
+    if let Some(c) = p.components.iter_mut().find(|c| c.kind == "wbm_acoustics" && c.name == name) {
+        for k in ["f_min", "f_max", "n_freq", "spacing"] {
+            c.params.remove(k);
+        }
+    }
+    let acoustic_only = p.components.iter().all(|c| c.kind == "wbm_acoustics" || crate::wbm_link::is_acoustic(&c.kind));
+    if acoustic_only {
+        p.study.kind = StudyKind::Frequency;
+        log.push(format!("{name}: acoustic-only model now runs as a frequency-domain study over its {n} frequencies"));
+    } else {
+        log.push(format!("{name}: its frequency range moved to the study's frequency sweep (Run Setup)"));
+    }
 }

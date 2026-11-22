@@ -1,6 +1,7 @@
 //! OpenMultiPhysics GUI: model map builder (pre-processing) with a live 3D preview and
 //! model checks, example library, FE part editor, and results (post-processing).
 
+mod assistant;
 mod canvas;
 mod fields;
 mod props;
@@ -197,6 +198,8 @@ pub struct OmpApp {
     run_names: Vec<String>,
     messages: Vec<(bool, String)>,
     lib_filter: String,
+    /// physics types shown in the component library (empty: all)
+    lib_physics: std::collections::BTreeSet<omp::library::Physics>,
     new_param: String,
     chrono_version: String,
     autorun: bool,
@@ -217,6 +220,8 @@ pub struct OmpApp {
     /// user manual window: open, selected section (or component reference)
     manual: Option<(usize, Option<&'static str>)>,
     manual_filter: String,
+    /// AI assistant window, MCP endpoint and tool-edit queue
+    assistant: assistant::Assistant,
 }
 
 impl OmpApp {
@@ -263,6 +268,7 @@ impl OmpApp {
             run_names: vec![],
             messages: vec![],
             lib_filter: String::new(),
+            lib_physics: Default::default(),
             new_param: String::new(),
             chrono_version: omp::chrono::chrono_version(),
             autorun: std::env::var("OMP_AUTORUN").is_ok(),
@@ -277,11 +283,12 @@ impl OmpApp {
             doc_kind: None,
             manual: None,
             manual_filter: String::new(),
+            assistant: assistant::Assistant::new(&cc.egui_ctx),
             fe_editor: FeEditor { comp: None, view: View3D { field: view3d::Field::None, ..Default::default() }, area: 0, paint: false, radius: 0.02, last: None },
         };
         // OMP_OPEN=<model file>: open a model (with results) at start-up (scripted checks)
-        if let Ok(path) = std::env::var("OMP_OPEN") {
-            if let Ok((p, results)) = run::load_file(std::path::Path::new(&path)) {
+        if let Ok(path) = std::env::var("OMP_OPEN")
+            && let Ok((p, results)) = run::load_file(std::path::Path::new(&path)) {
                 app.load_project(p, Some(PathBuf::from(&path)));
                 if !results.is_empty() {
                     app.results = results;
@@ -289,7 +296,6 @@ impl OmpApp {
                     app.rview.reset(&app.results);
                 }
             }
-        }
         if let Ok(id) = std::env::var("OMP_FE_EDITOR") {
             app.fe_editor.comp = app.project.components.iter().find(|c| c.name == id).map(|c| c.id);
         }
@@ -370,6 +376,45 @@ impl OmpApp {
         }
         if self.fe_editor.comp.map(|id| self.project.comp(id).is_none()).unwrap_or(false) {
             self.fe_editor.comp = None;
+        }
+    }
+
+    /// Applies the edits that the assistant and MCP clients queued (they arrive from other threads
+    /// and run here, so they go through the normal change / undo path).
+    fn run_mcp_jobs(&mut self) {
+        for job in self.assistant.take_jobs() {
+            let mut c = omp::mcp::tools::Ctx::new(&mut self.project, &mut self.path, &mut self.results, &mut self.results_name);
+            let r = (job.f)(&mut c);
+            let (touched, replaced, results_changed, saved_now) = (c.touched, c.replaced, c.results_changed, c.saved_now);
+            let _ = job.reply.send(r);
+            if touched {
+                self.messages.push((false, format!("assistant: {}", job.label)));
+                self.touch();
+            }
+            if replaced {
+                self.canvas.selected = None;
+                self.canvas.fit_request = true;
+                self.preview = None;
+                self.preview_view.fitted = false;
+                self.fe_editor.comp = None;
+                self.view = View::Map;
+                self.changed_at = Some(Instant::now() - Duration::from_secs(10));
+            }
+            if results_changed {
+                self.rview.reset(&self.results);
+                if !self.results.is_empty() && self.results_name == self.project.name && !replaced {
+                    self.view = View::Results;
+                }
+            }
+            if saved_now {
+                self.saved = self.project.clone();
+            }
+            // keep the selection valid after removals
+            if let Some(Selection::Comp(id)) = &self.canvas.selected
+                && self.project.comp(*id).is_none()
+            {
+                self.canvas.selected = None;
+            }
         }
     }
 
@@ -511,20 +556,19 @@ impl OmpApp {
 
     fn poll(&mut self) {
         // background preview
-        if let Some(rx) = &self.preview_rx {
-            if let Ok(p) = rx.try_recv() {
+        if let Some(rx) = &self.preview_rx
+            && let Ok(p) = rx.try_recv() {
                 if !self.preview_view.fitted || self.preview.as_ref().map(|q| q.visuals.is_empty()).unwrap_or(true) {
                     self.preview_view.fitted = false;
                 }
                 self.preview = Some(p);
                 self.preview_rx = None;
             }
-        }
         // the preview also resolves joint locations for the attribute editor, so it is rebuilt
         // on the model map even when its window is closed
-        if self.preview_rx.is_none() && self.view == View::Map {
-            if let Some(t) = self.changed_at {
-                if t.elapsed() > Duration::from_millis(350) {
+        if self.preview_rx.is_none() && self.view == View::Map
+            && let Some(t) = self.changed_at
+                && t.elapsed() > Duration::from_millis(350) {
                     self.changed_at = None;
                     let (tx, rx) = channel();
                     let p = self.project.clone();
@@ -536,8 +580,6 @@ impl OmpApp {
                         .ok();
                     self.preview_rx = Some(rx);
                 }
-            }
-        }
         let Some(rx) = &self.rx else { return };
         let mut finished = false;
         while let Ok(m) = rx.try_recv() {
@@ -712,6 +754,9 @@ impl OmpApp {
             if ui.selectable_label(self.show_preview, RichText::new("🧊 3D preview").size(14.0)).on_hover_text("show the assembled model in 3D (parts, joints, boundary conditions)").clicked() {
                 self.show_preview = !self.show_preview;
             }
+            if ui.selectable_label(self.assistant.open, RichText::new("🤖 Assistant").size(14.0)).on_hover_text("chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Cursor").clicked() {
+                self.assistant.open = !self.assistant.open;
+            }
             let (cu, cr) = (!self.undo.is_empty() || self.project != self.base, !self.redo.is_empty());
             if ui.add_enabled(cu, egui::Button::new("↶")).on_hover_text("undo (⌘/Ctrl+Z)").clicked() {
                 self.undo();
@@ -762,9 +807,31 @@ impl OmpApp {
         ui.add_space(4.0);
         ui.label(RichText::new("Component Library").strong());
         ui.add(egui::TextEdit::singleline(&mut self.lib_filter).hint_text("search…"));
+        // physics-type filter (alphabetical; several can be on, none = all)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui.selectable_label(self.lib_physics.is_empty(), "All").on_hover_text("show components of every physics type").clicked() {
+                self.lib_physics.clear();
+            }
+            for ph in omp::library::Physics::ALL {
+                let on = self.lib_physics.contains(&ph);
+                let n = library::library().iter().filter(|d| d.physics().contains(&ph)).count();
+                if ui.selectable_label(on, format!("{} {}", ph.icon(), ph.name())).on_hover_text(format!("{} components; click to toggle (several types can be combined)", n)).clicked() {
+                    if on {
+                        self.lib_physics.remove(&ph);
+                    } else {
+                        self.lib_physics.insert(ph);
+                    }
+                }
+            }
+        });
         ui.add_space(4.0);
         let f = self.lib_filter.to_lowercase();
-        let matches = |d: &omp::library::CompDef| f.is_empty() || d.name.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.description.to_lowercase().contains(&f);
+        let phys = self.lib_physics.clone();
+        let matches = |d: &omp::library::CompDef| {
+            (phys.is_empty() || d.physics().iter().any(|p| phys.contains(p))) && (f.is_empty() || d.name.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.description.to_lowercase().contains(&f))
+        };
+        let filtering = !f.is_empty() || !phys.is_empty();
         egui::ScrollArea::vertical().id_salt("lib").show(ui, |ui| {
             for dim in Dim::ALL {
                 let items: Vec<&'static omp::library::CompDef> = library::library().iter().filter(|d| d.in_dim(dim) && d.cat != Cat::Vehicle && matches(d)).collect();
@@ -772,13 +839,13 @@ impl OmpApp {
                     continue;
                 }
                 let c = dim.color();
-                egui::CollapsingHeader::new(RichText::new(dim.name()).color(Color32::from_rgb(c[0], c[1], c[2])).strong()).id_salt(format!("dim_{}", dim.short())).default_open(dim == Dim::D3 || !f.is_empty()).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new(dim.name()).color(Color32::from_rgb(c[0], c[1], c[2])).strong()).id_salt(format!("dim_{}", dim.short())).default_open(dim == Dim::D3 || filtering).open(filtering.then_some(true)).show(ui, |ui| {
                     for cat in Cat::ALL {
                         let sub: Vec<_> = items.iter().filter(|d| d.cat == cat).copied().collect();
                         if sub.is_empty() {
                             continue;
                         }
-                        egui::CollapsingHeader::new(RichText::new(format!("{} ({})", cat.name(), sub.len())).strong()).id_salt(format!("cat_{}_{:?}", dim.short(), cat)).default_open(!f.is_empty()).show(ui, |ui| {
+                        egui::CollapsingHeader::new(RichText::new(format!("{} ({})", cat.name(), sub.len())).strong()).id_salt(format!("cat_{}_{:?}", dim.short(), cat)).default_open(filtering).open(filtering.then_some(true)).show(ui, |ui| {
                             for d in sub {
                                 self.library_item(ui, d);
                             }
@@ -789,13 +856,13 @@ impl OmpApp {
             // vehicle analysis: its own group (vehicles, subsystem templates, terrain / drivers, analyses)
             let veh: Vec<&'static omp::library::CompDef> = library::library().iter().filter(|d| d.cat == Cat::Vehicle && matches(d)).collect();
             if !veh.is_empty() {
-                egui::CollapsingHeader::new(RichText::new("🚗 Vehicle · Chrono::Vehicle").color(Color32::from_rgb(110, 200, 140)).strong()).id_salt("veh_group").default_open(!f.is_empty()).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("🚗 Vehicle · Chrono::Vehicle").color(Color32::from_rgb(110, 200, 140)).strong()).id_salt("veh_group").default_open(filtering).open(filtering.then_some(true)).show(ui, |ui| {
                     for g in ["Vehicles", "Subsystems (templates)", "Terrain & drivers", "Vehicle analyses"] {
                         let sub: Vec<_> = veh.iter().filter(|d| omp::vehicle::group(d.kind) == g).copied().collect();
                         if sub.is_empty() {
                             continue;
                         }
-                        egui::CollapsingHeader::new(RichText::new(format!("{g} ({})", sub.len())).strong()).id_salt(format!("vehg_{g}")).default_open(!f.is_empty() || g == "Vehicles").show(ui, |ui| {
+                        egui::CollapsingHeader::new(RichText::new(format!("{g} ({})", sub.len())).strong()).id_salt(format!("vehg_{g}")).default_open(filtering || g == "Vehicles").open(filtering.then_some(true)).show(ui, |ui| {
                             for d in sub {
                                 self.library_item(ui, d);
                             }
@@ -880,6 +947,10 @@ impl OmpApp {
             }
             ui.checkbox(&mut self.preview_view.show_names, "labels");
             ui.checkbox(&mut self.preview_view.show_ground, "ground");
+            ui.checkbox(&mut self.preview_view.show_axes, "joint axes").on_hover_text("show each joint's axis direction");
+            if let Some(p) = &self.preview {
+                self.preview_view.follow_menu(ui, "preview_follow", &p.visuals);
+            }
             if ui.small_button("Fit").clicked() {
                 self.preview_view.fitted = false;
             }
@@ -1155,7 +1226,7 @@ impl OmpApp {
                 stress: None,
                 scalar: false,
             }];
-            let legend = part.areas.iter().enumerate().map(|(_, a)| format!("● {}", a.name)).collect::<Vec<_>>().join("   ");
+            let legend = part.areas.iter().map(|a| format!("● {}", a.name)).collect::<Vec<_>>().join("   ");
             let o = DrawOpts {
                 points,
                 overlay: legend,
@@ -1404,6 +1475,7 @@ impl OmpApp {
 
 impl eframe::App for OmpApp {
     fn on_exit(&mut self) {
+        self.assistant.shutdown();
         self.shutdown_workers();
     }
 
@@ -1413,6 +1485,7 @@ impl eframe::App for OmpApp {
             self.start_run();
         }
         self.poll();
+        self.run_mcp_jobs();
         if self.running() || self.preview_rx.is_some() || self.changed_at.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
@@ -1445,6 +1518,7 @@ impl eframe::App for OmpApp {
         self.fe_editor_window(&ctx);
         self.preview_window(&ctx);
         self.manual_window(&ctx);
+        self.assistant.show(&ctx);
         self.doc_dialog(&ctx);
         self.confirm_dialog(&ctx);
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));

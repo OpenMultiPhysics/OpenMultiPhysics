@@ -158,7 +158,7 @@ impl FnSpec {
 
     pub fn summary(&self) -> String {
         match self {
-            FnSpec::Const { v } => format!("{}", fmt_num(*v)),
+            FnSpec::Const { v } => fmt_num(*v).to_string(),
             FnSpec::Ramp { y0, slope } => format!("{} + {}·t", fmt_num(*y0), fmt_num(*slope)),
             FnSpec::Sine { amp, freq, .. } => format!("{}·sin(2π·{}·t)", fmt_num(*amp), fmt_num(*freq)),
             FnSpec::Step { t0, y0, t1, y1 } => format!("step {}→{} ({}…{} s)", fmt_num(*y0), fmt_num(*y1), fmt_num(*t0), fmt_num(*t1)),
@@ -184,6 +184,40 @@ impl FnSpec {
         }
         Ok(())
     }
+}
+
+/// Smallest time step / sampling time / output interval accepted anywhere [s].
+pub const MIN_TIME_STEP: f64 = 1e-8;
+
+/// Parses a number the way users type it: plain decimals, scientific notation (`1e-6`, `2.5E-8`,
+/// `1e+3`) and the written-out forms `1x10^-6` / `1×10^-6` / `1*10^-6`. Whitespace and a unicode
+/// minus are tolerated; non-finite results are rejected.
+pub fn parse_sci(text: &str) -> Option<f64> {
+    let t: String = text.trim().chars().filter(|c| !c.is_whitespace() && *c != '_').map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_lowercase();
+    let v = match lower.split_once("^") {
+        // mantissa x10^exponent
+        Some((m, e)) => {
+            let m = m.strip_suffix("10")?;
+            let m = m.strip_suffix(['x', '*', '\u{d7}', '\u{b7}'])?;
+            m.parse::<f64>().ok()? * 10f64.powf(e.parse::<f64>().ok()?)
+        }
+        None => lower.parse::<f64>().ok()?,
+    };
+    v.is_finite().then_some(v)
+}
+
+/// Compact text of a number for editing: scientific notation (`1e-6`, `2.5e7`) outside of
+/// [1e-3, 1e5), plain decimals inside, rounded to 9 significant digits so dragging adds no noise.
+pub fn fmt_sci(v: f64) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return if v == 0.0 { "0".into() } else { format!("{v}") };
+    }
+    let r: f64 = format!("{v:.8e}").parse().unwrap_or(v);
+    if r.abs() >= 1e5 || r.abs() < 1e-3 { format!("{r:e}") } else { format!("{r}") }
 }
 
 pub fn fmt_num(v: f64) -> String {
@@ -613,6 +647,23 @@ impl CaseSetup {
     pub fn value(&self, name: &str, case: usize) -> Option<f64> {
         self.params.iter().find(|p| p.name == name).and_then(|p| p.values.get(case).copied())
     }
+    /// Value of an attribute written `[text]`: a case parameter name, or an arithmetic expression
+    /// over case parameters (`+ - * / ^`, parentheses, `pi`, `sqrt abs sin cos tan atan atan2 exp ln
+    /// min max pow eq lt gt if(c, a, b)`), e.g. `-speed_kph/3.6` or `if(eq(shape, 1), 0.2, -5)`.
+    pub fn eval(&self, text: &str, case: usize) -> Result<f64, String> {
+        let t = text.trim();
+        if let Some(v) = self.value(t, case) {
+            return Ok(v);
+        }
+        let lookup = |n: &str| self.value(n, case);
+        let mut ex = Expr { s: t.as_bytes(), i: 0, vars: &lookup };
+        let v = ex.sum()?;
+        ex.skip();
+        if ex.i < ex.s.len() {
+            return Err(format!("unexpected '{}' in [{t}]", &t[ex.i..]));
+        }
+        Ok(v)
+    }
     pub fn add_case(&mut self) {
         let n = self.cases.len();
         self.cases.push(Case { name: format!("Case {}", n + 1), active: true });
@@ -637,6 +688,182 @@ impl CaseSetup {
             return;
         }
         self.params.push(CaseParam { name: name.into(), unit: String::new(), description: String::new(), values: vec![value; self.cases.len()] });
+    }
+}
+
+/// Names of the case parameters used by an attribute `[text]` (one name, or the identifiers of an
+/// expression; `;` separates the components of a vector attribute).
+pub fn expr_params(text: &str) -> Vec<String> {
+    let t = text.trim();
+    if !t.contains(|c: char| "+-*/^();,".contains(c)) {
+        return vec![t.to_string()];
+    }
+    let b = t.as_bytes();
+    let (mut out, mut i) = (vec![], 0);
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let mut j = i;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            let id = &t[st..i];
+            let num_exp = st > 0 && b[st - 1].is_ascii_digit() && (id.starts_with('e') || id.starts_with('E')) && id[1..].chars().all(|c| c.is_ascii_digit());
+            if !(j < b.len() && b[j] == b'(') && id != "pi" && !num_exp {
+                out.push(id.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Recursive-descent evaluator of the case-parameter expressions (see [`CaseSetup::eval`]).
+struct Expr<'a> {
+    s: &'a [u8],
+    i: usize,
+    vars: &'a dyn Fn(&str) -> Option<f64>,
+}
+
+impl Expr<'_> {
+    fn skip(&mut self) {
+        while self.i < self.s.len() && self.s[self.i] == b' ' {
+            self.i += 1;
+        }
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        self.skip();
+        if self.i < self.s.len() && self.s[self.i] == c {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn sum(&mut self) -> Result<f64, String> {
+        let mut v = self.product()?;
+        loop {
+            if self.eat(b'+') {
+                v += self.product()?;
+            } else if self.eat(b'-') {
+                v -= self.product()?;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+    fn product(&mut self) -> Result<f64, String> {
+        let mut v = self.unary()?;
+        loop {
+            if self.eat(b'*') {
+                v *= self.unary()?;
+            } else if self.eat(b'/') {
+                v /= self.unary()?;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+    fn unary(&mut self) -> Result<f64, String> {
+        if self.eat(b'-') {
+            return Ok(-self.unary()?);
+        }
+        if self.eat(b'+') {
+            return self.unary();
+        }
+        let base = self.atom()?;
+        if self.eat(b'^') {
+            return Ok(base.powf(self.unary()?));
+        }
+        Ok(base)
+    }
+    fn atom(&mut self) -> Result<f64, String> {
+        self.skip();
+        let st = self.i;
+        let c = *self.s.get(self.i).ok_or("incomplete expression")?;
+        if c == b'(' {
+            self.i += 1;
+            let v = self.sum()?;
+            return if self.eat(b')') { Ok(v) } else { Err("missing ')'".into()) };
+        }
+        if c == b'[' {
+            self.i += 1;
+            while self.i < self.s.len() && self.s[self.i] != b']' {
+                self.i += 1;
+            }
+            let name = String::from_utf8_lossy(&self.s[st + 1..self.i]).trim().to_string();
+            self.i += 1;
+            return (self.vars)(&name).ok_or_else(|| format!("case parameter [{name}] is not defined"));
+        }
+        if c.is_ascii_digit() || c == b'.' {
+            while self.i < self.s.len() && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.') {
+                self.i += 1;
+            }
+            if self.i < self.s.len() && (self.s[self.i] == b'e' || self.s[self.i] == b'E') {
+                let mut j = self.i + 1;
+                if j < self.s.len() && (self.s[j] == b'+' || self.s[j] == b'-') {
+                    j += 1;
+                }
+                if j < self.s.len() && self.s[j].is_ascii_digit() {
+                    while j < self.s.len() && self.s[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    self.i = j;
+                }
+            }
+            let t = std::str::from_utf8(&self.s[st..self.i]).unwrap_or("");
+            return t.parse().map_err(|_| format!("bad number '{t}'"));
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+                self.i += 1;
+            }
+            let id = String::from_utf8_lossy(&self.s[st..self.i]).to_string();
+            if self.eat(b'(') {
+                let mut args = vec![];
+                if !self.eat(b')') {
+                    loop {
+                        args.push(self.sum()?);
+                        if self.eat(b')') {
+                            break;
+                        }
+                        if !self.eat(b',') {
+                            return Err(format!("missing ')' after the arguments of {id}"));
+                        }
+                    }
+                }
+                let a = |k: usize| args.get(k).copied().ok_or_else(|| format!("{id}() needs more arguments"));
+                let b = |x: bool| if x { 1.0 } else { 0.0 };
+                return Ok(match id.as_str() {
+                    "sqrt" => a(0)?.sqrt(),
+                    "abs" => a(0)?.abs(),
+                    "sin" => a(0)?.sin(),
+                    "cos" => a(0)?.cos(),
+                    "tan" => a(0)?.tan(),
+                    "atan" => a(0)?.atan(),
+                    "atan2" => a(0)?.atan2(a(1)?),
+                    "exp" => a(0)?.exp(),
+                    "ln" => a(0)?.ln(),
+                    "min" => a(0)?.min(a(1)?),
+                    "max" => a(0)?.max(a(1)?),
+                    "pow" => a(0)?.powf(a(1)?),
+                    "eq" => b((a(0)? - a(1)?).abs() < 1e-9),
+                    "lt" => b(a(0)? < a(1)?),
+                    "gt" => b(a(0)? > a(1)?),
+                    "if" => if a(0)? != 0.0 { a(1)? } else { a(2)? },
+                    _ => return Err(format!("unknown function {id}()")),
+                });
+            }
+            if id == "pi" {
+                return Ok(std::f64::consts::PI);
+            }
+            return (self.vars)(&id).ok_or_else(|| format!("case parameter [{id}] is not defined"));
+        }
+        Err(format!("unexpected '{}'", c as char))
     }
 }
 
@@ -756,7 +983,13 @@ impl Project {
             .components
             .iter()
             .flat_map(|c| c.params.values())
-            .filter_map(|p| if let Value::Param(n) = p { Some(n.clone()) } else { None })
+            .filter_map(|p| match p {
+                // a defined parameter name is taken as it is, anything else as an expression
+                Value::Param(n) if self.cases.params.iter().any(|x| x.name == n.trim()) => Some(vec![n.trim().to_string()]),
+                Value::Param(n) => Some(expr_params(n)),
+                _ => None,
+            })
+            .flatten()
             .collect();
         v.sort();
         v.dedup();

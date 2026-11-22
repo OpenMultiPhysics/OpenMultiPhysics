@@ -1,0 +1,40 @@
+//! `omp-mcp`: MCP server (stdio, JSON-RPC 2.0) for AI assistants (Claude Desktop / Code, Cursor, …).
+//!
+//! Uses the running OpenMultiPhysics app when there is one (edits its open model live) and an
+//! in-memory model otherwise. Options: `--headless` (never connect to the app), `--connect PORT`,
+//! `--print-config` (config snippets for MCP clients), `--help`. See `omp/README.md`.
+
+use omp::mcp::{bridge::Auto, server, setup};
+use std::sync::Arc;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("omp-mcp: OpenMultiPhysics MCP server (stdio)\n\n  --headless        never connect to the running app; work on an in-memory model\n  --connect PORT    connect to the app's MCP endpoint on this port (default: found automatically)\n  --print-config    print setup instructions for MCP clients\n  --version\n\nEnvironment: OMP_MCP_PORT, OMP_MCP_TOKEN, OMP_CONFIG_DIR");
+        return;
+    }
+    if args.iter().any(|a| a == "--version") {
+        println!("omp-mcp {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().any(|a| a == "--print-config") {
+        print!("{}", setup::plain(&setup::mcp_exe()));
+        return;
+    }
+    let headless = args.iter().any(|a| a == "--headless");
+    let explicit = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1)).map(|v| {
+        // accept PORT or HOST:PORT (the app only listens on loopback)
+        let port = v.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or_else(|| {
+            eprintln!("omp-mcp: --connect expects a port (or 127.0.0.1:PORT)");
+            std::process::exit(2);
+        });
+        (port, None)
+    });
+    let backend = Arc::new(Auto::new(headless, explicit));
+    eprintln!("omp-mcp {}: serving MCP on stdio ({})", env!("CARGO_PKG_VERSION"), if headless { "headless" } else { "the running app when available" });
+    let stdin = std::io::stdin();
+    if let Err(e) = server::serve(backend, stdin.lock(), std::io::stdout()) {
+        eprintln!("omp-mcp: {e}");
+        std::process::exit(1);
+    }
+}

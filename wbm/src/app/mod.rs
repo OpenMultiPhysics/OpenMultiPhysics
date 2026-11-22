@@ -617,11 +617,10 @@ impl WbmApp {
                 }
                 if ui.button("Save model (JSON)…").clicked() {
                     ui.close();
-                    if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("model.json").save_file() {
-                        if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&self.model).unwrap()) {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("model.json").save_file()
+                        && let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&self.model).unwrap()) {
                             self.error = Some(e.to_string());
                         }
-                    }
                 }
                 if ui.button("Import surface mesh (OBJ/STL) as FE–WB model…").clicked() {
                     ui.close();

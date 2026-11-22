@@ -7,9 +7,41 @@ use omp::fe::{Area, BoolOp, FePart, Feature, PartDim, Selector, Shape};
 use omp::library::{self, ParamKind};
 use omp::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
+/// Number editor: drag or type. Typed values may use scientific notation (`1e-6`, `2.5E-8`, `1x10^-6`);
+/// small and large values are shown the same way, so values like 1e-9 are not rounded to 0.
 fn num_edit(ui: &mut egui::Ui, v: &mut f64) -> bool {
-    let speed = (v.abs() * 0.01).max(1e-4);
-    ui.add(egui::DragValue::new(v).speed(speed).max_decimals(8)).changed()
+    num_edit_range(ui, v, f64::NEG_INFINITY, f64::INFINITY)
+}
+
+/// [`num_edit`] restricted to `lo..=hi` (typed and dragged values are clamped, existing ones too).
+fn num_edit_range(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64) -> bool {
+    let speed = (v.abs() * 0.01).max(1e-4).max(lo.max(0.0));
+    ui.add(
+        egui::DragValue::new(v)
+            .speed(speed)
+            .range(lo..=hi)
+            .custom_formatter(|n, _| omp::model::fmt_sci(n))
+            .custom_parser(omp::model::parse_sci),
+    )
+    .changed()
+}
+
+/// Time step style editor: only values of at least [`omp::model::MIN_TIME_STEP`] (1e-8 s) are accepted;
+/// with `allow_zero` the value 0 stays possible (meaning "automatic"), anything in between snaps to the minimum.
+fn step_edit(ui: &mut egui::Ui, v: &mut f64, allow_zero: bool) -> bool {
+    let min = omp::model::MIN_TIME_STEP;
+    let before = *v;
+    let speed = (v.abs() * 0.01).max(min);
+    let mut changed = ui.add(egui::DragValue::new(v).speed(speed).range(if allow_zero { 0.0 } else { min }..=f64::MAX).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci)).changed();
+    if allow_zero && *v > 0.0 && *v < min {
+        // between 0 and the minimum: round to the nearer of the two
+        *v = if *v < 0.5 * min { 0.0 } else { min };
+    }
+    if !v.is_finite() || *v < 0.0 {
+        *v = before.max(if allow_zero { 0.0 } else { min });
+    }
+    changed &= *v != before;
+    changed
 }
 
 fn v3_edit(ui: &mut egui::Ui, v: &mut [f64; 3]) -> bool {
@@ -41,7 +73,7 @@ fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &[&str]) -> 
 }
 
 /// Editor for one attribute; returns true when changed.
-fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<String>, t_end: f64) -> bool {
+fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<String>, t_end: f64, key: &str) -> bool {
     let mut changed = false;
     match kind {
         ParamKind::Num(unit) => {
@@ -49,7 +81,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                 match val {
                     Value::Param(name) => {
                         ui.label("[");
-                        changed |= ui.add(egui::TextEdit::singleline(name).desired_width(70.0)).changed();
+                        changed |= ui.add(egui::TextEdit::singleline(name).desired_width(130.0).hint_text("name or expression")).changed();
                         ui.label("]");
                         if ui.small_button("#").on_hover_text("use a fixed number").clicked() {
                             *val = Value::Num(0.0);
@@ -57,7 +89,12 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                         }
                     }
                     Value::Num(v) => {
-                        changed |= num_edit(ui, v);
+                        // time steps and sampling times: never negative, at least 1e-8 s (0 = automatic)
+                        if *unit == "s" && matches!(key, "step" | "ts") {
+                            changed |= step_edit(ui, v, true);
+                        } else {
+                            changed |= num_edit(ui, v);
+                        }
                         if ui.small_button("[ ]").on_hover_text("make this a case-setup parameter").clicked() {
                             let name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
                             project_params.push(format!("{name}={v}"));
@@ -85,17 +122,37 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
             }
         }
         ParamKind::Vec3(unit) => {
-            let mut v = match val {
-                Value::Vec3(v) => *v,
-                Value::Num(x) => [*x; 3],
-                _ => [0.0; 3],
-            };
-            ui.horizontal(|ui| {
-                changed |= v3_edit(ui, &mut v);
-                ui.label(RichText::new(*unit).weak());
-            });
-            if changed {
-                *val = Value::Vec3(v);
+            if let Value::Param(text) = &*val {
+                // three expressions over case parameters, separated by ';'
+                let mut t = text.clone();
+                ui.horizontal(|ui| {
+                    ui.label("[");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut t).desired_width(190.0).hint_text("x; y; z")).changed();
+                    ui.label("]");
+                    if ui.small_button("#").on_hover_text("use fixed numbers").clicked() {
+                        *val = Value::Vec3([0.0; 3]);
+                        changed = true;
+                    } else if changed {
+                        *val = Value::Param(t.clone());
+                    }
+                    ui.label(RichText::new(*unit).weak());
+                });
+            } else {
+                let mut v = match val {
+                    Value::Vec3(v) => *v,
+                    Value::Num(x) => [*x; 3],
+                    _ => [0.0; 3],
+                };
+                ui.horizontal(|ui| {
+                    changed |= v3_edit(ui, &mut v);
+                    if ui.small_button("[ ]").on_hover_text("give the three components as expressions of case parameters").clicked() {
+                        *val = Value::Param(format!("{}; {}; {}", v[0], v[1], v[2]));
+                        changed = true;
+                    } else if changed {
+                        *val = Value::Vec3(v);
+                    }
+                    ui.label(RichText::new(*unit).weak());
+                });
             }
         }
         ParamKind::Bool => {
@@ -173,15 +230,14 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
                     }
                 }
             });
-            if ui.small_button("📂 CSV…").on_hover_text("import the history from a CSV / TXT / DAT file (columns: x, y, …)").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("data", &["csv", "txt", "dat", "tsv"]).pick_file() {
+            if ui.small_button("📂 CSV…").on_hover_text("import the history from a CSV / TXT / DAT file (columns: x, y, …)").clicked()
+                && let Some(p) = rfd::FileDialog::new().add_filter("data", &["csv", "txt", "dat", "tsv"]).pick_file() {
                     let mut nf = FnSpec::File { path: p.display().to_string(), x_col: 0, y_col: 1, scale: 1.0, pts: vec![] };
                     if nf.reload().is_ok() {
                         *f = nf;
                         changed = true;
                     }
                 }
-            }
         });
         let mut row = |ui: &mut egui::Ui, label: &str, v: &mut f64| {
             ui.horizontal(|ui| {
@@ -244,12 +300,11 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
                         }
                         ui.end_row();
                     }
-                    if let Some(i) = remove {
-                        if pts.len() > 1 {
+                    if let Some(i) = remove
+                        && pts.len() > 1 {
                             pts.remove(i);
                             changed = true;
                         }
-                    }
                 });
                 if ui.small_button("+ row").clicked() {
                     let last = pts.last().copied().unwrap_or([0.0, 0.0]);
@@ -429,7 +484,7 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                 for p in visible {
                     label_info(ui, p.label, &omp::docs::param_help(def.kind, p.key));
                     let mut val = comp.params.get(p.key).cloned().unwrap_or_else(|| p.default.clone());
-                    if value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end) {
+                    if value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key) {
                         comp.params.insert(p.key.to_string(), val);
                         changed = true;
                     }
@@ -444,16 +499,13 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     ui.add_space(6.0);
     egui::CollapsingHeader::new(RichText::new("Map appearance").strong()).id_salt(format!("look_{id}")).default_open(false).show(ui, |ui| {
         ui.horizontal(|ui| {
-            if ui.button("Set image…").on_hover_text("PNG or JPEG shown in the component box (embedded in the model)").clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg"]).pick_file() {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        if image::load_from_memory(&bytes).is_ok() {
+            if ui.button("Set image…").on_hover_text("PNG or JPEG shown in the component box (embedded in the model)").clicked()
+                && let Some(path) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg"]).pick_file()
+                    && let Ok(bytes) = std::fs::read(&path)
+                        && image::load_from_memory(&bytes).is_ok() {
                             comp.image = Some(omp::model::base64_encode(&bytes));
                             changed = true;
                         }
-                    }
-                }
-            }
             if comp.image.is_some() && ui.button("Remove image").clicked() {
                 comp.image = None;
                 changed = true;
@@ -480,8 +532,8 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     changed |= ui.add(egui::TextEdit::multiline(&mut comp.note).desired_rows(2).desired_width(f32::INFINITY)).changed();
     if changed {
         // keep connections to renamed connection areas consistent
-        if let (Some(old), Some(new)) = (project.comp(id).and_then(|c| c.fe.clone()), comp.fe.as_ref()) {
-            if old.areas.len() == new.areas.len() {
+        if let (Some(old), Some(new)) = (project.comp(id).and_then(|c| c.fe.clone()), comp.fe.as_ref())
+            && old.areas.len() == new.areas.len() {
                 for (a, b) in old.areas.iter().zip(&new.areas) {
                     if a.name != b.name {
                         for c in project.connections.iter_mut() {
@@ -494,7 +546,6 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                     }
                 }
             }
-        }
         *project.comp_mut(id).unwrap() = comp;
         // drop connections to ports that no longer exist
         let ports: Vec<String> = project.ports(id).into_iter().map(|p| p.name).collect();
@@ -842,6 +893,27 @@ fn fe_geometry_editor(ui: &mut egui::Ui, comp: &mut omp::model::Component, ctx: 
     changed
 }
 
+/// Frequency range and number / spacing of the frequencies of the study sweep (two grid rows).
+fn sweep_rows(ui: &mut egui::Ui, st: &mut omp::model::Study, label: &str) -> bool {
+    let mut changed = false;
+    label_info(ui, label, omp::docs::study_help("f_range"));
+    ui.horizontal(|ui| {
+        changed |= num_edit(ui, &mut st.f_min);
+        ui.label("…");
+        changed |= num_edit(ui, &mut st.f_max);
+        ui.label("Hz");
+    });
+    ui.end_row();
+    label_info(ui, "Frequencies", omp::docs::study_help("n_freq"));
+    ui.horizontal(|ui| {
+        changed |= ui.add(egui::DragValue::new(&mut st.n_freq).range(1..=5000)).changed();
+        changed |= ui.selectable_value(&mut st.freq_log, false, "linear").changed();
+        changed |= ui.selectable_value(&mut st.freq_log, true, "logarithmic").changed();
+    });
+    ui.end_row();
+    changed
+}
+
 pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
     let mut changed = false;
     // which Chrono system this model will run on
@@ -855,6 +927,8 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
             Err(e) => format!("standard ChSystem: {e}"),
         }
     };
+    // acoustic analyses run over the study's sweep in every study but the transient one
+    let has_wbm = project.components.iter().any(|c| omp::wbm_link::is_wbm(&c.kind));
     let st = &mut project.study;
     ui.heading("Run Setup");
     ui.label(RichText::new("Analysis type, solver and physics settings shared by all cases.").weak());
@@ -875,20 +949,26 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         for (l, k, v) in [("End time", "t_end", &mut st.t_end), ("Time step", "dt", &mut st.dt), ("Output interval", "out_dt", &mut st.out_dt)] {
                             label_info(ui, l, omp::docs::study_help(k));
                             ui.horizontal(|ui| {
-                                changed |= num_edit(ui, v);
+                                changed |= step_edit(ui, v, false);
                                 ui.label("s");
                             });
                             ui.end_row();
                         }
-                        let n = (st.t_end / st.dt.max(1e-12)).ceil();
                         ui.label("");
-                        ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(1e-12)).ceil())).weak());
+                        ui.label(RichText::new("Scientific notation is accepted (1e-6); the smallest time step is 1e-8 s.").small().weak());
+                        ui.end_row();
+                        let n = (st.t_end / st.dt.max(omp::model::MIN_TIME_STEP)).ceil();
+                        ui.label("");
+                        ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(omp::model::MIN_TIME_STEP)).ceil())).weak());
                         ui.end_row();
                     }
                     StudyKind::Static => {
                         label_info(ui, "Nonlinear (Newton)", omp::docs::study_help("static_nonlinear"));
                         changed |= ui.checkbox(&mut st.static_nonlinear, "DoStaticNonlinear (else DoStaticLinear)").changed();
                         ui.end_row();
+                        if has_wbm {
+                            changed |= sweep_rows(ui, st, "Acoustic frequency range");
+                        }
                     }
                     StudyKind::Modal => {
                         label_info(ui, "Number of modes", omp::docs::study_help("n_modes"));
@@ -900,23 +980,12 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
                         changed |= ui.checkbox(&mut st.modal_preload, "solve static equilibrium first (gravity / loads)").changed();
                         ui.end_row();
+                        if has_wbm {
+                            changed |= sweep_rows(ui, st, "Acoustic frequency range");
+                        }
                     }
                     StudyKind::Frequency => {
-                        label_info(ui, "Frequency range", omp::docs::study_help("f_range"));
-                        ui.horizontal(|ui| {
-                            changed |= num_edit(ui, &mut st.f_min);
-                            ui.label("…");
-                            changed |= num_edit(ui, &mut st.f_max);
-                            ui.label("Hz");
-                        });
-                        ui.end_row();
-                        label_info(ui, "Frequencies", omp::docs::study_help("n_freq"));
-                        ui.horizontal(|ui| {
-                            changed |= ui.add(egui::DragValue::new(&mut st.n_freq).range(1..=5000)).changed();
-                            changed |= ui.selectable_value(&mut st.freq_log, false, "linear").changed();
-                            changed |= ui.selectable_value(&mut st.freq_log, true, "logarithmic").changed();
-                        });
-                        ui.end_row();
+                        changed |= sweep_rows(ui, st, "Frequency range");
                         label_info(ui, "Structural loss factor η", omp::docs::study_help("loss_factor"));
                         ui.horizontal(|ui| {
                             changed |= num_edit(ui, &mut st.loss_factor);
@@ -931,7 +1000,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
             });
             if st.kind == StudyKind::Frequency {
                 ui.add_space(4.0);
-                ui.label(RichText::new("Loads are harmonic: Force / Moment, Pressure and torque components take an amplitude and a phase. Results: amplitude and phase spectra of every displacement, velocity and angle output, and operating deflection shapes at the response peaks (Modes tab). The complex frequency response is solved with a sparse LU per frequency, in parallel.").small().weak());
+                ui.label(RichText::new("Loads are harmonic: Force / Moment, Pressure and torque components take an amplitude and a phase. Results: amplitude and phase spectra of every displacement, velocity and angle output, and operating deflection shapes at the response peaks (Modes tab). The complex frequency response is solved with a sparse LU per frequency, in parallel. Acoustics (WBM) analyses run at exactly these frequencies (each frequency of a radiation analysis solves a hybrid FE–wave based model: with many frequencies it dominates the run time).").small().weak());
             }
         });
         // ------------------------------------------------------------------ integrator / solver

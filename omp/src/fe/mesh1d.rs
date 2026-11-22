@@ -27,7 +27,7 @@ fn spacing(len: f64, p: &MeshParams) -> Vec<f64> {
     let rest = len - 2.0 * s;
     let nm = ((rest / h).ceil() as usize).max(1);
     let mut segs: Vec<f64> = half.clone();
-    segs.extend(std::iter::repeat(rest / nm as f64).take(nm));
+    segs.extend(std::iter::repeat_n(rest / nm as f64, nm));
     segs.extend(half.iter().rev());
     let total: f64 = segs.iter().sum();
     let mut out = vec![0.0];
@@ -140,11 +140,10 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
                     (nodes.len() - 1) as u32
                 }
             };
-            if let Some(a) = prev {
-                if a != id {
+            if let Some(a) = prev
+                && a != id {
                     elems.push(vec![a, id]);
                 }
-            }
             prev = Some(id);
         }
     }

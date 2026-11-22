@@ -514,13 +514,12 @@ fn hertel_mehlhorn(tris: Vec<Tri>, c: P2) -> Vec<Vec<RV>> {
             }
         }
         for (&(ka, kb), &(pi, i)) in &edge_map {
-            if let Some(&(qi, j)) = edge_map.get(&(kb, ka)) {
-                if pi < qi {
+            if let Some(&(qi, j)) = edge_map.get(&(kb, ka))
+                && pi < qi {
                     let p = polys[pi].as_ref().unwrap();
                     let len = dist(p[i].p, p[(i + 1) % p.len()].p);
                     cands.push((len, pi, i, qi, j));
                 }
-            }
         }
         cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         let mut merged_any = false;

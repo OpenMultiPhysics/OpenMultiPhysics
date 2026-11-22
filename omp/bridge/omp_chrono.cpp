@@ -521,6 +521,13 @@ double omp_function_eval(OmpSys* s, int fn, double t) {
     return s->funcs[fn]->GetVal(t);
 }
 
+void omp_function_set_const(OmpSys* s, int fn, double v) {
+    if (fn < 0 || fn >= (int)s->funcs.size())
+        return;
+    if (auto c = std::dynamic_pointer_cast<ChFunctionConst>(s->funcs[fn]))
+        c->SetConstant(v);
+}
+
 // ---------------------------------------------------------------------------- bodies
 
 int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, int npts, const char* path,
@@ -580,7 +587,7 @@ int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, 
         ChMatrix33<> J = b->GetInertia();
         b->SetMass(mass);
         b->SetInertia(J * scale);
-    } else if (mass_mode == 2 || shape == 6) {
+    } else if (mass_mode == 2 || mass_mode == 3 || shape == 6) {
         b->SetMass(mass > 0 ? mass : 1.0);
         if (inertia) {
             b->SetInertiaXX(ChVector3d(inertia[0], inertia[1], inertia[2]));
@@ -618,6 +625,18 @@ void omp_body_get(OmpSys* s, int body, double out[16]) {
     double vals[16] = {p.x(), p.y(), p.z(), q.e0(), q.e1(), q.e2(), q.e3(), v.x(),
                        v.y(), v.z(), w.x(), w.y(), w.z(), a.x(), a.y(), a.z()};
     std::memcpy(out, vals, sizeof(vals));
+}
+
+// Mesh bodies are ChBodyAuxRef: moves the center of mass to `com` (reference frame, no rotation)
+// while the reference frame stays put. Call after the mass and inertia have been set.
+int omp_body_set_com(OmpSys* s, int body, const double com[3]) {
+    OMP_TRY
+    auto ar = std::dynamic_pointer_cast<ChBodyAuxRef>(s->Body(body));
+    if (!ar)
+        throw std::runtime_error("the center of mass can only be moved on mesh bodies");
+    ar->SetFrameCOMToRef(ChFrame<>(V(com), QUNIT));
+    return 0;
+    OMP_CATCH(-1)
 }
 
 void omp_body_get_ext(OmpSys* s, int body, double out[12]) {
@@ -1248,12 +1267,28 @@ int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const doub
             obj = c;
             break;
         }
+        case 12: {
+            // torque on s1 (reaction on s2) set from outside between steps (omp_shaft_torque_set):
+            // electric motors of the circuit co-simulation
+            auto c = chrono_types::make_shared<ChShaftsAppliedTorque>();
+            c->Initialize(s->Shaft(s1), s->Shaft(s2));
+            c->SetTorque(0.0);
+            obj = c;
+            break;
+        }
         default:
             throw std::runtime_error("unknown shaft coupling type");
     }
     s->sys.Add(obj);
     return s->AddItem(ItemKind::ShaftCouple, type, obj);
     OMP_CATCH(-1)
+}
+
+void omp_shaft_torque_set(OmpSys* s, int item, double torque) {
+    if (item < 0 || item >= (int)s->items.size())
+        return;
+    if (auto c = std::dynamic_pointer_cast<ChShaftsAppliedTorque>(s->items[item].obj))
+        c->SetTorque(torque);
 }
 
 int omp_shaft_body_add(OmpSys* s, int type, int shaft, int body, const double dir[3], const double pos[3]) {
@@ -2192,6 +2227,25 @@ int omp_fe_part_stress(OmpSys* s, int part, double* out, int max) {
     return n;
 }
 
+// Peak stress of an IGA beam part from the cut force N (x) and the moment about the section z
+// axis at the first Gauss point of every element: max |N/A ± Mz c/I|.
+double omp_beam_stress(OmpSys* s, int part, double c, double area, double inertia) {
+    if (part < 0 || part >= (int)s->parts.size())
+        return std::nan("");
+    double mx = 0;
+    bool any = false;
+    for (auto& e : s->parts[part].elems) {
+        auto b = std::dynamic_pointer_cast<ChElementBeamIGA>(e);
+        if (!b || b->GetStressN().empty() || b->GetStressM().empty())
+            continue;
+        any = true;
+        double sn = b->GetStressN()[0].x() / area;
+        double sb = b->GetStressM()[0].z() * c / inertia;
+        mx = std::max(mx, std::max(std::abs(sn + sb), std::abs(sn - sb)));
+    }
+    return any ? mx : std::nan("");
+}
+
 int omp_node_count(OmpSys* s) {
     return (int)s->nodes.size();
 }
@@ -2270,6 +2324,18 @@ int omp_node_attach(OmpSys* s, int node, int body) {
         return s->AddItem(ItemKind::NodeLink, 1, l);
     }
     throw std::runtime_error("this node type (scalar field / curvature) cannot be attached to a body");
+    OMP_CATCH(-1)
+}
+
+int omp_nodes_set_vel(OmpSys* s, int first, int count, const double vel[3]) {
+    OMP_TRY
+    for (int i = first; i < first + count && i < (int)s->nodes.size(); i++) {
+        if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(s->nodes[i]))
+            nr->SetPosDt(V(vel));
+        else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(s->nodes[i]))
+            nx->SetPosDt(V(vel));
+    }
+    return 0;
     OMP_CATCH(-1)
 }
 

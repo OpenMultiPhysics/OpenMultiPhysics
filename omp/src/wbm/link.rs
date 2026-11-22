@@ -12,7 +12,7 @@
 //! Results are spectra: sound pressure level at the microphone points and radiated power.
 
 use crate::library::{Cat, CompDef, Dim, Domain, ParamKind, Side, choice, file, num, port, text, vec3};
-use crate::model::{Project, Value};
+use crate::model::{FnSpec, Project, Value};
 use num_complex::Complex64 as C64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,12 +31,42 @@ pub fn is_acoustic(kind: &str) -> bool {
 
 const BCS: &[&str] = &["Rigid", "Sound-soft (p = 0)", "Impedance", "Normal velocity (vibrating)", "Absorbing (ρc)"];
 
-fn bc_params(group: &'static str) -> Vec<crate::library::ParamDef> {
+/// Studies in which the Acoustics (WBM) analysis has its own frequency range (and acoustic
+/// excitations can come from the Fourier transform of transient signals).
+pub const TRANSIENT_STUDY: &[&str] = &["Transient"];
+
+/// Where the amplitude of an acoustic excitation comes from.
+pub const AMP_SOURCES: &[&str] = &["Constant amplitude", "Time history (Fourier transform)", "Study output channel (Fourier transform)"];
+
+/// Attributes giving an acoustic excitation its spectrum in a transient study: a constant
+/// amplitude `key`, or the Fourier transform of a time function or of an output channel of the
+/// study. `(src, fn, ch)` are the attribute keys of the source choice, the function and the channel.
+fn amp_params(group: &'static str, key: &'static str, label: &'static str, unit: &'static str, v: f64, keys: (&'static str, &'static str, &'static str), when: Option<(&'static str, &'static [&'static str])>, default_fn: FnSpec) -> Vec<crate::library::ParamDef> {
+    let (src, f, ch) = keys;
+    let mut s = choice(src, "Amplitude from", group, AMP_SOURCES, "Constant amplitude")
+        .help("Transient study: the excitation of every analysis frequency is the complex Fourier coefficient (amplitude and phase) of a time history — a time function, or an output channel of the transient study such as a body velocity or a load — over the window set on the Acoustics (WBM) component. Other studies use the constant amplitude.");
+    let mut a = num(key, label, group, unit, v);
+    if let Some((k, vals)) = when {
+        s = s.when(k, vals);
+        a = a.when(k, vals);
+    }
     vec![
+        s.when("@study", TRANSIENT_STUDY),
+        a.when(src, &["Constant amplitude"]),
+        crate::library::func(f, "Time history", group, "t [s]", unit, default_fn).when(src, &["Time history (Fourier transform)"]),
+        text(ch, "Output channel", group, "").when(src, &["Study output channel (Fourier transform)"]).help("an output channel of the study as 'Component | channel', as listed in the Plots tab (e.g. 'Box | velocity z'); the part after '|' may be shortened as long as it is unique"),
+    ]
+}
+
+const NORMAL_VELOCITY: &[&str] = &["Normal velocity (vibrating)"];
+
+fn bc_params(group: &'static str) -> Vec<crate::library::ParamDef> {
+    let mut v = vec![
         choice("bc", "Boundary condition", group, BCS, "Rigid").help("Rigid: zero normal velocity. Sound-soft: zero pressure. Impedance: p = Z·vn. Normal velocity: prescribed vibration amplitude (radiation). Absorbing: Z = ρc."),
         num("z_rel", "Impedance (× ρc)", group, "-", 3.0).when("bc", &["Impedance"]),
-        num("vn", "Normal velocity amplitude", group, "m/s", 1e-3).when("bc", &["Normal velocity (vibrating)"]),
-    ]
+    ];
+    v.extend(amp_params(group, "vn", "Normal velocity amplitude", "m/s", 1e-3, ("vn_src", "vn_fn", "vn_ch"), Some(("bc", NORMAL_VELOCITY)), FnSpec::Sine { amp: 1e-3, freq: 100.0, phase: 0.0, offset: 0.0 }));
+    v
 }
 
 fn example_titles() -> Vec<&'static str> {
@@ -106,11 +136,11 @@ fn acoustic_defs() -> Vec<CompDef> {
             "◉",
             "Monopole point source (line source in 2D).",
             dom(),
-            vec![
-                vec3("pos", "Position", "Main", "m", [0.0; 3]),
-                num("strength", "Strength", "Main", "-", 1.0),
-                choice("skind", "Strength given as", "Main", &["Amplitude (Pa at 1 m)", "Volume velocity (m³/s)"], "Amplitude (Pa at 1 m)"),
-            ],
+            {
+                let mut p = vec![vec3("pos", "Position", "Main", "m", [0.0; 3]), choice("skind", "Strength given as", "Main", &["Amplitude (Pa at 1 m)", "Volume velocity (m³/s)"], "Amplitude (Pa at 1 m)")];
+                p.extend(amp_params("Main", "strength", "Strength", "-", 1.0, ("s_src", "s_fn", "s_ch"), None, FnSpec::Sine { amp: 1.0, freq: 100.0, phase: 0.0, offset: 0.0 }));
+                p
+            },
         ),
         ac(
             "ac_plane_wave",
@@ -118,7 +148,11 @@ fn acoustic_defs() -> Vec<CompDef> {
             "⇉",
             "Plane wave incident on the obstacles (scattering problems).",
             dom(),
-            vec![vec3("dir", "Direction", "Main", "-", [1.0, 0.0, 0.0]), num("amp", "Amplitude", "Main", "Pa", 1.0)],
+            {
+                let mut p = vec![vec3("dir", "Direction", "Main", "-", [1.0, 0.0, 0.0])];
+                p.extend(amp_params("Main", "amp", "Amplitude", "Pa", 1.0, ("a_src", "a_fn", "a_ch"), None, FnSpec::Sine { amp: 1.0, freq: 100.0, phase: 0.0, offset: 0.0 }));
+                p
+            },
         ),
         ac(
             "ac_mic",
@@ -143,15 +177,15 @@ fn acoustic_defs() -> Vec<CompDef> {
     ]
 }
 
-/// Builds the WBM model of the acoustic components wired to `comp`'s "model" port; returns the
-/// model and the microphone positions.
+/// Builds the WBM model of the acoustic components wired to `comp`'s "model" port (constant
+/// excitation amplitudes); returns the model and the microphone positions.
 pub fn build_model(project: &Project, case: usize, comp: &crate::model::Component) -> Result<(Model, Vec<[f64; 3]>), String> {
+    build_model_with(project, case, comp, &|c, key| crate::assemble::P { comp: c, project, case }.num(key).map(|v| C64::new(v, 0.0)))
+}
+
+/// The acoustic components wired to `comp`'s "model" port (ids in creation order).
+fn acoustic_comps<'a>(project: &'a Project, comp: &crate::model::Component) -> Vec<&'a crate::model::Component> {
     use std::collections::HashSet;
-    use wbm::build2d::{self, Poly2, Region2, rect, regular_polygon};
-    use wbm::build3d::{self, BoxSpec, ConvexObstacle};
-    use wbm::geom::FaceGeom;
-    use wbm::model::{Face, PlaneWave, Source, SourceKind, Subdomain};
-    // all components of the acoustic node reached from the model port
     let mut seen: HashSet<(u32, String)> = HashSet::new();
     let mut stack = vec![(comp.id, "model".to_string())];
     while let Some(e) = stack.pop() {
@@ -170,8 +204,18 @@ pub fn build_model(project: &Project, case: usize, comp: &crate::model::Componen
     let mut ids: Vec<u32> = seen.iter().map(|(id, _)| *id).filter(|id| *id != comp.id).collect();
     ids.sort_unstable();
     ids.dedup();
+    ids.iter().filter_map(|id| project.comp(*id)).filter(|c| is_acoustic(&c.kind)).collect()
+}
+
+/// [`build_model`] with the complex excitation amplitudes given by `ex(component, attribute)`
+/// ("vn" of vibrating obstacles / walls, "strength" of sources, "amp" of plane waves).
+pub fn build_model_with(project: &Project, case: usize, comp: &crate::model::Component, ex: &dyn Fn(&crate::model::Component, &str) -> Result<C64, String>) -> Result<(Model, Vec<[f64; 3]>), String> {
+    use wbm::build2d::{self, Poly2, Region2, rect, regular_polygon};
+    use wbm::build3d::{self, BoxSpec, ConvexObstacle};
+    use wbm::geom::FaceGeom;
+    use wbm::model::{Face, PlaneWave, Source, SourceKind, Subdomain};
     // deterministic order (component ids, i.e. creation order)
-    let comps: Vec<&crate::model::Component> = ids.iter().filter_map(|id| project.comp(*id)).filter(|c| is_acoustic(&c.kind)).collect();
+    let comps: Vec<&crate::model::Component> = acoustic_comps(project, comp);
     let domains: Vec<&&crate::model::Component> = comps.iter().filter(|c| c.kind == "ac_domain").collect();
     let d = match domains.as_slice() {
         [d] => **d,
@@ -190,7 +234,7 @@ pub fn build_model(project: &Project, case: usize, comp: &crate::model::Componen
         Ok(match q.choice("bc").as_str() {
             "Sound-soft (p = 0)" => Bc::Pressure { p: C64::new(0.0, 0.0) },
             "Impedance" => Bc::Impedance { z: C64::new(q.num("z_rel")? * zc, 0.0) },
-            "Normal velocity (vibrating)" => Bc::Velocity { vn: C64::new(q.num("vn")?, 0.0) },
+            "Normal velocity (vibrating)" => Bc::Velocity { vn: ex(c, "vn")? },
             "Absorbing (ρc)" => Bc::Absorbing,
             _ => Bc::Rigid,
         })
@@ -324,13 +368,13 @@ pub fn build_model(project: &Project, case: usize, comp: &crate::model::Componen
     for c in comps.iter().filter(|c| c.kind == "ac_source") {
         let q = mk(c, project, case);
         let kind = if q.choice("skind").starts_with("Volume") { SourceKind::VolumeVelocity } else { SourceKind::Amplitude };
-        m.sources.push(Source { pos: q.vec3("pos")?, strength: C64::new(q.num("strength")?, 0.0), kind });
+        m.sources.push(Source { pos: q.vec3("pos")?, strength: ex(c, "strength")?, kind });
     }
     if let Some(c) = comps.iter().find(|c| c.kind == "ac_plane_wave") {
         let q = mk(c, project, case);
         let d = q.vec3("dir")?;
         let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
-        m.incident = Some(PlaneWave { dir: [d[0] / l, d[1] / l, d[2] / l], amp: C64::new(q.num("amp")?, 0.0) });
+        m.incident = Some(PlaneWave { dir: [d[0] / l, d[1] / l, d[2] / l], amp: ex(c, "amp")? });
     }
     let mut mics: Vec<[f64; 3]> = vec![];
     for c in comps.iter().filter(|c| c.kind == "ac_mic") {
@@ -370,18 +414,20 @@ fn defs_main() -> Vec<CompDef> {
                 show2: None,
             },
             file("file", "WBM model file", "Main", "WBM model", &["json"]).when("mode", &["WBM model file (JSON)"]),
-            num("f_min", "Lowest frequency", "Frequencies", "Hz", 50.0),
-            num("f_max", "Highest frequency", "Frequencies", "Hz", 500.0),
-            crate::library::int("n_freq", "Number of frequencies", "Frequencies", 12),
-            choice("spacing", "Spacing", "Frequencies", &["Linear", "Logarithmic"], "Linear"),
+            num("f_min", "Lowest frequency", "Frequencies", "Hz", 50.0).when("@study", TRANSIENT_STUDY).help("transient study: the acoustic frequencies are set here (the vibration and the acoustic excitations are Fourier transformed at them); other studies use the frequency sweep of the Run Setup"),
+            num("f_max", "Highest frequency", "Frequencies", "Hz", 500.0).when("@study", TRANSIENT_STUDY),
+            crate::library::int("n_freq", "Number of frequencies", "Frequencies", 12).when("@study", TRANSIENT_STUDY),
+            choice("spacing", "Spacing", "Frequencies", &["Linear", "Logarithmic"], "Linear").when("@study", TRANSIENT_STUDY),
+            num("t_from", "Fourier transform from", "Frequencies", "s", 0.0).when("@study", TRANSIENT_STUDY).help("only the part of the transient run after this time is Fourier transformed (skip start-up transients); the window then spans to the end of the run"),
+            choice("window", "Fourier window", "Frequencies", WINDOWS, "Rectangular").when("@study", TRANSIENT_STUDY).help("Rectangular: plain transform of the window. Hann: tapered (less leakage between frequencies for non-periodic signals), amplitude corrected"),
             num("n_trunc", "Truncation factor N", "Solver", "-", 1.5).help("number of wave functions per wavelength (WBM truncation rule)"),
             text("mics", "Microphones (x y z; x y z; …)", "Microphones", "1 0 0; 0 0 1"),
             num("c", "Speed of sound", "Fluid", "m/s", 343.0).when("mode", &["Radiation of the connected body (rigid or FE solid)"]),
             num("rho", "Fluid density", "Fluid", "kg/m³", 1.21).when("mode", &["Radiation of the connected body (rigid or FE solid)"]),
             num("h", "FE element size around the body", "Radiator", "m", 0.03).when("mode", &["Radiation of the connected body (rigid or FE solid)"]),
             crate::library::int("patches", "Surface patches per direction", "Radiator", 4).when("mode", &["Radiation of the connected body (rigid or FE solid)"]),
-            crate::library::int("field_freqs", "Field frequencies", "Fields", 6).help("Number of sweep frequencies (evenly spread, first and last included) at which the full pressure field is stored for the 3D field viewer (Results → Fields). 0 = none."),
-            crate::library::int("field_res", "Cut-plane resolution", "Fields", 40).help("Grid points per side of each cut plane through the model (3 orthogonal planes in 3D, the model plane in 2D)."),
+            crate::library::boolean("store_fields", "Store pressure fields", "Fields", true).help("store the full pressure field at every analysis frequency for the 3D field viewer (Results → Fields)"),
+            crate::library::int("field_res", "Cut-plane resolution", "Fields", 80).when("store_fields", &["true"]).help("Grid points per side of each cut plane through the model (3 orthogonal planes in 3D, the model plane in 2D)."),
         ],
     }]
 }
@@ -565,19 +611,6 @@ fn field_values_unchecked(sol: &wbm::solver::Solution, g: &FieldGeo) -> Vec<[f32
     out
 }
 
-fn field_picks(nf: usize, k: usize) -> Vec<usize> {
-    let k = k.min(nf);
-    match k {
-        0 => vec![],
-        1 => vec![nf / 2],
-        _ => {
-            let mut v: Vec<usize> = (0..k).map(|i| ((i as f64) * (nf - 1) as f64 / (k - 1) as f64).round() as usize).collect();
-            v.dedup();
-            v
-        }
-    }
-}
-
 /// One frequency-domain result curve.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Spectrum {
@@ -593,12 +626,18 @@ fn param(c: &crate::model::Component, project: &Project, case: usize, key: &str)
     p.num(key).unwrap_or(0.0)
 }
 
-/// Frequencies of an Acoustics (WBM) analysis component.
+/// Frequencies of an Acoustics (WBM) analysis component: its own range in a transient study,
+/// otherwise the frequency sweep of the study (in a frequency-domain study the acoustic analysis
+/// always runs at exactly the frequencies of the structural response).
 pub fn analysis_freqs(project: &Project, case: usize, comp: u32) -> Vec<f64> {
     project.comp(comp).map(|c| freqs(c, project, case)).unwrap_or_default()
 }
 
 fn freqs(c: &crate::model::Component, project: &Project, case: usize) -> Vec<f64> {
+    let st = &project.study;
+    if st.kind != crate::model::StudyKind::Transient {
+        return crate::model::sweep_freqs(st.f_min, st.f_max, st.n_freq, st.freq_log);
+    }
     let (a, b) = (param(c, project, case, "f_min").max(1e-3), param(c, project, case, "f_max"));
     let n = (param(c, project, case, "n_freq") as usize).clamp(1, 400);
     let log = crate::assemble::P { comp: c, project, case }.choice("spacing") == "Logarithmic";
@@ -738,11 +777,15 @@ fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGe
     }
 }
 
-fn sweep(model: &Model, fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], comp: &str, nfield: usize, res: usize, field: &mut Option<FieldResult>, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<Vec<Spectrum>, String> {
-    let prep = Arc::new(model.prepare()?);
-    let picks = field_picks(fs.len(), nfield);
-    let geo = (!picks.is_empty()).then(|| field_geometry(&prep, res));
-    let r = solve_freqs(fs, n_trunc, mics, geo.as_ref(), &picks, &|_| prep.clone(), cancel, progress)?;
+/// Solves the model over the sweep: `models` holds one model for every frequency, or a single
+/// model used at all of them (constant excitations). With `store`, the pressure field is kept at
+/// every frequency (cut planes of `res` points per side).
+#[allow(clippy::too_many_arguments)]
+fn sweep(models: &[Model], fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], comp: &str, store: bool, res: usize, field: &mut Option<FieldResult>, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<Vec<Spectrum>, String> {
+    let preps: Vec<Arc<wbm::model::Prepared>> = models.iter().map(|m| m.prepare().map(Arc::new)).collect::<Result<_, _>>()?;
+    let picks: Vec<usize> = if store { (0..fs.len()).collect() } else { vec![] };
+    let geo = (!picks.is_empty()).then(|| field_geometry(&preps[0], res));
+    let r = solve_freqs(fs, n_trunc, mics, geo.as_ref(), &picks, &|i| preps[if preps.len() == fs.len() { i } else { 0 }].clone(), cancel, progress)?;
     if let Some(g) = &geo {
         let mut fr = FieldResult { comp: comp.into(), name: "acoustic pressure".into(), unit: "Pa".into(), verts: g.verts.iter().map(|v| f3(*v)).collect(), tris: g.tris.clone(), kinds: g.kinds.clone(), lines: g.lines.clone(), points: g.points.clone(), ..Default::default() };
         for (f, v) in r.fields {
@@ -776,21 +819,108 @@ pub struct BodyHistory {
     pub quat: [f64; 4],
 }
 
-/// Single-sided complex amplitude of a sampled signal at frequency f.
-fn dft(t: &[f64], v: &[f64], f: f64) -> C64 {
-    if t.len() < 2 {
-        return C64::new(0.0, 0.0);
+/// Fourier transform window of transient signals.
+pub const WINDOWS: &[&str] = &["Rectangular", "Hann"];
+
+/// How transient signals are turned into spectra: samples from `t_from` on, with a Hann taper or not.
+#[derive(Clone, Copy, Debug)]
+pub struct Fourier {
+    pub t_from: f64,
+    pub hann: bool,
+}
+
+impl Default for Fourier {
+    fn default() -> Self {
+        Fourier { t_from: 0.0, hann: false }
     }
-    let span = t[t.len() - 1] - t[0];
-    let w = 2.0 * std::f64::consts::PI * f;
-    let mut acc = C64::new(0.0, 0.0);
-    for i in 1..t.len() {
-        let dt = t[i] - t[i - 1];
-        let tm = 0.5 * (t[i] + t[i - 1]);
-        let vm = 0.5 * (v[i] + v[i - 1]);
-        acc += C64::from_polar(vm * dt, -w * tm);
+}
+
+impl Fourier {
+    /// The transform settings of an Acoustics (WBM) component.
+    pub fn of(project: &Project, case: usize, comp: u32) -> Fourier {
+        let Some(c) = project.comp(comp) else { return Fourier::default() };
+        let p = crate::assemble::P { comp: c, project, case };
+        Fourier { t_from: p.num("t_from").unwrap_or(0.0), hann: p.choice("window") == "Hann" }
     }
-    acc * (2.0 / span.max(1e-12))
+
+    /// Single-sided complex amplitude A at frequency f of a sampled signal, v(t) ≈ Re(A e^{iωt}):
+    /// mean removed, over the samples at t ≥ `t_from`, normalized by the window's coherent gain.
+    pub fn amp(&self, t: &[f64], v: &[f64], f: f64) -> C64 {
+        let i0 = t.iter().position(|x| *x >= self.t_from - 1e-12).unwrap_or(t.len());
+        let (t, v) = (&t[i0..], &v[i0.min(v.len())..]);
+        let n = t.len().min(v.len());
+        if n < 2 {
+            return C64::new(0.0, 0.0);
+        }
+        let (t0, span) = (t[0], (t[n - 1] - t[0]).max(1e-12));
+        let win = |x: f64| if self.hann { 0.5 * (1.0 - (std::f64::consts::TAU * (x - t0) / span).cos()) } else { 1.0 };
+        // weighted mean (removed: the static part leaks into the low frequencies otherwise)
+        let (mut sw, mut swv) = (0.0, 0.0);
+        for i in 1..n {
+            let (dt, tm) = (t[i] - t[i - 1], 0.5 * (t[i] + t[i - 1]));
+            let w = win(tm) * dt;
+            sw += w;
+            swv += w * 0.5 * (v[i] + v[i - 1]);
+        }
+        let mean = if sw > 0.0 { swv / sw } else { 0.0 };
+        let om = std::f64::consts::TAU * f;
+        let mut acc = C64::new(0.0, 0.0);
+        for i in 1..n {
+            let (dt, tm) = (t[i] - t[i - 1], 0.5 * (t[i] + t[i - 1]));
+            let vm = 0.5 * (v[i] + v[i - 1]) - mean;
+            acc += C64::from_polar(vm * win(tm) * dt, -om * tm);
+        }
+        acc * (2.0 / sw.max(1e-300))
+    }
+}
+
+/// Output histories of the transient study, for acoustic excitations taken from them.
+pub struct TransientSignals<'a> {
+    pub time: &'a [f64],
+    pub channels: &'a [crate::run::ChannelMeta],
+    pub data: &'a [Vec<f64>],
+    /// end time of the study (time functions are sampled up to it)
+    pub t_end: f64,
+}
+
+impl TransientSignals<'_> {
+    /// The channel 'Component | name' (the name part may be a unique abbreviation).
+    fn channel(&self, spec: &str) -> Result<&[f64], String> {
+        let (c, n) = spec.split_once('|').or_else(|| spec.split_once('/')).map(|(a, b)| (a.trim(), b.trim())).unwrap_or(("", spec.trim()));
+        let hits: Vec<usize> = (0..self.channels.len()).filter(|i| (c.is_empty() || self.channels[*i].comp == c) && self.channels[*i].name == n).collect();
+        let hits = if hits.is_empty() { (0..self.channels.len()).filter(|i| (c.is_empty() || self.channels[*i].comp == c) && self.channels[*i].name.contains(n)).collect() } else { hits };
+        match hits.as_slice() {
+            [i] => Ok(&self.data[*i]),
+            [] => Err(format!("no output channel '{spec}' (write 'Component | channel' as in the Plots tab)")),
+            _ => Err(format!("output channel '{spec}' is ambiguous ({} matches)", hits.len())),
+        }
+    }
+}
+
+/// Complex amplitude per analysis frequency of an acoustic excitation (`keys` = source choice,
+/// constant amplitude, function, channel attributes): the constant for every frequency, or the
+/// Fourier transform of a time function / study output channel in a transient study.
+fn excitation(q: &crate::assemble::P, keys: (&str, &str, &str, &str), fs: &[f64], tr: Option<&TransientSignals>, four: &Fourier) -> Result<Vec<C64>, String> {
+    let (src, amp, f, ch) = keys;
+    let src = if tr.is_some() { q.choice(src) } else { String::new() };
+    match (src.as_str(), tr) {
+        ("Time history (Fourier transform)", Some(tr)) => {
+            let fun = q.func(f);
+            // sampled finely enough for the highest analysis frequency
+            let fmax = fs.iter().copied().fold(0.0, f64::max).max(1e-9);
+            let t1 = tr.t_end.max(four.t_from + 1e-9);
+            let h = (1.0 / (32.0 * fmax)).min((t1 - four.t_from) / 64.0).max((t1 - four.t_from) / 2e6);
+            let n = ((t1 - four.t_from) / h).ceil() as usize + 1;
+            let t: Vec<f64> = (0..n).map(|i| (four.t_from + i as f64 * h).min(t1)).collect();
+            let v: Vec<f64> = t.iter().map(|x| fun.eval(*x)).collect();
+            Ok(fs.iter().map(|fr| four.amp(&t, &v, *fr)).collect())
+        }
+        ("Study output channel (Fourier transform)", Some(tr)) => {
+            let d = tr.channel(&q.text(ch)).map_err(|e| format!("{}: {e}", q.comp.name))?;
+            Ok(fs.iter().map(|fr| four.amp(tr.time, d, *fr)).collect())
+        }
+        _ => Ok(vec![C64::new(q.num(amp)?, 0.0); fs.len()]),
+    }
 }
 
 /// Surface of a body split into patches: (OBJ text, patch centroids, outward normals) in world coordinates.
@@ -923,17 +1053,15 @@ pub struct FlexSurface {
 impl FlexSurface {
     /// Builds the vibration from a sampled position history of the vertices (transient study):
     /// velocity amplitudes iω·X(f) of the Fourier coefficients X at the frequencies `fs`.
-    pub fn from_history(name: &str, verts: Vec<[f64; 3]>, tris: Vec<[u32; 3]>, time: &[f64], pos: &[Vec<[f64; 3]>], fs: &[f64]) -> FlexSurface {
+    pub fn from_history(name: &str, verts: Vec<[f64; 3]>, tris: Vec<[u32; 3]>, time: &[f64], pos: &[Vec<[f64; 3]>], fs: &[f64], four: &Fourier) -> FlexSurface {
         let n = verts.len();
         let mut vel = vec![vec![[C64::new(0.0, 0.0); 3]; n]; fs.len()];
         for i in 0..n {
             for k in 0..3 {
+                // the transform removes the mean (static deflection)
                 let x: Vec<f64> = pos.iter().map(|p| p[i][k] - verts[i][k]).collect();
-                // remove the mean (static deflection) before transforming
-                let m = x.iter().sum::<f64>() / x.len().max(1) as f64;
-                let x: Vec<f64> = x.iter().map(|v| v - m).collect();
                 for (fi, f) in fs.iter().enumerate() {
-                    vel[fi][i][k] = C64::new(0.0, 2.0 * std::f64::consts::PI * f) * dft(time, &x, *f);
+                    vel[fi][i][k] = C64::new(0.0, 2.0 * std::f64::consts::PI * f) * four.amp(time, &x, *f);
                 }
             }
         }
@@ -1002,23 +1130,53 @@ fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
 
 /// Runs the Acoustics (WBM) analysis `comp_id`. `rad` is what its 'body' port is connected to,
 /// with the vibration computed by the study.
-pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(Vec<Spectrum>, Option<FieldResult>), String> {
+pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Option<&TransientSignals>, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(Vec<Spectrum>, Option<FieldResult>), String> {
     let c = project.comp(comp_id).ok_or("component not found")?;
     let p = crate::assemble::P { comp: c, project, case };
-    let nfield = p.num("field_freqs").unwrap_or(6.0).max(0.0) as usize;
-    let res = p.num("field_res").unwrap_or(40.0).max(4.0) as usize;
+    // models saved before "store_fields" kept no fields with field_freqs = 0
+    let store = match (c.params.get("store_fields"), c.params.get("field_freqs")) {
+        (Some(Value::Bool(b)), _) => *b,
+        (None, Some(Value::Int(0))) => false,
+        _ => true,
+    };
+    let res = p.num("field_res").unwrap_or(80.0).max(4.0) as usize;
     let mut field = None;
     let mode = p.choice("mode");
     let fs = freqs(c, project, case);
+    let four = Fourier::of(project, case, comp_id);
     let n_trunc = p.num("n_trunc")?;
     let mut mic = mics(&p.text("mics"));
     match mode.as_str() {
         "Acoustic model built on the map" => {
-            let (model, m) = build_model(project, case, c)?;
-            if !m.is_empty() {
-                mic = m;
+            // excitation spectra (constant, or Fourier transforms of transient signals)
+            let mut amps: std::collections::HashMap<(u32, &str), Vec<C64>> = std::collections::HashMap::new();
+            let mut driven = false;
+            for a in acoustic_comps(project, c) {
+                let q = crate::assemble::P { comp: a, project, case };
+                let keys: &[(&str, &str, &str, &str)] = match a.kind.as_str() {
+                    "ac_obstacle" | "ac_wall" => &[("vn_src", "vn", "vn_fn", "vn_ch")],
+                    "ac_source" => &[("s_src", "strength", "s_fn", "s_ch")],
+                    "ac_plane_wave" => &[("a_src", "amp", "a_fn", "a_ch")],
+                    _ => &[],
+                };
+                for k in keys {
+                    let v = excitation(&q, *k, &fs, tr, &four)?;
+                    driven |= tr.is_some() && q.choice(k.0) != "Constant amplitude";
+                    amps.insert((a.id, k.1), v);
+                }
             }
-            let s = sweep(&model, &fs, n_trunc, &mic, &c.name, nfield, res, &mut field, cancel, progress)?;
+            let amps = &amps;
+            let at = |i: usize| move |a: &crate::model::Component, key: &str| -> Result<C64, String> { amps.get(&(a.id, key)).map(|v| v[i]).ok_or_else(|| format!("{}: no amplitude '{key}'", a.name)) };
+            let n_models = if driven { fs.len() } else { 1 };
+            let mut models = Vec::with_capacity(n_models);
+            for i in 0..n_models {
+                let (model, m) = build_model_with(project, case, c, &at(i))?;
+                if i == 0 && !m.is_empty() {
+                    mic = m;
+                }
+                models.push(model);
+            }
+            let s = sweep(&models, &fs, n_trunc, &mic, &c.name, store, res, &mut field, cancel, progress)?;
             Ok((s, field))
         }
         "WBM example model" | "WBM model file (JSON)" => {
@@ -1034,7 +1192,7 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, cancel: 
             if !model.probes.is_empty() && p.comp.params.get("mics").is_none() {
                 mic = model.probes.clone();
             }
-            let s = sweep(&model, &fs, n_trunc, &mic, &c.name, nfield, res, &mut field, cancel, progress)?;
+            let s = sweep(std::slice::from_ref(&model), &fs, n_trunc, &mic, &c.name, store, res, &mut field, cancel, progress)?;
             Ok((s, field))
         }
         _ => {
@@ -1057,7 +1215,7 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, cancel: 
                             let amps = fs
                                 .iter()
                                 .map(|f| {
-                                    let a: Vec<C64> = comps.iter().map(|v| dft(&h.time, v, *f)).collect();
+                                    let a: Vec<C64> = comps.iter().map(|v| four.amp(&h.time, v, *f)).collect();
                                     [a[0], a[1], a[2], a[3], a[4], a[5]]
                                 })
                                 .collect();
@@ -1178,7 +1336,7 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, cancel: 
                 defaults: Defaults::default(),
             };
             let prep0 = model.prepare()?;
-            let picks = field_picks(fs.len(), nfield);
+            let picks: Vec<usize> = if store { (0..fs.len()).collect() } else { vec![] };
             let geo = (!picks.is_empty()).then(|| field_geometry(&prep0, res));
             let r = solve_freqs(&fs, n_trunc, &mic, geo.as_ref(), &picks, &|fi| Arc::new(prep0.with_patches(&patches_at(fi))), cancel, progress)?;
             if let Some(g) = &geo {

@@ -787,15 +787,13 @@ pub fn metrics(project: &crate::model::Project, case: usize, res: &mut crate::ru
         if !roll.is_empty() {
             put("max. roll angle", maxabs(&roll).to_degrees(), "deg");
         }
-        if !brake.is_empty() {
-            if let Some(k0) = (from..n).find(|i| brake[*i] > 0.1) {
-                if let Some(k1) = (k0..n).find(|i| speed[*i] < 0.1) {
+        if !brake.is_empty()
+            && let Some(k0) = (from..n).find(|i| brake[*i] > 0.1)
+                && let Some(k1) = (k0..n).find(|i| speed[*i] < 0.1) {
                     let d = ((px[k1] - px[k0]).powi(2) + (py[k1] - py[k0]).powi(2)).sqrt();
                     put("stopping distance", d, "m");
                     put("stopping time", t[k1] - t[k0], "s");
                 }
-            }
-        }
         let zs = &az[from..];
         let mean = zs.iter().sum::<f64>() / zs.len().max(1) as f64;
         put("ride: RMS vertical acceleration", (zs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / zs.len().max(1) as f64).sqrt(), "m/s²");

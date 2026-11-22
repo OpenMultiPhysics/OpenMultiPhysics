@@ -988,9 +988,6 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 out.push(("frame".into(), Target::Body(id)));
                 let color = palette(comp.id as usize);
                 cx.visuals.push(Visual::Body { id, comp: comp.id, shape: vshape, dims: vdims, offset: [0.0; 3], color, name: name.into(), surf });
-                if spec.collide {
-                    cx.arrows.push(ArrowMeta { comp: comp.id, name: format!("{name} contact"), at: Anchor { body: id, local: [0.0; 3] }, src: ArrowSrc::Contact(id) });
-                }
                 cx.body_channels(name, id);
             }
             "beam" | "cable" => {

@@ -40,13 +40,38 @@ pub struct ResultsView {
     pub forces: ForceOpts,
     /// 3D field viewer
     pub fields: super::fields::FieldView,
+    /// live log of the run in progress: (case name, time-stamped line)
+    pub live: Vec<(String, String)>,
+    /// progress of the run in progress: (case name, fraction done)
+    pub live_progress: Vec<(String, f32)>,
+}
+
+/// 2 = error, 1 = warning, 0 = plain, judged from a (time-stamped) log line.
+pub fn log_kind(l: &str) -> u8 {
+    let t = l.split_once("] ").map(|x| x.1).unwrap_or(l);
+    if t.starts_with("error") || t.contains("failed") || t.starts_with("cancelled") {
+        2
+    } else if t.starts_with("warning") {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn log_label(ui: &mut egui::Ui, l: &str) {
+    match log_kind(l) {
+        2 => ui.label(RichText::new(l).monospace().small().color(Color32::from_rgb(235, 100, 80))),
+        1 => ui.label(RichText::new(l).monospace().small().color(Color32::from_rgb(230, 170, 70))),
+        _ => ui.label(RichText::new(l).monospace().small()),
+    };
 }
 
 /// Display options of the force / moment vectors drawn in the animation.
 pub struct ForceOpts {
+    /// joint / motor / spring reaction forces
     pub forces: bool,
     pub moments: bool,
-    pub joints: bool,
+    /// contact forces (at the contact points)
     pub contacts: bool,
     /// automatic scale (largest vector = a quarter of the model size) times `factor`
     pub auto: bool,
@@ -61,7 +86,7 @@ pub struct ForceOpts {
 
 impl Default for ForceOpts {
     fn default() -> Self {
-        ForceOpts { forces: true, moments: false, joints: true, contacts: true, auto: true, factor: 1.0, manual: 1e-3, component: 0, hidden: BTreeSet::new() }
+        ForceOpts { forces: true, moments: false, contacts: true, auto: true, factor: 1.0, manual: 1e-3, component: 0, hidden: BTreeSet::new() }
     }
 }
 
@@ -83,6 +108,8 @@ impl Default for ResultsView {
             fft: false,
             forces: ForceOpts::default(),
             fields: Default::default(),
+            live: vec![],
+            live_progress: vec![],
         }
     }
 }
@@ -168,9 +195,13 @@ impl ResultsView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], running: bool) {
+        if running {
+            self.live_view(ui);
+            return;
+        }
         if results.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(if running { "Running…" } else { "No results yet — press ▶ Run." }).size(18.0).weak());
+                ui.label(RichText::new("No results yet — press ▶ Run.").size(18.0).weak());
             });
             return;
         }
@@ -383,7 +414,7 @@ impl ResultsView {
             ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("show floors and vehicle terrains (deformable soil included)");
             ui.checkbox(&mut self.view.follow, "follow").on_hover_text("keep the camera centered on the model");
             if let Some(r) = results.get(self.anim_case.min(results.len() - 1)) {
-                if !r.arrows.is_empty() {
+                if !r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty()) {
                     self.force_menu(ui, r);
                 }
             }
@@ -396,8 +427,9 @@ impl ResultsView {
     /// Settings of the force / moment vectors.
     fn force_menu(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let f = &mut self.forces;
-        ui.checkbox(&mut f.forces, RichText::new("→ forces").color(FORCE_COL)).on_hover_text("joint reaction forces and contact forces as arrows");
-        ui.checkbox(&mut f.moments, RichText::new("⟳ moments").color(MOMENT_COL)).on_hover_text("joint reaction moments and contact torques as double-headed arrows");
+        ui.checkbox(&mut f.forces, RichText::new("→ forces").color(FORCE_COL)).on_hover_text("joint, motor and spring reaction forces as arrows");
+        ui.checkbox(&mut f.moments, RichText::new("⟳ moments").color(MOMENT_COL)).on_hover_text("joint reaction moments as double-headed arrows");
+        ui.checkbox(&mut f.contacts, RichText::new("● contacts").color(CONTACT_COL)).on_hover_text("contact forces as arrows at the contact points (the strongest ones of each frame), scaled on their own");
         ui.menu_button("Vectors ▾", |ui| {
             ui.set_min_width(320.0);
             ui.horizontal(|ui| {
@@ -406,18 +438,14 @@ impl ResultsView {
                     ui.selectable_value(&mut f.component, i, *n);
                 }
             });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut f.joints, "joints & motors");
-                ui.checkbox(&mut f.contacts, "contacts");
-            });
             ui.separator();
-            ui.checkbox(&mut f.auto, "Automatic scale").on_hover_text("the largest vector over the whole animation is drawn a quarter of the model size long");
+            ui.checkbox(&mut f.auto, "Automatic scale").on_hover_text("the largest vector over the whole animation is drawn a quarter of the model size long (reaction forces, moments and contact forces are scaled separately)");
             if f.auto {
                 ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale factor"));
             } else {
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut f.manual).speed(1e-5).range(1e-12..=1e6).max_decimals(8));
-                    ui.label("m per N (N·m)");
+                    ui.label("m per N (N·m), all vectors");
                 });
             }
             ui.separator();
@@ -437,7 +465,7 @@ impl ResultsView {
         });
     }
 
-    /// Force / moment arrows of a frame: (point, vector [m], color, moment).
+    /// Force / moment / contact arrows of a frame: (point, vector [m], color, moment).
     fn arrows(&self, r: &CaseResult, snap: &Snapshot) -> (Vec<([f64; 3], [f64; 3], Color32, bool)>, String) {
         let f = &self.forces;
         let pick = |v: [f32; 3]| -> [f64; 3] {
@@ -448,37 +476,47 @@ impl ResultsView {
                 _ => [v[0] as f64, v[1] as f64, v[2] as f64],
             }
         };
-        let shown = |a: &omp::assemble::ArrowMeta| {
-            !f.hidden.contains(&a.name)
-                && match a.src {
-                    omp::assemble::ArrowSrc::Item(_) => f.joints,
-                    omp::assemble::ArrowSrc::Contact(_) => f.contacts,
-                }
-        };
+        let is_contact = |a: &omp::assemble::ArrowMeta| matches!(a.src, omp::assemble::ArrowSrc::Contact(_));
+        let shown = |a: &omp::assemble::ArrowMeta| !f.hidden.contains(&a.name) && if is_contact(a) { f.contacts } else { f.forces || f.moments };
         let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        // automatic scale from the largest vector of the whole run (forces and moments separately)
-        let (mut fmax, mut mmax) = (0.0f64, 0.0f64);
+        // automatic scales from the largest vectors of the whole run: reaction forces, reaction
+        // moments and contact forces separately (their magnitudes differ by orders of magnitude)
+        let (mut fmax, mut mmax, mut cmax) = (0.0f64, 0.0f64, 0.0f64);
         for fr in &r.frames {
             for (a, v) in r.arrows.iter().zip(&fr.arrows) {
-                if shown(a) {
+                if !shown(a) {
+                    continue;
+                }
+                let m = norm(pick([v[3], v[4], v[5]]));
+                if is_contact(a) {
+                    cmax = cmax.max(norm(pick([v[0], v[1], v[2]])));
+                    mmax = mmax.max(m);
+                } else {
                     fmax = fmax.max(norm(pick([v[0], v[1], v[2]])));
-                    mmax = mmax.max(norm(pick([v[3], v[4], v[5]])));
+                    mmax = mmax.max(m);
+                }
+            }
+            if f.contacts {
+                for c in &fr.contacts {
+                    cmax = cmax.max(norm(pick([c[3], c[4], c[5]])));
                 }
             }
         }
         let len = 0.25 * r.size.max(1e-3) * f.factor as f64;
-        let (sf, sm) = if f.auto { (if fmax > 0.0 { len / fmax } else { 0.0 }, if mmax > 0.0 { len / mmax } else { 0.0 }) } else { (f.manual, f.manual) };
+        let auto = |m: f64| if m > 0.0 { len / m } else { 0.0 };
+        let (sf, sm, sc) = if f.auto { (auto(fmax), auto(mmax), auto(cmax)) } else { (f.manual, f.manual, f.manual) };
         let mut out = vec![];
         for (a, v) in r.arrows.iter().zip(&snap.arrows) {
             if !shown(a) {
                 continue;
             }
             let p = super::view3d::anchor_point(&a.at, snap);
-            let contact = matches!(a.src, omp::assemble::ArrowSrc::Contact(_));
-            if f.forces {
+            let contact = is_contact(a);
+            if f.forces && !contact || contact {
                 let fv = pick([v[0], v[1], v[2]]);
-                if norm(fv) > 1e-9 * fmax.max(1e-30) {
-                    out.push((p, fv.map(|x| x * sf), if contact { CONTACT_COL } else { FORCE_COL }, false));
+                let top = if contact { cmax } else { fmax };
+                if norm(fv) > 1e-9 * top.max(1e-30) {
+                    out.push((p, fv.map(|x| x * if contact { sc } else { sf }), if contact { CONTACT_COL } else { FORCE_COL }, false));
                 }
             }
             if f.moments {
@@ -488,11 +526,26 @@ impl ResultsView {
                 }
             }
         }
+        if f.contacts {
+            for c in &snap.contacts {
+                let cv = pick([c[3], c[4], c[5]]);
+                if norm(cv) > 1e-9 * cmax.max(1e-30) {
+                    out.push(([c[0] as f64, c[1] as f64, c[2] as f64], cv.map(|x| x * sc), CONTACT_COL, false));
+                }
+            }
+        }
         let comp = ["", " (x)", " (y)", " (z)"][f.component];
-        let legend = match (f.forces, f.moments, f.auto) {
-            (true, _, true) | (_, true, true) => format!("vectors{comp}: max force {} N, max moment {} N·m", omp::model::fmt_num(fmax), omp::model::fmt_num(mmax)),
-            _ => String::new(),
-        };
+        let mut parts = vec![];
+        if f.forces && fmax > 0.0 {
+            parts.push(format!("max force {} N", omp::model::fmt_num(fmax)));
+        }
+        if f.moments && mmax > 0.0 {
+            parts.push(format!("max moment {} N·m", omp::model::fmt_num(mmax)));
+        }
+        if f.contacts && cmax > 0.0 {
+            parts.push(format!("max contact force {} N", omp::model::fmt_num(cmax)));
+        }
+        let legend = if f.auto && !parts.is_empty() { format!("vectors{comp}: {}", parts.join(", ")) } else { String::new() };
         (out, legend)
     }
 
@@ -556,7 +609,7 @@ impl ResultsView {
         }
         let snap = &r.frames[self.frame];
         let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
-        let (arrows, vlegend) = if r.arrows.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap) };
+        let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
         let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
@@ -734,13 +787,37 @@ impl ResultsView {
         });
     }
 
+    /// Progress and log of the run in progress (shown until the results are available).
+    fn live_view(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Simulation running — results appear here when it finishes").strong());
+        });
+        for (name, f) in &self.live_progress {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                ui.add(egui::ProgressBar::new(*f).desired_width(240.0).show_percentage());
+            });
+        }
+        ui.separator();
+        let multi = self.live_progress.len() > 1;
+        egui::ScrollArea::vertical().id_salt("live_log").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            for (case, l) in &self.live {
+                if multi {
+                    log_label(ui, &format!("{case}: {l}"));
+                } else {
+                    log_label(ui, l);
+                }
+            }
+        });
+    }
+
     fn log(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for r in results {
                 ui.label(RichText::new(format!("{} — {:?}, {:.3} s wall time", r.case_name, r.kind, r.wall_time)).strong());
-                ui.label(format!("Chrono system: {} position coords, {} velocity coords, {} constraints", r.n_coords.0, r.n_coords.1, r.n_coords.2));
                 for l in &r.log {
-                    ui.label(l);
+                    log_label(ui, l);
                 }
                 if let Some(e) = &r.error {
                     ui.colored_label(Color32::from_rgb(230, 90, 70), format!("error: {e}"));

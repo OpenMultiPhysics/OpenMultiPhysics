@@ -19,7 +19,7 @@ fn stop_run() {
     let r = stopped("pendulum");
     assert!(r.error.is_none(), "{:?}", r.error);
     assert!(r.time.len() >= 2 && r.time.len() < 20, "{} samples", r.time.len());
-    assert!(r.log.iter().any(|l| l.starts_with("cancelled at")));
+    assert!(r.log.iter().any(|l| l.contains("] cancelled at")));
     // modal (between modes) and frequency response (inside the Chrono bridge sweep)
     for id in ["cantilever_modal", "harmonic_plate"] {
         let r = stopped(id);

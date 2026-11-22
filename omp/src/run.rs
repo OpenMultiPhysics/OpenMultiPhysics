@@ -25,6 +25,10 @@ pub struct Snapshot {
     /// force (3) and moment (3) of each arrow of `CaseResult::arrows`, absolute frame
     #[serde(default)]
     pub arrows: Vec<[f32; 6]>,
+    /// contact points: position (3) and force (3) on the second body of each pair, absolute frame
+    /// (the strongest few per frame)
+    #[serde(default)]
+    pub contacts: Vec<[f32; 6]>,
     /// particle positions per particle cloud
     #[serde(default)]
     pub particles: Vec<Vec<[f32; 3]>>,
@@ -82,9 +86,14 @@ pub struct CaseResult {
 
 pub enum RunMsg {
     Progress { case: usize, frac: f32 },
+    /// a log line produced while the case is running (already time-stamped)
+    Log { case: usize, line: String },
     Done(Box<CaseResult>),
     Finished,
 }
+
+/// Contact vectors kept per frame (the strongest ones).
+pub const MAX_CONTACT_VECTORS: usize = 150;
 
 pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
     let bodies = (0..b.n_bodies as i32)
@@ -134,7 +143,8 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
             (x0 as f32, y0 as f32, b.sim.terrain_heights(d.vehicle, x0, y0, d.dx, d.dx, d.nx, d.ny))
         })
         .collect();
-    Snapshot { t, bodies, nodes, mp, field, stress, arrows, particles, terrain }
+    let contacts = b.sim.contacts(MAX_CONTACT_VECTORS);
+    Snapshot { t, bodies, nodes, mp, field, stress, arrows, contacts, particles, terrain }
 }
 
 fn record(b: &mut Built, data: &mut [Vec<f64>]) {
@@ -240,7 +250,63 @@ pub const STOPPED: &str = "stopped by user";
 /// Runs one case. `progress` receives fractions in [0, 1]. Setting `cancel` stops it: a
 /// transient study keeps the steps computed so far, other studies end with [`STOPPED`].
 pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> CaseResult {
+    run_case_logged(project, case, cancel, progress, &mut |_| {})
+}
+
+/// Time-stamped run log: every line is kept for `CaseResult::log` and also handed to `live`
+/// right away, so the GUI can show the progress of a running case.
+struct Logger<'a> {
+    t0: Instant,
+    live: &'a mut dyn FnMut(&str),
+    lines: Vec<String>,
+}
+
+impl Logger<'_> {
+    fn say(&mut self, s: String) {
+        let l = format!("[{:8.2} s] {s}", self.t0.elapsed().as_secs_f64());
+        (self.live)(&l);
+        self.lines.push(l);
+    }
+}
+
+/// Throttle for periodic progress lines: fires when the integer percentage advances or
+/// `secs` seconds passed since the last line.
+struct Tick {
+    pct: i64,
+    last: Instant,
+    secs: f64,
+}
+
+impl Tick {
+    fn new(secs: f64) -> Tick {
+        Tick { pct: 0, last: Instant::now(), secs }
+    }
+
+    fn due(&mut self, frac: f64) -> bool {
+        let p = (frac * 10.0).floor() as i64;
+        if p > self.pct || self.last.elapsed().as_secs_f64() >= self.secs {
+            self.pct = self.pct.max(p);
+            self.last = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Estimated remaining wall time as text, from the fraction done.
+fn eta(t0: Instant, frac: f64) -> String {
+    if frac <= 1e-6 || frac >= 1.0 {
+        return String::new();
+    }
+    let el = t0.elapsed().as_secs_f64();
+    format!(", about {:.1} s left", el * (1.0 - frac) / frac)
+}
+
+/// [`run_case`] that also streams the log lines to `live` while the case runs.
+pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), live: &mut dyn FnMut(&str)) -> CaseResult {
     let t0 = Instant::now();
+    let mut lg = Logger { t0, live, lines: vec![] };
     let st = &project.study;
     let case_name = project.cases.cases.get(case).map(|c| c.name.clone()).unwrap_or_else(|| format!("Case {}", case + 1));
     let mut res = CaseResult {
@@ -264,23 +330,45 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
         n_coords: (0, 0, 0),
         field_name: scalar_field_name(project),
     };
+    lg.say(format!("{}: {} study of '{}' started", res.case_name, st.kind.name(), project.name));
+    lg.say(format!("checking the model ({} components, {} connections) …", project.components.len(), project.connections.len()));
     let issues = crate::validate::validate(project);
     let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(project)).collect();
     if !errors.is_empty() {
         res.error = Some(format!("the model is not valid:\n  • {}", errors.join("\n  • ")));
+        lg.say(format!("model check failed with {} error(s)", errors.len()));
+        res.log = std::mem::take(&mut lg.lines);
         return res;
     }
+    let nwarn = issues.iter().filter(|i| !i.error).count();
+    lg.say(if nwarn == 0 { "model check passed".to_string() } else { format!("model check passed with {nwarn} warning(s)") });
     for w in issues.iter().filter(|i| !i.error) {
-        res.log.push(format!("warning: {}", w.text(project)));
+        lg.say(format!("warning: {}", w.text(project)));
     }
+    lg.say("assembling the Chrono system (meshing, joints, loads, contacts) …".into());
+    let t_asm = Instant::now();
     let mut b = match assemble::assemble(project, case) {
         Ok(b) => b,
         Err(e) => {
+            lg.say(format!("assembly failed: {e}"));
             res.error = Some(e);
+            res.log = std::mem::take(&mut lg.lines);
             return res;
         }
     };
-    res.log.append(&mut b.log);
+    for l in std::mem::take(&mut b.log) {
+        lg.say(l);
+    }
+    let n_nodes = b.sim.node_count();
+    lg.say(format!(
+        "assembled in {:.2} s: {} rigid bodies, {} FE nodes, {} output channels, {} visuals, {} reaction-force vectors",
+        t_asm.elapsed().as_secs_f64(),
+        b.n_bodies,
+        n_nodes,
+        b.channels.len(),
+        b.visuals.len(),
+        b.arrows.len()
+    ));
     res.channels = b.channels.iter().map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() }).collect();
     res.visuals = b.visuals.clone();
     res.arrows = b.arrows.clone();
@@ -291,6 +379,15 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
     b.sim.set_contact(st.stiff_contact, st.contact_model.code());
     // `cancel` outlives `b` (dropped at the end of this function)
     b.sim.set_cancel(Some(cancel));
+    lg.say(format!(
+        "settings: integrator {}, linear solver {}, up to {} iterations, tolerance {:e}, contact model {}{}",
+        st.integrator.name(),
+        st.linear_solver().name(),
+        st.max_iters,
+        st.tol,
+        st.contact_model.name(),
+        if st.stiff_contact { " (stiff contact Jacobians)" } else { "" }
+    ));
     let stop = || if cancel.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(()) };
     // bodies whose motion feeds additional analyses
     let tracked: Vec<i32> = b.analyses.iter().filter_map(|a| a.body.map(|x| x.0)).collect();
@@ -358,27 +455,50 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
     let has_analysis = !b.analyses.is_empty();
     let chrono_frac = if has_analysis { 0.6 } else { 1.0 };
     let r: Result<(), String> = (|| {
+        lg.say("initializing the system (assembling matrices, collision setup) …".into());
+        let t_init = Instant::now();
         b.sim.initialize()?;
         stop()?;
+        lg.say(format!("initialized in {:.2} s", t_init.elapsed().as_secs_f64()));
         if let Ok(n) = b.sim.num_coords() {
             res.n_coords = n;
-            res.log.push(format!("Chrono system: {} position coords, {} velocity coords, {} constraints", n.0, n.1, n.2));
+            lg.say(format!("Chrono system: {} position coords, {} velocity coords, {} constraints", n.0, n.1, n.2));
         }
         match st.kind {
             StudyKind::Transient => {
                 let dt = st.dt.max(1e-9);
                 let nsteps = (st.t_end / dt).ceil().max(1.0) as usize;
                 let every = ((st.out_dt / dt).round() as usize).max(1);
+                lg.say(format!(
+                    "time stepping: dt = {} s, t_end = {} s → {nsteps} steps, a result frame every {every} step(s) (≈ {} frames)",
+                    crate::model::fmt_num(dt),
+                    crate::model::fmt_num(st.t_end),
+                    nsteps / every + 1
+                ));
                 res.time.push(0.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
                 sample_bodies(&mut b, &mut hist, 0.0);
+                let t_step = Instant::now();
+                let mut tick = Tick::new(5.0);
                 for k in 1..=nsteps {
                     if cancel.load(Ordering::Relaxed) {
-                        res.log.push(format!("cancelled at t = {:.4} s", b.sim.time()));
+                        lg.say(format!("cancelled at t = {:.4} s (step {} of {nsteps})", b.sim.time(), k - 1));
                         break;
                     }
                     b.sim.step(dt)?;
+                    if tick.due(k as f64 / nsteps as f64) {
+                        let e = b.sim.energy();
+                        lg.say(format!(
+                            "t = {:.4} s, step {k}/{nsteps} ({:.0} %){} — kinetic {} J, potential {} J, {} contact(s)",
+                            b.sim.time(),
+                            100.0 * k as f64 / nsteps as f64,
+                            eta(t_step, k as f64 / nsteps as f64),
+                            crate::model::fmt_num(e[0] + e[1]),
+                            crate::model::fmt_num(e[2]),
+                            e[3] as i64
+                        ));
+                    }
                     if k % every == 0 || k == nsteps {
                         let t = b.sim.time();
                         res.time.push(t);
@@ -389,31 +509,45 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                         progress(chrono_frac * k as f32 / nsteps as f32);
                     }
                 }
+                lg.say(format!("time stepping done: {} frames stored, {:.2} s of solver time", res.time.len(), t_step.elapsed().as_secs_f64()));
             }
             StudyKind::Static => {
                 res.time.push(0.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
+                lg.say(format!("solving the {} static equilibrium …", if st.static_nonlinear { "nonlinear" } else { "linear" }));
+                let t_s = Instant::now();
                 b.sim.do_static(st.static_nonlinear)?;
                 stop()?;
+                lg.say(format!("static solve finished in {:.2} s", t_s.elapsed().as_secs_f64()));
                 res.time.push(1.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 1.0));
-                res.log.push("static equilibrium reached (frame 0: initial, frame 1: equilibrium)".into());
+                lg.say("static equilibrium reached (frame 0: initial, frame 1: equilibrium)".into());
             }
             StudyKind::Modal => {
                 if st.modal_preload {
+                    lg.say("computing the static pre-load equilibrium …".into());
                     b.sim.do_static(st.static_nonlinear)?;
-                    res.log.push("static pre-load equilibrium computed before the modal analysis".into());
+                    lg.say("static pre-load equilibrium computed before the modal analysis".into());
                     stop()?;
                 }
                 res.time.push(0.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
                 progress(0.1);
+                lg.say(format!("Chrono::Modal: solving the {} eigenproblem for {} mode(s) …", if st.damped_modal { "damped" } else { "undamped" }, st.n_modes.max(1)));
+                let t_m = Instant::now();
                 let modes = b.sim.modal_solve(st.n_modes.max(1), st.damped_modal)?;
                 stop()?;
-                res.log.push(format!("Chrono::Modal: {} {} modes found", modes.len(), if st.damped_modal { "damped" } else { "undamped" }));
+                lg.say(format!("Chrono::Modal: {} {} modes found in {:.2} s", modes.len(), if st.damped_modal { "damped" } else { "undamped" }, t_m.elapsed().as_secs_f64()));
+                for (i, (f, z)) in modes.iter().enumerate().take(30) {
+                    lg.say(format!("  mode {}: {} Hz, damping ratio {}", i + 1, crate::model::fmt_num(*f), crate::model::fmt_num(*z)));
+                }
+                if modes.len() > 30 {
+                    lg.say(format!("  … and {} more", modes.len() - 30));
+                }
+                lg.say("generating mode-shape animations …".into());
                 let amp = 0.08 * b.size;
                 let nph = 24;
                 for (i, (f, z)) in modes.iter().enumerate() {
@@ -431,8 +565,9 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
             }
             StudyKind::Frequency => {
                 if st.modal_preload {
+                    lg.say("computing the static pre-load equilibrium …".into());
                     b.sim.do_static(st.static_nonlinear)?;
-                    res.log.push("static pre-load equilibrium computed before the frequency response".into());
+                    lg.say("static pre-load equilibrium computed before the frequency response".into());
                     stop()?;
                 }
                 let freqs = crate::model::sweep_freqs(st.f_min, st.f_max, st.n_freq, st.freq_log);
@@ -451,8 +586,15 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                 res.frames.push(snapshot(&mut b, 0.0));
                 progress(chrono_frac * 0.05);
                 let t1 = Instant::now();
+                lg.say(format!(
+                    "solving the frequency response at {} frequencies ({}–{} Hz, {} spacing) …",
+                    freqs.len(),
+                    crate::model::fmt_num(freqs[0]),
+                    crate::model::fmt_num(*freqs.last().unwrap()),
+                    if st.freq_log { "logarithmic" } else { "linear" }
+                ));
                 let ndof = b.sim.freq_response(&freqs, st.loss_factor)?;
-                res.log.push(format!(
+                lg.say(format!(
                     "frequency response: {} frequencies {}–{} Hz, {ndof} DOF, loss factor η = {} ({:.2} s)",
                     freqs.len(),
                     crate::model::fmt_num(freqs[0]),
@@ -468,6 +610,8 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                 for f in flex.values_mut() {
                     f.harmonic = Some(vec![vec![[num_complex::Complex64::new(0.0, 0.0); 3]; f.ids.len()]; freqs.len()]);
                 }
+                lg.say("extracting amplitudes and phases of the output channels …".into());
+                let mut ftick = Tick::new(5.0);
                 let mut body_vel: HashMap<i32, Vec<[num_complex::Complex64; 6]>> = tracked.iter().map(|id| (*id, vec![[num_complex::Complex64::new(0.0, 0.0); 6]; freqs.len()])).collect();
                 for k in 0..freqs.len() {
                     stop()?;
@@ -515,6 +659,9 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                             }
                         }
                     }
+                    if ftick.due((k + 1) as f64 / freqs.len() as f64) {
+                        lg.say(format!("frequency {}/{} ({} Hz) post-processed", k + 1, freqs.len(), crate::model::fmt_num(freqs[k])));
+                    }
                     progress(chrono_frac * (0.05 + 0.75 * (k + 1) as f32 / freqs.len() as f32));
                 }
                 b.sim.modal_restore();
@@ -554,7 +701,7 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                     res.modes.push(Mode { freq: freqs[k], damping: 0.0, frames });
                 }
                 b.sim.modal_restore();
-                res.log.push(format!("{} operating deflection shapes at the response peaks (Modes tab)", res.modes.len()));
+                lg.say(format!("{} operating deflection shapes at the response peaks (Modes tab)", res.modes.len()));
                 for (id, v) in body_vel {
                     harmonic.insert(id, (freqs.clone(), v));
                 }
@@ -564,11 +711,16 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
         Ok(())
     })();
     if let Err(e) = r {
+        lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
         res.error = Some(e);
     }
     // vehicle performance metrics
     if res.error.is_none() {
+        let n0 = res.metrics.len();
         crate::vehicle::metrics(project, case, &mut res);
+        for (c, n, v, u) in &res.metrics[n0..] {
+            lg.say(format!("metric {c} / {n}: {} {u}", crate::model::fmt_num(*v)));
+        }
     }
     // additional analyses
     if res.error.is_none() {
@@ -576,10 +728,18 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
         for (i, a) in b.analyses.clone().iter().enumerate() {
             let name = project.comp(a.comp).map(|c| c.name.clone()).unwrap_or_default();
             if cancel.load(Ordering::Relaxed) {
-                res.log.push(format!("{name}: WBM analysis skipped ({STOPPED})"));
+                lg.say(format!("{name}: WBM analysis skipped ({STOPPED})"));
                 continue;
             }
-            let mut prog = |f: f32| progress(chrono_frac + (1.0 - chrono_frac) * (i as f32 + f) / n);
+            lg.say(format!("{name}: starting the acoustic analysis ({} of {})", i + 1, b.analyses.len()));
+            let t_a = Instant::now();
+            let mut atick = Tick::new(5.0);
+            let mut prog = |f: f32| {
+                progress(chrono_frac + (1.0 - chrono_frac) * (i as f32 + f) / n);
+                if atick.due(f as f64) {
+                    lg.say(format!("{name}: acoustic analysis {:.0} %{}", 100.0 * f, eta(t_a, f as f64)));
+                }
+            };
             let surface;
             let rad = if let Some(ft) = a.fe.and_then(|fe| flex.get(&fe)) {
                 surface = match &ft.harmonic {
@@ -605,16 +765,33 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
             };
             match crate::wbm_link::run(project, case, a.comp, rad, cancel, &mut prog) {
                 Ok((mut s, field)) => {
-                    res.log.push(format!("{name}: WBM analysis done ({} spectra{})", s.len(), if field.is_some() { ", pressure fields" } else { "" }));
+                    lg.say(format!("{name}: WBM analysis done in {:.2} s ({} spectra{})", t_a.elapsed().as_secs_f64(), s.len(), if field.is_some() { ", pressure fields" } else { "" }));
                     res.spectra.append(&mut s);
                     res.fields.extend(field);
                 }
-                Err(e) if e == STOPPED => res.log.push(format!("{name}: WBM analysis {STOPPED}")),
-                Err(e) => res.log.push(format!("{name}: WBM analysis failed: {e}")),
+                Err(e) if e == STOPPED => lg.say(format!("{name}: WBM analysis {STOPPED}")),
+                Err(e) => lg.say(format!("{name}: WBM analysis failed: {e}")),
             }
         }
     }
+    // outputs
+    if res.error.is_none() && !res.channels.is_empty() && res.time.len() > 1 {
+        lg.say(format!("outputs ({} channels over {} frames; final value, range):", res.channels.len(), res.time.len()));
+        for (c, d) in res.channels.iter().zip(&res.data).filter(|(c, _)| !c.name.starts_with("quaternion")).take(24) {
+            let fin = d.last().copied().unwrap_or(0.0);
+            let lo = d.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = d.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            lg.say(format!("  {} / {}: {} {} [{} … {}]", c.comp, c.name, crate::model::fmt_num(fin), c.unit, crate::model::fmt_num(lo), crate::model::fmt_num(hi)));
+        }
+        lg.say("  (all channels are in the Plots tab and the Summary table)".into());
+    }
     res.wall_time = t0.elapsed().as_secs_f64();
+    lg.say(match &res.error {
+        Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+        Some(_) => format!("failed after {:.2} s", res.wall_time),
+        None => format!("finished in {:.2} s", res.wall_time),
+    });
+    res.log = std::mem::take(&mut lg.lines);
     res
 }
 
@@ -635,7 +812,11 @@ pub fn run_all(project: Project, cancel: Arc<AtomicBool>, tx: std::sync::mpsc::S
                     let mut prog = move |f: f32| {
                         let _ = tx2.send(RunMsg::Progress { case: ci, frac: f });
                     };
-                    let r = run_case(&p, ci, &c, &mut prog);
+                    let tx3 = tx.clone();
+                    let mut live = move |l: &str| {
+                        let _ = tx3.send(RunMsg::Log { case: ci, line: l.to_string() });
+                    };
+                    let r = run_case_logged(&p, ci, &c, &mut prog, &mut live);
                     let _ = tx.send(RunMsg::Done(Box::new(r)));
                 })
                 .expect("spawn")

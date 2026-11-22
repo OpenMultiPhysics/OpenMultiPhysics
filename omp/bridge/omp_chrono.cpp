@@ -663,6 +663,50 @@ int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], con
     OMP_CATCH(-1)
 }
 
+namespace {
+// collects the contact points with their global-frame forces
+struct OmpContactCollector : public ChContactContainer::ReportContactCallback {
+    struct C {
+        ChVector3d p, f;
+        double m;
+    };
+    std::vector<C> list;
+    bool OnReportContact(const ChVector3d& pA, const ChVector3d& pB, const ChMatrix33<>& plane_coord, double,
+                         double, const ChVector3d& react_forces, const ChVector3d&, ChContactable*, ChContactable*,
+                         int) override {
+        // force on the second object, in the absolute frame
+        ChVector3d f = plane_coord * react_forces;
+        double m = f.Length();
+        if (m > 0)
+            list.push_back({0.5 * (pA + pB), f, m});
+        return true;
+    }
+};
+}  // namespace
+
+int omp_contacts(OmpSys* s, int cap, double* out) {
+    OMP_TRY
+    auto cc = s->sys.GetContactContainer();
+    if (!cc || cap <= 0)
+        return 0;
+    auto cb = chrono_types::make_shared<OmpContactCollector>();
+    cc->ReportAllContacts(cb);
+    auto& l = cb->list;
+    size_t n = std::min<size_t>(l.size(), (size_t)cap);
+    std::partial_sort(l.begin(), l.begin() + n, l.end(),
+                      [](const OmpContactCollector::C& a, const OmpContactCollector::C& b) { return a.m > b.m; });
+    for (size_t i = 0; i < n; i++) {
+        out[6 * i] = l[i].p.x();
+        out[6 * i + 1] = l[i].p.y();
+        out[6 * i + 2] = l[i].p.z();
+        out[6 * i + 3] = l[i].f.x();
+        out[6 * i + 4] = l[i].f.y();
+        out[6 * i + 5] = l[i].f.z();
+    }
+    return (int)n;
+    OMP_CATCH(0)
+}
+
 void omp_energy(OmpSys* s, double out[4]) {
     double ke = 0, ks = 0, pe = 0;
     double ext[12];

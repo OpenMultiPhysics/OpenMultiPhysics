@@ -80,10 +80,13 @@ fn main() {
             let mut all = vec![];
             for c in cases {
                 let cancel = AtomicBool::new(false);
-                let r = omp::run::run_case(&p, c, &cancel, &mut |_| {});
+                // the log is printed while the case runs
+                let r = omp::run::run_case_logged(&p, c, &cancel, &mut |_| {}, &mut |l| println!("   log: {l}"));
                 println!("-- case '{}': {:.2} s wall, coords {:?}", r.case_name, r.wall_time, r.n_coords);
-                for l in &r.log {
-                    println!("   log: {l}");
+                let nc = r.frames.iter().filter(|f| !f.contacts.is_empty()).count();
+                if nc > 0 {
+                    let mx = r.frames.iter().flat_map(|f| f.contacts.iter()).map(|c| (c[3] * c[3] + c[4] * c[4] + c[5] * c[5]).sqrt()).fold(0.0f32, f32::max);
+                    println!("   contact vectors in {nc} of {} frames (up to {} per frame), largest {mx:.4e} N", r.frames.len(), r.frames.iter().map(|f| f.contacts.len()).max().unwrap_or(0));
                 }
                 if let Some(e) = &r.error {
                     println!("   ERROR: {e}");

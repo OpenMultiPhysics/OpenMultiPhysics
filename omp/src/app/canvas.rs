@@ -880,6 +880,7 @@ impl Canvas {
             }
         }
         let fs = (12.0 * self.zoom).clamp(7.0, 18.0);
+        let mut issue_tip: Option<(Rect, String, bool)> = None;
         for c in &project.components {
             let Some(def) = library::def(&c.kind) else { continue };
             let r = Rect::from_center_size(self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])), comp_size(c) * self.zoom);
@@ -927,11 +928,9 @@ impl Canvas {
                 painter.circle_filled(bc, 8.0, col);
                 painter.text(bc, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), Color32::WHITE);
                 if pointer.map(|p| p.distance(bc) < 10.0 || r.contains(p)).unwrap_or(false) && matches!(self.drag, Drag::None) {
+                    // painted last (over every box, line and port) once all boxes are drawn
                     let t = mine.iter().map(|i| format!("{} {}", if i.error { "✖" } else { "⚠" }, i.msg)).collect::<Vec<_>>().join("\n");
-                    let galley = painter.layout(t, FontId::proportional(12.0), text_col, 360.0);
-                    let tr = Rect::from_min_size(r.right_top() + Vec2::new(10.0, -4.0), galley.size() + Vec2::splat(8.0));
-                    painter.rect_filled(tr, 4.0, if dark { Color32::from_rgb(70, 40, 40) } else { Color32::from_rgb(255, 235, 230) });
-                    painter.galley(tr.min + Vec2::splat(4.0), galley, text_col);
+                    issue_tip = Some((r, t, err));
                 }
             }
         }
@@ -998,6 +997,29 @@ impl Canvas {
                 painter.text(r.center(), Align2::CENTER_CENTER, library::def(k).map(|d| d.icon).unwrap_or("?"), FontId::proportional(22.0 * self.zoom), Color32::from_rgb(120, 170, 255));
             }
         }
+        // validation messages of the hovered component, on top of everything and kept inside the map
+        if let Some((r, t, err)) = issue_tip {
+            let galley = painter.layout(t, FontId::proportional(12.0), text_col, 360.0);
+            let size = galley.size() + Vec2::splat(8.0);
+            let mut min = r.right_top() + Vec2::new(10.0, -4.0);
+            if min.x + size.x > rect.right() - 4.0 {
+                // no room on the right: put it to the left of the box
+                min.x = r.left() - 10.0 - size.x;
+            }
+            min.x = min.x.clamp(rect.left() + 4.0, (rect.right() - size.x - 4.0).max(rect.left() + 4.0));
+            min.y = min.y.clamp(rect.top() + 4.0, (rect.bottom() - size.y - 4.0).max(rect.top() + 4.0));
+            let tr = Rect::from_min_size(min, size);
+            let (fill, edge) = match (err, dark) {
+                (true, true) => (Color32::from_rgb(78, 38, 38), Color32::from_rgb(235, 80, 70)),
+                (true, false) => (Color32::from_rgb(255, 235, 230), Color32::from_rgb(235, 80, 70)),
+                (false, true) => (Color32::from_rgb(70, 58, 30), Color32::from_rgb(240, 170, 50)),
+                (false, false) => (Color32::from_rgb(255, 246, 220), Color32::from_rgb(240, 170, 50)),
+            };
+            painter.rect_filled(tr.translate(Vec2::new(2.0, 3.0)), 4.0, Color32::from_black_alpha(50));
+            painter.rect_filled(tr, 4.0, fill);
+            painter.rect_stroke(tr, 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+            painter.galley(tr.min + Vec2::splat(4.0), galley, text_col);
+        }
         let hint = if self.edit_conn {
             if let Some(a) = self.pick.and_then(|c| project.comp(c)) {
                 format!("Edit connections: click the component to connect {} to (Esc: cancel)", a.name)
@@ -1015,7 +1037,15 @@ impl Canvas {
         };
         changed |= self.pending_window(ui.ctx(), project);
         let hc = if self.message.is_some() && self.placing.is_none() { Color32::from_rgb(235, 110, 90) } else { Color32::GRAY };
-        painter.text(rect.left_bottom() + Vec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, hint, FontId::proportional(12.0), hc);
+        // on a backing pill so it stays readable when components lie underneath
+        let hg = painter.layout(hint, FontId::proportional(12.0), hc, (rect.width() - 28.0).max(100.0));
+        let hr = Rect::from_min_size(rect.left_bottom() + Vec2::new(6.0, -12.0 - hg.size().y), hg.size() + Vec2::splat(8.0));
+        let warn = self.message.is_some() && self.placing.is_none();
+        painter.rect_filled(hr, 4.0, if dark { Color32::from_rgba_unmultiplied(30, 32, 38, 235) } else { Color32::from_rgba_unmultiplied(250, 250, 250, 235) });
+        if warn {
+            painter.rect_stroke(hr, 4.0, Stroke::new(1.0, hc), StrokeKind::Inside);
+        }
+        painter.galley(hr.min + Vec2::splat(4.0), hg, hc);
         if self.placing.is_some() {
             if let Some(p) = pointer {
                 if rect.contains(p) {

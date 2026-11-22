@@ -78,6 +78,9 @@ void omp_body_get_ext(OmpSys* s, int body, double out[12]);
 int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], const double dir[3], int local, int fn);
 // out: kinetic energy of bodies, kinetic energy of shafts, gravitational potential energy, contacts
 void omp_energy(OmpSys* s, double out[4]);
+// Contact points of the system with their forces (absolute frame): up to `cap` of the strongest, as
+// x, y, z, fx, fy, fz per contact in `out` (6 * cap doubles). Returns the number written
+int omp_contacts(OmpSys* s, int cap, double* out);
 // ChConveyor
 int omp_conveyor_add(OmpSys* s, const double pos[3], const double quat[4], double lx, double ly, double lz,
                      double speed, double friction);

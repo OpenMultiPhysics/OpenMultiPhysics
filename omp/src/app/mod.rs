@@ -193,6 +193,8 @@ pub struct OmpApp {
     rx: Option<Receiver<RunMsg>>,
     cancel: Arc<AtomicBool>,
     progress: Vec<(usize, f32)>,
+    /// names of the cases of the run in progress, by case index
+    run_names: Vec<String>,
     messages: Vec<(bool, String)>,
     lib_filter: String,
     new_param: String,
@@ -258,6 +260,7 @@ impl OmpApp {
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: vec![],
+            run_names: vec![],
             messages: vec![],
             lib_filter: String::new(),
             new_param: String::new(),
@@ -500,6 +503,9 @@ impl OmpApp {
         self.results.clear();
         self.results_name = self.project.name.clone();
         self.progress = self.project.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| (i, 0.0)).collect();
+        self.run_names = self.project.cases.cases.iter().map(|c| c.name.clone()).collect();
+        self.rview.live.clear();
+        self.rview.live_progress = self.progress.iter().map(|p| (self.run_names[p.0].clone(), 0.0)).collect();
         self.messages.push((false, format!("running '{}' ({}) …", self.project.name, self.project.study.kind.name())));
     }
 
@@ -541,14 +547,17 @@ impl OmpApp {
                         p.1 = frac;
                     }
                 }
+                RunMsg::Log { case, line } => {
+                    // the same lines end up in the Log tab of the case's results
+                    let name = self.run_names.get(case).cloned().unwrap_or_default();
+                    let prefix = if self.progress.len() > 1 { format!("{name}: ") } else { String::new() };
+                    self.messages.push((results::log_kind(&line) == 2, format!("{prefix}{line}")));
+                    self.rview.live.push((name, line));
+                }
                 RunMsg::Done(r) => {
-                    let name = r.case_name.clone();
-                    match &r.error {
-                        Some(e) => self.messages.push((true, format!("{name}: {e}"))),
-                        None => self.messages.push((false, format!("{name}: finished in {:.2} s", r.wall_time))),
-                    }
-                    for l in &r.log {
-                        self.messages.push((false, format!("{name}: {l}")));
+                    // log lines were streamed already; a failure is repeated in red with its full text
+                    if let Some(e) = &r.error {
+                        self.messages.push((true, format!("{}: {e}", r.case_name)));
                     }
                     if let Some(p) = self.progress.iter_mut().find(|p| p.0 == r.case) {
                         p.1 = 1.0;
@@ -558,6 +567,7 @@ impl OmpApp {
                 RunMsg::Finished => finished = true,
             }
         }
+        self.rview.live_progress = self.progress.iter().map(|p| (self.run_names.get(p.0).cloned().unwrap_or_default(), p.1)).collect();
         if finished {
             self.rx = None;
             self.results.sort_by_key(|r| r.case);

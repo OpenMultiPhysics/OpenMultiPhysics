@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn omp_body_get_ext(s: *mut OmpSys, body: c_int, out: *mut c_double);
     fn omp_body_load(s: *mut OmpSys, body: c_int, is_torque: c_int, point: D, dir: D, local: c_int, f: c_int) -> c_int;
     fn omp_energy(s: *mut OmpSys, out: *mut c_double);
+    fn omp_contacts(s: *mut OmpSys, cap: c_int, out: *mut c_double) -> c_int;
     fn omp_conveyor_add(s: *mut OmpSys, pos: D, quat: D, lx: c_double, ly: c_double, lz: c_double, speed: c_double, friction: c_double) -> c_int;
     fn omp_joint_add(s: *mut OmpSys, ty: c_int, ka: c_int, ia: c_int, kb: c_int, ib: c_int, pos: D, axis: D, pos2: D, extra: D, nextra: c_int) -> c_int;
     fn omp_tsda_add(s: *mut OmpSys, ia: c_int, ib: c_int, pa: D, pb: D, k: c_double, c: c_double, l0: c_double, f: c_int, fd: c_int) -> c_int;
@@ -396,6 +397,14 @@ impl Sim {
     pub fn body_load(&mut self, body: i32, torque: bool, point: [f64; 3], dir: [f64; 3], local: bool, f: i32) -> R<i32> {
         let r = unsafe { omp_body_load(self.p, body, torque as c_int, point.as_ptr(), dir.as_ptr(), local as c_int, f) };
         self.check(r)
+    }
+
+    /// The strongest contact points (up to `cap`) as (point, force on the second object), absolute
+    /// frame. Empty when there are no contacts.
+    pub fn contacts(&mut self, cap: usize) -> Vec<[f32; 6]> {
+        let mut o = vec![0.0f64; 6 * cap];
+        let n = unsafe { omp_contacts(self.p, cap as c_int, o.as_mut_ptr()) };
+        o.chunks_exact(6).take(n.max(0) as usize).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, c[4] as f32, c[5] as f32]).collect()
     }
 
     /// kinetic energy of bodies, of shafts, gravitational potential energy, number of contacts

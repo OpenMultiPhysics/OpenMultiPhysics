@@ -54,6 +54,8 @@ jobs:
           # TBB: the prebuilt Chrono's exported CMake targets (via oneMKL) reference
           # /usr/lib/x86_64-linux-gnu/libtbb.so, so the bridge link fails without it
           sudo apt-get install -y libtbb-dev
+          # OpenCASCADE's exported link interface (libTKService etc.) names these directly
+          sudo apt-get install -y libfontconfig1-dev libfreetype-dev libfreeimage-dev
           OCC_CFG="$(dpkg -L libocct-foundation-dev | grep -i 'OpenCASCADEConfig.cmake$' | head -1 || true)"
           [ -n "$OCC_CFG" ] || { echo "::error::OpenCASCADE CMake config not found"; exit 1; }
           echo "OMP_OCC_DIR=$(dirname "$OCC_CFG")" >> "$GITHUB_ENV"

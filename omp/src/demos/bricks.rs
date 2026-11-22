@@ -1,0 +1,22 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::fe::{Selector, Shape};
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+pub fn build() -> Project {
+    let mut b = B::new("Falling bricks", "After demo_MBS_bricks: a stack of contact-enabled bricks is knocked over by a ball (SMC contact).");
+    b.add("floor", "Floor", 300.0, 420.0, &[("size", n(3.0))]);
+    for k in 0..6 {
+        b.add("body", &format!("Brick{}", k + 1), 120.0 + 90.0 * k as f32, 120.0, &[("size", v3(0.2, 0.1, 0.1)), ("density", n(1500.0)), ("pos", v3(0.0, 0.0, 0.05 + 0.1 * k as f64)), ("collide", Value::Bool(true)), ("friction", n(0.6)), ("restitution", n(0.1))]);
+    }
+    b.add("body", "Ball", 700.0, 260.0, &[("shape", ch("Sphere")), ("radius", n(0.08)), ("density", n(7800.0)), ("pos", v3(-0.8, 0.0, 0.45)), ("vel", v3(4.0, 0.0, 0.0)), ("collide", Value::Bool(true))]);
+    let s = &mut b.p.study;
+    s.t_end = 2.0;
+    s.dt = 2e-3;
+    s.out_dt = 0.01;
+    // as in the Chrono demo: non-smooth contact with an iterative VI solver
+    s.contact_method = crate::model::ContactMethod::Nsc;
+    s.solver = Some(crate::model::LinearSolver::Psor);
+    s.solver_qr = false;
+    b.p
+}

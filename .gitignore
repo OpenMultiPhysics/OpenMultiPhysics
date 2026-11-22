@@ -36,5 +36,7 @@ compile_commands.json
 .idea/
 .vscode/
 
-### References ###
+### References and working docs ###
 /_references
+*todo.md
+*planning*.md

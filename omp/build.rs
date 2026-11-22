@@ -1,0 +1,61 @@
+//! Builds the C++ bridge (`bridge/`) against a Project Chrono build tree with CMake and
+//! links it into the Rust crate.
+//!
+//! Chrono location: `OMP_CHRONO_DIR` (a Chrono build or install directory that contains
+//! `cmake/ChronoConfig.cmake` or `lib/cmake/Chrono/ChronoConfig.cmake`), defaulting to
+//! `<workspace>/build/chrono`, which `scripts/build_chrono.sh` produces.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn find_config(dir: &Path) -> Option<PathBuf> {
+    ["cmake", "lib/cmake/Chrono", "lib/cmake/chrono", "share/chrono/cmake"]
+        .iter()
+        .map(|s| dir.join(s))
+        .find(|p| p.join("ChronoConfig.cmake").exists())
+}
+
+fn main() {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root = manifest.parent().unwrap().to_path_buf();
+    println!("cargo:rerun-if-env-changed=OMP_CHRONO_DIR");
+    println!("cargo:rerun-if-env-changed=OMP_OCC_DIR");
+    for f in ["bridge/omp_chrono.cpp", "bridge/omp_vehicle.cpp", "bridge/omp_cad.cpp", "bridge/omp_peri.cpp", "bridge/omp_accel.cpp", "bridge/omp_internal.h", "bridge/omp_chrono.h", "bridge/CMakeLists.txt"] {
+        println!("cargo:rerun-if-changed={f}");
+    }
+    let chrono_dir = env::var("OMP_CHRONO_DIR").map(PathBuf::from).unwrap_or_else(|_| root.join("build/chrono"));
+    let Some(cfg) = find_config(&chrono_dir) else {
+        panic!(
+            "\n\nProject Chrono was not found in {}.\nBuild it first with `scripts/build_chrono.sh` (Chrono::Core + Chrono::Modal),\nor point OMP_CHRONO_DIR at an existing Chrono build/install directory.\n\n",
+            chrono_dir.display()
+        );
+    };
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("bridge");
+    let mut conf = Command::new("cmake");
+    conf.arg("-S").arg(manifest.join("bridge")).arg("-B").arg(&out);
+    conf.arg(format!("-DChrono_DIR={}", cfg.display()));
+    conf.arg("-DCMAKE_BUILD_TYPE=Release");
+    // optional OpenCASCADE (CAD import): OMP_OCC_DIR=<occt>/lib/cmake/opencascade
+    if let Ok(d) = env::var("OMP_OCC_DIR") {
+        conf.arg(format!("-DOpenCASCADE_DIR={d}"));
+    }
+    if Command::new("ninja").arg("--version").output().is_ok() && !out.join("CMakeCache.txt").exists() {
+        conf.arg("-G").arg("Ninja");
+    }
+    let st = conf.status().expect("failed to run cmake (is it installed?)");
+    assert!(st.success(), "configuring the Chrono bridge failed");
+    let st = Command::new("cmake").arg("--build").arg(&out).arg("--config").arg("Release").status().expect("cmake --build");
+    assert!(st.success(), "building the Chrono bridge failed");
+
+    println!("cargo:rustc-env=OMP_CHRONO_DATA={}", chrono_dir.join("data").display());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-search=native={}", out.join("Release").display());
+    println!("cargo:rustc-link-lib=dylib=omp_chrono");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "windows" {
+        for dir in [out.clone(), chrono_dir.join("lib")] {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+        }
+    }
+}

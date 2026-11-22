@@ -1,0 +1,26 @@
+[package]
+name = "omp"
+version = "0.1.0"
+edition = "2024"
+description = "OpenMultiPhysics: multiphysics system builder and post-processor"
+build = "build.rs"
+
+[dependencies]
+eframe = "0.37"
+egui_plot = "0.38"
+rfd = "0.18"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+flate2 = "1.1"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+num-complex = "0.4"
+rayon = "1"
+wbm = { path = ".." }
+
+[[bin]]
+name = "omp"
+path = "src/main.rs"
+
+[[bin]]
+name = "omp-cli"
+path = "src/bin/omp-cli.rs"

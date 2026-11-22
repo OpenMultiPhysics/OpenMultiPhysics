@@ -1,0 +1,22 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::fe::{Selector, Shape};
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+pub fn build() -> Project {
+    let mut b = B::new("Simple pendulum", "After demo_MBS_pendulum: a rod hinged to the ground at its top end; the hinge is placed 'Relative to A' (half a rod length from the rod's center), so moving the rod moves the hinge with it.");
+    let gnd = b.add("ground", "Ground", 80.0, 300.0, &[]);
+    let rod = b.add("body", "Rod", 380.0, 120.0, &[("size", v3(0.05, 0.05, 1.0)), ("density", n(1000.0)), ("pos", v3(0.0, 0.0, -0.5)), ("rot", v3(0.0, 30.0, 0.0))]);
+    let hinge = b.add("revolute", "Hinge", 230.0, 200.0, &[("loc_mode", ch("Relative to A")), ("offset", v3(0.0, 0.0, 0.5)), ("axis", v3(0.0, 1.0, 0.0))]);
+    b.con(hinge, "A", rod, "frame");
+    b.con(hinge, "B", gnd, "frame");
+    let pp = b.add("point_probe", "TipProbe", 560.0, 120.0, &[("point", v3(0.0, 0.0, -0.5))]);
+    b.con(pp, "at", rod, "frame");
+    b.add("energy_probe", "Energy", 560.0, 300.0, &[]);
+    let s = &mut b.p.study;
+    s.t_end = 4.0;
+    s.dt = 1e-3;
+    s.out_dt = 0.01;
+    s.integrator = Integrator::Hht;
+    b.p
+}

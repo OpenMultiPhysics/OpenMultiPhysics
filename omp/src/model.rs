@@ -1,0 +1,723 @@
+//! Project data model: components placed on a 2D model map, connections between their
+//! ports, the run setup (study) and the case setup (parametric cases). Serialized as JSON.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Function of time (or of another variable for curves); turned into a ChFunction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FnSpec {
+    Const { v: f64 },
+    Ramp { y0: f64, slope: f64 },
+    Sine { amp: f64, freq: f64, phase: f64, offset: f64 },
+    /// Smooth (sine) step from (t0, y0) to (t1, y1).
+    Step { t0: f64, y0: f64, t1: f64, y1: f64 },
+    /// Rectangular pulse of `value` between t_on and t_off.
+    Pulse { t_on: f64, t_off: f64, value: f64 },
+    /// Piecewise linear table [x, y].
+    Table { pts: Vec<[f64; 2]> },
+    /// Polynomial c0 + c1 x + c2 x² ...
+    Poly { c: Vec<f64> },
+    /// Piecewise linear data imported from an external file (CSV / TXT / DAT): column `x_col`
+    /// against column `y_col`, scaled by `scale`. The points are kept in the model so it runs
+    /// without the file; `Reload` re-reads it.
+    File { path: String, x_col: usize, y_col: usize, #[serde(default = "one")] scale: f64, pts: Vec<[f64; 2]> },
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// Reads numeric columns from a delimited text file (comma, semicolon, tab or whitespace
+/// separated). Lines that do not parse as numbers (headers, comments) are skipped. Returns
+/// the column headers (if a header row was found) and the rows.
+pub fn read_table(path: &str) -> Result<(Vec<String>, Vec<Vec<f64>>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    parse_table(&text)
+}
+
+pub fn parse_table(text: &str) -> Result<(Vec<String>, Vec<Vec<f64>>), String> {
+    let mut header = vec![];
+    let mut rows: Vec<Vec<f64>> = vec![];
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with("//") {
+            continue;
+        }
+        let fields: Vec<&str> = l.split(|c: char| c == ',' || c == ';' || c == '\t' || c.is_whitespace()).filter(|f| !f.is_empty()).collect();
+        let nums: Vec<Option<f64>> = fields.iter().map(|f| f.trim_matches('"').parse::<f64>().ok()).collect();
+        if nums.iter().all(|v| v.is_some()) {
+            rows.push(nums.into_iter().map(|v| v.unwrap()).collect());
+        } else if rows.is_empty() {
+            header = fields.iter().map(|f| f.trim_matches('"').to_string()).collect();
+        }
+    }
+    if rows.is_empty() {
+        return Err("no numeric rows found".into());
+    }
+    let n = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+    if n == 0 {
+        return Err("empty rows".into());
+    }
+    for r in rows.iter_mut() {
+        r.truncate(n);
+    }
+    Ok((header, rows))
+}
+
+/// Builds sorted (x, y) points from two columns of a table.
+pub fn table_points(rows: &[Vec<f64>], x_col: usize, y_col: usize, scale: f64) -> Vec<[f64; 2]> {
+    let mut pts: Vec<[f64; 2]> = rows.iter().filter(|r| x_col < r.len() && y_col < r.len()).map(|r| [r[x_col], r[y_col] * scale]).collect();
+    pts.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+    pts
+}
+
+impl FnSpec {
+    pub const KINDS: [&'static str; 8] = ["Constant", "Ramp", "Sine", "Smooth step", "Pulse", "Table", "Polynomial", "Data file (CSV)"];
+
+    pub fn kind_index(&self) -> usize {
+        match self {
+            FnSpec::Const { .. } => 0,
+            FnSpec::Ramp { .. } => 1,
+            FnSpec::Sine { .. } => 2,
+            FnSpec::Step { .. } => 3,
+            FnSpec::Pulse { .. } => 4,
+            FnSpec::Table { .. } => 5,
+            FnSpec::Poly { .. } => 6,
+            FnSpec::File { .. } => 7,
+        }
+    }
+
+    pub fn default_of_kind(k: usize) -> FnSpec {
+        match k {
+            0 => FnSpec::Const { v: 1.0 },
+            1 => FnSpec::Ramp { y0: 0.0, slope: 1.0 },
+            2 => FnSpec::Sine { amp: 1.0, freq: 1.0, phase: 0.0, offset: 0.0 },
+            3 => FnSpec::Step { t0: 0.0, y0: 0.0, t1: 1.0, y1: 1.0 },
+            4 => FnSpec::Pulse { t_on: 0.0, t_off: 0.1, value: 1.0 },
+            5 => FnSpec::Table { pts: vec![[0.0, 0.0], [1.0, 1.0]] },
+            7 => FnSpec::File { path: String::new(), x_col: 0, y_col: 1, scale: 1.0, pts: vec![[0.0, 0.0], [1.0, 0.0]] },
+            _ => FnSpec::Poly { c: vec![0.0, 1.0] },
+        }
+    }
+
+    /// Chrono function kind and parameter vector for `omp_function`.
+    pub fn to_chrono(&self) -> (i32, Vec<f64>) {
+        match self {
+            FnSpec::Const { v } => (0, vec![*v]),
+            FnSpec::Ramp { y0, slope } => (1, vec![*y0, *slope]),
+            FnSpec::Sine { amp, freq, phase, offset } => (2, vec![*amp, *freq, *phase, *offset]),
+            FnSpec::Step { t0, y0, t1, y1 } => (3, vec![*t0, *y0, *t1, *y1]),
+            FnSpec::Table { pts } | FnSpec::File { pts, .. } => (4, pts.iter().flat_map(|p| [p[0], p[1]]).collect()),
+            FnSpec::Poly { c } => (5, c.clone()),
+            FnSpec::Pulse { t_on, t_off, value } => (6, vec![*t_on, *t_off, *value]),
+        }
+    }
+
+    /// Evaluation in Rust, for previews in the property editor.
+    pub fn eval(&self, x: f64) -> f64 {
+        match self {
+            FnSpec::Const { v } => *v,
+            FnSpec::Ramp { y0, slope } => y0 + slope * x,
+            FnSpec::Sine { amp, freq, phase, offset } => offset + amp * (2.0 * std::f64::consts::PI * freq * x + phase).sin(),
+            FnSpec::Step { t0, y0, t1, y1 } => {
+                if x <= *t0 {
+                    *y0
+                } else if x >= *t1 {
+                    *y1
+                } else {
+                    let s = (x - t0) / (t1 - t0);
+                    y0 + (y1 - y0) * (s - (2.0 * std::f64::consts::PI * s).sin() / (2.0 * std::f64::consts::PI))
+                }
+            }
+            FnSpec::Pulse { t_on, t_off, value } => {
+                if x >= *t_on && x < *t_off {
+                    *value
+                } else {
+                    0.0
+                }
+            }
+            FnSpec::Table { pts } | FnSpec::File { pts, .. } => {
+                if pts.is_empty() {
+                    return 0.0;
+                }
+                if x <= pts[0][0] {
+                    return pts[0][1];
+                }
+                for w in pts.windows(2) {
+                    if x <= w[1][0] {
+                        let s = if w[1][0] > w[0][0] { (x - w[0][0]) / (w[1][0] - w[0][0]) } else { 1.0 };
+                        return w[0][1] + s * (w[1][1] - w[0][1]);
+                    }
+                }
+                pts[pts.len() - 1][1]
+            }
+            FnSpec::Poly { c } => c.iter().rev().fold(0.0, |acc, ci| acc * x + ci),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            FnSpec::Const { v } => format!("{}", fmt_num(*v)),
+            FnSpec::Ramp { y0, slope } => format!("{} + {}·t", fmt_num(*y0), fmt_num(*slope)),
+            FnSpec::Sine { amp, freq, .. } => format!("{}·sin(2π·{}·t)", fmt_num(*amp), fmt_num(*freq)),
+            FnSpec::Step { t0, y0, t1, y1 } => format!("step {}→{} ({}…{} s)", fmt_num(*y0), fmt_num(*y1), fmt_num(*t0), fmt_num(*t1)),
+            FnSpec::Pulse { t_on, t_off, value } => format!("pulse {} ({}…{} s)", fmt_num(*value), fmt_num(*t_on), fmt_num(*t_off)),
+            FnSpec::Table { pts } => format!("table ({} pts)", pts.len()),
+            FnSpec::Poly { c } => format!("poly (deg {})", c.len().saturating_sub(1)),
+            FnSpec::File { path, pts, .. } => {
+                let f = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                format!("{f} ({} pts)", pts.len())
+            }
+        }
+    }
+
+    /// Re-reads the data file of a `File` function.
+    pub fn reload(&mut self) -> Result<(), String> {
+        if let FnSpec::File { path, x_col, y_col, scale, pts } = self {
+            let (_, rows) = read_table(path)?;
+            let p = table_points(&rows, *x_col, *y_col, *scale);
+            if p.is_empty() {
+                return Err(format!("{path}: columns {x_col}/{y_col} not found"));
+            }
+            *pts = p;
+        }
+        Ok(())
+    }
+}
+
+pub fn fmt_num(v: f64) -> String {
+    if v == 0.0 {
+        "0".into()
+    } else if v.abs() >= 1e5 || v.abs() < 1e-3 {
+        format!("{v:.4e}")
+    } else {
+        let s = format!("{v:.6}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        s.to_string()
+    }
+}
+
+/// A component attribute value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Value {
+    Num(f64),
+    /// Reference to a case-setup parameter, written `[name]` in the editor.
+    Param(String),
+    Int(i64),
+    Vec3([f64; 3]),
+    Bool(bool),
+    Choice(String),
+    Func(FnSpec),
+    /// Free text or a file path.
+    Text(String),
+}
+
+impl Value {
+    pub fn display(&self) -> String {
+        match self {
+            Value::Num(v) => fmt_num(*v),
+            Value::Param(p) => format!("[{p}]"),
+            Value::Int(i) => i.to_string(),
+            Value::Vec3(v) => format!("({}, {}, {})", fmt_num(v[0]), fmt_num(v[1]), fmt_num(v[2])),
+            Value::Bool(b) => if *b { "yes" } else { "no" }.into(),
+            Value::Choice(c) => c.clone(),
+            Value::Func(f) => f.summary(),
+            Value::Text(t) => t.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Component {
+    pub id: u32,
+    pub kind: String,
+    pub name: String,
+    /// position on the model map (canvas units)
+    pub pos: [f32; 2],
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub note: String,
+    /// Geometry, mesh settings and connection areas of a finite element part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fe: Option<crate::fe::FePart>,
+    /// ports moved by the user on the model map: side of the box and order along it (0..1)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_places: BTreeMap<String, PortPlace>,
+    /// box size on the model map (canvas units; None = default)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f32; 2]>,
+    /// user image shown in the box (PNG / JPEG file bytes, base64)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 encoding (for images embedded in models).
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(B64[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut val = [255u8; 256];
+    for (i, c) in B64.iter().enumerate() {
+        val[*c as usize] = i as u8;
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for c in bytes.chunks(4) {
+        let mut n = 0u32;
+        let mut pad = 0;
+        for (k, b) in c.iter().enumerate() {
+            let v = if *b == b'=' {
+                pad += 1;
+                0
+            } else {
+                let v = val[*b as usize];
+                if v == 255 {
+                    return None;
+                }
+                v
+            };
+            n |= (v as u32) << (18 - 6 * k);
+        }
+        let take = 3 - pad.min(2);
+        for k in 0..take.min(c.len().saturating_sub(1)) {
+            out.push((n >> (16 - 8 * k) & 255) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortPlace {
+    pub side: crate::library::Side,
+    pub order: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PortRef {
+    pub comp: u32,
+    pub port: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Connection {
+    pub a: PortRef,
+    pub b: PortRef,
+    /// Control points of the (straight-segment) connection line on the model map.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pts: Vec<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StudyKind {
+    Transient,
+    Static,
+    Modal,
+}
+
+impl StudyKind {
+    pub const ALL: [StudyKind; 3] = [StudyKind::Transient, StudyKind::Static, StudyKind::Modal];
+    pub fn name(self) -> &'static str {
+        match self {
+            StudyKind::Transient => "Transient (time domain)",
+            StudyKind::Static => "Static equilibrium",
+            StudyKind::Modal => "Modal analysis (Chrono::Modal)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Integrator {
+    EulerImplicitLinearized,
+    EulerImplicit,
+    Hht,
+    Newmark,
+}
+
+impl Integrator {
+    pub const ALL: [Integrator; 4] = [Integrator::EulerImplicitLinearized, Integrator::EulerImplicit, Integrator::Hht, Integrator::Newmark];
+    pub fn name(self) -> &'static str {
+        match self {
+            Integrator::EulerImplicitLinearized => "Euler implicit, linearized",
+            Integrator::EulerImplicit => "Euler implicit (Newton)",
+            Integrator::Hht => "HHT-α",
+            Integrator::Newmark => "Newmark",
+        }
+    }
+    pub fn code(self) -> i32 {
+        match self {
+            Integrator::EulerImplicitLinearized => 0,
+            Integrator::EulerImplicit => 1,
+            Integrator::Hht => 2,
+            Integrator::Newmark => 3,
+        }
+    }
+}
+
+/// Linear / VI solver of the Chrono system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinearSolver {
+    SparseLU,
+    SparseQR,
+    BarzilaiBorwein,
+    Apgd,
+    Psor,
+    Admm,
+    /// Intel oneMKL Pardiso (Chrono::PardisoMKL)
+    PardisoMkl,
+    /// MUMPS (Chrono::MUMPS)
+    Mumps,
+}
+
+impl LinearSolver {
+    pub const ALL: [LinearSolver; 8] = [
+        LinearSolver::SparseQR,
+        LinearSolver::SparseLU,
+        LinearSolver::PardisoMkl,
+        LinearSolver::Mumps,
+        LinearSolver::Admm,
+        LinearSolver::BarzilaiBorwein,
+        LinearSolver::Apgd,
+        LinearSolver::Psor,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            LinearSolver::SparseLU => "ChSolverSparseLU (direct, fast for large FEA)",
+            LinearSolver::SparseQR => "ChSolverSparseQR (direct, tolerates redundant constraints)",
+            LinearSolver::BarzilaiBorwein => "ChSolverBB (iterative VI, rigid systems only)",
+            LinearSolver::Apgd => "ChSolverAPGD (iterative VI, rigid systems only)",
+            LinearSolver::Psor => "ChSolverPSOR (iterative VI, rigid systems only)",
+            LinearSolver::Admm => "ChSolverADMM (VI with springs / FEA: clutch & brake slip)",
+            LinearSolver::PardisoMkl => if cfg!(target_os = "macos") { "Apple Accelerate sparse QR (multithreaded direct; replaces Pardiso MKL)" } else { "ChSolverPardisoMKL (Intel oneMKL Pardiso, multithreaded direct)" },
+            LinearSolver::Mumps => "ChSolverMumps (MUMPS, direct)",
+        }
+    }
+    pub fn code(self) -> i32 {
+        match self {
+            LinearSolver::SparseLU => 0,
+            LinearSolver::SparseQR => 1,
+            LinearSolver::BarzilaiBorwein => 2,
+            LinearSolver::Apgd => 3,
+            LinearSolver::Psor => 4,
+            LinearSolver::Admm => 5,
+            LinearSolver::PardisoMkl => 6,
+            LinearSolver::Mumps => 7,
+        }
+    }
+    pub fn is_direct(self) -> bool {
+        matches!(self, LinearSolver::SparseLU | LinearSolver::SparseQR | LinearSolver::PardisoMkl | LinearSolver::Mumps)
+    }
+    /// Compiled into this build (PardisoMKL / MUMPS need Chrono built with those modules).
+    pub fn available(self) -> bool {
+        crate::chrono::solver_available(self.code())
+    }
+}
+
+/// Run setup.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Study {
+    pub kind: StudyKind,
+    pub t_end: f64,
+    pub dt: f64,
+    /// output (plot/animation) interval
+    pub out_dt: f64,
+    pub integrator: Integrator,
+    pub max_iters: i32,
+    pub tol: f64,
+    pub gravity: [f64; 3],
+    pub n_modes: usize,
+    pub damped_modal: bool,
+    /// run a static equilibrium before the modal analysis (pre-load)
+    pub modal_preload: bool,
+    pub static_nonlinear: bool,
+    /// ChSolverSparseQR (robust to redundant constraints) instead of ChSolverSparseLU
+    #[serde(default = "yes")]
+    pub solver_qr: bool,
+    /// contact formulation: smooth penalty (SMC) or non-smooth complementarity (NSC)
+    #[serde(default)]
+    pub contact_method: ContactMethod,
+    /// collision envelope / margin of contact shapes (0: Chrono defaults 0.03 m / 0.01 m)
+    #[serde(default)]
+    pub collision_envelope: f64,
+    #[serde(default)]
+    pub collision_margin: f64,
+    /// SMC contact with Jacobians in the implicit integrator (stiffer contact, larger steps)
+    #[serde(default)]
+    pub stiff_contact: bool,
+    /// SMC normal force model: Hertz, Hooke, Flores, PlainCoulomb
+    #[serde(default)]
+    pub contact_model: ContactModel,
+    /// solver choice (overrides `solver_qr` when set)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver: Option<LinearSolver>,
+}
+
+impl Study {
+    pub fn linear_solver(&self) -> LinearSolver {
+        self.solver.unwrap_or(if self.solver_qr { LinearSolver::SparseQR } else { LinearSolver::SparseLU })
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Study {
+    fn default() -> Self {
+        Study {
+            kind: StudyKind::Transient,
+            t_end: 2.0,
+            dt: 1e-3,
+            out_dt: 1e-2,
+            integrator: Integrator::EulerImplicitLinearized,
+            max_iters: 10,
+            tol: 0.0,
+            gravity: [0.0, 0.0, -9.81],
+            n_modes: 10,
+            damped_modal: false,
+            modal_preload: false,
+            static_nonlinear: true,
+            solver_qr: true,
+            contact_method: ContactMethod::Smc,
+            collision_envelope: 0.0,
+            collision_margin: 0.0,
+            stiff_contact: false,
+            contact_model: ContactModel::Hertz,
+            solver: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaseParam {
+    pub name: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub description: String,
+    /// one value per case
+    pub values: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Case {
+    pub name: String,
+    pub active: bool,
+}
+
+/// Parametric case setup: each parameter has one value per case; component attributes
+/// refer to parameters as `[name]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaseSetup {
+    pub cases: Vec<Case>,
+    pub params: Vec<CaseParam>,
+}
+
+impl Default for CaseSetup {
+    fn default() -> Self {
+        CaseSetup { cases: vec![Case { name: "Case 1".into(), active: true }], params: vec![] }
+    }
+}
+
+impl CaseSetup {
+    pub fn value(&self, name: &str, case: usize) -> Option<f64> {
+        self.params.iter().find(|p| p.name == name).and_then(|p| p.values.get(case).copied())
+    }
+    pub fn add_case(&mut self) {
+        let n = self.cases.len();
+        self.cases.push(Case { name: format!("Case {}", n + 1), active: true });
+        for p in &mut self.params {
+            let last = p.values.last().copied().unwrap_or(0.0);
+            p.values.push(last);
+        }
+    }
+    pub fn remove_case(&mut self, i: usize) {
+        if self.cases.len() <= 1 || i >= self.cases.len() {
+            return;
+        }
+        self.cases.remove(i);
+        for p in &mut self.params {
+            if i < p.values.len() {
+                p.values.remove(i);
+            }
+        }
+    }
+    pub fn add_param(&mut self, name: &str, value: f64) {
+        if self.params.iter().any(|p| p.name == name) {
+            return;
+        }
+        self.params.push(CaseParam { name: name.into(), unit: String::new(), description: String::new(), values: vec![value; self.cases.len()] });
+    }
+}
+
+/// A canvas annotation (free text).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub pos: [f32; 2],
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub components: Vec<Component>,
+    pub connections: Vec<Connection>,
+    #[serde(default)]
+    pub notes: Vec<Note>,
+    pub study: Study,
+    #[serde(default)]
+    pub cases: CaseSetup,
+    pub next_id: u32,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Project {
+            name: "untitled".into(),
+            description: String::new(),
+            components: vec![],
+            connections: vec![],
+            notes: vec![],
+            study: Study::default(),
+            cases: CaseSetup::default(),
+            next_id: 1,
+        }
+    }
+}
+
+impl Project {
+    pub fn comp(&self, id: u32) -> Option<&Component> {
+        self.components.iter().find(|c| c.id == id)
+    }
+    pub fn comp_mut(&mut self, id: u32) -> Option<&mut Component> {
+        self.components.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Adds a component of `kind` with library defaults; returns its id.
+    pub fn add(&mut self, kind: &str, pos: [f32; 2]) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let def = crate::library::def(kind);
+        let base = def.map(|d| d.name).unwrap_or(kind);
+        let mut n = 1;
+        let name = loop {
+            let cand = format!("{}-{}", base.replace(' ', ""), n);
+            if !self.components.iter().any(|c| c.name == cand) {
+                break cand;
+            }
+            n += 1;
+        };
+        let params = def.map(|d| d.params.iter().map(|p| (p.key.to_string(), p.default.clone())).collect()).unwrap_or_default();
+        let fe = crate::fe::FePart::default_for(kind);
+        self.components.push(Component { id, kind: kind.into(), name, pos, params, note: String::new(), fe, port_places: BTreeMap::new(), size: None, image: None });
+        id
+    }
+
+    pub fn remove(&mut self, id: u32) {
+        self.components.retain(|c| c.id != id);
+        self.connections.retain(|c| c.a.comp != id && c.b.comp != id);
+    }
+
+    /// Adds a connection (ignored if it already exists); returns true if it was added.
+    pub fn connect(&mut self, a: (u32, &str), b: (u32, &str)) -> bool {
+        let ca = PortRef { comp: a.0, port: a.1.into() };
+        let cb = PortRef { comp: b.0, port: b.1.into() };
+        if ca == cb || self.connections.iter().any(|c| (c.a == ca && c.b == cb) || (c.a == cb && c.b == ca)) {
+            return false;
+        }
+        self.connections.push(Connection { a: ca, b: cb, pts: vec![] });
+        true
+    }
+
+    /// Ports of component `id` (static library ports plus connection areas of FE parts).
+    pub fn ports(&self, id: u32) -> Vec<crate::library::PortDef> {
+        self.comp(id).map(crate::library::ports_of).unwrap_or_default()
+    }
+
+    /// Sets a parameter (builder-style helper used by demos).
+    pub fn set(&mut self, id: u32, key: &str, v: Value) {
+        if let Some(c) = self.comp_mut(id) {
+            c.params.insert(key.into(), v);
+        }
+    }
+
+    pub fn rename(&mut self, id: u32, name: &str) {
+        if let Some(c) = self.comp_mut(id) {
+            c.name = name.into();
+        }
+    }
+
+    /// Case-parameter names referenced by component attributes.
+    pub fn referenced_params(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .components
+            .iter()
+            .flat_map(|c| c.params.values())
+            .filter_map(|p| if let Value::Param(n) = p { Some(n.clone()) } else { None })
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ContactModel {
+    #[default]
+    Hertz,
+    Hooke,
+    Flores,
+    PlainCoulomb,
+}
+
+impl ContactModel {
+    pub const ALL: [ContactModel; 4] = [ContactModel::Hertz, ContactModel::Hooke, ContactModel::Flores, ContactModel::PlainCoulomb];
+    pub fn name(&self) -> &'static str {
+        match self {
+            ContactModel::Hertz => "Hertz (nonlinear)",
+            ContactModel::Hooke => "Hooke (linear)",
+            ContactModel::Flores => "Flores (Hertz with dissipation)",
+            ContactModel::PlainCoulomb => "Plain Coulomb",
+        }
+    }
+    pub fn code(&self) -> i32 {
+        *self as i32
+    }
+}
+
+/// Chrono contact formulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ContactMethod {
+    /// ChSystemSMC: smooth penalty contact (stiffness, damping), any solver
+    #[default]
+    Smc,
+    /// ChSystemNSC: non-smooth complementarity contact (hard, Coulomb friction), VI solvers
+    Nsc,
+}
+
+impl ContactMethod {
+    pub const ALL: [ContactMethod; 2] = [ContactMethod::Smc, ContactMethod::Nsc];
+    pub fn name(&self) -> &'static str {
+        match self {
+            ContactMethod::Smc => "SMC: smooth penalty contact (ChSystemSMC)",
+            ContactMethod::Nsc => "NSC: non-smooth complementarity contact (ChSystemNSC)",
+        }
+    }
+}

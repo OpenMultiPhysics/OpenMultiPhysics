@@ -1,0 +1,34 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+pub fn build() -> Project {
+    let mut b = B::new(
+        "Vibratory feeder",
+        "After demo_MBS_feeder: small parts dropped on a fixed plate are carried along X by a vibratory feeder (ChFeeder). The plate does not move: the feeder modifies the non-smooth (NSC) contacts as if the surface vibrated at high frequency along an inclined line (0.2 m/s along X, 0.1 m/s normal).",
+    );
+    let plate = b.add("body", "Plate", 200.0, 320.0, &[("shape", ch("Box")), ("size", v3(1.2, 0.4, 0.05)), ("density", n(2700.0)), ("pos", v3(0.0, 0.0, -0.025)), ("collide", Value::Bool(true)), ("friction", n(0.5))]);
+    b.fix(plate, "frame", 60.0, 320.0);
+    let fd = b.add("feeder", "Feeder", 380.0, 320.0, &[("v", v3(0.2, 0.0, 0.1))]);
+    b.con(fd, "body", plate, "frame");
+    for (k, x) in [-0.45f64, -0.3, -0.15].iter().enumerate() {
+        b.add(
+            "body",
+            &format!("Part {}", k + 1),
+            120.0 + 120.0 * k as f32,
+            120.0,
+            &[("shape", ch("Box")), ("size", v3(0.06, 0.04, 0.03)), ("density", n(1000.0)), ("pos", v3(*x, 0.0, 0.05)), ("collide", Value::Bool(true)), ("friction", n(0.5))],
+        );
+    }
+    let s = &mut b.p.study;
+    s.t_end = 3.0;
+    s.dt = 2e-3;
+    s.out_dt = 0.02;
+    s.contact_method = crate::model::ContactMethod::Nsc;
+    // small parts: small collision envelope and margin, as in demo_MBS_feeder
+    s.collision_envelope = 0.002;
+    s.collision_margin = 0.002;
+    s.solver = Some(crate::model::LinearSolver::BarzilaiBorwein);
+    s.solver_qr = false;
+    b.p
+}

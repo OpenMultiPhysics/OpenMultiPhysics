@@ -1,3 +1,15 @@
+# OpenMultiPhysics
+
+This repository contains two Rust applications:
+
+* **[`omp/`](omp/README.md)**: OpenMultiPhysics, a multiphysics / multibody system builder and
+  post-processor on top of Project Chrono (Chrono::Core, FEA, Modal and Vehicle, sources in
+  `chrono/`), with WBM acoustics as an additional analysis. Build Chrono with
+  `scripts/build_chrono.sh`, then `cargo run --release -p omp`.
+* **WBM Acoustics** (root crate, described below): steady-state acoustics with the wave based method.
+
+---
+
 # WBM Acoustics
 
 A Rust application for steady-state 2D and 3D acoustics problems using the **wave based method**

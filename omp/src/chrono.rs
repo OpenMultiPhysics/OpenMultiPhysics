@@ -1,0 +1,870 @@
+//! Safe Rust wrapper over the `omp_chrono` C bridge (Project Chrono core, modal and vehicle).
+//!
+//! Every method maps one-to-one onto a function in `bridge/omp_chrono.h`; all physics is
+//! done by Chrono.
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_double, c_int};
+
+#[repr(C)]
+struct OmpSys {
+    _private: [u8; 0],
+}
+
+type D = *const c_double;
+
+unsafe extern "C" {
+    fn omp_create(nsc: c_int) -> *mut OmpSys;
+    fn omp_destroy(s: *mut OmpSys);
+    fn omp_last_error(s: *const OmpSys) -> *const c_char;
+    fn omp_chrono_version() -> *const c_char;
+    fn omp_set_gravity(s: *mut OmpSys, g: D);
+    fn omp_set_data_path(p: *const c_char);
+    fn omp_function(s: *mut OmpSys, kind: c_int, p: D, np: c_int) -> c_int;
+    fn omp_function_eval(s: *mut OmpSys, f: c_int, t: c_double) -> c_double;
+    fn omp_body_add(
+        s: *mut OmpSys,
+        shape: c_int,
+        dims: D,
+        pts: D,
+        npts: c_int,
+        path: *const c_char,
+        mass_mode: c_int,
+        density: c_double,
+        mass: c_double,
+        inertia: D,
+        pos: D,
+        quat: D,
+        vel: D,
+        angvel: D,
+        fixed: c_int,
+        collide: c_int,
+        friction: c_double,
+        restitution: c_double,
+        young: c_double,
+    ) -> c_int;
+    fn omp_body_get(s: *mut OmpSys, body: c_int, out: *mut c_double);
+    fn omp_body_get_ext(s: *mut OmpSys, body: c_int, out: *mut c_double);
+    fn omp_body_load(s: *mut OmpSys, body: c_int, is_torque: c_int, point: D, dir: D, local: c_int, f: c_int) -> c_int;
+    fn omp_energy(s: *mut OmpSys, out: *mut c_double);
+    fn omp_conveyor_add(s: *mut OmpSys, pos: D, quat: D, lx: c_double, ly: c_double, lz: c_double, speed: c_double, friction: c_double) -> c_int;
+    fn omp_joint_add(s: *mut OmpSys, ty: c_int, ka: c_int, ia: c_int, kb: c_int, ib: c_int, pos: D, axis: D, pos2: D, extra: D, nextra: c_int) -> c_int;
+    fn omp_tsda_add(s: *mut OmpSys, ia: c_int, ib: c_int, pa: D, pb: D, k: c_double, c: c_double, l0: c_double, f: c_int, fd: c_int) -> c_int;
+    fn omp_rsda_add(s: *mut OmpSys, ia: c_int, ib: c_int, pos: D, axis: D, k: c_double, c: c_double, a0: c_double, f: c_int) -> c_int;
+    fn omp_bushing_add(s: *mut OmpSys, ty: c_int, ia: c_int, ib: c_int, pos: D, axis: D, k: D, c: D) -> c_int;
+    fn omp_coupling3d_add(s: *mut OmpSys, ty: c_int, ia: c_int, ib: c_int, pos: D, axis: D, p: D, np: c_int) -> c_int;
+    fn omp_motor_rot_add(s: *mut OmpSys, mode: c_int, ka: c_int, ia: c_int, kb: c_int, ib: c_int, pos: D, axis: D, f: c_int, guide: c_int) -> c_int;
+    fn omp_motor_lin_add(s: *mut OmpSys, mode: c_int, ka: c_int, ia: c_int, kb: c_int, ib: c_int, pos: D, axis: D, f: c_int, guide: c_int) -> c_int;
+    fn omp_hydraulic_add(s: *mut OmpSys, ia: c_int, ib: c_int, pa: D, pb: D, f: c_int, p: D) -> c_int;
+    fn omp_support_add(s: *mut OmpSys, kind: c_int, id: c_int, mask: D) -> c_int;
+    fn omp_node_support_add(s: *mut OmpSys, node: c_int, mask: D) -> c_int;
+    fn omp_motion_add(s: *mut OmpSys, body: c_int, fx: c_int, fy: c_int, fz: c_int, axis: D, fa: c_int) -> c_int;
+    fn omp_shaft_add(s: *mut OmpSys, j: c_double, pos0: c_double, speed0: c_double, fixed: c_int) -> c_int;
+    fn omp_shaft_get(s: *mut OmpSys, shaft: c_int, out: *mut c_double);
+    fn omp_shaft_couple_add(s: *mut OmpSys, ty: c_int, s1: c_int, s2: c_int, s3: c_int, p: D, np: c_int, f1: c_int, f2: c_int) -> c_int;
+    fn omp_shaft_body_add(s: *mut OmpSys, ty: c_int, shaft: c_int, body: c_int, dir: D, pos: D) -> c_int;
+    fn omp_shaft_gearbox_add(s: *mut OmpSys, ty: c_int, s1: c_int, s2: c_int, body: c_int, ratio: c_double, d1: D, d2: D) -> c_int;
+    fn omp_item_get(s: *mut OmpSys, item: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_mesh_add(s: *mut OmpSys, gravity: c_int) -> c_int;
+    fn omp_mesh_add_modal(s: *mut OmpSys, gravity: c_int, nmodes: c_int, method: c_int, alpha: c_double, beta: c_double) -> c_int;
+    fn omp_beam_add(s: *mut OmpSys, mesh: c_int, nel: c_int, a: D, b: D, ydir: D, mat: D, first: *mut c_int) -> c_int;
+    fn omp_cable_add(s: *mut OmpSys, mesh: c_int, nel: c_int, a: D, b: D, mat: D, first: *mut c_int) -> c_int;
+    fn omp_plate_add(s: *mut OmpSys, mesh: c_int, origin: D, lx: c_double, ly: c_double, nx: c_int, ny: c_int, mat: D, first: *mut c_int) -> c_int;
+    fn omp_fe_part_add(
+        s: *mut OmpSys,
+        mesh: c_int,
+        code: c_int,
+        xyz: D,
+        nnodes: c_int,
+        dirs: D,
+        boundary: *const c_int,
+        conn: *const c_int,
+        nelem: c_int,
+        npe: c_int,
+        mat: D,
+        nmat: c_int,
+        first: *mut c_int,
+        part: *mut c_int,
+    ) -> c_int;
+    fn omp_fe_contact(s: *mut OmpSys, mesh: c_int, ty: c_int, radius: c_double, friction: c_double, young: c_double) -> c_int;
+    fn omp_lock_link_add(s: *mut OmpSys, ty: c_int, ia: c_int, ib: c_int, pa: *const c_double, pb: *const c_double, axis: *const c_double, p: *const c_double, np: c_int, f: c_int, pts: *const c_double, npts: c_int) -> c_int;
+    fn omp_motor_driveline_add(s: *mut OmpSys, linear: c_int, ka: c_int, ia: c_int, kb: c_int, ib: c_int, pos: *const c_double, axis: *const c_double, s1: c_int, s2: c_int, s3: c_int) -> c_int;
+    fn omp_feeder_add(s: *mut OmpSys, body: c_int, pos: *const c_double, v: *const c_double) -> c_int;
+    fn omp_particles_add(s: *mut OmpSys, n: c_int, lo: *const c_double, hi: *const c_double, radius: c_double, density: c_double, friction: c_double, young: c_double, seed: c_int) -> c_int;
+    fn omp_particles_get(s: *mut OmpSys, cloud: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_body_inertia_add(s: *mut OmpSys, body: c_int, offset: *const c_double, mass: c_double, ixx: *const c_double, ixy: *const c_double) -> c_int;
+    fn omp_added_mass_add(s: *mut OmpSys, body: c_int, diag: *const c_double, body_frame: c_int) -> c_int;
+    fn omp_peri_add(s: *mut OmpSys, material: c_int, mp: *const c_double, nmp: c_int, shape: c_int, size: *const c_double, pos: *const c_double, quat: *const c_double, spacing: c_double, density: c_double, horizon: c_double, collision: c_double, fix_lo: *const c_double, fix_hi: *const c_double, fix: c_int, vel: *const c_double, friction: c_double, young: c_double) -> c_int;
+    fn omp_peri_nodes(s: *mut OmpSys, peri: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_peri_get(s: *mut OmpSys, peri: c_int, out: *mut c_double) -> c_int;
+    fn omp_solver_available(kind: c_int) -> c_int;
+    fn omp_set_contact(s: *mut OmpSys, stiff: c_int, model: c_int);
+    fn omp_set_collision_envelope(envelope: c_double, margin: c_double);
+    fn omp_node_slope_add(s: *mut OmpSys, nodes: *const c_int, n: c_int, body: c_int, dir: *const c_double) -> c_int;
+    fn omp_node_face_tie(s: *mut OmpSys, node: c_int, n1: c_int, n2: c_int, n3: c_int) -> c_int;
+    fn omp_beam_sleeve_add(s: *mut OmpSys, nodes: *const c_int, n: c_int, body: c_int, pos: *const c_double) -> c_int;
+    fn omp_node_fix_pos(s: *mut OmpSys, node: c_int);
+    fn omp_terrain_heights(s: *mut OmpSys, vehicle: c_int, x0: c_double, y0: c_double, dx: c_double, dy: c_double, nx: c_int, ny: c_int, out: *mut c_double) -> c_int;
+    fn omp_cad_available() -> c_int;
+    fn omp_cad_error() -> *const std::os::raw::c_char;
+    fn omp_cad_load(path: *const std::os::raw::c_char, deflection: c_double, nv: *mut c_int, nt: *mut c_int) -> c_int;
+    fn omp_cad_get(verts: *mut c_double, tris: *mut c_int);
+    fn omp_body_visual(s: *mut OmpSys, body: c_int, verts: *mut c_double, maxv: c_int, tris: *mut c_int, maxt: c_int, rgb: *mut f32, nv: *mut c_int, nt: *mut c_int) -> c_int;
+    fn omp_mp_contact(s: *mut OmpSys, solid: c_int, ty: c_int, radius: c_double, friction: c_double, young: c_double) -> c_int;
+    fn omp_fe_part_stress(s: *mut OmpSys, part: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_node_count(s: *mut OmpSys) -> c_int;
+    fn omp_node_get(s: *mut OmpSys, node: c_int, out: *mut c_double);
+    fn omp_nodes_pos(s: *mut OmpSys, first: c_int, count: c_int, out: *mut c_double);
+    fn omp_nodes_field(s: *mut OmpSys, first: c_int, count: c_int, out: *mut c_double);
+    fn omp_node_fix(s: *mut OmpSys, node: c_int, fixed: c_int);
+    fn omp_node_attach(s: *mut OmpSys, node: c_int, body: c_int) -> c_int;
+    fn omp_node_weld(s: *mut OmpSys, a: c_int, b: c_int) -> c_int;
+    fn omp_node_load(s: *mut OmpSys, node: c_int, f: D, fun: c_int) -> c_int;
+    fn omp_node_scalar_bc(s: *mut OmpSys, node: c_int, fixed: c_int, v: c_double, fun: c_int) -> c_int;
+    fn omp_mp_part_add(s: *mut OmpSys, mode: c_int, etype: c_int, xyz: D, nn: c_int, conn: *const c_int, ne: c_int, mat: D) -> c_int;
+    fn omp_mp_nodes_bc(s: *mut OmpSys, solid: c_int, nodes: *const c_int, n: c_int, ty: c_int, v: c_double, fun: c_int) -> c_int;
+    fn omp_mp_node_load(s: *mut OmpSys, solid: c_int, node: c_int, f: D, fun: c_int) -> c_int;
+    fn omp_mp_faces_bc(s: *mut OmpSys, solid: c_int, elems: *const c_int, corners: *const c_int, nf: c_int, nc: c_int, ty: c_int, p: D, np: c_int, fun: c_int) -> c_int;
+    fn omp_mp_volume_bc(s: *mut OmpSys, solid: c_int, elems: *const c_int, ne: c_int, fun: c_int) -> c_int;
+    fn omp_mp_node_count(s: *mut OmpSys, solid: c_int) -> c_int;
+    fn omp_mp_nodes_get(s: *mut OmpSys, solid: c_int, out: *mut c_double);
+    fn omp_set_integrator(s: *mut OmpSys, ty: c_int, max_iters: c_int, tol: c_double);
+    fn omp_set_solver(s: *mut OmpSys, kind: c_int);
+    fn omp_initialize(s: *mut OmpSys) -> c_int;
+    fn omp_step(s: *mut OmpSys, h: c_double) -> c_int;
+    fn omp_static(s: *mut OmpSys, nonlinear: c_int) -> c_int;
+    fn omp_time(s: *mut OmpSys) -> c_double;
+    fn omp_num_coords(s: *mut OmpSys, npos: *mut c_int, nvel: *mut c_int, ncon: *mut c_int) -> c_int;
+    fn omp_modal_solve(s: *mut OmpSys, nmodes: c_int, damped: c_int, freq: *mut c_double, damping: *mut c_double) -> c_int;
+    fn omp_modal_show(s: *mut OmpSys, mode: c_int, amplitude: c_double, phase: c_double) -> c_int;
+    fn omp_modal_restore(s: *mut OmpSys);
+    fn omp_vehicle_add(s: *mut OmpSys, model: c_int, json: *const c_char, engine: *const c_char, trans: *const c_char, tire: *const c_char, opts: D, nopts: c_int, init: D) -> c_int;
+    fn omp_tracked_vehicle_add(s: *mut OmpSys, model: c_int, opts: D, nopts: c_int, init: D) -> c_int;
+    fn omp_terrain_add(s: *mut OmpSys, vehicle: c_int, ty: c_int, file: *const c_char, p: D, np: c_int) -> c_int;
+    fn omp_driver_add(s: *mut OmpSys, vehicle: c_int, ty: c_int, f1: c_int, f2: c_int, f3: c_int, p: D, np: c_int, file: *const c_char) -> c_int;
+    fn omp_vehicle_chassis(s: *mut OmpSys, vehicle: c_int) -> c_int;
+    fn omp_vehicle_get(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_vehicle_wheels(s: *mut OmpSys, vehicle: c_int) -> c_int;
+    fn omp_vehicle_parts(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max: c_int) -> c_int;
+}
+
+/// Version string of the linked Chrono library.
+pub fn chrono_version() -> String {
+    unsafe { CStr::from_ptr(omp_chrono_version()).to_string_lossy().into_owned() }
+}
+
+/// Chrono data directory compiled into the build (vehicle JSON files etc.).
+pub fn data_dir() -> String {
+    std::env::var("OMP_CHRONO_DATA").unwrap_or_else(|_| env!("OMP_CHRONO_DATA").to_string())
+}
+
+/// Reference to a frame for joints and motors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRef {
+    Ground,
+    Body(i32),
+    Node(i32),
+}
+
+impl FrameRef {
+    fn raw(self) -> (c_int, c_int) {
+        match self {
+            FrameRef::Ground => (-1, -1),
+            FrameRef::Body(i) => (0, i),
+            FrameRef::Node(i) => (1, i),
+        }
+    }
+    /// Body id usable by body-only Chrono items (-1 = ground).
+    pub fn body_id(self) -> Option<i32> {
+        match self {
+            FrameRef::Ground => Some(-1),
+            FrameRef::Body(i) => Some(i),
+            FrameRef::Node(_) => None,
+        }
+    }
+}
+
+/// Rigid body creation data for [`Sim::body_add`].
+#[derive(Clone, Debug)]
+pub struct BodySpec {
+    /// 0 box, 1 sphere, 2 cylinder, 3 ellipsoid, 4 convex hull, 5 OBJ mesh, 6 point mass
+    pub shape: i32,
+    pub dims: [f64; 3],
+    pub pts: Vec<f64>,
+    pub path: String,
+    /// 0 density, 1 mass (scaled inertia), 2 mass and inertia
+    pub mass_mode: i32,
+    pub density: f64,
+    pub mass: f64,
+    pub inertia: [f64; 6],
+    pub pos: [f64; 3],
+    pub quat: [f64; 4],
+    pub vel: [f64; 3],
+    pub angvel: [f64; 3],
+    pub fixed: bool,
+    pub collide: bool,
+    pub friction: f64,
+    pub restitution: f64,
+    pub young: f64,
+}
+
+impl Default for BodySpec {
+    fn default() -> Self {
+        BodySpec {
+            shape: 0,
+            dims: [0.1; 3],
+            pts: vec![],
+            path: String::new(),
+            mass_mode: 0,
+            density: 1000.0,
+            mass: 1.0,
+            inertia: [1e-3, 1e-3, 1e-3, 0.0, 0.0, 0.0],
+            pos: [0.0; 3],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            vel: [0.0; 3],
+            angvel: [0.0; 3],
+            fixed: false,
+            collide: false,
+            friction: 0.4,
+            restitution: 0.5,
+            young: 2e7,
+        }
+    }
+}
+
+/// A Chrono `ChSystemSMC` with everything created through the bridge.
+pub struct Sim {
+    p: *mut OmpSys,
+}
+
+// The bridge object is only ever used from one thread at a time.
+unsafe impl Send for Sim {}
+
+pub type R<T> = Result<T, String>;
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        unsafe { omp_destroy(self.p) }
+    }
+}
+
+fn cs(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).unwrap_or_default()
+}
+
+impl Sim {
+    /// New Chrono system: smooth (SMC, penalty) or non-smooth (NSC, complementarity) contact.
+    pub fn new(nsc: bool) -> R<Sim> {
+        let p = unsafe { omp_create(nsc as c_int) };
+        if p.is_null() {
+            return Err("could not create the Chrono system".into());
+        }
+        let d = cs(&data_dir());
+        unsafe { omp_set_data_path(d.as_ptr()) };
+        Ok(Sim { p })
+    }
+
+    fn err(&self) -> String {
+        unsafe { CStr::from_ptr(omp_last_error(self.p)).to_string_lossy().into_owned() }
+    }
+
+    fn check(&self, r: c_int) -> R<i32> {
+        if r < 0 { Err(self.err()) } else { Ok(r) }
+    }
+
+    pub fn set_contact(&mut self, stiff: bool, model: i32) {
+        unsafe { omp_set_contact(self.p, stiff as c_int, model) }
+    }
+
+    pub fn set_gravity(&mut self, g: [f64; 3]) {
+        unsafe { omp_set_gravity(self.p, g.as_ptr()) }
+    }
+
+    /// Creates a ChFunction; see `omp_function` for the kinds.
+    pub fn function(&mut self, kind: i32, p: &[f64]) -> R<i32> {
+        let r = unsafe { omp_function(self.p, kind, p.as_ptr(), p.len() as c_int) };
+        self.check(r)
+    }
+
+    pub fn function_eval(&mut self, f: i32, t: f64) -> f64 {
+        unsafe { omp_function_eval(self.p, f, t) }
+    }
+
+    pub fn body_add(&mut self, b: &BodySpec) -> R<i32> {
+        let path = cs(&b.path);
+        let r = unsafe {
+            omp_body_add(
+                self.p,
+                b.shape,
+                b.dims.as_ptr(),
+                b.pts.as_ptr(),
+                (b.pts.len() / 3) as c_int,
+                path.as_ptr(),
+                b.mass_mode,
+                b.density,
+                b.mass,
+                b.inertia.as_ptr(),
+                b.pos.as_ptr(),
+                b.quat.as_ptr(),
+                b.vel.as_ptr(),
+                b.angvel.as_ptr(),
+                b.fixed as c_int,
+                b.collide as c_int,
+                b.friction,
+                b.restitution,
+                b.young,
+            )
+        };
+        self.check(r)
+    }
+
+    /// pos[3], quat[4], vel[3], angvel[3], acc[3]
+    pub fn body_get(&mut self, body: i32) -> [f64; 16] {
+        let mut o = [0.0; 16];
+        unsafe { omp_body_get(self.p, body, o.as_mut_ptr()) };
+        o
+    }
+
+    /// angacc[3], contact force[3], contact torque[3], kinetic energy, mass, potential energy
+    pub fn body_get_ext(&mut self, body: i32) -> [f64; 12] {
+        let mut o = [0.0; 12];
+        unsafe { omp_body_get_ext(self.p, body, o.as_mut_ptr()) };
+        o
+    }
+
+    pub fn body_load(&mut self, body: i32, torque: bool, point: [f64; 3], dir: [f64; 3], local: bool, f: i32) -> R<i32> {
+        let r = unsafe { omp_body_load(self.p, body, torque as c_int, point.as_ptr(), dir.as_ptr(), local as c_int, f) };
+        self.check(r)
+    }
+
+    /// kinetic energy of bodies, of shafts, gravitational potential energy, number of contacts
+    pub fn energy(&mut self) -> [f64; 4] {
+        let mut o = [0.0; 4];
+        unsafe { omp_energy(self.p, o.as_mut_ptr()) };
+        o
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conveyor_add(&mut self, pos: [f64; 3], quat: [f64; 4], lx: f64, ly: f64, lz: f64, speed: f64, friction: f64) -> R<i32> {
+        let r = unsafe { omp_conveyor_add(self.p, pos.as_ptr(), quat.as_ptr(), lx, ly, lz, speed, friction) };
+        self.check(r)
+    }
+
+    pub fn joint_add(&mut self, ty: i32, a: FrameRef, b: FrameRef, pos: [f64; 3], axis: [f64; 3], pos2: [f64; 3]) -> R<i32> {
+        self.joint_add_x(ty, a, b, pos, axis, pos2, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn joint_add_x(&mut self, ty: i32, a: FrameRef, b: FrameRef, pos: [f64; 3], axis: [f64; 3], pos2: [f64; 3], extra: &[f64]) -> R<i32> {
+        let (ka, ia) = a.raw();
+        let (kb, ib) = b.raw();
+        let r = unsafe { omp_joint_add(self.p, ty, ka, ia, kb, ib, pos.as_ptr(), axis.as_ptr(), pos2.as_ptr(), extra.as_ptr(), extra.len() as c_int) };
+        self.check(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tsda_add(&mut self, a: i32, b: i32, pa: [f64; 3], pb: [f64; 3], k: f64, c: f64, l0: f64, f: i32, fdefl: i32) -> R<i32> {
+        let r = unsafe { omp_tsda_add(self.p, a, b, pa.as_ptr(), pb.as_ptr(), k, c, l0, f, fdefl) };
+        self.check(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rsda_add(&mut self, a: i32, b: i32, pos: [f64; 3], axis: [f64; 3], k: f64, c: f64, a0: f64, f: i32) -> R<i32> {
+        let r = unsafe { omp_rsda_add(self.p, a, b, pos.as_ptr(), axis.as_ptr(), k, c, a0, f) };
+        self.check(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bushing_add(&mut self, ty: i32, a: i32, b: i32, pos: [f64; 3], axis: [f64; 3], k: [f64; 6], c: [f64; 6]) -> R<i32> {
+        let r = unsafe { omp_bushing_add(self.p, ty, a, b, pos.as_ptr(), axis.as_ptr(), k.as_ptr(), c.as_ptr()) };
+        self.check(r)
+    }
+
+    pub fn coupling3d_add(&mut self, ty: i32, a: i32, b: i32, pos: [f64; 3], axis: [f64; 3], p: &[f64]) -> R<i32> {
+        let r = unsafe { omp_coupling3d_add(self.p, ty, a, b, pos.as_ptr(), axis.as_ptr(), p.as_ptr(), p.len() as c_int) };
+        self.check(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn motor_rot_add(&mut self, mode: i32, a: FrameRef, b: FrameRef, pos: [f64; 3], axis: [f64; 3], f: i32, guide: i32) -> R<i32> {
+        let (ka, ia) = a.raw();
+        let (kb, ib) = b.raw();
+        let r = unsafe { omp_motor_rot_add(self.p, mode, ka, ia, kb, ib, pos.as_ptr(), axis.as_ptr(), f, guide) };
+        self.check(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn motor_lin_add(&mut self, mode: i32, a: FrameRef, b: FrameRef, pos: [f64; 3], axis: [f64; 3], f: i32, guide: i32) -> R<i32> {
+        let (ka, ia) = a.raw();
+        let (kb, ib) = b.raw();
+        let r = unsafe { omp_motor_lin_add(self.p, mode, ka, ia, kb, ib, pos.as_ptr(), axis.as_ptr(), f, guide) };
+        self.check(r)
+    }
+
+    pub fn hydraulic_add(&mut self, a: i32, b: i32, pa: [f64; 3], pb: [f64; 3], f: i32, p: [f64; 7]) -> R<i32> {
+        let r = unsafe { omp_hydraulic_add(self.p, a, b, pa.as_ptr(), pb.as_ptr(), f, p.as_ptr()) };
+        self.check(r)
+    }
+
+    pub fn support_add(&mut self, f: FrameRef, mask: [f64; 6]) -> R<i32> {
+        let (k, i) = f.raw();
+        let r = unsafe { omp_support_add(self.p, k, i, mask.as_ptr()) };
+        self.check(r)
+    }
+
+    pub fn node_support_add(&mut self, node: i32, mask: [f64; 3]) -> R<i32> {
+        let r = unsafe { omp_node_support_add(self.p, node, mask.as_ptr()) };
+        self.check(r)
+    }
+
+    pub fn motion_add(&mut self, body: i32, fx: i32, fy: i32, fz: i32, axis: [f64; 3], fa: i32) -> R<i32> {
+        let r = unsafe { omp_motion_add(self.p, body, fx, fy, fz, axis.as_ptr(), fa) };
+        self.check(r)
+    }
+
+    pub fn shaft_add(&mut self, inertia: f64, pos0: f64, speed0: f64, fixed: bool) -> R<i32> {
+        let r = unsafe { omp_shaft_add(self.p, inertia, pos0, speed0, fixed as c_int) };
+        self.check(r)
+    }
+
+    /// angle, speed, acceleration
+    pub fn shaft_get(&mut self, shaft: i32) -> [f64; 3] {
+        let mut o = [0.0; 3];
+        unsafe { omp_shaft_get(self.p, shaft, o.as_mut_ptr()) };
+        o
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shaft_couple_add(&mut self, ty: i32, s1: i32, s2: i32, s3: i32, p: &[f64], f1: i32, f2: i32) -> R<i32> {
+        let r = unsafe { omp_shaft_couple_add(self.p, ty, s1, s2, s3, p.as_ptr(), p.len() as c_int, f1, f2) };
+        self.check(r)
+    }
+
+    pub fn shaft_body_add(&mut self, ty: i32, shaft: i32, body: i32, dir: [f64; 3], pos: [f64; 3]) -> R<i32> {
+        let r = unsafe { omp_shaft_body_add(self.p, ty, shaft, body, dir.as_ptr(), pos.as_ptr()) };
+        self.check(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shaft_gearbox_add(&mut self, ty: i32, s1: i32, s2: i32, body: i32, ratio: f64, d1: [f64; 3], d2: [f64; 3]) -> R<i32> {
+        let r = unsafe { omp_shaft_gearbox_add(self.p, ty, s1, s2, body, ratio, d1.as_ptr(), d2.as_ptr()) };
+        self.check(r)
+    }
+
+    pub fn item_get(&mut self, item: i32) -> Vec<f64> {
+        let mut o = [0.0; 32];
+        let n = unsafe { omp_item_get(self.p, item, o.as_mut_ptr(), 32) };
+        o[..n.max(0) as usize].to_vec()
+    }
+
+    pub fn mesh_add(&mut self, gravity: bool) -> R<i32> {
+        let r = unsafe { omp_mesh_add(self.p, gravity as c_int) };
+        self.check(r)
+    }
+
+    pub fn mesh_add_modal(&mut self, gravity: bool, nmodes: i32, method: i32, alpha: f64, beta: f64) -> R<i32> {
+        let r = unsafe { omp_mesh_add_modal(self.p, gravity as c_int, nmodes, method, alpha, beta) };
+        self.check(r)
+    }
+
+    /// Returns (first node, node count).
+    pub fn beam_add(&mut self, mesh: i32, nel: i32, a: [f64; 3], b: [f64; 3], ydir: [f64; 3], mat: [f64; 8]) -> R<(i32, i32)> {
+        let mut first = 0;
+        let r = unsafe { omp_beam_add(self.p, mesh, nel, a.as_ptr(), b.as_ptr(), ydir.as_ptr(), mat.as_ptr(), &mut first) };
+        self.check(r).map(|n| (first, n))
+    }
+
+    pub fn cable_add(&mut self, mesh: i32, nel: i32, a: [f64; 3], b: [f64; 3], mat: [f64; 4]) -> R<(i32, i32)> {
+        let mut first = 0;
+        let r = unsafe { omp_cable_add(self.p, mesh, nel, a.as_ptr(), b.as_ptr(), mat.as_ptr(), &mut first) };
+        self.check(r).map(|n| (first, n))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plate_add(&mut self, mesh: i32, origin: [f64; 3], lx: f64, ly: f64, nx: i32, ny: i32, mat: [f64; 5]) -> R<(i32, i32)> {
+        let mut first = 0;
+        let r = unsafe { omp_plate_add(self.p, mesh, origin.as_ptr(), lx, ly, nx, ny, mat.as_ptr(), &mut first) };
+        self.check(r).map(|n| (first, n))
+    }
+
+    /// General finite element part. Returns (first node, node count, part id).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fe_part_add(&mut self, mesh: i32, code: i32, xyz: &[f64], dirs: Option<&[f64]>, boundary: Option<&[i32]>, conn: &[i32], npe: usize, mat: &[f64]) -> R<(i32, i32, i32)> {
+        let mut first = 0;
+        let mut part = 0;
+        let nn = (xyz.len() / 3) as c_int;
+        let ne = (conn.len() / npe.max(1)) as c_int;
+        let r = unsafe {
+            omp_fe_part_add(
+                self.p,
+                mesh,
+                code,
+                xyz.as_ptr(),
+                nn,
+                dirs.map(|d| d.as_ptr()).unwrap_or(std::ptr::null()),
+                boundary.map(|d| d.as_ptr()).unwrap_or(std::ptr::null()),
+                conn.as_ptr(),
+                ne,
+                npe as c_int,
+                mat.as_ptr(),
+                mat.len() as c_int,
+                &mut first,
+                &mut part,
+            )
+        };
+        self.check(r).map(|n| (first, n, part))
+    }
+
+    pub fn fe_contact(&mut self, mesh: i32, ty: i32, radius: f64, friction: f64, young: f64) -> R<()> {
+        let r = unsafe { omp_fe_contact(self.p, mesh, ty, radius, friction, young) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Triangulated Chrono visualization assets of a body (body reference frame) and its color.
+    pub fn body_visual(&mut self, body: i32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, [u8; 3]) {
+        let (mut nv, mut nt) = (0, 0);
+        let mut rgb = [0.6f32; 3];
+        unsafe { omp_body_visual(self.p, body, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, rgb.as_mut_ptr(), &mut nv, &mut nt) };
+        if nv <= 0 || nt <= 0 {
+            return (vec![], vec![], [150; 3]);
+        }
+        let mut v = vec![0.0f64; nv as usize * 3];
+        let mut t = vec![0i32; nt as usize * 3];
+        unsafe { omp_body_visual(self.p, body, v.as_mut_ptr(), nv, t.as_mut_ptr(), nt, rgb.as_mut_ptr(), &mut nv, &mut nt) };
+        let verts = v.chunks(3).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
+        let tris = t.chunks(3).filter(|c| c.iter().all(|k| *k >= 0 && *k < nv)).map(|c| [c[0] as u32, c[1] as u32, c[2] as u32]).collect();
+        (verts, tris, rgb.map(|x| (x.clamp(0.0, 1.0) * 255.0) as u8))
+    }
+
+    /// ChLinkLock* family (brake, clearance, linear actuator, point-spline, trajectory).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_link_add(&mut self, ty: i32, a: i32, b: i32, pa: [f64; 3], pb: [f64; 3], axis: [f64; 3], p: &[f64], f: i32, pts: &[[f64; 3]]) -> R<i32> {
+        let flat: Vec<f64> = pts.iter().flatten().copied().collect();
+        let r = unsafe { omp_lock_link_add(self.p, ty, a, b, pa.as_ptr(), pb.as_ptr(), axis.as_ptr(), p.as_ptr(), p.len() as c_int, f, flat.as_ptr(), pts.len() as c_int) };
+        self.check(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn motor_driveline_add(&mut self, linear: bool, a: FrameRef, b: FrameRef, pos: [f64; 3], axis: [f64; 3], s1: i32, s2: i32, s3: i32) -> R<i32> {
+        let (ka, ia) = a.raw();
+        let (kb, ib) = b.raw();
+        let r = unsafe { omp_motor_driveline_add(self.p, linear as c_int, ka, ia, kb, ib, pos.as_ptr(), axis.as_ptr(), s1, s2, s3) };
+        self.check(r)
+    }
+
+    /// ChFeeder: the body acts as a vibratory feeder (NSC contact only).
+    pub fn feeder_add(&mut self, body: i32, pos: [f64; 3], v: [f64; 6]) -> R<()> {
+        let r = unsafe { omp_feeder_add(self.p, body, pos.as_ptr(), v.as_ptr()) };
+        self.check(r).map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn particles_add(&mut self, n: i32, lo: [f64; 3], hi: [f64; 3], radius: f64, density: f64, friction: f64, young: f64, seed: i32) -> R<i32> {
+        let r = unsafe { omp_particles_add(self.p, n, lo.as_ptr(), hi.as_ptr(), radius, density, friction, young, seed) };
+        self.check(r)
+    }
+
+    pub fn particles_get(&mut self, cloud: i32, n: usize) -> Vec<[f32; 3]> {
+        let mut o = vec![0.0; 3 * n];
+        let k = unsafe { omp_particles_get(self.p, cloud, o.as_mut_ptr(), n as c_int) }.max(0) as usize;
+        o.chunks(3).take(k).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect()
+    }
+
+    pub fn body_inertia_add(&mut self, body: i32, offset: [f64; 3], mass: f64, ixx: [f64; 3], ixy: [f64; 3]) -> R<()> {
+        let r = unsafe { omp_body_inertia_add(self.p, body, offset.as_ptr(), mass, ixx.as_ptr(), ixy.as_ptr()) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn added_mass_add(&mut self, body: i32, diag: [f64; 6], body_frame: bool) -> R<()> {
+        let r = unsafe { omp_added_mass_add(self.p, body, diag.as_ptr(), body_frame as c_int) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Chrono::Peridynamics matter filling a box or sphere; returns its id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peri_add(&mut self, material: i32, mp: &[f64], shape: i32, size: [f64; 3], pos: [f64; 3], quat: [f64; 4], spacing: f64, density: f64, horizon: f64, collision: f64, fix: Option<([f64; 3], [f64; 3])>, vel: [f64; 3], friction: f64, young: f64) -> R<i32> {
+        let (lo, hi) = fix.unwrap_or(([0.0; 3], [0.0; 3]));
+        let r = unsafe {
+            omp_peri_add(self.p, material, mp.as_ptr(), mp.len() as c_int, shape, size.as_ptr(), pos.as_ptr(), quat.as_ptr(), spacing, density, horizon, collision, lo.as_ptr(), hi.as_ptr(), fix.is_some() as c_int, vel.as_ptr(), friction, young)
+        };
+        self.check(r)
+    }
+
+    pub fn peri_nodes(&mut self, peri: i32) -> Vec<[f32; 3]> {
+        let n = unsafe { omp_peri_nodes(self.p, peri, std::ptr::null_mut(), 0) }.max(0) as usize;
+        let mut o = vec![0.0; 3 * n];
+        unsafe { omp_peri_nodes(self.p, peri, o.as_mut_ptr(), n as c_int) };
+        o.chunks(3).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect()
+    }
+
+    /// nodes, bonds, broken bonds (-1: not tracked), mean / max node speed
+    pub fn peri_get(&mut self, peri: i32) -> [f64; 5] {
+        let mut o = [0.0; 5];
+        unsafe { omp_peri_get(self.p, peri, o.as_mut_ptr()) };
+        o
+    }
+
+    pub fn node_slope_add(&mut self, nodes: &[i32], body: i32, dir: Option<[f64; 3]>) -> R<i32> {
+        let r = unsafe { omp_node_slope_add(self.p, nodes.as_ptr(), nodes.len() as c_int, body, dir.as_ref().map(|d| d.as_ptr()).unwrap_or(std::ptr::null())) };
+        self.check(r)
+    }
+
+    pub fn node_face_tie(&mut self, node: i32, tri: [i32; 3]) -> R<()> {
+        let r = unsafe { omp_node_face_tie(self.p, node, tri[0], tri[1], tri[2]) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn beam_sleeve_add(&mut self, nodes: &[i32], body: i32, pos: [f64; 3]) -> R<i32> {
+        let r = unsafe { omp_beam_sleeve_add(self.p, nodes.as_ptr(), nodes.len() as c_int, body, pos.as_ptr()) };
+        self.check(r)
+    }
+
+    /// Fixes the position of a node (ANCF nodes keep their slope free).
+    pub fn node_fix_pos(&mut self, node: i32) {
+        unsafe { omp_node_fix_pos(self.p, node) }
+    }
+
+    /// Terrain heights of a vehicle's terrain on a grid (nx fastest).
+    #[allow(clippy::too_many_arguments)]
+    pub fn terrain_heights(&mut self, vehicle: i32, x0: f64, y0: f64, dx: f64, dy: f64, nx: usize, ny: usize) -> Vec<f32> {
+        let mut o = vec![0.0; nx * ny];
+        unsafe { omp_terrain_heights(self.p, vehicle, x0, y0, dx, dy, nx as c_int, ny as c_int, o.as_mut_ptr()) };
+        o.iter().map(|v| *v as f32).collect()
+    }
+
+    pub fn mp_contact(&mut self, solid: i32, ty: i32, radius: f64, friction: f64, young: f64) -> R<()> {
+        let r = unsafe { omp_mp_contact(self.p, solid, ty, radius, friction, young) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn fe_part_stress(&mut self, part: i32, n: usize) -> Vec<f64> {
+        let mut o = vec![0.0; n];
+        let k = unsafe { omp_fe_part_stress(self.p, part, o.as_mut_ptr(), n as c_int) };
+        o.truncate(k.max(0) as usize);
+        o
+    }
+
+    pub fn node_count(&mut self) -> usize {
+        unsafe { omp_node_count(self.p) as usize }
+    }
+
+    pub fn node_get(&mut self, node: i32) -> [f64; 7] {
+        let mut o = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        unsafe { omp_node_get(self.p, node, o.as_mut_ptr()) };
+        o
+    }
+
+    pub fn nodes_pos(&mut self, first: i32, count: usize) -> Vec<f64> {
+        let mut o = vec![0.0; 3 * count];
+        if count > 0 {
+            unsafe { omp_nodes_pos(self.p, first, count as c_int, o.as_mut_ptr()) };
+        }
+        o
+    }
+
+    pub fn nodes_field(&mut self, first: i32, count: usize) -> Vec<f64> {
+        let mut o = vec![0.0; count];
+        if count > 0 {
+            unsafe { omp_nodes_field(self.p, first, count as c_int, o.as_mut_ptr()) };
+        }
+        o
+    }
+
+    pub fn node_fix(&mut self, node: i32, fixed: bool) {
+        unsafe { omp_node_fix(self.p, node, fixed as c_int) }
+    }
+
+    pub fn node_attach(&mut self, node: i32, body: i32) -> R<i32> {
+        let r = unsafe { omp_node_attach(self.p, node, body) };
+        self.check(r)
+    }
+
+    pub fn node_weld(&mut self, a: i32, b: i32) -> R<i32> {
+        let r = unsafe { omp_node_weld(self.p, a, b) };
+        self.check(r)
+    }
+
+    pub fn node_load(&mut self, node: i32, f: [f64; 3], fun: i32) -> R<i32> {
+        let r = unsafe { omp_node_load(self.p, node, f.as_ptr(), fun) };
+        self.check(r)
+    }
+
+    pub fn node_scalar_bc(&mut self, node: i32, fixed: bool, v: f64, fun: i32) -> R<()> {
+        let r = unsafe { omp_node_scalar_bc(self.p, node, fixed as c_int, v, fun) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn mp_part_add(&mut self, mode: i32, etype: i32, xyz: &[f64], conn: &[i32], mat: [f64; 8]) -> R<i32> {
+        let npe = if etype == 0 { 4 } else { 8 };
+        let r = unsafe { omp_mp_part_add(self.p, mode, etype, xyz.as_ptr(), (xyz.len() / 3) as c_int, conn.as_ptr(), (conn.len() / npe) as c_int, mat.as_ptr()) };
+        self.check(r)
+    }
+
+    pub fn mp_nodes_bc(&mut self, solid: i32, nodes: &[i32], ty: i32, v: f64, fun: i32) -> R<()> {
+        let r = unsafe { omp_mp_nodes_bc(self.p, solid, nodes.as_ptr(), nodes.len() as c_int, ty, v, fun) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn mp_node_load(&mut self, solid: i32, node: i32, f: [f64; 3], fun: i32) -> R<()> {
+        let r = unsafe { omp_mp_node_load(self.p, solid, node, f.as_ptr(), fun) };
+        self.check(r).map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mp_faces_bc(&mut self, solid: i32, elems: &[i32], corners: &[i32], nc: usize, ty: i32, p: &[f64], fun: i32) -> R<()> {
+        let r = unsafe { omp_mp_faces_bc(self.p, solid, elems.as_ptr(), corners.as_ptr(), elems.len() as c_int, nc as c_int, ty, p.as_ptr(), p.len() as c_int, fun) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn mp_volume_bc(&mut self, solid: i32, elems: &[i32], fun: i32) -> R<()> {
+        let r = unsafe { omp_mp_volume_bc(self.p, solid, elems.as_ptr(), elems.len() as c_int, fun) };
+        self.check(r).map(|_| ())
+    }
+
+    /// x, y, z, T per node
+    pub fn mp_nodes(&mut self, solid: i32) -> Vec<f64> {
+        let n = unsafe { omp_mp_node_count(self.p, solid) } as usize;
+        let mut o = vec![0.0; 4 * n];
+        if n > 0 {
+            unsafe { omp_mp_nodes_get(self.p, solid, o.as_mut_ptr()) };
+        }
+        o
+    }
+
+    pub fn set_integrator(&mut self, ty: i32, max_iters: i32, tol: f64) {
+        unsafe { omp_set_integrator(self.p, ty, max_iters, tol) }
+    }
+
+    /// 0 SparseLU, 1 SparseQR, 2 Barzilai-Borwein, 3 APGD, 4 PSOR
+    pub fn set_solver(&mut self, kind: i32) {
+        unsafe { omp_set_solver(self.p, kind) }
+    }
+
+    pub fn initialize(&mut self) -> R<()> {
+        let r = unsafe { omp_initialize(self.p) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn step(&mut self, h: f64) -> R<()> {
+        let r = unsafe { omp_step(self.p, h) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn do_static(&mut self, nonlinear: bool) -> R<()> {
+        let r = unsafe { omp_static(self.p, nonlinear as c_int) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn time(&mut self) -> f64 {
+        unsafe { omp_time(self.p) }
+    }
+
+    /// (position-level coordinates, velocity-level coordinates, constraints)
+    pub fn num_coords(&mut self) -> R<(usize, usize, usize)> {
+        let (mut a, mut b, mut c) = (0, 0, 0);
+        let r = unsafe { omp_num_coords(self.p, &mut a, &mut b, &mut c) };
+        self.check(r).map(|_| (a as usize, b as usize, c as usize))
+    }
+
+    /// Returns (frequency [Hz], damping ratio) of the lowest modes.
+    pub fn modal_solve(&mut self, nmodes: usize, damped: bool) -> R<Vec<(f64, f64)>> {
+        let mut f = vec![0.0; nmodes];
+        let mut z = vec![0.0; nmodes];
+        let r = unsafe { omp_modal_solve(self.p, nmodes as c_int, damped as c_int, f.as_mut_ptr(), z.as_mut_ptr()) };
+        let n = self.check(r)? as usize;
+        Ok((0..n).map(|i| (f[i], z[i])).collect())
+    }
+
+    pub fn modal_show(&mut self, mode: usize, amplitude: f64, phase: f64) -> R<()> {
+        let r = unsafe { omp_modal_show(self.p, mode as c_int, amplitude, phase) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn modal_restore(&mut self) {
+        unsafe { omp_modal_restore(self.p) }
+    }
+
+    // ---- Chrono::Vehicle
+    #[allow(clippy::too_many_arguments)]
+    pub fn vehicle_add(&mut self, model: i32, json: &str, engine: &str, trans: &str, tire: &str, opts: &[f64], init: [f64; 5]) -> R<i32> {
+        let (a, b, c, d) = (cs(json), cs(engine), cs(trans), cs(tire));
+        let r = unsafe { omp_vehicle_add(self.p, model, a.as_ptr(), b.as_ptr(), c.as_ptr(), d.as_ptr(), opts.as_ptr(), opts.len() as c_int, init.as_ptr()) };
+        self.check(r)
+    }
+
+    pub fn tracked_vehicle_add(&mut self, model: i32, opts: &[f64], init: [f64; 5]) -> R<i32> {
+        let r = unsafe { omp_tracked_vehicle_add(self.p, model, opts.as_ptr(), opts.len() as c_int, init.as_ptr()) };
+        self.check(r)
+    }
+
+    pub fn terrain_add(&mut self, vehicle: i32, ty: i32, file: &str, p: &[f64]) -> R<()> {
+        let f = cs(file);
+        let r = unsafe { omp_terrain_add(self.p, vehicle, ty, f.as_ptr(), p.as_ptr(), p.len() as c_int) };
+        self.check(r).map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn driver_add(&mut self, vehicle: i32, ty: i32, f1: i32, f2: i32, f3: i32, p: &[f64], file: &str) -> R<()> {
+        let f = cs(file);
+        let r = unsafe { omp_driver_add(self.p, vehicle, ty, f1, f2, f3, p.as_ptr(), p.len() as c_int, f.as_ptr()) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn vehicle_chassis(&mut self, vehicle: i32) -> i32 {
+        unsafe { omp_vehicle_chassis(self.p, vehicle) }
+    }
+
+    pub fn vehicle_get(&mut self, vehicle: i32) -> Vec<f64> {
+        let mut o = vec![0.0; 128];
+        let n = unsafe { omp_vehicle_get(self.p, vehicle, o.as_mut_ptr(), 128) };
+        o.truncate(n.max(0) as usize);
+        o
+    }
+
+    pub fn vehicle_wheels(&mut self, vehicle: i32) -> usize {
+        unsafe { omp_vehicle_wheels(self.p, vehicle).max(0) as usize }
+    }
+
+    /// (body id, shape, size, offset) per visual part
+    pub fn vehicle_parts(&mut self, vehicle: i32) -> Vec<(i32, i32, [f64; 3], [f64; 3])> {
+        let mut o = vec![0.0; 8 * 4096];
+        let n = unsafe { omp_vehicle_parts(self.p, vehicle, o.as_mut_ptr(), 4096) }.max(0) as usize;
+        (0..n).map(|i| {
+            let p = &o[8 * i..8 * i + 8];
+            (p[0] as i32, p[1] as i32, [p[2], p[3], p[4]], [p[5], p[6], p[7]])
+        }).collect()
+    }
+}
+
+/// True when the bridge was built with OpenCASCADE (STEP / IGES / BREP import).
+pub fn cad_available() -> bool {
+    unsafe { omp_cad_available() != 0 }
+}
+
+/// Triangulates a CAD file (STEP / IGES / BREP) with OpenCASCADE; coordinates in metres.
+pub fn cad_load(path: &str, deflection: f64) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>), String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let c = std::ffi::CString::new(path).map_err(|e| e.to_string())?;
+    let (mut nv, mut nt) = (0, 0);
+    let r = unsafe { omp_cad_load(c.as_ptr(), deflection, &mut nv, &mut nt) };
+    if r != 0 {
+        let e = unsafe { std::ffi::CStr::from_ptr(omp_cad_error()) }.to_string_lossy().to_string();
+        return Err(format!("{path}: {e}"));
+    }
+    let mut v = vec![0.0; nv as usize * 3];
+    let mut t = vec![0i32; nt as usize * 3];
+    unsafe { omp_cad_get(v.as_mut_ptr(), t.as_mut_ptr()) };
+    Ok((v.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(), t.chunks(3).map(|c| [c[0] as u32, c[1] as u32, c[2] as u32]).collect()))
+}
+
+/// True when the linear solver kind of `Sim::set_solver` is compiled in (PardisoMKL = 6,
+/// MUMPS = 7 need Chrono built with those modules).
+pub fn solver_available(kind: i32) -> bool {
+    unsafe { omp_solver_available(kind) != 0 }
+}
+
+/// Default collision envelope and margin of collision models created afterwards (0: defaults).
+pub fn set_collision_envelope(envelope: f64, margin: f64) {
+    unsafe { omp_set_collision_envelope(envelope, margin) }
+}

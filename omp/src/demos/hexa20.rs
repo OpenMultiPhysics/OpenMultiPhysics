@@ -1,0 +1,17 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::fe::{Selector, Shape};
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+pub fn build() -> Project {
+    let mut b = B::new("Hexa 20 cantilever modes", "Quadratic 20-node hexahedra (ChElementHexaCorot_20) capture bending with only two elements through the thickness: modes of a 1 m clamped aluminium bar.");
+    let bar = b.add("fe_solid", "Bar", 320.0, 200.0, &[("element", ch("Hexa 20 (corotational)")), ("size", n(0.05)), ("min_size", n(0.05)), ("E", n(7e10)), ("nu", n(0.33)), ("rho", n(2700.0)), ("gravity", Value::Bool(false))]);
+    b.set_fe(bar, solid_box([0.0; 3], [1.0, 0.1, 0.1], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0])]));
+    b.fix(bar, "root", 120.0, 200.0);
+    let s = &mut b.p.study;
+    s.kind = StudyKind::Modal;
+    s.n_modes = 6;
+    s.gravity = [0.0; 3];
+    s.solver_qr = false;
+    b.p
+}

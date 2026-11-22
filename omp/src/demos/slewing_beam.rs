@@ -1,0 +1,24 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::fe::{Selector, Shape};
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+pub fn build() -> Project {
+    let mut b = B::new("Slewing beam", "After demo_MOD_slewing_beam: a flexible beam (Craig-Bampton reduced Euler beam) is welded to a hub driven by an angle motor through a smooth slewing manoeuvre; the tip vibrates.");
+    let gnd = b.add("ground", "Ground", 80.0, 320.0, &[]);
+    let hub = b.add("body", "Hub", 260.0, 160.0, &[("shape", ch("Cylinder")), ("radius", n(0.1)), ("length", n(0.1)), ("density", n(1000.0))]);
+    let mot = b.add("motor_rot", "SlewMotor", 260.0, 320.0, &[("mode", ch("Angle")), ("fn", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 2.0, y1: 1.5 })), ("axis", v3(0.0, 0.0, 1.0))]);
+    let beam = b.add("fe_line", "Arm", 480.0, 160.0, &[("element", ch("Euler beam")), ("size", n(0.1)), ("min_size", n(0.1)), ("wy", n(0.005)), ("wz", n(0.05)), ("E", n(7e10)), ("rho", n(2700.0)), ("beta", n(1e-3)), ("reduce", Value::Bool(true)), ("n_modes", i(6)), ("gravity", Value::Bool(false))]);
+    b.set_fe(beam, line(vec![[0.1, 0.0, 0.0], [1.6, 0.0, 0.0]], vec![]));
+    b.con(mot, "rotor", hub, "frame");
+    b.con(mot, "stator", gnd, "frame");
+    b.con(beam, "end A", hub, "frame");
+    let s = &mut b.p.study;
+    s.t_end = 4.0;
+    s.dt = 1e-3;
+    s.out_dt = 0.01;
+    s.integrator = Integrator::Hht;
+    s.gravity = [0.0; 3];
+    s.solver_qr = false;
+    b.p
+}

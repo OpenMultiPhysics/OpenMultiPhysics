@@ -1,0 +1,325 @@
+// =============================================================================
+// omp_chrono — flat C API over Project Chrono (Chrono::Core, Chrono::Modal, Chrono::Vehicle).
+//
+// Every physics object is a genuine Chrono object (ChBody, ChLinkMate*, ChLinkLock*,
+// ChShaft*, all ChElement* types of Chrono::FEA, the multiphysics ChFEModel* framework,
+// ChModalAssembly, ChHydraulicActuator2, Chrono::Vehicle vehicles, ...). This layer only
+// creates them, steps the ChSystem, and reads state back for the Rust front end.
+//
+// Conventions
+//  * All handles are small non-negative integers; a negative return value is an
+//    error (see omp_last_error).
+//  * Frame references (for joints and motors) are given as (kind, id):
+//      kind = OMP_REF_GROUND (id ignored), OMP_REF_BODY, or OMP_REF_NODE (FEA node).
+//  * Functions of time (ChFunction) are created with omp_function and referenced by id;
+//    an id < 0 means "constant 1" (or "none" where documented).
+// =============================================================================
+#ifndef OMP_CHRONO_H
+#define OMP_CHRONO_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct OmpSys OmpSys;
+
+enum { OMP_REF_GROUND = -1, OMP_REF_BODY = 0, OMP_REF_NODE = 1 };
+
+// ---- system ------------------------------------------------------------------
+// nsc != 0: ChSystemNSC (non-smooth complementarity contact), else ChSystemSMC (smooth penalty contact)
+OmpSys* omp_create(int nsc);
+void omp_destroy(OmpSys* s);
+const char* omp_last_error(const OmpSys* s);
+const char* omp_chrono_version(void);
+void omp_set_gravity(OmpSys* s, const double g[3]);
+// Chrono data directory (vehicle JSON files etc.)
+void omp_set_data_path(const char* path);
+
+// ---- ChFunction --------------------------------------------------------------
+// kind 0 const [v]; 1 ramp [y0, slope]; 2 sine [amp, freq_hz, phase_rad, offset];
+//      3 sine-step [t0, y0, t1, y1]; 4 table [x0,y0, x1,y1, ...] (linear);
+//      5 polynomial [c0, c1, ...]; 6 square pulse [t_on, t_off, value]
+int omp_function(OmpSys* s, int kind, const double* p, int np);
+double omp_function_eval(OmpSys* s, int fn, double t);
+
+// ---- rigid bodies -------------------------------------------------------------
+// shape 0 box [lx, ly, lz]; 1 sphere [r]; 2 cylinder [r, length, axis 0/1/2];
+//       3 ellipsoid [a, b, c]; 4 convex hull (pts); 5 triangle mesh (OBJ path, dims[0] = scale);
+//       6 point mass (no geometry)
+// mass_mode 0 from density; 1 given mass, inertia scaled from the shape; 2 given mass and
+//       inertia [Ixx, Iyy, Izz, Ixy, Ixz, Iyz]
+int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, int npts, const char* path,
+                 int mass_mode, double density, double mass, const double inertia[6], const double pos[3],
+                 const double quat[4], const double vel[3], const double angvel[3], int fixed, int collide,
+                 double friction, double restitution, double young);
+// out: pos[3], quat[4] (w,x,y,z), vel[3], angvel_abs[3], acc[3]   (16 values)
+void omp_body_get(OmpSys* s, int body, double out[16]);
+// out: angacc_abs[3], contact force[3], contact torque[3], kinetic energy, mass, potential energy
+void omp_body_get_ext(OmpSys* s, int body, double out[12]);
+// Force (is_torque = 0) or torque (1) applied each step: value = dir * f(t).
+int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], const double dir[3], int local, int fn);
+// out: kinetic energy of bodies, kinetic energy of shafts, gravitational potential energy, contacts
+void omp_energy(OmpSys* s, double out[4]);
+// ChConveyor
+int omp_conveyor_add(OmpSys* s, const double pos[3], const double quat[4], double lx, double ly, double lz,
+                     double speed, double friction);
+
+// ---- links between frames ------------------------------------------------------
+// type 0 revolute, 1 spherical, 2 prismatic, 3 cylindrical, 4 universal, 5 fixed,
+//      6 distance (pos -> pos2), 7 planar (normal = axis), 8 parallel, 9 orthogonal,
+//      10 distance along Z [d], 11 point-line, 12 point-plane, 13 oldham, 14 revolute-prismatic,
+//      15 align, 16 generic [cx, cy, cz, crx, cry, crz], 17 revolute with limits [min, max],
+//      18 prismatic with limits [min, max], 19 revolute-spherical (pos on A, axis, pos2 on B),
+//      20 revolute-translational (pos on A, axis, pos2 on B, extra = translation dir x)
+int omp_joint_add(OmpSys* s, int type, int ka, int ia, int kb, int ib, const double pos[3], const double axis[3],
+                  const double pos2[3], const double* extra, int nextra);
+// ChLinkTSDA (bodies; id < 0 = ground). Rest length l0 < 0: initial length.
+// fn_defl >= 0: nonlinear spring force F(length - l0) (k ignored).
+int omp_tsda_add(OmpSys* s, int ia, int ib, const double pa[3], const double pb[3], double k, double c, double l0,
+                 int fn_force, int fn_defl);
+int omp_rsda_add(OmpSys* s, int ia, int ib, const double pos[3], const double axis[3], double k, double c,
+                 double angle0, int fn_torque);
+// Bushing: type 0 generic 6-DOF (ChLoadBodyBodyBushingGeneric), 1 spherical.
+// k = [kx ky kz krx kry krz], c likewise, frame at pos with Z = axis.
+int omp_bushing_add(OmpSys* s, int type, int ia, int ib, const double pos[3], const double axis[3],
+                    const double k[6], const double c[6]);
+// 3D couplings between bodies: type 0 gear (ChLinkLockGear) p = [ra, rb, epicyclic, alpha, beta],
+//      1 pulley (ChLinkLockPulley) p = [ra, rb], 2 screw (ChLinkLockScrew) p = [pitch],
+//      3 rack-pinion (ChLinkMateRackPinion) p = [radius, alpha, rack dir x, y, z]
+// For gear/pulley `axis` is the shaft axis in both body frames; for screw/rack `pos`/`axis`
+// are absolute.
+int omp_coupling3d_add(OmpSys* s, int type, int ia, int ib, const double pos[3], const double axis[3],
+                       const double* p, int np);
+// ChLinkMotorRotation{Angle=0, Speed=1, Torque=2}; ChLinkMotorLinear{Position=0, Speed=1, Force=2}
+// guide: rotation 0 revolute, 1 cylindrical, 2 free; linear 0 prismatic, 1 free
+int omp_motor_rot_add(OmpSys* s, int mode, int ka, int ia, int kb, int ib, const double pos[3], const double axis[3],
+                      int fn, int guide);
+int omp_motor_lin_add(OmpSys* s, int mode, int ka, int ia, int kb, int ib, const double pos[3], const double axis[3],
+                      int fn, int guide);
+// ChHydraulicActuator2 between two bodies. p = [pump_p, tank_p, L_chamber1, L_chamber2,
+//   p_chamber1, p_chamber2, initial_load]
+int omp_hydraulic_add(OmpSys* s, int ia, int ib, const double pa[3], const double pb[3], int fn_input, const double p[7]);
+// Fixed support of a frame (body or rotational node) to ground, mask = [x y z rx ry rz].
+int omp_support_add(OmpSys* s, int kind, int id, const double mask[6]);
+// Fixed support of a translational (xyz) node, mask = [x y z].
+int omp_node_support_add(OmpSys* s, int node, const double mask[3]);
+// ChLinkMotionImposed between a body and ground: displacement fx, fy, fz (fn ids, -1 = 0)
+// and rotation angle fa about `axis`, relative to the initial frame.
+int omp_motion_add(OmpSys* s, int body, int fx, int fy, int fz, const double axis[3], int fa);
+
+// ---- 1D power-train (ChShaft family) -------------------------------------------
+int omp_shaft_add(OmpSys* s, double inertia, double pos0, double speed0, int fixed);
+// out: angle, speed, acceleration
+void omp_shaft_get(OmpSys* s, int shaft, double out[3]);
+// type 0 torsion spring [k, c, rest phase]  (ChShaftsTorsionSpringDamper)
+//      1 gear [ratio]                    (ChShaftsGear)
+//      2 clutch [torque_limit]           (ChShaftsClutch, fn1 = modulation 0..1)
+//      3 speed motor                     (ChShaftsMotorSpeed, fn1 = speed)
+//      4 angle motor                     (ChShaftsMotorPosition, fn1 = angle)
+//      5 torque motor                    (ChShaftsMotorLoad, fn1 = torque)
+//      6 thermal engine                  (ChShaftsThermalEngine, fn1 = torque(speed), fn2 = throttle(t))
+//      7 planetary [t0 ordinary ratio]   (ChShaftsPlanetary: s1 carrier, s2 ring, s3 sun)
+//      8 torque converter                (ChShaftsTorqueConverter: s1 in, s2 out, s3 stator,
+//                                         fn1 = capacity factor(speed ratio), fn2 = torque ratio(speed ratio))
+//      9 elastic gear [ra, rb, internal, k, c] (ChShaftsElasticGear)
+//     10 freewheel [mode 0 jamming / 1 ratcheting, teeth, free reverse] (ChShaftsFreewheel)
+//     11 applied torque on s1 (ChShaftsAppliedTorque, fn1 = torque)
+int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const double* p, int np, int fn1, int fn2);
+// ChShaftBodyRotation (type 0) / ChShaftBodyTranslation (type 1)
+int omp_shaft_body_add(OmpSys* s, int type, int shaft, int body, const double dir[3], const double pos[3]);
+// ChShaftsGearbox (type 0, dir1 = shaft direction) / ChShaftsGearboxAngled (type 1)
+int omp_shaft_gearbox_add(OmpSys* s, int type, int s1, int s2, int body, double ratio, const double dir1[3],
+                          const double dir2[3]);
+
+// Output channels of any link / couple / actuator, returns number of values written.
+int omp_item_get(OmpSys* s, int item, double* out, int max);
+
+// ---- FEA (Chrono::FEA, ChMesh) --------------------------------------------------
+int omp_mesh_add(OmpSys* s, int auto_gravity);
+// Mesh inside a ChModalAssembly (Chrono::Modal component mode synthesis). Nodes flagged as
+// boundary in omp_fe_part_add stay physical; all others are reduced to `nmodes` modes
+// (method 0 Craig-Bampton, 1 Herting) when the system is initialized.
+int omp_mesh_add_modal(OmpSys* s, int auto_gravity, int nmodes, int method, double alpha, double beta);
+// Parametric parts (unchanged legacy helpers)
+int omp_beam_add(OmpSys* s, int mesh, int nel, const double a[3], const double b[3], const double ydir[3],
+                 const double mat[8], int* first_node);
+int omp_cable_add(OmpSys* s, int mesh, int nel, const double a[3], const double b[3], const double mat[4], int* first_node);
+int omp_plate_add(OmpSys* s, int mesh, const double origin[3], double lx, double ly, int nx, int ny,
+                  const double mat[5], int* first_node);
+// General finite element part. code (element):
+//   0 Euler beam, 1 IGA beam, 2 tapered Timoshenko, 3 tapered Timoshenko FPM, 4 ANCF beam 3243,
+//   5 ANCF beam 3333 (3 nodes: end, end, middle), 6 ANCF cable, 7 bar, 8 spring
+//     mat = [E, nu, rho, section (0 rect, 1 circ), wy, wz, alpha, beta, ydir x, y, z, order, damping,
+//            d (cable/bar diameter), k, c (spring)]
+//   20 Reissner 4, 21 ANCF shell 3423, 22 ANCF shell 3443, 23 ANCF shell 3833 (8 nodes),
+//   24 BST triangle (6 entries per element: 3 nodes + 3 opposite neighbour nodes, -1 = none)
+//     mat = [t, orthotropic, E, nu, Ex, Ey, nuxy, Gxy, Gxz, Gyz, rho, beta|damping, fiber_deg]
+//   40 tetra 4, 41 tetra 10, 42 hexa 8, 43 hexa 20, 44 hexa ANCF 3813, 45 hexa ANCF 3813_9,
+//   46 hexa ANCF 3843, 47 tetra 4_P (scalar field)
+//     mat = [E, nu, rho, beta]   (47: [kind 0 thermal / 1 electrostatics, k, rho, c, eps, T0])
+// xyz: node positions; dirs: per node unit vector (beam tangent / shell normal), may be null;
+// boundary: per node flag (modal meshes), may be null. Returns the number of nodes created;
+// *first_node is the global id of the first one; *part is the part id (stress output).
+int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes, const double* dirs,
+                    const int* boundary, const int* conn, int nelem, int npe, const double* mat, int nmat,
+                    int* first_node, int* part);
+// Contact surface for a mesh: type 0 node cloud (radius), 1 triangle surface mesh (thickness = radius)
+int omp_fe_contact(OmpSys* s, int mesh, int type, double radius, double friction, double young);
+// contact surface of a multiphysics (ChFEModel) part: type 0 node cloud, 1 boundary faces
+int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double friction, double young);
+// von Mises stress per element (corotational solids; 0 for other elements). Returns count.
+int omp_fe_part_stress(OmpSys* s, int part, double* out, int max);
+int omp_node_count(OmpSys* s);
+// out: pos[3], quat[4] (identity for nodes without rotation)
+void omp_node_get(OmpSys* s, int node, double out[7]);
+void omp_nodes_pos(OmpSys* s, int first, int count, double* out);
+// scalar field value (temperature / potential) of ChNodeFEAxyzP nodes (0 for others)
+void omp_nodes_field(OmpSys* s, int first, int count, double* out);
+void omp_node_fix(OmpSys* s, int node, int fixed);
+// fixes the position of a node only (ANCF nodes keep a free slope)
+void omp_node_fix_pos(OmpSys* s, int node);
+// Rigidly attach a node to a body (ChLinkMateFix for xyzrot nodes, ChLinkNodeFrame for xyz nodes).
+int omp_node_attach(OmpSys* s, int node, int body);
+// Weld two nodes (ChLinkMateFix for xyzrot nodes, ChLinkNodeNode otherwise).
+int omp_node_weld(OmpSys* s, int a, int b);
+// Nodal force f * fn(t), accumulated with other loads on the same node.
+int omp_node_load(OmpSys* s, int node, const double f[3], int fn);
+// Scalar-field node: fixed value v * fn(t) (fixed = 1) or nodal source v * fn(t) (fixed = 0).
+int omp_node_scalar_bc(OmpSys* s, int node, int fixed, double v, int fn);
+
+// ---- FEA multiphysics (ChFEModelThermal / ChFEModelThermoDeformation / ChFEModelDeformation)
+// mode 0 thermal, 1 thermo-elastic, 2 elastic (St.Venant-Kirchhoff), 3 hyperelastic Neo-Hookean
+// etype 0 tetra 4 (ChFieldElementTetrahedron4), 1 hexa 8 (ChFieldElementHexahedron8)
+// mat = [rho, E, nu, conductivity, specific_heat, expansion_coeff, T_initial, auto_gravity]
+int omp_mp_part_add(OmpSys* s, int mode, int etype, const double* xyz, int nnodes, const int* conn, int nelem,
+                    const double mat[8]);
+// Node boundary conditions: type 0 fix displacement, 1 fix temperature T = v·fn(t),
+//      2 attach to body (v = body id), 3 nodal force (f = v·[p0 p1 p2]... see omp_mp_node_load)
+int omp_mp_nodes_bc(OmpSys* s, int solid, const int* nodes, int n, int type, double v, int fn);
+int omp_mp_node_load(OmpSys* s, int solid, int node, const double f[3], int fn);
+// Face loads on boundary faces given by element index and corner nodes (ncorner per face):
+//      type 2 heat flux q = fn(t), 3 convection [h] with T∞ = fn(t), 5 radiation [emissivity] T_env = fn(t)
+int omp_mp_faces_bc(OmpSys* s, int solid, const int* elems, const int* corners, int nf, int ncorner, int type,
+                    const double* p, int np, int fn);
+// Volumetric heat source q = fn(t) on the given elements.
+int omp_mp_volume_bc(OmpSys* s, int solid, const int* elems, int ne, int fn);
+int omp_mp_node_count(OmpSys* s, int solid);
+// 4 values per node: x, y, z, T (T = 0 when the model has no temperature field)
+void omp_mp_nodes_get(OmpSys* s, int solid, double* out);
+
+// ---- analysis ----------------------------------------------------------------
+// integrator 0 Euler implicit linearized, 1 Euler implicit (Newton), 2 HHT, 3 Newmark
+void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol);
+// solver: 0 ChSolverSparseLU, 1 ChSolverSparseQR (tolerates redundant constraints),
+//         2 ChSolverBB, 3 ChSolverAPGD, 4 ChSolverPSOR (iterative VI: clutches, brakes, freewheels;
+//         rigid systems only), 5 ChSolverADMM (VI with stiffness blocks: springs, FEA)
+void omp_set_solver(OmpSys* s, int kind);
+int omp_initialize(OmpSys* s);
+int omp_step(OmpSys* s, double h);
+int omp_static(OmpSys* s, int nonlinear);
+double omp_time(OmpSys* s);
+int omp_num_coords(OmpSys* s, int* npos, int* nvel, int* ncon);
+
+// ---- Chrono::Modal -----------------------------------------------------------
+int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* damping_ratio);
+int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase);
+void omp_modal_restore(OmpSys* s);
+
+// ---- Chrono::Vehicle (see omp_vehicle.cpp) --------------------------------------
+// Wheeled vehicle. model: 0..N predefined (see omp_vehicle_models), or -1 = JSON file `json`.
+// opts = [tire model, engine type, transmission type, drive type, brake type, steering type,
+//         chassis fixed, contact method]
+// init = [x, y, z, yaw_deg, forward speed]
+int omp_vehicle_add(OmpSys* s, int model, const char* json, const char* engine_json, const char* trans_json,
+                    const char* tire_json, const double* opts, int nopts, const double init[5]);
+// Tracked vehicle (0 M113, 1 Marder)
+int omp_tracked_vehicle_add(OmpSys* s, int model, const double* opts, int nopts, const double init[5]);
+// Terrain: type 0 flat rigid plane, 1 rigid box patch, 2 rigid mesh (OBJ), 3 height map (BMP/PNG),
+//          4 SCM deformable soil
+// p = [length, width, height, friction, restitution, young, ... SCM: Bekker kphi, kc, n, cohesion,
+//      friction angle, Janosi shear, elastic K, damping R, grid resolution]
+int omp_terrain_add(OmpSys* s, int vehicle, int type, const char* file, const double* p, int np);
+// Driver: type 0 open-loop inputs (fn throttle, steering, braking), 1 path follower (speed fn1,
+//         path p = [shape 0 straight / 1 circle / 2 double lane change, length, radius, lateral offset],
+//         2 data file (CSV: t, steering, throttle, braking)
+int omp_driver_add(OmpSys* s, int vehicle, int type, int fn1, int fn2, int fn3, const double* p, int np,
+                   const char* file);
+// Index of the chassis body of a vehicle (usable as a rigid body by other components).
+int omp_vehicle_chassis(OmpSys* s, int vehicle);
+// out: x y z, vx vy vz, speed, yaw, roll, pitch, engine speed, engine torque, gear,
+//      throttle, steering, braking, driveline torque, then per wheel (up to 6):
+//      omega, tire longitudinal force, lateral force, vertical force, slip, slip angle
+int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max);
+// Number of wheels / track shoes etc. for result channel naming.
+int omp_vehicle_wheels(OmpSys* s, int vehicle);
+// Visualization parts, 8 values each: body id, shape (0 box, 2 cylinder about Y), size x y z
+// (cylinder: radius, width), geometry offset in the body frame x y z. Returns the count.
+int omp_vehicle_parts(OmpSys* s, int vehicle, double* out, int max_parts);
+// terrain heights of a vehicle's terrain on a regular grid (row-major, nx fastest)
+int omp_terrain_heights(OmpSys* s, int vehicle, double x0, double y0, double dx, double dy, int nx, int ny, double* out);
+
+// Triangulated visualization assets of a body (Chrono visual model: meshes, model files,
+// primitives) in the body reference frame. Call with null buffers to get the sizes.
+// CAD import (OpenCASCADE): omp_cad_available() is 1 when compiled with OpenCASCADE.
+// omp_cad_load triangulates a STEP / IGES / BREP file (metres; chord deflection in m) and
+// returns the sizes; omp_cad_get copies vertices (3 per vertex) and triangles (3 indices).
+int omp_cad_available(void);
+const char* omp_cad_error(void);
+int omp_cad_load(const char* path, double deflection, int* nv, int* nt);
+void omp_cad_get(double* verts, int* tris);
+
+// More Chrono classes. Lock links: 0 ChLinkLockBrake (p: Tmax, sticking; fn: command), 1
+// ChLinkLockClearance (clearance, diameter, friction, restitution), 2 ChLinkLockLinActuator
+// (offset <0: initial distance; fn: f(t)), 3 ChLinkLockPointSpline, 4 ChLinkLockTrajectory
+// (fn: time law 0..1); curves through `pts` (absolute). Returns an item id.
+int omp_lock_link_add(OmpSys* s, int type, int ia, int ib, const double pa[3], const double pb[3], const double axis[3],
+                      const double* p, int np, int fn, const double* pts, int npts);
+// ChLinkMotorRotationDriveline (linear=0) / ChLinkMotorLinearDriveline (1): inner shafts tied to
+// shafts s1, s2 (and s3 = rotational shaft of the linear motor); -1 = free.
+int omp_motor_driveline_add(OmpSys* s, int linear, int ka, int ia, int kb, int ib, const double pos[3], const double axis[3],
+                            int s1, int s2, int s3);
+// ChFeeder on a body: vibration v[0..2] translational, v[3..5] rotational amplitudes.
+int omp_feeder_add(OmpSys* s, int body, const double pos[3], const double v[6]);
+// ChParticleCloud of n spheres placed randomly in a box. Returns a cloud id.
+int omp_particles_add(OmpSys* s, int n, const double lo[3], const double hi[3], double radius, double density, double friction,
+                      double young, int seed);
+int omp_particles_get(OmpSys* s, int cloud, double* out, int max);
+// ChLoadBodyInertia (added mass / inertia) and ChLoadHydrodynamics (6x6 diagonal added mass).
+int omp_body_inertia_add(OmpSys* s, int body, const double offset[3], double mass, const double ixx[3], const double ixy[3]);
+int omp_added_mass_add(OmpSys* s, int body, const double diag[6], int body_frame);
+
+// Chrono::Peridynamics solid / liquid filling a box (shape 0, size xyz) or sphere (shape 1,
+// radius size[0]). material: 0 ChMatterPeriBB, 1 ChMatterPeriBBimplicit, 2 ChMatterPeriLinearElastic,
+// 3 ChMatterPeriSprings, 4 ChMatterPeriSpringsBreakable, 5 ChMatterPeriLiquid; mp = E, damping,
+// max stretch (0: none), nu, k, r, viscosity, pressure stiffness. Nodes inside the box
+// fix_lo..fix_hi are fixed (fix != 0); the others get the initial velocity. Returns an id.
+int omp_peri_add(OmpSys* s, int material, const double* mp, int nmp, int shape, const double size[3], const double pos[3],
+                 const double quat[4], double spacing, double density, double horizon, double collision, const double fix_lo[3],
+                 const double fix_hi[3], int fix, const double vel[3], double friction, double young);
+// node positions (3 per node); returns the node count (out may be null)
+int omp_peri_nodes(OmpSys* s, int peri, double* out, int max);
+// nodes, bonds, broken bonds, mean / max node speed
+int omp_peri_get(OmpSys* s, int peri, double out[5]);
+// SMC contact: stiff (implicit contact Jacobians) and force model 0 Hertz, 1 Hooke, 2 Flores, 3 plain Coulomb
+void omp_set_contact(OmpSys* s, int stiff, int model);
+// default collision envelope / margin of the collision models created afterwards (0: Chrono defaults 0.03 / 0.01)
+void omp_set_collision_envelope(double envelope, double margin);
+// 1 if the linear solver kind (omp_set_solver) is available in this build
+int omp_solver_available(int kind);
+
+// ChLinkNodeSlopeFrame on the xyzD nodes of a selection (body -1: ground; dir null: current
+// slope). Returns the number of links.
+int omp_node_slope_add(OmpSys* s, const int* nodes, int n, int body, const double* dir);
+// ChLinkNodeFace: node tied to the triangle n1 n2 n3 (xyz or xyzrot nodes)
+int omp_node_face_tie(OmpSys* s, int node, int n1, int n2, int n3);
+// ChLinkBeamIGAFrame: the IGA beam elements using the given nodes slide through a body frame
+// (outlet along the frame X axis) at pos. Returns an item id.
+int omp_beam_sleeve_add(OmpSys* s, const int* nodes, int n, int body, const double pos[3]);
+
+int omp_body_visual(OmpSys* s, int body, double* verts, int maxv, int* tris, int maxt, float rgb[3], int* nv, int* nt);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

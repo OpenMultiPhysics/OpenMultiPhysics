@@ -1,0 +1,707 @@
+//! Finite element parts: geometry (primitives with boolean operations, imported surface or
+//! volume meshes), meshing (element type, order, size, growth rate) and connection areas
+//! (painted or explicitly selected node sets) that become ports on the model map.
+//!
+//! * [`geom`] — CSG signed distance functions and triangle surfaces
+//! * [`mesh1d`], [`mesh2d`], [`mesh3d`] — meshers for lines, planar shells and solids
+//! * [`io`] — STL / OBJ / Gmsh / Abaqus / TetGen import
+
+pub mod geom;
+pub mod io;
+pub mod mesh1d;
+pub mod mesh2d;
+pub mod mesh3d;
+
+use geom::{V3, add, cross, dist, dot, scale, sub, unit};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartDim {
+    /// beams, cables, trusses, springs
+    Line,
+    /// shells
+    Shell,
+    /// solids
+    Solid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoolOp {
+    Union,
+    Subtract,
+    Intersect,
+}
+
+impl BoolOp {
+    pub const ALL: [BoolOp; 3] = [BoolOp::Union, BoolOp::Subtract, BoolOp::Intersect];
+    pub fn name(self) -> &'static str {
+        match self {
+            BoolOp::Union => "∪ add",
+            BoolOp::Subtract => "∖ subtract",
+            BoolOp::Intersect => "∩ intersect",
+        }
+    }
+}
+
+/// Geometric primitive (or imported geometry) of a part.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum Shape {
+    // ---- solids (3D)
+    Box { center: V3, size: V3, rot: V3 },
+    Sphere { center: V3, r: f64 },
+    Cylinder { a: V3, b: V3, r: f64 },
+    Cone { a: V3, b: V3, ra: f64, rb: f64 },
+    Torus { center: V3, axis: V3, major: f64, minor: f64 },
+    Ellipsoid { center: V3, semi: V3 },
+    /// Closed triangle surface (STL / OBJ export of a CAD model), usable in booleans.
+    SurfaceMesh { path: String, scale: f64, offset: V3 },
+    /// Ready-made volume mesh (Gmsh .msh, Abaqus .inp, TetGen); replaces the mesher.
+    VolumeMesh { path: String, scale: f64, offset: V3 },
+    // ---- planar regions (2D, in the part plane's u-v coordinates)
+    Rect { center: [f64; 2], size: [f64; 2], angle: f64 },
+    Circle { center: [f64; 2], r: f64 },
+    Ellipse { center: [f64; 2], semi: [f64; 2], angle: f64 },
+    Polygon { pts: Vec<[f64; 2]> },
+    /// Triangulated (possibly curved) shell surface from STL / OBJ.
+    ShellMesh { path: String, scale: f64, offset: V3 },
+    // ---- curves (1D)
+    Line { a: V3, b: V3 },
+    /// Circular arc around `axis` through `center`, starting at `start`, sweeping `angle` degrees.
+    Arc { center: V3, start: V3, axis: V3, angle: f64 },
+    Polyline { pts: Vec<V3> },
+    Helix { center: V3, axis: V3, radius: f64, pitch: f64, turns: f64 },
+    /// Polyline read from a CSV / text file of x, y, z rows.
+    PointsFile { path: String, scale: f64, offset: V3 },
+}
+
+impl Shape {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Shape::Box { .. } => "Box",
+            Shape::Sphere { .. } => "Sphere",
+            Shape::Cylinder { .. } => "Cylinder",
+            Shape::Cone { .. } => "Cone / frustum",
+            Shape::Torus { .. } => "Torus",
+            Shape::Ellipsoid { .. } => "Ellipsoid",
+            Shape::SurfaceMesh { .. } => "Imported surface (STL / OBJ / STEP / IGES)",
+            Shape::VolumeMesh { .. } => "Imported volume mesh",
+            Shape::Rect { .. } => "Rectangle",
+            Shape::Circle { .. } => "Circle",
+            Shape::Ellipse { .. } => "Ellipse",
+            Shape::Polygon { .. } => "Polygon",
+            Shape::ShellMesh { .. } => "Imported shell surface (STL/OBJ)",
+            Shape::Line { .. } => "Line",
+            Shape::Arc { .. } => "Arc",
+            Shape::Polyline { .. } => "Polyline",
+            Shape::Helix { .. } => "Helix",
+            Shape::PointsFile { .. } => "Points from file (CSV)",
+        }
+    }
+
+    /// Default shapes that can be added to a part of the given dimension.
+    pub fn templates(dim: PartDim) -> Vec<Shape> {
+        match dim {
+            PartDim::Solid => vec![
+                Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] },
+                Shape::Sphere { center: [0.0; 3], r: 0.05 },
+                Shape::Cylinder { a: [0.0, 0.0, -0.05], b: [0.0, 0.0, 0.05], r: 0.03 },
+                Shape::Cone { a: [0.0, 0.0, 0.0], b: [0.0, 0.0, 0.1], ra: 0.05, rb: 0.02 },
+                Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.1, minor: 0.02 },
+                Shape::Ellipsoid { center: [0.0; 3], semi: [0.1, 0.05, 0.03] },
+                Shape::SurfaceMesh { path: String::new(), scale: 1.0, offset: [0.0; 3] },
+                Shape::VolumeMesh { path: String::new(), scale: 1.0, offset: [0.0; 3] },
+            ],
+            PartDim::Shell => vec![
+                Shape::Rect { center: [0.0; 2], size: [1.0, 0.5], angle: 0.0 },
+                Shape::Circle { center: [0.0; 2], r: 0.1 },
+                Shape::Ellipse { center: [0.0; 2], semi: [0.2, 0.1], angle: 0.0 },
+                Shape::Polygon { pts: vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.3], [0.0, 0.5]] },
+                Shape::ShellMesh { path: String::new(), scale: 1.0, offset: [0.0; 3] },
+            ],
+            PartDim::Line => vec![
+                Shape::Line { a: [0.0; 3], b: [1.0, 0.0, 0.0] },
+                Shape::Arc { center: [0.0; 3], start: [0.5, 0.0, 0.0], axis: [0.0, 0.0, 1.0], angle: 90.0 },
+                Shape::Polyline { pts: vec![[0.0; 3], [0.5, 0.0, 0.0], [0.5, 0.5, 0.0]] },
+                Shape::Helix { center: [0.0; 3], axis: [0.0, 0.0, 1.0], radius: 0.05, pitch: 0.02, turns: 5.0 },
+                Shape::PointsFile { path: String::new(), scale: 1.0, offset: [0.0; 3] },
+            ],
+        }
+    }
+
+    pub fn is_import(&self) -> bool {
+        matches!(self, Shape::SurfaceMesh { .. } | Shape::VolumeMesh { .. } | Shape::ShellMesh { .. } | Shape::PointsFile { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Feature {
+    pub op: BoolOp,
+    pub shape: Shape,
+}
+
+/// Placement of a planar shell: u-v coordinates map to origin + R·(u, v, 0).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plane {
+    pub origin: V3,
+    /// Euler angles (deg, X then Y then Z)
+    pub rot: V3,
+}
+
+impl Default for Plane {
+    fn default() -> Self {
+        Plane { origin: [0.0; 3], rot: [0.0; 3] }
+    }
+}
+
+impl Plane {
+    pub fn to_world(&self, uv: [f64; 2]) -> V3 {
+        let r = geom::rot_matrix(self.rot);
+        add(self.origin, geom::mat_vec(r, [uv[0], uv[1], 0.0]))
+    }
+    pub fn normal(&self) -> V3 {
+        geom::mat_vec(geom::rot_matrix(self.rot), [0.0, 0.0, 1.0])
+    }
+}
+
+/// How the nodes of a connection area are chosen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum Selector {
+    /// Nodes within `radius` of painted points (brush strokes on the mesh).
+    Paint { pts: Vec<V3>, radius: f64 },
+    /// Explicit node numbers of the current mesh.
+    Nodes { ids: Vec<u32> },
+    Box { min: V3, max: V3 },
+    Sphere { center: V3, r: f64 },
+    /// Nodes within `tol` of the plane through `point` with `normal`.
+    Plane { point: V3, normal: V3, tol: f64 },
+    /// The node nearest to a point.
+    Nearest { point: V3 },
+    /// Every node (or every boundary node of a solid).
+    All,
+}
+
+impl Selector {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Selector::Paint { .. } => "Painted",
+            Selector::Nodes { .. } => "Node list",
+            Selector::Box { .. } => "Inside box",
+            Selector::Sphere { .. } => "Inside sphere",
+            Selector::Plane { .. } => "On plane",
+            Selector::Nearest { .. } => "Nearest node to point",
+            Selector::All => "All nodes",
+        }
+    }
+}
+
+/// Named node set through which the part connects to other objects (one port per area).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Area {
+    pub name: String,
+    pub sel: Vec<Selector>,
+    /// solids: restrict to nodes on the outer surface
+    #[serde(default = "yes")]
+    pub surface_only: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FePart {
+    pub dim: PartDim,
+    pub features: Vec<Feature>,
+    #[serde(default)]
+    pub plane: Plane,
+    #[serde(default)]
+    pub areas: Vec<Area>,
+}
+
+impl FePart {
+    /// Default geometry for a new FE part component of `kind` (None for other kinds).
+    pub fn default_for(kind: &str) -> Option<FePart> {
+        let u = |shape| Feature { op: BoolOp::Union, shape };
+        let near = |name: &str, p: V3| Area { name: name.into(), sel: vec![Selector::Nearest { point: p }], surface_only: true };
+        let plane = |name: &str, p: V3, n: V3| Area { name: name.into(), sel: vec![Selector::Plane { point: p, normal: n, tol: 1e-6 }], surface_only: true };
+        match kind {
+            "fe_line" => Some(FePart {
+                dim: PartDim::Line,
+                features: vec![u(Shape::Line { a: [0.0; 3], b: [1.0, 0.0, 0.0] })],
+                plane: Plane::default(),
+                areas: vec![near("end A", [0.0; 3]), near("end B", [1.0, 0.0, 0.0])],
+            }),
+            "fe_shell" => Some(FePart {
+                dim: PartDim::Shell,
+                features: vec![u(Shape::Rect { center: [0.5, 0.25], size: [1.0, 0.5], angle: 0.0 })],
+                plane: Plane::default(),
+                areas: vec![plane("edge x0", [0.0; 3], [1.0, 0.0, 0.0]), plane("edge x1", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            }),
+            "fe_solid" => Some(FePart {
+                dim: PartDim::Solid,
+                features: vec![u(Shape::Box { center: [0.5, 0.05, 0.05], size: [1.0, 0.1, 0.1], rot: [0.0; 3] })],
+                plane: Plane::default(),
+                areas: vec![plane("face x0", [0.0; 3], [1.0, 0.0, 0.0]), plane("face x1", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            }),
+            _ => None,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ element catalog
+
+/// Element shapes produced by the meshers (Chrono node ordering).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ElemShape {
+    #[default]
+    Seg2,
+    /// 3-node segment: end, end, middle
+    Seg3,
+    Tri3,
+    Quad4,
+    /// 4 corners then mid-edges 01 12 23 30
+    Quad8,
+    Tet4,
+    /// corners then mid-edges 01 12 20 03 13 23
+    Tet10,
+    Hex8,
+    /// corners then mid-edges 01 12 23 30 45 56 67 74 04 15 26 37
+    Hex20,
+}
+
+impl ElemShape {
+    pub fn n_nodes(self) -> usize {
+        match self {
+            ElemShape::Seg2 => 2,
+            ElemShape::Seg3 => 3,
+            ElemShape::Tri3 => 3,
+            ElemShape::Quad4 => 4,
+            ElemShape::Quad8 => 8,
+            ElemShape::Tet4 => 4,
+            ElemShape::Tet10 => 10,
+            ElemShape::Hex8 => 8,
+            ElemShape::Hex20 => 20,
+        }
+    }
+    pub fn n_corners(self) -> usize {
+        match self {
+            ElemShape::Seg2 | ElemShape::Seg3 => 2,
+            ElemShape::Tri3 => 3,
+            ElemShape::Quad4 | ElemShape::Quad8 | ElemShape::Tet4 | ElemShape::Tet10 => 4,
+            ElemShape::Hex8 | ElemShape::Hex20 => 8,
+        }
+    }
+    pub fn dim(self) -> usize {
+        match self {
+            ElemShape::Seg2 | ElemShape::Seg3 => 1,
+            ElemShape::Tri3 | ElemShape::Quad4 | ElemShape::Quad8 => 2,
+            _ => 3,
+        }
+    }
+    pub fn linear(self) -> ElemShape {
+        match self {
+            ElemShape::Seg3 => ElemShape::Seg2,
+            ElemShape::Quad8 => ElemShape::Quad4,
+            ElemShape::Tet10 => ElemShape::Tet4,
+            ElemShape::Hex20 => ElemShape::Hex8,
+            s => s,
+        }
+    }
+    /// Corner-node faces (3D) or edges (2D), outward for positively oriented elements.
+    pub fn faces(self) -> &'static [&'static [usize]] {
+        match self.linear() {
+            ElemShape::Tet4 => &[&[1, 2, 3], &[0, 3, 2], &[0, 1, 3], &[0, 2, 1]],
+            ElemShape::Hex8 => &[&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]],
+            ElemShape::Tri3 => &[&[0, 1], &[1, 2], &[2, 0]],
+            ElemShape::Quad4 => &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]],
+            _ => &[&[0], &[1]],
+        }
+    }
+    /// Corner-index pairs of the edges carrying mid nodes, in mid-node order.
+    pub fn mid_edges(self) -> &'static [[usize; 2]] {
+        match self {
+            ElemShape::Seg3 => &[[0, 1]],
+            ElemShape::Quad8 => &[[0, 1], [1, 2], [2, 3], [3, 0]],
+            ElemShape::Tet10 => &[[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]],
+            ElemShape::Hex20 => &[[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]],
+            _ => &[],
+        }
+    }
+}
+
+/// One finite element type of Chrono::FEA that a part can be meshed with.
+#[derive(Clone, Copy, Debug)]
+pub struct ElemInfo {
+    /// label used in the attribute editor
+    pub label: &'static str,
+    pub chrono: &'static str,
+    pub dim: PartDim,
+    pub shape: ElemShape,
+    /// element code passed to the bridge (`omp_fe_part_add`)
+    pub code: i32,
+}
+
+pub const ELEMENTS: &[ElemInfo] = &[
+    ElemInfo { label: "Euler beam", chrono: "ChElementBeamEuler", dim: PartDim::Line, shape: ElemShape::Seg2, code: 0 },
+    ElemInfo { label: "IGA beam (Cosserat rod)", chrono: "ChElementBeamIGA", dim: PartDim::Line, shape: ElemShape::Seg2, code: 1 },
+    ElemInfo { label: "Tapered Timoshenko beam", chrono: "ChElementBeamTaperedTimoshenko", dim: PartDim::Line, shape: ElemShape::Seg2, code: 2 },
+    ElemInfo { label: "Tapered Timoshenko beam (FPM)", chrono: "ChElementBeamTaperedTimoshenkoFPM", dim: PartDim::Line, shape: ElemShape::Seg2, code: 3 },
+    ElemInfo { label: "ANCF beam 3243", chrono: "ChElementBeamANCF_3243", dim: PartDim::Line, shape: ElemShape::Seg2, code: 4 },
+    ElemInfo { label: "ANCF beam 3333", chrono: "ChElementBeamANCF_3333", dim: PartDim::Line, shape: ElemShape::Seg3, code: 5 },
+    ElemInfo { label: "ANCF cable", chrono: "ChElementCableANCF", dim: PartDim::Line, shape: ElemShape::Seg2, code: 6 },
+    ElemInfo { label: "Truss bar", chrono: "ChElementBar", dim: PartDim::Line, shape: ElemShape::Seg2, code: 7 },
+    ElemInfo { label: "Spring-damper", chrono: "ChElementSpring", dim: PartDim::Line, shape: ElemShape::Seg2, code: 8 },
+    ElemInfo { label: "Reissner shell (4-node)", chrono: "ChElementShellReissner4", dim: PartDim::Shell, shape: ElemShape::Quad4, code: 20 },
+    ElemInfo { label: "ANCF shell 3423 (4-node)", chrono: "ChElementShellANCF_3423", dim: PartDim::Shell, shape: ElemShape::Quad4, code: 21 },
+    ElemInfo { label: "ANCF shell 3443 (4-node)", chrono: "ChElementShellANCF_3443", dim: PartDim::Shell, shape: ElemShape::Quad4, code: 22 },
+    ElemInfo { label: "ANCF shell 3833 (8-node)", chrono: "ChElementShellANCF_3833", dim: PartDim::Shell, shape: ElemShape::Quad8, code: 23 },
+    ElemInfo { label: "BST thin shell (triangle)", chrono: "ChElementShellBST", dim: PartDim::Shell, shape: ElemShape::Tri3, code: 24 },
+    ElemInfo { label: "Tetra 4 (corotational)", chrono: "ChElementTetraCorot_4", dim: PartDim::Solid, shape: ElemShape::Tet4, code: 40 },
+    ElemInfo { label: "Tetra 10 (corotational)", chrono: "ChElementTetraCorot_10", dim: PartDim::Solid, shape: ElemShape::Tet10, code: 41 },
+    ElemInfo { label: "Hexa 8 (corotational)", chrono: "ChElementHexaCorot_8", dim: PartDim::Solid, shape: ElemShape::Hex8, code: 42 },
+    ElemInfo { label: "Hexa 20 (corotational)", chrono: "ChElementHexaCorot_20", dim: PartDim::Solid, shape: ElemShape::Hex20, code: 43 },
+    ElemInfo { label: "Hexa ANCF 3813", chrono: "ChElementHexaANCF_3813", dim: PartDim::Solid, shape: ElemShape::Hex8, code: 44 },
+    ElemInfo { label: "Hexa ANCF 3813_9", chrono: "ChElementHexaANCF_3813_9", dim: PartDim::Solid, shape: ElemShape::Hex8, code: 45 },
+    ElemInfo { label: "Hexa ANCF 3843", chrono: "ChElementHexaANCF_3843", dim: PartDim::Solid, shape: ElemShape::Hex8, code: 46 },
+    ElemInfo { label: "Tetra 4_P (scalar field)", chrono: "ChElementTetraCorot_4_P", dim: PartDim::Solid, shape: ElemShape::Tet4, code: 47 },
+];
+
+pub fn elem_info(label: &str) -> Option<&'static ElemInfo> {
+    ELEMENTS.iter().find(|e| e.label == label)
+}
+
+pub fn element_labels(dim: PartDim) -> Vec<&'static str> {
+    ELEMENTS.iter().filter(|e| e.dim == dim).map(|e| e.label).collect()
+}
+
+// ------------------------------------------------------------------ mesh
+
+/// Boundary facet: face of a solid element, edge of a shell element, or end of a line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BFace {
+    pub elem: u32,
+    pub face: u8,
+    /// all nodes of the facet (corners first)
+    pub nodes: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    pub nodes: Vec<V3>,
+    pub elems: Vec<Vec<u32>>,
+    pub shape: ElemShape,
+    pub bfaces: Vec<BFace>,
+    pub boundary: Vec<bool>,
+    /// shells: unit normal per node; lines: unit tangent per node
+    pub normals: Vec<V3>,
+    pub tris: Vec<[u32; 3]>,
+    pub lines: Vec<[u32; 2]>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshParams {
+    pub shape: ElemShape,
+    pub size: f64,
+    pub min_size: f64,
+    pub growth: f64,
+}
+
+impl Mesh {
+    /// Removes unreferenced nodes and renumbers.
+    pub fn compact(&mut self) {
+        let mut used = vec![u32::MAX; self.nodes.len()];
+        let mut nodes = vec![];
+        for e in self.elems.iter_mut() {
+            for n in e.iter_mut() {
+                let i = *n as usize;
+                if used[i] == u32::MAX {
+                    used[i] = nodes.len() as u32;
+                    nodes.push(self.nodes[i]);
+                }
+                *n = used[i];
+            }
+        }
+        self.nodes = nodes;
+    }
+
+    /// Computes boundary facets, boundary flags, normals and display primitives.
+    pub fn finalize(&mut self) {
+        let n = self.nodes.len();
+        self.boundary = vec![false; n];
+        self.bfaces.clear();
+        self.tris.clear();
+        self.lines.clear();
+        let lin = self.shape.linear();
+        let mids = self.shape.mid_edges();
+        // facets keyed by sorted corner nodes
+        let mut count: HashMap<Vec<u32>, (usize, u32, u8)> = HashMap::new();
+        for (ei, e) in self.elems.iter().enumerate() {
+            for (fi, f) in lin.faces().iter().enumerate() {
+                let mut key: Vec<u32> = f.iter().map(|k| e[*k]).collect();
+                key.sort();
+                let ent = count.entry(key).or_insert((0, ei as u32, fi as u8));
+                ent.0 += 1;
+            }
+        }
+        let mut bf: Vec<(u32, u8)> = count.values().filter(|v| v.0 == 1).map(|v| (v.1, v.2)).collect();
+        bf.sort();
+        for (ei, fi) in bf {
+            let e = &self.elems[ei as usize];
+            let corners: Vec<usize> = lin.faces()[fi as usize].to_vec();
+            let mut nodes: Vec<u32> = corners.iter().map(|k| e[*k]).collect();
+            for (mi, me) in mids.iter().enumerate() {
+                if corners.contains(&me[0]) && corners.contains(&me[1]) {
+                    nodes.push(e[lin.n_nodes() + mi]);
+                }
+            }
+            for nd in &nodes {
+                self.boundary[*nd as usize] = true;
+            }
+            self.bfaces.push(BFace { elem: ei, face: fi, nodes });
+        }
+        match self.shape.dim() {
+            3 => {
+                for f in &self.bfaces {
+                    let c = &f.nodes;
+                    if lin == ElemShape::Tet4 {
+                        self.tris.push([c[0], c[1], c[2]]);
+                    } else {
+                        self.tris.push([c[0], c[1], c[2]]);
+                        self.tris.push([c[0], c[2], c[3]]);
+                    }
+                }
+            }
+            2 => {
+                for e in &self.elems {
+                    if lin == ElemShape::Tri3 {
+                        self.tris.push([e[0], e[1], e[2]]);
+                    } else {
+                        self.tris.push([e[0], e[1], e[2]]);
+                        self.tris.push([e[0], e[2], e[3]]);
+                    }
+                }
+                for f in &self.bfaces {
+                    self.lines.push([f.nodes[0], f.nodes[1]]);
+                }
+            }
+            _ => {
+                for e in &self.elems {
+                    self.lines.push([e[0], e[1]]);
+                }
+            }
+        }
+        // normals (shells) / tangents (lines)
+        let mut nrm = vec![[0.0; 3]; n];
+        match self.shape.dim() {
+            2 => {
+                for e in &self.elems {
+                    let c: Vec<V3> = (0..lin.n_nodes()).map(|k| self.nodes[e[k] as usize]).collect();
+                    let a = if c.len() == 3 { cross(sub(c[1], c[0]), sub(c[2], c[0])) } else { cross(sub(c[2], c[0]), sub(c[3], c[1])) };
+                    for k in e {
+                        nrm[*k as usize] = add(nrm[*k as usize], a);
+                    }
+                }
+            }
+            1 => {
+                for e in &self.elems {
+                    let t = sub(self.nodes[e[1] as usize], self.nodes[e[0] as usize]);
+                    for k in e {
+                        nrm[*k as usize] = add(nrm[*k as usize], t);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.normals = nrm.into_iter().map(unit).collect();
+    }
+
+    /// Adds mid-edge nodes, turning a linear mesh into the quadratic `target` shape.
+    /// `project` may move boundary mid nodes onto the true geometry.
+    pub fn to_quadratic(&mut self, target: ElemShape, project: &dyn Fn(V3) -> Option<V3>) {
+        if target == self.shape || target.linear() != self.shape {
+            return;
+        }
+        self.finalize();
+        let mut mid: HashMap<(u32, u32), u32> = HashMap::new();
+        let boundary = self.boundary.clone();
+        let mut nodes = self.nodes.clone();
+        for e in self.elems.iter_mut() {
+            let corners: Vec<u32> = e.clone();
+            for me in target.mid_edges() {
+                let (a, b) = (corners[me[0]], corners[me[1]]);
+                let key = (a.min(b), a.max(b));
+                let id = *mid.entry(key).or_insert_with(|| {
+                    let mut p = scale(add(nodes[a as usize], nodes[b as usize]), 0.5);
+                    if boundary[a as usize] && boundary[b as usize] {
+                        if let Some(q) = project(p) {
+                            if dist(p, q) < 0.25 * dist(nodes[a as usize], nodes[b as usize]) {
+                                p = q;
+                            }
+                        }
+                    }
+                    nodes.push(p);
+                    (nodes.len() - 1) as u32
+                });
+                e.push(id);
+            }
+        }
+        self.nodes = nodes;
+        self.shape = target;
+        self.finalize();
+    }
+
+    pub fn stats(&self) -> String {
+        format!("{} nodes, {} elements ({:?}), {} boundary facets", self.nodes.len(), self.elems.len(), self.shape, self.bfaces.len())
+    }
+
+    pub fn bbox(&self) -> geom::Aabb {
+        let mut b = geom::Aabb::empty();
+        for p in &self.nodes {
+            b.add(*p);
+        }
+        b
+    }
+
+    /// Characteristic element size (mean corner-edge length).
+    pub fn mean_edge(&self) -> f64 {
+        let mut s = 0.0;
+        let mut k = 0;
+        for e in self.elems.iter().take(500) {
+            s += dist(self.nodes[e[0] as usize], self.nodes[e[1] as usize]);
+            k += 1;
+        }
+        if k == 0 { 1.0 } else { s / k as f64 }
+    }
+
+    /// Nodes of a connection area.
+    pub fn select(&self, area: &Area, dim: PartDim) -> Vec<u32> {
+        let surf = area.surface_only && dim == PartDim::Solid;
+        let ok = |i: usize| !surf || self.boundary.get(i).copied().unwrap_or(false);
+        let mut out = vec![false; self.nodes.len()];
+        for s in &area.sel {
+            match s {
+                Selector::Paint { pts, radius } => {
+                    for (i, p) in self.nodes.iter().enumerate() {
+                        if ok(i) && pts.iter().any(|q| dist(*p, *q) <= *radius) {
+                            out[i] = true;
+                        }
+                    }
+                }
+                Selector::Nodes { ids } => {
+                    for i in ids {
+                        if (*i as usize) < out.len() {
+                            out[*i as usize] = true;
+                        }
+                    }
+                }
+                Selector::Box { min, max } => {
+                    for (i, p) in self.nodes.iter().enumerate() {
+                        if ok(i) && (0..3).all(|k| p[k] >= min[k] - 1e-12 && p[k] <= max[k] + 1e-12) {
+                            out[i] = true;
+                        }
+                    }
+                }
+                Selector::Sphere { center, r } => {
+                    for (i, p) in self.nodes.iter().enumerate() {
+                        if ok(i) && dist(*p, *center) <= *r {
+                            out[i] = true;
+                        }
+                    }
+                }
+                Selector::Plane { point, normal, tol } => {
+                    let nn = unit(*normal);
+                    let tol = tol.max(1e-9 * (1.0 + self.bbox().diag()));
+                    for (i, p) in self.nodes.iter().enumerate() {
+                        if ok(i) && dot(sub(*p, *point), nn).abs() <= tol {
+                            out[i] = true;
+                        }
+                    }
+                }
+                Selector::Nearest { point } => {
+                    if let Some((i, _)) = self.nodes.iter().enumerate().filter(|(i, _)| ok(*i)).min_by(|a, b| dist(*a.1, *point).partial_cmp(&dist(*b.1, *point)).unwrap()) {
+                        out[i] = true;
+                    }
+                }
+                Selector::All => {
+                    for (i, o) in out.iter_mut().enumerate() {
+                        if ok(i) {
+                            *o = true;
+                        }
+                    }
+                }
+            }
+        }
+        out.iter().enumerate().filter(|(_, v)| **v).map(|(i, _)| i as u32).collect()
+    }
+
+    /// Boundary facets whose nodes all belong to `nodes`.
+    pub fn facets_in(&self, nodes: &[u32]) -> Vec<&BFace> {
+        let set: std::collections::HashSet<u32> = nodes.iter().copied().collect();
+        let nc = match self.shape.linear() {
+            ElemShape::Tet4 => 3,
+            ElemShape::Hex8 => 4,
+            ElemShape::Tri3 | ElemShape::Quad4 => 2,
+            _ => 1,
+        };
+        self.bfaces.iter().filter(|f| f.nodes[..nc].iter().all(|n| set.contains(n))).collect()
+    }
+
+    /// Area vector of a boundary facet (outward normal × area) of a solid.
+    pub fn facet_area(&self, f: &BFace) -> V3 {
+        let p = |k: usize| self.nodes[f.nodes[k] as usize];
+        match self.shape.linear() {
+            ElemShape::Tet4 => scale(cross(sub(p(1), p(0)), sub(p(2), p(0))), 0.5),
+            ElemShape::Hex8 => scale(cross(sub(p(2), p(0)), sub(p(3), p(1))), 0.5),
+            _ => [0.0; 3],
+        }
+    }
+
+    /// Area of a shell element (corner nodes).
+    pub fn elem_area(&self, e: usize) -> f64 {
+        let el = &self.elems[e];
+        let p = |k: usize| self.nodes[el[k] as usize];
+        match self.shape.linear() {
+            ElemShape::Tri3 => 0.5 * geom::norm(cross(sub(p(1), p(0)), sub(p(2), p(0)))),
+            ElemShape::Quad4 => 0.5 * geom::norm(cross(sub(p(2), p(0)), sub(p(3), p(1)))),
+            _ => 0.0,
+        }
+    }
+}
+
+/// Meshes a part (cached by geometry and settings).
+pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Arc<Mesh>, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Mesh>>>> = OnceLock::new();
+    let key = format!("{}|{:?}", serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(), p);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(m) = cache.lock().unwrap().get(&key) {
+        return Ok(m.clone());
+    }
+    if !(p.size > 0.0) {
+        return Err("element size must be positive".into());
+    }
+    let m = match part.dim {
+        PartDim::Line => mesh1d::mesh(part, p)?,
+        PartDim::Shell => mesh2d::mesh(part, p)?,
+        PartDim::Solid => mesh3d::mesh(part, p)?,
+    };
+    if m.elems.is_empty() {
+        return Err("meshing produced no elements (geometry smaller than the element size?)".into());
+    }
+    let m = Arc::new(m);
+    let mut c = cache.lock().unwrap();
+    if c.len() > 64 {
+        c.clear();
+    }
+    c.insert(key, m.clone());
+    Ok(m)
+}
+
+/// Signed volume of a tetrahedron.
+pub fn tet_volume(a: V3, b: V3, c: V3, d: V3) -> f64 {
+    dot(sub(b, a), cross(sub(c, a), sub(d, a))) / 6.0
+}

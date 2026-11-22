@@ -1933,6 +1933,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2825,6 +2827,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "omp"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui_plot",
+ "flate2",
+ "image",
+ "num-complex",
+ "rayon",
+ "rfd",
+ "serde",
+ "serde_json",
+ "wbm",
 ]
 
 [[package]]

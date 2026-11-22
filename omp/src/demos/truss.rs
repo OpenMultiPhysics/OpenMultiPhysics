@@ -1,0 +1,31 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::fe::{Selector, Shape};
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+pub fn build() -> Project {
+    let mut b = B::new("Truss bridge", "After demo_FEA_truss: a Warren truss of ChElementBar bars (one FE Line Part made of polylines) pinned at both ends and loaded at mid-span (static).");
+    let tr = b.add("fe_line", "Truss", 320.0, 200.0, &[("element", ch("Truss bar")), ("d", n(0.02)), ("size", n(1.0)), ("min_size", n(1.0)), ("E", n(2.1e11)), ("gravity", Value::Bool(false))]);
+    let mut feats = vec![];
+    let l = 1.0;
+    for k in 0..4 {
+        let x = k as f64 * l;
+        feats.push(union(Shape::Polyline { pts: vec![[x, 0.0, 0.0], [x + 0.5 * l, 0.0, 0.8], [x + l, 0.0, 0.0], [x, 0.0, 0.0]] }));
+        if k < 3 {
+            feats.push(union(Shape::Line { a: [x + 0.5 * l, 0.0, 0.8], b: [x + 1.5 * l, 0.0, 0.8] }));
+        }
+    }
+    let part = crate::fe::FePart { dim: crate::fe::PartDim::Line, features: feats, plane: Default::default(), areas: vec![near_area("left", [0.0; 3]), near_area("right", [4.0, 0.0, 0.0]), near_area("mid", [2.0, 0.0, 0.0])] };
+    b.set_fe(tr, part);
+    b.fix(tr, "left", 120.0, 200.0);
+    let rr = b.add("fixed_support", "Roller", 520.0, 200.0, &[("cx", Value::Bool(false)), ("crx", Value::Bool(false)), ("cry", Value::Bool(false)), ("crz", Value::Bool(false))]);
+    b.con(rr, "to", tr, "right");
+    let ld = b.add("force", "Load", 320.0, 360.0, &[("dir", v3(0.0, 0.0, -1e4))]);
+    b.con(ld, "to", tr, "mid");
+    b.note(80.0, 40.0, "Out-of-plane motion is free: the support at 'left' fixes x,y,z.");
+    let s = &mut b.p.study;
+    s.kind = StudyKind::Static;
+    s.static_nonlinear = false;
+    s.gravity = [0.0; 3];
+    b.p
+}

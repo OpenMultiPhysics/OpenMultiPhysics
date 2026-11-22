@@ -1,0 +1,22 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::fe::{Selector, Shape};
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+pub fn build() -> Project {
+    let mut b = B::new("Revolute-spherical joint", "After demo_MBS_rev_sph: a crank on a revolute joint is linked to a pendulum by a ChLinkRevoluteSpherical (massless rod with a revolute end on the crank and a spherical end on the pendulum).");
+    let gnd = b.add("ground", "Ground", 80.0, 360.0, &[]);
+    let crank = b.add("body", "Crank", 300.0, 80.0, &[("size", v3(0.4, 0.04, 0.04)), ("density", n(1000.0)), ("pos", v3(0.2, 0.0, 0.0))]);
+    let pend = b.add("body", "Pendulum", 600.0, 80.0, &[("shape", ch("Sphere")), ("radius", n(0.08)), ("mass", n(2.0)), ("pos", v3(0.4, 0.0, -0.6))]);
+    let h = b.add("revolute", "CrankHinge", 300.0, 240.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
+    let rs = b.add("rev_sph", "Link", 450.0, 200.0, &[("pa", v3(0.4, 0.0, 0.0)), ("pb", v3(0.4, 0.0, -0.6)), ("axis", v3(0.0, 1.0, 0.0))]);
+    b.con(h, "A", crank, "frame");
+    b.con(h, "B", gnd, "frame");
+    b.con(rs, "A", crank, "frame");
+    b.con(rs, "B", pend, "frame");
+    let s = &mut b.p.study;
+    s.t_end = 4.0;
+    s.dt = 1e-3;
+    s.out_dt = 0.01;
+    b.p
+}

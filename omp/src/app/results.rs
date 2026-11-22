@@ -1,0 +1,820 @@
+//! Results view (post-processing): channel tree, overlaid plots per unit (time domain or
+//! FFT), 3D animation colored by displacement / stress / temperature / scalar field, mode
+//! table with mode-shape animation, frequency spectra of additional analyses (WBM),
+//! summary table and run log.
+
+use super::view3d::{DrawOpts, Field, View3D};
+use omp::model::StudyKind;
+use omp::run::{CaseResult, Snapshot};
+use eframe::egui::{self, Color32, RichText};
+use egui_plot::{Legend, Line, LineStyle, Plot, VLine};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RTab {
+    Plots,
+    Animation,
+    Modes,
+    Spectra,
+    Fields,
+    Table,
+    Log,
+}
+
+pub struct ResultsView {
+    pub selected: BTreeSet<(String, String)>,
+    pub case_on: Vec<bool>,
+    pub tab: RTab,
+    pub frame: usize,
+    pub playing: bool,
+    pub speed: f32,
+    play_t: f64,
+    pub mode: usize,
+    mode_phase: f64,
+    pub anim_case: usize,
+    pub view: View3D,
+    pub filter: String,
+    /// plot channels as amplitude spectra (FFT) instead of time histories
+    pub fft: bool,
+    /// force / moment vectors in the animation
+    pub forces: ForceOpts,
+    /// 3D field viewer
+    pub fields: super::fields::FieldView,
+}
+
+/// Display options of the force / moment vectors drawn in the animation.
+pub struct ForceOpts {
+    pub forces: bool,
+    pub moments: bool,
+    pub joints: bool,
+    pub contacts: bool,
+    /// automatic scale (largest vector = a quarter of the model size) times `factor`
+    pub auto: bool,
+    pub factor: f32,
+    /// manual scale [m per N or N·m]
+    pub manual: f64,
+    /// 0 = full vector, 1/2/3 = only the x / y / z component
+    pub component: usize,
+    /// arrows hidden by name
+    pub hidden: BTreeSet<String>,
+}
+
+impl Default for ForceOpts {
+    fn default() -> Self {
+        ForceOpts { forces: true, moments: false, joints: true, contacts: true, auto: true, factor: 1.0, manual: 1e-3, component: 0, hidden: BTreeSet::new() }
+    }
+}
+
+impl Default for ResultsView {
+    fn default() -> Self {
+        ResultsView {
+            selected: BTreeSet::new(),
+            case_on: vec![],
+            tab: RTab::Plots,
+            frame: 0,
+            playing: false,
+            speed: 1.0,
+            play_t: 0.0,
+            mode: 0,
+            mode_phase: 0.0,
+            anim_case: 0,
+            view: View3D::default(),
+            filter: String::new(),
+            fft: false,
+            forces: ForceOpts::default(),
+            fields: Default::default(),
+        }
+    }
+}
+
+const FORCE_COL: Color32 = Color32::from_rgb(255, 120, 60);
+const CONTACT_COL: Color32 = Color32::from_rgb(90, 220, 120);
+const MOMENT_COL: Color32 = Color32::from_rgb(200, 120, 255);
+
+const PAL: [Color32; 8] = [
+    Color32::from_rgb(86, 156, 236),
+    Color32::from_rgb(236, 128, 72),
+    Color32::from_rgb(110, 200, 110),
+    Color32::from_rgb(214, 100, 200),
+    Color32::from_rgb(230, 200, 70),
+    Color32::from_rgb(80, 200, 200),
+    Color32::from_rgb(210, 80, 90),
+    Color32::from_rgb(160, 160, 240),
+];
+
+impl ResultsView {
+    /// Called when a new set of results arrives.
+    pub fn reset(&mut self, results: &[CaseResult]) {
+        self.case_on = vec![true; results.len()];
+        self.frame = 0;
+        self.play_t = 0.0;
+        self.mode = 0;
+        self.anim_case = 0;
+        self.view.fitted = false;
+        let Some(r) = results.first() else { return };
+        self.selected.retain(|(c, n)| r.channels.iter().any(|ch| &ch.comp == c && &ch.name == n));
+
+        if self.selected.is_empty() {
+            // default selection: first "interesting" channel of the first two components
+            let mut comps: Vec<&str> = vec![];
+            for ch in &r.channels {
+                if !comps.contains(&ch.comp.as_str()) {
+                    comps.push(&ch.comp);
+                }
+            }
+            for c in comps.iter().take(3) {
+                let pick = r.channels.iter().filter(|ch| &ch.comp == c).find(|ch| {
+                    ["speed |v|", "speed (rpm)", "displacement z", "displacement |u|", "temperature max", "force", "torque", "length"].iter().any(|k| ch.name.contains(k))
+                });
+                if let Some(ch) = pick {
+                    self.selected.insert((ch.comp.clone(), ch.name.clone()));
+                }
+            }
+            if self.selected.is_empty() {
+                if let Some(ch) = r.channels.first() {
+                    self.selected.insert((ch.comp.clone(), ch.name.clone()));
+                }
+            }
+        }
+        // follow the model when it travels far (vehicles)
+        if let (Some(a), Some(b)) = (r.frames.first(), r.frames.last()) {
+            let (l0, h0) = super::view3d::bbox(&r.visuals, a);
+            let (l1, h1) = super::view3d::bbox(&r.visuals, b);
+            let d = (0..3).map(|k| ((l1[k] + h1[k]) - (l0[k] + h0[k])).powi(2) * 0.25).sum::<f64>().sqrt();
+            self.view.follow = d > 2.0 * r.size;
+        }
+        let has_temp = r.channels.iter().any(|c| c.unit == "K");
+        let has_field = r.frames.first().map(|f| !f.field.is_empty()).unwrap_or(false);
+        self.view.field = if has_field { Field::Scalar } else if has_temp { Field::Temperature } else { Field::Displacement };
+        self.playing = r.kind == StudyKind::Modal;
+        self.tab = match r.kind {
+            StudyKind::Modal => RTab::Modes,
+            StudyKind::Static => RTab::Table,
+            StudyKind::Transient => {
+                if r.visuals.is_empty() {
+                    RTab::Plots
+                } else {
+                    self.tab
+                }
+            }
+        };
+        if self.tab == RTab::Modes && r.kind != StudyKind::Modal {
+            self.tab = RTab::Plots;
+        }
+        if !r.spectra.is_empty() && (r.channels.is_empty() || r.visuals.is_empty()) {
+            self.tab = RTab::Spectra;
+        }
+        self.fields.view.fitted = false;
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], running: bool) {
+        if results.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(if running { "Running…" } else { "No results yet — press ▶ Run." }).size(18.0).weak());
+            });
+            return;
+        }
+        if self.case_on.len() != results.len() {
+            self.case_on = vec![true; results.len()];
+        }
+        let kind = results[0].kind;
+        egui::Panel::left("res_tree").default_size(290.0).resizable(true).show(ui, |ui| self.tree(ui, results));
+        ui.horizontal(|ui| {
+            let has_spec = results.iter().any(|r| !r.spectra.is_empty());
+            let has_fields = results.iter().any(|r| !r.fields.is_empty());
+            for (t, name) in [(RTab::Plots, "📈 Plots"), (RTab::Animation, "🎞 Animation"), (RTab::Modes, "〰 Modes"), (RTab::Spectra, "♫ Spectra"), (RTab::Fields, "🌊 Fields"), (RTab::Table, "▦ Summary"), (RTab::Log, "📝 Log")] {
+                if t == RTab::Fields && !has_fields {
+                    continue;
+                }
+                if t == RTab::Modes && kind != StudyKind::Modal {
+                    continue;
+                }
+                if t == RTab::Spectra && !has_spec {
+                    continue;
+                }
+                if t == RTab::Animation && kind == StudyKind::Modal {
+                    continue;
+                }
+                ui.selectable_value(&mut self.tab, t, name);
+            }
+            ui.separator();
+            if self.tab == RTab::Plots && kind == StudyKind::Transient {
+                ui.checkbox(&mut self.fft, "FFT").on_hover_text("single-sided amplitude spectrum of the selected channels");
+            }
+            if ui.button("Export CSV…").on_hover_text("selected channels of every case").clicked() {
+                self.export_csv(results);
+            }
+        });
+        ui.separator();
+        match self.tab {
+            RTab::Plots => self.plots(ui, results),
+            RTab::Animation => self.animation(ui, results),
+            RTab::Modes => self.modes(ui, results),
+            RTab::Spectra => self.spectra(ui, results),
+            RTab::Fields => {
+                let c = self.anim_case.min(results.len() - 1);
+                self.fields.show(ui, results, c);
+            }
+            RTab::Table => self.table(ui, results),
+            RTab::Log => self.log(ui, results),
+        }
+    }
+
+    fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        ui.label(RichText::new("Cases").strong());
+        for (i, r) in results.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.case_on[i], &r.case_name);
+                if let Some(e) = &r.error {
+                    ui.colored_label(Color32::from_rgb(230, 90, 70), "⚠").on_hover_text(e);
+                } else {
+                    ui.label(RichText::new(format!("{:.2} s", r.wall_time)).small().weak());
+                }
+            });
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Channels").strong());
+            if ui.small_button("clear").clicked() {
+                self.selected.clear();
+            }
+        });
+        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
+        let r = &results[0];
+        let mut comps: Vec<&str> = vec![];
+        for ch in &r.channels {
+            if !comps.contains(&ch.comp.as_str()) {
+                comps.push(&ch.comp);
+            }
+        }
+        let f = self.filter.to_lowercase();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for c in comps {
+                let chans: Vec<_> = r.channels.iter().filter(|ch| ch.comp == c && (f.is_empty() || ch.name.to_lowercase().contains(&f) || c.to_lowercase().contains(&f))).collect();
+                if chans.is_empty() {
+                    continue;
+                }
+                let nsel = chans.iter().filter(|ch| self.selected.contains(&(ch.comp.clone(), ch.name.clone()))).count();
+                let title = if nsel > 0 { format!("{c}  ({nsel})") } else { c.to_string() };
+                egui::CollapsingHeader::new(title).id_salt(format!("tree_{c}")).default_open(nsel > 0 || !f.is_empty()).show(ui, |ui| {
+                    for ch in chans {
+                        let key = (ch.comp.clone(), ch.name.clone());
+                        let mut on = self.selected.contains(&key);
+                        if ui.checkbox(&mut on, format!("{} [{}]", ch.name, ch.unit)).changed() {
+                            if on {
+                                self.selected.insert(key);
+                            } else {
+                                self.selected.remove(&key);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn cursor_time(&self, results: &[CaseResult]) -> Option<f64> {
+        results.get(self.anim_case).and_then(|r| r.time.get(self.frame)).copied()
+    }
+
+    fn plots(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        if self.selected.is_empty() {
+            ui.label(RichText::new("Select channels in the tree on the left.").weak());
+            return;
+        }
+        let r0 = &results[0];
+        let mut units: Vec<String> = vec![];
+        for (c, n) in &self.selected {
+            if let Some(ch) = r0.channels.iter().find(|ch| &ch.comp == c && &ch.name == n) {
+                if !units.contains(&ch.unit) {
+                    units.push(ch.unit.clone());
+                }
+            }
+        }
+        let h = ((ui.available_height() - 8.0 * units.len() as f32) / units.len().max(1) as f32).max(140.0);
+        let ncases = results.iter().enumerate().filter(|(i, _)| self.case_on[*i]).count();
+        let cursor = self.cursor_time(results);
+        let static_x = r0.kind == StudyKind::Static;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for unit in &units {
+                Plot::new(format!("plot_{unit}"))
+                    .height(h)
+                    .legend(Legend::default())
+                    .x_axis_label(if static_x { "load step (0 = initial, 1 = equilibrium)" } else if self.fft { "frequency [Hz]" } else { "time [s]" })
+                    .y_axis_label(unit.clone())
+                    .link_axis(egui::Id::unique(("time", self.fft)), [true, false])
+                    .link_cursor(egui::Id::unique(("time", self.fft)), [true, false])
+                    .show(ui, |pu| {
+                        let mut si = 0;
+                        for (c, n) in &self.selected {
+                            let mut any = false;
+                            for (ci, r) in results.iter().enumerate() {
+                                if !self.case_on[ci] {
+                                    continue;
+                                }
+                                let Some(k) = r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n) else { continue };
+                                if &r.channels[k].unit != unit {
+                                    continue;
+                                }
+                                any = true;
+                                let pts: Vec<[f64; 2]> = if self.fft { amplitude_spectrum(&r.time, &r.data[k]) } else { r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| [*t, *y]).collect() };
+                                let label = if ncases > 1 { format!("{c}: {n} — {}", r.case_name) } else { format!("{c}: {n}") };
+                                let mut line = Line::new(label, pts).width(2.0);
+                                if ncases > 1 {
+                                    line = line.color(PAL[ci % PAL.len()]).style(match si % 3 {
+                                        0 => LineStyle::Solid,
+                                        1 => LineStyle::dashed_dense(),
+                                        _ => LineStyle::dotted_dense(),
+                                    });
+                                } else {
+                                    line = line.color(PAL[si % PAL.len()]);
+                                }
+                                pu.line(line);
+                            }
+                            if any {
+                                si += 1;
+                            }
+                        }
+                        if let Some(t) = cursor {
+                            if self.tab == RTab::Plots && self.frame > 0 && !self.fft {
+                                pu.vline(VLine::new("cursor", t).color(Color32::from_white_alpha(70)));
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+            }
+        });
+    }
+
+    fn anim_controls(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        ui.horizontal(|ui| {
+            if results.len() > 1 {
+                egui::ComboBox::from_id_salt("anim_case").selected_text(&results[self.anim_case.min(results.len() - 1)].case_name).show_ui(ui, |ui| {
+                    for (i, r) in results.iter().enumerate() {
+                        ui.selectable_value(&mut self.anim_case, i, &r.case_name);
+                    }
+                });
+            }
+            ui.label("Color:");
+            for (f, n) in Field::ALL {
+                ui.selectable_value(&mut self.view.field, f, n);
+            }
+            let cur = self.view.cmap.map(|c| c.name()).unwrap_or("Default");
+            egui::ComboBox::from_id_salt("anim_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
+                if ui.selectable_label(self.view.cmap.is_none(), "Default").clicked() {
+                    self.view.cmap = None;
+                }
+                for c in wbm::render::Colormap::ALL {
+                    if ui.selectable_label(self.view.cmap == Some(c), c.name()).clicked() {
+                        self.view.cmap = Some(c);
+                    }
+                }
+            });
+            ui.checkbox(&mut self.view.show_names, "labels");
+            ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("show floors and vehicle terrains (deformable soil included)");
+            ui.checkbox(&mut self.view.follow, "follow").on_hover_text("keep the camera centered on the model");
+            if let Some(r) = results.get(self.anim_case.min(results.len() - 1)) {
+                if !r.arrows.is_empty() {
+                    self.force_menu(ui, r);
+                }
+            }
+            if ui.button("Fit").clicked() {
+                self.view.fitted = false;
+            }
+        });
+    }
+
+    /// Settings of the force / moment vectors.
+    fn force_menu(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        let f = &mut self.forces;
+        ui.checkbox(&mut f.forces, RichText::new("→ forces").color(FORCE_COL)).on_hover_text("joint reaction forces and contact forces as arrows");
+        ui.checkbox(&mut f.moments, RichText::new("⟳ moments").color(MOMENT_COL)).on_hover_text("joint reaction moments and contact torques as double-headed arrows");
+        ui.menu_button("Vectors ▾", |ui| {
+            ui.set_min_width(320.0);
+            ui.horizontal(|ui| {
+                ui.label("Show");
+                for (i, n) in ["vector", "x", "y", "z"].iter().enumerate() {
+                    ui.selectable_value(&mut f.component, i, *n);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut f.joints, "joints & motors");
+                ui.checkbox(&mut f.contacts, "contacts");
+            });
+            ui.separator();
+            ui.checkbox(&mut f.auto, "Automatic scale").on_hover_text("the largest vector over the whole animation is drawn a quarter of the model size long");
+            if f.auto {
+                ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale factor"));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut f.manual).speed(1e-5).range(1e-12..=1e6).max_decimals(8));
+                    ui.label("m per N (N·m)");
+                });
+            }
+            ui.separator();
+            ui.label(RichText::new("Vectors").strong());
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for a in &r.arrows {
+                    let mut on = !f.hidden.contains(&a.name);
+                    if ui.checkbox(&mut on, &a.name).changed() {
+                        if on {
+                            f.hidden.remove(&a.name);
+                        } else {
+                            f.hidden.insert(a.name.clone());
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// Force / moment arrows of a frame: (point, vector [m], color, moment).
+    fn arrows(&self, r: &CaseResult, snap: &Snapshot) -> (Vec<([f64; 3], [f64; 3], Color32, bool)>, String) {
+        let f = &self.forces;
+        let pick = |v: [f32; 3]| -> [f64; 3] {
+            match f.component {
+                1 => [v[0] as f64, 0.0, 0.0],
+                2 => [0.0, v[1] as f64, 0.0],
+                3 => [0.0, 0.0, v[2] as f64],
+                _ => [v[0] as f64, v[1] as f64, v[2] as f64],
+            }
+        };
+        let shown = |a: &omp::assemble::ArrowMeta| {
+            !f.hidden.contains(&a.name)
+                && match a.src {
+                    omp::assemble::ArrowSrc::Item(_) => f.joints,
+                    omp::assemble::ArrowSrc::Contact(_) => f.contacts,
+                }
+        };
+        let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        // automatic scale from the largest vector of the whole run (forces and moments separately)
+        let (mut fmax, mut mmax) = (0.0f64, 0.0f64);
+        for fr in &r.frames {
+            for (a, v) in r.arrows.iter().zip(&fr.arrows) {
+                if shown(a) {
+                    fmax = fmax.max(norm(pick([v[0], v[1], v[2]])));
+                    mmax = mmax.max(norm(pick([v[3], v[4], v[5]])));
+                }
+            }
+        }
+        let len = 0.25 * r.size.max(1e-3) * f.factor as f64;
+        let (sf, sm) = if f.auto { (if fmax > 0.0 { len / fmax } else { 0.0 }, if mmax > 0.0 { len / mmax } else { 0.0 }) } else { (f.manual, f.manual) };
+        let mut out = vec![];
+        for (a, v) in r.arrows.iter().zip(&snap.arrows) {
+            if !shown(a) {
+                continue;
+            }
+            let p = super::view3d::anchor_point(&a.at, snap);
+            let contact = matches!(a.src, omp::assemble::ArrowSrc::Contact(_));
+            if f.forces {
+                let fv = pick([v[0], v[1], v[2]]);
+                if norm(fv) > 1e-9 * fmax.max(1e-30) {
+                    out.push((p, fv.map(|x| x * sf), if contact { CONTACT_COL } else { FORCE_COL }, false));
+                }
+            }
+            if f.moments {
+                let mv = pick([v[3], v[4], v[5]]);
+                if norm(mv) > 1e-9 * mmax.max(1e-30) {
+                    out.push((p, mv.map(|x| x * sm), MOMENT_COL, true));
+                }
+            }
+        }
+        let comp = ["", " (x)", " (y)", " (z)"][f.component];
+        let legend = match (f.forces, f.moments, f.auto) {
+            (true, _, true) | (_, true, true) => format!("vectors{comp}: max force {} N, max moment {} N·m", omp::model::fmt_num(fmax), omp::model::fmt_num(mmax)),
+            _ => String::new(),
+        };
+        (out, legend)
+    }
+
+    fn t_range(r: &CaseResult) -> (f32, f32) {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for f in &r.frames {
+            for m in &f.mp {
+                for p in m {
+                    lo = lo.min(p[3]);
+                    hi = hi.max(p[3]);
+                }
+            }
+        }
+        if !lo.is_finite() || hi <= lo { (lo.min(0.0), lo.max(0.0) + 1.0) } else { (lo, hi) }
+    }
+
+    fn animation(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        if r.frames.is_empty() || r.visuals.is_empty() {
+            ui.label(RichText::new("This model has no 3D geometry (0D power-train models are shown as plots).").weak());
+            return;
+        }
+        self.anim_controls(ui, results);
+        let n = r.frames.len();
+        self.frame = self.frame.min(n - 1);
+        ui.horizontal(|ui| {
+            if ui.button(if self.playing { "⏸" } else { "▶" }).clicked() {
+                self.playing = !self.playing;
+                if self.frame + 1 >= n {
+                    self.frame = 0;
+                }
+                self.play_t = r.frames[self.frame].t;
+            }
+            if ui.button("⏮").clicked() {
+                self.frame = 0;
+                self.playing = false;
+            }
+            ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("× speed"));
+            let mut f = self.frame;
+            ui.spacing_mut().slider_width = (ui.available_width() - 120.0).max(100.0);
+            if ui.add(egui::Slider::new(&mut f, 0..=n - 1).text("frame")).changed() {
+                self.frame = f;
+                self.playing = false;
+            }
+        });
+        if self.playing {
+            let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
+            let span = r.frames[n - 1].t - r.frames[0].t;
+            // long simulations (e.g. thermal) play in ~10 s
+            let rate = if span > 20.0 { span / 10.0 } else { 1.0 };
+            self.play_t += dt * self.speed as f64 * rate;
+            while self.frame + 1 < n && r.frames[self.frame + 1].t <= self.play_t {
+                self.frame += 1;
+            }
+            if self.frame + 1 >= n {
+                self.playing = false;
+            }
+            ui.ctx().request_repaint();
+        }
+        let snap = &r.frames[self.frame];
+        let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
+        let (arrows, vlegend) = if r.arrows.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap) };
+        let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
+        let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, ..Default::default() };
+        self.view.show(ui, &r.visuals, snap, &o);
+    }
+
+    fn modes(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        egui::Panel::left("mode_table").default_size(300.0).resizable(true).show(ui, |ui| {
+            for (ci, r) in results.iter().enumerate() {
+                if !self.case_on[ci] {
+                    continue;
+                }
+                ui.label(RichText::new(&r.case_name).strong());
+                if r.modes.is_empty() {
+                    ui.label(RichText::new(r.error.clone().unwrap_or_else(|| "no modes".into())).weak());
+                }
+                egui::Grid::new(format!("modes_{ci}")).striped(true).num_columns(3).show(ui, |ui| {
+                    ui.label(RichText::new("Mode").strong());
+                    ui.label(RichText::new("Frequency [Hz]").strong());
+                    ui.label(RichText::new("Damping ζ").strong());
+                    ui.end_row();
+                    for (i, m) in r.modes.iter().enumerate() {
+                        let sel = self.anim_case == ci && self.mode == i;
+                        if ui.selectable_label(sel, format!("{}", i + 1)).clicked() {
+                            self.anim_case = ci;
+                            self.mode = i;
+                        }
+                        ui.label(format!("{:.5}", m.freq));
+                        ui.label(format!("{:.4}", m.damping));
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+            }
+            ui.label(RichText::new("Computed by Chrono::Modal (Krylov-Schur shift-and-invert on the constrained assembly).").small().weak());
+        });
+        let r = &results[self.anim_case];
+        let Some(m) = r.modes.get(self.mode) else { return };
+        if r.visuals.is_empty() {
+            ui.label(RichText::new("No 3D geometry to animate — see the frequency table.").weak());
+            return;
+        }
+        self.anim_controls(ui, results);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.playing, "animate");
+            ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("speed"));
+        });
+        if self.playing || self.mode_phase == 0.0 {
+            let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
+            self.mode_phase = (self.mode_phase + dt * self.speed as f64) % 1.0;
+            ui.ctx().request_repaint();
+        }
+        let k = ((self.mode_phase * m.frames.len() as f64) as usize).min(m.frames.len().saturating_sub(1));
+        let snap: &Snapshot = &m.frames[k];
+        let reference = r.frames.first().unwrap_or(snap);
+        let overlay = format!("{} · mode {} · {:.4} Hz · ζ = {:.4}", r.case_name, self.mode + 1, m.freq, m.damping);
+        let o = DrawOpts { reference: Some(reference), t_range: Self::t_range(r), overlay, ..Default::default() };
+        self.view.show(ui, &r.visuals, snap, &o);
+    }
+
+    fn spectra(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let mut units: Vec<String> = vec![];
+        for r in results {
+            for s in &r.spectra {
+                if !units.contains(&s.unit) {
+                    units.push(s.unit.clone());
+                }
+            }
+        }
+        let h = ((ui.available_height() - 8.0 * units.len() as f32) / units.len().max(1) as f32).max(160.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for unit in &units {
+                Plot::new(format!("spec_{unit}")).height(h).legend(Legend::default()).x_axis_label("frequency [Hz]").y_axis_label(unit.clone()).show(ui, |pu| {
+                    let mut si = 0;
+                    for (ci, r) in results.iter().enumerate() {
+                        if !self.case_on[ci] {
+                            continue;
+                        }
+                        for s in r.spectra.iter().filter(|s| &s.unit == unit) {
+                            let pts: Vec<[f64; 2]> = s.freq.iter().zip(&s.data).filter(|(_, y)| y.is_finite()).map(|(f, y)| [*f, *y]).collect();
+                            let label = if results.len() > 1 { format!("{}: {} — {}", s.comp, s.name, r.case_name) } else { format!("{}: {}", s.comp, s.name) };
+                            pu.line(Line::new(label, pts).width(2.0).color(PAL[si % PAL.len()]));
+                            si += 1;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let r0 = &results[0];
+        let static_mode = r0.kind == StudyKind::Static;
+        egui::ScrollArea::both().show(ui, |ui| {
+            if results.iter().any(|r| !r.metrics.is_empty()) {
+                ui.label(RichText::new("Metrics").strong());
+                egui::Grid::new("metrics").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Component").strong());
+                    ui.label(RichText::new("Metric").strong());
+                    ui.label(RichText::new("Unit").strong());
+                    for (ci, r) in results.iter().enumerate() {
+                        if self.case_on[ci] {
+                            ui.label(RichText::new(&r.case_name).strong());
+                        }
+                    }
+                    ui.end_row();
+                    for (c, n, _, u) in &r0.metrics {
+                        ui.label(c);
+                        ui.label(n);
+                        ui.label(RichText::new(u).weak());
+                        for (ci, r) in results.iter().enumerate() {
+                            if self.case_on[ci] {
+                                let v = r.metrics.iter().find(|m| &m.0 == c && &m.1 == n).map(|m| omp::model::fmt_num(m.2)).unwrap_or("–".into());
+                                ui.label(v);
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(10.0);
+            }
+            egui::Grid::new("summary").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                ui.label(RichText::new("Component").strong());
+                ui.label(RichText::new("Channel").strong());
+                ui.label(RichText::new("Unit").strong());
+                for (ci, r) in results.iter().enumerate() {
+                    if !self.case_on[ci] {
+                        continue;
+                    }
+                    if static_mode {
+                        ui.label(RichText::new(format!("{} initial", r.case_name)).strong());
+                        ui.label(RichText::new(format!("{} equilibrium", r.case_name)).strong());
+                    } else {
+                        ui.label(RichText::new(format!("{} final", r.case_name)).strong());
+                        ui.label(RichText::new("min").strong());
+                        ui.label(RichText::new("max").strong());
+                    }
+                }
+                ui.end_row();
+                let f = self.filter.to_lowercase();
+                for (k, ch) in r0.channels.iter().enumerate() {
+                    if !f.is_empty() && !ch.name.to_lowercase().contains(&f) && !ch.comp.to_lowercase().contains(&f) {
+                        continue;
+                    }
+                    ui.label(&ch.comp);
+                    ui.label(&ch.name);
+                    ui.label(RichText::new(&ch.unit).weak());
+                    for (ci, r) in results.iter().enumerate() {
+                        if !self.case_on[ci] {
+                            continue;
+                        }
+                        let d = r.data.get(k).cloned().unwrap_or_default();
+                        let fm = |v: f64| omp::model::fmt_num(v);
+                        if d.is_empty() {
+                            ui.label("–");
+                            ui.label("–");
+                            if !static_mode {
+                                ui.label("–");
+                            }
+                            continue;
+                        }
+                        if static_mode {
+                            ui.label(fm(d[0]));
+                            ui.label(fm(*d.last().unwrap()));
+                        } else {
+                            ui.label(fm(*d.last().unwrap()));
+                            ui.label(fm(d.iter().cloned().fold(f64::INFINITY, f64::min)));
+                            ui.label(fm(d.iter().cloned().fold(f64::NEG_INFINITY, f64::max)));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn log(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for r in results {
+                ui.label(RichText::new(format!("{} — {:?}, {:.3} s wall time", r.case_name, r.kind, r.wall_time)).strong());
+                ui.label(format!("Chrono system: {} position coords, {} velocity coords, {} constraints", r.n_coords.0, r.n_coords.1, r.n_coords.2));
+                for l in &r.log {
+                    ui.label(l);
+                }
+                if let Some(e) = &r.error {
+                    ui.colored_label(Color32::from_rgb(230, 90, 70), format!("error: {e}"));
+                }
+                ui.add_space(8.0);
+            }
+        });
+    }
+
+    fn export_csv(&self, results: &[CaseResult]) {
+        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("results.csv").save_file() else { return };
+        let mut s = String::new();
+        let sel: Vec<_> = if self.selected.is_empty() {
+            results[0].channels.iter().map(|c| (c.comp.clone(), c.name.clone())).collect()
+        } else {
+            self.selected.iter().cloned().collect()
+        };
+        for (ci, r) in results.iter().enumerate() {
+            if !self.case_on[ci] {
+                continue;
+            }
+            s.push_str(&format!("# case: {}\ntime", r.case_name));
+            let idx: Vec<usize> = sel.iter().filter_map(|(c, n)| r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n)).collect();
+            for k in &idx {
+                s.push_str(&format!(",{}: {} [{}]", r.channels[*k].comp, r.channels[*k].name, r.channels[*k].unit));
+            }
+            s.push('\n');
+            for (i, t) in r.time.iter().enumerate() {
+                s.push_str(&format!("{t}"));
+                for k in &idx {
+                    s.push_str(&format!(",{}", r.data[*k].get(i).copied().unwrap_or(f64::NAN)));
+                }
+                s.push('\n');
+            }
+            s.push('\n');
+            for sp in &r.spectra {
+                s.push_str(&format!("# spectrum: {}: {} [{}]\nfrequency,value\n", sp.comp, sp.name, sp.unit));
+                for (f, v) in sp.freq.iter().zip(&sp.data) {
+                    s.push_str(&format!("{f},{v}\n"));
+                }
+                s.push('\n');
+            }
+        }
+        let _ = std::fs::write(path, s);
+    }
+}
+
+/// Single-sided amplitude spectrum of a (possibly non-uniformly) sampled signal; the mean
+/// is removed. Uses a direct DFT on a uniform resampling (≤ 4096 points).
+pub fn amplitude_spectrum(t: &[f64], y: &[f64]) -> Vec<[f64; 2]> {
+    let n0 = t.len().min(y.len());
+    if n0 < 4 {
+        return vec![];
+    }
+    let n = n0.min(4096);
+    let (t0, t1) = (t[0], t[n0 - 1]);
+    let dt = (t1 - t0) / (n - 1) as f64;
+    if dt <= 0.0 {
+        return vec![];
+    }
+    let mut v = Vec::with_capacity(n);
+    let mut j = 0;
+    for i in 0..n {
+        let ti = t0 + i as f64 * dt;
+        while j + 1 < n0 - 1 && t[j + 1] < ti {
+            j += 1;
+        }
+        let s = if t[j + 1] > t[j] { ((ti - t[j]) / (t[j + 1] - t[j])).clamp(0.0, 1.0) } else { 0.0 };
+        v.push(y[j] + s * (y[j + 1] - y[j]));
+    }
+    let mean = v.iter().sum::<f64>() / n as f64;
+    let nf = n / 2;
+    (0..=nf)
+        .map(|k| {
+            let w = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, x) in v.iter().enumerate() {
+                let (s, c) = (w * i as f64).sin_cos();
+                re += (x - mean) * c;
+                im += (x - mean) * s;
+            }
+            let a = (re * re + im * im).sqrt() * if k == 0 { 1.0 } else { 2.0 } / n as f64;
+            [k as f64 / (n as f64 * dt), a]
+        })
+        .collect()
+}

@@ -1,0 +1,19 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::fe::{Selector, Shape};
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+pub fn build() -> Project {
+    let mut b = B::new("Vehicle from JSON files", "After demo_VEH_WheeledJSON: a wheeled vehicle assembled from Chrono::Vehicle JSON specifications (vehicle, engine, transmission, tire). Empty file attributes use the HMMWV specification files shipped with Chrono; point them to any other vehicle in the Chrono data directory.");
+    let v = b.add("vehicle_json", "JSONVehicle", 360.0, 200.0, &[("init_pos", v3(0.0, 0.0, 0.6))]);
+    let t = b.add("vehicle_terrain", "Ground", 200.0, 380.0, &[]);
+    let d = b.add("vehicle_driver", "Driver", 520.0, 380.0, &[("steering", f(FnSpec::Step { t0: 3.0, y0: 0.0, t1: 4.0, y1: 0.3 }))]);
+    b.con(t, "vehicle", v, "systems");
+    b.con(d, "vehicle", v, "systems");
+    let s = &mut b.p.study;
+    s.t_end = 8.0;
+    s.dt = 2e-3;
+    s.out_dt = 0.02;
+    s.solver_qr = true;
+    b.p
+}

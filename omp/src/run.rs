@@ -1,0 +1,405 @@
+//! Runs a study (transient, static, modal) for every active case and collects results,
+//! followed by additional analyses (WBM acoustics).
+
+use crate::assemble::{self, Built, EvalCache, Visual};
+use crate::model::{Project, StudyKind};
+use crate::wbm_link::{BodyHistory, Spectrum};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+/// State of all visual entities at one instant.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Snapshot {
+    pub t: f64,
+    /// pos + quat per body (body id order)
+    pub bodies: Vec<[f64; 7]>,
+    pub nodes: Vec<[f32; 3]>,
+    /// per multiphysics part: x, y, z, T per node
+    pub mp: Vec<Vec<[f32; 4]>>,
+    /// scalar field per global node (Tetra 4_P parts; empty if none)
+    pub field: Vec<f32>,
+    /// von Mises stress per element, per stress part
+    pub stress: Vec<Vec<f32>>,
+    /// force (3) and moment (3) of each arrow of `CaseResult::arrows`, absolute frame
+    #[serde(default)]
+    pub arrows: Vec<[f32; 6]>,
+    /// particle positions per particle cloud
+    #[serde(default)]
+    pub particles: Vec<Vec<[f32; 3]>>,
+    /// deformable terrain windows: (x0, y0, heights)
+    #[serde(default)]
+    pub terrain: Vec<(f32, f32, Vec<f32>)>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Mode {
+    pub freq: f64,
+    pub damping: f64,
+    /// one cycle of the mode shape
+    pub frames: Vec<Snapshot>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChannelMeta {
+    pub comp: String,
+    pub name: String,
+    pub unit: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CaseResult {
+    pub case: usize,
+    pub case_name: String,
+    pub kind: StudyKind,
+    pub channels: Vec<ChannelMeta>,
+    pub time: Vec<f64>,
+    /// data[channel][sample]
+    pub data: Vec<Vec<f64>>,
+    pub frames: Vec<Snapshot>,
+    pub modes: Vec<Mode>,
+    pub spectra: Vec<Spectrum>,
+    pub visuals: Vec<Visual>,
+    /// force / moment arrows recorded in the frames
+    #[serde(default)]
+    pub arrows: Vec<assemble::ArrowMeta>,
+    /// complex fields (acoustic pressure) for the 3D field viewer
+    #[serde(default)]
+    pub fields: Vec<crate::wbm_link::FieldResult>,
+    /// scalar result metrics: (component, name, value, unit)
+    #[serde(default)]
+    pub metrics: Vec<(String, String, f64, String)>,
+    pub size: f64,
+    pub log: Vec<String>,
+    pub error: Option<String>,
+    pub wall_time: f64,
+    pub n_coords: (usize, usize, usize),
+}
+
+pub enum RunMsg {
+    Progress { case: usize, frac: f32 },
+    Done(Box<CaseResult>),
+    Finished,
+}
+
+pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
+    let bodies = (0..b.n_bodies as i32)
+        .map(|i| {
+            let s = b.sim.body_get(i);
+            [s[0], s[1], s[2], s[3], s[4], s[5], s[6]]
+        })
+        .collect();
+    let nn = b.sim.node_count();
+    let pos = b.sim.nodes_pos(0, nn);
+    let nodes = pos.chunks(3).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
+    let mp = b
+        .mp_solids
+        .clone()
+        .iter()
+        .map(|s| b.sim.mp_nodes(*s).chunks(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]).collect())
+        .collect();
+    let field = if b.has_field { b.sim.nodes_field(0, nn).into_iter().map(|v| v as f32).collect() } else { vec![] };
+    let stress = b.stress_parts.clone().iter().map(|(p, n)| b.sim.fe_part_stress(*p, *n).into_iter().map(|v| v as f32).collect()).collect();
+    let arrows = b
+        .arrows
+        .clone()
+        .iter()
+        .map(|a| match a.src {
+            assemble::ArrowSrc::Item(i) => {
+                let v = b.sim.item_get(i);
+                let g = |k: usize| v.get(k).copied().unwrap_or(0.0) as f32;
+                [g(0), g(1), g(2), g(3), g(4), g(5)]
+            }
+            assemble::ArrowSrc::Contact(body) => {
+                let e = b.sim.body_get_ext(body);
+                [e[3] as f32, e[4] as f32, e[5] as f32, e[6] as f32, e[7] as f32, e[8] as f32]
+            }
+        })
+        .collect();
+    // particle clouds (id >= 0) and peridynamic matter (id = -(peri + 1))
+    let particles = b.clouds.clone().iter().map(|(c, n)| if *c >= 0 { b.sim.particles_get(*c, *n) } else { b.sim.peri_nodes(-c - 1) }).collect();
+    // deformable terrain: a window centered on the vehicle (snapped to the grid step)
+    let terrain = b
+        .terrains
+        .clone()
+        .iter()
+        .map(|d| {
+            let c = b.sim.body_get(d.body);
+            let x0 = ((c[0] - d.dx * (d.nx as f64 - 1.0) / 2.0) / d.dx).round() * d.dx;
+            let y0 = ((c[1] - d.dx * (d.ny as f64 - 1.0) / 2.0) / d.dx).round() * d.dx;
+            (x0 as f32, y0 as f32, b.sim.terrain_heights(d.vehicle, x0, y0, d.dx, d.dx, d.nx, d.ny))
+        })
+        .collect();
+    Snapshot { t, bodies, nodes, mp, field, stress, arrows, particles, terrain }
+}
+
+fn record(b: &mut Built, data: &mut [Vec<f64>]) {
+    let mut cache = EvalCache::default();
+    for (i, ch) in b.channels.iter().enumerate() {
+        data[i].push(assemble::eval_probe(&mut b.sim, &mut cache, &ch.probe));
+    }
+}
+
+/// Runs one case. `progress` receives fractions in [0, 1].
+pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> CaseResult {
+    let t0 = Instant::now();
+    let st = &project.study;
+    let case_name = project.cases.cases.get(case).map(|c| c.name.clone()).unwrap_or_else(|| format!("Case {}", case + 1));
+    let mut res = CaseResult {
+        case,
+        case_name,
+        kind: st.kind,
+        channels: vec![],
+        time: vec![],
+        data: vec![],
+        frames: vec![],
+        modes: vec![],
+        spectra: vec![],
+        visuals: vec![],
+        arrows: vec![],
+        fields: vec![],
+        metrics: vec![],
+        size: 1.0,
+        log: vec![],
+        error: None,
+        wall_time: 0.0,
+        n_coords: (0, 0, 0),
+    };
+    let issues = crate::validate::validate(project);
+    let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(project)).collect();
+    if !errors.is_empty() {
+        res.error = Some(format!("the model is not valid:\n  • {}", errors.join("\n  • ")));
+        return res;
+    }
+    for w in issues.iter().filter(|i| !i.error) {
+        res.log.push(format!("warning: {}", w.text(project)));
+    }
+    let mut b = match assemble::assemble(project, case) {
+        Ok(b) => b,
+        Err(e) => {
+            res.error = Some(e);
+            return res;
+        }
+    };
+    res.log.append(&mut b.log);
+    res.channels = b.channels.iter().map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() }).collect();
+    res.visuals = b.visuals.clone();
+    res.arrows = b.arrows.clone();
+    res.size = b.size;
+    res.data = vec![vec![]; b.channels.len()];
+    b.sim.set_solver(st.linear_solver().code());
+    b.sim.set_integrator(st.integrator.code(), st.max_iters, st.tol);
+    b.sim.set_contact(st.stiff_contact, st.contact_model.code());
+    // bodies whose motion feeds additional analyses
+    let tracked: Vec<i32> = b.analyses.iter().filter_map(|a| a.body.map(|x| x.0)).collect();
+    let mut hist: HashMap<i32, BodyHistory> = HashMap::new();
+    for id in &tracked {
+        let s = b.sim.body_get(*id);
+        hist.insert(*id, BodyHistory { time: vec![], state: vec![], pos: [s[0], s[1], s[2]], quat: [s[3], s[4], s[5], s[6]] });
+    }
+    let sample_bodies = |b: &mut Built, hist: &mut HashMap<i32, BodyHistory>, t: f64| {
+        for (id, h) in hist.iter_mut() {
+            let s = b.sim.body_get(*id);
+            h.time.push(t);
+            h.state.push([s[7], s[8], s[9], s[10], s[11], s[12]]);
+        }
+    };
+    let has_analysis = !b.analyses.is_empty();
+    let chrono_frac = if has_analysis { 0.6 } else { 1.0 };
+    let r: Result<(), String> = (|| {
+        b.sim.initialize()?;
+        if let Ok(n) = b.sim.num_coords() {
+            res.n_coords = n;
+            res.log.push(format!("Chrono system: {} position coords, {} velocity coords, {} constraints", n.0, n.1, n.2));
+        }
+        match st.kind {
+            StudyKind::Transient => {
+                let dt = st.dt.max(1e-9);
+                let nsteps = (st.t_end / dt).ceil().max(1.0) as usize;
+                let every = ((st.out_dt / dt).round() as usize).max(1);
+                res.time.push(0.0);
+                record(&mut b, &mut res.data);
+                res.frames.push(snapshot(&mut b, 0.0));
+                sample_bodies(&mut b, &mut hist, 0.0);
+                for k in 1..=nsteps {
+                    if cancel.load(Ordering::Relaxed) {
+                        res.log.push(format!("cancelled at t = {:.4} s", b.sim.time()));
+                        break;
+                    }
+                    b.sim.step(dt)?;
+                    if k % every == 0 || k == nsteps {
+                        let t = b.sim.time();
+                        res.time.push(t);
+                        record(&mut b, &mut res.data);
+                        res.frames.push(snapshot(&mut b, t));
+                        sample_bodies(&mut b, &mut hist, t);
+                        progress(chrono_frac * k as f32 / nsteps as f32);
+                    }
+                }
+            }
+            StudyKind::Static => {
+                res.time.push(0.0);
+                record(&mut b, &mut res.data);
+                res.frames.push(snapshot(&mut b, 0.0));
+                b.sim.do_static(st.static_nonlinear)?;
+                res.time.push(1.0);
+                record(&mut b, &mut res.data);
+                res.frames.push(snapshot(&mut b, 1.0));
+                res.log.push("static equilibrium reached (frame 0: initial, frame 1: equilibrium)".into());
+            }
+            StudyKind::Modal => {
+                if st.modal_preload {
+                    b.sim.do_static(st.static_nonlinear)?;
+                    res.log.push("static pre-load equilibrium computed before the modal analysis".into());
+                }
+                res.time.push(0.0);
+                record(&mut b, &mut res.data);
+                res.frames.push(snapshot(&mut b, 0.0));
+                progress(0.1);
+                let modes = b.sim.modal_solve(st.n_modes.max(1), st.damped_modal)?;
+                res.log.push(format!("Chrono::Modal: {} {} modes found", modes.len(), if st.damped_modal { "damped" } else { "undamped" }));
+                let amp = 0.08 * b.size;
+                let nph = 24;
+                for (i, (f, z)) in modes.iter().enumerate() {
+                    let mut frames = Vec::with_capacity(nph);
+                    for k in 0..nph {
+                        let ph = 2.0 * std::f64::consts::PI * k as f64 / nph as f64;
+                        b.sim.modal_show(i, amp, ph)?;
+                        frames.push(snapshot(&mut b, ph));
+                    }
+                    res.modes.push(Mode { freq: *f, damping: *z, frames });
+                    progress(chrono_frac * (0.1 + 0.9 * (i + 1) as f32 / modes.len().max(1) as f32));
+                }
+                b.sim.modal_restore();
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = r {
+        res.error = Some(e);
+    }
+    // vehicle performance metrics
+    if res.error.is_none() {
+        crate::vehicle::metrics(project, case, &mut res);
+    }
+    // additional analyses
+    if res.error.is_none() {
+        let n = b.analyses.len().max(1) as f32;
+        for (i, a) in b.analyses.clone().iter().enumerate() {
+            let name = project.comp(a.comp).map(|c| c.name.clone()).unwrap_or_default();
+            let h = a.body.and_then(|(id, _, _)| hist.get(&id)).filter(|_| st.kind == StudyKind::Transient);
+            let mut prog = |f: f32| progress(chrono_frac + (1.0 - chrono_frac) * (i as f32 + f) / n);
+            match crate::wbm_link::run(project, case, a.comp, a.body.map(|x| (x.1, x.2)), h, &mut prog) {
+                Ok((mut s, field)) => {
+                    res.log.push(format!("{name}: WBM analysis done ({} spectra{})", s.len(), if field.is_some() { ", pressure fields" } else { "" }));
+                    res.spectra.append(&mut s);
+                    res.fields.extend(field);
+                }
+                Err(e) => res.log.push(format!("{name}: WBM analysis failed: {e}")),
+            }
+        }
+    }
+    res.wall_time = t0.elapsed().as_secs_f64();
+    res
+}
+
+/// Runs all active cases in parallel threads, reporting through `tx`.
+pub fn run_all(project: Project, cancel: Arc<AtomicBool>, tx: std::sync::mpsc::Sender<RunMsg>) {
+    let cases: Vec<usize> = project.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| i).collect();
+    let project = Arc::new(project);
+    let handles: Vec<_> = cases
+        .into_iter()
+        .map(|ci| {
+            let p = project.clone();
+            let c = cancel.clone();
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    let tx2 = tx.clone();
+                    let mut prog = move |f: f32| {
+                        let _ = tx2.send(RunMsg::Progress { case: ci, frac: f });
+                    };
+                    let r = run_case(&p, ci, &c, &mut prog);
+                    let _ = tx.send(RunMsg::Done(Box::new(r)));
+                })
+                .expect("spawn")
+        })
+        .collect();
+    for h in handles {
+        let _ = h.join();
+    }
+    let _ = tx.send(RunMsg::Finished);
+}
+
+/// Builds the model at t = 0 without running it (3D preview while editing): visuals,
+/// initial snapshot, resolved joint locations and assembly messages.
+pub struct Preview {
+    pub visuals: Vec<Visual>,
+    pub snap: Snapshot,
+    pub resolved: Vec<(u32, String, [f64; 3])>,
+    pub error: Option<String>,
+    pub log: Vec<String>,
+    pub size: f64,
+}
+
+pub fn preview(project: &Project) -> Preview {
+    match assemble::assemble(project, 0) {
+        Ok(mut b) => {
+            let snap = snapshot(&mut b, 0.0);
+            Preview { visuals: b.visuals.clone(), snap, resolved: b.resolved.clone(), error: None, log: b.log.clone(), size: b.size }
+        }
+        Err(e) => Preview { visuals: vec![], snap: Snapshot::default(), resolved: vec![], error: Some(e), log: vec![], size: 1.0 },
+    }
+}
+
+/// A model file with (optionally) its simulation results.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SavedModel {
+    pub format: String,
+    pub project: Project,
+    #[serde(default)]
+    pub results: Vec<CaseResult>,
+}
+
+pub const RESULTS_FORMAT: &str = "omp-model-with-results-1";
+
+/// Saves `project`; with results the file is gzip-compressed JSON (`.ompr`), otherwise plain
+/// JSON of the model.
+pub fn save_file(path: &std::path::Path, project: &Project, results: Option<&[CaseResult]>) -> Result<(), String> {
+    use std::io::Write;
+    match results {
+        None => {
+            let s = serde_json::to_string_pretty(project).map_err(|e| e.to_string())?;
+            std::fs::write(path, s).map_err(|e| e.to_string())
+        }
+        Some(r) => {
+            let m = SavedModel { format: RESULTS_FORMAT.into(), project: project.clone(), results: r.to_vec() };
+            let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+            let mut gz = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::fast());
+            serde_json::to_writer(&mut gz, &m).map_err(|e| e.to_string())?;
+            gz.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Opens a model file: plain model JSON, or a model with results (gzip or plain JSON).
+pub fn load_file(path: &std::path::Path) -> Result<(Project, Vec<CaseResult>), String> {
+    use std::io::Read;
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
+        let mut out = vec![];
+        flate2::read::GzDecoder::new(&raw[..]).read_to_end(&mut out).map_err(|e| format!("corrupt compressed file: {e}"))?;
+        out
+    } else {
+        raw
+    };
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if v.get("project").is_some() && v.get("format").is_some() {
+        let m: SavedModel = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        Ok((m.project, m.results))
+    } else {
+        Ok((serde_json::from_value(v).map_err(|e| e.to_string())?, vec![]))
+    }
+}

@@ -199,7 +199,9 @@ EOF
 
 # ---- smoke test: the packaged CLI has to start with only the bundled libraries -------------------------------------
 echo "== smoke test"
-( cd "$PKG" && env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u OMP_CHRONO_DATA ./omp-cli$EXE list | head -5 )
+# capture the full output first: piping straight into `head` closes the pipe early and the CLI panics on EPIPE
+SMOKE_OUT=$( cd "$PKG" && env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u OMP_CHRONO_DATA ./omp-cli$EXE list )
+printf '%s\n' "$SMOKE_OUT" | head -5 || true
 
 # ---- archive ----------------------------------------------------------------------------------------------
 echo "== archive"

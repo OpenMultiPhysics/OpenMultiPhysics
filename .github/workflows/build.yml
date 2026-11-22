@@ -126,6 +126,14 @@ jobs:
         with:
           arch: x64
 
+      # The bash shell puts Git's /usr/bin first on PATH, and its GNU `link.exe` (a coreutils
+      # hard-link tool) shadows MSVC's linker, so rustc fails with "extra operand ...". Remove it.
+      - name: Remove Git's link.exe shadowing the MSVC linker (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          rm -f "/usr/bin/link.exe"
+          which -a link || true
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2

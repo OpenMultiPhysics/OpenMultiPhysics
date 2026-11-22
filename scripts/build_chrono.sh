@@ -32,6 +32,10 @@ fi
 OPT=()
 if [ -n "${MKLROOT:-}" ]; then
   OPT+=(-DCH_ENABLE_MODULE_PARDISO_MKL=ON)
+  # Chrono finds MKL through its CMake package config (MKLConfig.cmake)
+  for d in "$MKLROOT/lib/cmake/mkl" "$MKLROOT/lib/intel64/cmake/mkl"; do
+    [ -f "$d/MKLConfig.cmake" ] && { OPT+=(-DMKL_DIR="$d"); break; }
+  done
   echo "== MKLROOT=$MKLROOT: building Chrono::PardisoMKL"
 fi
 if [ -n "${MUMPS_DIR:-}" ]; then

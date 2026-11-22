@@ -51,7 +51,10 @@ jobs:
             libocct-foundation-dev libocct-modeling-data-dev libocct-modeling-algorithms-dev \
             libocct-data-exchange-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxi-dev libxrandr-dev libgl1-mesa-dev
-          # Intel oneMKL (Chrono::PardisoMKL sparse direct solver); optional, skipped if unavailable
+          OCC_CFG="$(dpkg -L libocct-foundation-dev | grep -i 'OpenCASCADEConfig.cmake$' | head -1 || true)"
+          [ -n "$OCC_CFG" ] || { echo "::error::OpenCASCADE CMake config not found"; exit 1; }
+          echo "OMP_OCC_DIR=$(dirname "$OCC_CFG")" >> "$GITHUB_ENV"
+          # Intel oneMKL (Chrono::PardisoMKL sparse direct solver); required for release builds
           if wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
                | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null \
              && echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
@@ -62,33 +65,59 @@ jobs:
             echo "CMAKE_PREFIX_PATH=$MKL" >> "$GITHUB_ENV"   # for the bridge build (find_package(Chrono) -> MKL)
             echo "OMP_EXTRA_LIB_DIRS=$MKL/lib:$MKL/lib/intel64:/opt/intel/oneapi/compiler/latest/lib" >> "$GITHUB_ENV"
           else
-            echo "::warning::oneMKL not available, Chrono::PardisoMKL is not built"
+            echo "::error::oneMKL could not be installed; Chrono::PardisoMKL is required"
+            exit 1
           fi
 
       - name: Dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja eigen opencascade
+        run: |
+          brew install cmake ninja eigen opencascade
+          echo "OMP_OCC_DIR=$(brew --prefix opencascade)/lib/cmake/opencascade" >> "$GITHUB_ENV"
 
       - name: Dependencies (Windows)
         if: runner.os == 'Windows'
         run: |
-          VCPKG_ROOT_UNIX="$(cygpath -u "$VCPKG_INSTALLATION_ROOT")"
           mkdir -p "$RUNNER_TEMP/vcpkg-cache"
           echo "VCPKG_DEFAULT_BINARY_CACHE=$(cygpath -w "$RUNNER_TEMP/vcpkg-cache")" >> "$GITHUB_ENV"
-          echo "CMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT\\scripts\\buildsystems\\vcpkg.cmake" >> "$GITHUB_ENV"
-          echo "OMP_EXTRA_LIB_DIRS=$VCPKG_ROOT_UNIX/installed/x64-windows/bin" >> "$GITHUB_ENV"
+          echo "CMAKE_TOOLCHAIN_FILE=$(cygpath -m "$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake")" >> "$GITHUB_ENV"
 
       - name: Cache vcpkg binaries (Windows)
         if: runner.os == 'Windows'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-${{ matrix.name }}-eigen3-opencascade-v1
+          key: vcpkg-${{ matrix.name }}-eigen3-v2
 
-      - name: Install Eigen and OpenCASCADE with vcpkg (Windows)
+      - name: Install Eigen with vcpkg (Windows)
         if: runner.os == 'Windows'
         run: |
-          "$VCPKG_INSTALLATION_ROOT/vcpkg" install eigen3 opencascade --triplet x64-windows
+          "$VCPKG_INSTALLATION_ROOT/vcpkg" install eigen3 --triplet x64-windows
+
+      # Intel oneMKL for Chrono::PardisoMKL (conda-forge package: headers, import libs, DLLs, CMake config)
+      - name: Install oneMKL (Windows)
+        if: runner.os == 'Windows'
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: mkl
+          create-args: mkl-devel
+          micromamba-root-path: ${{ runner.temp }}/micromamba
+          cache-environment: true
+          init-shell: none
+
+      - name: Configure oneMKL (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          MKL="$(cygpath -m "$RUNNER_TEMP/micromamba/envs/mkl/Library")"
+          [ -f "$MKL/lib/cmake/mkl/MKLConfig.cmake" ] || { echo "::error::MKLConfig.cmake not found under $MKL"; ls "$MKL/lib" | head -30; exit 1; }
+          echo "MKLROOT=$MKL" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$MKL" >> "$GITHUB_ENV"
+          echo "OMP_EXTRA_LIB_DIRS=$(cygpath -u "$MKL")/bin" >> "$GITHUB_ENV"
+
+      # Prebuilt OpenCASCADE from the official OCCT release (building it via vcpkg takes ~1 h)
+      - name: Fetch prebuilt OpenCASCADE (Windows)
+        if: runner.os == 'Windows'
+        run: scripts/fetch_occt_windows.sh "$RUNNER_TEMP/occt"
 
       - name: MSVC environment (Windows)
         if: runner.os == 'Windows'
@@ -102,52 +131,32 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
-      # ---- Project Chrono (fetch prebuilt release package or fallback to build) ----
+      # ---- Project Chrono: prebuilt release package only (no build from source) --------------------
       - name: Fetch prebuilt Chrono package
-        id: chrono-fetch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if scripts/fetch_chrono.sh; then
-            echo "downloaded=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "downloaded=false" >> "$GITHUB_OUTPUT"
+          scripts/fetch_chrono.sh || { echo "::error::no prebuilt Chrono package available (build the keonjoe/chrono release first)"; exit 1; }
+          # Linux / Windows packages must contain Chrono::PardisoMKL (macOS uses Apple Accelerate)
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            CFG="$(find build/chrono -name ChronoConfig.cmake 2>/dev/null | head -1)"
+            [ -n "$CFG" ] && grep -Eqi 'Chrono_PARDISOMKL_AVAILABLE[[:space:]]+(ON|TRUE|1)\b' "$CFG" \
+              || { echo "::error::prebuilt Chrono package was built without PardisoMKL"; exit 1; }
           fi
-
-      - name: Chrono cache key
-        if: steps.chrono-fetch.outputs.downloaded != 'true'
-        id: chrono
-        run: |
-          echo "sha=$(git rev-parse HEAD:chrono)" >> "$GITHUB_OUTPUT"
-          echo "script=${{ hashFiles('scripts/build_chrono.sh') }}" >> "$GITHUB_OUTPUT"
-          echo "mkl=${MKLROOT:+mkl}" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Chrono build
-        if: steps.chrono-fetch.outputs.downloaded != 'true'
-        id: chrono-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            build
-            !build/chrono/data
-          key: chrono-${{ matrix.name }}-${{ steps.chrono.outputs.sha }}-${{ steps.chrono.outputs.script }}-${{ steps.chrono.outputs.mkl }}
-
-      - name: Build Chrono (fallback)
-        if: steps.chrono-fetch.outputs.downloaded != 'true' && steps.chrono-cache.outputs.cache-hit != 'true'
-        run: scripts/build_chrono.sh
-
-      - name: Save Chrono build
-        if: steps.chrono-fetch.outputs.downloaded != 'true' && steps.chrono-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            build
-            !build/chrono/data
-          key: chrono-${{ matrix.name }}-${{ steps.chrono.outputs.sha }}-${{ steps.chrono.outputs.script }}-${{ steps.chrono.outputs.mkl }}
 
       # ---- OpenMultiPhysics --------------------------------------------------------------------------
       - name: Build omp (release)
         run: cargo build --release -p omp --bins --locked
+
+      - name: Verify CAD import and sparse direct solver are enabled
+        run: |
+          BRIDGE="$(dirname "$(ls -t target/release/build/omp-*/out/bridge/CMakeCache.txt | head -1)")"
+          has() { grep -rqs "$1" "$BRIDGE" --include=build.ninja --include=flags.make; }
+          has OMP_HAVE_OCC || { echo "::error::bridge built without OpenCASCADE: CAD import disabled"; exit 1; }
+          if [ "$RUNNER_OS" != "macOS" ]; then   # macOS uses Apple Accelerate instead of oneMKL
+            has OMP_HAVE_PARDISOMKL || { echo "::error::bridge built without Chrono::PardisoMKL"; exit 1; }
+          fi
+          echo "CAD import and sparse direct solver enabled"
 
       - name: Package
         run: scripts/package.sh

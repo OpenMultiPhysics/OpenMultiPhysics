@@ -31,12 +31,27 @@ fn main() {
             chrono_dir.display()
         );
     };
+    // Ensure include directories referenced by exported Chrono targets exist so CMake imported target validation never fails
+    for d in [
+        "include/chrono",
+        "include/chrono_modal",
+        "include/chrono_vehicle",
+        "include/chrono_models/vehicle",
+        "include/chrono_peridynamics",
+        "include/chrono_pardisomkl",
+    ] {
+        let _ = std::fs::create_dir_all(chrono_dir.join(d));
+    }
+
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("bridge");
     let mut conf = Command::new("cmake");
     conf.arg("-S").arg(manifest.join("bridge")).arg("-B").arg(&out);
     conf.arg(format!("-DChrono_DIR={}", cfg.display()));
     conf.arg(format!("-DCMAKE_PREFIX_PATH={}", chrono_dir.display()));
     conf.arg("-DCMAKE_BUILD_TYPE=Release");
+    if let Ok(tc) = env::var("CMAKE_TOOLCHAIN_FILE") {
+        conf.arg(format!("-DCMAKE_TOOLCHAIN_FILE={tc}"));
+    }
     // optional OpenCASCADE (CAD import): OMP_OCC_DIR=<occt>/lib/cmake/opencascade
     if let Ok(d) = env::var("OMP_OCC_DIR") {
         conf.arg(format!("-DOpenCASCADE_DIR={d}"));
@@ -44,6 +59,10 @@ fn main() {
     let spectra_cmake = chrono_dir.join("share/spectra/cmake");
     if spectra_cmake.exists() {
         conf.arg(format!("-Dspectra_DIR={}", spectra_cmake.display()));
+    }
+    let spectra_include = chrono_dir.join("include");
+    if spectra_include.join("Spectra").exists() {
+        conf.arg(format!("-Dspectra_INCLUDE_DIR={}", spectra_include.display()));
     }
     if Command::new("ninja").arg("--version").output().is_ok() && !out.join("CMakeCache.txt").exists() {
         conf.arg("-G").arg("Ninja");

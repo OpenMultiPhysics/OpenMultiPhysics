@@ -140,7 +140,8 @@ bundle_windows() {
     [ -n "$d" ] && [ -d "$d" ] && cp -u "$d"/*.dll "$LIBDIR/" 2>/dev/null || true
   done
   # MSVC and OpenMP runtimes (the DLLs are built with /MD)
-  local sys="${SYSTEMROOT:-C:\\Windows}/System32"
+  local sys="${SYSTEMROOT:-C:/Windows}/System32"
+  if command -v cygpath >/dev/null 2>&1; then sys="$(cygpath -u "$sys")"; fi
   for r in vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll concrt140.dll vcomp140.dll; do
     [ -f "$sys/$r" ] && cp -u "$sys/$r" "$LIBDIR/" || true
   done
@@ -197,7 +198,13 @@ echo "== smoke test"
 echo "== archive"
 cd "$ROOT/dist"
 if [ "$OS" = windows ]; then
-  if command -v 7z >/dev/null; then 7z a -tzip -mx=6 "$NAME.zip" "$NAME" >/dev/null; else powershell -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip' -Force"; fi
+  if command -v 7z >/dev/null 2>&1; then
+    7z a -tzip -mx=6 "$NAME.zip" "$NAME" >/dev/null
+  elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+    "/c/Program Files/7-Zip/7z.exe" a -tzip -mx=6 "$NAME.zip" "$NAME" >/dev/null
+  else
+    powershell -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip' -Force"
+  fi
   ARCHIVE="$NAME.zip"
 else
   tar -czf "$NAME.tar.gz" "$NAME"

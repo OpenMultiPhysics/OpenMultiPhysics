@@ -32,11 +32,8 @@ esac
 PLATFORM="${OS}-${ARCH}"
 PKG_NAME="chrono-${PLATFORM}.${EXT}"
 
-# Retrieve submodule commit SHA and branch
-CHRONO_SHA=""
-if [ -d "$ROOT/chrono" ]; then
-  CHRONO_SHA="$(git -C "$ROOT" rev-parse HEAD:chrono 2>/dev/null || true)"
-fi
+# Retrieve submodule commit SHA and branch from git metadata
+CHRONO_SHA="$(git -C "$ROOT" rev-parse HEAD:chrono 2>/dev/null || true)"
 
 CHRONO_BRANCH=""
 if [ -f "$ROOT/.gitmodules" ]; then
@@ -66,7 +63,7 @@ for tag in "${CANDIDATE_TAGS[@]}"; do
   ARCHIVE="$TMP_DIR/$PKG_NAME"
   rm -f "$ARCHIVE"
 
-  # 1. Try GitHub CLI if available
+  # 1. Try GitHub CLI (with current environment authentication)
   if command -v gh >/dev/null 2>&1; then
     if gh release download "$tag" --repo "$REPO" --pattern "$PKG_NAME" --dir "$TMP_DIR" >/dev/null 2>&1; then
       if [ -f "$ARCHIVE" ] && [ -s "$ARCHIVE" ]; then
@@ -75,16 +72,27 @@ for tag in "${CANDIDATE_TAGS[@]}"; do
         break
       fi
     fi
+    # If authenticated gh failed, retry unauthenticated gh (handles public cross-repo access)
+    if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+      if env -u GH_TOKEN -u GITHUB_TOKEN gh release download "$tag" --repo "$REPO" --pattern "$PKG_NAME" --dir "$TMP_DIR" >/dev/null 2>&1; then
+        if [ -f "$ARCHIVE" ] && [ -s "$ARCHIVE" ]; then
+          SUCCESS=1
+          FOUND_TAG="$tag"
+          break
+        fi
+      fi
+    fi
   fi
 
-  # 2. Try direct curl download
+  # 2. Try direct curl download (works for any public release without token auth issues)
   if command -v curl >/dev/null 2>&1; then
     URL="https://github.com/${REPO}/releases/download/${tag}/${PKG_NAME}"
-    HTTP_CODE="$(curl -sSL -w "%{http_code}" -o "$ARCHIVE" "$URL" 2>/dev/null || echo "000")"
-    if [ "$HTTP_CODE" = "200" ] && [ -f "$ARCHIVE" ] && [ -s "$ARCHIVE" ]; then
-      SUCCESS=1
-      FOUND_TAG="$tag"
-      break
+    if curl -fsSL "$URL" -o "$ARCHIVE" 2>/dev/null; then
+      if [ -f "$ARCHIVE" ] && [ -s "$ARCHIVE" ]; then
+        SUCCESS=1
+        FOUND_TAG="$tag"
+        break
+      fi
     fi
   fi
 done
@@ -94,28 +102,53 @@ if [ "$SUCCESS" -ne 1 ]; then
   exit 1
 fi
 
-echo "== Found package at tag: $FOUND_TAG ($(du -h "$TMP_DIR/$PKG_NAME" | cut -f1))"
+echo "== Found package at tag: $FOUND_TAG ($(du -h "$TMP_DIR/$PKG_NAME" 2>/dev/null | cut -f1 || ls -lh "$TMP_DIR/$PKG_NAME" | awk '{print $5}'))"
 echo "== Extracting into $DEST..."
+rm -rf "$DEST"
 mkdir -p "$DEST"
 
 if [ "$EXT" = "zip" ]; then
+  SRC_ZIP="$TMP_DIR/$PKG_NAME"
+  DEST_DIR="$DEST"
   if command -v 7z >/dev/null 2>&1; then
-    7z x -y "$TMP_DIR/$PKG_NAME" -o"$DEST" >/dev/null
+    7z x -y "$SRC_ZIP" -o"$DEST_DIR" >/dev/null
+  elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+    "/c/Program Files/7-Zip/7z.exe" x -y "$SRC_ZIP" -o"$DEST_DIR" >/dev/null
   elif command -v unzip >/dev/null 2>&1; then
-    unzip -q -o "$TMP_DIR/$PKG_NAME" -d "$DEST"
+    unzip -q -o "$SRC_ZIP" -d "$DEST_DIR"
   else
-    powershell -NoProfile -Command "Expand-Archive -Path '$TMP_DIR/$PKG_NAME' -DestinationPath '$DEST' -Force"
+    WIN_SRC="$SRC_ZIP"
+    WIN_DEST="$DEST_DIR"
+    if command -v cygpath >/dev/null 2>&1; then
+      WIN_SRC="$(cygpath -w "$SRC_ZIP")"
+      WIN_DEST="$(cygpath -w "$DEST_DIR")"
+    fi
+    powershell -NoProfile -Command "Expand-Archive -Path '$WIN_SRC' -DestinationPath '$WIN_DEST' -Force"
   fi
 else
   tar -xzf "$TMP_DIR/$PKG_NAME" -C "$DEST"
 fi
 
+# Ensure critical include directories exist so CMake imported target validation succeeds
+for d in chrono chrono_modal chrono_vehicle chrono_models/vehicle chrono_peridynamics chrono_pardisomkl; do
+  mkdir -p "$DEST/include/$d"
+done
+
 # Ensure both data and share/chrono/data paths exist for CMake and runtime compatibility
-if [ -d "$DEST/share/chrono/data" ] && [ ! -d "$DEST/data" ]; then
-  ln -s share/chrono/data "$DEST/data" 2>/dev/null || cp -R "$DEST/share/chrono/data" "$DEST/data"
-elif [ -d "$DEST/data" ] && [ ! -d "$DEST/share/chrono/data" ]; then
-  mkdir -p "$DEST/share/chrono"
-  ln -s ../../data "$DEST/share/chrono/data" 2>/dev/null || cp -R "$DEST/data" "$DEST/share/chrono/data"
+if [ "$OS" = "windows" ]; then
+  if [ -d "$DEST/share/chrono/data" ] && [ ! -d "$DEST/data" ]; then
+    cp -R "$DEST/share/chrono/data" "$DEST/data"
+  elif [ -d "$DEST/data" ] && [ ! -d "$DEST/share/chrono/data" ]; then
+    mkdir -p "$DEST/share/chrono"
+    cp -R "$DEST/data" "$DEST/share/chrono/data"
+  fi
+else
+  if [ -d "$DEST/share/chrono/data" ] && [ ! -d "$DEST/data" ]; then
+    ln -s share/chrono/data "$DEST/data" 2>/dev/null || cp -R "$DEST/share/chrono/data" "$DEST/data"
+  elif [ -d "$DEST/data" ] && [ ! -d "$DEST/share/chrono/data" ]; then
+    mkdir -p "$DEST/share/chrono"
+    ln -s ../../data "$DEST/share/chrono/data" 2>/dev/null || cp -R "$DEST/data" "$DEST/share/chrono/data"
+  fi
 fi
 
 # Verification: ChronoConfig.cmake must exist in one of the expected CMake paths

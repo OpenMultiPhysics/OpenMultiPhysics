@@ -432,6 +432,11 @@ int omp_is_multicore(OmpSys* s) {
     return s->multicore ? 1 : 0;
 }
 
+void omp_set_cancel(OmpSys* s, const unsigned char* flag) {
+    static_assert(sizeof(std::atomic<unsigned char>) == 1 && std::atomic<unsigned char>::is_always_lock_free, "atomic byte");
+    s->cancel = reinterpret_cast<const std::atomic<unsigned char>*>(flag);
+}
+
 void omp_destroy(OmpSys* s) {
     delete s;
 }
@@ -3125,6 +3130,8 @@ int omp_freq_response(OmpSys* s, const double* freqs, int nf, double eta) {
                 Eigen::SparseLU<SpC, Eigen::COLAMDOrdering<int>> lu;
                 bool analyzed = false;
                 for (int k = th; k < nf; k += nthreads) {
+                    if (s->Cancelled())
+                        return;
                     SpC A = kkt(omega[k]);
                     if (!analyzed) {
                         lu.analyzePattern(A);
@@ -3145,6 +3152,8 @@ int omp_freq_response(OmpSys* s, const double* freqs, int nf, double eta) {
     }
     for (auto& t : pool)
         t.join();
+    if (s->Cancelled())
+        throw std::runtime_error("stopped by user");
     for (auto& e : errors)
         if (!e.empty())
             throw std::runtime_error(e);

@@ -15,6 +15,7 @@ use crate::library::{Cat, CompDef, Dim, Domain, ParamKind, Side, choice, file, n
 use crate::model::{Project, Value};
 use num_complex::Complex64 as C64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wbm::model::{Bc, Defaults, Dim as WDim, Exterior, Fluid, Model};
 
 pub fn is_wbm(kind: &str) -> bool {
@@ -682,7 +683,7 @@ struct SweepOut {
 /// in parallel (in chunks of the thread count, reporting progress after each chunk); `prep_at`
 /// gives the prepared model of frequency i (the same mesh and solver cache with, for vibrating
 /// surfaces, that frequency's patch velocities).
-fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGeo>, picks: &[usize], prep_at: &(dyn Fn(usize) -> Arc<wbm::model::Prepared> + Sync), progress: &mut dyn FnMut(f32)) -> Result<SweepOut, String> {
+fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGeo>, picks: &[usize], prep_at: &(dyn Fn(usize) -> Arc<wbm::model::Prepared> + Sync), cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<SweepOut, String> {
     use rayon::prelude::*;
     let one = |i: usize| -> Result<(Vec<f64>, f64, Option<Vec<[f32; 2]>>), String> {
         let sol = wbm::solver::solve(prep_at(i), &wbm::solver::Settings::new(fs[i], n_trunc))?;
@@ -706,6 +707,10 @@ fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGe
     let mut out = SweepOut { spl: vec![vec![]; mics.len()], power: vec![], fields: vec![] };
     let mut err = None;
     for c0 in (0..fs.len()).step_by(chunk) {
+        if cancel.load(Ordering::Relaxed) {
+            err = Some(crate::run::STOPPED.to_string());
+            break;
+        }
         let res: Vec<_> = (c0..(c0 + chunk).min(fs.len())).into_par_iter().map(|i| (i, one(i))).collect();
         for (i, r) in res {
             match r {
@@ -733,11 +738,11 @@ fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGe
     }
 }
 
-fn sweep(model: &Model, fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], comp: &str, nfield: usize, res: usize, field: &mut Option<FieldResult>, progress: &mut dyn FnMut(f32)) -> Result<Vec<Spectrum>, String> {
+fn sweep(model: &Model, fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], comp: &str, nfield: usize, res: usize, field: &mut Option<FieldResult>, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<Vec<Spectrum>, String> {
     let prep = Arc::new(model.prepare()?);
     let picks = field_picks(fs.len(), nfield);
     let geo = (!picks.is_empty()).then(|| field_geometry(&prep, res));
-    let r = solve_freqs(fs, n_trunc, mics, geo.as_ref(), &picks, &|_| prep.clone(), progress)?;
+    let r = solve_freqs(fs, n_trunc, mics, geo.as_ref(), &picks, &|_| prep.clone(), cancel, progress)?;
     if let Some(g) = &geo {
         let mut fr = FieldResult { comp: comp.into(), name: "acoustic pressure".into(), unit: "Pa".into(), verts: g.verts.iter().map(|v| f3(*v)).collect(), tris: g.tris.clone(), kinds: g.kinds.clone(), lines: g.lines.clone(), points: g.points.clone(), ..Default::default() };
         for (f, v) in r.fields {
@@ -997,7 +1002,7 @@ fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
 
 /// Runs the Acoustics (WBM) analysis `comp_id`. `rad` is what its 'body' port is connected to,
 /// with the vibration computed by the study.
-pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, progress: &mut dyn FnMut(f32)) -> Result<(Vec<Spectrum>, Option<FieldResult>), String> {
+pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(Vec<Spectrum>, Option<FieldResult>), String> {
     let c = project.comp(comp_id).ok_or("component not found")?;
     let p = crate::assemble::P { comp: c, project, case };
     let nfield = p.num("field_freqs").unwrap_or(6.0).max(0.0) as usize;
@@ -1013,7 +1018,7 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, progress
             if !m.is_empty() {
                 mic = m;
             }
-            let s = sweep(&model, &fs, n_trunc, &mic, &c.name, nfield, res, &mut field, progress)?;
+            let s = sweep(&model, &fs, n_trunc, &mic, &c.name, nfield, res, &mut field, cancel, progress)?;
             Ok((s, field))
         }
         "WBM example model" | "WBM model file (JSON)" => {
@@ -1029,7 +1034,7 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, progress
             if !model.probes.is_empty() && p.comp.params.get("mics").is_none() {
                 mic = model.probes.clone();
             }
-            let s = sweep(&model, &fs, n_trunc, &mic, &c.name, nfield, res, &mut field, progress)?;
+            let s = sweep(&model, &fs, n_trunc, &mic, &c.name, nfield, res, &mut field, cancel, progress)?;
             Ok((s, field))
         }
         _ => {
@@ -1175,7 +1180,7 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, progress
             let prep0 = model.prepare()?;
             let picks = field_picks(fs.len(), nfield);
             let geo = (!picks.is_empty()).then(|| field_geometry(&prep0, res));
-            let r = solve_freqs(&fs, n_trunc, &mic, geo.as_ref(), &picks, &|fi| Arc::new(prep0.with_patches(&patches_at(fi))), progress)?;
+            let r = solve_freqs(&fs, n_trunc, &mic, geo.as_ref(), &picks, &|fi| Arc::new(prep0.with_patches(&patches_at(fi))), cancel, progress)?;
             if let Some(g) = &geo {
                 let mut fr = FieldResult { comp: c.name.clone(), name: "radiated pressure".into(), unit: "Pa".into(), verts: g.verts.iter().map(|v| f3(*v)).collect(), tris: g.tris.clone(), kinds: g.kinds.clone(), lines: g.lines.clone(), points: g.points.clone(), ..Default::default() };
                 for (f, v) in r.fields {

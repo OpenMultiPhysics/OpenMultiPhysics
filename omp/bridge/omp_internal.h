@@ -4,6 +4,7 @@
 
 #include "omp_chrono.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <set>
@@ -146,6 +147,9 @@ struct OmpSys {
     std::vector<double> resp_omega;
     chrono::ChState x0;
     bool have_x0 = false;
+    // cancel flag of the run (omp_set_cancel; the caller's AtomicBool), polled by long solves
+    const std::atomic<unsigned char>* cancel = nullptr;
+    bool Cancelled() const { return cancel && cancel->load(std::memory_order_relaxed) != 0; }
 
     OmpSys(bool nsc, bool multicore);
     // contact material of the system's contact method (friction, restitution, SMC Young's modulus)

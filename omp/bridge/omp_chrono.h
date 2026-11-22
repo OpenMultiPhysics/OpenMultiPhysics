@@ -33,6 +33,9 @@ OmpSys* omp_create(int nsc);
 // load vector F comes from the load functions, which must be sin(2πt + φ)·A during this call.
 // Responses are kept for omp_freq_show / omp_freq_maxabs. Returns the number of DOF.
 int omp_freq_response(OmpSys* s, const double* freqs, int nf, double eta);
+// Cancel flag (one byte, nonzero = stop; null clears it) polled by long solves such as
+// omp_freq_response, which then fail with "stopped by user". It must outlive its use.
+void omp_set_cancel(OmpSys* s, const unsigned char* flag);
 // state x0 + scale·Re(X_k e^{iφ}), velocity scale·Re(iω X_k e^{iφ})
 int omp_freq_show(OmpSys* s, int k, double phase, double scale);
 double omp_freq_maxabs(OmpSys* s, int k);

@@ -716,7 +716,9 @@ impl OmpApp {
                 self.start_run();
             }
             if running {
-                if ui.button("■ Stop").clicked() {
+                if self.cancel.load(Ordering::Relaxed) {
+                    ui.add_enabled(false, egui::Button::new("■ Stopping…")).on_disabled_hover_text("waiting for the running solver step / factorization to return");
+                } else if ui.button("■ Stop").clicked() {
                     self.cancel.store(true, Ordering::Relaxed);
                 }
                 let frac = self.progress.iter().map(|p| p.1).sum::<f32>() / self.progress.len().max(1) as f32;
@@ -1342,7 +1344,59 @@ impl OmpApp {
     }
 }
 
+/// Waits up to `timeout` for a background worker to finish; false when it is still running.
+fn wait_worker<T>(rx: &Receiver<T>, done: impl Fn(&T) -> bool, timeout: Duration) -> bool {
+    use std::sync::mpsc::RecvTimeoutError;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(m) if done(&m) => return true,
+            Ok(_) => {}
+            Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) => return false,
+        }
+    }
+}
+
+impl OmpApp {
+    /// Quitting while a run, preview or thumbnail build is still on a worker thread: those
+    /// threads run Chrono / OpenMP code, and the process' static teardown (`exit` →
+    /// libomp shutdown, C++ destructors) under them crashes. Stop the run and give the workers
+    /// a moment; if one is still busy, leave without the teardown. (Called from `on_exit`: on
+    /// macOS, ⌘Q ends in AppKit's `exit()` without the app ever being dropped.)
+    fn shutdown_workers(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let mut idle = true;
+        if let Some(rx) = self.rx.take() {
+            idle &= wait_worker(&rx, |m| matches!(m, RunMsg::Finished), Duration::from_secs(3));
+        }
+        if let Some(rx) = self.preview_rx.take() {
+            idle &= wait_worker(&rx, |_| true, Duration::from_secs(3));
+        }
+        if let Some(rx) = self.examples.thumb_rx.take() {
+            // the thumbnail thread walks every example; only ask whether it has finished
+            idle &= loop {
+                match rx.try_recv() {
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break false,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
+                }
+            };
+        }
+        if !idle {
+            unsafe extern "C" {
+                fn _exit(code: i32) -> !;
+            }
+            unsafe { _exit(0) }
+        }
+    }
+}
+
 impl eframe::App for OmpApp {
+    fn on_exit(&mut self) {
+        self.shutdown_workers();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.autorun {
             self.autorun = false;

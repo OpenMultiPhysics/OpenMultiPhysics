@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn omp_create_ex(nsc: c_int, multicore: c_int, threads: c_int) -> *mut OmpSys;
     fn omp_multicore_available() -> c_int;
     fn omp_freq_response(s: *mut OmpSys, freqs: *const f64, nf: c_int, eta: f64) -> c_int;
+    fn omp_set_cancel(s: *mut OmpSys, flag: *const u8);
     fn omp_freq_show(s: *mut OmpSys, k: c_int, phase: f64, scale: f64) -> c_int;
     fn omp_freq_maxabs(s: *mut OmpSys, k: c_int) -> f64;
     fn omp_is_multicore(s: *mut OmpSys) -> c_int;
@@ -287,6 +288,13 @@ impl Sim {
         let d = cs(&data_dir());
         unsafe { omp_set_data_path(d.as_ptr()) };
         Ok(Sim { p })
+    }
+
+    /// Cancel flag polled by long solves (frequency response), which then fail with
+    /// [`crate::run::STOPPED`]. The flag must outlive this system or be cleared with `None`.
+    pub fn set_cancel(&mut self, flag: Option<&std::sync::atomic::AtomicBool>) {
+        let p = flag.map(|f| f.as_ptr() as *const u8).unwrap_or(std::ptr::null());
+        unsafe { omp_set_cancel(self.p, p) }
     }
 
     /// Steady-state frequency response at `freqs` (Hz) with structural loss factor `eta`;

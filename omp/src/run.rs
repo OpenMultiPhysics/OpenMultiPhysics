@@ -234,7 +234,11 @@ pub fn scalar_field_name(project: &Project) -> String {
     }
 }
 
-/// Runs one case. `progress` receives fractions in [0, 1].
+/// Error / log text of a run stopped with the cancel flag.
+pub const STOPPED: &str = "stopped by user";
+
+/// Runs one case. `progress` receives fractions in [0, 1]. Setting `cancel` stops it: a
+/// transient study keeps the steps computed so far, other studies end with [`STOPPED`].
 pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> CaseResult {
     let t0 = Instant::now();
     let st = &project.study;
@@ -285,6 +289,9 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
     b.sim.set_solver(st.linear_solver().code());
     b.sim.set_integrator(st.integrator.code(), st.max_iters, st.tol);
     b.sim.set_contact(st.stiff_contact, st.contact_model.code());
+    // `cancel` outlives `b` (dropped at the end of this function)
+    b.sim.set_cancel(Some(cancel));
+    let stop = || if cancel.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(()) };
     // bodies whose motion feeds additional analyses
     let tracked: Vec<i32> = b.analyses.iter().filter_map(|a| a.body.map(|x| x.0)).collect();
     let mut hist: HashMap<i32, BodyHistory> = HashMap::new();
@@ -352,6 +359,7 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
     let chrono_frac = if has_analysis { 0.6 } else { 1.0 };
     let r: Result<(), String> = (|| {
         b.sim.initialize()?;
+        stop()?;
         if let Ok(n) = b.sim.num_coords() {
             res.n_coords = n;
             res.log.push(format!("Chrono system: {} position coords, {} velocity coords, {} constraints", n.0, n.1, n.2));
@@ -387,6 +395,7 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
                 b.sim.do_static(st.static_nonlinear)?;
+                stop()?;
                 res.time.push(1.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 1.0));
@@ -396,16 +405,19 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                 if st.modal_preload {
                     b.sim.do_static(st.static_nonlinear)?;
                     res.log.push("static pre-load equilibrium computed before the modal analysis".into());
+                    stop()?;
                 }
                 res.time.push(0.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
                 progress(0.1);
                 let modes = b.sim.modal_solve(st.n_modes.max(1), st.damped_modal)?;
+                stop()?;
                 res.log.push(format!("Chrono::Modal: {} {} modes found", modes.len(), if st.damped_modal { "damped" } else { "undamped" }));
                 let amp = 0.08 * b.size;
                 let nph = 24;
                 for (i, (f, z)) in modes.iter().enumerate() {
+                    stop()?;
                     let mut frames = Vec::with_capacity(nph);
                     for k in 0..nph {
                         let ph = 2.0 * std::f64::consts::PI * k as f64 / nph as f64;
@@ -421,6 +433,7 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                 if st.modal_preload {
                     b.sim.do_static(st.static_nonlinear)?;
                     res.log.push("static pre-load equilibrium computed before the frequency response".into());
+                    stop()?;
                 }
                 let freqs = crate::model::sweep_freqs(st.f_min, st.f_max, st.n_freq, st.freq_log);
                 // radiating surfaces vibrate about the (pre-loaded) equilibrium
@@ -457,6 +470,7 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                 }
                 let mut body_vel: HashMap<i32, Vec<[num_complex::Complex64; 6]>> = tracked.iter().map(|id| (*id, vec![[num_complex::Complex64::new(0.0, 0.0); 6]; freqs.len()])).collect();
                 for k in 0..freqs.len() {
+                    stop()?;
                     let mx = b.sim.freq_maxabs(k);
                     peak[k] = mx;
                     if mx > 0.0 {
@@ -529,6 +543,7 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
                 picks.sort();
                 let nph = 24;
                 for k in picks {
+                    stop()?;
                     let amp = 0.08 * b.size / peak[k];
                     let mut frames = Vec::with_capacity(nph);
                     for j in 0..nph {
@@ -560,6 +575,10 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
         let n = b.analyses.len().max(1) as f32;
         for (i, a) in b.analyses.clone().iter().enumerate() {
             let name = project.comp(a.comp).map(|c| c.name.clone()).unwrap_or_default();
+            if cancel.load(Ordering::Relaxed) {
+                res.log.push(format!("{name}: WBM analysis skipped ({STOPPED})"));
+                continue;
+            }
             let mut prog = |f: f32| progress(chrono_frac + (1.0 - chrono_frac) * (i as f32 + f) / n);
             let surface;
             let rad = if let Some(ft) = a.fe.and_then(|fe| flex.get(&fe)) {
@@ -584,12 +603,13 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
             } else {
                 crate::wbm_link::Radiator::None
             };
-            match crate::wbm_link::run(project, case, a.comp, rad, &mut prog) {
+            match crate::wbm_link::run(project, case, a.comp, rad, cancel, &mut prog) {
                 Ok((mut s, field)) => {
                     res.log.push(format!("{name}: WBM analysis done ({} spectra{})", s.len(), if field.is_some() { ", pressure fields" } else { "" }));
                     res.spectra.append(&mut s);
                     res.fields.extend(field);
                 }
+                Err(e) if e == STOPPED => res.log.push(format!("{name}: WBM analysis {STOPPED}")),
                 Err(e) => res.log.push(format!("{name}: WBM analysis failed: {e}")),
             }
         }

@@ -43,6 +43,13 @@ jobs:
           submodules: true   # chrono (keonjoe/chrono, develop)
 
       # ---- system dependencies ----------------------------------------------------------------
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # oneMKL + OpenCASCADE + Chrono + the Rust target dir fill the ~14 GB the runner has free
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Dependencies (Linux)
         if: runner.os == 'Linux'
         run: |

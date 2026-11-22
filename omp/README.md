@@ -7,7 +7,9 @@ in `../chrono`) and steady-state acoustics by the wave based method (the WBM cra
 
 You place 0D, 1D, 2D and 3D components on a 2D **model map**, wire their ports together, set
 their attributes, and run a transient, static, modal or steady-state frequency-domain study.
-Results open in a separate **results view** with plots (time or FFT), frequency-response and
+Electrical circuits, power converters, motor drives and lumped thermal networks are components
+of the same map and are co-simulated with the mechanics. A built-in AI assistant and an MCP
+server (`omp-mcp`) can build and run models for you. Results open in a separate **results view** with plots (time or FFT), frequency-response and
 acoustic spectra, 3D animation, mode shapes and operating deflection shapes, and summary tables.
 
 ```
@@ -27,6 +29,9 @@ bridge/omp_chrono.cpp, omp_vehicle.cpp  ──►  ChSystemSMC / NSC, ChSystemMu
       │
       ▼
 run.rs: study + additional analyses (wbm/link.rs → WBM hybrid FE–wave based solver)
+      ▲
+circuit/ (MNA circuit engine, drives, semiconductors) · thermal_net.rs (heat network)
+mcp/ (tool layer for the assistant and omp-mcp)
 ```
 
 ## Building
@@ -37,6 +42,10 @@ cargo run --release -p omp       # GUI
 cargo run --release -p omp --bin omp-cli -- list
 cargo run --release -p omp --bin omp-cli -- run slider_crank     # run an example headless (number or id)
 cargo run --release -p omp --bin omp-cli -- check model.json     # model check only
+cargo run --release -p omp --bin omp-cli -- run slider_crank --save out.ompr   # run and save model + results
+cargo run --release -p omp --bin omp-cli -- show out.ompr        # summarize a saved model with results
+cargo run --release -p omp --bin omp-cli -- export slider_crank model.json     # write an example as a model file
+cargo run --release -p omp --bin omp-mcp                         # MCP server on stdio (see "AI assistant and MCP")
 cargo test --release -p omp      # end-to-end checks against closed-form solutions, mesher checks
 ```
 
@@ -71,10 +80,11 @@ bridge builds normally and the model check explains that CAD files need OpenCASC
 ## Portable packages (CI)
 
 `.github/workflows/build.yml` builds Chrono, the bridge and both executables for Linux (x86_64),
-Windows (x86_64) and macOS (arm64, x86_64) on every push and uploads one archive per platform
+Windows (x86_64) and macOS (arm64) on every push and uploads one archive per platform
 as a workflow artifact; pushing a tag `v*` also publishes them as a GitHub Release. Each archive is
 self-contained: `omp` / `omp-cli` / `omp-mcp`, `lib/` (Chrono, the bridge, OpenCASCADE and the other shared
-libraries; next to the executables on Windows) and `data/` (Chrono vehicle data). `scripts/package.sh`
+libraries; next to the executables on Windows) and `data/` (Chrono vehicle data), plus these READMEs and the WBM models; the packaged CLI is smoke-tested
+with only the bundled libraries. `scripts/package.sh`
 assembles the package locally after `scripts/build_chrono.sh` and `cargo build --release -p omp --bins`.
 The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it).
 
@@ -85,20 +95,22 @@ The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it)
 | **3D views** | Models, previews, thumbnails and results are rendered by a z-buffered software rasterizer (exact occlusion, smooth shading), with labels, arrows and legends drawn on top. Floors and vehicle terrains are drawn (SCM soil with its ruts, sampled every frame around the vehicle); the "ground" checkbox hides them. |
 | **Model Map** | Component library (left; dimension → category tree, plus a separate **Vehicle** group), canvas and attribute editor (right). **Drag a library item onto the map** (or click it, then click the map). **Connecting:** drag from a port (generous pick radius) or from the border of a box and release anywhere on another box — the line attaches where you drew it, on any side of either box; drop on a port to choose that port. In **🔗 Edit connections** mode, click a component and then another one (or drag between them): the line attaches to the facing sides of the two boxes (shortest line, kept facing when the boxes move). The ports are chosen automatically when the pair is clear (e.g. the next free end of a joint), otherwise a popup asks for them. Click a line to edit it in the attribute panel: the port on each component (only compatible ports are offered), the sides it attaches to, bend points. **Tidy lines** attaches every line to facing sides. Drag a port onto a side of its own box to move it; drag a box's bottom-right corner to resize it; right-click → Set image… to show your own PNG / JPEG in the box. Drag a line to add a bend point, double-click a bend point to remove it. Right-click for duplicate / delete / straighten / reset ports / notes. **⌘/Ctrl+Z** undo, **⌘/Ctrl+Shift+Z** or **⌘/Ctrl+Y** redo. The **🧊 3D preview** button opens the assembled model in 3D. |
 | **Model check** | Validation rules run while you edit: issues are badges on the map and listed in the bottom panel; a connection that would create an error is refused with the reason. Runs are blocked while errors remain. |
-| **Example Library** | 141 examples with 3D thumbnails (model-map sketches for 0D models): ports of Project Chrono demos, the *Nami scooter* application (port of `keonjoe/Nami-Simulator`: scooter over a bump, load and stress of the steering column; case parameters `rider_kg`, `speed_kph`, `bump_type`, `bump_h`, `bump_len`) and the 34 original WBM acoustics examples, searchable and grouped by topic. |
+| **Example Library** | 147 examples with 3D thumbnails (model-map sketches for 0D models): ports of Project Chrono demos, the *Nami scooter* application (port of `keonjoe/Nami-Simulator`: scooter over a bump, load and stress of the steering column; case parameters `rider_kg`, `speed_kph`, `bump_type`, `bump_h`, `bump_len`), 23 *Electrical circuits* / *Electrical drives* examples, 2 *Heat transfer* examples and 36 *Acoustics (WBM)* examples, searchable and grouped by topic. |
+| **AI Assistant** | The **🤖 Assistant** toolbar button opens a chat window with a language model of your choice that edits, runs and explains the open model; its **Setup (MCP)** tab shows how to connect external MCP clients. See [AI assistant and MCP](#ai-assistant-and-mcp). |
 | **Help** | Every attribute and Run Setup field has an ⓘ info icon (meaning, formula, Chrono class / method). **📖 Component documentation** in the attribute editor opens the reference page of the component; Help → Documentation opens the manual with the full component reference. |
 | **Case Setup** | Parametric cases. Click `[ ]` next to any numeric attribute to turn it into a case parameter `[name]`; each column is a case. Active cases run in parallel. A parameter field also accepts an expression of the parameters (`-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)`: `+ - * / ^`, `pi`, `sqrt abs sin cos tan atan atan2 exp ln min max pow eq lt gt if`), and a vector attribute three of them separated by `;`. |
-| **Run Setup** | Three sections. **Study settings**: study type (transient / static / modal / steady state (frequency domain)) with its time range and step, number of modes, damped modes, frequency sweep (range, number of points, linear or logarithmic, structural loss factor), static pre-load. **Integrator & solver settings**: Chrono integrator (Euler implicit linearized, Euler implicit, HHT, Newmark), solver (SparseQR, SparseLU, Pardiso MKL / Apple Accelerate, MUMPS, ADMM, Barzilai-Borwein, APGD, PSOR), Chrono::Multicore (Auto / On / Off, with the system the model will run on) and OpenMP threads. **Global physics settings**: gravity, contact method and SMC contact model, collision envelope and margin. |
+| **Run Setup** | Three sections. **Study settings**: study type (transient / static / modal / steady state (frequency domain)) with its time range and step, number of modes, damped modes, frequency sweep (range, number of points, linear or logarithmic, structural loss factor), static pre-load. Numbers can be typed in scientific notation (`1e-6`, `2.5×10^3`); the time step and output interval must be at least 1e-8 s. **Integrator & solver settings**: Chrono integrator (Euler implicit linearized, Euler implicit, HHT, Newmark), solver (SparseQR, SparseLU, Pardiso MKL / Apple Accelerate, MUMPS, ADMM, Barzilai-Borwein, APGD, PSOR), Chrono::Multicore (Auto / On / Off, with the system the model will run on) and OpenMP threads. **Global physics settings**: gravity, contact method and SMC contact model, collision envelope and margin. |
 | **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in a dropdown that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); summary with metrics; log; CSV export. |
 | **Files** | Models are JSON (`.omp.json`); **File → Save with results** writes the model and its results to one compressed `.ompr` file, which File → Open restores (model and results). Unsaved changes are confirmed before New / Open / example / quit. |
 
 ### Library organisation
 
 Each dimension (0D, 1D, 2D, 3D) is split into **Rigid bodies**, **Flexible bodies**,
-**Connections**, **Boundary conditions**, **Additional analysis** and **Vehicle systems**.
+**Connections**, **Boundary conditions**, **Additional analysis**, **Vehicle systems**,
+**Electrical circuits, power electronics, drives** and **Heat transfer (lumped thermal network)**.
 Components that apply to several dimensions (supports, loads, joints) are listed in each.
-The **physics filter** above the tree (All · Acoustics · Electric · Mechanics · Thermal, several
-can be combined) narrows the tree to the components of those physics types; FE Solid Parts count
+The **physics filter** above the tree (All · Acoustics · Electric · Mechanics · Thermal, in
+alphabetical order; several can be combined) narrows the tree to the components of those physics types; FE Solid Parts count
 for mechanics, thermal and electric (their physics attribute), electro-mechanical machines for
 electric and mechanics.
 
@@ -521,4 +533,10 @@ Finite element part geometry and meshing are edited in the app's FE part editor,
 | RLC filter AC sweep, impedance probe | amplitude, phase, resonance, \|Z\| | analytic transfer function (≤ 1e-6) |
 | Buck / boost converters, inverter with R-L load, rectifier | V_out, ripple, fundamental current, drops | D·V_in, ΔI_L = (V_in − V_out)·D/(L f), m·V_dc/2 / \|Z\| (a few %) |
 | DC motor, PMSM FOC, induction V/Hz (+ Chrono shafts) | steady speed, hold torque, slip | k·V/R, m·g·L/2 / gear, synchronous speed minus slip |
+| Lumped heat network: source → C → R → fixed T | T(τ), steady state, heat flows; static study | T_a + P·R·(1 − e^(−t/RC)), T_a + P·R (≤ 1 %) |
+| Convection + radiation to open ends; two masses coupled by G | energy balance; common temperature | P = hA(T − T_f) + εσA(T⁴ − T_env⁴) (1e-6), mass-weighted mean |
+| Circuit losses into a heat port | resistor temperature, heat flow | 10 V on 10 Ω through 1 K/W → 310 K, 10 W |
+| Resistor self-heating (with and without R(T)) | T(t), steady state | C·dT/dt = P − (T − T_amb)/R_th (≤ 0.05 K); ΔT·(1 + α·ΔT) = V²·R_th/R₀ |
+| Resistor heating an FE plate (lumped ↔ FE coupling) | pad heat flow, plate and face temperatures | pad carries the resistor losses (≤ 5 %), resistor > pad > top face |
+| Scientific-notation input, time-step limits | parsed values, rejected inputs | `1e-6`, `2.5×10^3`; step ≥ 1e-8 s, never negative |
 | Meshing a plate with a hole too coarsely | surface nodes on the surface | jagged boundary removed / reported |

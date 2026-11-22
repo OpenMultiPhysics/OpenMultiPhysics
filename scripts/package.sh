@@ -82,8 +82,19 @@ bundle_linux() {
     done
   done
   # oneMKL loads its kernels (libmkl_avx2.so, libmkl_def.so ...) with dlopen
+  # (skip the GPU/SYCL, ILP64, cluster (scalapack/blacs/cdft), TBB/Intel-OpenMP threading and static pieces: Chrono uses
+  #  the LP64 + GNU-OpenMP path, and these add several GB that blow the runner's disk and the archive size)
   for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
-    [ -n "$d" ] && ls "$d"/libmkl_*.so* >/dev/null 2>&1 && cp -L "$d"/libmkl_*.so* "$LIBDIR/" && echo "   + oneMKL kernels from $d"
+    [ -n "$d" ] || continue
+    n=0
+    for f in "$d"/libmkl_*.so*; do
+      [ -e "$f" ] || continue
+      case "$(basename "$f")" in
+        *sycl*|*ilp64*|*scalapack*|*blacs*|*cdft*|*tbb_thread*|*intel_thread*|*sequential*|*.a) continue ;;
+      esac
+      cp -L "$f" "$LIBDIR/" && n=$((n+1))
+    done
+    [ "$n" -gt 0 ] && echo "   + oneMKL kernels from $d ($n files)"
   done
   for f in "$LIBDIR"/*.so*; do
     [ -L "$f" ] && continue
@@ -204,6 +215,7 @@ SMOKE_OUT=$( cd "$PKG" && env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u OMP_CHR
 printf '%s\n' "$SMOKE_OUT" | head -5 || true
 
 # ---- archive ----------------------------------------------------------------------------------------------
+echo "== package size: $(du -sh "$PKG" | cut -f1)"
 echo "== archive"
 cd "$ROOT/dist"
 if [ "$OS" = windows ]; then

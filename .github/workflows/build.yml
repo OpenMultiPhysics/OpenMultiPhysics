@@ -102,8 +102,20 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
-      # ---- Project Chrono (the slow part; cached on the submodule commit) ------------------------
+      # ---- Project Chrono (fetch prebuilt release package or fallback to build) ----
+      - name: Fetch prebuilt Chrono package
+        id: chrono-fetch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if scripts/fetch_chrono.sh; then
+            echo "downloaded=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "downloaded=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Chrono cache key
+        if: steps.chrono-fetch.outputs.downloaded != 'true'
         id: chrono
         run: |
           echo "sha=$(git rev-parse HEAD:chrono)" >> "$GITHUB_OUTPUT"
@@ -111,6 +123,7 @@ jobs:
           echo "mkl=${MKLROOT:+mkl}" >> "$GITHUB_OUTPUT"
 
       - name: Restore Chrono build
+        if: steps.chrono-fetch.outputs.downloaded != 'true'
         id: chrono-cache
         uses: actions/cache/restore@v4
         with:
@@ -119,12 +132,12 @@ jobs:
             !build/chrono/data
           key: chrono-${{ matrix.name }}-${{ steps.chrono.outputs.sha }}-${{ steps.chrono.outputs.script }}-${{ steps.chrono.outputs.mkl }}
 
-      - name: Build Chrono
-        if: steps.chrono-cache.outputs.cache-hit != 'true'
+      - name: Build Chrono (fallback)
+        if: steps.chrono-fetch.outputs.downloaded != 'true' && steps.chrono-cache.outputs.cache-hit != 'true'
         run: scripts/build_chrono.sh
 
       - name: Save Chrono build
-        if: steps.chrono-cache.outputs.cache-hit != 'true'
+        if: steps.chrono-fetch.outputs.downloaded != 'true' && steps.chrono-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |

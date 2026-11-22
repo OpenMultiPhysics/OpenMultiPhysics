@@ -20,7 +20,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}/release"
-CHRONO="$ROOT/build/chrono"
+CHRONO="${OMP_CHRONO_DIR:-$ROOT/build/chrono}"
 
 case "$(uname -s)" in
   Linux*)  OS=linux;   EXE="";     LIBEXT=so ;;
@@ -156,15 +156,32 @@ esac
 # Chrono::Vehicle needs data/vehicle (JSON specifications, meshes, terrains); the rest of the 1.1 GB
 # data tree (sensor, robot, fsi, ...) is not used by OpenMultiPhysics.
 mkdir -p "$PKG/data"
-cp -R "$ROOT/chrono/data/vehicle" "$PKG/data/vehicle"
-rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
-[ -d "$ROOT/chrono/data/colormaps" ] && cp -R "$ROOT/chrono/data/colormaps" "$PKG/data/colormaps"
-[ -d "$ROOT/chrono/data/fonts" ] && cp -R "$ROOT/chrono/data/fonts" "$PKG/data/fonts"
+DATA_SRC=""
+if [ -d "$CHRONO/data/vehicle" ]; then
+  DATA_SRC="$CHRONO/data"
+elif [ -d "$CHRONO/share/chrono/data/vehicle" ]; then
+  DATA_SRC="$CHRONO/share/chrono/data"
+elif [ -d "$ROOT/chrono/data/vehicle" ]; then
+  DATA_SRC="$ROOT/chrono/data"
+fi
+
+if [ -n "$DATA_SRC" ]; then
+  cp -R "$DATA_SRC/vehicle" "$PKG/data/vehicle"
+  rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
+  [ -d "$DATA_SRC/colormaps" ] && cp -R "$DATA_SRC/colormaps" "$PKG/data/colormaps"
+  [ -d "$DATA_SRC/fonts" ] && cp -R "$DATA_SRC/fonts" "$PKG/data/fonts"
+fi
 mkdir -p "$PKG/models"
 cp "$ROOT"/models/* "$PKG/models/" 2>/dev/null || true
 cp README.md "$PKG/README.md"
 cp omp/README.md "$PKG/README-omp.md"
-cp chrono/LICENSE "$PKG/LICENSE-chrono"
+if [ -f "$CHRONO/LICENSE-chrono" ]; then
+  cp "$CHRONO/LICENSE-chrono" "$PKG/LICENSE-chrono"
+elif [ -f "$CHRONO/LICENSE" ]; then
+  cp "$CHRONO/LICENSE" "$PKG/LICENSE-chrono"
+elif [ -f "$ROOT/chrono/LICENSE" ]; then
+  cp "$ROOT/chrono/LICENSE" "$PKG/LICENSE-chrono"
+fi
 cat > "$PKG/RUN.txt" <<EOF
 OpenMultiPhysics $VERSION ($OS $ARCH), portable build.
 

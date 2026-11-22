@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Downloads prebuilt Project Chrono release packages from https://github.com/keonjoe/chrono
+# for the current platform (Linux x86_64, Windows x86_64, macOS Apple Silicon arm64)
+# and extracts them into build/chrono (or $OMP_CHRONO_DIR).
+#
+# Looks up releases in order:
+#   1. Exact submodule commit tag: chrono-<sha>
+#   2. Submodule branch rolling release: e.g. develop
+#   3. Rolling release: latest
+#
+# Exits with 0 on success, or non-zero if no prebuilt package is available.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="${CHRONO_REPO:-keonjoe/chrono}"
+DEST="${OMP_CHRONO_DIR:-$ROOT/build/chrono}"
+
+case "$(uname -s)" in
+  Linux*)  OS="linux";   EXT="tar.gz" ;;
+  Darwin*) OS="macos";   EXT="tar.gz" ;;
+  MINGW*|MSYS*|CYGWIN*) OS="windows"; EXT="zip" ;;
+  *) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
+esac
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|AMD64) ARCH="x86_64" ;;
+  arm64|aarch64) ARCH=$([ "$OS" = "macos" ] && echo "arm64" || echo "aarch64") ;;
+  *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;;
+esac
+
+PLATFORM="${OS}-${ARCH}"
+PKG_NAME="chrono-${PLATFORM}.${EXT}"
+
+# Retrieve submodule commit SHA and branch
+CHRONO_SHA=""
+if [ -d "$ROOT/chrono" ]; then
+  CHRONO_SHA="$(git -C "$ROOT" rev-parse HEAD:chrono 2>/dev/null || true)"
+fi
+
+CHRONO_BRANCH=""
+if [ -f "$ROOT/.gitmodules" ]; then
+  CHRONO_BRANCH="$(git config -f "$ROOT/.gitmodules" submodule.chrono.branch 2>/dev/null || true)"
+fi
+[ -z "$CHRONO_BRANCH" ] && CHRONO_BRANCH="develop"
+
+# Candidate tags to search in order
+CANDIDATE_TAGS=()
+if [ -n "$CHRONO_SHA" ]; then
+  CANDIDATE_TAGS+=("chrono-${CHRONO_SHA}")
+fi
+if [ -n "$CHRONO_BRANCH" ]; then
+  CANDIDATE_TAGS+=("${CHRONO_BRANCH}")
+fi
+CANDIDATE_TAGS+=("latest")
+
+echo "== Fetching prebuilt Chrono ($PLATFORM) from $REPO..."
+TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'chrono_pkg')"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+SUCCESS=0
+FOUND_TAG=""
+
+for tag in "${CANDIDATE_TAGS[@]}"; do
+  echo "   checking tag: $tag"
+  ARCHIVE="$TMP_DIR/$PKG_NAME"
+  rm -f "$ARCHIVE"
+
+  # 1. Try GitHub CLI if available
+  if command -v gh >/dev/null 2>&1; then
+    if gh release download "$tag" --repo "$REPO" --pattern "$PKG_NAME" --dir "$TMP_DIR" >/dev/null 2>&1; then
+      if [ -f "$ARCHIVE" ] && [ -s "$ARCHIVE" ]; then
+        SUCCESS=1
+        FOUND_TAG="$tag"
+        break
+      fi
+    fi
+  fi
+
+  # 2. Try direct curl download
+  if command -v curl >/dev/null 2>&1; then
+    URL="https://github.com/${REPO}/releases/download/${tag}/${PKG_NAME}"
+    HTTP_CODE="$(curl -sSL -w "%{http_code}" -o "$ARCHIVE" "$URL" 2>/dev/null || echo "000")"
+    if [ "$HTTP_CODE" = "200" ] && [ -f "$ARCHIVE" ] && [ -s "$ARCHIVE" ]; then
+      SUCCESS=1
+      FOUND_TAG="$tag"
+      break
+    fi
+  fi
+done
+
+if [ "$SUCCESS" -ne 1 ]; then
+  echo "::warning::No prebuilt Chrono package found for $PLATFORM in $REPO (${CANDIDATE_TAGS[*]})"
+  exit 1
+fi
+
+echo "== Found package at tag: $FOUND_TAG ($(du -h "$TMP_DIR/$PKG_NAME" | cut -f1))"
+echo "== Extracting into $DEST..."
+mkdir -p "$DEST"
+
+if [ "$EXT" = "zip" ]; then
+  if command -v 7z >/dev/null 2>&1; then
+    7z x -y "$TMP_DIR/$PKG_NAME" -o"$DEST" >/dev/null
+  elif command -v unzip >/dev/null 2>&1; then
+    unzip -q -o "$TMP_DIR/$PKG_NAME" -d "$DEST"
+  else
+    powershell -NoProfile -Command "Expand-Archive -Path '$TMP_DIR/$PKG_NAME' -DestinationPath '$DEST' -Force"
+  fi
+else
+  tar -xzf "$TMP_DIR/$PKG_NAME" -C "$DEST"
+fi
+
+# Ensure both data and share/chrono/data paths exist for CMake and runtime compatibility
+if [ -d "$DEST/share/chrono/data" ] && [ ! -d "$DEST/data" ]; then
+  ln -s share/chrono/data "$DEST/data" 2>/dev/null || cp -R "$DEST/share/chrono/data" "$DEST/data"
+elif [ -d "$DEST/data" ] && [ ! -d "$DEST/share/chrono/data" ]; then
+  mkdir -p "$DEST/share/chrono"
+  ln -s ../../data "$DEST/share/chrono/data" 2>/dev/null || cp -R "$DEST/data" "$DEST/share/chrono/data"
+fi
+
+# Verification: ChronoConfig.cmake must exist in one of the expected CMake paths
+FOUND_CONFIG=0
+for rel in "cmake" "lib/cmake/Chrono" "lib/cmake/chrono" "share/chrono/cmake"; do
+  if [ -f "$DEST/$rel/ChronoConfig.cmake" ]; then
+    FOUND_CONFIG=1
+    break
+  fi
+done
+
+if [ "$FOUND_CONFIG" -ne 1 ]; then
+  echo "::error::Extracted Chrono package in $DEST does not contain ChronoConfig.cmake"
+  exit 1
+fi
+
+echo "== Successfully installed prebuilt Chrono to $DEST"
+exit 0

@@ -35,10 +35,15 @@ fn main() {
     let mut conf = Command::new("cmake");
     conf.arg("-S").arg(manifest.join("bridge")).arg("-B").arg(&out);
     conf.arg(format!("-DChrono_DIR={}", cfg.display()));
+    conf.arg(format!("-DCMAKE_PREFIX_PATH={}", chrono_dir.display()));
     conf.arg("-DCMAKE_BUILD_TYPE=Release");
     // optional OpenCASCADE (CAD import): OMP_OCC_DIR=<occt>/lib/cmake/opencascade
     if let Ok(d) = env::var("OMP_OCC_DIR") {
         conf.arg(format!("-DOpenCASCADE_DIR={d}"));
+    }
+    let spectra_cmake = chrono_dir.join("share/spectra/cmake");
+    if spectra_cmake.exists() {
+        conf.arg(format!("-Dspectra_DIR={}", spectra_cmake.display()));
     }
     if Command::new("ninja").arg("--version").output().is_ok() && !out.join("CMakeCache.txt").exists() {
         conf.arg("-G").arg("Ninja");
@@ -48,7 +53,14 @@ fn main() {
     let st = Command::new("cmake").arg("--build").arg(&out).arg("--config").arg("Release").status().expect("cmake --build");
     assert!(st.success(), "building the Chrono bridge failed");
 
-    println!("cargo:rustc-env=OMP_CHRONO_DATA={}", chrono_dir.join("data").display());
+    let data_dir = if chrono_dir.join("data").is_dir() {
+        chrono_dir.join("data")
+    } else if chrono_dir.join("share/chrono/data").is_dir() {
+        chrono_dir.join("share/chrono/data")
+    } else {
+        root.join("chrono/data")
+    };
+    println!("cargo:rustc-env=OMP_CHRONO_DATA={}", data_dir.display());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-search=native={}", out.join("Release").display());
     println!("cargo:rustc-link-lib=dylib=omp_chrono");

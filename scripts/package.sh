@@ -2,7 +2,7 @@
 # Assembles a portable OpenMultiPhysics package from a finished release build:
 #
 #   OpenMultiPhysics-<version>-<os>-<arch>/
-#     omp, omp-cli            executables (.exe on Windows)
+#     omp, omp-cli, omp-mcp   executables (.exe on Windows)
 #     lib/                    Project Chrono, the C bridge and every non-system dependency
 #                             (Windows: the DLLs sit next to the executables)
 #     data/                   Chrono data needed at run time (vehicle models and terrains, colormaps)
@@ -39,7 +39,7 @@ rm -rf "$PKG"
 mkdir -p "$PKG" "$ROOT/dist"
 
 # ---- executables ---------------------------------------------------------------------------
-for b in omp omp-cli; do
+for b in omp omp-cli omp-mcp; do
   [ -f "$TARGET/$b$EXE" ] || { echo "missing $TARGET/$b$EXE (cargo build --release -p omp --bins)" >&2; exit 1; }
   cp "$TARGET/$b$EXE" "$PKG/"
 done
@@ -71,7 +71,7 @@ bundle_linux() {
   local changed=1
   while [ "$changed" = 1 ]; do
     changed=0
-    for f in "$PKG/omp" "$PKG/omp-cli" "$LIBDIR"/*.so*; do
+    for f in "$PKG/omp" "$PKG/omp-cli" "$PKG/omp-mcp" "$LIBDIR"/*.so*; do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
       while read -r dep; do
         [ -n "$dep" ] || continue
@@ -85,13 +85,18 @@ bundle_linux() {
   for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
     [ -n "$d" ] && ls "$d"/libmkl_*.so* >/dev/null 2>&1 && cp -L "$d"/libmkl_*.so* "$LIBDIR/" && echo "   + oneMKL kernels from $d"
   done
-  for f in "$LIBDIR"/*.so*; do [ -L "$f" ] || patchelf --set-rpath '$ORIGIN' "$f"; done
+  for f in "$LIBDIR"/*.so*; do
+    [ -L "$f" ] && continue
+    # skip anything that is not an ELF binary (linker scripts, text files) - patchelf rejects them
+    if [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then echo "   (skip non-ELF: $(basename "$f"))"; continue; fi
+    patchelf --set-rpath '$ORIGIN' "$f"
+  done
   # relative rpath for the executables (build.rs also adds it; this covers older builds)
-  for b in omp omp-cli; do patchelf --set-rpath '$ORIGIN/lib' "$PKG/$b"; done
+  for b in omp omp-cli omp-mcp; do patchelf --set-rpath '$ORIGIN/lib' "$PKG/$b"; done
 }
 
 bundle_macos() {
-  local queue=("$PKG/omp" "$PKG/omp-cli" "$LIBDIR"/*."$LIBEXT")
+  local queue=("$PKG/omp" "$PKG/omp-cli" "$PKG/omp-mcp" "$LIBDIR"/*."$LIBEXT")
   local seen=" " f dep base src d
   while [ ${#queue[@]} -gt 0 ]; do
     f="${queue[0]}"; queue=("${queue[@]:1}")
@@ -116,7 +121,7 @@ bundle_macos() {
     [ -L "$f" ] && continue
     install_name_tool -id "@rpath/$(basename "$f")" "$f"
   done
-  for f in "$PKG/omp" "$PKG/omp-cli" "$LIBDIR"/*."$LIBEXT"; do
+  for f in "$PKG/omp" "$PKG/omp-cli" "$PKG/omp-mcp" "$LIBDIR"/*."$LIBEXT"; do
     [ -L "$f" ] && continue
     while read -r dep; do
       case "$dep" in /usr/lib/*|/System/*|@rpath/*) continue ;; esac
@@ -127,7 +132,7 @@ bundle_macos() {
       case "$rp" in /*) install_name_tool -delete_rpath "$rp" "$f" 2>/dev/null || true ;; esac
     done < <(otool -l "$f" | awk '/LC_RPATH/{r=1} r&&/path /{print $2; r=0}')
     case "$f" in
-      "$PKG"/omp|"$PKG"/omp-cli) install_name_tool -add_rpath "@executable_path/lib" "$f" 2>/dev/null || true ;;
+      "$PKG"/omp|"$PKG"/omp-cli|"$PKG"/omp-mcp) install_name_tool -add_rpath "@executable_path/lib" "$f" 2>/dev/null || true ;;
       *) install_name_tool -add_rpath "@loader_path" "$f" 2>/dev/null || true ;;
     esac
     codesign --force --sign - "$f" >/dev/null 2>&1 || true
@@ -187,7 +192,8 @@ fi
 cat > "$PKG/RUN.txt" <<EOF
 OpenMultiPhysics $VERSION ($OS $ARCH), portable build.
 
-Run ./omp$EXE for the GUI or ./omp-cli$EXE (try: omp-cli list). Nothing needs to be installed;
+Run ./omp$EXE for the GUI or ./omp-cli$EXE (try: omp-cli list). ./omp-mcp$EXE is the MCP server for
+Claude Desktop / Claude Code / Cursor (see README-omp.md, "AI assistant and MCP"). Nothing needs to be installed;
 keep the lib/ and data/ folders next to the executables.
 EOF
 

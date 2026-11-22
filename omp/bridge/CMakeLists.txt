@@ -43,6 +43,10 @@ if(APPLE)
   target_link_libraries(omp_chrono PRIVATE "-framework Accelerate")
 endif()
 set_target_properties(omp_chrono PROPERTIES CXX_VISIBILITY_PRESET default)
+if(WIN32)
+  # the C API has no dllexport annotations
+  set_target_properties(omp_chrono PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 target_compile_definitions(omp_chrono PRIVATE OMP_CHRONO_DATA="${CHRONO_DATA_DIR}")
 
 # Optional CAD import (STEP / IGES / BREP) with OpenCASCADE. Point OpenCASCADE_DIR at
@@ -55,8 +59,16 @@ if(OpenCASCADE_FOUND)
   message(STATUS "omp_chrono: OpenCASCADE ${OpenCASCADE_VERSION} found, CAD import enabled")
   target_compile_definitions(omp_chrono PRIVATE OMP_HAVE_OCC)
   target_include_directories(omp_chrono PRIVATE ${OpenCASCADE_INCLUDE_DIR})
-  target_link_libraries(omp_chrono PRIVATE ${OpenCASCADE_FoundationClasses_LIBRARIES} ${OpenCASCADE_ModelingData_LIBRARIES}
-                        ${OpenCASCADE_ModelingAlgorithms_LIBRARIES} ${OpenCASCADE_DataExchange_LIBRARIES})
+  set(OMP_OCC_LIBS ${OpenCASCADE_FoundationClasses_LIBRARIES} ${OpenCASCADE_ModelingData_LIBRARIES}
+                   ${OpenCASCADE_ModelingAlgorithms_LIBRARIES} ${OpenCASCADE_DataExchange_LIBRARIES})
+  if(NOT OMP_OCC_LIBS)
+    # OpenCASCADE < 7.8 (e.g. Debian / Ubuntu packages) has no per-module variables
+    set(OMP_OCC_LIBS ${OpenCASCADE_LIBRARIES})
+    if(NOT OMP_OCC_LIBS)
+      set(OMP_OCC_LIBS TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep TKGeomAlgo TKTopAlgo TKShHealing TKMesh TKXSBase TKSTEP TKIGES TKSTEPBase TKSTEPAttr TKSTEP209 TKXCAF TKLCAF TKCDF TKCAF TKBO TKPrim TKBool TKFillet TKOffset TKFeat TKHLR TKService TKV3d)
+    endif()
+  endif()
+  target_link_libraries(omp_chrono PRIVATE ${OMP_OCC_LIBS})
 else()
   message(STATUS "omp_chrono: OpenCASCADE not found, CAD (STEP / IGES) import disabled")
 endif()

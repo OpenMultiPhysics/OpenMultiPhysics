@@ -54,6 +54,10 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=omp_chrono");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
+        // relative rpaths so a portable package (binary + lib/ next to it) runs from anywhere
+        let rel = if target_os == "macos" { "@executable_path" } else { "$ORIGIN" };
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{rel}/lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{rel}");
         for dir in [out.clone(), chrono_dir.join("lib")] {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
         }

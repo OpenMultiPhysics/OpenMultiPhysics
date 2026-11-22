@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Assembles a portable OpenMultiPhysics package from a finished release build:
+#
+#   OpenMultiPhysics-<version>-<os>-<arch>/
+#     omp, omp-cli            executables (.exe on Windows)
+#     lib/                    Project Chrono, the C bridge and every non-system dependency
+#                             (Windows: the DLLs sit next to the executables)
+#     data/                   Chrono data needed at run time (vehicle models and terrains, colormaps)
+#     models/, README.md, LICENSE-chrono
+#
+# and archives it (zip on Windows, tar.gz elsewhere) into dist/.
+#
+# Run after `scripts/build_chrono.sh` and `cargo build --release -p omp --bins`.
+# Optional environment:
+#   OMP_VERSION          version string (default: version of the omp crate + short commit)
+#   OMP_EXTRA_LIB_DIRS   ':'-separated extra directories searched for DLLs / shared libraries
+#                        (Windows: vcpkg bin dir; Linux: oneMKL lib dir)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}/release"
+CHRONO="$ROOT/build/chrono"
+
+case "$(uname -s)" in
+  Linux*)  OS=linux;   EXE="";     LIBEXT=so ;;
+  Darwin*) OS=macos;   EXE="";     LIBEXT=dylib ;;
+  MINGW*|MSYS*|CYGWIN*) OS=windows; EXE=".exe"; LIBEXT=dll ;;
+  *) echo "unsupported OS" >&2; exit 1 ;;
+esac
+ARCH="$(uname -m)"
+case "$ARCH" in x86_64|AMD64) ARCH=x86_64 ;; arm64|aarch64) ARCH=$([ "$OS" = macos ] && echo arm64 || echo aarch64) ;; esac
+
+CRATE_VER="$(sed -n 's/^version *= *"\(.*\)"/\1/p' omp/Cargo.toml | head -1)"
+VERSION="${OMP_VERSION:-$CRATE_VER-$(git rev-parse --short HEAD 2>/dev/null || echo local)}"
+NAME="OpenMultiPhysics-$VERSION-$OS-$ARCH"
+PKG="$ROOT/dist/$NAME"
+rm -rf "$PKG"
+mkdir -p "$PKG" "$ROOT/dist"
+
+# ---- executables ---------------------------------------------------------------------------
+for b in omp omp-cli; do
+  [ -f "$TARGET/$b$EXE" ] || { echo "missing $TARGET/$b$EXE (cargo build --release -p omp --bins)" >&2; exit 1; }
+  cp "$TARGET/$b$EXE" "$PKG/"
+done
+
+# ---- the C bridge (newest build output of the omp crate) -----------------------------------------
+BRIDGE_LIB="$(find "$TARGET/build" \( -name "libomp_chrono.$LIBEXT" -o -name "omp_chrono.dll" \) -print0 2>/dev/null \
+  | xargs -0 ls -t 2>/dev/null | head -1)"
+[ -n "$BRIDGE_LIB" ] || { echo "omp_chrono shared library not found under $TARGET/build" >&2; exit 1; }
+echo "== bridge: $BRIDGE_LIB"
+
+if [ "$OS" = windows ]; then LIBDIR="$PKG"; else LIBDIR="$PKG/lib"; mkdir -p "$LIBDIR"; fi
+cp "$BRIDGE_LIB" "$LIBDIR/"
+
+# ---- Chrono shared libraries -----------------------------------------------------------------------
+if [ "$OS" = windows ]; then
+  cp "$CHRONO"/bin/*.dll "$LIBDIR/" 2>/dev/null || cp "$CHRONO"/bin/Release/*.dll "$LIBDIR/"
+else
+  cp -a "$CHRONO"/lib/*."$LIBEXT"* "$LIBDIR/" 2>/dev/null || true
+  cp -a "$CHRONO"/lib/*.$LIBEXT.* "$LIBDIR/" 2>/dev/null || true
+fi
+
+# ---- non-system dependencies ------------------------------------------------------------------------
+IFS=':' read -r -a EXTRA <<< "${OMP_EXTRA_LIB_DIRS:-}"
+
+bundle_linux() {
+  command -v patchelf >/dev/null || { echo "patchelf is required" >&2; exit 1; }
+  local skip='/(ld-linux[^/]*|libc|libm|libdl|libpthread|librt|libutil|libresolv|libnsl|libGL|libGLX|libGLdispatch|libEGL|libOpenGL|libvulkan|libX[^/]*|libxcb[^/]*|libwayland[^/]*|libxkbcommon[^/]*|libdrm|libgbm|libudev|libasound|libdbus-1|libfontconfig|libfreetype)\.so'
+  local ldpath="$LIBDIR"; for d in ${EXTRA[@]+"${EXTRA[@]}"}; do [ -n "$d" ] && ldpath="$ldpath:$d"; done
+  local changed=1
+  while [ "$changed" = 1 ]; do
+    changed=0
+    for f in "$PKG/omp" "$PKG/omp-cli" "$LIBDIR"/*.so*; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      while read -r dep; do
+        [ -n "$dep" ] || continue
+        echo "$dep" | grep -Eq "$skip" && continue
+        base="$(basename "$dep")"
+        if [ ! -e "$LIBDIR/$base" ]; then cp -L "$dep" "$LIBDIR/$base"; changed=1; echo "   + $base"; fi
+      done < <(LD_LIBRARY_PATH="$ldpath" ldd "$f" 2>/dev/null | awk '/=> \// {print $3}')
+    done
+  done
+  # oneMKL loads its kernels (libmkl_avx2.so, libmkl_def.so ...) with dlopen
+  for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
+    [ -n "$d" ] && ls "$d"/libmkl_*.so* >/dev/null 2>&1 && cp -L "$d"/libmkl_*.so* "$LIBDIR/" && echo "   + oneMKL kernels from $d"
+  done
+  for f in "$LIBDIR"/*.so*; do [ -L "$f" ] || patchelf --set-rpath '$ORIGIN' "$f"; done
+  # relative rpath for the executables (build.rs also adds it; this covers older builds)
+  for b in omp omp-cli; do patchelf --set-rpath '$ORIGIN/lib' "$PKG/$b"; done
+}
+
+bundle_macos() {
+  local queue=("$PKG/omp" "$PKG/omp-cli" "$LIBDIR"/*."$LIBEXT")
+  local seen=" " f dep base src d
+  while [ ${#queue[@]} -gt 0 ]; do
+    f="${queue[0]}"; queue=("${queue[@]:1}")
+    case "$seen" in *" $f "*) continue ;; esac; seen="$seen$f "
+    while read -r dep; do
+      case "$dep" in /usr/lib/*|/System/*) continue ;; esac
+      base="$(basename "$dep")"
+      [ -e "$LIBDIR/$base" ] && continue
+      src="$dep"
+      case "$dep" in @*)  # @rpath / @loader_path sibling of a copied library: find the original
+        src=""
+        for d in ${EXTRA[@]+"${EXTRA[@]}"} $(brew --prefix 2>/dev/null)/lib $(brew --prefix 2>/dev/null)/opt/*/lib; do
+          [ -n "$d" ] && [ -e "$d/$base" ] && { src="$d/$base"; break; }
+        done
+        [ -n "$src" ] || continue ;;
+      esac
+      cp -L "$src" "$LIBDIR/$base"; chmod u+w "$LIBDIR/$base"; queue+=("$LIBDIR/$base"); echo "   + $base"
+    done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+  done
+  # libraries referencing others by absolute path -> @rpath, ids -> @rpath/<name>, rpath -> @loader_path
+  for f in "$LIBDIR"/*."$LIBEXT"; do
+    [ -L "$f" ] && continue
+    install_name_tool -id "@rpath/$(basename "$f")" "$f"
+  done
+  for f in "$PKG/omp" "$PKG/omp-cli" "$LIBDIR"/*."$LIBEXT"; do
+    [ -L "$f" ] && continue
+    while read -r dep; do
+      case "$dep" in /usr/lib/*|/System/*|@rpath/*) continue ;; esac
+      install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$f"
+    done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+    # drop absolute build-tree rpaths
+    while read -r rp; do
+      case "$rp" in /*) install_name_tool -delete_rpath "$rp" "$f" 2>/dev/null || true ;; esac
+    done < <(otool -l "$f" | awk '/LC_RPATH/{r=1} r&&/path /{print $2; r=0}')
+    case "$f" in
+      "$PKG"/omp|"$PKG"/omp-cli) install_name_tool -add_rpath "@executable_path/lib" "$f" 2>/dev/null || true ;;
+      *) install_name_tool -add_rpath "@loader_path" "$f" 2>/dev/null || true ;;
+    esac
+    codesign --force --sign - "$f" >/dev/null 2>&1 || true
+  done
+}
+
+bundle_windows() {
+  # vcpkg / OpenCASCADE / MKL DLLs
+  for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
+    [ -n "$d" ] && [ -d "$d" ] && cp -u "$d"/*.dll "$LIBDIR/" 2>/dev/null || true
+  done
+  # MSVC and OpenMP runtimes (the DLLs are built with /MD)
+  local sys="${SYSTEMROOT:-C:\\Windows}/System32"
+  for r in vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll concrt140.dll vcomp140.dll; do
+    [ -f "$sys/$r" ] && cp -u "$sys/$r" "$LIBDIR/" || true
+  done
+}
+
+case "$OS" in
+  linux) bundle_linux ;;
+  macos) bundle_macos ;;
+  windows) bundle_windows ;;
+esac
+
+# ---- data, models, docs ---------------------------------------------------------------------------------
+# Chrono::Vehicle needs data/vehicle (JSON specifications, meshes, terrains); the rest of the 1.1 GB
+# data tree (sensor, robot, fsi, ...) is not used by OpenMultiPhysics.
+mkdir -p "$PKG/data"
+cp -R "$ROOT/chrono/data/vehicle" "$PKG/data/vehicle"
+rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
+[ -d "$ROOT/chrono/data/colormaps" ] && cp -R "$ROOT/chrono/data/colormaps" "$PKG/data/colormaps"
+[ -d "$ROOT/chrono/data/fonts" ] && cp -R "$ROOT/chrono/data/fonts" "$PKG/data/fonts"
+mkdir -p "$PKG/models"
+cp "$ROOT"/models/* "$PKG/models/" 2>/dev/null || true
+cp README.md "$PKG/README.md"
+cp omp/README.md "$PKG/README-omp.md"
+cp chrono/LICENSE "$PKG/LICENSE-chrono"
+cat > "$PKG/RUN.txt" <<EOF
+OpenMultiPhysics $VERSION ($OS $ARCH), portable build.
+
+Run ./omp$EXE for the GUI or ./omp-cli$EXE (try: omp-cli list). Nothing needs to be installed;
+keep the lib/ and data/ folders next to the executables.
+EOF
+
+# ---- smoke test: the packaged CLI has to start with only the bundled libraries -------------------------------------
+echo "== smoke test"
+( cd "$PKG" && env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u OMP_CHRONO_DATA ./omp-cli$EXE list | head -5 )
+
+# ---- archive ----------------------------------------------------------------------------------------------
+echo "== archive"
+cd "$ROOT/dist"
+if [ "$OS" = windows ]; then
+  if command -v 7z >/dev/null; then 7z a -tzip -mx=6 "$NAME.zip" "$NAME" >/dev/null; else powershell -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip' -Force"; fi
+  ARCHIVE="$NAME.zip"
+else
+  tar -czf "$NAME.tar.gz" "$NAME"
+  ARCHIVE="$NAME.tar.gz"
+fi
+echo "== done: $ROOT/dist/$ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"

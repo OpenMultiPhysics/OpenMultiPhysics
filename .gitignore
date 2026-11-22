@@ -40,3 +40,6 @@ compile_commands.json
 /_references
 *todo.md
 *planning*.md
+
+### Release packages ###
+/dist

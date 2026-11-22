@@ -1,0 +1,169 @@
+name: Build portable packages
+
+# Builds OpenMultiPhysics (Chrono core / modal / vehicle / peridynamics, the C bridge, the Rust GUI and
+# CLI, WBM acoustics, OpenCASCADE CAD import) for Windows, Linux and macOS on every push and
+# packages it as a self-contained archive (executables + shared libraries + Chrono data).
+# Tags named v* additionally publish the archives as a GitHub Release.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64,  os: ubuntu-24.04 }
+          - { name: windows-x86_64, os: windows-2022 }
+          - { name: macos-arm64,   os: macos-14 }
+          - { name: macos-x86_64,  os: macos-15-intel }
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true   # chrono (keonjoe/chrono, develop)
+
+      # ---- system dependencies ----------------------------------------------------------------
+      - name: Dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libeigen3-dev patchelf pkg-config \
+            libocct-foundation-dev libocct-modeling-data-dev libocct-modeling-algorithms-dev \
+            libocct-data-exchange-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libgl1-mesa-dev
+          # Intel oneMKL (Chrono::PardisoMKL sparse direct solver); optional, skipped if unavailable
+          if wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+               | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null \
+             && echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+               | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null \
+             && sudo apt-get update && sudo apt-get install -y intel-oneapi-mkl-devel; then
+            MKL=/opt/intel/oneapi/mkl/latest
+            echo "MKLROOT=$MKL" >> "$GITHUB_ENV"
+            echo "OMP_EXTRA_LIB_DIRS=$MKL/lib:$MKL/lib/intel64:/opt/intel/oneapi/compiler/latest/lib" >> "$GITHUB_ENV"
+          else
+            echo "::warning::oneMKL not available, Chrono::PardisoMKL is not built"
+          fi
+
+      - name: Dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja eigen opencascade
+
+      - name: Dependencies (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          VCPKG_ROOT_UNIX="$(cygpath -u "$VCPKG_INSTALLATION_ROOT")"
+          mkdir -p "$RUNNER_TEMP/vcpkg-cache"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$(cygpath -w "$RUNNER_TEMP/vcpkg-cache")" >> "$GITHUB_ENV"
+          echo "CMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT\\scripts\\buildsystems\\vcpkg.cmake" >> "$GITHUB_ENV"
+          echo "OMP_EXTRA_LIB_DIRS=$VCPKG_ROOT_UNIX/installed/x64-windows/bin" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binaries (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ matrix.name }}-eigen3-opencascade-v1
+
+      - name: Install Eigen and OpenCASCADE with vcpkg (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          "$VCPKG_INSTALLATION_ROOT/vcpkg" install eigen3 opencascade --triplet x64-windows
+
+      - name: MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      # ---- Project Chrono (the slow part; cached on the submodule commit) ------------------------
+      - name: Chrono cache key
+        id: chrono
+        run: |
+          echo "sha=$(git rev-parse HEAD:chrono)" >> "$GITHUB_OUTPUT"
+          echo "script=${{ hashFiles('scripts/build_chrono.sh') }}" >> "$GITHUB_OUTPUT"
+          echo "mkl=${MKLROOT:+mkl}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Chrono build
+        id: chrono-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build
+            !build/chrono/data
+          key: chrono-${{ matrix.name }}-${{ steps.chrono.outputs.sha }}-${{ steps.chrono.outputs.script }}-${{ steps.chrono.outputs.mkl }}
+
+      - name: Build Chrono
+        if: steps.chrono-cache.outputs.cache-hit != 'true'
+        run: scripts/build_chrono.sh
+
+      - name: Save Chrono build
+        if: steps.chrono-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build
+            !build/chrono/data
+          key: chrono-${{ matrix.name }}-${{ steps.chrono.outputs.sha }}-${{ steps.chrono.outputs.script }}-${{ steps.chrono.outputs.mkl }}
+
+      # ---- OpenMultiPhysics --------------------------------------------------------------------------
+      - name: Build omp (release)
+        run: cargo build --release -p omp --bins --locked
+
+      - name: Package
+        run: scripts/package.sh
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMultiPhysics-${{ matrix.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: OpenMultiPhysics-*
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

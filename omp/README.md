@@ -60,6 +60,16 @@ Optional: **OpenCASCADE** for CAD import (STEP / IGES / BREP), e.g. `brew instal
 CMake finds it automatically (or set `OMP_OCC_DIR=<occt>/lib/cmake/opencascade`); without it the
 bridge builds normally and the model check explains that CAD files need OpenCASCADE.
 
+## Portable packages (CI)
+
+`.github/workflows/build.yml` builds Chrono, the bridge and both executables for Linux (x86_64),
+Windows (x86_64) and macOS (arm64, x86_64) on every push and uploads one archive per platform
+as a workflow artifact; pushing a tag `v*` also publishes them as a GitHub Release. Each archive is
+self-contained: `omp` / `omp-cli`, `lib/` (Chrono, the bridge, OpenCASCADE and the other shared
+libraries; next to the executables on Windows) and `data/` (Chrono vehicle data). `scripts/package.sh`
+assembles the package locally after `scripts/build_chrono.sh` and `cargo build --release -p omp --bins`.
+The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it).
+
 ## Workflow
 
 | View | Purpose |

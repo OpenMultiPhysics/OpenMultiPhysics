@@ -15,13 +15,16 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 GEN=()
 command -v ninja >/dev/null && GEN=(-G Ninja)
+# native (C:/...) paths for cmake when running under Git Bash / MSYS on Windows
+NROOT="$ROOT"; NBUILD="$BUILD"
+if command -v cygpath >/dev/null; then NROOT="$(cygpath -m "$ROOT")"; NBUILD="$(cygpath -m "$BUILD")"; fi
 
 if [ ! -f "$BUILD/deps/spectra/share/spectra/cmake/spectra-config.cmake" ]; then
   echo "== fetching Spectra (develop branch)"
   rm -rf "$BUILD/deps/spectra-src" "$BUILD/deps/spectra-build"
   git clone -q -c advice.detachedHead=false --depth 1 --branch develop https://github.com/yixuan/spectra.git "$BUILD/deps/spectra-src"
-  cmake -S "$BUILD/deps/spectra-src" -B "$BUILD/deps/spectra-build" "${GEN[@]}" >/dev/null
-  cmake --install "$BUILD/deps/spectra-build" --prefix "$BUILD/deps/spectra" >/dev/null
+  cmake -S "$NBUILD/deps/spectra-src" -B "$NBUILD/deps/spectra-build" "${GEN[@]}" >/dev/null
+  cmake --install "$NBUILD/deps/spectra-build" --prefix "$NBUILD/deps/spectra" >/dev/null
 fi
 
 # optional sparse direct solvers: Intel oneMKL Pardiso (x86_64 only; not available on Apple
@@ -37,14 +40,14 @@ if [ -n "${MUMPS_DIR:-}" ]; then
 fi
 
 echo "== configuring Chrono"
-cmake -S "$ROOT/chrono" -B "$BUILD/chrono" "${GEN[@]}" ${OPT[@]+"${OPT[@]}"} \
+cmake -S "$NROOT/chrono" -B "$NBUILD/chrono" "${GEN[@]}" ${OPT[@]+"${OPT[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_DEMOS=OFF -DBUILD_TESTING=OFF -DBUILD_BENCHMARKING=OFF \
   -DCH_ENABLE_MODULE_MODAL=ON \
   -DCH_ENABLE_MODULE_VEHICLE=ON -DCH_ENABLE_MODULE_VEHICLE_MODELS=ON \
   -DCH_ENABLE_MODULE_PERIDYNAMICS=ON \
-  -Dspectra_DIR="$BUILD/deps/spectra/share/spectra/cmake"
+  -Dspectra_DIR="$NBUILD/deps/spectra/share/spectra/cmake"
 
 echo "== building Chrono"
-cmake --build "$BUILD/chrono" -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+cmake --build "$NBUILD/chrono" -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 echo "== done: Chrono is in $BUILD/chrono"

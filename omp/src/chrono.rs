@@ -153,9 +153,22 @@ pub fn chrono_version() -> String {
     unsafe { CStr::from_ptr(omp_chrono_version()).to_string_lossy().into_owned() }
 }
 
-/// Chrono data directory compiled into the build (vehicle JSON files etc.).
+/// Chrono data directory (vehicle JSON files, meshes etc.). Order: `OMP_CHRONO_DATA`, a `data/`
+/// folder next to the executable (portable packages; also `../Resources/data` for macOS app
+/// bundles and `../share/omp/data`), then the directory compiled into the build.
 pub fn data_dir() -> String {
-    std::env::var("OMP_CHRONO_DATA").unwrap_or_else(|_| env!("OMP_CHRONO_DATA").to_string())
+    if let Ok(d) = std::env::var("OMP_CHRONO_DATA") {
+        return d;
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        for rel in ["data", "../Resources/data", "../share/omp/data"] {
+            let c = dir.join(rel);
+            if c.join("vehicle").is_dir() {
+                return c.to_string_lossy().into_owned();
+            }
+        }
+    }
+    env!("OMP_CHRONO_DATA").to_string()
 }
 
 /// Reference to a frame for joints and motors.

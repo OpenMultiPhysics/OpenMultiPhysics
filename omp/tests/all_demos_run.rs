@@ -18,7 +18,11 @@ fn all_demos_run() {
             match p.study.kind {
                 StudyKind::Modal => assert!(!r.modes.is_empty(), "{}", d.name),
                 StudyKind::Frequency => assert!(!r.spectra.is_empty(), "{}", d.name),
-                _ => assert!(r.time.len() >= 2, "{}", d.name),
+                // chemistry property sweeps return x-y curves instead of a time history
+                _ => assert!(r.time.len() >= 2 || !r.curves.is_empty(), "{}", d.name),
+            }
+            for cv in &r.curves {
+                assert!(cv.y.iter().all(|v| v.is_finite()), "{}: curve {}:{} not finite", d.name, cv.comp, cv.name);
             }
             for (k, ch) in r.channels.iter().enumerate() {
                 assert!(r.data[k].iter().all(|v| v.is_finite()), "{}: {}:{} not finite", d.name, ch.comp, ch.name);

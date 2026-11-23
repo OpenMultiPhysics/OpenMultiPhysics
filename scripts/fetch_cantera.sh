@@ -45,11 +45,27 @@ esac
 # native (C:/...) path for the conda tools when running under Git Bash / MSYS on Windows
 native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 
+# mechanism data: conda puts it in <prefix>/share (Linux, macOS) or <env>/Library/share and/or <env>/share (Windows)
+data_dir() {
+  local d
+  for d in "$PREFIX/share/cantera/data" "$DEST/share/cantera/data" "$DEST/Library/share/cantera/data"; do
+    [ -d "$d" ] && { printf '%s' "$d"; return 0; }
+  done
+  return 1
+}
 have_layout() {
   local f
-  [ -f "$PREFIX/include/cantera/base/ct_defs.h" ] && [ -d "$PREFIX/share/cantera/data" ] || return 1
+  [ -f "$PREFIX/include/cantera/base/ct_defs.h" ] && data_dir >/dev/null || return 1
   for f in libcantera.a cantera.lib cantera_shared.lib; do [ -f "$PREFIX/lib/$f" ] && return 0; done
   return 1
+}
+layout_report() {
+  echo "-- layout check under $PREFIX:" >&2
+  [ -f "$PREFIX/include/cantera/base/ct_defs.h" ] && echo "   headers: ok" >&2 || echo "   headers: MISSING ($PREFIX/include/cantera/base/ct_defs.h)" >&2
+  data_dir >/dev/null && echo "   data: $(data_dir)" >&2 || echo "   data: MISSING (looked in share/cantera/data under $PREFIX, $DEST, $DEST/Library)" >&2
+  echo "   lib/: $(ls "$PREFIX/lib" 2>/dev/null | grep -i cantera | tr '\n' ' ')" >&2
+  echo "   cantera files in the environment:" >&2
+  find "$DEST" -maxdepth 4 \( -iname '*cantera*' \) -not -path '*/conda-meta/*' -not -path '*/pkgs/*' 2>/dev/null | head -30 | sed 's/^/     /' >&2
 }
 publish() {
   echo "== Cantera $CT_VER prefix: $PREFIX"
@@ -104,5 +120,5 @@ esac
 "$INST" create -y -p "$(native "$DEST")" --override-channels -c conda-forge \
   "libcantera-devel=$CT_VER" "${BLAS[@]}"
 
-have_layout || { echo "Cantera layout check failed under $PREFIX (include/cantera, lib/libcantera.a, share/cantera/data)" >&2; exit 1; }
+have_layout || { echo "Cantera layout check failed under $PREFIX (include/cantera, lib/libcantera.a, share/cantera/data)" >&2; layout_report; exit 1; }
 publish

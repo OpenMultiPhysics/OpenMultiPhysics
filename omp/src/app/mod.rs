@@ -768,27 +768,35 @@ impl OmpApp {
                 ui.label("Run Setup: transient / static / modal. Case Setup: parametric cases.");
                 ui.label("Results: plots (time or FFT), 3D animation, modes, spectra, summary.");
             });
-        });
-        ui.horizontal(|ui| {
-            for (v, name) in [(View::Map, "🗺 Model Map"), (View::Cases, "▦ Case Setup"), (View::RunSetup, "⚙ Run Setup"), (View::Results, "📊 Results")] {
-                ui.selectable_value(&mut self.view, v, RichText::new(name).size(14.0));
-            }
             ui.separator();
-            if ui.button(RichText::new("📚 Examples").size(14.0)).on_hover_text("open the example library").clicked() {
-                self.examples.open = true;
-            }
-            if ui.selectable_label(self.show_preview, RichText::new("🧊 3D preview").size(14.0)).on_hover_text("show the assembled model in 3D (parts, joints, boundary conditions)").clicked() {
-                self.show_preview = !self.show_preview;
-            }
-            if ui.selectable_label(self.assistant.open, RichText::new("🤖 Assistant").size(14.0)).on_hover_text("chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Cursor").clicked() {
-                self.assistant.open = !self.assistant.open;
-            }
             let (cu, cr) = (!self.undo.is_empty() || self.project != self.base, !self.redo.is_empty());
             if ui.add_enabled(cu, egui::Button::new("↶")).on_hover_text("undo (⌘/Ctrl+Z)").clicked() {
                 self.undo();
             }
             if ui.add_enabled(cr, egui::Button::new("↷")).on_hover_text("redo (⌘/Ctrl+Shift+Z, ⌘/Ctrl+Y)").clicked() {
                 self.redo();
+            }
+            let nerr = self.issues.iter().filter(|i| i.error).count();
+            let nwarn = self.issues.iter().filter(|i| !i.error).count();
+            if ui.selectable_label(false, RichText::new(format!("✖ {nerr}  ⚠ {nwarn}")).color(if nerr > 0 { Color32::from_rgb(235, 100, 80) } else { Color32::GRAY })).on_hover_text("model check").clicked() {
+                self.bottom = BottomTab::Checks;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.selectable_label(self.assistant.open, RichText::new("🤖 Assistant").size(14.0)).on_hover_text("chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Cursor").clicked() {
+                    self.assistant.open = !self.assistant.open;
+                }
+                if ui.button(RichText::new("📚 Examples").size(14.0)).on_hover_text("open the example library").clicked() {
+                    self.examples.open = true;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            for (v, name) in [(View::Map, "🗺 Model Map"), (View::Cases, "▦ Case Setup"), (View::RunSetup, "⚙ Run Setup"), (View::Results, "📊 Results")] {
+                ui.selectable_value(&mut self.view, v, RichText::new(name).size(14.0));
+            }
+            ui.separator();
+            if ui.selectable_label(self.show_preview, RichText::new("🧊 3D preview").size(14.0)).on_hover_text("show the assembled model in 3D (parts, joints, boundary conditions)").clicked() {
+                self.show_preview = !self.show_preview;
             }
             let running = self.running();
             let nerr = self.issues.iter().filter(|i| i.error).count();
@@ -805,10 +813,6 @@ impl OmpApp {
                 let frac = self.progress.iter().map(|p| p.1).sum::<f32>() / self.progress.len().max(1) as f32;
                 ui.add(egui::ProgressBar::new(frac).desired_width(160.0).show_percentage());
                 ui.spinner();
-            }
-            let nwarn = self.issues.iter().filter(|i| !i.error).count();
-            if ui.selectable_label(false, RichText::new(format!("✖ {nerr}  ⚠ {nwarn}")).color(if nerr > 0 { Color32::from_rgb(235, 100, 80) } else { Color32::GRAY })).on_hover_text("model check").clicked() {
-                self.bottom = BottomTab::Checks;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format!("Chrono {}  ·  {}", self.chrono_version, self.project.study.kind.name())).small().weak());

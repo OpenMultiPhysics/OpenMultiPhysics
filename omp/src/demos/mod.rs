@@ -154,6 +154,7 @@ demos! {
     el_induction_thermal: "0D", "Electrical drives", "Induction motor start-up: winding heating", "";
     th_resistor_heatsink: "0D", "Heat transfer", "Power resistor on a heat sink (conduction, convection, radiation)", "";
     th_fe_heatsink_plate: "0D+3D", "Heat transfer", "Resistor heating an FE heat-sink plate (lumped ↔ FE coupling)", "";
+    th_ev_cable_cooling: "0D", "Heat transfer", "Liquid-cooled EV charging cable: oil loop, pump, radiator, pin heating", "";
     el_sallen_key_ac: "0D", "Electrical circuits", "Sallen–Key active low-pass: AC sweep", "";
     el_bridge_dc: "0D", "Electrical circuits", "Wheatstone bridge and diode: DC operating point", "";
     gas_shock_tube: "1D", "Gas dynamics", "Sod shock tube (exact Riemann solution)", "";

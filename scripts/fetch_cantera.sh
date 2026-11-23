@@ -77,7 +77,8 @@ if [ -z "$INST" ]; then
     windows-64)  MM=micromamba-win-64 ;;
     *) echo "no micromamba build for $OS-$ARCH" >&2; exit 1 ;;
   esac
-  MMBIN="$DEPS/micromamba$([ "$OS" = windows ] && echo .exe)"
+  # (not `$([ ... ] && echo .exe)`: the failing test is the substitution's exit status, which `set -e` treats as fatal)
+  if [ "$OS" = windows ]; then MMBIN="$DEPS/micromamba.exe"; else MMBIN="$DEPS/micromamba"; fi
   if [ ! -x "$MMBIN" ]; then
     echo "== downloading micromamba ($MM)"
     curl -fsSL --retry 5 --retry-delay 5 -o "$MMBIN" \

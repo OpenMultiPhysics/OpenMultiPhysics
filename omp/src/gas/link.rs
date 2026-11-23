@@ -1,0 +1,1333 @@
+//! Glue between the model map and the gas dynamics network: port nodes, building the runtime from
+//! the `gas_*` components, the co-simulation with Chrono (crank shafts, piston bodies, thrust
+//! mounts, turbomachinery spools), the frequency-domain acoustic analysis and model checks.
+
+use super::acoustic::{self, AcElem, AcNet, Medium, Mic, TermKind};
+use super::chem::{Chem, ChemKind, CHEM_DUCT};
+use super::defs::{is_gas, COMP_MODES, MECHS, TERMS};
+use super::net::{Comb, Cyl, CylValveDef, End, FlowKind, Friction, Kin, MicRt, NodeRef, Runtime, Shaft, Side, Track};
+use super::thermo::{self, Mech};
+use crate::assemble::{Built, Ctx, Probe, P};
+use crate::chrono::FrameRef;
+use crate::library::{self, Domain};
+use crate::model::{FnSpec, Project, StudyKind, Value};
+use crate::validate::Issue;
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+/// Settings of the Gas Setup component (defaults without one).
+pub struct Setup {
+    pub file: String,
+    pub phase: String,
+    pub oxidizer: String,
+    pub p_amb: f64,
+    pub t_amb: f64,
+    pub cfl: f64,
+    pub chem_tmin: f64,
+    pub rtol: f64,
+    pub atol: f64,
+    pub species_out: String,
+}
+
+pub fn setup(project: &Project, case: usize) -> Result<Setup, String> {
+    let mut s = Setup { file: "gri30.yaml".into(), phase: String::new(), oxidizer: "O2:1, N2:3.76".into(), p_amb: 101325.0, t_amb: 300.0, cfl: 0.8, chem_tmin: 700.0, rtol: 1e-7, atol: 1e-14, species_out: "O2, CO2, H2O, CO, NO".into() };
+    if let Some(c) = project.components.iter().find(|c| c.kind == "gas_setup") {
+        let p = P { comp: c, project, case };
+        let m = p.choice("mech");
+        if m == MECHS[MECHS.len() - 1] {
+            s.file = p.text("file");
+            s.phase = p.text("phase");
+            if s.file.trim().is_empty() {
+                return Err(format!("{}: choose a mechanism file", c.name));
+            }
+        } else {
+            s.file = m.split_whitespace().next().unwrap_or("gri30.yaml").to_string();
+        }
+        s.oxidizer = p.text("oxidizer");
+        s.p_amb = p.num("p_amb")?;
+        s.t_amb = p.num("T_amb")?;
+        s.cfl = p.num("cfl")?.clamp(0.05, 1.0);
+        s.chem_tmin = p.num("chem_tmin")?;
+        s.rtol = p.num("rtol")?;
+        s.atol = p.num("atol")?;
+        s.species_out = p.text("species_out");
+    }
+    Ok(s)
+}
+
+/// Mass fractions of the composition attributes (comp, fuel, phi, x) of a component.
+pub fn composition(p: &P, mech: &Mech, oxidizer: &str) -> Result<Vec<f64>, String> {
+    let name = &p.comp.name;
+    let r = match p.choice("comp").as_str() {
+        m if m == COMP_MODES[1] => mech.fuel_air(&p.text("fuel"), oxidizer, p.num("phi")?),
+        m if m == COMP_MODES[2] => mech.fuel_air(&p.text("fuel"), oxidizer, p.num("phi")?).and_then(|y| mech.complete_combustion(&y)),
+        m if m == COMP_MODES[3] => mech.y_of_x(&p.text("x")),
+        m if m == COMP_MODES[4] => mech.y_of_y(&p.text("x")),
+        _ => mech.y_of_x(oxidizer),
+    };
+    r.map_err(|e| format!("{name}: {e}"))
+}
+
+/// Role of a gas port.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Member {
+    Vol(usize),
+    End(usize, usize),
+    Flow,
+    Mic,
+    /// ECU sensor (reads the node, takes no part in it)
+    Sensor,
+}
+
+fn find(p: &mut [usize], i: usize) -> usize {
+    let mut r = i;
+    while p[r] != r {
+        r = p[r];
+    }
+    p[i] = r;
+    r
+}
+
+/// Groups of wired gas ports.
+struct GasNets {
+    net_of: HashMap<(u32, String), usize>,
+    members: Vec<Vec<(u32, String)>>,
+}
+
+impl GasNets {
+    fn new(project: &Project) -> GasNets {
+        GasNets::of(project, Domain::Gas)
+    }
+
+    /// Groups of wired ports of one domain (gas flow, or the control signals of the engine parts).
+    fn of(project: &Project, domain: Domain) -> GasNets {
+        let mut keys: Vec<(u32, String)> = vec![];
+        for c in project.components.iter().filter(|c| is_gas(&c.kind)) {
+            for pt in library::ports_of(c) {
+                if pt.domain == domain {
+                    keys.push((c.id, pt.name.clone()));
+                }
+            }
+        }
+        let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+        let mut parent: Vec<usize> = (0..keys.len()).collect();
+        for con in &project.connections {
+            if let (Some(&i), Some(&j)) = (idx.get(&(con.a.comp, con.a.port.clone())), idx.get(&(con.b.comp, con.b.port.clone()))) {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                parent[ri] = rj;
+            }
+        }
+        let mut root: HashMap<usize, usize> = HashMap::new();
+        let mut net_of = HashMap::new();
+        let mut members: Vec<Vec<(u32, String)>> = vec![];
+        for (i, k) in keys.iter().enumerate() {
+            let r = find(&mut parent, i);
+            let n = *root.entry(r).or_insert_with(|| {
+                members.push(vec![]);
+                members.len() - 1
+            });
+            members[n].push(k.clone());
+            net_of.insert(k.clone(), n);
+        }
+        GasNets { net_of, members }
+    }
+}
+
+/// Face areas of a pipe of `n` cells.
+fn pipe_areas(p: &P, n: usize, len: f64) -> Result<Vec<f64>, String> {
+    let (da, db) = (p.num("d_a")?, p.num("d_b")?);
+    let prof = p.choice("profile");
+    let tab = p.func("area_tab");
+    (0..=n)
+        .map(|i| {
+            let s = i as f64 / n as f64;
+            let a = match prof.as_str() {
+                "Exponential horn" => {
+                    let (aa, ab) = (0.25 * PI * da * da, 0.25 * PI * db * db);
+                    aa * (ab / aa).powf(s)
+                }
+                "Area table A(x)" => tab.eval(s * len),
+                _ => {
+                    let d = da + (db - da) * s;
+                    0.25 * PI * d * d
+                }
+            };
+            if a > 0.0 { Ok(a) } else { Err(format!("{}: the pipe area must be positive", p.comp.name)) }
+        })
+        .collect()
+}
+
+fn ncells(p: &P, len: f64, dx_key: &str) -> Result<usize, String> {
+    let n = p.int("ncells").unwrap_or(0);
+    Ok(if n > 0 { n as usize } else { (len / p.num(dx_key)?.max(1e-4)).ceil().max(2.0) as usize })
+}
+
+fn parse_list(s: &str) -> Vec<f64> {
+    s.split([',', ';', ' ']).filter_map(|t| t.trim().parse::<f64>().ok()).collect()
+}
+
+fn chem_of(s: &str) -> ChemKind {
+    match s {
+        x if x.starts_with("Equilibrium") => ChemKind::Equilibrium,
+        x if x.starts_with("Detailed") => ChemKind::Detailed,
+        x if x.starts_with("Global one-step") => ChemKind::OneStep { scale: 1.0, ea: None },
+        _ => ChemKind::None,
+    }
+}
+
+fn quat_rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    crate::assemble::qrot(q, v)
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The gas network of a model and its acoustic description.
+pub struct GasRt {
+    pub net: Runtime,
+    /// termination kind of every ambient volume (frequency-domain study)
+    terms: HashMap<usize, String>,
+    /// acoustic sources: (flow index, amplitude, anechoic, area)
+    sources: Vec<(usize, f64, bool, f64)>,
+    mic_defs: Vec<(String, u32, f64, bool)>,
+    /// mic → ambient volume of its node
+    mic_vol: Vec<Option<usize>>,
+    pub pure: bool,
+    /// geometry of the network on the model map (Flow view)
+    pub layout: super::viz::FlowLayout,
+}
+
+/// Builds the gas network; None without gas components.
+pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &HashMap<(u32, String), i32>, mech_ports: &HashMap<(u32, String), FrameRef>) -> Result<Option<GasRt>, String> {
+    let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| is_gas(&c.kind)).collect();
+    if comps.iter().all(|c| c.kind == "gas_setup") {
+        return Ok(None);
+    }
+    let su = setup(project, case)?;
+    let mech = thermo::load(&su.file, &su.phase)?;
+    let ox = su.oxidizer.clone();
+    // Cantera needed for equilibrium / kinetics / calibration
+    let want = comps.iter().any(|c| {
+        let p = P { comp: c, project, case };
+        match c.kind.as_str() {
+            "gas_volume" | "gas_combustor" | "gas_pipe" | "gas_duct" => matches!(chem_of(&p.choice("chem")), ChemKind::Equilibrium | ChemKind::Detailed) || p.choice("chem") == CHEM_DUCT[2],
+            "gas_cylinder" => p.choice("comb").starts_with("Detailed"),
+            _ => false,
+        }
+    });
+    let mut chem = Chem::new(mech.clone(), want)?;
+    chem.rtol = su.rtol;
+    chem.atol = su.atol;
+    for n in chem.notes.clone() {
+        cx.log.push(format!("gas dynamics: {n}"));
+    }
+    let mut rt = Runtime::new(mech.clone(), chem);
+    rt.cfl = su.cfl;
+    rt.chem_tmin = su.chem_tmin;
+    rt.report_species = su.species_out.split([',', ' ', ';']).filter(|s| !s.trim().is_empty()).filter_map(|s| mech.index(s.trim())).collect();
+    let y_air = mech.y_of_x(&ox).map_err(|e| format!("Gas Setup oxidizer: {e}"))?;
+    let mut member: HashMap<(u32, String), Member> = HashMap::new();
+    let mut terms: HashMap<usize, String> = HashMap::new();
+    let fixed = |v: f64| FnSpec::Const { v };
+
+    // ---------------------------------------------------------------- pass 1: volumes and pipes
+    for c in &comps {
+        let p = P { comp: c, project, case };
+        let name = c.name.clone();
+        let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+        match c.kind.as_str() {
+            "gas_ambient" => {
+                let y = composition(&p, &mech, &ox)?;
+                let (fp, ft) = (p.func("p"), p.func("T"));
+                let vi = rt.add_vol(&name, "", 1.0, fp.eval(0.0), ft.eval(0.0), y, Some((fp, ft)));
+                terms.insert(vi, p.choice("term"));
+                member.insert((c.id, "port".into()), Member::Vol(vi));
+            }
+            "gas_volume" | "gas_combustor" => {
+                let y = composition(&p, &mech, &ox)?;
+                let v = p.num("v").map_err(ctx)?;
+                if v <= 0.0 {
+                    return Err(ctx("the volume must be positive".into()));
+                }
+                let vi = rt.add_vol(&name, "", v, p.num("p0").map_err(ctx)?, p.num("T0").map_err(ctx)?, y, None);
+                rt.vols[vi].chem = chem_of(&p.choice("chem"));
+                if c.kind == "gas_volume" {
+                    if p.choice("wall") != "Adiabatic" {
+                        rt.vols[vi].wall = Some((p.num("h_wall")? * p.num("a_wall")?, p.num("t_wall")?));
+                    }
+                    for port in ["a", "b", "c"] {
+                        member.insert((c.id, port.into()), Member::Vol(vi));
+                    }
+                } else {
+                    rt.vols[vi].chem_t0 = p.num("ignite")?;
+                    for port in ["in", "out"] {
+                        member.insert((c.id, port.into()), Member::Vol(vi));
+                    }
+                    // fuel injector of the combustor
+                    let yf = mech.y_of_x(&p.text("fuel_in")).map_err(ctx)?;
+                    let h = mech.mix(&yf).h(p.num("fuel_T")?);
+                    rt.add_flow(&name, NodeRef::Vol(vi), None, 1.0, FlowKind::Injector { flow: p.func("fuel_flow"), y: yf, h, total: 0.0 });
+                    let fi = rt.flows.len() - 1;
+                    rt.flows[fi].comp = name.clone();
+                    rt.flows[fi].report = false;
+                }
+            }
+            "gas_pipe" | "gas_duct" => {
+                let len = p.num("length").map_err(ctx)?;
+                if len <= 0.0 {
+                    return Err(ctx("the length must be positive".into()));
+                }
+                let (n, af) = if c.kind == "gas_pipe" {
+                    let n = ncells(&p, len, "dx")?;
+                    (n, pipe_areas(&p, n, len)?)
+                } else {
+                    let n = p.int("ncells")?.max(4) as usize;
+                    (n, vec![p.num("area")?; n + 1])
+                };
+                let y = composition(&p, &mech, &ox)?;
+                let pi = rt.add_pipe(&name, len, af, p.num("p0")?, p.num("T0")?, p.num("u0")?, &y);
+                let pp = &mut rt.pipes[pi];
+                pp.friction = match p.choice("friction").as_str() {
+                    "Smooth wall (Blasius)" => Friction::Blasius,
+                    "Constant Darcy factor" => Friction::Darcy(p.num("f_d")?),
+                    _ => Friction::None,
+                };
+                pp.k_len = p.num("k_loss")? / len;
+                if p.choice("heat") != "Adiabatic" {
+                    pp.t_wall = Some(p.num("t_wall")?);
+                }
+                if c.kind == "gas_pipe" {
+                    pp.losses = p.boolean("losses");
+                }
+                pp.probes = parse_list(&p.text("probes")).into_iter().filter(|x| *x >= 0.0 && *x <= len).map(|x| (x, ((x / pp.dx) as usize).min(n - 1))).collect();
+                let chem_s = p.choice("chem");
+                pp.chem = chem_of(&chem_s);
+                member.insert((c.id, "a".into()), Member::End(pi, 0));
+                member.insert((c.id, "b".into()), Member::End(pi, 1));
+                if c.kind == "gas_duct" {
+                    let periodic = p.boolean("periodic");
+                    if periodic {
+                        pp.ends = [End::Pipe(pi, 1), End::Pipe(pi, 0)];
+                        pp.track = Some(Track::default());
+                        member.remove(&(c.id, "a".to_string()));
+                        member.remove(&(c.id, "b".to_string()));
+                    }
+                    pp.side = Some(Side { feed: None, exit: None, inj: p.num("inj_area")? * p.num("inj_cd")?, out: p.num("exit_area")? * p.num("exit_cd")? });
+                    member.insert((c.id, "feed".into()), Member::Flow);
+                    member.insert((c.id, "exit".into()), Member::Flow);
+                    if p.boolean("ignite") {
+                        let yb = mech.complete_combustion(&y).map_err(ctx)?;
+                        let (x0, x1) = (p.num("inert_x0")?, p.num("inert_x1")?);
+                        if x1 > x0 {
+                            rt.set_cells(pi, x0, x1, p.num("p0")?, p.num("T0")?, 0.0, &yb);
+                        }
+                        rt.set_cells(pi, p.num("ign_x0")?, p.num("ign_x1")?, p.num("ign_p")?, p.num("ign_T")?, p.num("ign_u")?, &yb);
+                    }
+                    if chem_s == CHEM_DUCT[2] {
+                        let (t1, t2, pc) = (p.num("cal_T1")?, p.num("cal_T2")?, p.num("cal_p")?);
+                        match rt.chem.calibrate(&y, pc, t1, t2) {
+                            Ok((scale, ea, tau1, tau2)) => {
+                                rt.pipes[pi].chem = ChemKind::OneStep { scale, ea: Some(ea) };
+                                cx.log.push(format!(
+                                    "{name}: one-step chemistry calibrated to Cantera ignition delays {} s at {t1} K and {} s at {t2} K ({} Pa): rate × {}, Ea = {} kJ/mol",
+                                    crate::model::fmt_num(tau1),
+                                    crate::model::fmt_num(tau2),
+                                    crate::model::fmt_num(pc),
+                                    crate::model::fmt_num(scale),
+                                    crate::model::fmt_num(ea / 1e6)
+                                ));
+                            }
+                            Err(e) => cx.log.push(format!("{name}: calibration not possible ({e}): Westbrook–Dryer rate used")),
+                        }
+                    }
+                    if let Ok(d) = super::chem::cj_speed(&mech, &y, p.num("T0")?, p.num("p0")?) {
+                        cx.log.push(format!("{name}: Chapman–Jouguet speed of the fresh mixture ≈ {} m/s (complete-combustion products)", crate::model::fmt_num(d)));
+                    }
+                }
+            }
+            "gas_helmholtz" => {
+                let (v, l, d) = (p.num("v")?, p.num("neck_l")?, p.num("neck_d")?);
+                let n = p.int("ncells")?.max(2) as usize;
+                let t0 = p.num("T0")?;
+                let pi = rt.add_pipe(&name, l, vec![0.25 * PI * d * d; n + 1], su.p_amb, t0, 0.0, &y_air);
+                rt.pipes[pi].friction = Friction::Blasius;
+                rt.pipes[pi].report = false;
+                let vi = rt.add_vol(&name, "cavity", v, su.p_amb, t0, y_air.clone(), None);
+                rt.pipes[pi].ends[1] = End::Vol(vi);
+                member.insert((c.id, "port".into()), Member::End(pi, 0));
+            }
+            "gas_quarter_wave" => {
+                let (l, d) = (p.num("length")?, p.num("d")?);
+                let n = (l / p.num("dx")?.max(1e-4)).ceil().max(2.0) as usize;
+                let pi = rt.add_pipe(&name, l, vec![0.25 * PI * d * d; n + 1], su.p_amb, p.num("T0")?, 0.0, &y_air);
+                rt.pipes[pi].friction = Friction::Blasius;
+                member.insert((c.id, "port".into()), Member::End(pi, 0));
+            }
+            "gas_muffler" => {
+                let (l, d) = (p.num("length")?, p.num("d")?);
+                let n = (l / p.num("dx")?.max(1e-4)).ceil().max(2.0) as usize;
+                let pi = rt.add_pipe(&name, l, vec![0.25 * PI * d * d; n + 1], su.p_amb, p.num("T0")?, 0.0, &y_air);
+                member.insert((c.id, "in".into()), Member::End(pi, 0));
+                member.insert((c.id, "out".into()), Member::End(pi, 1));
+            }
+            "gas_cylinder" => {
+                let y = composition(&p, &mech, &ox)?;
+                let (bore, stroke, cr) = (p.num("bore")?, p.num("stroke")?, p.num("cr")?);
+                if bore <= 0.0 || stroke <= 0.0 || cr <= 1.0 {
+                    return Err(ctx("bore and stroke must be positive and the compression ratio above 1".into()));
+                }
+                let area = 0.25 * PI * bore * bore;
+                let vc = area * stroke / (cr - 1.0);
+                let vi = rt.add_vol(&name, "", vc, p.num("p0")?, p.num("T0")?, y, None);
+                rt.vols[vi].report = true;
+                for port in ["intake", "exhaust"] {
+                    member.insert((c.id, port.into()), Member::Flow);
+                }
+            }
+            "gas_orifice" | "gas_valve" | "gas_nozzle" | "gas_compressor" | "gas_turbine" => {
+                for pt in library::ports_of(c).iter().filter(|x| x.domain == Domain::Gas) {
+                    member.insert((c.id, pt.name.clone()), Member::Flow);
+                }
+            }
+            "gas_injector" | "gas_source" => {
+                member.insert((c.id, "port".into()), Member::Flow);
+            }
+            "gas_throttle" => {
+                for port in ["a", "b"] {
+                    member.insert((c.id, port.into()), Member::Flow);
+                }
+            }
+            "gas_fuel_injector" => {
+                if !p.choice("mode").starts_with("Direct") {
+                    member.insert((c.id, "port".into()), Member::Flow);
+                }
+            }
+            "gas_ecu" => {
+                for port in ["map", "lambda"] {
+                    member.insert((c.id, port.into()), Member::Sensor);
+                }
+            }
+            "gas_mic" => {
+                member.insert((c.id, "port".into()), Member::Mic);
+            }
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- nodes
+    let nets = GasNets::new(project);
+    let mut node_of_net: Vec<Option<NodeRef>> = vec![None; nets.members.len()];
+    let mut ambient: Option<usize> = None;
+    let mut amb = |rt: &mut Runtime| -> usize {
+        *ambient.get_or_insert_with(|| {
+            let vi = rt.add_vol("Ambient", "", 1.0, su.p_amb, su.t_amb, y_air.clone(), Some((fixed(su.p_amb), fixed(su.t_amb))));
+            rt.vols[vi].report = false;
+            vi
+        })
+    };
+    let lbl = |m: &(u32, String)| project.comp(m.0).map(|c| format!("{}:{}", c.name, m.1)).unwrap_or_default();
+    for (ni, mem) in nets.members.iter().enumerate() {
+        let roles: Vec<(&(u32, String), Member)> = mem.iter().filter_map(|m| member.get(m).map(|r| (m, *r))).collect();
+        let mut vols: Vec<usize> = roles.iter().filter_map(|(_, r)| if let Member::Vol(v) = r { Some(*v) } else { None }).collect();
+        vols.dedup();
+        vols.sort();
+        vols.dedup();
+        let ends: Vec<(usize, usize)> = roles.iter().filter_map(|(_, r)| if let Member::End(p, e) = r { Some((*p, *e)) } else { None }).collect();
+        let flows = roles.iter().filter(|(_, r)| *r == Member::Flow).count();
+        let node = if vols.len() > 1 {
+            return Err(format!("{}: two volumes are wired together directly: connect volumes through a pipe, orifice or valve", roles.iter().map(|r| lbl(r.0)).collect::<Vec<_>>().join(", ")));
+        } else if let Some(&v) = vols.first() {
+            for (p, e) in &ends {
+                rt.pipes[*p].ends[*e] = End::Vol(v);
+            }
+            Some(NodeRef::Vol(v))
+        } else if ends.is_empty() {
+            if flows == 0 {
+                None
+            } else if flows == 1 {
+                Some(NodeRef::Vol(amb(&mut rt)))
+            } else {
+                let vi = rt.add_vol(&format!("Junction{}", ni + 1), "", 1e-4, su.p_amb, su.t_amb, y_air.clone(), None);
+                rt.vols[vi].junction = true;
+                rt.vols[vi].report = false;
+                cx.log.push(format!("gas: {} are wired without a pipe or volume between them: a 0.1 L junction volume was added", roles.iter().map(|r| lbl(r.0)).collect::<Vec<_>>().join(", ")));
+                Some(NodeRef::Vol(vi))
+            }
+        } else if ends.len() == 1 && flows == 0 {
+            None
+        } else if ends.len() == 1 {
+            rt.pipes[ends[0].0].ends[ends[0].1] = End::Flow;
+            Some(NodeRef::End(ends[0].0, ends[0].1))
+        } else if ends.len() == 2 && flows == 0 && {
+            // equal areas: joined directly (exact Riemann coupling); an area jump becomes a lumped
+            // junction (pressure continuity, conserved mass and energy flow)
+            let ar = |(p, e): (usize, usize)| rt.pipes[p].af[if e == 0 { 0 } else { rt.pipes[p].n }];
+            let (a1, a2) = (ar(ends[0]), ar(ends[1]));
+            a1.max(a2) / a1.min(a2) < 1.05
+        } {
+            let (a, b) = (ends[0], ends[1]);
+            rt.pipes[a.0].ends[a.1] = End::Pipe(b.0, b.1);
+            rt.pipes[b.0].ends[b.1] = End::Pipe(a.0, a.1);
+            None
+        } else {
+            // junction volume: half of the adjacent end cells
+            let mut v = 0.0;
+            let (mut pr, mut tt) = (0.0, 0.0);
+            let mut y = vec![0.0; mech.n()];
+            for (p, e) in &ends {
+                let pp = &rt.pipes[*p];
+                let c = if *e == 0 { 0 } else { pp.n - 1 };
+                v += 0.5 * pp.ac[c] * pp.dx;
+                pr += pp.prim[c].p / ends.len() as f64;
+                tt += pp.prim[c].t / ends.len() as f64;
+                for k in 0..mech.n() {
+                    y[k] += pp.y[c * mech.n() + k] / ends.len() as f64;
+                }
+            }
+            let name = mem.first().and_then(|m| project.comp(m.0)).map(|c| c.name.clone()).unwrap_or_default();
+            let vi = rt.add_vol(&format!("{name} junction"), "", v, pr, tt, y, None);
+            rt.vols[vi].junction = true;
+            rt.vols[vi].report = false;
+            for (p, e) in &ends {
+                rt.pipes[*p].ends[*e] = End::Vol(vi);
+            }
+            Some(NodeRef::Vol(vi))
+        };
+        node_of_net[ni] = node;
+    }
+    let node = |rt: &mut Runtime, comp: u32, port: &str, amb: &mut dyn FnMut(&mut Runtime) -> usize| -> NodeRef {
+        match nets.net_of.get(&(comp, port.to_string())).and_then(|n| node_of_net[*n]) {
+            Some(n) => n,
+            None => NodeRef::Vol(amb(rt)),
+        }
+    };
+
+    // ---------------------------------------------------------------- shafts
+    let gs = cx.ground_shaft_id();
+    let mut shaft_idx: HashMap<i32, usize> = HashMap::new();
+    let mut shaft_of = |rt: &mut Runtime, cx: &mut Ctx, comp: u32, port: &str, rpm: f64| -> Result<usize, String> {
+        if let Some(&sid) = shaft_ports.get(&(comp, port.to_string()))
+            && Some(sid) != gs {
+                if let Some(i) = shaft_idx.get(&sid) {
+                    return Ok(*i);
+                }
+                let g = cx.ground_shaft()?;
+                let item = cx.sim.shaft_couple_add(12, sid, g, -1, &[], -1, -1)?;
+                let s = cx.sim.shaft_get(sid);
+                rt.shafts.push(Shaft { th0: s[0], w0: s[1], a0: 0.0, t_int: 0.0, chrono: Some((sid, item)) });
+                shaft_idx.insert(sid, rt.shafts.len() - 1);
+                return Ok(rt.shafts.len() - 1);
+            }
+        rt.shafts.push(Shaft { th0: 0.0, w0: rpm * PI / 30.0, a0: 0.0, t_int: 0.0, chrono: None });
+        Ok(rt.shafts.len() - 1)
+    };
+
+    // ---------------------------------------------------------------- pass 2: flow elements, cylinders, mics
+    let mut sources = vec![];
+    let mut mic_defs = vec![];
+    for c in &comps {
+        let p = P { comp: c, project, case };
+        let name = c.name.clone();
+        let ctx = |e: String| format!("{name}: {e}");
+        match c.kind.as_str() {
+            "gas_orifice" => {
+                let a = node(&mut rt, c.id, "a", &mut amb);
+                let b = node(&mut rt, c.id, "b", &mut amb);
+                let d = p.num("d")?;
+                rt.add_flow(&name, a, Some(b), p.num("cd")?, FlowKind::Orifice { area: 0.25 * PI * d * d, open: p.func("open") });
+            }
+            "gas_valve" => {
+                let a = node(&mut rt, c.id, "a", &mut amb);
+                let b = node(&mut rt, c.id, "b", &mut amb);
+                let d = p.num("d")?;
+                let cam = p.choice("control").starts_with("Crank");
+                let (f, cam) = if cam {
+                    let si = shaft_of(&mut rt, cx, c.id, "crank", 0.0)?;
+                    (p.func("cam"), Some((si, p.num("period")?)))
+                } else {
+                    (p.func("f"), None)
+                };
+                rt.add_flow(&name, a, Some(b), p.num("cd")?, FlowKind::Valve { area: 0.25 * PI * d * d, f, cam, check: p.boolean("check") });
+            }
+            "gas_nozzle" => {
+                let a = node(&mut rt, c.id, "in", &mut amb);
+                let b = node(&mut rt, c.id, "out", &mut amb);
+                let (at, ae) = (p.num("a_t")?, p.num("a_e")?);
+                if at <= 0.0 || ae < at {
+                    return Err(ctx("the throat area must be positive and the exit area at least the throat area".into()));
+                }
+                let body = match mech_ports.get(&(c.id, "mount".to_string())).and_then(|f| f.body_id()) {
+                    Some(bid) if bid >= 0 => {
+                        let d = p.vec3("dir")?;
+                        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+                        let f = cx.sim.function(0, &[0.0])?;
+                        cx.sim.body_load(bid, false, [0.0; 3], [d[0] / l, d[1] / l, d[2] / l], true, f)?;
+                        Some((bid, f))
+                    }
+                    _ => None,
+                };
+                rt.add_flow(&name, a, Some(b), p.num("cd")?, FlowKind::Nozzle { at, ae, thrust: 0.0, t_int: 0.0, body, ue: 0.0, me: 0.0 });
+            }
+            "gas_compressor" => {
+                let a = node(&mut rt, c.id, "in", &mut amb);
+                let b = node(&mut rt, c.id, "out", &mut amb);
+                let si = shaft_of(&mut rt, cx, c.id, "shaft", p.num("rpm")?)?;
+                rt.add_flow(
+                    &name,
+                    a,
+                    Some(b),
+                    1.0,
+                    FlowKind::Compressor { r_tip: p.num("r_tip")?, area: p.num("area")?, len: p.num("len")?.max(1e-3), psi0: p.num("psi0")?, hh: p.num("H")?, w: p.num("W")?.max(1e-3), eta_max: p.num("eta_max")?, phi_opt: p.num("phi_opt")?, phi_w: p.num("phi_w")?.max(1e-3), shaft: si, off: 0, eta: 0.0, pr: 1.0, power: 0.0, phi: 0.0 },
+                );
+            }
+            "gas_turbine" => {
+                let a = node(&mut rt, c.id, "in", &mut amb);
+                let b = node(&mut rt, c.id, "out", &mut amb);
+                let si = shaft_of(&mut rt, cx, c.id, "shaft", p.num("rpm")?)?;
+                rt.add_flow(&name, a, Some(b), p.num("cd")?, FlowKind::Turbine { area: p.num("area")?, r_tip: p.num("r_tip")?, eta_max: p.num("eta_max")?, bsr_opt: p.num("bsr_opt")?.max(1e-3), shaft: si, eta: 0.0, pr: 1.0, power: 0.0 });
+            }
+            "gas_injector" => {
+                let a = node(&mut rt, c.id, "port", &mut amb);
+                let y = mech.y_of_x(&p.text("species")).map_err(ctx)?;
+                let h = mech.mix(&y).h(p.num("T")?);
+                rt.add_flow(&name, a, None, 1.0, FlowKind::Injector { flow: p.func("flow"), y, h, total: 0.0 });
+            }
+            "gas_source" => {
+                let a = node(&mut rt, c.id, "port", &mut amb);
+                let q = if project.study.kind == StudyKind::Frequency { FnSpec::Const { v: 0.0 } } else { p.func("q") };
+                let fi = rt.add_flow(&name, a, None, 1.0, FlowKind::Source { q });
+                sources.push((fi, p.num("q_amp")?, p.boolean("anechoic"), p.num("area")?));
+            }
+            "gas_duct" => {
+                let Some(pi) = rt.pipes.iter().position(|x| x.comp == name) else { continue };
+                // side ports count only when wired (an unwired feed is not an ambient supply)
+                let side = |port: &str| nets.net_of.get(&(c.id, port.to_string())).filter(|n| nets.members[**n].len() > 1).and_then(|n| node_of_net[*n]);
+                let feed = side("feed");
+                let exit = side("exit");
+                let exit = exit.or_else(|| if p.num("exit_area").unwrap_or(0.0) > 0.0 { Some(NodeRef::Vol(amb(&mut rt))) } else { None });
+                if let Some(s) = rt.pipes[pi].side.as_mut() {
+                    s.feed = feed;
+                    s.exit = exit;
+                }
+            }
+            "gas_cylinder" => {
+                let vi = rt.vols.iter().position(|v| v.comp == name && v.tag.is_empty() && v.fixed.is_none()).ok_or("cylinder volume")?;
+                let (bore, stroke, cr) = (p.num("bore")?, p.num("stroke")?, p.num("cr")?);
+                let area = 0.25 * PI * bore * bore;
+                let four = p.choice("strokes") == "4-stroke";
+                let period = if four { 720.0 } else { 360.0 };
+                let phase = p.num("phase")?.to_radians();
+                let piston = mech_ports.get(&(c.id, "piston".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
+                let crank_wired = shaft_ports.get(&(c.id, "crank".to_string())).is_some_and(|s| Some(*s) != gs);
+                let kin = match piston {
+                    None => Kin::Crank(shaft_of(&mut rt, cx, c.id, "crank", p.num("rpm")?)?),
+                    Some(body) => {
+                        let block = mech_ports.get(&(c.id, "block".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
+                        let ax = p.vec3("axis")?;
+                        let l = (dot(ax, ax)).sqrt().max(1e-12);
+                        let axis = [ax[0] / l, ax[1] / l, ax[2] / l];
+                        let shaft = if crank_wired { Some(shaft_of(&mut rt, cx, c.id, "crank", 0.0)?) } else { None };
+                        let th0 = match shaft {
+                            Some(si) => rt.shafts[si].th0 + phase,
+                            None => p.num("theta0")?.to_radians(),
+                        };
+                        let bp = cx.sim.body_get(body);
+                        let (bpos, bq) = ([bp[0], bp[1], bp[2]], [bp[3], bp[4], bp[5], bp[6]]);
+                        let (gpos, gq) = match block {
+                            Some(bk) => {
+                                let s = cx.sim.body_get(bk);
+                                ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]])
+                            }
+                            None => ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
+                        };
+                        let s0 = dot([bpos[0] - gpos[0], bpos[1] - gpos[1], bpos[2] - gpos[2]], axis);
+                        let tmp = Cyl::geometry_only(bore, stroke, p.num("rod")?);
+                        let (x0, _) = tmp.kinematics(th0);
+                        // body-frame directions of the loads (force on the piston away from the head)
+                        let inv = |q: [f64; 4]| [q[0], -q[1], -q[2], -q[3]];
+                        let dp = quat_rot(inv(bq), [-axis[0], -axis[1], -axis[2]]);
+                        let fp = cx.sim.function(0, &[0.0])?;
+                        cx.sim.body_load(body, false, [0.0; 3], dp, true, fp)?;
+                        let fb = match block {
+                            Some(bk) => {
+                                let f = cx.sim.function(0, &[0.0])?;
+                                cx.sim.body_load(bk, false, [0.0; 3], quat_rot(inv(gq), axis), true, f)?;
+                                f
+                            }
+                            None => -1,
+                        };
+                        let _ = gq;
+                        Kin::Piston { body, block, axis, s_tdc: s0 + x0, s0, v0: 0.0, a0: 0.0, f_int: 0.0, fns: (fp, fb), shaft, th_prev: th0, w_est: 0.0 }
+                    }
+                };
+                let valve = |pre: &str| -> Result<CylValveDef, String> {
+                    Ok(CylValveDef { open: p.num(&format!("{pre}_open"))?, close: p.num(&format!("{pre}_close"))?, lift: p.num(&format!("{pre}_lift"))?, d: p.num(&format!("{pre}_d"))?, n: p.num(&format!("{pre}_n"))? })
+                };
+                let comb = match p.choice("comb").as_str() {
+                    s if s.starts_with("Wiebe") => Comb::Wiebe { soc: p.num("soc")?, dur: p.num("dur")?.max(1.0), a: p.num("wiebe_a")?, m: p.num("wiebe_m")?, eta: p.num("eta_c")?.clamp(0.0, 1.0) },
+                    s if s.starts_with("Spark") => Comb::Spark { dur0: p.num("burn_dur")?.max(1.0), a: p.num("wiebe_a_si")?, m: p.num("wiebe_m_si")?, eta: p.num("eta_c")?.clamp(0.0, 1.0) },
+                    s if s.starts_with("Detailed") => Comb::Kinetics(ChemKind::Detailed),
+                    s if s.starts_with("Global") => Comb::Kinetics(ChemKind::OneStep { scale: 1.0, ea: None }),
+                    _ => Comb::Motored,
+                };
+                if let Comb::Kinetics(k) = comb {
+                    rt.vols[vi].chem = k;
+                }
+                rt.vols[vi].cyl = Some(rt.cyls.len());
+                let di = if p.choice("fueling") == "Direct injection" {
+                    let y = mech.y_of_x(&p.text("inj_fuel")).map_err(ctx)?;
+                    let h = mech.mix(&y).h(p.num("inj_T")?);
+                    Some((y, p.num("inj_mass")?, p.num("soi")?, p.num("inj_dur")?.max(0.1), h))
+                } else {
+                    None
+                };
+                let ht = match p.choice("ht").as_str() {
+                    "Woschni" => 1,
+                    "Hohenberg" => 2,
+                    _ => 0,
+                };
+                let mut cy = Cyl::geometry_only(bore, stroke, p.num("rod")?);
+                cy.comp = name.clone();
+                cy.vol = vi;
+                cy.area = area;
+                cy.vc = area * stroke / (cr - 1.0);
+                cy.period = period;
+                cy.phase = phase;
+                cy.kin = kin;
+                cy.p_cc = p.num("p_cc")?;
+                cy.valves = [valve("iv")?, valve("ev")?];
+                cy.comb = comb;
+                cy.di = di;
+                cy.ht = (ht, p.num("t_wall")?, p.num("ht_mult")?);
+                cy.friction = p.choice("friction").starts_with("Chen").then(|| p.num("fric_mult")).transpose()?;
+                let ci = rt.cyls.len();
+                rt.cyls.push(cy);
+                // initial angle, volume and cycle angle
+                let (th, _) = match &rt.cyls[ci].kin {
+                    Kin::Crank(si) => (rt.shafts[*si].th0 + phase, 0.0),
+                    Kin::Piston { th_prev, .. } => (*th_prev, 0.0),
+                };
+                let (x, _) = rt.cyls[ci].kinematics(th);
+                rt.cyls[ci].theta = th;
+                rt.cyls[ci].phi_prev = rt.cyls[ci].cycle_deg(th);
+                rt.cyls[ci].x = x;
+                let v = rt.cyls[ci].vc + area * x;
+                let vol = &mut rt.vols[vi];
+                let scale = v / vol.v;
+                vol.v = v;
+                // keep the initial pressure and temperature: scale the mass
+                let o = vol.off;
+                for k in 0..rt.ns + 1 {
+                    rt.x[o + k] *= scale;
+                }
+                let ia = node(&mut rt, c.id, "intake", &mut amb);
+                let ie = node(&mut rt, c.id, "exhaust", &mut amb);
+                let cd = [p.num("iv_cd")?, p.num("ev_cd")?];
+                rt.add_flow(&name, NodeRef::Vol(vi), Some(ia), cd[0], FlowKind::CylValve { cyl: ci, which: 0 });
+                rt.add_flow(&name, NodeRef::Vol(vi), Some(ie), cd[1], FlowKind::CylValve { cyl: ci, which: 1 });
+            }
+            "gas_mic" => {
+                mic_defs.push((name.clone(), c.id, p.num("r")?, p.boolean("half_space")));
+                let net = nets.net_of.get(&(c.id, "port".to_string())).copied();
+                let ends: Vec<(usize, usize)> = net.map(|n| nets.members[n].iter().filter_map(|m| if let Some(Member::End(pi, e)) = member.get(m) { Some((*pi, *e)) } else { None }).collect()).unwrap_or_default();
+                if ends.is_empty() {
+                    return Err(ctx("wire the microphone to the node of an open pipe end (tail pipe and Ambient)".into()));
+                }
+                let mix = mech.mix(&y_air);
+                rt.mics.push(MicRt { comp: name.clone(), ends, r: p.num("r")?.max(1e-3), half: p.boolean("half_space"), rho0: su.p_amb / (mix.r * su.t_amb), c0: mix.sound(su.t_amb), t_start: p.num("t_start")?, hist: vec![], p: 0.0, q: 0.0, p_hist: vec![] });
+            }
+            _ => {}
+        }
+    }
+    // ---------------------------------------------------------------- pass 3: engine control
+    let sig = GasNets::of(project, Domain::Signal);
+    // the component (id) of `kind` whose `port` shares the signal net of (id, port)
+    let peers = |id: u32, port: &str, kind: &str, peer_port: &str| -> Vec<u32> {
+        sig.net_of
+            .get(&(id, port.to_string()))
+            .map(|n| sig.members[*n].iter().filter(|m| m.1 == peer_port && project.comp(m.0).is_some_and(|c| c.kind == kind)).map(|m| m.0).collect())
+            .unwrap_or_default()
+    };
+    let cyl_index = |rt: &Runtime, id: u32| project.comp(id).and_then(|c| rt.cyls.iter().position(|y| y.comp == c.name));
+    // a sensor reads its node, or the pipe end it is wired to
+    let sensor = |rt: &mut Runtime, amb: &mut dyn FnMut(&mut Runtime) -> usize, id: u32, port: &str| -> Option<NodeRef> {
+        let n = *nets.net_of.get(&(id, port.to_string()))?;
+        if nets.members[n].len() < 2 {
+            return None;
+        }
+        node_of_net[n].or_else(|| nets.members[n].iter().find_map(|m| if let Some(Member::End(pi, e)) = member.get(m) { Some(NodeRef::End(*pi, *e)) } else { None })).or_else(|| Some(NodeRef::Vol(amb(rt))))
+    };
+    let mut flow_of: HashMap<u32, usize> = HashMap::new();
+    for c in &comps {
+        let p = P { comp: c, project, case };
+        let name = c.name.clone();
+        let ctx = |e: String| format!("{name}: {e}");
+        match c.kind.as_str() {
+            "gas_throttle" => {
+                let a = node(&mut rt, c.id, "a", &mut amb);
+                let b = node(&mut rt, c.id, "b", &mut amb);
+                let pos = (p.choice("control") == super::defs::THROTTLE_CTRL[0]).then(|| p.func("pos"));
+                let f0 = pos.as_ref().map(|f| f.eval(0.0) / 100.0).unwrap_or(0.05).clamp(0.0, 1.0);
+                let th = super::engine::Throttle { d: p.num("d")?, theta0: p.num("theta0")?.clamp(0.0, 30.0), bypass: p.num("bypass")?.max(0.0), pos, tau: p.num("tau")?.max(0.0), cmd: f0, frac: f0 };
+                flow_of.insert(c.id, rt.add_flow(&name, a, Some(b), p.num("cd")?, FlowKind::Throttle(th)));
+            }
+            "gas_fuel_injector" => {
+                let direct = p.choice("mode").starts_with("Direct");
+                let cyl = peers(c.id, "cyl", "gas_cylinder", "inj").first().and_then(|id| cyl_index(&rt, *id)).ok_or_else(|| ctx("wire 'cyl' to the 'inj' port of an Engine Cylinder (its cycle times the injection)".into()))?;
+                let a = if direct { NodeRef::Vol(rt.cyls[cyl].vol) } else { node(&mut rt, c.id, "port", &mut amb) };
+                let y = mech.y_of_x(&p.text("species")).map_err(ctx)?;
+                let h = mech.mix(&y).h(p.num("T")?);
+                let inj = super::engine::Injector {
+                    cyl,
+                    y,
+                    h,
+                    rate: p.num("rate")?.max(1e-9),
+                    mass: p.num("mass")?.max(0.0),
+                    eoi: p.num("eoi")?,
+                    direct,
+                    film_x: if direct { 0.0 } else { p.num("film_x")? },
+                    film_tau: if direct { 0.0 } else { p.num("film_tau")? },
+                    film: 0.0,
+                    inj_rate: 0.0,
+                    delivered: 0.0,
+                    pulse: None,
+                    armed: true,
+                    latched: 0.0,
+                    cut: false,
+                    ecu: None,
+                };
+                flow_of.insert(c.id, rt.add_flow(&name, a, None, 1.0, FlowKind::FuelInj(inj)));
+            }
+            "gas_spark_plug" => {
+                let cid = *peers(c.id, "cyl", "gas_cylinder", "spark").first().ok_or_else(|| ctx("wire 'cyl' to the 'spark' port of an Engine Cylinder".into()))?;
+                let ci = cyl_index(&rt, cid).ok_or_else(|| ctx("its cylinder is not part of the gas network".into()))?;
+                let cc = project.comp(cid).unwrap();
+                let octane = P { comp: cc, project, case }.num("octane").unwrap_or(95.0);
+                if !matches!(rt.cyls[ci].comb, Comb::Spark { .. }) {
+                    cx.log.push(format!("warning: {name}: cylinder {} does not use the 'Spark ignition' combustion model: the spark plug only reports its timing", cc.name));
+                }
+                rt.cyls[ci].spark = Some(super::engine::Spark { advance: p.num("advance")?, delay_ms: p.num("delay")?.max(0.0), cut: false, soc: None, dur: 45.0, since: 1e9, misfires: 0, knock: 0.0, knock_last: 0.0, knock_onset: None, knock_onset_last: None, octane, ecu: None, phi_charge: 0.0 });
+            }
+            _ => {}
+        }
+    }
+    for c in comps.iter().filter(|c| c.kind == "gas_ecu") {
+        let p = P { comp: c, project, case };
+        let name = c.name.clone();
+        let ei = rt.ecus.len();
+        let throttles: Vec<usize> = peers(c.id, "throttle", "gas_throttle", "cmd").iter().filter_map(|id| flow_of.get(id).copied()).collect();
+        let injectors: Vec<usize> = peers(c.id, "injection", "gas_fuel_injector", "ecu").iter().filter_map(|id| flow_of.get(id).copied()).collect();
+        let plugs: Vec<u32> = peers(c.id, "ignition", "gas_spark_plug", "ecu");
+        let mut cyls: Vec<usize> = vec![];
+        for id in &plugs {
+            if let Some(ci) = peers(*id, "cyl", "gas_cylinder", "spark").first().and_then(|cid| cyl_index(&rt, *cid)) {
+                if let Some(sp) = rt.cyls[ci].spark.as_mut() {
+                    sp.ecu = Some(ei);
+                }
+                cyls.push(ci);
+            }
+        }
+        let mut fa_stoich = 0.0;
+        for fi in &injectors {
+            if let FlowKind::FuelInj(inj) = &mut rt.flows[*fi].kind {
+                inj.ecu = Some(ei);
+                cyls.push(inj.cyl);
+                if fa_stoich == 0.0 {
+                    // stoichiometric mixture of this fuel with the oxidizer
+                    let xf: String = inj.y.iter().enumerate().filter(|(_, v)| **v > 0.0).map(|(k, v)| format!("{}:{}", mech.species[k].name, v / mech.species[k].w)).collect::<Vec<_>>().join(", ");
+                    if let Ok(y) = mech.fuel_air(&xf, &ox, 1.0) {
+                        let yf: f64 = (0..mech.n()).filter(|k| mech.is_fuel(*k)).map(|k| y[k]).sum();
+                        fa_stoich = yf / (1.0 - yf).max(1e-9);
+                    }
+                }
+            }
+        }
+        for fi in &throttles {
+            if let FlowKind::Throttle(th) = &mut rt.flows[*fi].kind
+                && th.pos.is_some() {
+                    cx.log.push(format!("warning: {name}: throttle {} takes its position from its time function (set 'Position from' to ECU)", rt.flows[*fi].comp));
+                }
+        }
+        cyls.sort();
+        cyls.dedup();
+        if cyls.is_empty() {
+            cyls = (0..rt.cyls.len()).collect();
+        }
+        let vd = cyls.iter().map(|ci| rt.cyls[*ci].vd()).sum::<f64>() / cyls.len().max(1) as f64;
+        let adv_const = (p.choice("adv_mode") == super::defs::ADVANCE_MODES[0]).then(|| p.num("advance")).transpose()?;
+        let map = sensor(&mut rt, &mut amb, c.id, "map");
+        let lambda = sensor(&mut rt, &mut amb, c.id, "lambda");
+        if map.is_none() {
+            cx.log.push(format!("warning: {name}: 'map' is not wired: the fueling assumes ambient manifold pressure"));
+        }
+        rt.ecus.push(super::engine::Ecu {
+            comp: name.clone(),
+            map,
+            lambda,
+            pedal: p.func("pedal"),
+            idle_rpm: p.num("idle_rpm")?,
+            idle_base: p.num("idle_base")?,
+            accel_enrich: p.num("accel_enrich")?,
+            map_rate: 0.0,
+            cl_hold: 0.0,
+            map_slow: 0.0,
+            idle_kp: p.num("idle_kp")?,
+            idle_ki: p.num("idle_ki")?,
+            thr_min: p.num("thr_min")?,
+            rev_limit: p.num("rev_limit")?,
+            phi_target: p.num("phi_target")?.max(0.05),
+            ve: p.func("ve"),
+            ve_load: p.num("ve_load")?,
+            eoi: p.num("eoi")?,
+            closed_loop: p.boolean("closed_loop"),
+            cl_gain: p.num("cl_gain")?,
+            cl_start: p.num("cl_start")?,
+            dfco: p.boolean("dfco"),
+            film_comp: p.boolean("film_comp"),
+            adv_const,
+            adv_table: p.func("adv_table"),
+            adv_load: p.num("adv_load")?,
+            adv_offset: p.num("adv_offset")?,
+            p_amb: su.p_amb,
+            fa_stoich,
+            vd,
+            throttles,
+            injectors,
+            cyls,
+            idle_i: 0.0,
+            trim: 0.0,
+            rev_cut: false,
+            decel_cut: false,
+            rpm: 0.0,
+            map_p: su.p_amb,
+            map_t: su.t_amb,
+            lambda_meas: f64::NAN,
+            throttle_cmd: 0.0,
+            advance: 0.0,
+            fuel_mass: 0.0,
+            pulse_ms: 0.0,
+            pedal_now: 0.0,
+        });
+        cx.log.push(format!("{name}: engine control of {} cylinder(s), {} injector(s), {} throttle(s); stoichiometric fuel/air = 1/{}", rt.ecus[ei].cyls.len(), rt.ecus[ei].injectors.len(), rt.ecus[ei].throttles.len(), crate::model::fmt_num(1.0 / fa_stoich.max(1e-9))));
+    }
+    let mic_vol: Vec<Option<usize>> = mic_defs
+        .iter()
+        .map(|(_, id, _, _)| nets.net_of.get(&(*id, "port".to_string())).and_then(|n| node_of_net[*n]).and_then(|n| if let NodeRef::Vol(v) = n { Some(v) } else { None }))
+        .collect();
+    let pure = project.components.iter().all(|c| is_gas(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind));
+    if pure && !project.components.iter().any(|c| crate::circuit::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind)) {
+        // keeps the Chrono clock running for a model without mechanical parts
+        cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
+    }
+    rt.pure = pure;
+    rt.make_labels();
+    rt.outputs();
+    for (i, (c, n, u)) in rt.labels.clone().into_iter().enumerate() {
+        cx.ch(&c, &n, &u, Probe::Gas(i));
+    }
+    cx.log.push(rt.summary());
+    // map layout of the network for the Flow view
+    let role = |m: &(u32, String)| -> Option<super::viz::Role> {
+        member.get(m).map(|r| match r {
+            Member::Vol(_) => super::viz::Role::Vol,
+            Member::End(..) => super::viz::Role::End,
+            Member::Flow => super::viz::Role::Flow,
+            Member::Mic => super::viz::Role::Mic,
+            Member::Sensor => super::viz::Role::Sensor,
+        })
+    };
+    let mut vol_net: HashMap<usize, usize> = HashMap::new();
+    for (ni, n) in node_of_net.iter().enumerate() {
+        if let Some(NodeRef::Vol(v)) = n {
+            vol_net.entry(*v).or_insert(ni);
+        }
+    }
+    let layout = super::viz::layout(project, &rt, &nets.members, &nets.net_of, &role, &vol_net, &sig.members, su.p_amb);
+    Ok(Some(GasRt { net: rt, terms, sources, mic_defs, mic_vol, pure, layout }))
+}
+
+impl Cyl {
+    /// A cylinder with only its crank geometry set (kinematics helper).
+    pub fn geometry_only(bore: f64, stroke: f64, rod: f64) -> Cyl {
+        Cyl {
+            comp: String::new(),
+            vol: 0,
+            bore,
+            stroke,
+            rod: rod.max(0.5 * stroke * 1.01),
+            area: 0.25 * PI * bore * bore,
+            vc: 0.0,
+            period: 720.0,
+            phase: 0.0,
+            kin: Kin::Crank(0),
+            p_cc: 101325.0,
+            valves: [CylValveDef { open: 0.0, close: 0.0, lift: 0.0, d: 0.0, n: 0.0 }, CylValveDef { open: 0.0, close: 0.0, lift: 0.0, d: 0.0, n: 0.0 }],
+            comb: Comb::Motored,
+            di: None,
+            ht: (0, 400.0, 1.0),
+            theta: 0.0,
+            omega: 0.0,
+            torque: 0.0,
+            force: 0.0,
+            x: 0.0,
+            phi_prev: 0.0,
+            burn: vec![],
+            xb: 0.0,
+            burning: false,
+            ivc: None,
+            q_rate: 0.0,
+            h_coef: 0.0,
+            q_wall: 0.0,
+            cyc_work: 0.0,
+            cyc_fuel: 0.0,
+            cyc_pmax: (0.0, 0.0),
+            cyc_q: 0.0,
+            cyc_ca50: None,
+            last: None,
+            cycles: 0,
+            lift: [0.0; 2],
+            spark: None,
+            friction: None,
+            t_fric: 0.0,
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------- co-simulation
+
+impl GasRt {
+    /// One study step: shaft and piston states from Chrono, the network over the step, the mean
+    /// torques and forces of the step applied to Chrono (which then steps).
+    pub fn step(&mut self, sim: &mut crate::chrono::Sim, dt: f64) -> Result<(), String> {
+        let rt = &mut self.net;
+        for s in rt.shafts.iter_mut() {
+            if let Some((sid, _)) = s.chrono {
+                let v = sim.shaft_get(sid);
+                s.th0 = v[0];
+                s.w0 = v[1];
+                s.a0 = v[2];
+            }
+        }
+        for c in rt.cyls.iter_mut() {
+            if let Kin::Piston { body, block, axis, s0, v0, a0, .. } = &mut c.kin {
+                let b = sim.body_get(*body);
+                let (mut pos, mut vel, mut acc) = ([b[0], b[1], b[2]], [b[7], b[8], b[9]], [b[13], b[14], b[15]]);
+                let mut ax = *axis;
+                if let Some(bk) = block {
+                    let g = sim.body_get(*bk);
+                    ax = quat_rot([g[3], g[4], g[5], g[6]], *axis);
+                    for k in 0..3 {
+                        pos[k] -= g[k];
+                        vel[k] -= g[7 + k];
+                        acc[k] -= g[13 + k];
+                    }
+                }
+                *s0 = dot(pos, ax);
+                *v0 = dot(vel, ax);
+                *a0 = dot(acc, ax);
+            }
+        }
+        rt.advance(dt)?;
+        for s in &rt.shafts {
+            if let Some((_, item)) = s.chrono {
+                sim.shaft_torque_set(item, s.t_int / dt);
+            }
+        }
+        for c in &rt.cyls {
+            if let Kin::Piston { f_int, fns, .. } = &c.kin {
+                sim.function_set_const(fns.0, f_int / dt);
+                if fns.1 >= 0 {
+                    sim.function_set_const(fns.1, f_int / dt);
+                }
+            }
+        }
+        for f in &rt.flows {
+            if let FlowKind::Nozzle { t_int, body: Some((_, fid)), .. } = &f.kind {
+                sim.function_set_const(*fid, t_int / dt);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Built {
+    /// Advances the gas network over a study step (before the Chrono step).
+    pub(crate) fn gas_step(&mut self, dt: f64) -> Result<(), String> {
+        if let Some(g) = self.gas.as_mut() {
+            g.step(&mut self.sim, dt)?;
+        }
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------------------------------------- acoustics
+
+/// Frequency-domain acoustic analysis of the gas network (Steady State study): the plane-wave
+/// network linearized about the initial state. Returns true for a model without Chrono parts.
+pub fn run_freq(b: &mut Built, st: &crate::model::Study, res: &mut crate::run::CaseResult, say: &mut dyn FnMut(String)) -> Result<bool, String> {
+    let Some(g) = b.gas.as_ref() else { return Ok(false) };
+    let rt = &g.net;
+    let freqs = crate::model::sweep_freqs(st.f_min, st.f_max, st.n_freq, st.freq_log);
+    let medium = |rho: f64, c: f64, t: f64, gamma: f64| Medium { rho, c, nu: thermo::viscosity(t) / rho, gamma, pr: 0.7 };
+    let mut net = AcNet::default();
+    let mut n_nodes = 0usize;
+    let mut new_node = || {
+        n_nodes += 1;
+        n_nodes - 1
+    };
+    let vnode: Vec<usize> = rt.vols.iter().map(|_| new_node()).collect();
+    // pipe end nodes
+    let mut enode: Vec<[usize; 2]> = vec![[usize::MAX; 2]; rt.pipes.len()];
+    for (pi, p) in rt.pipes.iter().enumerate() {
+        for e in 0..2 {
+            if enode[pi][e] != usize::MAX {
+                continue;
+            }
+            enode[pi][e] = match p.ends[e] {
+                End::Vol(v) => vnode[v],
+                End::Pipe(pj, ej) => {
+                    let n = new_node();
+                    enode[pj][ej] = n;
+                    n
+                }
+                _ => new_node(),
+            };
+        }
+    }
+    let vol_medium = |v: &super::net::Vol| {
+        let mix = v.mix.unwrap();
+        medium(v.rho, mix.sound(v.t), v.t, mix.gamma(v.t))
+    };
+    for (pi, p) in rt.pipes.iter().enumerate() {
+        let n = p.n.max(1);
+        let rho = p.prim.iter().map(|q| q.rho).sum::<f64>() / n as f64;
+        let c = p.prim.iter().map(|q| q.c).sum::<f64>() / n as f64;
+        let t = p.prim.iter().map(|q| q.t).sum::<f64>() / n as f64;
+        let gamma = p.prim.iter().map(|q| q.gamma).sum::<f64>() / n as f64;
+        net.elems.push(AcElem::Duct { comp: p.comp.clone(), a: enode[pi][0], b: enode[pi][1], segs: p.ac.iter().map(|a| (*a, p.dx)).collect(), m: medium(rho, c, t, gamma), losses: p.losses });
+    }
+    // end area attached to a volume (open-end radiation)
+    let area_at = |vi: usize| -> f64 { rt.pipes.iter().flat_map(|p| (0..2).filter(move |e| p.ends[*e] == End::Vol(vi)).map(move |e| p.af[if e == 0 { 0 } else { p.n }])).sum() };
+    let mut term_of: HashMap<usize, usize> = HashMap::new();
+    for (vi, v) in rt.vols.iter().enumerate() {
+        let m = vol_medium(v);
+        if v.fixed.is_some() {
+            let a = area_at(vi);
+            let kind = match g.terms.get(&vi).map(|s| s.as_str()) {
+                Some(s) if s == TERMS[1] => TermKind::Flanged,
+                Some(s) if s == TERMS[2] => TermKind::PressureRelease,
+                Some(s) if s == TERMS[3] => TermKind::Anechoic,
+                _ => TermKind::Unflanged,
+            };
+            let kind = if a <= 0.0 { TermKind::PressureRelease } else { kind };
+            term_of.insert(vi, net.elems.len());
+            net.elems.push(AcElem::Term { comp: v.comp.clone(), node: vnode[vi], kind, area: a.max(1e-9), m });
+        } else {
+            net.elems.push(AcElem::Volume { comp: if v.tag.is_empty() { v.comp.clone() } else { format!("{} {}", v.comp, v.tag) }, node: vnode[vi], v: v.v, m });
+        }
+    }
+    let node_of = |n: NodeRef| -> usize {
+        match n {
+            NodeRef::Vol(v) => vnode[v],
+            NodeRef::End(p, e) => enode[p][e],
+        }
+    };
+    for (fi, f) in rt.flows.iter().enumerate() {
+        let up = |n: NodeRef| -> Medium {
+            match n {
+                NodeRef::Vol(v) => vol_medium(&rt.vols[v]),
+                NodeRef::End(p, e) => {
+                    let q = rt.pipes[p].prim[if e == 0 { 0 } else { rt.pipes[p].n - 1 }];
+                    medium(q.rho, q.c, q.t, q.gamma)
+                }
+            }
+        };
+        let area = match &f.kind {
+            FlowKind::Orifice { area, open } => area * open.eval(0.0).clamp(0.0, 1.0) * f.cd,
+            FlowKind::Valve { area, f: ff, cam, .. } => area * if cam.is_some() { 1.0 } else { ff.eval(0.0).clamp(0.0, 1.0) } * f.cd,
+            FlowKind::CylValve { cyl, which } => {
+                let c = &rt.cyls[*cyl];
+                let vd = &c.valves[*which];
+                (PI * vd.d * c.lift[*which]).min(0.25 * PI * vd.d * vd.d) * vd.n * f.cd
+            }
+            FlowKind::Nozzle { at, .. } => at * f.cd,
+            FlowKind::Turbine { area, .. } => area * f.cd,
+            FlowKind::Compressor { area, .. } => *area,
+            FlowKind::Source { .. } => {
+                let (_, q, anechoic, a) = g.sources.iter().find(|s| s.0 == fi).copied().unwrap_or((fi, 0.0, false, 0.0));
+                let node = node_of(f.a);
+                let a = if a > 0.0 {
+                    a
+                } else {
+                    match f.a {
+                        NodeRef::End(p, e) => rt.pipes[p].af[if e == 0 { 0 } else { rt.pipes[p].n }],
+                        NodeRef::Vol(v) => area_at(v).max(1e-4),
+                    }
+                };
+                net.elems.push(AcElem::Source { comp: f.comp.clone(), node, q, area: a, m: up(f.a), anechoic });
+                continue;
+            }
+            FlowKind::Throttle(th) => th.area() * f.cd,
+            FlowKind::Injector { .. } | FlowKind::FuelInj(_) => continue,
+        };
+        if area <= 0.0 {
+            continue;
+        }
+        let Some(b) = f.b else { continue };
+        let l_eff = 0.85 * (4.0 * area / PI).sqrt() * 2.0;
+        net.elems.push(AcElem::Neck { comp: f.comp.clone(), a: node_of(f.a), b: Some(node_of(b)), area, l_eff, r: 0.0, m: up(f.a) });
+    }
+    for (mi, (name, _, r, half)) in g.mic_defs.iter().enumerate() {
+        match g.mic_vol[mi].and_then(|v| term_of.get(&v)) {
+            Some(&t) => net.mics.push(Mic { comp: name.clone(), term: t, r: *r, half_space: *half }),
+            None => say(format!("{name}: no open end (Ambient) at its node: no radiated sound in the frequency domain")),
+        }
+    }
+    net.n_nodes = n_nodes;
+    say(format!("gas acoustics: plane-wave network of {} nodes, {} elements, {} frequencies {}–{} Hz", net.n_nodes, net.elems.len(), freqs.len(), crate::model::fmt_num(freqs[0]), crate::model::fmt_num(*freqs.last().unwrap())));
+    let specs = acoustic::solve(&net, &freqs)?;
+    let n = specs.len();
+    for (comp, name, unit, data) in specs {
+        res.spectra.push(crate::wbm_link::Spectrum { comp, name, unit, freq: freqs.clone(), data });
+    }
+    if n == 0 {
+        return Err("the acoustic analysis has no excitation: add an Acoustic Source to the gas network".into());
+    }
+    say(format!("gas acoustics: {n} spectra"));
+    Ok(g.pure)
+}
+
+// ----------------------------------------------------------------------------------- checks
+
+/// Model checks of the gas components.
+pub fn validate(p: &Project, out: &mut Vec<Issue>) {
+    let comps: Vec<&crate::model::Component> = p.components.iter().filter(|c| is_gas(&c.kind)).collect();
+    if comps.is_empty() {
+        return;
+    }
+    let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| out.push(Issue { error: true, comp: id, conn: None, msg: m });
+    let warn = |out: &mut Vec<Issue>, id: Option<u32>, m: String| out.push(Issue { error: false, comp: id, conn: None, msg: m });
+    if comps.iter().filter(|c| c.kind == "gas_setup").count() > 1 {
+        warn(out, None, "several Gas Setup components: the first one is used".into());
+    }
+    match setup(p, 0).and_then(|s| thermo::load(&s.file, &s.phase).map(|_| ())) {
+        Ok(()) => {}
+        Err(e) => err(out, comps.iter().find(|c| c.kind == "gas_setup").map(|c| c.id), e),
+    }
+    if matches!(p.study.kind, StudyKind::Static | StudyKind::Modal) {
+        warn(out, None, "gas dynamics components take part in Transient and Steady State (acoustic) studies only".into());
+    }
+    let nets = GasNets::new(p);
+    let wired = |id: u32, port: &str| nets.net_of.get(&(id, port.to_string())).map(|n| nets.members[*n].len() > 1).unwrap_or(false);
+    let num = |c: &crate::model::Component, k: &str| -> Option<f64> {
+        match c.params.get(k) {
+            Some(Value::Num(v)) => Some(*v),
+            None => library::def(&c.kind).and_then(|d| d.param(k)).and_then(|d| if let Value::Num(v) = d.default { Some(v) } else { None }),
+            _ => None,
+        }
+    };
+    let txt = |c: &crate::model::Component, k: &str| -> String {
+        match c.params.get(k) {
+            Some(Value::Choice(s)) | Some(Value::Text(s)) => s.clone(),
+            _ => library::def(&c.kind).and_then(|d| d.param(k)).map(|d| d.default.display()).unwrap_or_default(),
+        }
+    };
+    let is_vol = |id: u32| p.comp(id).map(|c| matches!(c.kind.as_str(), "gas_volume" | "gas_ambient" | "gas_combustor")).unwrap_or(false);
+    for mem in &nets.members {
+        let vols: Vec<u32> = mem.iter().filter(|m| is_vol(m.0)).map(|m| m.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        if vols.len() > 1 {
+            err(out, Some(vols[1]), "two volumes are wired together directly: connect them through a pipe, orifice or valve".into());
+        }
+    }
+    let has_source = comps.iter().any(|c| c.kind == "gas_source");
+    if p.study.kind == StudyKind::Frequency && !has_source {
+        warn(out, None, "the frequency-domain gas acoustics needs an Acoustic Source".into());
+    }
+    for c in &comps {
+        let id = Some(c.id);
+        let pos = |k: &str| num(c, k).map(|v| v > 0.0).unwrap_or(true);
+        match c.kind.as_str() {
+            "gas_pipe" => {
+                if !pos("length") || !pos("d_a") || !pos("d_b") {
+                    err(out, id, "length and diameters must be positive".into());
+                }
+            }
+            "gas_duct" => {
+                if !pos("length") || !pos("area") {
+                    err(out, id, "length and area must be positive".into());
+                }
+                if txt(c, "periodic") == "true" && (wired(c.id, "a") || wired(c.id, "b")) {
+                    warn(out, id, "an annulus has its ends joined: the wires to ports a / b are ignored".into());
+                }
+                if num(c, "inj_area").unwrap_or(0.0) > 0.0 && !wired(c.id, "feed") {
+                    warn(out, id, "the injectors are not fed: wire 'feed' to a plenum (Volume) or a supply (Ambient)".into());
+                }
+            }
+            "gas_cylinder" => {
+                if !pos("bore") || !pos("stroke") || num(c, "cr").map(|v| v <= 1.0).unwrap_or(false) {
+                    err(out, id, "bore and stroke must be positive and the compression ratio above 1".into());
+                }
+                if num(c, "rod").zip(num(c, "stroke")).map(|(r, s)| r <= 0.5 * s).unwrap_or(false) {
+                    err(out, id, "the connecting rod must be longer than the crank radius (half the stroke)".into());
+                }
+                if txt(c, "comb").starts_with("Detailed") && !super::cantera::available() {
+                    warn(out, id, "detailed kinetics need Cantera (scripts/build_cantera.sh): the global one-step model is used instead".into());
+                }
+                if txt(c, "comb").starts_with("Spark") {
+                    let sig = GasNets::of(p, Domain::Signal);
+                    let plug = sig.net_of.get(&(c.id, "spark".to_string())).is_some_and(|n| sig.members[*n].iter().any(|m| p.comp(m.0).is_some_and(|x| x.kind == "gas_spark_plug")));
+                    if !plug {
+                        warn(out, id, "spark-ignition combustion without a Spark Plug wired to 'spark': the charge never ignites".into());
+                    }
+                }
+                if !wired(c.id, "intake") || !wired(c.id, "exhaust") {
+                    warn(out, id, "an unconnected valve port opens to the ambient of the Gas Setup".into());
+                }
+            }
+            "gas_spark_plug" | "gas_fuel_injector" => {
+                let sig = GasNets::of(p, Domain::Signal);
+                let to_cyl = sig.net_of.get(&(c.id, "cyl".to_string())).is_some_and(|n| sig.members[*n].iter().any(|m| p.comp(m.0).is_some_and(|x| x.kind == "gas_cylinder")));
+                if !to_cyl {
+                    err(out, id, format!("wire 'cyl' to the '{}' port of an Engine Cylinder", if c.kind == "gas_spark_plug" { "spark" } else { "inj" }));
+                }
+                if c.kind == "gas_fuel_injector" && !txt(c, "mode").starts_with("Direct") && !wired(c.id, "port") {
+                    err(out, id, "a port injector sprays into the node of 'port': wire it to the intake runner end at the cylinder".into());
+                }
+            }
+            "gas_throttle" => {
+                let sig = GasNets::of(p, Domain::Signal);
+                let ecu = sig.net_of.get(&(c.id, "cmd".to_string())).is_some_and(|n| sig.members[*n].len() > 1);
+                if txt(c, "control").starts_with("ECU") && !ecu {
+                    err(out, id, "position from the ECU, but 'cmd' is not wired to an ECU 'throttle' port".into());
+                }
+            }
+            "gas_ecu" => {
+                if !wired(c.id, "map") {
+                    warn(out, id, "'map' is not wired: wire it to the intake plenum (speed-density fueling assumes ambient pressure)".into());
+                }
+            }
+            "gas_mic" => {
+                if !wired(c.id, "port") {
+                    err(out, id, "wire the microphone to the node of an open pipe end (the tail pipe and its Ambient)".into());
+                }
+            }
+            "gas_nozzle" => {
+                if num(c, "a_e").zip(num(c, "a_t")).map(|(e, t)| e < t).unwrap_or(false) {
+                    err(out, id, "the exit area must be at least the throat area".into());
+                }
+            }
+            "gas_orifice" | "gas_valve" | "gas_turbine" | "gas_compressor" => {
+                for pt in ["a", "b", "in", "out"] {
+                    if library::def(&c.kind).and_then(|d| d.port(pt)).is_some() && !wired(c.id, pt) {
+                        warn(out, id, format!("port '{pt}' is not connected: it opens to the ambient"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if matches!(c.kind.as_str(), "gas_volume" | "gas_combustor") && txt(c, "chem").starts_with("Detailed") && !super::cantera::available() {
+            warn(out, id, "detailed kinetics need Cantera (scripts/build_cantera.sh): the global one-step model is used instead".into());
+        }
+    }
+}

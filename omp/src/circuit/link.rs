@@ -133,6 +133,7 @@ impl Built {
                 }
             }
         }
+        self.gas_step(dt)?;
         if let Some(th) = self.thermal.as_mut() {
             th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0, dt);
         }
@@ -384,16 +385,17 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
     }
     let nets = Nets::new(project);
     let pure = project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind));
-    let mut opts = Options::default();
-    if let Some(c) = comps.iter().find(|c| c.kind == "el_setup") {
-        let p = P { comp: c, project, case };
-        opts.trapezoidal = p.choice("method") != "Backward Euler";
-        opts.step = p.num("step")?.max(0.0);
-        opts.sw_points = p.num("sw_points")?;
-        opts.max_iter = p.num("max_iter")?.max(5.0) as usize;
-        opts.dc_init = p.choice("init") == "DC operating point";
-        opts.t_amb = p.num("t_amb")?;
-    }
+    let cs = &project.study.circuit;
+    let opts = Options {
+        trapezoidal: cs.trapezoidal,
+        max_iter: (cs.max_iter.max(5)),
+        reltol: cs.reltol,
+        abstol: cs.abstol,
+        dc_init: cs.dc_init,
+        t_amb: cs.t_amb,
+        step: cs.step.max(0.0),
+        sw_points: cs.sw_points,
+    };
     let mut elems: Vec<Elem> = vec![];
     let mut legs: Vec<Leg> = vec![];
     let mut conv: HashMap<u32, ConvInfo> = HashMap::new();
@@ -418,7 +420,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
         let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
         (|| -> Result<(), String> {
             match c.kind.as_str() {
-                "el_ground" | "el_setup" => {}
+                "el_ground" => {}
                 "el_resistor" => {
                     let r = p.num("r")?;
                     push!(c, "", Kind::R { a: n("p"), b: n("n"), r, r0: r, heat: heat_of_params(&p)? });
@@ -820,8 +822,17 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     if grounds == 0 {
         err(out, None, "the circuit has no Electrical Ground (the reference node)".into());
     }
-    if comps.iter().filter(|c| c.kind == "el_setup").count() > 1 {
-        warn(out, None, "several Circuit Setup components: the first one is used".into());
+    {
+        let cs = &p.study.circuit;
+        if !(cs.step == 0.0 || (cs.step.is_finite() && cs.step >= crate::model::MIN_TIME_STEP)) {
+            err(out, None, format!("Run Setup: the circuit time step must be 0 (automatic) or at least {} s", crate::model::fmt_sci(crate::model::MIN_TIME_STEP)));
+        }
+        if !(cs.sw_points.is_finite() && cs.sw_points >= 1.0) {
+            err(out, None, "Run Setup: steps per switching period must be at least 1".into());
+        }
+        if !(cs.reltol > 0.0 && cs.abstol > 0.0) {
+            err(out, None, "Run Setup: the circuit tolerances must be positive".into());
+        }
     }
     let pure = p.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind));
     use crate::model::StudyKind;
@@ -872,17 +883,16 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 vparent[ra] = rb;
             }
         }
-        // circuit time step / controller sampling time: 0 (automatic) or within [1e-8 s, ∞)
+        // controller sampling time: 0 (automatic) or within [1e-8 s, ∞)
         let step_ok = |c: &crate::model::Component| {
-            let key = if c.kind == "el_setup" { "step" } else { "ts" };
-            match c.params.get(key) {
+            match c.params.get("ts") {
                 Some(Value::Num(v)) => *v == 0.0 || (v.is_finite() && *v >= crate::model::MIN_TIME_STEP),
                 _ => true,
             }
         };
         let pos = |k: &str| p.comp(c.id).map(|cc| matches!(cc.params.get(k), Some(Value::Num(v)) if *v <= 0.0)).unwrap_or(false);
         match c.kind.as_str() {
-            "el_setup" | "el_foc" | "el_vhz" | "el_dc_ctrl" if !step_ok(c) => err(out, id, format!("the {} must be 0 (automatic) or at least {} s", if c.kind == "el_setup" { "circuit time step" } else { "sampling time" }, crate::model::fmt_sci(crate::model::MIN_TIME_STEP))),
+            "el_foc" | "el_vhz" | "el_dc_ctrl" if !step_ok(c) => err(out, id, format!("the sampling time must be 0 (automatic) or at least {} s", crate::model::fmt_sci(crate::model::MIN_TIME_STEP))),
             "el_resistor" if pos("r") => warn(out, id, "the resistance is zero or negative (a tiny minimum resistance is used)".into()),
             "el_capacitor" if pos("c") => err(out, id, "the capacitance must be positive".into()),
             "el_inductor" if pos("l") => err(out, id, "the inductance must be positive".into()),

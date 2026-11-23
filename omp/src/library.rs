@@ -59,10 +59,14 @@ pub enum Cat {
     Electric,
     /// lumped heat transfer: thermal masses, conduction, convection, radiation (`th_*`)
     Thermal,
+    /// gas dynamics, combustion and engines (`gas_*`)
+    Gas,
+    /// chemistry, mixture thermodynamics and transport studies (`chem_*`, Cantera)
+    Chemistry,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 8] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Thermal];
+    pub const ALL: [Cat; 10] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Thermal, Cat::Gas, Cat::Chemistry];
     pub fn name(self) -> &'static str {
         match self {
             Cat::Rigid => "Rigid bodies",
@@ -73,6 +77,8 @@ impl Cat {
             Cat::Vehicle => "Vehicle (Chrono::Vehicle)",
             Cat::Electric => "Electrical circuits, power electronics, drives",
             Cat::Thermal => "Heat transfer (lumped thermal network)",
+            Cat::Gas => "Gas dynamics, combustion & engines (Cantera)",
+            Cat::Chemistry => "Chemistry (Cantera)",
         }
     }
 }
@@ -94,6 +100,8 @@ pub enum Domain {
     Signal,
     /// heat port of the lumped thermal network (also wires to painted surfaces of thermal FE parts)
     Heat,
+    /// gas flow port of the gas dynamics network (pipe ends, volumes, valves)
+    Gas,
 }
 
 impl Domain {
@@ -106,6 +114,7 @@ impl Domain {
             Domain::Electric => "electrical pin",
             Domain::Signal => "control signal",
             Domain::Heat => "heat",
+            Domain::Gas => "gas flow",
         }
     }
     pub fn color(self) -> [u8; 3] {
@@ -117,6 +126,7 @@ impl Domain {
             Domain::Electric => [240, 90, 90],
             Domain::Signal => [150, 150, 160],
             Domain::Heat => [255, 120, 40],
+            Domain::Gas => [80, 200, 220],
         }
     }
 }
@@ -1733,6 +1743,8 @@ fn build_library() -> Vec<CompDef> {
     v.extend(crate::wbm_link::defs());
     v.extend(crate::circuit::defs());
     v.extend(crate::thermal_net::defs());
+    v.extend(crate::gas::defs());
+    v.extend(crate::chem::defs());
     v.extend(crate::vehicle::defs());
     v
 }
@@ -1767,30 +1779,90 @@ pub fn ports_of(c: &Component) -> Vec<PortDef> {
     v
 }
 
+/// Default box size of a component on the model map (canvas units).
+pub const MAP_BOX: [f32; 2] = [76.0, 60.0];
+
+/// Box size of a component on the model map (canvas units).
+pub fn map_size(c: &Component) -> [f32; 2] {
+    c.size.unwrap_or(MAP_BOX)
+}
+
+/// Port positions of a component on the model map (canvas units, box centered at `c.pos`) with
+/// the outward direction of their side. Ports keep their default side unless moved by the user;
+/// the ports of each side are spread evenly along it (one port sits in the middle).
+pub fn port_points(c: &Component) -> Vec<(PortDef, [f32; 2], [f32; 2])> {
+    let ports = ports_of(c);
+    let [cx, cy] = c.pos;
+    let [bw, bh] = map_size(c);
+    // (port, side, order key)
+    let mut placed: Vec<(&PortDef, Side, f32)> = vec![];
+    for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+        let def: Vec<_> = ports.iter().filter(|p| p.side == side).collect();
+        let n = def.len();
+        for (i, p) in def.into_iter().enumerate() {
+            match c.port_places.get(&p.name) {
+                Some(pl) => placed.push((p, pl.side, pl.order)),
+                None => placed.push((p, side, (i as f32 + 1.0) / (n as f32 + 1.0))),
+            }
+        }
+    }
+    let mut out = vec![];
+    for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+        let mut ps: Vec<_> = placed.iter().filter(|x| x.1 == side).collect();
+        ps.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        let n = ps.len();
+        for (i, (p, _, _)) in ps.iter().enumerate() {
+            let s = (i as f32 + 1.0) / (n as f32 + 1.0);
+            let (pt, d) = match side {
+                Side::Left => ([cx - bw / 2.0, cy - bh / 2.0 + s * bh], [-1.0, 0.0]),
+                Side::Right => ([cx + bw / 2.0, cy - bh / 2.0 + s * bh], [1.0, 0.0]),
+                Side::Top => ([cx - bw / 2.0 + s * bw, cy - bh / 2.0], [0.0, -1.0]),
+                Side::Bottom => ([cx - bw / 2.0 + s * bw, cy + bh / 2.0], [0.0, 1.0]),
+            };
+            out.push(((*p).clone(), pt, d));
+        }
+    }
+    out
+}
+
 /// Physics type of a component (library filter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Physics {
     Acoustics,
+    Chemistry,
     Electric,
+    Fluids,
     Mechanics,
     Thermal,
 }
 
 impl Physics {
     /// Alphabetical.
-    pub const ALL: [Physics; 4] = [Physics::Acoustics, Physics::Electric, Physics::Mechanics, Physics::Thermal];
+    pub const ALL: [Physics; 6] = [Physics::Acoustics, Physics::Chemistry, Physics::Electric, Physics::Fluids, Physics::Mechanics, Physics::Thermal];
     pub fn name(self) -> &'static str {
         match self {
             Physics::Acoustics => "Acoustics",
-            Physics::Electric => "Electric",
+            Physics::Chemistry => "Chemistry",
+            Physics::Electric => "Electrical",
+            Physics::Fluids => "Fluids & combustion",
             Physics::Mechanics => "Mechanics",
             Physics::Thermal => "Thermal",
         }
     }
+    /// Physics type from a (prefix of its) name, case-insensitive: "acoustic", "chem", "electric", "fluid", ...
+    pub fn parse(s: &str) -> Option<Physics> {
+        let s = s.trim().to_lowercase();
+        if s.is_empty() {
+            return None;
+        }
+        Physics::ALL.into_iter().find(|x| x.name().to_lowercase().starts_with(&s))
+    }
     pub fn icon(self) -> &'static str {
         match self {
             Physics::Acoustics => "♫",
+            Physics::Chemistry => "⚗",
             Physics::Electric => "⚡",
+            Physics::Fluids => "🔥",
             Physics::Mechanics => "⚙",
             Physics::Thermal => "🌡",
         }
@@ -1813,6 +1885,26 @@ impl CompDef {
         }
         if THERMAL_KINDS.contains(&k) || crate::thermal_net::is_thermal(k) {
             return vec![Physics::Thermal];
+        }
+        if k.starts_with("chem_") {
+            return vec![Physics::Chemistry];
+        }
+        if crate::gas::is_gas(k) {
+            let mut v = vec![Physics::Fluids];
+            if matches!(k, "gas_pipe" | "gas_helmholtz" | "gas_quarter_wave" | "gas_muffler" | "gas_mic" | "gas_source" | "gas_ambient") {
+                v.push(Physics::Acoustics);
+            }
+            if self.ports.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
+                v.push(Physics::Mechanics);
+            }
+            if matches!(k, "gas_cylinder" | "gas_combustor" | "gas_duct") {
+                v.push(Physics::Thermal);
+            }
+            if matches!(k, "gas_cylinder" | "gas_combustor" | "gas_duct" | "gas_setup") {
+                v.push(Physics::Chemistry);
+            }
+            v.sort();
+            return v;
         }
         if k == "voltage_bc" {
             return vec![Physics::Electric];

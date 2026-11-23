@@ -41,6 +41,8 @@ macro_rules! demos {
 pub mod wbm;
 /// Tidy model-map layout of the examples.
 pub mod layout;
+/// Building blocks of the ECU-controlled engine examples.
+pub mod engine_kit;
 
 demos! {
     vehicle_launch: "0D", "Power-train", "Vehicle launch: engine, clutch, gearbox", "demo_CH_powertrain";
@@ -114,10 +116,10 @@ demos! {
     tied_blocks: "3D", "FEA solids", "Tied non-matching meshes (node-to-face)", "";
     fea_contacts: "3D", "FEA solids", "FEA contacts: soft block and cable (SMC)", "demo_FEA_contacts_SMC";
     fea_contacts_nsc: "3D", "FEA solids", "FEA contacts with NSC and ADMM", "demo_FEA_contacts_NSC";
-    thermo_bar: "3D", "Multiphysics", "Thermo-elastic bar heating (multiphysics)", "demo_FEA_multiphysics";
-    thermal: "3D", "Multiphysics", "Heat conduction in a plate (Tetra 4_P)", "demo_FEA_thermal";
-    electrostatics: "3D", "Multiphysics", "Electrostatics between electrodes (Tetra 4_P)", "demo_FEA_electrostatics";
-    hyperelastic: "3D", "Multiphysics", "Hyperelastic Neo-Hookean block", "";
+    thermo_bar: "3D", "Thermo-elastic", "Thermo-elastic bar heating (multiphysics)", "demo_FEA_multiphysics";
+    thermal: "3D", "Heat transfer", "Heat conduction in a plate (Tetra 4_P)", "demo_FEA_thermal";
+    electrostatics: "3D", "Electrostatics", "Electrostatics between electrodes (Tetra 4_P)", "demo_FEA_electrostatics";
+    hyperelastic: "3D", "FEA solids", "Hyperelastic Neo-Hookean block", "";
     peri_elastic: "3D", "Peridynamics", "Peridynamic elastic slab hit by a sphere", "demo_PERI_elastic";
     peri_fracture: "3D", "Peridynamics", "Peridynamic fracture of a brittle slab", "demo_PERI_fracture";
     peri_implicit: "3D", "Peridynamics", "State-based peridynamic slab with breakable bonds", "demo_PERI_elastic";
@@ -154,6 +156,30 @@ demos! {
     th_fe_heatsink_plate: "0D+3D", "Heat transfer", "Resistor heating an FE heat-sink plate (lumped ↔ FE coupling)", "";
     el_sallen_key_ac: "0D", "Electrical circuits", "Sallen–Key active low-pass: AC sweep", "";
     el_bridge_dc: "0D", "Electrical circuits", "Wheatstone bridge and diode: DC operating point", "";
+    gas_shock_tube: "1D", "Gas dynamics", "Sod shock tube (exact Riemann solution)", "";
+    gas_organ_pipe: "1D", "Gas dynamics", "Closed tube acoustic resonance (organ pipe)", "";
+    gas_helmholtz: "0D+1D", "Gas dynamics", "Helmholtz resonator ringing", "";
+    gas_blowdown: "0D", "Gas dynamics", "Tank blowdown through a choked orifice", "";
+    gas_cv_ignition: "0D", "Combustion", "Constant-volume ignition (Cantera kinetics)", "";
+    gas_muffler_tl: "1D", "Exhaust acoustics", "Expansion chamber muffler: transmission loss", "";
+    gas_exhaust_tl: "1D", "Exhaust acoustics", "Exhaust system: muffler, resonator, tail pipe noise", "";
+    gas_engine_single: "0D+1D", "Engines", "Single-cylinder SI engine: gas exchange, combustion, exhaust noise", "";
+    gas_engine_i4: "0D+1D", "Engines", "Inline-four engine: 4-into-1 exhaust manifold and muffler noise", "";
+    gas_engine_i4_ecu: "0D+1D", "Engines", "Inline-four with ECU: throttle, port injection, spark plugs (tip-in and rev)", "";
+    gas_engine_v8_ecu: "0D+1D", "Engines", "Cross-plane V8 with ECU: dual exhaust burble and throttle blip", "";
+    gas_spark_sweep: "0D+1D", "Engines", "Spark timing sweep: MBT, peak pressure and knock (cases)", "";
+    gas_engine_3d: "0D+3D", "Engines", "Engine slider-crank in 3D: gas force on a Chrono piston", "";
+    gas_hcci: "0D", "Engines", "HCCI engine with detailed Cantera chemistry", "";
+    gas_turbojet: "0D+3D", "Propulsion", "Turbojet: compressor, combustor, turbine spool, thrust", "";
+    gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2–air)", "";
+    gas_pulse_detonation: "1D", "Propulsion", "Pulse detonation tube", "";
+    chem_flame_temperature: "0D", "Equilibrium", "Adiabatic flame temperature and equilibrium composition (CH4–air)", "";
+    chem_air_dissociation: "0D", "Equilibrium", "Dissociation of air at high temperature", "";
+    chem_thermo_properties: "0D", "Thermodynamic properties", "Thermodynamic properties of air: frozen and equilibrium", "";
+    chem_transport_air: "0D", "Transport properties", "Transport properties of air versus temperature", "";
+    chem_ignition_arrhenius: "0D", "Ignition", "Ignition delay versus temperature (Arrhenius plot)", "";
+    chem_flame_speed: "0D", "Flames", "Laminar flame speed versus equivalence ratio", "";
+    chem_reactor_h2: "0D", "Reactors", "Constant-pressure reactor: hydrogen–air auto-ignition", "";
     @ wbm::wbm_radiation: "3D", "Acoustics (WBM)", "Sound radiated by a vibrating box (WBM)", "";
     @ wbm::wbm_example: "3D", "Acoustics (WBM)", "WBM acoustic model sweep (pulsating sphere)", "";
     @ wbm::wbm_cyl_rigid: "2D", "Acoustics (WBM)", "Rigid cylinder (exact reference)", "";
@@ -190,6 +216,151 @@ demos! {
     @ wbm::wbm_cats_eye: "3D", "Acoustics (WBM)", "Cat's eye scattering (Bergen §4.3.4)", "";
     @ wbm::wbm_fe_sphere: "3D", "Acoustics (WBM)", "Rigid sphere via FE–WB (exact reference)", "";
     @ wbm::wbm_fe_monopole: "3D", "Acoustics (WBM)", "Monopole inside the FE region (exact reference)", "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// physics groups: first tier of the example browser (second tier: `Demo::topic`)
+// ---------------------------------------------------------------------------------------------
+
+/// Physics groups a model simulates, derived from its components (a model belongs to every
+/// group it uses): the library's component physics, refined per instance. Electrical components
+/// count as mechanics / thermal only when a connection reaches their mechanical / heat port, and
+/// an FE solid part follows its Physics attribute. `gas_setup` (global settings) is ignored.
+pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
+    use crate::library::{Domain, Physics};
+    let mut set = std::collections::BTreeSet::new();
+    for c in &p.components {
+        let Some(def) = crate::library::def(&c.kind) else { continue };
+        match c.kind.as_str() {
+            "gas_setup" => {}
+            "fe_solid" => {
+                let ph = match c.params.get("physics") {
+                    Some(Value::Choice(s)) => s.to_lowercase(),
+                    _ => String::new(),
+                };
+                if ph.contains("heat") || ph.starts_with("thermal") {
+                    set.insert(Physics::Thermal);
+                } else if ph.contains("electrostatic") {
+                    set.insert(Physics::Electric);
+                } else {
+                    set.insert(Physics::Mechanics);
+                    if ph.contains("thermo") {
+                        set.insert(Physics::Thermal);
+                    }
+                }
+            }
+            k if crate::gas::is_gas(k) => {
+                // chemistry only where the component runs it; acoustics only where the model has an acoustic device
+                let mut v = def.physics();
+                v.retain(|x| !matches!(x, Physics::Acoustics | Physics::Chemistry));
+                set.extend(v);
+                let chem = match c.params.get("chem") {
+                    Some(Value::Choice(s)) => Some(s.clone()),
+                    _ => match def.param("chem").map(|d| &d.default) {
+                        Some(Value::Choice(s)) => Some(s.clone()),
+                        _ => None,
+                    },
+                };
+                if matches!(k, "gas_cylinder" | "gas_combustor") || chem.is_some_and(|s| !s.starts_with("None")) {
+                    set.insert(Physics::Chemistry);
+                }
+                if matches!(k, "gas_mic" | "gas_source" | "gas_helmholtz" | "gas_quarter_wave" | "gas_muffler") {
+                    set.insert(Physics::Acoustics);
+                }
+            }
+            k if k.starts_with("el_") => {
+                set.insert(Physics::Electric);
+                // self-heating switched on (junction models that are on by default do not count)
+                if matches!(c.params.get("thermal"), Some(Value::Bool(true))) && matches!(def.param("thermal").map(|d| &d.default), Some(Value::Bool(false))) {
+                    set.insert(Physics::Thermal);
+                }
+                let ports = crate::library::ports_of(c);
+                for cn in &p.connections {
+                    for me in [&cn.a, &cn.b] {
+                        if me.comp != c.id {
+                            continue;
+                        }
+                        let dom = |r: &crate::model::PortRef| ports.iter().find(|x| x.name == r.port).map(|x| x.domain);
+                        match dom(me) {
+                            Some(Domain::Mech | Domain::Shaft | Domain::Vehicle) => {
+                                set.insert(Physics::Mechanics);
+                            }
+                            Some(Domain::Heat) => {
+                                set.insert(Physics::Thermal);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => set.extend(def.physics()),
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Physics the components cannot tell: models that are an acoustic problem although built from
+/// plain gas-dynamics components (no acoustic source or microphone).
+const PHYSICS_EXTRA: &[(&str, crate::library::Physics)] = &[("gas_helmholtz", crate::library::Physics::Acoustics)];
+
+static DEMO_PHYSICS: std::sync::OnceLock<Vec<Vec<crate::library::Physics>>> = std::sync::OnceLock::new();
+
+/// Physics groups of every demo (same order as [`demos`]). Builds all example models once
+/// (a moment); use [`demo_physics_ready`] + [`demo_physics_prefetch`] from the GUI.
+pub fn demo_physics() -> &'static [Vec<crate::library::Physics>] {
+    DEMO_PHYSICS.get_or_init(|| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                demos()
+                    .iter()
+                    .map(|d| {
+                        let mut v = physics_of(&(d.build)());
+                        for (id, ph) in PHYSICS_EXTRA {
+                            if *id == d.id && !v.contains(ph) {
+                                v.push(*ph);
+                            }
+                        }
+                        v.sort();
+                        v
+                    })
+                    .collect()
+            })
+            .expect("spawn")
+            .join()
+            .unwrap_or_default()
+    })
+}
+
+/// The physics groups if they have been computed already.
+pub fn demo_physics_ready() -> Option<&'static [Vec<crate::library::Physics>]> {
+    DEMO_PHYSICS.get().map(|v| v.as_slice())
+}
+
+/// Starts computing the physics groups in a background thread (once).
+pub fn demo_physics_prefetch() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new().spawn(|| {
+            demo_physics();
+        });
+    });
+}
+
+/// Problem types (topics) of the demos in physics group `ph` (all demos for `None`), in registry
+/// order, with the number of demos of each. `phys[i]` are the physics groups of demo `i`.
+pub fn topics_in(demos: &[Demo], phys: &[Vec<crate::library::Physics>], ph: Option<crate::library::Physics>) -> Vec<(&'static str, usize)> {
+    let mut out: Vec<(&'static str, usize)> = vec![];
+    for (i, d) in demos.iter().enumerate() {
+        if ph.is_some_and(|p| !phys.get(i).is_some_and(|v| v.contains(&p))) {
+            continue;
+        }
+        match out.iter_mut().find(|t| t.0 == d.topic) {
+            Some(t) => t.1 += 1,
+            None => out.push((d.topic, 1)),
+        }
+    }
+    out
 }
 
 pub fn n(v: f64) -> Value {

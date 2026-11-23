@@ -73,3 +73,102 @@ if(OpenCASCADE_FOUND)
 else()
   message(STATUS "omp_chrono: OpenCASCADE not found, CAD (STEP / IGES) import disabled")
 endif()
+
+# Optional Cantera (kinetics, thermodynamics, transport, equilibrium, 0D reactors, 1D flames). OMP_CANTERA_DIR is the
+# install prefix (include/cantera, lib/, share/cantera/data) of either
+#   * scripts/fetch_cantera.sh: the PREBUILT conda-forge libcantera-devel (what CI uses). Its libcantera.a is built
+#     against external fmt / yaml-cpp / SUNDIALS / HDF5 / BLAS, which are shared libraries of the same prefix (Windows:
+#     cantera_shared.lib / cantera_shared.dll, where every DLL has a private symbol namespace anyway), or
+#   * scripts/build_cantera.sh: a from-source build (static archive that already contains its bundled dependencies).
+#
+# Cantera lives in its own shared library (omp_cantera), not in omp_chrono: both use header-only C++
+# libraries (Eigen, fmt, yaml-cpp) in different versions, and identically named template instantiations from
+# the two sets of objects are merged by the linker when they share one image, which corrupts the heap. In a
+# separate image with Cantera's static archive hidden (load_hidden / exclude-libs) the symbols stay private: this
+# covers Cantera's Eigen (header-only, compiled into libcantera.a) and, for the from-source build, fmt / yaml-cpp.
+# The prebuilt flavour links fmt / yaml-cpp as shared libraries: fmt is versioned (fmt::v12 inline namespace) and
+# Chrono does not use it; yaml-cpp 0.8 is the version Chrono ships too (same soname, so one copy serves both).
+add_library(omp_cantera SHARED omp_cantera.cpp)
+target_compile_features(omp_cantera PRIVATE cxx_std_17)
+if(WIN32)
+  set_target_properties(omp_cantera PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
+set(OMP_CANTERA_DIR "" CACHE PATH "Cantera install prefix (scripts/fetch_cantera.sh or scripts/build_cantera.sh; build/cantera)")
+set(OMP_CT_ROOT "")
+foreach(_d "${OMP_CANTERA_DIR}" "${OMP_CANTERA_DIR}/Library")   # conda on Windows installs below Library/
+  if(NOT OMP_CT_ROOT AND _d AND EXISTS "${_d}/include/cantera/base/ct_defs.h")
+    set(OMP_CT_ROOT "${_d}")
+  endif()
+endforeach()
+if(OMP_CT_ROOT)
+  set(OMP_CT_DATA "${OMP_CT_ROOT}/share/cantera/data")
+  if(NOT IS_DIRECTORY "${OMP_CT_DATA}")
+    set(OMP_CT_DATA "${OMP_CT_ROOT}/../share/cantera/data")   # conda on Windows: <env>/Library/include, <env>/share
+  endif()
+  unset(OMP_CANTERA_LIB CACHE)
+  if(WIN32)
+    set(_ct_names cantera_shared cantera)   # conda-forge: cantera.lib is static, cantera_shared.lib imports cantera_shared.dll
+  else()
+    set(_ct_names libcantera.a cantera)
+  endif()
+  find_library(OMP_CANTERA_LIB NAMES ${_ct_names} PATHS "${OMP_CT_ROOT}/lib" "${OMP_CT_ROOT}/lib64" NO_DEFAULT_PATH)
+  if(OMP_CANTERA_LIB)
+    set(_ct_libs "")
+    set(_ct_flags "")
+    if(OMP_CANTERA_LIB MATCHES "\\.a$")
+      # hidden static archive; its dependencies (prebuilt flavour) are the shared libraries found in the same prefix
+      if(APPLE)
+        list(APPEND _ct_libs "-Wl,-load_hidden,${OMP_CANTERA_LIB}")
+      else()
+        list(APPEND _ct_libs "${OMP_CANTERA_LIB}")
+      endif()
+      foreach(_n sundials_cvodes sundials_idas sundials_nvecserial sundials_sunlinsollapackdense sundials_sunlinsollapackband
+                 sundials_core hdf5 fmt yaml-cpp lapack blas)
+        unset(_ct_dep CACHE)
+        find_library(_ct_dep NAMES ${_n} PATHS "${OMP_CT_ROOT}/lib" NO_DEFAULT_PATH)
+        if(_ct_dep)
+          list(APPEND _ct_libs "${_ct_dep}")
+        endif()
+      endforeach()
+      unset(_ct_dep CACHE)
+    else()
+      list(APPEND _ct_libs "${OMP_CANTERA_LIB}")
+    endif()
+    if(UNIX AND NOT APPLE)
+      list(APPEND _ct_libs "-Wl,--exclude-libs,ALL" pthread dl)
+    endif()
+    if(APPLE AND NOT EXISTS "${OMP_CT_ROOT}/lib/libblas.dylib")
+      list(APPEND _ct_libs "-framework Accelerate")   # from-source build: BLAS / LAPACK from the system
+    endif()
+    # link test: a prebuilt archive compiled with a newer toolchain than the host's (libstdc++, libc++) or missing
+    # a dependency must disable Cantera (stub library) instead of breaking the whole build
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_INCLUDES "${OMP_CT_ROOT}/include")
+    set(CMAKE_REQUIRED_LIBRARIES ${_ct_libs})
+    set(CMAKE_REQUIRED_QUIET ON)
+    set(CMAKE_CXX_STANDARD 17)
+    unset(OMP_CANTERA_LINKS CACHE)
+    check_cxx_source_compiles("
+      #include \"cantera/base/global.h\"
+      #include \"cantera/base/Solution.h\"
+      int main() { auto s = Cantera::newSolution(\"h2o2.yaml\"); return (int) Cantera::version().size() + (s ? 1 : 0); }
+    " OMP_CANTERA_LINKS)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    unset(CMAKE_REQUIRED_QUIET)
+    unset(CMAKE_CXX_STANDARD)
+    if(OMP_CANTERA_LINKS)
+      message(STATUS "omp_chrono: Cantera found (${OMP_CANTERA_LIB}), gas dynamics / chemistry enabled")
+      target_compile_definitions(omp_cantera PRIVATE OMP_HAVE_CANTERA OMP_CANTERA_DATA="${OMP_CT_DATA}")
+      target_include_directories(omp_cantera SYSTEM PRIVATE "${OMP_CT_ROOT}/include")
+      target_link_libraries(omp_cantera PRIVATE ${_ct_libs})
+    else()
+      unset(OMP_CANTERA_LIB CACHE)
+      message(WARNING "omp_chrono: Cantera in ${OMP_CT_ROOT} does not link with this toolchain, Cantera disabled (built-in gas model only)")
+    endif()
+  else()
+    message(STATUS "omp_chrono: Cantera headers found in ${OMP_CT_ROOT} but no library, Cantera disabled")
+  endif()
+else()
+  message(STATUS "omp_chrono: Cantera not found (scripts/fetch_cantera.sh or scripts/build_cantera.sh), built-in gas model only")
+endif()

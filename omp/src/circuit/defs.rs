@@ -19,7 +19,7 @@ pub const IM_PRESETS: &[&str] = &["Custom", "2.2 kW / 400 V / 50 Hz (generic)", 
 pub const DCM_PRESETS: &[&str] = &["Custom", "24 V / 100 W permanent magnet (generic)", "12 V / 20 W permanent magnet (generic)"];
 pub const THERMAL_NOTE: &str = "Junction temperature from a two-stage Foster impedance driven by the conduction and switching losses; it feeds back on R_ds,on / V_ce0 / V_f.";
 
-pub const HEAT_NOTE: &str = "Lumped heat transfer: the dissipated electrical power P heats a thermal mass C and leaves through a thermal resistance R_th to the ambient temperature (Circuit Setup): C·dT/dt = P − (T − T_amb)/R_th. The resistance follows the temperature, R(T) = R_ref·(1 + α·(T − T_ref)). With the heat port wired to Heat Transfer components or to a painted surface of a thermal FE part, the heat flows there instead (R_th is not used, C is added to the node the port is wired to) and the temperature comes from that node or surface.";
+pub const HEAT_NOTE: &str = "Lumped heat transfer: the dissipated electrical power P heats a thermal mass C and leaves through a thermal resistance R_th to the ambient temperature (Run Setup): C·dT/dt = P − (T − T_amb)/R_th. The resistance follows the temperature, R(T) = R_ref·(1 + α·(T − T_ref)). With the heat port wired to Heat Transfer components or to a painted surface of a thermal FE part, the heat flows there instead (R_th is not used, C is added to the node the port is wired to) and the temperature comes from that node or surface.";
 
 /// Self-heating attributes (heat capacity, thermal resistance to ambient, temperature coefficient of the resistance).
 fn heat_params(c_th: f64, r_th: f64, alpha: f64) -> Vec<ParamDef> {
@@ -484,21 +484,6 @@ pub fn defs() -> Vec<CompDef> {
         two_pin(),
         vec![],
     ));
-    v.push(ce(
-        "el_setup",
-        "Circuit Setup",
-        "⚙",
-        "Optional solver settings of the circuit: integration rule, time step, initial state. Without it the trapezoidal rule with an automatic sub-step is used (the Run Setup time step is the output step and the Chrono step).",
-        vec![],
-        vec![
-            choice("method", "Integration", "Solver", &["Trapezoidal", "Backward Euler"], "Trapezoidal"),
-            num("step", "Circuit time step (0 = automatic)", "Solver", "s", 0.0).help("Automatic: the Run Setup step, reduced to resolve the switching period (steps per period below), source frequencies and the controller sampling time."),
-            num("sw_points", "Steps per switching period", "Solver", "-", 50.0),
-            num("max_iter", "Max. iterations per step", "Solver", "-", 50.0),
-            choice("init", "Initial state", "Initial state", &["Zero (initial conditions)", "DC operating point"], "Zero (initial conditions)"),
-            num("t_amb", "Ambient temperature", "Thermal", "°C", 25.0),
-        ],
-    ));
     v
 }
 
@@ -509,9 +494,8 @@ pub fn notes(kind: &str) -> &'static str {
         "el_resistor" | "el_capacitor" | "el_inductor" => "Passive two-terminal element. Channels: voltage (p − n), current (p → n), power / energy. With the self-heating model on, resistors and inductors also give their temperature and (winding) resistance, and the metrics list the average heat dissipation and the peak temperature.",
         "el_vsource" | "el_isource" | "el_pwm" => "Sources use the passive sign convention for their channels: 'current' is the current delivered into the circuit. In the Steady State study the AC magnitude and phase attributes define the small-signal excitation.",
         "el_mosfet" | "el_igbt" | "el_diode" | "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Power semiconductors are piecewise-linear (PESLite style): every on / off decision is iterated until it is consistent with the circuit solution, and the step after a switching event uses backward Euler. Losses: conduction loss from the on-state voltage and current, switching energies E_on, E_off (transistor) and E_rr (diode recovery) scaled with current, blocking voltage and junction temperature, evaluated at the switching events; the average loss channels are totals over the run divided by the elapsed time. The Foster network turns the losses into a junction temperature that feeds back on the on-state parameters. With the heat port wired to a heat sink (Heat Transfer components or a painted surface of a thermal FE part) the case sits at that temperature: the junction is the case plus the junction → case Foster stages, and the losses flow into the heat sink.",
-        "el_pmsm" | "el_induction" | "el_dc_motor" => "Electro-mechanical coupling: wire the shaft port to a Chrono Shaft (or a power-train element). With the self-heating model on, the copper loss (R·i²) heats the winding (lumped thermal mass and thermal resistance to the ambient of the Circuit Setup) and the winding resistance follows the temperature; channels: winding temperature and resistance. The circuit is advanced in sub-steps within each Chrono step; the motor torque (mean over the step) is applied to the shaft and the shaft speed read back (one step of lag). A pure circuit model without Chrono parts runs with the built-in rotor mechanics.",
+        "el_pmsm" | "el_induction" | "el_dc_motor" => "Electro-mechanical coupling: wire the shaft port to a Chrono Shaft (or a power-train element). With the self-heating model on, the copper loss (R·i²) heats the winding (lumped thermal mass and thermal resistance to the ambient of the Run Setup) and the winding resistance follows the temperature; channels: winding temperature and resistance. The circuit is advanced in sub-steps within each Chrono step; the motor torque (mean over the step) is applied to the shaft and the shaft speed read back (one step of lag). A pure circuit model without Chrono parts runs with the built-in rotor mechanics.",
         "el_foc" | "el_vhz" | "el_dc_ctrl" => "Controllers are sampled-data blocks: at every sampling instant they read the machine currents, angle and speed and the DC link voltage and update the duty ratios held for the next period (one period of computation delay). Wire 'meas' to the machine's sense port and 'cmd' to the converter.",
-        "el_setup" => "At most one Circuit Setup per model.",
         _ => "",
     }
 }

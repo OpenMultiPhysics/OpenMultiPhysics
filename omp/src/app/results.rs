@@ -1,13 +1,15 @@
 //! Results view (post-processing): channel tree, overlaid plots per unit (time domain or
 //! FFT), 3D animation colored by displacement / stress / temperature / scalar field, mode
-//! table with mode-shape animation, frequency spectra of additional analyses (WBM),
-//! summary table and run log.
+//! table with mode-shape animation, frequency spectra of additional analyses (WBM), flow view
+//! of gas networks (tubes, vessels, cylinders on the model-map layout), audio clips of acoustic
+//! results, summary table and run log.
 
 use super::view3d::{DrawOpts, Field, View3D};
 use omp::model::StudyKind;
 use omp::run::{CaseResult, Snapshot};
 use eframe::egui::{self, Color32, RichText};
-use egui_plot::{Legend, Line, LineStyle, Plot, VLine};
+use super::viewkit::{self, Hover};
+use egui_plot::{Legend, LineStyle, Plot, VLine};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,7 +18,13 @@ pub enum RTab {
     Animation,
     Modes,
     Spectra,
+    Curves,
     Fields,
+    Flow,
+    Circuit,
+    Motor,
+    Mechanics,
+    Audio,
     Table,
     Log,
 }
@@ -42,8 +50,18 @@ pub struct ResultsView {
     pub fields: super::fields::FieldView,
     /// harmonic animation of frequency-domain results
     pub harm: super::harmonic::HarmonicView,
+    /// gas network flow view
+    pub flow: super::flow::FlowView,
+    /// electrical schematic, electric machines and mechanical power-flow views
+    pub circuit: super::circuit_view::CircuitView,
+    pub motor: super::motor_view::MotorView,
+    pub mechanics: super::mech_view::MechView,
+    /// audio clips of acoustic results
+    pub audio: super::audio::AudioView,
     /// spectra shown in the Spectra tab: (component, name)
     pub spec_sel: BTreeSet<(String, String)>,
+    /// x–y curves of chemistry studies (Curves tab)
+    pub curves: super::curves::CurveView,
     /// live log of the run in progress: (case name, time-stamped line)
     pub live: Vec<(String, String)>,
     /// progress of the run in progress: (case name, fraction done)
@@ -113,7 +131,13 @@ impl Default for ResultsView {
             forces: ForceOpts::default(),
             fields: Default::default(),
             harm: Default::default(),
+            flow: Default::default(),
+            circuit: Default::default(),
+            motor: Default::default(),
+            mechanics: Default::default(),
+            audio: Default::default(),
             spec_sel: BTreeSet::new(),
+            curves: Default::default(),
             live: vec![],
             live_progress: vec![],
         }
@@ -144,6 +168,7 @@ impl ResultsView {
         self.mode = 0;
         self.anim_case = 0;
         self.view.fitted = false;
+        self.flow.fitted = false;
         let Some(r) = results.first() else { return };
         self.selected.retain(|(c, n)| r.channels.iter().any(|ch| &ch.comp == c && &ch.name == n));
 
@@ -210,18 +235,41 @@ impl ResultsView {
             StudyKind::Frequency => RTab::Spectra,
             StudyKind::Static => RTab::Table,
             StudyKind::Transient => {
-                if r.visuals.is_empty() {
-                    RTab::Plots
+                if super::motor_view::has_data(r) {
+                    RTab::Motor
+                } else if r.visuals.is_empty() {
+                    if r.flow.is_some() && !r.flow_frames.is_empty() {
+                        RTab::Flow
+                    } else if super::circuit_view::has_data(r) {
+                        RTab::Circuit
+                    } else if super::mech_view::has_data(r) {
+                        RTab::Mechanics
+                    } else {
+                        RTab::Plots
+                    }
+                } else if self.tab == RTab::Flow && r.flow.is_none() {
+                    RTab::Animation
                 } else {
                     self.tab
                 }
             }
         };
+        // views of the schematic data need it
+        if (self.tab == RTab::Circuit && !super::circuit_view::has_data(r)) || (self.tab == RTab::Motor && !super::motor_view::has_data(r)) || (self.tab == RTab::Mechanics && !super::mech_view::has_data(r)) {
+            self.tab = if r.visuals.is_empty() { RTab::Plots } else { RTab::Animation };
+        }
+        self.circuit.refit();
+        self.motor.refit();
+        self.mechanics.refit();
         if self.tab == RTab::Modes && r.kind != StudyKind::Modal {
             self.tab = RTab::Plots;
         }
-        if !r.spectra.is_empty() && (r.channels.is_empty() || r.visuals.is_empty()) {
+        if !r.spectra.is_empty() && (r.channels.is_empty() || r.visuals.is_empty()) && self.tab != RTab::Flow {
             self.tab = RTab::Spectra;
+        }
+        self.curves.reset(results);
+        if super::curves::has_curves(results) && r.channels.is_empty() && self.tab != RTab::Flow {
+            self.tab = RTab::Curves;
         }
         self.fields.view.fitted = false;
     }
@@ -244,15 +292,33 @@ impl ResultsView {
         egui::Panel::left("res_tree").default_size(290.0).resizable(true).show(ui, |ui| self.tree(ui, results));
         ui.horizontal(|ui| {
             let has_spec = results.iter().any(|r| !r.spectra.is_empty());
+            let has_curves = super::curves::has_curves(results);
             let has_fields = results.iter().any(|r| !r.fields.is_empty());
-            for (t, name) in [(RTab::Plots, "📈 Plots"), (RTab::Animation, "🎞 Animation"), (RTab::Modes, "〰 Modes"), (RTab::Spectra, "♫ Spectra"), (RTab::Fields, "🌊 Fields"), (RTab::Table, "▦ Summary"), (RTab::Log, "📝 Log")] {
+            let has_flow = results.iter().any(|r| r.flow.is_some() && !r.flow_frames.is_empty());
+            let has_audio = results.iter().any(super::audio::has_audio);
+            let has_circuit = results.iter().any(super::circuit_view::has_data);
+            let has_motor = results.iter().any(super::motor_view::has_data);
+            let has_mech = results.iter().any(super::mech_view::has_data);
+            for (t, name) in [(RTab::Plots, "📈 Plots"), (RTab::Animation, "🎞 Animation"), (RTab::Flow, "🌀 Flow"), (RTab::Circuit, "⚡ Circuit"), (RTab::Motor, "🌀 Motor"), (RTab::Mechanics, "⚙ Mechanics"), (RTab::Modes, "〰 Modes"), (RTab::Spectra, "♫ Spectra"), (RTab::Curves, "📉 Curves"), (RTab::Fields, "🌊 Fields"), (RTab::Audio, "🔊 Audio"), (RTab::Table, "▦ Summary"), (RTab::Log, "📝 Log")] {
                 if t == RTab::Fields && !has_fields {
+                    continue;
+                }
+                if t == RTab::Flow && !has_flow {
+                    continue;
+                }
+                if (t == RTab::Circuit && !has_circuit) || (t == RTab::Motor && !has_motor) || (t == RTab::Mechanics && !has_mech) {
+                    continue;
+                }
+                if t == RTab::Audio && !has_audio {
                     continue;
                 }
                 if t == RTab::Modes && kind != StudyKind::Modal {
                     continue;
                 }
                 if t == RTab::Spectra && !has_spec {
+                    continue;
+                }
+                if t == RTab::Curves && !has_curves {
                     continue;
                 }
                 if t == RTab::Animation && kind == StudyKind::Modal {
@@ -274,9 +340,16 @@ impl ResultsView {
             RTab::Animation => self.animation(ui, results),
             RTab::Modes => self.modes(ui, results),
             RTab::Spectra => self.spectra(ui, results),
+            RTab::Curves => self.curves.show(ui, results, &self.case_on),
             RTab::Fields => {
                 let c = self.anim_case.min(results.len() - 1);
                 self.fields.show(ui, results, c);
+            }
+            RTab::Flow => self.flow_tab(ui, results),
+            RTab::Circuit | RTab::Motor | RTab::Mechanics => self.schematic_tab(ui, results),
+            RTab::Audio => {
+                let c = self.anim_case.min(results.len() - 1);
+                self.audio.show(ui, results, c);
             }
             RTab::Table => self.table(ui, results),
             RTab::Log => self.log(ui, results),
@@ -285,13 +358,17 @@ impl ResultsView {
 
     fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.label(RichText::new("Cases").strong());
-        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields);
+        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Audio);
         for (i, r) in results.iter().enumerate() {
             ui.horizontal(|ui| {
                 if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("case shown in the 3D view").clicked() {
                     self.anim_case = i;
                     self.view.fitted = false;
                     self.fields.view.fitted = false;
+                    self.flow.fitted = false;
+                    self.circuit.refit();
+                    self.motor.refit();
+                    self.mechanics.refit();
                 }
                 ui.checkbox(&mut self.case_on[i], &r.case_name);
                 if let Some(e) = &r.error {
@@ -305,12 +382,33 @@ impl ResultsView {
         // the selector follows the open view
         match self.tab {
             RTab::Spectra => self.spec_tree(ui, results),
+            RTab::Curves => self.curves.tree(ui, results),
             RTab::Fields => {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("fields_tree").show(ui, |ui| self.fields.tree(ui, results, c));
             }
             RTab::Animation => {
                 egui::ScrollArea::vertical().id_salt("anim_tree").show(ui, |ui| self.anim_tree(ui, results));
+            }
+            RTab::Flow => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("flow_tree").show(ui, |ui| self.flow.tree(ui, &results[c]));
+            }
+            RTab::Circuit => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("circuit_tree").show(ui, |ui| self.circuit.tree(ui, &results[c]));
+            }
+            RTab::Motor => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("motor_tree").show(ui, |ui| self.motor.tree(ui, &results[c]));
+            }
+            RTab::Mechanics => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("mech_tree").show(ui, |ui| self.mechanics.tree(ui, &results[c]));
+            }
+            RTab::Audio => {
+                let c = self.anim_case.min(results.len() - 1);
+                self.audio.tree(ui, results, c);
             }
             RTab::Modes => {
                 egui::ScrollArea::vertical().id_salt("anim_tree").show(ui, |ui| {
@@ -577,49 +675,56 @@ impl ResultsView {
         let static_x = r0.kind == StudyKind::Static;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for unit in &units {
-                Plot::new(format!("plot_{unit}"))
-                    .height(h)
-                    .legend(Legend::default())
-                    .x_axis_label(if static_x { "load step (0 = initial, 1 = equilibrium)" } else if self.fft { "frequency [Hz]" } else { "time [s]" })
-                    .y_axis_label(unit.clone())
-                    .link_axis(egui::Id::unique(("time", self.fft)), [true, false])
-                    .link_cursor(egui::Id::unique(("time", self.fft)), [true, false])
-                    .show(ui, |pu| {
-                        let mut si = 0;
-                        for (c, n) in &self.selected {
-                            let mut any = false;
-                            for (ci, r) in results.iter().enumerate() {
-                                if !self.case_on[ci] {
-                                    continue;
-                                }
-                                let Some(k) = r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n) else { continue };
-                                if &r.channels[k].unit != unit {
-                                    continue;
-                                }
-                                any = true;
-                                let pts: Vec<[f64; 2]> = if self.fft { amplitude_spectrum(&r.time, &r.data[k]) } else { r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| [*t, *y]).collect() };
-                                let label = if ncases > 1 { format!("{c}: {n} — {}", r.case_name) } else { format!("{c}: {n}") };
-                                let mut line = Line::new(label, pts).width(2.0);
-                                if ncases > 1 {
-                                    line = line.color(PAL[ci % PAL.len()]).style(match si % 3 {
+                let (xn, xu) = if static_x { ("step", "") } else if self.fft { ("f", "Hz") } else { ("t", "s") };
+                let resp = viewkit::quiet(
+                    Plot::new(format!("plot_{unit}"))
+                        .height(h)
+                        .legend(Legend::default())
+                        .x_axis_label(if static_x { "load step (0 = initial, 1 = equilibrium)" } else if self.fft { "frequency [Hz]" } else { "time [s]" })
+                        .y_axis_label(unit.clone())
+                        .link_axis(egui::Id::unique(("time", self.fft)), [true, false]),
+                )
+                .show(ui, |pu| {
+                    let mut hv = Hover::begin(pu, Some(egui::Id::unique(("time_cursor", self.fft))));
+                    let mut si = 0;
+                    for (c, n) in &self.selected {
+                        let mut any = false;
+                        for (ci, r) in results.iter().enumerate() {
+                            if !self.case_on[ci] {
+                                continue;
+                            }
+                            let Some(k) = r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n) else { continue };
+                            if &r.channels[k].unit != unit {
+                                continue;
+                            }
+                            any = true;
+                            let pts: Vec<[f64; 2]> = if self.fft { amplitude_spectrum(&r.time, &r.data[k]) } else { r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| [*t, *y]).collect() };
+                            let label = if ncases > 1 { format!("{c}: {n} — {}", r.case_name) } else { format!("{c}: {n}") };
+                            let (col, style) = if ncases > 1 {
+                                (
+                                    PAL[ci % PAL.len()],
+                                    match si % 3 {
                                         0 => LineStyle::Solid,
                                         1 => LineStyle::dashed_dense(),
                                         _ => LineStyle::dotted_dense(),
-                                    });
-                                } else {
-                                    line = line.color(PAL[si % PAL.len()]);
-                                }
-                                pu.line(line);
-                            }
-                            if any {
-                                si += 1;
-                            }
+                                    },
+                                )
+                            } else {
+                                (PAL[si % PAL.len()], LineStyle::Solid)
+                            };
+                            hv.line(pu, label, col, 2.0, style, unit, pts);
                         }
-                        if let Some(t) = cursor
-                            && self.tab == RTab::Plots && self.frame > 0 && !self.fft {
-                                pu.vline(VLine::new("cursor", t).color(Color32::from_white_alpha(70)));
-                            }
-                    });
+                        if any {
+                            si += 1;
+                        }
+                    }
+                    if let Some(t) = cursor
+                        && self.tab == RTab::Plots && self.frame > 0 && !self.fft {
+                            pu.vline(VLine::new("cursor", t).color(Color32::from_rgba_unmultiplied(255, 210, 60, 120)));
+                        }
+                    hv
+                });
+                resp.inner.paint(ui, &resp.transform, xn, xu);
                 ui.add_space(8.0);
             }
         });
@@ -748,21 +853,40 @@ impl ResultsView {
             return;
         }
         self.anim_controls(ui, results);
-        let n = r.frames.len();
+        let times: Vec<f64> = r.frames.iter().map(|f| f.t).collect();
+        self.playback(ui, &times, false);
+        let snap = &r.frames[self.frame];
+        let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
+        let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
+        let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
+        let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), ..Default::default() };
+        self.view.show(ui, &r.visuals, snap, &o);
+    }
+
+    /// Play / pause, speed and frame slider over frames at `times`. `short` runs (gas dynamics:
+    /// milliseconds) play in slow motion: the whole run takes a few seconds at speed 1.
+    fn playback(&mut self, ui: &mut egui::Ui, times: &[f64], short: bool) {
+        let n = times.len();
+        if n == 0 {
+            return;
+        }
         self.frame = self.frame.min(n - 1);
+        let span = times[n - 1] - times[0];
+        // long simulations (e.g. thermal) play in ~10 s, very short ones (shock waves) in ~6 s
+        let rate = if span > 20.0 || (short && span < 3.0) { span / if short { 6.0 } else { 10.0 } } else { 1.0 };
         ui.horizontal(|ui| {
             if ui.button(if self.playing { "⏸" } else { "▶" }).clicked() {
                 self.playing = !self.playing;
                 if self.frame + 1 >= n {
                     self.frame = 0;
                 }
-                self.play_t = r.frames[self.frame].t;
+                self.play_t = times[self.frame];
             }
             if ui.button("⏮").clicked() {
                 self.frame = 0;
                 self.playing = false;
             }
-            ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("× speed"));
+            ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("× speed")).on_hover_text(if (rate - 1.0).abs() > 1e-12 { format!("at 1× the run plays at {} × real time", omp::model::fmt_num(rate)) } else { "1× = real time".into() });
             let mut f = self.frame;
             ui.spacing_mut().slider_width = (ui.available_width() - 120.0).max(100.0);
             if ui.add(egui::Slider::new(&mut f, 0..=n - 1).text("frame")).changed() {
@@ -772,11 +896,8 @@ impl ResultsView {
         });
         if self.playing {
             let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
-            let span = r.frames[n - 1].t - r.frames[0].t;
-            // long simulations (e.g. thermal) play in ~10 s
-            let rate = if span > 20.0 { span / 10.0 } else { 1.0 };
             self.play_t += dt * self.speed as f64 * rate;
-            while self.frame + 1 < n && r.frames[self.frame + 1].t <= self.play_t {
+            while self.frame + 1 < n && times[self.frame + 1] <= self.play_t {
                 self.frame += 1;
             }
             if self.frame + 1 >= n {
@@ -784,12 +905,84 @@ impl ResultsView {
             }
             ui.ctx().request_repaint();
         }
-        let snap = &r.frames[self.frame];
-        let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
-        let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
-        let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
-        let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), ..Default::default() };
-        self.view.show(ui, &r.visuals, snap, &o);
+    }
+
+    /// Gas network flow view with playback.
+    fn flow_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        if r.flow.is_none() || r.flow_frames.is_empty() {
+            ui.label(RichText::new("This case has no gas network.").weak());
+            return;
+        }
+        let times: Vec<f64> = r.flow_frames.iter().map(|f| f.t).collect();
+        ui.horizontal(|ui| {
+            if ui.button("Fit").on_hover_text("fit the view to the network (or double-click it)").clicked() {
+                self.flow.fitted = false;
+            }
+            if r.kind == StudyKind::Frequency {
+                ui.label(RichText::new("state the acoustic network is linearized about").weak());
+            }
+        });
+        if times.len() > 1 {
+            self.playback(ui, &times, true);
+        }
+        let k = self.frame.min(times.len() - 1);
+        self.flow.show(ui, self.anim_case, r, k);
+    }
+
+    /// Circuit, Motor and Mechanics views (schematics on the model-map layout) with playback.
+    fn schematic_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        let (ok, times, what) = match self.tab {
+            RTab::Circuit => (super::circuit_view::has_data(r), super::circuit_view::times(r), "an electrical circuit"),
+            RTab::Motor => (super::motor_view::has_data(r), super::motor_view::times(r), "an electric machine"),
+            _ => (super::mech_view::has_data(r), super::mech_view::times(r), "a mechanical system"),
+        };
+        if !ok {
+            ui.label(RichText::new(format!("This case has no {what} (or it was not run as a transient study).")).weak());
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Fit").on_hover_text("fit the view (or double-click it)").clicked() {
+                self.circuit.refit_view();
+                self.motor.refit();
+                self.mechanics.refit_view();
+            }
+            if self.tab == RTab::Circuit && r.kind == StudyKind::Frequency {
+                ui.label(RichText::new("AC steady state: the frame slider sweeps the frequency; amplitudes oscillate at a slow animation rate").weak());
+            }
+        });
+        if times.len() > 1 {
+            self.playback(ui, &times, true);
+        }
+        let k = self.frame.min(times.len() - 1);
+        match self.tab {
+            RTab::Circuit => self.circuit.show(ui, self.anim_case, r, k),
+            RTab::Motor => self.motor.show(ui, self.anim_case, r, k),
+            _ => self.mechanics.show(ui, self.anim_case, r, k),
+        }
+    }
+
+    /// Opens the tab named like the Results view tabs (scripted checks, `OMP_RESULTS_TAB`).
+    pub fn set_tab_named(&mut self, name: &str) {
+        self.tab = match name.to_ascii_lowercase().as_str() {
+            "plots" => RTab::Plots,
+            "animation" => RTab::Animation,
+            "modes" => RTab::Modes,
+            "spectra" => RTab::Spectra,
+            "curves" => RTab::Curves,
+            "fields" => RTab::Fields,
+            "flow" => RTab::Flow,
+            "circuit" => RTab::Circuit,
+            "motor" => RTab::Motor,
+            "mechanics" | "mech" => RTab::Mechanics,
+            "audio" => RTab::Audio,
+            "table" | "summary" => RTab::Table,
+            "log" => RTab::Log,
+            _ => self.tab,
+        };
     }
 
     /// Harmonic response of a frequency-domain study at any frequency of the sweep: the
@@ -954,7 +1147,8 @@ impl ResultsView {
         let h = ((ui.available_height() - 8.0 * units.len() as f32) / units.len().max(1) as f32).max(160.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             for unit in &units {
-                Plot::new(format!("spec_{unit}")).height(h).legend(Legend::default()).x_axis_label("frequency [Hz]").y_axis_label(unit.clone()).show(ui, |pu| {
+                let resp = viewkit::quiet(Plot::new(format!("spec_{unit}")).height(h).legend(Legend::default()).x_axis_label("frequency [Hz]").y_axis_label(unit.clone())).show(ui, |pu| {
+                    let mut hv = Hover::begin(pu, None);
                     let mut si = 0;
                     for (ci, r) in results.iter().enumerate() {
                         if !self.case_on[ci] {
@@ -963,11 +1157,13 @@ impl ResultsView {
                         for s in r.spectra.iter().filter(|s| &s.unit == unit && on(s)) {
                             let pts: Vec<[f64; 2]> = s.freq.iter().zip(&s.data).filter(|(_, y)| y.is_finite()).map(|(f, y)| [*f, *y]).collect();
                             let label = if results.len() > 1 { format!("{}: {} — {}", s.comp, s.name, r.case_name) } else { format!("{}: {}", s.comp, s.name) };
-                            pu.line(Line::new(label, pts).width(2.0).color(PAL[si % PAL.len()]));
+                            hv.line(pu, label, PAL[si % PAL.len()], 2.0, LineStyle::Solid, unit, pts);
                             si += 1;
                         }
                     }
+                    hv
                 });
+                resp.inner.paint(ui, &resp.transform, "f", "Hz");
                 ui.add_space(8.0);
             }
         });
@@ -1125,6 +1321,13 @@ impl ResultsView {
                 s.push('\n');
             }
             s.push('\n');
+            for cv in &r.curves {
+                s.push_str(&format!("# curve: {}: {} [{}] over {} [{}]\nx,value\n", cv.comp, cv.name, cv.unit, cv.x_name, cv.x_unit));
+                for (x, v) in cv.x.iter().zip(&cv.y) {
+                    s.push_str(&format!("{x},{v}\n"));
+                }
+                s.push('\n');
+            }
             for sp in &r.spectra {
                 s.push_str(&format!("# spectrum: {}: {} [{}]\nfrequency,value\n", sp.comp, sp.name, sp.unit));
                 for (f, v) in sp.freq.iter().zip(&sp.data) {

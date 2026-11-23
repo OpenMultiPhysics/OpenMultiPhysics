@@ -71,7 +71,7 @@ fn owner_of(c: &crate::model::Component, port: &str) -> Option<Owner> {
         }
         _ => match pdef.domain {
             Domain::Shaft => Owner::Shaft,
-            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat => Owner::Vehicle,
+            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas => Owner::Vehicle,
             Domain::Mech => Owner::Body,
         },
     })
@@ -497,7 +497,7 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     // frequency-domain study: harmonic inputs and what the linearization leaves out
     if st.kind == StudyKind::Frequency {
         let loads = p.components.iter().any(|c| library::HARMONIC_LOADS.iter().any(|(k, _, _)| *k == c.kind));
-        let acoustic_model = p.components.iter().any(|c| c.kind == "wbm_acoustics" && !choice(c, "mode").starts_with("Radiation")) || p.components.iter().any(|c| crate::circuit::is_circuit(&c.kind));
+        let acoustic_model = p.components.iter().any(|c| c.kind == "wbm_acoustics" && !choice(c, "mode").starts_with("Radiation")) || p.components.iter().any(|c| crate::circuit::is_circuit(&c.kind) || c.kind == "gas_source");
         if !loads && !acoustic_model {
             out.push(Issue { error: false, comp: None, conn: None, msg: "frequency-domain study without a harmonic load (Force / Moment, Pressure, Torque Source, Applied Torque): the response is zero".into() });
         }
@@ -547,12 +547,7 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     }
     // NSC (complementarity) contact needs a VI solver
     if st.contact_method == crate::model::ContactMethod::Nsc && st.kind == StudyKind::Transient {
-        let has_contact = p.components.iter().any(|c| {
-            matches!(c.kind.as_str(), "floor" | "conveyor" | "particle_cloud" | "peri_solid" | "feeder")
-                || (c.kind == "body" && matches!(c.params.get("collide"), Some(Value::Bool(true))))
-                || (matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid") && choice(c, "contact") != "None" && !choice(c, "contact").is_empty())
-                || crate::vehicle::is_vehicle(&c.kind)
-        });
+        let has_contact = p.components.iter().any(crate::scope::has_contact);
         if has_contact && solver.is_direct() {
             err(&mut out, None, "NSC contact is a complementarity problem: choose ChSolverBB, APGD or PSOR (rigid systems) or ChSolverADMM (with FEA / compliant items) in the Run Setup".into());
         }
@@ -567,6 +562,8 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     }
     crate::circuit::link::validate(p, &mut out);
     crate::thermal_net::validate(p, &mut out);
+    crate::gas::link::validate(p, &mut out);
+    crate::chem::check(p, &mut out);
     for r in p.referenced_params() {
         if !p.cases.params.iter().any(|x| x.name == r) {
             err(&mut out, None, format!("case parameter [{r}] is used but not defined in the Case Setup"));

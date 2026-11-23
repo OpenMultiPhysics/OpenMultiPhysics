@@ -11,21 +11,29 @@
 //! * [`vehicle`] — Chrono::Vehicle components
 //! * [`circuit`] — electrical circuits, power electronics and electric drives (`el_*` components)
 //! * [`wbm_link`] — WBM acoustics as an additional analysis
+//! * [`gas`] — gas dynamics, combustion and engines (`gas_*` components, Cantera)
+//! * [`chem`] — chemistry, mixture thermodynamics and transport studies (`chem_*` components, Cantera)
+//! * [`audio`] — audio clips (WAV) from the acoustic results of a run
 //! * [`demos`] — example models (one file each)
 //! * [`mcp`] — AI assistant: tool layer, MCP server (`omp-mcp`), LLM client
 //! * [`chrono`] — safe wrapper over the `omp_chrono` C bridge
 
 pub mod assemble;
-pub mod circuit;
+pub mod audio;
+pub mod chem;
 pub mod chrono;
+pub mod circuit;
 pub mod demos;
 pub mod docs;
 pub mod fe;
+pub mod gas;
 pub mod library;
 pub mod mcp;
+pub mod mechviz;
 pub mod migrate;
 pub mod model;
 pub mod run;
+pub mod scope;
 pub mod thermal_net;
 pub mod validate;
 pub mod vehicle;

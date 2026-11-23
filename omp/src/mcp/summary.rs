@@ -113,6 +113,18 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     if r.spectra.len() > 16 {
         s += &format!("    … {} more spectra\n", r.spectra.len() - 16);
     }
+    if !r.curves.is_empty() {
+        s += &format!("  curves ({}): comp | name [unit] over x [unit]: points, x range, y range, y at the ends\n", r.curves.len());
+    }
+    for c in r.curves.iter().filter(|c| q.is_empty() || c.comp.to_lowercase().contains(&q) || c.name.to_lowercase().contains(&q)).take(24) {
+        let fin = |v: &[f64]| v.iter().copied().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, x| (a.0.min(x), a.1.max(x)));
+        let (x0, x1, y0, y1) = (c.x.first().copied().unwrap_or(0.0), c.x.last().copied().unwrap_or(0.0), c.y.first().copied().unwrap_or(0.0), c.y.last().copied().unwrap_or(0.0));
+        let (lo, hi) = fin(&c.y);
+        s += &format!("    {} | {} [{}] over {} [{}]: {} pts, x {}…{}, y {}…{} (first {}, last {})\n", c.comp, c.name, c.unit, c.x_name, c.x_unit, c.x.len(), g(x0), g(x1), g(lo), g(hi), g(y0), g(y1));
+    }
+    if r.curves.len() > 24 {
+        s += &format!("    … {} more curves\n", r.curves.len() - 24);
+    }
     if !r.metrics.is_empty() {
         s += "  metrics:\n";
         for (c, n, v, u) in r.metrics.iter().take(30) {

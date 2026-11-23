@@ -8,8 +8,8 @@ use omp::model::{PortPlace, PortRef, Project};
 use std::collections::HashMap;
 use omp::validate::Issue;
 
-pub const BOX_W: f32 = 76.0;
-pub const BOX_H: f32 = 60.0;
+pub const BOX_W: f32 = library::MAP_BOX[0];
+pub const BOX_H: f32 = library::MAP_BOX[1];
 
 /// Box size of a component on the map (canvas units).
 pub fn comp_size(c: &omp::model::Component) -> Vec2 {
@@ -94,39 +94,7 @@ fn rgb(c: [u8; 3]) -> Color32 {
 /// default side unless moved by the user; the ports of each side are spread evenly along it
 /// (one port sits in the middle).
 pub fn port_positions(c: &omp::model::Component) -> Vec<(String, Pos2, Domain, bool, Vec2)> {
-    let ports = library::ports_of(c);
-    let center = Pos2::new(c.pos[0], c.pos[1]);
-    let sz = comp_size(c);
-    let (bw, bh) = (sz.x, sz.y);
-    let mut out = vec![];
-    // (port, side, order key)
-    let mut placed: Vec<(&library::PortDef, Side, f32)> = vec![];
-    for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-        let def: Vec<_> = ports.iter().filter(|p| p.side == side).collect();
-        let n = def.len();
-        for (i, p) in def.into_iter().enumerate() {
-            match c.port_places.get(&p.name) {
-                Some(pl) => placed.push((p, pl.side, pl.order)),
-                None => placed.push((p, side, (i as f32 + 1.0) / (n as f32 + 1.0))),
-            }
-        }
-    }
-    for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-        let mut ps: Vec<_> = placed.iter().filter(|x| x.1 == side).collect();
-        ps.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-        let n = ps.len();
-        for (i, (p, _, _)) in ps.iter().enumerate() {
-            let s = (i as f32 + 1.0) / (n as f32 + 1.0);
-            let (pt, d) = match side {
-                Side::Left => (Pos2::new(center.x - bw / 2.0, center.y - bh / 2.0 + s * bh), Vec2::new(-1.0, 0.0)),
-                Side::Right => (Pos2::new(center.x + bw / 2.0, center.y - bh / 2.0 + s * bh), Vec2::new(1.0, 0.0)),
-                Side::Top => (Pos2::new(center.x - bw / 2.0 + s * bw, center.y - bh / 2.0), Vec2::new(0.0, -1.0)),
-                Side::Bottom => (Pos2::new(center.x - bw / 2.0 + s * bw, center.y + bh / 2.0), Vec2::new(0.0, 1.0)),
-            };
-            out.push((p.name.clone(), pt, p.domain, p.owner, d));
-        }
-    }
-    out
+    library::port_points(c).into_iter().map(|(p, pt, d)| (p.name, Pos2::new(pt[0], pt[1]), p.domain, p.owner, Vec2::new(d[0], d[1]))).collect()
 }
 
 /// Adds the connection with its line attachment.

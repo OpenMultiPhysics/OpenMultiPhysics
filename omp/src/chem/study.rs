@@ -1,0 +1,713 @@
+//! The chemistry studies: parsing of the attributes (shared by the model check and the run) and the sweeps.
+
+use super::*;
+use crate::assemble::P;
+use crate::gas::cantera::{self, Gas};
+use crate::gas::thermo::{self, Mech};
+use crate::model::Component;
+use crate::run::{ChannelMeta, CaseResult, Curve, STOPPED};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+const NEEDS_CANTERA: &str = "needs Cantera (run scripts/build_cantera.sh and rebuild)";
+
+// ---- mixture ------------------------------------------------------------------------------------------------------
+
+struct Mixture {
+    file: String,
+    phase: String,
+    mech: Arc<Mech>,
+    comp: String,
+    fuel: String,
+    oxidizer: String,
+    x: String,
+    phi: f64,
+    /// K
+    t: f64,
+    /// Pa
+    p: f64,
+}
+
+fn has(p: &P, key: &str) -> bool {
+    crate::library::def(&p.comp.kind).and_then(|d| d.param(key)).is_some()
+}
+
+fn mixture(p: &P) -> Result<Mixture, String> {
+    let name = &p.comp.name;
+    let m = p.choice("mech");
+    let (file, phase) = if m == MECHS[MECHS.len() - 1] {
+        let f = p.text("file");
+        if f.trim().is_empty() {
+            return Err(format!("{name}: choose a mechanism file"));
+        }
+        (f, p.text("phase"))
+    } else {
+        (m.split_whitespace().next().unwrap_or("gri30.yaml").to_string(), String::new())
+    };
+    let mech = thermo::load(&file, &phase).map_err(|e| format!("{name}: {e}"))?;
+    let t = if has(p, "T0") { p.num("T0")? } else { 300.0 };
+    let pr = p.num("p0")? * 1e5;
+    if !(t > 0.0) || !(pr > 0.0) {
+        return Err(format!("{name}: temperature and pressure must be positive"));
+    }
+    let phi = p.num("phi")?;
+    if !(phi > 0.0) {
+        return Err(format!("{name}: the equivalence ratio must be positive"));
+    }
+    let mx = Mixture { file, phase, mech, comp: p.choice("comp"), fuel: p.text("fuel"), oxidizer: p.text("oxidizer"), x: p.text("x"), phi, t, p: pr };
+    mx.y(phi).map_err(|e| format!("{name}: {e}"))?;
+    Ok(mx)
+}
+
+impl Mixture {
+    /// Mass fractions of the mixture at equivalence ratio `phi` (used by the fuel–air modes only).
+    fn y(&self, phi: f64) -> Result<Vec<f64>, String> {
+        let m = &self.mech;
+        match self.comp.as_str() {
+            c if c == COMP_MODES[0] => m.fuel_air(&self.fuel, &self.oxidizer, phi),
+            c if c == COMP_MODES[1] => m.y_of_x(&self.oxidizer),
+            c if c == COMP_MODES[2] => m.fuel_air(&self.fuel, &self.oxidizer, phi).and_then(|y| m.complete_combustion(&y)),
+            c if c == COMP_MODES[3] => m.y_of_x(&self.x),
+            _ => m.y_of_y(&self.x),
+        }
+    }
+    fn fuel_air(&self) -> bool {
+        self.comp == COMP_MODES[0] || self.comp == COMP_MODES[2]
+    }
+    fn gas(&self) -> Result<Gas, String> {
+        if !cantera::available() {
+            return Err(format!("the Cantera library is not available: this study {NEEDS_CANTERA}"));
+        }
+        Gas::new(&self.file, &self.phase)
+    }
+    fn gas_opt(&self) -> Result<Option<Gas>, String> {
+        if cantera::available() { Gas::new(&self.file, &self.phase).map(Some) } else { Ok(None) }
+    }
+    fn cantera_species(&self, g: &Gas) -> Result<(), String> {
+        if g.n_species() != self.mech.n() {
+            return Err(format!("{}: the species of the thermodynamic data ({}) and of Cantera ({}) differ", self.file, self.mech.n(), g.n_species()));
+        }
+        Ok(())
+    }
+}
+
+/// Species of a list "CO2, H2O" with their index in the mechanism.
+fn species(mech: &Mech, list: &str, who: &str) -> Result<Vec<(String, usize)>, String> {
+    let mut v = vec![];
+    for tok in list.split([',', ';']).flat_map(|t| t.split_whitespace()) {
+        let k = mech.index(tok).ok_or_else(|| format!("{who}: species '{tok}' is not in the mechanism"))?;
+        v.push((mech.species[k].name.clone(), k));
+    }
+    Ok(v)
+}
+
+fn grid(a: f64, b: f64, n: usize, log: bool) -> Vec<f64> {
+    if n <= 1 {
+        return vec![a];
+    }
+    (0..n)
+        .map(|i| {
+            let f = i as f64 / (n - 1) as f64;
+            if log { a * (b / a).powf(f) } else { a + (b - a) * f }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Var {
+    Phi,
+    T,
+    P,
+}
+
+impl Var {
+    fn name(self) -> &'static str {
+        match self {
+            Var::Phi => "φ",
+            Var::T => "T",
+            Var::P => "p",
+        }
+    }
+    fn unit(self) -> &'static str {
+        match self {
+            Var::Phi => "-",
+            Var::T => "K",
+            Var::P => "bar",
+        }
+    }
+}
+
+struct Sweep {
+    var: Var,
+    vals: Vec<f64>,
+}
+
+impl Sweep {
+    fn parse(p: &P, any: bool) -> Result<Sweep, String> {
+        let name = &p.comp.name;
+        let var = if !any {
+            Var::T
+        } else {
+            match p.choice("sweep").as_str() {
+                SW_T => Var::T,
+                SW_P => Var::P,
+                _ => Var::Phi,
+            }
+        };
+        let (a, b) = match var {
+            Var::Phi => (p.num("phi_a")?, p.num("phi_b")?),
+            Var::T => (p.num("t_a")?, p.num("t_b")?),
+            Var::P => (p.num("p_a")?, p.num("p_b")?),
+        };
+        let n = p.int("n")?;
+        if n < 1 || n > 2000 {
+            return Err(format!("{name}: the number of points must be between 1 and 2000"));
+        }
+        if !(a > 0.0) || !(b > 0.0) {
+            return Err(format!("{name}: the sweep range must be positive"));
+        }
+        let log = p.boolean("log");
+        Ok(Sweep { var, vals: grid(a, b, n as usize, log) })
+    }
+}
+
+// ---- model check and run ------------------------------------------------------------------------------------------
+
+/// Model check of the chemistry components: attribute errors (found by parsing exactly as the run does) and
+/// missing Cantera.
+pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
+    let comps: Vec<&Component> = project.components.iter().filter(|c| is_chem(&c.kind)).collect();
+    if comps.is_empty() {
+        return;
+    }
+    let mut err = |id: Option<u32>, m: String| out.push(crate::validate::Issue { error: true, comp: id, conn: None, msg: m });
+    if comps.len() != project.components.len() {
+        err(None, "chemistry components (chem_*) cannot be combined with other components in one model".into());
+    }
+    if comps.iter().filter(|c| c.kind == "chem_reactor").count() > 1 {
+        err(comps.iter().filter(|c| c.kind == "chem_reactor").nth(1).map(|c| c.id), "only one Reactor Time History per model (its time histories are the model's channels)".into());
+    }
+    for c in comps {
+        let p = P { comp: c, project, case: 0 };
+        let r = match c.kind.as_str() {
+            "chem_equilibrium" => Equilibrium::parse(&p).map(|_| ()),
+            "chem_properties" => Properties::parse(&p).map(|_| ()),
+            "chem_transport" => Transport::parse(&p).map(|_| ()),
+            "chem_ignition" => Ignition::parse(&p).map(|_| ()),
+            "chem_flame" => Flame::parse(&p).map(|_| ()),
+            "chem_reactor" => Reactor::parse(&p).map(|_| ()),
+            k => Err(format!("unknown chemistry component '{k}'")),
+        };
+        if let Err(e) = r {
+            err(Some(c.id), e.strip_prefix(&format!("{}: ", c.name)).unwrap_or(&e).to_string());
+        }
+    }
+}
+
+struct Ctx<'a> {
+    cancel: &'a AtomicBool,
+    log: &'a mut dyn FnMut(String),
+    /// fraction of the component done
+    prog: &'a mut dyn FnMut(f32),
+    /// numerical settings of the Run Setup
+    set: &'a crate::model::ChemSettings,
+}
+
+impl Ctx<'_> {
+    fn stop(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(()) }
+    }
+    fn say(&mut self, s: String) {
+        (self.log)(s)
+    }
+}
+
+/// Runs the chemistry components of the project (curves, channels and metrics go to `res`).
+pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let comps: Vec<&Component> = project.components.iter().filter(|c| is_chem(&c.kind)).collect();
+    let n = comps.len().max(1) as f32;
+    for (i, c) in comps.iter().enumerate() {
+        let p = P { comp: c, project, case };
+        let mut prog = |f: f32| progress((i as f32 + f) / n);
+        let mut cx = Ctx { cancel, log, prog: &mut prog, set: &project.study.chem };
+        cx.say(format!("{}: {} …", c.name, crate::library::def(&c.kind).map(|d| d.name).unwrap_or("chemistry study")));
+        let t0 = std::time::Instant::now();
+        let before = res.curves.len();
+        match c.kind.as_str() {
+            "chem_equilibrium" => Equilibrium::parse(&p)?.run(&mut cx, res)?,
+            "chem_properties" => Properties::parse(&p)?.run(&mut cx, res)?,
+            "chem_transport" => Transport::parse(&p)?.run(&mut cx, res)?,
+            "chem_ignition" => Ignition::parse(&p)?.run(&mut cx, res)?,
+            "chem_flame" => Flame::parse(&p)?.run(&mut cx, res)?,
+            "chem_reactor" => Reactor::parse(&p)?.run(&mut cx, res)?,
+            k => return Err(format!("unknown chemistry component '{k}'")),
+        }
+        cx.say(format!("{}: done in {:.2} s ({} curves)", c.name, t0.elapsed().as_secs_f64(), res.curves.len() - before));
+    }
+    progress(1.0);
+    Ok(())
+}
+
+fn curve(res: &mut CaseResult, comp: &str, name: &str, x_name: &str, x_unit: &str, unit: &str, x: Vec<f64>, y: Vec<f64>, log_y: bool) {
+    res.curves.push(Curve { comp: comp.into(), name: name.into(), x_name: x_name.into(), x_unit: x_unit.into(), unit: unit.into(), x, y, log_x: false, log_y });
+}
+
+fn metric(res: &mut CaseResult, comp: &str, name: &str, v: f64, unit: &str) {
+    res.metrics.push((comp.into(), name.into(), v, unit.into()));
+}
+
+/// (mixture, state) at the point `v` of the swept variable.
+fn point(m: &Mixture, var: Var, v: f64) -> Result<(Vec<f64>, f64, f64), String> {
+    let (phi, t, p) = match var {
+        Var::Phi => (v, m.t, m.p),
+        Var::T => (m.phi, v, m.p),
+        Var::P => (m.phi, m.t, v * 1e5),
+    };
+    Ok((m.y(phi)?, t, p))
+}
+
+/// Last point of the curve with the largest y: (x, y).
+fn peak(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
+    x.iter().zip(y).filter(|(_, b)| b.is_finite()).max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|(a, b)| (*a, *b))
+}
+
+// ---- equilibrium --------------------------------------------------------------------------------------------------
+
+struct Equilibrium {
+    name: String,
+    m: Mixture,
+    sw: Sweep,
+    mode: String,
+    sp: Vec<(String, usize)>,
+}
+
+impl Equilibrium {
+    fn parse(p: &P) -> Result<Self, String> {
+        let m = mixture(p)?;
+        let sw = Sweep::parse(p, true)?;
+        if sw.var == Var::Phi && !m.fuel_air() {
+            return Err(format!("{}: sweeping the equivalence ratio needs the composition 'Fuel–air mixture' (or its burned mixture)", p.comp.name));
+        }
+        let sp = species(&m.mech, &p.text("species"), &p.comp.name)?;
+        Ok(Equilibrium { name: p.comp.name.clone(), mode: p.choice("mode"), m, sw, sp })
+    }
+
+    fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
+        let Equilibrium { name, m, sw, mode, sp } = self;
+        let gas = m.gas_opt()?;
+        if let Some(g) = &gas {
+            m.cantera_species(g)?;
+        } else {
+            cx.say(format!("{name}: Cantera is not available: complete combustion without dissociation replaces the equilibrium"));
+        }
+        let n = sw.vals.len();
+        let mut tt = vec![];
+        let mut pp = vec![];
+        let mut xs: Vec<Vec<f64>> = vec![vec![]; sp.len()];
+        for (i, &v) in sw.vals.iter().enumerate() {
+            cx.stop()?;
+            let (y, t, p) = point(&m, sw.var, v)?;
+            let (te, ye) = match &gas {
+                Some(g) => {
+                    let (mname, second) = if mode == EQ_HP {
+                        ("HP", p)
+                    } else if mode == EQ_TP {
+                        ("TP", p)
+                    } else {
+                        ("UV", g.props(t, p, &y)?.rho)
+                    };
+                    g.equilibrate(mname, t, second, &y).map_err(|e| format!("{name}: equilibrium at {} = {} failed: {e}", sw.var.name(), v))?
+                }
+                None => {
+                    let yb = m.mech.complete_combustion(&y)?;
+                    let (mu, mb) = (m.mech.mix(&y), m.mech.mix(&yb));
+                    let te = if mode == EQ_HP {
+                        mb.t_from_h(mu.h(t), t.max(1000.0))
+                    } else if mode == EQ_TP {
+                        t
+                    } else {
+                        mb.t_from_e(mu.e(t), t.max(1000.0))
+                    };
+                    (te, yb)
+                }
+            };
+            let xe = m.mech.y_to_x(&ye);
+            for (j, (_, k)) in sp.iter().enumerate() {
+                xs[j].push(xe[*k]);
+            }
+            tt.push(te);
+            if mode == EQ_UV {
+                // ideal gas at the initial density
+                let rho = p / (m.mech.mix(&y).r * t);
+                pp.push(rho * m.mech.mix(&ye).r * te / 1e5);
+            }
+            (cx.prog)((i + 1) as f32 / n as f32);
+        }
+        let (xn, xu) = (sw.var.name(), sw.var.unit());
+        let tname = if mode == EQ_TP { "T" } else { "T_eq" };
+        if mode != EQ_TP || sw.var != Var::T {
+            curve(res, &name, tname, xn, xu, "K", sw.vals.clone(), tt.clone(), false);
+        }
+        if mode == EQ_UV {
+            curve(res, &name, "p_eq", xn, xu, "bar", sw.vals.clone(), pp, false);
+        }
+        for ((s, _), x) in sp.iter().zip(xs) {
+            curve(res, &name, &format!("X_{s}"), xn, xu, "-", sw.vals.clone(), x, true);
+        }
+        if mode != EQ_TP {
+            if let Some((xp, tp)) = peak(&sw.vals, &tt) {
+                metric(res, &name, "T_max", tp, "K");
+                metric(res, &name, &format!("{xn} at T_max"), xp, xu);
+                cx.say(format!("{name}: peak equilibrium temperature {tp:.1} K at {xn} = {xp:.4} {xu}"));
+            }
+            if n == 1 {
+                metric(res, &name, "T_eq", tt[0], "K");
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---- thermodynamic properties -------------------------------------------------------------------------------------
+
+struct Properties {
+    name: String,
+    m: Mixture,
+    sw: Sweep,
+    equilibrium: bool,
+}
+
+impl Properties {
+    fn parse(p: &P) -> Result<Self, String> {
+        let m = mixture(p)?;
+        let sw = Sweep::parse(p, false)?;
+        let equilibrium = p.choice("state") == STATE_EQ;
+        Ok(Properties { name: p.comp.name.clone(), m, sw, equilibrium })
+    }
+
+    fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
+        let Properties { name, m, sw, equilibrium } = self;
+        let gas = m.gas_opt()?;
+        if equilibrium && gas.is_none() {
+            return Err(format!("{name}: equilibrium composition {NEEDS_CANTERA}"));
+        }
+        if gas.is_none() {
+            cx.say(format!("{name}: Cantera is not available: built-in NASA-7 thermodynamics, no entropy"));
+        }
+        if let Some(g) = &gas {
+            m.cantera_species(g)?;
+        }
+        let y0 = m.y(m.phi)?;
+        let n = sw.vals.len();
+        // rho, cp, cv, h, s, W, gamma, a, cp(frozen)
+        let mut cols: Vec<Vec<f64>> = vec![vec![]; 9];
+        for (i, &t) in sw.vals.iter().enumerate() {
+            cx.stop()?;
+            let row: [f64; 9] = match &gas {
+                Some(g) => {
+                    let eqy = |t: f64| -> Result<Vec<f64>, String> { Ok(g.equilibrate("TP", t, m.p, &y0).map_err(|e| format!("{name}: equilibrium at {t} K failed: {e}"))?.1) };
+                    let y = if equilibrium { eqy(t)? } else { y0.clone() };
+                    let pr = g.props(t, m.p, &y)?;
+                    let mut cp = pr.cp;
+                    if equilibrium {
+                        // equilibrium specific heat: dh/dT along the equilibrium composition
+                        let dt = (1e-3 * t).max(0.5);
+                        let (tl, th) = (t - dt, t + dt);
+                        let (hl, hh) = (g.props(tl, m.p, &eqy(tl)?)?.h, g.props(th, m.p, &eqy(th)?)?.h);
+                        cp = (hh - hl) / (th - tl);
+                    }
+                    [pr.rho, cp, pr.cv, pr.h, pr.s, pr.w, pr.gamma, pr.sound, pr.cp]
+                }
+                None => {
+                    let mx = m.mech.mix(&y0);
+                    let rho = m.p / (mx.r * t);
+                    [rho, mx.cp(t), mx.cv(t), mx.h(t), f64::NAN, m.mech.mean_w(&y0), mx.gamma(t), mx.sound(t), mx.cp(t)]
+                }
+            };
+            for (c, v) in cols.iter_mut().zip(row) {
+                c.push(v);
+            }
+            (cx.prog)((i + 1) as f32 / n as f32);
+        }
+        let x = sw.vals.clone();
+        let cpn = if equilibrium { "cp (equilibrium)" } else { "cp" };
+        curve(res, &name, "ρ", "T", "K", "kg/m³", x.clone(), cols[0].clone(), false);
+        curve(res, &name, cpn, "T", "K", "J/(kg·K)", x.clone(), cols[1].clone(), false);
+        if equilibrium {
+            curve(res, &name, "cp (frozen composition)", "T", "K", "J/(kg·K)", x.clone(), cols[8].clone(), false);
+        }
+        curve(res, &name, "cv (frozen composition)", "T", "K", "J/(kg·K)", x.clone(), cols[2].clone(), false);
+        curve(res, &name, "h", "T", "K", "kJ/kg", x.clone(), cols[3].iter().map(|v| v / 1e3).collect(), false);
+        if gas.is_some() {
+            curve(res, &name, "s", "T", "K", "kJ/(kg·K)", x.clone(), cols[4].iter().map(|v| v / 1e3).collect(), false);
+        }
+        curve(res, &name, "W (mean molar mass)", "T", "K", "kg/kmol", x.clone(), cols[5].clone(), false);
+        curve(res, &name, "γ (frozen)", "T", "K", "-", x.clone(), cols[6].clone(), false);
+        curve(res, &name, "a (frozen sound speed)", "T", "K", "m/s", x.clone(), cols[7].clone(), false);
+        // the value nearest to 300 K as metrics
+        if let Some(i) = (0..n).min_by(|a, b| (x[*a] - 300.0).abs().partial_cmp(&(x[*b] - 300.0).abs()).unwrap()) {
+            let t = x[i];
+            metric(res, &name, &format!("cp at {t:.0} K"), cols[1][i], "J/(kg·K)");
+            metric(res, &name, &format!("γ at {t:.0} K"), cols[6][i], "-");
+            metric(res, &name, &format!("sound speed at {t:.0} K"), cols[7][i], "m/s");
+        }
+        Ok(())
+    }
+}
+
+// ---- transport ----------------------------------------------------------------------------------------------------
+
+struct Transport {
+    name: String,
+    m: Mixture,
+    sw: Sweep,
+    sp: Vec<(String, usize)>,
+}
+
+impl Transport {
+    fn parse(p: &P) -> Result<Self, String> {
+        let m = mixture(p)?;
+        let sw = Sweep::parse(p, false)?;
+        let sp = species(&m.mech, &p.text("species"), &p.comp.name)?;
+        Ok(Transport { name: p.comp.name.clone(), m, sw, sp })
+    }
+
+    fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
+        let Transport { name, m, sw, sp } = self;
+        let g = m.gas()?;
+        m.cantera_species(&g)?;
+        let y = m.y(m.phi)?;
+        let n = sw.vals.len();
+        let (mut mu, mut lam, mut pr, mut nu, mut al) = (vec![], vec![], vec![], vec![], vec![]);
+        let mut d: Vec<Vec<f64>> = vec![vec![]; sp.len()];
+        let mut le: Vec<Vec<f64>> = vec![vec![]; sp.len()];
+        for (i, &t) in sw.vals.iter().enumerate() {
+            cx.stop()?;
+            let (mi, li) = g.transport(t, m.p, &y).map_err(|e| format!("{name}: {e}"))?;
+            let st = g.props(t, m.p, &y)?;
+            let alpha = li / (st.rho * st.cp);
+            mu.push(mi);
+            lam.push(li);
+            pr.push(mi * st.cp / li);
+            nu.push(mi / st.rho);
+            al.push(alpha);
+            if !sp.is_empty() {
+                let dd = g.mix_diff(t, m.p, &y)?;
+                for (j, (_, k)) in sp.iter().enumerate() {
+                    d[j].push(dd[*k]);
+                    le[j].push(alpha / dd[*k]);
+                }
+            }
+            (cx.prog)((i + 1) as f32 / n as f32);
+        }
+        let x = sw.vals.clone();
+        curve(res, &name, "μ (viscosity)", "T", "K", "Pa·s", x.clone(), mu.clone(), false);
+        curve(res, &name, "λ (thermal conductivity)", "T", "K", "W/(m·K)", x.clone(), lam.clone(), false);
+        curve(res, &name, "Pr", "T", "K", "-", x.clone(), pr.clone(), false);
+        curve(res, &name, "ν = μ/ρ (kinematic viscosity)", "T", "K", "m²/s", x.clone(), nu, false);
+        curve(res, &name, "α = λ/(ρ·cp) (thermal diffusivity)", "T", "K", "m²/s", x.clone(), al, false);
+        for (j, (s, _)) in sp.iter().enumerate() {
+            curve(res, &name, &format!("D_{s} (mixture-averaged)"), "T", "K", "m²/s", x.clone(), d[j].clone(), false);
+            curve(res, &name, &format!("Le_{s}"), "T", "K", "-", x.clone(), le[j].clone(), false);
+        }
+        if let Some(i) = (0..n).min_by(|a, b| (x[*a] - 300.0).abs().partial_cmp(&(x[*b] - 300.0).abs()).unwrap()) {
+            let t = x[i];
+            metric(res, &name, &format!("μ at {t:.0} K"), mu[i], "Pa·s");
+            metric(res, &name, &format!("λ at {t:.0} K"), lam[i], "W/(m·K)");
+            metric(res, &name, &format!("Pr at {t:.0} K"), pr[i], "-");
+        }
+        Ok(())
+    }
+}
+
+// ---- ignition delay -----------------------------------------------------------------------------------------------
+
+struct Ignition {
+    name: String,
+    m: Mixture,
+    sw: Sweep,
+    constant_p: bool,
+    t_max: f64,
+    arrhenius: bool,
+}
+
+impl Ignition {
+    fn parse(p: &P) -> Result<Self, String> {
+        let m = mixture(p)?;
+        let sw = Sweep::parse(p, false)?;
+        let t_max = p.num("t_max")?;
+        if !(t_max > 0.0) {
+            return Err(format!("{}: the longest time must be positive", p.comp.name));
+        }
+        Ok(Ignition { name: p.comp.name.clone(), m, sw, constant_p: p.choice("reactor") == R_CP, t_max, arrhenius: p.choice("xaxis") == X_ARR })
+    }
+
+    fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
+        let Ignition { name, m, sw, constant_p, t_max, arrhenius } = self;
+        let g = m.gas()?;
+        m.cantera_species(&g)?;
+        let y = m.y(m.phi)?;
+        let n = sw.vals.len();
+        let mut pts: Vec<(f64, f64)> = vec![];
+        for (i, &t) in sw.vals.iter().enumerate() {
+            cx.stop()?;
+            match g.ignition_delay_mode(constant_p, t, m.p, &y, t_max, cx.set).map_err(|e| format!("{name}: ignition at {t} K failed: {e}"))? {
+                Some(tau) => pts.push((t, tau)),
+                None => cx.say(format!("{name}: no ignition at {t:.0} K within {t_max} s")),
+            }
+            (cx.prog)((i + 1) as f32 / n as f32);
+        }
+        if pts.is_empty() {
+            return Err(format!("{name}: the mixture does not ignite at any temperature within {t_max} s"));
+        }
+        // ascending in the plotted axis
+        pts.sort_by(|a, b| {
+            let (xa, xb) = if arrhenius { (1000.0 / a.0, 1000.0 / b.0) } else { (a.0, b.0) };
+            xa.partial_cmp(&xb).unwrap()
+        });
+        let x: Vec<f64> = pts.iter().map(|p| if arrhenius { 1000.0 / p.0 } else { p.0 }).collect();
+        let tau: Vec<f64> = pts.iter().map(|p| p.1).collect();
+        let (xn, xu) = if arrhenius { ("1000/T", "1/K") } else { ("T", "K") };
+        curve(res, &name, "τ_ign", xn, xu, "s", x.clone(), tau.clone(), true);
+        if pts.len() >= 2 {
+            // apparent activation energy: slope of ln τ against 1/T
+            let (sx, sy): (f64, f64) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + 1.0 / p.0, a.1 + p.1.ln()));
+            let k = pts.len() as f64;
+            let (mx, my) = (sx / k, sy / k);
+            let num: f64 = pts.iter().map(|p| (1.0 / p.0 - mx) * (p.1.ln() - my)).sum();
+            let den: f64 = pts.iter().map(|p| (1.0 / p.0 - mx).powi(2)).sum();
+            if den > 0.0 {
+                let ea = num / den * 8.314462618e-3;
+                metric(res, &name, "E_a (apparent)", ea, "kJ/mol");
+                cx.say(format!("{name}: apparent activation energy {ea:.1} kJ/mol"));
+            }
+        }
+        metric(res, &name, "τ_ign at the first temperature", pts.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap()).map(|p| p.1).unwrap_or(f64::NAN), "s");
+        Ok(())
+    }
+}
+
+// ---- flame speed --------------------------------------------------------------------------------------------------
+
+struct Flame {
+    name: String,
+    m: Mixture,
+    sw: Sweep,
+    t_ad: bool,
+}
+
+impl Flame {
+    fn parse(p: &P) -> Result<Self, String> {
+        let m = mixture(p)?;
+        let sw = Sweep::parse(p, true)?;
+        if sw.var == Var::Phi && !m.fuel_air() {
+            return Err(format!("{}: sweeping the equivalence ratio needs the composition 'Fuel–air mixture'", p.comp.name));
+        }
+        Ok(Flame { name: p.comp.name.clone(), m, sw, t_ad: p.boolean("t_ad") })
+    }
+
+    fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
+        let Flame { name, m, sw, t_ad } = self;
+        let g = m.gas()?;
+        m.cantera_species(&g)?;
+        let n = sw.vals.len();
+        let (mut xs, mut sl, mut xt, mut tad) = (vec![], vec![], vec![], vec![]);
+        for (i, &v) in sw.vals.iter().enumerate() {
+            cx.stop()?;
+            let (y, t, p) = point(&m, sw.var, v)?;
+            let t0 = std::time::Instant::now();
+            match g.flame_speed(t, p, &y, cx.set) {
+                Ok(s) if s.is_finite() && s > 0.0 => {
+                    cx.say(format!("{name}: {} = {v:.4} {}: S_L = {:.4} m/s ({:.1} s)", sw.var.name(), sw.var.unit(), s, t0.elapsed().as_secs_f64()));
+                    xs.push(v);
+                    sl.push(s);
+                }
+                Ok(s) => cx.say(format!("{name}: {} = {v:.4}: no flame (S_L = {s})", sw.var.name())),
+                Err(e) => cx.say(format!("{name}: {} = {v:.4}: the flame solver failed ({})", sw.var.name(), e.lines().next().unwrap_or(""))),
+            }
+            if t_ad && let Ok((te, _)) = g.equilibrate("HP", t, p, &y) {
+                xt.push(v);
+                tad.push(te);
+            }
+            (cx.prog)((i + 1) as f32 / n as f32);
+        }
+        if xs.is_empty() {
+            return Err(format!("{name}: the flame solver found no flame in the range"));
+        }
+        let (xn, xu) = (sw.var.name(), sw.var.unit());
+        if let Some((xp, sp)) = peak(&xs, &sl) {
+            metric(res, &name, "S_L,max", sp, "m/s");
+            metric(res, &name, &format!("{xn} at S_L,max"), xp, xu);
+        }
+        curve(res, &name, "S_L", xn, xu, "m/s", xs, sl, false);
+        if t_ad && !xt.is_empty() {
+            curve(res, &name, "T_ad", xn, xu, "K", xt, tad, false);
+        }
+        Ok(())
+    }
+}
+
+// ---- reactor ------------------------------------------------------------------------------------------------------
+
+struct Reactor {
+    name: String,
+    m: Mixture,
+    constant_p: bool,
+    t_end: f64,
+    n: usize,
+    sp: Vec<(String, usize)>,
+}
+
+impl Reactor {
+    fn parse(p: &P) -> Result<Self, String> {
+        let m = mixture(p)?;
+        let t_end = p.num("t_end")?;
+        let n = p.int("n_out")?;
+        if !(t_end > 0.0) || n < 2 || n > 100000 {
+            return Err(format!("{}: the end time must be positive and the output points between 2 and 100000", p.comp.name));
+        }
+        let sp = species(&m.mech, &p.text("species"), &p.comp.name)?;
+        Ok(Reactor { name: p.comp.name.clone(), constant_p: p.choice("reactor") == R_CP, m, t_end, n: n as usize, sp })
+    }
+
+    fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
+        let Reactor { name, m, constant_p, t_end, n, sp } = self;
+        let g = m.gas()?;
+        m.cantera_species(&g)?;
+        let y = m.y(m.phi)?;
+        let second = if constant_p { m.p } else { g.props(m.t, m.p, &y)?.rho };
+        let times = grid(0.0, t_end, n, false);
+        cx.say(format!("{name}: integrating {} reactor to {t_end} s ({n} output points) …", if constant_p { "constant-pressure" } else { "constant-volume" }));
+        let h = g.reactor(constant_p, m.t, second, &y, &times, cx.set.rtol, cx.set.atol).map_err(|e| format!("{name}: {e}"))?;
+        (cx.prog)(0.9);
+        res.time = times;
+        let add = |res: &mut CaseResult, n: &str, unit: &str, d: Vec<f64>| {
+            res.channels.push(ChannelMeta { comp: name.clone(), name: n.into(), unit: unit.into() });
+            res.data.push(d);
+        };
+        add(res, "T", "K", h.t.clone());
+        add(res, "p", "bar", h.p.iter().map(|p| p / 1e5).collect());
+        add(res, "rho", "kg/m³", h.rho.clone());
+        let xs: Vec<Vec<f64>> = h.y.iter().map(|y| m.mech.y_to_x(y)).collect();
+        for (s, k) in &sp {
+            add(res, &format!("X_{s}"), "-", xs.iter().map(|x| x[*k]).collect());
+        }
+        // ignition: steepest temperature rise
+        let (mut best, mut t_ign) = (0.0, f64::NAN);
+        for i in 1..res.time.len() {
+            let r = (h.t[i] - h.t[i - 1]) / (res.time[i] - res.time[i - 1]);
+            if r > best {
+                best = r;
+                t_ign = 0.5 * (res.time[i] + res.time[i - 1]);
+            }
+        }
+        let rise = h.t.last().copied().unwrap_or(m.t) - m.t;
+        if rise > 200.0 {
+            metric(res, &name, "t_ign (steepest T rise)", t_ign, "s");
+        }
+        metric(res, &name, "T_final", h.t.last().copied().unwrap_or(f64::NAN), "K");
+        metric(res, &name, "p_final", h.p.last().copied().unwrap_or(f64::NAN) / 1e5, "bar");
+        cx.say(format!("{name}: final T = {:.1} K, p = {:.3} bar{}", h.t.last().unwrap_or(&f64::NAN), h.p.last().unwrap_or(&f64::NAN) / 1e5, if rise > 200.0 { format!(", ignition at {t_ign:.3e} s") } else { String::new() }));
+        Ok(())
+    }
+}

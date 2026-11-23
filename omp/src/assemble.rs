@@ -65,6 +65,8 @@ pub enum Probe {
     Circuit(usize),
     /// output of the lumped thermal network (index into its output vector)
     Thermal(usize),
+    /// output of the gas dynamics network (index into its output vector)
+    Gas(usize),
 }
 
 /// Nodes with reference positions, in the global FEA node numbering or (mp = Some) the
@@ -198,6 +200,8 @@ pub struct Built {
     pub circuit: Option<crate::circuit::link::Runtime>,
     /// lumped thermal network (`th_*` components, heat ports), coupled to circuits and FE parts
     pub thermal: Option<crate::thermal_net::Runtime>,
+    /// gas dynamics network (`gas_*` components), coupled to Chrono shafts and bodies
+    pub gas: Option<crate::gas::link::GasRt>,
 }
 
 /// A deformable terrain sampled on a window that follows a vehicle body.
@@ -437,6 +441,11 @@ impl Ctx {
     /// Function id, or -1 for the constant `none`.
     fn func_or(&mut self, f: &FnSpec, none: f64) -> Result<i32, String> {
         if *f == (FnSpec::Const { v: none }) { Ok(-1) } else { self.func(f) }
+    }
+
+    /// The ground shaft, if one was created.
+    pub(crate) fn ground_shaft_id(&self) -> Option<i32> {
+        self.ground_shaft
     }
 
     pub(crate) fn ground_shaft(&mut self) -> Result<i32, String> {
@@ -1189,7 +1198,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         let label = |i: usize| plabel(&all_ports[i]);
         match dom {
             // acoustic models are not Chrono items: they are read by the WBM analysis
-            Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat => {}
+            Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas => {}
             Domain::Mech => {
                 let primary = owners
                     .iter()
@@ -1318,6 +1327,9 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
     let mut circuit = crate::circuit::link::build(&mut cx, project, case, &shaft_ports)?;
     // lumped heat transfer network, coupled to the circuit losses and to painted FE surfaces
     let thermal = crate::thermal_net::build(&mut cx, project, case, &targets, &mut circuit)?;
+    // gas dynamics network, coupled to the shafts and the bodies of its mechanical ports
+    let mech_ports: HashMap<(u32, String), FrameRef> = refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
+    let gas = crate::gas::link::build(&mut cx, project, case, &shaft_ports, &mech_ports)?;
 
     // characteristic size
     let mut lo = [f64::INFINITY; 3];
@@ -1352,6 +1364,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         terrains: cx.terrains,
         circuit,
         thermal,
+        gas,
     })
 }
 
@@ -2662,6 +2675,8 @@ pub struct EvalCache {
     pub circuit: Vec<f64>,
     /// thermal network outputs of the sample (filled from `Built::thermal`)
     pub thermal: Vec<f64>,
+    /// gas network outputs of the sample (filled from `Built::gas`)
+    pub gas: Vec<f64>,
     mp: HashMap<i32, Vec<f64>>,
     stress: HashMap<i32, Vec<f64>>,
     energy: Option<[f64; 4]>,
@@ -2687,6 +2702,7 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
     match p {
         Probe::Circuit(i) => cache.circuit.get(*i).copied().unwrap_or(0.0),
         Probe::Thermal(i) => cache.thermal.get(*i).copied().unwrap_or(0.0),
+        Probe::Gas(i) => cache.gas.get(*i).copied().unwrap_or(0.0),
         Probe::Body(id, k) => {
             let s = sim.body_get(*id);
             match *k {

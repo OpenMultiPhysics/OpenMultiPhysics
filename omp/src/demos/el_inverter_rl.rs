@@ -17,7 +17,6 @@ pub fn build() -> Project {
         &[("model", ch("Switching (PWM, power devices)")), ("device", ch("IGBT")), ("igbt", ch("Generic 600 V / 50 A IGBT")), ("fsw", n(5e3)), ("dead", n(3e-6)), ("modulation", ch("SPWM (sinusoidal)")), ("m", n(0.8)), ("f_out", n(50.0))],
     );
     let g = b.add("el_ground", "GND", 60.0, 300.0, &[]);
-    b.add("el_setup", "Setup", 160.0, 300.0, &[("sw_points", n(20.0))]);
     b.con(vdc, "p", inv, "dcp");
     b.con(vdc, "n", g, "p");
     b.con(inv, "dcn", g, "p");
@@ -34,6 +33,7 @@ pub fn build() -> Project {
     b.con(phases[0], "n", phases[1], "n");
     b.con(phases[1], "n", phases[2], "n");
     let s = &mut b.p.study;
+    s.circuit.sw_points = 20.0;
     s.kind = StudyKind::Transient;
     s.t_end = 0.06;
     s.dt = 1e-5;

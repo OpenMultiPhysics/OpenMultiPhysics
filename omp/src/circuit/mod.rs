@@ -16,6 +16,7 @@ pub mod linalg;
 pub mod link;
 pub mod machines;
 pub mod thermal;
+pub mod viz;
 pub mod waveform;
 
 pub use defs::{defs, is_circuit, notes};

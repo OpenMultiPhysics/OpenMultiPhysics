@@ -498,6 +498,91 @@ impl LinearSolver {
     }
 }
 
+/// Global settings of the electrical circuit engine (Run Setup → Electrical circuits).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CircuitSettings {
+    /// trapezoidal rule (else backward Euler)
+    pub trapezoidal: bool,
+    /// circuit time step [s] (0: automatic, from the study step, switching period, source frequencies)
+    pub step: f64,
+    /// steps per switching period of the automatic step
+    pub sw_points: f64,
+    /// Newton / switch-state iterations per step
+    pub max_iter: usize,
+    /// relative and absolute convergence tolerances of the iterations
+    pub reltol: f64,
+    pub abstol: f64,
+    /// start the transient study from the DC operating point instead of the initial conditions
+    pub dc_init: bool,
+    /// ambient temperature of the self-heating models [°C]
+    pub t_amb: f64,
+}
+
+impl Default for CircuitSettings {
+    fn default() -> Self {
+        CircuitSettings { trapezoidal: true, step: 0.0, sw_points: 50.0, max_iter: 50, reltol: 1e-6, abstol: 1e-9, dc_init: false, t_amb: 25.0 }
+    }
+}
+
+/// Transport model of the 1D flame solver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FlameTransport {
+    #[default]
+    MixtureAveraged,
+    Multicomponent,
+    UnityLewis,
+}
+
+impl FlameTransport {
+    pub const ALL: [FlameTransport; 3] = [FlameTransport::MixtureAveraged, FlameTransport::Multicomponent, FlameTransport::UnityLewis];
+    pub fn name(self) -> &'static str {
+        match self {
+            FlameTransport::MixtureAveraged => "Mixture-averaged (default)",
+            FlameTransport::Multicomponent => "Multicomponent (most accurate, slower)",
+            FlameTransport::UnityLewis => "Unity Lewis number (fast, approximate)",
+        }
+    }
+    /// Cantera transport model name.
+    pub fn cantera(self) -> &'static str {
+        match self {
+            FlameTransport::MixtureAveraged => "mixture-averaged",
+            FlameTransport::Multicomponent => "multicomponent",
+            FlameTransport::UnityLewis => "unity-Lewis-number",
+        }
+    }
+    pub fn code(self) -> i32 {
+        match self {
+            FlameTransport::MixtureAveraged => 0,
+            FlameTransport::Multicomponent => 1,
+            FlameTransport::UnityLewis => 2,
+        }
+    }
+}
+
+/// Global numerical settings of the chemistry studies (Cantera): ODE tolerances of the reactors, the
+/// ignition criterion and the 1D flame solver (Run Setup → Chemistry).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChemSettings {
+    /// relative / absolute ODE tolerances of the reactors (ignition delay, reactor time history); 0 = Cantera defaults
+    pub rtol: f64,
+    pub atol: f64,
+    /// temperature rise [K] that marks an ignition (the delay is the time of the steepest rise)
+    pub ign_rise: f64,
+    /// flame solver: transport model and adaptive-grid refinement criteria (ratio, slope, curve)
+    pub flame_transport: FlameTransport,
+    pub flame_ratio: f64,
+    pub flame_slope: f64,
+    pub flame_curve: f64,
+}
+
+impl Default for ChemSettings {
+    fn default() -> Self {
+        ChemSettings { rtol: 0.0, atol: 0.0, ign_rise: 400.0, flame_transport: FlameTransport::MixtureAveraged, flame_ratio: 10.0, flame_slope: 0.08, flame_curve: 0.1 }
+    }
+}
+
 /// Run setup.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Study {
@@ -554,6 +639,12 @@ pub struct Study {
     /// structural loss factor η (complex stiffness K·(1 + iη)) of the frequency-domain study
     #[serde(default = "loss_default")]
     pub loss_factor: f64,
+    /// electrical circuit engine settings (models with `el_*` components)
+    #[serde(default)]
+    pub circuit: CircuitSettings,
+    /// chemistry study settings (models with `chem_*` components)
+    #[serde(default)]
+    pub chem: ChemSettings,
 }
 
 fn f_min_default() -> f64 {
@@ -608,6 +699,8 @@ impl Default for Study {
             n_freq: n_freq_default(),
             freq_log: false,
             loss_factor: loss_default(),
+            circuit: CircuitSettings::default(),
+            chem: ChemSettings::default(),
         }
     }
 }

@@ -1,0 +1,30 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::model::{FnSpec, Project, StudyKind, Value};
+
+/// Equilibrium composition of air from 500 K to 6000 K.
+pub fn build() -> Project {
+    let mut b = B::new(
+        "Dissociation of air at high temperature (equilibrium composition)",
+        "Equilibrium composition of dry air (O2 : N2 : Ar = 1 : 3.76 : 0.045) at 1 atm from 500 K to 6000 K. Oxygen dissociates first (O2 → 2 O above ≈ 2500 K), nitric oxide forms around 2500–4000 K (the thermal NO of engines and flames), nitrogen starts to dissociate above ≈ 4500 K and ionization is not included. Shows the high-temperature limit of ideal-gas models: the mean molar mass drops and the specific heat jumps. Needs Cantera.",
+    );
+    b.add(
+        "chem_equilibrium",
+        "Air equilibrium",
+        100.0,
+        100.0,
+        &[
+            ("comp", ch("Air (oxidizer)")),
+            ("oxidizer", Value::Text("O2:1, N2:3.76, AR:0.045".into())),
+            ("sweep", ch("Temperature")),
+            ("t_a", n(500.0)),
+            ("t_b", n(6000.0)),
+            ("n", i(45)),
+            ("mode", ch("TP: fixed temperature and pressure")),
+            ("p0", n(1.01325)),
+            ("species", Value::Text("N2, O2, NO, O, N".into())),
+        ],
+    );
+    b.p.study.kind = StudyKind::Static;
+    b.p
+}

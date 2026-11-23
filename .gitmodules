@@ -2,3 +2,6 @@
 	path = chrono
 	url = https://github.com/keonjoe/chrono.git
 	branch = develop
+[submodule "cantera"]
+	path = cantera
+	url = https://github.com/Cantera/cantera.git

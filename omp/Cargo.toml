@@ -17,6 +17,7 @@ num-complex = "0.4"
 rayon = "1"
 wbm = { path = "../wbm" }
 ureq = { version = "3", features = ["json"] }
+serde_yaml = "0.9"
 
 [[bin]]
 name = "omp"

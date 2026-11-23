@@ -154,7 +154,7 @@ fn build_defs() -> Vec<ToolDef> {
     let t = |name, effect, description, schema| ToolDef { name, effect, description, schema };
     vec![
         t("list_components", ReadOnly, "Search the component library. Without arguments lists every kind grouped by dimension and category (kind ids only); with a query or filter lists matching kinds with a one-line description. Use describe_component for ports and attributes.",
-            obj(json!({"query": st("words that must all occur in the kind id, name, description or Chrono class (e.g. 'revolute joint', 'beam', 'torque')"), "dim": st("0D, 1D, 2D or 3D"), "category": st("rigid, flexible, connection, boundary, analysis or vehicle"), "physics": st("physics type: acoustics, electric, mechanics or thermal"), "limit": int("most results (default 40)")}), &[])),
+            obj(json!({"query": st("words that must all occur in the kind id, name, description or Chrono class (e.g. 'revolute joint', 'beam', 'torque')"), "dim": st("0D, 1D, 2D or 3D"), "category": st("rigid, flexible, connection, boundary, analysis or vehicle"), "physics": st("physics type: acoustics, chemistry, electrical, fluids, mechanics or thermal"), "limit": int("most results (default 40)")}), &[])),
         t("describe_component", ReadOnly, "Ports and attributes of a library component kind: port names with domain (only ports of the same domain connect) and owner / connector role, attribute keys with type, unit, choices, default and help.",
             obj(json!({"kind": st("component kind id from list_components, e.g. 'body' or 'revolute'")}), &["kind"])),
         t("model_summary", ReadOnly, "The open model in compact form: study, cases and case parameters, every component (id, name, kind, attributes that differ from the defaults), every connection and the number of model-check issues.",
@@ -175,7 +175,7 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "port_a": st("port of a"), "port_b": st("port of b"), "links": json!({"type": "array", "description": "several connections: [{a, b, port_a?, port_b?}, …]", "items": {"type": "object"}})}), &[])),
         t("disconnect", Edits, "Remove the connections between two components (or, with only 'a', all connections of that component; with port_a, of that port).",
             obj(json!({"a": comp_ref("component"), "b": comp_ref("other component (optional)"), "port_a": st("only connections at this port of a"), "port_b": st("only connections at this port of b")}), &["a"])),
-        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency), time range and step, output interval, integrator, solver, gravity, modal and frequency-sweep settings, contact settings. Only the given fields change.",
+        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency), time range and step, output interval, integrator, solver, gravity, modal and frequency-sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*). The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
             obj(json!({
                 "kind": st("transient | static | modal | frequency"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 (scientific notation such as 1e-6 is fine)"), "out_dt": nu("output interval [s], at least 1e-8"),
                 "integrator": st("euler_linearized | euler_implicit | hht | newmark"), "solver": st("sparse_qr | sparse_lu | pardiso | mumps | admm | bb | apgd | psor"),
@@ -183,7 +183,11 @@ fn build_defs() -> Vec<ToolDef> {
                 "n_modes": int("number of modes (modal)"), "damped_modal": bo("damped modes"), "modal_preload": bo("static pre-load before the modal analysis"), "static_nonlinear": bo("nonlinear static"),
                 "f_min": nu("sweep start [Hz]"), "f_max": nu("sweep end [Hz]"), "n_freq": int("sweep points"), "freq_log": bo("logarithmic spacing"), "loss_factor": nu("structural loss factor η"),
                 "contact_method": st("smc | nsc"), "contact_model": st("hertz | hooke | flores | coulomb"), "multicore": st("auto | on | off"), "threads": int("OpenMP threads (0 = all)"),
-                "collision_envelope": nu("m (0 = default)"), "collision_margin": nu("m (0 = default)"), "stiff_contact": bo("SMC contact with Jacobians")}), &[])),
+                "collision_envelope": nu("m (0 = default)"), "collision_margin": nu("m (0 = default)"), "stiff_contact": bo("SMC contact with Jacobians"),
+                "circuit_method": st("trapezoidal | backward_euler (circuit integration rule)"), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-8"), "circuit_sw_points": nu("circuit steps per switching period"),
+                "circuit_max_iter": int("circuit iterations per step"), "circuit_reltol": nu("circuit relative tolerance"), "circuit_abstol": nu("circuit absolute tolerance"), "circuit_dc_init": bo("start the transient circuit from its DC operating point"), "ambient_temperature": nu("ambient temperature of the circuit self-heating models [°C]"),
+                "chem_rtol": nu("Cantera reactor relative tolerance (0 = default)"), "chem_atol": nu("Cantera reactor absolute tolerance (0 = default)"), "ignition_rise": nu("temperature rise [K] that marks an ignition"),
+                "flame_transport": st("mixture_averaged | multicomponent | unity_lewis"), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[])),
         t("set_model_info", Edits, "Rename the model or change its description.",
             obj(json!({"name": st("model name"), "description": st("description")}), &[])),
         t("set_case_param", Edits, "Create or change a case parameter (a named value with one entry per case). Attributes refer to it as \"[name]\". 'values' with more entries than there are cases adds cases; a single 'value' applies to every case.",
@@ -199,8 +203,8 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"cases": json!({"type": "array", "items": {"type": "integer"}, "description": "case indices to run (default: all active cases)"}), "channels": st("only report channels / spectra whose component or name contains this text"), "max_channels": int("most channels reported per case (default 24)"), "timeout_s": nu("stop after this many seconds (default 900)")}), &[])),
         t("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples).",
             obj(json!({"case": int("case index (default: all)"), "query": st("filter channels / spectra by component or name text"), "samples": int("return this many evenly spaced samples of each matching channel"), "max_channels": int("most channels (default 24)")}), &[])),
-        t("list_examples", ReadOnly, "Search the built-in example models. Without a query lists the topics; with a query (words matched against id, name, topic, dimension, Chrono demo) lists matching examples.",
-            obj(json!({"query": st("search words"), "limit": int("most results (default 25)")}), &[])),
+        t("list_examples", ReadOnly, "Search the built-in example models, which are grouped by physics (acoustics, chemistry, electrical, fluids, mechanics, thermal; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples.",
+            obj(json!({"query": st("search words"), "physics": st("only examples of this physics: acoustics, chemistry, electrical, fluids, mechanics or thermal"), "limit": int("most results (default 25)")}), &[])),
         t("load_example", Replaces, "Open a built-in example model (replaces the open model; the app can undo it).", obj(json!({"name": st("example id, number or part of its name (list_examples)")}), &["name"])),
         t("new_model", Replaces, "Start an empty model.", obj(json!({"name": st("model name")}), &[])),
         t("open_model", Files, "Open a model file (.json or .ompr, with results if it has any); replaces the open model.", obj(json!({"path": st("file path")}), &["path"])),
@@ -530,7 +534,7 @@ fn list_components(a: &Json) -> Result<String, String> {
     let dim = s_arg(a, "dim").map(|d| d.to_uppercase());
     let cat = s_arg(a, "category").map(|c| c.to_lowercase());
     let phys = match s_arg(a, "physics") {
-        Some(p) => Some(library::Physics::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(p.trim())).ok_or("physics must be acoustics, electric, mechanics or thermal")?),
+        Some(p) => Some(library::Physics::parse(p).ok_or("physics must be acoustics, chemistry, electrical, fluids, mechanics or thermal")?),
         None => None,
     };
     let limit = u_arg(a, "limit")?.unwrap_or(40).max(1);
@@ -1011,6 +1015,63 @@ fn set_study(s: &mut Study, a: &Json) -> Result<String, String> {
     if let Some(v) = b_arg(a, "stiff_contact")? {
         next.stiff_contact = v;
     }
+    if let Some(v) = s_arg(a, "circuit_method") {
+        next.circuit.trapezoidal = match norm(v).as_str() {
+            "trapezoidal" | "trap" => true,
+            "backwardeuler" | "euler" | "be" => false,
+            _ => return Err("circuit_method must be trapezoidal or backward_euler".into()),
+        };
+    }
+    if let Some(v) = f_arg(a, "circuit_step")? {
+        if v != 0.0 && !(v.is_finite() && v >= crate::model::MIN_TIME_STEP) {
+            return Err(format!("'circuit_step' must be 0 (automatic) or at least {} s", fmt_num(crate::model::MIN_TIME_STEP)));
+        }
+        next.circuit.step = v;
+    }
+    if let Some(v) = pos_arg(a, "circuit_sw_points")? {
+        next.circuit.sw_points = v.max(1.0);
+    }
+    if let Some(v) = u_arg(a, "circuit_max_iter")? {
+        next.circuit.max_iter = v.max(5);
+    }
+    if let Some(v) = pos_arg(a, "circuit_reltol")? {
+        next.circuit.reltol = v;
+    }
+    if let Some(v) = pos_arg(a, "circuit_abstol")? {
+        next.circuit.abstol = v;
+    }
+    if let Some(v) = b_arg(a, "circuit_dc_init")? {
+        next.circuit.dc_init = v;
+    }
+    if let Some(v) = f_arg(a, "ambient_temperature")? {
+        next.circuit.t_amb = v;
+    }
+    if let Some(v) = f_arg(a, "chem_rtol")? {
+        next.chem.rtol = v.max(0.0);
+    }
+    if let Some(v) = f_arg(a, "chem_atol")? {
+        next.chem.atol = v.max(0.0);
+    }
+    if let Some(v) = pos_arg(a, "ignition_rise")? {
+        next.chem.ign_rise = v;
+    }
+    if let Some(v) = s_arg(a, "flame_transport") {
+        next.chem.flame_transport = match norm(v).as_str() {
+            "mixtureaveraged" | "mixture" => FlameTransport::MixtureAveraged,
+            "multicomponent" | "multi" => FlameTransport::Multicomponent,
+            "unitylewis" | "unitylewisnumber" => FlameTransport::UnityLewis,
+            _ => return Err("flame_transport must be mixture_averaged, multicomponent or unity_lewis".into()),
+        };
+    }
+    if let Some(v) = pos_arg(a, "flame_ratio")? {
+        next.chem.flame_ratio = v;
+    }
+    if let Some(v) = pos_arg(a, "flame_slope")? {
+        next.chem.flame_slope = v;
+    }
+    if let Some(v) = pos_arg(a, "flame_curve")? {
+        next.chem.flame_curve = v;
+    }
     let mut warn = String::new();
     if !next.linear_solver().available() {
         warn = format!("\nnote: solver {} is not available in this build", next.linear_solver().name());
@@ -1088,26 +1149,34 @@ fn validate_text(p: &Project) -> String {
 fn list_examples(a: &Json) -> Result<String, String> {
     let q = s_arg(a, "query").unwrap_or("").to_lowercase();
     let limit = u_arg(a, "limit")?.unwrap_or(25).max(1);
+    let phys_f = match s_arg(a, "physics").filter(|p| !p.trim().is_empty()) {
+        Some(p) => Some(library::Physics::parse(p).ok_or("physics must be acoustics, chemistry, electrical, fluids, mechanics or thermal")?),
+        None => None,
+    };
     let demos = crate::demos::demos();
-    if q.trim().is_empty() {
-        let mut topics: Vec<(String, usize)> = vec![];
-        for d in &demos {
-            let k = format!("{} {}", d.dim, d.topic);
-            match topics.iter_mut().find(|t| t.0 == k) {
-                Some(t) => t.1 += 1,
-                None => topics.push((k, 1)),
-            }
+    let phys = crate::demos::demo_physics();
+    let pnames = |i: usize| phys[i].iter().map(|p| p.name()).collect::<Vec<_>>().join(", ");
+    if q.trim().is_empty() && phys_f.is_none() {
+        let mut s = format!("{} examples, grouped by physics (an example belongs to every physics it simulates), then by problem type (topic: count):\n", demos.len());
+        for ph in library::Physics::ALL {
+            let n = phys.iter().filter(|v| v.contains(&ph)).count();
+            let topics = crate::demos::topics_in(&demos, phys, Some(ph));
+            s += &format!("- {} ({n}): {}\n", ph.name(), topics.iter().map(|(t, n)| format!("{t}: {n}")).collect::<Vec<_>>().join("; "));
         }
-        return Ok(format!("{} examples. Topics (dim topic: count): {}\nSearch with a query, e.g. 'pendulum', 'modal beam', 'vehicle', 'plate frequency'.", demos.len(), topics.iter().map(|(k, n)| format!("{k}: {n}")).collect::<Vec<_>>().join("; ")));
+        s += "Filter with physics (e.g. 'chemistry') and/or search with a query, e.g. 'pendulum', 'modal beam', 'vehicle', 'plate frequency'.";
+        return Ok(s);
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    let hits: Vec<(usize, &crate::demos::Demo)> = demos.iter().enumerate().filter(|(_, d)| {
-        let hay = format!("{} {} {} {} {}", d.id, d.name, d.topic, d.dim, d.chrono).to_lowercase();
+    let hits: Vec<(usize, &crate::demos::Demo)> = demos.iter().enumerate().filter(|(i, d)| {
+        if phys_f.is_some_and(|p| !phys[*i].contains(&p)) {
+            return false;
+        }
+        let hay = format!("{} {} {} {} {} {}", d.id, d.name, d.topic, d.dim, d.chrono, pnames(*i)).to_lowercase();
         words.iter().all(|w| hay.contains(w))
     }).collect();
     let mut s = format!("{} match(es){}\n", hits.len(), if hits.len() > limit { format!(", first {limit}") } else { String::new() });
     for (i, d) in hits.iter().take(limit) {
-        s += &format!("{} | {} | {} {} (#{i})\n", d.id, d.name, d.dim, d.topic);
+        s += &format!("{} | {} | {} {} | {} (#{i})\n", d.id, d.name, d.dim, d.topic, pnames(*i));
     }
     Ok(s)
 }

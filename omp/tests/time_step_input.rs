@@ -46,15 +46,15 @@ fn time_step_limits() {
         p.study.out_dt = bad;
         assert!(errors(&p).iter().any(|e| e.contains("output interval")), "out_dt = {bad}");
     }
-    // circuit time step and sampling time: 0 (automatic) or ≥ 1e-8
+    // circuit time step (Run Setup): 0 (automatic) or ≥ 1e-8
     let mut b = B::new("x", "");
-    let st = b.add("el_setup", "Setup", 0.0, 0.0, &[("step", n(-1e-6))]);
     b.add("el_ground", "GND", 100.0, 0.0, &[]);
+    b.p.study.circuit.step = -1e-6;
     assert!(errors(&b.p).iter().any(|e| e.contains("circuit time step")));
-    b.p.comp_mut(st).unwrap().params.insert("step".into(), n(1e-9));
+    b.p.study.circuit.step = 1e-9;
     assert!(errors(&b.p).iter().any(|e| e.contains("circuit time step")));
-    b.p.comp_mut(st).unwrap().params.insert("step".into(), n(1e-8));
+    b.p.study.circuit.step = 1e-8;
     assert!(errors(&b.p).iter().all(|e| !e.contains("circuit time step")));
-    b.p.comp_mut(st).unwrap().params.insert("step".into(), n(0.0));
+    b.p.study.circuit.step = 0.0;
     assert!(errors(&b.p).iter().all(|e| !e.contains("circuit time step")));
 }

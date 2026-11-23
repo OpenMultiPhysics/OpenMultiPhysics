@@ -916,8 +916,19 @@ fn sweep_rows(ui: &mut egui::Ui, st: &mut omp::model::Study, label: &str) -> boo
 
 pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
     let mut changed = false;
+    // the physics on the model map decide which settings are offered
+    let scope = omp::scope::RunScope::of(project);
+    if scope.has_study() && !scope.allows(project.study.kind) {
+        // e.g. Modal after the last Chrono part was removed
+        if let Some(k) = scope.study_kinds().first() {
+            project.study.kind = *k;
+            changed = true;
+        }
+    }
     // which Chrono system this model will run on
-    let mc_status = if !omp::chrono::multicore_available() {
+    let mc_status = if !scope.mech {
+        String::new()
+    } else if !omp::chrono::multicore_available() {
         "this build has no Chrono::Multicore: standard ChSystem (OpenMP-parallel FEA and collision)".to_string()
     } else if omp::assemble::use_multicore(project) {
         "this model runs on ChSystemMulticore (parallel collision detection and solver)".to_string()
@@ -927,181 +938,333 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
             Err(e) => format!("standard ChSystem: {e}"),
         }
     };
-    // acoustic analyses run over the study's sweep in every study but the transient one
-    let has_wbm = project.components.iter().any(|c| omp::wbm_link::is_wbm(&c.kind));
     let st = &mut project.study;
     ui.heading("Run Setup");
-    ui.label(RichText::new("Analysis type, solver and physics settings shared by all cases.").weak());
+    ui.label(RichText::new("Analysis type, solver and physics settings shared by all cases. Only the settings of the physics placed on the model map are shown.").weak());
     ui.add_space(6.0);
+    if scope.empty {
+        ui.label(RichText::new("The model map is empty: place components to see the settings that apply to them.").weak());
+        return changed;
+    }
+    // families listed in the hint of the study section
+    let families: Vec<&str> = [(scope.mech, "mechanics"), (scope.circuit, "electrical circuit"), (scope.thermal, "heat network"), (scope.gas, "gas dynamics"), (scope.wbm, "acoustics"), (scope.chem, "chemistry")]
+        .into_iter()
+        .filter_map(|(on, n)| on.then_some(n))
+        .collect();
     egui::ScrollArea::vertical().id_salt("runsetup_scroll").show(ui, |ui| {
+        ui.label(RichText::new(format!("Model physics: {}", families.join(", "))).small().weak());
+        ui.add_space(4.0);
         // ------------------------------------------------------------------ study
-        section(ui, "Study settings", "What is computed: the study type and its time / frequency range or number of modes.", |ui| {
-            egui::Grid::new("rs_study").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
-                label_info(ui, "Study", omp::docs::study_help("kind"));
-                egui::ComboBox::from_id_salt("study").selected_text(st.kind.name()).width(260.0).show_ui(ui, |ui| {
-                    for k in StudyKind::ALL {
-                        changed |= ui.selectable_value(&mut st.kind, k, k.name()).changed();
-                    }
-                });
-                ui.end_row();
-                match st.kind {
-                    StudyKind::Transient => {
-                        for (l, k, v) in [("End time", "t_end", &mut st.t_end), ("Time step", "dt", &mut st.dt), ("Output interval", "out_dt", &mut st.out_dt)] {
-                            label_info(ui, l, omp::docs::study_help(k));
-                            ui.horizontal(|ui| {
-                                changed |= step_edit(ui, v, false);
-                                ui.label("s");
-                            });
+        if scope.has_study() {
+            section(ui, "Study settings", "What is computed: the study type and its time / frequency range or number of modes.", |ui| {
+                egui::Grid::new("rs_study").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                    label_info(ui, "Study", omp::docs::study_help("kind"));
+                    egui::ComboBox::from_id_salt("study").selected_text(st.kind.name()).width(260.0).show_ui(ui, |ui| {
+                        for k in scope.study_kinds() {
+                            changed |= ui.selectable_value(&mut st.kind, k, k.name()).changed();
+                        }
+                    });
+                    ui.end_row();
+                    match st.kind {
+                        StudyKind::Transient => {
+                            for (l, k, v) in [("End time", "t_end", &mut st.t_end), ("Time step", "dt", &mut st.dt), ("Output interval", "out_dt", &mut st.out_dt)] {
+                                label_info(ui, l, omp::docs::study_help(k));
+                                ui.horizontal(|ui| {
+                                    changed |= step_edit(ui, v, false);
+                                    ui.label("s");
+                                });
+                                ui.end_row();
+                            }
+                            ui.label("");
+                            ui.label(RichText::new("Scientific notation is accepted (1e-6); the smallest time step is 1e-8 s.").small().weak());
+                            ui.end_row();
+                            let n = (st.t_end / st.dt.max(omp::model::MIN_TIME_STEP)).ceil();
+                            ui.label("");
+                            ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(omp::model::MIN_TIME_STEP)).ceil())).weak());
                             ui.end_row();
                         }
-                        ui.label("");
-                        ui.label(RichText::new("Scientific notation is accepted (1e-6); the smallest time step is 1e-8 s.").small().weak());
-                        ui.end_row();
-                        let n = (st.t_end / st.dt.max(omp::model::MIN_TIME_STEP)).ceil();
-                        ui.label("");
-                        ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(omp::model::MIN_TIME_STEP)).ceil())).weak());
-                        ui.end_row();
-                    }
-                    StudyKind::Static => {
-                        label_info(ui, "Nonlinear (Newton)", omp::docs::study_help("static_nonlinear"));
-                        changed |= ui.checkbox(&mut st.static_nonlinear, "DoStaticNonlinear (else DoStaticLinear)").changed();
-                        ui.end_row();
-                        if has_wbm {
-                            changed |= sweep_rows(ui, st, "Acoustic frequency range");
+                        StudyKind::Static => {
+                            if scope.mech {
+                                label_info(ui, "Nonlinear (Newton)", omp::docs::study_help("static_nonlinear"));
+                                changed |= ui.checkbox(&mut st.static_nonlinear, "DoStaticNonlinear (else DoStaticLinear)").changed();
+                                ui.end_row();
+                            }
+                            if scope.circuit || scope.thermal {
+                                ui.label("");
+                                ui.label(RichText::new(match (scope.circuit, scope.thermal) {
+                                    (true, true) => "Circuit: DC operating point (capacitors open, inductors shorted); heat network: steady heat balance.",
+                                    (true, false) => "Circuit: DC operating point (capacitors open, inductors shorted).",
+                                    _ => "Heat network: steady heat balance (without FE coupling).",
+                                }).small().weak());
+                                ui.end_row();
+                            }
+                            if scope.sweep(StudyKind::Static) {
+                                changed |= sweep_rows(ui, st, "Acoustic frequency range");
+                            }
+                        }
+                        StudyKind::Modal => {
+                            label_info(ui, "Number of modes", omp::docs::study_help("n_modes"));
+                            changed |= ui.add(egui::DragValue::new(&mut st.n_modes).range(1..=200)).changed();
+                            ui.end_row();
+                            label_info(ui, "Damped modes", omp::docs::study_help("damped_modal"));
+                            changed |= ui.checkbox(&mut st.damped_modal, "ChModalSolverDamped (complex modes, damping ratios)").changed();
+                            ui.end_row();
+                            label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
+                            changed |= ui.checkbox(&mut st.modal_preload, "solve static equilibrium first (gravity / loads)").changed();
+                            ui.end_row();
+                            if scope.sweep(StudyKind::Modal) {
+                                changed |= sweep_rows(ui, st, "Acoustic frequency range");
+                            }
+                        }
+                        StudyKind::Frequency => {
+                            changed |= sweep_rows(ui, st, "Frequency range");
+                            if scope.mech {
+                                label_info(ui, "Structural loss factor η", omp::docs::study_help("loss_factor"));
+                                ui.horizontal(|ui| {
+                                    changed |= num_edit(ui, &mut st.loss_factor);
+                                    ui.label(RichText::new(format!("(≈ damping ratio {} at resonance)", omp::model::fmt_num(st.loss_factor / 2.0))).weak());
+                                });
+                                ui.end_row();
+                                label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
+                                changed |= ui.checkbox(&mut st.modal_preload, "linearize about the static equilibrium (gravity / constant loads)").changed();
+                                ui.end_row();
+                            }
                         }
                     }
-                    StudyKind::Modal => {
-                        label_info(ui, "Number of modes", omp::docs::study_help("n_modes"));
-                        changed |= ui.add(egui::DragValue::new(&mut st.n_modes).range(1..=200)).changed();
-                        ui.end_row();
-                        label_info(ui, "Damped modes", omp::docs::study_help("damped_modal"));
-                        changed |= ui.checkbox(&mut st.damped_modal, "ChModalSolverDamped (complex modes, damping ratios)").changed();
-                        ui.end_row();
-                        label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
-                        changed |= ui.checkbox(&mut st.modal_preload, "solve static equilibrium first (gravity / loads)").changed();
-                        ui.end_row();
-                        if has_wbm {
-                            changed |= sweep_rows(ui, st, "Acoustic frequency range");
-                        }
+                });
+                if st.kind == StudyKind::Frequency {
+                    ui.add_space(4.0);
+                    let mut hints: Vec<&str> = vec![];
+                    if scope.mech {
+                        hints.push("Loads are harmonic: Force / Moment, Pressure and torque components take an amplitude and a phase. Results: amplitude and phase spectra of every displacement, velocity and angle output, and operating deflection shapes at the response peaks (Modes tab). The complex frequency response is solved with a sparse LU per frequency, in parallel.");
                     }
-                    StudyKind::Frequency => {
-                        changed |= sweep_rows(ui, st, "Frequency range");
-                        label_info(ui, "Structural loss factor η", omp::docs::study_help("loss_factor"));
+                    if scope.circuit {
+                        hints.push("Circuit: small-signal AC sweep around the DC operating point from the AC magnitude / phase of the sources (amplitude, phase and dB spectra; impedance probes give |Z|).");
+                    }
+                    if scope.gas {
+                        hints.push("Gas dynamics: plane-wave acoustics of the network linearized about its initial state (needs an Acoustic Source).");
+                    }
+                    if scope.wbm {
+                        hints.push("Acoustics (WBM) analyses run at exactly these frequencies (each frequency of a radiation analysis solves a hybrid FE–wave based model: with many frequencies it dominates the run time).");
+                    }
+                    ui.label(RichText::new(hints.join(" ")).small().weak());
+                }
+                if scope.gas {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Gas dynamics settings (mechanism, ambient state, CFL number, kinetics tolerances) are attributes of the Gas Setup component.").small().weak());
+                }
+            });
+        }
+        // ------------------------------------------------------------------ electrical circuits
+        if scope.circuit {
+            section(ui, "Electrical circuit settings", "Numerics of the built-in circuit engine (modified nodal analysis, PESLite-style switches).", |ui| {
+                let transient = st.kind == StudyKind::Transient;
+                let cs = &mut st.circuit;
+                egui::Grid::new("rs_circuit").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                    if transient {
+                        label_info(ui, "Integration rule", omp::docs::study_help("circuit_method"));
                         ui.horizontal(|ui| {
-                            changed |= num_edit(ui, &mut st.loss_factor);
-                            ui.label(RichText::new(format!("(≈ damping ratio {} at resonance)", omp::model::fmt_num(st.loss_factor / 2.0))).weak());
+                            changed |= ui.selectable_value(&mut cs.trapezoidal, true, "Trapezoidal").changed();
+                            changed |= ui.selectable_value(&mut cs.trapezoidal, false, "Backward Euler").changed();
                         });
                         ui.end_row();
-                        label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
-                        changed |= ui.checkbox(&mut st.modal_preload, "linearize about the static equilibrium (gravity / constant loads)").changed();
+                        label_info(ui, "Circuit time step (0 = automatic)", omp::docs::study_help("circuit_step"));
+                        ui.horizontal(|ui| {
+                            changed |= step_edit(ui, &mut cs.step, true);
+                            ui.label("s");
+                        });
+                        ui.end_row();
+                        label_info(ui, "Steps per switching period", omp::docs::study_help("sw_points"));
+                        changed |= ui.add(egui::DragValue::new(&mut cs.sw_points).speed(1.0).range(1.0..=2000.0).max_decimals(0)).changed();
+                        ui.end_row();
+                        label_info(ui, "Initial state", omp::docs::study_help("circuit_init"));
+                        ui.horizontal(|ui| {
+                            changed |= ui.selectable_value(&mut cs.dc_init, false, "Initial conditions").changed();
+                            changed |= ui.selectable_value(&mut cs.dc_init, true, "DC operating point").changed();
+                        });
                         ui.end_row();
                     }
-                }
-            });
-            if st.kind == StudyKind::Frequency {
-                ui.add_space(4.0);
-                ui.label(RichText::new("Loads are harmonic: Force / Moment, Pressure and torque components take an amplitude and a phase. Results: amplitude and phase spectra of every displacement, velocity and angle output, and operating deflection shapes at the response peaks (Modes tab). The complex frequency response is solved with a sparse LU per frequency, in parallel. Acoustics (WBM) analyses run at exactly these frequencies (each frequency of a radiation analysis solves a hybrid FE–wave based model: with many frequencies it dominates the run time).").small().weak());
-            }
-        });
-        // ------------------------------------------------------------------ integrator / solver
-        section(ui, "Integrator & solver settings", "How Chrono advances and solves the system.", |ui| {
-            egui::Grid::new("rs_solver").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
-                if st.kind == StudyKind::Transient {
-                    label_info(ui, "Integrator", omp::docs::study_help("integrator"));
-                    egui::ComboBox::from_id_salt("integ").selected_text(st.integrator.name()).show_ui(ui, |ui| {
-                        for k in Integrator::ALL {
-                            changed |= ui.selectable_value(&mut st.integrator, k, k.name()).changed();
-                        }
-                    });
+                    label_info(ui, "Max. iterations per step", omp::docs::study_help("circuit_iters"));
+                    changed |= ui.add(egui::DragValue::new(&mut cs.max_iter).range(5..=1000)).changed();
                     ui.end_row();
-                    label_info(ui, "Max. Newton iterations", omp::docs::study_help("max_iters"));
-                    changed |= ui.add(egui::DragValue::new(&mut st.max_iters).range(1..=200)).changed();
-                    ui.end_row();
-                    label_info(ui, "Abs. tolerance (0 = Chrono default)", omp::docs::study_help("tol"));
-                    changed |= num_edit(ui, &mut st.tol);
-                    ui.end_row();
-                }
-                label_info(ui, "Solver", omp::docs::study_help("solver"));
-                let cur = st.linear_solver();
-                egui::ComboBox::from_id_salt("lin").selected_text(cur.name()).width(360.0).show_ui(ui, |ui| {
-                    for k in omp::model::LinearSolver::ALL {
-                        let label = if k.available() { k.name().to_string() } else { format!("{} — not in this build", k.name()) };
-                        if ui.selectable_label(cur == k, label).clicked() {
-                            st.solver = Some(k);
-                            st.solver_qr = k == omp::model::LinearSolver::SparseQR;
-                            changed = true;
-                        }
-                    }
-                });
-                ui.end_row();
-                label_info(ui, "Multicore (Chrono::Multicore)", omp::docs::study_help("multicore"));
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("mcore").selected_text(st.multicore.name()).width(260.0).show_ui(ui, |ui| {
-                        for m in omp::model::MulticoreMode::ALL {
-                            changed |= ui.selectable_value(&mut st.multicore, m, m.name()).changed();
-                        }
-                    });
-                    if !omp::chrono::multicore_available() {
-                        ui.label(RichText::new("not in this build").weak());
-                    }
-                });
-                ui.end_row();
-                ui.label("");
-                ui.label(RichText::new(&mc_status).small().weak());
-                ui.end_row();
-                label_info(ui, "Threads (0 = automatic)", omp::docs::study_help("threads"));
-                changed |= ui.add(egui::DragValue::new(&mut st.threads).range(0..=256)).changed();
-                ui.end_row();
-            });
-        });
-        // ------------------------------------------------------------------ global physics
-        section(ui, "Global physics settings", "Settings that apply to the whole model: gravity and contact.", |ui| {
-            egui::Grid::new("rs_physics").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
-                label_info(ui, "Gravity", omp::docs::study_help("gravity"));
-                ui.horizontal(|ui| {
-                    for k in 0..3 {
-                        changed |= num_edit(ui, &mut st.gravity[k]);
-                    }
-                    ui.label(RichText::new("m/s²").weak());
-                });
-                ui.end_row();
-                label_info(ui, "Contact method", omp::docs::study_help("contact_method"));
-                egui::ComboBox::from_id_salt("cmethod").selected_text(st.contact_method.name()).width(360.0).show_ui(ui, |ui| {
-                    for m in omp::model::ContactMethod::ALL {
-                        if ui.selectable_label(st.contact_method == m, m.name()).clicked() {
-                            st.contact_method = m;
-                            changed = true;
-                        }
-                    }
-                });
-                ui.end_row();
-                let smc = st.contact_method == omp::model::ContactMethod::Smc;
-                label_info(ui, "Contact (SMC)", "Smooth contact model of all contacts. 'Stiff contact' adds the contact Jacobians to the implicit integrator (ChSystemSMC::SetContactStiff): stiffer, more stable contact with larger time steps, at the cost of a larger system. The normal force model is Hertz (default), Hooke (linear), Flores or plain Coulomb. Not used with NSC.");
-                ui.add_enabled_ui(smc, |ui| {
+                    label_info(ui, "Tolerances (relative / absolute)", omp::docs::study_help("circuit_tol"));
                     ui.horizontal(|ui| {
-                        changed |= ui.checkbox(&mut st.stiff_contact, "stiff (implicit) contact").changed();
-                        egui::ComboBox::from_id_salt("cmodel").selected_text(st.contact_model.name()).show_ui(ui, |ui| {
-                            for m in omp::model::ContactModel::ALL {
-                                if ui.selectable_label(st.contact_model == m, m.name()).clicked() {
-                                    st.contact_model = m;
+                        changed |= num_edit_range(ui, &mut cs.reltol, 1e-12, 1e-1);
+                        changed |= num_edit_range(ui, &mut cs.abstol, 1e-15, 1e-1);
+                    });
+                    ui.end_row();
+                    label_info(ui, "Ambient temperature", omp::docs::study_help("t_amb"));
+                    ui.horizontal(|ui| {
+                        changed |= num_edit(ui, &mut cs.t_amb);
+                        ui.label("°C");
+                    });
+                    ui.end_row();
+                });
+            });
+        }
+        // ------------------------------------------------------------------ chemistry
+        if scope.chem {
+            section(ui, "Chemistry settings", "Numerics of the Cantera studies. Chemistry components carry their own mixture and sweep ranges and ignore the study type.", |ui| {
+                let cs = &mut st.chem;
+                egui::Grid::new("rs_chem").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                    if scope.chem_reactor {
+                        label_info(ui, "Reactor tolerances (rel. / abs.)", omp::docs::study_help("chem_tol"));
+                        ui.horizontal(|ui| {
+                            changed |= num_edit_range(ui, &mut cs.rtol, 0.0, 1e-1);
+                            changed |= num_edit_range(ui, &mut cs.atol, 0.0, 1e-1);
+                            ui.label(RichText::new("0 = Cantera defaults (1e-9 / 1e-15)").weak());
+                        });
+                        ui.end_row();
+                    }
+                    if scope.chem_ignition {
+                        label_info(ui, "Ignition criterion", omp::docs::study_help("ign_rise"));
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut cs.ign_rise).speed(5.0).range(10.0..=5000.0).prefix("ΔT ≥ ").suffix(" K")).changed();
+                        });
+                        ui.end_row();
+                    }
+                    if scope.chem_flame {
+                        label_info(ui, "Flame transport model", omp::docs::study_help("flame_transport"));
+                        egui::ComboBox::from_id_salt("flame_tr").selected_text(cs.flame_transport.name()).width(300.0).show_ui(ui, |ui| {
+                            for m in omp::model::FlameTransport::ALL {
+                                changed |= ui.selectable_value(&mut cs.flame_transport, m, m.name()).changed();
+                            }
+                        });
+                        ui.end_row();
+                        label_info(ui, "Flame grid refinement", omp::docs::study_help("flame_refine"));
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut cs.flame_ratio).speed(0.1).range(1.5..=100.0).prefix("ratio ")).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut cs.flame_slope).speed(0.005).range(0.001..=1.0).max_decimals(3).prefix("slope ")).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut cs.flame_curve).speed(0.005).range(0.001..=1.0).max_decimals(3).prefix("curve ")).changed();
+                        });
+                        ui.end_row();
+                    }
+                    if !(scope.chem_reactor || scope.chem_flame) {
+                        ui.label("");
+                        ui.label(RichText::new("The equilibrium, property and transport studies have no numerical settings (Cantera defaults). Ignition delay, reactor and flame studies add theirs here.").small().weak());
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        // ------------------------------------------------------------------ integrator / solver
+        if scope.mech {
+            section(ui, "Integrator & solver settings", "How Chrono advances and solves the system.", |ui| {
+                egui::Grid::new("rs_solver").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                    if st.kind == StudyKind::Transient {
+                        label_info(ui, "Integrator", omp::docs::study_help("integrator"));
+                        egui::ComboBox::from_id_salt("integ").selected_text(st.integrator.name()).show_ui(ui, |ui| {
+                            for k in Integrator::ALL {
+                                changed |= ui.selectable_value(&mut st.integrator, k, k.name()).changed();
+                            }
+                        });
+                        ui.end_row();
+                        label_info(ui, "Max. Newton iterations", omp::docs::study_help("max_iters"));
+                        changed |= ui.add(egui::DragValue::new(&mut st.max_iters).range(1..=200)).changed();
+                        ui.end_row();
+                        label_info(ui, "Abs. tolerance (0 = Chrono default)", omp::docs::study_help("tol"));
+                        changed |= num_edit(ui, &mut st.tol);
+                        ui.end_row();
+                    }
+                    label_info(ui, "Solver", omp::docs::study_help("solver"));
+                    let cur = st.linear_solver();
+                    egui::ComboBox::from_id_salt("lin").selected_text(cur.name()).width(360.0).show_ui(ui, |ui| {
+                        for k in omp::model::LinearSolver::ALL {
+                            let label = if k.available() { k.name().to_string() } else { format!("{} — not in this build", k.name()) };
+                            if ui.selectable_label(cur == k, label).clicked() {
+                                st.solver = Some(k);
+                                st.solver_qr = k == omp::model::LinearSolver::SparseQR;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    if st.kind == StudyKind::Transient {
+                        label_info(ui, "Multicore (Chrono::Multicore)", omp::docs::study_help("multicore"));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("mcore").selected_text(st.multicore.name()).width(260.0).show_ui(ui, |ui| {
+                                for m in omp::model::MulticoreMode::ALL {
+                                    changed |= ui.selectable_value(&mut st.multicore, m, m.name()).changed();
+                                }
+                            });
+                            if !omp::chrono::multicore_available() {
+                                ui.label(RichText::new("not in this build").weak());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        ui.label(RichText::new(&mc_status).small().weak());
+                        ui.end_row();
+                    }
+                    label_info(ui, "Threads (0 = automatic)", omp::docs::study_help("threads"));
+                    changed |= ui.add(egui::DragValue::new(&mut st.threads).range(0..=256)).changed();
+                    ui.end_row();
+                });
+            });
+        }
+        // ------------------------------------------------------------------ global physics
+        if scope.bodies || scope.contact {
+            section(ui, "Global physics settings", "Settings that apply to the whole model: gravity and contact.", |ui| {
+                egui::Grid::new("rs_physics").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                    if scope.bodies {
+                        label_info(ui, "Gravity", omp::docs::study_help("gravity"));
+                        ui.horizontal(|ui| {
+                            for k in 0..3 {
+                                changed |= num_edit(ui, &mut st.gravity[k]);
+                            }
+                            ui.label(RichText::new("m/s²").weak());
+                        });
+                        ui.end_row();
+                    }
+                    if scope.contact {
+                        label_info(ui, "Contact method", omp::docs::study_help("contact_method"));
+                        egui::ComboBox::from_id_salt("cmethod").selected_text(st.contact_method.name()).width(360.0).show_ui(ui, |ui| {
+                            for m in omp::model::ContactMethod::ALL {
+                                if ui.selectable_label(st.contact_method == m, m.name()).clicked() {
+                                    st.contact_method = m;
                                     changed = true;
                                 }
                             }
                         });
-                    })
+                        ui.end_row();
+                        let smc = st.contact_method == omp::model::ContactMethod::Smc;
+                        label_info(ui, "Contact (SMC)", "Smooth contact model of all contacts. 'Stiff contact' adds the contact Jacobians to the implicit integrator (ChSystemSMC::SetContactStiff): stiffer, more stable contact with larger time steps, at the cost of a larger system. The normal force model is Hertz (default), Hooke (linear), Flores or plain Coulomb. Not used with NSC.");
+                        ui.add_enabled_ui(smc, |ui| {
+                            ui.horizontal(|ui| {
+                                changed |= ui.checkbox(&mut st.stiff_contact, "stiff (implicit) contact").changed();
+                                egui::ComboBox::from_id_salt("cmodel").selected_text(st.contact_model.name()).show_ui(ui, |ui| {
+                                    for m in omp::model::ContactModel::ALL {
+                                        if ui.selectable_label(st.contact_model == m, m.name()).clicked() {
+                                            st.contact_model = m;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            })
+                        });
+                        ui.end_row();
+                        label_info(ui, "Collision envelope / margin", "Envelope: distance at which contacts are detected before touching; margin: inner rounding of the collision shapes (ChCollisionModel::SetDefaultSuggestedEnvelope / Margin). 0 = Chrono defaults (0.03 m / 0.01 m). Small parts need small values (e.g. 0.002 m).");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut st.collision_envelope).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("env ")).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut st.collision_margin).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("margin ")).changed();
+                            ui.label(RichText::new("m").weak());
+                        });
+                        ui.end_row();
+                    }
                 });
-                ui.end_row();
-                label_info(ui, "Collision envelope / margin", "Envelope: distance at which contacts are detected before touching; margin: inner rounding of the collision shapes (ChCollisionModel::SetDefaultSuggestedEnvelope / Margin). 0 = Chrono defaults (0.03 m / 0.01 m). Small parts need small values (e.g. 0.002 m).");
-                ui.horizontal(|ui| {
-                    changed |= ui.add(egui::DragValue::new(&mut st.collision_envelope).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("env ")).changed();
-                    changed |= ui.add(egui::DragValue::new(&mut st.collision_margin).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("margin ")).changed();
-                    ui.label(RichText::new("m").weak());
-                });
-                ui.end_row();
             });
-        });
+        }
         ui.add_space(10.0);
-        ui.label(RichText::new("Integrators, linear solvers and eigen solvers are Chrono's own (ChTimestepper, ChDirectSolverLS, Chrono::Modal, Chrono::Multicore). Additional analyses (WBM acoustics) run after the study.").small().weak());
+        let mut foot = String::new();
+        if scope.mech {
+            foot += "Integrators, linear solvers and eigen solvers are Chrono's own (ChTimestepper, ChDirectSolverLS, Chrono::Modal, Chrono::Multicore). ";
+        }
+        if scope.wbm {
+            foot += "Additional analyses (WBM acoustics) run after the study.";
+        }
+        if !foot.is_empty() {
+            ui.label(RichText::new(foot).small().weak());
+        }
     });
     changed
 }

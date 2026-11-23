@@ -171,6 +171,25 @@ pub struct ChannelMeta {
     pub unit: String,
 }
 
+/// An x–y result curve over an arbitrary axis (property sweeps of the chemistry studies: flame temperature versus
+/// equivalence ratio, ignition delay versus 1000/T, ...). Time histories are channels, frequency curves spectra.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Curve {
+    /// component that produced it
+    pub comp: String,
+    pub name: String,
+    pub x_name: String,
+    pub x_unit: String,
+    pub unit: String,
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    /// view hints: logarithmic axes by default
+    #[serde(default)]
+    pub log_x: bool,
+    #[serde(default)]
+    pub log_y: bool,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CaseResult {
     pub case: usize,
@@ -178,7 +197,8 @@ pub struct CaseResult {
     pub kind: StudyKind,
     pub channels: Vec<ChannelMeta>,
     pub time: Vec<f64>,
-    /// data[channel][sample]
+    /// data[channel][sample] (NaN samples are written as null by JSON and read back as NaN)
+    #[serde(deserialize_with = "nan_vecs")]
     pub data: Vec<Vec<f64>>,
     pub frames: Vec<Snapshot>,
     pub modes: Vec<Mode>,
@@ -205,6 +225,30 @@ pub struct CaseResult {
     /// the sweep (harmonic animation)
     #[serde(default)]
     pub harmonics: Vec<Harmonic>,
+    /// gas network on the model map (Flow view)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<crate::gas::viz::FlowLayout>,
+    /// gas network state at every frame (aligned with `time`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_frames: Vec<crate::gas::viz::FlowFrame>,
+    /// acoustic signals recorded at every study step (audio clips)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::audio::Track>,
+    /// x–y curves over an arbitrary axis (chemistry studies)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<Curve>,
+    /// electrical circuit and electric machines on the model map (Circuit and Motor views)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circ: Option<crate::circuit::viz::CircuitViz>,
+    /// mechanical system on the model map: power flow and energies (Mechanics view)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mech: Option<crate::mechviz::MechViz>,
+}
+
+/// Channel samples where JSON `null` (a NaN when saved) reads back as NaN.
+fn nan_vecs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::Error> {
+    let v: Vec<Vec<Option<f64>>> = serde::Deserialize::deserialize(d)?;
+    Ok(v.into_iter().map(|c| c.into_iter().map(|x| x.unwrap_or(f64::NAN)).collect()).collect())
 }
 
 pub enum RunMsg {
@@ -277,6 +321,9 @@ fn record(b: &mut Built, data: &mut [Vec<f64>]) {
     }
     if let Some(t) = &b.thermal {
         cache.thermal = t.out.clone();
+    }
+    if let Some(g) = &b.gas {
+        cache.gas = g.net.out.clone();
     }
     for (i, ch) in b.channels.iter().enumerate() {
         data[i].push(assemble::eval_probe(&mut b.sim, &mut cache, &ch.probe));
@@ -459,6 +506,12 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         n_coords: (0, 0, 0),
         field_name: scalar_field_name(project),
         harmonics: vec![],
+        flow: None,
+        flow_frames: vec![],
+        audio: vec![],
+        curves: vec![],
+        circ: None,
+        mech: None,
     };
     lg.say(format!("{}: {} study of '{}' started", res.case_name, st.kind.name(), project.name));
     lg.say(format!("checking the model ({} components, {} connections) …", project.components.len(), project.connections.len()));
@@ -474,6 +527,27 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
     lg.say(if nwarn == 0 { "model check passed".to_string() } else { format!("model check passed with {nwarn} warning(s)") });
     for w in issues.iter().filter(|i| !i.error) {
         lg.say(format!("warning: {}", w.text(project)));
+    }
+    // chemistry studies (chem_*): Cantera sweeps and reactors, no Chrono system needed
+    if crate::chem::has_chem(project) {
+        lg.say("chemistry studies (Cantera thermodynamics, equilibrium, transport, kinetics) …".into());
+        if crate::gas::cantera::available() {
+            lg.say(format!("Cantera {} with the mechanism data in {}", crate::gas::cantera::version(), crate::gas::cantera::data_dir()));
+        } else {
+            lg.say("Cantera is not linked: only the built-in thermodynamics are available".into());
+        }
+        if let Err(e) = crate::chem::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
     }
     lg.say("assembling the Chrono system (meshing, joints, loads, contacts) …".into());
     let t_asm = Instant::now();
@@ -502,6 +576,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
     res.channels = b.channels.iter().map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() }).collect();
     res.visuals = b.visuals.clone();
     res.arrows = b.arrows.clone();
+    res.flow = b.gas.as_ref().map(|g| g.layout.clone());
     res.size = b.size;
     res.data = vec![vec![]; b.channels.len()];
     b.sim.set_solver(st.linear_solver().code());
@@ -599,7 +674,30 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
             res.time.push(0.0);
             record(&mut b, &mut res.data);
             res.frames.push(snapshot(&mut b, 0.0));
-            if crate::circuit::link::run_ac(&mut b, st, &mut res, &mut |s| lg.say(s))? {
+            let ac_pure = crate::circuit::link::run_ac(&mut b, st, &mut res, &mut |s| lg.say(s))?;
+            // schematic with the AC steady state at every frequency (Circuit view)
+            if let Some(rt) = &b.circuit {
+                let mut rec = crate::circuit::viz::Recorder::new(project, rt, case);
+                rec.sample_ac(rt, &crate::model::sweep_freqs(st.f_min, st.f_max, st.n_freq, st.freq_log));
+                res.circ = Some(rec.finish());
+            }
+            if ac_pure {
+                return Ok(());
+            }
+            res.time.clear();
+            res.frames.clear();
+            res.data.iter_mut().for_each(|d| d.clear());
+        }
+        // gas dynamics: plane-wave acoustics of the network in the Steady State study
+        if st.kind == StudyKind::Frequency && b.gas.is_some() {
+            if res.time.is_empty() {
+                res.time.push(0.0);
+                record(&mut b, &mut res.data);
+                res.frames.push(snapshot(&mut b, 0.0));
+            }
+            // the state the network is linearized about (Flow view)
+            res.flow_frames = b.gas.iter().map(|g| g.net.flow_frame()).collect();
+            if crate::gas::link::run_freq(&mut b, st, &mut res, &mut |s| lg.say(s))? {
                 return Ok(());
             }
             res.time.clear();
@@ -620,7 +718,20 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 res.time.push(0.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
+                res.flow_frames.clear();
+                if let Some(g) = &b.gas {
+                    res.flow_frames.push(g.net.flow_frame());
+                }
+                // circuit schematic states and mechanical energies (Circuit, Motor, Mechanics views)
+                let mut crec = b.circuit.as_ref().map(|rt| crate::circuit::viz::Recorder::new(project, rt, case));
+                if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
+                    rec.sample(rt);
+                }
+                let mut energy: Vec<[f64; 4]> = vec![b.sim.energy()];
                 sample_bodies(&mut b, &mut hist, 0.0);
+                // acoustic signals at every study step (audio clips)
+                let mut rec = crate::audio::Recorder::new(&b, dt, st.out_dt, nsteps);
+                rec.sample(&b, 0);
                 let t_step = Instant::now();
                 let mut tick = Tick::new(5.0);
                 for k in 1..=nsteps {
@@ -629,6 +740,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                         break;
                     }
                     b.step(dt)?;
+                    rec.sample(&b, k);
                     if tick.due(k as f64 / nsteps as f64) {
                         let e = b.sim.energy();
                         lg.say(format!(
@@ -646,10 +758,23 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                         res.time.push(t);
                         record(&mut b, &mut res.data);
                         res.frames.push(snapshot(&mut b, t));
+                        if let Some(g) = &b.gas {
+                            res.flow_frames.push(g.net.flow_frame());
+                        }
+                        if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
+                            rec.sample(rt);
+                        }
+                        energy.push(b.sim.energy());
                         sample_bodies(&mut b, &mut hist, t);
                         sample_flex(&mut b, &mut flex, t);
                         progress(chrono_frac * k as f32 / nsteps as f32);
                     }
+                }
+                res.circ = crec.map(|r| r.finish());
+                res.mech = crate::mechviz::build(project, &res, &energy);
+                res.audio = rec.finish();
+                if !res.audio.is_empty() {
+                    lg.say(format!("{} acoustic signal(s) recorded at every study step for audio clips (Audio tab)", res.audio.len()));
                 }
                 lg.say(format!("time stepping done: {} frames stored, {:.2} s of solver time", res.time.len(), t_step.elapsed().as_secs_f64()));
             }
@@ -884,6 +1009,10 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         if let Some(th) = &b.thermal {
             th.metrics(&mut res.metrics);
             lg.say(th.summary());
+        }
+        if let Some(g) = &b.gas {
+            g.net.metrics(&mut res.metrics);
+            lg.say(g.net.summary());
         }
         for (c, n, v, u) in &res.metrics[n0..] {
             lg.say(format!("metric {c} / {n}: {} {u}", crate::model::fmt_num(*v)));

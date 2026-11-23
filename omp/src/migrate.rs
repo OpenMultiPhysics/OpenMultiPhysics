@@ -190,6 +190,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         }
     }
     wbm_frequencies(p, &mut log);
+    circuit_setup(p, &mut log);
     log
 }
 
@@ -236,4 +237,38 @@ fn wbm_frequencies(p: &mut Project, log: &mut Vec<String>) {
     } else {
         log.push(format!("{name}: its frequency range moved to the study's frequency sweep (Run Setup)"));
     }
+}
+
+/// The Circuit Setup component (`el_setup`) became the Electrical circuits section of the Run Setup
+/// (`Study::circuit`): its settings move there and the component is removed.
+fn circuit_setup(p: &mut Project, log: &mut Vec<String>) {
+    let Some(i) = p.components.iter().position(|c| c.kind == "el_setup") else { return };
+    let c = p.components.remove(i);
+    let num = |k: &str| match c.params.get(k) {
+        Some(Value::Num(v)) => Some(*v),
+        Some(Value::Int(v)) => Some(*v as f64),
+        _ => None,
+    };
+    let cs = &mut p.study.circuit;
+    if let Some(Value::Choice(m)) = c.params.get("method") {
+        cs.trapezoidal = m != "Backward Euler";
+    }
+    if let Some(v) = num("step") {
+        cs.step = v;
+    }
+    if let Some(v) = num("sw_points") {
+        cs.sw_points = v;
+    }
+    if let Some(v) = num("max_iter") {
+        cs.max_iter = v.max(5.0) as usize;
+    }
+    if let Some(Value::Choice(m)) = c.params.get("init") {
+        cs.dc_init = m == "DC operating point";
+    }
+    if let Some(v) = num("t_amb") {
+        cs.t_amb = v;
+    }
+    // other Circuit Setup components were ignored
+    p.components.retain(|c| c.kind != "el_setup");
+    log.push(format!("{}: the circuit settings moved to the Run Setup", c.name));
 }

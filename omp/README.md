@@ -7,8 +7,10 @@ in `../chrono`) and steady-state acoustics by the wave based method (the WBM cra
 
 You place 0D, 1D, 2D and 3D components on a 2D **model map**, wire their ports together, set
 their attributes, and run a transient, static, modal or steady-state frequency-domain study.
-Electrical circuits, power converters, motor drives and lumped thermal networks are components
-of the same map and are co-simulated with the mechanics. A built-in AI assistant and an MCP
+Electrical circuits, power converters, motor drives, lumped thermal networks and gas dynamics /
+combustion networks (engines, exhaust systems, gas turbines, detonation engines, with chemistry
+from [Cantera](https://cantera.org)) are components of the same map and are co-simulated with the
+mechanics. A built-in AI assistant and an MCP
 server (`omp-mcp`) can build and run models for you. Results open in a separate **results view** with plots (time or FFT), frequency-response and
 acoustic spectra, 3D animation, mode shapes and operating deflection shapes, and summary tables.
 
@@ -31,6 +33,7 @@ bridge/omp_chrono.cpp, omp_vehicle.cpp  ──►  ChSystemSMC / NSC, ChSystemMu
 run.rs: study + additional analyses (wbm/link.rs → WBM hybrid FE–wave based solver)
       ▲
 circuit/ (MNA circuit engine, drives, semiconductors) · thermal_net.rs (heat network)
+gas/ (gas dynamics network, engines, combustion; bridge/omp_cantera.cpp ──► Cantera)
 mcp/ (tool layer for the assistant and omp-mcp)
 ```
 
@@ -73,6 +76,24 @@ overwrote the contact gap terms, so feeders failed as soon as any joint was pres
 it, smooth-contact forces on peridynamic particles were applied to the wrong coordinates), and
 `ChNodePeri::ContactComputeQ` no longer writes a torque block for a 3-coordinate node.
 
+Optional: **Cantera** (v3.2) for chemical kinetics, equilibrium, transport and flame speeds of the gas
+dynamics network. Two ways to get it, both into `build/cantera` (or any prefix named by `OMP_CANTERA_DIR`):
+`scripts/fetch_cantera.sh` downloads the **prebuilt** conda-forge package `libcantera-devel` with its
+dependencies (fmt, yaml-cpp, SUNDIALS, HDF5, OpenBLAS; installed with micromamba, conda or mamba, a
+micromamba binary is downloaded when none is installed; this is what CI uses, Cantera's own releases only
+contain sources), or `scripts/build_cantera.sh` builds the git submodule `../cantera` from source with SCons
+(in a private Python virtual environment; needs the Boost headers: `brew install boost`,
+`apt install libboost-dev`, or `BOOST_ROOT`). `build.rs` finds it there and links it into a separate
+`omp_cantera` library, with Cantera's static archive hidden so that its Eigen cannot be merged with Chrono's
+(they must not share one image); the prebuilt flavour also links the shared fmt / yaml-cpp / SUNDIALS /
+HDF5 / BLAS libraries of the prefix, which `scripts/package.sh` bundles into the packages (yaml-cpp 0.8 is the
+version Chrono ships as well; fmt is versioned and Chrono does not use it). If the prebuilt archive does not
+link with the host toolchain, CMake disables Cantera (warning) instead of failing the build. Without Cantera the
+gas network still runs: thermodynamics come from the mechanism files themselves, equilibrium falls
+back to complete combustion and detailed kinetics to a global one-step rate (the model check
+says so). Mechanism files are looked up in `OMP_CANTERA_DATA`, `<exe>/cantera-data` (packages) and
+the Cantera data directories; `gri30.yaml` and `h2o2.yaml` are also embedded in the binary.
+
 Optional: **OpenCASCADE** for CAD import (STEP / IGES / BREP), e.g. `brew install opencascade`.
 CMake finds it automatically (or set `OMP_OCC_DIR=<occt>/lib/cmake/opencascade`); without it the
 bridge builds normally and the model check explains that CAD files need OpenCASCADE.
@@ -95,21 +116,22 @@ The data folder is found next to the executable (`OMP_CHRONO_DATA` overrides it)
 | **3D views** | Models, previews, thumbnails and results are rendered by a z-buffered software rasterizer (exact occlusion, smooth shading), with labels, arrows and legends drawn on top. Floors and vehicle terrains are drawn (SCM soil with its ruts, sampled every frame around the vehicle); the "ground" checkbox hides them. |
 | **Model Map** | Component library (left; dimension → category tree, plus a separate **Vehicle** group), canvas and attribute editor (right). **Drag a library item onto the map** (or click it, then click the map). **Connecting:** drag from a port (generous pick radius) or from the border of a box and release anywhere on another box — the line attaches where you drew it, on any side of either box; drop on a port to choose that port. In **🔗 Edit connections** mode, click a component and then another one (or drag between them): the line attaches to the facing sides of the two boxes (shortest line, kept facing when the boxes move). The ports are chosen automatically when the pair is clear (e.g. the next free end of a joint), otherwise a popup asks for them. Click a line to edit it in the attribute panel: the port on each component (only compatible ports are offered), the sides it attaches to, bend points. **Tidy lines** attaches every line to facing sides. Drag a port onto a side of its own box to move it; drag a box's bottom-right corner to resize it; right-click → Set image… to show your own PNG / JPEG in the box. Drag a line to add a bend point, double-click a bend point to remove it. Right-click for duplicate / delete / straighten / reset ports / notes. **⌘/Ctrl+Z** undo, **⌘/Ctrl+Shift+Z** or **⌘/Ctrl+Y** redo. The **🧊 3D preview** button opens the assembled model in 3D. |
 | **Model check** | Validation rules run while you edit: issues are badges on the map and listed in the bottom panel; a connection that would create an error is refused with the reason. Runs are blocked while errors remain. |
-| **Example Library** | 147 examples with 3D thumbnails (model-map sketches for 0D models): ports of Project Chrono demos, the *Nami scooter* application (port of `keonjoe/Nami-Simulator`: scooter over a bump, load and stress of the steering column; case parameters `rider_kg`, `speed_kph`, `bump_type`, `bump_h`, `bump_len`), 23 *Electrical circuits* / *Electrical drives* examples, 2 *Heat transfer* examples and 36 *Acoustics (WBM)* examples, searchable and grouped by topic. |
+| **Example Library** | 171 examples, chosen in two tiers — physics group (Acoustics, Chemistry, Electrical, Fluids & combustion, Mechanics, Thermal; derived from the components, so a model belongs to every physics it simulates) then problem type — with 3D thumbnails (model-map sketches for 0D models): ports of Project Chrono demos, the *Nami scooter* application (port of `keonjoe/Nami-Simulator`: scooter over a bump, load and stress of the steering column; case parameters `rider_kg`, `speed_kph`, `bump_type`, `bump_h`, `bump_len`), 23 *Electrical circuits* / *Electrical drives* examples, 2 *Heat transfer* examples, 17 *Gas dynamics* / *Combustion* / *Exhaust acoustics* / *Engines* / *Propulsion* examples (ECU-controlled I4 and V8, spark timing sweep), 7 *Chemistry (Cantera)* examples and 36 *Acoustics (WBM)* examples, searchable and grouped by topic. |
 | **AI Assistant** | The **🤖 Assistant** toolbar button opens a chat window with a language model of your choice that edits, runs and explains the open model; its **Setup (MCP)** tab shows how to connect external MCP clients. See [AI assistant and MCP](#ai-assistant-and-mcp). |
 | **Help** | Every attribute and Run Setup field has an ⓘ info icon (meaning, formula, Chrono class / method). **📖 Component documentation** in the attribute editor opens the reference page of the component; Help → Documentation opens the manual with the full component reference. |
 | **Case Setup** | Parametric cases. Click `[ ]` next to any numeric attribute to turn it into a case parameter `[name]`; each column is a case. Active cases run in parallel. A parameter field also accepts an expression of the parameters (`-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)`: `+ - * / ^`, `pi`, `sqrt abs sin cos tan atan atan2 exp ln min max pow eq lt gt if`), and a vector attribute three of them separated by `;`. |
 | **Run Setup** | Three sections. **Study settings**: study type (transient / static / modal / steady state (frequency domain)) with its time range and step, number of modes, damped modes, frequency sweep (range, number of points, linear or logarithmic, structural loss factor), static pre-load. Numbers can be typed in scientific notation (`1e-6`, `2.5×10^3`); the time step and output interval must be at least 1e-8 s. **Integrator & solver settings**: Chrono integrator (Euler implicit linearized, Euler implicit, HHT, Newmark), solver (SparseQR, SparseLU, Pardiso MKL / Apple Accelerate, MUMPS, ADMM, Barzilai-Borwein, APGD, PSOR), Chrono::Multicore (Auto / On / Off, with the system the model will run on) and OpenMP threads. **Global physics settings**: gravity, contact method and SMC contact model, collision envelope and margin. |
-| **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in the tree that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); the left tree follows the open tab (channels for plots, spectra for the Spectra tab, field / quantity / frequency / slices for Fields, mode table, color quantity / component / frequency, colormap, range, deformation, display toggles and vectors for the animation; the 3D views themselves keep only play / pause, timeline / frequency / phase scrubbing and camera controls); summary with metrics; log; CSV export. |
+| **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in the tree that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); **flow view** of gas networks (Flow tab); **audio clips** of acoustic results (Audio tab); the left tree follows the open tab (channels for plots, spectra for the Spectra tab, field / quantity / frequency / slices for Fields, mode table, color quantity / component / frequency, colormap, range, deformation, display toggles and vectors for the animation; the 3D views themselves keep only play / pause, timeline / frequency / phase scrubbing and camera controls); summary with metrics; log; CSV export. |
 | **Files** | Models are JSON (`.omp.json`); **File → Save with results** writes the model and its results to one compressed `.ompr` file, which File → Open restores (model and results). Unsaved changes are confirmed before New / Open / example / quit. |
 
 ### Library organisation
 
 Each dimension (0D, 1D, 2D, 3D) is split into **Rigid bodies**, **Flexible bodies**,
 **Connections**, **Boundary conditions**, **Additional analysis**, **Vehicle systems**,
-**Electrical circuits, power electronics, drives** and **Heat transfer (lumped thermal network)**.
+**Electrical circuits, power electronics, drives**, **Heat transfer (lumped thermal network)** and
+**Gas dynamics, combustion & engines (Cantera)**.
 Components that apply to several dimensions (supports, loads, joints) are listed in each.
-The **physics filter** above the tree (All · Acoustics · Electric · Mechanics · Thermal, in
+The **physics filter** above the tree (All · Acoustics · Electric · Fluids & combustion · Mechanics · Thermal, in
 alphabetical order; several can be combined) narrows the tree to the components of those physics types; FE Solid Parts count
 for mechanics, thermal and electric (their physics attribute), electro-mechanical machines for
 electric and mechanics.
@@ -319,7 +341,7 @@ simulated by a pure-Rust circuit engine (`omp/src/circuit/`), co-simulated with 
   * *Sallen–Key active low-pass: AC sweep* (op amp as a VCVS; f0 = 1073 Hz, Q = 0.74) and
     *Wheatstone bridge and diode: DC operating point* (Static study, Newton for the diode).
 * Limitations: PWM edges are quantized to the circuit step (resolved with `Steps per switching
-  period` in Circuit Setup); AC analysis does not include the three-phase machines; the DC
+  period` in Run Setup); AC analysis does not include the three-phase machines; the DC
   operating point of switched converters uses the average gate drive and is meaningful for
   non-switching circuits only; machine / controller models are linear (no saturation).
 
@@ -348,6 +370,181 @@ dissipation without finite elements, and couple circuits to thermal FE parts.
 * **Examples** (topic *Heat transfer*): power resistor on a lumped heat sink (≈ 49 °C sink,
   86 W convection + 19 W radiation), and a resistor heating an FE aluminium plate through a
   thermal pad, cooled by convection and radiation from its painted top face.
+
+## Gas dynamics, combustion and engines (Cantera)
+
+Components of kind `gas_*` (library folder *Gas dynamics, combustion & engines*, physics filter
+*Fluids & combustion*, `omp/src/gas/`) form a network of gas volumes, pipes and flow elements that
+runs inside the Transient study, co-simulated with Chrono, and is analysed as a plane-wave
+acoustic network in the Steady State study. Gas ports (cyan) carry pressure, temperature,
+velocity and the full species composition of the mechanism.
+
+* **Thermodynamics, chemistry**: the *Gas Setup* selects a Cantera YAML mechanism (`gri30.yaml`
+  natural gas / propane / hydrogen, `h2o2.yaml`, `nDodecane_Reitz.yaml`, `air.yaml` or any file).
+  Species data (NASA-7 / NASA-9 polynomials) are read from the file, so the ideal-gas mixture
+  properties are Cantera's; mixture polynomials on the union of the temperature break points make
+  a mixture evaluation as cheap as one species. Chemistry per component: frozen, **equilibrium**
+  (Cantera `equilibrate("UV")`: fast chemistry, instant burning), **detailed kinetics** (an
+  adiabatic constant-volume Cantera reactor per study step, operator-split from the flow), or a
+  **global one-step** Westbrook–Dryer rate, which can be **calibrated to Cantera ignition delays**
+  (activation energy and rate multiplier from two constant-volume ignition delays). The
+  Chapman–Jouguet speed of reactive ducts is logged.
+* **Volumes**: *Volume / Plenum* (manifolds, air boxes, receivers, stirred reactors, wall heat
+  transfer), *Combustor* (volume + fuel injector + chemistry: gas turbine, ramjet and burner
+  combustors as perfectly stirred reactors), *Ambient / Open End* (reservoir of p(t), T(t),
+  composition; the radiation impedance of the open end in the frequency domain).
+* **Pipes**: *Pipe / Duct* — quasi-1D finite volumes for the compressible Euler equations with
+  species transport (HLLC fluxes, MUSCL / minmod reconstruction, second-order SSP Runge–Kutta),
+  straight, tapered, conical, exponential-horn or tabulated area A(x), Blasius / Darcy friction,
+  bend losses, Dittus–Boelter wall heat transfer, pressure probes. Pipe ends are closed when
+  unconnected, open into volumes (Riemann problem against the gas at rest), joined to other pipe
+  ends (area jumps; three or more ends form a junction volume) or fed by flow elements.
+  *Expansion Chamber Muffler*, *Helmholtz Resonator* (neck + cavity) and *Quarter-Wave
+  Resonator* are built from pipes and volumes. *Reactive Duct / Annulus* adds chemistry,
+  distributed injection from a feed node, distributed axial exhaust, periodic ends (an annulus)
+  and an ignition / inert region: rotating detonation engines, pulse detonation tubes, pulsejets,
+  ramjet / scramjet combustors. With a feed, the injected reactants are treated as a stratified
+  fresh layer: they react only once a shock compresses a cell above 2.5× its refill pressure, not
+  by mixing with the products left in the cell (a 1D annulus would otherwise relight instantly).
+* **Flow elements**: *Orifice / Throttle* (isentropic compressible orifice flow, choked, opening
+  f(t)), *Valve* (time function or cam profile over the crank angle of a shaft, check valve),
+  *Nozzle* (converging / con-di, exit Mach from the area ratio, thrust ṁ·u_e + (p_e − p_b)·A_e on a
+  Chrono body), *Turbo Compressor* (Moore–Greitzer characteristic scaled with the tip speed, duct
+  inertia: surge; efficiency island; absorbs shaft power), *Turbine* (equivalent-nozzle swallowing
+  capacity, efficiency over the blade-speed ratio; drives the shaft), *Injector / Mass Source*,
+  *Acoustic Source* (volume velocity), *Microphone* (monopole far field of the volume velocity
+  leaving the open ends of its node, retarded time; overall SPL).
+* **Engine Cylinder**: slider-crank volume (bore, stroke, rod, compression ratio, four- or
+  two-stroke, crank-angle offset for the firing order), intake and exhaust valves (open / close
+  cycle angles, lift, diameter, count, C_d), combustion by a **Wiebe** burn rate (spark ignition),
+  **Cantera detailed kinetics** (HCCI, knock, compression ignition with direct injection) or a
+  global one-step rate, premixed charge or direct injection, Woschni / Hohenberg wall heat
+  transfer. Cycle angle 0 = firing TDC, −360 … 360 for four-strokes (intake opens near 350,
+  closes near −140). Coupling: the *crank* port on a Chrono shaft (the indicated torque
+  (p − p_crankcase)·A·dx/dθ drives it, its angle times the cycle), or the *piston* port on a
+  Chrono body moving in the bore (the gas force pushes it, *block* takes the reaction: engine
+  mounts, 3D slider-cranks); unconnected, the crank turns at a given speed. Metrics of the last
+  complete cycle: net IMEP, indicated work / power / efficiency, peak pressure and its angle, CA50.
+* **Co-simulation**: every Run Setup step, shaft angles / speeds / accelerations and piston
+  positions are read from Chrono; the network sub-steps over the step (acoustic CFL, volume
+  throughput and orifice stiffness limits) with the kinematics extrapolated inside the step; the
+  mean torques, piston forces and thrusts of the step act on Chrono during its step. Compressor
+  and turbine shaft ports on one Chrono shaft form a spool (turbochargers, gas generators).
+* **Frequency domain** (Steady State study): the network is linearized about its initial state
+  into a plane-wave transfer-matrix / nodal-admittance network (`gas/acoustic.rs`): pipes as
+  chains of uniform segments with Kirchhoff viscothermal losses, volumes as compliances, flow
+  elements as inertances, open ends with unflanged / flanged radiation impedance, pressure
+  release or anechoic terminations. Outputs: pressures and SPL along the system, transmission loss
+  of an anechoic source → anechoic termination rig, input impedance, radiated power and the far-field
+  SPL at the microphones.
+* **Examples** (topics *Gas dynamics*, *Combustion*, *Exhaust acoustics*, *Engines*,
+  *Propulsion*): Sod shock tube, organ pipe resonance, Helmholtz resonator, tank blowdown,
+  constant-volume ignition (Cantera), expansion-chamber transmission loss, exhaust system
+  noise, single-cylinder and inline-four SI engines with exhaust noise, a 3D slider-crank engine,
+  HCCI with Cantera kinetics, a turbojet on a thrust stand, a rotating detonation engine and a
+  pulse detonation tube.
+
+## Chemistry (Cantera)
+
+Components of kind `chem_*` (library folder *Chemistry (Cantera)*, physics filter *Chemistry*,
+`omp/src/chem/`) are stand-alone chemistry, mixture and transport studies in the spirit of
+Cantera's own examples. Each carries its own mixture (mechanism, fuel–air at an equivalence ratio,
+air, burned products or explicit fractions; temperature, pressure) and runs on its own: a model of
+`chem_*` components needs no Chrono system and ignores the study type. They cannot be combined
+with other physics in one model. Sweeps give x–y curves (new **📉 Curves** results tab: curves
+grouped per quantity, log axes per plot, cases overlaid, CSV export, shown by the MCP summary);
+the reactor gives time histories (Plots tab).
+
+* **Equilibrium Sweep**: Cantera equilibrium versus equivalence ratio, temperature or pressure:
+  HP (adiabatic flame temperature), TP (composition at a given state: dissociation of air or of
+  combustion products), UV (constant-volume explosion temperature and pressure); curves of T and
+  the mole fractions of chosen species. Without Cantera: complete combustion, no dissociation.
+* **Mixture Properties**: ρ, cp, cv, h, s, molar mass, γ and speed of sound versus temperature,
+  frozen or at chemical equilibrium (equilibrium cp by finite difference of h).
+* **Transport Properties**: μ, λ, ν, α, Pr and mixture-averaged diffusion coefficients and Lewis
+  numbers of chosen species versus temperature.
+* **Ignition Delay**: constant-volume or constant-pressure auto-ignition delay (steepest
+  temperature rise) versus initial temperature, optionally against 1000/T (Arrhenius plot), with
+  the apparent activation energy as a metric.
+* **Laminar Flame Speed**: freely propagating premixed 1D flame (Cantera, mixture-averaged
+  transport) versus φ, unburned temperature or pressure, with the adiabatic flame temperature.
+* **Reactor Time History**: adiabatic constant-pressure or constant-volume reactor: T, p, ρ and
+  species mole fractions versus time; the ignition time is a metric.
+* **Examples** (topics *Equilibrium*, *Thermodynamic properties*, *Transport properties*,
+  *Ignition*, *Flames*, *Reactors*): CH4–air flame temperature and equilibrium composition
+  (HP and UV), dissociation of air up to 6000 K, thermodynamic properties of air (frozen and
+  equilibrium), transport properties of air, ignition delay of H2 and CH4 (Arrhenius plot),
+  laminar flame speed of CH4–air and H2–air versus φ, and a constant-pressure H2–air reactor.
+  All but the equilibrium and frozen-property studies need Cantera (`scripts/build_cantera.sh`).
+* **Engine control** (`gas/engine.rs`): spark-ignition engines are built from
+  * **Throttle Body** — butterfly valve, A = (π d²/4)(1 − cos θ / cos θ₀) + idle bypass, position
+    from a time function or the ECU through a first-order actuator (drive-by-wire);
+  * **Fuel Injector** — timed by the cylinder wired to its `cyl` port: pulse width = fuel mass /
+    static flow ending at the end-of-injection angle; port injection into the runner with a wall
+    film (x–τ: transient lean / rich excursions on tip-in / tip-out) or direct injection;
+  * **Spark Plug** — with the cylinder combustion model *Spark ignition*: the spark fires at the
+    advance, the flame starts after an ignition delay and burns by a Wiebe law whose duration grows
+    for lean / rich mixtures (laminar flame speed) and mildly with speed; mixtures outside φ =
+    0.5…1.7 misfire; knock: Livengood–Wu integral of the Douaud–Eyzat auto-ignition delay of the
+    end gas (octane number of the cylinder), with the knock onset angle;
+  * **Engine Control Unit** — sampled every study step: speed from its cylinders, manifold
+    pressure / temperature from the `map` sensor, exhaust λ from the `lambda` sensor;
+    drive-by-wire throttle from the pedal with idle-speed PI control; speed-density fueling
+    (volumetric efficiency table × manifold density × displacement) at a target φ with
+    closed-loop λ trim, rev limiter and deceleration fuel cut-off; spark advance constant or a
+    speed table with load correction plus an offset for timing studies. Channels: speed, pedal,
+    throttle command, MAP, spark advance, fuel per cycle, pulse width, λ, trim, fuel cut.
+
+  Examples: inline-four with ECU (idle → tip-in → rev → lift-off), cross-plane V8 with dual
+  exhaust (bank burble, throttle blip), a spark timing sweep over six cases (MBT, peak pressure,
+  knock), and the exhaust system driven by a running single-cylinder engine.
+* **Flow view** (🌀 Flow tab, `gas/viz.rs`, `app/flow.rs`): the network drawn on the model-map
+  layout with its geometry. Pipes are shaded tubes whose width follows the real diameter / area
+  profile (tapers, horns, mufflers), colored cell by cell by pressure, acoustic pressure
+  (p − time mean), temperature, velocity, Mach number, density or a reported species, with
+  chevrons that move at the local gas velocity. Volumes appear as vessels (with a flame while
+  they release heat), annular ducts as rings with the detonation front marked, and engine
+  cylinders as a cutaway with piston, rod, crank and poppet valves at their true lift. Valves and
+  orifices show their opening, nozzles a thrust plume, compressors and turbines a rotor turning
+  with their shaft, and microphones their level. Hover for cell / component values; click a pipe
+  for its profile along x (with the min / max envelope of the run) and its x–t wave diagram. Very
+  short runs play in slow motion.
+
+## Audio from acoustic results
+
+Every run with acoustics can be listened to (🔊 Audio tab, `audio.rs`; headless:
+`omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S]
+[--speed X] [--from T] [--excitation impulse|white|pink|sweep|harmonic] [--f0 HZ] [--rate HZ]
+[--calibrated PA] [--dry] [--variation PCT] [--noise-db DB] [--room PCT]`; without an output folder
+it lists the sources):
+
+* **Time signals.** Gas network pressures (microphone sound pressure, pipe probes and ends,
+  cylinder and plenum pressures) are recorded at *every study step* when it is finer than the
+  output interval (e.g. 50 kHz for the engine examples), and every other pressure channel at the
+  output interval. They are band-limited resampled (windowed sinc) to 22–96 kHz with a playback
+  speed (slow motion lowers the pitch: detonation waves become audible), a start time (skip the
+  start-up), a high-pass and a normalized (−1 dBFS) or calibrated level (full scale in Pa, so
+  different signals keep their relative loudness). Simulations are short, so a clip is lengthened
+  with **whole cycles** of the steady end of the signal (period from the autocorrelation; seamless,
+  picked at random among the last cycles); a signal that is not periodic (a decay, a single event)
+  plays once instead of repeating its transient. Microphones give the radiated sound; the other
+  pressures are inside ducts and volumes (not what a listener hears), which the source list says.
+* **Realism.** The simulation contains the deterministic pulsation and wave dynamics up to the
+  frequency its grid resolves (about c / (10·Δx): ≈ 2 kHz for 2 cm cells, shown with each source;
+  finer cells give more), but not turbulence, cycle-to-cycle variation or the surroundings. With
+  *Realism* on (default; `--dry` turns it off) these are synthesized and added, and each clip's note
+  lists what was added: cycle-to-cycle variation of strength and duration (default 3 %), broadband
+  turbulent flow noise (250 Hz – 4 kHz) following the envelope of the pulses (default −12 dB re
+  signal), and small-room reflections (default 20 %). The harmonic tone of frequency responses gets
+  a slowly wandering fundamental and cycle variation.
+* **Frequency responses.** Acoustic spectra (sound pressure amplitudes, SPL of gas networks and
+  WBM analyses, transmission loss, sound power level) become a filter: minimum phase from the
+  magnitude (real cepstrum) unless a phase spectrum is available. The filter is excited by an
+  impulse (a tap), white or pink noise, an exponential sine sweep, or a harmonic tone (fundamental
+  and harmonics, e.g. an engine firing order).
+* Clips play through the system player (afplay on macOS; pw-play / paplay / aplay / ffplay on
+  Linux; the .NET sound player on Windows), so no audio library is linked, and they can be saved
+  as 16-bit WAV files: one at a time, or all sources of a case at once.
 
 ## Additional analyses and outputs
 
@@ -547,3 +744,57 @@ Finite element part geometry and meshing are edited in the app's FE part editor,
 | Resistor heating an FE plate (lumped ↔ FE coupling) | pad heat flow, plate and face temperatures | pad carries the resistor losses (≤ 5 %), resistor > pad > top face |
 | Scientific-notation input, time-step limits | parsed values, rejected inputs | `1e-6`, `2.5×10^3`; step ≥ 1e-8 s, never negative |
 | Meshing a plate with a hole too coarsely | surface nodes on the surface | jagged boundary removed / reported |
+| Sod shock tube (gas pipes joined, HLLC / MUSCL, 2 × 200 cells) | plateau pressure, contact velocity | exact Riemann solution 30 313 Pa, 293 m/s (≤ 0.1 %) |
+| Closed–closed pipe (organ pipe), acoustic burst | ringing period 5.815 ms | 2L/c = 5.815 ms |
+| Helmholtz resonator (2 L cavity, 0.2 m × 20 mm neck, open end) | ringing at 48.6 Hz | c/(2π)·√(A/(V·L)) = 48.9 Hz (47.2 Hz with end corrections) |
+| Tank blowdown through a choked orifice | mass flow, tank temperature | C_d·A·p₀·√(γ/RT₀)·(2/(γ+1))^((γ+1)/(2(γ−1))) (≤ 0.1 %), isentropic T |
+| Expansion chamber muffler (frequency domain, m = 9) | transmission loss | 10·log10(1 + ¼(m − 1/m)²·sin²kL) (≤ 0.3 dB with viscothermal losses) |
+| Motored cylinder (adiabatic, valves closed, CR 10) | peak / initial pressure 24.2, net IMEP ≈ 0 | CR^γ = 24.6, no net work |
+| SI engine: 3D slider-crank piston body vs crank-shaft (0D) cylinder | peak pressure, IMEP | same (≤ 1 %) |
+| H2–air constant-volume ignition (Cantera gri30, 1100 K, 10 bar) | ignition ≈ 0.84 ms, 3135 K | Cantera kinetics; UV equilibrium temperature |
+| Converging / con-di nozzle, 5 → 1 bar | choked mass flow, exit Mach, thrust | isentropic nozzle theory (≤ 0.1 %) |
+| Rotating detonation engine (H2–air annulus, calibrated one-step) | steady single wave, 1800 m/s, 55–60 bar | 0.86 × Chapman–Jouguet speed (2084 m/s) |
+
+## Schematic result views: Circuit, Motor and Mechanics
+
+Three more Results tabs draw physics-specific views on the model-map layout (same playback, pan /
+zoom, hover and click handling as the Flow view; the data is recorded during the run in
+`CaseResult::circ` and `CaseResult::mech`, `circuit/viz.rs`, `mechviz.rs`, views in `app/`).
+
+* **⚡ Circuit** (`app/circuit_view.rs`): the schematic with symbols for resistors (zigzag with a
+  dissipation tint), capacitors (plates tinted by their charge), inductors, voltage / current /
+  PWM sources, diodes, ideal switches, MOSFETs and IGBTs with their on / off state (channel and
+  body diode lit), controlled sources, transformers, converter legs (high / low-side state and
+  duty bars), machines and the FOC / V/Hz / DC controllers with their live references. Wires and
+  nodes are colored by the voltage against ground (diverging colormap, legend), dots move along
+  the wires with the current (speed ∝ √|i|, direction from the sign; the wire currents follow
+  from Kirchhoff's law over a spanning tree of the nets). Hover for V / I / P and every channel of
+  a component; click one for its V, I and P traces with mean and RMS. In a Steady State (AC) study
+  the frame slider sweeps the frequency: wire / node values oscillate at a slow animation rate,
+  and the bottom panel shows the selected component's V and I phasors (own scales, cos φ,
+  apparent power) and |V|, |I| over the frequency.
+* **🌀 Motor** (`app/motor_view.rs`): for the selected PMSM, induction or DC machine: the
+  cross-section with stator slots (conductor currents as dots / crosses per phase colour) and the
+  rotor at the simulated angle (magnet poles with the d-axis, cage bars, field poles and
+  commutated armature), the stator current and flux vectors turning in the stator frame, the dq
+  (αβ for the induction machine, with the rotor flux; voltage balance bars for the DC machine)
+  vector diagram with the FOC references and the current-limit circle, the torque–speed plane
+  with the operating trajectory, load torque, the torque limit of the drive (current and voltage
+  limits of a PMSM, current limit and supply line of a DC drive) or the steady-state torque
+  characteristic of the induction machine at the present V/Hz point, and below the phase current,
+  speed, torque traces, the inverter duty ratios and the power balance (electrical, mechanical,
+  copper loss).
+* **⚙ Mechanics** (`app/mech_view.rs`): the mechanical schematic: shafts turn with their angle,
+  springs stretch and compress next to their dashpot, spiral springs wind up, gears spin with the
+  shafts they connect, clutches close with their engagement, sources and loads show torque / force
+  arrows, joints a ring that glows with the reaction. The connections carry the power flow (line
+  width ∝ √|P|, arrow and moving dots in the direction of the energy transfer; the power follows
+  from the absorbed power of each part — inertias, springs, dampers, clutches, sources — with the
+  remainder attributed to the rigid bodies). The energy panel plots kinetic, potential, elastic,
+  dissipated energy and the work of the sources with the shown frame marked, next to the power
+  of the selected part.
+
+`OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|spectra|…>` opens a tab at start
+for scripted screenshots (together with `OMP_OPEN`, `OMP_VIEW=results`, `OMP_FRAME`,
+`OMP_SCREENSHOT`). A pure circuit transient without 3D parts opens on Circuit, a drive with a
+machine on Motor.

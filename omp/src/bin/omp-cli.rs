@@ -2,6 +2,10 @@
 //! `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
 //! `run … --save out.ompr` writes the model together with its results; `omp-cli show out.ompr`
 //! summarizes a saved model with results.
+//! `omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S]
+//! [--speed X] [--from T] [--excitation impulse|white|pink|sweep|harmonic] [--f0 HZ] [--rate HZ]
+//! [--calibrated PA] [--dry] [--variation PCT] [--noise-db DB] [--room PCT]` writes WAV clips of the acoustic results (running the model first unless
+//! it is a saved result file); without an output folder it lists the audio sources.
 
 use omp::demos::demos;
 use omp::model::{Project, StudyKind};
@@ -27,8 +31,28 @@ fn main() {
     match args.get(1).map(|s| s.as_str()) {
         Some("list") | None => {
             println!("Chrono {}", omp::chrono::chrono_version());
-            for (i, d) in demos().iter().enumerate() {
-                println!("{i:3}  [{:5}] {:14} {:22} {}", d.dim, d.topic, d.id, d.name);
+            // `list [physics]`: physics groups (acoustics, chemistry, electrical, fluids, mechanics, thermal) per example
+            let want = match args.get(2) {
+                Some(w) => Some(omp::library::Physics::parse(w).unwrap_or_else(|| {
+                    eprintln!("unknown physics '{w}': use acoustics, chemistry, electrical, fluids, mechanics or thermal");
+                    std::process::exit(2)
+                })),
+                None => None,
+            };
+            let all = demos();
+            let phys = omp::demos::demo_physics();
+            for (i, d) in all.iter().enumerate() {
+                if want.is_some_and(|w| !phys[i].contains(&w)) {
+                    continue;
+                }
+                let names: Vec<&str> = phys[i].iter().map(|p| p.name()).collect();
+                println!("{i:3}  [{:5}] {:18} {:22} {}  <{}>", d.dim, d.topic, d.id, d.name, names.join(", "));
+            }
+            println!();
+            for ph in omp::library::Physics::ALL {
+                let t = omp::demos::topics_in(&all, phys, Some(ph));
+                let n = phys.iter().filter(|v| v.contains(&ph)).count();
+                println!("{} {}: {n} examples; problem types: {}", ph.icon(), ph.name(), t.iter().map(|(t, n)| format!("{t} ({n})")).collect::<Vec<_>>().join(", "));
             }
         }
         Some("check") => {
@@ -100,6 +124,15 @@ fn main() {
                 for sp in &r.spectra {
                     println!("   spectrum {:>14} | {:<34} {}", sp.comp, sp.name, sp.data.iter().zip(&sp.freq).map(|(v, f)| format!("{f:.0} Hz: {v:.3}")).collect::<Vec<_>>().join(", "));
                 }
+                for c in &r.curves {
+                    let at = |i: usize| format!("{}={:.4}: {:.5e}", c.x_name, c.x[i], c.y[i]);
+                    let n = c.x.len();
+                    let pick: Vec<usize> = if n <= 6 { (0..n).collect() } else { (0..6).map(|k| k * (n - 1) / 5).collect() };
+                    println!("   curve {:>14} | {:<28} [{}] {} pts: {}", c.comp, c.name, c.unit, n, pick.iter().map(|i| at(*i)).collect::<Vec<_>>().join("; "));
+                }
+                for (comp, name, v, unit) in &r.metrics {
+                    println!("   metric {comp} | {name} = {v:.6e} {unit}");
+                }
                 let last = r.time.len().saturating_sub(1);
                 println!("   {} samples, t_end = {:.4}", r.time.len(), r.time.get(last).copied().unwrap_or(0.0));
                 for (i, ch) in r.channels.iter().enumerate() {
@@ -121,6 +154,104 @@ fn main() {
                 }
             }
             if failed {
+                std::process::exit(2);
+            }
+        }
+        Some("audio") => {
+            let Some(arg) = args.get(2) else {
+                eprintln!("usage: omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S] [--speed X] [--from T] [--excitation KIND] [--f0 HZ] [--rate HZ] [--calibrated PA] [--dry] [--variation PCT] [--noise-db DB] [--room PCT]");
+                std::process::exit(1);
+            };
+            let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+            let num = |k: &str| opt(k).and_then(|v| v.parse::<f64>().ok());
+            // a saved result file, or a model / demo that is run first
+            let results = match omp::run::load_file(std::path::Path::new(arg)) {
+                Ok((_, r)) if !r.is_empty() => r,
+                _ => {
+                    let p = load(arg).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(1)
+                    });
+                    (0..p.cases.cases.len())
+                        .filter(|i| p.cases.cases[*i].active)
+                        .map(|c| {
+                            let r = omp::run::run_case(&p, c, &AtomicBool::new(false), &mut |_| {});
+                            if let Some(e) = &r.error {
+                                eprintln!("case '{}': {e}", r.case_name);
+                            }
+                            r
+                        })
+                        .collect()
+                }
+            };
+            let out = args.get(3).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from);
+            let mut set = omp::audio::Settings::default();
+            if let Some(v) = num("--seconds") {
+                set.seconds = v;
+            }
+            if let Some(v) = num("--speed") {
+                set.speed = v;
+            }
+            if let Some(v) = num("--from") {
+                set.t_from = v;
+            }
+            if let Some(v) = num("--f0") {
+                set.f0 = v;
+            }
+            if let Some(v) = num("--rate") {
+                set.rate = v as u32;
+            }
+            if let Some(v) = num("--calibrated") {
+                set.normalize = false;
+                set.full_scale = v;
+            }
+            // realism layer (synthesized, listed in the clip note); --dry: the simulated signal only
+            if args.iter().any(|a| a == "--dry") {
+                set.realism = false;
+            }
+            if let Some(v) = num("--variation") {
+                set.variation = v / 100.0;
+            }
+            if let Some(v) = num("--noise-db") {
+                set.noise_db = v;
+            }
+            if let Some(v) = num("--room") {
+                set.room = v / 100.0;
+            }
+            if let Some(e) = opt("--excitation") {
+                match omp::audio::Excitation::parse(&e) {
+                    Some(x) => set.excitation = x,
+                    None => {
+                        eprintln!("unknown excitation '{e}' (impulse, white, pink, sweep, harmonic)");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let filter = opt("--source").map(|s| s.to_lowercase());
+            let mut n = 0;
+            for r in &results {
+                let multi = results.len() > 1;
+                for s in omp::audio::sources(r) {
+                    if filter.as_ref().is_some_and(|f| !s.label().to_lowercase().contains(f)) {
+                        continue;
+                    }
+                    match &out {
+                        None => println!("{:>3}  {}{} — {}", n, if multi { format!("[{}] ", r.case_name) } else { String::new() }, s.label(), s.detail()),
+                        Some(dir) => {
+                            let _ = std::fs::create_dir_all(dir);
+                            let stem = if multi { format!("{}_{}", r.case_name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"), omp::audio::file_stem(&s)) } else { omp::audio::file_stem(&s) };
+                            let path = dir.join(format!("{stem}.wav"));
+                            match omp::audio::render(r, &s, &set).and_then(|c| omp::audio::write_wav(&path, &c).map(|_| c)) {
+                                Ok(c) => println!("wrote {} ({} s): {}{}", path.display(), omp::model::fmt_num(c.seconds()), c.note, if c.clipped { " [clipped]" } else { "" }),
+                                Err(e) => eprintln!("{}: {e}", s.label()),
+                            }
+                        }
+                    }
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                eprintln!("no acoustic results to listen to");
                 std::process::exit(2);
             }
         }

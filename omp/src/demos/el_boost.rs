@@ -16,7 +16,6 @@ pub fn build() -> Project {
     let c = b.add("el_capacitor", "C1", 680.0, 140.0, &[("c", n(100e-6)), ("ic", n(23.4))]);
     let r = b.add("el_resistor", "Rload", 800.0, 140.0, &[("r", n(10.0))]);
     let g = b.add("el_ground", "GND", 400.0, 380.0, &[]);
-    b.add("el_setup", "Setup", 60.0, 300.0, &[("sw_points", n(25.0))]);
     b.con(vin, "p", l, "p");
     b.con(vin, "n", g, "p");
     b.con(l, "n", q, "d");
@@ -29,6 +28,7 @@ pub fn build() -> Project {
     b.con(c, "n", g, "p");
     b.con(r, "n", g, "p");
     let s = &mut b.p.study;
+    s.circuit.sw_points = 25.0;
     s.kind = StudyKind::Transient;
     s.t_end = 4e-4;
     s.dt = 2e-6;

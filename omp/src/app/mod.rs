@@ -2,12 +2,19 @@
 //! model checks, example library, FE part editor, and results (post-processing).
 
 mod assistant;
+mod audio;
 mod canvas;
+mod circuit_view;
+mod curves;
 mod fields;
+mod flow;
 mod harmonic;
+mod mech_view;
+mod motor_view;
 mod props;
 mod results;
 mod view3d;
+mod viewkit;
 
 use canvas::{Canvas, Selection};
 use eframe::egui::{self, Color32, RichText};
@@ -41,6 +48,9 @@ enum BottomTab {
 struct ExampleBrowser {
     open: bool,
     filter: String,
+    /// first tier: physics group (None: all)
+    physics: Option<omp::library::Physics>,
+    /// second tier: problem type within the physics group (None: all)
     topic: Option<&'static str>,
     selected: usize,
     descriptions: std::collections::HashMap<usize, (String, usize, usize)>,
@@ -280,7 +290,7 @@ impl OmpApp {
             preview_view: View3D { field: view3d::Field::None, ..Default::default() },
             show_preview: std::env::var("OMP_PREVIEW").is_ok(),
             bottom: BottomTab::Messages,
-            examples: ExampleBrowser { open: std::env::var("OMP_EXAMPLES").is_ok(), filter: String::new(), topic: None, selected: di, descriptions: Default::default(), thumbs: Default::default(), sketches: Default::default(), thumb_rx: None },
+            examples: ExampleBrowser { open: std::env::var("OMP_EXAMPLES").is_ok(), filter: String::new(), physics: None, topic: None, selected: di, descriptions: Default::default(), thumbs: Default::default(), sketches: Default::default(), thumb_rx: None },
             doc_kind: None,
             manual: None,
             manual_filter: String::new(),
@@ -295,6 +305,17 @@ impl OmpApp {
                     app.results = results;
                     app.results_name = app.project.name.clone();
                     app.rview.reset(&app.results);
+                    // OMP_FRAME=<n>: result frame shown at start-up (scripted checks)
+                    if let Some(f) = std::env::var("OMP_FRAME").ok().and_then(|v| v.parse::<usize>().ok()) {
+                        app.rview.frame = f;
+                    }
+                    // OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|spectra|…>: tab shown at start-up
+                    if let Ok(t) = std::env::var("OMP_RESULTS_TAB") {
+                        app.rview.set_tab_named(&t);
+                    }
+                    if std::env::var("OMP_VIEW").as_deref() == Ok("results") {
+                        app.view = View::Results;
+                    }
                 }
             }
         if let Ok(id) = std::env::var("OMP_FE_EDITOR") {
@@ -1027,6 +1048,12 @@ impl OmpApp {
             return;
         }
         let demos = omp::demos::demos();
+        // physics groups of the examples are derived from the models (computed in the background)
+        omp::demos::demo_physics_prefetch();
+        let phys: Option<&'static [Vec<omp::library::Physics>]> = omp::demos::demo_physics_ready();
+        if phys.is_none() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if self.examples.thumb_rx.is_none() && self.examples.thumbs.len() < demos.len() {
             self.examples.thumb_rx = Some(spawn_thumbs(ctx.style_of(ctx.theme()).visuals.dark_mode, ctx.clone()));
         }
@@ -1057,25 +1084,62 @@ impl OmpApp {
         let mut load = None;
         egui::Window::new("📚 Example Library").open(&mut open).default_size([900.0, 600.0]).max_width(1200.0).resizable(true).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.examples.filter).hint_text("search examples…").desired_width(240.0));
-                ui.separator();
-                let mut topics: Vec<&'static str> = vec![];
-                for d in &demos {
-                    if !topics.contains(&d.topic) {
-                        topics.push(d.topic);
-                    }
+                ui.add(egui::TextEdit::singleline(&mut self.examples.filter).hint_text("search all examples…").desired_width(240.0));
+                if !self.examples.filter.is_empty() && ui.small_button("✖").on_hover_text("clear the search").clicked() {
+                    self.examples.filter.clear();
                 }
-                if ui.selectable_label(self.examples.topic.is_none(), "All").clicked() {
+            });
+            let searching = !self.examples.filter.trim().is_empty();
+            // tier 1: physics groups (an example belongs to every physics it simulates)
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Physics").weak());
+                if ui.selectable_label(self.examples.physics.is_none(), format!("All ({})", demos.len())).clicked() {
+                    self.examples.physics = None;
                     self.examples.topic = None;
                 }
-                for t in topics {
-                    if ui.selectable_label(self.examples.topic == Some(t), t).clicked() {
+                match phys {
+                    Some(ph) => {
+                        for p in omp::library::Physics::ALL {
+                            let n = ph.iter().filter(|v| v.contains(&p)).count();
+                            if n == 0 {
+                                continue;
+                            }
+                            let r = ui.selectable_label(self.examples.physics == Some(p), format!("{} {} ({n})", p.icon(), p.name())).on_hover_text(format!("{n} examples simulate {}; an example can belong to several physics", p.name().to_lowercase()));
+                            if r.clicked() {
+                                self.examples.physics = Some(p);
+                                self.examples.topic = None;
+                            }
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("sorting examples by physics…").weak());
+                    }
+                }
+            });
+            // tier 2: problem types of the selected physics
+            let topics = omp::demos::topics_in(&demos, phys.unwrap_or(&[]), if phys.is_some() { self.examples.physics } else { None });
+            if self.examples.topic.is_some_and(|t| !topics.iter().any(|x| x.0 == t)) {
+                self.examples.topic = None;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Problem type").weak());
+                let total: usize = topics.iter().map(|t| t.1).sum();
+                if ui.selectable_label(self.examples.topic.is_none(), format!("All ({total})")).clicked() {
+                    self.examples.topic = None;
+                }
+                for (t, n) in &topics {
+                    if ui.selectable_label(self.examples.topic == Some(*t), format!("{t} ({n})")).clicked() {
                         self.examples.topic = Some(t);
                     }
                 }
             });
+            if searching {
+                ui.label(RichText::new("Searching all physics groups and problem types.").small().weak());
+            }
             ui.separator();
-            let f = self.examples.filter.to_lowercase();
+            let f = self.examples.filter.trim().to_lowercase();
+            let sel_phys = if phys.is_some() { self.examples.physics } else { None };
+            let phys_names = |i: usize| -> String { phys.and_then(|v| v.get(i)).map(|v| v.iter().map(|p| p.name().to_lowercase()).collect::<Vec<_>>().join(" ")).unwrap_or_default() };
             let mut order: Vec<&'static str> = vec![];
             for d in &demos {
                 if !order.contains(&d.topic) {
@@ -1085,7 +1149,10 @@ impl OmpApp {
             let mut list: Vec<usize> = (0..demos.len())
                 .filter(|i| {
                     let d = &demos[*i];
-                    self.examples.topic.map(|t| t == d.topic).unwrap_or(true) && (f.is_empty() || d.name.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.topic.to_lowercase().contains(&f))
+                    if searching {
+                        return d.name.to_lowercase().contains(&f) || d.id.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.topic.to_lowercase().contains(&f) || phys_names(*i).contains(&f);
+                    }
+                    sel_phys.is_none_or(|p| phys.is_some_and(|v| v[*i].contains(&p))) && self.examples.topic.is_none_or(|t| t == d.topic)
                 })
                 .collect();
             list.sort_by_key(|i| order.iter().position(|t| *t == demos[*i].topic).unwrap_or(0));
@@ -1130,6 +1197,9 @@ impl OmpApp {
                     thumb(ui, &self.examples.thumbs, self.examples.selected, egui::vec2(wpx, wpx * 0.625));
                     ui.heading(d.name);
                     ui.label(RichText::new(format!("{} · {}", d.dim, d.topic)).weak());
+                    if let Some(v) = phys.and_then(|v| v.get(self.examples.selected)) {
+                        ui.label(RichText::new(v.iter().map(|p| format!("{} {}", p.icon(), p.name())).collect::<Vec<_>>().join("   ")).small().color(Color32::from_rgb(140, 170, 230)));
+                    }
                     if !d.chrono.is_empty() {
                         ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(Color32::from_rgb(120, 200, 255)));
                     }

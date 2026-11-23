@@ -1,0 +1,507 @@
+//! The assistant's way to use a coding agent through the Agent Client Protocol (ACP).
+//!
+//! The app is the ACP *client*: it starts the agent (Claude Code, Codex, Gemini CLI, … — an ACP
+//! server on stdio, newline-delimited JSON-RPC 2.0), opens a session that lists `omp-mcp` as an
+//! MCP server (so the agent edits the open model through the same tools as everywhere else), sends
+//! the user's messages as prompts and shows the agent's replies and tool calls in the chat. The
+//! agent signs in with its own account (no API key), and one agent process serves a whole
+//! conversation ([`Slot`]).
+//!
+//! Permissions: the app does not offer file-system or terminal access to the agent, and answers
+//! its permission requests itself: tools of OpenMultiPhysics are allowed, anything else refused.
+
+use super::config::{self, AcpCfg, Settings};
+use super::llm::{Event, ToolCall, Turn};
+use super::setup;
+use super::summary::clip;
+use serde_json::{Value as Json, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CANCELLED: &str = "cancelled";
+/// The name of the MCP server in the agent's session (tool names carry it).
+const MCP_NAME: &str = "openmultiphysics";
+
+/// Where the running agent process of a conversation is kept between messages.
+pub type Slot = Arc<Mutex<Option<Conn>>>;
+
+pub fn new_slot() -> Slot {
+    Arc::new(Mutex::new(None))
+}
+
+/// Ends the agent process of a conversation.
+pub fn close(slot: &Slot) {
+    if let Ok(mut g) = slot.lock() {
+        *g = None;
+    }
+}
+
+/// A running agent: its process, the messages it sends and its session.
+pub struct Conn {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<Json>,
+    stderr: Arc<Mutex<String>>,
+    next_id: u64,
+    session_id: String,
+    key: String,
+    auth_methods: Vec<String>,
+    /// the instructions (system prompt) went with an earlier prompt
+    instructed: bool,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How a request ended.
+enum Pump {
+    Done(Json),
+    Rpc(Json),
+    Cancelled,
+    Dead(String),
+    Timeout,
+}
+
+/// What a turn has shown so far, and the answers to the agent's requests.
+struct Run<'a> {
+    tx: &'a Sender<Event>,
+    wake: &'a dyn Fn(),
+    /// message text received and not yet shown
+    text: String,
+    tools: HashMap<String, Tool>,
+    status: &'static str,
+}
+
+struct Tool {
+    name: String,
+    args: Json,
+    /// every name and title the agent gave the call (for the permission check)
+    ident: String,
+    shown: bool,
+    done: bool,
+}
+
+impl<'a> Run<'a> {
+    fn emit(&self, e: Event) {
+        let _ = self.tx.send(e);
+        (self.wake)();
+    }
+
+    fn status(&mut self, s: &'static str) {
+        if self.status != s {
+            self.status = s;
+            self.emit(Event::Status(s.into()));
+        }
+    }
+
+    /// Shows the text received so far as an assistant turn (with `calls` as its tool calls).
+    fn flush(&mut self, calls: Vec<ToolCall>) {
+        let text = std::mem::take(&mut self.text).trim().to_string();
+        if !text.is_empty() || !calls.is_empty() {
+            self.emit(Event::Turn(Turn::Assistant { text, calls }));
+        }
+    }
+
+    fn show_call(&mut self, id: &str) {
+        let Some(t) = self.tools.get_mut(id) else { return };
+        if t.shown {
+            return;
+        }
+        t.shown = true;
+        let call = ToolCall { id: id.to_string(), name: t.name.clone(), args: if t.args.is_object() { t.args.clone() } else { json!({}) } };
+        self.flush(vec![call]);
+    }
+
+    /// A `session/update` notification.
+    fn update(&mut self, u: &Json) {
+        match u["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {
+                if let Some(t) = u["content"]["text"].as_str() {
+                    self.text.push_str(t);
+                }
+                self.status("writing…");
+            }
+            Some("agent_thought_chunk") => self.status("thinking…"),
+            Some("tool_call") | Some("tool_call_update") => {
+                let Some(id) = u["toolCallId"].as_str() else { return };
+                let t = self.tools.entry(id.to_string()).or_insert_with(|| Tool { name: String::new(), args: json!({}), ident: String::new(), shown: false, done: false });
+                let ident = identity(u);
+                if !ident.is_empty() && !t.ident.contains(&ident) {
+                    t.ident += " ";
+                    t.ident += &ident;
+                }
+                if let Some(n) = tool_name(u) {
+                    t.name = n;
+                }
+                if !u["rawInput"].is_null() && !t.shown {
+                    t.args = u["rawInput"].clone();
+                }
+                let has_args = t.args.as_object().is_some_and(|o| !o.is_empty());
+                let status = u["status"].as_str().unwrap_or("");
+                let finished = matches!(status, "completed" | "failed");
+                // shown once the arguments are known (they can follow the first message)
+                if has_args || finished || status == "in_progress" {
+                    self.show_call(id);
+                }
+                if finished {
+                    let Some(t) = self.tools.get_mut(id) else { return };
+                    if !t.done {
+                        t.done = true;
+                        let name = t.name.clone();
+                        let content = content_text(u);
+                        self.emit(Event::Turn(Turn::Tool { id: id.to_string(), name, content, is_error: status == "failed" }));
+                    }
+                } else {
+                    let name = self.tools.get(id).map(|t| t.name.clone()).unwrap_or_default();
+                    self.emit(Event::Status(format!("running {name}…")));
+                    self.status = "";
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A request from the agent.
+    fn request(&mut self, method: &str, params: &Json) -> Result<Json, (i64, String)> {
+        if method != "session/request_permission" {
+            return Err((-32601, format!("method not supported: {method}")));
+        }
+        let id = params["toolCall"]["toolCallId"].as_str().unwrap_or("");
+        let mut ident = identity(&params["toolCall"]);
+        if let Some(t) = self.tools.get(id) {
+            ident += " ";
+            ident += &t.ident;
+        }
+        let allowed = ident.to_lowercase().contains(MCP_NAME);
+        let options = params["options"].as_array().cloned().unwrap_or_default();
+        let pick = |kinds: &[&str]| kinds.iter().find_map(|k| options.iter().find(|o| o["kind"] == *k)).and_then(|o| o["optionId"].as_str().map(str::to_string));
+        let chosen = if allowed { pick(&["allow_once", "allow_always"]) } else { pick(&["reject_once", "reject_always"]) };
+        if !allowed {
+            let title = params["toolCall"]["title"].as_str().or_else(|| self.tools.get(id).map(|t| t.name.as_str())).unwrap_or("a tool").to_string();
+            self.emit(Event::Turn(Turn::Note(format!("blocked: the agent asked to use {title}; only OpenMultiPhysics tools are allowed here"))));
+        }
+        Ok(match chosen {
+            Some(o) => json!({"outcome": {"outcome": "selected", "optionId": o}}),
+            None => json!({"outcome": {"outcome": "cancelled"}}),
+        })
+    }
+}
+
+/// Every name the agent gave a tool call, in one string.
+fn identity(u: &Json) -> String {
+    [&u["name"], &u["title"], &u["_meta"]["claudeCode"]["toolName"]].iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// The tool's own name for the chat: `mcp__openmultiphysics__add_component` → `add_component`.
+fn tool_name(u: &Json) -> Option<String> {
+    let raw = [&u["_meta"]["claudeCode"]["toolName"], &u["name"], &u["title"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))?;
+    let s = if let Some(r) = raw.strip_prefix("mcp__") {
+        r.rsplit("__").next().unwrap_or(r)
+    } else if let Some((server, tool)) = raw.split_once(':')
+        && server.to_lowercase().contains(MCP_NAME)
+    {
+        tool.trim()
+    } else {
+        raw
+    };
+    Some(s.to_string())
+}
+
+/// The text of a tool call's result.
+fn content_text(u: &Json) -> String {
+    let mut parts: Vec<String> = vec![];
+    for c in u["content"].as_array().into_iter().flatten() {
+        match c["type"].as_str() {
+            Some("content") => {
+                if let Some(t) = c["content"]["text"].as_str() {
+                    parts.push(t.to_string());
+                }
+            }
+            Some("diff") => parts.push(format!("diff of {}", c["path"].as_str().unwrap_or("a file"))),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        match &u["rawOutput"] {
+            Json::Null => {}
+            Json::String(s) => parts.push(s.clone()),
+            other => parts.push(other.to_string()),
+        }
+    }
+    parts.join("\n")
+}
+
+fn rpc_message(e: &Json) -> String {
+    let m = e["message"].as_str().unwrap_or("error");
+    match e["data"].as_str().or_else(|| e["data"]["details"].as_str()) {
+        Some(d) if !d.is_empty() => format!("{m}: {d}"),
+        _ => m.to_string(),
+    }
+}
+
+impl Conn {
+    /// Starts the agent process.
+    fn start(cfg: &AcpCfg, key: String) -> Result<Conn, String> {
+        let argv = cfg.argv();
+        let prog = argv.first().ok_or("no agent command is set (Settings)")?;
+        let exe = config::find_exe(prog).ok_or_else(|| {
+            let hint = if prog == "npx" { " (install Node.js)" } else { "" };
+            format!("cannot find `{prog}`{hint}; check the agent command in Settings")
+        })?;
+        let dir = config::config_dir().join("acp");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cmd = Command::new(exe);
+        cmd.args(&argv[1..]).current_dir(&dir).env("PATH", config::child_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if cfg.account_only {
+            for v in cfg.agent.key_env_vars() {
+                cmd.env_remove(v);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // no console window
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("cannot start `{}`: {e}", cfg.command_line()))?;
+        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+            let _ = child.kill();
+            return Err("cannot connect to the agent's input and output".into());
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(v) = serde_json::from_str::<Json>(line.trim())
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let log = Arc::new(Mutex::new(String::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(mut l) = log2.lock() {
+                    l.push_str(&line);
+                    l.push('\n');
+                    if l.len() > 4000 {
+                        let cut = l.len() - 3000;
+                        let cut = (cut..l.len()).find(|i| l.is_char_boundary(*i)).unwrap_or(l.len());
+                        l.drain(..cut);
+                    }
+                }
+            }
+        });
+        Ok(Conn { child, stdin, rx, stderr: log, next_id: 1, session_id: String::new(), key, auth_methods: vec![], instructed: false })
+    }
+
+    fn send(&mut self, v: &Json) -> Result<(), String> {
+        let mut line = v.to_string();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.flush()).map_err(|e| format!("cannot write to the agent: {e}"))
+    }
+
+    fn dead(&mut self) -> String {
+        std::thread::sleep(Duration::from_millis(150));
+        let tail = self.stderr.lock().map(|l| l.trim().to_string()).unwrap_or_default();
+        let status = self.child.try_wait().ok().flatten().map(|s| format!(" ({s})")).unwrap_or_default();
+        if tail.is_empty() { format!("the agent process ended unexpectedly{status}") } else { format!("the agent process ended unexpectedly{status}: {}", clip(&tail, 600)) }
+    }
+
+    /// Sends a request and handles what the agent sends until its answer comes.
+    fn call(&mut self, method: &str, params: Json, run: &mut Run, cancel: &AtomicBool, timeout: Option<Duration>) -> Pump {
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Err(e) = self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})) {
+            return Pump::Dead(e);
+        }
+        let start = Instant::now();
+        let mut cancel_sent: Option<Instant> = None;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                match cancel_sent {
+                    None => {
+                        if self.session_id.is_empty() {
+                            return Pump::Cancelled;
+                        }
+                        let sid = self.session_id.clone();
+                        let _ = self.send(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}));
+                        cancel_sent = Some(Instant::now());
+                    }
+                    // the agent should answer the cancelled prompt soon; if not, it is killed
+                    Some(t) if t.elapsed() > Duration::from_secs(4) => return Pump::Cancelled,
+                    _ => {}
+                }
+            }
+            if let Some(t) = timeout
+                && start.elapsed() > t
+            {
+                return Pump::Timeout;
+            }
+            match self.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(m) => {
+                    if let Some(meth) = m["method"].as_str() {
+                        if m.get("id").is_some_and(|i| !i.is_null()) {
+                            let reply = match run.request(meth, &m["params"]) {
+                                Ok(r) => json!({"jsonrpc": "2.0", "id": m["id"], "result": r}),
+                                Err((code, msg)) => json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": code, "message": msg}}),
+                            };
+                            if let Err(e) = self.send(&reply) {
+                                return Pump::Dead(e);
+                            }
+                        } else if meth == "session/update" {
+                            run.update(&m["params"]["update"]);
+                        }
+                    } else if m["id"] == json!(id) {
+                        return if m.get("error").is_some() { Pump::Rpc(m["error"].clone()) } else { Pump::Done(m["result"].clone()) };
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Pump::Dead(self.dead()),
+            }
+        }
+    }
+
+    /// Starts the agent, initializes the protocol and opens a session with `omp-mcp`.
+    fn open(cfg: &AcpCfg, key: String, run: &mut Run, cancel: &AtomicBool) -> Result<Conn, String> {
+        run.status("starting the agent…");
+        let mut c = Conn::start(cfg, key)?;
+        let init = json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "openmultiphysics", "title": "OpenMultiPhysics", "version": env!("CARGO_PKG_VERSION")}});
+        let r = c.call("initialize", init, run, cancel, Some(Duration::from_secs(120)));
+        let r = c.finish(r, cfg)?;
+        c.auth_methods = r["authMethods"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
+        let params = json!({
+            "cwd": config::config_dir().join("acp").display().to_string(),
+            "mcpServers": [{"name": MCP_NAME, "command": setup::mcp_exe(), "args": [], "env": [{"name": "OMP_CONFIG_DIR", "value": config::config_dir().display().to_string()}]}],
+        });
+        let mut r = c.call("session/new", params.clone(), run, cancel, Some(Duration::from_secs(60)));
+        // not signed in yet: let the agent use an account login it already has
+        if let Pump::Rpc(e) = &r
+            && e["code"] == -32000
+            && let Some(m) = c.auth_methods.first().cloned()
+        {
+            run.status("signing in…");
+            let a = c.call("authenticate", json!({"methodId": m}), run, cancel, Some(Duration::from_secs(120)));
+            c.finish(a, cfg)?;
+            r = c.call("session/new", params, run, cancel, Some(Duration::from_secs(60)));
+        }
+        let r = c.finish(r, cfg)?;
+        c.session_id = r["sessionId"].as_str().ok_or("the agent did not open a session")?.to_string();
+        Ok(c)
+    }
+
+    /// The result of a request, or why there is none.
+    fn finish(&mut self, p: Pump, cfg: &AcpCfg) -> Result<Json, String> {
+        match p {
+            Pump::Done(r) => Ok(r),
+            Pump::Rpc(e) => {
+                let auth = e["code"] == -32000 || rpc_message(&e).to_lowercase().contains("auth");
+                Err(if auth { format!("{} — not signed in? {}, then try again", rpc_message(&e), cfg.agent.login_hint()) } else { rpc_message(&e) })
+            }
+            Pump::Cancelled => Err(CANCELLED.into()),
+            Pump::Dead(m) => Err(m),
+            Pump::Timeout => Err("the agent did not answer in time".into()),
+        }
+    }
+}
+
+/// The earlier conversation as text, for an agent that starts without it.
+fn transcript(history: &[Turn]) -> String {
+    let lines: Vec<String> = history
+        .iter()
+        .filter_map(|t| match t {
+            Turn::User(s) => Some(format!("User: {}", clip(s, 1500))),
+            Turn::Assistant { text, .. } if !text.is_empty() => Some(format!("Assistant: {}", clip(text, 1500))),
+            _ => None,
+        })
+        .collect();
+    lines[lines.len().saturating_sub(10)..].join("\n")
+}
+
+/// One user message through the agent. `history` ends with the message; everything new is
+/// reported through `tx` and `wake`.
+pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<AtomicBool>, tx: &Sender<Event>, wake: &dyn Fn()) {
+    let cfg = &settings.acp;
+    let Some(Turn::User(user)) = history.last() else { return };
+    let key = format!("{:?}|{}|{}", cfg.agent, cfg.command_line(), cfg.account_only);
+    let mut run = Run { tx, wake, text: String::new(), tools: HashMap::new(), status: "" };
+    // the agent of the conversation so far, unless the settings changed
+    let mut conn = slot.lock().ok().and_then(|mut g| g.take()).filter(|c| c.key == key);
+    let mut reused = conn.is_some();
+    loop {
+        let mut c = match conn.take() {
+            Some(c) => c,
+            None => match Conn::open(cfg, key.clone(), &mut run, cancel) {
+                Ok(c) => c,
+                Err(e) => {
+                    if e != CANCELLED {
+                        run.emit(Event::Failed(e));
+                    }
+                    return;
+                }
+            },
+        };
+        let mut prompt = String::new();
+        if !c.instructed {
+            prompt += super::prompt::SYSTEM_PROMPT;
+            prompt += "\n\n";
+            let before = transcript(&history[..history.len() - 1]);
+            if !before.is_empty() {
+                prompt += &format!("The conversation so far:\n{before}\n\n");
+            }
+            prompt += "The user's message:\n";
+        }
+        prompt += user;
+        c.instructed = true;
+        run.status("thinking…");
+        let sid = c.session_id.clone();
+        let r = c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}), &mut run, cancel, None);
+        let outcome = match r {
+            // the process of an earlier message is gone: start another and send the message again
+            Pump::Dead(_) if reused => {
+                reused = false;
+                continue;
+            }
+            Pump::Done(v) => {
+                run.flush(vec![]);
+                match v["stopReason"].as_str() {
+                    Some("cancelled") => None,
+                    Some("max_tokens") => Some(Err("the agent stopped at its token limit".to_string())),
+                    Some("max_turn_requests") => Some(Err("the agent stopped after too many steps; ask it to continue".to_string())),
+                    Some("refusal") => Some(Err("the agent declined to continue".to_string())),
+                    _ => Some(Ok(())),
+                }
+            }
+            other => {
+                run.flush(vec![]);
+                match c.finish(other, cfg) {
+                    Err(e) if e == CANCELLED => None,
+                    Err(e) => Some(Err(e)),
+                    Ok(_) => Some(Ok(())),
+                }
+            }
+        };
+        // the process keeps the conversation: leave it for the next message unless stopped
+        let keep = matches!(outcome, Some(Ok(()))) && !cancel.load(Ordering::Relaxed);
+        if keep && let Ok(mut g) = slot.lock() {
+            *g = Some(c);
+        }
+        match outcome {
+            Some(Ok(())) => run.emit(Event::Done),
+            Some(Err(e)) => run.emit(Event::Failed(e)),
+            None => {}
+        }
+        return;
+    }
+}

@@ -4,8 +4,9 @@
 //! undo path.
 
 use eframe::egui::{self, Color32, RichText};
+use omp::mcp::acp;
 use omp::mcp::bridge::{Bridge, UiAccess, UiJob, ui_channel};
-use omp::mcp::config::{ANTHROPIC_MODELS, DEFAULT_MCP_PORT, Provider, Settings};
+use omp::mcp::config::{ANTHROPIC_MODELS, AcpAgent, DEFAULT_MCP_PORT, Provider, Settings};
 use omp::mcp::llm::{self, Event, Turn};
 use omp::mcp::setup::{self, Item};
 use std::collections::HashMap;
@@ -40,6 +41,8 @@ pub struct Assistant {
     cancel: Arc<AtomicBool>,
     access: Arc<UiAccess>,
     jobs: Receiver<UiJob>,
+    /// the ACP agent process of this conversation
+    agent: acp::Slot,
     bridge: Option<Bridge>,
     bridge_err: Option<String>,
     exe: String,
@@ -71,6 +74,7 @@ impl Assistant {
             cancel: Arc::new(AtomicBool::new(false)),
             access,
             jobs,
+            agent: acp::new_slot(),
             bridge: None,
             bridge_err: None,
             exe: setup::mcp_exe(),
@@ -112,6 +116,7 @@ impl Assistant {
     /// Removes the discovery files (the app is quitting).
     pub fn shutdown(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        acp::close(&self.agent);
         self.bridge = None;
     }
 
@@ -128,9 +133,9 @@ impl Assistant {
         self.cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         self.rx = Some(rx);
-        let (settings, history, access, cancel) = (self.settings.clone(), self.history.clone(), self.access.clone(), self.cancel.clone());
+        let (settings, history, access, cancel, agent) = (self.settings.clone(), self.history.clone(), self.access.clone(), self.cancel.clone(), self.agent.clone());
         let c = ctx.clone();
-        let spawned = std::thread::Builder::new().stack_size(16 << 20).spawn(move || llm::run_agent(settings, history, access, cancel, tx, move || c.request_repaint()));
+        let spawned = std::thread::Builder::new().stack_size(16 << 20).spawn(move || llm::run_agent(settings, history, access, cancel, tx, move || c.request_repaint(), agent));
         if let Err(e) = spawned {
             self.finish(Some(format!("cannot start the assistant thread: {e}")));
         }
@@ -214,12 +219,13 @@ impl Assistant {
         let (p, c) = match self.settings.provider {
             Provider::Anthropic => ("Anthropic", &self.settings.anthropic),
             Provider::OpenAi => ("OpenAI-compatible", &self.settings.openai),
+            Provider::Acp => return format!("{} · signed-in account (ACP)", self.settings.acp.agent.label()),
         };
         format!("{p} · {}", c.model)
     }
 
     fn chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let ready = self.settings.api_key().is_some() || (self.settings.provider == Provider::OpenAi && self.settings.is_local());
+        let ready = self.settings.ready();
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.model_label()).weak().small());
             if let Some(b) = &self.bridge {
@@ -229,14 +235,26 @@ impl Assistant {
                 if ui.add_enabled(!self.history.is_empty(), egui::Button::new("🗑 Clear")).on_hover_text("start a new conversation").clicked() {
                     self.stop();
                     self.history.clear();
+                    acp::close(&self.agent);
                 }
             });
         });
         if !ready {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(Color32::from_rgb(235, 170, 70), format!("No API key ({}).", self.settings.key_source()));
+                let msg = if self.settings.provider == Provider::Acp { format!("Cannot find the agent program ({}).", self.settings.acp.command_line()) } else { format!("No API key ({}).", self.settings.key_source()) };
+                ui.colored_label(Color32::from_rgb(235, 170, 70), msg);
                 if ui.link("Open Settings").clicked() {
                     self.tab = Tab::Settings;
+                }
+            });
+        }
+        if self.settings.provider == Provider::Acp && self.bridge.is_none() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(Color32::from_rgb(235, 170, 70), "The agent reaches this model through the MCP endpoint, which is off: it would edit an in-memory model instead.");
+                if ui.link("Turn it on").clicked() {
+                    self.settings.mcp_server = true;
+                    self.sync_bridge();
+                    self.save_settings();
                 }
             });
         }
@@ -324,8 +342,12 @@ impl Assistant {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.settings.provider, Provider::Anthropic, "Anthropic (Claude)");
                 ui.selectable_value(&mut self.settings.provider, Provider::OpenAi, "OpenAI-compatible");
+                ui.selectable_value(&mut self.settings.provider, Provider::Acp, "Signed-in agent (ACP)");
             });
             let provider = self.settings.provider;
+            if provider == Provider::Acp {
+                self.acp_settings(ui);
+            } else {
             egui::Grid::new("llm_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Model");
                 ui.horizontal(|ui| {
@@ -369,13 +391,16 @@ impl Assistant {
             }
             ui.label(RichText::new(format!("Key in use: {}", self.settings.key_source())).small());
             ui.label(RichText::new(format!("The key is stored in {} (readable by your user only), never in model files. Environment variables {} are used when the field is empty.", Settings::path().display(), self.settings.key_env_vars().join(" / "))).small().weak());
+            }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Most tool round trips per message");
-                ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(1..=100));
-                ui.label("Reply token limit");
-                ui.add(egui::DragValue::new(&mut self.settings.max_tokens).range(512..=64000).speed(64));
-            });
+            if provider != Provider::Acp {
+                ui.horizontal(|ui| {
+                    ui.label("Most tool round trips per message");
+                    ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(1..=100));
+                    ui.label("Reply token limit");
+                    ui.add(egui::DragValue::new(&mut self.settings.max_tokens).range(512..=64000).speed(64));
+                });
+            }
             ui.separator();
             ui.label(RichText::new("MCP server for other assistants").strong());
             let was = (self.settings.mcp_server, self.settings.mcp_port);
@@ -407,6 +432,34 @@ impl Assistant {
             }
         });
         self.save_settings();
+    }
+
+    /// Settings of the ACP provider: which agent, how it starts, and how it signs in.
+    fn acp_settings(&mut self, ui: &mut egui::Ui) {
+        let cfg = &mut self.settings.acp;
+        ui.horizontal(|ui| {
+            ui.label("Agent");
+            for a in AcpAgent::ALL {
+                ui.selectable_value(&mut cfg.agent, a, a.label());
+            }
+        });
+        egui::Grid::new("acp_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Command");
+            ui.add(egui::TextEdit::singleline(&mut cfg.command).desired_width(380.0).hint_text(cfg.agent.default_command()));
+            ui.end_row();
+        });
+        let keys = cfg.agent.key_env_vars().join(" / ");
+        let label = if keys.is_empty() { "Use the signed-in account".to_string() } else { format!("Use the signed-in account (hide {keys} from the agent)") };
+        ui.checkbox(&mut cfg.account_only, label).on_hover_text("Agents prefer an API key in the environment over their login; hiding it makes the account's plan run the requests");
+        match cfg.exe() {
+            Some(p) => {
+                ui.colored_label(Color32::from_rgb(120, 200, 120), format!("Found {}", p.display()));
+            }
+            None => {
+                ui.colored_label(Color32::from_rgb(235, 100, 80), "Program not found. Install it (the default commands need Node.js for npx), or enter the full path above.");
+            }
+        }
+        ui.label(RichText::new(format!("The agent runs as an Agent Client Protocol server and signs in with its own account, no API key needed: {} once, then chat here. It edits the open model through omp-mcp (needs the MCP endpoint below); other tools it asks for are refused. The default commands are the usual ACP launchers and can be changed.", cfg.agent.login_hint())).small().weak());
     }
 
     fn setup_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

@@ -2,6 +2,7 @@
 //! completions (OpenAI, Ollama, LM Studio, vLLM, OpenRouter, …) with tool use, and the
 //! tool-use loop that drives the tool layer on the live model.
 
+use super::acp;
 use super::config::{Provider, Settings};
 use super::summary::clip;
 use super::tools::{self, Access};
@@ -261,13 +262,20 @@ fn complete(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
     match s.provider {
         Provider::Anthropic => anthropic(s, h),
         Provider::OpenAi => openai(s, h),
+        Provider::Acp => Err("the ACP agent runs its own loop".into()),
     }
 }
 
 /// The tool-use loop for one user message: asks the model, runs the tool calls it makes against
 /// `access`, and repeats until it answers in text (or `cancel`, an error or the step limit).
 /// `history` ends with the user's message; everything new is reported through `tx` and `wake`.
-pub fn run_agent(settings: Settings, mut history: Vec<Turn>, access: Arc<dyn Access>, cancel: Arc<AtomicBool>, tx: Sender<Event>, wake: impl Fn()) {
+/// `agent` holds the ACP agent process between messages.
+pub fn run_agent(settings: Settings, mut history: Vec<Turn>, access: Arc<dyn Access>, cancel: Arc<AtomicBool>, tx: Sender<Event>, wake: impl Fn(), agent: acp::Slot) {
+    // an ACP agent (signed in with its own account) runs the loop itself and edits the model
+    // through omp-mcp and the app's endpoint, so `access` is not used
+    if settings.provider == Provider::Acp {
+        return acp::run(&settings, &history, &agent, &cancel, &tx, &wake);
+    }
     let send = |e: Event| {
         let _ = tx.send(e);
         wake();

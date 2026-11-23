@@ -5,9 +5,11 @@
 //! * [`server`] — MCP over stdio (JSON-RPC 2.0)
 //! * [`bridge`] — the localhost endpoint of a running app, and the MCP server's way to use it
 //! * [`llm`] — Anthropic / OpenAI-compatible tool-use loop
+//! * [`acp`] — Agent Client Protocol client: Claude Code, Codex, Gemini CLI … on the user's own login
 //! * [`config`] — assistant settings in the user's config folder
 //! * [`setup`] — setup instructions (assistant window, README)
 
+pub mod acp;
 pub mod bridge;
 pub mod config;
 pub mod llm;

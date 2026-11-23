@@ -47,7 +47,7 @@ pub fn sections(exe: &str) -> Vec<Section> {
             title: "How it works".into(),
             items: vec![
                 text("OpenMultiPhysics works with AI assistants in two ways. Both use the same tools: search the component library, add and wire components, set attributes, choose the study, validate, run it and read compact results."),
-                text("1. Built-in assistant (this window): pick a provider on the Settings tab (Anthropic, OpenAI, or a local server such as Ollama / LM Studio), then chat on the Chat tab. The assistant edits the model you have open; every change can be undone with Ctrl/Cmd+Z."),
+                text("1. Built-in assistant (this window): pick a provider on the Settings tab (Anthropic or OpenAI with an API key, a local server such as Ollama / LM Studio, or a signed-in agent over ACP: Claude Code, Codex or Gemini CLI running on the account you are logged in with, no key needed), then chat on the Chat tab. The assistant edits the model you have open; every change can be undone with Ctrl/Cmd+Z."),
                 text("2. MCP server (omp-mcp): Claude Desktop, Claude Code, Cursor and any other MCP client launch the omp-mcp program and use the same tools. With the app running and \"Let MCP clients connect\" on (Settings tab), they edit the open model live, so you watch the model map change, and every change can be undone in the app. Without the app they work on an in-memory model (open_model / save_model move it to and from files)."),
             ],
         },

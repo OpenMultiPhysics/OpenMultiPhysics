@@ -648,6 +648,17 @@ assistant without any change.
   **LM Studio** `http://localhost:1234/v1`, OpenRouter, vLLM, ...; the model must support tool calls), the
   model name, base URL and API key. With the key field empty the environment variables
   `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` (or `OMP_LLM_API_KEY`) are used; local servers need no key.
+  The third provider, **Signed-in agent (ACP)**, needs no key at all: the app is an
+  [Agent Client Protocol](https://agentclientprotocol.com) client and starts a coding agent
+  (**Claude Code**, **Codex**, **Gemini CLI**, or any ACP agent via a custom command) that uses
+  the account you are already signed in with (sign in once in a terminal: `claude` / `codex login` /
+  `gemini`). The agent gets `omp-mcp` as its MCP server, so it edits the open model through the
+  same tools (the MCP endpoint must be on; the chat offers to turn it on) and its tool calls show in
+  the chat. One agent process serves a conversation (**🗑 Clear** ends it). The app answers the agent's
+  permission requests itself: OpenMultiPhysics tools are allowed, anything else (shell, files) is
+  refused. Defaults: `npx -y @zed-industries/claude-agent-acp`, `npx -y @zed-industries/codex-acp`,
+  `gemini --experimental-acp` (editable; Node.js is needed for `npx`). "Use the signed-in account"
+  hides the agent's API-key environment variables so its login, not a key, pays for the requests.
   Settings (and a stored key, readable by your user only) live in the user config folder
   (`~/Library/Application Support/OpenMultiPhysics/assistant.json` on macOS,
   `~/.config/openmultiphysics/` on Linux, `%APPDATA%\OpenMultiPhysics\` on Windows; `OMP_CONFIG_DIR`

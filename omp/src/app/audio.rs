@@ -10,6 +10,7 @@ use omp::audio::{self, Clip, Excitation, Settings, Source};
 use omp::model::fmt_num;
 use omp::run::CaseResult;
 
+#[derive(Default)]
 pub struct AudioView {
     /// selected source: (case, label)
     pub sel: Option<(usize, String)>,
@@ -23,11 +24,6 @@ pub struct AudioView {
     pub message: String,
 }
 
-impl Default for AudioView {
-    fn default() -> Self {
-        AudioView { sel: None, set: Settings::default(), clip: None, error: None, player: None, looping: false, play_start: None, message: String::new() }
-    }
-}
 
 impl Drop for AudioView {
     fn drop(&mut self) {
@@ -45,7 +41,7 @@ fn tmp_path() -> std::path::PathBuf {
 }
 
 impl AudioView {
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         self.looping = false;
         if let Some(mut c) = self.player.take() {
             let _ = c.kill();
@@ -216,7 +212,7 @@ impl AudioView {
             ui.add(egui::DragValue::new(&mut s.highpass).speed(1.0).range(0.0..=2000.0).suffix(" Hz")).on_hover_text("removes the mean pressure and slow drift of the clip");
             ui.end_row();
             ui.label("Realism");
-            ui.checkbox(&mut s.realism, "add what the simulation does not contain").on_hover_text(
+            ui.checkbox(&mut s.realism, "additional postprocessing").on_hover_text(
                 "The simulation gives the deterministic pulsation and wave dynamics up to the frequency its grid resolves. Real sound also has cycle-to-cycle variation, broadband turbulent flow noise and reflections from the surroundings. These are synthesized and added (listed in the clip note); off: the simulated signal only.",
             );
             ui.end_row();

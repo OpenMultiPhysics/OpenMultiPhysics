@@ -94,6 +94,18 @@ bundle_linux() {
         base="$(basename "$dep")"
         if [ ! -e "$LIBDIR/$base" ]; then cp -L "$dep" "$LIBDIR/$base"; changed=1; echo "   + $base"; fi
       done < <(LD_LIBRARY_PATH="$ldpath" ldd "$f" 2>/dev/null | awk '/=> \// {print $3}')
+      # Libraries copied out of the Cantera conda environment (libsundials_sunlinsollapack*, ...) lose the $ORIGIN
+      # RUNPATH that pointed at it, so their own dependencies (liblapack.so.3, libblas.so.3, libgfortran ...) show up
+      # as "not found". Resolve those from the conda lib directory.
+      if [ -n "$CT_CONDA_LIB" ] && [ -d "$CT_CONDA_LIB" ]; then
+        while read -r miss; do
+          [ -n "$miss" ] || continue
+          echo "$miss" | grep -Eq "$skip" && continue
+          if [ -e "$CT_CONDA_LIB/$miss" ] && [ ! -e "$LIBDIR/$miss" ]; then
+            cp -L "$CT_CONDA_LIB/$miss" "$LIBDIR/$miss"; changed=1; echo "   + $miss (Cantera)"
+          fi
+        done < <(LD_LIBRARY_PATH="$ldpath" ldd "$f" 2>/dev/null | awk '/=> not found/ {print $1}')
+      fi
     done
   done
   # oneMKL loads its kernels (libmkl_avx2.so, libmkl_def.so ...) with dlopen

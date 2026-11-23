@@ -414,6 +414,7 @@ impl OmpApp {
                 self.touch();
             }
             if replaced {
+                self.rview.audio.stop();
                 self.canvas.selected = None;
                 self.canvas.fit_request = true;
                 self.preview = None;
@@ -544,6 +545,12 @@ impl OmpApp {
         self.issues = omp::validate::validate(&self.project);
         self.changed_at = Some(Instant::now() - Duration::from_secs(10));
         self.fe_editor.comp = None;
+        // results (and any clip still playing) belong to the previous model
+        self.results.clear();
+        self.results_name = self.project.name.clone();
+        self.rview.audio.stop();
+        self.rview.live.clear();
+        self.rview.reset(&self.results);
         self.messages.push((false, format!("loaded '{}'", self.project.name)));
     }
 
@@ -763,9 +770,6 @@ impl OmpApp {
             });
         });
         ui.horizontal(|ui| {
-            let title = format!("{}{}", self.project.name, if self.dirty() { " •" } else { "" });
-            ui.label(RichText::new(title).strong().size(15.0));
-            ui.separator();
             for (v, name) in [(View::Map, "🗺 Model Map"), (View::Cases, "▦ Case Setup"), (View::RunSetup, "⚙ Run Setup"), (View::Results, "📊 Results")] {
                 ui.selectable_value(&mut self.view, v, RichText::new(name).size(14.0));
             }
@@ -1116,6 +1120,9 @@ impl OmpApp {
                     }
                 }
             });
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
             // tier 2: problem types of the selected physics
             let topics = omp::demos::topics_in(&demos, phys.unwrap_or(&[]), if phys.is_some() { self.examples.physics } else { None });
             if self.examples.topic.is_some_and(|t| !topics.iter().any(|x| x.0 == t)) {

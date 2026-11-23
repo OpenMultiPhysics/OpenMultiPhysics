@@ -66,7 +66,7 @@ impl Recorder {
 
     /// Records the state after study step `k` (0 = initial state).
     pub fn sample(&mut self, b: &crate::assemble::Built, k: usize) {
-        if self.idx.is_empty() || k % self.every != 0 {
+        if self.idx.is_empty() || !k.is_multiple_of(self.every) {
             return;
         }
         let Some(g) = &b.gas else { return };
@@ -1109,7 +1109,8 @@ mod tests {
         let s = Settings { seconds: 0.0, highpass: 0.0, realism: false, ..Default::default() };
         let c = time_clip(0.0, dt, &x, 48000.0, 1.0, &s, None).unwrap();
         let zc = c.samples.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64;
-        let f = zc / c.seconds();
+        // time_clip leaves the rate to render(), so divide by the 48 kHz it was asked for
+        let f = zc / (c.samples.len() as f64 / 48000.0);
         assert!((f - 440.0).abs() < 5.0, "{f}");
     }
 

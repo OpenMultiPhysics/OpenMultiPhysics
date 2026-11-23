@@ -390,7 +390,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         let id = c.map(|c| c.id).unwrap_or(u32::MAX);
         let (pa, pb) = match kind.as_str() {
             "gas_nozzle" | "gas_compressor" | "gas_turbine" | "gas_combustor" => ("in", "out"),
-            "gas_injector" | "gas_source" => ("port", ""),
+            "gas_injector" | "gas_fuel_injector" | "gas_source" => ("port", ""),
             _ => ("a", "b"),
         };
         let a = port_of(id, pa).unwrap_or([pos[0] - 20.0, pos[1]]);

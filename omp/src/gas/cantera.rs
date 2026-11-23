@@ -145,19 +145,17 @@ pub fn version() -> String {
 /// Directory with the Cantera mechanism files (`*.yaml`): `OMP_CANTERA_DATA` if set, else `cantera-data` next
 /// to the executable (portable package), else the directory found at build time, else "".
 pub fn data_dir() -> String {
-    if let Ok(d) = std::env::var("OMP_CANTERA_DATA") {
-        if !d.is_empty() {
+    if let Ok(d) = std::env::var("OMP_CANTERA_DATA")
+        && !d.is_empty() {
             return d;
         }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             let p: PathBuf = dir.join("cantera-data");
             if p.is_dir() {
                 return p.display().to_string();
             }
         }
-    }
     option_env!("OMP_CANTERA_DATA_DIR").unwrap_or("").to_string()
 }
 
@@ -166,11 +164,10 @@ static INIT: Once = Once::new();
 fn init() {
     INIT.call_once(|| {
         let d = data_dir();
-        if !d.is_empty() {
-            if let Ok(c) = CString::new(d) {
+        if !d.is_empty()
+            && let Ok(c) = CString::new(d) {
                 unsafe { omp_ct_add_data_dir(c.as_ptr()) };
             }
-        }
     });
 }
 

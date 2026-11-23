@@ -794,10 +794,12 @@ impl FlowView {
                     // solenoid band
                     painter.line_segment([c - dir * lg * 0.2 + n * hg * 0.22, c - dir * lg * 0.2 - n * hg * 0.22], Stroke::new(2.5, Color32::from_rgb(200, 150, 60)));
                     if st[1] > 0.5 {
+                        // the spray ends at the pipe centerline / cylinder wall the injector aims at
+                        let reach = ((to(f.a) - tip).length() * 1.05).clamp(lg * 0.4, lg * 1.5);
                         for i in 0..14 {
                             let s = (i as f32 * 0.29 + fr.t as f32 * 1777.0).fract();
                             let off = ((i as f32 * 2.3).sin()) * s * hg * 0.45;
-                            painter.circle_filled(tip + dir * s * lg * 0.7 + n * off, 1.6 * zoom.sqrt(), Color32::from_rgba_unmultiplied(255, 220, 120, (240.0 * (1.0 - s)) as u8));
+                            painter.circle_filled(tip + dir * s * reach + n * off, 1.6 * zoom.sqrt(), Color32::from_rgba_unmultiplied(255, 220, 120, (240.0 * (1.0 - s)) as u8));
                         }
                     }
                     if self.values {
@@ -925,7 +927,7 @@ impl FlowView {
             // valves and ports
             for (vi, sgn) in [(0usize, -1.0f32), (1, 1.0)] {
                 let vx = c.x + sgn * 0.25 * w;
-                let vw = (cy.valve_d[vi] as f32 * k_).clamp(4.0, 0.44 * w);
+                let vw = (cy.valve_d[vi] as f32 * k_).clamp(4.0, (0.44 * w).max(4.0));
                 let lift = st[2 + vi] * k_;
                 let col = if vi == 0 { Color32::from_rgb(90, 150, 240) } else { Color32::from_rgb(235, 110, 80) };
                 // port channel to the map port

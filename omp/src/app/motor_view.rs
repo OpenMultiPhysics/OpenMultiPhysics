@@ -152,13 +152,13 @@ impl MotorView {
             let resp = viewkit::quiet(Plot::new(format!("motor_i_{mi}")).width(wd).height(bottom_h - 8.0).legend(Legend::default()).y_axis_label("current [A]").link_axis(egui::Id::unique("motor_axis"), [true, false])).show(ui, |pu| {
                 let mut hv = Hover::begin(pu, grp);
                 if m.kind == "dcm" {
-                    hv.line(pu, "armature", AMBER, 1.8, sol.clone(), "A", line(&|s| s.idq[0]));
+                    hv.line(pu, "armature", AMBER, 1.8, sol, "A", line(&|s| s.idq[0]));
                     if !m.ctrl.is_empty() {
-                        hv.line(pu, "reference", grey, 1.0, dash.clone(), "A", line(&|s| s.idq_ref[0]));
+                        hv.line(pu, "reference", grey, 1.0, dash, "A", line(&|s| s.idq_ref[0]));
                     }
                 } else {
                     for (j, nm) in ["a", "b", "c"].iter().enumerate() {
-                        hv.line(pu, format!("i_{nm}"), PHASE[j], 1.5, sol.clone(), "A", line(&|s| s.iabc[j]));
+                        hv.line(pu, format!("i_{nm}"), PHASE[j], 1.5, sol, "A", line(&|s| s.iabc[j]));
                     }
                 }
                 pu.vline(VLine::new("", t_now).color(now));
@@ -169,9 +169,9 @@ impl MotorView {
             let rpm = 30.0 / PI;
             let resp = viewkit::quiet(Plot::new(format!("motor_w_{mi}")).width(wd).height(bottom_h - 8.0).legend(Legend::default()).y_axis_label("speed [rpm]").link_axis(egui::Id::unique("motor_axis"), [true, false])).show(ui, |pu| {
                 let mut hv = Hover::begin(pu, grp);
-                hv.line(pu, "speed", AMBER, 1.8, sol.clone(), "rpm", line(&|s| s.w * rpm));
+                hv.line(pu, "speed", AMBER, 1.8, sol, "rpm", line(&|s| s.w * rpm));
                 if m.ctrl == "FOC" || m.ctrl == "DC drive" {
-                    hv.line(pu, "reference", grey, 1.0, dash.clone(), "rpm", line(&|s| s.w_ref * rpm));
+                    hv.line(pu, "reference", grey, 1.0, dash, "rpm", line(&|s| s.w_ref * rpm));
                 }
                 pu.vline(VLine::new("", t_now).color(now));
                 hv
@@ -179,10 +179,10 @@ impl MotorView {
             resp.inner.paint(ui, &resp.transform, "t", "s");
             let resp = viewkit::quiet(Plot::new(format!("motor_t_{mi}")).width(wd).height(bottom_h - 8.0).legend(Legend::default()).y_axis_label("torque [N·m]").link_axis(egui::Id::unique("motor_axis"), [true, false])).show(ui, |pu| {
                 let mut hv = Hover::begin(pu, grp);
-                hv.line(pu, "electromagnetic", CYAN, 1.6, sol.clone(), "N·m", line(&|s| s.te));
-                hv.line(pu, "load", Color32::from_rgb(180, 120, 220), 1.4, sol.clone(), "N·m", line(&|s| s.tl));
+                hv.line(pu, "electromagnetic", CYAN, 1.6, sol, "N·m", line(&|s| s.te));
+                hv.line(pu, "load", Color32::from_rgb(180, 120, 220), 1.4, sol, "N·m", line(&|s| s.tl));
                 if m.ctrl == "FOC" {
-                    hv.line(pu, "reference", grey, 1.0, dash.clone(), "N·m", line(&|s| s.t_ref));
+                    hv.line(pu, "reference", grey, 1.0, dash, "N·m", line(&|s| s.t_ref));
                 }
                 pu.vline(VLine::new("", t_now).color(now));
                 hv
@@ -546,7 +546,7 @@ impl MotorView {
             let d = s.duty[j].clamp(0.0, 1.0);
             p.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), bar.bottom() - d * h), bar.right_bottom()), 2.0, PHASE[j]);
             p.line_segment([Pos2::new(bar.left(), bar.bottom() - 0.5 * h), Pos2::new(bar.right(), bar.bottom() - 0.5 * h)], Stroke::new(1.0, wall.gamma_multiply(0.6)));
-            p.text(Pos2::new(bar.center().x, bar.bottom() + 2.0), Align2::CENTER_TOP, format!("{}", fmt_num((d as f64 * 100.0).round() / 100.0)), f10.clone(), tc);
+            p.text(Pos2::new(bar.center().x, bar.bottom() + 2.0), Align2::CENTER_TOP, fmt_num((d as f64 * 100.0).round() / 100.0).to_string(), f10.clone(), tc);
         }
         // power balance bars: electrical in, copper loss, mechanical out
         let px = rect.left() + rect.width() * 0.5;

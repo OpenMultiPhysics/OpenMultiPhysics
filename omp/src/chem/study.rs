@@ -160,7 +160,7 @@ impl Sweep {
             Var::P => (p.num("p_a")?, p.num("p_b")?),
         };
         let n = p.int("n")?;
-        if n < 1 || n > 2000 {
+        if !(1..=2000).contains(&n) {
             return Err(format!("{name}: the number of points must be between 1 and 2000"));
         }
         if !(a > 0.0) || !(b > 0.0) {
@@ -663,7 +663,7 @@ impl Reactor {
         let m = mixture(p)?;
         let t_end = p.num("t_end")?;
         let n = p.int("n_out")?;
-        if !(t_end > 0.0) || n < 2 || n > 100000 {
+        if !(t_end > 0.0) || !(2..=100000).contains(&n) {
             return Err(format!("{}: the end time must be positive and the output points between 2 and 100000", p.comp.name));
         }
         let sp = species(&m.mech, &p.text("species"), &p.comp.name)?;

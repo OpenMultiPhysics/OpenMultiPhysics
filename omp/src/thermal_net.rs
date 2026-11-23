@@ -955,12 +955,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, id, "the heat capacity must not be negative".into());
                 }
                 if c.kind == "th_temperature"
-                    && let Some(n) = nets.net(c.id, "node").filter(|_| nets.wired(c.id, "node")) {
-                        if let Some(other) = fixed_on.insert(n, c.id) {
+                    && let Some(n) = nets.net(c.id, "node").filter(|_| nets.wired(c.id, "node"))
+                        && let Some(other) = fixed_on.insert(n, c.id) {
                             let _ = other;
                             err(out, id, "two Fixed Temperatures on the same node".into());
                         }
-                    }
             }
             "th_conduction" => {
                 if !nets.wired(c.id, "a") || !nets.wired(c.id, "b") {

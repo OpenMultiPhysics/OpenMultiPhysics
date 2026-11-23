@@ -148,10 +148,9 @@ fn main() {
         }
         // prebuilt Cantera (conda-forge): omp_cantera needs its newer libstdc++ and shared dependencies when the
         // executable is linked (their symbols are only resolved at link time through the library search path)
-        if target_os == "linux" {
-            if let Some(d) = cantera_dir.as_ref().filter(|d| d.join("conda-meta").is_dir()) {
+        if target_os == "linux"
+            && let Some(d) = cantera_dir.as_ref().filter(|d| d.join("conda-meta").is_dir()) {
                 println!("cargo:rustc-link-arg=-Wl,-rpath-link,{}", d.join("lib").display());
             }
-        }
     }
 }

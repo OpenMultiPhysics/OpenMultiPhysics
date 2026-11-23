@@ -32,13 +32,10 @@ fn main() {
         Some("list") | None => {
             println!("Chrono {}", omp::chrono::chrono_version());
             // `list [physics]`: physics groups (acoustics, chemistry, electrical, fluids, mechanics, thermal) per example
-            let want = match args.get(2) {
-                Some(w) => Some(omp::library::Physics::parse(w).unwrap_or_else(|| {
+            let want = args.get(2).map(|w| omp::library::Physics::parse(w).unwrap_or_else(|| {
                     eprintln!("unknown physics '{w}': use acoustics, chemistry, electrical, fluids, mechanics or thermal");
                     std::process::exit(2)
-                })),
-                None => None,
-            };
+                }));
             let all = demos();
             let phys = omp::demos::demo_physics();
             for (i, d) in all.iter().enumerate() {

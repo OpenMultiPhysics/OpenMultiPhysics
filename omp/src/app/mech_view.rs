@@ -19,7 +19,7 @@ const DOT_GAP: f32 = 16.0;
 const DOT_TRAVEL: f32 = 12.0;
 
 struct Cache {
-    key: (usize, usize),
+    key: (usize, usize, usize, usize),
     p_max: f32,
     /// per frame and link: dot displacement [gaps]
     phase: Vec<Vec<f32>>,
@@ -75,7 +75,7 @@ impl MechView {
     }
 
     fn ensure_cache(&mut self, case: usize, r: &CaseResult, mv: &MechViz) {
-        let key = (case, mv.energy.len());
+        let key = (case, mv.energy.len(), mv.layout.comps.len(), mv.layout.links.len());
         if self.cache.as_ref().map(|c| c.key) == Some(key) {
             return;
         }
@@ -329,7 +329,9 @@ impl MechView {
         let v = |n: &str| ch(r, g, n, k);
         let pin_pos = |name: &str| g.pins.iter().find(|x| x.name == name).map(|x| to(x.pos));
         let fill = if ctx.dark { Color32::from_rgb(38, 42, 52) } else { Color32::from_rgb(228, 232, 242) };
-        let w_frac = |n: &str| -> f32 { (v(n).unwrap_or(0.0).abs() / cache.w_max[ci].max(1e-9)).clamp(0.0, 1.0) };
+        let w_max = cache.w_max.get(ci).copied().unwrap_or(0.0);
+        let defl_max = cache.defl_max.get(ci).copied().unwrap_or(0.0);
+        let w_frac = |n: &str| -> f32 { (v(n).unwrap_or(0.0).abs() / w_max.max(1e-9)).clamp(0.0, 1.0) };
         let half = Vec2::new(g.size[0], g.size[1]) * 0.5 * z;
         // leads from the center to every pin of the compact glyphs
         let leads = |from: Pos2, skip: &[&str]| {
@@ -384,7 +386,7 @@ impl MechView {
                 leads(c, &[]);
                 p.rect(r_, CornerRadius::same(5), mix(fill, Color32::from_rgb(90, 160, 240), 0.1 + 0.6 * a), stroke, StrokeKind::Inside);
                 if let Some(s) = v("speed |v|") {
-                    let l = (s / cache.w_max[ci].max(1e-9)).clamp(0.0, 1.0) * r_.width() * 0.4;
+                    let l = (s / w_max.max(1e-9)).clamp(0.0, 1.0) * r_.width() * 0.4;
                     if l > 2.0 {
                         arrow(p, c - Vec2::new(l * 0.5, 0.0), c + Vec2::new(l * 0.5, 0.0), Color32::from_rgb(90, 170, 255), 2.0, 8.0 * z.sqrt());
                     }
@@ -397,7 +399,7 @@ impl MechView {
                 let l = dv.length();
                 let u = dv / l.max(1.0);
                 let n = rot(u);
-                let x = (v("deflection").unwrap_or(0.0) / cache.defl_max[ci].max(1e-9)).clamp(-1.0, 1.0);
+                let x = (v("deflection").unwrap_or(0.0) / defl_max.max(1e-9)).clamp(-1.0, 1.0);
                 let col = if x > 0.0 { mix(ctx.tc, Color32::from_rgb(90, 150, 255), x.abs()) } else { mix(ctx.tc, Color32::from_rgb(255, 110, 80), x.abs()) };
                 // spring on one side: coil length follows the deflection
                 let off = 9.0 * z;
@@ -440,7 +442,7 @@ impl MechView {
                     c + Vec2::new(ang.cos(), -ang.sin()) * rad * (0.15 + 0.7 * s)
                 }).collect();
                 p.add(Shape::line(pts, Stroke::new(stroke.width, ctx.tc.gamma_multiply(0.9))));
-                let x = (a / cache.defl_max[ci].max(1e-9)).clamp(-1.0, 1.0);
+                let x = (a / defl_max.max(1e-9)).clamp(-1.0, 1.0);
                 let ang = 1.2 * x + PI * 0.5;
                 arrow(p, c, c + Vec2::new(ang.cos(), -ang.sin()) * rad * 1.1, if x >= 0.0 { Color32::from_rgb(90, 150, 255) } else { Color32::from_rgb(255, 110, 80) }, 2.0, 7.0 * z.sqrt());
             }
@@ -488,7 +490,7 @@ impl MechView {
                     arrow(p, c - Vec2::new(l * 0.5 * d, 0.0), c + Vec2::new(l * 0.5 * d, 0.0), Color32::from_rgb(255, 170, 70), 2.4, 9.0 * z.sqrt());
                 } else {
                     let sgn = if q >= 0.0 { 1.0 } else { -1.0 };
-                    let a0 = -1.0 * sgn;
+                    let a0 = -sgn;
                     let pts: Vec<Pos2> = (0..=12).map(|i| {
                         let ang = a0 + sgn * 2.1 * i as f32 / 12.0 + PI * 0.5;
                         c + Vec2::new(ang.cos(), -ang.sin()) * rad * (0.35 + 0.5 * a)

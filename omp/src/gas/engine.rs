@@ -375,8 +375,8 @@ impl Runtime {
             let gamma = v.mix.map(|m| m.gamma(v.t)).unwrap_or(1.33).clamp(1.2, 1.4);
             let sp = self.cyls[ci].spark.as_mut().unwrap();
             sp.since += w * dt;
-            if burning && xb < 0.98 {
-                if let Some((p1, _, t1)) = ivc {
+            if burning && xb < 0.98
+                && let Some((p1, _, t1)) = ivc {
                     // unburned gas compressed isentropically from IVC; Douaud–Eyzat delay [s]
                     let tu = t1 * (p / p1.max(1.0)).powf((gamma - 1.0) / gamma);
                     let tau = 17.68e-3 * (sp.octane / 100.0).powf(3.402) * (p / 101325.0).max(1e-3).powf(-1.7) * (3800.0 / tu).exp();
@@ -385,7 +385,6 @@ impl Runtime {
                         sp.knock_onset = Some(phi_now);
                     }
                 }
-            }
         }
     }
 

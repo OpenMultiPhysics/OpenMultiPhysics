@@ -266,9 +266,9 @@ pub struct Runtime {
 }
 
 /// Groups of heat ports (thermal nets): members and the FE areas among them.
-struct HeatNets {
+pub(crate) struct HeatNets {
     net_of: HashMap<(u32, String), usize>,
-    members: Vec<Vec<(u32, String)>>,
+    pub(crate) members: Vec<Vec<(u32, String)>>,
     /// FE areas wired to each net: (part component, area name)
     fe: Vec<Vec<(u32, String)>>,
 }
@@ -290,7 +290,7 @@ pub fn heat_fe_pair(ka: &str, a: &PortDef, kb: &str, b: &PortDef) -> bool {
 }
 
 impl HeatNets {
-    fn new(project: &Project) -> HeatNets {
+    pub(crate) fn new(project: &Project) -> HeatNets {
         let mut keys: Vec<(u32, String)> = vec![];
         for c in &project.components {
             for pt in crate::library::ports_of(c) {
@@ -338,12 +338,12 @@ impl HeatNets {
         HeatNets { net_of, members, fe }
     }
 
-    fn net(&self, comp: u32, port: &str) -> Option<usize> {
+    pub(crate) fn net(&self, comp: u32, port: &str) -> Option<usize> {
         self.net_of.get(&(comp, port.to_string())).copied()
     }
 
     /// Whether a heat port is wired to anything (another heat port or an FE surface).
-    fn wired(&self, comp: u32, port: &str) -> bool {
+    pub(crate) fn wired(&self, comp: u32, port: &str) -> bool {
         self.net(comp, port).map(|n| self.members[n].len() > 1 || !self.fe[n].is_empty()).unwrap_or(false)
     }
 }

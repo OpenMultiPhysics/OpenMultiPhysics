@@ -243,6 +243,9 @@ pub struct CaseResult {
     /// mechanical system on the model map: power flow and energies (Mechanics view)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mech: Option<crate::mechviz::MechViz>,
+    /// heat transfer network and coolant loops on the model map (Thermal view)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub therm: Option<crate::thermviz::ThermViz>,
 }
 
 /// Channel samples where JSON `null` (a NaN when saved) reads back as NaN.
@@ -512,6 +515,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         curves: vec![],
         circ: None,
         mech: None,
+        therm: None,
     };
     lg.say(format!("{}: {} study of '{}' started", res.case_name, st.kind.name(), project.name));
     lg.say(format!("checking the model ({} components, {} connections) …", project.components.len(), project.connections.len()));
@@ -772,6 +776,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 }
                 res.circ = crec.map(|r| r.finish());
                 res.mech = crate::mechviz::build(project, &res, &energy);
+                res.therm = crate::thermviz::build(project, &res);
                 res.audio = rec.finish();
                 if !res.audio.is_empty() {
                     lg.say(format!("{} acoustic signal(s) recorded at every study step for audio clips (Audio tab)", res.audio.len()));

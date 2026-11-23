@@ -2,7 +2,8 @@
 //! FFT), 3D animation colored by displacement / stress / temperature / scalar field, mode
 //! table with mode-shape animation, frequency spectra of additional analyses (WBM), flow view
 //! of gas networks (tubes, vessels, cylinders on the model-map layout), audio clips of acoustic
-//! results, summary table and run log.
+//! results, schematic views of circuits, machines, mechanics and heat networks with coolant
+//! loops, summary table and run log.
 
 use super::view3d::{DrawOpts, Field, View3D};
 use omp::model::StudyKind;
@@ -24,6 +25,7 @@ pub enum RTab {
     Circuit,
     Motor,
     Mechanics,
+    Thermal,
     Audio,
     Table,
     Log,
@@ -56,6 +58,8 @@ pub struct ResultsView {
     pub circuit: super::circuit_view::CircuitView,
     pub motor: super::motor_view::MotorView,
     pub mechanics: super::mech_view::MechView,
+    /// heat network and coolant loops on the model map
+    pub thermal: super::thermal_view::ThermView,
     /// audio clips of acoustic results
     pub audio: super::audio::AudioView,
     /// spectra shown in the Spectra tab: (component, name)
@@ -135,6 +139,7 @@ impl Default for ResultsView {
             circuit: Default::default(),
             motor: Default::default(),
             mechanics: Default::default(),
+            thermal: Default::default(),
             audio: Default::default(),
             spec_sel: BTreeSet::new(),
             curves: Default::default(),
@@ -240,10 +245,14 @@ impl ResultsView {
                 } else if r.visuals.is_empty() {
                     if r.flow.is_some() && !r.flow_frames.is_empty() {
                         RTab::Flow
+                    } else if super::thermal_view::has_loop(r) {
+                        RTab::Thermal
                     } else if super::circuit_view::has_data(r) {
                         RTab::Circuit
                     } else if super::mech_view::has_data(r) {
                         RTab::Mechanics
+                    } else if super::thermal_view::has_data(r) {
+                        RTab::Thermal
                     } else {
                         RTab::Plots
                     }
@@ -255,12 +264,13 @@ impl ResultsView {
             }
         };
         // views of the schematic data need it
-        if (self.tab == RTab::Circuit && !super::circuit_view::has_data(r)) || (self.tab == RTab::Motor && !super::motor_view::has_data(r)) || (self.tab == RTab::Mechanics && !super::mech_view::has_data(r)) {
+        if (self.tab == RTab::Circuit && !super::circuit_view::has_data(r)) || (self.tab == RTab::Motor && !super::motor_view::has_data(r)) || (self.tab == RTab::Mechanics && !super::mech_view::has_data(r)) || (self.tab == RTab::Thermal && !super::thermal_view::has_data(r)) {
             self.tab = if r.visuals.is_empty() { RTab::Plots } else { RTab::Animation };
         }
         self.circuit.refit();
         self.motor.refit();
         self.mechanics.refit();
+        self.thermal.refit();
         if self.tab == RTab::Modes && r.kind != StudyKind::Modal {
             self.tab = RTab::Plots;
         }
@@ -299,14 +309,15 @@ impl ResultsView {
             let has_circuit = results.iter().any(super::circuit_view::has_data);
             let has_motor = results.iter().any(super::motor_view::has_data);
             let has_mech = results.iter().any(super::mech_view::has_data);
-            for (t, name) in [(RTab::Plots, "📈 Plots"), (RTab::Animation, "🎞 Animation"), (RTab::Flow, "🌀 Flow"), (RTab::Circuit, "⚡ Circuit"), (RTab::Motor, "🌀 Motor"), (RTab::Mechanics, "⚙ Mechanics"), (RTab::Modes, "〰 Modes"), (RTab::Spectra, "♫ Spectra"), (RTab::Curves, "📉 Curves"), (RTab::Fields, "🌊 Fields"), (RTab::Audio, "🔊 Audio"), (RTab::Table, "▦ Summary"), (RTab::Log, "📝 Log")] {
+            let has_thermal = results.iter().any(super::thermal_view::has_data);
+            for (t, name) in [(RTab::Plots, "📈 Plots"), (RTab::Animation, "🎞 Animation"), (RTab::Flow, "🌀 Flow"), (RTab::Circuit, "⚡ Circuit"), (RTab::Motor, "🌀 Motor"), (RTab::Mechanics, "⚙ Mechanics"), (RTab::Thermal, "♨ Thermal"), (RTab::Modes, "〰 Modes"), (RTab::Spectra, "♫ Spectra"), (RTab::Curves, "📉 Curves"), (RTab::Fields, "🌊 Fields"), (RTab::Audio, "🔊 Audio"), (RTab::Table, "▦ Summary"), (RTab::Log, "📝 Log")] {
                 if t == RTab::Fields && !has_fields {
                     continue;
                 }
                 if t == RTab::Flow && !has_flow {
                     continue;
                 }
-                if (t == RTab::Circuit && !has_circuit) || (t == RTab::Motor && !has_motor) || (t == RTab::Mechanics && !has_mech) {
+                if (t == RTab::Circuit && !has_circuit) || (t == RTab::Motor && !has_motor) || (t == RTab::Mechanics && !has_mech) || (t == RTab::Thermal && !has_thermal) {
                     continue;
                 }
                 if t == RTab::Audio && !has_audio {
@@ -346,7 +357,7 @@ impl ResultsView {
                 self.fields.show(ui, results, c);
             }
             RTab::Flow => self.flow_tab(ui, results),
-            RTab::Circuit | RTab::Motor | RTab::Mechanics => self.schematic_tab(ui, results),
+            RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal => self.schematic_tab(ui, results),
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
                 self.audio.show(ui, results, c);
@@ -358,7 +369,7 @@ impl ResultsView {
 
     fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.label(RichText::new("Cases").strong());
-        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Audio);
+        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Audio);
         for (i, r) in results.iter().enumerate() {
             ui.horizontal(|ui| {
                 if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("case shown in the 3D view").clicked() {
@@ -369,6 +380,7 @@ impl ResultsView {
                     self.circuit.refit();
                     self.motor.refit();
                     self.mechanics.refit();
+                    self.thermal.refit();
                 }
                 ui.checkbox(&mut self.case_on[i], &r.case_name);
                 if let Some(e) = &r.error {
@@ -405,6 +417,10 @@ impl ResultsView {
             RTab::Mechanics => {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("mech_tree").show(ui, |ui| self.mechanics.tree(ui, &results[c]));
+            }
+            RTab::Thermal => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("therm_tree").show(ui, |ui| self.thermal.tree(ui, &results[c]));
             }
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -931,13 +947,14 @@ impl ResultsView {
         self.flow.show(ui, self.anim_case, r, k);
     }
 
-    /// Circuit, Motor and Mechanics views (schematics on the model-map layout) with playback.
+    /// Circuit, Motor, Mechanics and Thermal views (schematics on the model-map layout) with playback.
     fn schematic_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         let (ok, times, what) = match self.tab {
             RTab::Circuit => (super::circuit_view::has_data(r), super::circuit_view::times(r), "an electrical circuit"),
             RTab::Motor => (super::motor_view::has_data(r), super::motor_view::times(r), "an electric machine"),
+            RTab::Thermal => (super::thermal_view::has_data(r), super::thermal_view::times(r), "a heat transfer network"),
             _ => (super::mech_view::has_data(r), super::mech_view::times(r), "a mechanical system"),
         };
         if !ok {
@@ -949,6 +966,7 @@ impl ResultsView {
                 self.circuit.refit_view();
                 self.motor.refit();
                 self.mechanics.refit_view();
+                self.thermal.refit_view();
             }
             if self.tab == RTab::Circuit && r.kind == StudyKind::Frequency {
                 ui.label(RichText::new("AC steady state: the frame slider sweeps the frequency; amplitudes oscillate at a slow animation rate").weak());
@@ -961,6 +979,7 @@ impl ResultsView {
         match self.tab {
             RTab::Circuit => self.circuit.show(ui, self.anim_case, r, k),
             RTab::Motor => self.motor.show(ui, self.anim_case, r, k),
+            RTab::Thermal => self.thermal.show(ui, self.anim_case, r, k),
             _ => self.mechanics.show(ui, self.anim_case, r, k),
         }
     }
@@ -978,6 +997,7 @@ impl ResultsView {
             "circuit" => RTab::Circuit,
             "motor" => RTab::Motor,
             "mechanics" | "mech" => RTab::Mechanics,
+            "thermal" | "coolant" | "heat" => RTab::Thermal,
             "audio" => RTab::Audio,
             "table" | "summary" => RTab::Table,
             "log" => RTab::Log,

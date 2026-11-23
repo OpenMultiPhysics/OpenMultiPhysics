@@ -7,7 +7,8 @@
 //! have glyphs of their own. Below: the profile along the selected pipe and its x–t diagram.
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::{Legend, Line, LineStyle, Plot};
+use egui_plot::{Legend, LineStyle, Plot};
+use super::viewkit::{self, Hover};
 use omp::gas::viz::{FlowFrame, FlowLayout, PipeGeo, CELL_STRIDE};
 use omp::model::fmt_num;
 use omp::run::CaseResult;
@@ -1148,19 +1149,19 @@ impl FlowView {
         let n = series.len().max(1);
         let w = ((ui.available_width() - 8.0 * (n as f32 - 1.0)) / n as f32).max(120.0);
         let t_now = frames[k].t;
+        // the plots of one component share the time axis and the hover cursor
+        let group = egui::Id::unique(("flow_cursor", is_vol, ci));
         ui.horizontal(|ui| {
             for (i, (label, ys)) in series.iter().enumerate() {
                 ui.allocate_ui(Vec2::new(w, h), |ui| {
-                    let pts: Vec<[f64; 2]> = frames.iter().zip(ys).map(|(f, y)| [f.t, *y as f64]).collect();
-                    Plot::new(("flow_comp", is_vol, ci, i))
-                        .height(h)
-                        .width(w)
-                        .x_axis_label(format!("t [s] — {name}"))
-                        .y_axis_label(label.clone())
-                        .show(ui, |pu| {
-                            pu.line(Line::new(label.clone(), pts).width(2.0).color(Color32::from_rgb(86, 156, 236)));
-                            pu.vline(egui_plot::VLine::new("now", t_now).color(Color32::from_rgb(255, 210, 60)));
-                        });
+                    let pts: Vec<[f64; 2]> = frames.iter().zip(ys).filter(|(_, y)| y.is_finite()).map(|(f, y)| [f.t, *y as f64]).collect();
+                    let resp = viewkit::quiet(Plot::new(("flow_comp", is_vol, ci, i)).height(h).width(w).x_axis_label(format!("t [s] — {name}")).y_axis_label(label.clone()).link_axis(group, [true, false])).show(ui, |pu| {
+                        let mut hv = Hover::begin(pu, Some(group));
+                        hv.line(pu, label.clone(), Color32::from_rgb(86, 156, 236), 2.0, LineStyle::Solid, "", pts);
+                        pu.vline(egui_plot::VLine::new("now", t_now).color(Color32::from_rgb(255, 210, 60)).allow_hover(false));
+                        hv
+                    });
+                    resp.inner.paint(ui, &resp.transform, "t", "s");
                 });
             }
         });
@@ -1179,18 +1180,17 @@ impl FlowView {
             }
         }
         let name = self.field.name(l);
-        Plot::new(("flow_profile", pi))
-            .height(h)
-            .legend(Legend::default())
-            .x_axis_label(format!("x along {} [m]", p.comp))
-            .y_axis_label(format!("{name} [{}]", self.field.unit()))
-            .show(ui, |pu| {
-                if frames.len() > 1 {
-                    pu.line(Line::new("min / max over the run", (0..p.n).map(|c| [x(c), lo[c]]).collect::<Vec<_>>()).color(Color32::from_gray(130)).style(LineStyle::dashed_dense()));
-                    pu.line(Line::new("min / max over the run", (0..p.n).map(|c| [x(c), hi[c]]).collect::<Vec<_>>()).color(Color32::from_gray(130)).style(LineStyle::dashed_dense()));
-                }
-                pu.line(Line::new(format!("t = {} s", fmt_num(frames[k].t)), cur).width(2.2).color(Color32::from_rgb(86, 156, 236)));
-            });
+        let unit = self.field.unit();
+        let resp = viewkit::quiet(Plot::new(("flow_profile", pi)).height(h).legend(Legend::default()).x_axis_label(format!("x along {} [m]", p.comp)).y_axis_label(format!("{name} [{unit}]"))).show(ui, |pu| {
+            let mut hv = Hover::begin(pu, None);
+            if frames.len() > 1 {
+                hv.line(pu, "minimum over the run", Color32::from_gray(130), 1.2, LineStyle::dashed_dense(), unit, (0..p.n).map(|c| [x(c), lo[c]]).collect());
+                hv.line(pu, "maximum over the run", Color32::from_gray(130), 1.2, LineStyle::dashed_dense(), unit, (0..p.n).map(|c| [x(c), hi[c]]).collect());
+            }
+            hv.line(pu, format!("t = {} s", fmt_num(frames[k].t)), Color32::from_rgb(86, 156, 236), 2.2, LineStyle::Solid, unit, cur);
+            hv
+        });
+        resp.inner.paint(ui, &resp.transform, "x", "m");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1253,7 +1253,15 @@ impl FlowView {
             && plot.contains(q) && t1 > t0 {
                 let x = (q.x - plot.left()) / plot.width() * p.len as f32;
                 let t = t0 + (plot.bottom() - q.y) as f64 / plot.height() as f64 * (t1 - t0);
-                painter.text(q + Vec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, format!("x = {} m, t = {} s", fmt_num(x as f64), fmt_num(t)), FontId::proportional(11.0), Color32::WHITE);
+                // value of the shown quantity in the cell and frame under the pointer
+                let c = ((x as f64 / p.len.max(1e-30)) * p.n as f64).floor().clamp(0.0, p.n as f64 - 1.0) as usize;
+                let fi = frames.partition_point(|f| f.t < t).min(frames.len() - 1);
+                let fi = if fi > 0 && (t - frames[fi - 1].t).abs() < (frames[fi].t - t).abs() { fi - 1 } else { fi };
+                let v = self.cache.as_ref().map(|ch| cell_val(field, &frames[fi], pi, c, &ch.mean_pipe)).unwrap_or(f32::NAN);
+                let guide = Stroke::new(1.0, Color32::from_white_alpha(120));
+                painter.line_segment([Pos2::new(q.x, plot.top()), Pos2::new(q.x, plot.bottom())], guide);
+                painter.line_segment([Pos2::new(plot.left(), q.y), Pos2::new(plot.right(), q.y)], guide);
+                viewkit::tip(&painter, resp.rect, q, &format!("x = {} m\nt = {} s\n{} = {} {}", fmt_num(x as f64), fmt_num(t), field.name(l), fmt_num(v as f64), field.unit()), dark);
             }
     }
 }

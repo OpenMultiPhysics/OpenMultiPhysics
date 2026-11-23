@@ -35,6 +35,7 @@ pub mod model;
 pub mod run;
 pub mod scope;
 pub mod thermal_net;
+pub mod thermviz;
 pub mod validate;
 pub mod vehicle;
 /// WBM acoustics as an additional analysis (`wbm/link.rs`).

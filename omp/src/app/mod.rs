@@ -11,6 +11,7 @@ mod flow;
 mod harmonic;
 mod mech_view;
 mod motor_view;
+mod thermal_view;
 mod props;
 mod results;
 mod view3d;
@@ -309,7 +310,7 @@ impl OmpApp {
                     if let Some(f) = std::env::var("OMP_FRAME").ok().and_then(|v| v.parse::<usize>().ok()) {
                         app.rview.frame = f;
                     }
-                    // OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|spectra|…>: tab shown at start-up
+                    // OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|thermal|spectra|…>: tab shown at start-up
                     if let Ok(t) = std::env::var("OMP_RESULTS_TAB") {
                         app.rview.set_tab_named(&t);
                     }

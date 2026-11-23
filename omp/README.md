@@ -765,7 +765,7 @@ Finite element part geometry and meshing are edited in the app's FE part editor,
 | Converging / con-di nozzle, 5 → 1 bar | choked mass flow, exit Mach, thrust | isentropic nozzle theory (≤ 0.1 %) |
 | Rotating detonation engine (H2–air annulus, calibrated one-step) | steady single wave, 1800 m/s, 55–60 bar | 0.86 × Chapman–Jouguet speed (2084 m/s) |
 
-## Schematic result views: Circuit, Motor and Mechanics
+## Schematic result views: Circuit, Motor, Mechanics and Thermal
 
 Three more Results tabs draw physics-specific views on the model-map layout (same playback, pan /
 zoom, hover and click handling as the Flow view; the data is recorded during the run in
@@ -803,8 +803,23 @@ zoom, hover and click handling as the Flow view; the data is recorded during the
   remainder attributed to the rigid bodies). The energy panel plots kinetic, potential, elastic,
   dissipated energy and the work of the sources with the shown frame marked, next to the power
   of the selected part.
+* **♨ Thermal** (`app/thermal_view.rs`, data in `src/thermviz.rs`): the heat network and its coolant
+  loops on the model map. Thermal masses, connection lines and pipes are colored by temperature
+  (one scale for the whole run); Coolant Flow components are pipes (a pump shows a spinning
+  impeller) with dots moving along them at a speed that follows the flow rate; conduction,
+  convection and radiation paths carry orange arrows (width ∝ √|Q|), heat sources and electrical
+  components with a heat port glow with their dissipation; open convection / radiation pins show
+  the air / environment temperature. Below: the temperature profile around the coolant ring (shown
+  frame, start of the run and peak over the run) and the key quantities of the selected part
+  (flow rate, inlet / outlet temperature, enthalpy flow, heat flow, power, resistance). The tab
+  opens by default for models with a coolant ring.
 
-`OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|spectra|…>` opens a tab at start
+Every graph of the Flow, Circuit, Motor, Mechanics and Thermal views shows the values of its curves
+at the pointer (vertical cursor, markers and a value box); hovering the schematics lists the
+values of a part or connection, and hovering the x–t diagram of the Flow view gives the quantity at
+that position and time.
+
+`OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|thermal|spectra|…>` opens a tab at start
 for scripted screenshots (together with `OMP_OPEN`, `OMP_VIEW=results`, `OMP_FRAME`,
 `OMP_SCREENSHOT`). A pure circuit transient without 3D parts opens on Circuit, a drive with a
 machine on Motor.

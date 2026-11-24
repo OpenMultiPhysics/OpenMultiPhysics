@@ -86,9 +86,10 @@ enum Src {
     Fun(FnSpec),
 }
 
-/// Builds the thermal view of a finished transient case. None for models without a heat network.
+/// Builds the thermal view of a finished case (every frame; static: initial and steady state; modal /
+/// frequency: the base state). None for models without a heat network.
 pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
-    if res.time.len() < 2 || !project.components.iter().any(|c| is_thermal(&c.kind)) {
+    if res.time.is_empty() || !project.components.iter().any(|c| is_thermal(&c.kind)) {
         return None;
     }
     let nets = HeatNets::new(project);

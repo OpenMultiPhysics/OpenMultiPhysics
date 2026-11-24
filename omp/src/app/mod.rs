@@ -10,6 +10,7 @@ mod fields;
 mod flow;
 mod harmonic;
 mod icons;
+mod vehicle_view;
 mod mech_view;
 mod motor_view;
 mod thermal_view;

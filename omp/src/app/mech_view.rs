@@ -2,14 +2,19 @@
 //! Shafts turn with their angle, springs stretch and compress with their deflection (zigzag
 //! length) next to a dashpot, gears spin with the shafts they connect, clutches close with their
 //! engagement, sources and loads carry torque / force arrows. The connections carry the POWER
-//! flow: line width ∝ √|P|, dots moving in the direction of the energy transfer. Below: the most
-//! interesting quantities of the selected component over time (reaction forces of joints, speed /
-//! acceleration of rigid bodies and shafts, forces of springs, torque of sources, ...) with the
-//! shown frame marked; hovering a graph marks the values of its curves at the pointer.
+//! flow: line width ∝ √|P|, dots moving in the direction of the energy transfer. The tree lists every
+//! part as a collapsible node with its quantities (recorded channels such as reaction forces of joints,
+//! speed / acceleration of bodies and shafts, forces of springs, torque of sources, and the absorbed
+//! power) nested under it; the checked ones are shown below by study kind:
+//! - transient: traces, one plot per unit, with the shown frame marked;
+//! - static equilibrium: the schematic at the initial or equilibrium state and a value table with bars;
+//! - modal: the schematic of the base (undeformed / pre-loaded) state, its values and the mode table;
+//! - frequency response: the frame slider sweeps the frequency; parts with checked quantities get a ring
+//!   colored by their response amplitude, and the panel shows Bode and Nyquist plots (amplitude and phase
+//!   of the channels, optionally as a transfer function against a reference quantity).
 
-use super::viewkit::{self, along, arrow, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, Hover};
+use super::viewkit::{self, along, arrow, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, FreqCurve, QSel, Qty, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::{Legend, Line, Plot, PlotPoints, VLine};
 use omp::mechviz::{MechGeo, MechViz};
 use omp::model::fmt_num;
 use omp::run::CaseResult;
@@ -29,7 +34,17 @@ struct Cache {
     f_max: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FTab {
+    Bode,
+    Nyquist,
+}
+
 pub struct MechView {
+    qs: QSel,
+    ftab: FTab,
+    /// reference quantity of the frequency-domain transfer functions: (part, channel)
+    ref_sel: Option<(usize, String)>,
     pub flows: bool,
     pub dots: bool,
     pub labels: bool,
@@ -42,16 +57,33 @@ pub struct MechView {
 
 impl Default for MechView {
     fn default() -> Self {
-        MechView { flows: true, dots: true, labels: true, values: true, panel: true, sel: None, cam: Cam::default(), cache: None }
+        MechView { qs: QSel::default(), ftab: FTab::Bode, ref_sel: None, flows: true, dots: true, labels: true, values: true, panel: true, sel: None, cam: Cam::default(), cache: None }
     }
 }
 
 pub fn has_data(r: &CaseResult) -> bool {
-    r.mech.as_ref().is_some_and(|m| !m.layout.comps.is_empty() && m.energy.len() > 1)
+    r.mech.as_ref().is_some_and(|m| !m.layout.comps.is_empty() && !m.energy.is_empty())
 }
 
+/// Frame times of the schematic states; of a frequency response the swept frequencies.
 pub fn times(r: &CaseResult) -> Vec<f64> {
-    r.time.clone()
+    match (r.kind, &r.mech) {
+        (omp::model::StudyKind::Frequency, Some(mv)) => freqs(r, mv).unwrap_or_else(|| r.time.clone()),
+        _ => r.time.clone(),
+    }
+}
+
+/// Frequencies of the spectra of the mechanical parts (None: no frequency response of them).
+fn freqs(r: &CaseResult, mv: &MechViz) -> Option<Vec<f64>> {
+    r.spectra.iter().find(|s| mv.layout.comps.iter().any(|g| g.name == s.comp) && s.name.ends_with(" amplitude")).map(|s| s.freq.clone())
+}
+
+/// Complex response (frequencies, `[re, im]`) of channel `key` of part `g`: from its amplitude and phase spectra.
+fn freq_series(r: &CaseResult, g: &MechGeo, key: &str) -> Option<(Vec<f64>, Vec<[f64; 2]>)> {
+    let find = |n: String| r.spectra.iter().find(|s| s.comp == g.name && s.name == n);
+    let (a, p) = (find(format!("{key} amplitude"))?, find(format!("{key} phase"))?);
+    let z = a.data.iter().zip(&p.data).map(|(a, p)| [a * p.to_radians().cos(), a * p.to_radians().sin()]).collect();
+    Some((a.freq.clone(), z))
 }
 
 fn ch(r: &CaseResult, g: &MechGeo, name: &str, k: usize) -> Option<f32> {
@@ -68,6 +100,8 @@ impl MechView {
     pub fn refit(&mut self) {
         self.cam.fitted = false;
         self.sel = None;
+        self.qs.reset();
+        self.ref_sel = None;
     }
 
     pub fn refit_view(&mut self) {
@@ -109,24 +143,27 @@ impl MechView {
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let Some(m) = &r.mech else { return };
         ui.label(RichText::new("Display").strong());
-        ui.checkbox(&mut self.flows, "power flow on the connections").on_hover_text("line width ∝ √|P| of the power carried, arrow in the direction of the energy transfer");
-        ui.checkbox(&mut self.dots, "energy dots").on_hover_text("dots moving with the power flow (speed ∝ √|P|)");
+        ui.checkbox(&mut self.flows, "power flow on the connections").on_hover_text("Line width ∝ √|P| of the power carried, arrow in the direction of the energy transfer");
+        ui.checkbox(&mut self.dots, "energy dots").on_hover_text("Dots moving with the power flow (speed ∝ √|P|)");
         ui.checkbox(&mut self.labels, "labels");
-        ui.checkbox(&mut self.values, "values").on_hover_text("angle / deflection / speed next to the parts");
-        ui.checkbox(&mut self.panel, "component quantities").on_hover_text("graphs of the most interesting quantities of the selected part: reaction forces of joints, speed and acceleration of bodies, ...");
+        ui.checkbox(&mut self.values, "values").on_hover_text("Angle / deflection / speed next to the parts");
+        ui.checkbox(&mut self.panel, "plots of the checked quantities");
         ui.separator();
         ui.label(RichText::new("Components").strong());
-        egui::ScrollArea::vertical().id_salt("mech_comps").max_height(300.0).show(ui, |ui| {
-            for (i, g) in m.layout.comps.iter().enumerate() {
-                if ui.selectable_label(self.sel == Some(i), format!("{} — {}", g.name, g.kind)).clicked() {
-                    self.sel = Some(i);
-                }
+        let freq = r.kind == omp::model::StudyKind::Frequency && freqs(r, m).is_some();
+        if let Some(ci) = self.sel.filter(|c| *c < m.layout.comps.len()) {
+            self.qs.ensure_defaults(ci, &qtys(r, m, ci, freq));
+        }
+        self.qs.track(self.sel);
+        for (i, g) in m.layout.comps.iter().enumerate().filter(|(_, g)| g.role != "ground") {
+            if self.qs.node(ui, i, &format!("{} — {}", g.name, g.kind), self.sel == Some(i), &|| qtys(r, m, i, freq)) {
+                self.sel = Some(i);
             }
-        });
+        }
         ui.separator();
         ui.label(
             RichText::new(
-                "Each part absorbs power (inertias J·ω·ω̇, springs −F·v̇, dampers and clutches their dissipation) or delivers it (sources); the rest goes to the rigid bodies. The power is routed along a spanning tree of the connections. Click a part to graph its key quantities, hover for values.",
+                "Each part absorbs power (inertias J·ω·ω̇, springs −F·v̇, dampers and clutches their dissipation) or delivers it (sources); the rest goes to the rigid bodies. The power is routed along a spanning tree of the connections. Click a part (or open its node) and tick quantities to plot them, hover for values.",
             )
             .small()
             .weak(),
@@ -140,10 +177,16 @@ impl MechView {
             return;
         }
         self.ensure_cache(case, r, mv);
-        let k = k.min(mv.energy.len() - 1);
+        // frequency response: `k` indexes the swept frequencies and the schematic shows the base state
+        let fr = if r.kind == omp::model::StudyKind::Frequency { freqs(r, mv) } else { None };
+        let kf = fr.as_ref().map(|f| k.min(f.len() - 1));
+        let k = if kf.is_some() { 0 } else { k.min(mv.energy.len() - 1) };
+        if let Some(ci) = self.sel.filter(|c| *c < mv.layout.comps.len()) {
+            self.qs.ensure_defaults(ci, &qtys(r, mv, ci, kf.is_some()));
+        }
         let lay = &mv.layout;
         let cache = self.cache.as_ref().unwrap();
-        let panel_h = if self.panel { (ui.available_height() * 0.34).clamp(160.0, 280.0) } else { 0.0 };
+        let panel_h = if self.panel { (ui.available_height() * if self.ftab_active(r) { 0.5 } else { 0.36 }).clamp(170.0, 440.0) } else { 0.0 };
         let avail = ui.available_size() - Vec2::new(0.0, panel_h + if panel_h > 0.0 { 6.0 } else { 0.0 });
         let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
         let rect = resp.rect;
@@ -206,6 +249,11 @@ impl MechView {
             if self.sel == Some(ci) {
                 painter.rect_stroke(box_.expand(2.0), CornerRadius::same(6), Stroke::new(1.5, Color32::from_rgb(255, 210, 60)), StrokeKind::Outside);
             }
+            // frequency response: ring colored by the amplitude of the checked quantities at this frequency
+            if let Some(f) = kf
+                && let Some(a) = self.response_level(r, g, ci, f) {
+                    painter.rect_stroke(box_.expand(5.0), CornerRadius::same(8), Stroke::new(2.0 + 4.0 * a, mix(Color32::from_rgb(70, 130, 240), Color32::from_rgb(240, 70, 50), a)), StrokeKind::Outside);
+                }
             if let Some(p) = pointer
                 && box_.contains(p) {
                     let d = (p - c).length();
@@ -244,6 +292,13 @@ impl MechView {
                     s += &format!("\n{n}: {} {}", fmt_num(*v), r.channels[*i].unit);
                 }
             }
+            if let Some(f) = kf {
+                for (n, _) in g.ch.iter().take(14) {
+                    if let Some((_, z)) = freq_series(r, g, n) {
+                        s += &format!("\n{n}: {}", viewkit::phasor_text([z[f][0] as f32, z[f][1] as f32], &unit_of(r, g, n)));
+                    }
+                }
+            }
             tips.push((0.0, s));
             if resp.clicked() {
                 self.sel = Some(ci);
@@ -251,7 +306,13 @@ impl MechView {
         } else if resp.clicked() && tips.is_empty() {
             self.sel = None;
         }
-        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, format!("{} · t = {} s", r.case_name, fmt_num(r.time[k])), FontId::proportional(13.0), tc);
+        let title = match (r.kind, kf) {
+            (_, Some(f)) => format!("{} · f = {} Hz (base state shown; ring = response amplitude)", r.case_name, fmt_num(fr.as_ref().map(|x| x[f]).unwrap_or(0.0))),
+            (omp::model::StudyKind::Static, _) => format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "static equilibrium" }),
+            (omp::model::StudyKind::Modal, _) => format!("{} · base state (modal study, mode shapes in the Modes tab)", r.case_name),
+            _ => format!("{} · t = {} s", r.case_name, fmt_num(r.time[k])),
+        };
+        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
         // legend of the power marks
         let ly = rect.bottom() - 40.0;
         painter.circle_filled(Pos2::new(rect.left() + 18.0, ly), 5.0, Color32::from_rgb(240, 110, 80));
@@ -266,58 +327,141 @@ impl MechView {
         // ------------------------------------------------------------ quantities of the selected part
         if panel_h > 0.0 {
             ui.add_space(6.0);
-            self.quantity_panel(ui, r, mv, k, panel_h);
+            self.bottom_panel(ui, r, mv, k, kf, fr.as_deref(), panel_h);
         }
     }
 
-    /// Graphs of the key quantities of the selected component, side by side.
-    fn quantity_panel(&self, ui: &mut egui::Ui, r: &CaseResult, mv: &MechViz, k: usize, h: f32) {
-        let t = &r.time;
-        let Some(ci) = self.sel.filter(|c| *c < mv.layout.comps.len()) else {
-            ui.label(RichText::new("Select a part (click it on the schematic or in the tree) to graph its key quantities.").weak());
-            return;
-        };
-        let g = &mv.layout.comps[ci];
-        let groups = key_groups(r, mv, ci, k);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&g.name).strong());
-            ui.label(RichText::new(format!("({})", g.kind)).weak());
-            if groups.is_empty() {
-                ui.label(RichText::new("no recorded quantities").weak());
+    fn ftab_active(&self, r: &CaseResult) -> bool {
+        r.kind == omp::model::StudyKind::Frequency && r.mech.as_ref().is_some_and(|m| freqs(r, m).is_some())
+    }
+
+    /// Largest amplitude of the checked quantities of part `ci` at frequency index `f`, relative to the
+    /// maximum of each over the sweep (None: nothing checked).
+    fn response_level(&self, r: &CaseResult, g: &MechGeo, ci: usize, f: usize) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for (c, key) in self.qs.items().iter().filter(|(c, _)| *c == ci) {
+            let _ = c;
+            let Some((_, z)) = freq_series(r, g, key) else { continue };
+            let amp: Vec<f64> = z.iter().map(|z| z[0].hypot(z[1])).collect();
+            let m = amp.iter().cloned().fold(0.0, f64::max);
+            if m > 0.0 {
+                best = Some(best.unwrap_or(0.0).max((amp.get(f).copied().unwrap_or(0.0) / m) as f32));
             }
-        });
-        if groups.is_empty() {
+        }
+        best
+    }
+
+    /// The checked quantities below the schematic: traces (transient), value table and bars (static /
+    /// modal base state) or Bode / Nyquist plots (frequency response; `kf` the shown frequency index).
+    #[allow(clippy::too_many_arguments)]
+    fn bottom_panel(&mut self, ui: &mut egui::Ui, r: &CaseResult, mv: &MechViz, k: usize, kf: Option<usize>, fr: Option<&[f64]>, h: f32) {
+        let nc = mv.layout.comps.len();
+        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
+        let info = |ci: usize, key: &str| -> (String, Qty) {
+            let q = qtys(r, mv, ci, kf.is_some()).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
+            (format!("{}: {}", mv.layout.comps[ci].name, q.name), q)
+        };
+        if let Some(f) = fr {
+            let now = f.get(kf.unwrap_or(0)).copied();
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.ftab, FTab::Bode, "Bode");
+                ui.selectable_value(&mut self.ftab, FTab::Nyquist, "Nyquist");
+                ui.separator();
+                ui.label("reference");
+                let cur = match &self.ref_sel {
+                    Some((c, k)) if items.iter().any(|(ic, ik)| ic == c && ik == k) => info(*c, k).0,
+                    _ => "none (absolute)".to_string(),
+                };
+                egui::ComboBox::from_id_salt("mech_ref").selected_text(cur).width(200.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(self.ref_sel.is_none(), "none (absolute)").clicked() {
+                        self.ref_sel = None;
+                    }
+                    for (c, key) in &items {
+                        if ui.selectable_label(self.ref_sel.as_ref() == Some(&(*c, key.clone())), info(*c, key).0).clicked() {
+                            self.ref_sel = Some((*c, key.clone()));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Transfer function: every other checked quantity divided by the reference (output / input)");
+            });
+            let refz = self.ref_sel.as_ref().filter(|(c, k)| items.iter().any(|(ic, ik)| ic == c && ik == k)).and_then(|(c, k)| freq_series(r, &mv.layout.comps[*c], k));
+            let mut curves = vec![];
+            for (n, (ci, key)) in items.iter().enumerate() {
+                if self.ref_sel.as_ref() == Some(&(*ci, key.clone())) && refz.is_some() {
+                    continue;
+                }
+                let Some((ff, z)) = freq_series(r, &mv.layout.comps[*ci], key) else { continue };
+                let mut l = info(*ci, key).0;
+                let z: Vec<[f64; 2]> = match &refz {
+                    Some((_, rz)) => {
+                        l += " / ref";
+                        z.iter().zip(rz).map(|(a, b)| {
+                            let d = b[0] * b[0] + b[1] * b[1];
+                            [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d]
+                        }).collect()
+                    }
+                    None => z,
+                };
+                let (f2, z2): (Vec<f64>, Vec<[f64; 2]>) = ff.iter().zip(&z).filter(|(_, z)| z[0].is_finite() && z[1].is_finite()).map(|(f, z)| (*f, *z)).unzip();
+                curves.push(FreqCurve { label: l, f: f2, z: z2, color: viewkit::pal(n) });
+            }
+            let body = h - 34.0;
+            match self.ftab {
+                FTab::Bode => viewkit::bode(ui, "mech_bode", &curves, now, body),
+                FTab::Nyquist => {
+                    let units: Vec<String> = items.iter().map(|(c, k)| info(*c, k).1.unit).collect();
+                    let unit = if refz.is_none() && units.windows(2).all(|w| w[0] == w[1]) { units.first().cloned().unwrap_or_default() } else { String::new() };
+                    viewkit::nyquist(ui, "mech_nyq", &curves, &unit, now, ui.available_width().min(body * 1.6), body);
+                }
+            }
             return;
         }
-        let n = groups.len();
-        let gap = ui.spacing().item_spacing.x;
-        let wd = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).max(120.0);
-        let ph = (h - 52.0).max(70.0);
-        ui.horizontal_top(|ui| {
-            for (gi, grp) in groups.iter().enumerate() {
-                ui.vertical(|ui| {
-                    ui.set_width(wd);
-                    let head = grp.series.first().and_then(|s| s.now).map(|v| format!("{}: {} {}", grp.title, fmt_num(v), grp.unit)).unwrap_or_else(|| grp.title.clone());
-                    ui.label(RichText::new(head).small().strong());
-                    let legend = grp.series.len() > 1;
-                    let mut plot = Plot::new(format!("mech_q_{ci}_{gi}")).width(wd).height(ph).y_axis_label(grp.unit.clone()).show_crosshair(false).show_x(false).show_y(false).cursor_color(Color32::TRANSPARENT).link_axis(egui::Id::unique("mech_axis"), [true, false]);
-                    if legend {
-                        plot = plot.legend(Legend::default());
-                    }
-                    let resp = plot.show(ui, |pu| {
-                        let mut hv = Hover::begin(pu, Some(egui::Id::unique("mech_cursor")));
-                        for (si, s) in grp.series.iter().enumerate() {
-                            let col = PAL[si % PAL.len()];
-                            pu.line(Line::new(s.name.clone(), PlotPoints::from(s.pts.clone())).color(col).width(if si == 0 { 2.0 } else { 1.4 }));
-                            hv.track(pu, &s.name, col, &grp.unit, &s.pts);
-                        }
-                        pu.vline(VLine::new("", t[k]).color(Color32::from_rgba_unmultiplied(255, 210, 60, 120)));
-                        hv
+        match r.kind {
+            omp::model::StudyKind::Static | omp::model::StudyKind::Modal | omp::model::StudyKind::Frequency => {
+                let cols: &[&str] = if r.kind == omp::model::StudyKind::Static { &["initial", "equilibrium"] } else { &["base state"] };
+                let rows: Vec<StatRow> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (ci, key))| {
+                        let (l, q) = info(*ci, key);
+                        StatRow { label: l, unit: q.unit, vals: series(r, mv, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal(n) }
+                    })
+                    .collect();
+                if r.kind == omp::model::StudyKind::Modal && !r.modes.is_empty() {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui(Vec2::new(ui.available_width() * 0.7, h), |ui| viewkit::static_panel(ui, "mech_static", cols, &rows, h - 8.0));
+                        egui::ScrollArea::vertical().id_salt("mech_modes").max_height(h - 8.0).show(ui, |ui| {
+                            egui::Grid::new("mech_mode_grid").striped(true).show(ui, |ui| {
+                                for hd in ["mode", "f [Hz]", "ζ"] {
+                                    ui.label(RichText::new(hd).strong());
+                                }
+                                ui.end_row();
+                                for (i, m) in r.modes.iter().enumerate().take(30) {
+                                    ui.label(format!("{}", i + 1));
+                                    ui.label(viewkit::fmt_val(m.freq));
+                                    ui.label(viewkit::fmt_val(m.damping));
+                                    ui.end_row();
+                                }
+                            });
+                        });
                     });
-                    resp.inner.paint(ui, &resp.transform, "t", "s");
-                });
+                } else {
+                    viewkit::static_panel(ui, "mech_static", cols, &rows, h - 8.0);
+                }
             }
-        });
+            _ => {
+                let traces: Vec<Trace> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (ci, key))| {
+                        let (l, q) = info(*ci, key);
+                        Trace { label: l, unit: q.unit, pts: series(r, mv, *ci, key), color: viewkit::pal(n) }
+                    })
+                    .collect();
+                viewkit::trace_plots(ui, "mech_trace", &traces, ("time", "s"), r.time.get(k).copied(), h - 6.0);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -579,112 +723,50 @@ fn value_text(r: &CaseResult, g: &MechGeo, k: usize) -> String {
     }
 }
 
-const PAL: [Color32; 4] = [Color32::from_rgb(86, 156, 236), Color32::from_rgb(236, 128, 72), Color32::from_rgb(110, 200, 110), Color32::from_rgb(214, 100, 200)];
-
-struct Series {
-    name: String,
-    pts: Vec<[f64; 2]>,
-    /// value at the shown frame
-    now: Option<f64>,
+fn unit_of(r: &CaseResult, g: &MechGeo, name: &str) -> String {
+    g.ch.iter().find(|x| x.0 == name).and_then(|x| r.channels.get(x.1)).map(|c| c.unit.clone()).unwrap_or_default()
 }
 
-struct Group {
-    title: String,
-    unit: String,
-    series: Vec<Series>,
-}
-
-/// (title, channel names, only the first of the names that exist): the quantities worth a graph per glyph class.
-type Spec = (&'static str, &'static [&'static str], bool);
-
-fn specs(g: &MechGeo) -> Vec<Spec> {
+/// The channels worth a graph per glyph class, in the order they are listed (the others follow).
+fn preferred(g: &MechGeo) -> &'static [&'static str] {
     match g.role.as_str() {
-        "body" => vec![
-            ("Velocity", &["speed |v|", "velocity x", "velocity y", "velocity z"], false),
-            ("Acceleration", &["acceleration x", "acceleration y", "acceleration z"], false),
-            ("Angular velocity", &["angular speed |ω|", "angular velocity x", "angular velocity y", "angular velocity z"], false),
-            ("Contact force", &["contact force |F|", "contact force x", "contact force y", "contact force z"], false),
-            ("Position", &["position x", "position y", "position z"], false),
-        ],
-        "joint" => vec![
-            ("Reaction force", &["reaction |F|", "reaction Fx", "reaction Fy", "reaction Fz"], false),
-            ("Reaction moment", &["reaction |T|", "reaction Tx", "reaction Ty", "reaction Tz"], false),
-            ("Relative displacement", &["relative displacement x (joint frame)", "relative displacement y (joint frame)", "relative displacement z (joint frame)"], false),
-            ("Relative rotation", &["relative rotation x (joint frame)", "relative rotation y (joint frame)", "relative rotation z (joint frame)"], false),
-        ],
-        "shaft" => vec![("Speed", &["speed"], true), ("Acceleration", &["acceleration"], true), ("Angle", &["angle"], true)],
-        "spring" => vec![("Force", &["force"], true), ("Deflection", &["deflection"], true), ("Length rate", &["length rate"], true)],
-        "rspring" => vec![("Torque", &["torque"], true), ("Angle", &["angle", "twist angle"], true), ("Angular rate", &["angular rate", "twist rate"], true)],
-        "clutch" => vec![
-            ("Transmitted torque", &["transmitted torque"], true),
-            ("Slip speed", &["slip speed", "relative speed"], true),
-            ("Engagement", &["engagement"], true),
-            ("Dissipated power", &["dissipated power"], true),
-        ],
-        "source" | "load" => vec![
-            ("Torque / force", &["motor torque", "applied torque", "engine torque", "torque", "actuator force", "applied force", "force"], true),
-            ("Speed", &["speed", "engine speed", "relative speed"], true),
-            ("Power delivered", &["power"], true),
-            ("Position / angle", &["angle", "position", "relative angle"], true),
-        ],
-        "gear" => vec![
-            ("Torque", &["torque on input", "torque on output", "torque on carrier", "torque on ring", "torque on sun", "impeller torque", "turbine torque", "contact force"], false),
-            ("Speed ratio", &["speed ratio"], true),
-        ],
-        _ => vec![],
+        "body" => &["speed |v|", "velocity x", "velocity y", "velocity z", "acceleration x", "acceleration y", "acceleration z", "angular speed |ω|", "contact force |F|", "position x", "position y", "position z"],
+        "joint" => &["reaction |F|", "reaction |T|", "reaction Fx", "reaction Fy", "reaction Fz", "reaction Tx", "reaction Ty", "reaction Tz"],
+        "shaft" => &["speed", "speed (rpm)", "acceleration", "angle"],
+        "spring" => &["force", "deflection", "length rate"],
+        "rspring" => &["torque", "angle", "twist angle", "angular rate", "twist rate"],
+        "clutch" => &["transmitted torque", "slip speed", "relative speed", "engagement", "dissipated power"],
+        "source" | "load" => &["motor torque", "applied torque", "engine torque", "torque", "actuator force", "applied force", "force", "speed", "engine speed", "relative speed", "power", "angle", "position", "relative angle"],
+        "gear" => &["torque on input", "torque on output", "torque on carrier", "torque on ring", "torque on sun", "impeller torque", "turbine torque", "speed ratio", "contact force"],
+        _ => &[],
     }
 }
 
-/// The graphs of a component: the preferred quantities of its glyph class that were recorded and are not
-/// identically zero (a contact force graph of a body that never touches anything would only be noise), plus
-/// the absorbed power of the storage / dissipation parts; for unknown parts the recorded channels by unit.
-fn key_groups(r: &CaseResult, mv: &MechViz, ci: usize, k: usize) -> Vec<Group> {
+/// Quantities of part `ci`: its recorded channels (preferred ones first; in a frequency response only
+/// those with amplitude and phase spectra) and the absorbed power of the energy-storing / dissipating
+/// parts. The first two of the preferred list are the defaults (shafts: speed and absorbed power).
+fn qtys(r: &CaseResult, mv: &MechViz, ci: usize, freq: bool) -> Vec<Qty> {
     let g = &mv.layout.comps[ci];
-    let series = |name: &str| -> Option<Series> {
-        let i = g.ch.iter().find(|x| x.0 == name)?.1;
-        let d = r.data.get(i)?;
-        let pts: Vec<[f64; 2]> = r.time.iter().zip(d.iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| [*t, *y]).collect();
-        Some(Series { name: name.to_string(), pts, now: d.get(k).copied().filter(|v| v.is_finite()) })
-    };
-    let unit_of = |name: &str| g.ch.iter().find(|x| x.0 == name).and_then(|x| r.channels.get(x.1)).map(|c| c.unit.clone()).unwrap_or_default();
-    let nonzero = |s: &Series| s.pts.iter().any(|p| p[1].is_finite() && p[1].abs() > 1e-12);
-    let mut out: Vec<Group> = vec![];
-    for (title, names, first) in specs(g) {
-        let mut ser: Vec<Series> = vec![];
-        for n in names {
-            if let Some(s) = series(n) {
-                ser.push(s);
-                if first {
-                    break;
-                }
-            }
-        }
-        if ser.is_empty() || !ser.iter().any(nonzero) {
-            continue;
-        }
-        let unit = unit_of(&ser[0].name);
-        out.push(Group { title: title.to_string(), unit, series: ser });
+    let mut names: Vec<&str> = preferred(g).iter().copied().filter(|n| g.ch.iter().any(|c| c.0 == *n)).collect();
+    let rest: Vec<&str> = g.ch.iter().map(|c| c.0.as_str()).filter(|n| !names.contains(n)).collect();
+    names.extend(rest);
+    let mut out: Vec<Qty> = names.into_iter().filter(|n| !freq || freq_series(r, g, n).is_some()).map(|n| Qty::new(n, n, unit_of(r, g, n))).collect();
+    if !freq && matches!(g.role.as_str(), "shaft" | "spring" | "rspring" | "clutch" | "source" | "load" | "gear") {
+        let q = Qty::new("@power", "absorbed power", "W");
+        out.insert(if g.role == "shaft" { out.len().min(1) } else { out.len() }, q);
     }
-    if matches!(g.role.as_str(), "shaft" | "spring" | "rspring" | "clutch") && out.len() < 4 {
-        let pts: Vec<[f64; 2]> = (0..mv.power.len().min(r.time.len())).map(|i| [r.time[i], mv.power[i].get(ci).copied().unwrap_or(0.0) as f64]).collect();
-        out.push(Group { title: "Absorbed power".into(), unit: "W".into(), series: vec![Series { name: "absorbed power".into(), pts, now: mv.power.get(k).and_then(|p| p.get(ci)).map(|v| *v as f64) }] });
+    for q in out.iter_mut().take(2) {
+        q.primary = true;
     }
-    if out.is_empty() {
-        // unknown part: the recorded channels grouped by unit
-        let mut units: Vec<String> = vec![];
-        for (n, _) in &g.ch {
-            let u = unit_of(n);
-            if !units.contains(&u) {
-                units.push(u);
-            }
-        }
-        for u in units.into_iter().take(4) {
-            let ser: Vec<Series> = g.ch.iter().filter(|(n, _)| unit_of(n) == u).take(4).filter_map(|(n, _)| series(n)).collect();
-            if ser.iter().any(nonzero) {
-                out.push(Group { title: if u.is_empty() || u == "-" { "Value".into() } else { format!("Quantity [{u}]") }, unit: u, series: ser });
-            }
-        }
-    }
-    out.truncate(4);
     out
+}
+
+/// Samples `[t, value]` of quantity `key` of part `ci`.
+fn series(r: &CaseResult, mv: &MechViz, ci: usize, key: &str) -> Vec<[f64; 2]> {
+    if key == "@power" {
+        return (0..mv.power.len().min(r.time.len())).map(|i| [r.time[i], mv.power[i].get(ci).copied().unwrap_or(0.0) as f64]).collect();
+    }
+    let g = &mv.layout.comps[ci];
+    let Some(i) = g.ch.iter().find(|x| x.0 == key).map(|x| x.1) else { return vec![] };
+    r.time.iter().zip(r.data.get(i).map(|d| d.as_slice()).unwrap_or(&[])).map(|(t, y)| [*t, *y]).collect()
 }

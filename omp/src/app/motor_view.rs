@@ -4,11 +4,14 @@
 //! machine), the stator current and flux space vectors rotating in the stator frame, the
 //! dq / αβ vector diagram with the controller references, the torque–speed plane with the
 //! operating-point trajectory, the machine's torque limit (or steady-state characteristic) and
-//! the load torque, inverter duty ratios, phase current traces and the power balance.
+//! the load torque, inverter duty ratios and the power balance. The tree lists every machine as a
+//! collapsible node with its quantities (speed, torque, phase / dq currents, voltages, flux, duty
+//! ratios, DC link, powers, winding temperature, references) nested under it; the checked ones are
+//! plotted below, one plot per unit (static operating point: value table and bars instead).
 
-use super::viewkit::{self, arrow, max_abs, mix, rot, theme, Hover};
+use super::icons::{self, views, Icon};
+use super::viewkit::{self, arrow, max_abs, mix, rot, theme, QSel, Qty, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::{Legend, Plot, VLine};
 use omp::circuit::viz::{im_characteristic, MState, MotorGeo};
 use omp::model::fmt_num;
 use omp::run::CaseResult;
@@ -21,6 +24,7 @@ const VOLT: Color32 = Color32::from_rgb(120, 150, 255);
 
 pub struct MotorView {
     pub sel: usize,
+    qs: QSel,
     pub trail: bool,
     pub vectors: bool,
     pub labels: bool,
@@ -28,18 +32,23 @@ pub struct MotorView {
 
 impl Default for MotorView {
     fn default() -> Self {
-        MotorView { sel: 0, trail: true, vectors: true, labels: true }
+        MotorView { sel: 0, qs: QSel::default(), trail: true, vectors: true, labels: true }
     }
 }
 
 impl MotorView {
     pub fn refit(&mut self) {
         self.sel = 0;
+        self.qs.reset();
     }
 
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let Some(c) = &r.circ else { return };
-        ui.label(RichText::new("Machine").strong());
+        ui.label(RichText::new("Machines").strong());
+        if let Some(m) = c.machines.get(self.sel) {
+            let qs = qtys(c, self.sel, m);
+            self.qs.ensure_defaults(self.sel, &qs);
+        }
         for (i, m) in c.machines.iter().enumerate() {
             let kind = match m.kind.as_str() {
                 "pmsm" => "PMSM",
@@ -47,13 +56,13 @@ impl MotorView {
                 _ => "DC",
             };
             let drive = if m.ctrl.is_empty() { String::new() } else { format!(", {}", m.ctrl) };
-            if ui.selectable_label(self.sel == i, format!("{} — {kind}{drive}", m.comp)).clicked() {
+            if self.qs.node(ui, i, &format!("{} — {kind}{drive}", m.comp), self.sel == i, &|| qtys(c, i, m)) {
                 self.sel = i;
             }
         }
         ui.separator();
         ui.label(RichText::new("Display").strong());
-        ui.checkbox(&mut self.trail, "torque–speed trajectory").on_hover_text("operating point history of the whole run (the part up to the shown frame is highlighted)");
+        ui.checkbox(&mut self.trail, "torque–speed trajectory").on_hover_text("Operating point history of the whole run (the part up to the shown frame is highlighted)");
         ui.checkbox(&mut self.vectors, "space vectors");
         ui.checkbox(&mut self.labels, "labels");
         ui.separator();
@@ -136,58 +145,36 @@ impl MotorView {
         self.vector_diagram(&painter, dq, m, cur, &ranges, tc, wall, dark);
         self.torque_speed(&painter, ts, m, &st, k, cur, &ranges, tc, wall, dark);
 
-        // ------------------------------------------------------------ bottom: traces, duties, power
+        // ------------------------------------------------------------ bottom: checked quantities, duties, power
         ui.add_space(6.0);
         let t_now = times.get(k).copied().unwrap_or(0.0);
-        let n = st.len().min(times.len());
-        let line = |f: &dyn Fn(&MState) -> f32| -> Vec<[f64; 2]> { (0..n).map(|i| [times[i], f(st[i]) as f64]).collect() };
-        let wd = (ui.available_width() - 36.0) * 0.22;
-        let wl = ui.available_width() - 36.0 - 3.0 * wd;
-        let grp = Some(egui::Id::unique("motor_cursor"));
-        let (sol, dash) = (egui_plot::LineStyle::Solid, egui_plot::LineStyle::dashed_dense());
-        let grey = Color32::from_gray(150);
-        let now = Color32::from_rgba_unmultiplied(255, 210, 60, 120);
-        ui.horizontal(|ui| {
-            // phase currents
-            let resp = viewkit::quiet(Plot::new(format!("motor_i_{mi}")).width(wd).height(bottom_h - 8.0).legend(Legend::default()).y_axis_label("current [A]").link_axis(egui::Id::unique("motor_axis"), [true, false])).show(ui, |pu| {
-                let mut hv = Hover::begin(pu, grp);
-                if m.kind == "dcm" {
-                    hv.line(pu, "armature", AMBER, 1.8, sol, "A", line(&|s| s.idq[0]));
-                    if !m.ctrl.is_empty() {
-                        hv.line(pu, "reference", grey, 1.0, dash, "A", line(&|s| s.idq_ref[0]));
-                    }
+        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < circ.machines.len()).cloned().collect();
+        let wl = (ui.available_width() * 0.26).clamp(220.0, 340.0);
+        let wp = ui.available_width() - wl - 12.0;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(Vec2::new(wp, bottom_h - 8.0), |ui| {
+                if r.kind == omp::model::StudyKind::Static {
+                    let rows: Vec<StatRow> = items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(n, (ci, key))| {
+                            let q = qtys(circ, *ci, &circ.machines[*ci]).into_iter().find(|q| &q.key == key)?;
+                            Some(StatRow { label: format!("{}: {}", circ.machines[*ci].comp, q.name), unit: q.unit, vals: mseries(circ, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal(n) })
+                        })
+                        .collect();
+                    viewkit::static_panel(ui, "motor_static", &["initial", "equilibrium"], &rows, bottom_h - 12.0);
                 } else {
-                    for (j, nm) in ["a", "b", "c"].iter().enumerate() {
-                        hv.line(pu, format!("i_{nm}"), PHASE[j], 1.5, sol, "A", line(&|s| s.iabc[j]));
-                    }
+                    let traces: Vec<Trace> = items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(n, (ci, key))| {
+                            let q = qtys(circ, *ci, &circ.machines[*ci]).into_iter().find(|q| &q.key == key)?;
+                            Some(Trace { label: format!("{}: {}", circ.machines[*ci].comp, q.name), unit: q.unit, pts: mseries(circ, *ci, key), color: viewkit::pal(n) })
+                        })
+                        .collect();
+                    viewkit::trace_plots(ui, "motor_trace", &traces, ("time", "s"), Some(t_now), bottom_h - 12.0);
                 }
-                pu.vline(VLine::new("", t_now).color(now));
-                hv
             });
-            resp.inner.paint(ui, &resp.transform, "t", "s");
-            // speed and reference
-            let rpm = 30.0 / PI;
-            let resp = viewkit::quiet(Plot::new(format!("motor_w_{mi}")).width(wd).height(bottom_h - 8.0).legend(Legend::default()).y_axis_label("speed [rpm]").link_axis(egui::Id::unique("motor_axis"), [true, false])).show(ui, |pu| {
-                let mut hv = Hover::begin(pu, grp);
-                hv.line(pu, "speed", AMBER, 1.8, sol, "rpm", line(&|s| s.w * rpm));
-                if m.ctrl == "FOC" || m.ctrl == "DC drive" {
-                    hv.line(pu, "reference", grey, 1.0, dash, "rpm", line(&|s| s.w_ref * rpm));
-                }
-                pu.vline(VLine::new("", t_now).color(now));
-                hv
-            });
-            resp.inner.paint(ui, &resp.transform, "t", "s");
-            let resp = viewkit::quiet(Plot::new(format!("motor_t_{mi}")).width(wd).height(bottom_h - 8.0).legend(Legend::default()).y_axis_label("torque [N·m]").link_axis(egui::Id::unique("motor_axis"), [true, false])).show(ui, |pu| {
-                let mut hv = Hover::begin(pu, grp);
-                hv.line(pu, "electromagnetic", CYAN, 1.6, sol, "N·m", line(&|s| s.te));
-                hv.line(pu, "load", Color32::from_rgb(180, 120, 220), 1.4, sol, "N·m", line(&|s| s.tl));
-                if m.ctrl == "FOC" {
-                    hv.line(pu, "reference", grey, 1.0, dash, "N·m", line(&|s| s.t_ref));
-                }
-                pu.vline(VLine::new("", t_now).color(now));
-                hv
-            });
-            resp.inner.paint(ui, &resp.transform, "t", "s");
             // inverter duty and power balance
             let (resp, p) = ui.allocate_painter(Vec2::new(wl, bottom_h - 8.0), Sense::hover());
             p.rect_filled(resp.rect, CornerRadius::same(4), bg);
@@ -309,13 +296,15 @@ impl MotorView {
         }
         let tcol = tc;
         p.text(rect.left_top() + Vec2::new(4.0, 4.0), Align2::LEFT_TOP, "cross-section", FontId::proportional(11.0), tcol.gamma_multiply(0.8));
-        let mut leg = vec![(if m.kind == "dcm" { "●/× armature conductor current (commutated)" } else { "●/× conductor current (a red, b green, c blue)" }, Color32::from_gray(150))];
+        let mut leg: Vec<(Icon, &str, Color32)> = vec![(views::DOT_CROSS, if m.kind == "dcm" { "armature conductor current (commutated)" } else { "conductor current (a red, b green, c blue)" }, Color32::from_gray(150))];
         if self.vectors && m.kind != "dcm" {
-            leg.push(("→ stator current vector", AMBER));
-            leg.push(("→ flux linkage vector", CYAN));
+            leg.push((views::VECTOR, "stator current vector", AMBER));
+            leg.push((views::VECTOR, "flux linkage vector", CYAN));
         }
-        for (i, (t, col)) in leg.iter().enumerate() {
-            p.text(Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0 - 13.0 * (leg.len() - 1 - i) as f32), Align2::LEFT_BOTTOM, *t, FontId::proportional(10.0), *col);
+        for (i, (icon, t, col)) in leg.iter().enumerate() {
+            let y = rect.bottom() - 4.0 - 13.0 * (leg.len() - 1 - i) as f32;
+            icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 10.0, y - 6.0), Vec2::splat(13.0)), *icon, *col);
+            p.text(Pos2::new(rect.left() + 19.0, y), Align2::LEFT_BOTTOM, *t, FontId::proportional(10.0), *col);
         }
         p.text(Pos2::new(rect.right() - 2.0, rect.top() + 4.0), Align2::RIGHT_TOP, format!("{} rpm", fmt_num((s.w * 30.0 / PI).round() as f64)), FontId::proportional(12.0), tc);
     }
@@ -395,7 +384,8 @@ impl MotorView {
             row(format!("|ψ_R| {} Wb", fmt_num((nrm(s.psir) * 1000.0).round() / 1000.0)), Color32::from_rgb(150, 220, 130));
         }
         if pm && !m.ctrl.is_empty() {
-            p.text(rect.right_top() + Vec2::new(-6.0, 4.0), Align2::RIGHT_TOP, "◎ reference i*", f10, AMBER);
+            let r = p.text(rect.right_top() + Vec2::new(-6.0, 4.0), Align2::RIGHT_TOP, "reference i*", f10, AMBER);
+            icons::paint(p, Rect::from_center_size(Pos2::new(r.left() - 8.0, r.center().y), Vec2::splat(12.0)), views::TARGET, AMBER);
         }
         let _ = dark;
     }
@@ -524,7 +514,9 @@ impl MotorView {
         // legend
         let lg = [("operating point (torque)", AMBER), ("load torque", Color32::from_rgb(180, 120, 220))];
         for (i, (t, col)) in lg.iter().enumerate() {
-            p.text(plot.left_top() + Vec2::new(6.0, 4.0 + 13.0 * i as f32), Align2::LEFT_TOP, format!("● {t}"), f10.clone(), *col);
+            let y = plot.top() + 4.0 + 13.0 * i as f32;
+            p.circle_filled(Pos2::new(plot.left() + 10.0, y + 6.0), 3.0, *col);
+            p.text(Pos2::new(plot.left() + 18.0, y), Align2::LEFT_TOP, *t, f10.clone(), *col);
         }
         p.text(Pos2::new(plot.left() + 6.0, plot.bottom() - 4.0), Align2::LEFT_BOTTOM, format!("now: {} rpm, {} N·m (load {} N·m)", fmt_num((cur.w * rpm).round() as f64), fmt_num((cur.te as f64 * 100.0).round() / 100.0), fmt_num((cur.tl as f64 * 100.0).round() / 100.0)), f10, tc);
         let _ = rot;
@@ -566,6 +558,103 @@ impl MotorView {
             p.text(Pos2::new(px + 6.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, format!("winding {} °C", fmt_num((t as f64 * 10.0).round() / 10.0)), f10, tc);
         }
     }
+}
+
+/// Quantities of machine `mi`: speed and torque (the defaults), currents, voltages, flux, duty ratios,
+/// DC link, powers, temperature and the controller references.
+fn qtys(circ: &omp::circuit::viz::CircuitViz, mi: usize, m: &MotorGeo) -> Vec<Qty> {
+    let _ = mi;
+    let dc = m.kind == "dcm";
+    let ctrl = !m.ctrl.is_empty();
+    let mut q = vec![Qty::new("w", "speed", "rpm").primary(), Qty::new("te", "electromagnetic torque", "N·m").primary(), Qty::new("tl", "load torque", "N·m")];
+    if m.ctrl == "FOC" || m.ctrl == "DC drive" {
+        q.push(Qty::new("w_ref", "speed reference", "rpm"));
+    }
+    if m.ctrl == "FOC" {
+        q.push(Qty::new("t_ref", "torque reference", "N·m"));
+    }
+    if dc {
+        q.push(Qty::new("ia", "armature current", "A"));
+        q.push(Qty::new("v", "supply voltage", "V"));
+        q.push(Qty::new("emf", "back-EMF", "V"));
+        if ctrl {
+            q.push(Qty::new("ia_ref", "armature current reference", "A"));
+        }
+    } else {
+        for (k, n) in ["a", "b", "c"].iter().enumerate() {
+            q.push(Qty::new(format!("i{k}"), format!("phase current {n}"), "A"));
+        }
+        q.push(Qty::new("is", "stator current |i|", "A"));
+        if m.kind == "pmsm" {
+            q.push(Qty::new("id", "current id", "A"));
+            q.push(Qty::new("iq", "current iq", "A"));
+            q.push(Qty::new("vd", "voltage vd", "V"));
+            q.push(Qty::new("vq", "voltage vq", "V"));
+            if ctrl {
+                q.push(Qty::new("id_ref", "reference id*", "A"));
+                q.push(Qty::new("iq_ref", "reference iq*", "A"));
+            }
+        } else {
+            q.push(Qty::new("vs", "stator voltage |v|", "V"));
+        }
+        q.push(Qty::new("psi", "stator flux |ψ|", "Wb"));
+        if m.kind == "im" {
+            q.push(Qty::new("psir", "rotor flux |ψ_R|", "Wb"));
+            q.push(Qty::new("fs", "stator frequency", "Hz"));
+        }
+    }
+    for k in 0..m.n_legs.min(3) {
+        q.push(Qty::new(format!("d{k}"), format!("duty ratio leg {}", k + 1), "-"));
+    }
+    if m.n_legs > 0 {
+        q.push(Qty::new("vdc", "DC link voltage", "V"));
+    }
+    q.push(Qty::new("p_el", "electrical power", "W"));
+    q.push(Qty::new("p_mech", "mechanical power", "W"));
+    q.push(Qty::new("p_cu", "copper loss", "W"));
+    if circ.motor_frames.iter().any(|f| f.m.get(mi).is_some_and(|s| s.temp.is_some())) {
+        q.push(Qty::new("temp", "winding temperature", "°C"));
+    }
+    q
+}
+
+/// Samples `[t, value]` of a quantity of [`qtys`] over the frames.
+fn mseries(circ: &omp::circuit::viz::CircuitViz, mi: usize, key: &str) -> Vec<[f64; 2]> {
+    let rpm = 30.0 / std::f64::consts::PI;
+    let f = |s: &MState| -> Option<f64> {
+        let h = |a: [f32; 2]| a[0].hypot(a[1]) as f64;
+        Some(match key {
+            "w" => s.w as f64 * rpm,
+            "w_ref" => s.w_ref as f64 * rpm,
+            "te" => s.te as f64,
+            "tl" => s.tl as f64,
+            "t_ref" => s.t_ref as f64,
+            "ia" | "id" => s.idq[0] as f64,
+            "iq" => s.idq[1] as f64,
+            "ia_ref" | "id_ref" => s.idq_ref[0] as f64,
+            "iq_ref" => s.idq_ref[1] as f64,
+            "v" | "vd" => s.vdq[0] as f64,
+            "emf" | "vq" => s.vdq[1] as f64,
+            "i0" => s.iabc[0] as f64,
+            "i1" => s.iabc[1] as f64,
+            "i2" => s.iabc[2] as f64,
+            "is" => h(s.iab),
+            "vs" => h(s.vdq),
+            "psi" => h(s.psi),
+            "psir" => h(s.psir),
+            "fs" => s.f_s as f64,
+            "d0" => s.duty[0] as f64,
+            "d1" => s.duty[1] as f64,
+            "d2" => s.duty[2] as f64,
+            "vdc" => s.vdc as f64,
+            "p_el" => s.p_el as f64,
+            "p_mech" => s.p_mech as f64,
+            "p_cu" => s.p_cu as f64,
+            "temp" => s.temp? as f64,
+            _ => return None,
+        })
+    };
+    circ.motor_frames.iter().zip(&circ.frames).filter_map(|(fr, c)| fr.m.get(mi).and_then(f).map(|v| [c.t, v])).collect()
 }
 
 /// Run-wide extremes used for the scales of the diagrams.

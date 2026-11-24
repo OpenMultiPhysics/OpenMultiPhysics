@@ -5,12 +5,17 @@
 //! convection and radiation paths carry orange arrows for the heat flow (width ∝ √|Q|); heat sources
 //! and electrical components with a heat port show their dissipation as a glow. Below: the
 //! temperature profile around the coolant ring at the shown frame (with the peak over the run) and
-//! the key quantities of the selected component over time. Hovering a graph or a part lists the
-//! values at the pointer.
+//! the checked quantities. The tree lists every part as a collapsible node with its quantities
+//! (temperatures, heat flow, flow rate, power, node temperatures at its pins, ...) nested under it
+//! (opened for the selected part or one with quantities checked). Transient runs plot them as traces
+//! (one plot per unit); static (steady-state) runs show the schematic at the initial or steady state with a
+//! value table and bars, and the base state of modal / frequency studies the same. Hovering a graph or a
+//! part lists the values at the pointer.
 
-use super::viewkit::{self, along, arrow, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, Hover};
+use super::icons::{self, views};
+use super::viewkit::{self, along, arrow, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, QSel, Qty, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoints, Points, VLine};
+use egui_plot::{Line, LineStyle, PlotPoints, Points};
 use omp::model::fmt_num;
 use omp::run::CaseResult;
 use omp::thermviz::{ThermGeo, ThermViz};
@@ -33,6 +38,7 @@ struct Cache {
 }
 
 pub struct ThermView {
+    qs: QSel,
     pub flows: bool,
     pub heat: bool,
     pub labels: bool,
@@ -47,12 +53,12 @@ pub struct ThermView {
 
 impl Default for ThermView {
     fn default() -> Self {
-        ThermView { flows: true, heat: true, labels: true, values: true, panel: true, sel: None, cam: Cam::default(), cache: None, phase: vec![] }
+        ThermView { qs: QSel::default(), flows: true, heat: true, labels: true, values: true, panel: true, sel: None, cam: Cam::default(), cache: None, phase: vec![] }
     }
 }
 
 pub fn has_data(r: &CaseResult) -> bool {
-    r.therm.as_ref().is_some_and(|t| !t.layout.comps.is_empty() && t.temp.len() > 1)
+    r.therm.as_ref().is_some_and(|t| !t.layout.comps.is_empty() && !t.temp.is_empty())
 }
 
 pub fn times(r: &CaseResult) -> Vec<f64> {
@@ -113,6 +119,7 @@ impl ThermView {
         self.cam.fitted = false;
         self.sel = None;
         self.cache = None;
+        self.qs.reset();
     }
 
     pub fn refit_view(&mut self) {
@@ -175,11 +182,11 @@ impl ThermView {
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let Some(tv) = &r.therm else { return };
         ui.label(RichText::new("Display").strong());
-        ui.checkbox(&mut self.flows, "coolant flow animation").on_hover_text("dots moving along the pipes at a speed that follows the flow rate; pump impellers spin");
-        ui.checkbox(&mut self.heat, "heat flow arrows").on_hover_text("orange arrows on conduction, convection and radiation paths, width ∝ √|Q|");
+        ui.checkbox(&mut self.flows, "coolant flow animation").on_hover_text("Dots moving along the pipes at a speed that follows the flow rate; pump impellers spin");
+        ui.checkbox(&mut self.heat, "heat flow arrows").on_hover_text("Orange arrows on conduction, convection and radiation paths, width ∝ √|Q|");
         ui.checkbox(&mut self.labels, "labels");
-        ui.checkbox(&mut self.values, "values").on_hover_text("temperature, flow rate and heat flow next to the parts");
-        ui.checkbox(&mut self.panel, "graphs").on_hover_text("temperature profile around the coolant ring and the key quantities of the selected part");
+        ui.checkbox(&mut self.values, "values").on_hover_text("Temperature, flow rate and heat flow next to the parts");
+        ui.checkbox(&mut self.panel, "graphs").on_hover_text("Temperature profile around the coolant ring and the plots of the checked quantities");
         ui.separator();
         let l = &tv.layout;
         if !l.ring.is_empty() {
@@ -194,17 +201,19 @@ impl ThermView {
             ui.separator();
         }
         ui.label(RichText::new("Components").strong());
-        egui::ScrollArea::vertical().id_salt("therm_comps").max_height(300.0).show(ui, |ui| {
-            for (i, g) in l.comps.iter().enumerate() {
-                if ui.selectable_label(self.sel == Some(i), format!("{} — {}", g.name, g.kind)).clicked() {
-                    self.sel = Some(i);
-                }
+        if let Some(ci) = self.sel.filter(|c| *c < l.comps.len()) {
+            self.qs.ensure_defaults(ci, &qtys(r, tv, ci));
+        }
+        self.qs.track(self.sel);
+        for (i, g) in l.comps.iter().enumerate() {
+            if self.qs.node(ui, i, &format!("{} — {}", g.name, g.kind), self.sel == Some(i), &|| qtys(r, tv, i)) {
+                self.sel = Some(i);
             }
-        });
+        }
         ui.separator();
         ui.label(
             RichText::new(
-                "Colors show the temperature (one scale for the whole run). Dots move along the coolant pipes in the direction of the flow, faster for a higher flow rate; orange arrows show the heat flowing through conduction, convection and radiation paths. Click a part for its graphs, hover the schematic and the graphs for values, drag to pan, scroll to zoom.",
+                "Colors show the temperature (one scale for the whole run). Dots move along the coolant pipes in the direction of the flow, faster for a higher flow rate; orange arrows show the heat flowing through conduction, convection and radiation paths. Click a part (or open its node) and tick quantities to plot them, hover the schematic and the graphs for values, drag to pan, scroll to zoom.",
             )
             .small()
             .weak(),
@@ -219,6 +228,9 @@ impl ThermView {
         }
         self.ensure_cache(case, r, tv);
         let k = k.min(tv.temp.len() - 1);
+        if let Some(ci) = self.sel.filter(|c| *c < tv.layout.comps.len()) {
+            self.qs.ensure_defaults(ci, &qtys(r, tv, ci));
+        }
         let lay = &tv.layout;
 
         // dots move in real time, at a speed that follows the flow rate of the shown frame
@@ -348,7 +360,7 @@ impl ThermView {
         }
 
         // ------------------------------------------------------------ header, legends, summary
-        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, format!("{} · t = {} s", r.case_name, fmt_num(r.time[k])), FontId::proportional(13.0), tc);
+        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, state_title(r, k), FontId::proportional(13.0), tc);
         painter.text(rect.left_top() + Vec2::new(10.0, 26.0), Align2::LEFT_TOP, summary(r, tv, k), FontId::proportional(11.5), tc.gamma_multiply(0.85));
         let (lo, hi) = (cache.lo, cache.hi);
         legend(&painter, rect, "°C", lo, hi, tc, &move |v| cm((v - lo) / (hi - lo)));
@@ -371,12 +383,10 @@ impl ThermView {
     fn graph_panel(&self, ui: &mut egui::Ui, r: &CaseResult, tv: &ThermViz, k: usize, h: f32) {
         let lay = &tv.layout;
         let cache = self.cache.as_ref().unwrap();
-        let groups = self.sel.filter(|c| *c < lay.comps.len()).map(|c| key_groups(r, &lay.comps[c], k)).unwrap_or_default();
         let ring_nets = ring_nets(tv);
         let gap = ui.spacing().item_spacing.x;
-        let n_g = groups.len().max(1);
         let w_prof = if ring_nets.len() > 1 { (ui.available_width() * 0.34).clamp(220.0, 520.0) } else { 0.0 };
-        let wd = ((ui.available_width() - w_prof - gap * n_g as f32) / n_g as f32).max(130.0);
+        let wd = (ui.available_width() - w_prof - gap * 2.0).max(150.0);
         let ph = (h - 30.0).max(80.0);
         let t = &r.time;
         ui.horizontal_top(|ui| {
@@ -390,20 +400,14 @@ impl ThermView {
                     let names: Vec<String> = ring_nets.iter().map(|n| lay.nets.get(*n).cloned().unwrap_or_default()).collect();
                     // axis labels must not overlap: long names are cut (the tooltip has the full name)
                     let nm: Vec<String> = names.iter().map(|n| if n.chars().count() > 9 { format!("{}…", n.chars().take(8).collect::<String>()) } else { n.clone() }).collect();
-                    let now: Vec<[f64; 2]> = temps.iter().enumerate().map(|(i, v)| [i as f64, *v as f64]).collect();
-                    let peak: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, cache.peak.get(*n).copied().unwrap_or(0.0) as f64]).collect();
-                    let t0: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, net_c(tv, 0, Some(*n)).unwrap_or(0.0) as f64]).collect();
+                    // temperatures in the unit chosen on the axis chip (native: °C)
+                    let ys = viewkit::UnitSel::get(ui.ctx(), "°C");
+                    let now: Vec<[f64; 2]> = temps.iter().enumerate().map(|(i, v)| [i as f64, ys.v(*v as f64)]).collect();
+                    let peak: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, ys.v(cache.peak.get(*n).copied().unwrap_or(0.0) as f64)]).collect();
+                    let t0: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, ys.v(net_c(tv, 0, Some(*n)).unwrap_or(0.0) as f64)]).collect();
                     let n_pts = names.len() as f64;
                     let n_nodes = names.len();
-                    let resp = Plot::new("therm_profile")
-                        .width(w_prof)
-                        .height(ph)
-                        .legend(Legend::default())
-                        .y_axis_label("°C")
-                        .show_crosshair(false)
-                        .show_x(false)
-                        .show_y(false)
-                        .cursor_color(Color32::TRANSPARENT)
+                    let resp = viewkit::with_legend(ui, viewkit::plot(("therm_profile", &ys.shown)).width(w_prof).height(ph))
                         .x_axis_formatter(|_, _| String::new())
                         .x_grid_spacer(move |_| (0..n_nodes).map(|i| egui_plot::GridMark { value: i as f64, step_size: 1.0 }).collect())
                         .show(ui, |pu| {
@@ -424,38 +428,47 @@ impl ThermView {
                         let painter = ui.painter_at(frame);
                         let px = resp.transform.position_from_point_x(i as f64);
                         painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, Color32::from_white_alpha(80)));
-                        let s = format!("{}\nnow {} °C\npeak {} °C\nstart {} °C", names[i], fmt_num((now[i][1] * 10.0).round() / 10.0), fmt_num((peak[i][1] * 10.0).round() / 10.0), fmt_num((tv.temp[0].get(ring_nets[i]).map(|t| (t - K0) as f64).unwrap_or(0.0) * 10.0).round() / 10.0));
+                        let un = &ys.shown;
+                        let s = format!("{}\nnow {} {un}\npeak {} {un}\nstart {} {un}", names[i], fmt_num((now[i][1] * 10.0).round() / 10.0), fmt_num((peak[i][1] * 10.0).round() / 10.0), fmt_num((ys.v(tv.temp[0].get(ring_nets[i]).map(|t| (t - K0) as f64).unwrap_or(0.0)) * 10.0).round() / 10.0));
                         tip(&painter, frame, p, &s, ui.visuals().dark_mode);
                     }
+                    viewkit::axis_chips(ui, &resp.response, &resp.transform, None, Some(("", "°C")));
                 });
             }
-            let Some(ci) = self.sel.filter(|c| *c < lay.comps.len()) else {
-                ui.label(RichText::new("Select a part (click it on the schematic or in the tree) to graph its key quantities.").weak());
-                return;
+            let nc = lay.comps.len();
+            let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
+            let info = |ci: usize, key: &str| -> (String, Qty) {
+                let q = qtys(r, tv, ci, ).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
+                (format!("{}: {}", lay.comps[ci].name, q.name), q)
             };
-            if groups.is_empty() {
-                ui.label(RichText::new(format!("{}: no recorded quantities", lay.comps[ci].name)).weak());
-            }
-            for (gi, grp) in groups.iter().enumerate() {
-                ui.vertical(|ui| {
-                    ui.set_width(wd);
-                    let head = grp.series.first().and_then(|s| s.now).map(|v| format!("{} · {}: {} {}", lay.comps[ci].name, grp.title, fmt_num((v * 100.0).round() / 100.0), grp.unit)).unwrap_or_else(|| format!("{} · {}", lay.comps[ci].name, grp.title));
-                    ui.label(RichText::new(head).small().strong());
-                    let mut plot = viewkit::quiet(Plot::new(format!("therm_q_{ci}_{gi}")).width(wd).height(ph).y_axis_label(grp.unit.clone()).link_axis(egui::Id::unique("therm_axis"), [true, false]));
-                    if grp.series.len() > 1 {
-                        plot = plot.legend(Legend::default());
-                    }
-                    let resp = plot.show(ui, |pu| {
-                        let mut hv = Hover::begin(pu, Some(egui::Id::unique("therm_cursor")));
-                        for (si, s) in grp.series.iter().enumerate() {
-                            hv.line(pu, s.name.clone(), PAL[si % PAL.len()], if si == 0 { 2.0 } else { 1.5 }, LineStyle::Solid, &grp.unit, s.pts.clone());
-                        }
-                        pu.vline(VLine::new("", t[k]).color(Color32::from_rgba_unmultiplied(255, 210, 60, 120)).allow_hover(false));
-                        hv
-                    });
-                    resp.inner.paint(ui, &resp.transform, "t", "s");
-                });
-            }
+            ui.vertical(|ui| {
+                ui.set_width(wd);
+                if r.kind != omp::model::StudyKind::Transient || tv.temp.len() < 2 {
+                    let cols: &[&str] = match r.kind {
+                        omp::model::StudyKind::Static => &["initial", "steady state"],
+                        _ => &["base state"],
+                    };
+                    let rows: Vec<StatRow> = items
+                        .iter()
+                        .enumerate()
+                        .map(|(n, (ci, key))| {
+                            let (l, q) = info(*ci, key);
+                            StatRow { label: l, unit: q.unit, vals: series(r, tv, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal(n) }
+                        })
+                        .collect();
+                    viewkit::static_panel(ui, "therm_static", cols, &rows, h - 6.0);
+                } else {
+                    let traces: Vec<Trace> = items
+                        .iter()
+                        .enumerate()
+                        .map(|(n, (ci, key))| {
+                            let (l, q) = info(*ci, key);
+                            Trace { label: l, unit: q.unit, pts: series(r, tv, *ci, key), color: viewkit::pal(n) }
+                        })
+                        .collect();
+                    viewkit::trace_plots(ui, "therm_trace", &traces, ("time", "s"), t.get(k).copied(), h - 6.0);
+                }
+            });
         });
     }
 }
@@ -618,11 +631,11 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             let rr = Rect::from_center_size(c, Vec2::new(30.0, 18.0) * z.clamp(0.7, 2.0));
             p.rect(rr, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
             let sym = match g.role.as_str() {
-                "conduction" => "▭",
-                "convection" => "≋",
-                _ => "☀",
+                "conduction" => views::CONDUCTION,
+                "convection" => views::CONVECTION,
+                _ => views::RADIATION,
             };
-            p.text(c, Align2::CENTER_CENTER, sym, ctx.font.clone(), ctx.tc);
+            icons::paint(p, Rect::from_center_size(c, Vec2::splat(14.0 * z.clamp(0.7, 2.0))), sym, ctx.tc);
             let q = ch(r, g, "heat flow", k).unwrap_or(0.0);
             let qa = (q.abs() / cache.h_max).sqrt().min(1.0);
             if heat && qa > 0.02 {
@@ -670,66 +683,69 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
                 p.rect_filled(rr.expand((3.0 + 8.0 * a) * zs), CornerRadius::same(8), Color32::from_rgba_unmultiplied(255, 120, 40, (40.0 + 90.0 * a) as u8));
             }
             p.rect(rr, CornerRadius::same(4), col, stroke, StrokeKind::Inside);
-            p.text(c, Align2::CENTER_CENTER, if g.role == "device" { "Ω" } else { "♨" }, ctx.font.clone(), ink(col));
+            if g.role == "device" {
+                p.text(c, Align2::CENTER_CENTER, "Ω", ctx.font.clone(), ink(col));
+            } else {
+                icons::paint(p, Rect::from_center_size(c, Vec2::splat(rr.width().min(rr.height()) * 0.8)), views::HEAT_SOURCE, ink(col));
+            }
         }
     }
 }
 
-const PAL: [Color32; 4] = [Color32::from_rgb(86, 156, 236), Color32::from_rgb(236, 128, 72), Color32::from_rgb(110, 200, 110), Color32::from_rgb(214, 100, 200)];
-
-struct Series {
-    name: String,
-    pts: Vec<[f64; 2]>,
-    now: Option<f64>,
+/// Title of the shown state.
+fn state_title(r: &CaseResult, k: usize) -> String {
+    match r.kind {
+        omp::model::StudyKind::Static => format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "steady state" }),
+        omp::model::StudyKind::Transient => format!("{} · t = {} s", r.case_name, fmt_num(r.time.get(k).copied().unwrap_or(0.0))),
+        _ => format!("{} · base state", r.case_name),
+    }
 }
 
-struct Group {
-    title: String,
-    unit: String,
-    series: Vec<Series>,
-}
-
-/// (title, unit, [(channel, series name, offset added to the samples)]): the quantities worth a graph per glyph class.
-type Spec = (&'static str, &'static str, Vec<(&'static str, &'static str, f64)>);
-
-fn specs(g: &ThermGeo) -> Vec<Spec> {
-    let kc = -273.15;
+/// Channels worth a graph per glyph class, in the order they are listed (the others follow).
+fn preferred(g: &ThermGeo) -> &'static [&'static str] {
     match g.role.as_str() {
-        "mass" => vec![("Temperature", "°C", vec![("temperature (°C)", "temperature", 0.0)])],
-        "pump" | "pipe" => vec![
-            ("Flow rate", "L/min", vec![("flow rate", "flow rate", 0.0)]),
-            ("Temperature", "°C", vec![("temperature in", "inlet", kc), ("temperature out", "outlet", kc)]),
-            ("Enthalpy flow (rel. 0 °C)", "W", vec![("enthalpy flow (rel. 0 °C)", "enthalpy flow", 0.0)]),
-        ],
-        "conduction" => vec![("Heat flow", "W", vec![("heat flow", "heat flow", 0.0)]), ("Temperature", "°C", vec![("temperature a", "side a", kc), ("temperature b", "side b", kc)])],
-        "convection" => vec![("Heat flow", "W", vec![("heat flow", "heat flow", 0.0)]), ("Temperature", "°C", vec![("surface temperature", "surface", kc), ("fluid temperature", "fluid", kc)])],
-        "radiation" => vec![("Heat flow", "W", vec![("heat flow", "heat flow", 0.0)]), ("Temperature", "°C", vec![("surface temperature", "surface", kc), ("environment temperature", "environment", kc)])],
-        "source" => vec![("Heat flow", "W", vec![("heat flow", "heat flow", 0.0)]), ("Temperature", "°C", vec![("temperature", "temperature", kc)])],
-        "fixed" => vec![("Heat absorbed", "W", vec![("heat flow out", "heat absorbed", 0.0)])],
-        _ => vec![
-            ("Dissipated power", "W", vec![("power", "power", 0.0)]),
-            ("Temperature", "°C", vec![("temperature", "temperature", 0.0)]),
-            ("Current", "A", vec![("current", "current", 0.0)]),
-            ("Resistance", "Ω", vec![("resistance", "resistance", 0.0)]),
-        ],
+        "mass" => &["temperature (°C)", "temperature", "heat flow"],
+        "pump" | "pipe" => &["flow rate", "temperature in", "temperature out", "enthalpy flow (rel. 0 °C)"],
+        "conduction" => &["heat flow", "temperature a", "temperature b"],
+        "convection" | "radiation" => &["heat flow", "surface temperature", "fluid temperature", "environment temperature"],
+        "source" => &["heat flow", "temperature"],
+        "fixed" => &["heat flow out"],
+        _ => &["power", "temperature", "current", "resistance"],
     }
 }
 
-fn key_groups(r: &CaseResult, g: &ThermGeo, k: usize) -> Vec<Group> {
-    let mut out = vec![];
-    for (title, unit, chans) in specs(g) {
-        let mut series = vec![];
-        for (cn, label, off) in chans {
-            let Some(i) = g.ch.iter().find(|x| x.0 == cn).map(|x| x.1) else { continue };
-            let Some(d) = r.data.get(i) else { continue };
-            let pts: Vec<[f64; 2]> = r.time.iter().zip(d.iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| [*t, y + off]).collect();
-            series.push(Series { name: label.to_string(), pts, now: d.get(k).copied().filter(|v| v.is_finite()).map(|v| v + off) });
-        }
-        if series.is_empty() || !series.iter().any(|s| s.pts.iter().any(|p| p[1].abs() > 1e-12)) {
-            continue;
-        }
-        out.push(Group { title: title.to_string(), unit: unit.to_string(), series });
+/// Quantities of part `ci`: its recorded channels (temperatures in °C) and the temperature of the thermal
+/// node at each of its pins; the first two of the preferred list are the defaults.
+fn qtys(r: &CaseResult, tv: &ThermViz, ci: usize) -> Vec<Qty> {
+    let g = &tv.layout.comps[ci];
+    let unit = |n: &str| -> String {
+        let u = g.ch.iter().find(|x| x.0 == n).and_then(|x| r.channels.get(x.1)).map(|c| c.unit.clone()).unwrap_or_default();
+        if u == "K" || u.contains("°C") { "°C".to_string() } else { u }
+    };
+    let mut names: Vec<&str> = preferred(g).iter().copied().filter(|n| g.ch.iter().any(|c| c.0 == *n)).collect();
+    let rest: Vec<&str> = g.ch.iter().map(|c| c.0.as_str()).filter(|n| !names.contains(n)).collect();
+    names.extend(rest);
+    // a kelvin channel with a °C twin is listed once
+    let all: Vec<&str> = names.clone();
+    names.retain(|n| !(unit(n) == "°C" && r.channels.iter().any(|c| c.comp == g.name && c.name == format!("{n} (°C)"))) || all.is_empty());
+    let mut out: Vec<Qty> = names.into_iter().map(|n| Qty::new(n, n, unit(n))).collect();
+    for p in g.pins.iter().filter(|p| p.net.is_some()) {
+        out.push(Qty::new(format!("@net:{}", p.name), format!("node temperature at {}", p.name), "°C"));
     }
-    out.truncate(4);
+    for q in out.iter_mut().take(2) {
+        q.primary = true;
+    }
     out
+}
+
+/// Samples `[t, value]` of quantity `key` of part `ci` (temperatures in °C).
+fn series(r: &CaseResult, tv: &ThermViz, ci: usize, key: &str) -> Vec<[f64; 2]> {
+    let g = &tv.layout.comps[ci];
+    if let Some(pin) = key.strip_prefix("@net:") {
+        let net = g.pins.iter().find(|p| p.name == pin).and_then(|p| p.net);
+        return tv.temp.iter().zip(&r.time).filter_map(|(row, t)| net.and_then(|n| row.get(n)).map(|v| [*t, (*v - K0) as f64])).collect();
+    }
+    let Some(i) = g.ch.iter().find(|x| x.0 == key).map(|x| x.1) else { return vec![] };
+    let off = if r.channels[i].unit == "K" { -273.15 } else { 0.0 };
+    r.time.iter().zip(r.data.get(i).map(|d| d.as_slice()).unwrap_or(&[])).map(|(t, y)| [*t, *y + off]).collect()
 }

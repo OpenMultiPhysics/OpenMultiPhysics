@@ -2,8 +2,8 @@
 //! studies), grouped in one plot per (x quantity, unit), cases overlaid, with logarithmic axes per plot.
 
 use eframe::egui::{self, Color32, RichText};
-use super::viewkit::{self, Hover};
-use egui_plot::{Legend, LineStyle, Plot, Points};
+use super::viewkit::{self, Hover, UnitSel};
+use egui_plot::{LineStyle, Points};
 use omp::run::{CaseResult, Curve};
 use std::collections::{BTreeSet, HashMap};
 
@@ -65,7 +65,7 @@ impl CurveView {
         let hit = |a: &(&str, &str, &str)| f.is_empty() || a.0.to_lowercase().contains(&f) || a.1.to_lowercase().contains(&f);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Curves").strong());
-            if ui.small_button("all").on_hover_text("select every curve matching the filter").clicked() {
+            if ui.small_button("all").on_hover_text("Select every curve matching the filter").clicked() {
                 self.sel.extend(all.iter().filter(|a| hit(a)).map(|a| (a.0.to_string(), a.1.to_string())));
             }
             if ui.small_button("clear").clicked() {
@@ -127,19 +127,22 @@ impl CurveView {
             });
         }
         let ncases = case_on.iter().filter(|b| **b).count();
+        let ctx = ui.ctx().clone();
         let h = ((ui.available_height() - 40.0 * groups.len() as f32) / groups.len().max(1) as f32).max(170.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (xn, xu, unit) in &groups {
                 let gk = format!("{xn}|{unit}");
+                // units shown on the axes (click the axis chip to change; "-" = dimensionless)
+                let (xnat, ynat) = (if xu == "-" { "" } else { xu.as_str() }, if unit == "-" { "" } else { unit.as_str() });
+                let (xs, ys) = (UnitSel::get(&ctx, xnat), UnitSel::get(&ctx, ynat));
                 let (mut lx, mut ly) = self.log.get(&gk).copied().unwrap_or((false, false));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if unit == "-" { "dimensionless".to_string() } else { unit.clone() }).strong());
+                    ui.label(RichText::new(if unit == "-" { "dimensionless".to_string() } else { ys.shown.clone() }).strong());
                     ui.checkbox(&mut lx, "log x");
                     ui.checkbox(&mut ly, "log y");
                 });
                 self.log.insert(gk.clone(), (lx, ly));
-                let xl = if xu.is_empty() || xu == "-" { xn.clone() } else { format!("{xn} [{xu}]") };
-                let mut plot = viewkit::quiet(Plot::new(format!("curve_{gk}_{xu}")).height(h).legend(Legend::default()).x_axis_label(if lx { format!("{xl} (log scale)") } else { xl }).y_axis_label(if ly { format!("{unit} (log scale)") } else { unit.clone() }));
+                let mut plot = viewkit::with_legend(ui, viewkit::plot(("curve", &gk, xu, &xs.shown, &ys.shown, lx, ly)).height(h));
                 let spacer = |i: egui_plot::GridInput| if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] };
                 if lx {
                     plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).x_axis_formatter(|m, _| log_label(m.value));
@@ -163,7 +166,7 @@ impl CurveView {
                             let idx = seen.iter().position(|s| *s == k).unwrap_or(0);
                             let tx = |v: f64| if lx { v.log10() } else { v };
                             let ty = |v: f64| if ly { v.log10() } else { v };
-                            let pts: Vec<[f64; 2]> = c.x.iter().zip(&c.y).filter(|(x, y)| x.is_finite() && y.is_finite() && (!lx || **x > 0.0) && (!ly || **y > 0.0)).map(|(x, y)| [tx(*x), ty(*y)]).collect();
+                            let pts: Vec<[f64; 2]> = c.x.iter().zip(&c.y).filter(|(x, y)| x.is_finite() && y.is_finite() && (!lx || **x > 0.0) && (!ly || **y > 0.0)).map(|(x, y)| [tx(xs.v(*x)), ty(ys.v(*y))]).collect();
                             let label = if ncases > 1 { format!("{}: {} — {}", c.comp, c.name, r.case_name) } else { format!("{}: {}", c.comp, c.name) };
                             let col = if ncases > 1 { PAL[ci % PAL.len()] } else { PAL[idx % PAL.len()] };
                             if pts.len() == 1 {
@@ -178,7 +181,7 @@ impl CurveView {
                                 } else {
                                     LineStyle::Solid
                                 };
-                                hv.line(pu, label, col, 2.0, style, unit, pts);
+                                hv.line(pu, label, col, 2.0, style, &ys.shown, pts);
                             }
                             si += 1;
                         }
@@ -187,7 +190,9 @@ impl CurveView {
                     hv
                 });
                 let (ux, uy) = (lx, ly);
-                resp.inner.paint_with(ui, &resp.transform, xn, if xu == "-" { "" } else { xu }, &move |x| if ux { 10f64.powf(x) } else { x }, &move |y| if uy { 10f64.powf(y) } else { y });
+                resp.inner.paint_with(ui, &resp.transform, xn, &xs.shown, &move |x| if ux { 10f64.powf(x) } else { x }, &move |y| if uy { 10f64.powf(y) } else { y });
+                let (xname, yname) = (if lx { format!("{xn} (log scale)") } else { xn.clone() }, if ly { "log scale".to_string() } else { String::new() });
+                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((xname.as_str(), xnat)), Some((yname.as_str(), ynat)));
                 ui.add_space(10.0);
             }
         });

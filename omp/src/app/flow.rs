@@ -4,11 +4,18 @@
 //! species), with markers moving at the local gas velocity; volumes are vessels, annular ducts
 //! rings, engine cylinders a cutaway with piston, rod, crank and poppet valves; valves, orifices,
 //! nozzles (thrust plume), turbomachines (spinning rotor), injectors, sources and microphones
-//! have glyphs of their own. Below: the profile along the selected pipe and its x–t diagram.
+//! have glyphs of their own. The tree lists the pipes, vessels and flow elements as collapsible nodes with
+//! their quantities (pressure, temperature, velocity, density, Mach number of a pipe at its ends and
+//! middle; pressure, temperature, density of a vessel; mass flow, opening, thrust, pressure ratio of a flow
+//! element) nested under them (opened for the selected one or one with quantities checked). Below: the
+//! checked quantities (traces, one plot per unit; value table and bars for a single state such as the
+//! static or linearization state of a frequency study) or the profile along the selected pipe and its x–t
+//! diagram.
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::{Legend, LineStyle, Plot};
-use super::viewkit::{self, Hover};
+use egui_plot::LineStyle;
+use super::icons::{self, views};
+use super::viewkit::{self, Hover, QSel, Qty, StatRow, Trace};
 use omp::gas::viz::{FlowFrame, FlowLayout, PipeGeo, CELL_STRIDE};
 use omp::model::fmt_num;
 use omp::run::CaseResult;
@@ -77,7 +84,15 @@ struct Cache {
     mic_max: Vec<f32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FPanel {
+    Quantities,
+    Profile,
+}
+
 pub struct FlowView {
+    qs: QSel,
+    fpanel: FPanel,
     pub field: FField,
     pub cmap: Option<Colormap>,
     /// color range over the whole run (stable colors) instead of the shown frame
@@ -103,7 +118,7 @@ pub struct FlowView {
 
 impl Default for FlowView {
     fn default() -> Self {
-        FlowView { field: FField::Pressure, cmap: None, global_range: true, width: 1.0, markers: true, labels: true, values: true, wires: false, pipe: None, comp: None, panel: true, pan: Vec2::ZERO, zoom: 1.0, fitted: false, cache: None, xt: None }
+        FlowView { qs: QSel::default(), fpanel: FPanel::Quantities, field: FField::Pressure, cmap: None, global_range: true, width: 1.0, markers: true, labels: true, values: true, wires: false, pipe: None, comp: None, panel: true, pan: Vec2::ZERO, zoom: 1.0, fitted: false, cache: None, xt: None }
     }
 }
 
@@ -359,43 +374,43 @@ impl FlowView {
                 }
             });
         });
-        ui.checkbox(&mut self.global_range, "range over the whole run").on_hover_text("stable colors over the animation; off: the range of the shown frame");
-        ui.add(egui::Slider::new(&mut self.width, 0.2..=5.0).logarithmic(true).text("tube width ×")).on_hover_text("drawn diameter scale (diameters stay proportional to each other)");
-        ui.checkbox(&mut self.markers, "flow markers").on_hover_text("chevrons moving with the local gas velocity (direction and speed of the flow)");
+        ui.checkbox(&mut self.global_range, "range over the whole run").on_hover_text("Stable colors over the animation; off: the range of the shown frame");
+        ui.add(egui::Slider::new(&mut self.width, 0.2..=5.0).logarithmic(true).text("tube width ×")).on_hover_text("Drawn diameter scale (diameters stay proportional to each other)");
+        ui.checkbox(&mut self.markers, "flow markers").on_hover_text("Chevrons moving with the local gas velocity (direction and speed of the flow)");
         ui.checkbox(&mut self.labels, "labels");
         ui.checkbox(&mut self.wires, "control wires").on_hover_text("ECU wires to throttles, injectors and spark plugs, and its sensor taps (always shown; otherwise only while hovering the ECU)");
-        ui.checkbox(&mut self.values, "values").on_hover_text("state values next to volumes, cylinders and flow elements");
-        ui.checkbox(&mut self.panel, "result panel (profile, x–t, history)");
+        ui.checkbox(&mut self.values, "values").on_hover_text("State values next to volumes, cylinders and flow elements");
+        ui.checkbox(&mut self.panel, "result panel (checked quantities, profile, x–t)");
         ui.separator();
-        ui.label(RichText::new("Pipe (profile, x–t)").strong());
-        egui::ScrollArea::vertical().id_salt("flow_pipes").max_height(220.0).show(ui, |ui| {
-            for (i, p) in l.pipes.iter().enumerate() {
-                let txt = format!("{} — {} m, {} cells", p.comp, fmt_num(p.len), p.n);
-                if ui.selectable_label(self.pipe == Some(i), txt).clicked() {
-                    self.pipe = Some(i);
-                    self.comp = None;
-                    self.xt = None;
-                }
+        ui.label(RichText::new("Components").strong());
+        let (np, nv) = (l.pipes.len(), l.vols.len());
+        if let Some(ci) = self.sel_index(l) {
+            self.qs.ensure_defaults(ci, &qtys(l, ci));
+        }
+        self.qs.track(self.sel_index(l));
+        let sel = self.sel_index(l);
+        for (i, p) in l.pipes.iter().enumerate() {
+            let txt = format!("{} — {} m, {} cells", p.comp, fmt_num(p.len), p.n);
+            if self.qs.node(ui, i, &txt, sel == Some(i), &|| qtys(l, i)) {
+                self.pipe = Some(i);
+                self.comp = None;
+                self.xt = None;
             }
-        });
+        }
+        for (i, v) in l.vols.iter().enumerate().filter(|(_, v)| v.show && v.kind != "junction" && v.kind != "gas_ambient") {
+            if self.qs.node(ui, np + i, &format!("{} (volume)", v.comp), sel == Some(np + i), &|| qtys(l, np + i)) {
+                self.comp = Some((true, i));
+                self.pipe = None;
+            }
+        }
+        for (i, f) in l.flows.iter().enumerate().filter(|(_, f)| f.show) {
+            if self.qs.node(ui, np + nv + i, &format!("{} — {}", f.comp, f.kind.trim_start_matches("gas_")), sel == Some(np + nv + i), &|| qtys(l, np + nv + i)) {
+                self.comp = Some((false, i));
+                self.pipe = None;
+            }
+        }
         ui.separator();
-        ui.label(RichText::new("Component (time history)").strong());
-        egui::ScrollArea::vertical().id_salt("flow_comps").max_height(220.0).show(ui, |ui| {
-            for (i, v) in l.vols.iter().enumerate().filter(|(_, v)| v.show && v.kind != "junction" && v.kind != "gas_ambient") {
-                if ui.selectable_label(self.comp == Some((true, i)), format!("{} (volume)", v.comp)).clicked() {
-                    self.comp = Some((true, i));
-                    self.pipe = None;
-                }
-            }
-            for (i, f) in l.flows.iter().enumerate().filter(|(_, f)| f.show) {
-                if ui.selectable_label(self.comp == Some((false, i)), format!("{} — {}", f.comp, f.kind.trim_start_matches("gas_"))).clicked() {
-                    self.comp = Some((false, i));
-                    self.pipe = None;
-                }
-            }
-        });
-        ui.separator();
-        ui.label(RichText::new("Drag to pan, scroll / pinch to zoom, click a pipe, vessel or flow element to show its results; hover for values.").small().weak());
+        ui.label(RichText::new("Drag to pan, scroll / pinch to zoom, click a pipe, vessel or flow element (or open its node) and tick quantities to plot them; hover for values.").small().weak());
     }
 
     /// The network at frame `k` of `r` (case `case`).
@@ -410,6 +425,9 @@ impl FlowView {
         }
         self.ensure_cache(case, r);
         let k = k.min(r.flow_frames.len() - 1);
+        if let Some(ci) = self.sel_index(l) {
+            self.qs.ensure_defaults(ci, &qtys(l, ci));
+        }
         let fr = &r.flow_frames[k];
         let (lo, hi) = self.range(l, &r.flow_frames, k);
         let cmap = self.cmap();
@@ -418,7 +436,7 @@ impl FlowView {
             let c = cmap.eval(t as f64);
             Color32::from_rgb(c[0], c[1], c[2])
         };
-        let panel_h = if self.panel && (self.pipe.is_some() || self.comp.is_some()) { (ui.available_height() * 0.34).clamp(160.0, 300.0) } else { 0.0 };
+        let panel_h = if self.panel && (self.pipe.is_some() || self.comp.is_some() || !self.qs.is_empty()) { (ui.available_height() * 0.34).clamp(160.0, 300.0) } else { 0.0 };
         let avail = ui.available_size() - Vec2::new(0.0, panel_h + if panel_h > 0.0 { 6.0 } else { 0.0 });
         let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
         let rect = resp.rect;
@@ -673,7 +691,7 @@ impl FlowView {
                     for i in 0..3 {
                         painter.circle_stroke(c, r * (0.55 + 0.25 * i as f32), Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 180, 230, 140 - 40 * i)));
                     }
-                    painter.text(c, Align2::CENTER_CENTER, "≈", FontId::proportional(14.0 * zoom.sqrt()), Color32::from_rgb(120, 180, 230));
+                    icons::paint(&painter, Rect::from_center_size(c, Vec2::splat(18.0 * zoom.sqrt())), views::WAVE, Color32::from_rgb(120, 180, 230));
                     (Rect::from_center_size(c, Vec2::splat(2.0 * r)), r)
                 }
                 _ => {
@@ -1081,90 +1099,98 @@ impl FlowView {
             self.fitted = false;
         }
 
-        // ------------------------------------------------------------ time history of a volume / flow element
-        if panel_h > 0.0
-            && let Some((is_vol, ci)) = self.comp.filter(|(v, i)| *i < if *v { l.vols.len() } else { l.flows.len() }) {
-                ui.add_space(6.0);
-                self.comp_history(ui, l, is_vol, ci, &r.flow_frames, k, panel_h);
-            }
-
-        // ------------------------------------------------------------ profile and x–t diagram
-        if panel_h > 0.0
-            && let Some(pi) = self.pipe.filter(|p| *p < l.pipes.len()) {
-                ui.add_space(6.0);
-                let p = &l.pipes[pi];
-                ui.horizontal(|ui| {
-                    let wv = (ui.available_width() - 8.0) * 0.5;
-                    ui.allocate_ui(Vec2::new(wv, panel_h), |ui| self.profile(ui, l, p, pi, &r.flow_frames, k, panel_h));
-                    ui.allocate_ui(Vec2::new(wv, panel_h), |ui| self.xt_diagram(ui, case, l, p, pi, &r.flow_frames, k, panel_h, (lo, hi)));
-                });
-            }
+        // ------------------------------------------------------------ checked quantities, profile and x–t diagram
+        if panel_h > 0.0 {
+            ui.add_space(6.0);
+            self.bottom_panel(ui, case, r, k, panel_h, (lo, hi));
+        }
     }
 
-    /// Time histories of the selected volume or flow element: one plot per quantity.
-    #[allow(clippy::too_many_arguments)]
-    fn comp_history(&mut self, ui: &mut egui::Ui, l: &FlowLayout, is_vol: bool, ci: usize, frames: &[FlowFrame], k: usize, h: f32) {
-        let (name, series): (String, Vec<(String, Vec<f32>)>) = if is_vol {
-            let st = |j: usize| frames.iter().map(|f| f.vols.get(ci).map(|v| v[j]).unwrap_or(f32::NAN)).collect::<Vec<_>>();
-            let mut s = vec![("pressure [bar]".to_string(), st(0).iter().map(|p| p * 1e-5).collect()), ("temperature [K]".into(), st(1)), ("density [kg/m³]".into(), st(2))];
-            if st(3).iter().any(|v| *v != 0.0) {
-                s.push(("equivalence ratio φ".into(), st(3)));
-            }
-            if st(4).iter().any(|v| *v != 0.0) {
-                s.push(("heat release [W]".into(), st(4)));
-            }
-            (l.vols[ci].comp.clone(), s)
+    /// New results: forgets the checked quantities and selects the first vessel (else pipe, else flow element).
+    pub fn reset_sel(&mut self, r: &CaseResult) {
+        self.qs.reset();
+        self.xt = None;
+        self.pipe = None;
+        self.comp = None;
+        let Some(l) = &r.flow else { return };
+        if let Some(i) = l.vols.iter().position(|v| v.show && v.kind != "junction" && v.kind != "gas_ambient") {
+            self.comp = Some((true, i));
+        } else if !l.pipes.is_empty() {
+            self.pipe = Some(0);
         } else {
-            let f = &l.flows[ci];
-            let st = |j: usize| frames.iter().map(|fr| fr.flows.get(ci).map(|v| v[j]).unwrap_or(f32::NAN)).collect::<Vec<_>>();
-            let mut s = vec![("mass flow [kg/s]".to_string(), st(0))];
-            match f.kind.as_str() {
-                "gas_nozzle" => s.push(("thrust [N]".into(), st(2))),
-                "gas_compressor" | "gas_turbine" => s.push(("pressure ratio".into(), st(2))),
-                "gas_source" => s.push(("volume flow [m³/s]".into(), st(2))),
-                "gas_throttle" => {
-                    s.push(("opening".into(), st(1)));
-                    s.push(("plate angle [°]".into(), st(2)));
-                }
-                "gas_fuel_injector" => {
-                    s.push(("opening".into(), st(1)));
-                    s.push(("fuel per cycle [mg]".into(), st(2)));
-                }
-                _ => s.push(("opening".into(), st(1))),
-            }
-            if matches!(f.kind.as_str(), "gas_compressor" | "gas_turbine") && let Some(sh) = f.shaft {
-                // spool speed from the shaft angle
-                let ang: Vec<f32> = frames.iter().map(|fr| fr.shafts.get(sh).copied().unwrap_or(f32::NAN)).collect();
-                let rpm: Vec<f32> = (0..frames.len())
-                    .map(|i| {
-                        let (a, b) = (i.saturating_sub(1), (i + 1).min(frames.len() - 1));
-                        let dt = (frames[b].t - frames[a].t) as f32;
-                        if dt > 0.0 { (ang[b] - ang[a]) / dt * 60.0 / std::f32::consts::TAU } else { 0.0 }
-                    })
-                    .collect();
-                s.push(("spool speed [rpm]".into(), rpm));
-            }
-            (f.comp.clone(), s)
+            self.comp = l.flows.iter().position(|f| f.show).map(|i| (false, i));
+        }
+    }
+
+    /// Selected pipe / vessel / flow element as an index into pipes, vessels, flow elements (in that order).
+    fn sel_index(&self, l: &FlowLayout) -> Option<usize> {
+        let (np, nv) = (l.pipes.len(), l.vols.len());
+        match (self.pipe, self.comp) {
+            (Some(p), _) => Some(p),
+            (_, Some((true, i))) => Some(np + i),
+            (_, Some((false, i))) => Some(np + nv + i),
+            _ => None,
+        }
+    }
+
+    /// The checked quantities (traces, or value table and bars of a single state) and, for a selected
+    /// pipe, the profile along it and its x–t diagram (tabs when both exist).
+    fn bottom_panel(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize, h: f32, range: (f32, f32)) {
+        let Some(l) = &r.flow else { return };
+        let frames = &r.flow_frames;
+        let pipe = self.pipe.filter(|p| *p < l.pipes.len());
+        let ncomp = l.pipes.len() + l.vols.len() + l.flows.len();
+        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < ncomp).cloned().collect();
+        if pipe.is_some() {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.fpanel, FPanel::Quantities, "Quantities");
+                ui.selectable_value(&mut self.fpanel, FPanel::Profile, "Profile and x–t diagram");
+            });
+        } else {
+            self.fpanel = FPanel::Quantities;
+        }
+        if let (FPanel::Profile, Some(pi)) = (self.fpanel, pipe) {
+            let p = &l.pipes[pi];
+            let hh = h - 28.0;
+            ui.horizontal(|ui| {
+                let wv = (ui.available_width() - 8.0) * 0.5;
+                ui.allocate_ui(Vec2::new(wv, hh), |ui| self.profile(ui, l, p, pi, frames, k, hh));
+                ui.allocate_ui(Vec2::new(wv, hh), |ui| self.xt_diagram(ui, case, l, p, pi, frames, k, hh, range));
+            });
+            return;
+        }
+        let info = |ci: usize, key: &str| -> (String, Qty) {
+            let q = qtys(l, ci).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
+            (format!("{}: {}", comp_name(l, ci), q.name), q)
         };
-        let n = series.len().max(1);
-        let w = ((ui.available_width() - 8.0 * (n as f32 - 1.0)) / n as f32).max(120.0);
-        let t_now = frames[k].t;
-        // the plots of one component share the time axis and the hover cursor
-        let group = egui::Id::unique(("flow_cursor", is_vol, ci));
-        ui.horizontal(|ui| {
-            for (i, (label, ys)) in series.iter().enumerate() {
-                ui.allocate_ui(Vec2::new(w, h), |ui| {
-                    let pts: Vec<[f64; 2]> = frames.iter().zip(ys).filter(|(_, y)| y.is_finite()).map(|(f, y)| [f.t, *y as f64]).collect();
-                    let resp = viewkit::quiet(Plot::new(("flow_comp", is_vol, ci, i)).height(h).width(w).x_axis_label(format!("t [s] — {name}")).y_axis_label(label.clone()).link_axis(group, [true, false])).show(ui, |pu| {
-                        let mut hv = Hover::begin(pu, Some(group));
-                        hv.line(pu, label.clone(), Color32::from_rgb(86, 156, 236), 2.0, LineStyle::Solid, "", pts);
-                        pu.vline(egui_plot::VLine::new("now", t_now).color(Color32::from_rgb(255, 210, 60)).allow_hover(false));
-                        hv
-                    });
-                    resp.inner.paint(ui, &resp.transform, "t", "s");
-                });
-            }
-        });
+        if frames.len() < 3 || r.kind != omp::model::StudyKind::Transient {
+            let cols: &[&str] = match (r.kind, frames.len()) {
+                (omp::model::StudyKind::Static, _) => &["initial", "equilibrium"],
+                (_, 1) => &["state"],
+                _ => &["first frame", "last frame"],
+            };
+            let rows: Vec<StatRow> = items
+                .iter()
+                .enumerate()
+                .map(|(n, (ci, key))| {
+                    let (lb, q) = info(*ci, key);
+                    let s = series(l, frames, *ci, key);
+                    let vals: Vec<f64> = if cols.len() == 1 { s.last().map(|p| vec![p[1]]).unwrap_or_default() } else { [s.first(), s.last()].into_iter().flatten().map(|p| p[1]).collect() };
+                    StatRow { label: lb, unit: q.unit, vals, color: viewkit::pal(n) }
+                })
+                .collect();
+            viewkit::static_panel(ui, "flow_static", cols, &rows, h - 30.0);
+        } else {
+            let traces: Vec<Trace> = items
+                .iter()
+                .enumerate()
+                .map(|(n, (ci, key))| {
+                    let (lb, q) = info(*ci, key);
+                    Trace { label: lb, unit: q.unit, pts: series(l, frames, *ci, key), color: viewkit::pal(n) }
+                })
+                .collect();
+            viewkit::trace_plots(ui, "flow_trace", &traces, ("time", "s"), frames.get(k).map(|f| f.t), h - 30.0);
+        }
     }
 
     fn profile(&mut self, ui: &mut egui::Ui, l: &FlowLayout, p: &PipeGeo, pi: usize, frames: &[FlowFrame], k: usize, h: f32) {
@@ -1181,16 +1207,18 @@ impl FlowView {
         }
         let name = self.field.name(l);
         let unit = self.field.unit();
-        let resp = viewkit::quiet(Plot::new(("flow_profile", pi)).height(h).legend(Legend::default()).x_axis_label(format!("x along {} [m]", p.comp)).y_axis_label(format!("{name} [{unit}]"))).show(ui, |pu| {
+        let (xs, ys) = (viewkit::UnitSel::get(ui.ctx(), "m"), viewkit::UnitSel::get(ui.ctx(), unit));
+        let resp = viewkit::with_legend(ui, viewkit::plot(("flow_profile", pi, &xs.shown, &ys.shown)).height(h)).show(ui, |pu| {
             let mut hv = Hover::begin(pu, None);
             if frames.len() > 1 {
-                hv.line(pu, "minimum over the run", Color32::from_gray(130), 1.2, LineStyle::dashed_dense(), unit, (0..p.n).map(|c| [x(c), lo[c]]).collect());
-                hv.line(pu, "maximum over the run", Color32::from_gray(130), 1.2, LineStyle::dashed_dense(), unit, (0..p.n).map(|c| [x(c), hi[c]]).collect());
+                hv.line(pu, "minimum over the run", Color32::from_gray(130), 1.2, LineStyle::dashed_dense(), &ys.shown, ys.xy(&xs, (0..p.n).map(|c| (x(c), lo[c]))));
+                hv.line(pu, "maximum over the run", Color32::from_gray(130), 1.2, LineStyle::dashed_dense(), &ys.shown, ys.xy(&xs, (0..p.n).map(|c| (x(c), hi[c]))));
             }
-            hv.line(pu, format!("t = {} s", fmt_num(frames[k].t)), Color32::from_rgb(86, 156, 236), 2.2, LineStyle::Solid, unit, cur);
+            hv.line(pu, format!("t = {} s", fmt_num(frames[k].t)), Color32::from_rgb(86, 156, 236), 2.2, LineStyle::Solid, &ys.shown, ys.xy(&xs, cur.into_iter().map(|p| (p[0], p[1]))));
             hv
         });
-        resp.inner.paint(ui, &resp.transform, "x", "m");
+        resp.inner.paint(ui, &resp.transform, "x", &xs.shown);
+        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((format!("x along {}", p.comp).as_str(), "m")), Some((name.as_str(), unit)));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1198,7 +1226,7 @@ impl FlowView {
         let _ = l;
         let cmap = self.cmap();
         let field = self.field;
-        let rows = frames.len().min(900).max(1);
+        let rows = frames.len().clamp(1, 900);
         let key = (case, pi, frames.len(), field, cmap.name(), if self.global_range { 0 } else { k });
         if self.xt.as_ref().map(|x| x.0) != Some(key) {
             let cache = self.cache.as_ref().unwrap();
@@ -1297,4 +1325,122 @@ fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc
     painter.text(bar.left_center() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(0.5 * (lo + hi)), FontId::proportional(11.0), tc);
     painter.text(bar.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(11.0), tc);
     painter.text(bar.right_top() + Vec2::new(0.0, -8.0), Align2::RIGHT_BOTTOM, label, FontId::proportional(11.0), tc);
+}
+
+fn comp_name(l: &FlowLayout, ci: usize) -> String {
+    let (np, nv) = (l.pipes.len(), l.vols.len());
+    if ci < np {
+        l.pipes[ci].comp.clone()
+    } else if ci < np + nv {
+        l.vols[ci - np].comp.clone()
+    } else {
+        l.flows.get(ci - np - nv).map(|f| f.comp.clone()).unwrap_or_default()
+    }
+}
+
+/// Quantities of a pipe (at its inlet, middle and outlet cell), vessel or flow element; the first two are
+/// the defaults (pipe: middle pressure and velocity; vessel: pressure and temperature; flow element: mass
+/// flow and opening).
+fn qtys(l: &FlowLayout, ci: usize) -> Vec<Qty> {
+    let (np, nv) = (l.pipes.len(), l.vols.len());
+    let mut q = vec![];
+    if ci < np {
+        for (j, pos) in ["inlet", "middle", "outlet"].iter().enumerate() {
+            q.push(Qty::new(format!("p:{j}"), format!("pressure ({pos})"), "Pa"));
+        }
+        for (key, name, unit) in [("u", "velocity", "m/s"), ("T", "temperature", "K"), ("rho", "density", "kg/m³"), ("M", "Mach number", "-")] {
+            q.push(Qty::new(format!("{key}:1"), format!("{name} (middle)"), unit));
+        }
+        for x in q.iter_mut().filter(|x| x.key == "p:1" || x.key == "u:1") {
+            x.primary = true;
+        }
+        // pressure first, then velocity (the order of the list is the order of the check boxes)
+    } else if ci < np + nv {
+        q.push(Qty::new("p", "pressure", "Pa").primary());
+        q.push(Qty::new("T", "temperature", "K").primary());
+        q.push(Qty::new("rho", "density", "kg/m³"));
+        q.push(Qty::new("phi", "equivalence ratio φ", "-"));
+        q.push(Qty::new("q", "heat release", "W"));
+    } else if let Some(f) = l.flows.get(ci - np - nv) {
+        q.push(Qty::new("mdot", "mass flow", "kg/s").primary());
+        match f.kind.as_str() {
+            "gas_nozzle" => q.push(Qty::new("aux", "thrust", "N")),
+            "gas_compressor" | "gas_turbine" => q.push(Qty::new("aux", "pressure ratio", "-")),
+            "gas_source" => q.push(Qty::new("aux", "volume flow", "m³/s")),
+            "gas_throttle" => {
+                q.push(Qty::new("open", "opening", "-").primary());
+                q.push(Qty::new("aux", "plate angle", "°"));
+            }
+            "gas_fuel_injector" => {
+                q.push(Qty::new("open", "opening", "-").primary());
+                q.push(Qty::new("aux", "fuel per cycle", "mg"));
+            }
+            _ => q.push(Qty::new("open", "opening", "-").primary()),
+        }
+        if matches!(f.kind.as_str(), "gas_compressor" | "gas_turbine") && f.shaft.is_some() {
+            q.push(Qty::new("rpm", "spool speed", "rpm").primary());
+        }
+    }
+    q
+}
+
+/// Samples `[t, value]` of quantity `key` of pipe / vessel / flow element `ci`.
+fn series(l: &FlowLayout, frames: &[FlowFrame], ci: usize, key: &str) -> Vec<[f64; 2]> {
+    let (np, nv) = (l.pipes.len(), l.vols.len());
+    let pts = |f: &dyn Fn(&FlowFrame) -> Option<f32>| -> Vec<[f64; 2]> { frames.iter().filter_map(|fr| f(fr).filter(|v| v.is_finite()).map(|v| [fr.t, v as f64])).collect() };
+    if ci < np {
+        let p = &l.pipes[ci];
+        let (name, pos) = key.split_once(':').unwrap_or((key, "1"));
+        let cell = match pos {
+            "0" => 0,
+            "2" => p.n.saturating_sub(1),
+            _ => p.n / 2,
+        };
+        return pts(&|fr| {
+            let v = fr.pipes.get(ci)?;
+            let b = cell * CELL_STRIDE;
+            let g = |o: usize| v.get(b + o).copied();
+            match name {
+                "p" => g(0),
+                "T" => g(1),
+                "u" => g(2),
+                "rho" => g(3),
+                _ => Some(g(2)?.abs() / g(4)?.max(1e-6)),
+            }
+        });
+    }
+    if ci < np + nv {
+        let i = ci - np;
+        let j = match key {
+            "p" => 0,
+            "T" => 1,
+            "rho" => 2,
+            "phi" => 3,
+            _ => 4,
+        };
+        return pts(&|fr| fr.vols.get(i).map(|v| v[j]));
+    }
+    let i = ci - np - nv;
+    if key == "rpm" {
+        let Some(sh) = l.flows.get(i).and_then(|f| f.shaft) else { return vec![] };
+        let ang: Vec<f32> = frames.iter().map(|fr| fr.shafts.get(sh).copied().unwrap_or(f32::NAN)).collect();
+        let n = frames.len();
+        return (0..n)
+            .filter_map(|j| {
+                let (a, b) = (j.saturating_sub(1), (j + 1).min(n - 1));
+                let dt = (frames[b].t - frames[a].t) as f32;
+                let v = if dt > 0.0 { (ang[b] - ang[a]) / dt * 60.0 / std::f32::consts::TAU } else { 0.0 };
+                v.is_finite().then_some([frames[j].t, v as f64])
+            })
+            .collect();
+    }
+    let j = match key {
+        "mdot" => 0,
+        "open" => 1,
+        _ => {
+            // "aux": the third slot, except for the injectors / throttles whose plate angle / fuel per cycle sits there too
+            2
+        }
+    };
+    pts(&|fr| fr.flows.get(i).map(|v| v[j]))
 }

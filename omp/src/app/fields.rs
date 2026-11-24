@@ -9,6 +9,7 @@
 //! evaluated in a background thread (per frequency, cached). Fields opened from a file show the
 //! cut planes stored with them.
 
+use super::icons::{self, ui, views};
 use super::view3d::{DrawOpts, View3D};
 use eframe::egui::{self, Color32, RichText};
 use omp::run::{CaseResult, Snapshot};
@@ -336,7 +337,7 @@ impl FieldView {
                 }
             });
         });
-        ui.checkbox(&mut self.auto_range, "auto range").on_hover_text("robust range (1st–99th percentile) of the shown values; fixed over the cycle while animating");
+        ui.checkbox(&mut self.auto_range, "auto range").on_hover_text("Robust range (1st–99th percentile) of the shown values; fixed over the cycle while animating");
         if !self.auto_range {
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut self.range.0).speed(0.1).prefix("min "));
@@ -378,9 +379,9 @@ impl FieldView {
                             ui.selectable_value(&mut s.axis, k, format!("normal to {n}"));
                         }
                     });
-                    ui.selectable_value(&mut s.circle, false, "■").on_hover_text("square slice");
-                    ui.selectable_value(&mut s.circle, true, "●").on_hover_text("circular slice");
-                    if ui.small_button("✕").on_hover_text("remove this slice").clicked() {
+                    ui.selectable_value(&mut s.circle, false, icons::atom(views::SLICE_SQUARE)).on_hover_text("Square slice");
+                    ui.selectable_value(&mut s.circle, true, icons::atom(views::SLICE_CIRCLE)).on_hover_text("Circular slice");
+                    if ui.add(egui::Button::new(icons::atom_sized(ui::CLOSE, 12.0)).small()).on_hover_text("Remove this slice").clicked() {
                         remove = Some(i);
                     }
                 });
@@ -388,7 +389,7 @@ impl FieldView {
                 let pad = 0.25 * (hi[ax] - lo[ax]);
                 ui.add(egui::Slider::new(&mut s.center[ax], lo[ax] - pad..=hi[ax] + pad).text(format!("{} [m]", AXES[ax])).max_decimals(4));
                 ui.add(egui::Slider::new(&mut s.size, 0.05..=3.0).text(if s.circle { "diameter ×" } else { "side ×" }).max_decimals(3))
-                    .on_hover_text("relative to the largest in-plane extent of the model's view box");
+                    .on_hover_text("Relative to the largest in-plane extent of the model's view box");
                 egui::CollapsingHeader::new("in-plane center").id_salt(("slice_c", i)).show(ui, |ui| {
                     for k in [(ax + 1) % 3, (ax + 2) % 3] {
                         let pad = 0.5 * (hi[k] - lo[k]);
@@ -401,15 +402,15 @@ impl FieldView {
             self.slices.remove(i);
         }
         ui.horizontal(|ui| {
-            if ui.button("＋ slice").on_hover_text("add a slice normal to z through the model center").clicked() {
+            if ui.add(icons::button(ui::PLUS, "slice")).on_hover_text("Add a slice normal to z through the model center").clicked() {
                 let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
                 self.slices.push(Slice { on: true, axis: 2, center: c, circle: false, size: 1.0 });
             }
-            if ui.button("reset").on_hover_text("three orthogonal slices through the model center").clicked() {
+            if ui.button("reset").on_hover_text("Three orthogonal slices through the model center").clicked() {
                 self.slices = self.default_slices();
             }
         });
-        ui.add(egui::Slider::new(&mut self.slice_res, 10..=250).text("points per side")).on_hover_text("grid resolution of every slice (circular slices: half as many rings, twice as many sectors)");
+        ui.add(egui::Slider::new(&mut self.slice_res, 10..=250).text("points per side")).on_hover_text("Grid resolution of every slice (circular slices: half as many rings, twice as many sectors)");
     }
 
     /// Polls the running slice evaluation and starts the one needed for frequency `k`.
@@ -478,7 +479,7 @@ impl FieldView {
             ui.spacing_mut().slider_width = (ui.available_width() - 420.0).clamp(120.0, 600.0);
             ui.add(egui::Slider::new(&mut k, 0..=f.freqs.len() - 1).custom_formatter(|v, _| format!("{:.1} Hz", f.freqs[(v as usize).min(f.freqs.len() - 1)])));
             self.freq = k;
-            if ui.button(if self.animate { "⏸" } else { "▶" }).on_hover_text("time-harmonic animation over one period: the complex amplitude rotates as p·e^{jωt}; magnitude and SPL show the instantaneous pressure").clicked() {
+            if ui.button(icons::atom(if self.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period: the complex amplitude rotates as p·e^{jωt}; magnitude and SPL show the instantaneous pressure").clicked() {
                 self.animate = !self.animate;
             }
             ui.add(egui::Slider::new(&mut self.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s"));
@@ -487,7 +488,7 @@ impl FieldView {
                 self.phase = deg.to_radians();
                 self.animate = false;
             }
-            if ui.button("Fit").on_hover_text("fit the camera to the field").clicked() {
+            if ui.button("Fit").on_hover_text("Fit the camera to the field").clicked() {
                 self.view.fitted = false;
             }
         });

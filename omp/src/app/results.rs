@@ -4,14 +4,40 @@
 //! of gas networks (tubes, vessels, cylinders on the model-map layout), audio clips of acoustic
 //! results, schematic views of circuits, machines, mechanics and heat networks with coolant
 //! loops, summary table and run log.
+//!
+//! The schematic views (Circuit, Motor, Mechanics, Thermal) and the Flow view exist for every study kind
+//! with data: transient (animation + traces), static (initial / equilibrium state, value table and bars),
+//! modal (base state of mechanics and heat network) and frequency-domain (AC circuits and mechanics:
+//! frequency slider, Bode / Nyquist plots). Their trees nest the selectable quantities under each component.
+//! The Spectra tab plots amplitude spectra or, for pairs of amplitude and phase spectra (AC sweep,
+//! frequency study channels), Bode plots (dB / degrees over a log frequency axis) and Nyquist plots, with an
+//! optional reference spectrum to form transfer functions. The Plots tab can list RMS / mean / ripple / THD
+//! read-outs of the selected channels.
+//!
+//! Plot interactions (all plots, see `viewkit::plot`): drag pans, secondary-button drag zooms to a box,
+//! Ctrl + wheel / pinch zooms, double click resets; the wheel never pans a plot. The axis label of
+//! every plot is a chip showing the displayed unit: click it to pick another unit of the family (data,
+//! hover read-out and the Plots-tab CSV follow; the choice is kept per unit for the session). The
+//! right-click menu of a plot offers "Show legend" and "X unit" / "Y unit" as well; the toolbars of
+//! the Plots, Spectra and Curves tabs have a "legend" check box. The Animation tab only exists for
+//! results with 3D geometry and frames to play.
 
 use super::view3d::{DrawOpts, Field, View3D};
 use omp::model::StudyKind;
 use omp::run::{CaseResult, Snapshot};
 use eframe::egui::{self, Color32, RichText};
-use super::viewkit::{self, Hover};
-use egui_plot::{Legend, LineStyle, Plot, VLine};
-use std::collections::BTreeSet;
+use super::icons::{self, ui, views};
+use super::viewkit::{self, Hover, UnitSel};
+use egui_plot::LineStyle;
+use std::collections::{BTreeSet, HashMap};
+
+/// Plot style of the Spectra tab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SpecMode {
+    Amplitude,
+    Bode,
+    Nyquist,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RTab {
@@ -26,6 +52,7 @@ pub enum RTab {
     Motor,
     Mechanics,
     Thermal,
+    Vehicle,
     Audio,
     Table,
     Log,
@@ -60,10 +87,21 @@ pub struct ResultsView {
     pub mechanics: super::mech_view::MechView,
     /// heat network and coolant loops on the model map
     pub thermal: super::thermal_view::ThermView,
+    /// vehicles by subsystem: plan view, dashboard and quantities
+    pub vehicle: super::vehicle_view::VehicleView,
+    /// frame of the Animation tab with the deformable terrain accumulated up to it: ((case, frame, frames), snapshot)
+    soil_snap: Option<((usize, usize, usize), Snapshot)>,
     /// audio clips of acoustic results
     pub audio: super::audio::AudioView,
     /// spectra shown in the Spectra tab: (component, name)
     pub spec_sel: BTreeSet<(String, String)>,
+    /// amplitude spectra, or Bode / Nyquist plots of amplitude + phase pairs
+    pub spec_mode: SpecMode,
+    /// reference of the transfer functions of the Bode / Nyquist plots: (component, base name)
+    spec_ref: Option<(String, String)>,
+    /// RMS / ripple / THD read-outs below the plots
+    pub ee_on: bool,
+    ee: viewkit::EeCache,
     /// x–y curves of chemistry studies (Curves tab)
     pub curves: super::curves::CurveView,
     /// live log of the run in progress: (case name, time-stamped line)
@@ -140,8 +178,14 @@ impl Default for ResultsView {
             motor: Default::default(),
             mechanics: Default::default(),
             thermal: Default::default(),
+            vehicle: Default::default(),
+            soil_snap: None,
             audio: Default::default(),
             spec_sel: BTreeSet::new(),
+            spec_mode: SpecMode::Amplitude,
+            spec_ref: None,
+            ee_on: false,
+            ee: Default::default(),
             curves: Default::default(),
             live: vec![],
             live_progress: vec![],
@@ -168,13 +212,16 @@ impl ResultsView {
     /// Called when a new set of results arrives.
     pub fn reset(&mut self, results: &[CaseResult]) {
         self.case_on = vec![true; results.len()];
-        self.frame = 0;
+        self.frame = results.first().filter(|r| r.kind == StudyKind::Static).map(|r| r.time.len().saturating_sub(1)).unwrap_or(0);
+        self.ee.clear();
+        self.spec_ref = None;
         self.play_t = 0.0;
         self.mode = 0;
         self.anim_case = 0;
         self.view.fitted = false;
         self.flow.fitted = false;
         let Some(r) = results.first() else { return };
+        self.flow.reset_sel(r);
         self.selected.retain(|(c, n)| r.channels.iter().any(|ch| &ch.comp == c && &ch.name == n));
 
         if self.selected.is_empty() {
@@ -235,10 +282,38 @@ impl ResultsView {
         let avail: Vec<Field> = r_fields(r).into_iter().map(|x| x.0).collect();
         self.view.field = [Field::Scalar, Field::Temperature, Field::Displacement].into_iter().find(|f| avail.contains(f)).unwrap_or(Field::None);
         self.playing = r.kind == StudyKind::Modal;
+        // schematic views of results without 3D geometry, in the order of preference
+        let schematic = |r: &CaseResult| -> Option<RTab> {
+            if r.flow.is_some() && !r.flow_frames.is_empty() {
+                Some(RTab::Flow)
+            } else if super::thermal_view::has_loop(r) {
+                Some(RTab::Thermal)
+            } else if super::circuit_view::has_data(r) {
+                Some(RTab::Circuit)
+            } else if super::mech_view::has_data(r) {
+                Some(RTab::Mechanics)
+            } else if super::thermal_view::has_data(r) {
+                Some(RTab::Thermal)
+            } else {
+                None
+            }
+        };
         self.tab = match r.kind {
-            StudyKind::Modal => RTab::Modes,
-            StudyKind::Frequency => RTab::Spectra,
-            StudyKind::Static => RTab::Table,
+            StudyKind::Modal => {
+                if r.visuals.is_empty() && super::mech_view::has_data(r) { RTab::Mechanics } else { RTab::Modes }
+            }
+            StudyKind::Frequency => {
+                if super::circuit_view::has_data(r) {
+                    RTab::Circuit
+                } else if r.spectra.is_empty() && r.visuals.is_empty() {
+                    schematic(r).unwrap_or(RTab::Spectra)
+                } else {
+                    RTab::Spectra
+                }
+            }
+            StudyKind::Static => {
+                if r.visuals.is_empty() { schematic(r).unwrap_or(RTab::Table) } else { RTab::Table }
+            }
             StudyKind::Transient => {
                 if super::motor_view::has_data(r) {
                     RTab::Motor
@@ -271,17 +346,24 @@ impl ResultsView {
         self.motor.refit();
         self.mechanics.refit();
         self.thermal.refit();
+        self.vehicle.refit();
+        self.soil_snap = None;
         if self.tab == RTab::Modes && r.kind != StudyKind::Modal {
             self.tab = RTab::Plots;
         }
-        if !r.spectra.is_empty() && (r.channels.is_empty() || r.visuals.is_empty()) && self.tab != RTab::Flow {
+        if !r.spectra.is_empty() && (r.channels.is_empty() || r.visuals.is_empty()) && !matches!(self.tab, RTab::Flow | RTab::Circuit | RTab::Mechanics | RTab::Thermal) {
             self.tab = RTab::Spectra;
         }
+        // Bode plots for amplitude / phase pairs of a frequency study
+        self.spec_mode = if r.kind == StudyKind::Frequency && !freq_groups(r).is_empty() { SpecMode::Bode } else { SpecMode::Amplitude };
         self.curves.reset(results);
         if super::curves::has_curves(results) && r.channels.is_empty() && self.tab != RTab::Flow {
             self.tab = RTab::Curves;
         }
         self.fields.view.fitted = false;
+        if !tab_available(self.tab, results) {
+            self.tab = fallback_tab(results);
+        }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], running: bool) {
@@ -291,7 +373,7 @@ impl ResultsView {
         }
         if results.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("No results yet — press ▶ Run.").size(18.0).weak());
+                ui.add(egui::Button::new((RichText::new("No results yet — press").size(18.0).weak(), icons::atom_sized(ui::PLAY, 18.0), RichText::new("Run.").size(18.0).weak())).frame(false).sense(egui::Sense::hover()));
             });
             return;
         }
@@ -299,50 +381,45 @@ impl ResultsView {
             self.case_on = vec![true; results.len()];
         }
         let kind = results[0].kind;
+        if !tab_available(self.tab, results) {
+            self.tab = fallback_tab(results);
+        }
         egui::Panel::left("res_tree").default_size(290.0).resizable(true).show(ui, |ui| self.tree(ui, results));
         ui.horizontal(|ui| {
-            let has_spec = results.iter().any(|r| !r.spectra.is_empty());
-            let has_curves = super::curves::has_curves(results);
-            let has_fields = results.iter().any(|r| !r.fields.is_empty());
-            let has_flow = results.iter().any(|r| r.flow.is_some() && !r.flow_frames.is_empty());
-            let has_audio = results.iter().any(super::audio::has_audio);
-            let has_circuit = results.iter().any(super::circuit_view::has_data);
-            let has_motor = results.iter().any(super::motor_view::has_data);
-            let has_mech = results.iter().any(super::mech_view::has_data);
-            let has_thermal = results.iter().any(super::thermal_view::has_data);
-            for (t, name) in [(RTab::Plots, "📈 Plots"), (RTab::Animation, "🎞 Animation"), (RTab::Flow, "🌀 Flow"), (RTab::Circuit, "⚡ Circuit"), (RTab::Motor, "🌀 Motor"), (RTab::Mechanics, "⚙ Mechanics"), (RTab::Thermal, "♨ Thermal"), (RTab::Modes, "〰 Modes"), (RTab::Spectra, "♫ Spectra"), (RTab::Curves, "📉 Curves"), (RTab::Fields, "🌊 Fields"), (RTab::Audio, "🔊 Audio"), (RTab::Table, "▦ Summary"), (RTab::Log, "📝 Log")] {
-                if t == RTab::Fields && !has_fields {
+            for (t, icon, name) in [
+                (RTab::Plots, views::PLOT, "Plots"),
+                (RTab::Animation, views::ANIMATION, "Animation"),
+                (RTab::Vehicle, views::VEHICLE, "Vehicle"),
+                (RTab::Flow, views::FLOW, "Flow"),
+                (RTab::Circuit, views::BOLT, "Circuit"),
+                (RTab::Motor, views::MOTOR, "Motor"),
+                (RTab::Mechanics, views::MECHANICS, "Mechanics"),
+                (RTab::Thermal, views::THERMOMETER, "Thermal"),
+                (RTab::Modes, views::MODES, "Modes"),
+                (RTab::Spectra, views::SPECTRUM, "Spectra"),
+                (RTab::Curves, views::CURVES, "Curves"),
+                (RTab::Fields, views::FIELD, "Fields"),
+                (RTab::Audio, views::SPEAKER, "Audio"),
+                (RTab::Table, views::TABLE, "Summary"),
+                (RTab::Log, views::LOG, "Log"),
+            ] {
+                if !tab_available(t, results) {
                     continue;
                 }
-                if t == RTab::Flow && !has_flow {
-                    continue;
+                if ui.add(icons::selectable(self.tab == t, icon, name)).clicked() {
+                    self.tab = t;
                 }
-                if (t == RTab::Circuit && !has_circuit) || (t == RTab::Motor && !has_motor) || (t == RTab::Mechanics && !has_mech) || (t == RTab::Thermal && !has_thermal) {
-                    continue;
-                }
-                if t == RTab::Audio && !has_audio {
-                    continue;
-                }
-                if t == RTab::Modes && kind != StudyKind::Modal {
-                    continue;
-                }
-                if t == RTab::Spectra && !has_spec {
-                    continue;
-                }
-                if t == RTab::Curves && !has_curves {
-                    continue;
-                }
-                if t == RTab::Animation && kind == StudyKind::Modal {
-                    continue;
-                }
-                ui.selectable_value(&mut self.tab, t, name);
             }
             ui.separator();
             if self.tab == RTab::Plots && kind == StudyKind::Transient {
-                ui.checkbox(&mut self.fft, "FFT").on_hover_text("single-sided amplitude spectrum of the selected channels");
+                ui.checkbox(&mut self.fft, "FFT").on_hover_text("Single-sided amplitude spectrum of the selected channels");
+                ui.checkbox(&mut self.ee_on, "RMS / THD").on_hover_text("Mean, RMS, peak-to-peak, ripple, fundamental frequency and THD of the selected channels over the last full periods of their dominant frequency");
             }
-            if ui.button("Export CSV…").on_hover_text("selected channels of every case").clicked() {
-                self.export_csv(results);
+            if matches!(self.tab, RTab::Plots | RTab::Spectra | RTab::Curves | RTab::Flow | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle) {
+                viewkit::legend_checkbox(ui);
+            }
+            if ui.button("Export CSV…").on_hover_text("Selected channels of every case, in the units shown in the plots").clicked() {
+                self.export_csv(ui.ctx(), results);
             }
         });
         ui.separator();
@@ -358,6 +435,7 @@ impl ResultsView {
             }
             RTab::Flow => self.flow_tab(ui, results),
             RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal => self.schematic_tab(ui, results),
+            RTab::Vehicle => self.vehicle_tab(ui, results),
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
                 self.audio.show(ui, results, c);
@@ -369,14 +447,15 @@ impl ResultsView {
 
     fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.label(RichText::new("Cases").strong());
-        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Audio);
+        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle | RTab::Audio);
         for (i, r) in results.iter().enumerate() {
             ui.horizontal(|ui| {
-                if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("case shown in the 3D view").clicked() {
+                if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("Case shown in the 3D view").clicked() {
                     self.anim_case = i;
                     self.view.fitted = false;
                     self.fields.view.fitted = false;
                     self.flow.fitted = false;
+                    self.flow.reset_sel(r);
                     self.circuit.refit();
                     self.motor.refit();
                     self.mechanics.refit();
@@ -384,7 +463,7 @@ impl ResultsView {
                 }
                 ui.checkbox(&mut self.case_on[i], &r.case_name);
                 if let Some(e) = &r.error {
-                    ui.colored_label(Color32::from_rgb(230, 90, 70), "⚠").on_hover_text(e);
+                    icons::show(ui, ui::WARNING, 14.0, Color32::from_rgb(230, 90, 70)).on_hover_text(e);
                 } else {
                     ui.label(RichText::new(format!("{:.2} s", r.wall_time)).small().weak());
                 }
@@ -421,6 +500,10 @@ impl ResultsView {
             RTab::Thermal => {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("therm_tree").show(ui, |ui| self.thermal.tree(ui, &results[c]));
+            }
+            RTab::Vehicle => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("veh_tree").show(ui, |ui| self.vehicle.tree(ui, c, &results[c]));
             }
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -490,7 +573,7 @@ impl ResultsView {
         let hit = |a: &(&str, &str, &str)| f.is_empty() || a.0.to_lowercase().contains(&f) || a.1.to_lowercase().contains(&f);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Spectra").strong());
-            if ui.small_button("all").on_hover_text("select every spectrum matching the filter").clicked() {
+            if ui.small_button("all").on_hover_text("Select every spectrum matching the filter").clicked() {
                 self.spec_sel.extend(all.iter().filter(|a| hit(a)).map(|a| (a.0.to_string(), a.1.to_string())));
             }
             if ui.small_button("clear").clicked() {
@@ -606,37 +689,37 @@ impl ResultsView {
         });
         if self.harmonic_mode(r) {
             let h = &mut self.harm;
-            ui.checkbox(&mut h.auto_range, "auto range").on_hover_text("color range from this frequency's values (fixed over the cycle while animating)");
+            ui.checkbox(&mut h.auto_range, "auto range").on_hover_text("Color range from this frequency's values (fixed over the cycle while animating)");
             if !h.auto_range {
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut h.range.0).speed(0.01).prefix("min "));
                     ui.add(egui::DragValue::new(&mut h.range.1).speed(0.01).prefix("max "));
                 });
             }
-            ui.checkbox(&mut h.auto_scale, "auto deformation").on_hover_text("the largest displacement amplitude at this frequency is drawn as 8 % of the model size × the factor");
+            ui.checkbox(&mut h.auto_scale, "auto deformation").on_hover_text("The largest displacement amplitude at this frequency is drawn as 8 % of the model size × the factor");
             if h.auto_scale {
                 ui.add(egui::Slider::new(&mut h.factor, 0.0..=10.0).text("× factor"));
             } else {
-                ui.add(egui::DragValue::new(&mut h.manual).speed(0.1).range(0.0..=1e9).prefix("deformation × ").max_decimals(4)).on_hover_text("factor on the true displacement amplitude (1 = true scale)");
+                ui.add(egui::DragValue::new(&mut h.manual).speed(0.1).range(0.0..=1e9).prefix("deformation × ").max_decimals(4)).on_hover_text("Factor on the true displacement amplitude (1 = true scale)");
             }
         }
         ui.checkbox(&mut self.view.show_names, "labels");
-        ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("show floors and vehicle terrains (deformable soil included)");
-        ui.checkbox(&mut self.view.show_axes, "joint axes").on_hover_text("show each joint's axis direction");
+        ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("Show floors and vehicle terrains (deformable soil included)");
+        ui.checkbox(&mut self.view.show_axes, "joint axes").on_hover_text("Show each joint's axis direction");
         if !r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty()) {
             ui.separator();
             let f = &mut self.forces;
             ui.label(RichText::new("Vectors").strong());
-            ui.checkbox(&mut f.forces, RichText::new("→ forces").color(FORCE_COL)).on_hover_text("joint, motor and spring reaction forces as arrows");
-            ui.checkbox(&mut f.moments, RichText::new("⟳ moments").color(MOMENT_COL)).on_hover_text("joint reaction moments as double-headed arrows");
-            ui.checkbox(&mut f.contacts, RichText::new("● contacts").color(CONTACT_COL)).on_hover_text("contact forces as arrows at the contact points (the strongest ones of each frame), scaled on their own");
+            ui.checkbox(&mut f.forces, (icons::atom_colored(views::VECTOR, 14.0, FORCE_COL), RichText::new("forces").color(FORCE_COL))).on_hover_text("Joint, motor and spring reaction forces as arrows");
+            ui.checkbox(&mut f.moments, (icons::atom_colored(views::MOMENT, 14.0, MOMENT_COL), RichText::new("moments").color(MOMENT_COL))).on_hover_text("Joint reaction moments as double-headed arrows");
+            ui.checkbox(&mut f.contacts, (icons::atom_colored(views::DOT, 14.0, CONTACT_COL), RichText::new("contacts").color(CONTACT_COL))).on_hover_text("Contact forces as arrows at the contact points (the strongest ones of each frame), scaled on their own");
             ui.horizontal(|ui| {
                 ui.label("Show");
                 for (i, n) in ["vector", "x", "y", "z"].iter().enumerate() {
                     ui.selectable_value(&mut f.component, i, *n);
                 }
             });
-            ui.checkbox(&mut f.auto, "automatic scale").on_hover_text("the largest vector over the whole animation is drawn a quarter of the model size long (reaction forces, moments and contact forces are scaled separately)");
+            ui.checkbox(&mut f.auto, "automatic scale").on_hover_text("The largest vector over the whole animation is drawn a quarter of the model size long (reaction forces, moments and contact forces are scaled separately)");
             if f.auto {
                 ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale"));
             } else {
@@ -689,19 +772,15 @@ impl ResultsView {
         let ncases = results.iter().enumerate().filter(|(i, _)| self.case_on[*i]).count();
         let cursor = self.cursor_time(results);
         let static_x = r0.kind == StudyKind::Static;
+        let ctx = ui.ctx().clone();
+        // x axis: load step (no unit), frequency or time; both can be shown in other units of their family
+        let (xn, xnative, xname) = if static_x { ("step", "", "load step (0 = initial, 1 = equilibrium)") } else if self.fft { ("f", "Hz", "frequency") } else { ("t", "s", "time") };
+        let xs = if xnative.is_empty() { UnitSel::none("") } else { UnitSel::get(&ctx, xnative) };
         egui::ScrollArea::vertical().show(ui, |ui| {
             for unit in &units {
-                let (xn, xu) = if static_x { ("step", "") } else if self.fft { ("f", "Hz") } else { ("t", "s") };
-                let resp = viewkit::quiet(
-                    Plot::new(format!("plot_{unit}"))
-                        .height(h)
-                        .legend(Legend::default())
-                        .x_axis_label(if static_x { "load step (0 = initial, 1 = equilibrium)" } else if self.fft { "frequency [Hz]" } else { "time [s]" })
-                        .y_axis_label(unit.clone())
-                        .link_axis(egui::Id::unique(("time", self.fft)), [true, false]),
-                )
-                .show(ui, |pu| {
-                    let mut hv = Hover::begin(pu, Some(egui::Id::unique(("time_cursor", self.fft))));
+                let ys = UnitSel::get(&ctx, unit);
+                let resp = viewkit::with_legend(ui, viewkit::plot(("plot", unit, self.fft, &xs.shown, &ys.shown)).height(h).link_axis(egui::Id::unique(("time", self.fft, &xs.shown)), [true, false])).show(ui, |pu| {
+                    let mut hv = Hover::begin(pu, Some(egui::Id::unique(("time_cursor", self.fft, &xs.shown))));
                     let mut si = 0;
                     for (c, n) in &self.selected {
                         let mut any = false;
@@ -714,7 +793,7 @@ impl ResultsView {
                                 continue;
                             }
                             any = true;
-                            let pts: Vec<[f64; 2]> = if self.fft { amplitude_spectrum(&r.time, &r.data[k]) } else { r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| [*t, *y]).collect() };
+                            let pts: Vec<[f64; 2]> = if self.fft { ys.xy(&xs, amplitude_spectrum(&r.time, &r.data[k]).into_iter().map(|p| (p[0], p[1]))) } else { ys.xy(&xs, r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| (*t, *y))) };
                             let label = if ncases > 1 { format!("{c}: {n} — {}", r.case_name) } else { format!("{c}: {n}") };
                             let (col, style) = if ncases > 1 {
                                 (
@@ -728,20 +807,34 @@ impl ResultsView {
                             } else {
                                 (PAL[si % PAL.len()], LineStyle::Solid)
                             };
-                            hv.line(pu, label, col, 2.0, style, unit, pts);
+                            hv.line(pu, label, col, 2.0, style, &ys.shown, pts);
                         }
                         if any {
                             si += 1;
                         }
                     }
-                    if let Some(t) = cursor
-                        && self.tab == RTab::Plots && self.frame > 0 && !self.fft {
-                            pu.vline(VLine::new("cursor", t).color(Color32::from_rgba_unmultiplied(255, 210, 60, 120)));
-                        }
                     hv
                 });
-                resp.inner.paint(ui, &resp.transform, xn, xu);
+                if let Some(t) = cursor
+                    && self.tab == RTab::Plots && self.frame > 0 && !self.fft && !static_x {
+                        viewkit::now_line(ui, &resp.transform, xs.v(t), Color32::from_rgba_unmultiplied(255, 210, 60, 120));
+                    }
+                resp.inner.paint(ui, &resp.transform, xn, &xs.shown);
+                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((xname, xnative)), Some(("", unit)));
                 ui.add_space(8.0);
+            }
+            if self.ee_on && !static_x && !self.fft {
+                let mut rows = vec![];
+                for (n, (c, name)) in self.selected.iter().enumerate() {
+                    for (ci, r) in results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]) {
+                        let Some(k) = r.channels.iter().position(|ch| &ch.comp == c && &ch.name == name) else { continue };
+                        let st = self.ee.get(&format!("{ci}:{k}:{}", r.time.len()), || viewkit::ee_stats(&r.time, &r.data[k], None));
+                        let label = if ncases > 1 { format!("{c}: {name} — {}", r.case_name) } else { format!("{c}: {name}") };
+                        rows.push(viewkit::EeRow { label, unit: r.channels[k].unit.clone(), color: PAL[n % PAL.len()], st });
+                    }
+                }
+                ui.label(RichText::new("Read-outs of the selected channels").strong());
+                viewkit::ee_table(ui, "plots_ee", &rows, 300.0);
             }
         });
     }
@@ -752,7 +845,7 @@ impl ResultsView {
             if let Some(r) = results.get(self.anim_case.min(results.len() - 1)) {
                 self.view.follow_menu(ui, "anim_follow", &r.visuals);
             }
-            if ui.button("Fit").on_hover_text("fit the camera to the model").clicked() {
+            if ui.button("Fit").on_hover_text("Fit the camera to the model").clicked() {
                 self.view.fitted = false;
             }
         });
@@ -871,12 +964,21 @@ impl ResultsView {
         self.anim_controls(ui, results);
         let times: Vec<f64> = r.frames.iter().map(|f| f.t).collect();
         self.playback(ui, &times, false);
-        let snap = &r.frames[self.frame];
+        // deformable terrain: the frames store the changed tiles only, the shown ground accumulates them
+        let key = (self.anim_case, self.frame, r.frames.len());
+        let mut soil = self.soil_snap.take().filter(|(k, _)| *k == key);
+        if soil.is_none() && r.frames[0].soil.iter().any(|t| !t.is_empty()) {
+            let mut s = r.frames[self.frame].clone();
+            s.soil = omp::run::soil_at(&r.frames, self.frame);
+            soil = Some((key, s));
+        }
+        let snap = soil.as_ref().map(|(_, s)| s).unwrap_or(&r.frames[self.frame]);
         let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
         let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
         let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
+        self.soil_snap = soil;
     }
 
     /// Play / pause, speed and frame slider over frames at `times`. `short` runs (gas dynamics:
@@ -891,14 +993,14 @@ impl ResultsView {
         // long simulations (e.g. thermal) play in ~10 s, very short ones (shock waves) in ~6 s
         let rate = if span > 20.0 || (short && span < 3.0) { span / if short { 6.0 } else { 10.0 } } else { 1.0 };
         ui.horizontal(|ui| {
-            if ui.button(if self.playing { "⏸" } else { "▶" }).clicked() {
+            if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).clicked() {
                 self.playing = !self.playing;
                 if self.frame + 1 >= n {
                     self.frame = 0;
                 }
                 self.play_t = times[self.frame];
             }
-            if ui.button("⏮").clicked() {
+            if ui.button(icons::atom(views::SKIP_START)).clicked() {
                 self.frame = 0;
                 self.playing = false;
             }
@@ -923,6 +1025,16 @@ impl ResultsView {
         }
     }
 
+    /// Initial / equilibrium switch of the schematic views of a static study.
+    fn state_toggle(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("state");
+            ui.selectable_value(&mut self.frame, 0, "initial");
+            ui.selectable_value(&mut self.frame, 1, "equilibrium");
+            self.playing = false;
+        });
+    }
+
     /// Gas network flow view with playback.
     fn flow_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
@@ -933,14 +1045,16 @@ impl ResultsView {
         }
         let times: Vec<f64> = r.flow_frames.iter().map(|f| f.t).collect();
         ui.horizontal(|ui| {
-            if ui.button("Fit").on_hover_text("fit the view to the network (or double-click it)").clicked() {
+            if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked() {
                 self.flow.fitted = false;
             }
             if r.kind == StudyKind::Frequency {
                 ui.label(RichText::new("state the acoustic network is linearized about").weak());
             }
         });
-        if times.len() > 1 {
+        if r.kind == StudyKind::Static && times.len() == 2 {
+            self.state_toggle(ui);
+        } else if times.len() > 1 {
             self.playback(ui, &times, true);
         }
         let k = self.frame.min(times.len() - 1);
@@ -958,11 +1072,11 @@ impl ResultsView {
             _ => (super::mech_view::has_data(r), super::mech_view::times(r), "a mechanical system"),
         };
         if !ok {
-            ui.label(RichText::new(format!("This case has no {what} (or it was not run as a transient study).")).weak());
+            ui.label(RichText::new(format!("This case has no {what} with results to show.")).weak());
             return;
         }
         ui.horizontal(|ui| {
-            if ui.button("Fit").on_hover_text("fit the view (or double-click it)").clicked() {
+            if ui.button("Fit").on_hover_text("Fit the view (or double-click it)").clicked() {
                 self.circuit.refit_view();
                 self.motor.refit();
                 self.mechanics.refit_view();
@@ -970,9 +1084,13 @@ impl ResultsView {
             }
             if self.tab == RTab::Circuit && r.kind == StudyKind::Frequency {
                 ui.label(RichText::new("AC steady state: the frame slider sweeps the frequency; amplitudes oscillate at a slow animation rate").weak());
+            } else if self.tab == RTab::Mechanics && r.kind == StudyKind::Frequency && times.len() > 1 {
+                ui.label(RichText::new("frequency response: the frame slider sweeps the frequency (rings: response amplitude of the checked quantities)").weak());
             }
         });
-        if times.len() > 1 {
+        if r.kind == StudyKind::Static && times.len() == 2 {
+            self.state_toggle(ui);
+        } else if times.len() > 1 {
             self.playback(ui, &times, true);
         }
         let k = self.frame.min(times.len() - 1);
@@ -982,6 +1100,24 @@ impl ResultsView {
             RTab::Thermal => self.thermal.show(ui, self.anim_case, r, k),
             _ => self.mechanics.show(ui, self.anim_case, r, k),
         }
+    }
+
+    /// Vehicle view (plan view of a vehicle by subsystem) with playback.
+    fn vehicle_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        if !super::vehicle_view::has_data(r) {
+            ui.label(RichText::new("This case has no vehicle with results to show.").weak());
+            return;
+        }
+        let times = super::vehicle_view::times(r);
+        if r.kind == StudyKind::Static && times.len() == 2 {
+            self.state_toggle(ui);
+        } else if times.len() > 1 {
+            self.playback(ui, &times, false);
+        }
+        let k = self.frame.min(times.len() - 1);
+        self.vehicle.show(ui, self.anim_case, r, k);
     }
 
     /// Opens the tab named like the Results view tabs (scripted checks, `OMP_RESULTS_TAB`).
@@ -998,6 +1134,7 @@ impl ResultsView {
             "motor" => RTab::Motor,
             "mechanics" | "mech" => RTab::Mechanics,
             "thermal" | "coolant" | "heat" => RTab::Thermal,
+            "vehicle" | "vehicles" => RTab::Vehicle,
             "audio" => RTab::Audio,
             "table" | "summary" => RTab::Table,
             "log" => RTab::Log,
@@ -1022,7 +1159,7 @@ impl ResultsView {
             let fr: Vec<f64> = r.harmonics.iter().map(|x| x.freq).collect();
             ui.add(egui::Slider::new(&mut k, 0..=nf - 1).custom_formatter(|v, _| format!("{} Hz", omp::model::fmt_num(fr[(v as usize).min(nf - 1)]))));
             h.freq = k;
-            if ui.button(if h.animate { "⏸" } else { "▶" }).on_hover_text("time-harmonic animation over one period: the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked() {
+            if ui.button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period: the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked() {
                 h.animate = !h.animate;
             }
             ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s"));
@@ -1132,7 +1269,7 @@ impl ResultsView {
         }
         self.anim_controls(ui, results);
         ui.horizontal(|ui| {
-            if ui.button(if self.playing { "⏸" } else { "▶" }).clicked() {
+            if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).clicked() {
                 self.playing = !self.playing;
             }
             ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("speed"));
@@ -1151,6 +1288,38 @@ impl ResultsView {
     }
 
     fn spectra(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let has_pairs = results.iter().any(|r| !freq_groups(r).is_empty());
+        if has_pairs {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.spec_mode, SpecMode::Amplitude, "Spectra");
+                ui.selectable_value(&mut self.spec_mode, SpecMode::Bode, "Bode");
+                ui.selectable_value(&mut self.spec_mode, SpecMode::Nyquist, "Nyquist");
+                if self.spec_mode != SpecMode::Amplitude {
+                    ui.separator();
+                    ui.label("reference");
+                    let groups: Vec<(String, String)> = results.iter().find(|r| !freq_groups(r).is_empty()).map(|r| freq_groups(r).into_iter().map(|g| (g.comp, g.base)).collect()).unwrap_or_default();
+                    let cur = self.spec_ref.as_ref().map(|(c, b)| format!("{c}: {b}")).unwrap_or_else(|| "none (absolute)".into());
+                    egui::ComboBox::from_id_salt("spec_ref").selected_text(cur).width(220.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(self.spec_ref.is_none(), "none (absolute)").clicked() {
+                            self.spec_ref = None;
+                        }
+                        for g in &groups {
+                            if ui.selectable_label(self.spec_ref.as_ref() == Some(g), format!("{}: {}", g.0, g.1)).clicked() {
+                                self.spec_ref = Some(g.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Transfer function: every selected response divided by this one (H = X / ref), amplitude ratio in dB and phase difference");
+                }
+            });
+        } else {
+            self.spec_mode = SpecMode::Amplitude;
+        }
+        if has_pairs && self.spec_mode != SpecMode::Amplitude {
+            self.spectra_complex(ui, results);
+            return;
+        }
         let on = |s: &omp::wbm_link::Spectrum| self.spec_sel.contains(&(s.comp.clone(), s.name.clone()));
         if !results.iter().flat_map(|r| r.spectra.iter()).any(on) {
             ui.label(RichText::new("Select spectra in the tree on the left.").weak());
@@ -1165,9 +1334,12 @@ impl ResultsView {
             }
         }
         let h = ((ui.available_height() - 8.0 * units.len() as f32) / units.len().max(1) as f32).max(160.0);
+        let ctx = ui.ctx().clone();
+        let xs = UnitSel::get(&ctx, "Hz");
         egui::ScrollArea::vertical().show(ui, |ui| {
             for unit in &units {
-                let resp = viewkit::quiet(Plot::new(format!("spec_{unit}")).height(h).legend(Legend::default()).x_axis_label("frequency [Hz]").y_axis_label(unit.clone())).show(ui, |pu| {
+                let ys = UnitSel::get(&ctx, unit);
+                let resp = viewkit::with_legend(ui, viewkit::plot(("spec", unit, &xs.shown, &ys.shown)).height(h)).show(ui, |pu| {
                     let mut hv = Hover::begin(pu, None);
                     let mut si = 0;
                     for (ci, r) in results.iter().enumerate() {
@@ -1175,18 +1347,62 @@ impl ResultsView {
                             continue;
                         }
                         for s in r.spectra.iter().filter(|s| &s.unit == unit && on(s)) {
-                            let pts: Vec<[f64; 2]> = s.freq.iter().zip(&s.data).filter(|(_, y)| y.is_finite()).map(|(f, y)| [*f, *y]).collect();
+                            let pts: Vec<[f64; 2]> = ys.xy(&xs, s.freq.iter().zip(&s.data).filter(|(_, y)| y.is_finite()).map(|(f, y)| (*f, *y)));
                             let label = if results.len() > 1 { format!("{}: {} — {}", s.comp, s.name, r.case_name) } else { format!("{}: {}", s.comp, s.name) };
-                            hv.line(pu, label, PAL[si % PAL.len()], 2.0, LineStyle::Solid, unit, pts);
+                            hv.line(pu, label, PAL[si % PAL.len()], 2.0, LineStyle::Solid, &ys.shown, pts);
                             si += 1;
                         }
                     }
                     hv
                 });
-                resp.inner.paint(ui, &resp.transform, "f", "Hz");
+                resp.inner.paint(ui, &resp.transform, "f", &xs.shown);
+                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("frequency", "Hz")), Some(("", unit)));
                 ui.add_space(8.0);
             }
         });
+    }
+
+    /// Bode / Nyquist plots of the selected spectra that come as amplitude + phase pairs.
+    fn spectra_complex(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let mut curves: Vec<viewkit::FreqCurve> = vec![];
+        let mut units: Vec<String> = vec![];
+        let refz = self.spec_ref.as_ref().and_then(|(c, b)| results.iter().filter_map(|r| freq_groups(r).into_iter().find(|g| &g.comp == c && &g.base == b)).next());
+        for (_, r) in results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]) {
+            for g in freq_groups(r) {
+                let picked = g.members.iter().any(|m| self.spec_sel.contains(&(g.comp.clone(), m.clone())));
+                if !picked || refz.as_ref().is_some_and(|z| z.comp == g.comp && z.base == g.base) {
+                    continue;
+                }
+                let mut label = format!("{}: {}", g.comp, g.base);
+                if results.len() > 1 {
+                    label += &format!(" — {}", r.case_name);
+                }
+                let z: Vec<[f64; 2]> = match &refz {
+                    Some(rz) if rz.f.len() == g.f.len() => {
+                        label += &format!(" / {}", rz.base);
+                        g.z.iter().zip(&rz.z).map(|(a, b)| {
+                            let d = b[0] * b[0] + b[1] * b[1];
+                            [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d]
+                        }).collect()
+                    }
+                    _ => g.z.clone(),
+                };
+                let (f, z): (Vec<f64>, Vec<[f64; 2]>) = g.f.iter().zip(&z).filter(|(_, z)| z[0].is_finite() && z[1].is_finite()).map(|(f, z)| (*f, *z)).unzip();
+                units.push(g.unit.clone());
+                curves.push(viewkit::FreqCurve { label, f, z, color: viewkit::pal(curves.len()) });
+            }
+        }
+        if curves.is_empty() {
+            ui.label(RichText::new("Select spectra in the tree on the left: a response (amplitude, phase or magnitude [dB] spectrum of a quantity) is drawn when its amplitude and phase spectra both exist.").weak());
+            return;
+        }
+        let h = (ui.available_height() - 6.0).max(240.0);
+        if self.spec_mode == SpecMode::Bode {
+            egui::ScrollArea::vertical().show(ui, |ui| viewkit::bode(ui, "spec_bode", &curves, None, h));
+        } else {
+            let unit = if refz.is_none() && units.windows(2).all(|w| w[0] == w[1]) { units.first().cloned().unwrap_or_default() } else { String::new() };
+            viewkit::nyquist(ui, "spec_nyq", &curves, &unit, None, ui.available_width().min(h * 1.5), h);
+        }
     }
 
     fn table(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
@@ -1315,9 +1531,12 @@ impl ResultsView {
         });
     }
 
-    fn export_csv(&self, results: &[CaseResult]) {
+    /// Writes the selected channels, curves and spectra of the shown cases; values are in the units
+    /// currently displayed in the plots (the header of every column states the unit).
+    fn export_csv(&self, ctx: &egui::Context, results: &[CaseResult]) {
         let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("results.csv").save_file() else { return };
-        let mut s = String::new();
+        let mut s = String::from("# values in the units shown in the plots (unit of every column in its header)\n");
+        let ts = UnitSel::get(ctx, "s");
         let sel: Vec<_> = if self.selected.is_empty() {
             results[0].channels.iter().map(|c| (c.comp.clone(), c.name.clone())).collect()
         } else {
@@ -1327,37 +1546,76 @@ impl ResultsView {
             if !self.case_on[ci] {
                 continue;
             }
-            s.push_str(&format!("# case: {}\ntime", r.case_name));
+            s.push_str(&format!("# case: {}\ntime [{}]", r.case_name, ts.shown));
             let idx: Vec<usize> = sel.iter().filter_map(|(c, n)| r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n)).collect();
-            for k in &idx {
-                s.push_str(&format!(",{}: {} [{}]", r.channels[*k].comp, r.channels[*k].name, r.channels[*k].unit));
+            let us: Vec<UnitSel> = idx.iter().map(|k| UnitSel::get(ctx, &r.channels[*k].unit)).collect();
+            for (k, u) in idx.iter().zip(&us) {
+                s.push_str(&format!(",{}: {} [{}]", r.channels[*k].comp, r.channels[*k].name, u.shown));
             }
             s.push('\n');
             for (i, t) in r.time.iter().enumerate() {
-                s.push_str(&format!("{t}"));
-                for k in &idx {
-                    s.push_str(&format!(",{}", r.data[*k].get(i).copied().unwrap_or(f64::NAN)));
+                s.push_str(&format!("{}", ts.v(*t)));
+                for (k, u) in idx.iter().zip(&us) {
+                    s.push_str(&format!(",{}", u.v(r.data[*k].get(i).copied().unwrap_or(f64::NAN))));
                 }
                 s.push('\n');
             }
             s.push('\n');
             for cv in &r.curves {
-                s.push_str(&format!("# curve: {}: {} [{}] over {} [{}]\nx,value\n", cv.comp, cv.name, cv.unit, cv.x_name, cv.x_unit));
+                let (xu, yu) = (UnitSel::get(ctx, &cv.x_unit), UnitSel::get(ctx, &cv.unit));
+                s.push_str(&format!("# curve: {}: {} [{}] over {} [{}]\nx,value\n", cv.comp, cv.name, yu.shown, cv.x_name, xu.shown));
                 for (x, v) in cv.x.iter().zip(&cv.y) {
-                    s.push_str(&format!("{x},{v}\n"));
+                    s.push_str(&format!("{},{}\n", xu.v(*x), yu.v(*v)));
                 }
                 s.push('\n');
             }
             for sp in &r.spectra {
-                s.push_str(&format!("# spectrum: {}: {} [{}]\nfrequency,value\n", sp.comp, sp.name, sp.unit));
+                let (fu, yu) = (UnitSel::get(ctx, "Hz"), UnitSel::get(ctx, &sp.unit));
+                s.push_str(&format!("# spectrum: {}: {} [{}]\nfrequency [{}],value\n", sp.comp, sp.name, yu.shown, fu.shown));
                 for (f, v) in sp.freq.iter().zip(&sp.data) {
-                    s.push_str(&format!("{f},{v}\n"));
+                    s.push_str(&format!("{},{}\n", fu.v(*f), yu.v(*v)));
                 }
                 s.push('\n');
             }
         }
         let _ = std::fs::write(path, s);
     }
+}
+
+/// True when the case has 3D geometry and frames to show / animate (the Animation tab).
+pub fn has_animation(r: &CaseResult) -> bool {
+    !r.visuals.is_empty() && !r.frames.is_empty()
+}
+
+/// Whether tab `t` has anything to show for `results` (tabs without are hidden): Animation needs a
+/// case with 3D geometry and frames ([`has_animation`]) and is replaced by Modes for modal studies,
+/// the schematic / flow / audio / spectra / curves / fields tabs need their data.
+pub fn tab_available(t: RTab, results: &[CaseResult]) -> bool {
+    let any = |f: &dyn Fn(&CaseResult) -> bool| results.iter().any(f);
+    match t {
+        RTab::Plots | RTab::Table | RTab::Log => true,
+        RTab::Animation => results.first().is_some_and(|r| r.kind != StudyKind::Modal) && any(&has_animation),
+        RTab::Modes => results.first().is_some_and(|r| r.kind == StudyKind::Modal),
+        RTab::Spectra => any(&|r| !r.spectra.is_empty()),
+        RTab::Curves => super::curves::has_curves(results),
+        RTab::Fields => any(&|r| !r.fields.is_empty()),
+        RTab::Flow => any(&|r| r.flow.is_some() && !r.flow_frames.is_empty()),
+        RTab::Circuit => any(&super::circuit_view::has_data),
+        RTab::Motor => any(&super::motor_view::has_data),
+        RTab::Mechanics => any(&super::mech_view::has_data),
+        RTab::Thermal => any(&super::thermal_view::has_data),
+        RTab::Vehicle => any(&super::vehicle_view::has_data),
+        RTab::Audio => any(&super::audio::has_audio),
+    }
+}
+
+/// Tab to show when the current one is not available: Plots, or for results without channels the
+/// first tab with data.
+fn fallback_tab(results: &[CaseResult]) -> RTab {
+    if results.iter().any(|r| !r.channels.is_empty()) {
+        return RTab::Plots;
+    }
+    [RTab::Spectra, RTab::Curves, RTab::Fields, RTab::Flow, RTab::Audio, RTab::Table].into_iter().find(|t| tab_available(*t, results)).unwrap_or(RTab::Table)
 }
 
 /// Single-sided amplitude spectrum of a (possibly non-uniformly) sampled signal; the mean
@@ -1419,4 +1677,68 @@ fn r_fields(r: &CaseResult) -> Vec<(Field, String)> {
         v.push((Field::Scalar, if r.field_name.is_empty() { "scalar field".to_string() } else { r.field_name.clone() }));
     }
     v
+}
+
+/// A complex response of one quantity assembled from its amplitude and phase spectra (and dB twin).
+pub struct FreqGroup {
+    pub comp: String,
+    pub base: String,
+    pub unit: String,
+    pub f: Vec<f64>,
+    pub z: Vec<[f64; 2]>,
+    /// names of the spectra of the group (any of them selects it)
+    pub members: Vec<String>,
+}
+
+/// Base name and kind (0 amplitude, 1 phase, 2 dB) of a spectrum name of a frequency study: "X amplitude",
+/// "X phase", "X magnitude", and the impedance probes' "|Z|", "Z phase", "|Z| (dBΩ)".
+fn spec_base(name: &str) -> Option<(String, u8)> {
+    if let Some(b) = name.strip_suffix(" amplitude") {
+        return Some((b.to_string(), 0));
+    }
+    if name == "|Z|" {
+        return Some(("Z".into(), 0));
+    }
+    if name == "Z phase" {
+        return Some(("Z".into(), 1));
+    }
+    if name == "|Z| (dBΩ)" {
+        return Some(("Z".into(), 2));
+    }
+    if let Some(b) = name.strip_suffix(" phase") {
+        return Some((b.to_string(), 1));
+    }
+    name.strip_suffix(" magnitude").map(|b| (b.to_string(), 2))
+}
+
+/// Responses of `r` that have a phase spectrum next to their amplitude (or dB magnitude) spectrum.
+pub fn freq_groups(r: &CaseResult) -> Vec<FreqGroup> {
+    let mut m: HashMap<(String, String), [Option<&omp::wbm_link::Spectrum>; 3]> = HashMap::new();
+    let mut order: Vec<(String, String)> = vec![];
+    for s in &r.spectra {
+        let Some((b, k)) = spec_base(&s.name) else { continue };
+        let key = (s.comp.clone(), b);
+        if !m.contains_key(&key) {
+            order.push(key.clone());
+        }
+        m.entry(key).or_default()[k as usize] = Some(s);
+    }
+    let mut out = vec![];
+    for key in order {
+        let [a, p, d] = m[&key];
+        let Some(p) = p else { continue };
+        let (amp, unit): (Vec<f64>, String) = match (a, d) {
+            (Some(a), _) => (a.data.clone(), a.unit.clone()),
+            (None, Some(d)) => (d.data.iter().map(|x| 10f64.powf(x / 20.0)).collect(), String::new()),
+            _ => continue,
+        };
+        if amp.len() != p.data.len() {
+            continue;
+        }
+        let z = amp.iter().zip(&p.data).map(|(a, ph)| [a * ph.to_radians().cos(), a * ph.to_radians().sin()]).collect();
+        let f = p.freq.clone();
+        let members = [a, Some(p), d].into_iter().flatten().map(|s| s.name.clone()).collect();
+        out.push(FreqGroup { comp: key.0, base: key.1, unit, f, z, members });
+    }
+    out
 }

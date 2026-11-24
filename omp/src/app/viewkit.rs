@@ -1,8 +1,22 @@
-//! Shared helpers of the schematic result views (Circuit, Motor, Mechanics): pan / zoom camera on
-//! the model-map layout, theme colors, tooltips, color legend and small drawing primitives.
+//! Shared helpers of the schematic result views (Circuit, Motor, Mechanics, Thermal, Flow): pan / zoom
+//! camera on the model-map layout, theme colors, tooltips, color legend and small drawing primitives.
+//!
+//! Plot helpers: [`plot`], [`Hover`], [`axis_chips`], [`UnitSel`] (units, legend, cursor lines).
+//!
+//! Quantity selection of the viewers: [`Qty`] / [`QSel`] draw the tree of components with their
+//! selectable quantities nested under them (collapsed unless the component is selected or has quantities
+//! checked); [`trace_plots`] plots the checked time series, one plot per unit; [`static_panel`] shows
+//! single-state results (static equilibrium, modal base state) as value table and bar plots.
+//!
+//! Electrical / RF helpers: [`bode`] (magnitude in dB and unwrapped phase in degrees over a log
+//! frequency axis, two stacked linked plots), [`nyquist`] (Re vs Im), [`phasor_diagram`], and the
+//! periodic-signal readouts [`ee_stats`] (mean, RMS, peak-to-peak, ripple, fundamental frequency and
+//! phasor, THD over the last full fundamental periods) with the [`EeCache`] that keeps them per quantity.
 
+use super::icons::{self, ui};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::{Line, LineStyle, Plot, PlotPoints, PlotTransform, PlotUi, Points, VLine};
+use egui_plot::{Bar, BarChart, GridInput, GridMark, Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, PlotTransform, PlotUi, Points};
+use std::collections::HashMap;
 
 /// Pan / zoom camera over canvas units.
 pub struct Cam {
@@ -186,17 +200,211 @@ fn sample(pts: &[[f64; 2]], x: f64) -> Option<f64> {
     pts.iter().min_by(|a, b| (a[0] - x).abs().partial_cmp(&(b[0] - x).abs()).unwrap_or(std::cmp::Ordering::Equal)).map(|p| p[1]).filter(|y| y.is_finite())
 }
 
-/// Value indicators of a plot: while the pointer is over the plot (or over another plot of the same
-/// `group`, which share the x axis) a vertical line follows its x position, every curve gets a
-/// marker at that x and a box lists the values. Use as
-/// `let mut hv = Hover::begin(pu, group); hv.track(pu, name, color, unit, &pts); … ` inside the plot
-/// closure and `hv.paint(ui, &resp.transform, "t", "s")` after `show`; the plot itself should have
-/// `show_crosshair(false).show_x(false).show_y(false)`.
 /// A plot without the default crosshair and coordinate read-out (replaced by [`Hover`]).
 pub fn quiet(plot: Plot<'_>) -> Plot<'_> {
     plot.show_crosshair(false).show_x(false).show_y(false).cursor_color(Color32::TRANSPARENT)
 }
 
+/// The plot every result view uses: [`quiet`] plus one consistent set of interactions. Dragging pans,
+/// the secondary-button drag zooms to a box, Ctrl + wheel / pinch zooms and a double click resets.
+/// The mouse wheel / trackpad scroll does NOT pan (it scrolls the page, a plot must not drift when
+/// the pointer merely passes over it) and the axis areas do not zoom on drag. Names the legend only
+/// through [`with_legend`] and the axis units through [`axis_chips`].
+///
+/// Give a `salt` that contains the displayed units (`(name, x.shown, y.shown)`): the plot then starts
+/// fresh (auto bounds) when the unit changes instead of keeping bounds of the old unit.
+///
+/// Why plots used to creep sideways: the pointer line of [`Hover`] used to be a plot item, and plot
+/// items feed the automatic bounds (plus a 5 % margin). With the pointer in the margin the line lay
+/// outside the data, the bounds grew to include it, the margin grew again, the line moved on … so the
+/// x axis scrolled for as long as the pointer stayed near the left / right edge. Overlays that only
+/// mark a position (pointer line, "now" cursor) must be painted ([`Hover::paint`], [`now_line`]),
+/// never added as `VLine`s inside the plot closure.
+pub fn plot<'a>(salt: impl egui::AsIdSalt) -> Plot<'a> {
+    calm(quiet(Plot::new(salt)))
+}
+
+/// Only the interaction settings of [`plot`] (no wheel panning, no axis-drag zoom) for plots that keep
+/// the default crosshair read-out (audio waveform / spectrum).
+pub fn calm(plot: Plot<'_>) -> Plot<'_> {
+    plot.allow_scroll(false).allow_axis_zoom_drag(false)
+}
+
+/// Marker line at plot x `x` (the "now" cursor of the animations). Painted over the plot after `show`
+/// so it never takes part in the automatic bounds; call with `resp.transform`.
+pub fn now_line(ui: &egui::Ui, tr: &PlotTransform, x: f64, color: Color32) {
+    let frame = *tr.frame();
+    let px = tr.position_from_point_x(x);
+    if px.is_finite() && px >= frame.left() && px <= frame.right() {
+        ui.painter_at(frame).line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.5, color));
+    }
+}
+
+fn prefs_id() -> egui::Id {
+    egui::Id::unique("omp_plot_prefs")
+}
+
+/// Whether plots show their legend (one switch for the whole session; default on).
+pub fn legend_on(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<(bool, HashMap<String, String>)>(prefs_id())).map(|p| p.0).unwrap_or(true)
+}
+
+fn edit_prefs(ctx: &egui::Context, f: impl FnOnce(&mut (bool, HashMap<String, String>))) {
+    let mut p = ctx.data(|d| d.get_temp::<(bool, HashMap<String, String>)>(prefs_id())).unwrap_or((true, HashMap::new()));
+    f(&mut p);
+    ctx.data_mut(|d| d.insert_temp(prefs_id(), p));
+}
+
+pub fn set_legend_on(ctx: &egui::Context, on: bool) {
+    edit_prefs(ctx, |p| p.0 = on);
+}
+
+/// Adds the legend to `plot` unless it is switched off ([`legend_checkbox`], right-click menu).
+pub fn with_legend<'a>(ui: &egui::Ui, plot: Plot<'a>) -> Plot<'a> {
+    if legend_on(ui.ctx()) { plot.legend(Legend::default()) } else { plot }
+}
+
+/// The "legend" check box for the toolbar of a plot view.
+pub fn legend_checkbox(ui: &mut egui::Ui) {
+    let mut on = legend_on(ui.ctx());
+    if ui.checkbox(&mut on, "legend").on_hover_text("Show / hide the legend of the plots (also: right-click a plot)").changed() {
+        set_legend_on(ui.ctx(), on);
+    }
+}
+
+/// Display unit chosen for a quantity: the data are in the `native` unit and shown in `shown` (the
+/// choice is kept for the session per native unit, so every plot of that unit follows). `a`, `b` are the
+/// linear map `shown = a · native + b` ([`omp::units::affine`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnitSel {
+    pub native: String,
+    pub shown: String,
+    pub a: f64,
+    pub b: f64,
+}
+
+impl UnitSel {
+    /// The unit `native` is currently displayed in.
+    pub fn get(ctx: &egui::Context, native: &str) -> Self {
+        let shown = ctx.data(|d| d.get_temp::<(bool, HashMap<String, String>)>(prefs_id())).and_then(|p| p.1.get(native).cloned());
+        match shown {
+            Some(s) if omp::units::convert(1.0, native, &s).is_some() => {
+                let (a, b) = omp::units::affine(native, &s);
+                UnitSel { native: native.into(), shown: s, a, b }
+            }
+            _ => UnitSel { native: native.into(), shown: native.into(), a: 1.0, b: 0.0 },
+        }
+    }
+
+    /// The identity (data not converted), for axes without a physical unit.
+    pub fn none(unit: &str) -> Self {
+        UnitSel { native: unit.into(), shown: unit.into(), a: 1.0, b: 0.0 }
+    }
+
+    pub fn set(ctx: &egui::Context, native: &str, shown: &str) {
+        edit_prefs(ctx, |p| {
+            if shown == native {
+                p.1.remove(native);
+            } else {
+                p.1.insert(native.into(), shown.into());
+            }
+        });
+    }
+
+    /// Converted value.
+    pub fn v(&self, x: f64) -> f64 {
+        self.a * x + self.b
+    }
+
+    /// Plot points of `(x, y)` pairs with `x` shown in `xs` and `y` in `self`.
+    pub fn xy(&self, xs: &UnitSel, pts: impl Iterator<Item = (f64, f64)>) -> Vec<[f64; 2]> {
+        pts.map(|(x, y)| [xs.v(x), self.v(y)]).collect()
+    }
+}
+
+/// Text of an axis chip: "name [unit]" ("[unit]" without a name, "name" without a unit).
+fn axis_text(name: &str, unit: &str) -> String {
+    match (name.is_empty(), unit.is_empty()) {
+        (_, true) => name.to_string(),
+        (true, false) => format!("[{unit}]"),
+        (false, false) => format!("{name} [{unit}]"),
+    }
+}
+
+/// Unit entries of a menu: one selectable row per alternative of `sel.native`.
+fn unit_rows(ui: &mut egui::Ui, sel: &UnitSel) {
+    for u in omp::units::alternatives(&sel.native) {
+        if ui.selectable_label(u == sel.shown, u).clicked() {
+            UnitSel::set(ui.ctx(), &sel.native, u);
+            ui.ctx().request_repaint();
+            ui.close();
+        }
+    }
+}
+
+/// Axis labels of a plot as clickable chips plus the plot's right-click menu. Call right after
+/// `show`, with the plot's `resp.response` and `resp.transform`. `x` / `y` are `(quantity name, native
+/// unit of the data)`; the chip shows the unit the data are currently displayed in ([`UnitSel`]) and a
+/// click on it lists the alternatives of [`omp::units::alternatives`]. Axes whose unit has no
+/// alternatives (dimensionless, "step") show a plain label. The right-click menu offers "x unit",
+/// "y unit" submenus and the "show legend" switch. Choosing a unit only stores it: the plot code of
+/// the next frame converts its data with [`UnitSel::get`] (and should put the shown unit into the
+/// plot's id salt, see [`plot`]). Replaces `x_axis_label` / `y_axis_label`.
+pub fn axis_chips(ui: &mut egui::Ui, resp: &egui::Response, tr: &PlotTransform, x: Option<(&str, &str)>, y: Option<(&str, &str)>) {
+    let ctx = ui.ctx().clone();
+    let frame = *tr.frame();
+    let (_, tc, wall) = theme(ui.visuals().dark_mode);
+    let dark = ui.visuals().dark_mode;
+    let chip = |ui: &mut egui::Ui, which: &str, name: &str, native: &str, right: bool| {
+        let sel = UnitSel::get(&ctx, native);
+        let text = axis_text(name, &sel.shown);
+        let editable = !omp::units::alternatives(native).is_empty();
+        let painter = ui.painter_at(frame.expand(2.0));
+        let g = painter.layout_no_wrap(text, FontId::proportional(11.0), tc);
+        let size = g.size() + Vec2::new(if editable { 21.0 } else { 10.0 }, 4.0);
+        let pos = if right { Pos2::new(frame.right() - size.x - 4.0, frame.bottom() - size.y - 4.0) } else { Pos2::new(frame.left() + 4.0, frame.top() + 3.0) };
+        let r = Rect::from_min_size(pos, size);
+        let id = resp.id.with(("axis_chip", which));
+        let cr = ui.interact(r, id, if editable { egui::Sense::click() } else { egui::Sense::hover() });
+        let hot = editable && cr.hovered();
+        let bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, if hot { 245 } else { 190 }) } else { Color32::from_rgba_unmultiplied(255, 255, 255, if hot { 250 } else { 200 }) };
+        painter.rect_filled(r, CornerRadius::same(4), bg);
+        painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, if hot { tc } else { wall.gamma_multiply(0.6) }), StrokeKind::Inside);
+        painter.galley(r.min + Vec2::new(5.0, 2.0), g, tc);
+        if editable {
+            icons::paint(&painter, Rect::from_center_size(Pos2::new(r.right() - 9.0, r.center().y), Vec2::splat(11.0)), ui::CHEVRON_DOWN, tc);
+            let cr = cr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to change the unit");
+            egui::Popup::menu(&cr).show(|ui| unit_rows(ui, &sel));
+        }
+    };
+    if let Some((n, u)) = x {
+        chip(ui, "x", n, u, true);
+    }
+    if let Some((n, u)) = y {
+        chip(ui, "y", n, u, false);
+    }
+    resp.context_menu(|ui| {
+        let mut on = legend_on(ui.ctx());
+        if ui.checkbox(&mut on, "Show legend").changed() {
+            set_legend_on(ui.ctx(), on);
+        }
+        for (label, ax) in [("X unit", x), ("Y unit", y)] {
+            if let Some((_, native)) = ax
+                && !omp::units::alternatives(native).is_empty() {
+                    let sel = UnitSel::get(ui.ctx(), native);
+                    ui.menu_button(format!("{label} [{}]", sel.shown), |ui| unit_rows(ui, &sel));
+                }
+        }
+    });
+}
+
+/// Value indicators of a plot: while the pointer is over the plot (or over another plot of the same
+/// `group`, which share the x axis) a vertical line follows its x position, every curve gets a
+/// marker at that x and a box lists the values. Use as
+/// `let mut hv = Hover::begin(pu, group); hv.track(pu, name, color, unit, &pts); … ` inside the plot
+/// closure and `hv.paint(ui, &resp.transform, "t", "s")` after `show`; the plot itself should be a
+/// [`plot`]. The line and markers are painted by `paint` (not plot items, so they never feed back
+/// into the automatic bounds).
 pub struct Hover {
     x: Option<f64>,
     rows: Vec<(String, Color32, f64, String)>,
@@ -217,18 +425,13 @@ impl Hover {
                     x = Some(xv);
                 }
         }
-        if let Some(x) = x {
-            pu.vline(VLine::new("", x).color(Color32::from_white_alpha(80)).width(1.0).allow_hover(false));
-        }
         Hover { x, rows: vec![] }
     }
 
     /// Marks the curve `pts` (x ascending) at the pointer and lists its value.
-    pub fn track(&mut self, pu: &mut PlotUi<'_>, name: &str, color: Color32, unit: &str, pts: &[[f64; 2]]) {
+    pub fn track(&mut self, _pu: &mut PlotUi<'_>, name: &str, color: Color32, unit: &str, pts: &[[f64; 2]]) {
         let Some(x) = self.x else { return };
         let Some(y) = sample(pts, x) else { return };
-        pu.points(Points::new("", vec![[x, y]]).color(Color32::from_black_alpha(200)).radius(5.5).filled(true).allow_hover(false));
-        pu.points(Points::new("", vec![[x, y]]).color(color).radius(3.6).filled(true).allow_hover(false));
         self.rows.push((name.to_string(), color, y, unit.to_string()));
     }
 
@@ -248,22 +451,28 @@ impl Hover {
     /// Like [`Hover::paint`] with the x and y values shown as `show(x)` / `show_y(y)` (plots over logarithmic axes).
     pub fn paint_with(&self, ui: &egui::Ui, tr: &PlotTransform, x_name: &str, x_unit: &str, show: &dyn Fn(f64) -> f64, show_y: &dyn Fn(f64) -> f64) {
         let Some(x) = self.x else { return };
-        if self.rows.is_empty() {
-            return;
-        }
         let dark = ui.visuals().dark_mode;
         let (_, tc, wall) = theme(dark);
         let frame = *tr.frame();
         let painter = ui.painter_at(frame);
+        let px = tr.position_from_point_x(x);
+        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, Color32::from_white_alpha(80)));
+        for (_, col, y, _) in &self.rows {
+            let c = tr.position_from_point(&PlotPoint::new(x, *y));
+            painter.circle_filled(c, 5.5, Color32::from_black_alpha(200));
+            painter.circle_filled(c, 3.6, *col);
+        }
+        if self.rows.is_empty() {
+            return;
+        }
         let font = FontId::proportional(11.5);
         let head = painter.layout_no_wrap(format!("{x_name} = {} {x_unit}", omp::model::fmt_num(show(x))).trim_end().to_string(), FontId::proportional(11.5), tc.gamma_multiply(0.8));
         let gal: Vec<_> = self.rows.iter().take(12).map(|(n, _, y, u)| painter.layout_no_wrap(format!("{n}: {} {u}", omp::model::fmt_num(show_y(*y))).trim_end().to_string(), font.clone(), tc)).collect();
         let lh = gal.iter().map(|g| g.size().y).fold(0.0, f32::max).max(13.0) + 2.0;
         let w = gal.iter().map(|g| g.size().x + 14.0).fold(head.size().x, f32::max) + 12.0;
         let h = head.size().y + lh * gal.len() as f32 + 12.0;
-        let px = tr.position_from_point_x(x);
         let left = if px + 10.0 + w <= frame.right() { px + 10.0 } else { (px - 10.0 - w).max(frame.left() + 2.0) };
-        let r = Rect::from_min_size(Pos2::new(left, frame.top() + 6.0), Vec2::new(w, h));
+        let r = Rect::from_min_size(Pos2::new(left, frame.top() + 26.0), Vec2::new(w, h));
         painter.rect_filled(r, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 225) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 230) });
         painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, wall.gamma_multiply(0.7)), StrokeKind::Inside);
         let mut y = r.top() + 6.0;
@@ -275,4 +484,716 @@ impl Hover {
             y += lh;
         }
     }
+}
+
+// ------------------------------------------------------------------------ quantity selection
+
+/// Colors of the traces of one plot view (the same cycle in every viewer).
+pub const PAL: [Color32; 8] = [
+    Color32::from_rgb(86, 156, 236),
+    Color32::from_rgb(236, 128, 72),
+    Color32::from_rgb(110, 200, 110),
+    Color32::from_rgb(214, 100, 200),
+    Color32::from_rgb(230, 200, 70),
+    Color32::from_rgb(80, 200, 200),
+    Color32::from_rgb(210, 80, 90),
+    Color32::from_rgb(160, 160, 240),
+];
+
+/// The `i`-th trace color.
+pub fn pal(i: usize) -> Color32 {
+    PAL[i % PAL.len()]
+}
+
+/// A quantity a component offers for the plots: `key` identifies it for the viewer's data lookup,
+/// `unit` is the native unit of its data; `primary` quantities are checked when the component is first selected.
+#[derive(Clone, Debug)]
+pub struct Qty {
+    pub key: String,
+    pub name: String,
+    pub unit: String,
+    pub primary: bool,
+}
+
+impl Qty {
+    pub fn new(key: impl Into<String>, name: impl Into<String>, unit: impl Into<String>) -> Qty {
+        Qty { key: key.into(), name: name.into(), unit: unit.into(), primary: false }
+    }
+
+    /// Marks the quantity as one of the defaults of its component.
+    pub fn primary(mut self) -> Qty {
+        self.primary = true;
+        self
+    }
+}
+
+/// The quantities checked in the nested tree of a viewer: pairs (component index, quantity key) in the
+/// order they were checked (trace colors stay stable), the components that already got their defaults
+/// and the component whose node was last opened because it was selected.
+#[derive(Default)]
+pub struct QSel {
+    on: Vec<(usize, String)>,
+    defaulted: Vec<usize>,
+    opened: Option<usize>,
+}
+
+impl QSel {
+    /// Forgets everything (new results: component indices change).
+    pub fn reset(&mut self) {
+        *self = QSel::default();
+    }
+
+    pub fn is_on(&self, ci: usize, key: &str) -> bool {
+        self.on.iter().any(|(c, k)| *c == ci && k == key)
+    }
+
+    pub fn set(&mut self, ci: usize, key: &str, on: bool) {
+        let at = self.on.iter().position(|(c, k)| *c == ci && k == key);
+        match (on, at) {
+            (true, None) => self.on.push((ci, key.to_string())),
+            (false, Some(i)) => {
+                self.on.remove(i);
+            }
+            _ => {}
+        }
+    }
+
+    /// Number of checked quantities of component `ci`.
+    pub fn count(&self, ci: usize) -> usize {
+        self.on.iter().filter(|(c, _)| *c == ci).count()
+    }
+
+    /// Checked (component, quantity key) pairs in the order of checking.
+    pub fn items(&self) -> &[(usize, String)] {
+        &self.on
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.on.is_empty()
+    }
+
+    /// Checks the primary quantities (at most two) of component `ci` the first time it is selected.
+    pub fn ensure_defaults(&mut self, ci: usize, qs: &[Qty]) {
+        if self.defaulted.contains(&ci) {
+            return;
+        }
+        self.defaulted.push(ci);
+        if self.count(ci) == 0 {
+            for q in qs.iter().filter(|q| q.primary).take(2) {
+                self.on.push((ci, q.key.clone()));
+            }
+        }
+    }
+
+    /// Call with the viewer's selection after the tree: a component selected again later opens anew.
+    pub fn track(&mut self, sel: Option<usize>) {
+        if sel.is_none() {
+            self.opened = None;
+        }
+    }
+
+    /// One component node of the tree: a collapsible header (click selects the component, the number of
+    /// checked quantities is appended) with the check boxes of its quantities. The node starts open when
+    /// quantities are checked and opens when the component becomes the selected one; `qty` is only
+    /// evaluated while the node is open. Returns true when the header was clicked.
+    pub fn node(&mut self, ui: &mut egui::Ui, ci: usize, title: &str, selected: bool, qty: &dyn Fn() -> Vec<Qty>) -> bool {
+        let n = self.count(ci);
+        let id = ui.make_persistent_id(("qnode", ci));
+        let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, n > 0 || selected);
+        if selected && self.opened != Some(ci) {
+            st.set_open(true);
+            self.opened = Some(ci);
+        }
+        let mut clicked = false;
+        let text = if n > 0 { format!("{title}  ({n})") } else { title.to_string() };
+        st.show_header(ui, |ui| {
+            clicked = ui.selectable_label(selected, text).on_hover_text("Click to select; the arrow lists the quantities").clicked();
+        })
+        .body(|ui| {
+            for q in qty() {
+                let mut on = self.is_on(ci, &q.key);
+                let label = if q.unit.is_empty() || q.unit == "-" { q.name.clone() } else { format!("{} [{}]", q.name, q.unit) };
+                if ui.checkbox(&mut on, label).changed() {
+                    self.set(ci, &q.key, on);
+                }
+            }
+        });
+        clicked
+    }
+}
+
+/// One curve of a trace plot: native-unit samples `[x, y]`.
+pub struct Trace {
+    pub label: String,
+    pub unit: String,
+    pub pts: Vec<[f64; 2]>,
+    pub color: Color32,
+}
+
+/// Plots the traces, one plot per unit side by side (linked x axes and cursors, legend via
+/// [`with_legend`], unit chips on the axes). `x` is (axis name, native unit) of the x axis and `now` the
+/// shown time (cursor line).
+pub fn trace_plots(ui: &mut egui::Ui, salt: &str, traces: &[Trace], x: (&str, &str), now: Option<f64>, h: f32) {
+    let mut units: Vec<&str> = vec![];
+    for t in traces {
+        if !units.contains(&t.unit.as_str()) {
+            units.push(&t.unit);
+        }
+    }
+    if units.is_empty() {
+        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let xs = UnitSel::get(&ctx, x.1);
+    let gap = ui.spacing().item_spacing.x;
+    let w = ((ui.available_width() - gap * (units.len() as f32 - 1.0)) / units.len() as f32).max(150.0);
+    let axis = egui::Id::unique((salt, "trace_axis", &xs.shown));
+    ui.horizontal(|ui| {
+        for unit in &units {
+            let ys = UnitSel::get(&ctx, unit);
+            let resp = with_legend(ui, plot((salt, "trace", *unit, &xs.shown, &ys.shown)).width(w).height(h).link_axis(axis, [true, false])).show(ui, |pu| {
+                let mut hv = Hover::begin(pu, Some(axis));
+                for t in traces.iter().filter(|t| t.unit == *unit) {
+                    hv.line(pu, t.label.clone(), t.color, 1.8, LineStyle::Solid, &ys.shown, ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))));
+                }
+                hv
+            });
+            if let Some(t) = now {
+                now_line(ui, &resp.transform, xs.v(t), Color32::from_rgba_unmultiplied(255, 210, 60, 120));
+            }
+            resp.inner.paint(ui, &resp.transform, "t", &xs.shown);
+            axis_chips(ui, &resp.response, &resp.transform, Some((x.0, x.1)), Some(("", unit)));
+        }
+    });
+}
+
+/// A row of the value table of a single state: one value per column.
+pub struct StatRow {
+    pub label: String,
+    pub unit: String,
+    pub vals: Vec<f64>,
+    pub color: Color32,
+}
+
+/// Single-state results (static equilibrium: initial and equilibrium column; modal / frequency base
+/// state): a value table (values in the displayed units) and one bar plot per unit of the last column.
+pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRow], h: f32) {
+    if rows.is_empty() {
+        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let mut units: Vec<&str> = vec![];
+    for r in rows {
+        if !units.contains(&r.unit.as_str()) {
+            units.push(&r.unit);
+        }
+    }
+    let wt = (ui.available_width() * 0.45).clamp(260.0, 560.0);
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(wt);
+            egui::ScrollArea::both().id_salt((salt, "static_table")).max_height(h).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new((salt, "static_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                    ui.label(egui::RichText::new("quantity").strong());
+                    for c in cols {
+                        ui.label(egui::RichText::new(*c).strong());
+                    }
+                    ui.label(egui::RichText::new("unit").strong());
+                    ui.end_row();
+                    for r in rows {
+                        let ys = UnitSel::get(&ctx, &r.unit);
+                        ui.label(egui::RichText::new(&r.label).color(r.color));
+                        for v in &r.vals {
+                            ui.label(fmt_val(ys.v(*v)));
+                        }
+                        ui.label(egui::RichText::new(&ys.shown).weak());
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        let gap = ui.spacing().item_spacing.x;
+        let w = ((ui.available_width() - gap * (units.len() as f32 - 1.0)) / units.len() as f32).max(150.0);
+        for unit in &units {
+            let ys = UnitSel::get(&ctx, unit);
+            let items: Vec<&StatRow> = rows.iter().filter(|r| r.unit == *unit).collect();
+            let labels: Vec<String> = items.iter().map(|r| r.label.clone()).collect();
+            let bars: Vec<Bar> = items.iter().enumerate().map(|(j, r)| Bar::new(j as f64, ys.v(r.vals.last().copied().unwrap_or(0.0))).name(&r.label).fill(r.color).width(0.6)).collect();
+            let n = items.len();
+            let resp = plot(("static_bars", salt, *unit, &ys.shown))
+                .width(w)
+                .height(h)
+                .x_axis_formatter(move |m, _| {
+                    let i = m.value.round();
+                    if (m.value - i).abs() < 1e-6 && i >= 0.0 { labels.get(i as usize).map(|l| if l.chars().count() > 14 { format!("{}…", l.chars().take(13).collect::<String>()) } else { l.clone() }).unwrap_or_default() } else { String::new() }
+                })
+                .x_grid_spacer(move |_| (0..n).map(|i| GridMark { value: i as f64, step_size: 1.0 }).collect())
+                .show(ui, |pu| pu.bar_chart(BarChart::new("", bars)));
+            axis_chips(ui, &resp.response, &resp.transform, None, Some((cols.last().copied().unwrap_or(""), unit)));
+        }
+    });
+}
+
+/// A number for a table cell (four significant digits).
+pub fn fmt_val(x: f64) -> String {
+    if !x.is_finite() {
+        return "–".into();
+    }
+    omp::model::fmt_num(sig(x, 4))
+}
+
+/// `x` rounded to `n` significant digits.
+pub fn sig(x: f64, n: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let d = n - 1 - x.abs().log10().floor() as i32;
+    let p = 10f64.powi(d);
+    (x * p).round() / p
+}
+
+// ----------------------------------------------------------------- frequency-domain plots
+
+/// A complex response over frequency: `z[k] = [re, im]` at `f[k]` (ascending, Hz).
+pub struct FreqCurve {
+    pub label: String,
+    pub f: Vec<f64>,
+    pub z: Vec<[f64; 2]>,
+    pub color: Color32,
+}
+
+/// Grid marks of a logarithmic axis holding log10 of the values: a line per decade and, while the view
+/// spans few decades, at 2 … 9 times it.
+fn log_marks(input: GridInput) -> Vec<GridMark> {
+    let (lo, hi) = input.bounds;
+    if !lo.is_finite() || !hi.is_finite() || hi - lo > 60.0 {
+        return vec![];
+    }
+    let mut v = vec![];
+    for d in lo.floor() as i64..=hi.ceil() as i64 {
+        v.push(GridMark { value: d as f64, step_size: 1.0 });
+        if hi - lo < 3.5 {
+            for k in 2..10 {
+                v.push(GridMark { value: d as f64 + (k as f64).log10(), step_size: 0.1 });
+            }
+        }
+    }
+    v
+}
+
+/// Phase in degrees of the complex samples, unwrapped (continuous over ±180°).
+pub fn unwrapped_phase(z: &[[f64; 2]]) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::with_capacity(z.len());
+    let mut off = 0.0;
+    for (i, c) in z.iter().enumerate() {
+        let p = c[1].atan2(c[0]).to_degrees();
+        if i > 0 {
+            let d = p + off - out[i - 1];
+            off -= 360.0 * ((d + 180.0) / 360.0).floor();
+        }
+        out.push(p + off);
+    }
+    out
+}
+
+/// Bode plot: magnitude `20·log10 |z|` in dB above, unwrapped phase in degrees below, over a logarithmic
+/// frequency axis (the x axis chip shows the unit of the frequency); the two plots share the x axis and
+/// the hover cursor. `now_f` marks the shown frequency; `h` is the height of both together.
+pub fn bode(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f64>, h: f32) {
+    if curves.is_empty() {
+        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let xs = UnitSel::get(&ctx, "Hz");
+    let lx = |f: f64| xs.v(f).max(1e-30).log10();
+    let unf = |x: f64| 10f64.powf(x);
+    let axis = egui::Id::unique((salt, "bode_axis", &xs.shown));
+    let cur = egui::Id::unique((salt, "bode_cursor", &xs.shown));
+    let hh = ((h - 8.0) * 0.5).max(70.0);
+    let phase: Vec<Vec<f64>> = curves.iter().map(|c| unwrapped_phase(&c.z)).collect();
+    let now = now_f.map(lx);
+    for part in 0..2 {
+        let name = if part == 0 { "magnitude [dB]" } else { "phase [deg]" };
+        let base = plot((salt, "bode", part, &xs.shown)).height(hh).link_axis(axis, [true, false]).x_grid_spacer(log_marks).x_axis_formatter(move |m, _| omp::model::fmt_num(sig(unf(m.value), 3)));
+        let base = if part == 0 { with_legend(ui, base) } else { base };
+        let resp = base.show(ui, |pu| {
+            let mut hv = Hover::begin(pu, Some(cur));
+            for (ci, c) in curves.iter().enumerate() {
+                let pts: Vec<[f64; 2]> = c.f.iter().zip(&c.z).enumerate().filter(|(_, (f, _))| **f > 0.0).map(|(k, (f, z))| [lx(*f), if part == 0 { 20.0 * z[0].hypot(z[1]).max(1e-30).log10() } else { phase[ci][k] }]).filter(|p| p[1].is_finite()).collect();
+                hv.line(pu, c.label.clone(), c.color, 1.8, LineStyle::Solid, if part == 0 { "dB" } else { "°" }, pts);
+            }
+            hv
+        });
+        if let Some(x) = now {
+            now_line(ui, &resp.transform, x, Color32::from_rgba_unmultiplied(255, 210, 60, 120));
+        }
+        resp.inner.paint_with(ui, &resp.transform, "f", &xs.shown, &unf, &|y| y);
+        axis_chips(ui, &resp.response, &resp.transform, if part == 1 { Some(("frequency", "Hz")) } else { None }, Some((name, "")));
+    }
+}
+
+/// Nyquist plot: the complex response (real part against imaginary part, same scale on both axes, the
+/// mirror image for negative frequencies dashed) with the shown frequency marked and a read-out of the
+/// sample nearest to the pointer. `unit` is the native unit of the values ("" for ratios; then the
+/// critical point −1 is marked).
+pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, now_f: Option<f64>, w: f32, h: f32) {
+    if curves.is_empty() {
+        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let ys = UnitSel::get(&ctx, unit);
+    let conv = |c: &FreqCurve| -> Vec<[f64; 2]> { c.z.iter().map(|z| [ys.v(z[0]), ys.v(z[1])]).collect() };
+    let data: Vec<Vec<[f64; 2]>> = curves.iter().map(conv).collect();
+    let resp = with_legend(ui, plot((salt, "nyquist", &ys.shown)).width(w).height(h).data_aspect(1.0)).show(ui, |pu| {
+        for (c, d) in curves.iter().zip(&data) {
+            pu.line(Line::new(c.label.clone(), PlotPoints::from(d.clone())).color(c.color).width(1.8));
+            pu.line(Line::new("", PlotPoints::from(d.iter().map(|p| [p[0], -p[1]]).collect::<Vec<_>>())).color(c.color.gamma_multiply(0.45)).style(LineStyle::dashed_dense()).allow_hover(false));
+            if let Some(f) = now_f
+                && let Some(k) = c.f.iter().enumerate().min_by(|a, b| (a.1 - f).abs().partial_cmp(&(b.1 - f).abs()).unwrap_or(std::cmp::Ordering::Equal)).map(|x| x.0) {
+                    pu.points(Points::new("", PlotPoints::from(vec![d[k]])).color(c.color).radius(4.5).filled(true).allow_hover(false));
+                }
+        }
+        if unit.is_empty() {
+            pu.points(Points::new("−1 + j0", PlotPoints::from(vec![[-1.0, 0.0]])).color(Color32::from_rgb(235, 80, 70)).shape(egui_plot::MarkerShape::Cross).radius(6.0));
+        }
+    });
+    let tr = &resp.transform;
+    if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| tr.frame().contains(*p)) {
+        let mut best: Option<(f32, usize, usize)> = None;
+        for (ci, d) in data.iter().enumerate() {
+            for (k, q) in d.iter().enumerate() {
+                let s = tr.position_from_point(&PlotPoint::new(q[0], q[1]));
+                let dist = s.distance(p);
+                if dist < 16.0 && best.is_none_or(|b| dist < b.0) {
+                    best = Some((dist, ci, k));
+                }
+            }
+        }
+        if let Some((_, ci, k)) = best {
+            let (c, q) = (&curves[ci], data[ci][k]);
+            let s = tr.position_from_point(&PlotPoint::new(q[0], q[1]));
+            let painter = ui.painter_at(*tr.frame());
+            painter.circle_stroke(s, 6.0, Stroke::new(1.5, Color32::WHITE));
+            let mag = q[0].hypot(q[1]);
+            let un = &ys.shown;
+            tip(&painter, *tr.frame(), p, &format!("{}\nf = {} Hz\nRe = {} {un}\nIm = {} {un}\n|z| = {} {un}  ∠ {}°", c.label, fmt_val(c.f[k]), fmt_val(q[0]), fmt_val(q[1]), fmt_val(mag), fmt_val(q[1].atan2(q[0]).to_degrees())), ui.visuals().dark_mode);
+        }
+    }
+    axis_chips(ui, &resp.response, &resp.transform, Some(("real part", unit)), Some(("imaginary part", unit)));
+}
+
+/// A phasor of a [`phasor_diagram`]: `z = [re, im]` amplitude in `unit`.
+pub struct Phasor {
+    pub tag: String,
+    pub label: String,
+    pub unit: String,
+    pub z: [f64; 2],
+    pub color: Color32,
+}
+
+/// Phasor diagram: the phasors as arrows from the center, one scale per unit (the largest phasor of the
+/// first unit reaches 92 % of the radius, of the next ones 70 %, 48 % …), with a list of "amplitude ∠
+/// phase" beside it. `theta` (animation angle) adds the instantaneous value Re(z·e^{jθ}) of every phasor
+/// as a dot on the real axis.
+pub fn phasor_diagram(ui: &mut egui::Ui, h: f32, items: &[Phasor], theta: Option<f32>) {
+    if items.is_empty() {
+        ui.label(egui::RichText::new("Check voltages / currents in the tree on the left to see their phasors.").weak());
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    let (bg, tc, wall) = theme(dark);
+    let mut units: Vec<&str> = vec![];
+    for it in items {
+        if !units.contains(&it.unit.as_str()) {
+            units.push(&it.unit);
+        }
+    }
+    ui.horizontal_top(|ui| {
+        let (resp, p) = ui.allocate_painter(Vec2::splat(h), egui::Sense::hover());
+        p.rect_filled(resp.rect, 4.0, bg);
+        let c = resp.rect.center();
+        let rad = 0.5 * h - 12.0;
+        p.circle_stroke(c, rad, Stroke::new(1.0, wall.gamma_multiply(0.5)));
+        p.line_segment([c - Vec2::new(rad, 0.0), c + Vec2::new(rad, 0.0)], Stroke::new(1.0, wall.gamma_multiply(0.4)));
+        p.line_segment([c - Vec2::new(0.0, rad), c + Vec2::new(0.0, rad)], Stroke::new(1.0, wall.gamma_multiply(0.4)));
+        for it in items {
+            let g = units.iter().position(|u| *u == it.unit).unwrap_or(0);
+            let m = items.iter().filter(|x| x.unit == it.unit).map(|x| x.z[0].hypot(x.z[1])).fold(0.0, f64::max);
+            let a = it.z[0].hypot(it.z[1]);
+            if m <= 0.0 || a <= 0.0 {
+                continue;
+            }
+            let scale = (0.92 - 0.22 * g as f32).max(0.3);
+            let q = c + Vec2::new(it.z[0] as f32, -it.z[1] as f32) / m as f32 * rad * scale;
+            arrow(&p, c, q, it.color, 2.0, 9.0);
+            p.text(q + Vec2::new(4.0, -4.0), Align2::LEFT_BOTTOM, &it.tag, FontId::proportional(11.0), it.color);
+            if let Some(th) = theta {
+                let (s, co) = th.sin_cos();
+                let inst = (it.z[0] as f32 * co - it.z[1] as f32 * s) / m as f32 * rad * scale;
+                let pp = c + Vec2::new(inst, 0.0);
+                p.circle_filled(pp, 3.0, it.color);
+                p.line_segment([q, pp], Stroke::new(0.8, it.color.gamma_multiply(0.5)));
+            }
+        }
+        p.text(resp.rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, if units.len() > 1 { "phasors (one scale per unit)" } else { "phasors" }, FontId::proportional(10.5), tc);
+        ui.vertical(|ui| {
+            for it in items {
+                ui.label(egui::RichText::new(format!("{}  {}: {}", it.tag, it.label, phasor_text([it.z[0] as f32, it.z[1] as f32], &it.unit))).color(it.color));
+            }
+        });
+    });
+}
+
+// ----------------------------------------------------------------- periodic-signal read-outs
+
+/// Read-outs of a (nearly) periodic signal over its last full fundamental periods, see [`ee_stats`].
+#[derive(Clone, Debug, Default)]
+pub struct EeStats {
+    pub mean: f64,
+    pub rms: f64,
+    pub min: f64,
+    pub max: f64,
+    /// fundamental frequency [Hz] (None: no periodic component, the figures are over the whole run)
+    pub f0: Option<f64>,
+    /// amplitude of the fundamental and its phase [rad] in `A·cos(2π f0 t + φ)` (absolute time)
+    pub amp1: f64,
+    pub phase1: f64,
+    /// total harmonic distortion (harmonics 2 … 50 over the fundamental)
+    pub thd: Option<f64>,
+    /// number of periods in the window
+    pub periods: f64,
+}
+
+impl EeStats {
+    pub fn pk_pk(&self) -> f64 {
+        self.max - self.min
+    }
+
+    /// RMS of the part without the mean.
+    pub fn ac_rms(&self) -> f64 {
+        (self.rms * self.rms - self.mean * self.mean).max(0.0).sqrt()
+    }
+
+    /// Peak-to-peak ripple in percent of the mean (None for a signal without a mean).
+    pub fn ripple_pct(&self) -> Option<f64> {
+        (self.mean.abs() > 1e-9 * self.rms.max(1e-30)).then(|| 100.0 * self.pk_pk() / self.mean.abs())
+    }
+}
+
+fn finite_pairs(t: &[f64], y: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    t.iter().zip(y).filter(|(a, b)| a.is_finite() && b.is_finite()).map(|(a, b)| (*a, *b)).unzip()
+}
+
+/// Linear interpolation at the ascending sample times `x` (cursor `j` advances along `t`).
+fn interp(t: &[f64], y: &[f64], x: f64, j: &mut usize) -> f64 {
+    let n = t.len();
+    while *j + 2 < n && t[*j + 1] < x {
+        *j += 1;
+    }
+    let (a, b) = (t[*j], t[*j + 1]);
+    let s = if b > a { ((x - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+    y[*j] + s * (y[*j + 1] - y[*j])
+}
+
+fn resample(t: &[f64], y: &[f64], t0: f64, dt: f64, n: usize) -> Vec<f64> {
+    let mut j = 0;
+    (0..n).map(|i| interp(t, y, t0 + i as f64 * dt, &mut j)).collect()
+}
+
+/// Complex amplitude `2/N · Σ v_i e^{-j2π f t_i}` of the uniform samples `v` (first at `t0`, spacing `dt`):
+/// `|c|` and `arg c` are amplitude and phase of the component `A cos(2π f t + φ)`.
+fn dft_c(v: &[f64], t0: f64, dt: f64, f: f64) -> [f64; 2] {
+    let w = std::f64::consts::TAU * f;
+    let (sd, cd) = (w * dt).sin_cos();
+    let (mut s, mut c) = (w * t0).sin_cos();
+    let (mut re, mut im) = (0.0, 0.0);
+    for x in v {
+        re += x * c;
+        im -= x * s;
+        (c, s) = (c * cd - s * sd, s * cd + c * sd);
+    }
+    let k = 2.0 / v.len().max(1) as f64;
+    [re * k, im * k]
+}
+
+/// Frequency of the dominant periodic component of a signal (the largest peak of the spectrum of the last
+/// 60 % of the run), refined to a fraction of a bin; None for a signal without one (DC, noise, a trend).
+pub fn fundamental(t: &[f64], y: &[f64]) -> Option<f64> {
+    let (t, y) = finite_pairs(t, y);
+    let n0 = t.len();
+    if n0 < 16 {
+        return None;
+    }
+    let (ta, tb) = (t[0], t[n0 - 1]);
+    let span = tb - ta;
+    if span <= 0.0 {
+        return None;
+    }
+    let w0 = ta + 0.4 * span;
+    let n = 1024usize;
+    let dt = (tb - w0) / n as f64;
+    let mut v = resample(&t, &y, w0, dt, n);
+    let mean = v.iter().sum::<f64>() / n as f64;
+    v.iter_mut().for_each(|x| *x -= mean);
+    let ac = (v.iter().map(|x| x * x).sum::<f64>() / n as f64).sqrt();
+    if ac <= 1e-6 * (mean.abs() + ac).max(1e-30) {
+        return None;
+    }
+    // Hann-windowed spectrum
+    let hann: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos()).collect();
+    let vw: Vec<f64> = v.iter().zip(&hann).map(|(a, b)| a * b).collect();
+    let mags: Vec<f64> = (0..n / 2).map(|k| if k == 0 { 0.0 } else { let c = dft_c(&vw, 0.0, 1.0, k as f64 / n as f64); c[0].hypot(c[1]) }).collect();
+    let (k, peak) = mags.iter().enumerate().skip(2).fold((0, 0.0), |b, (k, m)| if *m > b.1 { (k, *m) } else { b });
+    // amplitude of the peak (Hann gain 1/2) against the AC content
+    if k < 2 || peak * 2.0 / std::f64::consts::SQRT_2 < 0.1 * ac {
+        return None;
+    }
+    let bin = 1.0 / (n as f64 * dt);
+    let fc = k as f64 * bin;
+    // refine on the unwindowed data: golden-section search of |c(f)| within ±1 bin
+    let (mut a, mut b) = (fc - bin, fc + bin);
+    let g = 0.618_033_988_75;
+    let amp = |f: f64| {
+        let c = dft_c(&v, w0, dt, f.max(1e-12));
+        c[0].hypot(c[1])
+    };
+    let (mut c1, mut c2) = (b - g * (b - a), a + g * (b - a));
+    let (mut f1, mut f2) = (amp(c1), amp(c2));
+    for _ in 0..28 {
+        if f1 > f2 {
+            b = c2;
+            (c2, f2) = (c1, f1);
+            c1 = b - g * (b - a);
+            f1 = amp(c1);
+        } else {
+            a = c1;
+            (c1, f1) = (c2, f2);
+            c2 = a + g * (b - a);
+            f2 = amp(c2);
+        }
+    }
+    Some(0.5 * (a + b))
+}
+
+/// Mean, RMS, extremes, fundamental (frequency, amplitude, phase) and THD of a signal over its last full
+/// fundamental periods (up to 20, none of the first 40 % of the run unless `f_hint` is given). `f_hint`
+/// fixes the fundamental (use the frequency of a reference signal so the phases of several signals are
+/// comparable); without it the dominant component is looked for ([`fundamental`]). A signal without a
+/// periodic component gets the figures of the whole run and `f0 = None`.
+pub fn ee_stats(t: &[f64], y: &[f64], f_hint: Option<f64>) -> Option<EeStats> {
+    let (t, y) = finite_pairs(t, y);
+    if t.len() < 2 {
+        return None;
+    }
+    let (ta, tb) = (t[0], t[t.len() - 1]);
+    let span = tb - ta;
+    if span <= 0.0 {
+        return None;
+    }
+    let f0 = f_hint.filter(|f| *f > 0.0).or_else(|| fundamental(&t, &y));
+    let avail = if f_hint.is_some() { span } else { 0.6 * span };
+    let np = f0.map(|f| (avail * f).floor().min(20.0)).filter(|n| *n >= 1.0);
+    let (w0, w1, n) = match (f0, np) {
+        (Some(f), Some(np)) => (tb - np / f, tb, np as usize * 512),
+        _ => (ta, tb, 2048),
+    };
+    let dt = (w1 - w0) / n as f64;
+    let v = resample(&t, &y, w0, dt, n);
+    let mean = v.iter().sum::<f64>() / n as f64;
+    let rms = (v.iter().map(|x| x * x).sum::<f64>() / n as f64).sqrt();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (ti, yi) in t.iter().zip(&y) {
+        if *ti >= w0 - 1e-12 * span && *ti <= w1 + 1e-12 * span {
+            lo = lo.min(*yi);
+            hi = hi.max(*yi);
+        }
+    }
+    if !lo.is_finite() {
+        (lo, hi) = (v.iter().cloned().fold(f64::INFINITY, f64::min), v.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    }
+    let mut st = EeStats { mean, rms, min: lo, max: hi, ..Default::default() };
+    if let (Some(f), Some(np)) = (f0, np) {
+        let c1 = dft_c(&v, w0, dt, f);
+        st.f0 = Some(f);
+        st.periods = np;
+        st.amp1 = c1[0].hypot(c1[1]);
+        st.phase1 = c1[1].atan2(c1[0]);
+        if st.amp1 > 1e-9 * rms.max(1e-30) {
+            let top = 50.min(n / np as usize / 2 - 1).max(2);
+            let h2: f64 = (2..=top).map(|h| dft_c(&v, w0, dt, h as f64 * f)).map(|c| c[0] * c[0] + c[1] * c[1]).sum();
+            st.thd = Some(h2.sqrt() / st.amp1);
+        }
+    }
+    Some(st)
+}
+
+/// Read-outs kept per quantity (they cost a few ms each): `get` computes on the first request of a key.
+#[derive(Default)]
+pub struct EeCache {
+    map: HashMap<String, Option<EeStats>>,
+}
+
+impl EeCache {
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    pub fn get(&mut self, key: &str, compute: impl FnOnce() -> Option<EeStats>) -> Option<EeStats> {
+        self.map.entry(key.to_string()).or_insert_with(compute).clone()
+    }
+}
+
+/// A row of [`ee_table`].
+pub struct EeRow {
+    pub label: String,
+    pub unit: String,
+    pub color: Color32,
+    pub st: Option<EeStats>,
+}
+
+/// Table of the read-outs of [`ee_stats`]: mean, RMS, AC RMS, peak-to-peak, ripple, fundamental
+/// (frequency, amplitude, phase against the cosine at t = 0) and THD of every row, in the displayed units.
+pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
+    if rows.is_empty() {
+        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    egui::ScrollArea::both().id_salt((salt, "ee_scroll")).max_height(h).auto_shrink([false, true]).show(ui, |ui| {
+        egui::Grid::new((salt, "ee_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+            for hd in ["quantity", "mean", "RMS", "AC RMS", "pk–pk", "ripple", "f₀ [Hz]", "fundamental", "phase", "THD"] {
+                ui.label(egui::RichText::new(hd).strong());
+            }
+            ui.end_row();
+            for r in rows {
+                let ys = UnitSel::get(&ctx, &r.unit);
+                let u = if ys.shown.is_empty() || ys.shown == "-" { String::new() } else { format!(" {}", ys.shown) };
+                ui.label(egui::RichText::new(format!("{}{}", r.label, if u.is_empty() { String::new() } else { format!(" [{}]", ys.shown) })).color(r.color));
+                let Some(s) = &r.st else {
+                    for _ in 0..9 {
+                        ui.label("–");
+                    }
+                    ui.end_row();
+                    continue;
+                };
+                // a shown unit with an offset (°C) only shifts the mean and the extremes
+                let d = |x: f64| fmt_val(ys.a * x);
+                ui.label(fmt_val(ys.v(s.mean)));
+                ui.label(d(s.rms));
+                ui.label(d(s.ac_rms()));
+                ui.label(d(s.pk_pk()));
+                ui.label(s.ripple_pct().map(|p| format!("{} %", fmt_val(p))).unwrap_or("–".into()));
+                ui.label(s.f0.map(fmt_val).unwrap_or("–".into()));
+                ui.label(if s.f0.is_some() { d(s.amp1) } else { "–".into() });
+                ui.label(if s.f0.is_some() { format!("{}°", fmt_val(s.phase1.to_degrees())) } else { "–".into() });
+                ui.label(s.thd.map(|t| format!("{} %", fmt_val(100.0 * t))).unwrap_or("–".into()));
+                ui.end_row();
+            }
+        });
+    });
+    ui.label(egui::RichText::new("Over the last full periods of the dominant frequency f₀ (up to 20; the whole run for a signal without one). Ripple = pk–pk / |mean|; THD = harmonics 2 … 50 over the fundamental; phase of A·cos(2π f₀ t + φ).").small().weak());
 }

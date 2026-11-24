@@ -2,12 +2,18 @@
 //! symbols (resistor, capacitor, inductor, sources, diode, switch / MOSFET / IGBT with their on-off
 //! state, transformer, converters with their leg states, machines, controllers), wires and nodes
 //! colored by voltage (diverging around ground), dots moving along the wires with the current,
-//! dissipation tint on resistors, and a bottom panel with the traces of the selected component
-//! (transient) or its phasor diagram and frequency response (AC sweep).
+//! dissipation tint on resistors. The tree on the left lists every component as a collapsible node
+//! with its quantities (voltage, current, power, temperature, speed, torque, duty ratios, recorded
+//! channels) nested under it (opened for the selected component or one with quantities checked); the
+//! bottom panel shows the checked ones by study kind:
+//! - transient: traces (one plot per unit), RMS / mean / ripple / THD read-outs over the last full
+//!   fundamental periods, and the phasor diagram of their fundamentals;
+//! - AC sweep (frequency study): Bode plot (dB and degrees over a log frequency axis, optionally as a
+//!   transfer function against a reference signal), Nyquist plot and phasor diagram at the shown frequency;
+//! - static (DC operating point): value table (initial / equilibrium) and bar plots.
 
-use super::viewkit::{self, along, arrow, legend, max_abs, mix, phasor_text, poly_dist, poly_len, rot, theme, tip, Cam, Hover};
+use super::viewkit::{self, along, arrow, legend, max_abs, mix, phasor_text, poly_dist, poly_len, rot, theme, tip, Cam, EeCache, EeRow, FreqCurve, Phasor, QSel, Qty, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::{Legend, Plot, VLine};
 use omp::circuit::viz::{CircGeo, CircuitViz, CompSt};
 use omp::model::fmt_num;
 use omp::run::CaseResult;
@@ -31,6 +37,16 @@ struct Cache {
     phase: Vec<Vec<f32>>,
 }
 
+/// Tabs of the bottom panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PTab {
+    Traces,
+    Readouts,
+    Phasors,
+    Bode,
+    Nyquist,
+}
+
 pub struct CircuitView {
     pub cmap: Colormap,
     /// color range over the whole run (stable colors) instead of the shown frame
@@ -41,13 +57,20 @@ pub struct CircuitView {
     pub heat: bool,
     pub panel: bool,
     pub sel: Option<usize>,
+    /// quantities checked in the tree
+    qs: QSel,
+    ptab: PTab,
+    /// reference signal of the AC transfer functions: (component, current instead of voltage)
+    ref_sel: Option<(usize, bool)>,
+    ref_init: bool,
+    ee: EeCache,
     cam: Cam,
     cache: Option<Cache>,
 }
 
 impl Default for CircuitView {
     fn default() -> Self {
-        CircuitView { cmap: Colormap::Diverging, global_range: true, dots: true, labels: true, values: true, heat: true, panel: true, sel: None, cam: Cam::default(), cache: None }
+        CircuitView { cmap: Colormap::Diverging, global_range: true, dots: true, labels: true, values: true, heat: true, panel: true, sel: None, qs: QSel::default(), ptab: PTab::Traces, ref_sel: None, ref_init: false, ee: EeCache::default(), cam: Cam::default(), cache: None }
     }
 }
 
@@ -55,11 +78,116 @@ impl CircuitView {
     pub fn refit(&mut self) {
         self.cam.fitted = false;
         self.sel = None;
+        self.qs.reset();
+        self.ee.clear();
+        self.ref_sel = None;
+        self.ref_init = false;
     }
 
     pub fn refit_view(&mut self) {
         self.cam.fitted = false;
     }
+
+    /// Checks the default quantities of the selected component the first time it is selected.
+    fn sync(&mut self, r: &CaseResult, circ: &CircuitViz) {
+        if let Some(ci) = self.sel.filter(|c| *c < circ.layout.comps.len()) {
+            let qs = if circ.frames.is_empty() { ac_qtys() } else { qtys(r, circ, ci) };
+            self.qs.ensure_defaults(ci, &qs);
+        }
+        self.qs.track(self.sel);
+    }
+}
+
+fn is_ctrl(kind: &str) -> bool {
+    matches!(kind, "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl")
+}
+
+/// Quantities of a component in a transient / static result: voltage, current, power, temperature, machine
+/// speed and torque, converter duty ratios and the channels recorded for it.
+fn qtys(r: &CaseResult, circ: &CircuitViz, ci: usize) -> Vec<Qty> {
+    let g = &circ.layout.comps[ci];
+    let mut out = vec![];
+    let machine = matches!(g.kind.as_str(), "el_pmsm" | "el_induction" | "el_dc_motor");
+    let conv = matches!(g.kind.as_str(), "el_half_bridge" | "el_hbridge" | "el_inverter3");
+    let ctrl = is_ctrl(&g.kind);
+    let chans: Vec<(usize, &omp::run::ChannelMeta)> = r.channels.iter().enumerate().filter(|(_, c)| c.comp == g.name && !matches!(c.name.as_str(), "voltage" | "current" | "power")).collect();
+    if machine {
+        out.push(Qty::new("speed", "speed", "rpm").primary());
+        out.push(Qty::new("torque", "torque", "N·m").primary());
+    }
+    if conv && let Some(st) = circ.frames.first().map(|f| &f.c[ci]) {
+        for k in 0..st.x.len() / 3 {
+            let q = Qty::new(format!("duty{k}"), if st.x.len() > 3 { format!("duty ratio leg {}", k + 1) } else { "duty ratio".to_string() }, "-");
+            out.push(if k < 2 { q.primary() } else { q });
+        }
+    }
+    if !ctrl {
+        let main = !machine && !conv;
+        let q = |q: Qty| if main { q.primary() } else { q };
+        out.push(q(Qty::new("v", "voltage", "V")));
+        out.push(q(Qty::new("i", "current", "A")));
+        out.push(Qty::new("p", "power absorbed", "W"));
+        if circ.frames.iter().any(|f| f.c.get(ci).is_some_and(|s| s.temp.is_some())) {
+            out.push(Qty::new("temp", "temperature", "°C"));
+        }
+    }
+    let first = out.is_empty();
+    for (n, (i, c)) in chans.into_iter().enumerate() {
+        let q = Qty::new(format!("ch:{i}"), c.name.clone(), c.unit.clone());
+        out.push(if first && n < 2 { q.primary() } else { q });
+    }
+    out
+}
+
+/// Quantities of a component in an AC sweep: voltage and current phasor, impedance.
+fn ac_qtys() -> Vec<Qty> {
+    vec![Qty::new("v", "voltage", "V").primary(), Qty::new("i", "current", "A").primary(), Qty::new("z", "impedance V/I", "Ω")]
+}
+
+/// Time series `[t, value]` of a quantity of [`qtys`].
+fn series(r: &CaseResult, circ: &CircuitViz, ci: usize, key: &str) -> Vec<[f64; 2]> {
+    let st = |f: &dyn Fn(&CompSt) -> Option<f64>| -> Vec<[f64; 2]> { circ.frames.iter().filter_map(|fr| fr.c.get(ci).and_then(f).map(|v| [fr.t, v])).collect() };
+    match key {
+        "v" => st(&|s| Some(s.v as f64)),
+        "i" => st(&|s| Some(s.i as f64)),
+        "p" => st(&|s| Some(s.p as f64)),
+        "temp" => st(&|s| s.temp.map(|t| t as f64)),
+        "speed" => st(&|s| s.x.first().map(|w| *w as f64 * 30.0 / std::f64::consts::PI)),
+        "torque" => st(&|s| s.x.get(2).map(|t| *t as f64)),
+        _ => {
+            if let Some(k) = key.strip_prefix("duty").and_then(|k| k.parse::<usize>().ok()) {
+                st(&|s| s.x.get(3 * k).map(|d| *d as f64))
+            } else if let Some(i) = key.strip_prefix("ch:").and_then(|k| k.parse::<usize>().ok()) {
+                r.time.iter().zip(r.data.get(i).map(|d| d.as_slice()).unwrap_or(&[])).map(|(t, y)| [*t, *y]).collect()
+            } else {
+                vec![]
+            }
+        }
+    }
+}
+
+fn cdiv(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let d = b[0] * b[0] + b[1] * b[1];
+    [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d]
+}
+
+/// Complex response `[re, im]` of a quantity of [`ac_qtys`] at every swept frequency.
+fn ac_series(circ: &CircuitViz, ci: usize, key: &str) -> Vec<[f64; 2]> {
+    let c = |f: &omp::circuit::viz::AcFrame| f.c.get(ci).copied().unwrap_or_default();
+    let z = |a: [f32; 2]| [a[0] as f64, a[1] as f64];
+    circ.ac
+        .iter()
+        .map(|f| match key {
+            "v" => z(c(f)[0]),
+            "i" => z(c(f)[1]),
+            _ => cdiv(z(c(f)[0]), z(c(f)[1])),
+        })
+        .collect()
+}
+
+fn qty_info(r: &CaseResult, circ: &CircuitViz, ci: usize, key: &str) -> Option<Qty> {
+    let q = if circ.frames.is_empty() { ac_qtys() } else { qtys(r, circ, ci) };
+    q.into_iter().find(|q| q.key == key)
 }
 
 /// Whether the result carries a circuit schematic with data.
@@ -153,27 +281,28 @@ impl CircuitView {
                 }
             });
         });
-        ui.checkbox(&mut self.global_range, "range over the whole run").on_hover_text("stable colors over the animation; off: the range of the shown frame");
-        ui.checkbox(&mut self.dots, "current dots").on_hover_text("dots moving along the wires: speed ∝ √|i|, direction = sign of the current (positive from the first to the second end of the wire)");
-        ui.checkbox(&mut self.heat, "dissipation tint").on_hover_text("resistors glow with their dissipated power relative to the largest in the run");
+        ui.checkbox(&mut self.global_range, "range over the whole run").on_hover_text("Stable colors over the animation; off: the range of the shown frame");
+        ui.checkbox(&mut self.dots, "current dots").on_hover_text("Dots moving along the wires: speed ∝ √|i|, direction = sign of the current (positive from the first to the second end of the wire)");
+        ui.checkbox(&mut self.heat, "dissipation tint").on_hover_text("Resistors glow with their dissipated power relative to the largest in the run");
         ui.checkbox(&mut self.labels, "labels");
-        ui.checkbox(&mut self.values, "values").on_hover_text("voltage and current next to the components");
-        ui.checkbox(&mut self.panel, if c.frames.is_empty() { "phasors and frequency response" } else { "traces of the selected component" });
+        ui.checkbox(&mut self.values, "values").on_hover_text("Voltage and current next to the components");
+        ui.checkbox(&mut self.panel, "plots of the checked quantities");
         ui.separator();
         ui.label(RichText::new("Components").strong());
-        egui::ScrollArea::vertical().id_salt("circ_comps").max_height(300.0).show(ui, |ui| {
-            for (i, g) in c.layout.comps.iter().enumerate() {
-                if g.kind == "el_ground" {
-                    continue;
-                }
-                let txt = if g.label.is_empty() { g.name.clone() } else { format!("{} — {}", g.name, g.label) };
-                if ui.selectable_label(self.sel == Some(i), txt).clicked() {
-                    self.sel = Some(i);
-                }
+        self.sync(r, c);
+        for (i, g) in c.layout.comps.iter().enumerate() {
+            if g.kind == "el_ground" {
+                continue;
             }
-        });
+            let txt = if g.label.is_empty() { g.name.clone() } else { format!("{} — {}", g.name, g.label) };
+            let selected = self.sel == Some(i);
+            let ac = c.frames.is_empty();
+            if self.qs.node(ui, i, &txt, selected, &|| if ac { ac_qtys() } else { qtys(r, c, i) }) {
+                self.sel = Some(i);
+            }
+        }
         ui.separator();
-        ui.label(RichText::new("Wire and node colors show the voltage against ground; dots show the current. Hover for values, click a component for its traces, drag to pan, scroll to zoom.").small().weak());
+        ui.label(RichText::new("Wire and node colors show the voltage against ground; dots show the current. Hover for values, click a component (or open its node) and tick quantities to plot them, drag to pan, scroll to zoom.").small().weak());
     }
 
     /// The schematic at frame `k` (AC: frequency index) of `r`; `theta` is the animation phase of
@@ -185,6 +314,7 @@ impl CircuitView {
             return;
         }
         self.ensure_cache(case, circ);
+        self.sync(r, circ);
         let ac_mode = circ.frames.is_empty();
         let nf = if ac_mode { circ.ac.len() } else { circ.frames.len() };
         let k = k.min(nf - 1);
@@ -224,7 +354,16 @@ impl CircuitView {
             Color32::from_rgb(c[0], c[1], c[2])
         };
 
-        let panel_h = if self.panel && self.sel.is_some() { (ui.available_height() * 0.36).clamp(170.0, 300.0) } else { 0.0 };
+        let stat = r.kind == omp::model::StudyKind::Static;
+        let panel_h = if !self.panel {
+            0.0
+        } else if ac_mode {
+            (ui.available_height() * 0.5).clamp(280.0, 460.0)
+        } else if stat {
+            (ui.available_height() * 0.3).clamp(150.0, 260.0)
+        } else {
+            (ui.available_height() * 0.38).clamp(190.0, 320.0)
+        };
         let avail = ui.available_size() - Vec2::new(0.0, panel_h + if panel_h > 0.0 { 6.0 } else { 0.0 });
         let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
         let rect = resp.rect;
@@ -281,12 +420,12 @@ impl CircuitView {
                 let a = (i.abs() / cache.imax).sqrt().min(1.0);
                 if n >= 1 && (a > 0.03 || draw.ac.is_some()) {
                     let off = draw.ph.get(wi).copied().unwrap_or(0.0);
-                    let strength = if draw.ac.is_some() { (cache.imax.recip() * circ.ac[draw.ac.unwrap()].w.get(wi).map(|z| z[0].hypot(z[1])).unwrap_or(0.0)).sqrt().min(1.0) } else { a };
+                    let strength = if let Some(ac) = draw.ac { (cache.imax.recip() * circ.ac[ac].w.get(wi).map(|z| z[0].hypot(z[1])).unwrap_or(0.0)).sqrt().min(1.0) } else { a };
                     if strength > 0.03 {
                         let r = (1.3 + 1.1 * strength) * zoom.sqrt();
                         let dc = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, (110.0 + 140.0 * strength) as u8) } else { Color32::from_rgba_unmultiplied(20, 20, 20, (110.0 + 140.0 * strength) as u8) };
                         for j in 0..=n {
-                            let s = (j as f32 + off.rem_euclid(1.0)) * gap - if off < 0.0 { 0.0 } else { 0.0 };
+                            let s = (j as f32 + off.rem_euclid(1.0)) * gap;
                             if s < 0.0 || s > len {
                                 continue;
                             }
@@ -345,7 +484,13 @@ impl CircuitView {
         }
 
         // overlay: title, legend
-        let title = if ac_mode { format!("{} · f = {} Hz (steady state, amplitude animated)", r.case_name, fmt_num((circ.ac[k].f * 100.0).round() / 100.0)) } else { format!("{} · t = {} s", r.case_name, fmt_num(circ.frames[k].t)) };
+        let title = if ac_mode {
+            format!("{} · f = {} Hz (steady state, amplitude animated)", r.case_name, fmt_num((circ.ac[k].f * 100.0).round() / 100.0))
+        } else if stat {
+            format!("{} · DC operating point ({})", r.case_name, if k == 0 { "initial state" } else { "equilibrium" })
+        } else {
+            format!("{} · t = {} s", r.case_name, fmt_num(circ.frames[k].t))
+        };
         painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
         legend(&painter, rect, "node voltage [V]", -vr, vr, tc, &cm);
         if let (Some(p), Some((_, t))) = (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))) {
@@ -353,114 +498,175 @@ impl CircuitView {
         }
 
         // ------------------------------------------------------------ bottom panel
-        if panel_h > 0.0
-            && let Some(ci) = self.sel.filter(|c| *c < lay.comps.len()) {
-                ui.add_space(6.0);
-                if ac_mode {
-                    self.ac_panel(ui, circ, ci, k, theta, panel_h);
-                } else {
-                    self.trace_panel(ui, circ, ci, k, panel_h);
-                }
-            }
+        if panel_h > 0.0 {
+            ui.add_space(6.0);
+            self.bottom_panel(ui, case, r, circ, k, theta, panel_h);
+        }
     }
 
-    fn trace_panel(&self, ui: &mut egui::Ui, circ: &CircuitViz, ci: usize, k: usize, h: f32) {
-        let g = &circ.layout.comps[ci];
-        let pick = |f: &dyn Fn(&CompSt) -> f32| -> Vec<[f64; 2]> { circ.frames.iter().map(|fr| [fr.t, fr.c.get(ci).map(f).unwrap_or(0.0) as f64]).collect() };
-        let (v, i, p) = (pick(&|s| s.v), pick(&|s| s.i), pick(&|s| s.p));
-        let stats = |x: &[[f64; 2]]| -> (f64, f64) {
-            // time-weighted mean and RMS
-            let (mut m, mut q, mut t) = (0.0, 0.0, 0.0);
-            for w in x.windows(2) {
-                let dt = w[1][0] - w[0][0];
-                m += 0.5 * (w[0][1] + w[1][1]) * dt;
-                q += 0.5 * (w[0][1] * w[0][1] + w[1][1] * w[1][1]) * dt;
-                t += dt;
-            }
-            if t > 0.0 { (m / t, (q / t).sqrt()) } else { (0.0, 0.0) }
+    /// Bottom panel: the checked quantities as traces / read-outs / phasors (transient), Bode / Nyquist /
+    /// phasors (AC sweep) or value table and bars (static).
+    #[allow(clippy::too_many_arguments)]
+    fn bottom_panel(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, circ: &CircuitViz, k: usize, theta: f32, h: f32) {
+        let nc = circ.layout.comps.len();
+        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
+        let label = |ci: usize, key: &str| -> (String, Qty) {
+            let q = qty_info(r, circ, ci, key).unwrap_or_else(|| Qty::new(key, key, ""));
+            (format!("{}: {}", circ.layout.comps[ci].name, q.name), q)
         };
-        let (vs, is, ps) = (stats(&v), stats(&i), stats(&p));
+        let ac_mode = circ.frames.is_empty();
+        if r.kind == omp::model::StudyKind::Static && !ac_mode {
+            let rows: Vec<StatRow> = items
+                .iter()
+                .enumerate()
+                .map(|(n, (ci, key))| {
+                    let (l, q) = label(*ci, key);
+                    StatRow { label: l, unit: q.unit, vals: series(r, circ, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal(n) }
+                })
+                .collect();
+            viewkit::static_panel(ui, "circ_static", &["initial", "equilibrium"], &rows, h - 6.0);
+            return;
+        }
+        let tabs: &[(PTab, &str)] = if ac_mode { &[(PTab::Bode, "Bode"), (PTab::Nyquist, "Nyquist"), (PTab::Phasors, "Phasors")] } else { &[(PTab::Traces, "Traces"), (PTab::Readouts, "RMS · ripple · THD"), (PTab::Phasors, "Phasors")] };
+        if !tabs.iter().any(|t| t.0 == self.ptab) {
+            self.ptab = tabs[0].0;
+        }
+        if ac_mode && !self.ref_init {
+            self.ref_init = true;
+            // the transfer function of the circuit: against the voltage of the first source
+            self.ref_sel = circ.layout.comps.iter().position(|g| matches!(g.kind.as_str(), "el_vsource" | "el_pwm")).map(|c| (c, false));
+        }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} ({})", g.name, g.kind.trim_start_matches("el_"))).strong());
-            ui.label(format!("V: mean {} V, RMS {} V   I: mean {} A, RMS {} A   P: mean {} W", fmt_num(vs.0), fmt_num(vs.1), fmt_num(is.0), fmt_num(is.1), fmt_num(ps.0)));
-        });
-        let t = circ.frames[k].t;
-        let w = (ui.available_width() - 16.0) / 3.0;
-        ui.horizontal(|ui| {
-            for (name, unit, data, col) in [("voltage", "V", &v, Color32::from_rgb(86, 156, 236)), ("current", "A", &i, Color32::from_rgb(236, 150, 72)), ("power absorbed", "W", &p, Color32::from_rgb(110, 200, 110))] {
-                let resp = viewkit::quiet(Plot::new(format!("circ_trace_{name}_{ci}")).width(w).height(h - 26.0).y_axis_label(format!("{name} [{unit}]")).link_axis(egui::Id::unique("circ_trace_axis"), [true, false])).show(ui, |pu| {
-                    let mut hv = Hover::begin(pu, Some(egui::Id::unique("circ_trace_axis")));
-                    hv.line(pu, name, col, 1.8, egui_plot::LineStyle::Solid, unit, data.clone());
-                    pu.vline(VLine::new("now", t).color(Color32::from_rgba_unmultiplied(255, 210, 60, 120)));
-                    hv
-                });
-                resp.inner.paint(ui, &resp.transform, "t", "s");
+            for (t, name) in tabs {
+                ui.selectable_value(&mut self.ptab, *t, *name);
             }
-        });
-    }
-
-    fn ac_panel(&self, ui: &mut egui::Ui, circ: &CircuitViz, ci: usize, k: usize, theta: f32, h: f32) {
-        let g = &circ.layout.comps[ci];
-        let z = circ.ac[k].c.get(ci).copied().unwrap_or_default();
-        let (vm, im) = (z[0][0].hypot(z[0][1]), z[1][0].hypot(z[1][1]));
-        let (vp, ip) = (z[0][1].atan2(z[0][0]), z[1][1].atan2(z[1][0]));
-        let mut dphi = (vp - ip).to_degrees();
-        dphi = (dphi + 180.0).rem_euclid(360.0) - 180.0;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} ({}) at {} Hz", g.name, g.kind.trim_start_matches("el_"), fmt_num(circ.ac[k].f))).strong());
-            ui.label(format!("V = {}   I = {}   φ(V) − φ(I) = {}°   cos φ = {}   |S|/2 = {} VA", phasor_text(z[0], "V"), phasor_text(z[1], "A"), fmt_num((dphi as f64 * 10.0).round() / 10.0), fmt_num((dphi as f64).to_radians().cos()), fmt_num(0.5 * (vm * im) as f64)));
-        });
-        let ph_w = (h - 24.0).min(ui.available_width() * 0.35);
-        ui.horizontal(|ui| {
-            let (resp, painter) = ui.allocate_painter(Vec2::new(ph_w, h - 24.0), Sense::hover());
-            let dark = ui.visuals().dark_mode;
-            let (bg, tc, wall) = theme(dark);
-            painter.rect_filled(resp.rect, 4.0, bg);
-            let c = resp.rect.center();
-            let rad = 0.5 * resp.rect.size().min_elem() - 10.0;
-            painter.circle_stroke(c, rad, Stroke::new(1.0, wall.gamma_multiply(0.5)));
-            painter.line_segment([c - Vec2::new(rad, 0.0), c + Vec2::new(rad, 0.0)], Stroke::new(1.0, wall.gamma_multiply(0.4)));
-            painter.line_segment([c - Vec2::new(0.0, rad), c + Vec2::new(0.0, rad)], Stroke::new(1.0, wall.gamma_multiply(0.4)));
-            let (vcol, icol) = (Color32::from_rgb(86, 156, 236), Color32::from_rgb(236, 150, 72));
-            // each phasor drawn against its own full scale (V and I are not comparable)
-            for (zz, m, col, name, scale) in [(z[0], vm, vcol, "V", 0.92), (z[1], im, icol, "I", 0.68)] {
-                if m <= 0.0 {
-                    continue;
-                }
-                let tip_ = c + Vec2::new(zz[0], -zz[1]) / m * rad * scale;
-                arrow(&painter, c, tip_, col, 2.0, 9.0);
-                painter.text(tip_ + Vec2::new(4.0, -4.0), Align2::LEFT_BOTTOM, name, FontId::proportional(12.0), col);
-                // the instantaneous value: projection on the real axis rotates with θ
-                let (s, cs) = theta.sin_cos();
-                let inst = zz[0] * cs - zz[1] * s;
-                let pp = c + Vec2::new(inst / m * rad * scale, 0.0);
-                painter.circle_filled(pp, 3.0, col);
-                painter.line_segment([tip_, pp], Stroke::new(0.8, col.gamma_multiply(0.5)));
-            }
-            painter.text(resp.rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, "phasors (own scales)", FontId::proportional(10.5), tc);
-            // |V| and |I| over the frequency
-            let w = ui.available_width();
-            let logf = circ.ac.len() > 1 && circ.ac[circ.ac.len() - 1].f > 20.0 * circ.ac[0].f.max(1e-9);
-            let fx = move |f: f64| if logf { f.max(1e-9).log10() } else { f };
-            let unf = move |x: f64| if logf { 10f64.powf(x) } else { x };
-            let resp = viewkit::quiet(Plot::new(format!("circ_ac_{ci}")).width(w).height(h - 24.0).legend(Legend::default()).x_axis_label("frequency [Hz]").y_axis_label("amplitude (relative to the sweep maximum)").x_axis_formatter(move |m, _| fmt_num(unf(m.value)))).show(ui, |pu| {
-                // each amplitude relative to its own maximum over the sweep (V and I differ in scale)
-                let mag = |sel: usize| -> (Vec<[f64; 2]>, f64) {
-                    let v: Vec<[f64; 2]> = circ.ac.iter().map(|f| [fx(f.f), f.c.get(ci).map(|z| z[sel][0].hypot(z[sel][1])).unwrap_or(0.0) as f64]).collect();
-                    let m = v.iter().fold(1e-30f64, |a, p| a.max(p[1]));
-                    (v.into_iter().map(|p| [p[0], p[1] / m]).collect(), m)
+            if ac_mode && matches!(self.ptab, PTab::Bode | PTab::Nyquist) {
+                ui.separator();
+                let cur = match self.ref_sel {
+                    Some((c, i)) if c < nc => format!("{} {}", circ.layout.comps[c].name, if i { "current" } else { "voltage" }),
+                    _ => "none (absolute)".to_string(),
                 };
-                let mut hv = Hover::begin(pu, None);
-                let (mv, vm_) = mag(0);
-                let (mi, im_) = mag(1);
-                hv.line(pu, format!("|V| / {} V", fmt_num(vm_)), vcol, 1.8, egui_plot::LineStyle::Solid, "", mv);
-                hv.line(pu, format!("|I| / {} A", fmt_num(im_)), icol, 1.8, egui_plot::LineStyle::Solid, "", mi);
-                pu.vline(VLine::new("", fx(circ.ac[k].f)).color(Color32::from_rgba_unmultiplied(255, 210, 60, 120)));
-                hv
-            });
-            // the hovered x is a (log) axis value: the box shows the frequency
-            resp.inner.paint_with(ui, &resp.transform, "f", "Hz", &unf, &|y| y);
+                ui.label("reference");
+                egui::ComboBox::from_id_salt("circ_ref").selected_text(cur).width(170.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(self.ref_sel.is_none(), "none (absolute)").clicked() {
+                        self.ref_sel = None;
+                    }
+                    for (c, g) in circ.layout.comps.iter().enumerate().filter(|(_, g)| g.kind != "el_ground" && !is_ctrl(&g.kind)) {
+                        for (cur, nm) in [(false, "voltage"), (true, "current")] {
+                            if ui.selectable_label(self.ref_sel == Some((c, cur)), format!("{} {nm}", g.name)).clicked() {
+                                self.ref_sel = Some((c, cur));
+                            }
+                        }
+                    }
+                }).response.on_hover_text("Transfer function: every checked quantity divided by the reference signal (H = X / ref); absolute: the quantity itself");
+            }
+            if let Some(g) = self.sel.and_then(|c| circ.layout.comps.get(c)) {
+                ui.label(RichText::new(format!("{} ({})", g.name, g.kind.trim_start_matches("el_"))).weak());
+            }
         });
+        let body = h - 34.0;
+        if ac_mode {
+            let f_now = circ.ac.get(k).map(|a| a.f);
+            let curves = |this: &Self| -> Vec<FreqCurve> {
+                let f: Vec<f64> = circ.ac.iter().map(|a| a.f).collect();
+                let rz = this.ref_sel.filter(|(c, _)| *c < nc).map(|(c, cur)| ac_series(circ, c, if cur { "i" } else { "v" }));
+                let mut out = vec![];
+                for (n, (ci, key)) in items.iter().enumerate() {
+                    let z = ac_series(circ, *ci, key);
+                    let mut l = label(*ci, key).0;
+                    let z: Vec<[f64; 2]> = match &rz {
+                        Some(rz) => {
+                            l += " / ref";
+                            z.iter().zip(rz).map(|(a, b)| cdiv(*a, *b)).collect()
+                        }
+                        None => z,
+                    };
+                    let (ff, zz): (Vec<f64>, Vec<[f64; 2]>) = f.iter().zip(&z).filter(|(_, z)| z[0].is_finite() && z[1].is_finite()).map(|(f, z)| (*f, *z)).unzip();
+                    out.push(FreqCurve { label: l, f: ff, z: zz, color: viewkit::pal(n) });
+                }
+                out
+            };
+            match self.ptab {
+                PTab::Bode => viewkit::bode(ui, "circ_bode", &curves(self), f_now, body),
+                PTab::Nyquist => {
+                    let cv = curves(self);
+                    let units: Vec<String> = items.iter().map(|(c, k)| label(*c, k).1.unit).collect();
+                    let unit = if self.ref_sel.is_none() && units.windows(2).all(|w| w[0] == w[1]) { units.first().cloned().unwrap_or_default() } else { String::new() };
+                    viewkit::nyquist(ui, "circ_nyq", &cv, &unit, f_now, (ui.available_width()).min(body * 1.6), body);
+                }
+                _ => {
+                    let a = &circ.ac[k.min(circ.ac.len() - 1)];
+                    let ph: Vec<Phasor> = items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, key))| key != "z")
+                        .map(|(n, (ci, key))| {
+                            let c = a.c.get(*ci).copied().unwrap_or_default();
+                            let z = if key == "v" { c[0] } else { c[1] };
+                            Phasor { tag: format!("{}", n + 1), label: label(*ci, key).0, unit: if key == "v" { "V".into() } else { "A".into() }, z: [z[0] as f64, z[1] as f64], color: viewkit::pal(n) }
+                        })
+                        .collect();
+                    viewkit::phasor_diagram(ui, body, &ph, Some(theta));
+                }
+            }
+            return;
+        }
+        // transient
+        match self.ptab {
+            PTab::Traces => {
+                let traces: Vec<Trace> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (ci, key))| {
+                        let (l, q) = label(*ci, key);
+                        Trace { label: l, unit: q.unit, pts: series(r, circ, *ci, key), color: viewkit::pal(n) }
+                    })
+                    .collect();
+                viewkit::trace_plots(ui, "circ_trace", &traces, ("time", "s"), circ.frames.get(k).map(|f| f.t), body);
+            }
+            PTab::Readouts => {
+                let rows: Vec<EeRow> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (ci, key))| {
+                        let (l, q) = label(*ci, key);
+                        let st = self.ee.get(&format!("{case}:{ci}:{key}:{}:-", circ.frames.len()), || {
+                            let s = series(r, circ, *ci, key);
+                            let (t, y): (Vec<f64>, Vec<f64>) = s.iter().map(|p| (p[0], p[1])).unzip();
+                            viewkit::ee_stats(&t, &y, None)
+                        });
+                        EeRow { label: l, unit: q.unit, color: viewkit::pal(n), st }
+                    })
+                    .collect();
+                viewkit::ee_table(ui, "circ_ee", &rows, body);
+            }
+            _ => {
+                // fundamentals at the frequency of the first quantity, phases relative to it
+                let mut f0: Option<f64> = None;
+                let mut ph: Vec<Phasor> = vec![];
+                let mut rot0 = 0.0;
+                for (n, (ci, key)) in items.iter().enumerate() {
+                    let (l, q) = label(*ci, key);
+                    let hint = f0.map(|f| f.to_bits() as i64).unwrap_or(-1);
+                    let st = self.ee.get(&format!("{case}:{ci}:{key}:{}:{hint}", circ.frames.len()), || {
+                        let s = series(r, circ, *ci, key);
+                        let (t, y): (Vec<f64>, Vec<f64>) = s.iter().map(|p| (p[0], p[1])).unzip();
+                        viewkit::ee_stats(&t, &y, f0)
+                    });
+                    let Some(st) = st.filter(|s| s.f0.is_some() && s.amp1 > 0.0) else { continue };
+                    if f0.is_none() {
+                        f0 = st.f0;
+                        rot0 = st.phase1;
+                    }
+                    let a = st.phase1 - rot0;
+                    ph.push(Phasor { tag: format!("{}", n + 1), label: l, unit: q.unit, z: [st.amp1 * a.cos(), st.amp1 * a.sin()], color: viewkit::pal(n) });
+                }
+                if let Some(f) = f0 {
+                    ui.label(RichText::new(format!("fundamental {} Hz (of the first quantity); amplitudes of the fundamental, the first phasor at 0°", fmt_num(viewkit::sig(f, 5)))).small().weak());
+                }
+                viewkit::phasor_diagram(ui, body - 14.0, &ph, None);
+            }
+        }
     }
 }
 
@@ -543,7 +749,7 @@ fn label(ctx: &Ctx, g: &CircGeo, st: &CompSt, values: bool, to: &dyn Fn([f32; 2]
     if !g.label.is_empty() {
         text += &format!("\n{}", g.label);
     }
-    if values && !matches!(g.kind.as_str(), "el_foc" | "el_vhz" | "el_dc_ctrl") {
+    if values && !matches!(g.kind.as_str(), "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl") {
         if ac {
             if let Some(z) = acz {
                 text += &format!("\n{} V  {} A", fmt_num(z[0][0].hypot(z[0][1]) as f64), fmt_num(z[1][0].hypot(z[1][1]) as f64));
@@ -801,7 +1007,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                     v = -v;
                 }
                 let f = Fr { o: m, u, v, s: z };
-                let h = (l * 0.5 - 4.0).max(6.0).min(18.0);
+                let h = (l * 0.5 - 4.0).clamp(6.0, 18.0);
                 lead(f.p(-l / 2.0, 0.0), f.p(-h, 0.0), volt(na));
                 lead(f.p(h, 0.0), f.p(l / 2.0, 0.0), volt(nb));
                 let mut pts = vec![];
@@ -882,7 +1088,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 let _ = sp;
             }
         }
-        "el_foc" | "el_vhz" | "el_dc_ctrl" => {
+        "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" => {
             let z = zr;
             let r = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1] * 0.9) * z);
             p.rect(r, CornerRadius::same(5), if ctx.dark { Color32::from_rgb(40, 44, 58) } else { Color32::from_rgb(226, 230, 244) }, stroke, StrokeKind::Inside);
@@ -895,6 +1101,8 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let txt = match g.kind.as_str() {
                 "el_foc" => format!("n* {} rpm\nid* {}  iq* {} A", fmt_num(x(0).round()), fmt_num((x(2) * 10.0).round() / 10.0), fmt_num((x(3) * 10.0).round() / 10.0)),
                 "el_vhz" => format!("f = {} Hz\nV̂ = {} V", fmt_num((x(0) * 10.0).round() / 10.0), fmt_num((x(1) * 10.0).round() / 10.0)),
+                "el_afe_ctrl" => format!("Vdc* {} V\nid* {} A  P {} kW", fmt_num(x(0).round()), fmt_num((x(1) * 10.0).round() / 10.0), fmt_num((x(3) / 100.0).round() / 10.0)),
+                "el_dab_ctrl" => format!("Vout* {} V\nD = {}°  i* {} A", fmt_num(x(0).round()), fmt_num((x(2) * 10.0).round() / 10.0), fmt_num((x(3) * 10.0).round() / 10.0)),
                 _ => format!("n* {} rpm\ni* {} A", fmt_num(x(0).round()), fmt_num((x(1) * 100.0).round() / 100.0)),
             };
             p.text(r.center(), Align2::CENTER_CENTER, txt, ctx.small.clone(), ctx.tc);

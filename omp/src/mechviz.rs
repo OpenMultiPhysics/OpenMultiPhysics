@@ -100,10 +100,11 @@ fn is_mech(c: &crate::model::Component) -> bool {
     }
 }
 
-/// Builds the visualization of the mechanical system from a finished transient case; `energy`
-/// is `Sim::energy()` at every frame. None for models without mechanical components.
+/// Builds the visualization of the mechanical system from a finished case (transient: every frame;
+/// static: initial and equilibrium; modal / frequency: the base state); `energy` is `Sim::energy()` at
+/// every frame. None for models without mechanical components.
 pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option<MechViz> {
-    if res.time.len() < 2 {
+    if res.time.is_empty() {
         return None;
     }
     let mut layout = MechLayout::default();

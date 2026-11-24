@@ -1557,7 +1557,7 @@ impl OmpApp {
 }
 
 impl eframe::App for OmpApp {
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.assistant.shutdown();
         self.shutdown_workers();
     }

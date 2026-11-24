@@ -211,6 +211,8 @@ pub fn spawn_sweep(
         let probes: Vec<V3> = prep.model.probes.iter().map(|p| V3::from_arr(*p)).collect();
         // solve frequencies in parallel chunks while streaming results in order
         let chunk = rayon::current_num_threads().max(1);
+        // the frequencies of a chunk are factorized at the same time: share the cores of the native sparse solver
+        let _share = wbm::sparse::parallel_solves(chunk.min(freqs.len()));
         for fs in freqs.chunks(chunk) {
             if cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(JobMsg::SweepDone { generation, err: Some("cancelled".into()) });

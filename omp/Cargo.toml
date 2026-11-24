@@ -6,7 +6,7 @@ description = "OpenMultiPhysics: multiphysics system builder and post-processor"
 build = "build.rs"
 
 [dependencies]
-eframe = "0.37"
+eframe = { version = "0.37", features = ["glow"] }
 egui_plot = "0.38"
 rfd = "0.18"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -18,6 +18,10 @@ rayon = "1"
 wbm = { path = "../wbm" }
 ureq = { version = "3", features = ["json"] }
 serde_yaml = "0.9"
+
+# Windows: embeds omp/assets/omp.ico (generated resource script) into omp.exe for the taskbar / Explorer icon
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [[bin]]
 name = "omp"

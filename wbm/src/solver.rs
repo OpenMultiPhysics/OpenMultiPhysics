@@ -543,7 +543,8 @@ pub fn solve(prep: Arc<Prepared>, s: &Settings) -> Result<Solution, String> {
         return Err("no degrees of freedom".into());
     }
     let ctx = Ctx { prep: &prep, sets: &sets, k, rho, omega, zc, z_int };
-    let inner_par = if matches!(s.par, Par::Seq) { Par::Seq } else { Par::Seq };
+    // faces run in parallel already (below); the work inside one face stays sequential
+    let inner_par = Par::Seq;
     let contribs: Vec<FaceContrib> = if matches!(s.par, Par::Seq) {
         prep.faces.iter().map(|f| face_contribution(&ctx, f, s.quad_density, inner_par)).collect()
     } else {

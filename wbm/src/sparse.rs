@@ -58,6 +58,46 @@ impl Backend {
     }
 }
 
+/// Number of frequencies currently being solved concurrently (1 outside a parallel sweep).
+static PARALLEL_SOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Tells the native multithreaded solvers (MKL Pardiso) that `n` solves run at the same time, so
+/// each uses about `cores / n` threads instead of all of them. Without it a parallel frequency sweep
+/// starts one full-size OpenMP team per rayon worker, which oversubscribes the machine (OpenMP
+/// threads busy-wait, so this is dramatically slow on Windows). Dropping the guard restores the
+/// previous value.
+pub fn parallel_solves(n: usize) -> ParallelSolves {
+    ParallelSolves(PARALLEL_SOLVES.swap(n.max(1), std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Guard returned by [`parallel_solves`].
+pub struct ParallelSolves(usize);
+
+impl Drop for ParallelSolves {
+    fn drop(&mut self) {
+        PARALLEL_SOLVES.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// One-time setup of the OpenMP runtime that oneMKL uses (Intel `libiomp5md`); call it at program start,
+/// before anything loads MKL (the runtime reads its environment once, when it initializes; the
+/// solvers also call it before their first MKL call).
+/// The Intel runtime busy-waits for `KMP_BLOCKTIME` (200 ms by default) after every parallel region;
+/// next to rayon's threads and, in the application, another OpenMP runtime (Chrono's), that spinning
+/// steals the cores from the useful work (worst on Windows). Variables the user set are kept.
+pub fn init_runtime() {
+    #[cfg(not(target_os = "macos"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("KMP_BLOCKTIME").is_none() {
+                // SAFETY: runs once, before the first MKL call that reads the environment
+                unsafe { std::env::set_var("KMP_BLOCKTIME", "10") };
+            }
+        });
+    }
+}
+
 /// Symbolic analyses reused from one frequency to the next (one cache per prepared model).
 #[derive(Default)]
 pub struct SolverCache {
@@ -319,11 +359,29 @@ mod pardiso {
             x: *mut c_void,
             error: *mut c_int,
         );
+        fn mkl_get_max_threads() -> c_int;
+        fn mkl_set_num_threads_local(nthreads: c_int) -> c_int;
+    }
+
+    /// Restores MKL's thread count of the calling thread when dropped.
+    struct LocalThreads;
+    impl Drop for LocalThreads {
+        fn drop(&mut self) {
+            unsafe { mkl_set_num_threads_local(0) };
+        }
     }
 
     /// Complex symmetric solve (mtype 6) of the upper triangle in CSR (= lower triangle in CSC).
     pub fn solve(n: usize, trips: &[(usize, usize, C64)], r: &Mat<C64>) -> Result<Mat<C64>, String> {
+        super::init_runtime();
         let m = csc(n, trips, true);
+        // threads of this factorization: MKL's default shared among the concurrent solves of a frequency
+        // sweep, and not more than the size of the matrix can use (small matrices lose to the thread
+        // start-up and synchronization overhead)
+        let concurrent = PARALLEL_SOLVES.load(std::sync::atomic::Ordering::Relaxed).max(1);
+        let threads = (unsafe { mkl_get_max_threads() } as usize / concurrent).min((n / 2500).max(1)).max(1);
+        unsafe { mkl_set_num_threads_local(threads as c_int) };
+        let _restore = LocalThreads;
         // CSC of the lower triangle read as CSR is the upper triangle; zero-based indices
         let ia: Vec<c_int> = m.colptr.iter().map(|x| *x as c_int).collect();
         let ja: Vec<c_int> = m.rows.iter().map(|x| *x as c_int).collect();

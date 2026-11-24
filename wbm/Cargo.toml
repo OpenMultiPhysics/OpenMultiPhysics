@@ -6,7 +6,7 @@ description = "Wave based method (WBM) solver for steady-state 2D / 3D acoustics
 build = "build.rs"
 
 [dependencies]
-eframe = "0.37"
+eframe = { version = "0.37", features = ["glow"] }
 egui_plot = "0.38"
 faer = "0.24"
 image = { version = "0.25", default-features = false, features = ["png"] }

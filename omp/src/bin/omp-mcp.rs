@@ -8,6 +8,9 @@ use omp::mcp::{bridge::Auto, server, setup};
 use std::sync::Arc;
 
 fn main() {
+    omp::platform::init();   // first: bundled libraries on the search path (Windows)
+    wbm::sparse::init_runtime();   // before MKL loads: Intel OpenMP busy-wait
+    omp::platform::preload();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("omp-mcp: OpenMultiPhysics MCP server (stdio)\n\n  --headless        never connect to the running app; work on an in-memory model\n  --connect PORT    connect to the app's MCP endpoint on this port (default: found automatically)\n  --print-config    print setup instructions for MCP clients\n  --version\n\nEnvironment: OMP_MCP_PORT, OMP_MCP_TOKEN, OMP_CONFIG_DIR");

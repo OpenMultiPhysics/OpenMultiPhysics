@@ -1078,7 +1078,15 @@ pub fn play(path: &std::path::Path) -> Result<std::process::Child, String> {
     };
     let mut last = String::new();
     for (cmd, args) in candidates {
-        match Command::new(cmd).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        let mut c = Command::new(cmd);
+        c.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            // no console window flashing up from the (windows-subsystem) GUI
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        match c.spawn() {
             Ok(c) => return Ok(c),
             Err(e) => last = format!("{cmd}: {e}"),
         }

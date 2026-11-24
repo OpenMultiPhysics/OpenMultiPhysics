@@ -1,5 +1,5 @@
 //! Headless runner: `omp-cli list`, `omp-cli run <demo number | demo id | model.json> [--case N]`,
-//! `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
+//! `omp-cli info [--require-cantera]` (library versions), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
 //! `run … --save out.ompr` writes the model together with its results; `omp-cli show out.ompr`
 //! summarizes a saved model with results.
 //! `omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S]
@@ -27,6 +27,9 @@ fn load(arg: &str) -> Result<Project, String> {
 }
 
 fn main() {
+    omp::platform::init();   // first: bundled libraries on the search path (Windows)
+    wbm::sparse::init_runtime();   // before MKL loads: Intel OpenMP busy-wait
+    omp::platform::preload();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("list") | None => {
@@ -50,6 +53,23 @@ fn main() {
                 let t = omp::demos::topics_in(&all, phys, Some(ph));
                 let n = phys.iter().filter(|v| v.contains(&ph)).count();
                 println!("{} {}: {n} examples; problem types: {}", ph.icon(), ph.name(), t.iter().map(|(t, n)| format!("{t} ({n})")).collect::<Vec<_>>().join(", "));
+            }
+        }
+        // `info [--require-cantera]`: versions and data folders of the libraries this build loaded; the package
+        // smoke test (scripts/package.sh) uses --require-cantera to make sure Cantera is really linked in
+        Some("info") => {
+            let ct = omp::gas::cantera::available();
+            println!("OpenMultiPhysics {}", env!("CARGO_PKG_VERSION"));
+            println!("Chrono {}", omp::chrono::chrono_version());
+            println!("Chrono data: {}", omp::chrono::data_dir());
+            if ct {
+                println!("Cantera {} (mechanisms: {})", omp::gas::cantera::version(), omp::gas::cantera::data_dir());
+            } else {
+                println!("Cantera: not available (the bridge was built without it)");
+            }
+            if args.iter().any(|a| a == "--require-cantera") && !ct {
+                eprintln!("error: --require-cantera: the Cantera library is not available in this build");
+                std::process::exit(3);
             }
         }
         Some("check") => {

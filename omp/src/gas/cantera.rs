@@ -142,20 +142,22 @@ pub fn version() -> String {
     buf_to_string(&buf)
 }
 
-/// Directory with the Cantera mechanism files (`*.yaml`): `OMP_CANTERA_DATA` if set, else `cantera-data` next
-/// to the executable (portable package), else the directory found at build time, else "".
+/// Directory with the Cantera mechanism files (`*.yaml`): `OMP_CANTERA_DATA` if set, else `data/cantera` next
+/// to the executable (portable package; for the macOS app bundle next to the `.app`; older packages used
+/// `cantera-data`), else the directory found at build time, else "".
 pub fn data_dir() -> String {
     if let Ok(d) = std::env::var("OMP_CANTERA_DATA")
         && !d.is_empty() {
             return d;
         }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            let p: PathBuf = dir.join("cantera-data");
+    for dir in crate::platform::roots() {
+        for rel in ["data/cantera", "cantera-data", "../Resources/data/cantera"] {
+            let p: PathBuf = dir.join(rel);
             if p.is_dir() {
                 return p.display().to_string();
             }
         }
+    }
     option_env!("OMP_CANTERA_DATA_DIR").unwrap_or("").to_string()
 }
 

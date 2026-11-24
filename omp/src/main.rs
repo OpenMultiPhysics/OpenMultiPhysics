@@ -1,14 +1,42 @@
 //! OpenMultiPhysics GUI entry point.
+// release builds on Windows are a GUI-subsystem program: no console window next to the app
+// (omp-cli and omp-mcp stay console programs)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 
+/// Window / taskbar icon (`scripts/make_icon.py` writes omp/assets/icon.png).
+fn app_icon() -> eframe::egui::IconData {
+    match image::load_from_memory(include_bytes!("../assets/icon.png")) {
+        Ok(img) => {
+            let img = img.to_rgba8();
+            eframe::egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+        }
+        Err(_) => eframe::egui::IconData::default(),
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    // first: puts the bundled libraries on the search path (Windows) before anything reaches the C bridges
+    omp::platform::init();
+    // before MKL / OpenMP start: the Intel OpenMP runtime must not busy-wait next to the other threads
+    wbm::sparse::init_runtime();
+    omp::platform::preload();   // Windows: load the delay-loaded DLLs now, with a clear message if one is missing
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1600.0, 980.0])
             .with_min_inner_size([1000.0, 640.0])
-            .with_title("OpenMultiPhysics"),
+            .with_title("OpenMultiPhysics")
+            .with_icon(app_icon())
+            // the app draws its own title bar: macOS keeps its traffic lights over the content,
+            // Windows / Linux lose the OS frame (the app adds window controls and resize handles)
+            .with_decorations(cfg!(target_os = "macos"))
+            .with_fullsize_content_view(cfg!(target_os = "macos"))
+            .with_titlebar_shown(!cfg!(target_os = "macos"))
+            .with_title_shown(!cfg!(target_os = "macos")),
         ..Default::default()
     };
+    // graphics backend: DX12 first on Windows (Vulkan flickers on many setups); OMP_RENDERER=wgpu|dx12|vulkan|gl|glow overrides
+    let options = wbm::gpu::configure(options);
     eframe::run_native("OpenMultiPhysics", options, Box::new(|cc| Ok(Box::new(app::OmpApp::new(cc)))))
 }

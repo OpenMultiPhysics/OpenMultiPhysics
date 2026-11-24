@@ -32,6 +32,7 @@ pub mod mcp;
 pub mod mechviz;
 pub mod migrate;
 pub mod model;
+pub mod platform;
 pub mod run;
 pub mod scope;
 pub mod thermal_net;

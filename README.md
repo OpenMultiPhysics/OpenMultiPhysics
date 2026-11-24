@@ -24,7 +24,7 @@ packaged as self-contained archives for Linux, Windows and macOS.
 | **Studies** | **Transient** (Chrono time steppers: Euler implicit, HHT, Newmark), **static** equilibrium (linear / Newton), **modal** analysis (Chrono::Modal, undamped and damped), and **steady state (frequency domain)**: the response to harmonic loads over a frequency sweep, from Chrono's linearized mass, damping, stiffness and constraint matrices. Circuits use the same studies (transient co-simulation, DC operating point, AC sweep). Parametric **cases** run in parallel. |
 | **Rigid & multibody** | Bodies from primitives, convex hulls or meshes; all Chrono joints, motors, springs, bushings, gears, belts; SMC or NSC contact; conveyors, particle clouds, granular material. Large contact models run on **Chrono::Multicore** automatically. |
 | **Finite elements** | FE line / shell / solid parts exposing every Chrono::FEA element (Euler, IGA, Timoshenko, ANCF beams and shells, corotational and ANCF bricks, tetrahedra), multiphysics (thermal, thermo-elastic, Neo-Hookean, electrostatics), CSG geometry and CAD / STL / mesh import, graded tetrahedral meshing with boundary-quality checks, connection areas, Craig-Bampton reduction, peridynamics. |
-| **Electrical & drives** | Pure-Rust circuit engine (modified nodal analysis, trapezoidal / backward Euler, switches and diodes iterated to consistency, Newton for Shockley diodes, AC small-signal sweep): R / L / C, transformers, sources, controlled sources, diodes, MOSFETs, IGBTs with loss and junction-temperature models, half / H-bridges and three-phase inverters, PMSM / induction / DC machines with FOC, V/Hz and DC-drive controllers, meters, impedance probes and engineering calculators. A motor's shaft port wired to a Chrono shaft co-simulates the drive with the mechanics. |
+| **Electrical & drives** | Pure-Rust circuit engine (modified nodal analysis, TR-BDF2 / trapezoidal / BDF2 / backward Euler with adaptive steps and located switching instants, switches and diodes iterated to consistency, Newton for Shockley diodes, AC small-signal sweep): R / L / C, transformers, sources, controlled sources, diodes, MOSFETs, IGBTs with loss and junction-temperature models, half / H-bridges and three-phase inverters, PMSM / induction / DC machines with FOC, V/Hz and DC-drive controllers, meters, impedance probes and engineering calculators. A motor's shaft port wired to a Chrono shaft co-simulates the drive with the mechanics. |
 | **Heat transfer** | Lumped thermal network (thermal masses, conduction, convection, radiation, coolant flow with pump, fixed temperatures, heat sources); electrical components carry a heat port and heat themselves; heat ports wire to painted surfaces of thermal FE parts to couple the network with the finite element temperature field. |
 | **Vehicles** | 19 predefined Chrono::Vehicle models, JSON vehicles, vehicles assembled from subsystem templates, tracked vehicles, rigid and SCM terrains, drivers and vehicle performance metrics. |
 | **Gas dynamics & combustion** | Cantera mechanisms (thermodynamics, equilibrium, detailed kinetics, flame speeds) or calibrated global chemistry; 0D volumes, plenums and combustors; quasi-1D shock-capturing pipes (tapered, conical, horn, tabulated), mufflers, Helmholtz / quarter-wave resonators; valves, orifices, nozzles with thrust, turbo compressors (surge) and turbines; **engine cylinders** (Wiebe or Cantera kinetics, direct injection, Woschni / Hohenberg) driving Chrono crank shafts or 3D pistons; reactive annuli for rotating detonation engines; exhaust noise at microphones and plane-wave transmission loss in the frequency domain. |
@@ -82,7 +82,7 @@ cargo run --release -p wbm --bin wbm               # standalone WBM acoustics ap
 The GUI opens with the **Example library** (161 models: Chrono demo ports, the Nami scooter / steering-column study, analytical
 validation cases, frequency-response and vibro-acoustic models, electrical circuits and drives,
 heat transfer, gas dynamics, engines, exhaust acoustics and propulsion, the WBM acoustics examples).
-The **🤖 Assistant** button opens the chat window; its **Setup (MCP)** tab shows how to connect
+The **🤖 Assistant** button opens the chat window; its **ⓘ Info** tab shows how to connect
 Claude Desktop, Claude Code or Cursor to `omp-mcp`.
 
 ## Tests
@@ -114,8 +114,10 @@ Thrust headers, and PardisoMKL on Linux / Windows) and publishes prebuilt packag
 `.github/workflows/build.yml` fetches those packages, builds OpenMultiPhysics on Linux x86_64,
 Windows x86_64 and macOS arm64, verifies that CAD import, Chrono::Multicore and the sparse
 direct solvers are enabled, and uploads self-contained archives (`scripts/package.sh`: `omp`,
-`omp-cli`, `omp-mcp`, the shared libraries, Chrono vehicle data and the READMEs; the packaged CLI
-is smoke-tested against only the bundled libraries); tags `v*` publish a release.
+`omp-cli`, `omp-mcp` (macOS: `OpenMultiPhysics.app` plus the two command line tools), the shared libraries
+grouped below `lib/` (`omp`, `chrono`, `cantera`, `mkl`, `occt`, `runtime`), Chrono vehicle data, the Cantera
+mechanisms and the READMEs; the packaged CLI is smoke-tested against only the bundled libraries, and a package
+without a working Cantera is an error: CI sets `OMP_REQUIRE_CANTERA=1`); tags `v*` publish a release.
 
 ## References
 

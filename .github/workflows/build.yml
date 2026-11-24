@@ -1,8 +1,9 @@
 name: Build portable packages
 
 # Builds OpenMultiPhysics (Chrono core / modal / vehicle / peridynamics / multicore, the C bridge, the Rust GUI and
-# CLI, WBM acoustics, OpenCASCADE CAD import, optional Cantera chemistry) for Windows, Linux and macOS and packages it as a
-# self-contained archive (executables + shared libraries + Chrono data).
+# CLI, WBM acoustics, OpenCASCADE CAD import, Cantera chemistry) for Windows, Linux and macOS and packages it as a
+# self-contained archive (executables, shared libraries grouped below lib/, Chrono data; macOS: OpenMultiPhysics.app).
+# Cantera is required: a build whose omp_cantera library is the stub (no Cantera) fails instead of shipping.
 # Runs only when a tag named v* is pushed (which also publishes the archives as a GitHub Release),
 # when the rolling tag `rolling` is pushed (publishes/replaces the "rolling" pre-release with the newest build;
 # move it with: git tag -f rolling && git push -f origin rolling),
@@ -22,6 +23,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # a release package without Cantera must not exist: CMake (bridge), build.rs, package.sh and the smoke test all fail
+  # when Cantera is missing or does not link (see omp/bridge/CMakeLists.txt, scripts/package.sh)
+  OMP_REQUIRE_CANTERA: "1"
 
 jobs:
   package:
@@ -172,32 +176,36 @@ jobs:
               || { echo "::error::prebuilt Chrono package was built without PardisoMKL"; exit 1; }
           fi
 
-      # ---- Cantera (optional: chemistry / gas dynamics; OpenMultiPhysics still builds without it) ----
+      # ---- Cantera (required: chemistry / gas dynamics) ------------------------------------------------
       # Prebuilt conda-forge package libcantera-devel 3.2.0 (headers, libcantera.a, mechanism data) plus its
       # dependencies (fmt, yaml-cpp, SUNDIALS, HDF5, OpenBLAS), downloaded with micromamba: ~1 minute, no compiling,
       # so no cache is needed. scripts/fetch_cantera.sh sets OMP_CANTERA_DIR for the later steps.
       - name: Fetch prebuilt Cantera
-        continue-on-error: true
         run: scripts/fetch_cantera.sh
 
       - name: Cantera status
         run: |
           D="${OMP_CANTERA_DIR:-build/cantera}"
+          echo "OMP_CANTERA_DIR=${OMP_CANTERA_DIR:-<unset, using build/cantera>}"
           if { [ -f "$D/include/cantera/base/ct_defs.h" ] && ls "$D"/lib/*cantera* >/dev/null 2>&1; } \
              || { [ -f "$D/Library/include/cantera/base/ct_defs.h" ] && ls "$D"/Library/lib/*cantera* >/dev/null 2>&1; }; then
             echo "Cantera available in $D: $(ls "$D/lib" "$D/Library/lib" 2>/dev/null | grep cantera | tr '\n' ' ')"
           else
-            echo "::warning::Cantera could not be downloaded; the package falls back to the built-in gas model"
-            echo "OMP_CANTERA_DIR=" >> "$GITHUB_ENV"
+            echo "::error::Cantera was not downloaded (looked in $D); the package would have no chemistry / gas dynamics"
+            ls -la "$D" "$D/lib" "$D/Library/lib" 2>&1 | head -40 || true
+            exit 1
           fi
 
       # ---- OpenMultiPhysics --------------------------------------------------------------------------
       - name: Build omp (release)
         run: cargo build --release -p omp --bins --locked
 
+      # The bridge directory of THIS build: a restored build cache can hold older omp-<hash> build directories whose
+      # CMakeCache.txt / libraries would give a wrong answer (scripts/bridge_dir.sh asks cargo which one is current).
       - name: Verify CAD import, multicore and sparse direct solver are enabled
         run: |
-          BRIDGE="$(dirname "$(find target/release/build -path '*/out/bridge/CMakeCache.txt' -print0 | xargs -0 ls -t | head -1)")"
+          BRIDGE="$(scripts/bridge_dir.sh)"
+          echo "bridge build directory: $BRIDGE"
           has() { grep -rqs "$1" "$BRIDGE" --include=build.ninja --include=flags.make; }
           has OMP_HAVE_OCC || { echo "::error::bridge built without OpenCASCADE: CAD import disabled"; exit 1; }
           has OMP_HAVE_MULTICORE || { echo "::error::bridge built without Chrono::Multicore"; exit 1; }
@@ -206,15 +214,21 @@ jobs:
           fi
           echo "CAD import, Chrono::Multicore and sparse direct solver enabled"
 
-      - name: Report Cantera linkage
+      - name: Verify Cantera is linked into the bridge
         run: |
-          CACHE="$(find target/release/build -path '*/out/bridge/CMakeCache.txt' -print0 | xargs -0 ls -t | head -1)"
-          if grep -q '^OMP_CANTERA_LIB:FILEPATH=' "$CACHE" && ! grep -q '^OMP_CANTERA_LIB:FILEPATH=.*NOTFOUND' "$CACHE"; then
-            echo "omp_cantera: Cantera linked ($(grep '^OMP_CANTERA_LIB:' "$CACHE" | cut -d= -f2))"
+          BRIDGE="$(scripts/bridge_dir.sh)"
+          CACHE="$BRIDGE/CMakeCache.txt"
+          LIB="$(sed -n 's/^OMP_CANTERA_LIB:[A-Z]*=//p' "$CACHE" | head -1)"
+          if [ -n "$LIB" ] && [[ "$LIB" != *NOTFOUND ]]; then
+            echo "omp_cantera: Cantera linked: $LIB ($(sed -n 's/^OMP_CANTERA_LINK:[A-Z]*=//p' "$CACHE" | head -1))"
           else
-            echo "::warning::omp_cantera: built WITHOUT Cantera (stub library)"
+            echo "::error::omp_cantera was built WITHOUT Cantera (stub library); see the CMake output of the omp build script"
+            [ -f "$BRIDGE/omp_cantera_check.log" ] && tail -c 6000 "$BRIDGE/omp_cantera_check.log"
+            exit 1
           fi
 
+      # assembles dist/<package> (libraries grouped below lib/, macOS: .app), then smoke-tests the packaged omp-cli with
+      # only the bundled libraries, including `omp-cli info --require-cantera`
       - name: Package
         run: scripts/package.sh
 

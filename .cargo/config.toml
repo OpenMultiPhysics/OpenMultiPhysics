@@ -1,0 +1,9 @@
+# Windows (MSVC): link the C runtime statically into the Rust executables, so omp.exe / omp-cli.exe / omp-mcp.exe do
+# not import vcruntime140.dll / the UCRT api-ms-win-crt-* forwarders and the package root needs no runtime DLLs.
+# Safe because no CRT-owned object crosses the Rust <-> C++ bridge boundary: the C ABI (omp/bridge/*.h) only passes
+# caller-allocated buffers, scalars, opaque handles and `const char*` into static or bridge-owned storage; Rust
+# never free()s bridge memory and the bridge never frees Rust memory, and no FILE* / fd / locale / errno is shared.
+# The bridge DLLs (Chrono, Cantera, OpenCASCADE, MKL) keep the dynamic CRT (/MD) and bring their own runtime DLLs
+# (package: lib/runtime). `scripts/package.sh` fails the Windows package if an executable still imports a runtime DLL.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

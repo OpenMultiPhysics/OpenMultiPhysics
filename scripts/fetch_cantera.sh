@@ -15,8 +15,8 @@
 # (include/cantera, lib/, share/cantera/data) is <dest> itself (Linux, macOS) or <dest>/Library plus <dest>/share
 # (Windows); omp/build.rs and bridge/CMakeLists.txt handle both layouts. If GITHUB_ENV is set, OMP_CANTERA_DIR is
 # appended to it.
-# Exit status is non-zero if the download or the layout check fails (CI treats that as a warning: OpenMultiPhysics
-# still builds with its built-in gas model).
+# Exit status is non-zero if the download or the layout check fails (CI treats that as an error: release packages
+# must contain Cantera; a local build without it still works with the built-in gas model).
 #
 # Linking: omp_cantera links libcantera.a with hidden symbols (Cantera's bundled Eigen would otherwise collide with
 # Chrono's, see bridge/CMakeLists.txt) and the shared fmt / yaml-cpp / SUNDIALS / HDF5 / BLAS libraries of this

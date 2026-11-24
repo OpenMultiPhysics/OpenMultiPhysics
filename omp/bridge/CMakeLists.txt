@@ -44,6 +44,10 @@ if(APPLE)
   target_link_libraries(omp_chrono PRIVATE "-framework Accelerate")
 endif()
 set_target_properties(omp_chrono PROPERTIES CXX_VISIBILITY_PRESET default)
+if(APPLE)
+  # room in the Mach-O headers for scripts/package.sh (install_name_tool: relative rpaths, @rpath ids)
+  target_link_options(omp_chrono PRIVATE -Wl,-headerpad_max_install_names)
+endif()
 if(WIN32)
   # the C API has no dllexport annotations
   set_target_properties(omp_chrono PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -90,85 +94,202 @@ endif()
 # Chrono does not use it; yaml-cpp 0.8 is the version Chrono ships too (same soname, so one copy serves both).
 add_library(omp_cantera SHARED omp_cantera.cpp)
 target_compile_features(omp_cantera PRIVATE cxx_std_17)
+if(APPLE)
+  target_link_options(omp_cantera PRIVATE -Wl,-headerpad_max_install_names)
+endif()
 if(WIN32)
   set_target_properties(omp_cantera PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 endif()
 set(OMP_CANTERA_DIR "" CACHE PATH "Cantera install prefix (scripts/fetch_cantera.sh or scripts/build_cantera.sh; build/cantera)")
+# Release packages must never ship the stub: OMP_REQUIRE_CANTERA=1 (option or environment variable, CI sets it) makes a
+# missing or non-linking Cantera a configuration error that carries the compiler / linker output of every candidate.
+option(OMP_REQUIRE_CANTERA "Fail the configuration instead of building the stub omp_cantera when Cantera is unusable" OFF)
+if(DEFINED ENV{OMP_REQUIRE_CANTERA} AND NOT "$ENV{OMP_REQUIRE_CANTERA}" MATCHES "^(|0|OFF|FALSE|NO|off|false|no)$")
+  set(OMP_REQUIRE_CANTERA ON)
+endif()
+function(omp_cantera_unavailable level reason)   # level: STATUS (nothing requested) or WARNING (Cantera present but unusable)
+  if(OMP_REQUIRE_CANTERA)
+    message(FATAL_ERROR "omp_cantera: OMP_REQUIRE_CANTERA is set, but Cantera cannot be used: ${reason}")
+  else()
+    message(${level} "omp_cantera: ${reason}\nCantera disabled (built-in gas model only)")
+  endif()
+endfunction()
+
 set(OMP_CT_ROOT "")
 foreach(_d "${OMP_CANTERA_DIR}" "${OMP_CANTERA_DIR}/Library")   # conda on Windows installs below Library/
   if(NOT OMP_CT_ROOT AND _d AND EXISTS "${_d}/include/cantera/base/ct_defs.h")
     set(OMP_CT_ROOT "${_d}")
   endif()
 endforeach()
+unset(OMP_CANTERA_LIB CACHE)   # no stale result of an earlier configuration
+unset(OMP_CANTERA_LINK CACHE)
 if(OMP_CT_ROOT)
   set(OMP_CT_DATA "${OMP_CT_ROOT}/share/cantera/data")
   if(NOT IS_DIRECTORY "${OMP_CT_DATA}")
     set(OMP_CT_DATA "${OMP_CT_ROOT}/../share/cantera/data")   # conda on Windows: <env>/Library/include, <env>/share
   endif()
-  unset(OMP_CANTERA_LIB CACHE)
-  if(WIN32)
-    set(_ct_names cantera_shared cantera)   # conda-forge: cantera.lib is static, cantera_shared.lib imports cantera_shared.dll
-  else()
-    set(_ct_names libcantera.a cantera)
+
+  # Include directories: Cantera's headers include Eigen, fmt, yaml-cpp, SUNDIALS and HDF5 headers. The conda prefix
+  # holds all of them (Eigen below include/eigen3); Eigen of the host (vcpkg, Homebrew, apt) is added as a fallback,
+  # because the link check below is a separate project that does not see the include paths of Chrono's targets.
+  set(_ct_inc "${OMP_CT_ROOT}/include")
+  foreach(_e "${OMP_CT_ROOT}/include/eigen3")
+    if(IS_DIRECTORY "${_e}")
+      list(APPEND _ct_inc "${_e}")
+    endif()
+  endforeach()
+  if(NOT TARGET Eigen3::Eigen)
+    find_package(Eigen3 CONFIG QUIET)
   endif()
-  find_library(OMP_CANTERA_LIB NAMES ${_ct_names} PATHS "${OMP_CT_ROOT}/lib" "${OMP_CT_ROOT}/lib64" NO_DEFAULT_PATH)
-  if(OMP_CANTERA_LIB)
-    set(_ct_libs "")
-    set(_ct_flags "")
-    if(OMP_CANTERA_LIB MATCHES "\\.a$")
-      # hidden static archive; its dependencies (prebuilt flavour) are the shared libraries found in the same prefix
-      if(APPLE)
-        list(APPEND _ct_libs "-Wl,-load_hidden,${OMP_CANTERA_LIB}")
-      else()
-        list(APPEND _ct_libs "${OMP_CANTERA_LIB}")
-      endif()
-      foreach(_n sundials_cvodes sundials_idas sundials_nvecserial sundials_sunlinsollapackdense sundials_sunlinsollapackband
-                 sundials_core hdf5 fmt yaml-cpp lapack blas)
-        unset(_ct_dep CACHE)
-        find_library(_ct_dep NAMES ${_n} PATHS "${OMP_CT_ROOT}/lib" NO_DEFAULT_PATH)
-        if(_ct_dep)
-          list(APPEND _ct_libs "${_ct_dep}")
-        endif()
-      endforeach()
+  if(TARGET Eigen3::Eigen)
+    get_target_property(_eig Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
+    if(_eig)
+      list(APPEND _ct_inc ${_eig})
+    endif()
+  endif()
+  list(REMOVE_DUPLICATES _ct_inc)
+  set(_ct_flags "")
+  if(MSVC)
+    # fmt wants UTF-8 sources, Cantera's headers test __cplusplus (MSVC reports 199711L without the switch)
+    set(_ct_flags /utf-8 /Zc:__cplusplus /bigobj)
+  endif()
+
+  # Candidate libraries, tried in order until one links (the first that does is used):
+  #   Linux / macOS  1. static libcantera.a, hidden, plus the shared dependencies of the same prefix
+  #                  2. shared libcantera
+  #   Windows        1. cantera_shared.lib (import library of cantera_shared.dll: only works when the DLL exports the C++ API)
+  #                  2. static cantera.lib plus the import libraries of its dependencies from the same prefix
+  set(_ct_cands "")
+  unset(_ct_static CACHE)
+  unset(_ct_shared CACHE)
+  if(WIN32)
+    find_library(_ct_shared NAMES cantera_shared PATHS "${OMP_CT_ROOT}/lib" NO_DEFAULT_PATH)
+    find_library(_ct_static NAMES cantera PATHS "${OMP_CT_ROOT}/lib" NO_DEFAULT_PATH)
+  else()
+    find_library(_ct_shared NAMES libcantera.so libcantera.dylib PATHS "${OMP_CT_ROOT}/lib" "${OMP_CT_ROOT}/lib64" NO_DEFAULT_PATH)
+    find_library(_ct_static NAMES libcantera.a PATHS "${OMP_CT_ROOT}/lib" "${OMP_CT_ROOT}/lib64" NO_DEFAULT_PATH)
+  endif()
+  # dependencies of the static archive (prebuilt flavour: shared libraries of the same prefix; the from-source
+  # build has them inside the archive and finds none of these)
+  set(_ct_deps "")
+  if(_ct_static)
+    foreach(_n sundials_cvodes sundials_idas sundials_nvecserial sundials_sunlinsollapackdense sundials_sunlinsollapackband
+               sundials_core hdf5 fmt yaml-cpp|libyaml-cpp lapack|liblapack blas|libblas openblas|libopenblas)
+      string(REPLACE "|" ";" _n "${_n}")   # alternative file names of one library
       unset(_ct_dep CACHE)
+      find_library(_ct_dep NAMES ${_n} PATHS "${OMP_CT_ROOT}/lib" NO_DEFAULT_PATH)
+      if(_ct_dep)
+        list(APPEND _ct_deps "${_ct_dep}")
+      endif()
+    endforeach()
+    unset(_ct_dep CACHE)
+  endif()
+  set(_ct_static_libs "")
+  if(_ct_static)
+    if(APPLE)
+      list(APPEND _ct_static_libs "-Wl,-load_hidden,${_ct_static}" ${_ct_deps})
     else()
-      list(APPEND _ct_libs "${OMP_CANTERA_LIB}")
+      list(APPEND _ct_static_libs "${_ct_static}" ${_ct_deps})
     endif()
     if(UNIX AND NOT APPLE)
-      list(APPEND _ct_libs "-Wl,--exclude-libs,ALL" pthread dl)
+      list(APPEND _ct_static_libs "-Wl,--exclude-libs,ALL" pthread dl)
     endif()
     if(APPLE AND NOT EXISTS "${OMP_CT_ROOT}/lib/libblas.dylib")
-      list(APPEND _ct_libs "-framework Accelerate")   # from-source build: BLAS / LAPACK from the system
+      list(APPEND _ct_static_libs "-framework Accelerate")   # from-source build: BLAS / LAPACK from the system
     endif()
-    # link test: a prebuilt archive compiled with a newer toolchain than the host's (libstdc++, libc++) or missing
-    # a dependency must disable Cantera (stub library) instead of breaking the whole build
-    include(CheckCXXSourceCompiles)
-    set(CMAKE_REQUIRED_INCLUDES "${OMP_CT_ROOT}/include")
-    set(CMAKE_REQUIRED_LIBRARIES ${_ct_libs})
-    set(CMAKE_REQUIRED_QUIET ON)
-    set(CMAKE_CXX_STANDARD 17)
-    unset(OMP_CANTERA_LINKS CACHE)
-    check_cxx_source_compiles("
-      #include \"cantera/base/global.h\"
-      #include \"cantera/base/Solution.h\"
-      int main() { auto s = Cantera::newSolution(\"h2o2.yaml\"); return (int) Cantera::version().size() + (s ? 1 : 0); }
-    " OMP_CANTERA_LINKS)
-    unset(CMAKE_REQUIRED_INCLUDES)
-    unset(CMAKE_REQUIRED_LIBRARIES)
-    unset(CMAKE_REQUIRED_QUIET)
-    unset(CMAKE_CXX_STANDARD)
-    if(OMP_CANTERA_LINKS)
-      message(STATUS "omp_chrono: Cantera found (${OMP_CANTERA_LIB}), gas dynamics / chemistry enabled")
-      target_compile_definitions(omp_cantera PRIVATE OMP_HAVE_CANTERA OMP_CANTERA_DATA="${OMP_CT_DATA}")
-      target_include_directories(omp_cantera SYSTEM PRIVATE "${OMP_CT_ROOT}/include")
-      target_link_libraries(omp_cantera PRIVATE ${_ct_libs})
-    else()
-      unset(OMP_CANTERA_LIB CACHE)
-      message(WARNING "omp_chrono: Cantera in ${OMP_CT_ROOT} does not link with this toolchain, Cantera disabled (built-in gas model only)")
+  endif()
+  set(_ct_shared_libs "")
+  if(_ct_shared)
+    set(_ct_shared_libs "${_ct_shared}")
+    if(UNIX AND NOT APPLE)
+      list(APPEND _ct_shared_libs pthread dl)
+    endif()
+  endif()
+  if(WIN32)
+    if(_ct_shared)
+      list(APPEND _ct_cands shared)
+    endif()
+    if(_ct_static)
+      list(APPEND _ct_cands static)
     endif()
   else()
-    message(STATUS "omp_chrono: Cantera headers found in ${OMP_CT_ROOT} but no library, Cantera disabled")
+    if(_ct_static)
+      list(APPEND _ct_cands static)
+    endif()
+    if(_ct_shared)
+      list(APPEND _ct_cands shared)
+    endif()
   endif()
+
+  if(NOT _ct_cands)
+    file(GLOB _ct_have "${OMP_CT_ROOT}/lib/*cantera*")
+    omp_cantera_unavailable(WARNING "Cantera headers found in ${OMP_CT_ROOT} but no Cantera library (lib/: ${_ct_have})")
+  else()
+    # link check: a prebuilt archive compiled with a newer toolchain than the host's (libstdc++, libc++), a missing
+    # dependency or a DLL that does not export the C++ API must disable Cantera (stub library) instead of breaking
+    # the whole build - or, with OMP_REQUIRE_CANTERA, stop with the compiler / linker output
+    set(_ct_src "${CMAKE_CURRENT_BINARY_DIR}/omp_cantera_check.cpp")
+    file(WRITE "${_ct_src}" "
+      #include \"cantera/base/global.h\"
+      #include \"cantera/base/Solution.h\"
+      #include \"cantera/thermo/ThermoPhase.h\"
+      #include \"cantera/transport/Transport.h\"
+      #include \"cantera/zerodim.h\"
+      #include \"cantera/onedim.h\"
+      int main() {
+        auto s = Cantera::newSolution(\"h2o2.yaml\");
+        return (int) Cantera::version().size() + (s ? (int) s->thermo()->nSpecies() : 0);
+      }
+    ")
+    set(CMAKE_TRY_COMPILE_CONFIGURATION Release)   # multi-config generators: the libraries are /MD release builds
+    set(_ct_report "")
+    set(_ct_used "")
+    foreach(_cand IN LISTS _ct_cands)
+      set(_libs ${_ct_${_cand}_libs})
+      unset(_ct_ok)
+      unset(_ct_out)
+      try_compile(_ct_ok "${CMAKE_CURRENT_BINARY_DIR}/ct_check_${_cand}"
+        SOURCES "${_ct_src}"
+        CMAKE_FLAGS "-DINCLUDE_DIRECTORIES:STRING=${_ct_inc}"
+        COMPILE_DEFINITIONS ${_ct_flags}
+        LINK_LIBRARIES ${_libs}
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+        OUTPUT_VARIABLE _ct_out)
+      if(_ct_ok)
+        set(_ct_used ${_cand})
+        break()
+      endif()
+      string(LENGTH "${_ct_out}" _len)
+      if(_len GREATER 6000)
+        math(EXPR _from "${_len} - 6000")
+        string(SUBSTRING "${_ct_out}" ${_from} -1 _ct_out)
+      endif()
+      string(APPEND _ct_report "\n---- candidate '${_cand}': ${_libs}\n${_ct_out}\n")
+      message(STATUS "omp_cantera: candidate '${_cand}' does not link")
+    endforeach()
+    unset(CMAKE_TRY_COMPILE_CONFIGURATION)
+    if(_ct_used)
+      if(_ct_used STREQUAL "static")
+        set(_ct_main "${_ct_static}")
+      else()
+        set(_ct_main "${_ct_shared}")
+      endif()
+      set(OMP_CANTERA_LIB "${_ct_main}" CACHE FILEPATH "Cantera library linked into omp_cantera" FORCE)
+      set(OMP_CANTERA_LINK "${_ct_used}" CACHE STRING "how Cantera is linked (static / shared)" FORCE)
+      message(STATUS "omp_chrono: Cantera found (${_ct_used}: ${_ct_main}), gas dynamics / chemistry enabled")
+      target_compile_definitions(omp_cantera PRIVATE OMP_HAVE_CANTERA OMP_CANTERA_DATA="${OMP_CT_DATA}")
+      target_include_directories(omp_cantera SYSTEM PRIVATE ${_ct_inc})
+      if(_ct_flags)
+        target_compile_options(omp_cantera PRIVATE ${_ct_flags})
+      endif()
+      target_link_libraries(omp_cantera PRIVATE ${_ct_${_ct_used}_libs})
+    else()
+      file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/omp_cantera_check.log" "${_ct_report}")
+      omp_cantera_unavailable(WARNING "no candidate library in ${OMP_CT_ROOT} links with this toolchain (${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}; output also in ${CMAKE_CURRENT_BINARY_DIR}/omp_cantera_check.log):\n${_ct_report}")
+    endif()
+  endif()
+  unset(_ct_static CACHE)
+  unset(_ct_shared CACHE)
 else()
-  message(STATUS "omp_chrono: Cantera not found (scripts/fetch_cantera.sh or scripts/build_cantera.sh), built-in gas model only")
+  omp_cantera_unavailable(STATUS "Cantera not found (OMP_CANTERA_DIR='${OMP_CANTERA_DIR}'; scripts/fetch_cantera.sh or scripts/build_cantera.sh)")
 endif()

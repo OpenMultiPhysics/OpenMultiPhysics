@@ -208,7 +208,8 @@ pub fn quiet(plot: Plot<'_>) -> Plot<'_> {
 /// The plot every result view uses: [`quiet`] plus one consistent set of interactions. Dragging pans,
 /// the secondary-button drag zooms to a box, Ctrl + wheel / pinch zooms and a double click resets.
 /// The mouse wheel / trackpad scroll does NOT pan (it scrolls the page, a plot must not drift when
-/// the pointer merely passes over it) and the axis areas do not zoom on drag. Names the legend only
+/// the pointer merely passes over it). The axes (the strips below / left of the plot) are handled by
+/// [`axis_input`] instead of the plot's own axis drag, which does not keep zero in view. Names the legend only
 /// through [`with_legend`] and the axis units through [`axis_chips`].
 ///
 /// Give a `salt` that contains the displayed units (`(name, x.shown, y.shown)`): the plot then starts
@@ -224,7 +225,7 @@ pub fn plot<'a>(salt: impl egui::AsIdSalt) -> Plot<'a> {
     calm(quiet(Plot::new(salt)))
 }
 
-/// Only the interaction settings of [`plot`] (no wheel panning, no axis-drag zoom) for plots that keep
+/// Only the interaction settings of [`plot`] (no wheel panning, no built-in axis-drag zoom) for plots that keep
 /// the default crosshair read-out (audio waveform / spectrum).
 pub fn calm(plot: Plot<'_>) -> Plot<'_> {
     plot.allow_scroll(false).allow_axis_zoom_drag(false)
@@ -269,6 +270,119 @@ pub fn legend_checkbox(ui: &mut egui::Ui) {
     let mut on = legend_on(ui.ctx());
     if ui.checkbox(&mut on, "legend").on_hover_text("Show / hide the legend of the plots (also: right-click a plot)").changed() {
         set_legend_on(ui.ctx(), on);
+    }
+}
+
+/// Fundamental and orders of the spectrum views (Plots with FFT, Spectra, Audio): the fundamental
+/// frequency `f0` [Hz] (the rotation / line / firing frequency of the machine) and its orders, drawn as
+/// vertical lines on the frequency axis ([`order_lines`]) or used as the x axis itself (`x_orders`:
+/// frequency / f0). One setting for the whole session ([`Orders::get`], [`orders_controls`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Orders {
+    pub on: bool,
+    /// fundamental frequency [Hz]
+    pub f0: f64,
+    /// number of order lines drawn
+    pub count: u32,
+    /// draw the order lines (the axis in orders works without them)
+    pub lines: bool,
+    /// spacing of the lines: every `step`-th order (1 = all orders)
+    pub step: u32,
+    /// x axis in orders (frequency / f0) instead of a frequency
+    pub x_orders: bool,
+    /// the fundamental is entered in rpm
+    pub rpm: bool,
+}
+
+impl Default for Orders {
+    fn default() -> Self {
+        Orders { on: false, f0: 50.0, count: 10, lines: true, step: 1, x_orders: false, rpm: false }
+    }
+}
+
+impl Orders {
+    pub fn get(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp::<Orders>(egui::Id::unique("omp_orders"))).unwrap_or_default()
+    }
+
+    pub fn set(ctx: &egui::Context, o: Orders) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("omp_orders"), o));
+    }
+
+    /// Orders are switched on and the fundamental is usable.
+    pub fn active(&self) -> bool {
+        self.on && self.f0.is_finite() && self.f0 > 0.0
+    }
+
+    /// Whether the frequency axis shows orders.
+    pub fn on_axis(&self) -> bool {
+        self.active() && self.x_orders
+    }
+
+    /// The x conversion of a frequency axis: `xs` (frequency in its display unit) or, with the axis in
+    /// orders, frequency / f0.
+    pub fn x_sel(&self, xs: &UnitSel) -> UnitSel {
+        if self.on_axis() { UnitSel { native: "Hz".into(), shown: "order".into(), a: 1.0 / self.f0, b: 0.0 } } else { xs.clone() }
+    }
+}
+
+/// Toolbar widgets of [`Orders`]: the switch, the fundamental (Hz or rpm), the line options and the
+/// axis choice. Returns the (possibly changed) setting; `detected` (when given) enables a button that
+/// takes the fundamental from a measured signal.
+pub fn orders_controls(ui: &mut egui::Ui, detected: Option<f64>) -> Orders {
+    let ctx = ui.ctx().clone();
+    let mut o = Orders::get(&ctx);
+    let before = o;
+    ui.checkbox(&mut o.on, "orders").on_hover_text("Mark the orders (multiples) of a fundamental frequency in the spectra, e.g. the shaft speed, the line frequency or the engine firing frequency");
+    if o.on {
+        let (mut v, suffix) = if o.rpm { (o.f0 * 60.0, " rpm") } else { (o.f0, " Hz") };
+        let speed = (v.abs() * 0.01).max(0.01);
+        if ui.add(egui::DragValue::new(&mut v).speed(speed).range(1e-3..=1e7).prefix("fundamental ").suffix(suffix)).on_hover_text("Fundamental (order 1)").changed() {
+            o.f0 = if o.rpm { v / 60.0 } else { v };
+        }
+        ui.selectable_value(&mut o.rpm, false, "Hz");
+        ui.selectable_value(&mut o.rpm, true, "rpm").on_hover_text("Rotational speed: fundamental = rpm / 60");
+        ui.checkbox(&mut o.lines, "lines").on_hover_text("Draw a vertical line at the orders");
+        if o.lines {
+            ui.add(egui::DragValue::new(&mut o.step).speed(0.1).range(1..=100).prefix("every ").suffix(". order")).on_hover_text("Spacing of the lines: every n-th order (2 = orders 2, 4, 6 …)");
+            ui.add(egui::DragValue::new(&mut o.count).speed(0.2).range(1..=200).suffix(" lines")).on_hover_text("Number of lines drawn");
+        }
+        ui.checkbox(&mut o.x_orders, "x in orders").on_hover_text("Frequency axis in orders (frequency / fundamental)");
+        if let Some(f) = detected
+            && ui.button("detect").on_hover_text("Take the fundamental from the dominant periodic component of the first selected channel").clicked() {
+                o.f0 = f;
+            }
+    }
+    if o != before {
+        Orders::set(&ctx, o);
+    }
+    o
+}
+
+/// Vertical lines at the orders of `o` over a frequency plot (call after `show` with `resp.transform`;
+/// `xs` is the x conversion the plot used, [`Orders::x_sel`]). Painted, so they never take part in the
+/// automatic bounds. Order 1 is stronger; labels are left out where they would overlap.
+pub fn order_lines(ui: &egui::Ui, tr: &PlotTransform, o: &Orders, xs: &UnitSel) {
+    if !o.active() || !o.lines {
+        return;
+    }
+    let frame = *tr.frame();
+    let painter = ui.painter_at(frame);
+    let (_, tc, _) = theme(ui.visuals().dark_mode);
+    let col = Color32::from_rgb(240, 170, 60);
+    let mut last_label = f32::NEG_INFINITY;
+    for j in 1..=o.count {
+        let k = j * o.step.max(1);
+        let px = tr.position_from_point_x(xs.v(k as f64 * o.f0));
+        if !px.is_finite() || px < frame.left() || px > frame.right() {
+            continue;
+        }
+        let a = if k == 1 { 150 } else { 70 };
+        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(if k == 1 { 1.5 } else { 1.0 }, col.gamma_multiply(a as f32 / 255.0)));
+        if px - last_label >= 26.0 {
+            painter.text(Pos2::new(px + 2.0, frame.top() + 2.0), Align2::LEFT_TOP, k.to_string(), FontId::proportional(10.5), if k == 1 { col } else { tc.gamma_multiply(0.7) });
+            last_label = px;
+        }
     }
 }
 
@@ -398,6 +512,87 @@ pub fn axis_chips(ui: &mut egui::Ui, resp: &egui::Response, tr: &PlotTransform, 
     });
 }
 
+/// Mouse handling of the two axes of a plot (the strips below and left of the plot area); call it at the
+/// start of the plot closure ([`Hover::begin`] does). Scrolling across an axis (vertical on the x axis,
+/// horizontal on the y axis) zooms that axis around the pointer, scrolling along it pans, and dragging
+/// along it scales it around the point where the drag began. Scaling never leaves zero out of view
+/// when `keep0[d]` (the range is widened to include it, so a quantity far from zero cannot be zoomed in
+/// further than where zero is still on the axis). The wheel over an axis does not scroll the page.
+pub fn axis_input(pu: &mut PlotUi<'_>, keep0: [bool; 2]) {
+    let ctx = pu.ctx().clone();
+    let tr = *pu.transform();
+    let frame = *tr.frame();
+    if !(frame.width() > 8.0 && frame.height() > 8.0) {
+        return;
+    }
+    let strips = [
+        Rect::from_min_max(Pos2::new(frame.left(), frame.bottom()), Pos2::new(frame.right(), frame.bottom() + 18.0)),
+        Rect::from_min_max(Pos2::new(frame.left() - 56.0, frame.top()), Pos2::new(frame.left(), frame.bottom())),
+    ];
+    let (ptr, press, down, pressed, delta, scroll, pinch) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin(), i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.delta(), i.smooth_scroll_delta, i.zoom_delta()));
+    let key = egui::Id::unique(("omp_axis_drag", frame.min.x as i32, frame.min.y as i32));
+    let mut drag: Option<(usize, Pos2)> = ctx.data(|d| d.get_temp(key));
+    if pressed && let Some(p) = press {
+        drag = (0..2).find(|d| strips[*d].contains(p)).map(|d| (d, p));
+    }
+    if !down {
+        drag = None;
+    }
+    ctx.data_mut(|d| match drag {
+        Some(v) => {
+            d.insert_temp(key, v);
+        }
+        None => d.remove::<(usize, Pos2)>(key),
+    });
+    let over = ptr.and_then(|p| (0..2).find(|d| strips[*d].contains(p)));
+    let b = pu.plot_bounds();
+    let mut r = [[b.min()[0], b.max()[0]], [b.min()[1], b.max()[1]]];
+    let mut changed = [false; 2];
+    // scale axis d by z (> 1 zooms in) around the screen position `at`
+    let mut zoom = |r: &mut [[f64; 2]; 2], d: usize, z: f64, at: Pos2| {
+        if !z.is_finite() || z <= 0.0 || z == 1.0 {
+            return;
+        }
+        let pv = tr.value_from_position(at);
+        let c = if d == 0 { pv.x } else { pv.y };
+        let (mut lo, mut hi) = (c - (c - r[d][0]) / z, c + (r[d][1] - c) / z);
+        if keep0[d] {
+            lo = lo.min(0.0);
+            hi = hi.max(0.0);
+        }
+        if hi > lo && lo.is_finite() && hi.is_finite() {
+            r[d] = [lo, hi];
+            changed[d] = true;
+        }
+    };
+    if let Some((d, start)) = drag {
+        ctx.set_cursor_icon(if d == 0 { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+        let z = 1.0 + (0.02 * delta[d] as f64).clamp(-1.0, 1.0);
+        zoom(&mut r, d, z, start);
+    } else if let (Some(d), Some(p)) = (over, ptr) {
+        ctx.set_cursor_icon(if d == 0 { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+        // across the axis: zoom, along the axis: pan
+        let (across, along) = if d == 0 { (scroll.y, scroll.x) } else { (scroll.x, scroll.y) };
+        let z = (across as f64 * 0.004).exp() * pinch as f64;
+        zoom(&mut r, d, z, p);
+        if along != 0.0 {
+            let (span, px) = (r[d][1] - r[d][0], if d == 0 { frame.width() } else { frame.height() } as f64);
+            let shift = if d == 0 { -(along as f64) } else { along as f64 } * span / px;
+            r[d] = [r[d][0] + shift, r[d][1] + shift];
+            changed[d] = true;
+        }
+        if scroll != Vec2::ZERO {
+            ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+        }
+    }
+    if changed[0] {
+        pu.set_plot_bounds_x(r[0][0]..=r[0][1]);
+    }
+    if changed[1] {
+        pu.set_plot_bounds_y(r[1][0]..=r[1][1]);
+    }
+}
+
 /// Value indicators of a plot: while the pointer is over the plot (or over another plot of the same
 /// `group`, which share the x axis) a vertical line follows its x position, every curve gets a
 /// marker at that x and a box lists the values. Use as
@@ -412,6 +607,13 @@ pub struct Hover {
 
 impl Hover {
     pub fn begin(pu: &mut PlotUi<'_>, group: Option<egui::Id>) -> Self {
+        Self::begin_scaled(pu, group, [true, true])
+    }
+
+    /// [`Hover::begin`] for a plot whose axes are not all linear: `keep0[d]` is false for an axis that
+    /// shows logarithms (zero is no special value there), see [`axis_input`].
+    pub fn begin_scaled(pu: &mut PlotUi<'_>, group: Option<egui::Id>, keep0: [bool; 2]) -> Self {
+        axis_input(pu, keep0);
         let ctx = pu.ctx().clone();
         let frame = *pu.transform().frame();
         let ptr = ctx.input(|i| i.pointer.hover_pos());
@@ -820,7 +1022,7 @@ pub fn bode(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f
         let base = plot((salt, "bode", part, &xs.shown)).height(hh).link_axis(axis, [true, false]).x_grid_spacer(log_marks).x_axis_formatter(move |m, _| omp::model::fmt_num(sig(unf(m.value), 3)));
         let base = if part == 0 { with_legend(ui, base) } else { base };
         let resp = base.show(ui, |pu| {
-            let mut hv = Hover::begin(pu, Some(cur));
+            let mut hv = Hover::begin_scaled(pu, Some(cur), [false, true]);
             for (ci, c) in curves.iter().enumerate() {
                 let pts: Vec<[f64; 2]> = c.f.iter().zip(&c.z).enumerate().filter(|(_, (f, _))| **f > 0.0).map(|(k, (f, z))| [lx(*f), if part == 0 { 20.0 * z[0].hypot(z[1]).max(1e-30).log10() } else { phase[ci][k] }]).filter(|p| p[1].is_finite()).collect();
                 hv.line(pu, c.label.clone(), c.color, 1.8, LineStyle::Solid, if part == 0 { "dB" } else { "°" }, pts);
@@ -848,7 +1050,7 @@ pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, 
     let ys = UnitSel::get(&ctx, unit);
     let conv = |c: &FreqCurve| -> Vec<[f64; 2]> { c.z.iter().map(|z| [ys.v(z[0]), ys.v(z[1])]).collect() };
     let data: Vec<Vec<[f64; 2]>> = curves.iter().map(conv).collect();
-    let resp = with_legend(ui, plot((salt, "nyquist", &ys.shown)).width(w).height(h).data_aspect(1.0)).show(ui, |pu| {
+    let resp = with_legend(ui, plot((salt, "nyquist", &ys.shown)).width(w).height(h).data_aspect(1.0).allow_axis_zoom_drag(true)).show(ui, |pu| {
         for (c, d) in curves.iter().zip(&data) {
             pu.line(Line::new(c.label.clone(), PlotPoints::from(d.clone())).color(c.color).width(1.8));
             pu.line(Line::new("", PlotPoints::from(d.iter().map(|p| [p[0], -p[1]]).collect::<Vec<_>>())).color(c.color.gamma_multiply(0.45)).style(LineStyle::dashed_dense()).allow_hover(false));

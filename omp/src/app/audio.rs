@@ -344,6 +344,7 @@ impl AudioView {
             env_lo.push([t, lo as f64]);
         }
         viewkit::calm(Plot::new("audio_wave")).height(h).x_axis_label("clip time [s]").y_axis_label("amplitude").include_y(-1.0).include_y(1.0).show(ui, |pu| {
+            viewkit::axis_input(pu, [true, true]);
             pu.line(Line::new("max", env_hi).color(Color32::from_rgb(86, 156, 236)));
             pu.line(Line::new("min", env_lo).color(Color32::from_rgb(86, 156, 236)));
         });
@@ -366,10 +367,15 @@ impl AudioView {
         }
         if count > 0 {
             let df = clip.rate as f64 / seg as f64;
-            let pts: Vec<[f64; 2]> = acc.iter().enumerate().skip(1).map(|(k, a)| [k as f64 * df, 10.0 * (a / count as f64).max(1e-20).log10()]).collect();
-            viewkit::calm(Plot::new("audio_spec")).height(h).x_axis_label("frequency [Hz]").y_axis_label("level [dB, relative]").show(ui, |pu| {
+            let ord = viewkit::Orders::get(ui.ctx());
+            let xs = ord.x_sel(&viewkit::UnitSel::none("Hz"));
+            let pts: Vec<[f64; 2]> = acc.iter().enumerate().skip(1).map(|(k, a)| [xs.v(k as f64 * df), 10.0 * (a / count as f64).max(1e-20).log10()]).collect();
+            let xlabel = if ord.on_axis() { "order (frequency / fundamental)" } else { "frequency [Hz]" };
+            let resp = viewkit::calm(Plot::new(("audio_spec", ord.on_axis(), ord.f0.to_bits()))).height(h).x_axis_label(xlabel).y_axis_label("level [dB, relative]").show(ui, |pu| {
+                viewkit::axis_input(pu, [true, true]);
                 pu.line(Line::new("clip spectrum", pts).color(Color32::from_rgb(236, 128, 72)));
             });
+            viewkit::order_lines(ui, &resp.transform, &ord, &xs);
         }
     }
 }

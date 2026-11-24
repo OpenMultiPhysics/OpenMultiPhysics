@@ -11,11 +11,13 @@
 //! frequency slider, Bode / Nyquist plots). Their trees nest the selectable quantities under each component.
 //! The Spectra tab plots amplitude spectra or, for pairs of amplitude and phase spectra (AC sweep,
 //! frequency study channels), Bode plots (dB / degrees over a log frequency axis) and Nyquist plots, with an
-//! optional reference spectrum to form transfer functions. The Plots tab can list RMS / mean / ripple / THD
+//! optional reference spectrum to form transfer functions. The FFT of the Plots tab, the Spectra tab and the Audio
+//! spectrum share one "orders" setting (a fundamental frequency or rpm): lines at its orders (every n-th, a chosen
+//! number) mark the frequency axis, which can also be shown in orders. The Plots tab can list RMS / mean / ripple / THD
 //! read-outs of the selected channels.
 //!
 //! Plot interactions (all plots, see `viewkit::plot`): drag pans, secondary-button drag zooms to a box,
-//! Ctrl + wheel / pinch zooms, double click resets; the wheel never pans a plot. The axis label of
+//! Ctrl + wheel / pinch zooms, scrolling across an axis (below / left of the plot) zooms only that axis and scrolling along it pans, dragging along an axis scales it (zero always stays in view), double click resets; the wheel never pans a plot. The axis label of
 //! every plot is a chip showing the displayed unit: click it to pick another unit of the family (data,
 //! hover read-out and the Plots-tab CSV follow; the choice is kept per unit for the session). The
 //! right-click menu of a plot offers "Show legend" and "X unit" / "Y unit" as well; the toolbars of
@@ -27,7 +29,7 @@ use omp::model::StudyKind;
 use omp::run::{CaseResult, Snapshot};
 use eframe::egui::{self, Color32, RichText};
 use super::icons::{self, ui, views};
-use super::viewkit::{self, Hover, UnitSel};
+use super::viewkit::{self, Hover, Orders, UnitSel};
 use egui_plot::LineStyle;
 use std::collections::{BTreeSet, HashMap};
 
@@ -423,6 +425,18 @@ impl ResultsView {
             }
         });
         ui.separator();
+        let fft_view = (self.tab == RTab::Plots && self.fft && kind == StudyKind::Transient) || (self.tab == RTab::Spectra && self.spec_mode == SpecMode::Amplitude) || self.tab == RTab::Audio;
+        if fft_view {
+            let detected = if self.tab == RTab::Plots {
+                self.selected.first().and_then(|(c, n)| results.iter().find_map(|r| r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n).and_then(|k| viewkit::fundamental(&r.time, &r.data[k]))))
+            } else {
+                None
+            };
+            ui.horizontal_wrapped(|ui| {
+                viewkit::orders_controls(ui, detected);
+            });
+            ui.separator();
+        }
         match self.tab {
             RTab::Plots => self.plots(ui, results),
             RTab::Animation => self.animation(ui, results),
@@ -776,10 +790,13 @@ impl ResultsView {
         // x axis: load step (no unit), frequency or time; both can be shown in other units of their family
         let (xn, xnative, xname) = if static_x { ("step", "", "load step (0 = initial, 1 = equilibrium)") } else if self.fft { ("f", "Hz", "frequency") } else { ("t", "s", "time") };
         let xs = if xnative.is_empty() { UnitSel::none("") } else { UnitSel::get(&ctx, xnative) };
+        let ord = if self.fft && !static_x { Orders::get(&ctx) } else { Orders::default() };
+        let xs = ord.x_sel(&xs);
+        let (xname, xnative) = if ord.on_axis() { ("order", "") } else { (xname, xnative) };
         egui::ScrollArea::vertical().show(ui, |ui| {
             for unit in &units {
                 let ys = UnitSel::get(&ctx, unit);
-                let resp = viewkit::with_legend(ui, viewkit::plot(("plot", unit, self.fft, &xs.shown, &ys.shown)).height(h).link_axis(egui::Id::unique(("time", self.fft, &xs.shown)), [true, false])).show(ui, |pu| {
+                let resp = viewkit::with_legend(ui, viewkit::plot(("plot", unit, self.fft, &xs.shown, &ys.shown, if ord.on_axis() { ord.f0.to_bits() } else { 0 })).height(h).link_axis(egui::Id::unique(("time", self.fft, &xs.shown)), [true, false])).show(ui, |pu| {
                     let mut hv = Hover::begin(pu, Some(egui::Id::unique(("time_cursor", self.fft, &xs.shown))));
                     let mut si = 0;
                     for (c, n) in &self.selected {
@@ -819,7 +836,8 @@ impl ResultsView {
                     && self.tab == RTab::Plots && self.frame > 0 && !self.fft && !static_x {
                         viewkit::now_line(ui, &resp.transform, xs.v(t), Color32::from_rgba_unmultiplied(255, 210, 60, 120));
                     }
-                resp.inner.paint(ui, &resp.transform, xn, &xs.shown);
+                viewkit::order_lines(ui, &resp.transform, &ord, &xs);
+                resp.inner.paint(ui, &resp.transform, if ord.on_axis() { "order" } else { xn }, if ord.on_axis() { "" } else { &xs.shown });
                 viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((xname, xnative)), Some(("", unit)));
                 ui.add_space(8.0);
             }
@@ -1335,11 +1353,12 @@ impl ResultsView {
         }
         let h = ((ui.available_height() - 8.0 * units.len() as f32) / units.len().max(1) as f32).max(160.0);
         let ctx = ui.ctx().clone();
-        let xs = UnitSel::get(&ctx, "Hz");
+        let ord = Orders::get(&ctx);
+        let xs = ord.x_sel(&UnitSel::get(&ctx, "Hz"));
         egui::ScrollArea::vertical().show(ui, |ui| {
             for unit in &units {
                 let ys = UnitSel::get(&ctx, unit);
-                let resp = viewkit::with_legend(ui, viewkit::plot(("spec", unit, &xs.shown, &ys.shown)).height(h)).show(ui, |pu| {
+                let resp = viewkit::with_legend(ui, viewkit::plot(("spec", unit, &xs.shown, &ys.shown, if ord.on_axis() { ord.f0.to_bits() } else { 0 })).height(h)).show(ui, |pu| {
                     let mut hv = Hover::begin(pu, None);
                     let mut si = 0;
                     for (ci, r) in results.iter().enumerate() {
@@ -1355,8 +1374,9 @@ impl ResultsView {
                     }
                     hv
                 });
-                resp.inner.paint(ui, &resp.transform, "f", &xs.shown);
-                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("frequency", "Hz")), Some(("", unit)));
+                viewkit::order_lines(ui, &resp.transform, &ord, &xs);
+                resp.inner.paint(ui, &resp.transform, if ord.on_axis() { "order" } else { "f" }, if ord.on_axis() { "" } else { &xs.shown });
+                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(if ord.on_axis() { ("order", "") } else { ("frequency", "Hz") }), Some(("", unit)));
                 ui.add_space(8.0);
             }
         });

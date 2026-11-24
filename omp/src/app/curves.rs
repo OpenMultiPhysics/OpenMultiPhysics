@@ -151,7 +151,7 @@ impl CurveView {
                     plot = plot.y_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).y_axis_formatter(|m, _| log_label(m.value));
                 }
                 let resp = plot.show(ui, |pu| {
-                    let mut hv = Hover::begin(pu, None);
+                    let mut hv = Hover::begin_scaled(pu, None, [!lx, !ly]);
                     let mut si = 0;
                     let mut seen: Vec<(String, String)> = vec![];
                     for (ci, r) in results.iter().enumerate() {

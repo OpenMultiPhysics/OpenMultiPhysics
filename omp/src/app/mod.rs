@@ -867,18 +867,19 @@ impl OmpApp {
             }
         }
         let sketches = self.examples.sketches.clone();
-        let thumb = |ui: &mut egui::Ui, thumbs: &std::collections::HashMap<usize, Option<egui::TextureHandle>>, i: usize, size: egui::Vec2| match thumbs.get(&i) {
-            Some(Some(t)) => {
-                ui.add(egui::Image::new(t).fit_to_exact_size(size).corner_radius(4));
-            }
-            other => {
-                let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                match (other, sketches.get(&i)) {
-                    (Some(None), Some(sk)) => draw_sketch(ui, sk, r),
-                    _ => {
-                        ui.painter().rect_filled(r, 4.0, ui.visuals().extreme_bg_color);
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(size.y * 0.3), Color32::GRAY);
+        let thumb = |ui: &mut egui::Ui, thumbs: &std::collections::HashMap<usize, Option<egui::TextureHandle>>, i: usize, size: egui::Vec2| -> egui::Response {
+            match thumbs.get(&i) {
+                Some(Some(t)) => ui.add(egui::Image::new(t).fit_to_exact_size(size).corner_radius(4).sense(egui::Sense::click())),
+                other => {
+                    let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                    match (other, sketches.get(&i)) {
+                        (Some(None), Some(sk)) => draw_sketch(ui, sk, r),
+                        _ => {
+                            ui.painter().rect_filled(r, 4.0, ui.visuals().extreme_bg_color);
+                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(size.y * 0.3), Color32::GRAY);
+                        }
                     }
+                    resp
                 }
             }
         };
@@ -974,16 +975,16 @@ impl OmpApp {
                             ui.label(RichText::new(d.topic).strong().color(Color32::from_rgb(140, 170, 230)));
                             last = d.topic;
                         }
-                        let r = ui
+                        let (tr, r) = ui
                             .horizontal(|ui| {
-                                thumb(ui, &self.examples.thumbs, *i, egui::vec2(64.0, 40.0));
-                                ui.selectable_label(self.examples.selected == *i, format!("[{}] {}", d.dim, d.name))
+                                let tr = thumb(ui, &self.examples.thumbs, *i, egui::vec2(64.0, 40.0));
+                                (tr, ui.selectable_label(self.examples.selected == *i, format!("[{}] {}", d.dim, d.name)))
                             })
                             .inner;
-                        if r.clicked() {
+                        if r.clicked() || tr.clicked() {
                             self.examples.selected = *i;
                         }
-                        if r.double_clicked() {
+                        if r.double_clicked() || tr.double_clicked() {
                             load = Some(*i);
                         }
                     }
@@ -1002,31 +1003,39 @@ impl OmpApp {
                             (p.description.clone(), p.components.len(), p.connections.len())
                         })
                         .clone();
-                    let wpx = ui.available_width().min(420.0);
-                    thumb(ui, &self.examples.thumbs, self.examples.selected, egui::vec2(wpx, wpx * 0.625));
-                    ui.heading(d.name);
-                    ui.label(RichText::new(format!("{} · {}", d.dim, d.topic)).weak());
-                    if let Some(v) = phys.and_then(|v| v.get(self.examples.selected)) {
-                        ui.horizontal_wrapped(|ui| {
-                            let col = Color32::from_rgb(140, 170, 230);
-                            for p in v {
-                                icons::show(ui, icons::physics(*p), 13.0, col);
-                                ui.label(RichText::new(p.name()).small().color(col));
-                                ui.add_space(8.0);
-                            }
-                        });
-                    }
-                    if !d.chrono.is_empty() {
-                        ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(Color32::from_rgb(120, 200, 255)));
-                    }
-                    ui.add_space(6.0);
-                    ui.label(desc);
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
-                    ui.add_space(10.0);
-                    if ui.button(RichText::new("Open example").strong()).clicked() {
-                        load = Some(self.examples.selected);
-                    }
+                    // Open button stays above the scroll area so long descriptions never push it out of reach
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("Open example").strong()).clicked() {
+                            load = Some(self.examples.selected);
+                        }
+                        ui.label(RichText::new("or double-click the preview").small().weak());
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().id_salt("ex_detail").max_height(list_h - 34.0).auto_shrink([false, false]).show(ui, |ui| {
+                        let wpx = ui.available_width().min(420.0);
+                        if thumb(ui, &self.examples.thumbs, self.examples.selected, egui::vec2(wpx, wpx * 0.625)).double_clicked() {
+                            load = Some(self.examples.selected);
+                        }
+                        ui.heading(d.name);
+                        ui.label(RichText::new(format!("{} · {}", d.dim, d.topic)).weak());
+                        if let Some(v) = phys.and_then(|v| v.get(self.examples.selected)) {
+                            ui.horizontal_wrapped(|ui| {
+                                let col = Color32::from_rgb(140, 170, 230);
+                                for p in v {
+                                    icons::show(ui, icons::physics(*p), 13.0, col);
+                                    ui.label(RichText::new(p.name()).small().color(col));
+                                    ui.add_space(8.0);
+                                }
+                            });
+                        }
+                        if !d.chrono.is_empty() {
+                            ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(Color32::from_rgb(120, 200, 255)));
+                        }
+                        ui.add_space(6.0);
+                        ui.label(desc);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
+                    });
                 }
             });
         });

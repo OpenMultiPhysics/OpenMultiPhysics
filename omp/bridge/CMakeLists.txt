@@ -201,6 +201,17 @@ if(OMP_CT_ROOT)
   set(_ct_shared_libs "")
   if(_ct_shared)
     set(_ct_shared_libs "${_ct_shared}")
+    if(WIN32)
+      # Cantera's headers instantiate fmt (CanteraError's format constructors call fmt::vformat / fmt::report_error)
+      # in OUR object file, and cantera_shared.dll does not re-export fmt: link the import library of the same prefix
+      # (fmt.dll is picked up by scripts/package.sh through the import table of omp_cantera.dll)
+      unset(_ct_fmt CACHE)
+      find_library(_ct_fmt NAMES fmt PATHS "${OMP_CT_ROOT}/lib" NO_DEFAULT_PATH)
+      if(_ct_fmt)
+        list(APPEND _ct_shared_libs "${_ct_fmt}")
+      endif()
+      unset(_ct_fmt CACHE)
+    endif()
     if(UNIX AND NOT APPLE)
       list(APPEND _ct_shared_libs pthread dl)
     endif()
@@ -241,6 +252,12 @@ if(OMP_CT_ROOT)
         return (int) Cantera::version().size() + (s ? (int) s->thermo()->nSpecies() : 0);
       }
     ")
+    set(_ct_src_full "${CMAKE_CURRENT_BINARY_DIR}/omp_cantera_check_full.cpp")
+    file(WRITE "${_ct_src_full}" "
+      #define OMP_HAVE_CANTERA 1
+      #define OMP_CANTERA_DATA \"\"
+      #include \"${CMAKE_CURRENT_SOURCE_DIR}/omp_cantera.cpp\"
+    ")
     set(CMAKE_TRY_COMPILE_CONFIGURATION Release)   # multi-config generators: the libraries are /MD release builds
     set(_ct_report "")
     set(_ct_used "")
@@ -256,8 +273,25 @@ if(OMP_CT_ROOT)
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
         OUTPUT_VARIABLE _ct_out)
       if(_ct_ok)
-        set(_ct_used ${_cand})
-        break()
+        # second check: the real bridge source as a shared library. The small program above only uses a few entry
+        # points; a candidate that lacks others (cantera_shared.dll exports only part of the C++ API) would pass it and
+        # then fail with "unresolved external" when omp_cantera itself is linked.
+        unset(_ct_ok)
+        unset(_ct_out2)
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE SHARED_LIBRARY)
+        try_compile(_ct_ok "${CMAKE_CURRENT_BINARY_DIR}/ct_check_lib_${_cand}"
+          SOURCES "${_ct_src_full}"
+          CMAKE_FLAGS "-DINCLUDE_DIRECTORIES:STRING=${_ct_inc}"
+          COMPILE_DEFINITIONS ${_ct_flags}
+          LINK_LIBRARIES ${_libs}
+          CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+          OUTPUT_VARIABLE _ct_out2)
+        unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+        if(_ct_ok)
+          set(_ct_used ${_cand})
+          break()
+        endif()
+        set(_ct_out "${_ct_out2}")
       endif()
       string(LENGTH "${_ct_out}" _len)
       if(_len GREATER 6000)

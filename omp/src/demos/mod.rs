@@ -138,6 +138,8 @@ demos! {
     el_boost: "0D", "Electrical circuits", "Boost converter", "";
     el_inverter_rl: "0D", "Electrical circuits", "Three-phase inverter with RL load", "";
     el_rectifier: "0D", "Electrical circuits", "Bridge rectifier with capacitor filter", "";
+    el_ev_charger: "0D", "Electrical circuits", "EV DC fast charger: active front end and dual active bridge (150–1000 V)", "";
+    el_ev_charger_step: "0D", "Electrical circuits", "EV DC fast charger: output voltage setpoint steps (150–1000 V)", "";
     el_induction_vhz: "0D", "Electrical drives", "Induction motor V/Hz start-up", "";
     el_pmsm_foc: "0D+3D", "Electrical drives", "PMSM with FOC driving a Chrono flywheel", "";
     el_dc_motor_arm: "0D+3D", "Electrical drives", "DC motor lifting a Chrono arm (H-bridge, PI control)", "";

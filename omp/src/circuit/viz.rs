@@ -691,6 +691,8 @@ impl Recorder {
                 CtrlKind::Foc(f) => vec![fin(f.w_ref * 30.0 / std::f64::consts::PI), fin(f.t_ref), fin(f.idq_ref[0]), fin(f.idq_ref[1]), fin(f.idq[0]), fin(f.idq[1]), fin(f.vdq[0]), fin(f.vdq[1])],
                 CtrlKind::Vhz(f) => vec![fin(f.f), fin(f.vpk)],
                 CtrlKind::Dc(f) => vec![fin(f.w_ref * 30.0 / std::f64::consts::PI), fin(f.i_ref), fin(f.u)],
+                CtrlKind::Afe(f) => vec![fin(f.vdc_r), fin(f.idq_ref[0]), fin(f.idq_ref[1]), fin(f.p)],
+                CtrlKind::Dab(f) => vec![fin(f.v_r), fin(f.v2), fin(f.d * 180.0), fin(f.i_cmd)],
             };
         }
         st
@@ -698,12 +700,17 @@ impl Recorder {
 
     /// Records the state of the circuit at the present time.
     pub fn sample(&mut self, rt: &Runtime) {
+        self.sample_at(rt, None);
+    }
+
+    /// Like [`Recorder::sample`] with the frame stamped `t` (static studies: 0 initial, 1 equilibrium).
+    pub fn sample_at(&mut self, rt: &Runtime, t: Option<f64>) {
         let circ = &rt.circuit;
         let vol = |n: usize| if n == 0 { 0.0 } else { circ.x.get(n - 1).copied().unwrap_or(0.0) };
         let pin_i = self.pin_currents(circ);
         let flows = self.wire_flows(&pin_i, self.viz.layout.wires.len());
         let frame = CircFrame {
-            t: circ.t,
+            t: t.unwrap_or(circ.t),
             v: (0..circ.n_nodes).map(|n| fin(vol(n))).collect(),
             w: flows.iter().map(|x| fin(*x)).collect(),
             c: (0..self.comps.len()).map(|ci| self.comp_state(circ, ci, &pin_i, &vol)).collect(),
@@ -860,6 +867,7 @@ fn machine_geo(project: &Project, rt: &Runtime, c: &crate::model::Component, e: 
                 g.limit = vec![[0.0, t_cap.min(t_stall) as f32], [w_k.max(0.0) as f32, t_cap.min(t_stall) as f32], [w_nl as f32, 0.0]];
                 g.limit_label = format!("limit: |i| ≤ {} A, supply {} V", fmt_num(f.i_max), fmt_num(f.vdc_nom));
             }
+            CtrlKind::Afe(_) | CtrlKind::Dab(_) => {}
         }
     }
     g
@@ -971,6 +979,7 @@ fn motor_state(circ: &Circuit, mr: &MotorRec) -> MState {
                 s.idq_ref = [fin(f.i_ref), 0.0];
                 s.w_ref = fin(f.w_ref);
             }
+            CtrlKind::Afe(_) | CtrlKind::Dab(_) => {}
         }
     }
     s

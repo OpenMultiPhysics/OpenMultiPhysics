@@ -285,6 +285,10 @@ pub struct Component {
     /// user image shown in the box (PNG / JPEG file bytes, base64)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// unit an attribute is shown / typed in by the attribute editor (key → unit name, only entries that
+    /// differ from the definition's unit); stored values always stay in the definition's unit
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub units: BTreeMap<String, String>,
 }
 
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -498,12 +502,62 @@ impl LinearSolver {
     }
 }
 
+/// Time integration rule of the circuit engine (companion models of all dynamic elements).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CircuitMethod {
+    /// TR-BDF2 (trapezoidal stage to t + γh, then BDF2 stage; γ = 2 − √2): second order, L-stable
+    #[default]
+    TrBdf2,
+    /// trapezoidal rule (second order, A-stable, no numerical damping; restarts with TR-BDF2 after switching events)
+    Trapezoidal,
+    /// variable-step BDF2 / Gear-2 (second order, L-stable; restarts with TR-BDF2 after switching events)
+    Bdf2,
+    /// backward Euler (first order, L-stable, most robust)
+    BackwardEuler,
+}
+
+impl CircuitMethod {
+    pub const ALL: [CircuitMethod; 4] = [CircuitMethod::TrBdf2, CircuitMethod::Trapezoidal, CircuitMethod::Bdf2, CircuitMethod::BackwardEuler];
+    pub fn name(self) -> &'static str {
+        match self {
+            CircuitMethod::TrBdf2 => "TR-BDF2",
+            CircuitMethod::Trapezoidal => "Trapezoidal",
+            CircuitMethod::Bdf2 => "BDF2 (Gear-2)",
+            CircuitMethod::BackwardEuler => "Backward Euler",
+        }
+    }
+    /// Method from a name (case, spaces, dashes and underscores ignored).
+    pub fn parse(s: &str) -> Option<CircuitMethod> {
+        let k: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        match k.as_str() {
+            "trbdf2" | "tr2" => Some(CircuitMethod::TrBdf2),
+            "trapezoidal" | "trap" | "tr" => Some(CircuitMethod::Trapezoidal),
+            "bdf2" | "bdf2gear2" | "gear2" | "gear" => Some(CircuitMethod::Bdf2),
+            "backwardeuler" | "euler" | "be" => Some(CircuitMethod::BackwardEuler),
+            _ => None,
+        }
+    }
+}
+
 /// Global settings of the electrical circuit engine (Run Setup → Electrical circuits).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CircuitSettings {
-    /// trapezoidal rule (else backward Euler)
-    pub trapezoidal: bool,
+    /// time integration rule
+    pub method: CircuitMethod,
+    /// legacy flag of older files (trapezoidal rule, else backward Euler): `migrate` turns it into `method`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trapezoidal: Option<bool>,
+    /// adaptive step size with local truncation error control (else the fixed circuit step)
+    pub adaptive: bool,
+    /// relative and absolute tolerances of the local truncation error of the state variables (capacitor voltages, inductor currents)
+    pub lte_reltol: f64,
+    pub lte_abstol: f64,
+    /// smallest and largest step of the adaptive control [s] (0: automatic)
+    pub min_step: f64,
+    pub max_step: f64,
+    /// land steps exactly on switching instants (PWM edges, source edges, diode / comparator crossings)
+    pub locate_events: bool,
     /// circuit time step [s] (0: automatic, from the study step, switching period, source frequencies)
     pub step: f64,
     /// steps per switching period of the automatic step
@@ -521,7 +575,23 @@ pub struct CircuitSettings {
 
 impl Default for CircuitSettings {
     fn default() -> Self {
-        CircuitSettings { trapezoidal: true, step: 0.0, sw_points: 50.0, max_iter: 50, reltol: 1e-6, abstol: 1e-9, dc_init: false, t_amb: 25.0 }
+        CircuitSettings {
+            method: CircuitMethod::TrBdf2,
+            trapezoidal: None,
+            adaptive: false,
+            lte_reltol: 1e-3,
+            lte_abstol: 1e-6,
+            min_step: 0.0,
+            max_step: 0.0,
+            locate_events: true,
+            step: 0.0,
+            sw_points: 50.0,
+            max_iter: 50,
+            reltol: 1e-6,
+            abstol: 1e-9,
+            dc_init: false,
+            t_amb: 25.0,
+        }
     }
 }
 
@@ -645,6 +715,10 @@ pub struct Study {
     /// chemistry study settings (models with `chem_*` components)
     #[serde(default)]
     pub chem: ChemSettings,
+    /// units the run setup shows its quantities in (key → unit name, only non-default choices);
+    /// the values themselves stay in their fixed units (s, m, Hz, °C, m/s², K)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub units: BTreeMap<String, String>,
 }
 
 fn f_min_default() -> f64 {
@@ -701,6 +775,7 @@ impl Default for Study {
             loss_factor: loss_default(),
             circuit: CircuitSettings::default(),
             chem: ChemSettings::default(),
+            units: BTreeMap::new(),
         }
     }
 }
@@ -1021,7 +1096,7 @@ impl Project {
         };
         let params = def.map(|d| d.params.iter().map(|p| (p.key.to_string(), p.default.clone())).collect()).unwrap_or_default();
         let fe = crate::fe::FePart::default_for(kind);
-        self.components.push(Component { id, kind: kind.into(), name, pos, params, note: String::new(), fe, port_places: BTreeMap::new(), size: None, image: None });
+        self.components.push(Component { id, kind: kind.into(), name, pos, params, note: String::new(), fe, port_places: BTreeMap::new(), size: None, image: None, units: BTreeMap::new() });
         id
     }
 

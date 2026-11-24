@@ -2,7 +2,8 @@
 //! netlist from the `el_*` components, model checks, the electro-mechanical co-simulation with
 //! Chrono shafts, the AC sweep of the Steady State study and result metrics.
 
-use super::control::{Controller, CtrlKind, DcDrive, Foc, Leg, Modulation, Vhz};
+use super::control::{Afe, Controller, CtrlKind, Dab, DcDrive, Foc, Leg, Modulation, Vhz};
+use super::defs::SQUARE_WAVE;
 use super::devices::{self, DiodeSpec, LossSpec, SwitchKind, SwitchSpec, ThermalSpec};
 use super::engine::{heat_of, Circuit, Elem, Gate, Ind, Kind, Meter, Options, Src, Sw};
 use super::machines::{Dcm, Im, Mech, Pmsm};
@@ -38,11 +39,14 @@ impl Runtime {
     pub fn summary(&self) -> String {
         let s = &self.circuit.stats;
         format!(
-            "circuit: {} nodes, {} elements, sub-step {} s, {} solver steps, {} iterations, {} switching events{}",
+            "circuit: {} nodes, {} elements, {} ({}) with sub-step {} s, {} solver steps ({} repeated), {} iterations, {} switching events{}",
             self.circuit.n_nodes,
             self.circuit.elems.len(),
+            self.circuit.opts.method.name(),
+            if self.circuit.opts.adaptive { "adaptive" } else { "fixed step" },
             crate::model::fmt_num(self.circuit.h_sub),
             s.steps,
+            s.rejected,
             s.iterations,
             s.events,
             if s.unconverged > 0 { format!(", {} steps without full convergence of the switch states", s.unconverged) } else { String::new() }
@@ -375,6 +379,8 @@ struct ConvInfo {
     vdc_nom: f64,
     modulation: Modulation,
     taken: bool,
+    /// (high-side, low-side) element of every leg ([`usize::MAX`] low-side: averaged leg)
+    leg_elems: Vec<[usize; 2]>,
 }
 
 /// Builds the circuit of the model's `el_*` components; None without any.
@@ -387,7 +393,13 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
     let pure = project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind));
     let cs = &project.study.circuit;
     let opts = Options {
-        trapezoidal: cs.trapezoidal,
+        method: cs.method,
+        adaptive: cs.adaptive,
+        lte_reltol: cs.lte_reltol.max(1e-12),
+        lte_abstol: cs.lte_abstol.max(1e-18),
+        h_min: cs.min_step.max(0.0),
+        h_max: cs.max_step.max(0.0),
+        locate_events: cs.locate_events,
         max_iter: (cs.max_iter.max(5)),
         reltol: cs.reltol,
         abstol: cs.abstol,
@@ -427,12 +439,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                 }
                 "el_capacitor" => {
                     let ic = p.num("ic")?;
-                    push!(c, "", Kind::C { a: n("p"), b: n("n"), c: p.num("c")?, ic, v0: ic, i0: 0.0, i: 0.0 });
+                    push!(c, "", Kind::C { a: n("p"), b: n("n"), c: p.num("c")?, ic, v0: ic, vm: ic, i0: 0.0, i: 0.0 });
                 }
                 "el_inductor" => {
                     let l = p.num("l")?;
                     let ic = p.num("ic")?;
-                    push!(c, "", Kind::Ind(Ind { p: [n("p"), 0], n: [n("n"), 0], nw: 1, l: [[l, 0.0], [0.0, 0.0]], r: [p.num("r")?, 0.0], ic: [ic, 0.0], i0: [ic, 0.0], vl0: [0.0; 2], r0: [p.num("r")?, 0.0], heat: heat_of_params(&p)? }));
+                    push!(c, "", Kind::Ind(Ind { p: [n("p"), 0], n: [n("n"), 0], nw: 1, l: [[l, 0.0], [0.0, 0.0]], r: [p.num("r")?, 0.0], ic: [ic, 0.0], i0: [ic, 0.0], im: [ic, 0.0], vl0: [0.0; 2], r0: [p.num("r")?, 0.0], heat: heat_of_params(&p)? }));
                 }
                 "el_coupled_inductors" | "el_transformer" => {
                     let (l1, l2, k) = if c.kind == "el_transformer" {
@@ -445,7 +457,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                         (p.num("l1")?, p.num("l2")?, p.num("k")?)
                     };
                     let m = k * (l1 * l2).sqrt();
-                    push!(c, "", Kind::Ind(Ind { p: [n("p1"), n("p2")], n: [n("n1"), n("n2")], nw: 2, l: [[l1, m], [m, l2]], r: [p.num("r1")?, p.num("r2")?], ic: [0.0; 2], i0: [0.0; 2], vl0: [0.0; 2], r0: [p.num("r1")?, p.num("r2")?], heat: None }));
+                    push!(c, "", Kind::Ind(Ind { p: [n("p1"), n("p2")], n: [n("n1"), n("n2")], nw: 2, l: [[l1, m], [m, l2]], r: [p.num("r1")?, p.num("r2")?], ic: [0.0; 2], i0: [0.0; 2], im: [0.0; 2], vl0: [0.0; 2], r0: [p.num("r1")?, p.num("r2")?], heat: None }));
                 }
                 "el_ideal_transformer" => {
                     push!(c, "", Kind::Xfmr { p1: n("p1"), n1: n("n1"), p2: n("p2"), n2: n("n2"), ratio: p.num("ratio")? });
@@ -505,7 +517,10 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     if fsw <= 0.0 {
                         return Err("the switching frequency must be positive".into());
                     }
-                    let carrier = Carrier::from_name(&p.choice("carrier"));
+                    // square-wave (phase-shift) operation of a full bridge: open loop or driven by a dual-active-bridge controller
+                    let dab_wired = nets.partners(c.id, "cmd").iter().any(|(id, _)| project.comp(*id).map(|x| x.kind == "el_dab_ctrl").unwrap_or(false));
+                    let square = c.kind == "el_hbridge" && !averaged && (dab_wired || p.choice("ctrl") == SQUARE_WAVE);
+                    let carrier = if square { Carrier::SawUp } else { Carrier::from_name(&p.choice("carrier")) };
                     let dead = if averaged { 0.0 } else { p.num("dead")? };
                     let spec = if averaged { SwitchSpec::ideal() } else { leg_spec(&p)? };
                     let (outs, tags): (Vec<usize>, Vec<&str>) = match c.kind.as_str() {
@@ -516,12 +531,22 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     let (dcp, dcn) = (n("dcp"), n("dcn"));
                     let mut leg_ids = vec![];
                     let mut sw_idx = vec![];
+                    let mut leg_elems: Vec<[usize; 2]> = vec![];
                     // open-loop duty ratios
                     let controlled = !nets.partners(c.id, "cmd").is_empty();
                     for (k, (out, tag)) in outs.iter().zip(&tags).enumerate() {
                         let mut leg = Leg::new(fsw, carrier, 0.0, dead, 0.5, None);
                         match c.kind.as_str() {
                             "el_half_bridge" => leg.duty_fn = Some(p.func("duty")),
+                            "el_hbridge" if square => {
+                                // 50 % duty, the legs in anti-phase: ±V_dc square wave, shifted by the phase-shift function / controller
+                                leg.phase_off = 0.5 * k as f64;
+                                leg.phase = leg.phase_off;
+                                leg.phase_cmd = leg.phase_off;
+                                if !dab_wired {
+                                    leg.phase_fn = Some(p.func("shift"));
+                                }
+                            }
                             "el_hbridge" if !controlled => {
                                 if k == 0 {
                                     leg.duty_fn = if p.choice("ctrl") == "Zero" { Some(FnSpec::Const { v: 0.5 }) } else { Some(p.func("duty")) };
@@ -539,7 +564,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                         let li = legs.len() - 1;
                         leg_ids.push(li);
                         if averaged {
-                            push!(c, tag, Kind::AvgLeg { dcp, dcn, out: *out, leg: li, duty: 0.5 });
+                            let ai = push!(c, tag, Kind::AvgLeg { dcp, dcn, out: *out, leg: li, duty: 0.5 });
+                            leg_elems.push([ai, usize::MAX]);
                         } else {
                             let hi = push!(c, &format!("{tag} high-side"), Kind::Sw(Sw::new(dcp, *out, Gate::Driven(2 * li), spec, t_amb)));
                             let lo = push!(c, &format!("{tag} low-side"), Kind::Sw(Sw::new(*out, dcn, Gate::Driven(2 * li + 1), spec, t_amb)));
@@ -547,12 +573,13 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                             elems[lo].detail = false;
                             sw_idx.push(hi);
                             sw_idx.push(lo);
+                            leg_elems.push([hi, lo]);
                         }
                     }
                     if !averaged && spec.kind != SwitchKind::Ideal {
                         push!(c, "total", Kind::LossSum { idx: sw_idx });
                     }
-                    conv.insert(c.id, ConvInfo { legs: leg_ids, dcp, dcn, fsw, vdc_nom: p.num("vdc_nom").unwrap_or(48.0), modulation: if c.kind == "el_inverter3" { Modulation::from_name(&p.choice("modulation")) } else { Modulation::Svpwm }, taken: false });
+                    conv.insert(c.id, ConvInfo { legs: leg_ids, dcp, dcn, fsw, vdc_nom: p.num("vdc_nom").unwrap_or(48.0), modulation: if c.kind == "el_inverter3" { Modulation::from_name(&p.choice("modulation")) } else { Modulation::Svpwm }, taken: false, leg_elems });
                 }
                 "el_pmsm" | "el_induction" | "el_dc_motor" => {
                     let mech = mech_of_params(&p, false)?;
@@ -609,7 +636,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     elems[i].emit = false;
                     zprobes.push((c.name.clone(), n("p"), n("n")));
                 }
-                "el_foc" | "el_vhz" | "el_dc_ctrl" => {}
+                "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" => {}
                 other => return Err(format!("unknown circuit component '{other}'")),
             }
             Ok(())
@@ -685,7 +712,52 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                 CtrlKind::Dc(d)
             }
         };
-        ctrls.push(Controller { comp: name, kind, ts, every: 1, count: 0, legs: ci.legs.clone(), machine: mi, dc: (ci.dcp, ci.dcn), modulation: ci.modulation });
+        ctrls.push(Controller { comp: name, kind, ts, next_t: 0.0, legs: ci.legs.clone(), machine: mi, dc: (ci.dcp, ci.dcn), modulation: ci.modulation, sense: None, aux: (0, 0), leg_elems: vec![] });
+    }
+
+    // ------------------------------------------------------------------ pass 3: grid-converter and DAB controllers
+    for c in comps.iter().filter(|c| matches!(c.kind.as_str(), "el_afe_ctrl" | "el_dab_ctrl")) {
+        let p = P { comp: c, project, case };
+        let name = c.name.clone();
+        let want_conv = if c.kind == "el_afe_ctrl" { "el_inverter3" } else { "el_hbridge" };
+        let find_conv = |port: &str| nets.partners(c.id, port).into_iter().find(|(id, pt)| pt == "cmd" && project.comp(*id).map(|x| x.kind == want_conv).unwrap_or(false)).map(|x| x.0);
+        let Some(cv_id) = find_conv("cmd") else { return Err(format!("{name}: wire the cmd port to the cmd port of a {}", if want_conv == "el_hbridge" { "H-Bridge (secondary bridge)" } else { "Three-Phase Inverter" })) };
+        let ci = conv.get_mut(&cv_id).ok_or_else(|| format!("{name}: the converter is not part of the circuit"))?;
+        if ci.taken {
+            return Err(format!("{name}: the converter already has a controller"));
+        }
+        ci.taken = true;
+        if ci.leg_elems.iter().any(|e| e[1] == usize::MAX) {
+            return Err(format!("{name}: the converter must use the switching model (the gating is derived from the carrier)"));
+        }
+        let mut ts = p.num("ts")?;
+        if ts <= 0.0 {
+            ts = if ci.fsw > 0.0 { 1.0 / ci.fsw } else { 1e-4 };
+        }
+        let tau = std::f64::consts::TAU;
+        let (kind, sense, aux) = if c.kind == "el_afe_ctrl" {
+            for l in &ci.legs {
+                legs[*l].duty_fn = None;
+                legs[*l].mirror = None;
+                legs[*l].duty = 0.5;
+            }
+            let afe = Afe::new(p.num("l")?, p.num("r")?, p.num("c_dc")?, tau * p.num("alpha_c")?, tau * p.num("alpha_v")?, p.num("i_max")?, p.func("ref"), p.num("iq_ref")?, p.num("f_grid")?, p.num("pll_bw")?, p.num("k_u")?, ci.vdc_nom);
+            (CtrlKind::Afe(afe), Some([nets.n(c.id, "a"), nets.n(c.id, "b"), nets.n(c.id, "c"), nets.n(c.id, "n")]), (0, 0))
+        } else {
+            let pri = nets.partners(c.id, "pri").into_iter().find(|(id, pt)| pt == "cmd" && project.comp(*id).map(|x| x.kind == "el_hbridge").unwrap_or(false)).map(|x| x.0);
+            let Some(pri) = pri else { return Err(format!("{name}: wire the pri port to the cmd port of the primary H-Bridge")) };
+            let pi = conv.get(&pri).ok_or_else(|| format!("{name}: the primary bridge is not part of the circuit"))?;
+            let aux = (pi.dcp, pi.dcn);
+            let ci = conv.get(&cv_id).ok_or_else(|| format!("{name}: the converter is not part of the circuit"))?;
+            let (lk, n_ratio) = (p.num("lk")?, p.num("ratio")?);
+            if lk <= 0.0 || n_ratio <= 0.0 {
+                return Err(format!("{name}: the series inductance and the turns ratio must be positive"));
+            }
+            let dab = Dab::new(lk, n_ratio, ci.fsw, p.num("c_out")?, tau * p.num("alpha_v")?, p.num("i_max")?, p.num("d_max")?.clamp(0.01, 0.49), p.func("ref"));
+            (CtrlKind::Dab(dab), None, aux)
+        };
+        let ci = conv.get(&cv_id).ok_or_else(|| format!("{name}: the converter is not part of the circuit"))?;
+        ctrls.push(Controller { comp: name, kind, ts, next_t: 0.0, legs: ci.legs.clone(), machine: None, dc: (ci.dcp, ci.dcn), modulation: ci.modulation, sense, aux, leg_elems: ci.leg_elems.clone() });
     }
 
     // ------------------------------------------------------------------ Chrono coupling
@@ -862,7 +934,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 let must = matches!((c.kind.as_str(), pt.name.as_str()), ("el_ground", _) | ("el_mosfet" | "el_igbt" | "el_switch", "g") | ("el_half_bridge" | "el_hbridge" | "el_inverter3", "dcp" | "dcn"));
                 if must {
                     err(out, id, format!("pin '{}' is not connected", pt.name));
-                } else if !matches!(c.kind.as_str(), "el_voltmeter") && !(c.kind == "el_zprobe") {
+                } else if !matches!(c.kind.as_str(), "el_voltmeter") && !(c.kind == "el_zprobe") && !(c.kind == "el_afe_ctrl" && pt.name == "n") {
                     warn(out, id, format!("pin '{}' is not connected (open)", pt.name));
                 }
             }
@@ -892,7 +964,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         };
         let pos = |k: &str| p.comp(c.id).map(|cc| matches!(cc.params.get(k), Some(Value::Num(v)) if *v <= 0.0)).unwrap_or(false);
         match c.kind.as_str() {
-            "el_foc" | "el_vhz" | "el_dc_ctrl" if !step_ok(c) => err(out, id, format!("the sampling time must be 0 (automatic) or at least {} s", crate::model::fmt_sci(crate::model::MIN_TIME_STEP))),
+            "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" if !step_ok(c) => err(out, id, format!("the sampling time must be 0 (automatic) or at least {} s", crate::model::fmt_sci(crate::model::MIN_TIME_STEP))),
             "el_resistor" if pos("r") => warn(out, id, "the resistance is zero or negative (a tiny minimum resistance is used)".into()),
             "el_capacitor" if pos("c") => err(out, id, "the capacitance must be positive".into()),
             "el_inductor" if pos("l") => err(out, id, "the inductance must be positive".into()),
@@ -924,6 +996,23 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 if !meas.is_empty() && ok == 0 && c.kind == "el_vhz" {
                     warn(out, id, "the meas port is only used with a machine (it has no effect here)".into());
+                }
+            }
+            "el_afe_ctrl" | "el_dab_ctrl" => {
+                let want_conv = if c.kind == "el_afe_ctrl" { "el_inverter3" } else { "el_hbridge" };
+                let cmd: Vec<_> = nets.partners(c.id, "cmd").into_iter().filter(|(id, pt)| pt == "cmd" && p.comp(*id).map(|x| x.kind == want_conv).unwrap_or(false)).collect();
+                if cmd.is_empty() {
+                    err(out, id, format!("the cmd port must be wired to the cmd port of a {}", if want_conv == "el_hbridge" { "H-Bridge (the secondary bridge)" } else { "Three-Phase Inverter" }));
+                } else if cmd.len() > 1 {
+                    err(out, id, "the cmd port is wired to several converters".into());
+                }
+                if c.kind == "el_dab_ctrl" {
+                    let pri: Vec<_> = nets.partners(c.id, "pri").into_iter().filter(|(id, pt)| pt == "cmd" && p.comp(*id).map(|x| x.kind == "el_hbridge").unwrap_or(false)).collect();
+                    if pri.len() != 1 {
+                        err(out, id, "the pri port must be wired to the cmd port of the primary H-Bridge".into());
+                    }
+                } else if !(connected(c.id, "a") && connected(c.id, "b") && connected(c.id, "c")) {
+                    err(out, id, "the grid voltage sense pins a, b, c must be connected (the phase voltages of the grid)".into());
                 }
             }
             _ => {}

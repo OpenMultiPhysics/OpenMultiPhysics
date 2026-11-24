@@ -12,6 +12,8 @@ pub fn is_circuit(kind: &str) -> bool {
 }
 
 pub const WAVES: &[&str] = &["DC", "Sine", "Pulse", "Function"];
+/// Open-loop mode of a full bridge: ±V_dc square wave with an adjustable phase shift (dual active bridge).
+pub const SQUARE_WAVE: &str = "Square wave (phase shift)";
 pub const MODELS: &[&str] = &["Averaged (ideal duty)", "Switching (PWM, power devices)"];
 pub const DEVICES: &[&str] = &["MOSFET", "IGBT", "Ideal switch"];
 pub const PMSM_PRESETS: &[&str] = &["Custom", "2.2 kW / 400 V interior-magnet (generic)", "0.75 kW / 48 V surface-magnet (generic)"];
@@ -19,7 +21,7 @@ pub const IM_PRESETS: &[&str] = &["Custom", "2.2 kW / 400 V / 50 Hz (generic)", 
 pub const DCM_PRESETS: &[&str] = &["Custom", "24 V / 100 W permanent magnet (generic)", "12 V / 20 W permanent magnet (generic)"];
 pub const THERMAL_NOTE: &str = "Junction temperature from a two-stage Foster impedance driven by the conduction and switching losses; it feeds back on R_ds,on / V_ce0 / V_f.";
 
-pub const HEAT_NOTE: &str = "Lumped heat transfer: the dissipated electrical power P heats a thermal mass C and leaves through a thermal resistance R_th to the ambient temperature (Run Setup): C·dT/dt = P − (T − T_amb)/R_th. The resistance follows the temperature, R(T) = R_ref·(1 + α·(T − T_ref)). With the heat port wired to Heat Transfer components or to a painted surface of a thermal FE part, the heat flows there instead (R_th is not used, C is added to the node the port is wired to) and the temperature comes from that node or surface.";
+pub const HEAT_NOTE: &str = "Lumped heat transfer. The dissipated electrical power P heats a thermal mass C and leaves through a thermal resistance R_th to the ambient temperature (Run Setup): C·dT/dt = P − (T − T_amb)/R_th. The resistance follows the temperature: R(T) = R_ref·(1 + α·(T − T_ref)). Wire the heat port to Heat Transfer components or to a painted surface of a thermal FE part, and the heat flows there instead. R_th is then not used, C is added to the node the port is wired to, and the temperature comes from that node or surface.";
 
 /// Self-heating attributes (heat capacity, thermal resistance to ambient, temperature coefficient of the resistance).
 fn heat_params(c_th: f64, r_th: f64, alpha: f64) -> Vec<ParamDef> {
@@ -33,8 +35,39 @@ fn heat_params(c_th: f64, r_th: f64, alpha: f64) -> Vec<ParamDef> {
     ]
 }
 
+/// Primary object of the built-in circuit engine (modified nodal analysis) that computes the component.
+fn engine_object(kind: &str) -> &'static str {
+    match kind {
+        "el_ground" => "Circuit engine: reference node (node 0) of the modified nodal analysis",
+        "el_resistor" => "Circuit engine: resistor element (conductance stamp of the modified nodal analysis)",
+        "el_capacitor" => "Circuit engine: capacitor element (companion-model stamp of the modified nodal analysis)",
+        "el_inductor" => "Circuit engine: inductor element (branch-current unknown of the modified nodal analysis)",
+        "el_coupled_inductors" => "Circuit engine: mutually coupled inductor branches (inductance matrix in the modified nodal analysis)",
+        "el_transformer" => "Circuit engine: transformer element (coupled windings with magnetizing branch)",
+        "el_ideal_transformer" => "Circuit engine: ideal transformer (turns-ratio constraint of the modified nodal analysis)",
+        "el_vsource" => "Circuit engine: independent voltage source (branch constraint of the modified nodal analysis)",
+        "el_isource" => "Circuit engine: independent current source (right-hand-side stamp of the modified nodal analysis)",
+        "el_pwm" => "Circuit engine: switched voltage source (carrier-compared PWM waveform)",
+        "el_vcvs" | "el_vccs" | "el_ccvs" | "el_cccs" => "Circuit engine: controlled (dependent) source element",
+        "el_diode" => "Circuit engine: diode element (piecewise-linear or Shockley, Newton-linearised)",
+        "el_switch" => "Circuit engine: ideal switch element (state-dependent conductance)",
+        "el_mosfet" | "el_igbt" => "Circuit engine: power semiconductor switch element (conduction and switching loss model, junction temperature)",
+        "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Circuit engine: converter bridge (averaged or switching power-device model)",
+        "el_pmsm" => "Circuit engine: permanent-magnet synchronous machine (dq model with flux-linkage states)",
+        "el_induction" => "Circuit engine: squirrel-cage induction machine (inverse-Γ model with stator and rotor flux states)",
+        "el_dc_motor" => "Circuit engine: DC machine model (armature circuit and back-EMF)",
+        "el_foc" => "Circuit engine: field-oriented controller block (dq current and speed loops)",
+        "el_vhz" => "Circuit engine: open-loop V/Hz controller block",
+        "el_dc_ctrl" => "Circuit engine: DC drive controller block (cascaded current and speed loops)",
+        "el_afe_ctrl" => "Circuit engine: grid-converter controller block (PLL, DC link voltage loop and dq current loops)",
+        "el_dab_ctrl" => "Circuit engine: dual-active-bridge controller block (output voltage loop and phase-shift modulator)",
+        "el_zprobe" => "Circuit engine: impedance probe (small-signal analysis of the modified nodal analysis)",
+        _ => "Circuit engine: circuit element of the modified nodal analysis",
+    }
+}
+
 fn ce(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, ports: Vec<PortDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Electric, also: &[], icon, chrono: "circuit engine (modified nodal analysis, co-simulated with Chrono shafts)", description, ports, params }
+    CompDef { kind, name, dim: Dim::D0, cat: Cat::Electric, also: &[], icon, chrono: engine_object(kind), description, ports, params }
 }
 
 fn pin(name: &str, side: Side) -> PortDef {
@@ -84,7 +117,7 @@ fn source_params(unit: &'static str) -> Vec<ParamDef> {
 fn mech_params(preset: &'static [&'static str], first: &'static str) -> Vec<ParamDef> {
     let _ = (preset, first);
     vec![
-        num("j", "Rotor inertia", "Mechanics", "kg·m²", 0.01).help("Rotor inertia of the built-in mechanics. Used only while the shaft port is not connected: with a connected Chrono shaft the inertia comes from the shaft components."),
+        num("j", "Rotor inertia", "Mechanics", "kg·m²", 0.01).help("Rotor inertia of the built-in mechanics. Used only while the shaft port is not connected: with a connected shaft the inertia comes from the shaft components."),
         num("b", "Viscous friction", "Mechanics", "N·m·s/rad", 1e-4).help("Used only while the shaft port is not connected."),
         func("load", "Load torque", "Mechanics", "t [s]", "N·m", FnSpec::Const { v: 0.0 }).help("Load torque opposing the rotation (built-in mechanics only)."),
         num("load_quad", "Fan load coefficient", "Mechanics", "N·m·s²/rad²", 0.0).help("Quadratic load torque k·ω·|ω| (built-in mechanics only)."),
@@ -187,7 +220,7 @@ pub fn defs() -> Vec<CompDef> {
         "el_capacitor",
         "Capacitor",
         "⊣⊢",
-        "Ideal capacitor (trapezoidal / backward Euler companion model). Open in the DC operating point.",
+        "Ideal capacitor. Open in the DC operating point.",
         two_pin(),
         vec![num("c", "Capacitance", "Main", "F", 1e-6), num("ic", "Initial voltage", "Main", "V", 0.0).help("Voltage across the capacitor at t = 0 (p minus n); used when the circuit starts from zero state.")],
     ));
@@ -280,7 +313,7 @@ pub fn defs() -> Vec<CompDef> {
         "el_diode",
         "Diode",
         "▷|",
-        "Diode, p = anode, n = cathode. Piecewise-linear (V_f + r_d·i, resolved like PESLite's ideal switches) with datasheet-style recovery energy, losses and junction temperature, or an exponential Shockley diode (Newton iteration).",
+        "Diode (p = anode, n = cathode). Piecewise-linear (V_f + r_d·i) with datasheet-style recovery energy, losses and junction temperature, or an exponential Shockley diode.",
         two_pin_heat(),
         {
             let mut p = vec![choice("mode", "Model", "Main", &["Piecewise linear (V_f + r_d)", "Shockley (exponential)"], "Piecewise linear (V_f + r_d)")];
@@ -329,14 +362,15 @@ pub fn defs() -> Vec<CompDef> {
             "el_half_bridge",
             "Half Bridge",
             "⇅",
-            "Half bridge (converter leg): high-side and low-side switch between dc+ and dc−, output at 'out'. The duty ratio is a function of time. Basis of buck / boost / synchronous converters.",
+            "Half bridge (converter leg): a high-side and a low-side switch between dc+ and dc−, with the output at 'out'. The duty ratio is a function of time. Use it as the building block of buck, boost and synchronous converters.",
             vec![pin("dcp", Side::Top), pin("dcn", Side::Bottom), pin("out", Side::Right)],
             p,
         ));
     }
     {
         let mut p = leg_params();
-        p.push(choice("ctrl", "Open-loop duty (without controller)", "Converter", &["Complementary legs (duty)", "Zero"], "Complementary legs (duty)"));
+        p.push(choice("ctrl", "Open-loop mode (without controller)", "Converter", &["Complementary legs (duty)", "Zero", SQUARE_WAVE], "Complementary legs (duty)").help("Complementary legs: bipolar PWM with the duty ratio below. Square wave (phase shift): switching model only; both legs run at 50 % duty in anti-phase, so the output is a ±V_dc square wave at the switching frequency, delayed against the common switching clock by the phase shift below (dual-active-bridge operation; every bridge in this mode shares the same clock, the carrier is a sawtooth). A dual-active-bridge controller wired to the cmd port sets the phase shift instead."));
+        p.push(func("shift", "Phase shift (square wave)", "Converter", "t [s]", "deg", FnSpec::Const { v: 0.0 }).help("Delay of the output square wave against the common switching clock as a function of time, in degrees of the switching period (180° = half a period); the power flow of a dual active bridge is positive when the bridge on the power-source side leads.").when("ctrl", &[SQUARE_WAVE]));
         p.push(func("duty", "Duty ratio of leg A", "Converter", "t [s]", "-", FnSpec::Const { v: 0.75 }).help("Leg B uses 1 − duty (bipolar PWM): the mean output voltage is (2·duty − 1)·V_dc."));
         v.push(ce(
             "el_hbridge",
@@ -379,7 +413,7 @@ pub fn defs() -> Vec<CompDef> {
             "el_pmsm",
             "PMSM",
             "Ⓜ",
-            "Permanent-magnet synchronous machine (dq model with flux-linkage states and magnetic saliency, star connected). With the shaft port wired to a Chrono shaft the rotor is part of the Chrono model (the electromagnetic torque drives the shaft, the shaft speed is read back); otherwise the built-in rotor mechanics (inertia, friction, load) apply. The 'sense' port gives a controller access to currents, angle and speed.",
+            "Permanent-magnet synchronous machine (PMSM): dq model with flux-linkage states and magnetic saliency, star connected. Wire the shaft port to a mechanical shaft and the rotor becomes part of the mechanical model: the electromagnetic torque drives the shaft, and the shaft speed is read back. Otherwise the built-in rotor mechanics (inertia, friction, load) apply. The 'sense' port gives a controller access to currents, angle and speed.",
             machine_ports(),
             p,
         ));
@@ -427,14 +461,14 @@ pub fn defs() -> Vec<CompDef> {
         "el_foc",
         "FOC Controller (PMSM)",
         "FOC",
-        "Field-oriented control of a PMSM: speed PI → torque → current references (id = 0 or MTPA, optional field weakening) → dq current PI controllers with decoupling and voltage limitation → SVPWM duty ratios. Wire 'meas' to the PMSM's sense port and 'cmd' to a three-phase inverter. Gains follow from the bandwidths and the machine data (internal-model design, as in motulator).",
+        "Field-oriented control (FOC) of a permanent-magnet synchronous machine (PMSM): speed PI → torque → current references (id = 0 or MTPA, optional field weakening) → dq current PI controllers with decoupling and voltage limitation → space-vector PWM (SVPWM) duty ratios. Wire 'meas' to the PMSM's sense port and 'cmd' to a three-phase inverter. Gains follow from the bandwidths and the machine data (internal-model design).",
         vec![sig("meas", Side::Left), sig("cmd", Side::Right)],
         vec![
             choice("mode", "Control mode", "Main", &["Speed", "Torque"], "Speed"),
             func("ref", "Reference (speed in rpm, or torque in N·m)", "Main", "t [s]", "rpm / N·m", FnSpec::Step { t0: 0.02, y0: 0.0, t1: 0.03, y1: 1000.0 }),
             num("alpha_c", "Current loop bandwidth", "Gains", "Hz", 300.0),
             num("alpha_s", "Speed loop bandwidth", "Gains", "Hz", 10.0),
-            num("j_est", "Total inertia estimate (0 = motor inertia)", "Gains", "kg·m²", 0.0).help("Inertia used for the speed controller gains: include the connected Chrono load for a well damped response."),
+            num("j_est", "Total inertia estimate (0 = motor inertia)", "Gains", "kg·m²", 0.0).help("Inertia used for the speed controller gains: include the connected mechanical load for a well damped response."),
             num("i_max", "Current limit (amplitude)", "Limits", "A", 10.0),
             boolean("mtpa", "MTPA (salient machine)", "Limits", true),
             boolean("fw", "Field weakening", "Limits", false),
@@ -447,7 +481,7 @@ pub fn defs() -> Vec<CompDef> {
         "el_vhz",
         "V/Hz Controller (open loop)",
         "V/f",
-        "Open-loop scalar control of an AC machine: the stator frequency follows a reference with a ramp limit, the voltage amplitude is proportional to the frequency (with a low-speed boost) up to the rated voltage. Wire 'cmd' to a three-phase inverter ('meas' is optional).",
+        "Open-loop scalar control of an AC machine. The stator frequency follows a reference with a ramp limit. The voltage amplitude is proportional to the frequency (with a low-speed boost) up to the rated voltage. Wire 'cmd' to a three-phase inverter; 'meas' is optional.",
         vec![sig("meas", Side::Left), sig("cmd", Side::Right)],
         vec![
             num("v_rated", "Rated line-to-line voltage (RMS)", "Main", "V", 400.0),
@@ -473,6 +507,44 @@ pub fn defs() -> Vec<CompDef> {
             num("ts", "Sampling time (0 = PWM period)", "Timing", "s", 0.0),
         ],
     ));
+    v.push(ce(
+        "el_afe_ctrl",
+        "Active Front-End Controller",
+        "AFE",
+        "Voltage-oriented control of a grid-connected three-phase PWM rectifier (active front end). The controller has three stages:\n• a synchronous-frame phase-locked loop (PLL) on the sensed grid voltages (pins a, b, c against the neutral pin n; n open = ground)\n• a DC link voltage PI loop whose output is the d-axis current reference (power-balance linearised, so the gains do not depend on the operating point)\n• dq current PI loops with grid-voltage feed-forward and decoupling, followed by space-vector PWM (SVPWM)\nIt measures the converter currents in the legs of the converter. Wire 'cmd' to the three-phase inverter, whose AC side feeds the grid through the boost inductors. Positive d current takes active power from the grid into the DC link. Gains follow from the bandwidths and the filter inductance (internal-model design).",
+        vec![pin("a", Side::Top), pin("b", Side::Top), pin("c", Side::Top), pin("n", Side::Top), sig("cmd", Side::Right)],
+        vec![
+            func("ref", "DC link voltage reference", "Main", "t [s]", "V", FnSpec::Const { v: 800.0 }),
+            num("iq_ref", "Reactive current reference (q axis)", "Main", "A", 0.0).help("Amplitude of the reactive current: 0 for unity power factor; positive values draw lagging (inductive) current from the grid."),
+            num("l", "Filter inductance L", "Plant data", "H", 1e-3).help("Series inductance between grid and converter per phase (used for the current-loop gains and the decoupling)."),
+            num("r", "Filter resistance R", "Plant data", "Ω", 0.01),
+            num("c_dc", "DC link capacitance estimate", "Plant data", "F", 2e-3).help("Used for the gains of the DC link voltage loop."),
+            num("f_grid", "Nominal grid frequency", "Plant data", "Hz", 60.0).help("Feed-forward frequency of the PLL."),
+            num("alpha_c", "Current loop bandwidth", "Gains", "Hz", 400.0),
+            num("alpha_v", "DC voltage loop bandwidth", "Gains", "Hz", 25.0),
+            num("pll_bw", "PLL bandwidth", "Gains", "Hz", 30.0),
+            num("i_max", "Current limit (amplitude)", "Limits", "A", 130.0),
+            num("k_u", "Voltage utilization", "Limits", "-", 0.95),
+            num("ts", "Sampling time (0 = PWM period)", "Timing", "s", 0.0),
+        ],
+    ));
+    v.push(ce(
+        "el_dab_ctrl",
+        "Dual Active Bridge Controller",
+        "DAB",
+        "Single-phase-shift controller of a dual active bridge DC-DC converter. An output voltage PI loop (DC voltage of the secondary bridge, wired to 'cmd') gives the output current command, limited to ±i_max. The power-transfer law I₂ = n·V₁·D·(1 − D)/(2·f·L), with the measured primary link voltage V₁, turns that command into the phase shift D (fraction of a half period). The secondary bridge lags the primary bridge (wired to 'pri') by D. The phase shift is limited to d_max, and its change per sampling period is limited too. Both bridges are H-Bridges in the switching model: the secondary one takes the phase from this controller, and the primary one is the reference clock.",
+        vec![sig("pri", Side::Left), sig("cmd", Side::Right)],
+        vec![
+            func("ref", "Output voltage reference", "Main", "t [s]", "V", FnSpec::Const { v: 800.0 }),
+            num("lk", "Series inductance L", "Plant data", "H", 50e-6).help("Total series (leakage + added) inductance of the transformer branch, referred to the primary winding."),
+            num("ratio", "Turns ratio N1/N2", "Plant data", "-", 0.8),
+            num("c_out", "Output capacitance estimate", "Plant data", "F", 1e-3).help("Used for the gains of the output voltage loop."),
+            num("alpha_v", "Voltage loop bandwidth", "Gains", "Hz", 100.0).help("Bandwidth of the output voltage loop for an integrating plant (the output capacitor); a stiff battery load makes the closed loop slower."),
+            num("i_max", "Output current limit", "Limits", "A", 80.0),
+            num("d_max", "Maximum phase shift D", "Limits", "-", 0.45).help("Fraction of a half period (0.5 = 90° of the fundamental, the maximum power point)."),
+            num("ts", "Sampling time (0 = switching period)", "Timing", "s", 0.0),
+        ],
+    ));
     // ---------------------------------------------------------------- probes, setup
     v.push(ce("el_voltmeter", "Voltmeter", "V", "Measures v(p) − v(n); with n unconnected, relative to ground. Channels: voltage, running RMS and mean value.", two_pin(), vec![]));
     v.push(ce("el_ammeter", "Ammeter", "A", "Series current meter (0 V source) between its pins; the current is positive from p to n. Channels: current, running RMS / mean, power v(p)·i with respect to ground, average power, energy.", two_pin(), vec![]));
@@ -493,8 +565,9 @@ pub fn notes(kind: &str) -> &'static str {
         "el_ground" => "Electrical connections: ports wired together form a node; the node connected to an Electrical Ground is the 0 V reference. Pins of the same node are shorted. All voltage channels refer to ground.",
         "el_resistor" | "el_capacitor" | "el_inductor" => "Passive two-terminal element. Channels: voltage (p − n), current (p → n), power / energy. With the self-heating model on, resistors and inductors also give their temperature and (winding) resistance, and the metrics list the average heat dissipation and the peak temperature.",
         "el_vsource" | "el_isource" | "el_pwm" => "Sources use the passive sign convention for their channels: 'current' is the current delivered into the circuit. In the Steady State study the AC magnitude and phase attributes define the small-signal excitation.",
-        "el_mosfet" | "el_igbt" | "el_diode" | "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Power semiconductors are piecewise-linear (PESLite style): every on / off decision is iterated until it is consistent with the circuit solution, and the step after a switching event uses backward Euler. Losses: conduction loss from the on-state voltage and current, switching energies E_on, E_off (transistor) and E_rr (diode recovery) scaled with current, blocking voltage and junction temperature, evaluated at the switching events; the average loss channels are totals over the run divided by the elapsed time. The Foster network turns the losses into a junction temperature that feeds back on the on-state parameters. With the heat port wired to a heat sink (Heat Transfer components or a painted surface of a thermal FE part) the case sits at that temperature: the junction is the case plus the junction → case Foster stages, and the losses flow into the heat sink.",
-        "el_pmsm" | "el_induction" | "el_dc_motor" => "Electro-mechanical coupling: wire the shaft port to a Chrono Shaft (or a power-train element). With the self-heating model on, the copper loss (R·i²) heats the winding (lumped thermal mass and thermal resistance to the ambient of the Run Setup) and the winding resistance follows the temperature; channels: winding temperature and resistance. The circuit is advanced in sub-steps within each Chrono step; the motor torque (mean over the step) is applied to the shaft and the shaft speed read back (one step of lag). A pure circuit model without Chrono parts runs with the built-in rotor mechanics.",
+        "el_mosfet" | "el_igbt" | "el_diode" | "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Power semiconductors are piecewise-linear: gate edges of PWM converters are landed on exactly, diode and transistor commutations are located inside the step (the step is repeated up to the crossing), and every other on / off decision is iterated until it is consistent with the circuit solution. After a switching event the circuit is restarted with a second-order, L-stable TR-BDF2 step (no numerical ringing, almost no numerical loss).\n\nLosses:\n• conduction loss from the on-state voltage and current\n• switching energies E_on, E_off (transistor) and E_rr (diode recovery), scaled with current, blocking voltage and junction temperature and evaluated at the switching events\nThe average loss channels are totals over the run divided by the elapsed time. The Foster network turns the losses into a junction temperature that feeds back on the on-state parameters.\n\nWire the heat port to a heat sink (Heat Transfer components or a painted surface of a thermal FE part) and the case sits at that temperature. The junction is then the case plus the junction → case Foster stages, and the losses flow into the heat sink.",
+        "el_pmsm" | "el_induction" | "el_dc_motor" => "Electro-mechanical coupling: wire the shaft port to a Shaft (or a power-train element). The circuit is advanced in sub-steps within each step of the Run Setup. The motor torque (mean over the step) is applied to the shaft, and the shaft speed is read back with one step of lag. A pure circuit model without mechanical parts runs with the built-in rotor mechanics.\n\nWith the self-heating model on, the copper loss (R·i²) heats the winding (lumped thermal mass and thermal resistance to the ambient of the Run Setup), and the winding resistance follows the temperature. Channels: winding temperature and resistance.",
+        "el_afe_ctrl" | "el_dab_ctrl" => "Converter controllers are sampled-data blocks: at every sampling instant they read the DC link voltages, the sensed grid voltages or converter leg currents and update the duty ratios (active front end) or the phase shift of the secondary bridge (dual active bridge) held for the next period. The converters must use the switching model. Wire 'cmd' to the controlled converter.",
         "el_foc" | "el_vhz" | "el_dc_ctrl" => "Controllers are sampled-data blocks: at every sampling instant they read the machine currents, angle and speed and the DC link voltage and update the duty ratios held for the next period (one period of computation delay). Wire 'meas' to the machine's sense port and 'cmd' to the converter.",
         _ => "",
     }

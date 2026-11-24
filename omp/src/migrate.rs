@@ -191,6 +191,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
     }
     wbm_frequencies(p, &mut log);
     circuit_setup(p, &mut log);
+    circuit_method(p, &mut log);
     log
 }
 
@@ -251,7 +252,7 @@ fn circuit_setup(p: &mut Project, log: &mut Vec<String>) {
     };
     let cs = &mut p.study.circuit;
     if let Some(Value::Choice(m)) = c.params.get("method") {
-        cs.trapezoidal = m != "Backward Euler";
+        cs.trapezoidal = Some(m != "Backward Euler");
     }
     if let Some(v) = num("step") {
         cs.step = v;
@@ -271,4 +272,14 @@ fn circuit_setup(p: &mut Project, log: &mut Vec<String>) {
     // other Circuit Setup components were ignored
     p.components.retain(|c| c.kind != "el_setup");
     log.push(format!("{}: the circuit settings moved to the Run Setup", c.name));
+}
+
+/// Older files stored the circuit integration rule as a flag (`trapezoidal`): backward Euler stays
+/// backward Euler, the trapezoidal rule (the former default) becomes the current default method.
+fn circuit_method(p: &mut Project, log: &mut Vec<String>) {
+    if let Some(tr) = p.study.circuit.trapezoidal.take()
+        && !tr {
+            p.study.circuit.method = crate::model::CircuitMethod::BackwardEuler;
+            log.push("circuit settings: integration rule kept as backward Euler".to_string());
+        }
 }

@@ -44,6 +44,92 @@ impl Carrier {
     }
 }
 
+/// First instant in (t0, t1] at which the carrier-PWM command changes (a comparator edge or the jump of a
+/// sawtooth carrier), for a duty ratio function of time. The command is evaluated on the linear segments
+/// of the carrier and the crossing is bisected, so any slowly varying duty or phase function works.
+/// The returned instant is the first one at which the new command value holds.
+pub fn pwm_next_edge(carrier: Carrier, fsw: f64, phase: f64, duty: &dyn Fn(f64) -> f64, t0: f64, t1: f64) -> Option<f64> {
+    if fsw <= 0.0 || t1 <= t0 {
+        return None;
+    }
+    let per = 1.0 / fsw;
+    let tiny = 1e-9 * per;
+    let cmd = |t: f64| carrier.command(duty(t).clamp(0.0, 1.0), t, fsw, phase);
+    let seg = match carrier {
+        Carrier::Triangle => 0.5,
+        _ => 1.0,
+    };
+    let cur = cmd(t0 + tiny);
+    let mut k = ((t0 * fsw + phase) / seg).floor();
+    for _ in 0..4096 {
+        let seg_start = (k * seg - phase) / fsw;
+        let seg_end = ((k + 1.0) * seg - phase) / fsw;
+        if seg_start >= t1 {
+            return None;
+        }
+        if seg_start > t0 + tiny {
+            // jump of the carrier between two segments (sawtooth wrap)
+            if cmd(seg_start + tiny) != cur {
+                return Some(seg_start);
+            }
+        }
+        let lo0 = seg_start.max(t0) + tiny;
+        let tb = seg_end.min(t1);
+        let hi0 = tb - tiny;
+        if hi0 > lo0 {
+            let c_end = cmd(hi0);
+            if c_end != cur {
+                let (mut lo, mut hi) = (lo0, hi0);
+                for _ in 0..90 {
+                    let mid = 0.5 * (lo + hi);
+                    if cmd(mid) == cur {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                    if hi - lo <= 4e-16 * hi.abs().max(per) {
+                        break;
+                    }
+                }
+                return Some(hi.min(t1));
+            }
+        }
+        if tb >= t1 {
+            return None;
+        }
+        k += 1.0;
+    }
+    None
+}
+
+/// Earliest breakpoint (kink or jump) of a time function in (t0, t1].
+pub fn fn_next_break(f: &FnSpec, t0: f64, t1: f64) -> Option<f64> {
+    let tol = 1e-13 + 1e-12 * t0.abs();
+    let mut best: Option<f64> = None;
+    let mut take = |c: f64| {
+        if c > t0 + tol && c <= t1 && best.is_none_or(|b| c < b) {
+            best = Some(c);
+        }
+    };
+    match f {
+        FnSpec::Pulse { t_on, t_off, .. } => {
+            take(*t_on);
+            take(*t_off);
+        }
+        FnSpec::Step { t0: a, t1: b, .. } => {
+            take(*a);
+            take(*b);
+        }
+        FnSpec::Table { pts } | FnSpec::File { pts, .. } => {
+            for p in pts {
+                take(p[0]);
+            }
+        }
+        _ => {}
+    }
+    best
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Waveform {
     Dc(f64),
@@ -102,6 +188,52 @@ impl Waveform {
             Waveform::Pulse { v1, .. } => *v1,
             Waveform::Pwm { lo, hi, duty, .. } => lo + (hi - lo) * duty.eval(0.0).clamp(0.0, 1.0),
             Waveform::Func(f) => f.eval(0.0),
+        }
+    }
+
+    /// Whether the waveform has jumps (edges) that the time stepping has to land on.
+    pub fn has_edges(&self) -> bool {
+        match self {
+            Waveform::Pulse { .. } | Waveform::Pwm { .. } => true,
+            Waveform::Func(f) => matches!(f, FnSpec::Pulse { .. }),
+            _ => false,
+        }
+    }
+
+    /// Earliest instant in (t0, t1] at which the waveform has a kink or a jump (edges of pulses and PWM,
+    /// the start of a delayed sine, points of tables): time steps end there so that they never straddle one.
+    pub fn next_break(&self, t0: f64, t1: f64) -> Option<f64> {
+        let tol = 1e-13 + 1e-12 * t0.abs();
+        match self {
+            Waveform::Dc(_) => None,
+            Waveform::Sine { delay, .. } => (*delay > t0 + tol && *delay <= t1).then_some(*delay),
+            Waveform::Pulse { delay, rise, fall, width, period, .. } => {
+                let (tr, tf) = (rise.max(0.0), fall.max(0.0));
+                let offs = [0.0, tr, tr + width, tr + width + tf];
+                let k0 = if *period > 0.0 { ((t0 - delay) / period).floor().max(0.0) } else { 0.0 };
+                let kmax = if *period > 0.0 { k0 + 1.0 } else { 0.0 };
+                let mut best: Option<f64> = None;
+                let mut k = k0;
+                while k <= kmax {
+                    for o in offs {
+                        let c = delay + k * period.max(0.0) + o;
+                        if c > t0 + tol && c <= t1 && best.is_none_or(|b| c < b) {
+                            best = Some(c);
+                        }
+                    }
+                    k += 1.0;
+                }
+                best
+            }
+            Waveform::Pwm { fsw, duty, carrier, phase, .. } => {
+                let e = pwm_next_edge(*carrier, *fsw, *phase, &|t| duty.eval(t), t0, t1);
+                let d = fn_next_break(duty, t0, t1);
+                match (e, d) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            }
+            Waveform::Func(f) => fn_next_break(f, t0, t1),
         }
     }
 

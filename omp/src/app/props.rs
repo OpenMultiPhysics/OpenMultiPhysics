@@ -1063,9 +1063,10 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                 egui::Grid::new("rs_circuit").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
                     if transient {
                         label_info(ui, "Integration rule", omp::docs::study_help("circuit_method"));
-                        ui.horizontal(|ui| {
-                            changed |= ui.selectable_value(&mut cs.trapezoidal, true, "Trapezoidal").changed();
-                            changed |= ui.selectable_value(&mut cs.trapezoidal, false, "Backward Euler").changed();
+                        ui.horizontal_wrapped(|ui| {
+                            for m in omp::model::CircuitMethod::ALL {
+                                changed |= ui.selectable_value(&mut cs.method, m, m.name()).changed();
+                            }
                         });
                         ui.end_row();
                         label_info(ui, "Circuit time step (0 = automatic)", omp::docs::study_help("circuit_step"));

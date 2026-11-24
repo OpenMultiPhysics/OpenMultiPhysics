@@ -2,20 +2,37 @@
 //!
 //! * Unknowns: node voltages (node 0 is ground) and branch currents of voltage-defined elements
 //!   (voltage sources, inductor windings, controlled sources, transformers, meters, averaged legs).
-//! * Time integration: trapezoidal rule (default) or backward Euler with companion models of the
-//!   reactive elements; the step after a switching event or a source discontinuity uses backward
-//!   Euler (L-stable restart), which suppresses trapezoidal ringing.
-//! * Nonlinear devices: ideal / piecewise-linear switches and diodes (PESLite style) resolved by
-//!   iterating the on/off states until they are consistent with the solution; Shockley diodes by
-//!   Newton iteration with junction voltage limiting.
+//! * Time integration: every dynamic element (capacitor, inductor / coupled windings, DC machine
+//!   armature, machine flux linkages) is replaced by a companion model built from one set of
+//!   coefficients [`Coef`], dx/dt(t₁) = a₀ x₁ + a₁ x₀ + a₂ x₋₁ + b₁ ẋ₀, so that all elements use the
+//!   same rule: backward Euler, trapezoidal, variable-step BDF2 (Gear-2) or TR-BDF2 (a trapezoidal
+//!   stage to t₀ + γh followed by a BDF2 stage, γ = 2 − √2: second order and L-stable, no
+//!   trapezoidal ringing). After a switching event or a source discontinuity the state derivatives
+//!   are re-initialized for the new topology (the circuit is solved once with the dynamic states
+//!   frozen) and the step is taken as a TR-BDF2 step, so the restart is second order too instead of
+//!   a first-order backward-Euler step that dissipates numerical energy.
+//! * Step size: fixed, or adaptive with local truncation error control of the state variables
+//!   (Hosea–Shampine estimate for TR-BDF2, derivative differences for the other rules, step
+//!   rejection and a standard step-size controller). Steps always end on breakpoints: the output
+//!   instant, the controller sampling instants, PWM edges (found on the carrier segments by
+//!   bisection), pulse edges and dead-time expiry.
+//! * Switching events: PWM gate edges are scheduled, so they happen at their exact time. Natural
+//!   commutations (diode currents, transistor channel currents, comparator gates) are detected as
+//!   sign changes of a margin quantity during a step with frozen switch states; the step is
+//!   repeated up to the linearly interpolated crossing and the state is switched there.
+//!   The piecewise-linear iteration to consistency (PESLite style) remains as the fallback.
+//! * Nonlinear devices: ideal / piecewise-linear switches and diodes resolved by iterating the
+//!   on/off states until they are consistent with the solution; Shockley diodes by Newton
+//!   iteration with junction voltage limiting.
 //! * DC operating point (capacitors open, inductors short) and AC small-signal analysis around it.
 
 use super::control::{hbridge_duties, Controller, CtrlKind, Leg, Meas};
+use crate::model::CircuitMethod;
 use super::devices::{SwitchKind, SwitchSpec};
 use super::linalg::{solve_complex, Lu, Mat};
 use super::machines::{y3, Dcm, Im, Pmsm};
 use super::thermal::Heat;
-use super::waveform::Waveform;
+use super::waveform::{pwm_next_edge, Waveform};
 use num_complex::Complex64;
 
 pub type Node = usize;
@@ -52,6 +69,8 @@ pub struct Ind {
     pub r: [f64; 2],
     pub ic: [f64; 2],
     pub i0: [f64; 2],
+    /// winding currents at the point before `i0` (BDF2 history)
+    pub im: [f64; 2],
     pub vl0: [f64; 2],
     /// winding resistances at the reference temperature and the thermal model of the winding (single inductors)
     pub r0: [f64; 2],
@@ -152,6 +171,29 @@ impl Sw {
         }
     }
 
+    /// (transistor-branch current, anti-parallel diode current) for the drain-source voltage `v` in the present switch states.
+    fn currents(&self, v: f64) -> (f64, f64) {
+        let i_tr = if self.has_tr() {
+            match self.spec.kind {
+                SwitchKind::Igbt => {
+                    if self.tr_on { (v - self.v_ce0) / self.r_ce } else { self.spec.g_off * v }
+                }
+                _ => {
+                    if self.gate_on { v / self.r_on } else { self.spec.g_off * v }
+                }
+            }
+        } else {
+            0.0
+        };
+        let i_d = match self.spec.diode {
+            Some(_) => {
+                if self.d_on { (-v - self.vf) / self.rd } else { self.spec.g_off * (-v) }
+            }
+            None => 0.0,
+        };
+        (i_tr, i_d)
+    }
+
     fn has_tr(&self) -> bool {
         !matches!(self.spec.kind, SwitchKind::Diode)
     }
@@ -172,7 +214,8 @@ pub struct Meter {
 pub enum Kind {
     /// resistor: `r` is the value at the present temperature, `r0` at the reference temperature
     R { a: Node, b: Node, r: f64, r0: f64, heat: Option<Heat> },
-    C { a: Node, b: Node, c: f64, ic: f64, v0: f64, i0: f64, i: f64 },
+    /// `v0`, `vm`: voltage at the last two points, `i0`: current at the last point (derivative history)
+    C { a: Node, b: Node, c: f64, ic: f64, v0: f64, vm: f64, i0: f64, i: f64 },
     Ind(Ind),
     V(Src),
     I(Src),
@@ -302,9 +345,47 @@ impl Elem {
     }
 }
 
+/// Fraction of the step taken by the trapezoidal stage of TR-BDF2: γ = 2 − √2.
+pub const GAMMA: f64 = 0.585_786_437_626_904_9;
+
+/// Companion coefficients of the time integration rule: the derivative at the end of a stage is
+/// ẋ₁ = a0·x₁ + a1·x₀ + a2·x₋₁ + b1·ẋ₀ (x₀, x₋₁: the last two points, ẋ₀: the derivative at x₀).
+#[derive(Clone, Copy, Debug)]
+pub struct Coef {
+    pub a0: f64,
+    pub a1: f64,
+    pub a2: f64,
+    pub b1: f64,
+}
+
+impl Coef {
+    /// backward Euler over `h`
+    pub fn be(h: f64) -> Coef {
+        Coef { a0: 1.0 / h, a1: -1.0 / h, a2: 0.0, b1: 0.0 }
+    }
+    /// trapezoidal rule over `h`
+    pub fn tr(h: f64) -> Coef {
+        Coef { a0: 2.0 / h, a1: -2.0 / h, a2: 0.0, b1: -1.0 }
+    }
+    /// variable-step BDF2 over `h` after a step of length `hp` (ratio r = h / hp)
+    pub fn bdf2(h: f64, hp: f64) -> Coef {
+        let r = h / hp;
+        Coef { a0: (1.0 + 2.0 * r) / ((1.0 + r) * h), a1: -(1.0 + r) / h, a2: r * r / ((1.0 + r) * h), b1: 0.0 }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub trapezoidal: bool,
+    pub method: CircuitMethod,
+    pub adaptive: bool,
+    /// tolerances of the local truncation error of the state variables
+    pub lte_reltol: f64,
+    pub lte_abstol: f64,
+    /// smallest / largest adaptive step (0: automatic)
+    pub h_min: f64,
+    pub h_max: f64,
+    /// land steps on switching instants
+    pub locate_events: bool,
     pub max_iter: usize,
     pub reltol: f64,
     pub abstol: f64,
@@ -318,14 +399,29 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { trapezoidal: true, max_iter: 50, reltol: 1e-6, abstol: 1e-9, dc_init: false, t_amb: 25.0, step: 0.0, sw_points: 50.0 }
+        Options {
+            method: CircuitMethod::TrBdf2,
+            adaptive: false,
+            lte_reltol: 1e-3,
+            lte_abstol: 1e-6,
+            h_min: 0.0,
+            h_max: 0.0,
+            locate_events: true,
+            max_iter: 50,
+            reltol: 1e-6,
+            abstol: 1e-9,
+            dc_init: false,
+            t_amb: 25.0,
+            step: 0.0,
+            sw_points: 50.0,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Dc,
-    Tran { h: f64, be: bool },
+    Tran { h: f64, cf: Coef },
 }
 
 /// Matrix / right-hand side being stamped.
@@ -378,18 +474,61 @@ pub struct Circuit {
     lu: Option<Lu>,
     a_fact: Vec<f64>,
     gates: Vec<bool>,
-    be_next: bool,
+    /// the next step starts after a switching event / source jump: re-initialize the derivatives
+    restart: bool,
     nonlinear: bool,
     pub labels: Vec<(String, String, String)>,
     pub out: Vec<f64>,
     pub stats: Stats,
-    /// outer steps taken by [`Circuit::advance`]
+    /// nominal (fixed, or initial adaptive) step of [`Circuit::advance`]
     pub h_sub: f64,
+    /// length of the last committed stage (BDF2 history)
+    h_last: f64,
+    /// suggested next step of the adaptive control and its limits
+    h_try: f64,
+    h_lo: f64,
+    h_hi: f64,
+    /// state variables (value, derivative) at the last point and the derivatives at the point before
+    sl_cur: Vec<(f64, f64)>,
+    sl_prev: Vec<f64>,
+    prev_valid: bool,
+    /// the circuit has devices whose switching is decided by the solution (diodes, IGBT channels, comparator gates)
+    has_nat: bool,
+    /// (element, kind) of every switching margin: 0 gate pin, 1 IGBT channel, 2 diode
+    marg_idx: Vec<(usize, u8)>,
+    /// legs that drive switches (their PWM edges are breakpoints)
+    edge_legs: Vec<usize>,
+    snap: Snap,
+    ev_tries: usize,
+    /// a stage of a step that did not start with a restart changed a switch state (unlocated event): repeat the step with backward Euler
+    be_retry: bool,
+    /// relative pivot tolerance of the LU factorization (relaxed in the stiff initialization after events)
+    lu_tol: f64,
+    /// end of the step being taken (sources with edges hold their end value over the whole step when switching instants are not located)
+    t_step_end: f64,
+}
+
+/// State saved at the start of a step so that a rejected step can be repeated.
+#[derive(Default)]
+struct Snap {
+    t: f64,
+    x: Vec<f64>,
+    kinds: Vec<Kind>,
+    legs: Vec<Leg>,
+    gates: Vec<bool>,
+    ctrls: Option<Vec<Controller>>,
+    restart: bool,
+    h_last: f64,
+    sl_cur: Vec<(f64, f64)>,
+    sl_prev: Vec<f64>,
+    prev_valid: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub steps: u64,
+    /// steps rejected by the error control or repeated to land on a switching instant
+    pub rejected: u64,
     pub iterations: u64,
     pub unconverged: u64,
     pub events: u64,
@@ -455,6 +594,28 @@ impl Circuit {
             }
         }
         let gates = vec![false; legs.len() * 2];
+        let mut marg_idx = vec![];
+        for (i, e) in elems.iter().enumerate() {
+            if let Kind::Sw(s) = &e.kind {
+                if matches!(s.gate, Gate::Pin { .. }) {
+                    marg_idx.push((i, 0u8));
+                }
+                if s.spec.kind == SwitchKind::Igbt {
+                    marg_idx.push((i, 1));
+                }
+                if s.spec.diode.is_some() {
+                    marg_idx.push((i, 2));
+                }
+            }
+        }
+        let has_nat = !marg_idx.is_empty();
+        let mut edge_legs = vec![];
+        for k in 0..legs.len() {
+            let drives = elems.iter().any(|e| matches!(&e.kind, Kind::Sw(s) if matches!(s.gate, Gate::Driven(g) if g / 2 == k)));
+            if drives && legs[k].fsw > 0.0 {
+                edge_legs.push(k);
+            }
+        }
         let mut c = Circuit {
             elems,
             n_nodes,
@@ -469,12 +630,27 @@ impl Circuit {
             lu: None,
             a_fact: vec![],
             gates,
-            be_next: true,
+            restart: true,
             nonlinear,
             labels: vec![],
             out: vec![],
             stats: Stats::default(),
             h_sub: 0.0,
+            h_last: 0.0,
+            h_try: 0.0,
+            h_lo: 0.0,
+            h_hi: f64::INFINITY,
+            sl_cur: vec![],
+            sl_prev: vec![],
+            prev_valid: false,
+            has_nat,
+            marg_idx,
+            edge_legs,
+            snap: Snap::default(),
+            ev_tries: 0,
+            be_retry: false,
+            lu_tol: 1e-18,
+            t_step_end: 0.0,
         };
         // channel labels from a dummy emission
         let mut labels = vec![];
@@ -489,6 +665,8 @@ impl Circuit {
                 CtrlKind::Foc(_) => &[("speed reference", "rad/s"), ("torque reference", "N·m"), ("id reference", "A"), ("iq reference", "A"), ("id", "A"), ("iq", "A"), ("vd command", "V"), ("vq command", "V")],
                 CtrlKind::Vhz(_) => &[("stator frequency", "Hz"), ("voltage amplitude", "V")],
                 CtrlKind::Dc(_) => &[("speed reference", "rad/s"), ("current reference", "A"), ("voltage command", "V")],
+                CtrlKind::Afe(_) => &[("DC voltage reference", "V"), ("id reference", "A"), ("iq reference", "A"), ("id", "A"), ("iq", "A"), ("vd command", "V"), ("vq command", "V"), ("grid voltage d", "V"), ("grid frequency (PLL)", "Hz"), ("active power", "W"), ("reactive power", "var")],
+                CtrlKind::Dab(_) => &[("voltage reference", "V"), ("output voltage", "V"), ("primary link voltage", "V"), ("output current command", "A"), ("phase shift", "deg")],
             };
             for (n, u) in names {
                 labels.push((k.comp.clone(), n.to_string(), u.to_string()));
@@ -496,9 +674,8 @@ impl Circuit {
         }
         c.labels = labels;
         c.out = vec![0.0; c.labels.len()];
-        for (i, k) in c.ctrls.iter_mut().enumerate() {
-            let _ = i;
-            k.count = 0;
+        for k in c.ctrls.iter_mut() {
+            k.next_t = 0.0;
         }
         Ok(c)
     }
@@ -571,7 +748,7 @@ impl Circuit {
             return Ok(vec![]);
         }
         if self.lu.is_none() || self.a_fact != self.a.a {
-            self.lu = Lu::factor(&self.a);
+            self.lu = Lu::factor_tol(&self.a, self.lu_tol);
             self.a_fact = self.a.a.clone();
         }
         match &self.lu {
@@ -580,10 +757,13 @@ impl Circuit {
         }
     }
 
-    /// Resolves nonlinear devices and switch states for the step at time `t`.
-    fn solve_step(&mut self, mode: Mode, t: f64) -> Result<(), String> {
+    /// Resolves nonlinear devices and switch states for the step at time `t`. With `frozen` the switch
+    /// states are kept (only Shockley diodes iterate): the caller watches the switching margins.
+    /// Returns true if the iteration changed a switch state.
+    fn solve_step(&mut self, mode: Mode, t: f64, frozen: bool) -> Result<bool, String> {
         let mut xk = self.x.clone();
         let mut converged = false;
+        let mut flipped = false;
         let max = self.opts.max_iter.max(2);
         for it in 0..max {
             // Newton operating points of Shockley diodes
@@ -600,7 +780,8 @@ impl Circuit {
             self.stamp(mode, t);
             let xn = self.solve_linear()?;
             self.stats.iterations += 1;
-            let changed = self.update_states(&xn);
+            let changed = !frozen && self.update_states(&xn);
+            flipped |= changed;
             let mut dev = 0.0f64;
             if self.nonlinear {
                 for (a, b) in xn.iter().zip(&xk) {
@@ -618,7 +799,7 @@ impl Circuit {
             self.stats.unconverged += 1;
         }
         self.x = xk;
-        Ok(())
+        Ok(flipped)
     }
 
     /// Re-evaluates the on / off states of switches and diodes for the trial solution; true if any changed.
@@ -669,10 +850,23 @@ impl Circuit {
 
     fn run_controllers(&mut self, t: f64) {
         for ci in 0..self.ctrls.len() {
-            if self.ctrls[ci].count == 0 {
+            if t >= self.ctrls[ci].next_t - 1e-9 * self.ctrls[ci].ts {
                 let ctrl_dc = self.ctrls[ci].dc;
                 let vdc = Self::volt(&self.x, ctrl_dc.0) - Self::volt(&self.x, ctrl_dc.1);
                 let mut m = Meas { vdc, ..Default::default() };
+                // grid-connected / DAB controllers: sensed AC voltages, a second DC link and the converter leg currents
+                if let Some(s) = self.ctrls[ci].sense {
+                    let vn = Self::volt(&self.x, s[3]);
+                    m.vabc = [Self::volt(&self.x, s[0]) - vn, Self::volt(&self.x, s[1]) - vn, Self::volt(&self.x, s[2]) - vn];
+                }
+                let aux = self.ctrls[ci].aux;
+                m.v1 = Self::volt(&self.x, aux.0) - Self::volt(&self.x, aux.1);
+                if matches!(self.ctrls[ci].kind, CtrlKind::Afe(_)) {
+                    for (k, le) in self.ctrls[ci].leg_elems.iter().take(3).enumerate() {
+                        // current from the grid into the converter = minus the current out of the leg
+                        m.iabc[k] = -self.leg_out_current(le[0], le[1]);
+                    }
+                }
                 if let Some(mi) = self.ctrls[ci].machine {
                     match &self.elems[mi].kind {
                         Kind::Pmsm(p) => {
@@ -712,6 +906,20 @@ impl Circuit {
                             self.legs[*l].duty = d[k];
                         }
                     }
+                    CtrlKind::Afe(f) => {
+                        let v = f.sample(t, ts, &m);
+                        let d = modulation.duties(v, if m.vdc > 1.0 { m.vdc } else { f.vdc_nom });
+                        for (k, l) in legs.iter().enumerate() {
+                            self.legs[*l].duty = d[k];
+                        }
+                    }
+                    CtrlKind::Dab(f) => {
+                        let d = f.sample(t, ts, &m);
+                        // the secondary bridge lags the primary one by D half periods
+                        for l in legs.iter() {
+                            self.legs[*l].phase_cmd = self.legs[*l].phase_off - 0.5 * d;
+                        }
+                    }
                     CtrlKind::Dc(f) => {
                         let u = f.sample(t, ts, &m);
                         let d = hbridge_duties(u, if m.vdc > 1.0 { m.vdc } else { f.vdc_nom });
@@ -721,9 +929,13 @@ impl Circuit {
                     }
                 }
                 let _ = vdc_used;
+                let c = &mut self.ctrls[ci];
+                let ts = c.ts.max(1e-12);
+                c.next_t += ts;
+                while c.next_t <= t + 1e-9 * ts {
+                    c.next_t += ts;
+                }
             }
-            let c = &mut self.ctrls[ci];
-            c.count = (c.count + 1) % c.every.max(1);
         }
     }
 
@@ -733,6 +945,10 @@ impl Circuit {
             if let Some(f) = &l.duty_fn {
                 l.duty = f.eval(t);
             }
+            // phase-shift operation: the carrier phase follows the shift function [deg of the switching period]
+            if let Some(f) = &l.phase_fn {
+                l.phase_cmd = l.phase_off - f.eval(t) / 360.0;
+            }
         }
         for k in 0..self.legs.len() {
             if let Some(m) = self.legs[k].mirror {
@@ -741,15 +957,80 @@ impl Circuit {
         }
     }
 
-    /// Prepares the step to `t + h`: controllers, gate commands, source steps, machine equivalents.
-    fn pre_step(&mut self, h: f64) {
-        let t = self.t;
-        let t1 = t + h;
-        self.run_controllers(t);
+    /// Current flowing out of a converter leg into its output node (switching legs: high-side minus low-side device current).
+    fn leg_out_current(&self, hi: usize, lo: usize) -> f64 {
+        match &self.elems[hi].kind {
+            Kind::Sw(h) => {
+                let l = match self.elems.get(lo).map(|e| &e.kind) {
+                    Some(Kind::Sw(l)) => l.i_tr - l.i_d,
+                    _ => 0.0,
+                };
+                (h.i_tr - h.i_d) - l
+            }
+            Kind::AvgLeg { .. } => -self.x.get(self.n_nodes - 1 + self.elems[hi].br).copied().unwrap_or(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// Duty ratio of leg `k` at time `t` (time function, mirror of another leg, or the held controller output).
+    fn leg_duty(&self, k: usize, t: f64) -> f64 {
+        let l = &self.legs[k];
+        if let Some(f) = &l.duty_fn {
+            f.eval(t)
+        } else if let Some(m) = l.mirror {
+            1.0 - self.leg_duty(m, t)
+        } else {
+            l.duty
+        }
+    }
+
+    /// Earliest breakpoint in (t0, t_lim] (or `t_lim`): controller sampling instants and, when switching
+    /// instants are located, PWM edges, dead-time expiries and the edges of sources.
+    fn next_break(&self, t0: f64, t_lim: f64) -> f64 {
+        let mut tb = t_lim;
+        let tol = 1e-6 * self.h_sub;
+        for c in &self.ctrls {
+            if c.next_t > t0 + tol && c.next_t < tb {
+                tb = c.next_t;
+            }
+        }
+        if !self.opts.locate_events {
+            return tb;
+        }
+        for &k in &self.edge_legs {
+            let l = &self.legs[k];
+            if let Some(te) = pwm_next_edge(l.carrier, l.fsw, l.phase, &|t| self.leg_duty(k, t), t0, tb) && te > t0 + tol && te < tb {
+                tb = te;
+            }
+            if let Some(te) = l.dead_end(t0)
+                && te > t0 + tol && te < tb {
+                    tb = te;
+                }
+        }
+        for e in &self.elems {
+            if let Kind::V(s) | Kind::I(s) = &e.kind
+                && let Some(te) = s.wave.next_break(t0, tb)
+                && te > t0 + tol && te < tb {
+                    tb = te;
+                }
+        }
+        tb
+    }
+
+    /// Gate commands, averaged duties and source jumps of the step from `t0` to `t0 + h`. Gates are taken at
+    /// the middle of the step when switching instants are located (no edge lies inside the step), else at its end.
+    fn pre_step(&mut self, t0: f64, h: f64) {
+        let locate = self.opts.locate_events;
+        let t1 = t0 + h;
         self.refresh_duties(t1);
-        for (k, l) in self.legs.iter_mut().enumerate() {
-            if l.update(t1) {
-                self.be_next = true;
+        let (t_eval, t_mark) = if locate { (t0 + 0.5 * h, t0) } else { (t1, t1) };
+        let mut changed = false;
+        for k in 0..self.legs.len() {
+            let duty = self.leg_duty(k, t_eval);
+            let cmd = self.legs[k].cmd_at(duty, t_eval);
+            let l = &mut self.legs[k];
+            if l.apply(cmd, t_mark) {
+                changed = true;
             }
             self.gates[2 * k] = l.gate_hi;
             self.gates[2 * k + 1] = l.gate_lo;
@@ -766,75 +1047,489 @@ impl Circuit {
                 }
                 Kind::AvgLeg { leg, duty, .. } => *duty = legs[*leg].duty,
                 Kind::V(s) | Kind::I(s) => {
-                    let v = s.wave.eval(t1);
-                    let span = match &s.wave {
-                        Waveform::Pulse { v1, v2, .. } => (v2 - v1).abs(),
-                        Waveform::Pwm { lo, hi, .. } => (hi - lo).abs(),
-                        _ => f64::INFINITY,
-                    };
-                    if span.is_finite() && (v - s.last).abs() > 0.05 * span {
-                        jump = true;
+                    if s.wave.has_edges() {
+                        let tv = if locate { t0 + 1e-6 * h } else { t1 };
+                        let v = s.wave.eval(tv);
+                        let span = match &s.wave {
+                            Waveform::Pulse { v1, v2, .. } => (v2 - v1).abs(),
+                            Waveform::Pwm { lo, hi, .. } => (hi - lo).abs(),
+                            _ => v.abs().max(s.last.abs()),
+                        };
+                        if (v - s.last).abs() > 0.05 * span {
+                            jump = true;
+                        }
                     }
-                    s.last = v;
                 }
-                Kind::Pmsm(m) => m.prepare(t, h),
-                Kind::Im(m) => m.prepare(t, h),
                 _ => {}
             }
         }
-        if jump {
-            self.be_next = true;
+        if changed || jump {
+            self.restart = true;
         }
     }
 
-    /// One time step of length `h`.
-    pub fn step(&mut self, h: f64) -> Result<(), String> {
-        self.pre_step(h);
-        let be = !self.opts.trapezoidal || self.be_next;
-        self.be_next = false;
-        let t1 = self.t + h;
-        self.solve_step(Mode::Tran { h, be }, t1)?;
-        let events = self.commit(h, be);
-        if events {
-            self.be_next = true;
-            self.stats.events += 1;
+    /// Source values of a stage ending at `t_src` (edges: the value just before the end), machine companions.
+    fn prepare_stage(&mut self, t0: f64, h: f64, t_src: f64, cf: Coef) {
+        let edge = self.opts.locate_events;
+        for e in self.elems.iter_mut() {
+            match &mut e.kind {
+                Kind::V(s) | Kind::I(s) => {
+                    let tv = if s.wave.has_edges() { if edge { t_src - 1e-6 * h } else { self.t_step_end } } else { t_src };
+                    s.last = s.wave.eval(tv);
+                }
+                Kind::Pmsm(m) => m.prepare(t0, h, cf),
+                Kind::Im(m) => m.prepare(t0, h, cf),
+                _ => {}
+            }
         }
-        self.t = t1;
-        self.stats.steps += 1;
-        self.collect();
-        Ok(())
     }
 
-    /// Updates element histories from the accepted solution; true if a switching event happened.
-    fn commit(&mut self, h: f64, be: bool) -> bool {
+    /// One solved and committed stage of length `h` from `t0` (sources evaluated at `t_src`).
+    fn run_stage(&mut self, cf: Coef, h: f64, t0: f64, t_src: f64, frozen: bool) -> Result<bool, String> {
+        self.t = t0;
+        self.prepare_stage(t0, h, t_src, cf);
+        let flipped = self.solve_step(Mode::Tran { h, cf }, t0 + h, frozen)?;
+        self.commit(h, cf);
+        self.h_last = h;
+        if flipped {
+            self.restart = true;
+        }
+        if self.opts.adaptive {
+            self.shift_slots();
+        }
+        Ok(flipped)
+    }
+
+    /// Consistent initialization at the start of a step after a switching event: the circuit is solved once
+    /// with the dynamic states frozen (a tiny backward-Euler step) in the new topology, which gives the state
+    /// derivatives (capacitor currents, inductor voltages, machine terminal voltages) the trapezoidal stage needs.
+    fn refresh_derivs(&mut self, t0: f64, h: f64) -> Result<(), String> {
+        let eps = (1e-3 * h).max(1e-15);
+        let cf = Coef::be(eps);
         let nn = self.n_nodes;
+        let locate = self.opts.locate_events;
+        for e in self.elems.iter_mut() {
+            match &mut e.kind {
+                Kind::V(s) | Kind::I(s) => s.last = s.wave.eval(if locate { if s.wave.has_edges() { t0 + 1e-6 * h } else { t0 } } else { t0 + h }),
+                Kind::Pmsm(m) => m.prepare(t0, eps, cf),
+                Kind::Im(m) => m.prepare(t0, eps, cf),
+                _ => {}
+            }
+        }
+        self.t = t0;
+        self.lu_tol = 1e-28;
+        let solved = self.solve_step(Mode::Tran { h: eps, cf }, t0 + eps, false);
+        self.lu_tol = 1e-18;
+        solved?;
         let x = self.x.clone();
-        let t1 = self.t + h;
-        let k = if be { 1.0 / h } else { 2.0 / h };
-        let hist = if be { 0.0 } else { 1.0 };
-        let mut event = false;
-        let t_amb = self.opts.t_amb;
         for e in self.elems.iter_mut() {
             let br = e.br;
             match &mut e.kind {
-                Kind::C { a, b, c, v0, i0, i, .. } => {
+                Kind::C { a, b, c, v0, i0, .. } => {
                     let v = Self::volt(&x, *a) - Self::volt(&x, *b);
-                    *i = k * *c * (v - *v0) - hist * *i0;
-                    *v0 = v;
-                    *i0 = *i;
-                }
-                Kind::R { a, b, r, r0, heat } => {
-                    if let Some(hh) = heat {
-                        let v = Self::volt(&x, *a) - Self::volt(&x, *b);
-                        let f = hh.step(v * v / r.max(R_MIN), h, t_amb);
-                        *r = *r0 * f;
-                    }
+                    *i0 = *c * cf.a0 * (v - *v0);
                 }
                 Kind::Ind(l) => {
                     for w in 0..l.nw {
                         let cur = x[nn - 1 + br + w];
                         let v = Self::volt(&x, l.p[w]) - Self::volt(&x, l.n[w]);
                         l.vl0[w] = v - l.r[w].max(R_MIN) * cur;
+                    }
+                }
+                Kind::Dcm(m) => {
+                    let cur = x[nn - 1 + br];
+                    let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                    m.vl = v - m.ra * cur - m.k * m.mech.predict(t0, eps);
+                }
+                Kind::Pmsm(m) => m.set_terminal_voltage([Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])]),
+                Kind::Im(m) => m.set_terminal_voltage([Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])]),
+                // quantities integrated by the trapezoidal rule start from their value in the new topology
+                Kind::Sw(s) => {
+                    let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
+                    let (i_tr, i_d) = s.currents(v);
+                    s.p_cond = (v * i_tr).max(0.0) + (-v * i_d).max(0.0);
+                }
+                Kind::Voltmeter(m) => m.val = Self::volt(&x, m.p) - Self::volt(&x, m.n),
+                Kind::Ammeter(m) => {
+                    m.val = x[nn - 1 + br];
+                    m.pw = Self::volt(&x, m.p) * m.val;
+                }
+                _ => {}
+            }
+        }
+        if self.opts.adaptive {
+            let mut cur = std::mem::take(&mut self.sl_cur);
+            self.slots(&mut cur);
+            self.sl_cur = cur;
+            self.prev_valid = false;
+        }
+        Ok(())
+    }
+
+    // ---- state variables for the error control
+
+    /// (value, derivative) of the dynamic state variables: capacitor voltages, inductor and armature currents.
+    fn slots(&self, out: &mut Vec<(f64, f64)>) {
+        out.clear();
+        for e in &self.elems {
+            match &e.kind {
+                Kind::C { c, v0, i0, .. } => out.push((*v0, *i0 / c.max(1e-30))),
+                Kind::Ind(l) => {
+                    if l.nw == 1 {
+                        out.push((l.i0[0], l.vl0[0] / l.l[0][0].max(1e-30)));
+                    } else {
+                        let det = (l.l[0][0] * l.l[1][1] - l.l[0][1] * l.l[1][0]).max(1e-60);
+                        out.push((l.i0[0], (l.l[1][1] * l.vl0[0] - l.l[0][1] * l.vl0[1]) / det));
+                        out.push((l.i0[1], (l.l[0][0] * l.vl0[1] - l.l[1][0] * l.vl0[0]) / det));
+                    }
+                }
+                Kind::Dcm(m) => out.push((m.i, m.vl / m.la.max(1e-30))),
+                _ => {}
+            }
+        }
+    }
+
+    fn shift_slots(&mut self) {
+        let mut new = Vec::with_capacity(self.sl_cur.len());
+        self.slots(&mut new);
+        self.sl_prev.clear();
+        self.sl_prev.extend(self.sl_cur.iter().map(|s| s.1));
+        self.sl_cur = new;
+        self.prev_valid = true;
+    }
+
+    /// Normalized local truncation error estimate of the step of length `h` (≤ 1: accepted).
+    /// `s0`: states at the start, `sg`: after the trapezoidal stage of a TR-BDF2 step, `fp`/`hp`: derivatives at
+    /// the point before the start and the length of the step before.
+    fn lte_norm(&self, s0: &[(f64, f64)], sg: Option<&[(f64, f64)]>, fp: &[f64], hp: f64, pv: bool, h: f64) -> f64 {
+        let s1 = &self.sl_cur;
+        let (rt, at) = (self.opts.lte_reltol, self.opts.lte_abstol);
+        let mut worst = 0.0f64;
+        for k in 0..s1.len().min(s0.len()) {
+            let err = if let Some(sg) = sg {
+                // Hosea–Shampine: LTE ≈ 2 C h D with D = f₀/γ − f_γ/(γ(1−γ)) + f₁/(1−γ) and C = (3γ² − 4γ + 2) / (12 (2 − γ))
+                let d = s0[k].1 / GAMMA - sg[k].1 / (GAMMA * (1.0 - GAMMA)) + s1[k].1 / (1.0 - GAMMA);
+                0.080_88 * h * d.abs()
+            } else {
+                match self.opts.method {
+                    CircuitMethod::BackwardEuler => 0.5 * h * (s1[k].1 - s0[k].1).abs(),
+                    m => {
+                        if !pv || fp.len() != s1.len() || hp <= 0.0 {
+                            return 0.0;
+                        }
+                        let dd2 = ((s1[k].1 - s0[k].1) / h - (s0[k].1 - fp[k]) / hp) / (h + hp);
+                        // trapezoidal: h³ x‴ / 12, BDF2: 2 h³ x‴ / 9, with x‴ ≈ 2 f[t₋₁, t₀, t₁]
+                        let c = if m == CircuitMethod::Trapezoidal { 1.0 / 6.0 } else { 4.0 / 9.0 };
+                        c * h * h * h * dd2.abs()
+                    }
+                }
+            };
+            let sc = at + rt * s0[k].0.abs().max(s1[k].0.abs());
+            worst = worst.max(err / sc);
+        }
+        worst
+    }
+
+    // ---- switching margins
+
+    /// Margins of the switch states for the solution `x` (≥ 0: the state is consistent; the unit is amperes
+    /// or volts depending on the quantity that decides). Layout follows `marg_idx`.
+    fn margins(&self, x: &[f64], out: &mut Vec<f64>) {
+        out.clear();
+        for e in &self.elems {
+            if let Kind::Sw(s) = &e.kind {
+                let v = Self::volt(x, s.d) - Self::volt(x, s.s);
+                if let Gate::Pin { g, th } = s.gate {
+                    let vg = Self::volt(x, g) - Self::volt(x, s.s) - th;
+                    out.push(if s.gate_on { vg } else { -vg });
+                }
+                if s.spec.kind == SwitchKind::Igbt {
+                    out.push(if !s.gate_on {
+                        f64::INFINITY
+                    } else if s.tr_on {
+                        (v - s.v_ce0) / s.r_ce + 1e-9
+                    } else {
+                        s.v_ce0 + 1e-9 - v
+                    });
+                }
+                if s.spec.diode.is_some() {
+                    let vd = -v;
+                    out.push(if s.d_on { (vd - s.vf) / s.rd + 1e-9 } else { s.vf + 1e-9 - vd });
+                }
+            }
+        }
+    }
+
+    /// Switches the state behind margin `k`.
+    fn flip(&mut self, k: usize) {
+        let (i, what) = self.marg_idx[k];
+        if let Kind::Sw(s) = &mut self.elems[i].kind {
+            match what {
+                0 => s.gate_on = !s.gate_on,
+                1 => s.tr_on = !s.tr_on,
+                _ => s.d_on = !s.d_on,
+            }
+        }
+    }
+
+    // ---- stepping
+
+    fn take_snapshot(&mut self, t0: f64) {
+        let sn = &mut self.snap;
+        sn.t = self.t;
+        sn.x.clone_from(&self.x);
+        sn.kinds.clear();
+        sn.kinds.extend(self.elems.iter().map(|e| e.kind.clone()));
+        sn.legs.clone_from(&self.legs);
+        sn.gates.clone_from(&self.gates);
+        sn.restart = self.restart;
+        sn.h_last = self.h_last;
+        sn.sl_cur.clone_from(&self.sl_cur);
+        sn.sl_prev.clone_from(&self.sl_prev);
+        sn.prev_valid = self.prev_valid;
+        let due = self.ctrls.iter().any(|c| t0 >= c.next_t - 1e-9 * c.ts);
+        sn.ctrls = if due { Some(self.ctrls.clone()) } else { None };
+    }
+
+    fn restore_snapshot(&mut self) {
+        let sn = &self.snap;
+        self.t = sn.t;
+        self.x.clone_from(&sn.x);
+        for (e, k) in self.elems.iter_mut().zip(&sn.kinds) {
+            e.kind.clone_from(k);
+        }
+        self.legs.clone_from(&sn.legs);
+        self.gates.clone_from(&sn.gates);
+        self.restart = sn.restart;
+        self.h_last = sn.h_last;
+        self.sl_cur.clone_from(&sn.sl_cur);
+        self.sl_prev.clone_from(&sn.sl_prev);
+        self.prev_valid = sn.prev_valid;
+        if let Some(c) = &sn.ctrls {
+            self.ctrls.clone_from(c);
+        }
+    }
+
+    /// Takes one accepted step of at most `h_want` that ends no later than `t_end`; returns its length.
+    /// Steps rejected by the error control or shortened to land on a switching instant are repeated.
+    fn step_once(&mut self, h_want: f64, t_end: f64) -> Result<f64, String> {
+        let t0 = self.t;
+        let rej = self.opts.adaptive || self.has_nat;
+        if rej {
+            self.take_snapshot(t0);
+        }
+        let mut h_force: Option<f64> = None;
+        let mut tries = 0;
+        self.ev_tries = 0;
+        loop {
+            match self.try_step(h_want, t_end, h_force, tries >= 24, tries > 0)? {
+                Out::Done(h) => return Ok(h),
+                Out::Retry(h) => {
+                    self.restore_snapshot();
+                    self.stats.rejected += 1;
+                    h_force = Some(h);
+                    tries += 1;
+                }
+            }
+        }
+    }
+
+    fn try_step(&mut self, h_want: f64, t_end: f64, h_force: Option<f64>, force: bool, rejected: bool) -> Result<Out, String> {
+        let t0 = self.t;
+        let locate = self.opts.locate_events;
+        let adaptive = self.opts.adaptive;
+        let method = self.opts.method;
+        self.run_controllers(t0);
+        self.refresh_duties(t0);
+        for l in self.legs.iter_mut() {
+            l.take_phase(t0);
+        }
+        // step length: the wanted step, merged with the breakpoints and the end of the interval
+        let rem = t_end - t0;
+        let mut h = match h_force {
+            Some(h) => h.min(rem),
+            None => {
+                let tb = self.next_break(t0, t0 + (1.6 * h_want).min(rem));
+                let r = tb - t0;
+                if r <= 1.0001 * h_want {
+                    r
+                } else if r < 1.6 * h_want {
+                    0.5 * r
+                } else {
+                    h_want
+                }
+            }
+        };
+        if (t_end - (t0 + h)).abs() < 1e-12 * h.max(1e-12) {
+            h = rem;
+        }
+        if h <= 0.0 || !h.is_finite() {
+            return Err("the circuit time step collapsed".into());
+        }
+        let t1 = if h == rem { t_end } else { t0 + h };
+        self.t_step_end = t1;
+        self.pre_step(t0, h);
+        let restart_step = self.restart;
+        self.restart = false;
+        let be_step = std::mem::take(&mut self.be_retry);
+        if restart_step {
+            self.refresh_derivs(t0, h)?;
+        }
+        let h_ev_min = (1e-3 * self.h_sub).max(1e-15);
+        let frozen = locate && !force && self.has_nat;
+        let mut m_a: Vec<f64> = vec![];
+        let mut m_b: Vec<f64> = vec![];
+        if frozen {
+            self.margins(&self.x, &mut m_a);
+        }
+        let s0 = if adaptive { self.sl_cur.clone() } else { vec![] };
+        let (fp, hp, pv) = if adaptive { (self.sl_prev.clone(), self.h_last, self.prev_valid) } else { (vec![], 0.0, false) };
+        let comp = !be_step && match method {
+            CircuitMethod::TrBdf2 => true,
+            CircuitMethod::Trapezoidal | CircuitMethod::Bdf2 => restart_step || self.h_last <= 0.0,
+            CircuitMethod::BackwardEuler => false,
+        };
+        let mut sg: Option<Vec<(f64, f64)>> = None;
+        let mut t_a = t0;
+        if comp {
+            let h1 = GAMMA * h;
+            let h2 = h - h1;
+            let fl = self.run_stage(Coef::tr(h1), h1, t0, t0 + h1, frozen)?;
+            if fl && !restart_step && !force {
+                // a switch state changed inside the step (unlocated event): redo the step as a restart step
+                self.be_retry = true;
+                return Ok(Out::Retry(h));
+            }
+            if adaptive {
+                sg = Some(self.sl_cur.clone());
+            }
+            if frozen {
+                self.margins(&self.x, &mut m_b);
+                if let Some(tc) = cross_time(&m_a, t0, &m_b, t0 + h1)
+                    && let Some(hc) = self.shorten(tc, t0, h, h_ev_min, false) {
+                        return Ok(Out::Retry(hc));
+                    }
+                std::mem::swap(&mut m_a, &mut m_b);
+                t_a = t0 + h1;
+            }
+            let fl = self.run_stage(Coef::bdf2(h2, h1), h2, t0 + h1, t1, frozen)?;
+            if fl && !restart_step && !force {
+                self.be_retry = true;
+                return Ok(Out::Retry(h));
+            }
+        } else {
+            let cf = match method {
+                _ if be_step => Coef::be(h),
+                CircuitMethod::BackwardEuler => Coef::be(h),
+                CircuitMethod::Trapezoidal => Coef::tr(h),
+                _ => Coef::bdf2(h, self.h_last),
+            };
+            let fl = self.run_stage(cf, h, t0, t1, frozen)?;
+            if fl && !restart_step && !force && !be_step && method != CircuitMethod::BackwardEuler {
+                self.be_retry = true;
+                return Ok(Out::Retry(h));
+            }
+        }
+        self.t = t1;
+        // switching margins at the end of the step: crossings shorten the step, small ones are switched
+        let mut flips: Vec<usize> = vec![];
+        if frozen {
+            self.margins(&self.x, &mut m_b);
+            if m_b.iter().any(|m| *m < 0.0) {
+                if let Some(tc) = cross_time(&m_a, t_a, &m_b, t1)
+                    && let Some(hc) = self.shorten(tc, t0, h, h_ev_min, true) {
+                        return Ok(Out::Retry(hc));
+                    }
+                flips = (0..m_b.len()).filter(|k| m_b[*k] < 0.0).collect();
+            }
+        }
+        // error control
+        let mut err = 0.0;
+        if adaptive && !force {
+            err = self.lte_norm(&s0, sg.as_deref(), &fp, hp, pv, h);
+            if err > 1.0 && h > self.h_lo * (1.0 + 1e-9) {
+                let pw = if comp || method != CircuitMethod::BackwardEuler { 3.0 } else { 2.0 };
+                let fac = (0.9 * err.powf(-1.0 / pw)).clamp(0.2, 0.9);
+                self.h_try = (h * fac).max(self.h_lo);
+                return Ok(Out::Retry(self.h_try));
+            }
+        }
+        if restart_step {
+            self.stats.events += 1;
+        }
+        if !flips.is_empty() {
+            for k in flips {
+                self.flip(k);
+            }
+            self.restart = true;
+        }
+        if adaptive {
+            let pw = if comp || method != CircuitMethod::BackwardEuler { 3.0 } else { 2.0 };
+            let cap = if !comp && method == CircuitMethod::Bdf2 { 2.0 } else { 4.0 };
+            let mut fac = (0.9 * err.max(1e-10).powf(-1.0 / pw)).clamp(0.2, cap);
+            if rejected {
+                fac = fac.min(1.0);
+            }
+            let mut hn = h * fac;
+            if h < h_want * 0.999 && fac >= 1.0 {
+                hn = hn.max(h_want);
+            }
+            self.h_try = hn.clamp(self.h_lo, self.h_hi);
+        }
+        self.stats.steps += 1;
+        Ok(Out::Done(h))
+    }
+
+    /// A crossing of a switching margin at `tc` inside a step of length `h` from `t0`: the step length to
+    /// repeat the step with (landing just behind the crossing), or None if the step is kept (the crossing is
+    /// at its end, or cannot be resolved any finer) and the switch is set there.
+    fn shorten(&mut self, tc: f64, t0: f64, h: f64, h_ev_min: f64, at_end: bool) -> Option<f64> {
+        let hc = ((tc - t0).max(0.0) * 1.002).max(h_ev_min);
+        let near_end = at_end && (t0 + h - tc) <= 0.005 * h;
+        if near_end || hc >= h * (1.0 - 1e-6) || self.ev_tries >= 8 {
+            None
+        } else {
+            self.ev_tries += 1;
+            Some(hc)
+        }
+    }
+
+    /// One time step of length `h` (fixed step interface).
+    pub fn step(&mut self, h: f64) -> Result<(), String> {
+        let t_end = self.t + h;
+        self.step_once(h, t_end)?;
+        self.collect();
+        Ok(())
+    }
+
+    /// Updates element histories from the accepted solution of the stage from `self.t` of length `h`
+    /// (companion coefficients `cf`) and advances the time to the end of the stage.
+    fn commit(&mut self, h: f64, cf: Coef) {
+        let nn = self.n_nodes;
+        let x = self.x.clone();
+        let t1 = self.t + h;
+        let t_amb = self.opts.t_amb;
+        for e in self.elems.iter_mut() {
+            let br = e.br;
+            match &mut e.kind {
+                Kind::C { a, b, c, v0, vm, i0, i, .. } => {
+                    let v = Self::volt(&x, *a) - Self::volt(&x, *b);
+                    *i = *c * (cf.a0 * v + cf.a1 * *v0 + cf.a2 * *vm) + cf.b1 * *i0;
+                    *vm = *v0;
+                    *v0 = v;
+                    *i0 = *i;
+                }
+                Kind::R { a, b, r, r0, heat: Some(hh) } => {
+                    let v = Self::volt(&x, *a) - Self::volt(&x, *b);
+                    let f = hh.step(v * v / r.max(R_MIN), h, t_amb);
+                    *r = *r0 * f;
+                }
+                Kind::Ind(l) => {
+                    for w in 0..l.nw {
+                        let cur = x[nn - 1 + br + w];
+                        let v = Self::volt(&x, l.p[w]) - Self::volt(&x, l.n[w]);
+                        l.vl0[w] = v - l.r[w].max(R_MIN) * cur;
+                        l.im[w] = l.i0[w];
                         l.i0[w] = cur;
                     }
                     if let Some(hh) = &mut l.heat {
@@ -848,24 +1543,7 @@ impl Circuit {
                 }
                 Kind::Sw(s) => {
                     let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
-                    let i_tr = if s.has_tr() {
-                        match s.spec.kind {
-                            SwitchKind::Igbt => {
-                                if s.tr_on { (v - s.v_ce0) / s.r_ce } else { s.spec.g_off * v }
-                            }
-                            _ => {
-                                if s.gate_on { v / s.r_on } else { s.spec.g_off * v }
-                            }
-                        }
-                    } else {
-                        0.0
-                    };
-                    let i_d = match s.spec.diode {
-                        Some(_) => {
-                            if s.d_on { (-v - s.vf) / s.rd } else { s.spec.g_off * (-v) }
-                        }
-                        None => 0.0,
-                    };
+                    let (i_tr, i_d) = s.currents(v);
                     // switching energies at the events of this step
                     let mut e_ev = 0.0;
                     let loss = s.spec.loss;
@@ -884,11 +1562,10 @@ impl Circuit {
                         s.e_rr += en;
                         e_ev += en;
                     }
-                    if s.gate_on != s.prev_gate_on || s.d_on != s.prev_d_on {
-                        event = true;
-                    }
-                    s.p_cond = (v * i_tr).max(0.0) + (-v * i_d).max(0.0);
-                    s.e_cond += s.p_cond * h;
+                    let p_new = (v * i_tr).max(0.0) + (-v * i_d).max(0.0);
+                    // conduction loss integrated with the trapezoidal rule (the value at the start of the stage is p_cond)
+                    s.e_cond += 0.5 * (s.p_cond + p_new) * h;
+                    s.p_cond = p_new;
                     s.v_ds_prev = v;
                     s.i_tr_prev = i_tr;
                     s.i_d_prev = i_d;
@@ -957,22 +1634,24 @@ impl Circuit {
                 }
                 Kind::Voltmeter(m) => {
                     let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                    // trapezoidal accumulation (m.val: value at the start of the stage)
+                    m.acc += 0.5 * (m.val + v) * h;
+                    m.acc2 += 0.5 * (m.val * m.val + v * v) * h;
                     m.val = v;
-                    m.acc += v * h;
-                    m.acc2 += v * v * h;
                 }
                 Kind::Ammeter(m) => {
                     let cur = x[nn - 1 + br];
+                    let pw = Self::volt(&x, m.p) * cur;
+                    m.acc += 0.5 * (m.val + cur) * h;
+                    m.acc2 += 0.5 * (m.val * m.val + cur * cur) * h;
+                    m.e += 0.5 * (m.pw + pw) * h;
                     m.val = cur;
-                    m.pw = Self::volt(&x, m.p) * cur;
-                    m.acc += cur * h;
-                    m.acc2 += cur * cur * h;
-                    m.e += m.pw * h;
+                    m.pw = pw;
                 }
                 _ => {}
             }
         }
-        event
+        self.t = t1;
     }
 
     /// Refreshes the output vector from the element states.
@@ -1003,44 +1682,55 @@ impl Circuit {
                 CtrlKind::Foc(f) => o.extend([f.w_ref, f.t_ref, f.idq_ref[0], f.idq_ref[1], f.idq[0], f.idq[1], f.vdq[0], f.vdq[1]]),
                 CtrlKind::Vhz(f) => o.extend([f.f, f.vpk]),
                 CtrlKind::Dc(f) => o.extend([f.w_ref, f.i_ref, f.u]),
+                CtrlKind::Afe(f) => o.extend([f.vdc_r, f.idq_ref[0], f.idq_ref[1], f.idq[0], f.idq[1], f.vdq[0], f.vdq[1], f.edq[0], f.f_pll, f.p, f.q]),
+                CtrlKind::Dab(f) => o.extend([f.v_r, f.v2, f.v1, f.i_cmd, f.d * 180.0]),
             }
         }
         self.out = o;
     }
 
-    /// Advances by `dt` with sub-steps of at most the automatic / configured step.
+    /// Advances by exactly `dt`: fixed sub-steps of the automatic / configured step, or adaptive steps, that
+    /// always land on the end of the interval, the controller sampling instants and (located) switching instants.
     pub fn advance(&mut self, dt: f64) -> Result<(), String> {
+        let t_end = self.t + dt;
         let h0 = self.auto_step(dt);
-        let n = ((dt / h0) - 1e-9).ceil().max(1.0) as usize;
-        let h = dt / n as f64;
-        self.h_sub = h;
-        for c in self.ctrls.iter_mut() {
-            c.every = ((c.ts / h).round() as usize).max(1);
+        let n = ((dt / h0) - 1e-9).ceil().max(1.0);
+        let h_fix = dt / n;
+        self.h_sub = h_fix;
+        let adaptive = self.opts.adaptive;
+        self.h_lo = if self.opts.h_min > 0.0 { self.opts.h_min } else { 1e-4 * h_fix };
+        self.h_hi = if self.opts.h_max > 0.0 { self.opts.h_max } else { 8.0 * h_fix };
+        self.h_hi = self.h_hi.max(self.h_lo);
+        if adaptive && self.h_try <= 0.0 {
+            self.h_try = h_fix;
         }
-        for _ in 0..n {
-            self.step(h)?;
+        let eps = 1e-6 * h_fix.min(dt);
+        while self.t < t_end - eps {
+            let hw = if adaptive { self.h_try.clamp(self.h_lo, self.h_hi) } else { h_fix };
+            self.step_once(hw, t_end).map_err(|e| format!("{e} (t = {:.6e} s)", self.t))?;
         }
+        self.t = t_end;
+        self.collect();
         Ok(())
     }
 
-    /// Prepares the time loop with sub-steps `h` (controllers' sampling in steps).
+    /// Sets the nominal sub-step (reported step of the run summary).
     pub fn set_step(&mut self, h: f64) {
         self.h_sub = h;
-        for c in self.ctrls.iter_mut() {
-            c.every = ((c.ts / h).round() as usize).max(1);
-        }
     }
 
     /// Initial state: zero (with element initial conditions) or the DC operating point.
     pub fn init(&mut self) -> Result<(), String> {
         for e in self.elems.iter_mut() {
             match &mut e.kind {
-                Kind::C { ic, v0, i0, .. } => {
+                Kind::C { ic, v0, vm, i0, .. } => {
                     *v0 = *ic;
+                    *vm = *ic;
                     *i0 = 0.0;
                 }
                 Kind::Ind(l) => {
                     l.i0 = l.ic;
+                    l.im = l.ic;
                     l.vl0 = [0.0; 2];
                 }
                 _ => {}
@@ -1066,7 +1756,10 @@ impl Circuit {
         if self.opts.dc_init {
             self.dc_op()?;
         }
-        self.be_next = true;
+        self.restart = true;
+        self.h_last = 0.0;
+        self.prev_valid = false;
+        self.h_try = 0.0;
         self.collect();
         Ok(())
     }
@@ -1090,20 +1783,22 @@ impl Circuit {
                 _ => {}
             }
         }
-        self.solve_step(Mode::Dc, 0.0)?;
+        self.solve_step(Mode::Dc, 0.0, false)?;
         let x = self.x.clone();
         let nn = self.n_nodes;
         for e in self.elems.iter_mut() {
             let br = e.br;
             match &mut e.kind {
-                Kind::C { a, b, v0, i0, i, .. } => {
+                Kind::C { a, b, v0, vm, i0, i, .. } => {
                     *v0 = Self::volt(&x, *a) - Self::volt(&x, *b);
+                    *vm = *v0;
                     *i0 = 0.0;
                     *i = 0.0;
                 }
                 Kind::Ind(l) => {
                     for w in 0..l.nw {
                         l.i0[w] = x[nn - 1 + br + w];
+                        l.im[w] = l.i0[w];
                         l.vl0[w] = 0.0;
                     }
                 }
@@ -1338,7 +2033,10 @@ impl Circuit {
                 out("voltage", "V", v(s.p) - v(s.n));
                 out("current", "A", -xs[br]);
             }
-            Kind::I(s) => out("voltage", "V", v(s.p) - v(s.n)),
+            Kind::I(s) => {
+                out("voltage", "V", v(s.p) - v(s.n));
+                out("current", "A", Complex64::from_polar(s.ac_mag, s.ac_phase.to_radians()));
+            }
             Kind::Voltmeter(m) => out("voltage", "V", v(m.p) - v(m.n)),
             Kind::Ammeter(_) => out("current", "A", xs[br]),
             Kind::Sw(s) => out("voltage Vds", "V", v(s.d) - v(s.s)),
@@ -1351,6 +2049,26 @@ impl Circuit {
     }
 }
 
+enum Out {
+    Done(f64),
+    Retry(f64),
+}
+
+/// Earliest time in (ta, tb] at which a margin goes from consistent to violated (linear interpolation).
+fn cross_time(ma: &[f64], ta: f64, mb: &[f64], tb: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for k in 0..ma.len().min(mb.len()) {
+        if mb[k] < 0.0 && ma[k] >= 0.0 && ma[k].is_finite() {
+            let th = ma[k] / (ma[k] - mb[k]);
+            let tc = ta + th * (tb - ta);
+            if best.is_none_or(|b| tc < b) {
+                best = Some(tc);
+            }
+        }
+    }
+    best
+}
+
 // ----------------------------------------------------------------------------------- element stamps
 
 fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
@@ -1358,15 +2076,14 @@ fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
     let rw = St::row;
     match &e.kind {
         Kind::R { a, b: q, r, .. } => st.cond(*a, *q, 1.0 / r.max(R_MIN)),
-        Kind::C { a, b: q, c, v0, i0, .. } => {
-            if let Mode::Tran { h, be } = mode {
-                let (k, hist) = if be { (1.0 / h, 0.0) } else { (2.0 / h, 1.0) };
-                let g = k * c;
+        Kind::C { a, b: q, c, v0, vm, i0, .. } => {
+            if let Mode::Tran { cf, .. } = mode {
+                // i = c (a0 v + a1 v0 + a2 vm) + b1 i0 = g v + k: the constant part k flows out of a
+                let g = cf.a0 * c;
                 st.cond(*a, *q, g);
-                // i = g (v − v0) − hist·i0: constant part flows out of a
-                let ieq = g * v0 + hist * i0;
-                st.inj(*a, ieq);
-                st.inj(*q, -ieq);
+                let k = c * (cf.a1 * v0 + cf.a2 * vm) + cf.b1 * i0;
+                st.inj(*a, -k);
+                st.inj(*q, k);
             }
         }
         Kind::Ind(l) => {
@@ -1378,13 +2095,13 @@ fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
                 st.m(Some(row), rw(l.n[w]), -1.0);
                 match mode {
                     Mode::Dc => st.m(Some(row), Some(row), -l.r[w].max(R_MIN)),
-                    Mode::Tran { h, be } => {
-                        let (k, hist) = if be { (1.0 / h, 0.0) } else { (2.0 / h, 1.0) };
-                        let mut rhs = -hist * l.vl0[w];
+                    Mode::Tran { cf, .. } => {
+                        // v = R i + L (a0 i + a1 i0 + a2 im) + b1 vl0
+                        let mut rhs = cf.b1 * l.vl0[w];
                         for j in 0..l.nw {
                             let rr = if j == w { l.r[w].max(R_MIN) } else { 0.0 };
-                            st.m(Some(row), Some(b + j), -(rr + k * l.l[w][j]));
-                            rhs -= k * l.l[w][j] * l.i0[j];
+                            st.m(Some(row), Some(b + j), -(rr + cf.a0 * l.l[w][j]));
+                            rhs += l.l[w][j] * (cf.a1 * l.i0[j] + cf.a2 * l.im[j]);
                         }
                         st.rhs(row, rhs);
                     }
@@ -1507,11 +2224,10 @@ fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
                     st.m(Some(b), Some(b), -m.ra.max(R_MIN));
                     st.rhs(b, m.k * m.mech.omega);
                 }
-                Mode::Tran { h, be } => {
-                    let (k, hist) = if be { (1.0 / h, 0.0) } else { (2.0 / h, 1.0) };
-                    st.m(Some(b), Some(b), -(m.ra.max(R_MIN) + k * m.la));
+                Mode::Tran { h, cf } => {
+                    st.m(Some(b), Some(b), -(m.ra.max(R_MIN) + cf.a0 * m.la));
                     let w = m.mech.predict(t - h, h);
-                    st.rhs(b, m.k * w - k * m.la * m.i - hist * m.vl);
+                    st.rhs(b, m.k * w + m.la * (cf.a1 * m.i + cf.a2 * m.i_m) + cf.b1 * m.vl);
                 }
             }
         }
@@ -1595,6 +2311,7 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
         Kind::I(s) => {
             f("voltage", "V", vol(s.p) - vol(s.n));
             f("current", "A", s.wave.eval(t));
+            f("power delivered", "W", s.wave.eval(t) * (vol(s.p) - vol(s.n)));
         }
         Kind::Vcvs { p, n, .. } | Kind::Ccvs { p, n, .. } => {
             f("voltage", "V", vol(*p) - vol(*n));
@@ -1721,5 +2438,66 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             f("total loss (average)", "W", 0.0);
             f("peak junction temperature", "°C", 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 5 V step into R = 1 kΩ, C = 1 µF (τ = 1 ms); nodes: 1 source, 2 capacitor.
+    fn rc(opts: Options, h: f64, t_end: f64) -> (f64, Circuit) {
+        let src = Src { p: 1, n: 0, wave: Waveform::Dc(5.0), ac_mag: 0.0, ac_phase: 0.0, last: 5.0 };
+        let elems = vec![
+            Elem::new("V", "", Kind::V(src)),
+            Elem::new("R", "", Kind::R { a: 1, b: 2, r: 1e3, r0: 1e3, heat: None }),
+            Elem::new("C", "", Kind::C { a: 2, b: 0, c: 1e-6, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }),
+        ];
+        let mut c = Circuit::new(3, elems, vec![], vec![], opts).unwrap();
+        c.init().unwrap();
+        let n = (t_end / h).round() as usize;
+        let mut err = 0.0f64;
+        for k in 1..=n {
+            c.advance(h).unwrap();
+            let t = k as f64 * h;
+            err = err.max((c.x[1] - 5.0 * (1.0 - (-t / 1e-3).exp())).abs());
+        }
+        (err, c)
+    }
+
+    fn opts(method: CircuitMethod, h: f64) -> Options {
+        Options { method, step: h, ..Options::default() }
+    }
+
+    /// Halving the step divides the error of a second-order method by about 4, of backward Euler by 2.
+    #[test]
+    fn rc_step_convergence_order() {
+        for (m, lo, hi) in [(CircuitMethod::BackwardEuler, 1.7, 2.4), (CircuitMethod::Trapezoidal, 3.2, 5.0), (CircuitMethod::Bdf2, 3.0, 5.5), (CircuitMethod::TrBdf2, 3.2, 5.5)] {
+            let (e1, _) = rc(opts(m, 1e-4), 1e-4, 3e-3);
+            let (e2, _) = rc(opts(m, 5e-5), 5e-5, 3e-3);
+            let ratio = e1 / e2;
+            assert!(ratio > lo && ratio < hi, "{m:?}: error ratio {ratio} (errors {e1:e}, {e2:e})");
+        }
+    }
+
+    /// The adaptive step reaches the end of the interval exactly, meets the tolerance and needs few steps.
+    #[test]
+    fn rc_adaptive_error_control() {
+        let mut o = opts(CircuitMethod::TrBdf2, 1e-5);
+        o.adaptive = true;
+        let src = Src { p: 1, n: 0, wave: Waveform::Dc(5.0), ac_mag: 0.0, ac_phase: 0.0, last: 5.0 };
+        let elems = vec![
+            Elem::new("V", "", Kind::V(src)),
+            Elem::new("R", "", Kind::R { a: 1, b: 2, r: 1e3, r0: 1e3, heat: None }),
+            Elem::new("C", "", Kind::C { a: 2, b: 0, c: 1e-6, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }),
+        ];
+        let mut c = Circuit::new(3, elems, vec![], vec![], o).unwrap();
+        c.init().unwrap();
+        // one advance over the whole run: the controller chooses the steps, the end is hit exactly
+        c.advance(5e-3).unwrap();
+        assert!((c.t - 5e-3).abs() < 1e-15);
+        let exact = 5.0 * (1.0 - (-5.0f64).exp());
+        assert!((c.x[1] - exact).abs() < 2e-2, "adaptive result {} vs {exact}", c.x[1]);
+        assert!(c.stats.steps < 200, "{} steps", c.stats.steps);
     }
 }

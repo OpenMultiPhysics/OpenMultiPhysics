@@ -4,14 +4,16 @@
 //! friction, load torque) that can be replaced by a speed supplied from Chrono (co-simulation).
 //!
 //! The three-phase machines enter the circuit equations as a Norton equivalent over the time
-//! step: with the rotor speed held over the step, the trapezoidal discretization of the linear
-//! state equations gives the stator current in stationary coordinates as i = Y·v + i_eq. That is
-//! mapped to the three terminals (floating star point), so the circuit solver sees a linear
-//! 3×3 admittance with a current source.
+//! step: with the rotor speed held over the step, the integration rule of the circuit engine (the
+//! companion coefficients `Coef` of backward Euler, trapezoidal, BDF2 or a TR-BDF2 stage) applied to
+//! the linear state equations gives the stator current in stationary coordinates as i = Y·v + i_eq.
+//! That is mapped to the three terminals (floating star point), so the circuit solver sees a linear
+//! 3×3 admittance with a current source. The rotor mechanics advance with a semi-implicit step.
 //!
 //! Peak-valued (amplitude invariant) space vectors are used: v_α = 2/3 (v_a − v_b/2 − v_c/2),
 //! v_β = (v_b − v_c)/√3; torque T = 3/2 · p · (ψ_d i_q − ψ_q i_d).
 
+use super::engine::Coef;
 use super::linalg::Mat;
 use super::thermal::Heat;
 use crate::model::FnSpec;
@@ -124,6 +126,8 @@ pub struct Pmsm {
     pub th_e0: f64,
     // state
     pub psi: [f64; 2],
+    /// flux at the point before `psi` (BDF2 history)
+    psi_m: [f64; 2],
     pub vdq: [f64; 2],
     pub th_e: f64,
     // step data
@@ -156,6 +160,7 @@ impl Pmsm {
             mech,
             th_e0,
             psi: [psif, 0.0],
+            psi_m: [psif, 0.0],
             vdq: [0.0; 2],
             th_e,
             y: [[0.0; 2]; 2],
@@ -180,8 +185,9 @@ impl Pmsm {
         1.5 * self.pp * (psi[0] * i[1] - psi[1] * i[0])
     }
 
-    /// Prepares the Norton equivalent for the step from `t` of length `h`.
-    pub fn prepare(&mut self, t: f64, h: f64) {
+    /// Prepares the Norton equivalent for the step from `t` of length `h` with the companion
+    /// coefficients `cf` (dψ/dt at the end of the step = a0 ψ1 + a1 ψ0 + a2 ψ(−1) + b1 f0).
+    pub fn prepare(&mut self, t: f64, h: f64, cf: Coef) {
         let w_m = self.mech.predict(t, h);
         let we = self.pp * w_m;
         self.th1 = self.th_e + h * we;
@@ -189,17 +195,18 @@ impl Pmsm {
         let (rd, rq) = (self.rs / self.ld, self.rs / self.lq);
         let m = [[-rd, we], [-we, -rq]];
         let c = [rd * self.psif, 0.0];
-        // S = (I − h/2 M)⁻¹
-        let a = Mat { n: 2, a: vec![1.0 - 0.5 * h * m[0][0], -0.5 * h * m[0][1], -0.5 * h * m[1][0], 1.0 - 0.5 * h * m[1][1]] };
+        // S = (a0 I − M)⁻¹
+        let a = Mat { n: 2, a: vec![cf.a0 - m[0][0], -m[0][1], -m[1][0], cf.a0 - m[1][1]] };
         let s = a.inverse().unwrap_or_else(|| Mat::identity(2));
+        // derivative at the start of the step (terminal voltage of the last solution)
+        let f0 = [m[0][0] * self.psi[0] + m[0][1] * self.psi[1] + self.vdq[0] + c[0], m[1][0] * self.psi[0] + m[1][1] * self.psi[1] + self.vdq[1] + c[1]];
         let rhs = [
-            (1.0 + 0.5 * h * m[0][0]) * self.psi[0] + 0.5 * h * m[0][1] * self.psi[1] + 0.5 * h * self.vdq[0] + h * c[0],
-            0.5 * h * m[1][0] * self.psi[0] + (1.0 + 0.5 * h * m[1][1]) * self.psi[1] + 0.5 * h * self.vdq[1] + h * c[1],
+            -cf.a1 * self.psi[0] - cf.a2 * self.psi_m[0] - cf.b1 * f0[0] + c[0],
+            -cf.a1 * self.psi[1] - cf.a2 * self.psi_m[1] - cf.b1 * f0[1] + c[1],
         ];
         let p0 = s.mul_vec(&rhs);
         self.psi1_0 = [p0[0], p0[1]];
-        self.s_h2 = s.scaled(0.5 * h);
-        // i_dq1 = L⁻¹(ψ1 − ψf e_d) = i0eq + Ad v_dq1
+        self.s_h2 = s;
         let i0 = self.current(self.psi1_0);
         let sh = &self.s_h2;
         let ad = [[sh.at(0, 0) / self.ld, sh.at(0, 1) / self.ld], [sh.at(1, 0) / self.lq, sh.at(1, 1) / self.lq]];
@@ -230,6 +237,7 @@ impl Pmsm {
         let i1 = self.current(psi1);
         let te1 = self.torque(psi1, i1);
         let te_mean = 0.5 * (self.te + te1);
+        self.psi_m = self.psi;
         self.psi = psi1;
         self.vdq = vdq;
         self.idq = i1;
@@ -243,6 +251,12 @@ impl Pmsm {
         let th_m = (self.th1 - self.th_e0) / self.pp;
         self.mech.advance(t1, h, te_mean, Some(th_m));
         self.mech.te = te1;
+    }
+
+    /// Terminal voltages of a consistent initialization (after a switching event): the voltage the
+    /// state derivative at the start of the next step is evaluated with.
+    pub fn set_terminal_voltage(&mut self, v: [f64; 3]) {
+        self.vdq = rot(-self.th_e, clarke(v));
     }
 
     /// Measurement for controllers: (phase currents, electrical angle, mechanical speed).
@@ -269,6 +283,8 @@ pub struct Im {
     pub mech: Mech,
     // state: ψs (2), ψR (2)
     pub x: [f64; 4],
+    /// state at the point before `x` (BDF2 history)
+    x_m: [f64; 4],
     pub vab: [f64; 2],
     pub y: [[f64; 2]; 2],
     pub ieq: [f64; 2],
@@ -285,7 +301,7 @@ pub struct Im {
 
 impl Im {
     pub fn new(nodes: [usize; 3], pp: f64, rs: f64, rr: f64, lsgm: f64, lm: f64, mech: Mech) -> Im {
-        Im { nodes, pp, rs, rr, rs0: rs, rr0: rr, heat: None, lsgm, lm, mech, x: [0.0; 4], vab: [0.0; 2], y: [[0.0; 2]; 2], ieq: [0.0; 2], x1_0: [0.0; 4], s_h2: Mat::zeros(4), iab: [0.0; 2], iabc: [0.0; 3], vabc: [0.0; 3], te: 0.0, p_el: 0.0, p_cu: 0.0, th_e: 0.0 }
+        Im { nodes, pp, rs, rr, rs0: rs, rr0: rr, heat: None, lsgm, lm, mech, x: [0.0; 4], x_m: [0.0; 4], vab: [0.0; 2], y: [[0.0; 2]; 2], ieq: [0.0; 2], x1_0: [0.0; 4], s_h2: Mat::zeros(4), iab: [0.0; 2], iabc: [0.0; 3], vabc: [0.0; 3], te: 0.0, p_el: 0.0, p_cu: 0.0, th_e: 0.0 }
     }
 
     fn current(&self, x: [f64; 4]) -> [f64; 2] {
@@ -301,7 +317,7 @@ impl Im {
         self.x[2].hypot(self.x[3])
     }
 
-    pub fn prepare(&mut self, t: f64, h: f64) {
+    pub fn prepare(&mut self, t: f64, h: f64, cf: Coef) {
         let we = self.pp * self.mech.predict(t, h);
         let (a, b) = (self.rs / self.lsgm, self.rr / self.lsgm);
         let c = self.rr / self.lm;
@@ -315,15 +331,19 @@ impl Im {
         }
         m.set(2, 3, -we);
         m.set(3, 2, we);
-        let lhs = Mat::identity(4).minus(&m.scaled(0.5 * h));
+        // S = (a0 I − M)⁻¹
+        let lhs = Mat::identity(4).scaled(cf.a0).minus(&m);
         let s = lhs.inverse().unwrap_or_else(|| Mat::identity(4));
-        let rhs_m = Mat::identity(4).plus(&m.scaled(0.5 * h));
-        let mut rhs = rhs_m.mul_vec(&self.x);
-        rhs[0] += 0.5 * h * self.vab[0];
-        rhs[1] += 0.5 * h * self.vab[1];
+        let mut f0 = m.mul_vec(&self.x);
+        f0[0] += self.vab[0];
+        f0[1] += self.vab[1];
+        let mut rhs = vec![0.0; 4];
+        for k in 0..4 {
+            rhs[k] = -cf.a1 * self.x[k] - cf.a2 * self.x_m[k] - cf.b1 * f0[k];
+        }
         let x0 = s.mul_vec(&rhs);
         self.x1_0 = [x0[0], x0[1], x0[2], x0[3]];
-        self.s_h2 = s.scaled(0.5 * h);
+        self.s_h2 = s;
         let i0 = self.current(self.x1_0);
         self.ieq = i0;
         // v enters rows 0, 1: columns 0, 1 of S
@@ -337,6 +357,11 @@ impl Im {
         self.y = y;
     }
 
+    /// Terminal voltages of a consistent initialization (after a switching event), see [`Pmsm::set_terminal_voltage`].
+    pub fn set_terminal_voltage(&mut self, v: [f64; 3]) {
+        self.vab = clarke(v);
+    }
+
     pub fn commit(&mut self, t1: f64, h: f64, v: [f64; 3]) {
         let vab = clarke(v);
         let sv = self.s_h2.mul_vec(&[vab[0], vab[1], 0.0, 0.0]);
@@ -344,6 +369,7 @@ impl Im {
         let i1 = self.current(x1);
         let te1 = self.torque(x1, i1);
         let te_mean = 0.5 * (self.te + te1);
+        self.x_m = self.x;
         self.x = x1;
         self.vab = vab;
         self.iab = i1;
@@ -374,6 +400,8 @@ pub struct Dcm {
     pub k: f64,
     pub mech: Mech,
     pub i: f64,
+    /// armature current at the point before `i` (BDF2 history)
+    pub i_m: f64,
     pub vl: f64,
     pub te: f64,
     pub v: f64,
@@ -383,12 +411,13 @@ pub struct Dcm {
 
 impl Dcm {
     pub fn new(p: usize, n: usize, ra: f64, la: f64, k: f64, mech: Mech) -> Dcm {
-        Dcm { p, n, ra, ra0: ra, heat: None, la, k, mech, i: 0.0, vl: 0.0, te: 0.0, v: 0.0, p_el: 0.0, p_cu: 0.0 }
+        Dcm { p, n, ra, ra0: ra, heat: None, la, k, mech, i: 0.0, i_m: 0.0, vl: 0.0, te: 0.0, v: 0.0, p_el: 0.0, p_cu: 0.0 }
     }
 
     pub fn commit(&mut self, t1: f64, h: f64, v: f64, i1: f64, vl: f64) {
         let te1 = self.k * i1;
         let te_mean = 0.5 * (self.te + te1);
+        self.i_m = self.i;
         self.i = i1;
         self.vl = vl;
         self.v = v;

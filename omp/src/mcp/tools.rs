@@ -117,6 +117,33 @@ impl ToolDef {
     }
 }
 
+/// Time-stepping settings of the circuit engine (a separate object: the `set_study` schema is at the macro recursion limit).
+fn circuit_step_props() -> Json {
+    json!({
+        "circuit_adaptive": bo("adaptive circuit step with local error control"),
+        "circuit_locate_events": bo("land circuit steps on switching instants (PWM edges, diode / comparator crossings)"),
+        "circuit_lte_reltol": nu("relative local error tolerance of the adaptive circuit step"),
+        "circuit_lte_abstol": nu("absolute local error tolerance of the adaptive circuit step"),
+        "circuit_min_step": nu("smallest adaptive circuit step [s], 0 = automatic"),
+        "circuit_max_step": nu("largest adaptive circuit step [s], 0 = automatic")
+    })
+}
+
+trait WithProps {
+    fn with_props(self, extra: Json) -> Json;
+}
+
+impl WithProps for Json {
+    fn with_props(mut self, extra: Json) -> Json {
+        if let (Some(p), Some(e)) = (self.get_mut("properties").and_then(|p| p.as_object_mut()), extra.as_object()) {
+            for (k, v) in e {
+                p.insert(k.clone(), v.clone());
+            }
+        }
+        self
+    }
+}
+
 fn st(d: &str) -> Json {
     json!({"type": "string", "description": d})
 }
@@ -184,10 +211,10 @@ fn build_defs() -> Vec<ToolDef> {
                 "f_min": nu("sweep start [Hz]"), "f_max": nu("sweep end [Hz]"), "n_freq": int("sweep points"), "freq_log": bo("logarithmic spacing"), "loss_factor": nu("structural loss factor η"),
                 "contact_method": st("smc | nsc"), "contact_model": st("hertz | hooke | flores | coulomb"), "multicore": st("auto | on | off"), "threads": int("OpenMP threads (0 = all)"),
                 "collision_envelope": nu("m (0 = default)"), "collision_margin": nu("m (0 = default)"), "stiff_contact": bo("SMC contact with Jacobians"),
-                "circuit_method": st("trapezoidal | backward_euler (circuit integration rule)"), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-8"), "circuit_sw_points": nu("circuit steps per switching period"),
+                "circuit_method": st("tr_bdf2 | trapezoidal | bdf2 | backward_euler (circuit integration rule)"), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-8"), "circuit_sw_points": nu("circuit steps per switching period"),
                 "circuit_max_iter": int("circuit iterations per step"), "circuit_reltol": nu("circuit relative tolerance"), "circuit_abstol": nu("circuit absolute tolerance"), "circuit_dc_init": bo("start the transient circuit from its DC operating point"), "ambient_temperature": nu("ambient temperature of the circuit self-heating models [°C]"),
                 "chem_rtol": nu("Cantera reactor relative tolerance (0 = default)"), "chem_atol": nu("Cantera reactor absolute tolerance (0 = default)"), "ignition_rise": nu("temperature rise [K] that marks an ignition"),
-                "flame_transport": st("mixture_averaged | multicomponent | unity_lewis"), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[])),
+                "flame_transport": st("mixture_averaged | multicomponent | unity_lewis"), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[]).with_props(circuit_step_props())),
         t("set_model_info", Edits, "Rename the model or change its description.",
             obj(json!({"name": st("model name"), "description": st("description")}), &[])),
         t("set_case_param", Edits, "Create or change a case parameter (a named value with one entry per case). Attributes refer to it as \"[name]\". 'values' with more entries than there are cases adds cases; a single 'value' applies to every case.",
@@ -1016,11 +1043,25 @@ fn set_study(s: &mut Study, a: &Json) -> Result<String, String> {
         next.stiff_contact = v;
     }
     if let Some(v) = s_arg(a, "circuit_method") {
-        next.circuit.trapezoidal = match norm(v).as_str() {
-            "trapezoidal" | "trap" => true,
-            "backwardeuler" | "euler" | "be" => false,
-            _ => return Err("circuit_method must be trapezoidal or backward_euler".into()),
-        };
+        next.circuit.method = crate::model::CircuitMethod::parse(v).ok_or("circuit_method must be tr_bdf2, trapezoidal, bdf2 or backward_euler")?;
+    }
+    if let Some(v) = b_arg(a, "circuit_adaptive")? {
+        next.circuit.adaptive = v;
+    }
+    if let Some(v) = b_arg(a, "circuit_locate_events")? {
+        next.circuit.locate_events = v;
+    }
+    if let Some(v) = pos_arg(a, "circuit_lte_reltol")? {
+        next.circuit.lte_reltol = v;
+    }
+    if let Some(v) = pos_arg(a, "circuit_lte_abstol")? {
+        next.circuit.lte_abstol = v;
+    }
+    if let Some(v) = f_arg(a, "circuit_min_step")? {
+        next.circuit.min_step = v.max(0.0);
+    }
+    if let Some(v) = f_arg(a, "circuit_max_step")? {
+        next.circuit.max_step = v.max(0.0);
     }
     if let Some(v) = f_arg(a, "circuit_step")? {
         if v != 0.0 && !(v.is_finite() && v >= crate::model::MIN_TIME_STEP) {

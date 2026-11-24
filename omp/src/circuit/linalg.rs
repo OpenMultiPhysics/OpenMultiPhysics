@@ -91,6 +91,11 @@ pub struct Lu {
 
 impl Lu {
     pub fn factor(m: &Mat) -> Option<Lu> {
+        Self::factor_tol(m, 1e-18)
+    }
+
+    /// LU factorization with partial pivoting; `tol`: relative size of the smallest accepted pivot.
+    pub fn factor_tol(m: &Mat, tol: f64) -> Option<Lu> {
         let n = m.n;
         let mut lu = m.a.clone();
         let mut piv: Vec<usize> = (0..n).collect();
@@ -106,7 +111,7 @@ impl Lu {
                     p = i;
                 }
             }
-            if best <= 1e-18 * scale {
+            if best <= tol * scale {
                 return None;
             }
             if p != k {

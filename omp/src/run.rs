@@ -32,9 +32,47 @@ pub struct Snapshot {
     /// particle positions per particle cloud
     #[serde(default)]
     pub particles: Vec<Vec<[f32; 3]>>,
-    /// deformable terrain windows: (x0, y0, heights)
-    #[serde(default)]
-    pub terrain: Vec<(f32, f32, Vec<f32>)>,
+    /// deformable terrain, per terrain: the tiles sampled at this instant whose heights changed since
+    /// they were last stored (every tile in reach of the vehicle in the first frame). The ground at
+    /// frame k is the latest version of every tile over the frames 0..=k, see [`soil_at`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soil: Vec<Vec<TerrainTile>>,
+}
+
+/// Number of grid cells along a side of a deformable terrain tile.
+pub const TERRAIN_TILE: usize = 32;
+
+/// Heights of a deformable terrain tile: `(TERRAIN_TILE + 1)²` grid points (row-major, x fastest)
+/// with the grid step of the terrain, starting at (i, j) · TERRAIN_TILE · step. Neighbouring tiles
+/// share their edge points; tiles unchanged between frames share their heights.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TerrainTile {
+    pub i: i32,
+    pub j: i32,
+    pub h: Arc<Vec<f32>>,
+}
+
+/// Deformable terrain at frame `k`: per terrain, the latest version of every tile stored in the frames
+/// 0..=k (sorted by row, then column).
+pub fn soil_at(frames: &[Snapshot], k: usize) -> Vec<Vec<TerrainTile>> {
+    let mut maps: Vec<HashMap<(i32, i32), Arc<Vec<f32>>>> = vec![];
+    for f in frames.iter().take(k + 1) {
+        if maps.len() < f.soil.len() {
+            maps.resize_with(f.soil.len(), HashMap::new);
+        }
+        for (m, tiles) in maps.iter_mut().zip(&f.soil) {
+            for t in tiles {
+                m.insert((t.i, t.j), t.h.clone());
+            }
+        }
+    }
+    maps.into_iter()
+        .map(|m| {
+            let mut v: Vec<TerrainTile> = m.into_iter().map(|((i, j), h)| TerrainTile { i, j, h }).collect();
+            v.sort_by_key(|t| (t.j, t.i));
+            v
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -246,6 +284,9 @@ pub struct CaseResult {
     /// heat transfer network and coolant loops on the model map (Thermal view)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub therm: Option<crate::thermviz::ThermViz>,
+    /// vehicles with their subsystems and wheels (Vehicle view)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vehicles: Vec<crate::vehicle::VehicleViz>,
 }
 
 /// Channel samples where JSON `null` (a NaN when saved) reads back as NaN.
@@ -301,20 +342,36 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
         .collect();
     // particle clouds (id >= 0) and peridynamic matter (id = -(peri + 1))
     let particles = b.clouds.clone().iter().map(|(c, n)| if *c >= 0 { b.sim.particles_get(*c, *n) } else { b.sim.peri_nodes(-c - 1) }).collect();
-    // deformable terrain: a window centered on the vehicle (snapped to the grid step)
-    let terrain = b
-        .terrains
-        .clone()
-        .iter()
-        .map(|d| {
-            let c = b.sim.body_get(d.body);
-            let x0 = ((c[0] - d.dx * (d.nx as f64 - 1.0) / 2.0) / d.dx).round() * d.dx;
-            let y0 = ((c[1] - d.dx * (d.ny as f64 - 1.0) / 2.0) / d.dx).round() * d.dx;
-            (x0 as f32, y0 as f32, b.sim.terrain_heights(d.vehicle, x0, y0, d.dx, d.dx, d.nx, d.ny))
-        })
-        .collect();
+    // deformable terrain: the tiles within reach of the vehicle, stored when their heights changed
+    if b.soil.len() < b.terrains.len() {
+        b.soil.resize_with(b.terrains.len(), HashMap::new);
+    }
+    let mut soil = vec![];
+    for (k, d) in b.terrains.clone().iter().enumerate() {
+        let c = b.sim.body_get(d.body);
+        let ts = d.dx * TERRAIN_TILE as f64;
+        let span = |c: f64, lo: f64, hi: f64| ((c - d.reach).max(lo) / ts).floor() as i32..=((c + d.reach).min(hi) / ts).ceil() as i32 - 1;
+        let n = TERRAIN_TILE + 1;
+        let mut changed = vec![];
+        for j in span(c[1], d.lo[1], d.hi[1]) {
+            for i in span(c[0], d.lo[0], d.hi[0]) {
+                let h = b.sim.terrain_heights(d.vehicle, i as f64 * ts, j as f64 * ts, d.dx, d.dx, n, n);
+                if h.len() < n * n {
+                    continue;
+                }
+                let same = b.soil[k].get(&(i, j)).is_some_and(|old| old.iter().zip(&h).all(|(a, b)| (a - b).abs() < 1e-4));
+                if same {
+                    continue;
+                }
+                let h = Arc::new(h);
+                b.soil[k].insert((i, j), h.clone());
+                changed.push(TerrainTile { i, j, h });
+            }
+        }
+        soil.push(changed);
+    }
     let contacts = b.sim.contacts(MAX_CONTACT_VECTORS);
-    Snapshot { t, bodies, nodes, mp, field, stress, arrows, contacts, particles, terrain }
+    Snapshot { t, bodies, nodes, mp, field, stress, arrows, contacts, particles, soil }
 }
 
 fn record(b: &mut Built, data: &mut [Vec<f64>]) {
@@ -516,6 +573,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         circ: None,
         mech: None,
         therm: None,
+        vehicles: vec![],
     };
     lg.say(format!("{}: {} study of '{}' started", res.case_name, st.kind.name(), project.name));
     lg.say(format!("checking the model ({} components, {} connections) …", project.components.len(), project.connections.len()));
@@ -579,6 +637,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
     ));
     res.channels = b.channels.iter().map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() }).collect();
     res.visuals = b.visuals.clone();
+    res.vehicles = b.vehicle_viz.clone();
     res.arrows = b.arrows.clone();
     res.flow = b.gas.as_ref().map(|g| g.layout.clone());
     res.size = b.size;
@@ -663,6 +722,8 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
     let mut harmonic_freqs: Vec<f64> = vec![];
     let has_analysis = !b.analyses.is_empty();
     let chrono_frac = if has_analysis { 0.6 } else { 1.0 };
+    // `Sim::energy()` of the frames of a static / modal / frequency study (the schematic views of mechanics)
+    let mut base_energy: Vec<[f64; 4]> = vec![];
     let r: Result<(), String> = (|| {
         lg.say("initializing the system (assembling matrices, collision setup) …".into());
         let t_init = Instant::now();
@@ -787,6 +848,15 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 res.time.push(0.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
+                // schematic states (Circuit / Motor / Flow views): frame 0 initial, frame 1 equilibrium
+                let mut crec = b.circuit.as_ref().map(|rt| crate::circuit::viz::Recorder::new(project, rt, case));
+                if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
+                    rec.sample_at(rt, Some(0.0));
+                }
+                if let Some(g) = &b.gas {
+                    res.flow_frames.push(g.net.flow_frame());
+                }
+                base_energy.push(b.sim.energy());
                 lg.say(format!("solving the {} static equilibrium …", if st.static_nonlinear { "nonlinear" } else { "linear" }));
                 let t_s = Instant::now();
                 b.do_static(st.static_nonlinear)?;
@@ -795,6 +865,14 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 res.time.push(1.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 1.0));
+                if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
+                    rec.sample_at(rt, Some(1.0));
+                }
+                res.circ = crec.map(|r| r.finish());
+                if let Some(g) = &b.gas {
+                    res.flow_frames.push(g.net.flow_frame());
+                }
+                base_energy.push(b.sim.energy());
                 lg.say("static equilibrium reached (frame 0: initial, frame 1: equilibrium)".into());
             }
             StudyKind::Modal => {
@@ -807,6 +885,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 res.time.push(0.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
+                base_energy.push(b.sim.energy());
                 progress(0.1);
                 lg.say(format!("Chrono::Modal: solving the {} eigenproblem for {} mode(s) …", if st.damped_modal { "damped" } else { "undamped" }, st.n_modes.max(1)));
                 let t_m = Instant::now();
@@ -856,6 +935,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 res.time.push(0.0);
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
+                base_energy.push(b.sim.energy());
                 progress(chrono_frac * 0.05);
                 if res.n_coords.1 == 0 {
                     // acoustic models alone: the analyses run over the study's sweep
@@ -1003,9 +1083,19 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
         res.error = Some(e);
     }
+    // mechanics and heat network schematics of the other study kinds (a transient run builds them itself)
+    if res.error.is_none() && st.kind != StudyKind::Transient && !res.time.is_empty() && res.mech.is_none() {
+        if base_energy.len() < res.time.len() {
+            let e = base_energy.last().copied().unwrap_or([0.0; 4]);
+            base_energy.resize(res.time.len(), e);
+        }
+        res.mech = crate::mechviz::build(project, &res, &base_energy);
+        res.therm = crate::thermviz::build(project, &res);
+    }
     // vehicle performance metrics
     if res.error.is_none() {
         let n0 = res.metrics.len();
+        crate::vehicle::derived(&mut res);
         crate::vehicle::metrics(project, case, &mut res);
         if let Some(rt) = &b.circuit {
             rt.metrics(&mut res.metrics);

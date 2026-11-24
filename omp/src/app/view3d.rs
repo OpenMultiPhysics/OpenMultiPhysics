@@ -410,10 +410,10 @@ impl View3D {
             (true, Some(c)) => parts.iter().find(|p| p.0 == c).map(|p| p.1.clone()).unwrap_or_else(|| "whole model".into()),
         };
         egui::ComboBox::from_id_salt(salt).selected_text(format!("camera: {cur}")).width(170.0).show_ui(ui, |ui| {
-            if ui.selectable_label(!self.follow, "fixed").on_hover_text("the camera stays where it is").clicked() {
+            if ui.selectable_label(!self.follow, "fixed").on_hover_text("The camera stays where it is").clicked() {
                 self.follow = false;
             }
-            if ui.selectable_label(self.follow && self.track.is_none(), "follow whole model").on_hover_text("keep the camera centered on the model").clicked() {
+            if ui.selectable_label(self.follow && self.track.is_none(), "follow whole model").on_hover_text("Keep the camera centered on the model").clicked() {
                 (self.follow, self.track) = (true, None);
             }
             ui.separator();
@@ -595,57 +595,99 @@ impl View3D {
                         }
                 }
                 Visual::Floor { .. } | Visual::Terrain { .. } if !self.show_ground => {}
-                Visual::Terrain { comp, dynamic, x0, y0, dx, dy, nx, ny, heights, base, deformable } => {
+                Visual::Terrain { comp, dynamic: Some(k), x0, y0, dx, nx, ny, base, .. } => {
+                    // deformable soil: the stored tiles, cells inside the patch; runs of undisturbed cells
+                    // of a row are drawn as one quad
                     sc.comp = *comp;
-                    let (x0, y0, hs): (f64, f64, &[f32]) = match dynamic {
-                        Some(k) => match snap.terrain.get(*k) {
-                            Some((a, b, h)) => (*a as f64, *b as f64, h.as_slice()),
-                            None => continue,
-                        },
-                        None => (*x0, *y0, heights.as_slice()),
+                    let Some(tiles) = snap.soil.get(*k) else { continue };
+                    let n = omp::run::TERRAIN_TILE;
+                    let ts = dx * n as f64;
+                    let (xe, ye) = (x0 + dx * (*nx as f64 - 1.0), y0 + dx * (*ny as f64 - 1.0));
+                    let col = |h: f64| -> Color32 {
+                        // sand, darker where the soil sank
+                        let s = ((*base - h) / 0.12).clamp(0.0, 1.0) as f32;
+                        Color32::from_rgb((196.0 - 90.0 * s) as u8, (172.0 - 90.0 * s) as u8, (124.0 - 70.0 * s) as u8)
                     };
+                    let flat_col = col(*base);
+                    for t in tiles {
+                        if t.h.len() < (n + 1) * (n + 1) {
+                            continue;
+                        }
+                        let (ox, oy) = (t.i as f64 * ts, t.j as f64 * ts);
+                        let z = |i: usize, j: usize| t.h[j * (n + 1) + i] as f64;
+                        let p = |i: usize, j: usize| [ox + i as f64 * dx, oy + j as f64 * dx, z(i, j)];
+                        let inside = |i: usize, j: usize| {
+                            let (cx, cy) = (ox + (i as f64 + 0.5) * dx, oy + (j as f64 + 0.5) * dx);
+                            cx > *x0 && cx < xe && cy > *y0 && cy < ye
+                        };
+                        let flat = |i: usize, j: usize| [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].iter().all(|&(a, b)| (z(a, b) - base).abs() < 5e-4);
+                        for j in 0..n {
+                            let mut i = 0;
+                            while i < n {
+                                if !inside(i, j) {
+                                    i += 1;
+                                    continue;
+                                }
+                                if flat(i, j) {
+                                    let s0 = i;
+                                    while i < n && inside(i, j) && flat(i, j) {
+                                        i += 1;
+                                    }
+                                    let (xa, xb, ya, yb) = (ox + s0 as f64 * dx, ox + i as f64 * dx, oy + j as f64 * dx, oy + (j + 1) as f64 * dx);
+                                    sc.quad([xa, ya, *base], [xb, ya, *base], [xb, yb, *base], [xa, yb, *base], flat_col);
+                                    continue;
+                                }
+                                let (a, b, c, d) = (p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1));
+                                let cc = col((a[2] + b[2] + c[2] + d[2]) * 0.25);
+                                sc.tri(a, b, c, cc, true);
+                                sc.tri(a, c, d, cc, true);
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                Visual::Terrain { comp, x0, y0, dx, dy, nx, ny, heights, .. } => {
+                    sc.comp = *comp;
+                    let hs = heights.as_slice();
                     if hs.len() < nx * ny || *nx < 2 || *ny < 2 {
                         continue;
                     }
-                    // deformable windows of this frame: the static patch leaves them out (the soil
-                    // there may sink below the patch)
-                    let holes: Vec<(f64, f64, f64, f64)> = if dynamic.is_none() {
-                        visuals
-                            .iter()
-                            .filter_map(|v| match v {
-                                Visual::Terrain { dynamic: Some(k), dx, nx, ny, .. } => snap.terrain.get(*k).map(|(a, b, _)| (*a as f64, *b as f64, *a as f64 + dx * (*nx as f64 - 1.0), *b as f64 + dx * (*ny as f64 - 1.0))),
-                                _ => None,
-                            })
-                            .collect()
-                    } else {
-                        vec![]
-                    };
-                    let drop = if holes.is_empty() { 0.0 } else { 0.002 };
-                    // flat patches with holes are split into ~0.5 m cells so the holes can be cut out
-                    let split = if !holes.is_empty() && *nx == 2 && *ny == 2 { (((dx / 0.5).ceil() as usize).clamp(1, 400), ((dy / 0.5).ceil() as usize).clamp(1, 400)) } else { (1, 1) };
-                    let (nx, ny, dx, dy) = if split != (1, 1) { (split.0 + 1, split.1 + 1, dx / split.0 as f64, dy / split.1 as f64) } else { (*nx, *ny, *dx, *dy) };
-                    let flat = split != (1, 1);
-                    let h0 = hs[0] as f64;
-                    let pt = |i: usize, j: usize| [x0 + i as f64 * dx, y0 + j as f64 * dy, if flat { h0 } else { hs[j * nx + i] as f64 } - drop];
-                    let in_hole = |x: f64, y: f64| holes.iter().any(|h| x > h.0 && x < h.2 && y > h.1 && y < h.3);
                     let rigid = if dark { Color32::from_rgb(70, 76, 70) } else { Color32::from_rgb(178, 184, 172) };
-                    let col = |h: f32| -> Color32 {
-                        if !*deformable {
-                            return rigid;
+                    // tiles of deformable soil of this frame: a flat patch leaves them out (the soil there
+                    // may sink below the patch); the rows of tiles are covered with runs of quads between them
+                    let soil: Option<(f64, std::collections::HashSet<(i32, i32)>)> = visuals.iter().find_map(|v| match v {
+                        Visual::Terrain { dynamic: Some(k), dx, .. } => snap.soil.get(*k).map(|t| (dx * omp::run::TERRAIN_TILE as f64, t.iter().map(|t| (t.i, t.j)).collect())),
+                        _ => None,
+                    });
+                    if let Some((ts, holes)) = soil.filter(|s| !s.1.is_empty() && *nx == 2 && *ny == 2) {
+                        let h = hs[0] as f64 - 0.002;
+                        let (xa, xb, ya, yb) = (*x0, x0 + dx, *y0, y0 + dy);
+                        let (ia, ib) = ((xa / ts).floor() as i32, (xb / ts).ceil() as i32 - 1);
+                        for j in (ya / ts).floor() as i32..=(yb / ts).ceil() as i32 - 1 {
+                            let (y_lo, y_hi) = ((j as f64 * ts).max(ya), ((j + 1) as f64 * ts).min(yb));
+                            let mut i = ia;
+                            while i <= ib {
+                                if holes.contains(&(i, j)) {
+                                    i += 1;
+                                    continue;
+                                }
+                                let s0 = i;
+                                while i <= ib && !holes.contains(&(i, j)) {
+                                    i += 1;
+                                }
+                                let (x_lo, x_hi) = ((s0 as f64 * ts).max(xa), (i as f64 * ts).min(xb));
+                                sc.quad([x_lo, y_lo, h], [x_hi, y_lo, h], [x_hi, y_hi, h], [x_lo, y_hi, h], rigid);
+                            }
                         }
-                        // sand, darker where the soil sank
-                        let s = ((*base as f32 - h) / 0.12).clamp(0.0, 1.0);
-                        Color32::from_rgb((196.0 - 90.0 * s) as u8, (172.0 - 90.0 * s) as u8, (124.0 - 70.0 * s) as u8)
-                    };
+                        continue;
+                    }
+                    let (nx, ny) = (*nx, *ny);
+                    let pt = |i: usize, j: usize| [x0 + i as f64 * dx, y0 + j as f64 * dy, hs[j * nx + i] as f64];
                     for j in 0..ny - 1 {
                         for i in 0..nx - 1 {
                             let (a, b, c, d) = (pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1));
-                            if in_hole(a[0], a[1]) && in_hole(c[0], c[1]) {
-                                continue;
-                            }
-                            let cc = col(((a[2] + b[2] + c[2] + d[2]) * 0.25) as f32);
-                            sc.tri(a, b, c, cc, true);
-                            sc.tri(a, c, d, cc, true);
+                            sc.tri(a, b, c, rigid, true);
+                            sc.tri(a, c, d, rigid, true);
                         }
                     }
                 }
@@ -784,7 +826,7 @@ impl View3D {
                             let e = norm(d);
                             let h = if e[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
                             let p1 = norm(cross(e, h));
-                            let amp = (l * 0.08).min(0.05).max(0.01);
+                            let amp = (l * 0.08).clamp(0.01, 0.05);
                             let nz = 14;
                             let mut pts = vec![pa];
                             for i in 1..nz {

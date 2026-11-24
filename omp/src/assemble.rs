@@ -67,6 +67,25 @@ pub enum Probe {
     Thermal(usize),
     /// output of the gas dynamics network (index into its output vector)
     Gas(usize),
+    /// a constant (parameter of a boundary condition)
+    Value(f64),
+    /// another probe times a factor
+    Scaled(Arc<Probe>, f64),
+    /// sum of probes
+    Sum(Arc<Vec<Probe>>),
+    /// Euclidean norm of probes
+    Norm(Arc<Vec<Probe>>),
+    /// product of two probes
+    Prod(Arc<Probe>, Arc<Probe>),
+    /// time derivative of a ChFunction times a scale
+    FuncDer(i32, f64),
+    /// sum of entry `k` of `Sim::item_get` over several items (supports on node sets)
+    ItemSum(Arc<Vec<i32>>, usize),
+    /// value `k` of a boundary monitor (`Sim::monitor_add`)
+    Monitor(i32, usize),
+    /// heat exchange of a thermal surface with a fluid (h·A, `rad` = false) or an environment (ε·σ·A, `rad` = true) at the
+    /// temperature f(t): what 0 = heat flow into the part [W], 1 = the fluid / environment temperature [K]
+    SurfHeat { set: Arc<SetRef>, fid: i32, coef: f64, rad: bool, what: usize },
 }
 
 /// Nodes with reference positions, in the global FEA node numbering or (mp = Some) the
@@ -140,8 +159,8 @@ pub enum Visual {
     Joint { at: Anchor, axis: [f64; 3], comp: u32, name: String },
     /// boundary condition / probe marker
     Marker { at: Anchor, comp: u32, name: String, kind: char },
-    /// ground of a vehicle terrain: a height grid (static), or a window following the vehicle
-    /// whose heights are in `Snapshot::terrain[dynamic]` (deformable SCM soil)
+    /// ground of a vehicle terrain: a height grid (static), or deformable SCM soil whose heights are
+    /// tiles in `Snapshot::soil[dynamic]` (the grid then gives the extent of the soil patch)
     Terrain { comp: u32, dynamic: Option<usize>, x0: f64, y0: f64, dx: f64, dy: f64, nx: usize, ny: usize, heights: Arc<Vec<f32>>, base: f64, deformable: bool },
     /// particles of a cloud (positions in `Snapshot::particles[cloud]`)
     Particles { comp: u32, cloud: usize, radius: f64, color: [u8; 3], name: String },
@@ -194,8 +213,12 @@ pub struct Built {
     pub arrows: Vec<ArrowMeta>,
     /// particle clouds: (cloud id, particle count)
     pub clouds: Vec<(i32, usize)>,
-    /// deformable terrain windows sampled every frame
+    /// deformable terrains sampled every frame
     pub terrains: Vec<DynTerrain>,
+    /// last stored heights of every deformable terrain tile, per terrain: (i, j) -> heights
+    pub soil: Vec<HashMap<(i32, i32), Arc<Vec<f32>>>>,
+    /// vehicles of the model for the Vehicle view of the results
+    pub vehicle_viz: Vec<crate::vehicle::VehicleViz>,
     /// electrical circuit of the `el_*` components, co-simulated with the Chrono system
     pub circuit: Option<crate::circuit::link::Runtime>,
     /// lumped thermal network (`th_*` components, heat ports), coupled to circuits and FE parts
@@ -204,14 +227,18 @@ pub struct Built {
     pub gas: Option<crate::gas::link::GasRt>,
 }
 
-/// A deformable terrain sampled on a window that follows a vehicle body.
+/// A deformable terrain, sampled in tiles (see `run::TerrainTile`) within `reach` of a vehicle body.
 #[derive(Clone, Debug)]
 pub struct DynTerrain {
     pub vehicle: i32,
     pub body: i32,
+    /// grid step [m]
     pub dx: f64,
-    pub nx: usize,
-    pub ny: usize,
+    /// radius around the body whose tiles are sampled every frame [m]
+    pub reach: f64,
+    /// extent of the terrain patch: lower and upper corner (x, y) [m]
+    pub lo: [f64; 2],
+    pub hi: [f64; 2],
 }
 
 /// Distributed owner: nodes of an edge, face or connection area.
@@ -408,6 +435,7 @@ pub struct Ctx {
     /// particle clouds: (cloud id, particle count)
     clouds: Vec<(i32, usize)>,
     pub(crate) terrains: Vec<DynTerrain>,
+    pub(crate) vehicle_viz: Vec<crate::vehicle::VehicleViz>,
     pub(crate) log: Vec<String>,
     fn_cache: HashMap<String, i32>,
     ground_shaft: Option<i32>,
@@ -619,6 +647,47 @@ impl Ctx {
         self.ch(name, "potential energy (gravity)", "J", Probe::BodyExt(id, 11));
     }
 
+    /// Reaction of a support on FE nodes: the constraint items (partial supports; rotational ones add the moments) plus the
+    /// internal element forces on the fixed nodes (`fixed`, global node ids, or local ids of the multiphysics part `mp`;
+    /// forces only, in the absolute frame).
+    fn support_channels(&mut self, name: &str, items: &[i32], fixed: &[i32], mp: Option<i32>, moments: bool) -> Result<(), String> {
+        let mon = if fixed.is_empty() {
+            None
+        } else {
+            Some(match mp {
+                Some(m) => self.sim.monitor_add(1, m, fixed)?,
+                None => self.sim.monitor_add(2, 0, fixed)?,
+            })
+        };
+        let items = Arc::new(items.to_vec());
+        let comp = |k: usize| -> Probe {
+            let mut v = vec![];
+            if !items.is_empty() {
+                v.push(Probe::ItemSum(items.clone(), k));
+            }
+            if let (Some(m), true) = (mon, k < 3) {
+                v.push(Probe::Monitor(m, k));
+            }
+            Probe::Sum(Arc::new(v))
+        };
+        let mut fs = vec![];
+        for (k, l) in ["Fx", "Fy", "Fz"].iter().enumerate() {
+            self.ch(name, &format!("reaction {l}"), "N", comp(k));
+            fs.push(comp(k));
+        }
+        self.ch(name, "reaction |F|", "N", Probe::Norm(Arc::new(fs)));
+        if moments && !items.is_empty() {
+            let mut ts = vec![];
+            for (k, l) in ["Tx", "Ty", "Tz"].iter().enumerate() {
+                let p = Probe::ItemSum(items.clone(), 3 + k);
+                self.ch(name, &format!("reaction {l}"), "N·m", p.clone());
+                ts.push(p);
+            }
+            self.ch(name, "reaction |T|", "N·m", Probe::Norm(Arc::new(ts)));
+        }
+        Ok(())
+    }
+
     fn reaction_channels(&mut self, name: &str, id: i32, relative: bool) {
         for (k, l) in ["Fx", "Fy", "Fz", "Tx", "Ty", "Tz"].iter().enumerate() {
             self.ch(name, &format!("reaction {l}"), if k < 3 { "N" } else { "N·m" }, Probe::Item(id, k));
@@ -772,6 +841,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         arrows: vec![],
         clouds: vec![],
         terrains: vec![],
+        vehicle_viz: vec![],
         log: vec![],
         fn_cache: HashMap::new(),
         ground_shaft: None,
@@ -812,7 +882,13 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 cx.ch(name, "speed (rpm)", "rpm", Probe::Shaft(id, 3));
                 cx.ch(name, "acceleration", "rad/s²", Probe::Shaft(id, 2));
             }
-            "shaft_ground" => out.push(("shaft".into(), Target::ShaftGround)),
+            "shaft_ground" => {
+                out.push(("shaft".into(), Target::ShaftGround));
+                // torque the ground shaft exerts on the drive train (reaction of the couplings wired to it)
+                let g = cx.ground_shaft()?;
+                let mon = cx.sim.monitor_add(3, g, &[])?;
+                cx.ch(name, "reaction torque", "N·m", Probe::Monitor(mon, 0));
+            }
             "ground" => out.push(("frame".into(), Target::Ground)),
             "floor" => {
                 let h = p.num("height")?;
@@ -831,6 +907,11 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 cx.note_body(id);
                 out.push(("frame".into(), Target::Body(id)));
                 cx.visuals.push(Visual::Floor { height: h, size: s });
+                // contact force the bodies resting on the floor exert on it
+                for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                    cx.ch(name, &format!("contact force {l}"), "N", Probe::BodyExt(id, 3 + k));
+                }
+                cx.ch(name, "contact force |F|", "N", Probe::BodyExt(id, 20));
             }
             "peri_solid" => {
                 let mat = PERI_MATERIALS.iter().position(|m| *m == p.choice("material")).unwrap_or(0) as i32;
@@ -917,6 +998,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 let q = euler_quat(p.vec3("rot")?);
                 let (lx, ly, lz) = (p.num("lx")?, p.num("ly")?, p.num("lz")?);
                 cx.sim.conveyor_add(pos, q, lx, ly, lz, p.num("speed")?, p.num("friction")?)?;
+                cx.ch(name, "belt speed", "m/s", Probe::Value(p.num("speed")?));
                 // the belt itself is fixed: wiring to it is like wiring to ground
                 out.push(("frame".into(), Target::Ground));
                 let id = cx.sim.body_add(&BodySpec { shape: 0, dims: [lx, ly, lz], pos, quat: q, fixed: true, ..Default::default() })?;
@@ -1362,6 +1444,8 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         arrows: cx.arrows,
         clouds: cx.clouds,
         terrains: cx.terrains,
+        soil: vec![],
+        vehicle_viz: cx.vehicle_viz,
         circuit,
         thermal,
         gas,
@@ -2004,6 +2088,15 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             let b = body(cx, "body")?;
             let (v, w) = (p.vec3("v")?, p.vec3("w")?);
             cx.sim.feeder_add(b, p.vec3("pos")?, [v[0], v[1], v[2], w[0], w[1], w[2]])?;
+            for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                cx.ch(name, &format!("vibration velocity {l}"), "m/s", Probe::Value(v[k]));
+            }
+            cx.ch(name, "vibration speed |v|", "m/s", Probe::Value(norm(v)));
+            cx.ch(name, "vibration angular speed |ω|", "rad/s", Probe::Value(norm(w)));
+            for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                cx.ch(name, &format!("contact force {l}"), "N", Probe::BodyExt(b, 3 + k));
+            }
+            cx.ch(name, "contact force |F|", "N", Probe::BodyExt(b, 20));
             if let Some(an) = cx.anchor(FrameRef::Body(b), p.vec3("pos")?) {
                 cx.visuals.push(Visual::Marker { at: an, comp: comp.id, name: name.into(), kind: '≋' });
             }
@@ -2012,12 +2105,26 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
         "added_inertia" => {
             let b = body(cx, "body")?;
             cx.sim.body_inertia_add(b, p.vec3("offset")?, p.num("mass")?, p.vec3("ixx")?, p.vec3("ixy")?)?;
+            // the added mass and the inertia force it adds (−m·a of the body)
+            let m = p.num("mass")?;
+            cx.ch(name, "added mass", "kg", Probe::Value(m));
+            for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                cx.ch(name, &format!("inertia force {l}"), "N", Probe::Scaled(Arc::new(Probe::Body(b, 13 + k)), -m));
+            }
             return Ok(());
         }
         "hydro_added_mass" => {
             let b = body(cx, "body")?;
             let (m, j) = (p.vec3("m")?, p.vec3("j")?);
             cx.sim.added_mass_add(b, [m[0], m[1], m[2], j[0], j[1], j[2]], p.choice("frame") == "Body")?;
+            for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                cx.ch(name, &format!("added mass {l}"), "kg", Probe::Value(m[k]));
+            }
+            if p.choice("frame") != "Body" {
+                for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                    cx.ch(name, &format!("added-mass force {l}"), "N", Probe::Scaled(Arc::new(Probe::Body(b, 13 + k)), -m[k]));
+                }
+            }
             return Ok(());
         }
         _ => {}
@@ -2240,6 +2347,8 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                     let f = cx.func(&p.func("torque"))?;
                     let id = cx.sim.shaft_couple_add(11, sh("shaft"), gs, -1, &[], f, -1)?;
                     cx.ch(name, "applied torque", "N·m", Probe::Item(id, 0));
+                    cx.ch(name, "shaft speed", "rad/s", Probe::Shaft(sh("shaft"), 1));
+                    cx.ch(name, "power", "W", Probe::Prod(Arc::new(Probe::Item(id, 0)), Arc::new(Probe::Shaft(sh("shaft"), 1))));
                 }
                 "gear" => {
                     let id = cx.sim.shaft_couple_add(1, sh("in"), sh("out"), -1, &[p.num("ratio")?], -1, -1)?;
@@ -2435,14 +2544,18 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                     cx.reaction_channels(name, id, false);
                 }
                 Ref::NodeXyz(n) => {
+                    let (mut items, mut fixed) = (vec![], vec![]);
                     if all {
                         cx.sim.node_fix(*n, true);
+                        fixed.push(*n);
                     } else if mask[..3].iter().all(|m| *m > 0.5) {
                         // translations only: a pin (ANCF slopes stay free)
                         cx.sim.node_fix_pos(*n);
+                        fixed.push(*n);
                     } else {
-                        cx.sim.node_support_add(*n, [mask[0], mask[1], mask[2]])?;
+                        items.push(cx.sim.node_support_add(*n, [mask[0], mask[1], mask[2]])?);
                     }
+                    cx.support_channels(name, &items, &fixed, None, false)?;
                 }
                 Ref::Set(s) => {
                     if s.scalar {
@@ -2453,18 +2566,23 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                             cx.log.push(format!("{name}: multiphysics parts support only fully fixed nodes; all translations fixed"));
                         }
                         cx.sim.mp_nodes_bc(m, &s.nodes, 0, 0.0, -1)?;
+                        cx.support_channels(name, &[], &s.nodes, Some(m), false)?;
                     } else {
+                        let (mut items, mut fixed) = (vec![], vec![]);
                         for n in &s.nodes {
                             if all {
                                 cx.sim.node_fix(*n, true);
+                                fixed.push(*n);
                             } else if !s.rot && mask[..3].iter().all(|m| *m > 0.5) {
                                 cx.sim.node_fix_pos(*n);
+                                fixed.push(*n);
                             } else if s.rot {
-                                cx.sim.support_add(FrameRef::Node(*n), mask)?;
+                                items.push(cx.sim.support_add(FrameRef::Node(*n), mask)?);
                             } else {
-                                cx.sim.node_support_add(*n, [mask[0], mask[1], mask[2]])?;
+                                items.push(cx.sim.node_support_add(*n, [mask[0], mask[1], mask[2]])?);
                             }
                         }
+                        cx.support_channels(name, &items, &fixed, None, s.rot)?;
                     }
                 }
                 _ => return Err(format!("cannot support {}", describe(r))),
@@ -2497,6 +2615,16 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                 },
             };
             let id = cx.sim.motion_add(b, fx, fy, fz, p.vec3("axis")?, fa)?;
+            // imposed displacement / rotation and their rates, then the reaction of the imposed motion
+            for (k, (l, key)) in [("x", "x"), ("y", "y"), ("z", "z")].iter().enumerate() {
+                let f = cx.func(&p.func(key))?;
+                cx.ch(name, &format!("imposed displacement {l}"), "m", Probe::Func(f, 1.0));
+                cx.ch(name, &format!("imposed velocity {l}"), "m/s", Probe::FuncDer(f, 1.0));
+                let _ = k;
+            }
+            let fa_ch = cx.func(&p.func("angle"))?;
+            cx.ch(name, "imposed rotation angle", "rad", Probe::Func(fa_ch, 1.0));
+            cx.ch(name, "imposed angular velocity", "rad/s", Probe::FuncDer(fa_ch, 1.0));
             cx.reaction_channels(name, id, false);
         }
         "force" => {
@@ -2515,6 +2643,12 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                 let mag = norm(*d);
                 let lbl = if comps.len() > 1 { format!("applied {} {}", if torque { "moment" } else { "force" }, ["x", "y", "z"][k]) } else { format!("applied {}", if torque { "moment" } else { "force" }) };
                 cx.ch(name, &lbl, unit, Probe::Func(fid, mag));
+                if comps.len() == 1 && d.iter().filter(|c| c.abs() > 1e-12).count() > 1 {
+                    // direction × f(t): the components of the vector as well
+                    for (j, ax) in ["x", "y", "z"].iter().enumerate() {
+                        cx.ch(name, &format!("{lbl} {ax}{}", if p.boolean("local") { " (body frame)" } else { "" }), unit, Probe::Func(fid, d[j]));
+                    }
+                }
                 match r {
                     Ref::Frame(FrameRef::Body(b)) => {
                         cx.sim.body_load(*b, torque, p.vec3("point")?, *d, p.boolean("local"), fid)?;
@@ -2570,6 +2704,10 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                     }
                 }
             }
+            cx.ch(name, "applied pressure", "Pa", Probe::Func(fid, pr));
+            for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                cx.ch(name, &format!("resultant force {l}"), "N", Probe::Func(fid, total[k]));
+            }
             cx.ch(name, "resultant force |F|", "N", Probe::Func(fid, norm(total)));
         }
         "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "voltage_bc" => {
@@ -2581,6 +2719,8 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                 for n in &s.nodes {
                     cx.sim.node_scalar_bc(*n, true, p.num("V")?, -1)?;
                 }
+                cx.ch(name, "imposed potential", "V", Probe::Value(p.num("V")?));
+                cx.ch(name, "surface potential (mean)", "V", Probe::Field(Arc::new(s.nodes.clone()), 2));
                 return Ok(());
             }
             if !s.thermal {
@@ -2590,12 +2730,20 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                 ("temperature_bc", Some(m), _) => {
                     let f = cx.func(&p.func("T"))?;
                     cx.sim.mp_nodes_bc(m, &s.nodes, 1, 1.0, f)?;
+                    // imposed temperature, resulting surface temperature and the heat flow the boundary feeds into the part
+                    cx.ch(name, "imposed temperature", "K", Probe::Func(f, 1.0));
+                    let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone() });
+                    cx.ch(name, "surface temperature (mean)", "K", Probe::SetTemp(sr, 2));
+                    let mon = cx.sim.monitor_add(0, m, &s.nodes)?;
+                    cx.ch(name, "heat flow into part", "W", Probe::Monitor(mon, 0));
                 }
                 ("temperature_bc", None, true) => {
                     let f = cx.func(&p.func("T"))?;
                     for n in &s.nodes {
                         cx.sim.node_scalar_bc(*n, true, 1.0, f)?;
                     }
+                    cx.ch(name, "imposed temperature", "K", Probe::Func(f, 1.0));
+                    cx.ch(name, "surface temperature (mean)", "K", Probe::Field(Arc::new(s.nodes.clone()), 2));
                 }
                 ("heat_flux_bc" | "convection_bc" | "radiation_bc", Some(m), _) => {
                     let (ty, key, par) = match kind {
@@ -2611,6 +2759,23 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                     let elems: Vec<i32> = s.facet_elems.iter().map(|x| x.0).collect();
                     let corners: Vec<i32> = s.facet_elems.iter().flat_map(|x| x.1.clone()).collect();
                     cx.sim.mp_faces_bc(m, &elems, &corners, nc, ty, &par, f)?;
+                    // applied flux / fluid or environment temperature, surface temperature and the heat flow into the part
+                    let area: f64 = s.facets.iter().map(|(_, a)| norm(*a)).sum();
+                    cx.ch(name, "loaded area", "m²", Probe::Value(area));
+                    let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone() });
+                    match kind {
+                        "heat_flux_bc" => {
+                            cx.ch(name, "applied heat flux", "W/m²", Probe::Func(f, 1.0));
+                            cx.ch(name, "heat flow into part", "W", Probe::Func(f, area));
+                        }
+                        _ => {
+                            let rad = kind == "radiation_bc";
+                            let coef = if rad { p.num("emissivity")? * 5.670374419e-8 * area } else { p.num("h")? * area };
+                            cx.ch(name, if rad { "environment temperature" } else { "fluid temperature" }, "K", Probe::SurfHeat { set: sr.clone(), fid: f, coef, rad, what: 1 });
+                            cx.ch(name, "surface temperature (mean)", "K", Probe::SetTemp(sr.clone(), 2));
+                            cx.ch(name, "heat flow into part", "W", Probe::SurfHeat { set: sr, fid: f, coef, rad, what: 0 });
+                        }
+                    }
                 }
                 ("heat_flux_bc", None, true) => {
                     // lumped nodal heat input q·A/n
@@ -2621,19 +2786,31 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                             *acc.entry(*n).or_insert(0.0) += norm(*a) / nodes.len() as f64;
                         }
                     }
+                    let area: f64 = acc.values().sum();
                     for (n, w) in acc {
                         cx.sim.node_scalar_bc(n, false, w, f)?;
                     }
+                    cx.ch(name, "applied heat flux", "W/m²", Probe::Func(f, 1.0));
+                    cx.ch(name, "heat flow into part", "W", Probe::Func(f, area));
+                    cx.ch(name, "surface temperature (mean)", "K", Probe::Field(Arc::new(s.nodes.clone()), 2));
                 }
                 ("heat_source", Some(m), _) => {
                     let f = cx.func(&p.func("q"))?;
                     cx.sim.mp_volume_bc(m, &s.elems, f)?;
+                    let vol = cx.sim.mp_volume(m, &s.elems);
+                    cx.ch(name, "applied heat generation", "W/m³", Probe::Func(f, 1.0));
+                    cx.ch(name, "heat power", "W", Probe::Func(f, vol));
+                    cx.ch(name, "heated volume", "m³", Probe::Value(vol));
                 }
                 ("heat_source", None, true) => {
                     let f = cx.func(&p.func("q"))?;
                     for (n, v) in s.nodes.iter().zip(&s.node_vol) {
                         cx.sim.node_scalar_bc(*n, false, *v, f)?;
                     }
+                    let vol: f64 = s.node_vol.iter().sum();
+                    cx.ch(name, "applied heat generation", "W/m³", Probe::Func(f, 1.0));
+                    cx.ch(name, "heat power", "W", Probe::Func(f, vol));
+                    cx.ch(name, "heated volume", "m³", Probe::Value(vol));
                 }
                 _ => return Err(format!("{kind} is not available for scalar heat-conduction parts; use a multiphysics thermal part")),
             }
@@ -2700,6 +2877,29 @@ fn set_pos(sim: &mut Sim, cache: &mut EvalCache, s: &SetRef, i: usize) -> [f64; 
 /// Evaluates a probe on the current Chrono state.
 pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
     match p {
+        Probe::Value(v) => *v,
+        Probe::Scaled(q, k) => k * eval_probe(sim, cache, q),
+        Probe::Sum(v) => v.iter().map(|q| eval_probe(sim, cache, q)).sum(),
+        Probe::Norm(v) => v.iter().map(|q| eval_probe(sim, cache, q).powi(2)).sum::<f64>().sqrt(),
+        Probe::Prod(a, b) => eval_probe(sim, cache, a) * eval_probe(sim, cache, b),
+        Probe::FuncDer(f, k) => {
+            let t = sim.time();
+            k * sim.function_der(*f, t)
+        }
+        Probe::ItemSum(ids, k) => ids.iter().map(|i| sim.item_get(*i).get(*k).copied().unwrap_or(0.0)).sum(),
+        Probe::Monitor(m, k) => {
+            let v = sim.monitor_get(*m);
+            if *k == 100 { v.iter().map(|x| x * x).sum::<f64>().sqrt() } else { v.get(*k).copied().unwrap_or(f64::NAN) }
+        }
+        Probe::SurfHeat { set, fid, coef, rad, what } => {
+            let t = sim.time();
+            let t_env = sim.function_eval(*fid, t);
+            if *what == 1 {
+                return t_env;
+            }
+            let ts = eval_probe(sim, cache, &Probe::SetTemp(set.clone(), 2));
+            if *rad { coef * (t_env.powi(4) - ts.powi(4)) } else { coef * (t_env - ts) }
+        }
         Probe::Circuit(i) => cache.circuit.get(*i).copied().unwrap_or(0.0),
         Probe::Thermal(i) => cache.thermal.get(*i).copied().unwrap_or(0.0),
         Probe::Gas(i) => cache.gas.get(*i).copied().unwrap_or(0.0),

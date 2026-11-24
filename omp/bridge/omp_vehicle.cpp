@@ -7,6 +7,9 @@
 
 #include "omp_internal.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstring>
 #include <type_traits>
 
@@ -109,6 +112,8 @@ struct VehicleBase {
     int chassis = -1;
     std::vector<VisPart> parts;
     std::vector<std::shared_ptr<ChTire>> tires;
+    // Height of every spindle in the chassis frame at the first output (reference of the wheel travel).
+    std::vector<double> spindle_z0;
 
     void Sync(double t) {
         if (driver) {
@@ -303,6 +308,50 @@ static void RegisterParts(OmpSys* s, VehicleBase& vb) {
         s->bodies.push_back(b);
         vb.parts.push_back({(int)s->bodies.size() - 1, -1, VNULL, VNULL});
     }
+}
+
+// --------------------------------------------------------------- output helpers
+
+// Wheels of a wheeled vehicle in output order (axle by axle, wheels of an axle in Chrono order),
+// at most 8, with their axle index.
+std::vector<std::pair<int, std::shared_ptr<ChWheel>>> OutputWheels(ChWheeledVehicle& wv) {
+    std::vector<std::pair<int, std::shared_ptr<ChWheel>>> w;
+    const auto& axles = wv.GetAxles();
+    for (int a = 0; a < (int)axles.size(); a++)
+        for (auto& wheel : axles[a]->GetWheels())
+            if (w.size() < 8)
+                w.push_back({a, wheel});
+    return w;
+}
+
+// Spring and shock of a suspension side: the force elements named like them, else the first two.
+void SuspensionForces(ChSuspension& susp, VehicleSide side, double& spring, double& shock) {
+    spring = shock = 0;
+    auto f = susp.ReportSuspensionForce(side);
+    if (f.empty())
+        return;
+    auto has = [](const std::string& n, const char* a, const char* b) {
+        std::string l = n;
+        for (auto& c : l)
+            c = (char)std::tolower((unsigned char)c);
+        return l.find(a) != std::string::npos || l.find(b) != std::string::npos;
+    };
+    int is = -1, ik = -1;
+    for (int i = 0; i < (int)f.size(); i++) {
+        if (is < 0 && has(f[i].name, "spring", "leaf"))
+            is = i;
+        else if (ik < 0 && has(f[i].name, "shock", "damper"))
+            ik = i;
+    }
+    if (is < 0)
+        is = (ik == 0 && f.size() > 1) ? 1 : 0;
+    if (ik < 0 && f.size() > 1)
+        ik = (is == 0) ? 1 : 0;
+    if (ik == is)
+        ik = -1;
+    spring = f[is].force;
+    if (ik >= 0)
+        shock = f[ik].force;
 }
 
 }  // namespace omp
@@ -503,41 +552,77 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
         auto p = veh.GetPos();
         auto vel = veh.GetChassisBody()->GetPosDt();
         auto e = veh.GetRot().GetCardanAnglesZYX();
-        double es = 0, et = 0, gear = 0, dt = 0;
+        double es = 0, et = 0, gear = 0, dt = 0, tq = 0;
         if (auto en = veh.GetEngine()) {
             es = en->GetMotorSpeed();
             et = en->GetOutputMotorshaftTorque();
         }
-        if (auto tr = veh.GetTransmission())
+        if (auto tr = veh.GetTransmission()) {
             gear = tr->GetCurrentGear();
-        if (auto wv = vb.Wheeled())
+            tq = tr->GetOutputDriveshaftTorque();
+        }
+        double spr[2] = {0, 0}, sprq[2] = {0, 0};
+        if (auto wv = vb.Wheeled()) {
             if (auto dl = wv->GetDriveline())
                 dt = dl->GetOutputDriveshaftSpeed();
-        v = {p.x(), p.y(), p.z(), vel.x(), vel.y(), vel.z(), veh.GetSpeed(), e.z(), e.x(), e.y(), es, et, gear,
-             vb.inputs.m_throttle, vb.inputs.m_steering, vb.inputs.m_braking, dt};
-        if (auto wv = vb.Wheeled()) {
-            int k = 0;
-            for (auto& axle : wv->GetAxles())
-                for (auto& wheel : axle->GetWheels()) {
-                    double om = wheel->GetSpindle()->GetAngVelLocal().y();
-                    double fx = 0, fy = 0, fz = 0, sl = 0, sa = 0;
-                    if (auto t = wheel->GetTire()) {
-                        // some tire / terrain combinations (e.g. rigid tires on SCM) do not report forces
-                        try {
-                            ChCoordsys<> cs;
-                            auto tf = t->ReportTireForceLocal(vb.terrain.get(), cs);
-                            fx = tf.force.x();
-                            fy = tf.force.y();
-                            fz = tf.force.z();
-                        } catch (...) {
-                        }
-                        sl = t->GetLongitudinalSlip();
-                        sa = t->GetSlipAngle();
-                    }
-                    v.insert(v.end(), {om, fx, fy, fz, sl, sa});
-                    if (++k >= 8)
-                        break;
+        } else if (auto tv = vb.Tracked()) {
+            if (auto dl = tv->GetDriveline()) {
+                dt = dl->GetOutputDriveshaftSpeed();
+                for (int k = 0; k < 2; k++) {
+                    spr[k] = dl->GetSprocketSpeed(k == 0 ? LEFT : RIGHT);
+                    sprq[k] = dl->GetSprocketTorque(k == 0 ? LEFT : RIGHT);
                 }
+            }
+        }
+        v = {p.x(), p.y(), p.z(), vel.x(), vel.y(), vel.z(), veh.GetSpeed(), e.z(), e.x(), e.y(), es, et, gear,
+             vb.inputs.m_throttle, vb.inputs.m_steering, vb.inputs.m_braking, dt, tq, spr[0], spr[1], sprq[0], sprq[1]};
+        if (auto wv = vb.Wheeled()) {
+            const auto& ref = veh.GetChassisBody()->GetFrameRefToAbs();
+            auto dl = wv->GetDriveline();
+            auto wheels = OutputWheels(*wv);
+            bool first = vb.spindle_z0.empty();
+            for (size_t k = 0; k < wheels.size(); k++) {
+                int a = wheels[k].first;
+                auto& wheel = wheels[k].second;
+                auto axle = wv->GetAxle(a);
+                VehicleSide side = wheel->GetSide();
+                auto spindle = wheel->GetSpindle();
+                double om = spindle->GetAngVelLocal().y();
+                double fx = 0, fy = 0, fz = 0, mx = 0, my = 0, mz = 0, sl = 0, sa = 0;
+                if (auto t = wheel->GetTire()) {
+                    // force in the tire frame at the contact patch (zero when not in contact);
+                    // guarded in case a tire model cannot report it
+                    try {
+                        ChCoordsys<> cs;
+                        auto tf = t->ReportTireForceLocal(vb.terrain.get(), cs);
+                        fx = tf.force.x();
+                        fy = tf.force.y();
+                        fz = tf.force.z();
+                        mx = tf.moment.x();
+                        my = tf.moment.y();
+                        mz = tf.moment.z();
+                    } catch (...) {
+                    }
+                    sl = t->GetLongitudinalSlip();
+                    sa = t->GetSlipAngle();
+                }
+                // steer angle: heading of the spin axis (spindle Y) in the chassis frame
+                auto axis = ref.TransformDirectionParentToLocal(spindle->GetRotMat().GetAxisY());
+                double steer = std::atan2(-axis.x(), axis.y());
+                // wheel travel: spindle height in the chassis frame relative to the first output (up = jounce)
+                double z = ref.TransformPointParentToLocal(spindle->GetPos()).z();
+                if (first)
+                    vb.spindle_z0.push_back(z);
+                double travel = k < vb.spindle_z0.size() ? z - vb.spindle_z0[k] : 0;
+                double fs = 0, fd = 0, tb = 0, td = 0;
+                if (axle->m_suspension)
+                    SuspensionForces(*axle->m_suspension, side, fs, fd);
+                if (auto br = axle->GetBrake(side))
+                    tb = br->GetBrakeTorque();
+                if (dl)
+                    td = dl->GetSpindleTorque(a, side);
+                v.insert(v.end(), {om, fx, fy, fz, sl, sa, mx, my, mz, steer, travel, fs, fd, tb, td});
+            }
         }
     } catch (...) {
     }
@@ -545,6 +630,46 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
     for (int i = 0; i < n; i++)
         out[i] = v[i];
     return n;
+}
+
+int omp_vehicle_wheel_info(OmpSys* s, int vehicle, double* out, int max_wheels) {
+    if (vehicle < 0 || vehicle >= (int)s->vehicles.size())
+        return 0;
+    auto& vb = *s->vehicles[vehicle];
+    auto wv = vb.Wheeled();
+    if (!wv)
+        return 0;
+    try {
+        const auto& ref = wv->GetChassisBody()->GetFrameRefToAbs();
+        auto wheels = OutputWheels(*wv);
+        int n = std::min((int)wheels.size(), max_wheels);
+        for (int k = 0; k < n; k++) {
+            int a = wheels[k].first;
+            auto& wheel = wheels[k].second;
+            const auto& all = wv->GetAxle(a)->GetWheels();
+            int pos = 0;
+            if (all.size() > 2)
+                pos = (std::find(all.begin(), all.end(), wheel) - all.begin()) < 2 ? 1 : 2;
+            auto loc = ref.TransformPointParentToLocal(wheel->GetSpindle()->GetPos());
+            double r = wheel->GetRadius(), w = wheel->GetWidth();
+            if (auto t = wheel->GetTire()) {
+                r = t->GetRadius();
+                w = t->GetWidth();
+            }
+            double* o = out + 8 * k;
+            o[0] = a;
+            o[1] = wheel->GetSide() == LEFT ? 0 : 1;
+            o[2] = pos;
+            o[3] = loc.x();
+            o[4] = loc.y();
+            o[5] = loc.z();
+            o[6] = r;
+            o[7] = w;
+        }
+        return n;
+    } catch (...) {
+        return 0;
+    }
 }
 
 int omp_vehicle_parts(OmpSys* s, int vehicle, double* out, int max_parts) {

@@ -44,6 +44,100 @@ pub const DRIVERS: &[&str] = &["Open-loop inputs", "Path follower", "Data file (
 pub const PATHS: &[&str] = &["Straight line", "Circle", "Double lane change"];
 
 const OWNERS: &[&str] = &["vehicle_wheeled", "vehicle_json", "vehicle_tracked", "vehicle_custom"];
+
+/// Vehicle subsystems of the output channels (groups of the Vehicle view).
+pub const SUBSYSTEMS: &[&str] = &["Chassis", "Driver", "Engine", "Transmission", "Driveline", "Tracks", "Steering", "Suspension", "Brakes", "Wheels & tires"];
+
+/// Output channels of a vehicle: (subsystem, name, unit), in the order of the `omp_vehicle_get` output.
+/// The sprocket channels exist for tracked vehicles only.
+pub const VEHICLE_CHANNELS: &[(&str, &str, &str)] = &[
+    ("Chassis", "position x", "m"),
+    ("Chassis", "position y", "m"),
+    ("Chassis", "position z", "m"),
+    ("Chassis", "velocity x", "m/s"),
+    ("Chassis", "velocity y", "m/s"),
+    ("Chassis", "velocity z", "m/s"),
+    ("Chassis", "speed", "m/s"),
+    ("Chassis", "yaw", "rad"),
+    ("Chassis", "roll", "rad"),
+    ("Chassis", "pitch", "rad"),
+    ("Engine", "engine speed", "rad/s"),
+    ("Engine", "engine torque", "N·m"),
+    ("Transmission", "gear", "-"),
+    ("Driver", "throttle input", "-"),
+    ("Driver", "steering input", "-"),
+    ("Driver", "braking input", "-"),
+    ("Driveline", "driveshaft speed", "rad/s"),
+    ("Transmission", "driveshaft torque", "N·m"),
+    ("Tracks", "sprocket speed L", "rad/s"),
+    ("Tracks", "sprocket speed R", "rad/s"),
+    ("Tracks", "sprocket torque L", "N·m"),
+    ("Tracks", "sprocket torque R", "N·m"),
+];
+/// Index of the first sprocket channel.
+const SPROCKET_BASE: usize = 18;
+
+/// Output channels of every wheel: (subsystem, name, unit), in the order of the `omp_vehicle_get` output.
+/// The channel of a wheel is named "<wheel label> <name>".
+pub const WHEEL_CHANNELS: &[(&str, &str, &str)] = &[
+    ("Wheels & tires", "angular speed", "rad/s"),
+    ("Wheels & tires", "tire force Fx", "N"),
+    ("Wheels & tires", "tire force Fy", "N"),
+    ("Wheels & tires", "tire force Fz", "N"),
+    ("Wheels & tires", "longitudinal slip", "-"),
+    ("Wheels & tires", "slip angle", "rad"),
+    ("Wheels & tires", "tire moment Mx", "N·m"),
+    ("Wheels & tires", "tire moment My", "N·m"),
+    ("Wheels & tires", "tire moment Mz", "N·m"),
+    ("Steering", "steer angle", "rad"),
+    ("Suspension", "wheel travel", "m"),
+    ("Suspension", "spring force", "N"),
+    ("Suspension", "shock force", "N"),
+    ("Brakes", "brake torque", "N·m"),
+    ("Driveline", "drive torque", "N·m"),
+];
+
+/// Quantities derived from the vehicle channels after the run (see [`derived`]): (subsystem, name, unit).
+pub const DERIVED_CHANNELS: &[(&str, &str, &str)] = &[
+    ("Chassis", "longitudinal acceleration", "m/s²"),
+    ("Chassis", "lateral acceleration", "m/s²"),
+    ("Chassis", "yaw rate", "rad/s"),
+    ("Chassis", "sideslip angle", "rad"),
+    ("Chassis", "distance travelled", "m"),
+    ("Engine", "engine power", "W"),
+];
+
+/// Index of the first per-wheel value in the `omp_vehicle_get` output, and number of values per wheel.
+const WHEEL_BASE: usize = VEHICLE_CHANNELS.len();
+const WHEEL_STRIDE: usize = WHEEL_CHANNELS.len();
+
+/// A vehicle of the model for the Vehicle view of the results: its channels (component `name`) grouped by
+/// subsystem, and its wheels for the plan view.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct VehicleViz {
+    pub name: String,
+    pub model: String,
+    pub tracked: bool,
+    pub wheels: Vec<WheelViz>,
+    /// half length (x) and half width (y) of the chassis footprint in the chassis frame [m], and the
+    /// x offset of its center
+    pub chassis: [f64; 3],
+}
+
+/// A wheel of a vehicle: label (channel prefix), axle (0 = front), side, position on the axle
+/// (0 single, 1 inner, 2 outer), spindle position in the chassis frame and tire size.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct WheelViz {
+    pub label: String,
+    pub axle: usize,
+    pub right: bool,
+    pub pos: u8,
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub width: f64,
+}
+
 const CONNECTORS: &[&str] = &["vehicle_terrain", "vehicle_driver"];
 
 /// Subsystem components of an assembled vehicle (consumed when the vehicle is built).
@@ -179,7 +273,7 @@ fn subsystem_defs() -> Vec<CompDef> {
                 vec3("rot", "Orientation (Euler XYZ)", "Main", "deg", [0.0, 18.5, 0.0]),
             ],
         ),
-        sub("veh_driveline", "Driveline", "⧓", "ChDrivelineWV (JSON)", "Driveline template (2WD / 4WD shafts-based or simple); drives the axles marked 'driven'.", vec![dynfile("file", "Driveline template", driveline_files, "hmmwv/driveline/HMMWV_Driveline2WD.json", tmpl)]),
+        sub("veh_driveline", "Driveline", "⧓", "ChDrivelineWV (JSON)", "Driveline template (2WD or 4WD, shafts-based or simple). It drives the axles marked ‘driven’.", vec![dynfile("file", "Driveline template", driveline_files, "hmmwv/driveline/HMMWV_Driveline2WD.json", tmpl)]),
         sub("veh_engine", "Engine", "⚙", "ChEngine (JSON)", "Engine template (shafts-based, simple map, simple).", vec![dynfile("file", "Engine template", engine_files, "hmmwv/powertrain/HMMWV_EngineShafts.json", tmpl)]),
         sub("veh_transmission", "Transmission", "⚙", "ChTransmission (JSON)", "Transmission template (automatic shafts, simple map, CVT, manual).", vec![dynfile("file", "Transmission template", transmission_files, "hmmwv/powertrain/HMMWV_AutomaticTransmissionShafts.json", tmpl)]),
         sub("veh_tire", "Tires", "◯", "ChTire (JSON)", "Tire template used on all wheels (TMeasy, Pacejka, Fiala, rigid, ANCF, …).", vec![dynfile("file", "Tire template", tire_files, "hmmwv/tire/HMMWV_TMeasyTire.json", tmpl)]),
@@ -191,7 +285,7 @@ fn subsystem_defs() -> Vec<CompDef> {
             also: &[],
             icon: "⏱",
             chrono: "post-processing of Chrono::Vehicle outputs",
-            description: "Vehicle dynamics metrics computed from the run: longitudinal / lateral / vertical accelerations and yaw rate in the vehicle frame (new channels), acceleration time to a target speed, stopping distance after the brake input, maximum lateral acceleration, roll and yaw rate, and a ride-comfort RMS vertical acceleration. Shown in Results → Summary.",
+            description: "Computes vehicle dynamics metrics from the run: acceleration time to a target speed, stopping distance after the brake input, maximum lateral acceleration, roll and yaw rate, and ride-comfort RMS vertical acceleration. It also adds longitudinal, lateral and vertical acceleration and yaw rate channels in the vehicle frame. Shown in Results → Summary.",
             ports: vec![port("vehicle", Domain::Vehicle, false, Side::Top)],
             params: vec![
                 num("v_target", "Acceleration target speed", "Main", "m/s", 20.0),
@@ -239,7 +333,7 @@ fn defs_main() -> Vec<CompDef> {
     ];
     wheeled.extend(init_params());
     let mut json = vec![
-        file("vehicle_file", "Vehicle JSON", "Specification", "vehicle", &["json"]).help("Chrono::Vehicle WheeledVehicle specification (references chassis, suspensions, steering, driveline, wheels, brakes); empty = HMMWV"),
+        file("vehicle_file", "Vehicle JSON", "Specification", "vehicle", &["json"]).help("wheeled vehicle specification (references chassis, suspensions, steering, driveline, wheels, brakes); empty = HMMWV"),
         file("engine_file", "Engine JSON", "Specification", "engine", &["json"]),
         file("trans_file", "Transmission JSON", "Specification", "transmission", &["json"]),
         file("tire_file", "Tire JSON", "Specification", "tire", &["json"]),
@@ -263,7 +357,7 @@ fn defs_main() -> Vec<CompDef> {
             also: &[],
             icon: "🚙",
             chrono: "chrono_models::vehicle (HMMWV, Sedan, UAZ, Gator, CityBus, MAN, FEDA, Cherokee, BMW E90, ARTcar, Duro, G500, U401, MTV, LMTV, M-Role)",
-            description: "Predefined Chrono::Vehicle wheeled vehicle with selectable tire, engine, transmission, driveline, brake and steering templates. Wire a Terrain and a Driver to its 'systems' port; its chassis is a rigid body.",
+            description: "Predefined wheeled vehicle with selectable tire, engine, transmission, driveline, brake and steering templates. Wire a Terrain and a Driver to its ‘systems’ port. Its chassis is a rigid body.",
             ports: veh_ports(),
             params: wheeled,
         },
@@ -275,7 +369,7 @@ fn defs_main() -> Vec<CompDef> {
             also: &[],
             icon: "{}",
             chrono: "WheeledVehicle + ReadEngineJSON / ReadTransmissionJSON / ReadTireJSON",
-            description: "Wheeled vehicle assembled from Chrono::Vehicle JSON specification files: any combination of the module's chassis, suspension (double wishbone, MacPherson, multi-link, solid axle, leaf spring, ...), steering, driveline, engine, transmission, brake and tire templates.",
+            description: "Wheeled vehicle built from Chrono::Vehicle JSON specification files. Combine any chassis, suspension (double wishbone, MacPherson, multi-link, solid axle, leaf spring, …), steering, driveline, engine, transmission, brake and tire templates.",
             ports: veh_ports(),
             params: json,
         },
@@ -287,7 +381,7 @@ fn defs_main() -> Vec<CompDef> {
             also: &[],
             icon: "🛠",
             chrono: "WheeledVehicle (assembled from subsystem components)",
-            description: "A wheeled vehicle assembled on the model map from subsystem components wired to its systems port: chassis, axles (suspension, wheels, brakes), steering mechanisms, driveline, engine, transmission and tires — each a Chrono::Vehicle template. Terrain and driver connect to the same port.",
+            description: "Wheeled vehicle you assemble on the model map from subsystem components wired to its systems port: chassis, axles (suspension, wheels, brakes), steering mechanisms, driveline, engine, transmission and tires. Each is a Chrono::Vehicle template. Terrain and driver connect to the same port.",
             ports: veh_ports(),
             params: {
                 let mut p = vec![
@@ -319,7 +413,7 @@ fn defs_main() -> Vec<CompDef> {
             also: &[],
             icon: "⛰",
             chrono: "RigidTerrain / SCMTerrain",
-            description: "Terrain for a vehicle: flat rigid ground, box patch, OBJ mesh, BMP height map or SCM deformable soil (Bekker–Wong / Janosi).",
+            description: "Terrain for a vehicle: flat rigid ground, box patch, OBJ mesh, BMP height map or deformable soil from the soil contact model (SCM, Bekker–Wong / Janosi).",
             ports: vec![port("vehicle", Domain::Vehicle, false, Side::Top)],
             params: vec![
                 choice("type", "Terrain type", "Main", TERRAINS, "Flat rigid"),
@@ -350,7 +444,7 @@ fn defs_main() -> Vec<CompDef> {
             also: &[],
             icon: "🕹",
             chrono: "ChDriver / ChPathFollowerDriver / ChDataDriver",
-            description: "Driver inputs: open-loop throttle, steering and braking histories (each importable from CSV), a path follower with a target speed, or a data file.",
+            description: "Driver inputs: open-loop throttle, steering and braking histories (import each from CSV), a path follower with a target speed, or a data file.",
             ports: vec![port("vehicle", Domain::Vehicle, false, Side::Top)],
             params: vec![
                 choice("type", "Driver type", "Main", DRIVERS, "Open-loop inputs"),
@@ -479,37 +573,45 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
         cx.add_visual(Visual::Body { id: body, comp: comp.id, shape: sh, dims, offset, color, name: label, surf: None });
     }
     // channels
-    let names: [(&str, &str); 17] = [
-        ("position x", "m"),
-        ("position y", "m"),
-        ("position z", "m"),
-        ("velocity x", "m/s"),
-        ("velocity y", "m/s"),
-        ("velocity z", "m/s"),
-        ("speed", "m/s"),
-        ("yaw", "rad"),
-        ("roll", "rad"),
-        ("pitch", "rad"),
-        ("engine speed", "rad/s"),
-        ("engine torque", "N·m"),
-        ("gear", "-"),
-        ("throttle input", "-"),
-        ("steering input", "-"),
-        ("braking input", "-"),
-        ("driveshaft speed", "rad/s"),
-    ];
-    for (k, (n, u)) in names.iter().enumerate() {
+    let tracked = comp.kind == "vehicle_tracked";
+    for (k, (_, n, u)) in VEHICLE_CHANNELS.iter().enumerate() {
+        if k >= SPROCKET_BASE && !tracked {
+            continue;
+        }
         cx.add_channel(name, n, u, Probe::Vehicle(v, k));
     }
+    let info = cx.sim.vehicle_wheel_info(v);
     let nw = cx.sim.vehicle_wheels(v).min(8);
+    let mut wheels = vec![];
     for w in 0..nw {
-        let axle = w / 2;
-        let side = if w % 2 == 0 { "L" } else { "R" };
-        let wn = format!("wheel {}{side}", axle + 1);
-        for (k, (n, u)) in [("angular speed", "rad/s"), ("tire force Fx", "N"), ("tire force Fy", "N"), ("tire force Fz", "N"), ("longitudinal slip", "-"), ("slip angle", "rad")].iter().enumerate() {
-            cx.add_channel(name, &format!("{wn} {n}"), u, Probe::Vehicle(v, 17 + 6 * w + k));
+        let wheel = match info.get(w) {
+            Some(i) => {
+                let pos = ["", " inner", " outer"].get(i[2] as usize).copied().unwrap_or("");
+                let label = format!("wheel {}{}{pos}", i[0] as usize + 1, if i[1] > 0.5 { "R" } else { "L" });
+                WheelViz { label, axle: i[0] as usize, right: i[1] > 0.5, pos: i[2] as u8, x: i[3], y: i[4], radius: i[6], width: i[7] }
+            }
+            None => WheelViz { label: format!("wheel {}{}", w / 2 + 1, if w % 2 == 0 { "L" } else { "R" }), axle: w / 2, right: w % 2 == 1, ..Default::default() },
+        };
+        for (k, (_, n, u)) in WHEEL_CHANNELS.iter().enumerate() {
+            cx.add_channel(name, &format!("{} {n}", wheel.label), u, Probe::Vehicle(v, WHEEL_BASE + WHEEL_STRIDE * w + k));
         }
+        wheels.push(wheel);
     }
+    // chassis footprint of the plan view: around the wheels, or the chassis visual of tracked vehicles
+    let chassis_box = if wheels.iter().any(|w| w.radius > 0.0) {
+        let (x0, x1) = wheels.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, w| (a.0.min(w.x - w.radius), a.1.max(w.x + w.radius)));
+        let hw = wheels.iter().fold(0.0f64, |a, w| a.max(w.y.abs() - 0.5 * w.width));
+        [0.5 * (x1 - x0) + 0.35, (hw - 0.05).max(0.3), 0.5 * (x0 + x1)]
+    } else {
+        let (lo, hi) = cx.sim.vehicle_parts(v).iter().find(|p| p.0 == chassis).map(|p| (p.2, p.3)).map(|(size, off)| ([off[0] - size[0] / 2.0, off[1] - size[1] / 2.0], [off[0] + size[0] / 2.0, off[1] + size[1] / 2.0])).unwrap_or(([-2.5, -1.2], [2.5, 1.2]));
+        [0.5 * (hi[0] - lo[0]), 0.5 * (hi[1] - lo[1]), 0.5 * (lo[0] + hi[0])]
+    };
+    let model = match comp.kind.as_str() {
+        "vehicle_wheeled" | "vehicle_tracked" => p.choice("model"),
+        "vehicle_json" => "JSON specification".into(),
+        _ => "assembled".into(),
+    };
+    cx.vehicle_viz.push(VehicleViz { name: name.to_string(), model, tracked, wheels, chassis: chassis_box });
     let _ = Anchor { body: chassis, local: [0.0; 3] };
     Ok(vec![("chassis".into(), Target::Body(chassis)), ("systems".into(), Target::Vehicle(v))])
 }
@@ -535,8 +637,22 @@ pub(crate) fn connect(cx: &mut Ctx, kind: &str, p: &P, v: i32, with_terrain: &mu
             if !with_terrain.contains(&v) {
                 with_terrain.push(v);
             }
+            // what the terrain carries: the sum of the tire forces over the wheels (wheeled vehicles)
+            let nw = cx.sim.vehicle_wheels(v).min(8);
+            if nw > 0 {
+                let name = p.comp.name.clone();
+                for (off, label) in [(1, "tire force Fx (sum)"), (2, "tire force Fy (sum)"), (3, "vertical load (sum of tire Fz)")] {
+                    let parts: Vec<Probe> = (0..nw).map(|w| Probe::Vehicle(v, WHEEL_BASE + WHEEL_STRIDE * w + off)).collect();
+                    cx.add_channel(&name, label, "N", Probe::Sum(std::sync::Arc::new(parts)));
+                }
+            }
         }
         _ => {
+            // the driver's commands as the vehicle receives them
+            let name = p.comp.name.clone();
+            for (k, label) in [(13, "throttle"), (14, "steering"), (15, "braking")] {
+                cx.add_channel(&name, label, "-", Probe::Vehicle(v, k));
+            }
             let ty = idx(DRIVERS, &p.choice("type")) as i32;
             match ty {
                 0 => {
@@ -714,6 +830,70 @@ fn assembled_json(comp: &Component, p: &P) -> Result<(String, String, String, St
     Ok((serde_json::to_string_pretty(&v).unwrap(), mk(engine, project, case).choice("file"), mk(trans, project, case).choice("file"), mk(tire, project, case).choice("file")))
 }
 
+/// Heading unwrapped to a continuous angle.
+fn unwrap_angle(yaw: &[f64]) -> Vec<f64> {
+    let mut psi = yaw.to_vec();
+    for i in 1..psi.len() {
+        let mut d = psi[i] - psi[i - 1];
+        while d > std::f64::consts::PI {
+            d -= std::f64::consts::TAU;
+        }
+        while d < -std::f64::consts::PI {
+            d += std::f64::consts::TAU;
+        }
+        psi[i] = psi[i - 1] + d;
+    }
+    psi
+}
+
+/// Time derivative by central differences (one-sided at the ends).
+fn derivative(t: &[f64], y: &[f64]) -> Vec<f64> {
+    let n = t.len().min(y.len());
+    (0..n)
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
+            if t[b] > t[a] { (y[b] - y[a]) / (t[b] - t[a]) } else { 0.0 }
+        })
+        .collect()
+}
+
+/// Derived channels of every vehicle of the results (see [`DERIVED_CHANNELS`]): accelerations in the
+/// heading frame, yaw rate, sideslip angle, distance travelled and engine power.
+pub fn derived(res: &mut crate::run::CaseResult) {
+    let n = res.time.len();
+    if n < 2 {
+        return;
+    }
+    for veh in res.vehicles.clone() {
+        let ch = |n: &str| res.channels.iter().position(|c| c.comp == veh.name && c.name == n).map(|k| res.data[k].clone());
+        let (Some(vx), Some(vy), Some(yaw)) = (ch("velocity x"), ch("velocity y"), ch("yaw")) else { continue };
+        let (px, py) = (ch("position x").unwrap_or_else(|| vec![0.0; n]), ch("position y").unwrap_or_else(|| vec![0.0; n]));
+        let t = &res.time;
+        let psi = unwrap_angle(&yaw);
+        let (ax, ay, r) = (derivative(t, &vx), derivative(t, &vy), derivative(t, &psi));
+        let along: Vec<f64> = (0..n).map(|i| ax[i] * psi[i].cos() + ay[i] * psi[i].sin()).collect();
+        let alat: Vec<f64> = (0..n).map(|i| -ax[i] * psi[i].sin() + ay[i] * psi[i].cos()).collect();
+        let beta: Vec<f64> = (0..n)
+            .map(|i| {
+                let (u, w) = (vx[i] * psi[i].cos() + vy[i] * psi[i].sin(), -vx[i] * psi[i].sin() + vy[i] * psi[i].cos());
+                if u.hypot(w) > 0.5 { w.atan2(u.abs()) } else { 0.0 }
+            })
+            .collect();
+        let mut dist = vec![0.0; n];
+        for i in 1..n {
+            dist[i] = dist[i - 1] + (px[i] - px[i - 1]).hypot(py[i] - py[i - 1]);
+        }
+        let mut out = vec![along, alat, r, beta, dist];
+        if let (Some(w), Some(m)) = (ch("engine speed"), ch("engine torque")) {
+            out.push(w.iter().zip(&m).map(|(w, m)| w * m).collect());
+        }
+        for ((_, cn, u), d) in DERIVED_CHANNELS.iter().zip(out) {
+            res.channels.push(crate::run::ChannelMeta { comp: veh.name.clone(), name: cn.to_string(), unit: u.to_string() });
+            res.data.push(d);
+        }
+    }
+}
+
 /// Vehicle performance analysis (component `vehicle_metrics`): derived channels in the vehicle
 /// frame and summary metrics, computed from the vehicle's output channels after the run.
 pub fn metrics(project: &crate::model::Project, case: usize, res: &mut crate::run::CaseResult) {
@@ -741,26 +921,8 @@ pub fn metrics(project: &crate::model::Project, case: usize, res: &mut crate::ru
             continue;
         }
         // unwrap the heading, differentiate (central differences)
-        let mut psi = yaw.clone();
-        for i in 1..n {
-            let mut d = psi[i] - psi[i - 1];
-            while d > std::f64::consts::PI {
-                d -= std::f64::consts::TAU;
-            }
-            while d < -std::f64::consts::PI {
-                d += std::f64::consts::TAU;
-            }
-            psi[i] = psi[i - 1] + d;
-        }
-        let der = |y: &[f64]| -> Vec<f64> {
-            (0..n)
-                .map(|i| {
-                    let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
-                    if t[b] > t[a] { (y[b] - y[a]) / (t[b] - t[a]) } else { 0.0 }
-                })
-                .collect()
-        };
-        let (ax, ay, az, r) = (der(&vx), der(&vy), der(&vz), der(&psi));
+        let psi = unwrap_angle(&yaw);
+        let (ax, ay, az, r) = (derivative(&t, &vx), derivative(&t, &vy), derivative(&t, &vz), derivative(&t, &psi));
         let along: Vec<f64> = (0..n).map(|i| ax[i] * psi[i].cos() + ay[i] * psi[i].sin()).collect();
         let alat: Vec<f64> = (0..n).map(|i| -ax[i] * psi[i].sin() + ay[i] * psi[i].cos()).collect();
         let name = m.name.clone();
@@ -812,13 +974,22 @@ fn terrain_visual(cx: &mut Ctx, comp: u32, v: i32, ty: i32, length: f64, width: 
     let heights = if n > 2 { cx.sim.terrain_heights(v, x0, y0, dx, dy, n, n) } else { vec![height as f32; 4] };
     cx.visuals.push(Visual::Terrain { comp, dynamic: None, x0, y0, dx, dy, nx: n, ny: n, heights: std::sync::Arc::new(heights), base: height, deformable: false });
     if ty == 4 {
-        // deformable soil: a window around the vehicle sampled each frame
+        // deformable soil: the tiles around the vehicle (as far as its parts reach, plus the ruts
+        // and bulldozed soil next to the wheels) are sampled every frame; the animation shows the
+        // whole deformed patch
         let step = resolution.max(0.04);
-        let (wx, wy) = (lx.min(8.0), ly.min(4.0));
-        let (nx, ny) = ((wx / step).round() as usize + 1, (wy / step).round() as usize + 1);
         let body = cx.sim.vehicle_chassis(v);
-        cx.terrains.push(crate::assemble::DynTerrain { vehicle: v, body, dx: step, nx, ny });
+        let c = cx.sim.body_get(body);
+        let parts: Vec<i32> = cx.sim.vehicle_parts(v).iter().map(|p| p.0).collect();
+        let far = parts.iter().map(|b| {
+            let q = cx.sim.body_get(*b);
+            (q[0] - c[0]).hypot(q[1] - c[1])
+        });
+        let reach = (far.fold(0.0, f64::max) + 1.5).clamp(3.0, 15.0);
+        let (lo, hi) = ([x0, y0], [x0 + lx, y0 + ly]);
+        cx.terrains.push(crate::assemble::DynTerrain { vehicle: v, body, dx: step, reach, lo, hi });
         let k = cx.terrains.len() - 1;
-        cx.visuals.push(Visual::Terrain { comp, dynamic: Some(k), x0: 0.0, y0: 0.0, dx: step, dy: step, nx, ny, heights: std::sync::Arc::new(vec![]), base: height, deformable: true });
+        let (nx, ny) = ((lx / step).round() as usize + 1, (ly / step).round() as usize + 1);
+        cx.visuals.push(Visual::Terrain { comp, dynamic: Some(k), x0, y0, dx: step, dy: step, nx, ny, heights: std::sync::Arc::new(vec![]), base: height, deformable: true });
     }
 }

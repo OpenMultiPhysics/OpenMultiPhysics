@@ -90,6 +90,16 @@ struct ModalMesh {
     bool reduced = false;
 };
 
+// Output monitor on boundary nodes (omp_monitor_add): reaction forces of fixed FE nodes, heat flow of
+// fixed-temperature nodes, torque on the ground shaft.
+struct Monitor {
+    int kind = 0;   // 0 mp heat flow, 1 mp reaction force, 2 FE node reaction force, 3 shaft reaction torque
+    int solid = -1;  // mp part (kinds 0, 1) or shaft id (kind 3)
+    std::vector<std::shared_ptr<ChFieldElement>> fel;
+    std::vector<std::shared_ptr<ChElementBase>> el;
+    std::vector<std::vector<int>> loc;  // per element: local indices of the monitored nodes
+};
+
 struct VehicleBase;  // defined in omp_vehicle.cpp
 
 // ChSystemSMC exposing the (protected) one-time initialization of physics items, needed
@@ -126,6 +136,7 @@ struct OmpSys {
     std::vector<std::shared_ptr<chrono::fea::ChNodeFEAbase>> nodes;
     std::vector<omp::FePart> parts;
     std::vector<omp::MpSolid> mp;
+    std::vector<omp::Monitor> monitors;
     std::shared_ptr<chrono::ChLoadContainer> loads;
     std::vector<std::function<void(double)>> prestep;
     std::vector<std::function<void(double)>> loads_fn;

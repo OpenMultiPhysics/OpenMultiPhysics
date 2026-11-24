@@ -29,6 +29,10 @@ unsafe extern "C" {
     fn omp_set_data_path(p: *const c_char);
     fn omp_function(s: *mut OmpSys, kind: c_int, p: D, np: c_int) -> c_int;
     fn omp_function_eval(s: *mut OmpSys, f: c_int, t: c_double) -> c_double;
+    fn omp_function_der(s: *mut OmpSys, f: c_int, t: c_double) -> c_double;
+    fn omp_mp_volume(s: *mut OmpSys, solid: c_int, elems: *const c_int, ne: c_int) -> c_double;
+    fn omp_monitor_add(s: *mut OmpSys, kind: c_int, id: c_int, nodes: *const c_int, n: c_int) -> c_int;
+    fn omp_monitor_get(s: *mut OmpSys, mon: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_function_set_const(s: *mut OmpSys, f: c_int, v: c_double);
     fn omp_body_add(
         s: *mut OmpSys,
@@ -158,6 +162,7 @@ unsafe extern "C" {
     fn omp_vehicle_chassis(s: *mut OmpSys, vehicle: c_int) -> c_int;
     fn omp_vehicle_get(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_vehicle_wheels(s: *mut OmpSys, vehicle: c_int) -> c_int;
+    fn omp_vehicle_wheel_info(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max_wheels: c_int) -> c_int;
     fn omp_vehicle_parts(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max: c_int) -> c_int;
 }
 
@@ -167,13 +172,13 @@ pub fn chrono_version() -> String {
 }
 
 /// Chrono data directory (vehicle JSON files, meshes etc.). Order: `OMP_CHRONO_DATA`, a `data/`
-/// folder next to the executable (portable packages; also `../Resources/data` for macOS app
-/// bundles and `../share/omp/data`), then the directory compiled into the build.
+/// folder next to the executable (portable packages; for the macOS app bundle the `data/` next to the
+/// `.app`, also `../Resources/data` and `../share/omp/data`), then the directory compiled into the build.
 pub fn data_dir() -> String {
     if let Ok(d) = std::env::var("OMP_CHRONO_DATA") {
         return d;
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+    for dir in crate::platform::roots() {
         for rel in ["data", "../Resources/data", "../share/omp/data"] {
             let c = dir.join(rel);
             if c.join("vehicle").is_dir() {
@@ -355,6 +360,30 @@ impl Sim {
 
     pub fn function_eval(&mut self, f: i32, t: f64) -> f64 {
         unsafe { omp_function_eval(self.p, f, t) }
+    }
+
+    /// Time derivative of a function.
+    pub fn function_der(&mut self, f: i32, t: f64) -> f64 {
+        unsafe { omp_function_der(self.p, f, t) }
+    }
+
+    /// Total volume of elements of a multiphysics part.
+    pub fn mp_volume(&mut self, solid: i32, elems: &[i32]) -> f64 {
+        unsafe { omp_mp_volume(self.p, solid, elems.as_ptr(), elems.len() as c_int) }
+    }
+
+    /// Output monitor on boundary nodes (see `omp_monitor_add`): kind 0 heat flow of fixed-temperature nodes of an
+    /// mp part, 1 reaction force of its fixed nodes, 2 reaction force of fixed FEA nodes, 3 ground reaction torque of a shaft.
+    pub fn monitor_add(&mut self, kind: i32, id: i32, nodes: &[i32]) -> R<i32> {
+        let r = unsafe { omp_monitor_add(self.p, kind, id, nodes.as_ptr(), nodes.len() as c_int) };
+        self.check(r)
+    }
+
+    /// Values of a monitor (1 or 3).
+    pub fn monitor_get(&mut self, mon: i32) -> Vec<f64> {
+        let mut o = [0.0; 4];
+        let n = unsafe { omp_monitor_get(self.p, mon, o.as_mut_ptr(), 4) };
+        o[..n.clamp(0, 4) as usize].to_vec()
     }
 
     /// New value of a constant function created with kind 0 (read by loads at their next pre-step).
@@ -919,14 +948,22 @@ impl Sim {
     }
 
     pub fn vehicle_get(&mut self, vehicle: i32) -> Vec<f64> {
-        let mut o = vec![0.0; 128];
-        let n = unsafe { omp_vehicle_get(self.p, vehicle, o.as_mut_ptr(), 128) };
+        let mut o = vec![0.0; 256];
+        let n = unsafe { omp_vehicle_get(self.p, vehicle, o.as_mut_ptr(), 256) };
         o.truncate(n.max(0) as usize);
         o
     }
 
     pub fn vehicle_wheels(&mut self, vehicle: i32) -> usize {
         unsafe { omp_vehicle_wheels(self.p, vehicle).max(0) as usize }
+    }
+
+    /// Per wheel (output order): axle index, side (0 left, 1 right), position on the axle
+    /// (0 single, 1 inner, 2 outer), spindle position in the chassis frame, tire radius and width.
+    pub fn vehicle_wheel_info(&mut self, vehicle: i32) -> Vec<[f64; 8]> {
+        let mut o = vec![0.0; 8 * 8];
+        let n = unsafe { omp_vehicle_wheel_info(self.p, vehicle, o.as_mut_ptr(), 8) }.max(0) as usize;
+        o.chunks(8).take(n).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).collect()
     }
 
     /// (body id, shape, size, offset) per visual part

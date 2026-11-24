@@ -521,6 +521,12 @@ double omp_function_eval(OmpSys* s, int fn, double t) {
     return s->funcs[fn]->GetVal(t);
 }
 
+double omp_function_der(OmpSys* s, int fn, double t) {
+    if (fn < 0 || fn >= (int)s->funcs.size())
+        return 0.0;
+    return s->funcs[fn]->GetDer(t);
+}
+
 void omp_function_set_const(OmpSys* s, int fn, double v) {
     if (fn < 0 || fn >= (int)s->funcs.size())
         return;
@@ -2689,6 +2695,197 @@ void omp_mp_nodes_get(OmpSys* s, int solid, double* out) {
         out[4 * i + 2] = p.z();
         out[4 * i + 3] = ms.tf ? ms.tf->NodeData(nd).T() : 0.0;
     }
+}
+
+
+double omp_mp_volume(OmpSys* s, int solid, const int* elems, int ne) {
+    try {
+        auto& ms = GetMp(s, solid);
+        double vol = 0;
+        for (int i = 0; i < ne; i++) {
+            if (elems[i] < 0 || elems[i] >= (int)ms.elems.size())
+                continue;
+            auto el = ms.elems[elems[i]];
+            int order = el->GetQuadratureOrder();
+            int np = el->GetNumMaterialPoints();
+            ChMatrix33<> J;
+            ChVector3d eta;
+            double w;
+            for (int k = 0; k < np; k++) {
+                el->GetMaterialPointWeight(order, k, w, eta);
+                vol += w * el->ComputeJ(eta, J);
+            }
+        }
+        return vol;
+    } catch (...) {
+        return 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------- output monitors
+
+namespace {
+// nodal loads Fi of one multiphysics element: [temperature of every node | displacement of every node (3 each)]
+// for thermo-elastic parts, only the temperatures (thermal) or only the displacements (elastic) otherwise
+bool MpElementLoads(MpSolid& ms, const std::shared_ptr<ChFieldElement>& el, ChVectorDynamic<>& Fi) {
+    if (auto m = std::dynamic_pointer_cast<ChFEModelThermal>(ms.model)) {
+        m->ElementComputeInternalLoads(el, m->ElementData(el), Fi);
+        return true;
+    }
+    if (auto m = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model)) {
+        m->ElementComputeInternalLoads(el, m->ElementData(el), Fi);
+        return true;
+    }
+    if (auto m = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model)) {
+        m->ElementComputeInternalLoads(el, m->ElementData(el), Fi);
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
+int omp_monitor_add(OmpSys* s, int kind, int id, const int* nodes, int n) {
+    OMP_TRY
+    Monitor mon;
+    mon.kind = kind;
+    mon.solid = id;
+    if (kind == 0 || kind == 1) {
+        auto& ms = GetMp(s, id);
+        std::set<ChNodeFEAbase*> want;
+        for (int i = 0; i < n; i++) {
+            if (nodes[i] < 0 || nodes[i] >= (int)ms.nodes.size())
+                throw std::runtime_error("invalid node in monitor");
+            want.insert(ms.nodes[nodes[i]].get());
+        }
+        for (auto& el : ms.elems) {
+            std::vector<int> loc;
+            for (unsigned int k = 0; k < el->GetNumNodes(); k++)
+                if (want.count(el->GetNode(k).get()))
+                    loc.push_back((int)k);
+            if (!loc.empty()) {
+                mon.fel.push_back(el);
+                mon.loc.push_back(loc);
+            }
+        }
+    } else if (kind == 2) {
+        std::set<ChNodeFEAbase*> want;
+        for (int i = 0; i < n; i++) {
+            if (nodes[i] < 0 || nodes[i] >= (int)s->nodes.size())
+                throw std::runtime_error("invalid node in monitor");
+            want.insert(s->nodes[nodes[i]].get());
+        }
+        for (auto& part : s->parts)
+            for (auto& el : part.elems) {
+                std::vector<int> loc;
+                for (unsigned int k = 0; k < el->GetNumNodes(); k++)
+                    if (want.count(el->GetNode(k).get()))
+                        loc.push_back((int)k);
+                if (!loc.empty()) {
+                    mon.el.push_back(el);
+                    mon.loc.push_back(loc);
+                }
+            }
+    } else if (kind == 3) {
+        s->Shaft(id);  // validates the id
+    } else {
+        throw std::runtime_error("unknown monitor kind");
+    }
+    s->monitors.push_back(std::move(mon));
+    return (int)s->monitors.size() - 1;
+    OMP_CATCH(-1)
+}
+
+int omp_monitor_get(OmpSys* s, int mon, double* out, int max) {
+    if (mon < 0 || mon >= (int)s->monitors.size() || max < 1)
+        return 0;
+    auto& m = s->monitors[mon];
+    try {
+        switch (m.kind) {
+            case 0:
+            case 1: {
+                auto& ms = GetMp(s, m.solid);
+                double sum[3] = {0, 0, 0};
+                ChVectorDynamic<> Fi;
+                for (size_t e = 0; e < m.fel.size(); e++) {
+                    if (!MpElementLoads(ms, m.fel[e], Fi))
+                        return 0;
+                    int nn = (int)m.fel[e]->GetNumNodes();
+                    for (int k : m.loc[e]) {
+                        if (m.kind == 0) {
+                            // temperature block first (thermal and thermo-elastic parts)
+                            if (k < Fi.size())
+                                sum[0] -= Fi(k);
+                        } else {
+                            int o = ms.tf ? nn + 3 * k : 3 * k;
+                            if (o + 2 < Fi.size())
+                                for (int c = 0; c < 3; c++)
+                                    sum[c] -= Fi(o + c);
+                        }
+                    }
+                }
+                int nv = m.kind == 0 ? 1 : 3;
+                if (max < nv)
+                    return 0;
+                for (int c = 0; c < nv; c++)
+                    out[c] = sum[c];
+                return nv;
+            }
+            case 2: {
+                if (max < 3)
+                    return 0;
+                double sum[3] = {0, 0, 0};
+                ChVectorDynamic<> Fi;
+                for (size_t e = 0; e < m.el.size(); e++) {
+                    auto& el = m.el[e];
+                    Fi.setZero(el->GetNumCoordsPosLevel());
+                    el->ComputeInternalForces(Fi);
+                    // offset of every node in the element vector
+                    std::vector<unsigned int> off(el->GetNumNodes() + 1, 0);
+                    for (unsigned int k = 0; k < el->GetNumNodes(); k++)
+                        off[k + 1] = off[k] + el->GetNodeNumCoordsPosLevel(k);
+                    for (int k : m.loc[e])
+                        if ((int)off[k] + 2 < Fi.size())
+                            for (int c = 0; c < 3; c++)
+                                sum[c] -= Fi((int)off[k] + c);
+                }
+                out[0] = sum[0];
+                out[1] = sum[1];
+                out[2] = sum[2];
+                return 3;
+            }
+            case 3: {
+                auto sh = s->Shaft(m.solid);
+                double tq = 0;  // torque of the couplings on the shaft
+                for (auto& it : s->items) {
+                    if (it.kind != ItemKind::ShaftCouple)
+                        continue;
+                    if (it.subtype == 0 && it.sa && it.sb) {
+                        double T = it.k * (it.sa->GetPos() - it.sb->GetPos() - it.phase) + it.c * (it.sa->GetPosDt() - it.sb->GetPosDt());
+                        if (it.sa == sh)
+                            tq -= T;
+                        if (it.sb == sh)
+                            tq += T;
+                    } else if (auto pl = std::dynamic_pointer_cast<ChShaftsPlanetary>(it.obj)) {
+                        if (pl->GetShaft1() == sh.get())
+                            tq += pl->GetReaction1();
+                        if (pl->GetShaft2() == sh.get())
+                            tq += pl->GetReaction2();
+                        if (pl->GetShaft3() == sh.get())
+                            tq += pl->GetTorqueReactionOn3();
+                    } else if (auto c = std::dynamic_pointer_cast<ChShaftsCouple>(it.obj)) {
+                        if (c->GetShaft1() == sh.get())
+                            tq += c->GetReaction1();
+                        if (c->GetShaft2() == sh.get())
+                            tq += c->GetReaction2();
+                    }
+                }
+                out[0] = -tq;  // ground on the system
+                return 1;
+            }
+        }
+    } catch (...) {
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------- analysis

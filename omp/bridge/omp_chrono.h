@@ -59,6 +59,8 @@ void omp_set_data_path(const char* path);
 //      5 polynomial [c0, c1, ...]; 6 square pulse [t_on, t_off, value]
 int omp_function(OmpSys* s, int kind, const double* p, int np);
 double omp_function_eval(OmpSys* s, int fn, double t);
+// time derivative of a function (analytic or finite difference, whatever ChFunction::GetDer gives)
+double omp_function_der(OmpSys* s, int fn, double t);
 // Sets the value of a constant function (kind 0) between steps: loads that read it pick the new
 // value up in their next pre-step update (co-simulation with the lumped thermal network).
 void omp_function_set_const(OmpSys* s, int fn, double v);
@@ -237,6 +239,20 @@ int omp_mp_node_count(OmpSys* s, int solid);
 // 4 values per node: x, y, z, T (T = 0 when the model has no temperature field)
 void omp_mp_nodes_get(OmpSys* s, int solid, double* out);
 
+// Total volume of the given elements of a multiphysics part (quadrature of the element Jacobian).
+double omp_mp_volume(OmpSys* s, int solid, const int* elems, int ne);
+
+// ---- output monitors on boundary nodes --------------------------------------------
+// Created once after the model is built, read at every output sample.
+//  kind 0: heat flow [W] injected into multiphysics part `id` through the fixed-temperature nodes (1 value)
+//  kind 1: reaction force [N] of the supports (fixed nodes) of multiphysics part `id` (3 values)
+//  kind 2: reaction force [N] of fixed FEA nodes (global node ids; 3 values, absolute frame)
+//  kind 3: reaction torque [N·m] of the ground on the system through shaft `id` (couplings to that shaft; 1 value)
+// Reaction = minus the internal element force on the node (the nodal loads of the elements on the fixed node).
+int omp_monitor_add(OmpSys* s, int kind, int id, const int* nodes, int n);
+// Writes the monitor values, returns their number
+int omp_monitor_get(OmpSys* s, int mon, double* out, int max);
+
 // ---- analysis ----------------------------------------------------------------
 // integrator 0 Euler implicit linearized, 1 Euler implicit (Newton), 2 HHT, 3 Newmark
 void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol);
@@ -277,9 +293,17 @@ int omp_driver_add(OmpSys* s, int vehicle, int type, int fn1, int fn2, int fn3, 
 // Index of the chassis body of a vehicle (usable as a rigid body by other components).
 int omp_vehicle_chassis(OmpSys* s, int vehicle);
 // out: x y z, vx vy vz, speed, yaw, roll, pitch, engine speed, engine torque, gear,
-//      throttle, steering, braking, driveline torque, then per wheel (up to 6):
-//      omega, tire longitudinal force, lateral force, vertical force, slip, slip angle
+//      throttle, steering, braking, driveshaft speed, driveshaft torque, sprocket speed L R,
+//      sprocket torque L R (tracked vehicles), then per wheel (up to 8): omega, tire longitudinal
+//      force, lateral force, vertical force, slip, slip angle, tire moments Mx My Mz (tire forces
+//      and moments in the tire frame at the contact patch), steer angle, wheel travel (spindle
+//      height in the chassis frame relative to the first output), spring force, shock force,
+//      brake torque, driveline torque on the spindle
 int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max);
+// Wheels of a wheeled vehicle in the order of omp_vehicle_get, 8 values each: axle index, side
+// (0 left, 1 right), position on the axle (0 single, 1 inner, 2 outer), spindle position in the
+// chassis frame x y z, tire radius, tire width. Returns the count.
+int omp_vehicle_wheel_info(OmpSys* s, int vehicle, double* out, int max_wheels);
 // Number of wheels / track shoes etc. for result channel naming.
 int omp_vehicle_wheels(OmpSys* s, int vehicle);
 // Visualization parts, 8 values each: body id, shape (0 box, 2 cylinder about Y), size x y z

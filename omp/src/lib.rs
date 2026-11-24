@@ -17,6 +17,7 @@
 //! * [`demos`] — example models (one file each)
 //! * [`mcp`] — AI assistant: tool layer, MCP server (`omp-mcp`), LLM client
 //! * [`chrono`] — safe wrapper over the `omp_chrono` C bridge
+//! * [`units`] — unit families and display conversions (attribute inputs, plot axes)
 
 pub mod assemble;
 pub mod audio;
@@ -37,6 +38,7 @@ pub mod run;
 pub mod scope;
 pub mod thermal_net;
 pub mod thermviz;
+pub mod units;
 pub mod validate;
 pub mod vehicle;
 /// WBM acoustics as an additional analysis (`wbm/link.rs`).

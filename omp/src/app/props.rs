@@ -1,6 +1,7 @@
 //! Attribute editor (selected component) with attributes that depend on other choices,
 //! FE part geometry / connection-area editor, run setup and case setup editors.
 
+use super::icons::{self, ui as ic};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Line, Plot};
 use omp::fe::{Area, BoolOp, FePart, Feature, PartDim, Selector, Shape};
@@ -11,6 +12,98 @@ use omp::model::{FnSpec, Integrator, Project, StudyKind, Value};
 /// small and large values are shown the same way, so values like 1e-9 are not rounded to 0.
 fn num_edit(ui: &mut egui::Ui, v: &mut f64) -> bool {
     num_edit_range(ui, v, f64::NEG_INFINITY, f64::INFINITY)
+}
+
+/// Number editor that shows the stored value `v` as `a·v + b` (a display unit of the attribute's unit
+/// family, see [`display_affine`]) and writes typed / dragged values back through the inverse map. The
+/// drag speed scales with the displayed value (and with `a` for the minimum speed). With the identity
+/// map `v` is edited directly, so there is no rounding drift when the display unit is the stored one.
+fn num_edit_aff(ui: &mut egui::Ui, v: &mut f64, a: f64, b: f64) -> egui::Response {
+    num_edit_aff_ms(ui, v, a, b, 1e-4)
+}
+
+/// [`num_edit_aff`] with the minimum drag speed `min_speed` given in the stored unit.
+fn num_edit_aff_ms(ui: &mut egui::Ui, v: &mut f64, a: f64, b: f64, min_speed: f64) -> egui::Response {
+    let identity = a == 1.0 && b == 0.0;
+    let mut d = if identity { *v } else { a * *v + b };
+    let speed = (d.abs() * 0.01).max(min_speed * a.abs());
+    let r = ui.add(
+        egui::DragValue::new(&mut d)
+            .speed(speed)
+            .custom_formatter(|n, _| omp::model::fmt_sci(n))
+            .custom_parser(omp::model::parse_sci),
+    );
+    if r.changed() {
+        *v = if identity { d } else { (d - b) / a };
+    }
+    r
+}
+
+/// `(a, b)` with `shown = a · stored + b` for the stored `base_unit` and the chosen `display_unit`
+/// (empty = the stored unit); identity when the units are not convertible.
+pub fn display_affine(base_unit: &str, display_unit: &str) -> (f64, f64) {
+    if display_unit.is_empty() { (1.0, 0.0) } else { omp::units::affine(base_unit, display_unit) }
+}
+
+/// Name of the unit values are shown in: `display_unit` when it is a valid alternative of `base_unit`,
+/// otherwise `base_unit` itself.
+pub fn shown_unit(base_unit: &str, display_unit: &str) -> String {
+    let alts = omp::units::alternatives(base_unit);
+    if !display_unit.is_empty() && alts.contains(&display_unit) { display_unit.to_string() } else { base_unit.to_string() }
+}
+
+/// Compact unit dropdown replacing the static unit label of an input. Offers
+/// `units::alternatives(base_unit)`; units without alternatives (dimensionless, compound, unknown) keep a
+/// plain weak label. `display_unit` is the chosen unit, empty = the stored `base_unit` (choosing the
+/// stored unit clears it again). Returns true when the choice changed. Does not touch any value, so
+/// the caller keeps the stored value and only changes what it is shown as.
+pub fn unit_selector(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, base_unit: &str, display_unit: &mut String) -> bool {
+    let alts = omp::units::alternatives(base_unit);
+    if alts.is_empty() {
+        ui.label(RichText::new(base_unit).weak());
+        return false;
+    }
+    if !display_unit.is_empty() && !alts.contains(&display_unit.as_str()) {
+        display_unit.clear();
+    }
+    let cur = if display_unit.is_empty() { alts[0].to_string() } else { display_unit.clone() };
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id_salt).selected_text(RichText::new(&cur).weak()).width(42.0).show_ui(ui, |ui| {
+        for (i, u) in alts.iter().enumerate() {
+            if ui.selectable_label(cur == *u, *u).clicked() && cur != *u {
+                *display_unit = if i == 0 { String::new() } else { u.to_string() };
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Numeric input with a unit dropdown: the DragValue shows and accepts the value in `display_unit`,
+/// while `value` stays in `base_unit` (the attribute definition's unit). Offset units (°C, °F) are handled.
+/// Returns the DragValue response (`changed()` = the value changed); a unit switch only changes
+/// `display_unit`, so compare it before / after to persist it. `id_salt` must be unique per input.
+pub fn num_with_unit(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, value: &mut f64, base_unit: &str, display_unit: &mut String) -> egui::Response {
+    num_with_unit_speed(ui, id_salt, value, base_unit, display_unit, 1e-4)
+}
+
+/// [`num_with_unit`] with the minimum drag speed `min_speed` (in the stored unit, for values near 0).
+pub fn num_with_unit_speed(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, value: &mut f64, base_unit: &str, display_unit: &mut String, min_speed: f64) -> egui::Response {
+    let (a, b) = display_affine(base_unit, display_unit);
+    let r = num_edit_aff_ms(ui, value, a, b, min_speed);
+    unit_selector(ui, id_salt, base_unit, display_unit);
+    r
+}
+
+/// Three numeric inputs sharing one unit dropdown (see [`num_with_unit`]); true when a component changed.
+pub fn vec3_with_unit(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, v: &mut [f64; 3], base_unit: &str, display_unit: &mut String) -> bool {
+    let (a, b) = display_affine(base_unit, display_unit);
+    let mut c = false;
+    for k in 0..3 {
+        c |= num_edit_aff(ui, &mut v[k], a, b).changed();
+    }
+    unit_selector(ui, id_salt, base_unit, display_unit);
+    c
 }
 
 /// [`num_edit`] restricted to `lo..=hi` (typed and dragged values are clamped, existing ones too).
@@ -26,13 +119,12 @@ fn num_edit_range(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64) -> bool {
     .changed()
 }
 
-/// Time step style editor: only values of at least [`omp::model::MIN_TIME_STEP`] (1e-8 s) are accepted;
-/// with `allow_zero` the value 0 stays possible (meaning "automatic"), anything in between snaps to the minimum.
-fn step_edit(ui: &mut egui::Ui, v: &mut f64, allow_zero: bool) -> bool {
+/// Time-step limits for a value edited without a range (e.g. in another display unit): only values of at least
+/// [`omp::model::MIN_TIME_STEP`] (1e-8 s) are accepted, with `allow_zero` 0 stays possible (meaning "automatic");
+/// below the minimum snaps to it (or 0), non-finite / negative values fall back to `before`.
+/// True when the result differs from `before`.
+fn step_snap(v: &mut f64, before: f64, allow_zero: bool) -> bool {
     let min = omp::model::MIN_TIME_STEP;
-    let before = *v;
-    let speed = (v.abs() * 0.01).max(min);
-    let mut changed = ui.add(egui::DragValue::new(v).speed(speed).range(if allow_zero { 0.0 } else { min }..=f64::MAX).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci)).changed();
     if allow_zero && *v > 0.0 && *v < min {
         // between 0 and the minimum: round to the nearer of the two
         *v = if *v < 0.5 * min { 0.0 } else { min };
@@ -40,8 +132,10 @@ fn step_edit(ui: &mut egui::Ui, v: &mut f64, allow_zero: bool) -> bool {
     if !v.is_finite() || *v < 0.0 {
         *v = before.max(if allow_zero { 0.0 } else { min });
     }
-    changed &= *v != before;
-    changed
+    if !allow_zero && *v < min {
+        *v = min;
+    }
+    *v != before
 }
 
 fn v3_edit(ui: &mut egui::Ui, v: &mut [f64; 3]) -> bool {
@@ -58,7 +152,7 @@ fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &[&str]) -> 
     let mut changed = false;
     ui.horizontal(|ui| {
         changed |= ui.add(egui::TextEdit::singleline(path).desired_width(170.0).hint_text("file path")).changed();
-        if ui.small_button("📂").on_hover_text("browse").clicked() {
+        if ui.add(egui::Button::new(icons::atom_sized(ic::FOLDER_OPEN, 14.0)).small()).on_hover_text("Browse").clicked() {
             let mut d = rfd::FileDialog::new();
             if !ext.is_empty() {
                 d = d.add_filter(desc, ext);
@@ -73,7 +167,8 @@ fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &[&str]) -> 
 }
 
 /// Editor for one attribute; returns true when changed.
-fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<String>, t_end: f64, key: &str) -> bool {
+/// `disp` is the display unit chosen for this attribute (empty = the definition's unit).
+fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<String>, t_end: f64, key: &str, disp: &mut String) -> bool {
     let mut changed = false;
     match kind {
         ParamKind::Num(unit) => {
@@ -83,19 +178,23 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                         ui.label("[");
                         changed |= ui.add(egui::TextEdit::singleline(name).desired_width(130.0).hint_text("name or expression")).changed();
                         ui.label("]");
-                        if ui.small_button("#").on_hover_text("use a fixed number").clicked() {
+                        // case parameters hold values in the definition's unit
+                        ui.label(RichText::new(*unit).weak());
+                        if ui.small_button("#").on_hover_text("Use a fixed number").clicked() {
                             *val = Value::Num(0.0);
                             changed = true;
                         }
                     }
                     Value::Num(v) => {
                         // time steps and sampling times: never negative, at least 1e-8 s (0 = automatic)
+                        let before = *v;
+                        let ch = num_with_unit(ui, format!("{id}_unit"), v, unit, disp).changed();
                         if *unit == "s" && matches!(key, "step" | "ts") {
-                            changed |= step_edit(ui, v, true);
+                            changed |= ch && step_snap(v, before, true);
                         } else {
-                            changed |= num_edit(ui, v);
+                            changed |= ch;
                         }
-                        if ui.small_button("[ ]").on_hover_text("make this a case-setup parameter").clicked() {
+                        if ui.small_button("[ ]").on_hover_text("Make this a case-setup parameter").clicked() {
                             let name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
                             project_params.push(format!("{name}={v}"));
                             *val = Value::Param(name);
@@ -107,7 +206,6 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                         changed = true;
                     }
                 }
-                ui.label(RichText::new(*unit).weak());
             });
         }
         ParamKind::Int => {
@@ -129,13 +227,13 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                     ui.label("[");
                     changed |= ui.add(egui::TextEdit::singleline(&mut t).desired_width(190.0).hint_text("x; y; z")).changed();
                     ui.label("]");
-                    if ui.small_button("#").on_hover_text("use fixed numbers").clicked() {
+                    ui.label(RichText::new(*unit).weak());
+                    if ui.small_button("#").on_hover_text("Use fixed numbers").clicked() {
                         *val = Value::Vec3([0.0; 3]);
                         changed = true;
                     } else if changed {
                         *val = Value::Param(t.clone());
                     }
-                    ui.label(RichText::new(*unit).weak());
                 });
             } else {
                 let mut v = match val {
@@ -144,14 +242,13 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                     _ => [0.0; 3],
                 };
                 ui.horizontal(|ui| {
-                    changed |= v3_edit(ui, &mut v);
-                    if ui.small_button("[ ]").on_hover_text("give the three components as expressions of case parameters").clicked() {
+                    changed |= vec3_with_unit(ui, format!("{id}_unit"), &mut v, unit, disp);
+                    if ui.small_button("[ ]").on_hover_text("Give the three components as expressions of case parameters").clicked() {
                         *val = Value::Param(format!("{}; {}; {}", v[0], v[1], v[2]));
                         changed = true;
                     } else if changed {
                         *val = Value::Vec3(v);
                     }
-                    ui.label(RichText::new(*unit).weak());
                 });
             }
         }
@@ -207,7 +304,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                 Value::Num(v) => FnSpec::Const { v: *v },
                 _ => FnSpec::Const { v: 0.0 },
             };
-            if fn_edit(ui, id, &mut f, xl, yl, t_end) {
+            if fn_edit_u(ui, id, &mut f, xl, yl, t_end, Some(disp)) {
                 *val = Value::Func(f);
                 changed = true;
             }
@@ -217,7 +314,15 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
 }
 
 /// Editor for a function (ChFunction) with a preview plot and data-file import.
+#[allow(dead_code)]
 pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, t_end: f64) -> bool {
+    fn_edit_u(ui, id, f, xl, yl, t_end, None)
+}
+
+/// [`fn_edit`] with a unit dropdown for the y quantity (constant value, table y column, step / pulse
+/// levels, sine amplitude and offset, ramp start value): `disp` is the display unit (empty = `yl`),
+/// the function itself stays in `yl`. Changing the unit alone does not report a change.
+pub fn fn_edit_u(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, t_end: f64, mut disp: Option<&mut String>) -> bool {
     let mut changed = false;
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
@@ -230,7 +335,7 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
                     }
                 }
             });
-            if ui.small_button("📂 CSV…").on_hover_text("import the history from a CSV / TXT / DAT file (columns: x, y, …)").clicked()
+            if ui.add(egui::Button::new((icons::atom_sized(ic::FOLDER_OPEN, 14.0), "CSV…")).small()).on_hover_text("Import the history from a CSV / TXT / DAT file (columns: x, y, …)").clicked()
                 && let Some(p) = rfd::FileDialog::new().add_filter("data", &["csv", "txt", "dat", "tsv"]).pick_file() {
                     let mut nf = FnSpec::File { path: p.display().to_string(), x_col: 0, y_col: 1, scale: 1.0, pts: vec![] };
                     if nf.reload().is_ok() {
@@ -238,35 +343,43 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
                         changed = true;
                     }
                 }
+            if let Some(d) = disp.as_deref_mut()
+                && !omp::units::alternatives(yl).is_empty() {
+                    ui.label(RichText::new("unit").weak());
+                    unit_selector(ui, format!("{id}_yunit"), yl, d);
+                }
         });
-        let mut row = |ui: &mut egui::Ui, label: &str, v: &mut f64| {
+        let (ya, yb) = disp.as_deref().map(|d| display_affine(yl, d)).unwrap_or((1.0, 0.0));
+        let ylab = disp.as_deref().map(|d| shown_unit(yl, d)).unwrap_or_else(|| yl.to_string());
+        // `y`: the value is of the function's y quantity and is shown in the chosen display unit
+        let mut row = |ui: &mut egui::Ui, label: &str, v: &mut f64, y: bool| {
             ui.horizontal(|ui| {
                 ui.label(label);
-                changed |= num_edit(ui, v);
+                changed |= if y { num_edit_aff(ui, v, ya, yb).changed() } else { num_edit(ui, v) };
             });
         };
         match f {
-            FnSpec::Const { v } => row(ui, "value", v),
+            FnSpec::Const { v } => row(ui, "value", v, true),
             FnSpec::Ramp { y0, slope } => {
-                row(ui, "y0", y0);
-                row(ui, "slope", slope);
+                row(ui, "y0", y0, true);
+                row(ui, "slope", slope, false);
             }
             FnSpec::Sine { amp, freq, phase, offset } => {
-                row(ui, "amplitude", amp);
-                row(ui, "frequency [Hz]", freq);
-                row(ui, "phase [rad]", phase);
-                row(ui, "offset", offset);
+                row(ui, "amplitude", amp, true);
+                row(ui, "frequency [Hz]", freq, false);
+                row(ui, "phase [rad]", phase, false);
+                row(ui, "offset", offset, true);
             }
             FnSpec::Step { t0, y0, t1, y1 } => {
-                row(ui, "x0", t0);
-                row(ui, "y0", y0);
-                row(ui, "x1", t1);
-                row(ui, "y1", y1);
+                row(ui, "x0", t0, false);
+                row(ui, "y0", y0, true);
+                row(ui, "x1", t1, false);
+                row(ui, "y1", y1, true);
             }
             FnSpec::Pulse { t_on, t_off, value } => {
-                row(ui, "on at", t_on);
-                row(ui, "off at", t_off);
-                row(ui, "value", value);
+                row(ui, "on at", t_on, false);
+                row(ui, "off at", t_off, false);
+                row(ui, "value", value, true);
             }
             FnSpec::Poly { c } => {
                 for (i, ci) in c.iter_mut().enumerate() {
@@ -280,7 +393,7 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
                         c.push(0.0);
                         changed = true;
                     }
-                    if c.len() > 1 && ui.small_button("− term").clicked() {
+                    if c.len() > 1 && ui.add(egui::Button::new((icons::atom_sized(ic::MINUS, 14.0), "term")).small()).clicked() {
                         c.pop();
                         changed = true;
                     }
@@ -289,12 +402,12 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
             FnSpec::Table { pts } => {
                 egui::Grid::new(format!("{id}_tab")).striped(true).show(ui, |ui| {
                     ui.label(RichText::new(xl).weak());
-                    ui.label(RichText::new(yl).weak());
+                    ui.label(RichText::new(&ylab).weak());
                     ui.end_row();
                     let mut remove = None;
                     for (i, p) in pts.iter_mut().enumerate() {
                         changed |= num_edit(ui, &mut p[0]);
-                        changed |= num_edit(ui, &mut p[1]);
+                        changed |= num_edit_aff(ui, &mut p[1], ya, yb).changed();
                         if ui.small_button("×").clicked() {
                             remove = Some(i);
                         }
@@ -319,7 +432,7 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
                 let mut reload = false;
                 ui.horizontal(|ui| {
                     reload |= file_pick(ui, path, "data", &["csv", "txt", "dat", "tsv"]);
-                    if ui.small_button("⟳").on_hover_text("reload the file").clicked() {
+                    if ui.add(egui::Button::new(icons::atom_sized(ic::RELOAD, 14.0)).small()).on_hover_text("Reload the file").clicked() {
                         reload = true;
                     }
                 });
@@ -385,7 +498,7 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
             xs.push(b);
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let pts: Vec<[f64; 2]> = xs.into_iter().map(|x| [x, f.eval(x)]).collect();
+        let pts: Vec<[f64; 2]> = xs.into_iter().map(|x| [x, ya * f.eval(x) + yb]).collect();
         if let Some(t) = note {
             ui.label(egui::RichText::new(t).small().weak());
         }
@@ -396,7 +509,7 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
             .allow_scroll(false)
             .show_axes([true, true])
             .x_axis_label(xl.to_string())
-            .show(ui, |pu| pu.line(Line::new(yl.to_string(), pts).color(Color32::from_rgb(90, 160, 240))));
+            .show(ui, |pu| pu.line(Line::new(ylab.clone(), pts).color(Color32::from_rgb(90, 160, 240))));
     });
     changed
 }
@@ -411,7 +524,7 @@ pub struct EditorCtx<'a> {
     pub open_doc: &'a mut Option<&'static str>,
 }
 
-/// Label with an ⓘ info icon showing `help` on hover.
+/// Label with an info icon showing `help` on hover.
 pub fn label_info(ui: &mut egui::Ui, label: &str, help: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -420,12 +533,12 @@ pub fn label_info(ui: &mut egui::Ui, label: &str, help: &str) {
     });
 }
 
-/// ⓘ icon with a hover text (nothing when `help` is empty).
+/// Info icon with a hover text (nothing when `help` is empty).
 pub fn info(ui: &mut egui::Ui, help: &str) {
     if help.is_empty() {
         return;
     }
-    ui.add(egui::Label::new(RichText::new("ⓘ").small().color(Color32::from_rgb(110, 160, 230))).sense(egui::Sense::hover()))
+    icons::show(ui, ic::INFO, 13.0, Color32::from_rgb(110, 160, 230))
         .on_hover_ui(|ui| {
             ui.set_max_width(380.0);
             ui.label(help);
@@ -445,13 +558,13 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     let mut comp = comp;
     ui.horizontal(|ui| {
         let c = def.dim.color();
-        ui.label(RichText::new(def.icon).size(22.0).color(Color32::from_rgb(c[0], c[1], c[2])));
+        super::icons::show(ui, super::icons::kind(def.kind), 26.0, Color32::from_rgb(c[0], c[1], c[2]));
         ui.vertical(|ui| {
             ui.label(RichText::new(def.name).strong());
-            ui.label(RichText::new(format!("{} · {} · Chrono: {}", def.dim.short(), def.cat.name(), def.chrono)).small().weak());
+            ui.label(RichText::new(format!("{} · {} · {}", def.dim.short(), def.cat.name(), def.physics_ref())).small().weak());
         });
     });
-    if ui.button("📖 Component documentation").on_hover_text("ports, attributes and modelling notes of this component").clicked() {
+    if ui.add(icons::button(ic::BOOK, "Component documentation")).on_hover_text("Ports, attributes and modelling notes of this component").clicked() {
         *ctx.open_doc = Some(def.kind);
     }
     ui.horizontal(|ui| {
@@ -460,7 +573,11 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     });
     ui.label(RichText::new(def.description).small());
     for i in ctx.issues.iter().filter(|i| i.comp == Some(id)) {
-        ui.colored_label(if i.error { Color32::from_rgb(235, 90, 80) } else { Color32::from_rgb(230, 160, 60) }, format!("{} {}", if i.error { "✖" } else { "⚠" }, i.msg));
+        let col = if i.error { Color32::from_rgb(235, 90, 80) } else { Color32::from_rgb(230, 160, 60) };
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, if i.error { ic::ERROR } else { ic::WARNING }, 14.0, col);
+            ui.colored_label(col, &i.msg);
+        });
     }
     ui.separator();
     let ports = library::ports_of(&comp);
@@ -484,8 +601,19 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                 for p in visible {
                     label_info(ui, p.label, &omp::docs::param_help(def.kind, p.key));
                     let mut val = comp.params.get(p.key).cloned().unwrap_or_else(|| p.default.clone());
-                    if value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key) {
+                    // display unit of this attribute (empty = the definition's unit), kept in the component
+                    let mut disp = comp.units.get(p.key).cloned().unwrap_or_default();
+                    let disp_before = disp.clone();
+                    if value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key, &mut disp) {
                         comp.params.insert(p.key.to_string(), val);
+                        changed = true;
+                    }
+                    if disp != disp_before {
+                        if disp.is_empty() {
+                            comp.units.remove(p.key);
+                        } else {
+                            comp.units.insert(p.key.to_string(), disp);
+                        }
                         changed = true;
                     }
                     ui.end_row();
@@ -793,10 +921,10 @@ fn fe_geometry_editor(ui: &mut egui::Ui, comp: &mut omp::model::Component, ctx: 
                     }
                     ui.label(RichText::new(f.shape.name()).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("🗑").clicked() {
+                        if ui.add(egui::Button::new(icons::atom_sized(ic::TRASH, 14.0)).small()).clicked() {
                             remove = Some(k);
                         }
-                        if k > 0 && ui.small_button("⬆").clicked() {
+                        if k > 0 && ui.add(egui::Button::new(icons::atom_sized(ic::ARROW_UP, 14.0)).small()).clicked() {
                             up = Some(k);
                         }
                     });
@@ -836,7 +964,7 @@ fn fe_geometry_editor(ui: &mut egui::Ui, comp: &mut omp::model::Component, ctx: 
                     if fe.dim == PartDim::Solid {
                         changed |= ui.checkbox(&mut a.surface_only, "surface only").changed();
                     }
-                    if ui.small_button("🗑").clicked() {
+                    if ui.add(egui::Button::new(icons::atom_sized(ic::TRASH, 14.0)).small()).clicked() {
                         remove = Some(k);
                     }
                 });
@@ -887,10 +1015,50 @@ fn fe_geometry_editor(ui: &mut egui::Ui, comp: &mut omp::model::Component, ctx: 
             changed = true;
         }
     });
-    if ui.button("🧊 Mesh view & paint areas…").on_hover_text("open the FE part editor: mesh preview, statistics and painting of connection areas").clicked() {
+    if ui.add(icons::button(ic::CUBE, "Mesh view & paint areas…")).on_hover_text("Open the FE part editor: mesh preview, statistics and painting of connection areas").clicked() {
         *ctx.open_fe_editor = Some(id);
     }
     changed
+}
+
+type UnitMap = std::collections::BTreeMap<String, String>;
+
+/// Reads the display unit stored under `key` in the run setup (empty = default).
+fn unit_get(units: &UnitMap, key: &str) -> String {
+    units.get(key).cloned().unwrap_or_default()
+}
+
+/// Stores a changed display unit (removing the entry for the default); true when it changed.
+fn unit_put(units: &mut UnitMap, key: &str, disp: String, before: &str) -> bool {
+    if disp == before {
+        return false;
+    }
+    if disp.is_empty() {
+        units.remove(key);
+    } else {
+        units.insert(key.to_string(), disp);
+    }
+    true
+}
+
+/// Run-setup number input with unit dropdown; true when the value or the unit changed.
+fn run_num(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, base: &str) -> bool {
+    let mut d = unit_get(units, key);
+    let before = d.clone();
+    let mut c = num_with_unit(ui, format!("rs_u_{key}"), v, base, &mut d).changed();
+    c |= unit_put(units, key, d, &before);
+    c
+}
+
+/// Run-setup time-step input (limits of [`step_snap`]) with a time-unit dropdown.
+fn run_step(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, allow_zero: bool) -> bool {
+    let mut d = unit_get(units, key);
+    let before = d.clone();
+    let old = *v;
+    let ch = num_with_unit_speed(ui, format!("rs_u_{key}"), v, "s", &mut d, omp::model::MIN_TIME_STEP).changed();
+    let mut c = ch && step_snap(v, old, allow_zero);
+    c |= unit_put(units, key, d, &before);
+    c
 }
 
 /// Frequency range and number / spacing of the frequencies of the study sweep (two grid rows).
@@ -898,10 +1066,14 @@ fn sweep_rows(ui: &mut egui::Ui, st: &mut omp::model::Study, label: &str) -> boo
     let mut changed = false;
     label_info(ui, label, omp::docs::study_help("f_range"));
     ui.horizontal(|ui| {
-        changed |= num_edit(ui, &mut st.f_min);
+        let mut d = unit_get(&st.units, "f_range");
+        let before = d.clone();
+        let (a, b) = display_affine("Hz", &d);
+        changed |= num_edit_aff(ui, &mut st.f_min, a, b).changed();
         ui.label("…");
-        changed |= num_edit(ui, &mut st.f_max);
-        ui.label("Hz");
+        changed |= num_edit_aff(ui, &mut st.f_max, a, b).changed();
+        unit_selector(ui, "rs_u_f_range", "Hz", &mut d);
+        changed |= unit_put(&mut st.units, "f_range", d, &before);
     });
     ui.end_row();
     label_info(ui, "Frequencies", omp::docs::study_help("n_freq"));
@@ -970,8 +1142,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             for (l, k, v) in [("End time", "t_end", &mut st.t_end), ("Time step", "dt", &mut st.dt), ("Output interval", "out_dt", &mut st.out_dt)] {
                                 label_info(ui, l, omp::docs::study_help(k));
                                 ui.horizontal(|ui| {
-                                    changed |= step_edit(ui, v, false);
-                                    ui.label("s");
+                                    changed |= run_step(ui, &mut st.units, k, v, false);
                                 });
                                 ui.end_row();
                             }
@@ -1062,19 +1233,39 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                 let cs = &mut st.circuit;
                 egui::Grid::new("rs_circuit").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
                     if transient {
-                        label_info(ui, "Integration rule", omp::docs::study_help("circuit_method"));
+                        label_info(ui, "Integration method", omp::docs::study_help("circuit_method"));
                         ui.horizontal_wrapped(|ui| {
                             for m in omp::model::CircuitMethod::ALL {
                                 changed |= ui.selectable_value(&mut cs.method, m, m.name()).changed();
                             }
                         });
                         ui.end_row();
-                        label_info(ui, "Circuit time step (0 = automatic)", omp::docs::study_help("circuit_step"));
-                        ui.horizontal(|ui| {
-                            changed |= step_edit(ui, &mut cs.step, true);
-                            ui.label("s");
+                        label_info(ui, "Step control", omp::docs::study_help("circuit_adaptive"));
+                        ui.horizontal_wrapped(|ui| {
+                            changed |= ui.selectable_value(&mut cs.adaptive, false, "Fixed step").changed();
+                            changed |= ui.selectable_value(&mut cs.adaptive, true, "Adaptive").changed();
+                            changed |= ui.checkbox(&mut cs.locate_events, "Locate switching instants").on_hover_text(omp::docs::study_help("circuit_events")).changed();
                         });
                         ui.end_row();
+                        label_info(ui, if cs.adaptive { "Initial / nominal step (0 = automatic)" } else { "Circuit time step (0 = automatic)" }, omp::docs::study_help("circuit_step"));
+                        ui.horizontal(|ui| {
+                            changed |= run_step(ui, &mut st.units, "circuit_step", &mut cs.step, true);
+                        });
+                        ui.end_row();
+                        if cs.adaptive {
+                            label_info(ui, "Step error tolerance (rel. / abs.)", omp::docs::study_help("circuit_lte"));
+                            ui.horizontal(|ui| {
+                                changed |= num_edit_range(ui, &mut cs.lte_reltol, 1e-9, 1e-1);
+                                changed |= num_edit_range(ui, &mut cs.lte_abstol, 1e-18, 1e-1);
+                            });
+                            ui.end_row();
+                            label_info(ui, "Smallest / largest step (0 = auto)", omp::docs::study_help("circuit_limits"));
+                            ui.horizontal(|ui| {
+                                changed |= run_step(ui, &mut st.units, "circuit_min_step", &mut cs.min_step, true);
+                                changed |= run_step(ui, &mut st.units, "circuit_max_step", &mut cs.max_step, true);
+                            });
+                            ui.end_row();
+                        }
                         label_info(ui, "Steps per switching period", omp::docs::study_help("sw_points"));
                         changed |= ui.add(egui::DragValue::new(&mut cs.sw_points).speed(1.0).range(1.0..=2000.0).max_decimals(0)).changed();
                         ui.end_row();
@@ -1096,8 +1287,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                     ui.end_row();
                     label_info(ui, "Ambient temperature", omp::docs::study_help("t_amb"));
                     ui.horizontal(|ui| {
-                        changed |= num_edit(ui, &mut cs.t_amb);
-                        ui.label("°C");
+                        changed |= run_num(ui, &mut st.units, "t_amb", &mut cs.t_amb, "°C");
                     });
                     ui.end_row();
                 });
@@ -1120,7 +1310,17 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                     if scope.chem_ignition {
                         label_info(ui, "Ignition criterion", omp::docs::study_help("ign_rise"));
                         ui.horizontal(|ui| {
-                            changed |= ui.add(egui::DragValue::new(&mut cs.ign_rise).speed(5.0).range(10.0..=5000.0).prefix("ΔT ≥ ").suffix(" K")).changed();
+                            // a temperature difference: scale only, no offset (1 K = 1 °C = 1.8 °F)
+                            let mut d = unit_get(&st.units, "ign_rise");
+                            let before = d.clone();
+                            let (a, _) = display_affine("K", &d);
+                            ui.label("ΔT ≥");
+                            if num_edit_aff_ms(ui, &mut cs.ign_rise, a, 0.0, 1.0).changed() {
+                                cs.ign_rise = cs.ign_rise.clamp(10.0, 5000.0);
+                                changed = true;
+                            }
+                            unit_selector(ui, "rs_u_ign_rise", "K", &mut d);
+                            changed |= unit_put(&mut st.units, "ign_rise", d, &before);
                         });
                         ui.end_row();
                     }
@@ -1210,10 +1410,10 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                     if scope.bodies {
                         label_info(ui, "Gravity", omp::docs::study_help("gravity"));
                         ui.horizontal(|ui| {
-                            for k in 0..3 {
-                                changed |= num_edit(ui, &mut st.gravity[k]);
-                            }
-                            ui.label(RichText::new("m/s²").weak());
+                            let mut d = unit_get(&st.units, "gravity");
+                            let before = d.clone();
+                            changed |= vec3_with_unit(ui, "rs_u_gravity", &mut st.gravity, "m/s²", &mut d);
+                            changed |= unit_put(&mut st.units, "gravity", d, &before);
                         });
                         ui.end_row();
                     }
@@ -1246,9 +1446,21 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         ui.end_row();
                         label_info(ui, "Collision envelope / margin", "Envelope: distance at which contacts are detected before touching; margin: inner rounding of the collision shapes (ChCollisionModel::SetDefaultSuggestedEnvelope / Margin). 0 = Chrono defaults (0.03 m / 0.01 m). Small parts need small values (e.g. 0.002 m).");
                         ui.horizontal(|ui| {
-                            changed |= ui.add(egui::DragValue::new(&mut st.collision_envelope).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("env ")).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut st.collision_margin).speed(1e-4).range(0.0..=1.0).max_decimals(4).prefix("margin ")).changed();
-                            ui.label(RichText::new("m").weak());
+                            let mut d = unit_get(&st.units, "collision");
+                            let before = d.clone();
+                            let (a, b) = display_affine("m", &d);
+                            ui.label("env");
+                            if num_edit_aff(ui, &mut st.collision_envelope, a, b).changed() {
+                                st.collision_envelope = st.collision_envelope.clamp(0.0, 1.0);
+                                changed = true;
+                            }
+                            ui.label("margin");
+                            if num_edit_aff(ui, &mut st.collision_margin, a, b).changed() {
+                                st.collision_margin = st.collision_margin.clamp(0.0, 1.0);
+                                changed = true;
+                            }
+                            unit_selector(ui, "rs_u_collision", "m", &mut d);
+                            changed |= unit_put(&mut st.units, "collision", d, &before);
                         });
                         ui.end_row();
                     }
@@ -1296,9 +1508,9 @@ pub fn case_setup(ui: &mut egui::Ui, project: &mut Project, new_param: &mut Stri
             ui.label(RichText::new("Description").strong());
             for (i, c) in cs.cases.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut c.active, "").on_hover_text("active").changed();
+                    changed |= ui.checkbox(&mut c.active, "").on_hover_text("Active").changed();
                     changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(80.0)).changed();
-                    if ncase > 1 && ui.small_button("×").on_hover_text("remove case").clicked() {
+                    if ncase > 1 && ui.small_button("×").on_hover_text("Remove case").clicked() {
                         remove_case = Some(i);
                     }
                 });

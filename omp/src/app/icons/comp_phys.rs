@@ -1,0 +1,479 @@
+//! Component icons: electrical circuits and drives, heat transfer, gas dynamics and chemistry.
+//!
+//! One icon per component kind, named like the kind. Electrical parts use IEC schematic symbols
+//! drawn horizontally (resistor = box); gas parts use thermodynamic-cycle symbols.
+
+use super::pen::{Icon, Pen, P};
+
+/// Declares `ALL` and `BY_KIND` from one list of kinds (each kind has an icon of the same name).
+macro_rules! kinds {
+    ($($k:literal),* $(,)?) => {
+        /// Every icon of this module (icon gallery and tests).
+        pub const ALL: &[Icon] = &[$(Icon($k)),*];
+        /// Icon of each component kind of this module.
+        pub const BY_KIND: &[(&str, Icon)] = &[$(($k, Icon($k))),*];
+    };
+}
+
+kinds! {
+    // electrical
+    "el_ground", "el_resistor", "el_capacitor", "el_inductor", "el_coupled_inductors", "el_transformer",
+    "el_ideal_transformer", "el_vsource", "el_isource", "el_pwm", "el_vcvs", "el_vccs", "el_ccvs", "el_cccs",
+    "el_diode", "el_switch", "el_mosfet", "el_igbt", "el_half_bridge", "el_hbridge", "el_inverter3",
+    "el_pmsm", "el_induction", "el_dc_motor", "el_foc", "el_vhz", "el_dc_ctrl", "el_afe_ctrl", "el_dab_ctrl",
+    "el_voltmeter", "el_ammeter", "el_zprobe",
+    // heat transfer
+    "th_mass", "th_temperature", "th_heat_source", "th_conduction", "th_convection", "th_radiation", "th_flow",
+    // gas dynamics and engines
+    "gas_setup", "gas_ambient", "gas_volume", "gas_combustor", "gas_cylinder", "gas_pipe", "gas_duct",
+    "gas_orifice", "gas_valve", "gas_nozzle", "gas_compressor", "gas_turbine", "gas_injector", "gas_source",
+    "gas_helmholtz", "gas_quarter_wave", "gas_muffler", "gas_throttle", "gas_fuel_injector", "gas_spark_plug",
+    "gas_ecu", "gas_mic",
+    // chemistry
+    "chem_equilibrium", "chem_properties", "chem_transport", "chem_ignition", "chem_flame", "chem_reactor",
+}
+
+/// Small box with a diagonal blade: one power switch of a converter leg.
+fn switch_box(p: &mut Pen, cx: f32, cy: f32, s: f32) {
+    let h = s * 0.5;
+    p.rect(cx - h, cy - h, cx + h, cy + h, 0.8);
+    p.line([cx - h + 1.6, cy + h - 1.6], [cx + h - 1.6, cy - h + 1.6]);
+}
+
+/// Motor body: circle with an M drawn as strokes, shifted up by `dy` and squeezed to height `h`.
+fn motor_m(p: &mut Pen, dy: f32, h: f32) {
+    let (t, b) = (12.0 + dy - h * 0.5, 12.0 + dy + h * 0.5);
+    p.circle([12.0, 12.0], 9.0);
+    p.poly(&[[8.0, b], [8.0, t], [12.0, t + h * 0.6], [16.0, t], [16.0, b]]);
+}
+
+/// Meter body: circle with a letter drawn as strokes by the caller.
+fn meter(p: &mut Pen) {
+    p.circle([12.0, 12.0], 9.0);
+}
+
+/// Controller block: rounded rectangle, the caller draws the motif inside.
+fn block(p: &mut Pen) {
+    p.rect(3.0, 4.0, 21.0, 20.0, 2.5);
+}
+
+/// Closed flame outline centred on (cx, cy) with height `h`.
+fn flame(p: &mut Pen, cx: f32, cy: f32, h: f32) {
+    let q = |x: f32, y: f32| -> P { [cx + x * h, cy + y * h] };
+    p.bezier(q(0.1, -0.5), q(0.1, -0.3), q(0.4, -0.1), q(0.4, 0.2));
+    p.bezier(q(0.4, 0.2), q(0.4, 0.4), q(0.22, 0.5), q(0.0, 0.5));
+    p.bezier(q(0.0, 0.5), q(-0.22, 0.5), q(-0.4, 0.4), q(-0.4, 0.2));
+    p.bezier(q(-0.4, 0.2), q(-0.4, 0.0), q(-0.3, -0.14), q(-0.22, -0.3));
+    p.bezier(q(-0.22, -0.3), q(-0.12, -0.2), q(-0.06, -0.25), q(0.1, -0.5));
+}
+
+/// Open circular arrow: arc from `a0` to `a1` (clockwise) with a head at the end.
+fn circ_arrow(p: &mut Pen, c: P, r: f32, a0: f32, a1: f32, head: f32) {
+    p.arc(c, r, a0, a1);
+    let a = a1.to_radians();
+    p.head([c[0] + r * a.cos(), c[1] + r * a.sin()], a1 + 90.0, head);
+}
+
+/// Line between two circles of radius `r` centred on `a` and `b` (a bond).
+fn bond(p: &mut Pen, a: P, b: P, r: f32) {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l = (dx * dx + dy * dy).sqrt();
+    let (ux, uy) = (dx / l, dy / l);
+    p.line([a[0] + ux * r, a[1] + uy * r], [b[0] - ux * r, b[1] - uy * r]);
+}
+
+/// Draws icon `name` if this module owns it.
+pub fn draw(name: &str, p: &mut Pen) -> bool {
+    match name {
+        // ---------------------------------------------------------------- electrical
+        "el_ground" => {
+            p.line([12.0, 4.0], [12.0, 11.0]);
+            p.line([4.5, 11.0], [19.5, 11.0]);
+            p.line([7.5, 15.5], [16.5, 15.5]);
+            p.line([10.5, 20.0], [13.5, 20.0]);
+        }
+        "el_resistor" => {
+            p.line([2.5, 12.0], [5.5, 12.0]);
+            p.rect(5.5, 8.0, 18.5, 16.0, 0.5);
+            p.line([18.5, 12.0], [21.5, 12.0]);
+        }
+        "el_capacitor" => {
+            p.line([2.5, 12.0], [10.0, 12.0]);
+            p.line([10.0, 5.5], [10.0, 18.5]);
+            p.line([14.0, 5.5], [14.0, 18.5]);
+            p.line([14.0, 12.0], [21.5, 12.0]);
+        }
+        "el_inductor" => {
+            p.line([2.5, 14.0], [4.5, 14.0]);
+            for cx in [7.0, 12.0, 17.0] {
+                p.arc([cx, 14.0], 2.5, 180.0, 360.0);
+            }
+            p.line([19.5, 14.0], [21.5, 14.0]);
+        }
+        "el_coupled_inductors" | "el_transformer" => {
+            let (lx, rx) = if name == "el_transformer" { (7.0, 17.0) } else { (8.0, 16.0) };
+            for cy in [6.67, 12.0, 17.33] {
+                p.arc([lx, cy], 2.67, 90.0, 270.0);
+                p.arc([rx, cy], 2.67, -90.0, 90.0);
+            }
+            if name == "el_transformer" {
+                p.line([10.6, 4.0], [10.6, 20.0]);
+                p.line([13.4, 4.0], [13.4, 20.0]);
+            } else {
+                p.dot([11.0, 5.0], 1.2);
+                p.dot([13.0, 5.0], 1.2);
+            }
+        }
+        "el_ideal_transformer" => {
+            p.circle([8.5, 12.0], 6.0);
+            p.circle([15.5, 12.0], 6.0);
+        }
+        "el_vsource" => {
+            p.circle([12.0, 12.0], 7.0);
+            p.line([2.5, 12.0], [5.0, 12.0]);
+            p.line([19.0, 12.0], [21.5, 12.0]);
+            p.line([7.4, 12.0], [10.6, 12.0]);
+            p.line([9.0, 10.4], [9.0, 13.6]);
+            p.line([13.4, 12.0], [16.6, 12.0]);
+        }
+        "el_isource" => {
+            p.circle([12.0, 12.0], 7.0);
+            p.line([2.5, 12.0], [5.0, 12.0]);
+            p.line([19.0, 12.0], [21.5, 12.0]);
+            p.arrow([8.0, 12.0], [16.0, 12.0], 3.0);
+        }
+        "el_pwm" => {
+            p.circle([12.0, 12.0], 7.5);
+            p.line([2.5, 12.0], [4.5, 12.0]);
+            p.line([19.5, 12.0], [21.5, 12.0]);
+            p.poly(&[[7.8, 14.5], [7.8, 9.5], [11.0, 9.5], [11.0, 14.5], [14.2, 14.5], [14.2, 9.5], [16.2, 9.5]]);
+        }
+        "el_vcvs" | "el_vccs" | "el_ccvs" | "el_cccs" => {
+            let (vin, vout) = (matches!(name, "el_vcvs" | "el_vccs"), matches!(name, "el_vcvs" | "el_ccvs"));
+            let (cx, cy, r) = (14.5, 12.0, 7.5);
+            p.closed(&[[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]]);
+            if vout {
+                p.line([cx - 1.7, 9.2], [cx + 1.7, 9.2]);
+                p.line([cx, 7.5], [cx, 10.9]);
+                p.line([cx - 1.7, 15.2], [cx + 1.7, 15.2]);
+            } else {
+                p.arrow([cx, 16.5], [cx, 7.8], 2.6);
+            }
+            if vin {
+                p.dot([3.8, 8.0], 1.3);
+                p.dot([3.8, 16.0], 1.3);
+            } else {
+                p.arrow([2.5, 12.0], [6.8, 12.0], 2.2);
+            }
+        }
+        "el_diode" => {
+            p.line([2.5, 12.0], [7.0, 12.0]);
+            p.closed(&[[7.0, 6.0], [7.0, 18.0], [16.0, 12.0]]);
+            p.line([16.0, 6.0], [16.0, 18.0]);
+            p.line([16.0, 12.0], [21.5, 12.0]);
+        }
+        "el_switch" => {
+            p.line([2.5, 16.0], [6.5, 16.0]);
+            p.line([6.5, 16.0], [16.5, 7.5]);
+            p.line([17.5, 16.0], [21.5, 16.0]);
+            p.dot([6.5, 16.0], 1.3);
+            p.dot([17.5, 16.0], 1.3);
+        }
+        "el_mosfet" => {
+            p.line([2.5, 12.0], [7.0, 12.0]);
+            p.line([7.0, 6.5], [7.0, 17.5]);
+            p.line([10.5, 6.5], [10.5, 17.5]);
+            p.poly(&[[10.5, 8.0], [18.0, 8.0], [18.0, 3.0]]);
+            p.poly(&[[10.5, 16.0], [18.0, 16.0], [18.0, 21.0]]);
+            p.head([10.5, 16.0], 180.0, 3.0);
+        }
+        "el_igbt" => {
+            p.line([2.5, 12.0], [6.5, 12.0]);
+            p.line([6.5, 6.5], [6.5, 17.5]);
+            p.line([10.0, 6.5], [10.0, 17.5]);
+            p.poly(&[[10.0, 9.5], [17.5, 5.0], [17.5, 3.0]]);
+            p.poly(&[[10.0, 14.5], [17.5, 19.0], [17.5, 21.0]]);
+            p.head([14.5, 17.2], 31.0, 2.8);
+        }
+        "el_half_bridge" => {
+            switch_box(p, 9.5, 6.5, 7.0);
+            switch_box(p, 9.5, 17.5, 7.0);
+            p.line([9.5, 10.0], [9.5, 14.0]);
+            p.line([9.5, 12.0], [21.5, 12.0]);
+            p.dot([9.5, 12.0], 1.3);
+        }
+        "el_hbridge" => {
+            for (x, y) in [(6.5, 6.5), (17.5, 6.5), (6.5, 17.5), (17.5, 17.5)] {
+                switch_box(p, x, y, 7.0);
+            }
+            p.line([6.5, 10.0], [6.5, 14.0]);
+            p.line([17.5, 10.0], [17.5, 14.0]);
+            p.line([6.5, 12.0], [17.5, 12.0]);
+        }
+        "el_inverter3" => {
+            p.rect(3.0, 4.5, 21.0, 19.5, 2.0);
+            p.line([3.0, 19.5], [21.0, 4.5]);
+            p.line([6.0, 8.5], [10.0, 8.5]);
+            p.wave(13.5, 19.0, 15.5, 1.6, 1.0);
+        }
+        "el_pmsm" => {
+            motor_m(p, -2.2, 6.0);
+            p.dot([12.0, 16.6], 1.5);
+        }
+        "el_induction" => {
+            motor_m(p, -2.2, 6.0);
+            p.wave(8.5, 15.5, 16.6, 1.4, 1.0);
+        }
+        "el_dc_motor" => {
+            motor_m(p, -2.2, 6.0);
+            p.line([8.5, 16.6], [15.5, 16.6]);
+        }
+        "el_foc" => {
+            block(p);
+            circ_arrow(p, [12.0, 12.0], 3.6, 150.0, 420.0, 2.6);
+        }
+        "el_vhz" => {
+            block(p);
+            p.poly(&[[6.5, 16.0], [11.0, 8.5], [17.5, 8.5]]);
+        }
+        "el_dc_ctrl" => {
+            block(p);
+            p.arrow([6.5, 9.0], [17.5, 9.0], 2.4);
+            p.arrow([14.5, 15.5], [8.5, 15.5], 2.4);
+            p.line([14.5, 9.0], [14.5, 15.5]);
+        }
+        "el_afe_ctrl" => {
+            block(p);
+            p.wave(5.5, 11.0, 12.0, 2.4, 1.0);
+            p.arrow([13.0, 12.0], [18.5, 12.0], 2.4);
+        }
+        "el_dab_ctrl" => {
+            block(p);
+            p.poly(&[[6.0, 10.5], [9.0, 10.5], [9.0, 7.5], [14.0, 7.5], [14.0, 10.5], [18.0, 10.5]]);
+            p.poly(&[[6.0, 16.5], [11.0, 16.5], [11.0, 13.5], [16.0, 13.5], [16.0, 16.5], [18.0, 16.5]]);
+        }
+        "el_voltmeter" => {
+            meter(p);
+            p.poly(&[[8.0, 8.0], [12.0, 16.5], [16.0, 8.0]]);
+        }
+        "el_ammeter" => {
+            meter(p);
+            p.poly(&[[8.0, 16.5], [12.0, 7.5], [16.0, 16.5]]);
+            p.line([9.8, 13.6], [14.2, 13.6]);
+        }
+        "el_zprobe" => {
+            meter(p);
+            p.poly(&[[8.2, 8.2], [15.8, 8.2], [8.2, 15.8], [15.8, 15.8]]);
+        }
+
+        // ---------------------------------------------------------------- heat transfer
+        "th_mass" => {
+            p.rect(4.0, 5.5, 20.0, 18.5, 2.5);
+            p.dot([12.0, 12.0], 2.4);
+        }
+        "th_temperature" => {
+            p.line([9.5, 13.8], [9.5, 5.5]);
+            p.arc([12.0, 5.5], 2.5, 180.0, 360.0);
+            p.line([14.5, 5.5], [14.5, 13.8]);
+            p.arc([12.0, 17.2], 4.2, -53.5, 233.5);
+            p.line([12.0, 16.5], [12.0, 9.5]);
+            p.dot([12.0, 16.8], 1.4);
+        }
+        "th_heat_source" => {
+            for x in [6.5, 12.0, 17.5] {
+                p.bezier([x, 20.0], [x - 3.6, 15.5], [x + 3.6, 8.5], [x, 4.0]);
+            }
+        }
+        "th_conduction" => {
+            p.rect(8.5, 5.0, 15.5, 19.0, 0.5);
+            p.arrow([2.5, 12.0], [21.5, 12.0], 3.2);
+        }
+        "th_convection" => {
+            p.line([3.0, 20.5], [21.0, 20.5]);
+            circ_arrow(p, [12.0, 11.0], 6.0, -50.0, 255.0, 3.0);
+        }
+        "th_radiation" => {
+            p.line([3.0, 4.5], [3.0, 19.5]);
+            for y in [8.0, 16.0] {
+                p.wave(6.0, 16.0, y, 1.5, 1.5);
+                p.arrow([16.0, y], [21.5, y], 3.0);
+            }
+        }
+        "th_flow" => {
+            p.bezier([12.0, 2.5], [13.5, 5.0], [16.5, 8.0], [16.5, 11.5]);
+            p.arc([12.0, 11.5], 4.5, 0.0, 180.0);
+            p.bezier([7.5, 11.5], [7.5, 8.0], [10.5, 5.0], [12.0, 2.5]);
+            p.arrow([3.0, 19.5], [21.0, 19.5], 3.2);
+        }
+
+        // ---------------------------------------------------------------- gas dynamics and engines
+        "gas_setup" => {
+            let (a, b, c) = ([12.0, 5.5], [5.5, 17.5], [18.5, 17.5]);
+            bond(p, a, b, 2.9);
+            bond(p, a, c, 2.9);
+            bond(p, b, c, 2.9);
+            for q in [a, b, c] {
+                p.circle(q, 2.4);
+            }
+        }
+        "gas_ambient" => {
+            p.arc([7.0, 14.0], 3.5, 90.0, 270.0);
+            p.arc([11.5, 10.5], 4.5, 180.0, 360.0);
+            p.arc([16.0, 14.0], 3.5, 270.0, 450.0);
+            p.line([7.0, 17.5], [16.0, 17.5]);
+        }
+        "gas_volume" => {
+            p.rect(6.0, 5.5, 18.0, 18.5, 5.0);
+            p.line([2.5, 12.0], [6.0, 12.0]);
+            p.line([18.0, 12.0], [21.5, 12.0]);
+        }
+        "gas_combustor" => {
+            p.rect(3.0, 5.0, 21.0, 19.0, 4.0);
+            flame(p, 12.0, 12.0, 9.0);
+        }
+        "gas_cylinder" => {
+            p.poly(&[[6.5, 16.0], [6.5, 3.5], [17.5, 3.5], [17.5, 16.0]]);
+            p.rect(6.5, 8.5, 17.5, 12.5, 0.5);
+            p.line([12.0, 12.5], [12.0, 17.0]);
+            p.circle([12.0, 19.2], 1.9);
+        }
+        "gas_pipe" => {
+            p.line([2.5, 6.5], [21.5, 6.5]);
+            p.line([2.5, 17.5], [21.5, 17.5]);
+            p.arrow([6.0, 12.0], [18.0, 12.0], 3.2);
+        }
+        "gas_duct" => {
+            p.poly(&[[2.5, 5.0], [18.0, 5.0], [18.0, 21.5]]);
+            p.poly(&[[2.5, 12.0], [11.0, 12.0], [11.0, 21.5]]);
+        }
+        "gas_orifice" => {
+            p.line([2.5, 5.0], [21.5, 5.0]);
+            p.line([2.5, 19.0], [21.5, 19.0]);
+            p.line([12.0, 5.0], [12.0, 9.5]);
+            p.line([12.0, 14.5], [12.0, 19.0]);
+        }
+        "gas_valve" => {
+            p.closed(&[[4.0, 8.0], [12.0, 14.0], [4.0, 20.0]]);
+            p.closed(&[[20.0, 8.0], [12.0, 14.0], [20.0, 20.0]]);
+            p.line([12.0, 14.0], [12.0, 5.0]);
+            p.line([8.5, 4.0], [15.5, 4.0]);
+        }
+        "gas_throttle" => {
+            p.line([2.5, 4.5], [21.5, 4.5]);
+            p.line([2.5, 19.5], [21.5, 19.5]);
+            p.line([8.5, 17.0], [15.5, 7.0]);
+            p.circle([12.0, 12.0], 1.5);
+        }
+        "gas_nozzle" => {
+            p.poly(&[[3.0, 4.5], [10.0, 9.5], [21.0, 3.5]]);
+            p.poly(&[[3.0, 19.5], [10.0, 14.5], [21.0, 20.5]]);
+        }
+        "gas_compressor" => {
+            p.closed(&[[5.0, 4.0], [19.0, 9.0], [19.0, 15.0], [5.0, 20.0]]);
+            p.line([2.5, 12.0], [5.0, 12.0]);
+            p.line([19.0, 12.0], [21.5, 12.0]);
+        }
+        "gas_turbine" => {
+            p.closed(&[[5.0, 9.0], [19.0, 4.0], [19.0, 20.0], [5.0, 15.0]]);
+            p.line([2.5, 12.0], [5.0, 12.0]);
+            p.line([19.0, 12.0], [21.5, 12.0]);
+        }
+        "gas_injector" => {
+            p.circle([8.0, 12.0], 5.0);
+            p.arrow([13.0, 12.0], [21.5, 12.0], 3.2);
+        }
+        "gas_source" => {
+            p.closed(&[[3.5, 9.5], [7.5, 9.5], [12.0, 5.0], [12.0, 19.0], [7.5, 14.5], [3.5, 14.5]]);
+            p.arc([12.0, 12.0], 4.5, -50.0, 50.0);
+            p.arc([12.0, 12.0], 8.5, -50.0, 50.0);
+        }
+        "gas_helmholtz" => {
+            p.line([2.5, 3.0], [21.5, 3.0]);
+            p.line([2.5, 8.0], [10.0, 8.0]);
+            p.line([14.0, 8.0], [21.5, 8.0]);
+            p.line([10.0, 8.0], [10.0, 10.9]);
+            p.line([14.0, 8.0], [14.0, 10.9]);
+            p.arc([12.0, 16.0], 5.5, -68.6, 248.6);
+        }
+        "gas_quarter_wave" => {
+            p.line([2.5, 3.0], [21.5, 3.0]);
+            p.line([2.5, 8.0], [10.0, 8.0]);
+            p.line([14.0, 8.0], [21.5, 8.0]);
+            p.poly(&[[10.0, 8.0], [10.0, 21.0], [14.0, 21.0], [14.0, 8.0]]);
+        }
+        "gas_muffler" => {
+            p.poly(&[[2.5, 9.5], [6.5, 9.5], [6.5, 4.5], [17.5, 4.5], [17.5, 9.5], [21.5, 9.5]]);
+            p.poly(&[[2.5, 14.5], [6.5, 14.5], [6.5, 19.5], [17.5, 19.5], [17.5, 14.5], [21.5, 14.5]]);
+        }
+        "gas_fuel_injector" => {
+            p.rect(8.5, 2.5, 15.5, 9.5, 1.0);
+            p.poly(&[[10.0, 9.5], [10.0, 12.5], [12.0, 14.5], [14.0, 12.5], [14.0, 9.5]]);
+            p.line([12.0, 17.0], [7.0, 21.5]);
+            p.line([12.0, 17.0], [12.0, 21.5]);
+            p.line([12.0, 17.0], [17.0, 21.5]);
+        }
+        "gas_spark_plug" => {
+            p.line([12.0, 2.5], [12.0, 4.5]);
+            p.rect(9.5, 4.5, 14.5, 11.5, 1.0);
+            p.rect(8.0, 11.5, 16.0, 15.5, 0.5);
+            p.line([12.0, 15.5], [12.0, 18.0]);
+            p.line([7.0, 21.0], [9.5, 19.5]);
+            p.line([17.0, 21.0], [14.5, 19.5]);
+            p.line([12.0, 21.5], [12.0, 20.0]);
+        }
+        "gas_ecu" => {
+            p.rect(6.5, 6.5, 17.5, 17.5, 1.5);
+            for t in [9.5, 14.5] {
+                p.line([2.5, t], [6.5, t]);
+                p.line([17.5, t], [21.5, t]);
+                p.line([t, 2.5], [t, 6.5]);
+                p.line([t, 17.5], [t, 21.5]);
+            }
+        }
+        "gas_mic" => {
+            p.rect(9.0, 2.5, 15.0, 12.5, 3.0);
+            p.arc([12.0, 10.0], 6.5, 0.0, 180.0);
+            p.line([12.0, 16.5], [12.0, 21.0]);
+            p.line([8.5, 21.0], [15.5, 21.0]);
+        }
+
+        // ---------------------------------------------------------------- chemistry
+        "chem_equilibrium" => {
+            p.line([4.0, 8.5], [20.0, 8.5]);
+            p.poly(&[[16.5, 5.0], [20.0, 8.5]]);
+            p.line([4.0, 15.5], [20.0, 15.5]);
+            p.poly(&[[7.5, 19.0], [4.0, 15.5]]);
+        }
+        "chem_properties" => {
+            p.poly(&[[9.5, 3.5], [9.5, 9.5], [4.0, 19.5], [20.0, 19.5], [14.5, 9.5], [14.5, 3.5]]);
+            p.line([8.0, 3.5], [16.0, 3.5]);
+            p.line([7.2, 15.0], [16.8, 15.0]);
+        }
+        "chem_transport" => {
+            p.dot([4.5, 18.0], 1.5);
+            p.poly(&[[4.5, 18.0], [8.5, 9.5], [12.5, 15.5], [18.0, 7.5]]);
+            p.head([18.0, 7.5], -53.0, 3.2);
+        }
+        // ignition delay: a timer with a spark (a plain bolt would read as the electric physics icon)
+        "chem_ignition" => {
+            p.circle([10.5, 13.5], 7.0);
+            p.line([10.5, 13.5], [10.5, 9.5]);
+            p.line([10.5, 13.5], [13.3, 15.2]);
+            p.line([8.5, 4.0], [12.5, 4.0]);
+            for (a, b) in [([18.5, 6.0], [21.0, 3.5]), ([19.5, 8.5], [22.0, 8.5]), ([16.0, 5.0], [16.0, 2.0])] {
+                p.line(a, b);
+            }
+        }
+        "chem_flame" => {
+            flame(p, 12.0, 10.5, 15.0);
+            p.line([5.5, 20.5], [18.5, 20.5]);
+        }
+        "chem_reactor" => {
+            p.rect(5.0, 6.5, 19.0, 20.5, 3.0);
+            p.line([12.0, 2.5], [12.0, 15.0]);
+            p.line([8.5, 15.0], [15.5, 15.0]);
+        }
+        _ => return false,
+    }
+    true
+}

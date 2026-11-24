@@ -9,6 +9,7 @@ mod curves;
 mod fields;
 mod flow;
 mod harmonic;
+mod icons;
 mod mech_view;
 mod motor_view;
 mod thermal_view;

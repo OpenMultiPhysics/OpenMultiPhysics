@@ -154,7 +154,7 @@ fn build_defs() -> Vec<ToolDef> {
     let t = |name, effect, description, schema| ToolDef { name, effect, description, schema };
     vec![
         t("list_components", ReadOnly, "Search the component library. Without arguments lists every kind grouped by dimension and category (kind ids only); with a query or filter lists matching kinds with a one-line description. Use describe_component for ports and attributes.",
-            obj(json!({"query": st("words that must all occur in the kind id, name, description or Chrono class (e.g. 'revolute joint', 'beam', 'torque')"), "dim": st("0D, 1D, 2D or 3D"), "category": st("rigid, flexible, connection, boundary, analysis or vehicle"), "physics": st("physics type: acoustics, chemistry, electrical, fluids, mechanics or thermal"), "limit": int("most results (default 40)")}), &[])),
+            obj(json!({"query": st("words that must all occur in the kind id, name, description or physics object such as a Chrono class or Cantera reactor (e.g. 'revolute joint', 'beam', 'torque', 'IdealGasReactor')"), "dim": st("0D, 1D, 2D or 3D"), "category": st("rigid, flexible, connection, boundary, analysis or vehicle"), "physics": st("physics type: acoustics, chemistry, electrical, fluids, mechanics or thermal"), "limit": int("most results (default 40)")}), &[])),
         t("describe_component", ReadOnly, "Ports and attributes of a library component kind: port names with domain (only ports of the same domain connect) and owner / connector role, attribute keys with type, unit, choices, default and help.",
             obj(json!({"kind": st("component kind id from list_components, e.g. 'body' or 'revolute'")}), &["kind"])),
         t("model_summary", ReadOnly, "The open model in compact form: study, cases and case parameters, every component (id, name, kind, attributes that differ from the defaults), every connection and the number of model-check issues.",
@@ -560,7 +560,7 @@ fn list_components(a: &Json) -> Result<String, String> {
         {
             return false;
         }
-        let hay = format!("{} {} {} {} {}", d.kind, d.name, d.description, d.chrono, d.cat.name()).to_lowercase();
+        let hay = format!("{} {} {} {} {} {}", d.kind, d.name, d.description, d.physics_lib(), d.physics_object(), d.cat.name()).to_lowercase();
         words.iter().all(|w| hay.contains(w))
     };
     let lib = library::library();
@@ -599,7 +599,7 @@ fn kind_or_suggest(kind: &str) -> Result<&'static CompDef, String> {
 
 fn describe_component(a: &Json) -> Result<String, String> {
     let d = kind_or_suggest(s_arg(a, "kind").unwrap_or(""))?;
-    let mut s = format!("{} — {} ({} {}; Chrono: {})\n{}\n", d.kind, d.name, d.dim.short(), d.cat.name(), d.chrono, clip(d.description, 500));
+    let mut s = format!("{} — {} ({} {}; {})\n{}\n", d.kind, d.name, d.dim.short(), d.cat.name(), d.physics_ref(), clip(d.description, 500));
     s += &format!("ports: {}\n", ports_str(&d.ports));
     if d.kind.starts_with("fe_") || d.kind == "plate" {
         s += "(finite element parts also get one owner port per connection area; geometry and meshing are edited in the app's FE part editor)\n";

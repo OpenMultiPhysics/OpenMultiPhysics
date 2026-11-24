@@ -73,8 +73,21 @@ fn example_titles() -> Vec<&'static str> {
     wbm::examples::all().into_iter().map(|e| e.title).collect()
 }
 
+/// Primary object of the wave based method model that the component builds.
+fn wbm_object(kind: &str) -> &'static str {
+    match kind {
+        "ac_domain" => "WBM: acoustic fluid domain (Trefftz wave-function expansion)",
+        "ac_obstacle" => "WBM: scattering obstacle (wave-function model of the surface)",
+        "ac_wall" => "WBM: wall boundary condition (rigid, impedance or prescribed velocity)",
+        "ac_source" => "WBM: point source (monopole wave function)",
+        "ac_plane_wave" => "WBM: incident plane wave",
+        "ac_mic" => "WBM: field point (pressure evaluation)",
+        _ => "WBM: wave function model",
+    }
+}
+
 fn ac(kind: &'static str, name: &'static str, icon: &'static str, desc: &'static str, ports: Vec<crate::library::PortDef>, params: Vec<crate::library::ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D3, cat: Cat::Analysis, also: &[Dim::D2], icon, chrono: "wave based method (WBM crate)", description: desc, ports, params }
+    CompDef { kind, name, dim: Dim::D3, cat: Cat::Analysis, also: &[Dim::D2], icon, chrono: wbm_object(kind), description: desc, ports, params }
 }
 
 fn acoustic_defs() -> Vec<CompDef> {
@@ -398,7 +411,7 @@ fn defs_main() -> Vec<CompDef> {
         cat: Cat::Analysis,
         also: &[Dim::D2],
         icon: "♫",
-        chrono: "wave based method (WBM crate): Trefftz wave functions + hybrid FE–WB exterior",
+        chrono: "WBM: wave function model (Trefftz wave functions, hybrid FE–WB exterior)",
         description: "Steady-state acoustic analysis with the wave based method. Either computes the sound radiated by the connected rigid body from its simulated vibration (transient study), or runs a WBM acoustic model over a frequency sweep. Results: SPL at microphones and radiated power versus frequency.",
         ports: vec![port("body", Domain::Mech, false, Side::Left), port("model", Domain::Acoustic, false, Side::Bottom)],
         params: vec![
@@ -791,6 +804,8 @@ fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGe
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let chunk = rayon::current_num_threads().max(1);
+    // the frequencies of a chunk are factorized at the same time: share the cores of the native sparse solver
+    let _share = wbm::sparse::parallel_solves(chunk.min(fs.len()));
     let mut out = SweepOut { spl: vec![vec![]; mics.len()], power: vec![], fields: vec![], sols: vec![] };
     let mut err = None;
     for c0 in (0..fs.len()).step_by(chunk) {
@@ -1233,7 +1248,7 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Opti
                 let s = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
                 serde_json::from_str::<Model>(&s).map_err(|e| format!("{path}: {e}"))?
             };
-            if !model.probes.is_empty() && p.comp.params.get("mics").is_none() {
+            if !model.probes.is_empty() && !p.comp.params.contains_key("mics") {
                 mic = model.probes.clone();
             }
             let s = sweep(std::slice::from_ref(&model), &fs, n_trunc, &mic, &c.name, store, res, &mut field, cancel, progress)?;

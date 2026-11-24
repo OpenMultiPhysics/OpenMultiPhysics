@@ -51,8 +51,22 @@ fn hp(name: &str, side: Side) -> PortDef {
     port(name, Domain::Heat, false, side)
 }
 
+/// Primary object of the built-in lumped thermal network that computes the component.
+fn network_object(kind: &str) -> &'static str {
+    match kind {
+        "th_mass" => "Thermal network: thermal node with lumped heat capacity (C·dT/dt = ΣQ)",
+        "th_temperature" => "Thermal network: fixed-temperature node (Dirichlet boundary of the network)",
+        "th_heat_source" => "Thermal network: heat flow source (nodal heat input)",
+        "th_conduction" => "Thermal network: conductance between two nodes (Q = G·ΔT)",
+        "th_convection" => "Thermal network: convective conductance h·A between a surface and a fluid node",
+        "th_radiation" => "Thermal network: radiative conductance ε·F·σ·A·(T⁴ − T_env⁴) between a surface and its environment",
+        "th_flow" => "Thermal network: advective coolant-flow link (ṁ·c_p, upwind between two nodes)",
+        _ => "Thermal network: node or conductance of the lumped thermal network",
+    }
+}
+
 fn ct(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, ports: Vec<PortDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Thermal, also: &[Dim::D3], icon, chrono: "lumped thermal network (co-simulated with Chrono FEA heat loads)", description, ports, params }
+    CompDef { kind, name, dim: Dim::D0, cat: Cat::Thermal, also: &[Dim::D3], icon, chrono: network_object(kind), description, ports, params }
 }
 
 fn t_fn(key: &'static str, label: &'static str) -> ParamDef {
@@ -66,7 +80,7 @@ pub fn defs() -> Vec<CompDef> {
             "th_mass",
             "Thermal Mass",
             "▣",
-            "Heat capacity of a lumped body (heat sink, housing, coolant volume, ...): C·dT/dt equals the net heat flow into its node. Wire its port to the other heat ports of the node.",
+            "Heat capacity of a lumped body (heat sink, housing, coolant volume, …): C·dT/dt equals the net heat flow into its node. Wire its port to the other heat ports of the node.",
             vec![hp("node", Side::Top)],
             vec![
                 choice("mode", "Definition", "Main", MASS_MODES, "Heat capacity"),
@@ -111,7 +125,7 @@ pub fn defs() -> Vec<CompDef> {
             "th_convection",
             "Convection",
             "≋",
-            "Convective heat transfer from a surface to a fluid: Q = h·A·(T_surface − T_fluid). The fluid is the node wired to 'fluid', or, with 'fluid' open, a fluid temperature T_f(t). On a painted FE surface it acts as a Chrono convection load on those faces.",
+            "Convective heat transfer from a surface to a fluid: Q = h·A·(T_surface − T_fluid). The fluid is the node wired to 'fluid', or, with 'fluid' open, a fluid temperature T_f(t). On a painted FE surface it acts as a convective heat load on those faces.",
             vec![hp("surface", Side::Left), hp("fluid", Side::Right)],
             vec![
                 num("h", "Film coefficient h", "Main", "W/(m²·K)", 10.0).help("≈ 5–25 natural convection in air, 25–250 forced air, 500–10 000 liquid cooling."),
@@ -123,7 +137,7 @@ pub fn defs() -> Vec<CompDef> {
             "th_radiation",
             "Radiation",
             "☀",
-            "Thermal radiation from a surface to its surroundings: Q = ε·F·σ·A·(T_surface⁴ − T_env⁴). The environment is the node wired to 'env', or, with 'env' open, a temperature T_env(t). On a painted FE surface it acts as a Chrono radiation load on those faces.",
+            "Thermal radiation from a surface to its surroundings: Q = ε·F·σ·A·(T_surface⁴ − T_env⁴). The environment is the node wired to 'env', or, with 'env' open, a temperature T_env(t). On a painted FE surface it acts as a radiative heat load on those faces.",
             vec![hp("surface", Side::Left), hp("env", Side::Right)],
             vec![
                 num("emissivity", "Emissivity ε", "Main", "-", 0.9).help("≈ 0.05 polished aluminium, 0.8–0.9 anodized / painted, 0.95 black."),
@@ -136,7 +150,7 @@ pub fn defs() -> Vec<CompDef> {
             "th_flow",
             "Coolant Flow",
             "⇉",
-            "Directed coolant stream from 'in' to 'out' (a pump, or a hose / pipe section of the loop): the fluid carries the enthalpy flow ṁ·c_p·T of the upstream node into the downstream node, Q = ṁ·c_p·(T_in − T_out) in the heat balance of a well-mixed volume. Wire the lumped coolant volumes (Thermal Masses) into a ring with one Coolant Flow per section. Optionally adds the pump losses to the fluid leaving it.",
+            "Directed coolant stream from 'in' to 'out' (a pump, or a hose / pipe section of the loop). The fluid carries the enthalpy flow ṁ·c_p·T of the upstream node into the downstream node: Q = ṁ·c_p·(T_in − T_out) in the heat balance of a well-mixed volume. Wire the lumped coolant volumes (Thermal Masses) into a ring with one Coolant Flow per section. Optionally, it adds the pump losses to the fluid leaving it.",
             vec![hp("in", Side::Left), hp("out", Side::Right)],
             vec![
                 text("same_as", "Same flow as (component)", "Main", "").help("Name of another Coolant Flow (the pump) whose flow rate, speed and fluid data this section uses: all sections of a series loop carry the same flow. Empty: use the attributes below."),
@@ -155,7 +169,7 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_thermal(kind) {
         return "";
     }
-    "Heat ports wired together form a thermal node (kelvin). A heat port wired to a painted surface (connection area) of a multiphysics thermal or thermo-elastic FE part couples the network to that surface: the surface temperature is its area-weighted mean, and conduction, convection, radiation, heat sources and circuit losses act on the FE faces. The network exchanges data with Chrono once per Run Setup step (the FE loads use the network temperatures of the start of the step). Circuit components with a heat port (resistor, inductor, diode, MOSFET, IGBT, motors) feed their losses into the node they are wired to. A Coolant Flow carries heat with a moving fluid between two lumped nodes (upwind: the downstream node receives ṁ·c_p·T of the upstream node): wire Thermal Masses (coolant volumes) and Coolant Flows into a ring for a liquid cooling loop; a flow named in 'Same flow as' follows the pump."
+    "Heat ports wired together form a thermal node (kelvin).\n\nA heat port wired to a painted surface (connection area) of a multiphysics thermal or thermo-elastic FE part couples the network to that surface. The surface temperature is its area-weighted mean, and conduction, convection, radiation, heat sources and circuit losses act on the FE faces. The network exchanges data with the finite element parts once per Run Setup step: the FE loads use the network temperatures of the start of the step.\n\nCircuit components with a heat port (resistor, inductor, diode, MOSFET, IGBT, motors) feed their losses into the node they are wired to.\n\nA Coolant Flow carries heat with a moving fluid between two lumped nodes (upwind: the downstream node receives ṁ·c_p·T of the upstream node). For a liquid cooling loop, wire Thermal Masses (coolant volumes) and Coolant Flows into a ring. A flow named in 'Same flow as' follows the pump."
 }
 
 // ------------------------------------------------------------------------------------------ model
@@ -883,6 +897,8 @@ impl Runtime {
         }
         for f in &self.fixed {
             lab(&mut v, &f.comp, "heat flow out", "W");
+            lab(&mut v, &f.comp, "temperature", "K");
+            lab(&mut v, &f.comp, "heat flow in", "W");
         }
         for s in &self.sources {
             lab(&mut v, &s.comp, "temperature", "K");
@@ -915,6 +931,8 @@ impl Runtime {
         }
         for f in &self.fixed {
             o.push(f.q);
+            o.push(self.temp(f.at, t));
+            o.push(-f.q);
         }
         for s in &self.sources {
             o.push(self.temp(s.at, t));

@@ -121,8 +121,21 @@ fn sweep_params(any: bool, t_a: f64, t_b: f64, n: i64) -> Vec<ParamDef> {
     v
 }
 
+/// Primary Cantera object that computes the study.
+fn cantera_object(kind: &str) -> &'static str {
+    match kind {
+        "chem_equilibrium" => "Cantera: Solution.equilibrate (chemical equilibrium of the mixture)",
+        "chem_properties" => "Cantera: Solution (mixture thermodynamic properties)",
+        "chem_transport" => "Cantera: Solution transport model (viscosity, conductivity, diffusivity)",
+        "chem_ignition" => "Cantera: IdealGasConstPressureReactor + ReactorNet (ignition delay)",
+        "chem_flame" => "Cantera: FreeFlame (burner-stabilised laminar flame speed)",
+        "chem_reactor" => "Cantera: IdealGasReactor + ReactorNet (reactor time history)",
+        _ => "Cantera: Solution (thermodynamics, transport, kinetics)",
+    }
+}
+
 fn cd(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Chemistry, also: &[], icon, chrono: "Cantera (thermodynamics, transport, equilibrium, kinetics, 1D flames)", description, ports: vec![], params }
+    CompDef { kind, name, dim: Dim::D0, cat: Cat::Chemistry, also: &[], icon, chrono: cantera_object(kind), description, ports: vec![], params }
 }
 
 pub fn defs() -> Vec<CompDef> {
@@ -136,7 +149,7 @@ pub fn defs() -> Vec<CompDef> {
         "chem_equilibrium",
         "Equilibrium Sweep",
         "⚖",
-        "Chemical equilibrium of a mixture versus equivalence ratio, temperature or pressure: adiabatic flame temperature (HP), equilibrium composition at a given state (TP, e.g. dissociation of air or the combustion products), constant-volume explosion temperature and pressure (UV). Curves: equilibrium temperature (and pressure) and the mole fractions of the chosen species. Cantera equilibrium; without Cantera complete combustion (no dissociation).",
+        "Chemical equilibrium of a mixture versus equivalence ratio, temperature or pressure: adiabatic flame temperature (HP), equilibrium composition at a given state (TP, e.g. dissociation of air or the combustion products), constant-volume explosion temperature and pressure (UV). Curves: equilibrium temperature (and pressure) and the mole fractions of the chosen species. It uses Cantera equilibrium; without Cantera it assumes complete combustion (no dissociation).",
         p,
     ));
     // thermodynamic properties
@@ -147,7 +160,7 @@ pub fn defs() -> Vec<CompDef> {
         "chem_properties",
         "Mixture Properties",
         "𝒄",
-        "Thermodynamic properties of a gas mixture versus temperature at constant pressure: density, specific heats cp and cv, enthalpy, entropy, mean molecular weight, heat capacity ratio γ and speed of sound, with frozen or equilibrium composition. Cantera (NASA polynomials of the mechanism); the frozen state without entropy also works without Cantera.",
+        "Thermodynamic properties of a gas mixture versus temperature at constant pressure: density, specific heats cp and cv, enthalpy, entropy, mean molecular weight, heat capacity ratio γ and speed of sound, with frozen or equilibrium composition. Cantera supplies the NASA polynomials of the mechanism. The frozen state without entropy also works without Cantera.",
         p,
     ));
     // transport
@@ -171,7 +184,7 @@ pub fn defs() -> Vec<CompDef> {
         "chem_ignition",
         "Ignition Delay",
         "⏱",
-        "Auto-ignition delay time of a mixture versus initial temperature in an adiabatic closed reactor (constant volume or constant pressure) with the detailed kinetics of the mechanism. Plotted against 1000/T it is the Arrhenius plot of ignition; the apparent activation energy is reported as a metric. Needs Cantera.",
+        "Auto-ignition delay time of a mixture versus initial temperature in an adiabatic closed reactor (constant volume or constant pressure) with the detailed kinetics of the mechanism. Plotted against 1000/T, it is the Arrhenius plot of ignition. The apparent activation energy is reported as a metric. Needs Cantera.",
         p,
     ));
     // flame speed
@@ -182,7 +195,7 @@ pub fn defs() -> Vec<CompDef> {
         "chem_flame",
         "Laminar Flame Speed",
         "🕯",
-        "Laminar burning velocity of a premixed flame versus equivalence ratio, unburned temperature or pressure: freely propagating 1D flame with multicomponent-averaged transport and detailed kinetics (Cantera, adaptive grid; a point takes seconds to a minute with GRI-Mech). Points where the flame solver fails are skipped. Needs Cantera.",
+        "Laminar burning velocity of a premixed flame versus equivalence ratio, unburned temperature or pressure: freely propagating 1D flame with multicomponent-averaged transport and detailed kinetics (Cantera, adaptive grid). A point takes seconds to a minute with GRI-Mech. Points where the flame solver fails are skipped. Needs Cantera.",
         p,
     ));
     // reactor
@@ -195,7 +208,7 @@ pub fn defs() -> Vec<CompDef> {
         "chem_reactor",
         "Reactor Time History",
         "⚗",
-        "Zero-dimensional adiabatic reactor (constant pressure or constant volume) with the detailed kinetics of the mechanism: time history of temperature, pressure, density and the mole fractions of chosen species, from an initial mixture. Channels of the Plots tab; metrics: ignition time (steepest temperature rise), final temperature and pressure. At most one per model. Needs Cantera.",
+        "Zero-dimensional adiabatic reactor (constant pressure or constant volume) with the detailed kinetics of the mechanism: time history of temperature, pressure, density and the mole fractions of chosen species, from an initial mixture. Results are channels in the Plots tab; metrics: ignition time (steepest temperature rise), final temperature and pressure. At most one per model. Needs Cantera.",
         p,
     ));
     v
@@ -206,5 +219,5 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_chem(kind) {
         return "";
     }
-    "Chemistry components carry their own mixture (mechanism, composition, state) and run on their own: a model made of chem_* components needs no Chrono system and ignores the study type of the Run Setup. Equilibrium sweeps, mixture properties, transport tables, ignition delay and flame speed sweeps produce x–y curves (Curves tab, with log axes and an Arrhenius option); the reactor gives time histories (Plots tab). Several components can be in one model (their curves are overlaid by name). They cannot be combined with other physics in one model. Thermodynamics, equilibrium, transport, kinetics and flames use Cantera (scripts/build_cantera.sh); without it only equilibrium (complete combustion) and frozen mixture properties are available."
+    "Chemistry components carry their own mixture (mechanism, composition, state) and run on their own. A model made of chem_* components needs no mechanical system and ignores the study type of the Run Setup.\n\nThe components give these results:\n• equilibrium sweeps, mixture properties, transport tables, ignition delay and flame speed sweeps produce x–y curves (Curves tab, with log axes and an Arrhenius option)\n• the reactor gives time histories (Plots tab)\nYou can place several components in one model; their curves are overlaid by name. You cannot combine them with other physics in one model.\n\nThermodynamics, equilibrium, transport, kinetics and flames use Cantera (scripts/build_cantera.sh). Without it, only equilibrium (complete combustion) and frozen mixture properties are available."
 }

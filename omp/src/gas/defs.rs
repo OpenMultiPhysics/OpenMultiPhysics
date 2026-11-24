@@ -49,8 +49,34 @@ fn g(name: &str, side: Side) -> PortDef {
     port(name, Domain::Gas, false, side)
 }
 
+/// Primary physics object of the component: a Cantera class where the component is a reactor-network
+/// element, otherwise the built-in gas network element (Cantera `Solution` supplies the gas state).
+fn gas_object(kind: &str) -> &'static str {
+    match kind {
+        "gas_setup" => "Cantera: Solution (mechanism file: species thermodynamics, kinetics and transport)",
+        "gas_ambient" => "Cantera: Reservoir (gas at fixed pressure, temperature and composition)",
+        "gas_volume" => "Cantera: IdealGasReactor (control volume with mass, energy and species balances)",
+        "gas_combustor" => "Cantera: IdealGasReactor (stirred combustion chamber with equilibrate or detailed kinetics)",
+        "gas_cylinder" => "Cantera: IdealGasReactor with a moving Wall (slider-crank volume; Wiebe or kinetic combustion)",
+        "gas_duct" => "Cantera: Solution (thermodynamics and kinetics) in a reactive quasi-1D finite-volume duct",
+        "gas_orifice" | "gas_valve" | "gas_throttle" => "Cantera: Valve (flow element: isentropic compressible flow through C_d·A)",
+        "gas_injector" | "gas_fuel_injector" => "Cantera: MassFlowController (mass source of given composition)",
+        "gas_pipe" => "Gas network: quasi-1D compressible pipe (finite-volume Euler equations; Cantera Solution for the gas state)",
+        "gas_nozzle" => "Gas network: isentropic propulsion nozzle (choked flow, exit Mach number, thrust)",
+        "gas_compressor" => "Gas network: Moore–Greitzer compressor (pressure-rise characteristic, surge dynamics)",
+        "gas_turbine" => "Gas network: turbine (equivalent-nozzle swallowing capacity, isentropic efficiency)",
+        "gas_source" => "Gas network: acoustic volume-velocity source",
+        "gas_helmholtz" => "Gas network: Helmholtz resonator side branch (neck and cavity)",
+        "gas_quarter_wave" => "Gas network: closed quarter-wave side-branch tube",
+        "gas_muffler" => "Gas network: expansion-chamber muffler (short wide duct)",
+        "gas_spark_plug" | "gas_ecu" => "Gas network: engine control element (spark timing and fueling of the cylinder cycle)",
+        "gas_mic" => "Gas network: far-field monopole microphone on the open pipe ends of a node",
+        _ => "Gas network: element of the gas dynamics network (Cantera Solution for the gas state)",
+    }
+}
+
 fn cg(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, ports: Vec<PortDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Gas, also: &[Dim::D1], icon, chrono: "gas dynamics network (Cantera thermodynamics / kinetics, co-simulated with Chrono shafts and bodies)", description, ports, params }
+    CompDef { kind, name, dim: Dim::D0, cat: Cat::Gas, also: &[Dim::D1], icon, chrono: gas_object(kind), description, ports, params }
 }
 
 fn chem_param(opts: &'static [&'static str], default: &str) -> ParamDef {
@@ -68,14 +94,14 @@ pub fn defs() -> Vec<CompDef> {
         "Gas model of the network: the Cantera mechanism (species thermodynamics, kinetics, transport), the oxidizer that 'air' means, the ambient state of open ports, solver and chemistry settings. Optional: without it gri30.yaml and standard air are used.",
         vec![],
         vec![
-            choice("mech", "Mechanism", "Gas model", MECHS, MECHS[0]).help("Cantera YAML mechanism. Thermodynamic data are read from the file (identical to Cantera); kinetics, equilibrium and flame speeds use the Cantera library (scripts/build_cantera.sh)."),
+            choice("mech", "Mechanism", "Gas model", MECHS, MECHS[0]).help("Cantera YAML mechanism. Species thermodynamics are read from the file; kinetics, equilibrium and flame speeds use the Cantera library (scripts/build_cantera.sh)."),
             file("file", "Mechanism file", "Gas model", "Cantera mechanism", &["yaml", "yml"]).when("mech", &["Custom mechanism file"]),
             text("phase", "Phase name (empty: first)", "Gas model", "").when("mech", &["Custom mechanism file"]),
             text("oxidizer", "Oxidizer / air (mole fractions)", "Gas model", "O2:1, N2:3.76"),
             num("p_amb", "Ambient pressure", "Ambient", "Pa", 101325.0).help("State of gas ports left unconnected (they open to the ambient)."),
             num("T_amb", "Ambient temperature", "Ambient", "K", 300.0),
             num("cfl", "CFL number", "Solver", "-", 0.8).help("Acoustic Courant number of the pipe cells (≤ 1); the network sub-steps inside every study step."),
-            num("chem_tmin", "Chemistry frozen below", "Solver", "K", 700.0).help("Kinetics are skipped in gas colder than this (speed; no reactions proceed there on engine time scales)."),
+            num("chem_tmin", "Chemistry frozen below", "Solver", "K", 700.0).help("Kinetics are skipped in gas colder than this to save time. No reactions proceed there on engine time scales."),
             num("rtol", "Kinetics relative tolerance", "Solver", "-", 1e-7),
             num("atol", "Kinetics absolute tolerance", "Solver", "-", 1e-14),
             text("species_out", "Species reported (mole fractions)", "Output", "O2, CO2, H2O, CO, NO"),
@@ -137,7 +163,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_cylinder",
         "Engine Cylinder",
         "⛽",
-        "Reciprocating engine cylinder (spark ignition, compression ignition, HCCI; four- or two-stroke): slider-crank volume, intake and exhaust valves with lift profiles, combustion by a Wiebe burn rate, Cantera detailed kinetics or a global one-step rate, premixed charge or direct injection, Woschni / Hohenberg wall heat transfer. Wire 'spark' to a Spark Plug and 'inj' to Fuel Injectors (port or direct) for spark-ignition engines controlled by an ECU. Wire 'crank' to a Chrono shaft (the indicated torque drives it, its angle times the cycle) or 'piston' to a Chrono body moving in the bore (the gas force pushes it; 'block' takes the reaction). Unconnected, the crank turns at the given speed.",
+        "Reciprocating engine cylinder (spark ignition, compression ignition, homogeneous-charge compression ignition (HCCI); four- or two-stroke). It models a slider-crank volume, intake and exhaust valves with lift profiles, combustion by a Wiebe burn rate, Cantera detailed kinetics or a global one-step rate, premixed charge or direct injection, and Woschni / Hohenberg wall heat transfer. Wire 'spark' to a Spark Plug and 'inj' to Fuel Injectors (port or direct) for spark-ignition engines controlled by an engine control unit (ECU). Wire 'crank' to a mechanical shaft: the indicated torque drives it, and its angle times the cycle. Or wire 'piston' to a body moving in the bore: the gas force pushes it, and 'block' takes the reaction. Unconnected, the crank turns at the given speed.",
         vec![g("intake", Side::Left), g("exhaust", Side::Right), port("crank", Domain::Shaft, false, Side::Bottom), port("piston", Domain::Mech, false, Side::Top), port("block", Domain::Mech, false, Side::Top), port("spark", Domain::Signal, false, Side::Top), port("inj", Domain::Signal, false, Side::Bottom)],
         {
             let mut p = vec![
@@ -183,7 +209,7 @@ pub fn defs() -> Vec<CompDef> {
                 choice("ht", "Wall heat transfer", "Heat transfer", HEAT_MODELS, HEAT_MODELS[0]),
                 num("t_wall", "Wall temperature", "Heat transfer", "K", 450.0).when("ht", &["Woschni", "Hohenberg"]),
                 num("ht_mult", "Heat transfer multiplier", "Heat transfer", "-", 1.0).when("ht", &["Woschni", "Hohenberg"]),
-                choice("friction", "Engine friction", "Friction", &["None", "Chen–Flynn (FMEP)"], "None").help("Friction mean effective pressure FMEP = 0.4 bar + 0.005·p_max + 0.09·S_p + 0.0009·S_p² (p_max in bar, mean piston speed S_p in m/s) × multiplier, as a torque against the crank rotation (crank kinematics only; a Chrono piston body carries its own friction)."),
+                choice("friction", "Engine friction", "Friction", &["None", "Chen–Flynn (FMEP)"], "None").help("Friction mean effective pressure FMEP = 0.4 bar + 0.005·p_max + 0.09·S_p + 0.0009·S_p² (p_max in bar, mean piston speed S_p in m/s) × multiplier, as a torque against the crank rotation (crank kinematics only; a piston body carries its own friction)."),
                 num("fric_mult", "Friction multiplier", "Friction", "-", 1.0).when("friction", &["Chen–Flynn (FMEP)"]),
             ]);
             p.extend(state_params(101325.0, 330.0));
@@ -277,7 +303,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_valve",
         "Valve",
         "⋈",
-        "Valve of a given flow area opened by a time function or a cam profile over the crank angle (crank port wired to a Chrono shaft): poppet, rotary, port or reed valves of novel engines, PDE valves, intake ports of two-strokes. Optional check (one-way a → b) behaviour.",
+        "Valve of a given flow area opened by a time function or a cam profile over the crank angle (crank port wired to a mechanical shaft): poppet, rotary, port or reed valves of novel engines, PDE valves, intake ports of two-strokes. Optional check (one-way a → b) behaviour.",
         vec![g("a", Side::Left), g("b", Side::Right), port("crank", Domain::Shaft, false, Side::Bottom)],
         vec![
             num("d", "Port diameter", "Main", "m", 0.03),
@@ -293,7 +319,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_nozzle",
         "Nozzle (thrust)",
         "◁",
-        "Converging or converging–diverging propulsion nozzle from the node at 'in' to the back pressure at 'out' (ambient when unconnected): isentropic choked flow, exit Mach number from the area ratio, thrust ṁ·u_e + (p_e − p_b)·A_e. With 'mount' wired to a Chrono body the thrust pushes it along the thrust direction (body frame).",
+        "Converging or converging–diverging propulsion nozzle from the node at 'in' to the back pressure at 'out' (ambient when unconnected): isentropic choked flow, exit Mach number from the area ratio, thrust ṁ·u_e + (p_e − p_b)·A_e. With 'mount' wired to a body the thrust pushes it along the thrust direction (body frame).",
         vec![g("in", Side::Left), g("out", Side::Right), port("mount", Domain::Mech, false, Side::Top)],
         vec![
             num("a_t", "Throat area", "Main", "m²", 0.01),
@@ -306,7 +332,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_compressor",
         "Turbo Compressor",
         "⟴",
-        "Centrifugal / axial compressor with a Moore–Greitzer pressure-rise characteristic Ψ(Φ) scaled with the tip speed of the shaft, duct inertia (surge and rotating-stall dynamics with a plenum) and a parabolic efficiency island. The shaft port takes the absorbed power from a Chrono shaft (turbocharger, gas-turbine spool); unconnected it turns at the given speed.",
+        "Centrifugal / axial compressor with a Moore–Greitzer pressure-rise characteristic Ψ(Φ) scaled with the tip speed of the shaft, duct inertia (surge and rotating-stall dynamics with a plenum) and a parabolic efficiency island. The shaft port takes the absorbed power from a mechanical shaft (turbocharger, gas-turbine spool); unconnected it turns at the given speed.",
         vec![g("in", Side::Left), g("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom)],
         vec![
             num("r_tip", "Tip radius", "Main", "m", 0.05),
@@ -325,7 +351,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_turbine",
         "Turbine",
         "⟳",
-        "Radial or axial turbine: swallowing capacity of an equivalent nozzle (choked at high expansion ratios), isentropic efficiency over the blade-speed ratio U/c_s. The power drives the Chrono shaft wired to 'shaft' (turbocharger, gas-turbine spool, free power turbine); unconnected it turns at the given speed.",
+        "Radial or axial turbine: swallowing capacity of an equivalent nozzle (choked at high expansion ratios), isentropic efficiency over the blade-speed ratio U/c_s. The power drives the mechanical shaft wired to 'shaft' (turbocharger, gas-turbine spool, free power turbine); unconnected it turns at the given speed.",
         vec![g("in", Side::Left), g("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom)],
         vec![
             num("area", "Equivalent nozzle area", "Main", "m²", 0.002),
@@ -387,7 +413,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_muffler",
         "Expansion Chamber Muffler",
         "▭",
-        "Simple expansion chamber between the pipes wired to 'in' and 'out': a short wide duct; its transmission loss is 10·log10(1 + ¼(m − 1/m)²·sin²(kL)) for the area ratio m.",
+        "Expansion chamber between the pipes wired to 'in' and 'out': a short wide duct. Its transmission loss is 10·log10(1 + ¼(m − 1/m)²·sin²(kL)) for the area ratio m.",
         vec![g("in", Side::Left), g("out", Side::Right)],
         vec![num("length", "Chamber length", "Main", "m", 0.3), num("d", "Chamber diameter", "Main", "m", 0.15), num("dx", "Cell size", "Discretization", "m", 0.01), num("T0", "Gas temperature", "Main", "K", 300.0)],
     ));
@@ -419,7 +445,7 @@ pub fn defs() -> Vec<CompDef> {
             num("T", "Fuel temperature", "Main", "K", 300.0),
             num("rate", "Static flow", "Main", "kg/s", 4e-3).help("Mass flow of the open injector (sets the pulse width)."),
             num("mass", "Fuel per cycle (no ECU)", "Timing", "kg", 2.4e-5),
-            num("eoi", "End of injection (no ECU)", "Timing", "deg", 300.0).help("Cycle crank angle (0 = firing TDC, −360…360): port injection usually ends on closed intake valves (≈ 300, exhaust stroke), direct injection in the intake (−300) or compression stroke (−60)."),
+            num("eoi", "End of injection (no ECU)", "Timing", "deg", 300.0).help("Cycle crank angle (0 = firing TDC, −360…360). End port injection on closed intake valves (≈ 300, exhaust stroke), and direct injection in the intake (−300) or compression stroke (−60)."),
             num("film_x", "Wall-film fraction X", "Wall film", "-", 0.25).when("mode", &["Port injection (into the node it is wired to)"]).help("Fraction of the injected fuel that lands on the port wall; the film evaporates with the time constant τ (transient lean / rich excursions on tip-in / tip-out)."),
             num("film_tau", "Film evaporation τ", "Wall film", "s", 0.08).when("mode", &["Port injection (into the node it is wired to)"]),
         ],
@@ -439,7 +465,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_ecu",
         "Engine Control Unit",
         "🖥",
-        "ECU of a spark-ignition engine, sampled every study step: engine speed from its cylinders, manifold pressure and temperature from the sensor at 'map' (wire it to the plenum), exhaust λ from the sensor at 'lambda'. Throttle: drive-by-wire from the pedal with idle-speed PI control. Fuel: speed-density (volumetric efficiency × manifold density × displacement) at a target equivalence ratio with closed-loop λ trim, rev limiter and deceleration fuel cut-off; injection timing. Ignition: constant advance or a speed table with load correction. Wire 'throttle', 'injection' and 'ignition' to the throttle bodies, fuel injectors and spark plugs.",
+        "Engine control unit (ECU) of a spark-ignition engine, sampled every study step. It reads engine speed from its cylinders, manifold pressure and temperature from the sensor at 'map' (wire it to the plenum), and exhaust λ from the sensor at 'lambda'. It controls:\n• throttle: drive-by-wire from the pedal with idle-speed PI control\n• fuel: speed-density (volumetric efficiency × manifold density × displacement) at a target equivalence ratio, with closed-loop λ trim, rev limiter, deceleration fuel cut-off and injection timing\n• ignition: constant advance, or a speed table with load correction\nWire 'throttle', 'injection' and 'ignition' to the throttle bodies, fuel injectors and spark plugs.",
         vec![g("map", Side::Top), g("lambda", Side::Top), port("throttle", Domain::Signal, false, Side::Right), port("injection", Domain::Signal, false, Side::Right), port("ignition", Domain::Signal, false, Side::Right)],
         vec![
             func("pedal", "Accelerator pedal", "Driver", "t [s]", "%", FnSpec::Const { v: 0.0 }),
@@ -482,5 +508,5 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_gas(kind) {
         return "";
     }
-    "Gas ports wired together form a node. A node with a volume component (Volume, Combustor, Ambient) is that volume; pipe ends are open into it. Two pipe ends wired together are joined (area changes allowed); three or more form a junction volume. Valves, orifices, nozzles, turbomachines and cylinder valves wired to a single pipe end feed its end cell. A pipe end with nothing wired is closed; an unconnected flow-element port opens to the ambient of the Gas Setup. The network sub-steps inside every Run Setup step (acoustic CFL); Chrono shafts and bodies exchange torques and forces once per step. Thermodynamics follow the Cantera mechanism of the Gas Setup; kinetics, equilibrium and flame speeds use the Cantera library. In the Steady State (frequency-domain) study the network is linearized about its initial state (plane-wave acoustics: transmission loss, radiated sound)."
+    "Gas ports wired together form a node. A node with a volume component (Volume, Combustor, Ambient) is that volume; pipe ends are open into it. Two pipe ends wired together are joined (area changes allowed); three or more form a junction volume. Valves, orifices, nozzles, turbomachines and cylinder valves wired to a single pipe end feed its end cell. A pipe end with nothing wired is closed; an unconnected flow-element port opens to the ambient of the Gas Setup. The network sub-steps inside every Run Setup step (acoustic CFL). Coupled mechanical shafts and bodies exchange torques and forces once per step. Thermodynamics follow the Cantera mechanism of the Gas Setup; kinetics, equilibrium and flame speeds use the Cantera library. In the Steady State (frequency-domain) study, the network is linearized about its initial state (plane-wave acoustics: transmission loss, radiated sound)."
 }

@@ -129,7 +129,7 @@ impl Chem {
             }
         }
     }
-    fn from_ct(&self, yc: &[f64], y: &mut [f64]) {
+    fn ct_into(&self, yc: &[f64], y: &mut [f64]) {
         match &self.map {
             None => y.copy_from_slice(yc),
             Some(m) => {
@@ -145,7 +145,7 @@ impl Chem {
         match &self.gas {
             Some(g) => {
                 let (_, ye) = g.equilibrate("UV", t, rho, &self.to_ct(y))?;
-                self.from_ct(&ye, y);
+                self.ct_into(&ye, y);
             }
             None => {
                 let yc = self.mech.complete_combustion(y)?;
@@ -161,7 +161,7 @@ impl Chem {
             Some(g) => {
                 let (te, ye) = g.equilibrate("HP", t, p, &self.to_ct(y))?;
                 let mut out = vec![0.0; y.len()];
-                self.from_ct(&ye, &mut out);
+                self.ct_into(&ye, &mut out);
                 Ok((te, out))
             }
             None => {
@@ -187,7 +187,7 @@ impl Chem {
                 let mut yc = self.to_ct(y);
                 let g = self.gas.as_mut().unwrap();
                 g.react_uv(t, rho, &mut yc, dt, rtol, atol)?;
-                self.from_ct(&yc, y);
+                self.ct_into(&yc, y);
                 let s: f64 = y.iter().sum();
                 if s > 0.0 {
                     y.iter_mut().for_each(|v| *v = v.max(0.0) / s);

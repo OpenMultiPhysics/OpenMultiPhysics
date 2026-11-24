@@ -460,7 +460,6 @@ fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
         }
         keep.push(t.to_vec());
     }
-    let mut keep = keep;
     if exact.is_none() {
         let mut tets: Vec<[u32; 4]> = keep.iter().map(|t| [t[0], t[1], t[2], t[3]]).collect();
         cleanup(&mut verts, &mut tets, &mut phi, solid);

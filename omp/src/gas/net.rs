@@ -117,6 +117,14 @@ pub struct Vol {
     pub cyl: Option<usize>,
     /// Σ|ṁ| of the last rate evaluation (time-step control)
     thru: f64,
+    /// net mass flow [kg/s] and total enthalpy flow [W] INTO the volume in the last rate evaluation, their integrals over
+    /// the study step and the step means (the flows through the boundary of a reservoir)
+    mdot_acc: f64,
+    hdot_acc: f64,
+    mdot_int: f64,
+    hdot_int: f64,
+    pub mdot_mean: f64,
+    pub hdot_mean: f64,
     pub report: bool,
 }
 
@@ -491,7 +499,7 @@ impl Runtime {
             self.x.push(m * mix.e(t));
             self.x.extend(y.iter().map(|yk| yk * m));
         }
-        self.vols.push(Vol { comp: comp.into(), tag: tag.into(), fixed, v, dvdt: 0.0, off, p, t, rho, m, h: mix.h(t), y, mix: Some(mix), wall: None, chem: ChemKind::None, chem_t0: 0.0, q_wall: 0.0, hrr: 0.0, junction: false, cyl: None, thru: 0.0, report: true });
+        self.vols.push(Vol { comp: comp.into(), tag: tag.into(), fixed, v, dvdt: 0.0, off, p, t, rho, m, h: mix.h(t), y, mix: Some(mix), wall: None, chem: ChemKind::None, chem_t0: 0.0, q_wall: 0.0, hrr: 0.0, junction: false, cyl: None, thru: 0.0, mdot_acc: 0.0, hdot_acc: 0.0, mdot_int: 0.0, hdot_int: 0.0, mdot_mean: 0.0, hdot_mean: 0.0, report: true });
         self.vols.len() - 1
     }
 
@@ -520,7 +528,7 @@ impl Runtime {
             ac,
             dh,
             off,
-            prim: vec![Prim { rho, u, p, t, ..Default::default() }; n],
+            prim: vec![Prim { rho, u, p, t, c: mix.sound(t), gamma: mix.gamma(t), h: mix.h(t), cp: mix.cp(t) }; n],
             mixes: vec![mix; n],
             y: (0..n).flat_map(|_| y.iter().copied()).collect(),
             ends: [End::Wall, End::Wall],
@@ -719,6 +727,8 @@ impl Runtime {
             NodeRef::Vol(i) => {
                 let v = &mut vols[i];
                 v.thru += dm.abs();
+                v.mdot_acc += dm;
+                v.hdot_acc += dm * h0;
                 if v.fixed.is_some() {
                     return;
                 }
@@ -768,6 +778,8 @@ impl Runtime {
         for v in self.vols.iter_mut() {
             v.thru = 0.0;
             v.q_wall = 0.0;
+            v.mdot_acc = 0.0;
+            v.hdot_acc = 0.0;
         }
         self.pipe_rates();
         self.pipe_ends();
@@ -904,6 +916,8 @@ impl Runtime {
                         self.pipes[pi].mdot_end[e] = s * mo;
                         let vv = &mut self.vols[vi];
                         vv.thru += mo.abs();
+                        vv.mdot_acc += mo;
+                        vv.hdot_acc += fen * a_end;
                         if vv.fixed.is_none() {
                             self.r[vv.off] += fen * a_end;
                             for k in 0..ns {
@@ -986,6 +1000,8 @@ impl Runtime {
                             let y: Vec<f64> = p.y[i * ns..(i + 1) * ns].to_vec();
                             let vv = &mut self.vols[vi];
                             vv.thru += md;
+                            vv.mdot_acc += md;
+                            vv.hdot_acc += md * h0;
                             if vv.fixed.is_none() {
                                 self.r[vv.off] += md * h0;
                                 for k in 0..ns {
@@ -1327,6 +1343,10 @@ impl Runtime {
     }
 
     fn accumulate(&mut self, w: f64) {
+        for v in self.vols.iter_mut() {
+            v.mdot_int += w * v.mdot_acc;
+            v.hdot_int += w * v.hdot_acc;
+        }
         for p in self.pipes.iter_mut() {
             for e in 0..2 {
                 p.mdot_int[e] += w * p.mdot_end[e];
@@ -1393,6 +1413,10 @@ impl Runtime {
     }
 
     fn begin_step(&mut self, dt: f64) {
+        for v in self.vols.iter_mut() {
+            v.mdot_int = 0.0;
+            v.hdot_int = 0.0;
+        }
         for p in self.pipes.iter_mut() {
             p.mdot_int = [0.0; 2];
         }
@@ -1440,6 +1464,10 @@ impl Runtime {
 
     fn end_step(&mut self, dt: f64) {
         let t = self.t;
+        for v in self.vols.iter_mut() {
+            v.mdot_mean = v.mdot_int / dt;
+            v.hdot_mean = v.hdot_int / dt;
+        }
         for p in self.pipes.iter_mut() {
             for e in 0..2 {
                 p.mdot_mean[e] = p.mdot_int[e] / dt;
@@ -1689,6 +1717,15 @@ impl Runtime {
         let sp: Vec<String> = self.report_species.iter().map(|k| self.mech.species[*k].name.clone()).collect();
         let lab = |v: &mut Vec<(String, String, String)>, c: &str, tag: &str, n: &str, u: &str| v.push((c.to_string(), if tag.is_empty() { n.to_string() } else { format!("{tag} {n}") }, u.to_string()));
         for vol in &self.vols {
+            if vol.report && vol.fixed.is_some() {
+                // boundary reservoir (Ambient / Open End): its state and what flows out of it into the network
+                let (c, tg) = (vol.comp.as_str(), vol.tag.as_str());
+                lab(&mut v, c, tg, "boundary pressure", "Pa");
+                lab(&mut v, c, tg, "boundary temperature", "K");
+                lab(&mut v, c, tg, "mass flow into network", "kg/s");
+                lab(&mut v, c, tg, "enthalpy flow into network", "W");
+                continue;
+            }
             if !vol.report || vol.fixed.is_some() {
                 continue;
             }
@@ -1831,6 +1868,10 @@ impl Runtime {
         let mut o: Vec<f64> = Vec::with_capacity(self.labels.len());
         let ns = self.ns;
         for vol in &self.vols {
+            if vol.report && vol.fixed.is_some() {
+                o.extend([vol.p, vol.t, -vol.mdot_mean, -vol.hdot_mean]);
+                continue;
+            }
             if !vol.report || vol.fixed.is_some() {
                 continue;
             }

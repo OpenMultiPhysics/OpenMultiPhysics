@@ -1112,6 +1112,12 @@ pub fn run_freq(b: &mut Built, st: &crate::model::Study, res: &mut crate::run::C
     let mut term_of: HashMap<usize, usize> = HashMap::new();
     for (vi, v) in rt.vols.iter().enumerate() {
         let m = vol_medium(v);
+        if v.junction {
+            // pipe-to-pipe joint: the ducts already span the full lengths, so the junction is a plain node
+            // (pressure and volume velocity continuous); its time-domain volume (half of the end cells)
+            // would add their compliance a second time and lower every resonance
+            continue;
+        }
         if v.fixed.is_some() {
             let a = area_at(vi);
             let kind = match g.terms.get(&vi).map(|s| s.as_str()) {

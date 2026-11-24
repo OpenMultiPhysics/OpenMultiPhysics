@@ -500,6 +500,12 @@ fn outputs(net: &AcNet, p: &[C], w: f64, tl_src: Option<usize>) -> Vec<Entry> {
                 push(&mut out, comp, "SPL", "dB", spl(pt.norm()));
             }
             AcElem::Source { comp, node, q, .. } => {
+                // the imposed volume velocity, the pressure it drives at its node and the acoustic power it delivers
+                let ps = p[*node];
+                push(&mut out, comp, "volume velocity amplitude", "m3/s", q.abs());
+                push(&mut out, comp, "pressure amplitude", "Pa", ps.norm());
+                push(&mut out, comp, "SPL", "dB", spl(ps.norm()));
+                push(&mut out, comp, "acoustic power delivered", "W", 0.5 * (ps * *q).re);
                 if *q != 0.0 {
                     let z = p[*node] / *q;
                     push(&mut out, comp, "input impedance |Z|", "Pa s/m3", z.norm());

@@ -17,7 +17,7 @@ use super::summary::clip;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -57,8 +57,35 @@ pub struct Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        kill_tree(&mut self.child);
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Ends the agent's whole process tree. On Windows an agent started through `cmd.exe` (a .cmd
+/// launcher) runs as a grandchild that killing `cmd.exe` alone would leave running.
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(config::CREATE_NO_WINDOW).status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+    }
+}
+
+/// The message for an agent program that cannot be found. Node.js tools (npx, node, npm) point
+/// to the install steps on the Info tab.
+fn not_found(prog: &str, command_line: &str) -> String {
+    let stem = prog.rsplit(['/', '\\']).next().unwrap_or(prog).to_ascii_lowercase();
+    let stem = stem.trim_end_matches(".cmd").trim_end_matches(".exe").trim_end_matches(".bat");
+    if matches!(stem, "npx" | "node" | "npm") {
+        format!("Node.js was not found (`{prog}` is needed to start `{command_line}`). Install Node.js (LTS) from https://nodejs.org, restart OpenMultiPhysics, and try again. The Info tab (ⓘ) of the assistant window has the steps")
+    } else {
+        format!("cannot find `{prog}`. Install it or enter its full path as the agent command in Settings; see the Info tab (ⓘ) for the setup steps")
     }
 }
 
@@ -253,25 +280,18 @@ impl Conn {
     fn start(cfg: &AcpCfg, key: String) -> Result<Conn, String> {
         let argv = cfg.argv();
         let prog = argv.first().ok_or("no agent command is set (Settings)")?;
-        let exe = config::find_exe(prog).ok_or_else(|| {
-            let hint = if prog == "npx" { " (install Node.js)" } else { "" };
-            format!("cannot find `{prog}`{hint}; check the agent command in Settings")
-        })?;
+        let exe = config::find_exe(prog).ok_or_else(|| not_found(prog, &cfg.command_line()))?;
         let dir = config::config_dir().join("acp");
         let _ = std::fs::create_dir_all(&dir);
-        let mut cmd = Command::new(exe);
-        cmd.args(&argv[1..]).current_dir(&dir).env("PATH", config::child_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // on Windows a .cmd / .bat (npx, gemini, …) runs through cmd.exe, and no console window opens
+        let mut cmd = config::command(&exe, &argv[1..]).map_err(|e| format!("cannot start `{}`: {e}", cfg.command_line()))?;
+        cmd.current_dir(&dir).env("PATH", config::child_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if cfg.account_only {
             for v in cfg.agent.key_env_vars() {
                 cmd.env_remove(v);
             }
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // no console window
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start `{}`: {e}", cfg.command_line()))?;
+        let mut child = cmd.spawn().map_err(|e| format!("cannot start `{}` ({}): {e}", cfg.command_line(), exe.display()))?;
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             let _ = child.kill();
             return Err("cannot connect to the agent's input and output".into());
@@ -503,5 +523,20 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
             None => {}
         }
         return;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_node_points_to_info_tab() {
+        for p in ["npx", "npx.cmd", "C:\\Program Files\\nodejs\\npx.cmd", "/usr/bin/node", "npm"] {
+            let m = not_found(p, "npx -y x");
+            assert!(m.contains("Node.js") && m.contains("Info tab"), "{p}: {m}");
+        }
+        let m = not_found("gemini", "gemini --experimental-acp");
+        assert!(m.contains("cannot find `gemini`") && m.contains("Info tab"));
     }
 }

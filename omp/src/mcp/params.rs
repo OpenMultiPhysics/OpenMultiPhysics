@@ -101,10 +101,10 @@ pub fn options(kind: &ParamKind) -> Vec<&'static str> {
 /// Human description of an attribute's type.
 pub fn kind_str(kind: &ParamKind) -> String {
     match kind {
-        ParamKind::Num(u) if u.is_empty() => "number".into(),
+        ParamKind::Num("") => "number".into(),
         ParamKind::Num(u) => format!("number [{u}]"),
         ParamKind::Int => "integer".into(),
-        ParamKind::Vec3(u) if u.is_empty() => "vec3 [x,y,z]".into(),
+        ParamKind::Vec3("") => "vec3 [x,y,z]".into(),
         ParamKind::Vec3(u) => format!("vec3 [x,y,z] {u}"),
         ParamKind::Bool => "bool".into(),
         ParamKind::Choice(_) | ParamKind::DynChoice(_) => {

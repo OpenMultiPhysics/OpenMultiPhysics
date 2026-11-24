@@ -408,7 +408,12 @@ bundle_windows() {
   local d f dep src n=0
   for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
     [ -n "$d" ] && [ -d "$d" ] || continue
-    for f in "$d"/*.dll; do [ -e "$f" ] && { have_lib "$(basename "$f")" || place_lib "$f" other >/dev/null; }; done
+    for f in "$d"/*.dll; do
+      [ -e "$f" ] || continue
+      # not needed at run time and they import DLLs that are not shipped: oneMKL cluster / MPI layers, OpenCASCADE Draw test harness
+      case "$(basename "$f" | tr 'A-Z' 'a-z')" in mkl_blacs*|mkl_scalapack*|mkl_cdft*|*draw*|tkdcaf*|tkqadraw*) continue ;; esac
+      have_lib "$(basename "$f")" || place_lib "$f" other >/dev/null
+    done
   done
   # MSVC and OpenMP runtimes (the DLLs are built with /MD)
   for dep in vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll msvcp140_atomic_wait.dll msvcp140_codecvt_ids.dll concrt140.dll vcomp140.dll; do

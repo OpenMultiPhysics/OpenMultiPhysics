@@ -838,7 +838,7 @@ impl Canvas {
             }
         }
         let fs = (12.0 * self.zoom).clamp(7.0, 18.0);
-        let mut issue_tip: Option<(Rect, String, bool)> = None;
+        let mut issue_tip: Option<(Rect, Vec<(bool, String)>, bool)> = None;
         for c in &project.components {
             let Some(def) = library::def(&c.kind) else { continue };
             let r = Rect::from_center_size(self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])), comp_size(c) * self.zoom);
@@ -861,7 +861,7 @@ impl Canvas {
                 }
                 None => {
                     let fs_icon = (22.0 * self.zoom * (body.height() / (BOX_H - 15.0) / self.zoom.max(1e-3)).min(body.width() / (BOX_W - 6.0) / self.zoom.max(1e-3)).clamp(0.6, 4.0)).max(6.0);
-                    painter.text(body.center(), Align2::CENTER_CENTER, def.icon, FontId::proportional(fs_icon), dc);
+                    super::icons::paint(&painter, Rect::from_center_size(body.center(), Vec2::splat(1.25 * fs_icon)), super::icons::kind(def.kind), dc);
                 }
             }
             painter.rect_stroke(r, CornerRadius::same(8), Stroke::new(if sel { 2.5 } else { 1.0 }, if sel { Color32::from_rgb(255, 210, 60) } else { dc.gamma_multiply(0.8) }), StrokeKind::Outside);
@@ -887,7 +887,7 @@ impl Canvas {
                 painter.text(bc, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), Color32::WHITE);
                 if pointer.map(|p| p.distance(bc) < 10.0 || r.contains(p)).unwrap_or(false) && matches!(self.drag, Drag::None) {
                     // painted last (over every box, line and port) once all boxes are drawn
-                    let t = mine.iter().map(|i| format!("{} {}", if i.error { "✖" } else { "⚠" }, i.msg)).collect::<Vec<_>>().join("\n");
+                    let t = mine.iter().map(|i| (i.error, i.msg.clone())).collect::<Vec<_>>();
                     issue_tip = Some((r, t, err));
                 }
             }
@@ -951,12 +951,12 @@ impl Canvas {
                 let r = Rect::from_center_size(p, Vec2::new(BOX_W, BOX_H) * self.zoom);
                 painter.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(120, 170, 255, 40));
                 painter.rect_stroke(r, 8.0, Stroke::new(1.5, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
-                painter.text(r.center(), Align2::CENTER_CENTER, library::def(k).map(|d| d.icon).unwrap_or("?"), FontId::proportional(22.0 * self.zoom), Color32::from_rgb(120, 170, 255));
+                super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::kind(k), Color32::from_rgb(120, 170, 255));
             }
         // validation messages of the hovered component, on top of everything and kept inside the map
         if let Some((r, t, err)) = issue_tip {
-            let galley = painter.layout(t, FontId::proportional(12.0), text_col, 360.0);
-            let size = galley.size() + Vec2::splat(8.0);
+            let galleys: Vec<_> = t.iter().map(|(_, m)| painter.layout(m.clone(), FontId::proportional(12.0), text_col, 340.0)).collect();
+            let size = Vec2::new(galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 16.0, galleys.iter().map(|g| g.size().y).sum::<f32>()) + Vec2::splat(8.0);
             let mut min = r.right_top() + Vec2::new(10.0, -4.0);
             if min.x + size.x > rect.right() - 4.0 {
                 // no room on the right: put it to the left of the box
@@ -974,7 +974,14 @@ impl Canvas {
             painter.rect_filled(tr.translate(Vec2::new(2.0, 3.0)), 4.0, Color32::from_black_alpha(50));
             painter.rect_filled(tr, 4.0, fill);
             painter.rect_stroke(tr, 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
-            painter.galley(tr.min + Vec2::splat(4.0), galley, text_col);
+            let mut y = tr.min.y + 4.0;
+            for ((is_err, _), galley) in t.iter().zip(galleys) {
+                let icon = if *is_err { super::icons::ui::ERROR } else { super::icons::ui::WARNING };
+                super::icons::paint(&painter, Rect::from_min_size(Pos2::new(tr.min.x + 3.0, y + 0.5), Vec2::splat(12.0)), icon, edge);
+                let h = galley.size().y;
+                painter.galley(Pos2::new(tr.min.x + 4.0 + 14.0, y), galley, text_col);
+                y += h;
+            }
         }
         let hint = if self.edit_conn {
             if let Some(a) = self.pick.and_then(|c| project.comp(c)) {

@@ -1,37 +1,44 @@
 //! OpenMultiPhysics GUI: model map builder (pre-processing) with a live 3D preview and
 //! model checks, example library, FE part editor, and results (post-processing).
+//! Several models can be open at once (one tab each); see `doc.rs` for the per-model state,
+//! `titlebar.rs` for the custom title bar and `detach.rs` for windows that leave the main window.
 
 mod assistant;
 mod audio;
 mod canvas;
 mod circuit_view;
 mod curves;
+mod detach;
+mod doc;
 mod fields;
 mod flow;
 mod harmonic;
 mod icons;
-mod vehicle_view;
+mod home;
 mod mech_view;
 mod motor_view;
 mod thermal_view;
+mod vehicle_view;
 mod props;
 mod results;
+mod theme;
+mod titlebar;
 mod view3d;
 mod viewkit;
 
-use canvas::{Canvas, Selection};
+use canvas::Selection;
+use doc::Doc;
 use eframe::egui::{self, Color32, RichText};
+use icons::ui as ic;
 use omp::library::{self, Cat, Dim, Side};
 use omp::model::Project;
-use omp::run::{self, CaseResult, Preview, RunMsg};
-use omp::validate::Issue;
-use results::ResultsView;
-use std::path::PathBuf;
+use omp::run;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use view3d::{DrawOpts, View3D};
+use canvas::Canvas;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -166,16 +173,18 @@ fn spawn_thumbs(dark: bool, ctx: egui::Context) -> Receiver<(usize, Option<egui:
     rx
 }
 
-/// FE part editor window state.
-/// Action that discards the current model; asks first when there are unsaved changes.
+/// Action waiting for the user's answer in a dialog.
 #[derive(Clone)]
 enum Pending {
-    New,
-    Open,
-    Example(usize),
-    Close,
+    /// close the tab of this document (it has unsaved changes)
+    CloseTab(u64),
+    /// quit the application (some tabs have unsaved changes)
+    Quit,
+    /// run the study of this document although its results are already calculated
+    Rerun(u64),
 }
 
+/// FE part editor window state (one per open model).
 struct FeEditor {
     comp: Option<u32>,
     view: View3D,
@@ -185,32 +194,28 @@ struct FeEditor {
     last: Option<[f64; 3]>,
 }
 
+/// Where the list of recently used model files is kept.
+fn recent_file() -> PathBuf {
+    omp::mcp::config::config_dir().join("recent.txt")
+}
+
+fn load_recent() -> Vec<PathBuf> {
+    std::fs::read_to_string(recent_file()).map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).take(12).collect()).unwrap_or_default()
+}
+
 pub struct OmpApp {
-    project: Project,
-    path: Option<PathBuf>,
-    /// model as last saved / loaded (unsaved changes = project differs from it)
-    saved: Project,
-    /// undo / redo history of committed model states
-    undo: Vec<Project>,
-    redo: Vec<Project>,
-    /// last committed state; edits in progress (drags, typing) are committed when they end
-    base: Project,
-    edit_at: Instant,
+    /// open models (one tab each); never empty
+    docs: Vec<Doc>,
+    active: usize,
+    /// the home page is shown instead of the active model
+    home: bool,
+    /// bring the active tab into view on the next frame
+    scroll_tab: bool,
+    recent: Vec<PathBuf>,
     pending: Option<Pending>,
     allow_close: bool,
     /// window title last sent to the OS
     window_title: String,
-    view: View,
-    canvas: Canvas,
-    results: Vec<CaseResult>,
-    results_name: String,
-    rview: ResultsView,
-    rx: Option<Receiver<RunMsg>>,
-    cancel: Arc<AtomicBool>,
-    progress: Vec<(usize, f32)>,
-    /// names of the cases of the run in progress, by case index
-    run_names: Vec<String>,
-    messages: Vec<(bool, String)>,
     lib_filter: String,
     /// physics types shown in the component library (empty: all)
     lib_physics: std::collections::BTreeSet<omp::library::Physics>,
@@ -219,16 +224,9 @@ pub struct OmpApp {
     autorun: bool,
     /// OMP_SCREENSHOT=<file.png>: save a screenshot once idle, then quit (scripted checks)
     shot: Option<(String, u32)>,
-    // model checks and preview
-    issues: Vec<Issue>,
-    changed_at: Option<Instant>,
-    preview: Option<Preview>,
-    preview_rx: Option<Receiver<Preview>>,
-    preview_view: View3D,
     show_preview: bool,
     bottom: BottomTab,
     examples: ExampleBrowser,
-    fe_editor: FeEditor,
     /// component documentation dialog
     doc_kind: Option<&'static str>,
     /// user manual window: open, selected section (or component reference)
@@ -240,57 +238,44 @@ pub struct OmpApp {
 
 impl OmpApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        theme::install(&cc.egui_ctx);
         let demos = omp::demos::demos();
         // OMP_DEMO=<n|id> opens a demo at start-up; OMP_AUTORUN=1 runs it (scripted checks)
-        let di = std::env::var("OMP_DEMO")
-            .ok()
+        let demo_env = std::env::var("OMP_DEMO").ok();
+        let di = demo_env
+            .clone()
             .and_then(|s| s.parse::<usize>().ok().or_else(|| demos.iter().position(|d| d.id == s)))
             .filter(|i| *i < demos.len())
             .unwrap_or_else(|| demos.iter().position(|d| d.id == "slider_crank").unwrap_or(0));
         let project = (demos[di].build)();
-        let mut canvas = Canvas::default();
+        let mut doc = Doc::new(project, None);
+        // the default model is replaced when the user opens something else
+        doc.fresh = demo_env.is_none() && std::env::var("OMP_OPEN").is_err();
         if let Ok(n) = std::env::var("OMP_SELECT") {
-            canvas.selected = project.components.iter().find(|c| c.name == n).map(|c| Selection::Comp(c.id));
+            doc.canvas.selected = doc.project.components.iter().find(|c| c.name == n).map(|c| Selection::Comp(c.id));
         }
+        // OMP_VIEW=run|cases|results: start in that view (scripted checks)
+        doc.view = match std::env::var("OMP_VIEW").as_deref() {
+            Ok("run") => View::RunSetup,
+            Ok("cases") => View::Cases,
+            Ok("results") => View::Results,
+            _ => View::Map,
+        };
         let mut app = OmpApp {
-            issues: omp::validate::validate(&project),
-            saved: project.clone(),
-            base: project.clone(),
-            undo: vec![],
-            redo: vec![],
-            edit_at: Instant::now(),
+            docs: vec![doc],
+            active: 0,
+            home: false,
+            scroll_tab: true,
+            recent: load_recent(),
             pending: None,
             allow_close: false,
             window_title: String::new(),
-            project,
-            path: None,
-            // OMP_VIEW=run|cases|results: start in that view (scripted checks)
-            view: match std::env::var("OMP_VIEW").as_deref() {
-                Ok("run") => View::RunSetup,
-                Ok("cases") => View::Cases,
-                Ok("results") => View::Results,
-                _ => View::Map,
-            },
-            canvas,
-            results: vec![],
-            results_name: String::new(),
-            rview: ResultsView::default(),
-            rx: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: vec![],
-            run_names: vec![],
-            messages: vec![],
             lib_filter: String::new(),
             lib_physics: Default::default(),
             new_param: String::new(),
             chrono_version: omp::chrono::chrono_version(),
             autorun: std::env::var("OMP_AUTORUN").is_ok(),
             shot: std::env::var("OMP_SCREENSHOT").ok().map(|p| (p, 0)),
-            changed_at: Some(Instant::now() - Duration::from_secs(10)),
-            preview: None,
-            preview_rx: None,
-            preview_view: View3D { field: view3d::Field::None, ..Default::default() },
             show_preview: std::env::var("OMP_PREVIEW").is_ok(),
             bottom: BottomTab::Messages,
             examples: ExampleBrowser { open: std::env::var("OMP_EXAMPLES").is_ok(), filter: String::new(), physics: None, topic: None, selected: di, descriptions: Default::default(), thumbs: Default::default(), sketches: Default::default(), thumb_rx: None },
@@ -298,571 +283,364 @@ impl OmpApp {
             manual: None,
             manual_filter: String::new(),
             assistant: assistant::Assistant::new(&cc.egui_ctx),
-            fe_editor: FeEditor { comp: None, view: View3D { field: view3d::Field::None, ..Default::default() }, area: 0, paint: false, radius: 0.02, last: None },
         };
         // OMP_OPEN=<model file>: open a model (with results) at start-up (scripted checks)
         if let Ok(path) = std::env::var("OMP_OPEN")
-            && let Ok((p, results)) = run::load_file(std::path::Path::new(&path)) {
-                app.load_project(p, Some(PathBuf::from(&path)));
+            && let Ok((p, results)) = run::load_file(Path::new(&path)) {
+                let mut d = Doc::loaded(p, Some(PathBuf::from(&path)));
                 if !results.is_empty() {
-                    app.results = results;
-                    app.results_name = app.project.name.clone();
-                    app.rview.reset(&app.results);
+                    d.set_loaded_results(results);
                     // OMP_FRAME=<n>: result frame shown at start-up (scripted checks)
                     if let Some(f) = std::env::var("OMP_FRAME").ok().and_then(|v| v.parse::<usize>().ok()) {
-                        app.rview.frame = f;
+                        d.rview.frame = f;
                     }
                     // OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|thermal|spectra|…>: tab shown at start-up
                     if let Ok(t) = std::env::var("OMP_RESULTS_TAB") {
-                        app.rview.set_tab_named(&t);
+                        d.rview.set_tab_named(&t);
                     }
                     if std::env::var("OMP_VIEW").as_deref() == Ok("results") {
-                        app.view = View::Results;
+                        d.view = View::Results;
                     }
                 }
+                app.docs[0] = d;
             }
         if let Ok(id) = std::env::var("OMP_FE_EDITOR") {
-            app.fe_editor.comp = app.project.components.iter().find(|c| c.name == id).map(|c| c.id);
+            let d = &mut app.docs[0];
+            d.fe_editor.comp = d.project.components.iter().find(|c| c.name == id).map(|c| c.id);
         }
         app
     }
 
-    fn running(&self) -> bool {
-        self.rx.is_some()
-    }
+    // ---- tabs --------------------------------------------------------------------------------
 
-    /// Call after every edit of the project.
-    fn touch(&mut self) {
-        self.changed_at = Some(Instant::now());
-        self.edit_at = Instant::now();
-        self.issues = omp::validate::validate(&self.project);
-    }
-
-    fn dirty(&self) -> bool {
-        self.project != self.saved
-    }
-
-    /// Records finished edits in the undo history. An edit is finished when no mouse button
-    /// is held and no text field is being typed in (or typing paused for a second).
-    fn track_history(&mut self, ctx: &egui::Context) {
-        if self.project == self.base {
-            return;
-        }
-        let down = ctx.input(|i| i.pointer.any_down());
-        let typing = ctx.egui_wants_keyboard_input() && self.edit_at.elapsed() < Duration::from_millis(900);
-        if down || typing {
-            return;
-        }
-        self.commit();
-    }
-
-    fn commit(&mut self) {
-        if self.project == self.base {
-            return;
-        }
-        let prev = std::mem::replace(&mut self.base, self.project.clone());
-        self.undo.push(prev);
-        if self.undo.len() > 300 {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
-        // edits that bypassed touch() (context menus) still refresh checks and preview
-        self.touch();
-    }
-
-    fn undo(&mut self) {
-        self.commit();
-        if let Some(p) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.project, p));
-            self.after_history();
+    /// Makes tab `i` the shown model.
+    fn activate(&mut self, i: usize) {
+        if i < self.docs.len() {
+            self.active = i;
+            self.home = false;
+            self.scroll_tab = true;
         }
     }
 
-    fn redo(&mut self) {
-        self.commit();
-        if let Some(p) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.project, p));
-            self.after_history();
-        }
-    }
-
-    fn after_history(&mut self) {
-        self.base = self.project.clone();
-        self.touch();
-        // drop selections that no longer exist
-        let keep = match &self.canvas.selected {
-            Some(Selection::Comp(id)) => self.project.comp(*id).is_some(),
-            Some(Selection::Conn(i)) => *i < self.project.connections.len(),
-            Some(Selection::Note(i)) => *i < self.project.notes.len(),
-            None => true,
-        };
-        if !keep {
-            self.canvas.selected = None;
-        }
-        if self.fe_editor.comp.map(|id| self.project.comp(id).is_none()).unwrap_or(false) {
-            self.fe_editor.comp = None;
-        }
-    }
-
-    /// Applies the edits that the assistant and MCP clients queued (they arrive from other threads
-    /// and run here, so they go through the normal change / undo path).
-    fn run_mcp_jobs(&mut self) {
-        for job in self.assistant.take_jobs() {
-            let mut c = omp::mcp::tools::Ctx::new(&mut self.project, &mut self.path, &mut self.results, &mut self.results_name);
-            let r = (job.f)(&mut c);
-            let (touched, replaced, results_changed, saved_now) = (c.touched, c.replaced, c.results_changed, c.saved_now);
-            let _ = job.reply.send(r);
-            if touched {
-                self.messages.push((false, format!("assistant: {}", job.label)));
-                self.touch();
-            }
-            if replaced {
-                self.rview.audio.stop();
-                self.canvas.selected = None;
-                self.canvas.fit_request = true;
-                self.preview = None;
-                self.preview_view.fitted = false;
-                self.fe_editor.comp = None;
-                self.view = View::Map;
-                self.changed_at = Some(Instant::now() - Duration::from_secs(10));
-            }
-            if results_changed {
-                self.rview.reset(&self.results);
-                if !self.results.is_empty() && self.results_name == self.project.name && !replaced {
-                    self.view = View::Results;
-                }
-            }
-            if saved_now {
-                self.saved = self.project.clone();
-            }
-            // keep the selection valid after removals
-            if let Some(Selection::Comp(id)) = &self.canvas.selected
-                && self.project.comp(*id).is_none()
-            {
-                self.canvas.selected = None;
-            }
-        }
-    }
-
-    /// Runs `a` now, or asks to save first when the model has unsaved changes.
-    fn request(&mut self, a: Pending, ctx: &egui::Context) {
-        if self.dirty() {
-            self.pending = Some(a);
+    /// Adds a model as a new tab and shows it. With `replace_pristine`, an untouched start-up /
+    /// new model in the active tab is replaced instead.
+    fn add_doc(&mut self, doc: Doc, replace_pristine: bool) {
+        self.home = false;
+        self.scroll_tab = true;
+        if replace_pristine && self.docs[self.active].pristine() {
+            self.docs[self.active].dispose();
+            self.docs[self.active] = doc;
         } else {
-            self.perform(a, ctx);
+            self.docs.push(doc);
+            self.active = self.docs.len() - 1;
         }
     }
 
-    fn perform(&mut self, a: Pending, ctx: &egui::Context) {
-        match a {
-            Pending::New => self.load_project(Project::default(), None),
-            Pending::Open => {
-                if let Some(path) = rfd::FileDialog::new().add_filter("OpenMultiPhysics model", &["json", "ompr"]).add_filter("Model with results", &["ompr"]).pick_file() {
-                    match run::load_file(&path) {
-                        Ok((p, results)) => {
-                            self.load_project(p, Some(path));
-                            if !results.is_empty() {
-                                self.messages.push((false, format!("loaded {} saved result case(s)", results.len())));
-                                self.results = results;
-                                self.results_name = self.project.name.clone();
-                                self.rview.reset(&self.results);
-                                self.view = View::Results;
-                            }
-                        }
-                        Err(e) => self.messages.push((true, format!("could not open: {e}"))),
-                    }
+    /// An empty model in a new tab.
+    fn new_tab(&mut self) {
+        let cur = &self.docs[self.active];
+        if cur.pristine() && cur.project == Project::default() {
+            self.home = false;
+            return;
+        }
+        let mut d = Doc::new(Project::default(), None);
+        d.fresh = true;
+        d.messages.push((false, "new model".into()));
+        self.add_doc(d, false);
+    }
+
+    fn open_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("OpenMultiPhysics model", &["json", "ompr"]).add_filter("Model with results", &["ompr"]).pick_file() {
+            self.open_path(path);
+        }
+    }
+
+    /// Opens a model file in a new tab (or shows the tab it is already open in).
+    fn open_path(&mut self, path: PathBuf) {
+        if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) {
+            self.activate(i);
+            return;
+        }
+        match run::load_file(&path) {
+            Ok((p, results)) => {
+                let mut d = Doc::loaded(p, Some(path.clone()));
+                if !results.is_empty() {
+                    d.set_loaded_results(results);
+                    d.view = View::Results;
                 }
+                self.add_doc(d, true);
+                self.add_recent(&path);
             }
-            Pending::Example(i) => {
-                let demos = omp::demos::demos();
-                if let Some(d) = demos.get(i) {
-                    self.load_project((d.build)(), None);
-                    self.examples.open = false;
-                }
+            Err(e) => self.docs[self.active].messages.push((true, format!("could not open: {e}"))),
+        }
+    }
+
+    fn open_example(&mut self, i: usize) {
+        let demos = omp::demos::demos();
+        if let Some(d) = demos.get(i) {
+            let mut doc = Doc::loaded((d.build)(), None);
+            doc.fresh = false;
+            self.add_doc(doc, true);
+            self.examples.open = false;
+        }
+    }
+
+    fn add_recent(&mut self, p: &Path) {
+        self.recent.retain(|q| q != p);
+        self.recent.insert(0, p.to_path_buf());
+        self.recent.truncate(12);
+        let f = recent_file();
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(f, self.recent.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// Asks first when the tab has unsaved changes.
+    fn request_close_tab(&mut self, i: usize) {
+        if i >= self.docs.len() {
+            return;
+        }
+        if self.docs[i].dirty() {
+            self.pending = Some(Pending::CloseTab(self.docs[i].id));
+        } else {
+            self.close_doc(i);
+        }
+    }
+
+    /// Closes tab `i` (stopping its run); the last tab is replaced by an empty model and the home page.
+    fn close_doc(&mut self, i: usize) {
+        self.docs[i].dispose();
+        if self.docs.len() == 1 {
+            let mut d = Doc::new(Project::default(), None);
+            d.fresh = true;
+            self.docs[0] = d;
+            self.active = 0;
+            self.home = true;
+        } else {
+            self.docs.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            } else if self.active >= self.docs.len() {
+                self.active = self.docs.len() - 1;
             }
-            Pending::Close => {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.scroll_tab = true;
+        }
+    }
+
+    fn save_doc(&mut self, i: usize, as_new: bool, with_results: bool) {
+        if let Some(p) = self.docs[i].save(as_new, with_results) {
+            self.add_recent(&p);
+        }
+    }
+
+    fn save_active(&mut self, as_new: bool, with_results: bool) {
+        self.save_doc(self.active, as_new, with_results);
+    }
+
+    /// The Run button / F5: asks first when results of this very model already exist.
+    fn run_clicked(&mut self) {
+        let d = &mut self.docs[self.active];
+        if d.running() {
+            return;
+        }
+        if d.results_current() {
+            self.pending = Some(Pending::Rerun(d.id));
+            return;
+        }
+        if let Some(b) = d.start_run() {
+            self.bottom = b;
+        }
+    }
+
+    /// Shortcuts: new / close / open tab, next / previous tab, run, save, undo / redo.
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        use egui::{Key, KeyboardShortcut as K, Modifiers as M};
+        if self.pending.is_some() {
+            return;
+        }
+        let (new, close, open, next, prev, run, save) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&K::new(M::COMMAND, Key::T)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::W)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::O)),
+                i.consume_key(M::CTRL, Key::Tab),
+                i.consume_key(M::CTRL | M::SHIFT, Key::Tab),
+                i.key_pressed(Key::F5),
+                i.modifiers.command && i.key_pressed(Key::S),
+            )
+        });
+        if new {
+            self.new_tab();
+        }
+        if close {
+            self.request_close_tab(self.active);
+        }
+        if open {
+            self.open_dialog();
+        }
+        let n = self.docs.len();
+        if next && n > 1 {
+            self.activate((self.active + 1) % n);
+        }
+        if prev && n > 1 {
+            self.activate((self.active + n - 1) % n);
+        }
+        if run {
+            self.run_clicked();
+        }
+        if save {
+            self.save_active(false, false);
+        }
+        // undo / redo (text fields keep their own undo while they have focus)
+        if !ctx.egui_wants_keyboard_input() {
+            let (r1, r2, u) = ctx.input_mut(|i| {
+                (i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::Z)), i.consume_shortcut(&K::new(M::COMMAND, Key::Y)), i.consume_shortcut(&K::new(M::COMMAND, Key::Z)))
+            });
+            let d = &mut self.docs[self.active];
+            if r1 || r2 {
+                d.redo();
+            } else if u {
+                d.undo();
             }
         }
     }
 
-    /// "Save changes?" dialog for a pending action.
-    fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        let Some(a) = self.pending.clone() else { return };
-        let what = match a {
-            Pending::New => "creating a new model",
-            Pending::Open => "opening another model",
-            Pending::Example(_) => "opening the example",
-            Pending::Close => "quitting",
-        };
+    /// Answer to one dialog; the last button is "Cancel" (also Escape).
+    fn modal_choice(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
         let mut choice = None;
-        egui::Modal::new(egui::Id::unique("confirm_unsaved")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading("Unsaved changes");
-            ui.label(format!("'{}' has unsaved changes. Save them before {what}?", self.project.name));
+        egui::Modal::new(egui::Id::unique(("confirm", title))).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(title);
+            ui.label(text);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Save").strong()).clicked() {
-                    choice = Some(0);
-                }
-                if ui.button("Don't save").clicked() {
-                    choice = Some(1);
-                }
-                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    choice = Some(2);
-                }
-            });
-        });
-        match choice {
-            Some(0) => {
-                self.save(false);
-                self.pending = None;
-                if !self.dirty() {
-                    self.perform(a, ctx);
-                }
-            }
-            Some(1) => {
-                self.pending = None;
-                self.perform(a, ctx);
-            }
-            Some(2) => self.pending = None,
-            _ => {}
-        }
-    }
-
-    fn load_project(&mut self, mut p: Project, path: Option<PathBuf>) {
-        for m in omp::migrate::migrate(&mut p) {
-            self.messages.push((false, format!("upgraded: {m}")));
-        }
-        self.project = p;
-        self.saved = self.project.clone();
-        self.base = self.project.clone();
-        self.undo.clear();
-        self.redo.clear();
-        self.path = path;
-        self.canvas = Canvas::default();
-        self.view = View::Map;
-        self.preview = None;
-        self.preview_view.fitted = false;
-        self.issues = omp::validate::validate(&self.project);
-        self.changed_at = Some(Instant::now() - Duration::from_secs(10));
-        self.fe_editor.comp = None;
-        // results (and any clip still playing) belong to the previous model
-        self.results.clear();
-        self.results_name = self.project.name.clone();
-        self.rview.audio.stop();
-        self.rview.live.clear();
-        self.rview.reset(&self.results);
-        self.messages.push((false, format!("loaded '{}'", self.project.name)));
-    }
-
-    fn start_run(&mut self) {
-        if self.running() {
-            return;
-        }
-        self.issues = omp::validate::validate(&self.project);
-        let errors: Vec<String> = self.issues.iter().filter(|i| i.error).map(|i| i.text(&self.project)).collect();
-        if !errors.is_empty() {
-            self.messages.push((true, format!("cannot run: {} error(s) in the model — see Model check", errors.len())));
-            for e in errors {
-                self.messages.push((true, format!("  ✖ {e}")));
-            }
-            self.bottom = BottomTab::Checks;
-            return;
-        }
-        let (tx, rx) = channel();
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let p = self.project.clone();
-        let c = self.cancel.clone();
-        std::thread::spawn(move || run::run_all(p, c, tx));
-        self.rx = Some(rx);
-        self.results.clear();
-        self.results_name = self.project.name.clone();
-        self.progress = self.project.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| (i, 0.0)).collect();
-        self.run_names = self.project.cases.cases.iter().map(|c| c.name.clone()).collect();
-        self.rview.live.clear();
-        self.rview.live_progress = self.progress.iter().map(|p| (self.run_names[p.0].clone(), 0.0)).collect();
-        self.messages.push((false, format!("running '{}' ({}) …", self.project.name, self.project.study.kind.name())));
-    }
-
-    fn poll(&mut self) {
-        // background preview
-        if let Some(rx) = &self.preview_rx
-            && let Ok(p) = rx.try_recv() {
-                if !self.preview_view.fitted || self.preview.as_ref().map(|q| q.visuals.is_empty()).unwrap_or(true) {
-                    self.preview_view.fitted = false;
-                }
-                self.preview = Some(p);
-                self.preview_rx = None;
-            }
-        // the preview also resolves joint locations for the attribute editor, so it is rebuilt
-        // on the model map even when its window is closed
-        if self.preview_rx.is_none() && self.view == View::Map
-            && let Some(t) = self.changed_at
-                && t.elapsed() > Duration::from_millis(350) {
-                    self.changed_at = None;
-                    let (tx, rx) = channel();
-                    let p = self.project.clone();
-                    std::thread::Builder::new()
-                        .stack_size(64 << 20)
-                        .spawn(move || {
-                            let _ = tx.send(run::preview(&p));
-                        })
-                        .ok();
-                    self.preview_rx = Some(rx);
-                }
-        let Some(rx) = &self.rx else { return };
-        let mut finished = false;
-        while let Ok(m) = rx.try_recv() {
-            match m {
-                RunMsg::Progress { case, frac } => {
-                    if let Some(p) = self.progress.iter_mut().find(|p| p.0 == case) {
-                        p.1 = frac;
+                for (k, b) in buttons.iter().enumerate() {
+                    let t = if k == 0 { RichText::new(*b).strong() } else { RichText::new(*b) };
+                    if ui.button(t).clicked() {
+                        choice = Some(k);
                     }
                 }
-                RunMsg::Log { case, line } => {
-                    // the same lines end up in the Log tab of the case's results
-                    let name = self.run_names.get(case).cloned().unwrap_or_default();
-                    let prefix = if self.progress.len() > 1 { format!("{name}: ") } else { String::new() };
-                    self.messages.push((results::log_kind(&line) == 2, format!("{prefix}{line}")));
-                    self.rview.live.push((name, line));
-                }
-                RunMsg::Done(r) => {
-                    // log lines were streamed already; a failure is repeated in red with its full text
-                    if let Some(e) = &r.error {
-                        self.messages.push((true, format!("{}: {e}", r.case_name)));
-                    }
-                    if let Some(p) = self.progress.iter_mut().find(|p| p.0 == r.case) {
-                        p.1 = 1.0;
-                    }
-                    self.results.push(*r);
-                }
-                RunMsg::Finished => finished = true,
-            }
-        }
-        self.rview.live_progress = self.progress.iter().map(|p| (self.run_names.get(p.0).cloned().unwrap_or_default(), p.1)).collect();
-        if finished {
-            self.rx = None;
-            self.results.sort_by_key(|r| r.case);
-            self.rview.reset(&self.results);
-            match std::env::var("OMP_TAB").as_deref() {
-                Ok("anim") => {
-                    self.rview.tab = results::RTab::Animation;
-                    self.rview.frame = usize::MAX;
-                }
-                Ok("plots") => self.rview.tab = results::RTab::Plots,
-                Ok("table") => self.rview.tab = results::RTab::Table,
-                Ok("spectra") => self.rview.tab = results::RTab::Spectra,
-                Ok("fields") => self.rview.tab = results::RTab::Fields,
-                _ => {}
-            }
-            if self.results.iter().any(|r| r.error.is_none() || !r.time.is_empty()) {
-                self.view = View::Results;
-            }
-        }
-    }
-
-    /// Saves the model. A `.ompr` path (or `with_results`) also stores the simulation results.
-    fn save(&mut self, as_new: bool) {
-        self.save_impl(as_new, false)
-    }
-
-    fn save_impl(&mut self, as_new: bool, with_results: bool) {
-        let cur_is_ompr = self.path.as_ref().map(|p| p.extension().map(|e| e == "ompr").unwrap_or(false)).unwrap_or(false);
-        let path = if as_new || self.path.is_none() || (with_results && !cur_is_ompr) {
-            let base = self.project.name.replace(' ', "_");
-            if with_results {
-                rfd::FileDialog::new().add_filter("Model with results", &["ompr"]).set_file_name(format!("{base}.ompr")).save_file()
-            } else {
-                rfd::FileDialog::new().add_filter("OpenMultiPhysics model", &["omp.json", "json"]).set_file_name(format!("{base}.omp.json")).save_file()
-            }
-        } else {
-            self.path.clone()
-        };
-        let Some(path) = path else { return };
-        let ompr = path.extension().map(|e| e == "ompr").unwrap_or(false);
-        // results are only stored if they belong to this model
-        let res = (ompr && !self.results.is_empty() && self.results_name == self.project.name).then_some(&self.results[..]);
-        if ompr && res.is_none() && !self.results.is_empty() {
-            self.messages.push((true, "the results belong to another model and were not saved".into()));
-        }
-        match run::save_file(&path, &self.project, if ompr { Some(res.unwrap_or(&[])) } else { None }) {
-            Ok(()) => {
-                let n = res.map(|r| r.len()).unwrap_or(0);
-                self.messages.push((false, if n > 0 { format!("saved {} with {n} result case(s)", path.display()) } else { format!("saved {}", path.display()) }));
-                self.path = Some(path);
-                self.saved = self.project.clone();
-            }
-            Err(e) => self.messages.push((true, format!("save failed: {e}"))),
-        }
-    }
-
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("New model").clicked() {
-                    ui.close();
-                    self.request(Pending::New, &ui.ctx().clone());
-                }
-                if ui.button("Open…").clicked() {
-                    ui.close();
-                    self.request(Pending::Open, &ui.ctx().clone());
-                }
-                if ui.button("Example library…").clicked() {
-                    self.examples.open = true;
-                    ui.close();
-                }
-                if ui.button("Save").clicked() {
-                    ui.close();
-                    self.save(false);
-                }
-                if ui.button("Save as…").clicked() {
-                    ui.close();
-                    self.save(true);
-                }
-                let has_res = !self.results.is_empty() && self.results_name == self.project.name;
-                if ui.add_enabled(has_res, egui::Button::new("Save with results…")).on_hover_text("store the model and its simulation results in one .ompr file").on_disabled_hover_text("run the model first").clicked() {
-                    ui.close();
-                    self.save_impl(true, true);
-                }
-                ui.separator();
-                if ui.button("Quit").clicked() {
-                    ui.close();
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
             });
-            ui.menu_button("Edit", |ui| {
-                let m = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
-                if ui.add_enabled(!self.undo.is_empty() || self.project != self.base, egui::Button::new("Undo").shortcut_text(format!("{m}Z"))).clicked() {
-                    self.undo();
-                    ui.close();
-                }
-                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo").shortcut_text(format!("{m}⇧Z / {m}Y"))).clicked() {
-                    self.redo();
-                    ui.close();
-                }
-            });
-            ui.menu_button("View", |ui| {
-                if ui.button("Dark theme").clicked() {
-                    ui.ctx().set_visuals(egui::Visuals::dark());
-                    ui.close();
-                }
-                if ui.button("Light theme").clicked() {
-                    ui.ctx().set_visuals(egui::Visuals::light());
-                    ui.close();
-                }
-                if ui.button("Fit model map").clicked() {
-                    self.canvas.fit_request = true;
-                    ui.close();
-                }
-                ui.checkbox(&mut self.show_preview, "3D model preview window");
-            });
-            ui.menu_button("Help", |ui| {
-                if ui.button("📖 Documentation").clicked() {
-                    self.manual = Some((0, None));
-                    ui.close();
-                }
-                ui.separator();
-                ui.label(format!("OpenMultiPhysics — physics by Project Chrono {}", self.chrono_version));
-                ui.label("Build: pick components from the library, wire ports, set attributes.");
-                ui.label("Boundary conditions and loads are components wired to the parts they act on.");
-                ui.label("Joints are placed automatically between the parts they connect (or relative to a part, or absolutely).");
-                ui.label("Run Setup: transient / static / modal. Case Setup: parametric cases.");
-                ui.label("Results: plots (time or FFT), 3D animation, modes, spectra, summary.");
-            });
-            ui.separator();
-            let (cu, cr) = (!self.undo.is_empty() || self.project != self.base, !self.redo.is_empty());
-            if ui.add_enabled(cu, egui::Button::new("↶")).on_hover_text("undo (⌘/Ctrl+Z)").clicked() {
-                self.undo();
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                choice = Some(buttons.len() - 1);
             }
-            if ui.add_enabled(cr, egui::Button::new("↷")).on_hover_text("redo (⌘/Ctrl+Shift+Z, ⌘/Ctrl+Y)").clicked() {
-                self.redo();
-            }
-            let nerr = self.issues.iter().filter(|i| i.error).count();
-            let nwarn = self.issues.iter().filter(|i| !i.error).count();
-            if ui.selectable_label(false, RichText::new(format!("✖ {nerr}  ⚠ {nwarn}")).color(if nerr > 0 { Color32::from_rgb(235, 100, 80) } else { Color32::GRAY })).on_hover_text("model check").clicked() {
-                self.bottom = BottomTab::Checks;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.selectable_label(self.assistant.open, RichText::new("🤖 Assistant").size(14.0)).on_hover_text("chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Cursor").clicked() {
-                    self.assistant.open = !self.assistant.open;
-                }
-                if ui.button(RichText::new("📚 Examples").size(14.0)).on_hover_text("open the example library").clicked() {
-                    self.examples.open = true;
-                }
-            });
         });
-        ui.horizontal(|ui| {
-            for (v, name) in [(View::Map, "🗺 Model Map"), (View::Cases, "▦ Case Setup"), (View::RunSetup, "⚙ Run Setup"), (View::Results, "📊 Results")] {
-                ui.selectable_value(&mut self.view, v, RichText::new(name).size(14.0));
-            }
-            ui.separator();
-            if ui.selectable_label(self.show_preview, RichText::new("🧊 3D preview").size(14.0)).on_hover_text("show the assembled model in 3D (parts, joints, boundary conditions)").clicked() {
-                self.show_preview = !self.show_preview;
-            }
-            let running = self.running();
-            let nerr = self.issues.iter().filter(|i| i.error).count();
-            let run_btn = egui::Button::new(RichText::new("▶ Run").size(14.0).color(if nerr == 0 { Color32::from_rgb(120, 220, 120) } else { Color32::from_rgb(200, 120, 110) }));
-            if ui.add_enabled(!running, run_btn).on_hover_text(if nerr == 0 { "run all active cases (F5)".to_string() } else { format!("{nerr} error(s) must be fixed first") }).clicked() {
-                self.start_run();
-            }
-            if running {
-                if self.cancel.load(Ordering::Relaxed) {
-                    ui.add_enabled(false, egui::Button::new("■ Stopping…")).on_disabled_hover_text("waiting for the running solver step / factorization to return");
-                } else if ui.button("■ Stop").clicked() {
-                    self.cancel.store(true, Ordering::Relaxed);
+        choice
+    }
+
+    /// Dialogs for a pending action: unsaved changes on closing a tab / quitting, and the
+    /// re-run of an already calculated model.
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.pending.clone() else { return };
+        match a {
+            Pending::CloseTab(id) => {
+                let Some(i) = self.docs.iter().position(|d| d.id == id) else {
+                    self.pending = None;
+                    return;
+                };
+                let text = format!("'{}' has unsaved changes. Save them before closing the tab?", self.docs[i].title());
+                match Self::modal_choice(ctx, "Unsaved changes", &text, &["Save", "Don't save", "Cancel"]) {
+                    Some(0) => {
+                        self.save_doc(i, false, false);
+                        self.pending = None;
+                        if !self.docs[i].dirty() {
+                            self.close_doc(i);
+                        }
+                    }
+                    Some(1) => {
+                        self.pending = None;
+                        self.close_doc(i);
+                    }
+                    Some(_) => self.pending = None,
+                    None => {}
                 }
-                let frac = self.progress.iter().map(|p| p.1).sum::<f32>() / self.progress.len().max(1) as f32;
-                ui.add(egui::ProgressBar::new(frac).desired_width(160.0).show_percentage());
-                ui.spinner();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("Chrono {}  ·  {}", self.chrono_version, self.project.study.kind.name())).small().weak());
-            });
-        });
+            Pending::Quit => {
+                let names: Vec<String> = self.docs.iter().filter(|d| d.dirty()).map(|d| format!("'{}'", d.title())).collect();
+                let text = format!("{} {} unsaved changes. Save before quitting?", names.join(", "), if names.len() == 1 { "has" } else { "have" });
+                match Self::modal_choice(ctx, "Unsaved changes", &text, &["Save all", "Don't save", "Cancel"]) {
+                    Some(0) => {
+                        for i in 0..self.docs.len() {
+                            if self.docs[i].dirty() {
+                                self.save_doc(i, false, false);
+                            }
+                        }
+                        self.pending = None;
+                        if !self.docs.iter().any(|d| d.dirty()) {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    Some(1) => {
+                        self.pending = None;
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Some(_) => self.pending = None,
+                    None => {}
+                }
+            }
+            Pending::Rerun(id) => {
+                let Some(i) = self.docs.iter().position(|d| d.id == id) else {
+                    self.pending = None;
+                    return;
+                };
+                match Self::modal_choice(ctx, "Run again?", "Results for this model are already calculated. Run again and replace them?", &["Run again", "Cancel"]) {
+                    Some(0) => {
+                        self.pending = None;
+                        self.activate(i);
+                        if let Some(b) = self.docs[i].start_run() {
+                            self.bottom = b;
+                        }
+                    }
+                    Some(_) => self.pending = None,
+                    None => {}
+                }
+            }
+        }
     }
 
     /// One draggable / clickable library entry.
-    fn library_item(&mut self, ui: &mut egui::Ui, d: &'static omp::library::CompDef) {
-        let sel = self.canvas.placing == Some(d.kind);
+    fn library_item(ui: &mut egui::Ui, doc: &mut Doc, d: &'static omp::library::CompDef) {
+        let sel = doc.canvas.placing == Some(d.kind);
         let r = ui
-            .dnd_drag_source(egui::Id::unique(("lib_dnd", d.kind)), d.kind, |ui| ui.selectable_label(sel, format!("{}  {}", d.icon, d.name)))
+            .dnd_drag_source(egui::Id::unique(("lib_dnd", d.kind)), d.kind, |ui| ui.selectable_label(sel, (icons::atom(icons::kind(d.kind)), d.name)))
             .inner
-            .on_hover_text(format!("{}\n\nChrono: {}\n\nDrag onto the map, or click and then click on the map to place.", d.description, d.chrono));
+            .on_hover_text(format!("{}\n\n{}\n\nDrag onto the map, or click and then click on the map to place.", d.description, d.physics_ref()));
         if r.clicked() {
-            self.canvas.placing = if sel { None } else { Some(d.kind) };
-            self.view = View::Map;
+            doc.canvas.placing = if sel { None } else { Some(d.kind) };
+            doc.view = View::Map;
         }
     }
 
-    fn library_panel(&mut self, ui: &mut egui::Ui) {
+    fn library_panel(ui: &mut egui::Ui, doc: &mut Doc, lib_filter: &mut String, lib_physics: &mut std::collections::BTreeSet<omp::library::Physics>) {
         ui.add_space(4.0);
         ui.label(RichText::new("Component Library").strong());
-        ui.add(egui::TextEdit::singleline(&mut self.lib_filter).hint_text("search…"));
+        ui.add(egui::TextEdit::singleline(&mut *lib_filter).hint_text("search…"));
         // physics-type filter (alphabetical; several can be on, none = all)
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if ui.selectable_label(self.lib_physics.is_empty(), "All").on_hover_text("show components of every physics type").clicked() {
-                self.lib_physics.clear();
+            if ui.selectable_label(lib_physics.is_empty(), "All").on_hover_text("Show components of every physics type").clicked() {
+                lib_physics.clear();
             }
             for ph in omp::library::Physics::ALL {
-                let on = self.lib_physics.contains(&ph);
+                let on = lib_physics.contains(&ph);
                 let n = library::library().iter().filter(|d| d.physics().contains(&ph)).count();
-                if ui.selectable_label(on, format!("{} {}", ph.icon(), ph.name())).on_hover_text(format!("{} components; click to toggle (several types can be combined)", n)).clicked() {
+                if ui.selectable_label(on, (icons::atom(icons::physics(ph)), ph.name())).on_hover_text(format!("{} components; click to toggle (several types can be combined)", n)).clicked() {
                     if on {
-                        self.lib_physics.remove(&ph);
+                        lib_physics.remove(&ph);
                     } else {
-                        self.lib_physics.insert(ph);
+                        lib_physics.insert(ph);
                     }
                 }
             }
         });
         ui.add_space(4.0);
-        let f = self.lib_filter.to_lowercase();
-        let phys = self.lib_physics.clone();
+        let f = lib_filter.to_lowercase();
+        let phys = lib_physics.clone();
         let matches = |d: &omp::library::CompDef| {
-            (phys.is_empty() || d.physics().iter().any(|p| phys.contains(p))) && (f.is_empty() || d.name.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.description.to_lowercase().contains(&f))
+            (phys.is_empty() || d.physics().iter().any(|p| phys.contains(p))) && (f.is_empty() || d.name.to_lowercase().contains(&f) || d.physics_ref().to_lowercase().contains(&f) || d.description.to_lowercase().contains(&f))
         };
         let filtering = !f.is_empty() || !phys.is_empty();
         egui::ScrollArea::vertical().id_salt("lib").show(ui, |ui| {
@@ -880,7 +658,7 @@ impl OmpApp {
                         }
                         egui::CollapsingHeader::new(RichText::new(format!("{} ({})", cat.name(), sub.len())).strong()).id_salt(format!("cat_{}_{:?}", dim.short(), cat)).default_open(filtering).open(filtering.then_some(true)).show(ui, |ui| {
                             for d in sub {
-                                self.library_item(ui, d);
+                                Self::library_item(ui, doc, d);
                             }
                         });
                     }
@@ -889,43 +667,52 @@ impl OmpApp {
             // vehicle analysis: its own group (vehicles, subsystem templates, terrain / drivers, analyses)
             let veh: Vec<&'static omp::library::CompDef> = library::library().iter().filter(|d| d.cat == Cat::Vehicle && matches(d)).collect();
             if !veh.is_empty() {
-                egui::CollapsingHeader::new(RichText::new("🚗 Vehicle · Chrono::Vehicle").color(Color32::from_rgb(110, 200, 140)).strong()).id_salt("veh_group").default_open(filtering).open(filtering.then_some(true)).show(ui, |ui| {
-                    for g in ["Vehicles", "Subsystems (templates)", "Terrain & drivers", "Vehicle analyses"] {
-                        let sub: Vec<_> = veh.iter().filter(|d| omp::vehicle::group(d.kind) == g).copied().collect();
-                        if sub.is_empty() {
-                            continue;
-                        }
-                        egui::CollapsingHeader::new(RichText::new(format!("{g} ({})", sub.len())).strong()).id_salt(format!("vehg_{g}")).default_open(filtering || g == "Vehicles").open(filtering.then_some(true)).show(ui, |ui| {
-                            for d in sub {
-                                self.library_item(ui, d);
+                let vcol = Color32::from_rgb(110, 200, 140);
+                let vid = ui.make_persistent_id("veh_group_open");
+                let vopen = filtering || ui.data(|d| d.get_temp::<bool>(vid)).unwrap_or(false);
+                let head = (icons::atom_colored(if vopen { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, vcol), icons::atom_colored(ic::VEHICLE, 16.0, vcol), RichText::new("Vehicle · Chrono::Vehicle").color(vcol).strong());
+                if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() && !filtering {
+                    ui.data_mut(|d| d.insert_temp(vid, !vopen));
+                }
+                if vopen {
+                    ui.indent("veh_group_body", |ui| {
+                        for g in ["Vehicles", "Subsystems (templates)", "Terrain & drivers", "Vehicle analyses"] {
+                            let sub: Vec<_> = veh.iter().filter(|d| omp::vehicle::group(d.kind) == g).copied().collect();
+                            if sub.is_empty() {
+                                continue;
                             }
-                        });
-                    }
-                });
+                            egui::CollapsingHeader::new(RichText::new(format!("{g} ({})", sub.len())).strong()).id_salt(format!("vehg_{g}")).default_open(filtering || g == "Vehicles").open(filtering.then_some(true)).show(ui, |ui| {
+                                for d in sub {
+                                    Self::library_item(ui, doc, d);
+                                }
+                            });
+                        }
+                    });
+                }
             }
         });
     }
 
-    fn props_panel(&mut self, ui: &mut egui::Ui) {
-        let resolved = self.preview.as_ref().map(|p| p.resolved.clone()).unwrap_or_default();
-        let issues = self.issues.clone();
+    fn props_panel(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<&'static str>) {
+        let resolved = d.preview.as_ref().map(|p| p.resolved.clone()).unwrap_or_default();
+        let issues = d.issues.clone();
         let mut open_fe = None;
         let mut changed = false;
-        egui::ScrollArea::vertical().id_salt("props").show(ui, |ui| match self.canvas.selected.clone() {
+        egui::ScrollArea::vertical().id_salt("props").show(ui, |ui| match d.canvas.selected.clone() {
             Some(Selection::Comp(id)) => {
-                let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_fe_editor: &mut open_fe, open_doc: &mut self.doc_kind };
-                changed |= props::component_editor(ui, &mut self.project, id, &mut ctx);
+                let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_fe_editor: &mut open_fe, open_doc: &mut *doc_kind };
+                changed |= props::component_editor(ui, &mut d.project, id, &mut ctx);
                 ui.add_space(8.0);
-                if ui.button("🗑 Delete component").clicked() {
-                    self.canvas.delete_selected(&mut self.project);
+                if ui.add(icons::button(ic::TRASH, "Delete component")).clicked() {
+                    d.canvas.delete_selected(&mut d.project);
                     changed = true;
                 }
             }
             Some(Selection::Conn(i)) => {
-                changed |= connection_editor(ui, &mut self.project, i, &mut self.canvas);
+                changed |= connection_editor(ui, &mut d.project, i, &mut d.canvas);
             }
             Some(Selection::Note(i)) => {
-                if let Some(nt) = self.project.notes.get_mut(i) {
+                if let Some(nt) = d.project.notes.get_mut(i) {
                     ui.label(RichText::new("Note").strong());
                     changed |= ui.add(egui::TextEdit::multiline(&mut nt.text).desired_width(f32::INFINITY)).changed();
                 }
@@ -934,61 +721,61 @@ impl OmpApp {
                 ui.label(RichText::new("Model").strong());
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    changed |= ui.text_edit_singleline(&mut self.project.name).changed();
+                    changed |= ui.text_edit_singleline(&mut d.project.name).changed();
                 });
                 ui.label("Description");
-                changed |= ui.add(egui::TextEdit::multiline(&mut self.project.description).desired_rows(5).desired_width(f32::INFINITY)).changed();
+                changed |= ui.add(egui::TextEdit::multiline(&mut d.project.description).desired_rows(5).desired_width(f32::INFINITY)).changed();
                 ui.add_space(8.0);
                 let mut counts = [0usize; 4];
-                for c in &self.project.components {
+                for c in &d.project.components {
                     if let Some(d) = library::def(&c.kind) {
                         counts[Dim::ALL.iter().position(|x| *x == d.dim).unwrap()] += 1;
                     }
                 }
-                ui.label(format!("{} components ({} 0D, {} 1D, {} 2D, {} 3D)", self.project.components.len(), counts[0], counts[1], counts[2], counts[3]));
-                ui.label(format!("{} connections · {} case(s)", self.project.connections.len(), self.project.cases.cases.len()));
+                ui.label(format!("{} components ({} 0D, {} 1D, {} 2D, {} 3D)", d.project.components.len(), counts[0], counts[1], counts[2], counts[3]));
+                ui.label(format!("{} connections · {} case(s)", d.project.connections.len(), d.project.cases.cases.len()));
                 ui.add_space(8.0);
                 ui.label(RichText::new("Select a component to edit its attributes.").weak());
                 ui.label(RichText::new("Supports, imposed motions, loads, temperatures and heat loads are boundary-condition components wired to the parts they act on. Wiring several owners (bodies, beam ends, faces, connection areas) to one node welds them together.").small().weak());
             }
         });
         if changed {
-            self.touch();
+            d.touch();
         }
         if let Some(id) = open_fe {
-            self.fe_editor.comp = Some(id);
-            self.fe_editor.view.fitted = false;
+            d.fe_editor.comp = Some(id);
+            d.fe_editor.view.fitted = false;
         }
     }
 
-    fn preview_window(&mut self, ctx: &egui::Context) {
-        if !self.show_preview || self.view != View::Map {
+    fn preview_window(ctx: &egui::Context, d: &mut Doc, open: &mut bool) {
+        if !*open || d.view != View::Map {
             return;
         }
-        let mut open = true;
-        egui::Window::new("🧊 3D model preview").open(&mut open).default_size([560.0, 460.0]).resizable(true).show(ctx, |ui| {
-            ui.set_min_size(egui::vec2(300.0, 240.0));
-            self.preview_panel(ui);
+        detach::native_window(ctx, "model_preview", "3D model preview", [640.0, 520.0], open, |ui| {
+            if d.preview_rx.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            Self::preview_panel(ui, d);
         });
-        self.show_preview = open;
     }
 
-    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+    fn preview_panel(ui: &mut egui::Ui, d: &mut Doc) {
         ui.horizontal(|ui| {
-            if self.preview_rx.is_some() {
+            if d.preview_rx.is_some() {
                 ui.spinner();
             }
-            ui.checkbox(&mut self.preview_view.show_names, "labels");
-            ui.checkbox(&mut self.preview_view.show_ground, "ground");
-            ui.checkbox(&mut self.preview_view.show_axes, "joint axes").on_hover_text("show each joint's axis direction");
-            if let Some(p) = &self.preview {
-                self.preview_view.follow_menu(ui, "preview_follow", &p.visuals);
+            ui.checkbox(&mut d.preview_view.show_names, "labels");
+            ui.checkbox(&mut d.preview_view.show_ground, "ground");
+            ui.checkbox(&mut d.preview_view.show_axes, "joint axes").on_hover_text("Show each joint's axis direction");
+            if let Some(p) = &d.preview {
+                d.preview_view.follow_menu(ui, "preview_follow", &p.visuals);
             }
             if ui.small_button("Fit").clicked() {
-                self.preview_view.fitted = false;
+                d.preview_view.fitted = false;
             }
         });
-        let Some(p) = &self.preview else {
+        let Some(p) = &d.preview else {
             ui.label(RichText::new("building…").weak());
             return;
         };
@@ -997,9 +784,9 @@ impl OmpApp {
         }
         // highlight the selected component and the parts it connects
         let mut hl = vec![];
-        if let Some(Selection::Comp(id)) = &self.canvas.selected {
+        if let Some(Selection::Comp(id)) = &d.canvas.selected {
             hl.push(*id);
-            for c in &self.project.connections {
+            for c in &d.project.connections {
                 if c.a.comp == *id {
                     hl.push(c.b.comp);
                 }
@@ -1009,24 +796,24 @@ impl OmpApp {
             }
         }
         let o = DrawOpts { highlight: hl, overlay: String::new(), hint: Some("click a part to select it · drag: orbit · scroll: zoom".into()), ..Default::default() };
-        let ev = self.preview_view.show(ui, &p.visuals, &p.snap, &o);
+        let ev = d.preview_view.show(ui, &p.visuals, &p.snap, &o);
         if let Some(c) = ev.clicked {
-            self.canvas.selected = Some(Selection::Comp(c));
+            d.canvas.selected = Some(Selection::Comp(c));
         }
     }
 
-    fn messages_panel(&mut self, ui: &mut egui::Ui) {
+    fn messages_panel(ui: &mut egui::Ui, d: &mut Doc, bottom: &mut BottomTab) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.bottom, BottomTab::Messages, RichText::new("Messages").strong());
-            let nerr = self.issues.iter().filter(|i| i.error).count();
-            ui.selectable_value(&mut self.bottom, BottomTab::Checks, RichText::new(format!("Model check ({nerr} errors, {} warnings)", self.issues.len() - nerr)).strong());
-            if self.bottom == BottomTab::Messages && ui.small_button("clear").clicked() {
-                self.messages.clear();
+            ui.selectable_value(&mut *bottom, BottomTab::Messages, RichText::new("Messages").strong());
+            let nerr = d.issues.iter().filter(|i| i.error).count();
+            ui.selectable_value(&mut *bottom, BottomTab::Checks, RichText::new(format!("Model check ({nerr} errors, {} warnings)", d.issues.len() - nerr)).strong());
+            if *bottom == BottomTab::Messages && ui.small_button("clear").clicked() {
+                d.messages.clear();
             }
         });
-        egui::ScrollArea::vertical().stick_to_bottom(self.bottom == BottomTab::Messages).id_salt("msgs").show(ui, |ui| match self.bottom {
+        egui::ScrollArea::vertical().stick_to_bottom(*bottom == BottomTab::Messages).id_salt("msgs").show(ui, |ui| match *bottom {
             BottomTab::Messages => {
-                for (err, m) in &self.messages {
+                for (err, m) in &d.messages {
                     if *err {
                         ui.colored_label(Color32::from_rgb(235, 100, 80), m);
                     } else {
@@ -1035,20 +822,24 @@ impl OmpApp {
                 }
             }
             BottomTab::Checks => {
-                if self.issues.is_empty() {
-                    ui.label(RichText::new("✔ no issues: the model is ready to run").color(Color32::from_rgb(120, 200, 120)));
+                if d.issues.is_empty() {
+                    ui.horizontal(|ui| {
+                        let ok = Color32::from_rgb(120, 200, 120);
+                        icons::show(ui, ic::CHECK, 15.0, ok);
+                        ui.label(RichText::new("no issues: the model is ready to run").color(ok));
+                    });
                 }
                 let mut sel = None;
-                for i in &self.issues {
-                    let t = format!("{} {}", if i.error { "✖" } else { "⚠" }, i.text(&self.project));
-                    let r = ui.selectable_label(false, RichText::new(t).color(if i.error { Color32::from_rgb(235, 100, 80) } else { Color32::from_rgb(230, 170, 70) }));
+                for i in &d.issues {
+                    let col = if i.error { Color32::from_rgb(235, 100, 80) } else { Color32::from_rgb(230, 170, 70) };
+                    let r = ui.selectable_label(false, (icons::atom_colored(if i.error { ic::ERROR } else { ic::WARNING }, 14.0, col), RichText::new(i.text(&d.project)).color(col)));
                     if r.clicked() {
                         sel = i.comp.map(Selection::Comp).or(i.conn.map(Selection::Conn));
                     }
                 }
                 if let Some(s) = sel {
-                    self.canvas.selected = Some(s);
-                    self.view = View::Map;
+                    d.canvas.selected = Some(s);
+                    d.view = View::Map;
                 }
             }
         });
@@ -1091,12 +882,15 @@ impl OmpApp {
                 }
             }
         };
+        if self.examples.thumbs.len() < demos.len() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         let mut open = true;
         let mut load = None;
-        egui::Window::new("📚 Example Library").open(&mut open).default_size([900.0, 600.0]).max_width(1200.0).resizable(true).show(ctx, |ui| {
+        detach::native_window(ctx, "example_library", "Example Library", [940.0, 660.0], &mut open, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.examples.filter).hint_text("search all examples…").desired_width(240.0));
-                if !self.examples.filter.is_empty() && ui.small_button("✖").on_hover_text("clear the search").clicked() {
+                if !self.examples.filter.is_empty() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Clear the search").clicked() {
                     self.examples.filter.clear();
                 }
             });
@@ -1115,7 +909,7 @@ impl OmpApp {
                             if n == 0 {
                                 continue;
                             }
-                            let r = ui.selectable_label(self.examples.physics == Some(p), format!("{} {} ({n})", p.icon(), p.name())).on_hover_text(format!("{n} examples simulate {}; an example can belong to several physics", p.name().to_lowercase()));
+                            let r = ui.selectable_label(self.examples.physics == Some(p), (icons::atom(icons::physics(p)), format!("{} ({n})", p.name()))).on_hover_text(format!("{n} examples simulate {}; an example can belong to several physics", p.name().to_lowercase()));
                             if r.clicked() {
                                 self.examples.physics = Some(p);
                                 self.examples.topic = None;
@@ -1170,8 +964,9 @@ impl OmpApp {
                 })
                 .collect();
             list.sort_by_key(|i| order.iter().position(|t| *t == demos[*i].topic).unwrap_or(0));
+            let list_h = (ui.available_height() - 6.0).max(240.0);
             ui.columns(2, |cols| {
-                egui::ScrollArea::vertical().id_salt("ex_list").max_height(470.0).show(&mut cols[0], |ui| {
+                egui::ScrollArea::vertical().id_salt("ex_list").max_height(list_h).show(&mut cols[0], |ui| {
                     let mut last = "";
                     for i in &list {
                         let d = &demos[*i];
@@ -1212,7 +1007,14 @@ impl OmpApp {
                     ui.heading(d.name);
                     ui.label(RichText::new(format!("{} · {}", d.dim, d.topic)).weak());
                     if let Some(v) = phys.and_then(|v| v.get(self.examples.selected)) {
-                        ui.label(RichText::new(v.iter().map(|p| format!("{} {}", p.icon(), p.name())).collect::<Vec<_>>().join("   ")).small().color(Color32::from_rgb(140, 170, 230)));
+                        ui.horizontal_wrapped(|ui| {
+                            let col = Color32::from_rgb(140, 170, 230);
+                            for p in v {
+                                icons::show(ui, icons::physics(*p), 13.0, col);
+                                ui.label(RichText::new(p.name()).small().color(col));
+                                ui.add_space(8.0);
+                            }
+                        });
                     }
                     if !d.chrono.is_empty() {
                         ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(Color32::from_rgb(120, 200, 255)));
@@ -1225,30 +1027,27 @@ impl OmpApp {
                     if ui.button(RichText::new("Open example").strong()).clicked() {
                         load = Some(self.examples.selected);
                     }
-                    if self.dirty() {
-                        ui.label(RichText::new("The current model has unsaved changes.").small().color(Color32::from_rgb(230, 170, 70)));
-                    }
                 }
             });
         });
         if let Some(i) = load {
-            self.request(Pending::Example(i), ctx);
+            self.open_example(i);
             return;
         }
         self.examples.open = open;
     }
 
-    fn fe_editor_window(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.fe_editor.comp else { return };
-        let Some(comp) = self.project.comp(id).cloned() else {
-            self.fe_editor.comp = None;
+    fn fe_editor_window(ctx: &egui::Context, d: &mut Doc) {
+        let Some(id) = d.fe_editor.comp else { return };
+        let Some(comp) = d.project.comp(id).cloned() else {
+            d.fe_editor.comp = None;
             return;
         };
         let Some(part) = comp.fe.clone() else {
-            self.fe_editor.comp = None;
+            d.fe_editor.comp = None;
             return;
         };
-        let p = omp::assemble::P { comp: &comp, project: &self.project, case: 0 };
+        let p = omp::assemble::P { comp: &comp, project: &d.project, case: 0 };
         let label = p.choice("element");
         let shape = omp::fe::elem_info(&label).map(|e| e.shape).unwrap_or(omp::fe::ElemShape::Tet4);
         let shape = if p.choice("physics").contains("multiphysics") || p.choice("physics").starts_with("Scalar") { shape.linear() } else { shape };
@@ -1256,7 +1055,7 @@ impl OmpApp {
         let mesh = omp::fe::mesh(&part, &params);
         let mut open = true;
         let mut new_part: Option<omp::fe::FePart> = None;
-        egui::Window::new(format!("FE part: {}", comp.name)).id(egui::Id::unique("fe_editor")).open(&mut open).default_size([760.0, 600.0]).resizable(true).show(ctx, |ui| {
+        detach::native_window(ctx, "fe_editor", &format!("FE part: {}", comp.name), [820.0, 640.0], &mut open, |ui| {
             let mesh = match &mesh {
                 Ok(m) => m.clone(),
                 Err(e) => {
@@ -1269,24 +1068,27 @@ impl OmpApp {
             });
             for w in &mesh.warnings {
                 let col = if w.starts_with("jagged") { Color32::from_rgb(240, 170, 50) } else { Color32::GRAY };
-                ui.label(RichText::new(format!("⚠ {w}")).small().color(col));
+                ui.horizontal(|ui| {
+                    icons::show(ui, ic::WARNING, 13.0, col);
+                    ui.label(RichText::new(w).small().color(col));
+                });
             }
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.fe_editor.paint, "🖌 Paint");
+                ui.checkbox(&mut d.fe_editor.paint, (icons::atom(ic::BRUSH), "Paint"));
                 if part.areas.is_empty() {
                     ui.label(RichText::new("add a connection area to paint").weak());
                 } else {
-                    self.fe_editor.area = self.fe_editor.area.min(part.areas.len() - 1);
-                    egui::ComboBox::from_id_salt("paint_area").selected_text(&part.areas[self.fe_editor.area].name).show_ui(ui, |ui| {
+                    d.fe_editor.area = d.fe_editor.area.min(part.areas.len() - 1);
+                    egui::ComboBox::from_id_salt("paint_area").selected_text(&part.areas[d.fe_editor.area].name).show_ui(ui, |ui| {
                         for (k, a) in part.areas.iter().enumerate() {
-                            ui.selectable_value(&mut self.fe_editor.area, k, &a.name);
+                            ui.selectable_value(&mut d.fe_editor.area, k, &a.name);
                         }
                     });
                 }
                 ui.label("brush");
-                ui.add(egui::DragValue::new(&mut self.fe_editor.radius).speed(0.001).range(1e-5..=10.0));
+                ui.add(egui::DragValue::new(&mut d.fe_editor.radius).speed(0.001).range(1e-5..=10.0));
                 if ui.small_button("Fit").clicked() {
-                    self.fe_editor.view.fitted = false;
+                    d.fe_editor.view.fitted = false;
                 }
             });
             // area membership colors
@@ -1295,7 +1097,7 @@ impl OmpApp {
             for (k, a) in part.areas.iter().enumerate() {
                 let n = mesh.select(a, part.dim);
                 for i in n {
-                    points.push((mesh.nodes[i as usize], palette[k % palette.len()], if k == self.fe_editor.area { 3.5 } else { 2.5 }));
+                    points.push((mesh.nodes[i as usize], palette[k % palette.len()], if k == d.fe_editor.area { 3.5 } else { 2.5 }));
                 }
             }
             let snap = omp::run::Snapshot { nodes: mesh.nodes.iter().map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]).collect(), ..Default::default() };
@@ -1311,22 +1113,22 @@ impl OmpApp {
                 stress: None,
                 scalar: false,
             }];
-            let legend = part.areas.iter().map(|a| format!("● {}", a.name)).collect::<Vec<_>>().join("   ");
+            let legend = part.areas.iter().map(|a| format!("• {}", a.name)).collect::<Vec<_>>().join("   ");
             let o = DrawOpts {
                 points,
                 overlay: legend,
-                paint_mode: self.fe_editor.paint,
-                hint: Some(if self.fe_editor.paint { "left-drag: paint the selected area · right-drag: orbit · scroll: zoom".into() } else { "drag: orbit · scroll: zoom · tick Paint to paint connection areas".into() }),
+                paint_mode: d.fe_editor.paint,
+                hint: Some(if d.fe_editor.paint { "left-drag: paint the selected area · right-drag: orbit · scroll: zoom".into() } else { "drag: orbit · scroll: zoom · tick Paint to paint connection areas".into() }),
                 ..Default::default()
             };
-            let ev = self.fe_editor.view.show(ui, &vis, &snap, &o);
-            if self.fe_editor.paint && ev.dragging_primary && !part.areas.is_empty() {
+            let ev = d.fe_editor.view.show(ui, &vis, &snap, &o);
+            if d.fe_editor.paint && ev.dragging_primary && !part.areas.is_empty() {
                 if let Some(w) = ev.hover_point {
-                    let r = self.fe_editor.radius;
-                    let far = self.fe_editor.last.map(|l| ((l[0] - w[0]).powi(2) + (l[1] - w[1]).powi(2) + (l[2] - w[2]).powi(2)).sqrt() > r * 0.4).unwrap_or(true);
+                    let r = d.fe_editor.radius;
+                    let far = d.fe_editor.last.map(|l| ((l[0] - w[0]).powi(2) + (l[1] - w[1]).powi(2) + (l[2] - w[2]).powi(2)).sqrt() > r * 0.4).unwrap_or(true);
                     if far {
                         let mut np = part.clone();
-                        let a = &mut np.areas[self.fe_editor.area];
+                        let a = &mut np.areas[d.fe_editor.area];
                         match a.sel.iter_mut().find_map(|s| if let omp::fe::Selector::Paint { pts, radius } = s { Some((pts, radius)) } else { None }) {
                             Some((pts, radius)) => {
                                 *radius = r;
@@ -1334,31 +1136,35 @@ impl OmpApp {
                             }
                             None => a.sel.push(omp::fe::Selector::Paint { pts: vec![w], radius: r }),
                         }
-                        self.fe_editor.last = Some(w);
+                        d.fe_editor.last = Some(w);
                         new_part = Some(np);
                     }
                 }
             } else {
-                self.fe_editor.last = None;
+                d.fe_editor.last = None;
             }
         });
         if let Some(np) = new_part {
-            if let Some(c) = self.project.comp_mut(id) {
+            if let Some(c) = d.project.comp_mut(id) {
                 c.fe = Some(np);
             }
-            self.touch();
+            d.touch();
         }
         if !open {
-            self.fe_editor.comp = None;
+            d.fe_editor.comp = None;
         }
     }
 
     /// Reference page of one component.
     fn doc_page(ui: &mut egui::Ui, d: &omp::library::CompDef) {
         let doc = omp::docs::component_doc(d);
-        ui.heading(format!("{}  {}", d.icon, doc.title));
+        ui.horizontal(|ui| {
+            let col = ui.visuals().strong_text_color();
+            icons::show(ui, icons::kind(d.kind), 24.0, col);
+            ui.heading(&doc.title);
+        });
         ui.label(RichText::new(format!("{} · {}", d.dim.name(), d.cat.name())).weak());
-        ui.label(RichText::new(format!("Chrono: {}", doc.chrono)).color(Color32::from_rgb(120, 200, 255)));
+        ui.label(RichText::new(doc.physics.clone()).color(Color32::from_rgb(120, 200, 255)));
         ui.add_space(6.0);
         ui.label(&doc.summary);
         if !doc.notes.is_empty() {
@@ -1427,7 +1233,7 @@ impl OmpApp {
         let Some((mut sec, mut comp)) = self.manual else { return };
         let mut open = true;
         let sections = omp::docs::manual();
-        egui::Window::new("📖 OpenMultiPhysics documentation").open(&mut open).default_size([900.0, 620.0]).resizable(true).show(ctx, |ui| {
+        detach::native_window(ctx, "manual", "OpenMultiPhysics documentation", [980.0, 680.0], &mut open, |ui| {
             egui::Panel::left("man_toc").default_size(240.0).resizable(true).show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.label(RichText::new("Manual").strong());
@@ -1443,10 +1249,10 @@ impl OmpApp {
                     let f = self.manual_filter.to_lowercase();
                     for dim in Dim::ALL {
                         for d in library::library().iter().filter(|d| d.dim == dim) {
-                            if !f.is_empty() && !d.name.to_lowercase().contains(&f) && !d.chrono.to_lowercase().contains(&f) {
+                            if !f.is_empty() && !d.name.to_lowercase().contains(&f) && !d.physics_ref().to_lowercase().contains(&f) {
                                 continue;
                             }
-                            if ui.selectable_label(comp == Some(d.kind), format!("{} {}", d.icon, d.name)).clicked() {
+                            if ui.selectable_label(comp == Some(d.kind), (icons::atom(icons::kind(d.kind)), d.name)).clicked() {
                                 comp = Some(d.kind);
                             }
                         }
@@ -1479,7 +1285,7 @@ impl OmpApp {
     }
 
     fn screenshot_step(&mut self, ctx: &egui::Context) {
-        let running = self.running() || self.autorun || self.preview_rx.is_some();
+        let running = self.docs.iter().any(|d| d.running() || d.preview_rx.is_some()) || self.autorun;
         let Some((path, frames)) = &mut self.shot else { return };
         if *frames == u32::MAX {
             if !std::path::Path::new(path.as_str()).exists() {
@@ -1527,17 +1333,13 @@ fn wait_worker<T>(rx: &Receiver<T>, done: impl Fn(&T) -> bool, timeout: Duration
 impl OmpApp {
     /// Quitting while a run, preview or thumbnail build is still on a worker thread: those
     /// threads run Chrono / OpenMP code, and the process' static teardown (`exit` →
-    /// libomp shutdown, C++ destructors) under them crashes. Stop the run and give the workers
+    /// libomp shutdown, C++ destructors) under them crashes. Stop the runs and give the workers
     /// a moment; if one is still busy, leave without the teardown. (Called from `on_exit`: on
     /// macOS, ⌘Q ends in AppKit's `exit()` without the app ever being dropped.)
     fn shutdown_workers(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
         let mut idle = true;
-        if let Some(rx) = self.rx.take() {
-            idle &= wait_worker(&rx, |m| matches!(m, RunMsg::Finished), Duration::from_secs(3));
-        }
-        if let Some(rx) = self.preview_rx.take() {
-            idle &= wait_worker(&rx, |_| true, Duration::from_secs(3));
+        for d in &mut self.docs {
+            idle &= d.shutdown_workers();
         }
         if let Some(rx) = self.examples.thumb_rx.take() {
             // the thumbnail thread walks every example; only ask whether it has finished
@@ -1559,119 +1361,128 @@ impl OmpApp {
 }
 
 impl eframe::App for OmpApp {
+    // (the signature carries the GL context because eframe's "glow" feature is on: OMP_RENDERER=glow)
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.assistant.shutdown();
         self.shutdown_workers();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         if self.autorun {
             self.autorun = false;
-            self.start_run();
-        }
-        self.poll();
-        self.run_mcp_jobs();
-        if self.running() || self.preview_rx.is_some() || self.changed_at.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::F5)) {
-            self.start_run();
-        }
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
-            self.save(false);
-        }
-        // undo / redo (text fields keep their own undo while they have focus)
-        if !ui.ctx().egui_wants_keyboard_input() {
-            use egui::{KeyboardShortcut as K, Modifiers as M};
-            let (r1, r2, u) = ui.input_mut(|i| {
-                (i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, egui::Key::Z)), i.consume_shortcut(&K::new(M::COMMAND, egui::Key::Y)), i.consume_shortcut(&K::new(M::COMMAND, egui::Key::Z)))
-            });
-            if r1 || r2 {
-                self.redo();
-            } else if u {
-                self.undo();
+            if let Some(b) = self.docs[self.active].start_run() {
+                self.bottom = b;
             }
         }
-        // ask before quitting with unsaved changes
-        if ui.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Pending::Close);
+        // every tab polls its own run; only the shown one rebuilds its preview
+        let active = self.active;
+        for (i, d) in self.docs.iter_mut().enumerate() {
+            d.poll(i == active);
         }
-        self.screenshot_step(ui.ctx());
-        let ctx = ui.ctx().clone();
+        for job in self.assistant.take_jobs() {
+            self.docs[self.active].run_job(job);
+        }
+        {
+            let d = &mut self.docs[self.active];
+            let df = d.dirty();
+            d.dirty_flag = df;
+        }
+        if self.docs.iter().enumerate().any(|(i, d)| d.running() || d.preview_rx.is_some() || (i == self.active && d.changed_at.is_some())) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.handle_keys(&ctx);
+        // ask before quitting with unsaved changes
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.docs.iter().any(|d| d.dirty()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending = Some(Pending::Quit);
+        }
+        self.screenshot_step(&ctx);
+        // windows of their own (native OS windows where the backend allows) and dialogs
         self.example_window(&ctx);
-        self.fe_editor_window(&ctx);
-        self.preview_window(&ctx);
+        if !self.home {
+            Self::fe_editor_window(&ctx, &mut self.docs[self.active]);
+            Self::preview_window(&ctx, &mut self.docs[self.active], &mut self.show_preview);
+        }
         self.manual_window(&ctx);
         self.assistant.show(&ctx);
         self.doc_dialog(&ctx);
         self.confirm_dialog(&ctx);
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("msgs").default_size(110.0).resizable(true).show(ui, |ui| self.messages_panel(ui));
-        match self.view {
-            View::Map => {
-                egui::Panel::left("library").default_size(270.0).resizable(true).show(ui, |ui| self.library_panel(ui));
-                egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| self.props_panel(ui));
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let r = ui.toggle_value(&mut self.canvas.edit_conn, RichText::new("🔗 Edit connections")).on_hover_text(
-                            "Click a component, then another one, to connect them (the ports are chosen automatically, or in a popup when several fit). \
-                             The line attaches to the facing sides of the two boxes. Click a line to edit its ports.",
-                        );
-                        if r.changed() {
-                            self.canvas.pick = None;
-                        }
-                        ui.separator();
-                        if ui.button("⊡ Fit").on_hover_text("fit the model map in the window").clicked() {
-                            self.canvas.fit_request = true;
-                        }
-                        if ui.button("Tidy lines").on_hover_text("attach every connection line to the facing sides of its two boxes (shortest lines)").clicked() {
-                            for c in &mut self.project.connections {
-                                c.auto_sides = true;
-                                c.ends = None;
+        // title bar, view bar, panels
+        self.title_bar(ui);
+        if self.home {
+            self.home_page(ui);
+        } else {
+            self.view_bar(ui);
+            let OmpApp { docs, active, lib_filter, lib_physics, bottom, doc_kind, new_param, .. } = self;
+            let d = &mut docs[*active];
+            egui::Panel::bottom("msgs").default_size(110.0).resizable(true).show(ui, |ui| Self::messages_panel(ui, d, bottom));
+            match d.view {
+                View::Map => {
+                    egui::Panel::left("library").default_size(270.0).resizable(true).show(ui, |ui| Self::library_panel(ui, d, lib_filter, lib_physics));
+                    egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| Self::props_panel(ui, d, doc_kind));
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let r = ui.toggle_value(&mut d.canvas.edit_conn, (icons::atom(ic::LINK), "Edit connections")).on_hover_text(
+                                "Click a component, then another one, to connect them (the ports are chosen automatically, or in a popup when several fit). \
+                                 The line attaches to the facing sides of the two boxes. Click a line to edit its ports.",
+                            );
+                            if r.changed() {
+                                d.canvas.pick = None;
                             }
-                            self.touch();
+                            ui.separator();
+                            if ui.add(icons::button(ic::FIT, "Fit")).on_hover_text("Fit the model map in the window").clicked() {
+                                d.canvas.fit_request = true;
+                            }
+                            if ui.button("Tidy lines").on_hover_text("Attach every connection line to the facing sides of its two boxes (shortest lines)").clicked() {
+                                for c in &mut d.project.connections {
+                                    c.auto_sides = true;
+                                    c.ends = None;
+                                }
+                                d.touch();
+                            }
+                        });
+                        let issues = d.issues.clone();
+                        if d.canvas.show(ui, &mut d.project, &issues) {
+                            d.touch();
                         }
                     });
-                    let issues = self.issues.clone();
-                    if self.canvas.show(ui, &mut self.project, &issues) {
-                        self.touch();
-                    }
-                });
+                }
+                View::Cases => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        if props::case_setup(ui, &mut d.project, new_param) {
+                            d.touch();
+                        }
+                    });
+                }
+                View::RunSetup => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.set_max_width(700.0);
+                        if props::run_setup(ui, &mut d.project) {
+                            d.touch();
+                        }
+                    });
+                }
+                View::Results => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        if !d.results.is_empty() && d.results_name != d.project.name {
+                            ui.label(RichText::new(format!("Results of '{}'", d.results_name)).weak());
+                        }
+                        let running = d.running();
+                        d.rview.show(ui, &d.results, running);
+                    });
+                }
             }
-            View::Cases => {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    if props::case_setup(ui, &mut self.project, &mut self.new_param) {
-                        self.touch();
-                    }
-                });
-            }
-            View::RunSetup => {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.set_max_width(700.0);
-                    if props::run_setup(ui, &mut self.project) {
-                        self.touch();
-                    }
-                });
-            }
-            View::Results => {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    if !self.results.is_empty() && self.results_name != self.project.name {
-                        ui.label(RichText::new(format!("Results of '{}'", self.results_name)).weak());
-                    }
-                    let running = self.running();
-                    self.rview.show(ui, &self.results, running);
-                });
-            }
+            d.track_history(&ctx);
         }
-        self.track_history(&ctx);
         // window title: "OpenMultiPhysics - <model>" ("untitled" for a new model), "*" = unsaved
-        let name = if self.project.name.trim().is_empty() { "untitled" } else { self.project.name.trim() };
-        let title = format!("OpenMultiPhysics - {name}{}", if self.dirty() { "*" } else { "" });
+        let d = &self.docs[self.active];
+        let title = format!("OpenMultiPhysics - {}{}", d.title(), if d.dirty_flag { "*" } else { "" });
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
         }
+        self.resize_handles(&ctx);
     }
 }
 
@@ -1703,7 +1514,7 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
                 }
             })
             .response
-            .on_hover_text("only ports that can be wired to the other end are listed");
+            .on_hover_text("Only ports that can be wired to the other end are listed");
             if sel != port {
                 let cn = &mut project.connections[i];
                 if end == 0 {
@@ -1752,7 +1563,7 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
             cn.pts.clear();
             changed = true;
         }
-        delete = ui.button("🗑 Delete connection").clicked();
+        delete = ui.add(icons::button(ic::TRASH, "Delete connection")).clicked();
     });
     if delete {
         canvas.delete_selected(project);

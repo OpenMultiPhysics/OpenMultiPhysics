@@ -1,12 +1,13 @@
 //! The assistant window: chat with a language model that edits the open model through the tool
-//! layer, provider settings, and the MCP setup instructions. Tool edits arrive as jobs that the
+//! layer, provider settings, and the setup instructions (Info tab). Tool edits arrive as jobs that the
 //! app runs on the UI thread (`OmpApp::run_mcp_jobs`), so they go through the normal change /
 //! undo path.
 
+use super::icons::{self, ui as ic};
 use eframe::egui::{self, Color32, RichText};
 use omp::mcp::acp;
 use omp::mcp::bridge::{Bridge, UiAccess, UiJob, ui_channel};
-use omp::mcp::config::{ANTHROPIC_MODELS, AcpAgent, DEFAULT_MCP_PORT, Provider, Settings};
+use omp::mcp::config::{self, ANTHROPIC_MODELS, AcpAgent, DEFAULT_MCP_PORT, Provider, Settings};
 use omp::mcp::llm::{self, Event, Turn};
 use omp::mcp::setup::{self, Item};
 use std::collections::HashMap;
@@ -18,7 +19,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 enum Tab {
     Chat,
     Settings,
-    Setup,
+    /// setup instructions: ACP, API keys, MCP clients
+    Info,
 }
 
 const EXAMPLES: &[&str] = &[
@@ -50,6 +52,8 @@ pub struct Assistant {
     copied: Option<String>,
     settings_msg: Option<String>,
     show_key: bool,
+    /// what the running agent process was started for: provider, ACP agent, command line
+    agent_key: (Provider, AcpAgent, String),
 }
 
 impl Assistant {
@@ -61,10 +65,11 @@ impl Assistant {
             open: std::env::var("OMP_ASSISTANT").is_ok(),
             tab: match std::env::var("OMP_ASSISTANT").as_deref() {
                 Ok("settings") => Tab::Settings,
-                Ok("setup") => Tab::Setup,
+                Ok("setup" | "info") => Tab::Info,
                 _ => Tab::Chat,
             },
             saved: serde_json::to_string(&settings).unwrap_or_default(),
+            agent_key: agent_key(&settings),
             settings,
             history: vec![],
             input: String::new(),
@@ -182,6 +187,25 @@ impl Assistant {
         }
     }
 
+    /// Applies a change of mode or agent to the next message: the agent process of the old
+    /// setup is ended (not while a message is running), and a note marks the switch.
+    fn sync_agent(&mut self) {
+        if self.busy {
+            return;
+        }
+        let key = agent_key(&self.settings);
+        if key == self.agent_key {
+            return;
+        }
+        let switched = key.0 != self.agent_key.0 || (key.0 == Provider::Acp && key.1 != self.agent_key.1);
+        self.agent_key = key;
+        acp::close(&self.agent);
+        if switched && !self.history.is_empty() {
+            self.history.push(Turn::Note(format!("switched to {}", self.model_label())));
+            self.stick = true;
+        }
+    }
+
     fn save_settings(&mut self) {
         let now = serde_json::to_string(&self.settings).unwrap_or_default();
         if now != self.saved {
@@ -199,20 +223,27 @@ impl Assistant {
             return;
         }
         let mut open = true;
-        egui::Window::new("🤖 Assistant").open(&mut open).default_size([540.0, 680.0]).min_size([360.0, 320.0]).resizable(true).show(ctx, |ui| {
+        // a native OS window (an egui window when viewports are embedded); repaints go through the
+        // window's own context
+        super::detach::native_window(ctx, "assistant", "Assistant", [540.0, 680.0], &mut open, |ui| {
+            let ctx = ui.ctx().clone();
+            let ctx = &ctx;
             ui.horizontal(|ui| {
-                for (t, n) in [(Tab::Chat, "💬 Chat"), (Tab::Settings, "⚙ Settings"), (Tab::Setup, "📋 Setup (MCP)")] {
-                    ui.selectable_value(&mut self.tab, t, RichText::new(n).size(14.0));
+                for (t, i, n) in [(Tab::Chat, ic::CHAT, "Chat"), (Tab::Settings, ic::SETTINGS, "Settings"), (Tab::Info, ic::INFO, "Info")] {
+                    ui.selectable_value(&mut self.tab, t, (icons::atom(i), RichText::new(n).size(14.0)));
                 }
             });
             ui.separator();
             match self.tab {
                 Tab::Chat => self.chat(ui, ctx),
                 Tab::Settings => self.settings_tab(ui),
-                Tab::Setup => self.setup_tab(ui, ctx),
+                Tab::Info => self.info_tab(ui, ctx),
             }
         });
         self.open = open;
+        // mode / agent changes made on any tab take effect with the next message and are saved
+        self.sync_agent();
+        self.save_settings();
     }
 
     fn model_label(&self) -> String {
@@ -226,13 +257,14 @@ impl Assistant {
 
     fn chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let ready = self.settings.ready();
+        self.mode_bar(ui);
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.model_label()).weak().small());
             if let Some(b) = &self.bridge {
-                ui.label(RichText::new(format!("· MCP on :{}", b.port)).weak().small()).on_hover_text("MCP clients (Claude Desktop / Code, Cursor) can edit this model; see the Setup tab");
+                ui.label(RichText::new(format!("· MCP on :{}", b.port)).weak().small()).on_hover_text("MCP clients (Claude Desktop / Code, Cursor) can edit this model; see the Info tab");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.history.is_empty(), egui::Button::new("🗑 Clear")).on_hover_text("start a new conversation").clicked() {
+                if ui.add_enabled(!self.history.is_empty(), icons::button(ic::TRASH, "Clear")).on_hover_text("Start a new conversation").clicked() {
                     self.stop();
                     self.history.clear();
                     acp::close(&self.agent);
@@ -241,8 +273,11 @@ impl Assistant {
         });
         if !ready {
             ui.horizontal_wrapped(|ui| {
-                let msg = if self.settings.provider == Provider::Acp { format!("Cannot find the agent program ({}).", self.settings.acp.command_line()) } else { format!("No API key ({}).", self.settings.key_source()) };
+                let msg = if self.settings.provider == Provider::Acp { self.acp_missing_message() } else { format!("No API key ({}).", self.settings.key_source()) };
                 ui.colored_label(Color32::from_rgb(235, 170, 70), msg);
+                if ui.link("Setup help (Info)").clicked() {
+                    self.tab = Tab::Info;
+                }
                 if ui.link("Open Settings").clicked() {
                     self.tab = Tab::Settings;
                 }
@@ -323,10 +358,10 @@ impl Assistant {
             ui.add_enabled(!self.busy, te);
             ui.vertical(|ui| {
                 if self.busy {
-                    if ui.button("■ Stop").on_hover_text("stop the assistant (a running study is cancelled)").clicked() {
+                    if ui.add(icons::button(ic::STOP, "Stop")).on_hover_text("Stop the assistant (a running study is cancelled)").clicked() {
                         self.stop();
                     }
-                } else if ui.add_enabled(!self.input.trim().is_empty(), egui::Button::new("Send ➤")).clicked() {
+                } else if ui.add_enabled(!self.input.trim().is_empty(), egui::Button::new(("Send", icons::atom(ic::SEND)))).clicked() {
                     send = true;
                 }
             });
@@ -336,14 +371,70 @@ impl Assistant {
         }
     }
 
+    /// Why the ACP agent cannot start (its program is missing).
+    fn acp_missing_message(&self) -> String {
+        let cmd = self.settings.acp.command_line();
+        match self.settings.acp.argv().first().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_ascii_lowercase()) {
+            Some(p) if p.starts_with("npx") || p.starts_with("node") || p.starts_with("npm") => format!("Node.js (npx) was not found, which `{cmd}` needs."),
+            _ => format!("Cannot find the agent program ({cmd})."),
+        }
+    }
+
+    /// The mode dropdown of the Chat tab: the Claude account through an ACP agent, or an API key,
+    /// with the agent or the provider and model next to it. A change applies to the next message.
+    fn mode_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let acp = self.settings.provider == Provider::Acp;
+                egui::ComboBox::from_id_salt("assistant_mode").width(170.0).selected_text(self.settings.provider.mode_label()).show_ui(ui, |ui| {
+                    if ui.selectable_label(acp, "Claude account (ACP)").on_hover_text("An agent (Claude Code, Codex, Gemini CLI) runs on the account you are signed in with, no API key").clicked() {
+                        self.settings.set_acp_mode(true);
+                    }
+                    if ui.selectable_label(!acp, "API key").on_hover_text("Call the Anthropic or an OpenAI-compatible API with your key (or a local server)").clicked() {
+                        self.settings.set_acp_mode(false);
+                    }
+                });
+                if acp {
+                    egui::ComboBox::from_id_salt("assistant_agent").selected_text(self.settings.acp.agent.label()).show_ui(ui, |ui| {
+                        for a in AcpAgent::ALL {
+                            ui.selectable_value(&mut self.settings.acp.agent, a, a.label());
+                        }
+                    });
+                } else {
+                    egui::ComboBox::from_id_salt("assistant_api").selected_text(self.settings.provider.label()).show_ui(ui, |ui| {
+                        for p in [Provider::Anthropic, Provider::OpenAi] {
+                            if ui.selectable_label(self.settings.provider == p, p.label()).clicked() {
+                                self.settings.set_api_provider(p);
+                            }
+                        }
+                    });
+                    if self.settings.provider == Provider::Anthropic {
+                        egui::ComboBox::from_id_salt("assistant_model").selected_text(self.settings.anthropic.model.clone()).show_ui(ui, |ui| {
+                            for m in ANTHROPIC_MODELS {
+                                ui.selectable_value(&mut self.settings.anthropic.model, m.to_string(), *m);
+                            }
+                        });
+                    } else {
+                        ui.add(egui::TextEdit::singleline(&mut self.settings.openai.model).desired_width(130.0).hint_text("model"));
+                    }
+                }
+            });
+        });
+    }
+
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().id_salt("settings").show(ui, |ui| {
             ui.label(RichText::new("Language model").strong());
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.settings.provider, Provider::Anthropic, "Anthropic (Claude)");
-                ui.selectable_value(&mut self.settings.provider, Provider::OpenAi, "OpenAI-compatible");
-                ui.selectable_value(&mut self.settings.provider, Provider::Acp, "Signed-in agent (ACP)");
+            ui.horizontal_wrapped(|ui| {
+                // the same choice as the mode dropdown of the Chat tab
+                for p in [Provider::Acp, Provider::Anthropic, Provider::OpenAi] {
+                    let label = if p == Provider::Acp { "Claude account (ACP)" } else { p.label() };
+                    if ui.selectable_label(self.settings.provider == p, label).clicked() {
+                        if p == Provider::Acp { self.settings.set_acp_mode(true) } else { self.settings.set_api_provider(p) }
+                    }
+                }
             });
+            ui.label(RichText::new("Setup steps for each way (Node.js, sign-in, API keys) are on the Info tab.").small().weak());
             let provider = self.settings.provider;
             if provider == Provider::Acp {
                 self.acp_settings(ui);
@@ -426,7 +517,7 @@ impl Assistant {
                     ui.label(RichText::new("Off: MCP clients work on an in-memory model only.").weak());
                 }
             }
-            ui.label(RichText::new("See the Setup tab for how to add omp-mcp to your assistant.").small().weak());
+            ui.label(RichText::new("See the Info tab for how to add omp-mcp to your assistant.").small().weak());
             if let Some(m) = &self.settings_msg {
                 ui.colored_label(Color32::from_rgb(235, 100, 80), format!("could not save settings: {m}"));
             }
@@ -456,17 +547,52 @@ impl Assistant {
                 ui.colored_label(Color32::from_rgb(120, 200, 120), format!("Found {}", p.display()));
             }
             None => {
-                ui.colored_label(Color32::from_rgb(235, 100, 80), "Program not found. Install it (the default commands need Node.js for npx), or enter the full path above.");
+                ui.colored_label(Color32::from_rgb(235, 100, 80), "Program not found. The default commands need Node.js (npx): see the Info tab, or enter the full path of the program above.");
             }
         }
-        ui.label(RichText::new(format!("The agent runs as an Agent Client Protocol server and signs in with its own account, no API key needed: {} once, then chat here. It edits the open model through omp-mcp (needs the MCP endpoint below); other tools it asks for are refused. The default commands are the usual ACP launchers and can be changed.", cfg.agent.login_hint())).small().weak());
+        ui.label(RichText::new(format!("The agent runs as an Agent Client Protocol server and signs in with its own account, no API key needed: {} once, then chat here. It edits the open model through omp-mcp (needs the MCP endpoint below); other tools it asks for are refused. The default commands are the usual ACP launchers and can be changed. Setup steps: Info tab.", cfg.agent.login_hint())).small().weak());
     }
 
-    fn setup_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().id_salt("setup").show(ui, |ui| {
-            ui.label(RichText::new(format!("MCP server program: {}", self.exe)).small().monospace());
+    /// A status line for the Info tab: green when found, red when not.
+    fn status_row(ui: &mut egui::Ui, what: &str, found: Option<String>, missing: &str) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(what).strong());
+            match found {
+                Some(p) => ui.colored_label(Color32::from_rgb(120, 200, 120), format!("found: {p}")),
+                None => ui.colored_label(Color32::from_rgb(235, 100, 80), missing),
+            };
+        });
+    }
+
+    fn info_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical().id_salt("info").show(ui, |ui| {
+            ui.label(RichText::new("What this computer has").strong());
+            Self::status_row(ui, "Node.js (npx):", config::find_exe("npx").map(|p| p.display().to_string()), "not found: install Node.js (LTS) from nodejs.org and restart the app");
+            let cmd = self.settings.acp.command_line();
+            Self::status_row(ui, "ACP agent program:", self.settings.acp.exe().map(|p| p.display().to_string()), &format!("not found ({cmd}); see Set up the Claude account (ACP)"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("MCP endpoint:").strong());
+                match &self.bridge {
+                    Some(b) => ui.colored_label(Color32::from_rgb(120, 200, 120), format!("listening on 127.0.0.1:{}", b.port)),
+                    None => ui.colored_label(Color32::from_rgb(235, 170, 70), "off (Settings tab)"),
+                };
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("MCP server program:").strong());
+                ui.label(RichText::new(&self.exe).small().monospace());
+            });
+            ui.label(RichText::new("Settings (provider, command, keys, MCP port) are on the Settings tab; this page only explains how to set things up.").small().weak());
+            ui.add_space(4.0);
+            let mut group = "";
             for (si, sec) in setup::sections(&self.exe).into_iter().enumerate() {
-                egui::CollapsingHeader::new(RichText::new(&sec.title).strong()).id_salt(("setup_sec", si)).default_open(si < 3).show(ui, |ui| {
+                if sec.group != group {
+                    group = sec.group;
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.heading(group);
+                    ui.add_space(2.0);
+                }
+                egui::CollapsingHeader::new(RichText::new(&sec.title).strong()).id_salt(("info_sec", si)).default_open(si < 2).show(ui, |ui| {
                     for (ii, it) in sec.items.iter().enumerate() {
                         match it {
                             Item::Text(t) => {
@@ -482,7 +608,7 @@ impl Assistant {
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             let key = format!("{si}.{ii}");
                                             let done = self.copied.as_deref() == Some(key.as_str());
-                                            if ui.small_button(if done { "✔ copied" } else { "📋 Copy" }).clicked() {
+                                            if ui.add(egui::Button::new(if done { (icons::atom_sized(ic::CHECK, 13.0), "copied") } else { (icons::atom_sized(ic::COPY, 13.0), "Copy") }).small()).clicked() {
                                                 ctx.copy_text(text.clone());
                                                 self.copied = Some(key);
                                             }
@@ -500,26 +626,43 @@ impl Assistant {
     }
 }
 
+/// What the agent process depends on (it is restarted when this changes).
+fn agent_key(s: &Settings) -> (Provider, AcpAgent, String) {
+    (s.provider, s.acp.agent, format!("{}|{}", s.acp.command_line(), s.acp.account_only))
+}
+
 /// One tool call of the assistant: a collapsed line with the outcome, details on demand.
 fn tool_step(ui: &mut egui::Ui, turn: usize, c: &llm::ToolCall, result: Option<(&str, bool)>, busy: bool) {
-    let (mark, col) = match result {
-        Some((_, false)) => ("✔", Color32::from_rgb(120, 200, 120)),
-        Some((_, true)) => ("✖", Color32::from_rgb(235, 100, 80)),
-        None if busy => ("⏳", Color32::GRAY),
-        None => ("•", Color32::GRAY),
+    let (mark, col, msize) = match result {
+        Some((_, false)) => (ic::CHECK, Color32::from_rgb(120, 200, 120), 13.0),
+        Some((_, true)) => (ic::ERROR, Color32::from_rgb(235, 100, 80), 13.0),
+        None if busy => (ic::BUSY, Color32::GRAY, 13.0),
+        None => (ic::DOT, Color32::GRAY, 9.0),
     };
     let brief = brief_args(&c.args);
-    let title = RichText::new(format!("{mark} {} {}", c.name, brief)).small().color(col);
-    egui::CollapsingHeader::new(title).id_salt(("tool_step", turn, &c.id)).default_open(false).show(ui, |ui| {
-        let args = serde_json::to_string_pretty(&c.args).unwrap_or_default();
-        ui.add(egui::Label::new(RichText::new(clip(&args, 1500)).monospace().small()).selectable(true));
-        if let Some((r, _)) = result {
-            ui.separator();
-            egui::ScrollArea::vertical().id_salt(("tool_res", turn, &c.id)).max_height(220.0).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(clip(r, 6000)).monospace().small()).selectable(true));
-            });
-        }
-    });
+    let id = ui.make_persistent_id(("tool_step", turn, &c.id));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let head = (
+        icons::atom_colored(if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, col),
+        icons::atom_colored(mark, msize, col),
+        RichText::new(format!("{} {}", c.name, brief)).small().color(col),
+    );
+    if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        ui.indent(id, |ui| {
+            let args = serde_json::to_string_pretty(&c.args).unwrap_or_default();
+            ui.add(egui::Label::new(RichText::new(clip(&args, 1500)).monospace().small()).selectable(true));
+            if let Some((r, _)) = result {
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt(("tool_res", turn, &c.id)).max_height(220.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(clip(r, 6000)).monospace().small()).selectable(true));
+                });
+            }
+        });
+    }
 }
 
 fn clip(s: &str, n: usize) -> String {

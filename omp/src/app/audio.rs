@@ -5,6 +5,8 @@
 //! can be saved as WAV files.
 
 use eframe::egui::{self, Color32, RichText};
+use super::icons::{self, ui};
+use super::viewkit;
 use egui_plot::{Line, Plot};
 use omp::audio::{self, Clip, Excitation, Settings, Source};
 use omp::model::fmt_num;
@@ -178,7 +180,7 @@ impl AudioView {
             ui.label("Length");
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut s.seconds).speed(0.1).range(0.0..=120.0).suffix(" s"));
-                ui.checkbox(&mut s.looped, "loop").on_hover_text("play the clip over and over (seamless) until Stop; a periodic time signal shorter than the length is also continued with cross-faded cycles up to it. Takes effect at the next Play.");
+                ui.checkbox(&mut s.looped, "loop").on_hover_text("Play the clip over and over (seamless) until Stop; a periodic time signal shorter than the length is also continued with cross-faded cycles up to it. Takes effect at the next Play.");
             });
             ui.end_row();
             if src.is_spectrum() {
@@ -190,12 +192,12 @@ impl AudioView {
                         }
                     });
                     if s.excitation == Excitation::Harmonic {
-                        ui.add(egui::DragValue::new(&mut s.f0).speed(1.0).range(1.0..=10_000.0).prefix("f₀ ").suffix(" Hz")).on_hover_text("fundamental of the tone: harmonics up to the response's range, weighted by it (a four-stroke four-cylinder firing order: rpm / 30)");
+                        ui.add(egui::DragValue::new(&mut s.f0).speed(1.0).range(1.0..=10_000.0).prefix("f₀ ").suffix(" Hz")).on_hover_text("Fundamental of the tone: harmonics up to the response's range, weighted by it (a four-stroke four-cylinder firing order: rpm / 30)");
                     }
                 });
                 ui.end_row();
             } else {
-                ui.label("Start at").on_hover_text("skip the start-up transient of the simulation");
+                ui.label("Start at").on_hover_text("Skip the start-up transient of the simulation");
                 ui.add(egui::DragValue::new(&mut s.t_from).speed(src.duration.max(1e-6) * 0.005).range(0.0..=src.duration.max(0.0)).suffix(" s").max_decimals(6));
                 ui.end_row();
                 ui.label("Level");
@@ -203,13 +205,13 @@ impl AudioView {
                     ui.radio_value(&mut s.normalize, true, "normalized (−1 dBFS)");
                     ui.radio_value(&mut s.normalize, false, "calibrated");
                     if !s.normalize {
-                        ui.add(egui::DragValue::new(&mut s.full_scale).speed(0.5).range(1e-3..=1e7).prefix("full scale ").suffix(" Pa")).on_hover_text(format!("this pressure plays at full scale ({} dB SPL peak): different signals keep their true relative loudness", fmt_num((20.0 * (s.full_scale / 2e-5).log10()).round())));
+                        ui.add(egui::DragValue::new(&mut s.full_scale).speed(0.5).range(1e-3..=1e7).prefix("full scale ").suffix(" Pa")).on_hover_text(format!("This pressure plays at full scale ({} dB SPL peak): different signals keep their true relative loudness", fmt_num((20.0 * (s.full_scale / 2e-5).log10()).round())));
                     }
                 });
                 ui.end_row();
             }
             ui.label("High-pass");
-            ui.add(egui::DragValue::new(&mut s.highpass).speed(1.0).range(0.0..=2000.0).suffix(" Hz")).on_hover_text("removes the mean pressure and slow drift of the clip");
+            ui.add(egui::DragValue::new(&mut s.highpass).speed(1.0).range(0.0..=2000.0).suffix(" Hz")).on_hover_text("Removes the mean pressure and slow drift of the clip");
             ui.end_row();
             ui.label("Realism");
             ui.checkbox(&mut s.realism, "additional postprocessing").on_hover_text(
@@ -221,20 +223,20 @@ impl AudioView {
                 if periodic {
                     ui.label("   cycle variation");
                     let mut pct = s.variation * 100.0;
-                    if ui.add(egui::DragValue::new(&mut pct).speed(0.1).range(0.0..=20.0).suffix(" %")).on_hover_text("strength and duration differences between successive cycles of a looped periodic signal (engines: 1–5 %)").changed() {
+                    if ui.add(egui::DragValue::new(&mut pct).speed(0.1).range(0.0..=20.0).suffix(" %")).on_hover_text("Strength and duration differences between successive cycles of a looped periodic signal (engines: 1–5 %)").changed() {
                         s.variation = pct / 100.0;
                     }
                     ui.end_row();
                     ui.label("   flow noise");
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut s.noise_db).speed(0.5).range(-60.0..=6.0).suffix(" dB")).on_hover_text("broadband turbulence noise (250 Hz – 4 kHz) following the pulses, relative to the signal; −60 dB: none");
+                        ui.add(egui::DragValue::new(&mut s.noise_db).speed(0.5).range(-60.0..=6.0).suffix(" dB")).on_hover_text("Broadband turbulence noise (250 Hz – 4 kHz) following the pulses, relative to the signal; −60 dB: none");
                         ui.label(RichText::new("re signal").weak());
                     });
                     ui.end_row();
                 }
                 ui.label("   room");
                 let mut pct = s.room * 100.0;
-                if ui.add(egui::DragValue::new(&mut pct).speed(1.0).range(0.0..=100.0).suffix(" %")).on_hover_text("reflections of a small room / the surroundings (0: anechoic, as simulated)").changed() {
+                if ui.add(egui::DragValue::new(&mut pct).speed(1.0).range(0.0..=100.0).suffix(" %")).on_hover_text("Reflections of a small room / the surroundings (0: anechoic, as simulated)").changed() {
                     s.room = pct / 100.0;
                 }
                 ui.end_row();
@@ -246,10 +248,10 @@ impl AudioView {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if playing {
-                if ui.button("■ Stop").clicked() {
+                if ui.add(icons::button(ui::STOP, "Stop")).clicked() {
                     self.stop();
                 }
-            } else if ui.button("▶ Play").on_hover_text("render the clip and play it with the system audio player").clicked()
+            } else if ui.add(icons::button(ui::PLAY, "Play")).on_hover_text("Render the clip and play it with the system audio player").clicked()
                 && let Some(clip) = self.render(results, case) {
                     let p = tmp_path();
                     let looped = self.set.looped;
@@ -267,10 +269,10 @@ impl AudioView {
                         Err(e) => self.error = Some(e),
                     }
                 }
-            if ui.button("Render").on_hover_text("render the clip for the preview below").clicked() {
+            if ui.button("Render").on_hover_text("Render the clip for the preview below").clicked() {
                 self.render(results, case);
             }
-            if ui.button("💾 Save WAV…").clicked()
+            if ui.add(icons::button(ui::SAVE, "Save WAV…")).clicked()
                 && let Some(clip) = self.render(results, case)
                 && let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).set_file_name(format!("{}.wav", audio::file_stem(&src))).save_file() {
                     match audio::write_wav(&path, &clip) {
@@ -278,7 +280,7 @@ impl AudioView {
                         Err(e) => self.error = Some(e),
                     }
                 }
-            if ui.button("Save all…").on_hover_text("every source of this case as WAV files (these settings) into a folder").clicked()
+            if ui.button("Save all…").on_hover_text("Every source of this case as WAV files (these settings) into a folder").clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     let r = &results[case.min(results.len() - 1)];
                     let (mut n, mut errs) = (0, vec![]);
@@ -341,7 +343,7 @@ impl AudioView {
             env_hi.push([t, hi as f64]);
             env_lo.push([t, lo as f64]);
         }
-        Plot::new("audio_wave").height(h).x_axis_label("clip time [s]").y_axis_label("amplitude").include_y(-1.0).include_y(1.0).show(ui, |pu| {
+        viewkit::calm(Plot::new("audio_wave")).height(h).x_axis_label("clip time [s]").y_axis_label("amplitude").include_y(-1.0).include_y(1.0).show(ui, |pu| {
             pu.line(Line::new("max", env_hi).color(Color32::from_rgb(86, 156, 236)));
             pu.line(Line::new("min", env_lo).color(Color32::from_rgb(86, 156, 236)));
         });
@@ -365,7 +367,7 @@ impl AudioView {
         if count > 0 {
             let df = clip.rate as f64 / seg as f64;
             let pts: Vec<[f64; 2]> = acc.iter().enumerate().skip(1).map(|(k, a)| [k as f64 * df, 10.0 * (a / count as f64).max(1e-20).log10()]).collect();
-            Plot::new("audio_spec").height(h).x_axis_label("frequency [Hz]").y_axis_label("level [dB, relative]").show(ui, |pu| {
+            viewkit::calm(Plot::new("audio_spec")).height(h).x_axis_label("frequency [Hz]").y_axis_label("level [dB, relative]").show(ui, |pu| {
                 pu.line(Line::new("clip spectrum", pts).color(Color32::from_rgb(236, 128, 72)));
             });
         }

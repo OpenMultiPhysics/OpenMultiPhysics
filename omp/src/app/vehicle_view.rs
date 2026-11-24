@@ -51,6 +51,9 @@ pub struct VehicleView {
     on: Vec<(usize, String)>,
     defaulted: Vec<usize>,
     sel: Option<Node>,
+    /// the node seen as selected in the last tree; `refocus`: it changed, so the nodes open / close accordingly
+    focus: Option<Node>,
+    refocus: bool,
     pub forces: bool,
     pub loads: bool,
     pub gauges: bool,
@@ -61,7 +64,7 @@ pub struct VehicleView {
 
 impl Default for VehicleView {
     fn default() -> Self {
-        VehicleView { veh: 0, on: vec![], defaulted: vec![], sel: None, forces: true, loads: true, gauges: true, path: true, panel: true, cache: None }
+        VehicleView { veh: 0, on: vec![], defaulted: vec![], sel: None, focus: None, refocus: false, forces: true, loads: true, gauges: true, path: true, panel: true, cache: None }
     }
 }
 
@@ -153,6 +156,7 @@ impl VehicleView {
     pub fn refit(&mut self) {
         self.cache = None;
         self.sel = None;
+        self.focus = None;
         self.on.clear();
         self.defaulted.clear();
     }
@@ -226,6 +230,9 @@ impl VehicleView {
         ui.separator();
         let v = r.vehicles[self.veh].clone();
         let Some(c) = self.cache.take() else { return };
+        // a changed selection opens its node and collapses all the others
+        self.refocus = self.sel.is_some() && self.sel != self.focus;
+        self.focus = self.sel;
         ui.label(RichText::new(format!("{} — {}", v.name, v.model)).strong());
         ui.label(RichText::new("Subsystems").small().weak());
         for (s, sub) in SUBSYSTEMS.iter().enumerate() {
@@ -264,8 +271,8 @@ impl VehicleView {
         let selected = self.sel == Some(node);
         let id = ui.make_persistent_id(("veh_node", self.veh, format!("{node:?}")));
         let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, n > 0);
-        if selected {
-            st.set_open(true);
+        if self.refocus {
+            st.set_open(selected);
         }
         let text = if n > 0 { format!("{title}  ({n})") } else { title.to_string() };
         let mut clicked = false;
@@ -284,6 +291,7 @@ impl VehicleView {
         });
         if clicked {
             self.sel = if selected { None } else { Some(node) };
+            ui.ctx().request_repaint();
         }
     }
 
@@ -451,7 +459,9 @@ impl VehicleView {
         if panel_h > 0.0 {
             ui.add_space(6.0);
             let many = r.vehicles.len() > 1;
-            let items: Vec<(usize, String)> = self.on.iter().filter(|(vi, _)| *vi < r.vehicles.len()).cloned().collect();
+            // only the quantities of the selected node (all of them while nothing is selected)
+            let shown: Option<Vec<String>> = self.sel.map(|n| node_qtys(&v, &c, n).into_iter().map(|(_, ch)| ch).collect());
+            let items: Vec<(usize, String)> = self.on.iter().filter(|(vi, n)| *vi < r.vehicles.len() && shown.as_ref().is_none_or(|s| *vi == self.veh && s.contains(n))).cloned().collect();
             let data = |vi: usize, n: &str| r.channels.iter().position(|ch| ch.comp == r.vehicles[vi].name && ch.name == n);
             let label = |vi: usize, n: &str| if many { format!("{}: {n}", r.vehicles[vi].name) } else { n.to_string() };
             if single {

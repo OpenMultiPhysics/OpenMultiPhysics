@@ -49,6 +49,7 @@ impl MotorView {
             let qs = qtys(c, self.sel, m);
             self.qs.ensure_defaults(self.sel, &qs);
         }
+        self.qs.track(Some(self.sel));
         for (i, m) in c.machines.iter().enumerate() {
             let kind = match m.kind.as_str() {
                 "pmsm" => "PMSM",
@@ -148,7 +149,7 @@ impl MotorView {
         // ------------------------------------------------------------ bottom: checked quantities, duties, power
         ui.add_space(6.0);
         let t_now = times.get(k).copied().unwrap_or(0.0);
-        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < circ.machines.len()).cloned().collect();
+        let items: Vec<(usize, String)> = self.qs.items_for(Some(self.sel)).into_iter().filter(|(c, _)| *c < circ.machines.len()).collect();
         let wl = (ui.available_width() * 0.26).clamp(220.0, 340.0);
         let wp = ui.available_width() - wl - 12.0;
         ui.horizontal_top(|ui| {

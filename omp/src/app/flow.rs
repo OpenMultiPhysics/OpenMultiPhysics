@@ -1140,7 +1140,7 @@ impl FlowView {
         let frames = &r.flow_frames;
         let pipe = self.pipe.filter(|p| *p < l.pipes.len());
         let ncomp = l.pipes.len() + l.vols.len() + l.flows.len();
-        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < ncomp).cloned().collect();
+        let items: Vec<(usize, String)> = self.qs.items_for(self.sel_index(l)).into_iter().filter(|(c, _)| *c < ncomp).collect();
         if pipe.is_some() {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.fpanel, FPanel::Quantities, "Quantities");

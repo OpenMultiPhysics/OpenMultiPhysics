@@ -64,6 +64,8 @@ pub struct ResultsView {
     pub selected: BTreeSet<(String, String)>,
     pub case_on: Vec<bool>,
     pub tab: RTab,
+    /// set by the "reset views" button: the plots of the Plots tab return to their automatic bounds
+    reset_plots: bool,
     pub frame: usize,
     pub playing: bool,
     pub speed: f32,
@@ -162,6 +164,7 @@ impl Default for ResultsView {
             selected: BTreeSet::new(),
             case_on: vec![],
             tab: RTab::Plots,
+            reset_plots: false,
             frame: 0,
             playing: false,
             speed: 1.0,
@@ -413,6 +416,9 @@ impl ResultsView {
                 }
             }
             ui.separator();
+            if self.tab == RTab::Plots && ui.button("Reset views").on_hover_text("Fit every plot back to its data (undo panning and zooming)").clicked() {
+                self.reset_plots = true;
+            }
             if self.tab == RTab::Plots && kind == StudyKind::Transient {
                 ui.checkbox(&mut self.fft, "FFT").on_hover_text("Single-sided amplitude spectrum of the selected channels");
                 ui.checkbox(&mut self.ee_on, "RMS / THD").on_hover_text("Mean, RMS, peak-to-peak, ripple, fundamental frequency and THD of the selected channels over the last full periods of their dominant frequency");
@@ -783,6 +789,7 @@ impl ResultsView {
                 }
         }
         let h = ((ui.available_height() - 8.0 * units.len() as f32) / units.len().max(1) as f32).max(140.0);
+        let reset = std::mem::take(&mut self.reset_plots);
         let ncases = results.iter().enumerate().filter(|(i, _)| self.case_on[*i]).count();
         let cursor = self.cursor_time(results);
         let static_x = r0.kind == StudyKind::Static;
@@ -796,7 +803,11 @@ impl ResultsView {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for unit in &units {
                 let ys = UnitSel::get(&ctx, unit);
-                let resp = viewkit::with_legend(ui, viewkit::plot(("plot", unit, self.fft, &xs.shown, &ys.shown, if ord.on_axis() { ord.f0.to_bits() } else { 0 })).height(h).link_axis(egui::Id::unique(("time", self.fft, &xs.shown)), [true, false])).show(ui, |pu| {
+                let mut plot = viewkit::plot(("plot", unit, self.fft, &xs.shown, &ys.shown, if ord.on_axis() { ord.f0.to_bits() } else { 0 })).height(h).link_axis(egui::Id::unique(("time", self.fft, &xs.shown)), [true, false]);
+                if reset {
+                    plot = plot.reset();
+                }
+                let resp = viewkit::with_legend(ui, plot).show(ui, |pu| {
                     let mut hv = Hover::begin(pu, Some(egui::Id::unique(("time_cursor", self.fft, &xs.shown))));
                     let mut si = 0;
                     for (c, n) in &self.selected {

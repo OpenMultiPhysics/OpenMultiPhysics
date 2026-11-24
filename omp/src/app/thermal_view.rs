@@ -436,7 +436,7 @@ impl ThermView {
                 });
             }
             let nc = lay.comps.len();
-            let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
+            let items: Vec<(usize, String)> = self.qs.items_for(self.sel).into_iter().filter(|(c, _)| *c < nc).collect();
             let info = |ci: usize, key: &str| -> (String, Qty) {
                 let q = qtys(r, tv, ci, ).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
                 (format!("{}: {}", lay.comps[ci].name, q.name), q)

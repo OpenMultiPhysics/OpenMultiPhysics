@@ -509,7 +509,7 @@ impl CircuitView {
     #[allow(clippy::too_many_arguments)]
     fn bottom_panel(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, circ: &CircuitViz, k: usize, theta: f32, h: f32) {
         let nc = circ.layout.comps.len();
-        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
+        let items: Vec<(usize, String)> = self.qs.items_for(self.sel).into_iter().filter(|(c, _)| *c < nc).collect();
         let label = |ci: usize, key: &str| -> (String, Qty) {
             let q = qty_info(r, circ, ci, key).unwrap_or_else(|| Qty::new(key, key, ""));
             (format!("{}: {}", circ.layout.comps[ci].name, q.name), q)

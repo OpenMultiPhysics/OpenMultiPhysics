@@ -731,12 +731,14 @@ impl Qty {
 
 /// The quantities checked in the nested tree of a viewer: pairs (component index, quantity key) in the
 /// order they were checked (trace colors stay stable), the components that already got their defaults
-/// and the component whose node was last opened because it was selected.
+/// and the component that was last seen as the selected one.
 #[derive(Default)]
 pub struct QSel {
     on: Vec<(usize, String)>,
     defaulted: Vec<usize>,
-    opened: Option<usize>,
+    focus: Option<usize>,
+    /// the selection changed this frame: the selected node opens, all the others close
+    refocus: bool,
 }
 
 impl QSel {
@@ -770,6 +772,11 @@ impl QSel {
         &self.on
     }
 
+    /// The checked pairs to plot: those of the selected component `sel`, or all of them while nothing is selected.
+    pub fn items_for(&self, sel: Option<usize>) -> Vec<(usize, String)> {
+        self.on.iter().filter(|(c, _)| sel.is_none_or(|s| s == *c)).cloned().collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.on.is_empty()
     }
@@ -787,24 +794,24 @@ impl QSel {
         }
     }
 
-    /// Call with the viewer's selection after the tree: a component selected again later opens anew.
+    /// Call with the viewer's selection before the nodes of the tree are shown: when the selected
+    /// component changed, the nodes of all the other components collapse and the selected one expands.
     pub fn track(&mut self, sel: Option<usize>) {
-        if sel.is_none() {
-            self.opened = None;
-        }
+        self.refocus = sel.is_some() && sel != self.focus;
+        self.focus = sel;
     }
 
     /// One component node of the tree: a collapsible header (click selects the component, the number of
     /// checked quantities is appended) with the check boxes of its quantities. The node starts open when
-    /// quantities are checked and opens when the component becomes the selected one; `qty` is only
-    /// evaluated while the node is open. Returns true when the header was clicked.
+    /// quantities are checked; when the selection changes (see [`QSel::track`]) it opens if it is the
+    /// selected component and closes otherwise. `qty` is only evaluated while the node is open. Returns
+    /// true when the header was clicked.
     pub fn node(&mut self, ui: &mut egui::Ui, ci: usize, title: &str, selected: bool, qty: &dyn Fn() -> Vec<Qty>) -> bool {
         let n = self.count(ci);
         let id = ui.make_persistent_id(("qnode", ci));
         let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, n > 0 || selected);
-        if selected && self.opened != Some(ci) {
-            st.set_open(true);
-            self.opened = Some(ci);
+        if self.refocus {
+            st.set_open(selected);
         }
         let mut clicked = false;
         let text = if n > 0 { format!("{title}  ({n})") } else { title.to_string() };
@@ -820,6 +827,9 @@ impl QSel {
                 }
             }
         });
+        if clicked {
+            ui.ctx().request_repaint();
+        }
         clicked
     }
 }

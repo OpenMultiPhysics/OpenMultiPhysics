@@ -356,7 +356,7 @@ impl MechView {
     #[allow(clippy::too_many_arguments)]
     fn bottom_panel(&mut self, ui: &mut egui::Ui, r: &CaseResult, mv: &MechViz, k: usize, kf: Option<usize>, fr: Option<&[f64]>, h: f32) {
         let nc = mv.layout.comps.len();
-        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
+        let items: Vec<(usize, String)> = self.qs.items_for(self.sel).into_iter().filter(|(c, _)| *c < nc).collect();
         let info = |ci: usize, key: &str| -> (String, Qty) {
             let q = qtys(r, mv, ci, kf.is_some()).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
             (format!("{}: {}", mv.layout.comps[ci].name, q.name), q)

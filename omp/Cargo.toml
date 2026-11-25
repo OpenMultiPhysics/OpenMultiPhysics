@@ -1,6 +1,6 @@
 [package]
 name = "omp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "OpenMultiPhysics: multiphysics system builder and post-processor"
 build = "build.rs"

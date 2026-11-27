@@ -7,6 +7,28 @@ use crate::fe::Shape;
 use crate::model::{Project, Value};
 use std::collections::{HashMap, HashSet};
 
+/// Width (canvas units) at which the model-map notes wrap their text (the map canvas uses the same value).
+pub const NOTE_WRAP: f32 = 480.0;
+
+/// Lines of a wrapped note (about 6.4 canvas units per character at the map's note font).
+pub fn note_lines(text: &str) -> usize {
+    text.split('\n').map(|l| ((l.chars().count() as f32 * 6.4 / NOTE_WRAP).ceil() as usize).max(1)).sum()
+}
+
+/// Height of the note column above the map.
+fn notes_height(p: &Project) -> f32 {
+    p.notes.iter().map(|n| note_lines(&n.text) as f32 * 16.0 + 10.0).sum()
+}
+
+/// Notes: a column above the map, each as tall as its wrapped text.
+fn place_notes(p: &mut Project) {
+    let mut y = 30.0;
+    for n in p.notes.iter_mut() {
+        n.pos = [60.0, y];
+        y += note_lines(&n.text) as f32 * 16.0 + 10.0;
+    }
+}
+
 /// Grid cell of the arranged map (canvas units): boxes are 76 × 60.
 const CELL: [f32; 2] = [150.0, 120.0];
 
@@ -73,7 +95,7 @@ fn own_position(c: &crate::model::Component) -> Option<[f64; 3]> {
 /// Arranges an example model's map (see the module documentation). Models whose components
 /// mostly have no 3D position (power-train shaft lines, acoustic or vehicle set-ups) keep their
 /// own layout; overlapping boxes are moved apart and the lines tidied.
-pub fn arrange(mut p: Project) -> Project {
+fn arrange_grid(mut p: Project) -> (Project, bool) {
     let ids: Vec<u32> = p.components.iter().map(|c| c.id).collect();
     let mut nbr: HashMap<u32, Vec<u32>> = HashMap::new();
     for c in &p.connections {
@@ -165,6 +187,26 @@ pub fn arrange(mut p: Project) -> Project {
             }
             target.insert(*id, t);
         }
+        // long empty stretches (a tall frame, a far target) are shortened to two grid cells
+        for axis in 0..2 {
+            let mut vals: Vec<f32> = target.values().map(|t| t[axis]).collect();
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            vals.dedup();
+            let max_gap = 2.0 * CELL[axis];
+            let mut cut = 0.0f32;
+            let mut map: Vec<(f32, f32)> = vec![];
+            for (k, v) in vals.iter().enumerate() {
+                if k > 0 && v - vals[k - 1] > max_gap {
+                    cut += v - vals[k - 1] - max_gap;
+                }
+                map.push((*v, v - cut));
+            }
+            for t in target.values_mut() {
+                if let Some(m) = map.iter().find(|m| m.0 == t[axis]) {
+                    t[axis] = m.1;
+                }
+            }
+        }
         // ground: beneath the parts it holds, or beside them when they form a vertical column
         let bottom = target.values().map(|t| t[1]).fold(f32::NEG_INFINITY, f32::max);
         let right = target.values().map(|t| t[0]).fold(f32::NEG_INFINITY, f32::max);
@@ -217,20 +259,165 @@ pub fn arrange(mut p: Project) -> Project {
     }
     // shift so the map starts near the origin
     let (mx, my) = placed.values().fold((f32::INFINITY, f32::INFINITY), |a, q| (a.0.min(q[0]), a.1.min(q[1])));
-    let top = if p.notes.is_empty() { 120.0 } else { 120.0 + 30.0 * p.notes.len() as f32 };
+    let top = 120.0 + notes_height(&p);
     for c in &mut p.components {
         let q = placed[&c.id];
         c.pos = [q[0] - mx + 120.0, q[1] - my + top];
         c.port_places.clear();
     }
-    // notes: a column above the map
-    for (k, n) in p.notes.iter_mut().enumerate() {
-        n.pos = [60.0, 30.0 + 30.0 * k as f32];
-    }
+    place_notes(&mut p);
     for c in &mut p.connections {
         c.auto_sides = true;
         c.ends = None;
         c.pts.clear();
     }
+    (p, physical)
+}
+
+use super::layout_flow as flow;
+
+/// Box sizes of the map: by role (devices and the central part larger, grounds and probes compact),
+/// widened for long names; `growth` adds room for the lines a box carries.
+fn sized(p: &Project, growth: &HashMap<u32, [f32; 2]>) -> Vec<[f32; 2]> {
+    p.components
+        .iter()
+        .map(|c| {
+            let mut s = flow::role_size(c);
+            s[0] = s[0].max(((flow::name_w(&c.name) - 24.0) / 4.0).ceil() * 4.0);
+            if let Some(g) = growth.get(&c.id) {
+                s[0] = s[0].max(g[0]);
+                s[1] = s[1].max(g[1]);
+            }
+            s
+        })
+        .collect()
+}
+
+/// Room needed on the sides of each box for the lines it carries (17 canvas units per line).
+fn growth_of(p: &Project) -> HashMap<u32, [f32; 2]> {
+    let mut cnt: HashMap<(u32, u8), usize> = HashMap::new();
+    for (k, pa) in flow::conn_paths(p).iter().enumerate() {
+        let Some((_, sa, sb)) = pa else { continue };
+        let c = &p.connections[k];
+        *cnt.entry((c.a.comp, *sa as u8)).or_default() += 1;
+        *cnt.entry((c.b.comp, *sb as u8)).or_default() += 1;
+    }
+    let mut g: HashMap<u32, [f32; 2]> = HashMap::new();
+    for ((id, s), n) in cnt {
+        let need = 17.0 * (n as f32 + 1.0);
+        let e = g.entry(id).or_insert([0.0, 0.0]);
+        if matches!(flow::side_axis(s), 0) {
+            e[1] = e[1].max(need.min(260.0));
+        } else {
+            e[0] = e[0].max(need.min(420.0));
+        }
+    }
+    g
+}
+
+fn finish(mut p: Project) -> Project {
+    let (mx, my) = p.components.iter().fold((f32::INFINITY, f32::INFINITY), |a, c| {
+        let r = flow::rect_of(c);
+        (a.0.min(c.pos[0] - r.w / 2.0), a.1.min(c.pos[1] - r.h / 2.0))
+    });
+    let top = 80.0 + notes_height(&p);
+    for c in &mut p.components {
+        c.pos = [(c.pos[0] - mx + 80.0).round(), (c.pos[1] - my + top).round()];
+        c.port_places.clear();
+    }
+    for c in &mut p.connections {
+        c.auto_sides = true;
+        c.ends = None;
+        for q in c.pts.iter_mut() {
+            *q = [(q[0] - mx + 80.0).round(), (q[1] - my + top).round()];
+        }
+    }
+    place_notes(&mut p);
     p
+}
+
+/// Flow layout (lanes by physics, left to right, sized boxes, routed lines).
+fn arrange_flow(mut p: Project) -> Project {
+    for c in p.components.iter_mut() {
+        c.size = None;
+    }
+    let mut growth: HashMap<u32, [f32; 2]> = HashMap::new();
+    for _ in 0..3 {
+        let sizes = sized(&p, &growth);
+        let f = flow::flow(&p, &sizes);
+        for (i, c) in p.components.iter_mut().enumerate() {
+            c.pos = f.pos[i];
+            c.size = Some(sizes[i]);
+        }
+        for (k, c) in p.connections.iter_mut().enumerate() {
+            c.pts = f.pts[k].clone();
+        }
+        // straight-through dummy points are noise: drop collinear bend points
+        flow::simplify(&mut p);
+        let g = growth_of(&p);
+        if g.iter().all(|(id, v)| growth.get(id).is_some_and(|o| o[0] >= v[0] && o[1] >= v[1])) {
+            break;
+        }
+        for (id, v) in g {
+            let e = growth.entry(id).or_insert([0.0, 0.0]);
+            e[0] = e[0].max(v[0]);
+            e[1] = e[1].max(v[1]);
+        }
+    }
+    flow::route(&mut p);
+    for c in p.components.iter_mut() {
+        if c.size == Some(flow::BOX) {
+            c.size = None;
+        }
+    }
+    finish(p)
+}
+
+/// The author's (physical or hand-placed) arrangement with role sizes where they fit.
+fn arrange_kept(p: Project) -> (Project, bool) {
+    let (mut p, physical) = arrange_grid(p);
+    for i in 0..p.components.len() {
+        let s = flow::role_size(&p.components[i]);
+        let w = ((flow::name_w(&p.components[i].name) - 24.0) / 4.0).ceil() * 4.0;
+        let s = [s[0].max(w), s[1]];
+        if s == flow::BOX {
+            continue;
+        }
+        let old = p.components[i].size;
+        p.components[i].size = Some(s);
+        let r = flow::rect_of(&p.components[i]);
+        let clash = p.components.iter().enumerate().any(|(j, o)| j != i && flow::rect_of(o).overlaps_with(&r, 30.0));
+        if clash {
+            p.components[i].size = old;
+        }
+    }
+    flow::route(&mut p);
+    (p, physical)
+}
+
+/// Arranges an example model's map: the author's arrangement (3D positions or hand placement,
+/// tidied) or the flow layout, whichever has the cleaner lines.
+pub fn arrange(p: Project) -> Project {
+    let (kept, physical) = arrange_kept(p.clone());
+    let fl = arrange_flow(p);
+    let (qk, qf) = (flow::quality(&kept), flow::quality(&fl));
+    // models whose parts are mostly unconnected (balls, bricks) read better packed than spread out
+    let sparse = fl.connections.len() * 2 < fl.components.len();
+    // 3D models keep their physical arrangement (gravity down the map) only where its lines are cleaner
+    let margin = if physical && !sparse { 0.0 } else { 4.0 };
+    if qf.cost() <= qk.cost() + margin { fl } else { kept }
+}
+
+/// `arrange` plus the hand tuning of the example (see `layout_hand`).
+pub fn arrange_demo(id: &str, p: Project) -> Project {
+    let mut q = arrange(p);
+    let mut t = q.clone();
+    for c in t.connections.iter_mut() {
+        c.pts.clear();
+    }
+    if super::layout_hand::tune(id, &mut t) {
+        flow::route(&mut t);
+        q = finish(t);
+    }
+    q
 }

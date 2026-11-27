@@ -29,7 +29,7 @@ macro_rules! demos {
         pub fn demos() -> Vec<Demo> {
             vec![$(Demo { id: stringify!($m), dim: $dim, topic: $topic, name: $name, chrono: $chrono, build: {
                 fn arranged() -> Project {
-                    layout::arrange($($p::)? $m::build())
+                    layout::arrange_demo(stringify!($m), $($p::)? $m::build())
                 }
                 arranged
             } }),*]
@@ -41,6 +41,10 @@ macro_rules! demos {
 pub mod wbm;
 /// Tidy model-map layout of the examples.
 pub mod layout;
+/// Flow layout engine of the example maps (lanes, sizes, line routing).
+pub mod layout_flow;
+/// Hand-tuned layouts of a few examples.
+pub mod layout_hand;
 /// Building blocks of the ECU-controlled engine examples.
 pub mod engine_kit;
 
@@ -82,6 +86,7 @@ demos! {
     fourbar: "3D", "Mechanisms", "Four-bar linkage", "demo_MBS_fourbar";
     gears: "3D", "Mechanisms", "Gear train and belt pulley", "demo_MBS_gears";
     motors: "3D", "Mechanisms", "Rotary and linear motors", "demo_MBS_motors";
+    ctl_cruise_control: "3D", "Mechanisms", "Cruise control: PID speed hold on a slope through a linear actuator", "";
     rev_limits: "3D", "Joints", "Revolute joint with limits", "demo_MBS_rev_limits";
     prismatic_limits: "3D", "Joints", "Prismatic joint with limits", "demo_MBS_prismatic_limits";
     ujoint: "3D", "Joints", "Universal joint drive shaft", "demo_MBS_ujoint";
@@ -131,6 +136,9 @@ demos! {
     truck_payload: "3D", "Vehicle", "Truck with a payload on a spring mount", "";
     assembled_vehicle: "3D", "Vehicle", "Vehicle assembled from subsystem templates", "demo_VEH_WheeledJSON";
     nami_scooter: "3D", "Applications", "Electric scooter over a bump: steering column loads (Nami Burn-E)", "nami_stem (Nami-Simulator)";
+    app_wind_turbine: "0D", "Applications", "Wind turbine drivetrain with a grid-connected induction generator", "";
+    app_elevator_hoist: "0D+3D", "Applications", "Elevator hoist: PMSM drive lifting a car one floor", "";
+    app_washing_machine: "0D+3D", "Applications", "Washing machine spin cycle: unbalanced drum on a suspended tub", "";
     el_rc_step: "0D", "Electrical circuits", "RC step response (analytic check)", "";
     el_rlc_step: "0D", "Electrical circuits", "RLC step response (underdamped)", "";
     el_rlc_ac: "0D", "Electrical circuits", "RLC filter: AC sweep (Bode, impedance)", "";
@@ -157,6 +165,14 @@ demos! {
     th_resistor_heatsink: "0D", "Heat transfer", "Power resistor on a heat sink (conduction, convection, radiation)", "";
     th_fe_heatsink_plate: "0D+3D", "Heat transfer", "Resistor heating an FE heat-sink plate (lumped ↔ FE coupling)", "";
     th_ev_cable_cooling: "0D", "Heat transfer", "Liquid-cooled EV charging cable: oil loop, pump, radiator, pin heating", "";
+    el_ev_battery_thermal: "0D", "Heat transfer", "EV battery module: drive-cycle heating and PID-controlled liquid cooling", "";
+    el_battery_runaway_propagation: "0D", "Reactive heat transfer", "Battery thermal runaway: internal short and cell-to-cell propagation", "";
+    el_pv_offgrid: "0D", "Electrical circuits", "Off-grid PV system: module, LFP battery and load over a day", "";
+    el_peltier_fridge: "0D", "Heat transfer", "Thermoelectric fridge with PID control, and an exhaust heat generator", "";
+    th_room_thermostat: "0D", "Heat transfer", "Room heating with a thermostat over a winter day", "";
+    ctl_pump_flow_cooling: "0D", "Heat transfer", "Liquid-cooled power electronics: PID pump speed with a load step", "";
+    el_loudspeaker: "0D", "Electrical circuits", "Loudspeaker driver: impedance curve and Thiele–Small parameters", "";
+    el_loudspeaker_radiation: "0D+3D", "Acoustics (WBM)", "Loudspeaker in a baffle: amplifier to radiated sound", "";
     el_sallen_key_ac: "0D", "Electrical circuits", "Sallen–Key active low-pass: AC sweep", "";
     el_bridge_dc: "0D", "Electrical circuits", "Wheatstone bridge and diode: DC operating point", "";
     gas_shock_tube: "1D", "Gas dynamics", "Sod shock tube (exact Riemann solution)", "";
@@ -173,9 +189,31 @@ demos! {
     gas_spark_sweep: "0D+1D", "Engines", "Spark timing sweep: MBT, peak pressure and knock (cases)", "";
     gas_engine_3d: "0D+3D", "Engines", "Engine slider-crank in 3D: gas force on a Chrono piston", "";
     gas_hcci: "0D", "Engines", "HCCI engine with detailed Cantera chemistry", "";
+    gas_engine_cooling: "0D+1D", "Engines", "Engine cooling system: cylinder wall heat, coolant loop and radiator", "";
     gas_turbojet: "0D+3D", "Propulsion", "Turbojet: compressor, combustor, turbine spool, thrust", "";
+    gas_microturbine_genset: "0D+1D", "Propulsion", "Micro gas-turbine genset: spool-up, shaft power balance and electrical output", "";
     gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2–air)", "";
     gas_pulse_detonation: "1D", "Propulsion", "Pulse detonation tube", "";
+    ref_fridge_r134a: "0D", "Refrigeration", "Household refrigerator (R-134a): capillary tube, thermostat cycling", "";
+    ref_co2_heat_pump: "0D", "Refrigeration", "Transcritical CO2 heat pump water heater: optimum gas cooler pressure (cases)", "";
+    ref_cascade_freezer: "0D", "Refrigeration", "CO2 / R-134a cascade freezer: cold store pull-down", "";
+    ref_cold_room: "0D", "Refrigeration", "Cold room at −20 °C: R-134a condensing unit, pull-down and door openings", "";
+    ref_ecompressor_ac: "0D", "Refrigeration", "Electric A/C compressor: DC motor, shaft and R-134a cycle cooling a cabin", "";
+    ref_heat_pump_pid: "0D", "Refrigeration", "Room air conditioner: PID variable speed versus on/off thermostat", "";
+    cfd_cylinder_2d: "2D", "Flow past bodies", "Kármán vortex street behind a cylinder (Re = 100)", "";
+    cfd_viv_2d: "2D+3D", "Fluid–structure interaction", "Vortex-induced vibration of a spring-mounted cylinder", "";
+    cfd_flag_2d: "1D+2D", "Fluid–structure interaction", "Flexible flag behind a cylinder (2D, detailed FSI)", "";
+    cfd_flex_wing: "2D+3D", "Fluid–structure interaction", "Flexible wing (detailed FSI)", "";
+    cfd_heated_cylinder_2d: "2D", "Convective heat transfer", "Heated cylinders in cross-flow: resolved vs. correlation heat transfer", "";
+    cfd_natural_convection_2d: "2D", "Convective heat transfer", "Natural convection from heated cylinders: resolved vs. Churchill–Chu", "";
+    cfd_fan_heatsink_3d: "0D+3D", "Convective heat transfer", "Fan-cooled heat sink in a duct (actuator-disk fan)", "";
+    cfd_reactive_particles_2d: "0D+2D", "Reactive heat transfer", "Ignition of reactive particles in a hot gas stream (Semenov)", "";
+    cfd_battery_runaway_2d: "0D+2D", "Reactive heat transfer", "Thermal runaway of air-cooled Li-ion cells after an internal short", "";
+    cfd_chem_reactor_wall_3d: "0D+3D", "Reactive heat transfer", "Hydrogen–air stirred reactor with a flow-cooled shell (Cantera kinetics)", "";
+    cfd_chem_combustor_hx_3d: "0D+3D", "Reactive heat transfer", "Methane combustor with a finned-tube flue-gas heat exchanger in a duct (Cantera)", "";
+    cfd_chem_thermal_explosion_3d: "0D+3D", "Reactive heat transfer", "Thermal explosion of hydrogen–air in a heated vessel: the cooling flow decides ignition", "";
+    cfd_propeller: "0D+3D", "Propellers and rotors", "Propeller thrust stand: thrust, torque, figure of merit, rotor noise", "";
+    cfd_drone: "0D+3D", "Propellers and rotors", "Electric quadcopter take-off: battery, ESCs, PMSMs, propellers, motor cooling", "";
     chem_flame_temperature: "0D", "Equilibrium", "Adiabatic flame temperature and equilibrium composition (CH4–air)", "";
     chem_air_dissociation: "0D", "Equilibrium", "Dissociation of air at high temperature", "";
     chem_thermo_properties: "0D", "Thermodynamic properties", "Thermodynamic properties of air: frozen and equilibrium", "";
@@ -206,14 +244,14 @@ demos! {
     @ wbm::wbm_cavity3d: "3D", "Acoustics (WBM)", "Non-convex 3D cavity (thesis §5.3)", "";
     @ wbm::wbm_c_shape: "2D", "Acoustics (WBM)", "C-shaped scatterer (Bergen §4.3.2)", "";
     @ wbm::wbm_impedance_sphere: "3D", "Acoustics (WBM)", "Impedance sphere (exact, Bergen §4.3.3)", "";
-    @ wbm::wbm_ml_transparent: "2D/3D", "Acoustics (WBM)", "Cylinder + transparent level (exact, Bergen §6.3.1)", "";
-    @ wbm::wbm_ml_crystal: "2D/3D", "Acoustics (WBM)", "Sonic crystal: 5×5 rigid cylinders", "";
-    @ wbm::wbm_ml_squares: "2D/3D", "Acoustics (WBM)", "Two square cylinders, one level each", "";
-    @ wbm::wbm_ml_spheres: "2D/3D", "Acoustics (WBM)", "Three rigid spheres (3D)", "";
-    @ wbm::wbm_piston_baffle: "2D/3D", "Acoustics (WBM)", "Piston in a rigid baffle (exact, Bergen §5.2.1)", "";
-    @ wbm::wbm_hemisphere_baffle: "2D/3D", "Acoustics (WBM)", "Hemisphere on a baffle (exact, Bergen §5.2.2)", "";
-    @ wbm::wbm_slit_baffle: "2D/3D", "Acoustics (WBM)", "Diffraction through a slit in a baffle (Bergen §5.2.3)", "";
-    @ wbm::wbm_outdoor_barrier: "2D/3D", "Acoustics (WBM)", "Outdoor noise barrier on rigid ground (Bergen §5.2.4)", "";
+    @ wbm::wbm_ml_transparent: "2D+3D", "Acoustics (WBM)", "Cylinder + transparent level (exact, Bergen §6.3.1)", "";
+    @ wbm::wbm_ml_crystal: "2D+3D", "Acoustics (WBM)", "Sonic crystal: 5×5 rigid cylinders", "";
+    @ wbm::wbm_ml_squares: "2D+3D", "Acoustics (WBM)", "Two square cylinders, one level each", "";
+    @ wbm::wbm_ml_spheres: "2D+3D", "Acoustics (WBM)", "Three rigid spheres (3D)", "";
+    @ wbm::wbm_piston_baffle: "2D+3D", "Acoustics (WBM)", "Piston in a rigid baffle (exact, Bergen §5.2.1)", "";
+    @ wbm::wbm_hemisphere_baffle: "2D+3D", "Acoustics (WBM)", "Hemisphere on a baffle (exact, Bergen §5.2.2)", "";
+    @ wbm::wbm_slit_baffle: "2D+3D", "Acoustics (WBM)", "Diffraction through a slit in a baffle (Bergen §5.2.3)", "";
+    @ wbm::wbm_outdoor_barrier: "2D+3D", "Acoustics (WBM)", "Outdoor noise barrier on rigid ground (Bergen §5.2.4)", "";
     @ wbm::wbm_engine_block: "3D", "Acoustics (WBM)", "Engine block radiation", "";
     @ wbm::wbm_gearbox: "3D", "Acoustics (WBM)", "Ribbed gearbox housing", "";
     @ wbm::wbm_cats_eye: "3D", "Acoustics (WBM)", "Cat's eye scattering (Bergen §4.3.4)", "";
@@ -236,6 +274,11 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
         let Some(def) = crate::library::def(&c.kind) else { continue };
         match c.kind.as_str() {
             "gas_setup" => {}
+            // reaction kinetics in the heat network
+            "th_reaction" => {
+                set.insert(Physics::Thermal);
+                set.insert(Physics::Chemistry);
+            }
             "fe_solid" => {
                 let ph = match c.params.get("physics") {
                     Some(Value::Choice(s)) => s.to_lowercase(),
@@ -271,6 +314,44 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
                     set.insert(Physics::Acoustics);
                 }
             }
+            k if crate::refrig::is_refrig(k) => {
+                set.insert(Physics::Fluids);
+                set.insert(Physics::Thermal);
+                if k == "ref_compressor" && p.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == "shaft") || (x.b.comp == c.id && x.b.port == "shaft")) {
+                    set.insert(Physics::Mechanics);
+                }
+            }
+            k if crate::cfd::is_cfd(k) => {
+                set.insert(Physics::Cfd);
+                let get = |key: &str| match c.params.get(key) {
+                    Some(Value::Choice(s)) => s.clone(),
+                    Some(Value::Bool(b)) => b.to_string(),
+                    _ => String::new(),
+                };
+                let wired = |port: &str| p.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == port) || (x.b.comp == c.id && x.b.port == port));
+                match k {
+                    "cfd_domain" if get("thermal") == "true" => {
+                        set.insert(Physics::Thermal);
+                    }
+                    "cfd_body" => {
+                        if wired("body") {
+                            set.insert(Physics::Mechanics);
+                        }
+                        if !get("heat").is_empty() && get("heat") != "Adiabatic" {
+                            set.insert(Physics::Thermal);
+                        }
+                    }
+                    "cfd_rotor" => {
+                        set.insert(Physics::Acoustics);
+                        if wired("shaft") || wired("mount") {
+                            set.insert(Physics::Mechanics);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // control blocks belong to the physics of the inputs they drive
+            k if crate::control::is_control(k) => {}
             k if k.starts_with("el_") => {
                 set.insert(Physics::Electric);
                 // self-heating switched on (junction models that are on by default do not count)

@@ -39,7 +39,7 @@ extern "C" {
 
 int omp_peri_add(OmpSys* s, int material, const double* mp, int nmp, int shape, const double size[3], const double pos[3],
                  const double quat[4], double spacing, double density, double horizon, double collision, const double fix_lo[3],
-                 const double fix_hi[3], int fix, const double vel[3], double friction, double young) {
+                 const double fix_hi[3], int fix, const double vel[3], double friction, double young, int gravity) {
     OMP_TRY
     auto P = [&](int i, double d = 0.0) { return i < nmp ? mp[i] : d; };
     // smooth (SMC) contact material for the boundary particles
@@ -121,6 +121,9 @@ int omp_peri_add(OmpSys* s, int material, const double* mp, int nmp, int shape, 
             node->SetFixed(true);
         else
             node->SetPosDt(ChVector3d(vel[0], vel[1], vel[2]));
+        // ChPeridynamics always adds the system gravity to its nodes: cancel it with the node force
+        if (!gravity)
+            node->SetForce(-node->GetMass() * s->sys.GetGravitationalAcceleration());
     }
     s->sys.Add(peri);
     s->peris.push_back({peri, m});

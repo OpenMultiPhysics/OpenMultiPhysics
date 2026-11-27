@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -18,6 +19,7 @@
 #include "chrono/physics/ChShaft.h"
 #include "chrono/physics/ChLoadContainer.h"
 #include "chrono/functions/ChFunction.h"
+#include "chrono/solver/ChConstraint.h"
 #include "chrono/fea/ChMesh.h"
 #include "chrono/fea/ChNodeFEAbase.h"
 #include "chrono/fea/ChElementBase.h"
@@ -116,14 +118,20 @@ class OmpChSystemNSC : public ChSystemNSC {
 
 }  // namespace omp
 
+struct OmpFreqJob;  // linearized matrices of a frequency response in progress (omp_freq_prepare)
+
 struct OmpSys {
     // the Chrono system (smooth SMC or non-smooth NSC contact, chosen at creation)
     std::unique_ptr<chrono::ChSystem> owned;
     chrono::ChSystem& sys;
     bool nsc = false;
+    // slender boxes collide as compounds of segments (omp_set_collision_split): set when curved shapes can touch them
+    bool split_boxes = false;
     // Chrono::Multicore system (ChSystemMulticoreSMC / NSC): parallel collision detection and
     // iterative solver for rigid-body / contact dominated models
     bool multicore = false;
+    // Chrono::Multicore NSC: the time at which the per-body contact forces (Fc) were computed last
+    double nsc_forces_time = -1e300;
     std::string err;
     std::vector<std::shared_ptr<chrono::ChFunction>> funcs;
     std::vector<std::shared_ptr<chrono::ChBody>> bodies;
@@ -141,8 +149,23 @@ struct OmpSys {
     std::vector<std::function<void(double)>> prestep;
     std::vector<std::function<void(double)>> loads_fn;
     std::set<int> loaded_nodes;
+    // external nodal forces set between steps by a co-simulation (CFD fluid loads: omp_nodes_ext_force), node -> force
+    std::map<int, chrono::ChVector3d> ext_force;
+    // external nodal torques of a co-simulation (absolute frame), xyzrot nodes
+    std::map<int, chrono::ChVector3d> ext_torque;
+    bool ext_force_fn = false;
     // solver kind (omp_set_solver): iterative rigid-system VI solvers need explicit spring forces
     int solver_kind = 0;
+    // base iteration count of a VI solver (0: direct solver)
+    int vi_iterations = 0;
+    // upper limit of the iterations per step of a VI solver (0: none); set by models that need fewer (tracked vehicles)
+    int vi_iteration_cap = 0;
+    // which factorization the default direct solver used and why (omp_solver_note)
+    std::string solver_note;
+    // one-sided end-stop constraints of the joints with limits (lower, upper), and those that
+    // carried a reaction in the last static solve (kept in a following modal / frequency analysis)
+    std::vector<chrono::ChConstraint*> limits;
+    std::set<chrono::ChConstraint*> engaged_limits;
     std::vector<std::shared_ptr<omp::VehicleBase>> vehicles;
     std::vector<std::shared_ptr<chrono::ChParticleCloud>> clouds;
     struct Peri {
@@ -156,8 +179,19 @@ struct OmpSys {
     chrono::ChMatrixDynamic<std::complex<double>> eigvects;
     // frequency response: angular frequencies of the columns of `eigvects` (omp_freq_response)
     std::vector<double> resp_omega;
+    std::shared_ptr<OmpFreqJob> freq_job;
     chrono::ChState x0;
     bool have_x0 = false;
+    // Linear static analysis (omp_static without nonlinear): the state before (x0) and after (x1) the solve.
+    // While `on`, the read-outs of element forces (reaction monitors, section forces) return the linear force
+    // K(x0)·(x1 − x0) of the solved system instead of the nonlinear element forces at the displaced state; cleared
+    // by every step, nonlinear static solve and state change (see LinearEval in omp_chrono.cpp)
+    struct LinStatic {
+        bool on = false;
+        chrono::ChState x0, x1;
+        chrono::ChStateDelta v;
+        double t = 0;
+    } lin;
     // cancel flag of the run (omp_set_cancel; the caller's AtomicBool), polled by long solves
     const std::atomic<unsigned char>* cancel = nullptr;
     bool Cancelled() const { return cancel && cancel->load(std::memory_order_relaxed) != 0; }
@@ -180,11 +214,23 @@ struct OmpSys {
     void VehicleAdvance(double h);
 };
 
-// sparse direct solver on Apple Accelerate (null when not built on macOS)
+// sparse direct solver on Apple Accelerate (null when not built on macOS); kind 0: QR, 1: LDL^T of the
+// lower triangle of a symmetric matrix, 2: LU (macOS 15.5 and later, else QR: AccelerateHasLU)
 namespace chrono {
 class ChDirectSolverLS;
 }
-std::shared_ptr<chrono::ChDirectSolverLS> MakeAccelerateSolver();
+std::shared_ptr<chrono::ChDirectSolverLS> MakeAccelerateSolver(int kind = 0);
+bool AccelerateHasLU();
+
+// A sparse factorization used by the default direct solver (omp_chrono.cpp). Factor returns false when the
+// factorization failed and prints nothing; Solve gives x = A⁻¹·b of the last successful Factor.
+struct OmpSparseFactor {
+    virtual ~OmpSparseFactor() = default;
+    virtual bool Factor(const chrono::ChSparseMatrix& A, bool analyze) = 0;
+    virtual bool Solve(const chrono::ChVectorDynamic<double>& b, chrono::ChVectorDynamic<double>& x) = 0;
+};
+// Apple Accelerate factorization of the kinds of MakeAccelerateSolver (null when not built on macOS)
+std::unique_ptr<OmpSparseFactor> MakeAccelerateFactor(int kind);
 
 // Initial peridynamic bonds (needs every item in the system; called before the first step).
 void PeriSetup(OmpSys* s);

@@ -33,6 +33,12 @@ OmpSys* omp_create(int nsc);
 // load vector F comes from the load functions, which must be sin(2πt + φ)·A during this call.
 // Responses are kept for omp_freq_show / omp_freq_maxabs. Returns the number of DOF.
 int omp_freq_response(OmpSys* s, const double* freqs, int nf, double eta);
+// The same in two steps, so that results can be used while the rest is still to be solved:
+// omp_freq_prepare linearizes the system and allocates the responses (returns the number of DOF),
+// omp_freq_solve then solves the frequency indices [k0, k1) (in parallel); those columns can be
+// shown right away.
+int omp_freq_prepare(OmpSys* s, const double* freqs, int nf, double eta);
+int omp_freq_solve(OmpSys* s, int k0, int k1);
 // Cancel flag (one byte, nonzero = stop; null clears it) polled by long solves such as
 // omp_freq_response, which then fail with "stopped by user". It must outlive its use.
 void omp_set_cancel(OmpSys* s, const unsigned char* flag);
@@ -77,6 +83,11 @@ int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, 
                  double friction, double restitution, double young);
 // out: pos[3], quat[4] (w,x,y,z), vel[3], angvel_abs[3], acc[3]   (16 values)
 void omp_body_get(OmpSys* s, int body, double out[16]);
+// Collision model of a body as applied: out = envelope [m], safe margin [m], number of collision shapes (a long cylinder or
+// slender box collides as a compound of segments), 1 if collision is enabled
+void omp_body_collision(OmpSys* s, int body, double out[4]);
+// Slender boxes collide as compounds of segments too (boxes = 0: off): set when curved shapes can touch them; before the bodies
+void omp_set_collision_split(OmpSys* s, int boxes);
 int omp_nodes_set_vel(OmpSys* s, int first, int count, const double vel[3]);
 int omp_body_set_com(OmpSys* s, int body, const double com[3]);
 // out: angacc_abs[3], contact force[3], contact torque[3], kinetic energy, mass, potential energy
@@ -85,6 +96,15 @@ void omp_body_get_ext(OmpSys* s, int body, double out[12]);
 int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], const double dir[3], int local, int fn);
 // out: kinetic energy of bodies, kinetic energy of shafts, gravitational potential energy, contacts
 void omp_energy(OmpSys* s, double out[4]);
+double omp_elastic_energy(OmpSys* s);
+// Contact statistics: out = [contacts, deepest penetration, largest normal force, summed normal force,
+// contacts of `body` (-1: none)]
+void omp_contact_stats(OmpSys* s, int body, double out[5]);
+// Time stepper / solver diagnostics of the last step: [Newton iterations of the implicit time stepper,
+// iterative solver iterations, iterative solver error, wall time of the step, real-time factor (wall time / simulated time)]
+void omp_solver_stats(OmpSys* s, double out[5]);
+// Largest norm of the constraint residual over all links of the system
+double omp_max_violation(OmpSys* s);
 // Contact points of the system with their forces (absolute frame): up to `cap` of the strongest, as
 // x, y, z, fx, fy, fz per contact in `out` (6 * cap doubles). Returns the number written
 int omp_contacts(OmpSys* s, int cap, double* out);
@@ -126,7 +146,7 @@ int omp_motor_lin_add(OmpSys* s, int mode, int ka, int ia, int kb, int ib, const
                       int fn, int guide);
 // ChHydraulicActuator2 between two bodies. p = [pump_p, tank_p, L_chamber1, L_chamber2,
 //   p_chamber1, p_chamber2, initial_load]
-int omp_hydraulic_add(OmpSys* s, int ia, int ib, const double pa[3], const double pb[3], int fn_input, const double p[7]);
+int omp_hydraulic_add(OmpSys* s, int ia, int ib, const double pa[3], const double pb[3], int fn_input, const double p[9]);
 // Fixed support of a frame (body or rotational node) to ground, mask = [x y z rx ry rz].
 int omp_support_add(OmpSys* s, int kind, int id, const double mask[6]);
 // Fixed support of a translational (xyz) node, mask = [x y z].
@@ -196,11 +216,21 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                     int* first_node, int* part);
 // Contact surface for a mesh: type 0 node cloud (radius), 1 triangle surface mesh (thickness = radius)
 int omp_fe_contact(OmpSys* s, int mesh, int type, double radius, double friction, double young);
+// the same with the restitution coefficient of the contact surface (omp_fe_contact: 0.2)
+int omp_fe_contact_e(OmpSys* s, int mesh, int type, double radius, double friction, double young, double restitution);
 // contact surface of a multiphysics (ChFEModel) part: type 0 node cloud, 1 boundary faces
 int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double friction, double young);
 // von Mises stress per element (corotational solids; 0 for other elements). Returns count.
 int omp_fe_part_stress(OmpSys* s, int part, double* out, int max);
 double omp_beam_stress(OmpSys* s, int part, double c, double area, double inertia);
+// per element of a part: what 0 von Mises, 1 max principal, 2 min principal, 3 mean hydrostatic stress
+// (corotational solids; BST shells at the critical surface)
+int omp_fe_part_stress_kind(OmpSys* s, int part, int what, double* out, int max);
+// section resultants of a line part (signed value of largest magnitude): N, Vy, Vz, T, My, Mz, bar stress
+int omp_fe_part_section(OmpSys* s, int part, double out[7]);
+int omp_part_count(OmpSys* s);
+// velocity (0-2) and acceleration (3-5) of an FEA node, absolute frame
+void omp_node_kin(OmpSys* s, int node, double out[6]);
 int omp_node_count(OmpSys* s);
 // out: pos[3], quat[4] (identity for nodes without rotation)
 void omp_node_get(OmpSys* s, int node, double out[7]);
@@ -210,12 +240,25 @@ void omp_nodes_field(OmpSys* s, int first, int count, double* out);
 void omp_node_fix(OmpSys* s, int node, int fixed);
 // fixes the position of a node only (ANCF nodes keep a free slope)
 void omp_node_fix_pos(OmpSys* s, int node);
+// Clamps the boundary edges of BST shell elements whose two nodes are all in the node list (the slope across the
+// edge keeps its reference orientation). Returns the number of clamped edges, -1 on error.
+int omp_bst_clamp_edges(OmpSys* s, const int* nodes, int n);
 // Rigidly attach a node to a body (ChLinkMateFix for xyzrot nodes, ChLinkNodeFrame for xyz nodes).
 int omp_node_attach(OmpSys* s, int node, int body);
 // Weld two nodes (ChLinkMateFix for xyzrot nodes, ChLinkNodeNode otherwise).
 int omp_node_weld(OmpSys* s, int a, int b);
 // Nodal force f * fn(t), accumulated with other loads on the same node.
 int omp_node_load(OmpSys* s, int node, const double f[3], int fn);
+// State of the listed FEA nodes, 13 values per node (absolute frame): x y z, vx vy vz, orientation quaternion
+// qw qx qy qz (identity for nodes without rotation), angular velocity wx wy wz (zero without rotation). Zeros and the
+// identity for invalid ids.
+void omp_nodes_state(OmpSys* s, const int* nodes, int n, double* out);
+// External nodal torques (absolute frame, 3 per node) of a co-simulation on rotational (xyzrot) nodes, applied at every
+// step until set again; other nodes are skipped. Returns the number of rotational nodes.
+int omp_nodes_ext_torque(OmpSys* s, const int* nodes, int n, const double* t);
+// External nodal forces (absolute frame, 3 per node) of a co-simulation, applied at every step until set again;
+// they add to the other nodal loads. Nodes need a position degree of freedom (xyz, xyzrot).
+int omp_nodes_ext_force(OmpSys* s, const int* nodes, int n, const double* f);
 // Scalar-field node: fixed value v * fn(t) (fixed = 1) or nodal source v * fn(t) (fixed = 0).
 int omp_node_scalar_bc(OmpSys* s, int node, int fixed, double v, int fn);
 
@@ -256,10 +299,13 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max);
 // ---- analysis ----------------------------------------------------------------
 // integrator 0 Euler implicit linearized, 1 Euler implicit (Newton), 2 HHT, 3 Newmark
 void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol);
-// solver: 0 ChSolverSparseLU, 1 ChSolverSparseQR (tolerates redundant constraints),
-//         2 ChSolverBB, 3 ChSolverAPGD, 4 ChSolverPSOR (iterative VI: clutches, brakes, freewheels;
-//         rigid systems only), 5 ChSolverADMM (VI with stiffness blocks: springs, FEA)
+// solver: 0 ChSolverSparseLU, 1 direct solver that tolerates redundant constraints (equilibrated fast
+//         sparse LU / LDLᵀ, sparse QR for singular matrices), 2 ChSolverBB, 3 ChSolverAPGD,
+//         4 ChSolverPSOR (iterative VI: clutches, brakes, freewheels; rigid systems only),
+//         5 ChSolverADMM (VI with stiffness blocks: springs, FEA)
 void omp_set_solver(OmpSys* s, int kind);
+// Solver 1: which factorizations it used so far and why it fell back to QR ("" before the first one)
+const char* omp_solver_note(const OmpSys* s);
 int omp_initialize(OmpSys* s);
 int omp_step(OmpSys* s, double h);
 int omp_static(OmpSys* s, int nonlinear);
@@ -269,6 +315,9 @@ int omp_num_coords(OmpSys* s, int* npos, int* nvel, int* ncon);
 // ---- Chrono::Modal -----------------------------------------------------------
 int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* damping_ratio);
 int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase);
+// effective modal masses after omp_modal_solve: out[0..3] translating mass x y z, then 3 per mode; returns the
+// number of modes (0: not available)
+int omp_modal_effective_mass(OmpSys* s, double* out, int max);
 void omp_modal_restore(OmpSys* s);
 
 // ---- Chrono::Vehicle (see omp_vehicle.cpp) --------------------------------------
@@ -299,6 +348,10 @@ int omp_vehicle_chassis(OmpSys* s, int vehicle);
 //      and moments in the tire frame at the contact patch), steer angle, wheel travel (spindle
 //      height in the chassis frame relative to the first output), spring force, shock force,
 //      brake torque, driveline torque on the spindle
+// Chassis aerodynamic drag 0.5 * rho * Cd * A * v^2 along the chassis x axis (off when cd <= 0)
+int omp_vehicle_set_aero(OmpSys* s, int vehicle, double cd, double area, double rho);
+// 1 when the transmission is an automatic one with a torque converter
+int omp_vehicle_has_converter(OmpSys* s, int vehicle);
 int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max);
 // Wheels of a wheeled vehicle in the order of omp_vehicle_get, 8 values each: axle index, side
 // (0 left, 1 right), position on the axle (0 single, 1 inner, 2 outer), spindle position in the
@@ -346,18 +399,22 @@ int omp_added_mass_add(OmpSys* s, int body, const double diag[6], int body_frame
 // radius size[0]). material: 0 ChMatterPeriBB, 1 ChMatterPeriBBimplicit, 2 ChMatterPeriLinearElastic,
 // 3 ChMatterPeriSprings, 4 ChMatterPeriSpringsBreakable, 5 ChMatterPeriLiquid; mp = E, damping,
 // max stretch (0: none), nu, k, r, viscosity, pressure stiffness. Nodes inside the box
-// fix_lo..fix_hi are fixed (fix != 0); the others get the initial velocity. Returns an id.
+// fix_lo..fix_hi are fixed (fix != 0); the others get the initial velocity. gravity == 0: the matter ignores
+// the gravity of the system (set it before this call). Returns an id.
 int omp_peri_add(OmpSys* s, int material, const double* mp, int nmp, int shape, const double size[3], const double pos[3],
                  const double quat[4], double spacing, double density, double horizon, double collision, const double fix_lo[3],
-                 const double fix_hi[3], int fix, const double vel[3], double friction, double young);
+                 const double fix_hi[3], int fix, const double vel[3], double friction, double young, int gravity);
 // node positions (3 per node); returns the node count (out may be null)
 int omp_peri_nodes(OmpSys* s, int peri, double* out, int max);
 // nodes, bonds, broken bonds, mean / max node speed
 int omp_peri_get(OmpSys* s, int peri, double out[5]);
 // SMC contact: stiff (implicit contact Jacobians) and force model 0 Hertz, 1 Hooke, 2 Flores, 3 plain Coulomb
 void omp_set_contact(OmpSys* s, int stiff, int model);
-// default collision envelope / margin of the collision models created afterwards (0: Chrono defaults 0.03 / 0.01)
+// default collision envelope / margin of the collision models created afterwards (> 0 values replace the defaults of the
+// system's contact method: SMC envelope 0, NSC 0.03, margin 0.01; call after the system is created)
 void omp_set_collision_envelope(double envelope, double margin);
+// the defaults now in force: out[0] envelope, out[1] margin
+void omp_get_collision_envelope(double out[2]);
 // 1 if the linear solver kind (omp_set_solver) is available in this build
 int omp_solver_available(int kind);
 

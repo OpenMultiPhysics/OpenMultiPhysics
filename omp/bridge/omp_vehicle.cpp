@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
 #include <cstring>
 #include <type_traits>
 
@@ -25,6 +26,8 @@
 #include "chrono_vehicle/utils/ChVehicleUtilsJSON.h"
 #include "chrono_vehicle/utils/ChVehiclePath.h"
 #include "chrono_vehicle/wheeled_vehicle/ChWheeledVehicle.h"
+#include "chrono_vehicle/wheeled_vehicle/tire/ChDeformableTire.h"
+#include "chrono_vehicle/wheeled_vehicle/tire/ChRigidTire.h"
 #include "chrono_vehicle/wheeled_vehicle/vehicle/WheeledVehicle.h"
 #include "chrono_vehicle/tracked_vehicle/ChTrackedVehicle.h"
 
@@ -114,6 +117,8 @@ struct VehicleBase {
     std::vector<std::shared_ptr<ChTire>> tires;
     // Height of every spindle in the chassis frame at the first output (reference of the wheel travel).
     std::vector<double> spindle_z0;
+    // aerodynamic drag of the chassis (SetAerodynamicDrag): drag coefficient, reference area, air density
+    double aero_cd = 0, aero_area = 0, aero_rho = 1.225;
 
     void Sync(double t) {
         if (driver) {
@@ -165,30 +170,139 @@ static ChCoordsys<> InitCsys(const double init[5]) {
     return ChCoordsys<>(ChVector3d(init[0], init[1], init[2]), QuatFromAngleZ(init[3] * CH_DEG_TO_RAD));
 }
 
+// Initial speed of a wheeled vehicle: Chrono::Vehicle gives the chassis, all other bodies of the vehicle
+// (ChWheeledVehicle::Initialize) and, through the SetInitWheelAngVel setters before Initialize, the wheels, axle shafts
+// and the shafts of driveline, transmission and engine (ChVehicle::InitializePowertrain) their initial speeds. The
+// bridge only has to give the wheel angular speed v / r, r being the tire radius, which is not known before Initialize:
+// for the predefined models it comes from a probe vehicle in a temporary system, for vehicles from JSON files from the
+// tire template. The nodes of deformable tires start at rest.
+
+// Subsystem options of a predefined wheeled model (the same for the vehicle and its probe).
+template <class M>
+static void ConfigureWheeled(M& m, ChSystem* sys, const std::function<double(int, double)>& O) {
+    m.SetContactMethod(dynamic_cast<ChSystemNSC*>(sys) ? ChContactMethod::NSC : ChContactMethod::SMC);
+    if constexpr (HasTire<M>::value)
+        m.SetTireType(pick(kTires, O(0, 0)));
+    if constexpr (HasEngine<M>::value)
+        m.SetEngineType(pick(kEngines, O(1, 0)));
+    if constexpr (HasTrans<M>::value)
+        m.SetTransmissionType(pick(kTrans, O(2, 0)));
+    if constexpr (HasDrive<M>::value)
+        m.SetDriveType(pick(kDrives, O(3, 0)));
+    else if constexpr (HasDriveline<M>::value)
+        m.SetDrivelineType(pick(kDrives, O(3, 0)));
+    if constexpr (HasBrake<M>::value)
+        m.SetBrakeType(pick(kBrakes, O(4, 0)));
+    if constexpr (HasSteering<M>::value)
+        m.SetSteeringType(pick(kSteer, O(5, 0)));
+}
+
+// Effective rolling radius of every wheel (index 2 * axle + side, left = 0) of a payload-free vehicle `pv` standing on
+// flat rigid ground in the temporary system `tmp`, with zero driver inputs. The tire models compute their longitudinal
+// slip with R_eff = R - delta / 3 (Rill; Pac89: R - delta), delta being the static deflection, and report it from
+// GetRadius() only after the first in-contact Synchronize: the vehicle is let settle for 0.8 s (400 steps of 2 ms, the
+// ground touching the tires at the start). Empty when a tire is missing or deformable (not spun up).
+static std::vector<double> SettledTireRadii(ChSystem& tmp,
+                                            ChWheeledVehicle& pv,
+                                            const std::function<void(double, const DriverInputs&, const ChTerrain&)>& sync,
+                                            const std::function<void(double)>& advance) {
+    const auto& axles = pv.GetAxles();
+    std::vector<double> radius(2 * axles.size(), 0.0);
+    std::vector<double> unloaded;
+    double h = 1e30;
+    for (size_t a = 0; a < axles.size(); a++)
+        for (auto& wheel : axles[a]->GetWheels()) {
+            auto tire = wheel->GetTire();
+            if (!tire || std::dynamic_pointer_cast<ChDeformableTire>(tire))
+                return {};
+            double r = tire->GetRadius();
+            radius[2 * a + (wheel->GetSide() == VehicleSide::LEFT ? 0 : 1)] = r;
+            h = std::min(h, wheel->GetSpindle()->GetPos().z() - r);
+        }
+    unloaded = radius;
+    // rigid tires (collision shapes) roll on their geometric radius
+    bool rigid = false;
+    for (auto& axle : axles)
+        for (auto& wheel : axle->GetWheels())
+            rigid = rigid || std::dynamic_pointer_cast<ChRigidTire>(wheel->GetTire()) != nullptr;
+    if (rigid)
+        return radius;
+    RigidTerrain terrain(&tmp);
+    terrain.AddPatch(ChContactMaterial::DefaultMaterial(ChContactMethod::SMC), ChCoordsys<>(ChVector3d(0, 0, h), QUNIT), 60, 60, 1, false, 1, false);
+    terrain.Initialize();
+    DriverInputs in;
+    in.m_throttle = in.m_steering = in.m_braking = 0;
+    const double step = 2e-3;
+    double t = 0;
+    for (int i = 0; i < 400; i++) {
+        terrain.Synchronize(t);
+        sync(t, in, terrain);
+        terrain.Advance(step);
+        advance(step);
+        tmp.DoStepDynamics(step);
+        t += step;
+    }
+    for (size_t a = 0; a < axles.size(); a++)
+        for (auto& wheel : axles[a]->GetWheels()) {
+            size_t k = 2 * a + (wheel->GetSide() == VehicleSide::LEFT ? 0 : 1);
+            double r = wheel->GetTire()->GetRadius();
+            // keep the unloaded radius when the settled one is not plausible (a vehicle that did not settle)
+            radius[k] = (r > 0.8 * unloaded[k] && r <= unloaded[k] * 1.001) ? r : unloaded[k];
+        }
+    return radius;
+}
+
+// The temporary system of a probe vehicle: SMC contact, linearized implicit Euler and SparseQR (as OMP uses for wheeled
+// vehicles), with the gravity of the model.
+static std::unique_ptr<ChSystem> MakeProbeSystem(ChSystem* sys) {
+    std::unique_ptr<ChSystem> tmp(new ChSystemSMC);
+    tmp->SetGravitationalAcceleration(sys->GetGravitationalAcceleration());
+    tmp->SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT_LINEARIZED);
+    tmp->SetSolverType(ChSolver::Type::SPARSE_QR);
+    return tmp;
+}
+
+// Initial wheel angular speeds v / R_eff of a predefined model (per wheel, axle 0 left, axle 0 right, ...), from a probe
+// vehicle of the same model and options that settles on flat ground. Empty for deformable tires.
+template <class M>
+static std::vector<double> ProbeWheelSpeeds(ChSystem* sys, const std::function<double(int, double)>& O, double v0) {
+    if ((int)O(0, 0) >= 7)
+        return {};
+    auto tmp = MakeProbeSystem(sys);
+    std::vector<double> omega;
+    {
+        M probe(tmp.get());
+        ConfigureWheeled(probe, tmp.get(), O);
+        probe.SetInitPosition(ChCoordsys<>(ChVector3d(0, 0, 0.5), QUNIT));
+        probe.Initialize();
+        auto radius = SettledTireRadii(
+            *tmp, probe.GetVehicle(), [&](double t, const DriverInputs& in, const ChTerrain& terrain) { probe.Synchronize(t, in, terrain); },
+            [&](double h) { probe.Advance(h); });
+        for (double r : radius)
+            omega.push_back(r > 0 ? v0 / r : 0.0);
+    }
+    return omega;
+}
+
 template <class M>
 static std::shared_ptr<VehicleBase> MakeWheeled(ChSystem* sys, const double* o, int no, const double init[5]) {
-    auto O = [&](int i, double d = 0) { return i < no ? o[i] : d; };
+    std::function<double(int, double)> O = [=](int i, double d) { return i < no ? o[i] : d; };
     auto w = std::make_shared<WheeledModel<M>>();
     w->m = std::make_unique<M>(sys);
     M& m = *w->m;
-    m.SetContactMethod(dynamic_cast<ChSystemNSC*>(sys) ? ChContactMethod::NSC : ChContactMethod::SMC);
-    m.SetChassisFixed(O(6) > 0.5);
+    ConfigureWheeled(m, sys, O);
+    m.SetChassisFixed(O(6, 0) > 0.5);
     m.SetInitPosition(InitCsys(init));
     m.SetInitFwdVel(init[4]);
-    if constexpr (HasTire<M>::value)
-        m.SetTireType(pick(kTires, O(0)));
-    if constexpr (HasEngine<M>::value)
-        m.SetEngineType(pick(kEngines, O(1)));
-    if constexpr (HasTrans<M>::value)
-        m.SetTransmissionType(pick(kTrans, O(2)));
-    if constexpr (HasDrive<M>::value)
-        m.SetDriveType(pick(kDrives, O(3)));
-    else if constexpr (HasDriveline<M>::value)
-        m.SetDrivelineType(pick(kDrives, O(3)));
-    if constexpr (HasBrake<M>::value)
-        m.SetBrakeType(pick(kBrakes, O(4)));
-    if constexpr (HasSteering<M>::value)
-        m.SetSteeringType(pick(kSteer, O(5)));
+    if (init[4] != 0 && O(6, 0) <= 0.5) {
+        // wheels (and the driveline shafts) start rolling at v / R_eff
+        auto omega = ProbeWheelSpeeds<M>(sys, O, init[4]);
+        if (!omega.empty()) {
+            while (omega.size() < 4)
+                omega.push_back(omega.empty() ? 0.0 : omega.back());
+            m.SetInitWheelAngVel(omega);
+        }
+    }
     m.Initialize();
     m.SetChassisVisualizationType(VisualizationType::NONE);
     return w;
@@ -197,6 +311,10 @@ static std::shared_ptr<VehicleBase> MakeWheeled(ChSystem* sys, const double* o, 
 template <class M>
 static std::shared_ptr<VehicleBase> MakeTracked(ChSystem* sys, const double* o, int no, const double init[5]) {
     auto O = [&](int i, double d = 0) { return i < no ? o[i] : d; };
+    // Chrono::Vehicle gives the hull the initial velocity but not the track (shoes, road wheels, sprocket, idler), which
+    // would start at rest under a moving hull: a moving start of a tracked vehicle is not supported
+    if (init[4] != 0)
+        throw std::runtime_error("a tracked vehicle cannot start with an initial speed (the track would start at rest): set the initial speed to 0 and accelerate with the driver");
     auto w = std::make_shared<TrackedModel<M>>();
     w->m = std::make_unique<M>(sys);
     M& m = *w->m;
@@ -210,8 +328,12 @@ static std::shared_ptr<VehicleBase> MakeTracked(ChSystem* sys, const double* o, 
         m.SetEngineType(pick(kEngines, O(1)));
     if constexpr (HasTrans<M>::value)
         m.SetTransmissionType(pick(kTrans, O(2)));
-    if constexpr (HasDrivelineTV<M>::value)
-        m.SetDrivelineType(O(3) > 0.5 ? DrivelineTypeTV::SIMPLE : DrivelineTypeTV::BDS);
+    if constexpr (HasDrivelineTV<M>::value) {
+        // the Marder model has no braked-differential-steering driveline (Marder_Vehicle leaves it unimplemented:
+        // the vehicle would have no driveline), only the simple one
+        bool simple = O(3) > 0.5 || std::is_same<M, marder::Marder>::value;
+        m.SetDrivelineType(simple ? DrivelineTypeTV::SIMPLE : DrivelineTypeTV::BDS);
+    }
     if constexpr (HasBrake<M>::value)
         m.SetBrakeType(pick(kBrakes, O(4)));
     m.Initialize();
@@ -374,6 +496,70 @@ static VehicleBase& GetVeh(OmpSys* s, int v) {
     return *s->vehicles[v];
 }
 
+// Paths of the path-follower driver, in the heading frame of the vehicle at the start (x forward `fwd`, y to the
+// left `left`): OMP's own copies of Chrono's CirclePath and DoubleLaneChangePath (ChVehiclePath.cpp) that follow the
+// initial heading and are long enough for the run (`need` > 0: the path is at least that long).
+
+// Circle of the given radius after an initial straight run, `turns` times around, at least `need` long.
+static std::shared_ptr<ChBezierCurve> OmpCirclePath(const ChVector3d& start,
+                                                    const ChVector3d& fwd,
+                                                    const ChVector3d& left,
+                                                    double radius,
+                                                    double run,
+                                                    bool left_turn,
+                                                    double need) {
+    double lt = left_turn ? +1.0 : -1.0;
+    double factor = radius * (4.0 / 3.0) * std::tan(CH_PI / 8);
+    int turns = 2;
+    if (need > 0)
+        turns = std::max(turns, (int)std::ceil((need - run) / (CH_2PI * radius)));
+    auto at = [&](double x, double y) { return start + fwd * x + left * y; };
+    std::vector<ChVector3d> points, inCV, outCV;
+    auto add = [&](const ChVector3d& P, const ChVector3d& in, const ChVector3d& out) {
+        points.push_back(P);
+        inCV.push_back(in);
+        outCV.push_back(out);
+    };
+    ChVector3d P1 = at(run, 0), P2 = at(run + radius, lt * radius), P3 = at(run, 2 * lt * radius), P4 = at(run - radius, lt * radius);
+    add(at(0, 0), at(0, 0), at(factor, 0));
+    for (int i = 0; i < turns; i++) {
+        add(P1, at(run - factor, 0), at(run + factor, 0));
+        add(P2, at(run + radius, lt * (radius - factor)), at(run + radius, lt * (radius + factor)));
+        add(P3, at(run + factor, 2 * lt * radius), at(run - factor, 2 * lt * radius));
+        add(P4, at(run - radius, lt * (radius + factor)), at(run - radius, lt * (radius - factor)));
+    }
+    add(P1, at(run - factor, 0), at(run + factor, 0));
+    return chrono_types::make_shared<ChBezierCurve>(points, inCV, outCV);
+}
+
+// Double lane change: `run` straight, `ramp` to the lane at lateral offset `width` (signed, to the left), `length` in the
+// lane, `ramp` back, then a final straight run of `run` or longer so that the whole path is at least `need` long.
+static std::shared_ptr<ChBezierCurve> OmpDoubleLaneChangePath(const ChVector3d& start,
+                                                              const ChVector3d& fwd,
+                                                              const ChVector3d& left,
+                                                              double ramp,
+                                                              double width,
+                                                              double length,
+                                                              double run,
+                                                              double need) {
+    double run_out = std::max(run, need - (run + 2 * ramp + length));
+    ChVector3d offset = fwd * (length * CH_1_3);
+    std::vector<ChVector3d> points, inCV, outCV;
+    auto add = [&](double x, double y) {
+        ChVector3d P = start + fwd * x + left * y;
+        points.push_back(P);
+        inCV.push_back(P - offset);
+        outCV.push_back(P + offset);
+    };
+    add(0, 0);
+    add(run, 0);
+    add(run + ramp, width);
+    add(run + ramp + length, width);
+    add(run + 2 * ramp + length, 0);
+    add(run + 2 * ramp + length + run_out, 0);
+    return chrono_types::make_shared<ChBezierCurve>(points, inCV, outCV);
+}
+
 extern "C" {
 
 int omp_vehicle_add(OmpSys* s, int model, const char* json, const char* engine_json, const char* trans_json,
@@ -406,6 +592,25 @@ int omp_vehicle_add(OmpSys* s, int model, const char* json, const char* engine_j
             auto jv = std::make_shared<JsonVehicle>();
             jv->v = std::make_unique<WheeledVehicle>(sys, std::string(json ? json : ""));
             bool fixed = no > 6 && o[6] > 0.5;
+            // wheels rolling at v / R_eff: from a probe vehicle built from the same files, settled on flat ground
+            if (init[4] != 0 && !fixed && tire_json && *tire_json) {
+                auto tmp = MakeProbeSystem(sys);
+                std::vector<double> omega;
+                {
+                    WheeledVehicle probe(tmp.get(), std::string(json ? json : ""));
+                    probe.Initialize(ChCoordsys<>(ChVector3d(0, 0, 0.5), QUNIT), 0);
+                    for (auto& axle : probe.GetAxles())
+                        for (auto& wheel : axle->GetWheels())
+                            probe.InitializeTire(ReadTireJSON(tire_json), wheel, VisualizationType::NONE);
+                    auto radius = SettledTireRadii(
+                        *tmp, probe, [&](double t, const DriverInputs& in, const ChTerrain& terrain) { probe.Synchronize(t, in, terrain); },
+                        [&](double h) { probe.Advance(h); });
+                    for (double r : radius)
+                        omega.push_back(r > 0 ? init[4] / r : 0.0);
+                }
+                if (omega.size() == 2 * jv->v->GetAxles().size())
+                    jv->v->SetInitWheelAngVel(omega);
+            }
             jv->v->Initialize(InitCsys(init), init[4]);
             if (fixed)
                 jv->v->GetChassisBody()->SetFixed(true);
@@ -441,6 +646,9 @@ int omp_tracked_vehicle_add(OmpSys* s, int model, const double* o, int no, const
         v = MakeTracked<marder::Marder>(&s->sys, o, no, init);
     else
         v = MakeTracked<m113::M113>(&s->sys, o, no, init);
+    // iterative VI solvers (Barzilai-Borwein etc.): 150 iterations per step are enough for a tracked vehicle (Chrono's
+    // demo_VEH_M113 uses 100; the 600 of the default only cost time: same speed within 1 % in a comparison run)
+    s->vi_iteration_cap = 150;
     RegisterParts(s, *v);
     s->vehicles.push_back(v);
     return (int)s->vehicles.size() - 1;
@@ -498,21 +706,39 @@ int omp_driver_add(OmpSys* s, int vehicle, int type, int fn1, int fn2, int fn3, 
             start.z() = 0.5;
             double yaw = veh.GetRot().GetCardanAnglesZYX().z();
             ChVector3d fwd(std::cos(yaw), std::sin(yaw), 0);
+            ChVector3d left(-std::sin(yaw), std::cos(yaw), 0);
+            // length the run needs (appended parameter, 0 for models saved before: the path is as given)
+            double need = P(4, 0.0);
             std::shared_ptr<ChBezierCurve> path;
             int shape = (int)P(0);
             if (shape == 1)
-                path = CirclePath(start, P(2, 20), P(1, 20), P(3) >= 0, 2);
+                path = OmpCirclePath(start, fwd, left, P(2, 20), P(1, 20), P(3) >= 0, need);
             else if (shape == 2)
-                path = DoubleLaneChangePath(start, 13.5, P(3, 4.0), 11.0, P(1, 50), true);
+                path = OmpDoubleLaneChangePath(start, fwd, left, 13.5, P(3, 4.0), 11.0, P(1, 50), need);
             else
-                path = StraightLinePath(start, start + fwd * P(1, 200), 1);
+                path = StraightLinePath(start, start + fwd * std::max(P(1, 200), need), 1);
             double speed = s->Fn(fn1, 10.0)->GetVal(0);
             auto d = chrono_types::make_shared<ChPathFollowerDriver>(veh, path, "path", speed);
             d->GetSteeringController().SetLookAheadDistance(5);
             d->GetSteeringController().SetGains(0.8, 0, 0);
-            d->GetSpeedController().SetGains(0.4, 0, 0);
+            // P-only speed control holds a constant offset below the target (the throttle that balances drag and
+            // rolling resistance needs an error), so a PI controller is used. Loop: dv/dt = G·u − d with the throttle
+            // gain G = dF/du / m ≈ 6 m/s² for the sedan (measured from its recovery transient: time constant
+            // 1/(G·Kp) = 0.4 s with Kp = 0.4; 2–3 m/s² for the heavier models) and d ≈ 0.5–0.9 m/s² (drag at speed):
+            // s² + G·Kp·s + G·Ki = 0. Kp = 0.6, Ki = 0.5 gives wn = sqrt(G·Ki) = 1.7 rad/s, damping G·Kp/(2·wn) = 1.0
+            // (sedan; 0.6 for G = 2.5, stable up to G ≈ 15), and a peak speed error d / (e·wn) ≈ 0.12–0.2 m/s for the
+            // drag step. Anti-windup: the integral is cleared while the error exceeds 1 m/s (P term below 0.6, i.e.
+            // not saturated): no windup during an acceleration or a large target change.
+            d->GetSpeedController().SetGains(0.6, 0.5, 0);
             auto fs = s->Fn(fn1, 10.0);
-            s->prestep.push_back([d, fs](double t) { d->SetDesiredSpeed(fs->GetVal(t)); });
+            ChVehicle* vp = &veh;
+            s->prestep.push_back([d, fs, vp](double t) {
+                double target = fs->GetVal(t);
+                d->SetDesiredSpeed(target);
+                auto& sc = d->GetSpeedController();
+                if (std::abs(target - sc.GetCurrentSpeed()) > 1.0)
+                    sc.Reset(vp->GetRefFrame());
+            });
             d->Initialize();
             vb.driver = d;
             break;
@@ -534,6 +760,30 @@ int omp_vehicle_chassis(OmpSys* s, int vehicle) {
     if (vehicle < 0 || vehicle >= (int)s->vehicles.size())
         return -1;
     return s->vehicles[vehicle]->chassis;
+}
+
+int omp_vehicle_set_aero(OmpSys* s, int vehicle, double cd, double area, double rho) {
+    OMP_TRY
+    auto& vb = GetVeh(s, vehicle);
+    if (cd <= 0)
+        return 0;
+    vb.Veh().GetChassis()->SetAerodynamicDrag(cd, area, rho);
+    vb.aero_cd = cd;
+    vb.aero_area = area;
+    vb.aero_rho = rho;
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_vehicle_has_converter(OmpSys* s, int vehicle) {
+    if (vehicle < 0 || vehicle >= (int)s->vehicles.size())
+        return 0;
+    try {
+        auto at = std::dynamic_pointer_cast<ChAutomaticTransmission>(s->vehicles[vehicle]->Veh().GetTransmission());
+        return at && at->HasTorqueConverter() ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 int omp_vehicle_wheels(OmpSys* s, int vehicle) {
@@ -574,8 +824,42 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
                 }
             }
         }
+        // largest track shoe tension of each track (tracked vehicles)
+        double tension[2] = {0, 0};
+        if (auto tv = vb.Tracked()) {
+            for (int k = 0; k < 2; k++) {
+                auto ta = tv->GetTrackAssembly(k == 0 ? LEFT : RIGHT);
+                if (!ta)
+                    continue;
+                for (size_t i = 0; i < ta->GetNumTrackShoes(); i++)
+                    tension[k] = std::max(tension[k], ta->GetTrackShoeTension(i).Length());
+            }
+        }
+        // chassis aerodynamic drag, as applied by ChChassis::SetAerodynamicDrag (along the chassis x axis)
+        double drag = 0;
+        if (vb.aero_cd > 0) {
+            auto cb = veh.GetChassisBody();
+            double vx = cb->TransformDirectionParentToLocal(cb->GetPosDt()).x();
+            drag = 0.5 * vb.aero_cd * vb.aero_area * vb.aero_rho * vx * vx;
+        }
+        double roll_rate = 0, pitch_rate = 0;
+        if (auto ch = veh.GetChassis()) {
+            roll_rate = ch->GetRollRate();
+            pitch_rate = ch->GetPitchRate();
+        }
+        // torque converter of an automatic transmission
+        double tc[4] = {0, 0, 0, 0};
+        if (auto at = std::dynamic_pointer_cast<ChAutomaticTransmission>(veh.GetTransmission()))
+            if (at->HasTorqueConverter()) {
+                tc[0] = at->GetTorqueConverterSlippage();
+                tc[1] = at->GetTorqueConverterInputTorque();
+                tc[2] = at->GetTorqueConverterOutputTorque();
+                tc[3] = at->GetTorqueConverterOutputSpeed();
+            }
         v = {p.x(), p.y(), p.z(), vel.x(), vel.y(), vel.z(), veh.GetSpeed(), e.z(), e.x(), e.y(), es, et, gear,
-             vb.inputs.m_throttle, vb.inputs.m_steering, vb.inputs.m_braking, dt, tq, spr[0], spr[1], sprq[0], sprq[1]};
+             vb.inputs.m_throttle, vb.inputs.m_steering, vb.inputs.m_braking, dt, tq, spr[0], spr[1], sprq[0], sprq[1],
+             tension[0], tension[1], drag, roll_rate, pitch_rate, tc[0], tc[1], tc[2], tc[3]};
+        auto scm = std::dynamic_pointer_cast<SCMTerrain>(vb.terrain);
         if (auto wv = vb.Wheeled()) {
             const auto& ref = veh.GetChassisBody()->GetFrameRefToAbs();
             auto dl = wv->GetDriveline();
@@ -588,7 +872,7 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
                 VehicleSide side = wheel->GetSide();
                 auto spindle = wheel->GetSpindle();
                 double om = spindle->GetAngVelLocal().y();
-                double fx = 0, fy = 0, fz = 0, mx = 0, my = 0, mz = 0, sl = 0, sa = 0;
+                double fx = 0, fy = 0, fz = 0, mx = 0, my = 0, mz = 0, sl = 0, sa = 0, camber = 0, defl = 0;
                 if (auto t = wheel->GetTire()) {
                     // force in the tire frame at the contact patch (zero when not in contact);
                     // guarded in case a tire model cannot report it
@@ -605,6 +889,8 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
                     }
                     sl = t->GetLongitudinalSlip();
                     sa = t->GetSlipAngle();
+                    camber = t->GetCamberAngle();
+                    defl = t->GetDeflection();
                 }
                 // steer angle: heading of the spin axis (spindle Y) in the chassis frame
                 auto axis = ref.TransformDirectionParentToLocal(spindle->GetRotMat().GetAxisY());
@@ -621,7 +907,9 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
                     tb = br->GetBrakeTorque();
                 if (dl)
                     td = dl->GetSpindleTorque(a, side);
-                v.insert(v.end(), {om, fx, fy, fz, sl, sa, mx, my, mz, steer, travel, fs, fd, tb, td});
+                // SCM terrain: sinkage of the soil node under the spindle
+                double sink = scm ? scm->GetNodeInfo(spindle->GetPos()).sinkage : 0.0;
+                v.insert(v.end(), {om, fx, fy, fz, sl, sa, mx, my, mz, steer, travel, fs, fd, tb, td, camber, defl, sink});
             }
         }
     } catch (...) {

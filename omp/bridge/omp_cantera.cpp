@@ -289,7 +289,14 @@ int omp_ct_props(int h, double T, double p, const double* Y, double* out, char* 
     out[4] = th->entropy_mass();
     out[5] = th->meanMolecularWeight();
     out[6] = cp / cv;
-    out[7] = std::sqrt(cp / cv * th->pressure() / rho);
+    // speed of sound a² = γ·(∂p/∂ρ)_T = γ/(ρ·κ_T): real fluids (PureFluidPhase) too; ideal gases give γ·p/ρ
+    double a2 = cp / cv * th->pressure() / rho;
+    try {
+      double kt = th->isothermalCompressibility();
+      if (kt > 0.0 && std::isfinite(kt)) a2 = cp / cv / (rho * kt);
+    } catch (...) {
+    }
+    out[7] = std::sqrt(a2);
     return 0;
   });
 }
@@ -408,6 +415,52 @@ int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport
   });
 }
 
+// Pure fluid (Cantera PureFluidPhase, e.g. liquidvapor.yaml HFC-134a / carbon-dioxide / water / methane): sets the
+// state from a property pair and returns T, p, rho, h, s (per unit mass) and the vapor fraction in out[0..6].
+// mode: "TP", "HP", "SP" (a = T / h / s, b = p), "PX" (saturated at p = a with vapor fraction x = b),
+// "TX" (saturated at T = a, x = b), "TD" (T = a, density b).
+int omp_ct_pure_state(int h, const char* mode, double a, double b, double* out, char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    auto th = g->sol->thermo();
+    std::string m = mode ? mode : "";
+    if (m == "TP") th->setState_TP(a, b);
+    else if (m == "HP") th->setState_HP(a, b);
+    else if (m == "SP") th->setState_SP(a, b);
+    else if (m == "PX") th->setState_Psat(a, b);
+    else if (m == "TX") th->setState_Tsat(a, b);
+    else if (m == "TD") th->setState_TD(a, b);
+    else throw CanteraError("omp_ct_pure_state", "unknown property pair '{}'", m);
+    out[0] = th->temperature();
+    out[1] = th->pressure();
+    out[2] = th->density();
+    out[3] = th->enthalpy_mass();
+    out[4] = th->entropy_mass();
+    double x = 0.0;
+    try {
+      x = th->vaporFraction();
+    } catch (...) {
+      x = -1.0;
+    }
+    out[5] = x;
+    return 0;
+  });
+}
+
+// Critical point of a pure fluid: out = Tc, pc, rho_c.
+int omp_ct_pure_crit(int h, double* out, char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    auto th = g->sol->thermo();
+    out[0] = th->critTemperature();
+    out[1] = th->critPressure();
+    out[2] = th->critDensity();
+    return 0;
+  });
+}
+
 }  // extern "C"
 
 #else  // !OMP_HAVE_CANTERA
@@ -436,6 +489,8 @@ int omp_ct_ignition_delay_mode(int, int, double, double, const double*, double, 
 int omp_ct_props(int, double, double, const double*, double*, char* err, int errlen) { return nope(err, errlen); }
 int omp_ct_mix_diff(int, double, double, const double*, double*, char* err, int errlen) { return nope(err, errlen); }
 int omp_ct_reactor_run(int, int, double, double, const double*, int, const double*, double, double, double*, double*, double*, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_pure_state(int, const char*, double, double, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_pure_crit(int, double*, char* err, int errlen) { return nope(err, errlen); }
 }
 
 #endif

@@ -13,6 +13,7 @@ pub const FLOW: Icon = Icon("flow");
 /// Same drawing as `ui::PHYS_ELECTRIC`.
 pub const BOLT: Icon = super::ui::PHYS_ELECTRIC;
 pub const MOTOR: Icon = Icon("motor");
+pub const ENGINE: Icon = Icon("engine");
 /// Same drawing as `ui::PHYS_MECHANICS`.
 pub const MECHANICS: Icon = super::ui::PHYS_MECHANICS;
 /// Same drawing as `ui::PHYS_THERMAL`.
@@ -50,7 +51,7 @@ pub const WAVE: Icon = Icon("wave");
 
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
-    PLOT, ANIMATION, FLOW, MOTOR, MODES, SPECTRUM, CURVES, FIELD, TABLE, LOG, SKIP_START, SLICE_SQUARE, SLICE_CIRCLE, VECTOR, MOMENT, DOT_CROSS, TARGET, CONDUCTION, CONVECTION,
+    PLOT, ANIMATION, FLOW, MOTOR, ENGINE, MODES, SPECTRUM, CURVES, FIELD, TABLE, LOG, SKIP_START, SLICE_SQUARE, SLICE_CIRCLE, VECTOR, MOMENT, DOT_CROSS, TARGET, CONDUCTION, CONVECTION,
     RADIATION, HEAT_SOURCE, WAVE,
 ];
 
@@ -90,6 +91,13 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         "motor" => {
             p.circle([12.0, 12.0], 9.0);
             p.poly(&[[7.8, 15.5], [7.8, 8.8], [12.0, 13.5], [16.2, 8.8], [16.2, 15.5]]);
+        }
+        // combustion engine: cylinder with piston, connecting rod and crank
+        "engine" => {
+            p.poly(&[[6.5, 12.5], [6.5, 3.5], [17.5, 3.5], [17.5, 12.5]]);
+            p.rect(6.5, 7.0, 17.5, 10.0, 0.5);
+            p.line([12.0, 10.0], [12.0, 17.2]);
+            p.circle([12.0, 19.2], 2.3);
         }
         // mode shape: deformed beam over the undeformed one
         "modes" => {

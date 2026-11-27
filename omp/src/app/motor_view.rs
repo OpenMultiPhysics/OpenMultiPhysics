@@ -610,6 +610,13 @@ fn qtys(circ: &omp::circuit::viz::CircuitViz, mi: usize, m: &MotorGeo) -> Vec<Qt
     if m.n_legs > 0 {
         q.push(Qty::new("vdc", "DC link voltage", "V"));
     }
+    if ctrl {
+        q.push(Qty::new("m_idx", "modulation index", "-"));
+        q.push(Qty::new("v_ratio", "voltage demand / limit", "-"));
+        if m.ctrl != "V/Hz" {
+            q.push(Qty::new("i_lim", "current limited", "-"));
+        }
+    }
     q.push(Qty::new("p_el", "electrical power", "W"));
     q.push(Qty::new("p_mech", "mechanical power", "W"));
     q.push(Qty::new("p_cu", "copper loss", "W"));
@@ -648,6 +655,9 @@ fn mseries(circ: &omp::circuit::viz::CircuitViz, mi: usize, key: &str) -> Vec<[f
             "d1" => s.duty[1] as f64,
             "d2" => s.duty[2] as f64,
             "vdc" => s.vdc as f64,
+            "m_idx" => s.m_idx as f64,
+            "v_ratio" => s.v_ratio as f64,
+            "i_lim" => s.i_lim as f64,
             "p_el" => s.p_el as f64,
             "p_mech" => s.p_mech as f64,
             "p_cu" => s.p_cu as f64,

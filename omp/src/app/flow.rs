@@ -2,7 +2,10 @@
 //! geometry. Pipes are shaded tubes whose width follows their diameter / area profile, colored
 //! cell by cell (pressure, acoustic pressure, temperature, velocity, Mach number, density,
 //! species), with markers moving at the local gas velocity; volumes are vessels, annular ducts
-//! rings, engine cylinders a cutaway with piston, rod, crank and poppet valves; valves, orifices,
+//! rings, engine cylinders a cutaway with piston, rod, crank and poppet valves (sized by bore and stroke, piston
+//! and valve lifts from the crank angle, gas colored like the pipes, by default on a scale of their own because
+//! combustion pressures and temperatures would swamp the pipe range; click one to plot its pressure, temperature,
+//! volume, piston position, valve lifts, burned fraction and heat release rate); valves, orifices,
 //! nozzles (thrust plume), turbomachines (spinning rotor), injectors, sources and microphones
 //! have glyphs of their own. The tree lists the pipes, vessels and flow elements as collapsible nodes with
 //! their quantities (pressure, temperature, velocity, density, Mach number of a pipe at its ends and
@@ -75,6 +78,8 @@ struct Cache {
     /// fluid displacement ∫u dt per frame, pipe and cell [m] (moving markers)
     xi: Vec<Vec<Vec<f32>>>,
     ranges: std::collections::HashMap<FField, (f32, f32)>,
+    /// color ranges of the cylinder gas over the whole run
+    cyl_ranges: std::collections::HashMap<FField, (f32, f32)>,
     umax: f32,
     /// per flow element: largest |ṁ| and |aux|
     flow_max: Vec<(f32, f32)>,
@@ -102,6 +107,8 @@ pub struct FlowView {
     pub markers: bool,
     pub labels: bool,
     pub values: bool,
+    /// cylinder gas colored on its own range (combustion pressures swamp the pipe range)
+    pub cyl_own: bool,
     /// ECU control wires and sensor taps always on (otherwise only while hovering an ECU)
     pub wires: bool,
     /// pipe shown in the profile / x–t panel
@@ -118,7 +125,7 @@ pub struct FlowView {
 
 impl Default for FlowView {
     fn default() -> Self {
-        FlowView { qs: QSel::default(), fpanel: FPanel::Quantities, field: FField::Pressure, cmap: None, global_range: true, width: 1.0, markers: true, labels: true, values: true, wires: false, pipe: None, comp: None, panel: true, pan: Vec2::ZERO, zoom: 1.0, fitted: false, cache: None, xt: None }
+        FlowView { qs: QSel::default(), fpanel: FPanel::Quantities, field: FField::Pressure, cmap: None, global_range: true, width: 1.0, markers: true, labels: true, values: true, cyl_own: true, wires: false, pipe: None, comp: None, panel: true, pan: Vec2::ZERO, zoom: 1.0, fitted: false, cache: None, xt: None }
     }
 }
 
@@ -166,6 +173,26 @@ fn vol_val(f: FField, fr: &FlowFrame, vi: usize, mean: &[f32]) -> Option<f32> {
         FField::Species(k) => fr.vol_x.get(vi)?.get(k).copied()?,
         FField::Velocity | FField::Mach => return None,
     })
+}
+
+/// Color range from the extremes of a field: symmetric for signed fields, widened a little for a constant one.
+fn finish_range(lo: f32, hi: f32, signed: bool) -> (f32, f32) {
+    if !lo.is_finite() {
+        return (0.0, 1.0);
+    }
+    if signed {
+        let m = lo.abs().max(hi.abs()).max(1e-12);
+        return (-m, m);
+    }
+    if hi - lo < 1e-9 * hi.abs().max(1e-12) {
+        return (lo - 0.5 * lo.abs().max(1e-6) * 0.01, hi + 0.5 * hi.abs().max(1e-6) * 0.01);
+    }
+    (lo, hi)
+}
+
+/// Index of the cylinder whose gas volume is volume `vi`.
+fn cyl_of(l: &FlowLayout, vi: usize) -> Option<usize> {
+    l.cyls.iter().position(|c| c.vol == vi)
 }
 
 /// Arc length parametrization of a polyline.
@@ -272,7 +299,7 @@ impl FlowView {
                 .collect();
             xi.push(cur);
         }
-        self.cache = Some(Cache { key, mean_pipe, mean_vol, xi, ranges: Default::default(), umax, flow_max, cyl_q, vol_hrr, mic_max });
+        self.cache = Some(Cache { key, mean_pipe, mean_vol, xi, ranges: Default::default(), cyl_ranges: Default::default(), umax, flow_max, cyl_q, vol_hrr, mic_max });
         self.xt = None;
         if self.pipe.is_none_or(|p| p >= l.pipes.len()) {
             // the pipe with the most wave activity: frame-to-frame pressure changes at mid length
@@ -316,17 +343,7 @@ impl FlowView {
                         }
                 }
             }
-            if !lo.is_finite() {
-                return (0.0, 1.0);
-            }
-            if f.signed() {
-                let m = lo.abs().max(hi.abs()).max(1e-12);
-                return (-m, m);
-            }
-            if hi - lo < 1e-9 * hi.abs().max(1e-12) {
-                return (lo - 0.5 * lo.abs().max(1e-6) * 0.01, hi + 0.5 * hi.abs().max(1e-6) * 0.01);
-            }
-            (lo, hi)
+            finish_range(lo, hi, f.signed())
         };
         if self.global_range {
             if let Some(r) = c.ranges.get(&f) {
@@ -337,6 +354,38 @@ impl FlowView {
             r
         } else {
             calc(&frames[fr.min(frames.len() - 1)..=fr.min(frames.len() - 1)], c)
+        }
+    }
+
+    /// Color range of the cylinder gas for the field (None: no cylinders, or the field has no value in a cylinder).
+    fn cyl_range(&mut self, l: &FlowLayout, frames: &[FlowFrame], fr: usize) -> Option<(f32, f32)> {
+        if l.cyls.is_empty() {
+            return None;
+        }
+        let f = self.field;
+        let c = self.cache.as_mut().unwrap();
+        let calc = |frames: &[FlowFrame], c: &Cache| -> Option<(f32, f32)> {
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for x in frames {
+                for cy in &l.cyls {
+                    if let Some(v) = vol_val(f, x, cy.vol, &c.mean_vol).filter(|v| v.is_finite()) {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            lo.is_finite().then(|| finish_range(lo, hi, f.signed()))
+        };
+        if self.global_range {
+            if let Some(r) = c.cyl_ranges.get(&f) {
+                return Some(*r);
+            }
+            let r = calc(frames, c)?;
+            c.cyl_ranges.insert(f, r);
+            Some(r)
+        } else {
+            let k = fr.min(frames.len() - 1);
+            calc(&frames[k..=k], c)
         }
     }
 
@@ -375,6 +424,9 @@ impl FlowView {
             });
         });
         ui.checkbox(&mut self.global_range, "range over the whole run").on_hover_text("Stable colors over the animation; off: the range of the shown frame");
+        if !l.cyls.is_empty() {
+            ui.checkbox(&mut self.cyl_own, "cylinders on their own color range").on_hover_text("Cylinder gas is colored on its own scale (legend at the bottom right): combustion pressures and temperatures would otherwise saturate the pipe range; off: the same scale as the pipes");
+        }
         ui.add(egui::Slider::new(&mut self.width, 0.2..=5.0).logarithmic(true).text("tube width ×")).on_hover_text("Drawn diameter scale (diameters stay proportional to each other)");
         ui.checkbox(&mut self.markers, "flow markers").on_hover_text("Chevrons moving with the local gas velocity (direction and speed of the flow)");
         ui.checkbox(&mut self.labels, "labels");
@@ -403,6 +455,12 @@ impl FlowView {
                 self.pipe = None;
             }
         }
+        for cy in &l.cyls {
+            if self.qs.node(ui, np + cy.vol, &format!("{} (cylinder)", cy.comp), sel == Some(np + cy.vol), &|| qtys(l, np + cy.vol)) {
+                self.comp = Some((true, cy.vol));
+                self.pipe = None;
+            }
+        }
         for (i, f) in l.flows.iter().enumerate().filter(|(_, f)| f.show) {
             if self.qs.node(ui, np + nv + i, &format!("{} — {}", f.comp, f.kind.trim_start_matches("gas_")), sel == Some(np + nv + i), &|| qtys(l, np + nv + i)) {
                 self.comp = Some((false, i));
@@ -410,7 +468,7 @@ impl FlowView {
             }
         }
         ui.separator();
-        ui.label(RichText::new("Drag to pan, scroll / pinch to zoom, click a pipe, vessel or flow element (or open its node) and tick quantities to plot them; hover for values.").small().weak());
+        ui.label(RichText::new("Drag to pan, scroll / pinch to zoom, click a pipe, vessel, cylinder or flow element (or open its node) and tick quantities to plot them; hover for values.").small().weak());
     }
 
     /// The network at frame `k` of `r` (case `case`).
@@ -433,6 +491,13 @@ impl FlowView {
         let cmap = self.cmap();
         let cm = move |v: f32| -> Color32 {
             let t = ((v - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0);
+            let c = cmap.eval(t as f64);
+            Color32::from_rgb(c[0], c[1], c[2])
+        };
+        let cyl_rng = if self.cyl_own { self.cyl_range(l, &r.flow_frames, k) } else { None };
+        let (clo, chi) = cyl_rng.unwrap_or((lo, hi));
+        let cmc = move |v: f32| -> Color32 {
+            let t = ((v - clo) / (chi - clo).max(1e-30)).clamp(0.0, 1.0);
             let c = cmap.eval(t as f64);
             Color32::from_rgb(c[0], c[1], c[2])
         };
@@ -912,12 +977,14 @@ impl FlowView {
         }
 
         // ------------------------------------------------------------ cylinders
+        // one scale for all cylinders: the largest bore is 46 canvas units wide, stroke and the others follow
+        let bore_max = l.cyls.iter().map(|c| c.bore).fold(1e-6f64, f64::max) as f32;
         for (ci, cy) in l.cyls.iter().enumerate() {
             let st = fr.cyls.get(ci).copied().unwrap_or([0.0; 7]);
             let vs = fr.vols.get(cy.vol).copied().unwrap_or([0.0; 5]);
-            let fill = vol_val(self.field, fr, cy.vol, &cache.mean_vol).map(&cm).unwrap_or(Color32::from_gray(150));
-            let w = 46.0 * zoom;
-            let k_ = w / cy.bore.max(1e-6) as f32;
+            let fill = vol_val(self.field, fr, cy.vol, &cache.mean_vol).map(&cmc).unwrap_or(Color32::from_gray(150));
+            let k_ = 46.0 * zoom / bore_max;
+            let w = cy.bore as f32 * k_;
             let c = to(cy.pos);
             let y_h = c.y - 14.0 * zoom;
             let r_c = 0.5 * cy.stroke as f32 * k_;
@@ -981,20 +1048,29 @@ impl FlowView {
                 let vw = (cy.valve_d[vi] as f32 * k_).clamp(4.0, (0.44 * w).max(4.0));
                 let lift = st[2 + vi] * k_;
                 let col = if vi == 0 { Color32::from_rgb(90, 150, 240) } else { Color32::from_rgb(235, 110, 80) };
-                // port channel to the map port
+                // port channel to the map port, tinted by the valve opening
                 let pp = to(cy.ports[vi]);
                 let mouth = Pos2::new(vx, y_h - 6.0 * zoom);
-                painter.line_segment([pp, mouth], Stroke::new((0.6 * vw).max(2.0), Color32::from_gray(if dark { 60 } else { 210 })));
+                let open = (st[2 + vi] / (cy.valve_lift[vi] as f32).max(1e-9)).clamp(0.0, 1.0);
+                painter.line_segment([pp, mouth], Stroke::new((0.6 * vw).max(2.0), mix(Color32::from_gray(if dark { 60 } else { 210 }), col, 0.55 * open)));
                 painter.line_segment([pp, mouth], Stroke::new(1.0, wall.gamma_multiply(0.6)));
                 // stem and head
                 painter.line_segment([Pos2::new(vx, y_h - 14.0 * zoom + lift), Pos2::new(vx, y_h + lift)], Stroke::new(1.6, col));
                 painter.add(Shape::convex_polygon(vec![Pos2::new(vx - 0.5 * vw, y_h + lift + 1.5), Pos2::new(vx - 0.15 * vw, y_h + lift - 2.0), Pos2::new(vx + 0.15 * vw, y_h + lift - 2.0), Pos2::new(vx + 0.5 * vw, y_h + lift + 1.5)], col, Stroke::new(0.8, wall)));
             }
-            if pointer.is_some_and(|p| Rect::from_min_max(Pos2::new(xl, y_h - 10.0 * zoom), Pos2::new(xr, liner_bot)).contains(p)) {
-                tips.push((0.0, format!("{}\ncycle angle {}°\np = {} bar, T = {} K\nburned fraction {}\nheat release {} W\nvalve lift in / ex {} / {} mm", cy.comp, fmt_num((st[6] as f64).round()), fmt_num(vs[0] as f64 * 1e-5), fmt_num((vs[1] as f64).round()), fmt_num(st[4] as f64), fmt_num(st[5] as f64), fmt_num(st[2] as f64 * 1e3), fmt_num(st[3] as f64 * 1e3))));
+            let body = Rect::from_min_max(Pos2::new(xl, y_h - 10.0 * zoom), Pos2::new(xr, liner_bot));
+            if self.comp == Some((true, cy.vol)) {
+                painter.rect_stroke(body.expand(5.0 * zoom.sqrt()), CornerRadius::same(6), Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 210, 60, 200)), StrokeKind::Outside);
+            }
+            if pointer.is_some_and(|p| body.contains(p)) {
+                if resp.clicked() {
+                    clicked_comp = Some((true, cy.vol));
+                }
+                let vol = cy.bore * cy.bore * std::f64::consts::FRAC_PI_4 * (cy.clearance + st[1] as f64);
+                tips.push((0.0, format!("{}\n{} stroke, cycle angle {}°\np = {} bar, T = {} K, V = {} cm³\nburned fraction {}\nheat release {} W\nvalve lift in / ex {} / {} mm (max {} / {} mm)", cy.comp, stroke_name(st[6], cy.period), fmt_num((st[6] as f64).round()), fmt_num(vs[0] as f64 * 1e-5), fmt_num((vs[1] as f64).round()), fmt_num(vol * 1e6), fmt_num(st[4] as f64), fmt_num(st[5] as f64), fmt_num(st[2] as f64 * 1e3), fmt_num(st[3] as f64 * 1e3), fmt_num(cy.valve_lift[0] * 1e3), fmt_num(cy.valve_lift[1] * 1e3))));
             }
             if self.values {
-                painter.text(Pos2::new(xr + 6.0 * zoom, y_h + 4.0), Align2::LEFT_TOP, format!("{}°\n{} bar\n{} K", (st[6]).round(), fmt_num(((vs[0] as f64) * 1e-5 * 100.0).round() / 100.0), vs[1].round()), small.clone(), tc);
+                painter.text(Pos2::new(xr + 6.0 * zoom, y_h + 4.0), Align2::LEFT_TOP, format!("{}°\n{} bar\n{} K\n{}", (st[6]).round(), fmt_num(((vs[0] as f64) * 1e-5 * 100.0).round() / 100.0), vs[1].round(), stroke_name(st[6], cy.period)), small.clone(), tc);
             }
             if self.labels {
                 let up = if l.plugs.iter().any(|p| p.cyl == Some(ci)) { 36.0 } else { 18.0 };
@@ -1071,6 +1147,9 @@ impl FlowView {
         // overlay: time and legend
         painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, format!("{} · t = {} s", r.case_name, fmt_num(fr.t)), FontId::proportional(13.0), tc);
         legend(&painter, rect, &format!("{} [{}]", self.field.name(l), self.field.unit()), lo, hi, tc, &cm);
+        if cyl_rng.is_some() {
+            legend_h(&painter, rect, &format!("cylinders: {} [{}]", self.field.name(l), self.field.unit()), clo, chi, tc, &cmc);
+        }
         // tooltip of the nearest item
         if let (Some(p), Some((_, t))) = (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))) {
             let g = painter.layout_no_wrap(t.clone(), FontId::proportional(12.0), tc);
@@ -1115,6 +1194,8 @@ impl FlowView {
         let Some(l) = &r.flow else { return };
         if let Some(i) = l.vols.iter().position(|v| v.show && v.kind != "junction" && v.kind != "gas_ambient") {
             self.comp = Some((true, i));
+        } else if let Some(cy) = l.cyls.first() {
+            self.comp = Some((true, cy.vol));
         } else if !l.pipes.is_empty() {
             self.pipe = Some(0);
         } else {
@@ -1309,6 +1390,39 @@ fn flame(painter: &egui::Painter, base: Pos2, h: f32, a: f32) {
     }
 }
 
+/// Stroke of a cycle angle [deg] (0 = firing TDC): intake, compression, power and exhaust of a four-stroke
+/// cycle, compression and expansion of a two-stroke cycle.
+fn stroke_name(cyc: f32, period: f64) -> &'static str {
+    if period > 540.0 {
+        match cyc {
+            c if c < -180.0 => "intake",
+            c if c < 0.0 => "compression",
+            c if c < 180.0 => "power",
+            _ => "exhaust",
+        }
+    } else if cyc < 0.0 {
+        "compression"
+    } else {
+        "expansion"
+    }
+}
+
+/// Horizontal color bar in the bottom right corner (scale of the cylinder gas).
+fn legend_h(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
+    let w = 130.0_f32.min(rect.width() - 60.0).max(40.0);
+    let bar = Rect::from_min_size(Pos2::new(rect.right() - 14.0 - w, rect.bottom() - 30.0), Vec2::new(w, 10.0));
+    let n = 40;
+    for i in 0..n {
+        let (x0, x1) = (bar.left() + w * i as f32 / n as f32, bar.left() + w * (i + 1) as f32 / n as f32);
+        painter.rect_filled(Rect::from_min_max(Pos2::new(x0, bar.top()), Pos2::new(x1 + 0.5, bar.bottom())), 0.0, cm(lo + (i as f32 + 0.5) / n as f32 * (hi - lo)));
+    }
+    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
+    let f = |v: f32| fmt_num(v as f64);
+    painter.text(bar.left_bottom() + Vec2::new(0.0, 2.0), Align2::LEFT_TOP, f(lo), FontId::proportional(11.0), tc);
+    painter.text(bar.right_bottom() + Vec2::new(0.0, 2.0), Align2::RIGHT_TOP, f(hi), FontId::proportional(11.0), tc);
+    painter.text(bar.right_top() + Vec2::new(0.0, -3.0), Align2::RIGHT_BOTTOM, label, FontId::proportional(11.0), tc);
+}
+
 fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
     let h = 160.0_f32.min(rect.height() - 70.0).max(40.0);
     let bar = Rect::from_min_size(Pos2::new(rect.right() - 34.0, rect.top() + 34.0), Vec2::new(14.0, h));
@@ -1361,6 +1475,15 @@ fn qtys(l: &FlowLayout, ci: usize) -> Vec<Qty> {
         q.push(Qty::new("rho", "density", "kg/m³"));
         q.push(Qty::new("phi", "equivalence ratio φ", "-"));
         q.push(Qty::new("q", "heat release", "W"));
+        if cyl_of(l, ci - np).is_some() {
+            q.push(Qty::new("V", "volume", "m³"));
+            q.push(Qty::new("x", "piston position (from TDC)", "m"));
+            q.push(Qty::new("lift_in", "intake valve lift", "m"));
+            q.push(Qty::new("lift_ex", "exhaust valve lift", "m"));
+            q.push(Qty::new("xb", "burned fraction", "-"));
+            q.push(Qty::new("qc", "combustion heat release rate", "W"));
+            q.push(Qty::new("cyc", "crank angle (cycle)", "deg"));
+        }
     } else if let Some(f) = l.flows.get(ci - np - nv) {
         q.push(Qty::new("mdot", "mass flow", "kg/s").primary());
         match f.kind.as_str() {
@@ -1411,6 +1534,22 @@ fn series(l: &FlowLayout, frames: &[FlowFrame], ci: usize, key: &str) -> Vec<[f6
     }
     if ci < np + nv {
         let i = ci - np;
+        if let Some(k) = cyl_of(l, i).filter(|_| matches!(key, "V" | "x" | "lift_in" | "lift_ex" | "xb" | "qc" | "cyc")) {
+            let cy = &l.cyls[k];
+            let (area, clear) = (cy.bore * cy.bore * std::f64::consts::FRAC_PI_4, cy.clearance);
+            return pts(&|fr| {
+                let c = fr.cyls.get(k)?;
+                Some(match key {
+                    "V" => (area * (clear + c[1] as f64)) as f32,
+                    "x" => c[1],
+                    "lift_in" => c[2],
+                    "lift_ex" => c[3],
+                    "xb" => c[4],
+                    "qc" => c[5],
+                    _ => c[6],
+                })
+            });
+        }
         let j = match key {
             "p" => 0,
             "T" => 1,

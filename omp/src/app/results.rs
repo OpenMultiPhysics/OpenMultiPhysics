@@ -1,7 +1,8 @@
 //! Results view (post-processing): channel tree, overlaid plots per unit (time domain or
 //! FFT), 3D animation colored by displacement / stress / temperature / scalar field, mode
 //! table with mode-shape animation, frequency spectra of additional analyses (WBM), flow view
-//! of gas networks (tubes, vessels, cylinders on the model-map layout), audio clips of acoustic
+//! of gas networks (tubes, vessels, cylinders on the model-map layout), engine view of the cylinders
+//! (p–V diagram, indicators over the crank angle, table), audio clips of acoustic
 //! results, schematic views of circuits, machines, mechanics and heat networks with coolant
 //! loops, summary table and run log.
 //!
@@ -50,6 +51,8 @@ pub enum RTab {
     Curves,
     Fields,
     Flow,
+    Engine,
+    Cfd,
     Circuit,
     Motor,
     Mechanics,
@@ -85,6 +88,12 @@ pub struct ResultsView {
     pub harm: super::harmonic::HarmonicView,
     /// gas network flow view
     pub flow: super::flow::FlowView,
+    /// combustion engine cylinders: p–V diagram, indicators over the crank angle, table
+    pub engine: super::engine_view::EngineView,
+    /// flow fields of the CFD domains
+    pub cfd: super::cfd_view::CfdView,
+    /// CFD domains, their objects and flow planes in the Animation tab
+    pub cfd3: super::cfd3d::Cfd3d,
     /// electrical schematic, electric machines and mechanical power-flow views
     pub circuit: super::circuit_view::CircuitView,
     pub motor: super::motor_view::MotorView,
@@ -95,6 +104,12 @@ pub struct ResultsView {
     pub vehicle: super::vehicle_view::VehicleView,
     /// frame of the Animation tab with the deformable terrain accumulated up to it: ((case, frame, frames), snapshot)
     soil_snap: Option<((usize, usize, usize), Snapshot)>,
+    /// deformable terrain accumulated up to the frame shown last (stepped forward frame by frame)
+    soil_acc: omp::run::SoilAccum,
+    /// temperature range of the shown run: ((frames address, frame count), range)
+    t_range_cache: std::cell::Cell<Option<((usize, usize), (f32, f32))>>,
+    /// largest force / moment / contact vectors of the shown run: (key of run and settings, maxima)
+    arrow_max: std::cell::Cell<Option<(u64, (f64, f64, f64))>>,
     /// audio clips of acoustic results
     pub audio: super::audio::AudioView,
     /// spectra shown in the Spectra tab: (component, name)
@@ -112,6 +127,8 @@ pub struct ResultsView {
     pub live: Vec<(String, String)>,
     /// progress of the run in progress: (case name, fraction done)
     pub live_progress: Vec<(String, f32)>,
+    /// a run is in progress: the results shown are partial (previews of the running cases)
+    running: bool,
 }
 
 /// 2 = error, 1 = warning, 0 = plain, judged from a (time-stamped) log line.
@@ -179,12 +196,18 @@ impl Default for ResultsView {
             fields: Default::default(),
             harm: Default::default(),
             flow: Default::default(),
+            engine: Default::default(),
+            cfd: Default::default(),
+            cfd3: Default::default(),
             circuit: Default::default(),
             motor: Default::default(),
             mechanics: Default::default(),
             thermal: Default::default(),
             vehicle: Default::default(),
             soil_snap: None,
+            soil_acc: Default::default(),
+            t_range_cache: Default::default(),
+            arrow_max: Default::default(),
             audio: Default::default(),
             spec_sel: BTreeSet::new(),
             spec_mode: SpecMode::Amplitude,
@@ -194,6 +217,7 @@ impl Default for ResultsView {
             curves: Default::default(),
             live: vec![],
             live_progress: vec![],
+            running: false,
         }
     }
 }
@@ -213,45 +237,37 @@ const PAL: [Color32; 8] = [
     Color32::from_rgb(160, 160, 240),
 ];
 
-impl ResultsView {
-    /// Called when a new set of results arrives.
-    pub fn reset(&mut self, results: &[CaseResult]) {
-        self.case_on = vec![true; results.len()];
-        self.frame = results.first().filter(|r| r.kind == StudyKind::Static).map(|r| r.time.len().saturating_sub(1)).unwrap_or(0);
-        self.ee.clear();
-        self.spec_ref = None;
-        self.play_t = 0.0;
-        self.mode = 0;
-        self.anim_case = 0;
-        self.view.fitted = false;
-        self.flow.fitted = false;
-        let Some(r) = results.first() else { return };
-        self.flow.reset_sel(r);
-        self.selected.retain(|(c, n)| r.channels.iter().any(|ch| &ch.comp == c && &ch.name == n));
+/// Search match: every word of `filter` (case-insensitive) occurs in one of `parts`.
+fn matches_filter(filter: &str, parts: &[&str]) -> bool {
+    let f = filter.to_lowercase();
+    f.split_whitespace().all(|w| parts.iter().any(|p| p.to_lowercase().contains(w)))
+}
 
-        if self.selected.is_empty() {
-            // default selection: first "interesting" channel of the first two components
-            let mut comps: Vec<&str> = vec![];
-            for ch in &r.channels {
-                if !comps.contains(&ch.comp.as_str()) {
-                    comps.push(&ch.comp);
-                }
-            }
-            for c in comps.iter().take(3) {
-                let pick = r.channels.iter().filter(|ch| &ch.comp == c).find(|ch| {
-                    ["speed |v|", "speed (rpm)", "displacement z", "displacement |u|", "temperature max", "force", "torque", "length"].iter().any(|k| ch.name.contains(k))
-                });
-                if let Some(ch) = pick {
-                    self.selected.insert((ch.comp.clone(), ch.name.clone()));
-                }
-            }
-            if self.selected.is_empty()
-                && let Some(ch) = r.channels.first() {
-                    self.selected.insert((ch.comp.clone(), ch.name.clone()));
-                }
+impl ResultsView {
+    /// The first partial results of a run in progress arrived: choose what is shown.
+    pub fn live_begin(&mut self, results: &[CaseResult]) {
+        self.reset(results);
+        self.playing = false;
+    }
+
+    /// Partial results grew. The first spectra of a frequency response select themselves and open the
+    /// Spectra tab (they do not exist when the run starts).
+    pub fn live_update(&mut self, results: &[CaseResult]) {
+        if self.case_on.len() != results.len() {
+            self.case_on.resize(results.len(), true);
         }
-        // spectra: keep the ones still there, otherwise the spectra of the selected channels and
-        // the acoustic results
+        let Some(r) = results.first() else { return };
+        if r.kind == StudyKind::Frequency && self.spec_sel.is_empty() && results.iter().any(|r| !r.spectra.is_empty()) {
+            self.pick_spectra(results);
+            self.spec_mode = if !freq_groups(r).is_empty() { SpecMode::Bode } else { SpecMode::Amplitude };
+            self.tab = RTab::Spectra;
+        }
+        self.harm.freq = self.harm.freq.min(r.harmonics.len().saturating_sub(1));
+    }
+
+    /// Spectra shown in the Spectra tab: the ones still there, otherwise the spectra of the selected
+    /// channels and the acoustic results.
+    fn pick_spectra(&mut self, results: &[CaseResult]) {
         self.spec_sel.retain(|(c, n)| results.iter().any(|r| r.spectra.iter().any(|s| &s.comp == c && &s.name == n)));
         if self.spec_sel.is_empty() {
             let all: Vec<&omp::wbm_link::Spectrum> = results.iter().flat_map(|r| r.spectra.iter()).collect();
@@ -271,6 +287,64 @@ impl ResultsView {
             pick.truncate(8);
             self.spec_sel.extend(pick);
         }
+    }
+
+    /// Called when a new set of results arrives.
+    pub fn reset(&mut self, results: &[CaseResult]) {
+        self.case_on = vec![true; results.len()];
+        self.frame = results.first().filter(|r| r.kind == StudyKind::Static).map(|r| r.time.len().saturating_sub(1)).unwrap_or(0);
+        self.ee.clear();
+        self.spec_ref = None;
+        self.play_t = 0.0;
+        self.mode = 0;
+        self.anim_case = 0;
+        self.view.fitted = false;
+        self.flow.fitted = false;
+        let Some(r) = results.first() else { return };
+        self.flow.reset_sel(r);
+        self.engine.reset(r);
+        self.selected.retain(|(c, n)| r.channels.iter().any(|ch| &ch.comp == c && &ch.name == n));
+
+        if self.selected.is_empty() {
+            // default selection: the most telling channel of each of the first components that has one.
+            // Preference order of the channel names, over every physics of the library: motion, then
+            // temperature, electrical, fluid and thermodynamic quantities, then loads.
+            const PREFERRED: &[&str] = &[
+                "speed (rpm)", "speed |v|", "speed", "displacement z", "displacement |u|", "angle", "length", "position z",
+                "temperature max", "junction temperature", "winding temperature", "temperature", "voltage", "current",
+                "pressure", "mass flow", "heat flow", "COP", "thrust", "drag", "lift", "force", "torque",
+            ];
+            let mut comps: Vec<&str> = vec![];
+            for ch in &r.channels {
+                if !comps.contains(&ch.comp.as_str()) {
+                    comps.push(&ch.comp);
+                }
+            }
+            let mut picks = 0;
+            for c in comps.iter() {
+                if picks >= 4 {
+                    break;
+                }
+                // a channel that stays constant over the run (a fixed joint, a body at rest) tells nothing: the
+                // next preferred channel of the component is taken, and a component with only such channels is skipped
+                let moves = |ch: &omp::run::ChannelMeta| -> bool {
+                    let Some(k) = r.channels.iter().position(|x| x.comp == ch.comp && x.name == ch.name) else { return true };
+                    let d = &r.data[k];
+                    let (lo, hi) = d.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
+                    !(lo.is_finite() && hi - lo <= 1e-9 * (1.0 + lo.abs().max(hi.abs())))
+                };
+                let own: Vec<&omp::run::ChannelMeta> = r.channels.iter().filter(|ch| &ch.comp == c && !ch.name.starts_with("contact ")).collect();
+                if let Some(ch) = PREFERRED.iter().find_map(|k| own.iter().find(|ch| ch.name.contains(k) && moves(ch))) {
+                    self.selected.insert((ch.comp.clone(), ch.name.clone()));
+                    picks += 1;
+                }
+            }
+            if self.selected.is_empty()
+                && let Some(ch) = r.channels.first() {
+                    self.selected.insert((ch.comp.clone(), ch.name.clone()));
+                }
+        }
+        self.pick_spectra(results);
         self.harm.freq = self.harm.freq.min(r.harmonics.len().saturating_sub(1));
         let hf = super::harmonic::fields(r);
         if !hf.iter().any(|x| x.0 == self.harm.field) {
@@ -320,10 +394,14 @@ impl ResultsView {
                 if r.visuals.is_empty() { schematic(r).unwrap_or(RTab::Table) } else { RTab::Table }
             }
             StudyKind::Transient => {
-                if super::motor_view::has_data(r) {
+                if super::cfd_view::has_data(r) {
+                    RTab::Cfd
+                } else if super::motor_view::has_data(r) {
                     RTab::Motor
                 } else if r.visuals.is_empty() {
-                    if r.flow.is_some() && !r.flow_frames.is_empty() {
+                    if super::engine_view::has_data(r) {
+                        RTab::Engine
+                    } else if r.flow.is_some() && !r.flow_frames.is_empty() {
                         RTab::Flow
                     } else if super::thermal_view::has_loop(r) {
                         RTab::Thermal
@@ -353,6 +431,9 @@ impl ResultsView {
         self.thermal.refit();
         self.vehicle.refit();
         self.soil_snap = None;
+        self.soil_acc = Default::default();
+        self.t_range_cache.set(None);
+        self.arrow_max.set(None);
         if self.tab == RTab::Modes && r.kind != StudyKind::Modal {
             self.tab = RTab::Plots;
         }
@@ -372,7 +453,8 @@ impl ResultsView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], running: bool) {
-        if running {
+        self.running = running;
+        if running && results.is_empty() {
             self.live_view(ui);
             return;
         }
@@ -389,6 +471,18 @@ impl ResultsView {
         if !tab_available(self.tab, results) {
             self.tab = fallback_tab(results);
         }
+        if running {
+            egui::Panel::top("res_live").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Simulation running — showing the results computed so far").strong());
+                    for (name, f) in &self.live_progress {
+                        ui.label(RichText::new(name).weak());
+                        ui.add(egui::ProgressBar::new(*f).desired_width(140.0).show_percentage());
+                    }
+                });
+            });
+        }
         egui::Panel::left("res_tree").default_size(290.0).resizable(true).show(ui, |ui| self.tree(ui, results));
         ui.horizontal(|ui| {
             for (t, icon, name) in [
@@ -396,6 +490,8 @@ impl ResultsView {
                 (RTab::Animation, views::ANIMATION, "Animation"),
                 (RTab::Vehicle, views::VEHICLE, "Vehicle"),
                 (RTab::Flow, views::FLOW, "Flow"),
+                (RTab::Engine, views::ENGINE, "Engine"),
+                (RTab::Cfd, views::FIELD, "CFD"),
                 (RTab::Circuit, views::BOLT, "Circuit"),
                 (RTab::Motor, views::MOTOR, "Motor"),
                 (RTab::Mechanics, views::MECHANICS, "Mechanics"),
@@ -423,7 +519,7 @@ impl ResultsView {
                 ui.checkbox(&mut self.fft, "FFT").on_hover_text("Single-sided amplitude spectrum of the selected channels");
                 ui.checkbox(&mut self.ee_on, "RMS / THD").on_hover_text("Mean, RMS, peak-to-peak, ripple, fundamental frequency and THD of the selected channels over the last full periods of their dominant frequency");
             }
-            if matches!(self.tab, RTab::Plots | RTab::Spectra | RTab::Curves | RTab::Flow | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle) {
+            if matches!(self.tab, RTab::Plots | RTab::Spectra | RTab::Curves | RTab::Flow | RTab::Engine | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle) {
                 viewkit::legend_checkbox(ui);
             }
             if ui.button("Export CSV…").on_hover_text("Selected channels of every case, in the units shown in the plots").clicked() {
@@ -454,6 +550,8 @@ impl ResultsView {
                 self.fields.show(ui, results, c);
             }
             RTab::Flow => self.flow_tab(ui, results),
+            RTab::Engine => self.engine_tab(ui, results),
+            RTab::Cfd => self.cfd_tab(ui, results),
             RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal => self.schematic_tab(ui, results),
             RTab::Vehicle => self.vehicle_tab(ui, results),
             RTab::Audio => {
@@ -467,7 +565,7 @@ impl ResultsView {
 
     fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.label(RichText::new("Cases").strong());
-        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle | RTab::Audio);
+        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Engine | RTab::Cfd | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle | RTab::Audio);
         for (i, r) in results.iter().enumerate() {
             ui.horizontal(|ui| {
                 if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("Case shown in the 3D view").clicked() {
@@ -476,6 +574,7 @@ impl ResultsView {
                     self.fields.view.fitted = false;
                     self.flow.fitted = false;
                     self.flow.reset_sel(r);
+                    self.engine.reset(r);
                     self.circuit.refit();
                     self.motor.refit();
                     self.mechanics.refit();
@@ -504,6 +603,14 @@ impl ResultsView {
             RTab::Flow => {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("flow_tree").show(ui, |ui| self.flow.tree(ui, &results[c]));
+            }
+            RTab::Engine => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("engine_tree").show(ui, |ui| self.engine.tree(ui, &results[c]));
+            }
+            RTab::Cfd => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("cfd_tree").show(ui, |ui| self.cfd.tree(ui, &results[c]));
             }
             RTab::Circuit => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -555,10 +662,10 @@ impl ResultsView {
                 comps.push(&ch.comp);
             }
         }
-        let f = self.filter.to_lowercase();
+        let f = self.filter.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
             for c in comps {
-                let chans: Vec<_> = r.channels.iter().filter(|ch| ch.comp == c && (f.is_empty() || ch.name.to_lowercase().contains(&f) || c.to_lowercase().contains(&f))).collect();
+                let chans: Vec<_> = r.channels.iter().filter(|ch| ch.comp == c && matches_filter(&f, &[&ch.comp, &ch.name, &ch.unit])).collect();
                 if chans.is_empty() {
                     continue;
                 }
@@ -726,6 +833,9 @@ impl ResultsView {
         ui.checkbox(&mut self.view.show_names, "labels");
         ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("Show floors and vehicle terrains (deformable soil included)");
         ui.checkbox(&mut self.view.show_axes, "joint axes").on_hover_text("Show each joint's axis direction");
+        if !self.harmonic_mode(r) {
+            self.cfd3.tree(ui, r);
+        }
         if !r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty()) {
             ui.separator();
             let f = &mut self.forces;
@@ -896,9 +1006,17 @@ impl ResultsView {
         let shown = |a: &omp::assemble::ArrowMeta| !f.hidden.contains(&a.name) && if is_contact(a) { f.contacts } else { f.forces || f.moments };
         let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         // automatic scales from the largest vectors of the whole run: reaction forces, reaction
-        // moments and contact forces separately (their magnitudes differ by orders of magnitude)
-        let (mut fmax, mut mmax, mut cmax) = (0.0f64, 0.0f64, 0.0f64);
-        for fr in frames {
+        // moments and contact forces separately (their magnitudes differ by orders of magnitude);
+        // kept while the run and the vector settings stay the same
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (frames.as_ptr() as usize, frames.len(), r.arrows.len(), f.component, f.forces, f.moments, f.contacts, &f.hidden).hash(&mut h);
+            h.finish()
+        };
+        let cached = self.arrow_max.get().filter(|(k, _)| *k == key && frames.len() > 1).map(|x| x.1);
+        let (mut fmax, mut mmax, mut cmax) = cached.unwrap_or((0.0f64, 0.0f64, 0.0f64));
+        for fr in if cached.is_some() { &[][..] } else { frames } {
             for (a, v) in r.arrows.iter().zip(&fr.arrows) {
                 if !shown(a) {
                     continue;
@@ -917,6 +1035,9 @@ impl ResultsView {
                     cmax = cmax.max(norm(pick([c[3], c[4], c[5]])));
                 }
             }
+        }
+        if cached.is_none() && frames.len() > 1 {
+            self.arrow_max.set(Some((key, (fmax, mmax, cmax))));
         }
         let len = 0.25 * r.size.max(1e-3) * f.factor as f64;
         let auto = |m: f64| if m > 0.0 { len / m } else { 0.0 };
@@ -965,7 +1086,19 @@ impl ResultsView {
         (out, legend)
     }
 
-    fn t_range(r: &CaseResult) -> (f32, f32) {
+    /// Temperature range of the multiphysics nodes over the whole run (computed once per run).
+    fn t_range(&self, r: &CaseResult) -> (f32, f32) {
+        let key = (r.frames.as_ptr() as usize, r.frames.len());
+        if let Some((k, v)) = self.t_range_cache.get()
+            && k == key {
+                return v;
+            }
+        let v = Self::t_range_of(r);
+        self.t_range_cache.set(Some((key, v)));
+        v
+    }
+
+    fn t_range_of(r: &CaseResult) -> (f32, f32) {
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
         for f in &r.frames {
@@ -982,7 +1115,7 @@ impl ResultsView {
     fn animation(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
-        if r.frames.is_empty() || r.visuals.is_empty() {
+        if r.frames.is_empty() || (r.visuals.is_empty() && !super::cfd3d::has_data(r)) {
             ui.label(RichText::new("This model has no 3D geometry (0D power-train models are shown as plots).").weak());
             return;
         }
@@ -998,15 +1131,61 @@ impl ResultsView {
         let mut soil = self.soil_snap.take().filter(|(k, _)| *k == key);
         if soil.is_none() && r.frames[0].soil.iter().any(|t| !t.is_empty()) {
             let mut s = r.frames[self.frame].clone();
-            s.soil = omp::run::soil_at(&r.frames, self.frame);
+            s.soil = self.soil_acc.at(&r.frames, self.frame);
             soil = Some((key, s));
         }
         let snap = soil.as_ref().map(|(_, s)| s).unwrap_or(&r.frames[self.frame]);
         let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
         let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
-        let o = DrawOpts { reference: Some(&r.frames[0]), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), ..Default::default() };
-        self.view.show(ui, &r.visuals, snap, &o);
+        // CFD domains: objects and probes at their poses, box outlines, the flow quantity on the output planes
+        self.cfd3.prepare(self.anim_case, r);
+        let cmap = self.view.cmap;
+        let cm = move |t: f32| -> Color32 {
+            match cmap {
+                Some(c) => {
+                    let x = c.eval(t as f64);
+                    Color32::from_rgb(x[0], x[1], x[2])
+                }
+                None => super::view3d::colormap(t),
+            }
+        };
+        let dark = ui.visuals().dark_mode;
+        let mut cfd = self.cfd3.frame(r, snap, &cm, dark);
+        let snap = cfd.snap.as_ref().unwrap_or(snap);
+        // tracer particles are traced a little every frame until done
+        let overlay = match cfd.tracing {
+            Some((k, n)) => {
+                ui.ctx().request_repaint();
+                format!("{overlay}\ntracing particles … {k} / {n} frames")
+            }
+            None => overlay,
+        };
+        let o = DrawOpts {
+            reference: Some(&r.frames[0]),
+            t_range: self.t_range(r),
+            animating: self.playing,
+            overlay,
+            arrows,
+            field_label: r.field_name.clone(),
+            surfaces: std::mem::take(&mut cfd.surfaces),
+            lines3d: std::mem::take(&mut cfd.lines),
+            legend: cfd.legend.take(),
+            legends: std::mem::take(&mut cfd.legends),
+            meshes: std::mem::take(&mut cfd.meshes),
+            dots: std::mem::take(&mut cfd.dots),
+            values: cfd.values.as_ref(),
+            bounds: cfd.bounds,
+            ..Default::default()
+        };
+        let view_rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
+        let ev = self.view.show(ui, self.cfd3.visuals(r), snap, &o);
+        // read-out of the flow quantity under the pointer
+        if let (Some(p), Some(pos)) = (ev.hover_point, ui.input(|i| i.pointer.hover_pos()))
+            && view_rect.contains(pos)
+            && let Some(text) = self.cfd3.readout(r, &cfd, p) {
+                super::viewkit::tip(&ui.painter().with_clip_rect(view_rect), view_rect, pos, &text, dark);
+            }
         self.soil_snap = soil;
     }
 
@@ -1090,6 +1269,36 @@ impl ResultsView {
         self.flow.show(ui, self.anim_case, r, k);
     }
 
+    /// Engine view (cylinder indicators of the gas network) with playback.
+    fn engine_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        if !super::engine_view::has_data(r) {
+            ui.label(RichText::new("This case has no engine cylinders with stored states (a transient run with Engine Cylinder components).").weak());
+            return;
+        }
+        let times = super::engine_view::times(r);
+        self.playback(ui, &times, true);
+        let k = self.frame.min(times.len() - 1);
+        self.engine.show(ui, self.anim_case, r, k);
+    }
+
+    /// CFD view (flow field of a CFD domain) with playback.
+    fn cfd_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        if !super::cfd_view::has_data(r) {
+            ui.label(RichText::new("This case has no CFD flow-field frames to show.").weak());
+            return;
+        }
+        let times = super::cfd_view::times(r);
+        if times.len() > 1 {
+            self.playback(ui, &times, true);
+        }
+        let k = self.frame.min(times.len().saturating_sub(1));
+        self.cfd.show(ui, self.anim_case, r, k);
+    }
+
     /// Circuit, Motor, Mechanics and Thermal views (schematics on the model-map layout) with playback.
     fn schematic_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
@@ -1159,6 +1368,7 @@ impl ResultsView {
             "curves" => RTab::Curves,
             "fields" => RTab::Fields,
             "flow" => RTab::Flow,
+            "engine" | "cylinders" => RTab::Engine,
             "circuit" => RTab::Circuit,
             "motor" => RTab::Motor,
             "mechanics" | "mech" => RTab::Mechanics,
@@ -1249,7 +1459,7 @@ impl ResultsView {
         }
         let colored = h.field != HField::None;
         let legend = colored.then(|| (h.quantity.label(&harmonic::unit(h.field, r), h.animate), lo as f32, hi as f32));
-        let o = DrawOpts { reference: r.frames.first(), t_range: Self::t_range(r), overlay, arrows, field_label: r.field_name.clone(), legend, comp_colors, values: Some(&nv), ..Default::default() };
+        let o = DrawOpts { reference: r.frames.first(), t_range: self.t_range(r), overlay, arrows, field_label: r.field_name.clone(), legend, comp_colors, values: Some(&nv), animating: self.harm.animate, ..Default::default() };
         // meshes are colored by the harmonic values only (no coloring of their own)
         let own = self.view.field;
         self.view.field = Field::None;
@@ -1312,7 +1522,7 @@ impl ResultsView {
         let snap: &Snapshot = &m.frames[k];
         let reference = r.frames.first().unwrap_or(snap);
         let overlay = format!("{} · mode {} · {:.4} Hz · ζ = {:.4}", r.case_name, self.mode + 1, m.freq, m.damping);
-        let o = DrawOpts { reference: Some(reference), t_range: Self::t_range(r), overlay, field_label: r.field_name.clone(), ..Default::default() };
+        let o = DrawOpts { reference: Some(reference), t_range: self.t_range(r), overlay, field_label: r.field_name.clone(), animating: self.playing, ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
     }
 
@@ -1439,8 +1649,26 @@ impl ResultsView {
     fn table(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         let r0 = &results[0];
         let static_mode = r0.kind == StudyKind::Static;
+        let f = self.filter.clone();
+        let n_all = r0.channels.len() + r0.metrics.len();
+        let n_hit = r0.channels.iter().filter(|ch| matches_filter(&f, &[&ch.comp, &ch.name, &ch.unit])).count() + r0.metrics.iter().filter(|m| matches_filter(&f, &[&m.0, &m.1, &m.3])).count();
+        ui.horizontal(|ui| {
+            ui.label("Search");
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("quantity, component or unit (several words narrow the search)…").desired_width(340.0));
+            if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+                resp.request_focus();
+            }
+            if !self.filter.is_empty() && ui.small_button("clear").clicked() {
+                self.filter.clear();
+            }
+            ui.label(RichText::new(if f.trim().is_empty() { format!("{n_all} quantities") } else { format!("{n_hit} of {n_all} quantities") }).weak());
+        });
+        ui.separator();
         egui::ScrollArea::both().show(ui, |ui| {
-            if results.iter().any(|r| !r.metrics.is_empty()) {
+            if n_hit == 0 && !f.trim().is_empty() {
+                ui.label(RichText::new("Nothing matches the search.").weak());
+            }
+            if results.iter().any(|r| r.metrics.iter().any(|m| matches_filter(&f, &[&m.0, &m.1, &m.3]))) {
                 ui.label(RichText::new("Metrics").strong());
                 egui::Grid::new("metrics").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                     ui.label(RichText::new("Component").strong());
@@ -1452,7 +1680,7 @@ impl ResultsView {
                         }
                     }
                     ui.end_row();
-                    for (c, n, _, u) in &r0.metrics {
+                    for (c, n, _, u) in r0.metrics.iter().filter(|m| matches_filter(&f, &[&m.0, &m.1, &m.3])) {
                         ui.label(c);
                         ui.label(n);
                         ui.label(RichText::new(u).weak());
@@ -1485,9 +1713,8 @@ impl ResultsView {
                     }
                 }
                 ui.end_row();
-                let f = self.filter.to_lowercase();
                 for (k, ch) in r0.channels.iter().enumerate() {
-                    if !f.is_empty() && !ch.name.to_lowercase().contains(&f) && !ch.comp.to_lowercase().contains(&f) {
+                    if !matches_filter(&f, &[&ch.comp, &ch.name, &ch.unit]) {
                         continue;
                     }
                     ui.label(&ch.comp);
@@ -1548,6 +1775,19 @@ impl ResultsView {
     }
 
     fn log(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        if self.running {
+            let multi = self.live_progress.len() > 1;
+            egui::ScrollArea::vertical().id_salt("live_log").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                for (case, l) in &self.live {
+                    if multi {
+                        log_label(ui, &format!("{case}: {l}"));
+                    } else {
+                        log_label(ui, l);
+                    }
+                }
+            });
+            return;
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for r in results {
                 ui.label(RichText::new(format!("{} — {:?}, {:.3} s wall time", r.case_name, r.kind, r.wall_time)).strong());
@@ -1631,6 +1871,8 @@ pub fn tab_available(t: RTab, results: &[CaseResult]) -> bool {
         RTab::Curves => super::curves::has_curves(results),
         RTab::Fields => any(&|r| !r.fields.is_empty()),
         RTab::Flow => any(&|r| r.flow.is_some() && !r.flow_frames.is_empty()),
+        RTab::Engine => any(&super::engine_view::has_data),
+        RTab::Cfd => any(&super::cfd_view::has_data),
         RTab::Circuit => any(&super::circuit_view::has_data),
         RTab::Motor => any(&super::motor_view::has_data),
         RTab::Mechanics => any(&super::mech_view::has_data),

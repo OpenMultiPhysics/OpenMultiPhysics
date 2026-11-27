@@ -1,0 +1,404 @@
+//! Geometry of CFD objects: closed triangle meshes (3D) and polygons (2D) in object-local
+//! coordinates [m], from primitives, NACA airfoils, a parametric propeller or STL files.
+
+use std::f64::consts::PI;
+
+pub type V3 = [f64; 3];
+pub type Tri = [V3; 3];
+
+pub fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+pub fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub fn scale(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+pub fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+pub fn norm(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+pub fn unit(a: V3) -> V3 {
+    let l = norm(a);
+    if l > 1e-300 { scale(a, 1.0 / l) } else { [0.0, 0.0, 1.0] }
+}
+
+/// Quaternion (w, x, y, z) product a·b.
+pub fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+/// Rotates `v` by the unit quaternion `q`.
+pub fn qrot(q: [f64; 4], v: V3) -> V3 {
+    let u = [q[1], q[2], q[3]];
+    let t = scale(cross(u, v), 2.0);
+    add(add(v, scale(t, q[0])), cross(u, t))
+}
+pub fn qconj(q: [f64; 4]) -> [f64; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+/// Rotation by `angle` about the unit axis `a`.
+pub fn qaxis(a: V3, angle: f64) -> [f64; 4] {
+    let (s, c) = (0.5 * angle).sin_cos();
+    let a = unit(a);
+    [c, a[0] * s, a[1] * s, a[2] * s]
+}
+/// Shortest rotation taking +z to the unit vector `d`.
+pub fn q_from_z(d: V3) -> [f64; 4] {
+    let d = unit(d);
+    let c = d[2];
+    if c > 1.0 - 1e-12 {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    if c < -1.0 + 1e-12 {
+        return [0.0, 1.0, 0.0, 0.0];
+    }
+    let ax = cross([0.0, 0.0, 1.0], d);
+    qaxis(ax, c.clamp(-1.0, 1.0).acos())
+}
+
+/// Axis-aligned bounds of a mesh.
+pub fn bounds(m: &[Tri]) -> (V3, V3) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for t in m {
+        for p in t {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// Surface area of a mesh.
+pub fn area(m: &[Tri]) -> f64 {
+    m.iter().map(|t| 0.5 * norm(cross(sub(t[1], t[0]), sub(t[2], t[0])))).sum()
+}
+
+/// Projected (frontal) area of a mesh seen along the unit direction `d`: half the sum of the
+/// projected triangle areas (a closed surface covers its silhouette twice).
+pub fn frontal_area(m: &[Tri], d: V3) -> f64 {
+    0.5 * m.iter().map(|t| (0.5 * dot(cross(sub(t[1], t[0]), sub(t[2], t[0])), d)).abs()).sum::<f64>()
+}
+
+fn quad(m: &mut Vec<Tri>, a: V3, b: V3, c: V3, d: V3) {
+    m.push([a, b, c]);
+    m.push([a, c, d]);
+}
+
+pub fn box_mesh(s: V3) -> Vec<Tri> {
+    let h = scale(s, 0.5);
+    let p = |i: usize| [if i & 1 != 0 { h[0] } else { -h[0] }, if i & 2 != 0 { h[1] } else { -h[1] }, if i & 4 != 0 { h[2] } else { -h[2] }];
+    let mut m = vec![];
+    for f in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+        quad(&mut m, p(f[0]), p(f[1]), p(f[2]), p(f[3]));
+    }
+    m
+}
+
+pub fn sphere_mesh(r: f64, n: usize) -> Vec<Tri> {
+    let (nt, np) = (n.max(6), 2 * n.max(6));
+    let pt = |i: usize, j: usize| {
+        let th = PI * i as f64 / nt as f64;
+        let ph = 2.0 * PI * j as f64 / np as f64;
+        [r * th.sin() * ph.cos(), r * th.sin() * ph.sin(), r * th.cos()]
+    };
+    let mut m = vec![];
+    for i in 0..nt {
+        for j in 0..np {
+            let (a, b, c, d) = (pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1));
+            if i > 0 {
+                m.push([a, b, d]);
+            }
+            if i + 1 < nt {
+                m.push([b, c, d]);
+            }
+        }
+    }
+    m
+}
+
+/// Closed prism of a polygon (x, y) extruded over z ∈ [−l/2, l/2].
+pub fn extrude(poly: &[[f64; 2]], l: f64) -> Vec<Tri> {
+    let n = poly.len();
+    let (z0, z1) = (-0.5 * l, 0.5 * l);
+    let c = poly.iter().fold([0.0, 0.0], |a, p| [a[0] + p[0] / n as f64, a[1] + p[1] / n as f64]);
+    let mut m = vec![];
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        quad(&mut m, [a[0], a[1], z0], [b[0], b[1], z0], [b[0], b[1], z1], [a[0], a[1], z1]);
+        // caps as fans from the centroid (star-shaped outlines: circles, airfoils, convex polygons)
+        m.push([[c[0], c[1], z0], [b[0], b[1], z0], [a[0], a[1], z0]]);
+        m.push([[c[0], c[1], z1], [a[0], a[1], z1], [b[0], b[1], z1]]);
+    }
+    m
+}
+
+pub fn circle(r: f64, n: usize) -> Vec<[f64; 2]> {
+    (0..n.max(8)).map(|i| {
+        let a = 2.0 * PI * i as f64 / n.max(8) as f64;
+        [r * a.cos(), r * a.sin()]
+    })
+    .collect()
+}
+
+pub fn rect(w: f64, h: f64) -> Vec<[f64; 2]> {
+    vec![[-0.5 * w, -0.5 * h], [0.5 * w, -0.5 * h], [0.5 * w, 0.5 * h], [-0.5 * w, 0.5 * h]]
+}
+
+pub fn cylinder_mesh(r: f64, l: f64, n: usize) -> Vec<Tri> {
+    extrude(&circle(r, n), l)
+}
+
+/// NACA 4-digit airfoil of chord `c`: closed outline (x along the chord from the leading edge
+/// at −c/4, y thickness), `n` points per side, cosine spacing.
+pub fn naca4(code: &str, c: f64, n: usize) -> Result<Vec<[f64; 2]>, String> {
+    let d: Vec<u32> = code.trim().chars().filter_map(|ch| ch.to_digit(10)).collect();
+    if d.len() != 4 {
+        return Err(format!("'{code}' is not a NACA 4-digit code"));
+    }
+    let (mc, pc, t) = (d[0] as f64 / 100.0, d[1] as f64 / 10.0, (d[2] * 10 + d[3]) as f64 / 100.0);
+    if t <= 0.0 {
+        return Err("the NACA thickness must be positive".into());
+    }
+    let n = n.max(8);
+    let pt = |x: f64, upper: bool| -> [f64; 2] {
+        // closed trailing edge
+        let yt = 5.0 * t * (0.2969 * x.sqrt() - 0.1260 * x - 0.3516 * x * x + 0.2843 * x.powi(3) - 0.1036 * x.powi(4));
+        let (yc, dy) = if mc == 0.0 || pc == 0.0 {
+            (0.0, 0.0)
+        } else if x < pc {
+            (mc / (pc * pc) * (2.0 * pc * x - x * x), 2.0 * mc / (pc * pc) * (pc - x))
+        } else {
+            (mc / ((1.0 - pc) * (1.0 - pc)) * (1.0 - 2.0 * pc + 2.0 * pc * x - x * x), 2.0 * mc / ((1.0 - pc) * (1.0 - pc)) * (pc - x))
+        };
+        let th = dy.atan();
+        let s = if upper { 1.0 } else { -1.0 };
+        [c * (x - s * yt * th.sin() - 0.25), c * (yc + s * yt * th.cos())]
+    };
+    let xs: Vec<f64> = (0..=n).map(|i| 0.5 * (1.0 - (PI * i as f64 / n as f64).cos())).collect();
+    let mut v: Vec<[f64; 2]> = xs.iter().rev().map(|x| pt(*x, true)).collect();
+    v.extend(xs.iter().skip(1).take(n - 1).map(|x| pt(*x, false)));
+    Ok(v)
+}
+
+/// Propeller of `blades` blades about +z, thrusting +z when it turns about +z (`ccw`; else the
+/// mirror image, thrusting +z when turning about −z). Blades start at the hub radius.
+#[allow(clippy::too_many_arguments)]
+/// `t_min`: smallest section thickness [m]: a lattice only resolves solids of at least a cell or two, so thinner
+/// sections are thickened (the camber line and the chord stay).
+#[allow(clippy::too_many_arguments)]
+pub fn propeller(blades: usize, d: f64, hub: f64, c_root: f64, c_tip: f64, pitch: f64, tc: f64, ccw: bool, t_min: f64) -> Vec<Tri> {
+    let rt = 0.5 * d;
+    let rh = (0.5 * hub).clamp(0.02 * rt, 0.6 * rt);
+    let nr = 14;
+    let ns = 10;
+    let mut m: Vec<Tri> = vec![];
+    // NACA 00xx section, chord 1, quarter chord at the origin (x along the chord)
+    let sec = naca4(&format!("00{:02}", ((tc * 100.0).round() as u32).clamp(4, 30)), 1.0, ns).unwrap_or_else(|_| rect(1.0, tc));
+    let loop_at = |r: f64| -> Vec<V3> {
+        let s = ((r - rh) / (rt - rh)).clamp(0.0, 1.0);
+        // linear taper, rounded tip
+        let c = (c_root + (c_tip - c_root) * s) * (1.0 - 0.7 * s.powi(8)).max(0.3);
+        let beta = (pitch / (2.0 * PI * r.max(1e-9))).atan();
+        // chord direction leading → trailing edge in the (y, z) plane: the section at +x moves
+        // towards +y (rotation about +z); a trailing edge below the leading edge pushes air to −z
+        let dc = [0.0, -beta.cos(), -beta.sin()];
+        let dn = [0.0, -beta.sin(), beta.cos()];
+        let thick = (t_min / (tc * c).max(1e-12)).max(1.0);
+        sec.iter().map(|p| add([r, 0.0, 0.0], add(scale(dc, c * p[0]), scale(dn, c * p[1] * thick)))).collect()
+    };
+    // sections clustered towards the tip (where the chord rounds off)
+    let radii: Vec<f64> = (0..=nr).map(|i| rh + (rt - rh) * (0.5 * PI * i as f64 / nr as f64).sin()).collect();
+    let loops: Vec<Vec<V3>> = radii.iter().map(|r| loop_at(*r)).collect();
+    let mut blade: Vec<Tri> = vec![];
+    let k = loops[0].len();
+    for w in loops.windows(2) {
+        for i in 0..k {
+            let j = (i + 1) % k;
+            blade.push([w[0][i], w[0][j], w[1][j]]);
+            blade.push([w[0][i], w[1][j], w[1][i]]);
+        }
+    }
+    for (l, flip) in [(&loops[0], true), (&loops[nr], false)] {
+        let c = l.iter().fold([0.0; 3], |a, p| add(a, scale(*p, 1.0 / k as f64)));
+        for i in 0..k {
+            let j = (i + 1) % k;
+            blade.push(if flip { [c, l[j], l[i]] } else { [c, l[i], l[j]] });
+        }
+    }
+    for b in 0..blades.max(1) {
+        let q = qaxis([0.0, 0.0, 1.0], 2.0 * PI * b as f64 / blades.max(1) as f64);
+        m.extend(blade.iter().map(|t| [qrot(q, t[0]), qrot(q, t[1]), qrot(q, t[2])]));
+    }
+    // hub: a cylinder as tall as the root section
+    let hz = (c_root * (pitch / (2.0 * PI * rh)).atan().sin()).max(0.3 * c_root) * 1.15;
+    m.extend(cylinder_mesh(rh, hz, 24));
+    if !ccw {
+        m = m.into_iter().map(|t| [[t[0][0], -t[0][1], t[0][2]], [t[2][0], -t[2][1], t[2][2]], [t[1][0], -t[1][1], t[1][2]]]).collect();
+    }
+    m
+}
+
+/// Triangles of an STL file (binary or ASCII) scaled by `s`.
+pub fn read_stl(path: &str, s: f64) -> Result<Vec<Tri>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let ascii = data.starts_with(b"solid") && std::str::from_utf8(&data[..data.len().min(4096)]).map(|t| t.contains("facet")).unwrap_or(false);
+    let mut m = vec![];
+    if ascii {
+        let text = String::from_utf8_lossy(&data);
+        let mut cur: Vec<V3> = vec![];
+        for line in text.lines() {
+            let l = line.trim();
+            if let Some(rest) = l.strip_prefix("vertex") {
+                let v: Vec<f64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if v.len() == 3 {
+                    cur.push([v[0] * s, v[1] * s, v[2] * s]);
+                }
+                if cur.len() == 3 {
+                    m.push([cur[0], cur[1], cur[2]]);
+                    cur.clear();
+                }
+            }
+        }
+    } else {
+        if data.len() < 84 {
+            return Err(format!("{path}: not an STL file"));
+        }
+        let n = u32::from_le_bytes([data[80], data[81], data[82], data[83]]) as usize;
+        if data.len() < 84 + 50 * n {
+            return Err(format!("{path}: truncated binary STL ({n} triangles announced)"));
+        }
+        let f = |o: usize| f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as f64 * s;
+        for i in 0..n {
+            let o = 84 + 50 * i + 12;
+            let v = |k: usize| [f(o + 12 * k), f(o + 12 * k + 4), f(o + 12 * k + 8)];
+            m.push([v(0), v(1), v(2)]);
+        }
+    }
+    if m.is_empty() {
+        return Err(format!("{path}: no triangles"));
+    }
+    Ok(m)
+}
+
+/// Polygon from text "x y; x y; …".
+pub fn parse_poly(t: &str) -> Result<Vec<[f64; 2]>, String> {
+    let mut v = vec![];
+    for part in t.split([';', '\n']) {
+        let n: Vec<f64> = part.split([' ', ',', '\t']).filter(|x| !x.trim().is_empty()).filter_map(|x| x.trim().parse().ok()).collect();
+        match n.len() {
+            0 => {}
+            2 => v.push([n[0], n[1]]),
+            _ => return Err(format!("polygon point '{}' needs two numbers", part.trim())),
+        }
+    }
+    if v.len() < 3 {
+        return Err("a polygon needs at least three points".into());
+    }
+    Ok(v)
+}
+
+/// Convex hull (counter-clockwise) of points in the plane.
+pub fn convex_hull(mut p: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    p.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal).then(a[1].partial_cmp(&b[1]).unwrap_or(std::cmp::Ordering::Equal)));
+    p.dedup();
+    if p.len() < 3 {
+        return p;
+    }
+    let cr = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let mut h: Vec<[f64; 2]> = vec![];
+    for pass in 0..2 {
+        let start = h.len();
+        let it: Box<dyn Iterator<Item = &[f64; 2]>> = if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
+        for q in it {
+            while h.len() >= start + 2 && cr(h[h.len() - 2], h[h.len() - 1], *q) <= 0.0 {
+                h.pop();
+            }
+            h.push(*q);
+        }
+        h.pop();
+    }
+    h
+}
+
+/// Area and perimeter of a polygon.
+pub fn poly_area_perimeter(p: &[[f64; 2]]) -> (f64, f64) {
+    let n = p.len();
+    let (mut a, mut l) = (0.0, 0.0);
+    for i in 0..n {
+        let (u, v) = (p[i], p[(i + 1) % n]);
+        a += u[0] * v[1] - v[0] * u[1];
+        l += ((v[0] - u[0]).powi(2) + (v[1] - u[1]).powi(2)).sqrt();
+    }
+    (0.5 * a.abs(), l)
+}
+
+/// Volume and volume centroid of a closed triangle mesh (consistently oriented, either way).
+pub fn volume_centroid(m: &[Tri]) -> (f64, V3) {
+    // tetrahedra from a point of the mesh (round-off of meshes far from the origin)
+    let o = m.first().map(|t| t[0]).unwrap_or([0.0; 3]);
+    let (mut v, mut c) = (0.0, [0.0; 3]);
+    for t in m {
+        let (a, b, d) = (sub(t[0], o), sub(t[1], o), sub(t[2], o));
+        let dv = dot(a, cross(b, d)) / 6.0;
+        v += dv;
+        c = add(c, scale(add(add(a, b), d), 0.25 * dv));
+    }
+    if v.abs() <= 1e-300 {
+        return (0.0, [0.0; 3]);
+    }
+    (v.abs(), add(o, scale(c, 1.0 / v)))
+}
+
+/// Area and area centroid of a simple polygon (either orientation).
+pub fn poly_area_centroid(p: &[[f64; 2]]) -> (f64, [f64; 2]) {
+    let n = p.len();
+    let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let (u, v) = (p[i], p[(i + 1) % n]);
+        let w = u[0] * v[1] - v[0] * u[1];
+        a += 0.5 * w;
+        cx += (u[0] + v[0]) * w / 6.0;
+        cy += (u[1] + v[1]) * w / 6.0;
+    }
+    if a.abs() <= 1e-300 {
+        return (0.0, [0.0; 2]);
+    }
+    (a.abs(), [cx / a, cy / a])
+}
+
+/// Width of a polygon seen along the unit direction (dx, dy): its extent perpendicular to it.
+pub fn poly_width(p: &[[f64; 2]], d: [f64; 2]) -> f64 {
+    let n = [-d[1], d[0]];
+    let s: Vec<f64> = p.iter().map(|q| q[0] * n[0] + q[1] * n[1]).collect();
+    s.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - s.iter().cloned().fold(f64::INFINITY, f64::min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closed_meshes() {
+        let b = box_mesh([1.0, 2.0, 3.0]);
+        assert!((area(&b) - 22.0).abs() < 1e-9);
+        assert!((frontal_area(&b, [1.0, 0.0, 0.0]) - 6.0).abs() < 1e-9);
+        let p = propeller(2, 0.25, 0.03, 0.025, 0.012, 0.11, 0.1, true, 0.0);
+        let (lo, hi) = bounds(&p);
+        assert!(hi[0] > 0.12 && lo[0] < -0.12);
+        let h = convex_hull(vec![[0.0, 0.0], [1.0, 0.0], [0.5, 0.2], [1.0, 1.0], [0.0, 1.0]]);
+        assert_eq!(h.len(), 4);
+    }
+}

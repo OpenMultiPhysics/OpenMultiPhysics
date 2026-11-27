@@ -1,0 +1,63 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+
+/// Flexible flag (FE beam) behind a fixed cylinder in a 2D lattice Boltzmann channel flow: detailed fluid–structure coupling.
+pub fn build() -> Project {
+    let mut b = B::new(
+        "Flexible flag behind a cylinder (2D CFD + FE beam, detailed FSI)",
+        "Turek–Hron style fluid–structure benchmark at a modest Reynolds number: air at U∞ = 0.15 m/s flows through a 0.4 × 0.16 m channel (no-slip walls above and below, free stream in and out; FluidX3D D2Q9, 640 × 256 cells of 0.625 mm) past a fixed cylinder of D = 10 mm (Re = U∞·D/ν ≈ 100, 16 cells across, simplified voxelized coupling). A light, soft flag of 40 mm length (4 D) and 0.5 mm thickness (Euler beam elements in the x–y plane, E = 50 kPa, ρ = 300 kg/m³, mass ratio ≈ 3, first bending mode ≈ 0.6 Hz in vacuum) is clamped to the rear of the cylinder (fixed support at end A) and wired through its 'all nodes' port to a second CFD body with the detailed coupling: immersed boundary markers 0.7 cells apart along the beam section follow the deformed flag, the fluid gets a direct-forcing force at every marker and the element-wise fluid load acts on the beam nodes. At this Reynolds number the flag, 4 D long, acts as a splitter plate: it suppresses the Kármán street of the bare cylinder (f ≈ 2.5 Hz), the wake stays nearly symmetric and the flag only quivers (tip deflection ≈ 0.1 mm; the cylinder's mean C_d drops to ≈ 1.4 from 1.45 without the flag); the tip deflection, the loads on the flag and the lift on the cylinder are in the plots. A longer run, a lighter or softer flag or a higher speed starts the flapping. Inflow and outflow are both far-field faces at the free stream (a uniform plug between the no-slip walls), so the outlet is slightly over-constrained. The load is per unit depth times the domain's z size (1 m), which is also the depth of the beam section (Width Z = 1 m, Width Y = the thickness). The load relaxation of the flag body (0.5) damps the added-mass instability of the staggered coupling for the low mass ratio. The domain's 'Fluid–structure coupling' attribute switches all objects between the detailed and the simplified coupling (the flag is then voxelized as a rigid prism two cells wide that follows the best-fit rigid motion of its nodes): use it, or a case parameter, to compare both. The shedding is started by the flag and cylinder sitting 0.5 mm off the center line.",
+    );
+    let dom = b.add(
+        "cfd_domain",
+        "Channel",
+        560.0,
+        300.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("size", v3(0.4, 0.16, 1.0)),
+            ("cells", i(640)),
+            ("u_inf", f(FnSpec::Const { v: 0.15 })),
+            ("dir", v3(1.0, 0.0, 0.0)),
+            ("bc_y", ch("No-slip walls")),
+            ("fsi", ch(crate::cfd::defs::FSI_MODES[0])),
+            ("frame_px", i(320)),
+        ],
+    );
+    let cyl = b.add("cfd_body", "Cylinder", 120.0, 100.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.005)), ("pos", v3(-0.1, 0.0005, 0.0)), ("coupling", ch(crate::cfd::defs::COUPLINGS[0]))]);
+    let flag = b.add(
+        "beam",
+        "Flag",
+        160.0,
+        300.0,
+        &[
+            ("a", v3(-0.095, 0.0005, 0.0)),
+            ("b", v3(-0.055, 0.0005, 0.0)),
+            ("ydir", v3(0.0, 1.0, 0.0)),
+            ("nel", i(20)),
+            ("section", ch("Rectangular")),
+            ("wy", n(0.0005)),
+            ("wz", n(1.0)),
+            ("E", n(5.0e4)),
+            ("nu", n(0.3)),
+            ("rho", n(300.0)),
+            ("beta", n(1e-4)),
+        ],
+    );
+    b.fix(flag, "end A", 40.0, 300.0);
+    let fsi = b.add("cfd_body", "Flag flow", 360.0, 200.0, &[("coupling", ch(crate::cfd::defs::COUPLINGS[1])), ("spacing", n(0.7)), ("relax", n(0.5)), ("a_ref", n(0.04))]);
+    let probe = b.add("cfd_probe", "Wake probe", 560.0, 100.0, &[("pos", v3(-0.02, 0.004, 0.0))]);
+    b.con(cyl, "domain", dom, "objects");
+    b.con(fsi, "body", flag, "all nodes");
+    b.con(fsi, "domain", dom, "objects");
+    b.con(probe, "domain", dom, "objects");
+    let s = &mut b.p.study;
+    s.kind = StudyKind::Transient;
+    s.gravity = [0.0; 3];
+    s.t_end = 8.0;
+    s.dt = 2.5e-3;
+    s.out_dt = 0.02;
+    s.integrator = Integrator::Hht;
+    s.solver_qr = false;
+    b.p
+}

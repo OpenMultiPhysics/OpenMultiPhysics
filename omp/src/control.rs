@@ -1,0 +1,573 @@
+//! Control blocks spanning the physics domains (`ctl_*` components): a PID controller that measures any
+//! result channel of the model ('Component | channel') and drives an input attribute of another
+//! component (a heat source, a pump speed, a convection coefficient, a voltage or current source, a drive reference,
+//! a compressor speed, an expansion valve or gas valve opening, the set-point of a Chrono motor or shaft torque).
+//!
+//! Sampled-data control, one exchange per Run Setup step: at the start of a step the controller samples
+//! the measured channel (the state at the end of the previous step), computes its output and imposes it on
+//! the target, which holds it over the step (and up to the next sampling instant).
+//!
+//! Control law at a sample k (time t_k, h = t_k − t_(k−1), the actual time between samples), with
+//! e = s·(r − y), s = +1 (direct) or −1 (reverse):
+//!   I_k   = I_(k−1) + K_i·e_(k−1)·h                    (the error held over the interval just ended, i.e. the exact
+//!                                                       integral of a zero-order-hold error; no integral at the first sample)
+//!   dy_k  = (y_k − y_(k−1))/h, filtered when τ_f > 0:  dyf_k = a·dyf_(k−1) + (1 − a)·dy_k,  a = exp(−h/τ_f)
+//!   v_k   = bias + K_p·e_k + I_k − s·K_d·dyf_k         (the unclamped demand)
+//!   u_k   = clamp(v_k, u_min, u_max)                   (or the 'off value' while the cut-off is active, see below)
+//! The derivative acts on the measurement (no kick at set-point steps) with a backward difference over the actual
+//! sample interval, so K_i and K_d keep their meaning for any step; the proportional term uses the set-point at the
+//! sampling instant. The integral stops while the output sits at a limit and the error pushes it further out.
+//!
+//! Switch-off below the minimum ('below_min' = "Switch off"): a variable-speed machine cannot run slower than its
+//! minimum speed, it stops when the demand falls below what the minimum delivers and restarts when it recovers.
+//! A two-state machine on the unclamped demand v with hysteresis and optional minimum on / off times:
+//!   ON  → OFF  when v < u_min − m_off  and  t − t_sw ≥ T_on,min
+//!   OFF → ON   when v ≥ u_min + m_on   and  t − t_sw ≥ T_off,min       (t_sw: instant of the last change)
+//! While OFF the output is exactly the off value (below u_min). The integral is not reset at a restart (the PI law
+//! output v is continuous across it; the output jumps only from the off value to max(u_min, v) with v ≈ u_min + m_on,
+//! i.e. exactly u_min for m_on = 0). The clamp anti-windup is applied against the switch-off level u_min − m_off
+//! (also when 'Anti-windup' is off): while the demand is below it the integral cannot wind down (not while OFF, not
+//! while a minimum on time holds the machine running with a demand below the switch-off level), but it keeps integrating
+//! while the error calls for more output, so the demand can climb through u_min + m_on and restart the machine even
+//! with K_p = 0. Inside the hysteresis band [u_min − m_off, u_min + m_on] it integrates in both directions: in a limit
+//! cycle I returns to the same value after a period, hence the integral of the error over a cycle is zero (the plant
+//! oscillates around the set-point), whereas a clamp at u_min itself would freeze I at its highest value and leave
+//! the room permanently below the set-point. While the demand is within the band I = v − bias − K_p·e stays within
+//! the band widened by K_p times the error swing. The initial state at the first sample is ON unless v < u_min − m_off;
+//! the timers count from t = 0.
+
+use crate::assemble::{eval_probe, Built, Ctx, EvalCache, Probe, P};
+use crate::library::{boolean, choice, func, num, text, Cat, CompDef, Dim, ParamDef};
+use crate::model::{FnSpec, Project};
+use crate::validate::Issue;
+
+/// Whether `kind` is a control block.
+pub fn is_control(kind: &str) -> bool {
+    kind.starts_with("ctl_")
+}
+
+/// Input attributes a controller may drive: (component kind, attribute, description).
+pub const TARGETS: &[(&str, &str, &str)] = &[
+    ("th_heat_source", "P", "heat flow [W]"),
+    ("th_flow", "speed", "pump speed fraction [-]"),
+    ("th_temperature", "T", "temperature [K]"),
+    ("el_vsource", "dc", "DC voltage [V]"),
+    ("el_isource", "dc", "DC current [A]"),
+    ("th_convection", "h", "film coefficient [W/(m²·K)] (convection between lumped nodes; e.g. fan speed)"),
+    ("ref_compressor", "rpm", "compressor speed [rpm] (drive 'Speed over time')"),
+    ("ref_valve", "opening", "expansion valve opening [fraction of the design flow area, 0–5] (dynamic loop, thermostatic or high-pressure valve)"),
+    ("gas_orifice", "open", "opening fraction [-] (0–1)"),
+    ("gas_valve", "f", "opening fraction [-] (0–1; 'Opening from' = Time function)"),
+    ("gas_throttle", "pos", "throttle position [%] ('Position from' = Position over time)"),
+    ("el_foc", "ref", "FOC reference: speed [rpm] or torque [N·m] by its control mode"),
+    ("el_dc_ctrl", "ref", "DC drive speed reference [rpm]"),
+    ("el_vhz", "f_ref", "V/Hz stator frequency reference [Hz]"),
+    ("motor_rot", "fn", "rotary motor set-point: speed [rad/s] ('Speed' control) or torque [N·m] ('Torque' control); positive about the motor axis"),
+    ("motor_lin", "fn", "linear actuator set-point: speed [m/s] ('Speed' control) or force [N] ('Force' control); positive along the actuator axis"),
+    ("motor_speed", "speed", "shaft speed motor: relative speed output − stator [rad/s]"),
+    ("torque_source", "torque", "shaft torque source: torque on the output shaft against the stator [N·m]"),
+    ("applied_torque", "torque", "torque applied to a single shaft [N·m]"),
+];
+
+pub const ACTIONS: &[&str] = &["Direct (more output raises the measurement)", "Reverse (more output lowers the measurement)"];
+
+/// What the controller does when the demand falls below the output minimum.
+pub const BELOW_MIN: &[&str] = &["Hold minimum", "Switch off"];
+
+fn params() -> Vec<ParamDef> {
+    vec![
+        text("meas", "Measured channel", "Signals", "").help("Output channel of the model as 'Component | channel', as listed in the Plots tab (e.g. 'Cabin | temperature'); the part after '|' may be shortened as long as it is unique."),
+        func("sp", "Setpoint", "Signals", "t [s]", "unit of the channel", FnSpec::Const { v: 293.15 }),
+        text("target", "Driven input", "Signals", "").help("Input driven by the output, as 'Component | attribute': a Heat Flow Source 'P' (W), a Coolant Flow 'speed' (fraction of full speed), a Fixed Temperature 'T' (K), a Convection 'h' (W/(m²·K), between lumped nodes), a Voltage or Current Source 'dc' (V / A; the source becomes a DC source with that value), a Refrigerant Compressor 'rpm' (drive 'Speed over time'; its start-up time constant still applies, the output limits set the speed range), an Expansion Valve 'opening' (fraction of the design flow area; replaces the valve's own controller), a gas Orifice 'open', Valve 'f' or Throttle 'pos', the reference of a FOC / DC Drive / V/Hz Controller ('ref' / 'f_ref'), the set-point 'fn' of a Rotary Motor or Linear Actuator in Speed, Torque or Force control (not Angle / Position), the 'speed' of a Speed Motor or the 'torque' of a Torque Source / Applied Torque. All of these are listed in the component notes."),
+        choice("action", "Action", "Signals", ACTIONS, ACTIONS[0]).help("Direct: the error is setpoint − measurement (a heater raising a temperature). Reverse: measurement − setpoint (a cooler or fan lowering it)."),
+        num("kp", "Proportional gain K_p", "Gains", "output/unit", 1.0),
+        num("ki", "Integral gain K_i", "Gains", "output/(unit·s)", 0.0).help("K_p / T_i. Zero: no integral action."),
+        num("kd", "Derivative gain K_d", "Gains", "output·s/unit", 0.0).help("K_p·T_d, acting on the measurement (no derivative kick on setpoint steps): −K_d·dy/dt for direct action, +K_d·dy/dt for reverse action, dy/dt from the last two samples. Raw difference quotient unless the filter below is set: a noisy measurement needs a filter time constant of a few steps."),
+        num("kd_tau", "Derivative filter time constant", "Gains", "s", 0.0).help("First-order low-pass on the derivative of the measurement, exp(−h/τ) per sample of length h. 0: no filter."),
+        num("bias", "Output bias", "Gains", "output", 0.0).help("Constant added to the output (feed-forward / operating point)."),
+        num("u_min", "Output minimum", "Limits", "output", 0.0),
+        num("u_max", "Output maximum", "Limits", "output", 1e9),
+        boolean("antiwindup", "Anti-windup (stop integrating at the limits)", "Limits", true),
+        choice("below_min", "Below the output minimum", "Limits", BELOW_MIN, BELOW_MIN[0]).help("Hold minimum: the output never drops below u_min (a variable-speed machine keeps running at its minimum speed). Switch off: when the demand (unclamped controller output) falls below u_min − switch-off margin the output is set to the off value; it restarts when the demand has recovered to u_min + restart margin and the minimum off time has passed, like an inverter compressor, pump or fan drive that cannot run below its minimum speed. Needs an output minimum above the off value."),
+        num("off_value", "Output while switched off", "Limits", "output", 0.0).when("below_min", &["Switch off"]).help("Exact output while the controller is switched off (0: compressor stopped, pump off). Must be below the output minimum."),
+        num("off_margin", "Switch-off margin below u_min", "Limits", "output", 0.0).when("below_min", &["Switch off"]).help("Switches off when the demand is below u_min − margin. Together with the restart margin it is the hysteresis band: (switch-off margin + restart margin) / K_p in units of the error. With 0 for both and no minimum times the machine may switch at every sample."),
+        num("on_margin", "Restart margin above u_min", "Limits", "output", 0.0).when("below_min", &["Switch off"]).help("Restarts when the demand has risen to u_min + margin. 0: restart exactly when the minimum output is what the loop demands (the output then starts at u_min)."),
+        num("min_off", "Minimum off time", "Limits", "s", 0.0).when("below_min", &["Switch off"]).help("A stopped machine is not restarted before this time has passed (compressor anti-short-cycle timer, typically 180 s). 0: no restriction. Counted in samples: rounded up to the sampling time."),
+        num("min_on", "Minimum on time", "Limits", "s", 0.0).when("below_min", &["Switch off"]).help("A running machine is not stopped before this time has passed (typically 60 s for a compressor). 0: no restriction; the machine then runs at the minimum output in the meantime."),
+        num("ts", "Sampling time (0: every Run Setup step)", "Timing", "s", 0.0),
+    ]
+}
+
+pub fn defs() -> Vec<CompDef> {
+    vec![CompDef {
+        kind: "ctl_pid",
+        name: "PID Controller",
+        dim: Dim::D0,
+        cat: Cat::Electric,
+        also: &[Dim::D3],
+        icon: "PID",
+        chrono: "Control block: sampled PID law u = bias + K_p·e + K_i·∫e dt − K_d·dy/dt with output limits, anti-windup and optional switch-off below the minimum output",
+        description: "PID controller across physics domains: it measures any result channel of the model ('Component | channel', e.g. a Thermal Mass temperature, a battery temperature, a circuit voltage), compares it with a setpoint function of time and drives an input of another component: a Heat Flow Source, a Coolant Flow pump speed, a Fixed Temperature, a Convection film coefficient (fan speed), a Voltage or Current Source, a drive controller reference (FOC, DC drive, V/Hz), the speed of a Refrigerant Compressor, the opening of an Expansion Valve (superheat control), a gas Orifice / Valve / Throttle opening, or the set-point of a Chrono motor (Rotary Motor or Linear Actuator in speed / torque / force control, Speed Motor, Torque Source, Applied Torque). The control law is u = bias + K_p·e + K_i·∫e dt − K_d·dy/dt, limited to [u_min, u_max]; with anti-windup the integral stops while the output sits at a limit and the error pushes it further out. Sampled once per Run Setup step (or every 'Sampling time'): it reads the state at the start of the step and holds its output over it, so choose a step well below the closed-loop time constants. 'Below the output minimum' = Switch off models a machine that cannot run below a minimum speed (inverter compressor, pump or fan drive): the output drops to the off value when the demand falls below u_min minus a margin and the machine restarts at u_min when the demand has recovered (hysteresis, optional minimum on and off times). Channels: setpoint, measurement, error, output, integral term, enabled (1 running, 0 switched off).",
+        ports: vec![],
+        params: params(),
+    }]
+}
+
+pub fn notes(kind: &str) -> &'static str {
+    if !is_control(kind) {
+        return "";
+    }
+    "Control blocks have no ports: they name the measured channel and the driven input in their attributes. The measured channel is any channel of the Plots tab; the driven input is 'Component | attribute' of one of: Heat Flow Source | P [W], Coolant Flow | speed [fraction], Fixed Temperature | T [K], Convection | h [W/(m²·K)] (between lumped nodes; not on an FE surface), Voltage Source | dc [V], Current Source | dc [A], FOC Controller | ref [rpm or N·m], DC Drive Controller | ref [rpm], V/Hz Controller | f_ref [Hz], Refrigerant Compressor | rpm (drive 'Speed over time'), Expansion Valve | opening [fraction of the design flow area, 0–5; thermostatic or high-pressure valve of a dynamic loop; the valve then follows the command instead of its own controller], Orifice / Throttle | open [0–1], Valve | f [0–1] (Opening from = Time function), Throttle Body | pos [%] (Position over time), Rotary Motor | fn (Speed control [rad/s] or Torque control [N·m], positive about the motor axis), Linear Actuator | fn (Speed [m/s] or Force [N] control, positive along the axis), Speed Motor | speed [rad/s], Torque Source | torque [N·m], Applied Torque | torque [N·m]. Output limits and anti-windup apply to every target: the output is clamped to [u_min, u_max] and the integral stops while it sits at a limit; with 'Below the output minimum' = Switch off the output drops to the off value (default 0) when the demand falls below u_min − margin and returns when it has recovered to u_min + margin (hysteresis, minimum on / off times). Angle / Position control of a motor cannot be driven (the set-point is a trajectory). The controller and the driven component exchange once per Run Setup step (one step of delay), like the other co-simulated solvers; a motor set-point is held over the step."
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tgt {
+    /// heat flow, coolant speed, fixed temperature or convection coefficient of the thermal network
+    Thermal,
+    /// DC voltage / current source of the circuit
+    Source,
+    /// reference of a drive controller of the circuit
+    Drive,
+    Compressor,
+    /// opening of an expansion valve
+    Valve,
+    /// opening of a gas flow element
+    Gas,
+    /// set-point function of a Chrono motor or shaft torque
+    Chrono,
+    None,
+}
+
+#[derive(Clone, Debug)]
+struct Pid {
+    comp: String,
+    meas: String,
+    ch: Option<usize>,
+    sp: FnSpec,
+    target: String,
+    tgt: Tgt,
+    /// set-point function driven in Chrono (Tgt::Chrono)
+    fid: i32,
+    sign: f64,
+    kp: f64,
+    ki: f64,
+    kd: f64,
+    bias: f64,
+    lo: f64,
+    hi: f64,
+    aw: bool,
+    ts: f64,
+    next: f64,
+    integ: f64,
+    y_prev: Option<f64>,
+    t_prev: f64,
+    u: f64,
+    e: f64,
+    y: f64,
+    r: f64,
+    /// derivative filter time constant [s] (0: none) and the filtered derivative of the measurement
+    kd_tau: f64,
+    dyf: f64,
+    /// switch-off below the minimum output: enabled, output while off, switch-off / restart margins, minimum
+    /// off / on times
+    cut: bool,
+    /// last unclamped demand
+    v: f64,
+    off_val: f64,
+    m_off: f64,
+    m_on: f64,
+    t_min_off: f64,
+    t_min_on: f64,
+    /// running (1) or switched off (0); instant of the last change; the one-time warning about a non-finite sample
+    on: bool,
+    t_sw: f64,
+    warned: bool,
+    /// settable functions of the channels: setpoint, measurement, error, output, integral, enabled
+    fns: [i32; 6],
+}
+
+/// The control blocks of a model.
+pub struct CtlRt {
+    pids: Vec<Pid>,
+}
+
+/// Splits 'Component | rest'.
+fn split(s: &str) -> Option<(String, String)> {
+    let (a, b) = s.split_once('|')?;
+    Some((a.trim().to_string(), b.trim().to_string()))
+}
+
+/// Whether a control block drives attribute `key` of component `comp`.
+pub(crate) fn drives(project: &Project, comp: &str, key: &str) -> bool {
+    project.components.iter().filter(|c| c.kind == "ctl_pid").any(|c| match c.params.get("target") {
+        Some(crate::model::Value::Text(s)) => split(s).is_some_and(|(a, b)| a == comp && b == key),
+        _ => false,
+    })
+}
+
+/// Text of a choice attribute of `comp` (its default when not set).
+fn choice_of(comp: &crate::model::Component, key: &str) -> String {
+    match comp.params.get(key) {
+        Some(crate::model::Value::Choice(s)) => s.clone(),
+        _ => crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.display()).unwrap_or_default(),
+    }
+}
+
+fn target_of(project: &Project, s: &str) -> Result<Tgt, String> {
+    if s.trim().is_empty() {
+        return Ok(Tgt::None);
+    }
+    let (c, a) = split(s).ok_or_else(|| format!("driven input '{s}' is not 'Component | attribute'"))?;
+    let comp = project.components.iter().find(|x| x.name == c).ok_or_else(|| format!("driven input: no component '{c}'"))?;
+    if !TARGETS.iter().any(|(k, key, _)| *k == comp.kind && *key == a) {
+        let list: Vec<String> = TARGETS.iter().map(|(k, key, d)| format!("{} | {key} ({d})", crate::library::def(k).map(|d| d.name).unwrap_or(k))).collect();
+        return Err(format!("driven input '{s}': attribute '{a}' of a {} cannot be driven; possible inputs: {}", comp.kind, list.join("; ")));
+    }
+    // set-points that are trajectories or taken from elsewhere cannot be driven
+    let refuse = |why: &str| Err(format!("driven input '{s}': {why}"));
+    match comp.kind.as_str() {
+        "motor_rot" | "motor_lin" if matches!(choice_of(comp, "mode").as_str(), "Angle" | "Position") => {
+            return refuse(&format!("the {} is in {} control, whose set-point is a trajectory: choose Speed or {} control to drive it", comp.kind, choice_of(comp, "mode"), if comp.kind == "motor_rot" { "Torque" } else { "Force" }));
+        }
+        "gas_valve" if choice_of(comp, "control") != crate::gas::defs::VALVE_CTRL[0] => return refuse("the valve takes its opening from the crank angle; set 'Opening from' to Time function"),
+        "gas_throttle" if choice_of(comp, "control") != crate::gas::defs::THROTTLE_CTRL[0] => return refuse("the throttle follows the ECU command; set 'Position from' to Position over time"),
+        _ => {}
+    }
+    Ok(match comp.kind.as_str() {
+        "th_heat_source" | "th_flow" | "th_temperature" | "th_convection" => Tgt::Thermal,
+        "ref_compressor" => Tgt::Compressor,
+        "ref_valve" => Tgt::Valve,
+        "gas_orifice" | "gas_valve" | "gas_throttle" => Tgt::Gas,
+        "el_foc" | "el_dc_ctrl" | "el_vhz" => Tgt::Drive,
+        "motor_rot" | "motor_lin" | "motor_speed" | "torque_source" | "applied_torque" => Tgt::Chrono,
+        _ => Tgt::Source,
+    })
+}
+
+pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Option<CtlRt>, String> {
+    let mut pids = vec![];
+    for c in project.components.iter().filter(|c| c.kind == "ctl_pid") {
+        let p = P { comp: c, project, case };
+        let ctx = |e: String| format!("{}: {e}", c.name);
+        let target = p.text("target");
+        let tgt = target_of(project, &target).map_err(ctx)?;
+        let fid = match (tgt, split(&target)) {
+            (Tgt::Chrono, Some((comp, key))) => cx.driven.get(&(comp, key)).copied().ok_or_else(|| ctx(format!("the driven input '{target}' is not part of the model run")))?,
+            _ => -1,
+        };
+        let (lo, hi) = (p.num("u_min")?, p.num("u_max")?);
+        if hi < lo {
+            return Err(ctx("the output maximum is below the minimum".into()));
+        }
+        // switch-off below the minimum output
+        let cut = p.choice("below_min") == BELOW_MIN[1];
+        let (off_val, m_off, m_on) = (p.num("off_value")?, p.num("off_margin")?, p.num("on_margin")?);
+        let (t_min_off, t_min_on) = (p.num("min_off")?, p.num("min_on")?);
+        if cut {
+            if !(off_val < lo) {
+                return Err(ctx(format!("'Below the output minimum' = Switch off needs an output minimum above the output while switched off ({off_val}), but the output minimum is {lo}: raise 'Output minimum' (the lowest output the machine can run at)")));
+            }
+            if m_off < 0.0 || m_on < 0.0 || t_min_off < 0.0 || t_min_on < 0.0 {
+                return Err(ctx("the margins and minimum on / off times of the switch-off must not be negative".into()));
+            }
+        }
+        let mut fns = [0; 6];
+        let sp0 = p.func("sp").eval(0.0);
+        let u0 = p.num("bias")?.clamp(lo, hi);
+        for (k, (n, u)) in [("setpoint", ""), ("measurement", ""), ("error", ""), ("output", ""), ("integral term", ""), ("enabled", "")].iter().enumerate() {
+            fns[k] = cx.sim.function(0, &[[sp0, sp0, 0.0, u0, 0.0, 1.0][k]])?;
+            cx.ch(&c.name, n, u, Probe::Func(fns[k], 1.0));
+        }
+        let meas = p.text("meas");
+        if meas.trim().is_empty() {
+            cx.log.push(format!("{}: no measured channel: the controller is inactive", c.name));
+        }
+        pids.push(Pid {
+            comp: c.name.clone(),
+            meas,
+            ch: None,
+            sp: p.func("sp"),
+            target,
+            tgt,
+            fid,
+            sign: if p.choice("action") == ACTIONS[1] { -1.0 } else { 1.0 },
+            kp: p.num("kp")?,
+            ki: p.num("ki")?,
+            kd: p.num("kd")?,
+            bias: p.num("bias")?,
+            lo,
+            hi,
+            aw: p.boolean("antiwindup"),
+            ts: p.num("ts")?.max(0.0),
+            next: 0.0,
+            integ: 0.0,
+            y_prev: None,
+            t_prev: 0.0,
+            u: 0.0,
+            e: 0.0,
+            y: 0.0,
+            r: 0.0,
+            kd_tau: p.num("kd_tau")?.max(0.0),
+            dyf: 0.0,
+            cut,
+            v: 0.0,
+            off_val,
+            m_off,
+            m_on,
+            t_min_off,
+            t_min_on,
+            on: true,
+            t_sw: 0.0,
+            warned: false,
+            fns,
+        });
+    }
+    if pids.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(CtlRt { pids }))
+}
+
+/// Index of the channel 'Component | name' (name exact, else the unique channel of the component containing it).
+fn find_channel(b: &Built, spec: &str) -> Result<usize, String> {
+    let (c, n) = split(spec).ok_or_else(|| format!("measured channel '{spec}' is not 'Component | channel'"))?;
+    if let Some(i) = b.channels.iter().position(|x| x.comp == c && x.name == n) {
+        return Ok(i);
+    }
+    let cands: Vec<usize> = b.channels.iter().enumerate().filter(|(_, x)| x.comp == c && x.name.contains(n.as_str())).map(|(i, _)| i).collect();
+    match cands.len() {
+        1 => Ok(cands[0]),
+        0 => {
+            let names: Vec<&str> = b.channels.iter().filter(|x| x.comp == c).map(|x| x.name.as_str()).collect();
+            Err(format!("measured channel '{spec}' not found (channels of '{c}': {})", names.join(", ")))
+        }
+        _ => Err(format!("measured channel '{spec}' is ambiguous: {}", cands.iter().map(|i| b.channels[*i].name.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+/// Unit of a driven input from its entry of [`TARGETS`] (the text in the first square brackets; none if the entry
+/// lists several units, e.g. a set-point that is a speed or a torque by the control mode).
+fn target_unit(project_kind: &str, key: &str) -> String {
+    let Some((_, _, d)) = TARGETS.iter().find(|(k, a, _)| *k == project_kind && *a == key) else { return String::new() };
+    if d.matches('[').count() != 1 {
+        return String::new();
+    }
+    let unit = d.split('[').nth(1).and_then(|x| x.split(']').next()).unwrap_or("");
+    let unit = unit.split(',').next().unwrap_or("").trim();
+    if unit.starts_with("fraction") { "-".into() } else { unit.into() }
+}
+
+/// Gives the controller channels their units once all channels of the model exist: setpoint, measurement and error
+/// take the unit of the measured channel, output and integral term that of the driven input.
+pub fn label_units(b: &mut Built, project: &Project) {
+    let Some(ctl) = &b.control else { return };
+    let mut set = vec![];
+    for c in &ctl.pids {
+        let meas = find_channel(b, &c.meas).ok().map(|i| b.channels[i].unit.clone()).unwrap_or_default();
+        let out = split(&c.target).and_then(|(comp, key)| project.components.iter().find(|x| x.name == comp).map(|x| target_unit(&x.kind, &key))).unwrap_or_default();
+        set.push((c.comp.clone(), meas, out));
+    }
+    for (comp, meas, out) in set {
+        for ch in b.channels.iter_mut().filter(|x| x.comp == comp) {
+            match ch.name.as_str() {
+                "setpoint" | "measurement" | "error" => ch.unit = meas.clone(),
+                "output" | "integral term" => ch.unit = out.clone(),
+                "enabled" => ch.unit = "-".into(),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl CtlRt {
+    /// Samples the controllers due at `t` and imposes their outputs on the driven inputs.
+    pub fn step(&mut self, b: &mut Built, t: f64) -> Result<(), String> {
+        let mut cache = EvalCache::default();
+        if let Some(c) = &b.circuit {
+            cache.circuit = c.circuit.out.clone();
+        }
+        if let Some(th) = &b.thermal {
+            cache.thermal = th.out.clone();
+        }
+        if let Some(g) = &b.gas {
+            cache.gas = g.net.out.clone();
+        }
+        if let Some(c) = &b.cfd {
+            cache.cfd = c.out.clone();
+        }
+        if let Some(r) = &b.refrig {
+            cache.refrig = r.out.clone();
+        }
+        for c in self.pids.iter_mut() {
+            if c.meas.trim().is_empty() {
+                continue;
+            }
+            let ch = match c.ch {
+                Some(i) => i,
+                None => {
+                    let i = find_channel(b, &c.meas).map_err(|e| format!("{}: {e}", c.comp))?;
+                    c.ch = Some(i);
+                    i
+                }
+            };
+            if t + 1e-12 >= c.next {
+                let y = eval_probe(&mut b.sim, &mut cache, &b.channels[ch].probe);
+                let r = c.sp.eval(t);
+                if !(y.is_finite() && r.is_finite()) {
+                    // a diverged plant or an undefined channel: hold the last output and the controller state
+                    // rather than driving the target with NaN
+                    if !c.warned {
+                        c.warned = true;
+                        b.log.push(format!("{}: the measured value or the setpoint is not finite at t = {t:.4} s: the output is held (check '{}')", c.comp, c.meas));
+                    }
+                    continue;
+                }
+                let e = c.sign * (r - y);
+                let h = t - c.t_prev;
+                let first = c.y_prev.is_none();
+                let dy = match c.y_prev {
+                    Some(yp) if h > 0.0 => (y - yp) / h,
+                    _ => 0.0,
+                };
+                c.dyf = if c.kd_tau > 0.0 && !first && h > 0.0 {
+                    let a = (-h / c.kd_tau).exp();
+                    a * c.dyf + (1.0 - a) * dy
+                } else {
+                    dy
+                };
+                // integral over the interval just ended (error held from the last sample). With the switch-off the
+                // lower limit is the switch-off level of the demand: below it the machine is, or is about to be,
+                // off whatever the integral does, so it cannot wind down there (also without 'Anti-windup'); inside
+                // the hysteresis band it integrates in both directions, which keeps the mean error of a cycle zero
+                if !first && h > 0.0 {
+                    let di = c.ki * c.e * h;
+                    let sat_hi = c.u >= c.hi && di > 0.0;
+                    let sat_lo = di < 0.0 && if c.cut { c.v < c.lo - c.m_off } else { c.u <= c.lo };
+                    if !((c.aw || c.cut) && (sat_hi || sat_lo)) {
+                        c.integ += di;
+                    }
+                }
+                // unclamped demand
+                let v = c.bias + c.kp * e + c.integ - c.sign * c.kd * c.dyf;
+                c.v = v;
+                if c.cut {
+                    if first {
+                        // initial state: running unless the demand is already below the switch-off level
+                        c.on = v >= c.lo - c.m_off;
+                        c.t_sw = t;
+                    } else if c.on {
+                        if v < c.lo - c.m_off && t - c.t_sw + 1e-9 >= c.t_min_on {
+                            c.on = false;
+                            c.t_sw = t;
+                        }
+                    } else if v >= c.lo + c.m_on && t - c.t_sw + 1e-9 >= c.t_min_off {
+                        c.on = true;
+                        c.t_sw = t;
+                    }
+                }
+                let u = if c.cut && !c.on { c.off_val } else { v.clamp(c.lo, c.hi) };
+                c.u = u;
+                c.e = e;
+                c.y = y;
+                c.r = r;
+                c.y_prev = Some(y);
+                c.t_prev = t;
+                // next sampling instant on the grid of the sampling time (a step grid coarser than ts samples at every step)
+                c.next = if c.ts > 0.0 {
+                    let mut nx = c.next + c.ts;
+                    while nx <= t + 1e-12 {
+                        nx += c.ts;
+                    }
+                    nx
+                } else {
+                    t
+                };
+                // drive the input
+                let (comp, key) = split(&c.target).unwrap_or_default();
+                let ok = match c.tgt {
+                    Tgt::None => true,
+                    Tgt::Thermal => b.thermal.as_mut().is_some_and(|th| th.set_input(&comp, &key, u)),
+                    Tgt::Source => b.circuit.as_mut().is_some_and(|rt| rt.set_source(&comp, u)),
+                    Tgt::Drive => b.circuit.as_mut().is_some_and(|rt| rt.set_reference(&comp, u)),
+                    Tgt::Compressor => b.refrig.as_mut().is_some_and(|r| r.set_speed(&comp, u)),
+                    Tgt::Valve => b.refrig.as_mut().is_some_and(|r| r.set_opening(&comp, u)),
+                    Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(&comp, &key, u)),
+                    Tgt::Chrono => {
+                        b.sim.function_set_const(c.fid, u);
+                        true
+                    }
+                };
+                if !ok {
+                    let hint = match (c.tgt, key.as_str()) {
+                        (Tgt::Valve, _) => " (an expansion valve opening can only be driven on a thermostatic or high-pressure-control valve of a dynamic refrigerant loop: Transient study, compressor model Dynamic)",
+                        (Tgt::Thermal, "h") => " (a convection between two lumped thermal nodes, or one node and a fluid temperature, can be driven; one on a painted FE surface cannot)",
+                        _ => "",
+                    };
+                    return Err(format!("{}: the driven input '{}' is not part of the model run{hint}", c.comp, c.target));
+                }
+            }
+            let vals = [c.r, c.y, c.e, c.u, c.integ, if c.cut && !c.on { 0.0 } else { 1.0 }];
+            for (k, f) in c.fns.iter().enumerate() {
+                b.sim.function_set_const(*f, vals[k]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Model checks of the control blocks.
+pub fn validate(p: &Project, out: &mut Vec<Issue>) {
+    for c in p.components.iter().filter(|c| c.kind == "ctl_pid") {
+        let txt = |k: &str| match c.params.get(k) {
+            Some(crate::model::Value::Text(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let meas = txt("meas");
+        if meas.trim().is_empty() {
+            out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: "no measured channel ('Component | channel'): the controller does nothing".into() });
+        } else if let Some((mc, _)) = split(&meas) {
+            if !p.components.iter().any(|x| x.name == mc) {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("measured channel: no component '{mc}'") });
+            }
+        } else {
+            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("measured channel '{meas}' is not 'Component | channel'") });
+        }
+        let target = txt("target");
+        if let Err(e) = target_of(p, &target) {
+            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+        } else if !target.trim().is_empty() && p.components.iter().any(|x| x.id != c.id && x.kind == "ctl_pid" && matches!(x.params.get("target"), Some(crate::model::Value::Text(o)) if split(o) == split(&target))) {
+            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("driven input '{}' is also driven by another controller: one controller per input", target.trim()) });
+        }
+        // output limits and the switch-off below the minimum (values given by case parameters are checked at build)
+        let (lo, hi) = (pnum(c, "u_min"), pnum(c, "u_max"));
+        if let (Some(lo), Some(hi)) = (lo, hi) {
+            if hi < lo {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("the output maximum ({hi}) is below the output minimum ({lo})") });
+            }
+        }
+        if choice_of(c, "below_min") == BELOW_MIN[1] {
+            let (off, m_off, m_on) = (pnum(c, "off_value"), pnum(c, "off_margin"), pnum(c, "on_margin"));
+            let (t_off, t_on) = (pnum(c, "min_off"), pnum(c, "min_on"));
+            if let (Some(lo), Some(off)) = (lo, off) {
+                if !(off < lo) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("'Below the output minimum' = Switch off needs an output minimum ({lo}) above the output while switched off ({off}): set 'Output minimum' to the lowest output the machine can run at") });
+                }
+            }
+            if [m_off, m_on, t_off, t_on].iter().any(|v| v.is_some_and(|v| v < 0.0)) {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "the margins and minimum on / off times of the switch-off must not be negative".into() });
+            } else if [m_off, m_on, t_off, t_on].iter().all(|v| *v == Some(0.0)) {
+                out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: "Switch off without hysteresis (switch-off margin, restart margin and minimum times all 0): the output may switch on and off at every sample; set a switch-off margin or minimum times".into() });
+            }
+        }
+    }
+}
+
+/// Number attribute of a component (its default when not set); None for a value given by a case parameter.
+fn pnum(c: &crate::model::Component, key: &str) -> Option<f64> {
+    match c.params.get(key) {
+        Some(crate::model::Value::Num(v)) => Some(*v),
+        Some(crate::model::Value::Int(i)) => Some(*i as f64),
+        None => crate::library::def(&c.kind).and_then(|d| d.param(key)).and_then(|p| if let crate::model::Value::Num(v) = &p.default { Some(*v) } else { None }),
+        _ => None,
+    }
+}

@@ -5,7 +5,7 @@
 #
 # Looks up releases in order:
 #   1. Exact submodule commit tag: chrono-<sha>
-#   2. Submodule branch rolling release: e.g. develop
+#   2. Submodule branch rolling release: e.g. rolling-develop
 #   3. Rolling release: latest
 #
 # Exits with 0 on success, or non-zero if no prebuilt package is available.
@@ -47,7 +47,7 @@ if [ -n "$CHRONO_SHA" ]; then
   CANDIDATE_TAGS+=("chrono-${CHRONO_SHA}")
 fi
 if [ -n "$CHRONO_BRANCH" ]; then
-  CANDIDATE_TAGS+=("${CHRONO_BRANCH}")
+  CANDIDATE_TAGS+=("rolling-${CHRONO_BRANCH}")
 fi
 CANDIDATE_TAGS+=("latest")
 

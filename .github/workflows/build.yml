@@ -190,7 +190,7 @@ jobs:
           # every package must use double-precision Bullet collision (-DCH_USE_BULLET_DOUBLE=ON, scripts/build_chrono.sh).
           # ChronoConfig.cmake / ChConfig.h do not record it (the define is private to Chrono_core), so the package
           # workflow (chrono/.github/workflows/build-releases.yml) writes share/chrono/build_options.txt; an older package
-          # (also the rolling develop / latest fallbacks of fetch_chrono.sh) has no such file
+          # (also the rolling-develop / latest fallbacks of fetch_chrono.sh) has no such file
           grep -q '^CH_USE_BULLET_DOUBLE=ON' build/chrono/share/chrono/build_options.txt 2>/dev/null \
             || { echo "::error::prebuilt Chrono package was built without double-precision Bullet (CH_USE_BULLET_DOUBLE=ON): push the chrono submodule commit and wait for its release build, then update the submodule pointer"; exit 1; }
 

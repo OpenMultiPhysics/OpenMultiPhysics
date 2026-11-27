@@ -57,10 +57,13 @@ fn network_object(kind: &str) -> &'static str {
         "th_mass" => "Thermal network: thermal node with lumped heat capacity (C·dT/dt = ΣQ)",
         "th_temperature" => "Thermal network: fixed-temperature node (Dirichlet boundary of the network)",
         "th_heat_source" => "Thermal network: heat flow source (nodal heat input)",
+        "th_reaction" => "Thermal network: exothermic reaction (Arrhenius kinetics of the node temperature, heat release Q·dX/dt)",
         "th_conduction" => "Thermal network: conductance between two nodes (Q = G·ΔT)",
         "th_convection" => "Thermal network: convective conductance h·A between a surface and a fluid node",
         "th_radiation" => "Thermal network: radiative conductance ε·F·σ·A·(T⁴ − T_env⁴) between a surface and its environment",
         "th_flow" => "Thermal network: advective coolant-flow link (ṁ·c_p, upwind between two nodes)",
+        "th_pump" => "Thermal network: shaft-driven pump or fan (affinity laws, advective coolant link, load torque on the Chrono shaft)",
+        "th_heat_pipe" => "Thermal network: heat pipe (high conductance in its operating range, capillary heat flow limit)",
         _ => "Thermal network: node or conductance of the lumped thermal network",
     }
 }
@@ -107,6 +110,20 @@ pub fn defs() -> Vec<CompDef> {
             vec![func("P", "Heat flow", "Main", "t [s]", "W", FnSpec::Const { v: 10.0 })],
         ),
         ct(
+            "th_reaction",
+            "Exothermic Reaction",
+            "ΔH",
+            "Heat released by a chemical reaction at the temperature of its node: conversion X from 0 to 1 at the rate dX/dt = A·exp(−E_a/(R·T))·(1 − X)ⁿ, heat flow Q_total·dX/dt into the node (a catalyst pellet, a reactive particle, the decomposition reactions of a battery cell, curing resin). Wired to a Thermal Mass that is cooled (convection, a CFD body), it shows ignition and extinction: thermal runaway when the heat release grows faster with temperature than the cooling (Semenov).",
+            vec![hp("node", Side::Top)],
+            vec![
+                num("q_total", "Total heat of reaction", "Main", "J", 2000.0).help("Reactant mass × specific heat of reaction (e.g. 2 g × 1000 J/g). The heat released when the conversion goes from 0 to 1."),
+                num("a", "Pre-exponential factor A", "Main", "1/s", 1.0e9),
+                num("ea", "Activation energy E_a", "Main", "kJ/mol", 80.0).help("≈ 50–120 catalytic oxidation, 135 SEI decomposition of a Li-ion anode (A = 1.67e15 1/s), 150–200 cathode and electrolyte decomposition."),
+                num("order", "Reaction order n", "Main", "-", 1.0),
+                num("x0", "Initial conversion X₀", "Initial state", "-", 0.0),
+            ],
+        ),
+        ct(
             "th_conduction",
             "Conduction",
             "▭",
@@ -144,6 +161,39 @@ pub fn defs() -> Vec<CompDef> {
                 num("view", "View factor F", "Main", "-", 1.0),
                 num("area", "Area A", "Main", "m²", 0.01).help(area_help),
                 t_fn("Tenv", "Environment temperature (env port open)"),
+            ],
+        ),
+        CompDef {
+            kind: "th_pump",
+            name: "Coolant Pump / Fan (shaft)",
+            dim: Dim::D0,
+            cat: Cat::Thermal,
+            also: &[Dim::D3],
+            icon: "⊛",
+            chrono: network_object("th_pump"),
+            description: "Shaft-driven pump (or fan) of a coolant stream from 'in' to 'out', following the affinity laws: the flow rate is proportional to the shaft speed, Q = Q_rated·n/n_rated, the shaft power to its cube, P = P_rated·(n/n_rated)³, and the pump loads its shaft with the torque P/ω against the rotation (an electric motor, an engine belt or a turbine drives it through a Shaft). Like a Coolant Flow it carries the enthalpy ṁ·c_p·T of the upstream node downstream; a fraction of the shaft power ends up as heat in the fluid. Coolant Flows of the same loop follow its flow with 'Same flow as' = this pump. Channels: enthalpy flow, temperatures, flow rate, speed, shaft power, load torque.",
+            ports: vec![hp("in", Side::Left), hp("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom)],
+            params: vec![
+                num("q", "Flow rate at the rated speed", "Main", "L/min", 10.0),
+                num("n_rated", "Rated speed", "Main", "rpm", 3000.0),
+                num("p_rated", "Shaft power at the rated speed", "Main", "W", 50.0).help("Hydraulic power / efficiency at the rated point: Q·Δp/η (≈ 20–100 W for automotive electric coolant pumps)."),
+                num("heat_frac", "Fraction of the shaft power heating the fluid", "Main", "-", 1.0),
+                num("rho", "Density ρ", "Fluid", "kg/m³", 1070.0),
+                num("cp", "Specific heat c_p", "Fluid", "J/(kg·K)", 3300.0),
+            ],
+        },
+        ct(
+            "th_heat_pipe",
+            "Heat Pipe / Vapor Chamber",
+            "═",
+            "Heat pipe (or vapor chamber, thermosyphon) carrying heat from its evaporator end to its condenser end by evaporation and condensation of a working fluid: Q = G·(T_evap − T_cond) with a high effective conductance G while the mean temperature is inside the operating range of the fluid (frozen or dried-out outside: only the wall conductance G_off), limited to the capillary (wick) limit Q_max: when G·ΔT would exceed it the pipe carries Q_max and the evaporator end heats up. Typical 6 mm copper–water pipe, 150 mm: G ≈ 2–10 W/K, Q_max ≈ 20–40 W (lower against gravity); operating range ≈ 278–523 K for water. The state follows the end temperatures of the start of each step. Channels: heat flow, end temperatures, heat transferred.",
+            vec![hp("evap", Side::Left), hp("cond", Side::Right)],
+            vec![
+                num("g", "Effective conductance G", "Main", "W/K", 5.0).help("1 / (evaporator + vapor + condenser resistances): ≈ 2–10 W/K for a 6–8 mm copper–water heat pipe, 20–100 W/K for vapor chambers."),
+                num("q_max", "Maximum heat flow Q_max (capillary limit)", "Main", "W", 30.0),
+                num("t_min", "Lowest operating temperature", "Operating range", "K", 278.15).help("Below it the working fluid is frozen / too viscous (water: ≈ 5 °C)."),
+                num("t_max", "Highest operating temperature", "Operating range", "K", 523.15).help("Above it the pipe dries out or over-pressurizes (water: ≈ 250 °C)."),
+                num("g_off", "Wall conductance G_off", "Operating range", "W/K", 0.05).help("Conduction of the empty wall outside the operating range."),
             ],
         ),
         ct(
@@ -233,6 +283,8 @@ struct Link {
     speed: FnSpec,
     lpm: f64,
     heat: f64,
+    /// coolant stream: the pump (Coolant Flow) whose flow this section follows ('Same flow as'), else empty
+    leader: String,
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +295,44 @@ struct Source {
     /// settable heat flux of the FE face load (-1: lumped)
     fn_q: i32,
     q: f64,
+    /// Arrhenius kinetics of an exothermic reaction (else the heat flow is p(t))
+    rx: Option<Rx>,
+}
+
+/// Exothermic reaction of a source: dX/dt = a·exp(−ea/(R·T))·(1 − X)ⁿ, heat q_total·dX/dt.
+#[derive(Clone, Debug)]
+struct Rx {
+    q_total: f64,
+    a: f64,
+    /// activation temperature E_a/R [K]
+    ta: f64,
+    order: f64,
+    x: f64,
+    /// rate of the last step [1/s]
+    rate: f64,
+}
+
+impl Rx {
+    fn rate_at(&self, t: f64) -> f64 {
+        if t <= 0.0 || self.x >= 1.0 {
+            return 0.0;
+        }
+        self.a * (-self.ta / t).exp() * (1.0 - self.x).max(0.0).powf(self.order)
+    }
+
+    /// Advances the conversion over `dt` at the temperature `t` (exact for first order, the rate held over the
+    /// step otherwise) and returns the mean heat flow of the step.
+    fn advance(&mut self, t: f64, dt: f64) -> f64 {
+        let k = if t > 0.0 { self.a * (-self.ta / t).exp() } else { 0.0 };
+        let x0 = self.x;
+        self.x = if (self.order - 1.0).abs() < 1e-9 {
+            1.0 - (1.0 - x0) * (-k * dt).exp()
+        } else {
+            (x0 + k * (1.0 - x0).max(0.0).powf(self.order) * dt).min(1.0)
+        };
+        self.rate = self.rate_at(t);
+        self.q_total * (self.x - x0) / dt.max(1e-300)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -260,6 +350,8 @@ struct Attach {
     fn_q: i32,
     /// loss of the last step [W]
     p: f64,
+    /// port: 0 the heat port of a lossy device, 1 / 2 the hot / cold side of a thermoelectric module
+    side: u8,
 }
 
 /// The thermal network of a model.
@@ -277,6 +369,57 @@ pub struct Runtime {
     iterations: usize,
     /// no Chrono parts (circuit and heat transfer components only)
     pub pure: bool,
+    /// node / surface of every heat port of the model (external couplings attach through it)
+    ends: HashMap<(u32, String), End>,
+    /// heat exchanged with other solvers (CFD bodies): heat leaving the node = g·(T − t_f) + q
+    ext: Vec<Ext>,
+    /// heat pipes: their link and operating data
+    hp: Vec<HeatPipe>,
+    /// shaft-driven pumps / fans of coolant streams
+    pumps: Vec<Pump>,
+    /// convections between lumped ends that an external input may drive: (component, link, area [m²])
+    conv: Vec<(String, usize, f64)>,
+}
+
+/// A shaft-driven pump or fan (affinity laws): flow ∝ n, shaft power ∝ n³, load torque P/ω on its shaft.
+#[derive(Clone, Debug)]
+struct Pump {
+    link: usize,
+    comp: String,
+    shaft: i32,
+    item: i32,
+    /// rated speed [rad/s], shaft power at the rated speed [W], fraction of it heating the fluid
+    w_r: f64,
+    p_r: f64,
+    frac: f64,
+    omega: f64,
+    power: f64,
+    torque: f64,
+}
+
+/// A heat pipe: conductance `g` while the mean temperature lies in [t_min, t_max] (else `g_off`, the
+/// wall), the transported heat limited to `q_max` (capillary / wick limit).
+#[derive(Clone, Debug)]
+struct HeatPipe {
+    link: usize,
+    g: f64,
+    g_off: f64,
+    q_max: f64,
+    t_min: f64,
+    t_max: f64,
+    limited: bool,
+}
+
+/// Heat exchange of a node with an external solver (a CFD body): the heat flow leaving the node
+/// is `g·(T − t_f) + q` (conductance to a fluid temperature, solved implicitly, plus an explicit flow).
+#[derive(Clone, Debug)]
+struct Ext {
+    at: End,
+    g: f64,
+    t_f: f64,
+    q: f64,
+    /// heat flow of the last step [W]
+    out: f64,
 }
 
 /// Groups of heat ports (thermal nets): members and the FE areas among them.
@@ -372,7 +515,7 @@ fn uses_network(project: &Project) -> bool {
 }
 
 /// Builds the network; None when the model has no heat transfer components or wired heat ports.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &HashMap<(u32, String), Target>, circuit: &mut Option<crate::circuit::link::Runtime>) -> Result<Option<Runtime>, String> {
+pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &HashMap<(u32, String), Target>, circuit: &mut Option<crate::circuit::link::Runtime>, shaft_ports: &HashMap<(u32, String), i32>) -> Result<Option<Runtime>, String> {
     if !uses_network(project) {
         return Ok(None);
     }
@@ -416,7 +559,13 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
         }
         nets.net(comp, port).map(|n| end_of_net[n]).unwrap_or(End::Free)
     };
-    let mut rt = Runtime { nodes, surfs, links: vec![], sources: vec![], fixed: vec![], attach: vec![], masses: vec![], out: vec![], t: 0.0, iterations: 0, pure: project.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind)) };
+    let mut ends = HashMap::new();
+    for m in &nets.members {
+        for k in m {
+            ends.insert(k.clone(), end(k.0, &k.1));
+        }
+    }
+    let mut rt = Runtime { nodes, surfs, links: vec![], sources: vec![], fixed: vec![], attach: vec![], masses: vec![], out: vec![], t: 0.0, iterations: 0, pure: project.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind)), ends, ext: vec![], hp: vec![], pumps: vec![], conv: vec![] };
     for s in rt.surfs.iter_mut() {
         s.refresh(&mut cx.sim);
     }
@@ -489,7 +638,17 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                     fn_q = settable(cx, f.eval(0.0) / rt.surfs[si].area)?;
                     face_load(cx, si, 2, 0.0, fn_q)?;
                 }
-                rt.sources.push(Source { comp: name.clone(), at, p: f, fn_q, q: 0.0 });
+                rt.sources.push(Source { comp: name.clone(), at, p: f, fn_q, q: 0.0, rx: None });
+            }
+            "th_reaction" => {
+                let at = end(c.id, "node");
+                let mut fn_q = -1;
+                if let End::Surf(si) = at {
+                    fn_q = settable(cx, 0.0)?;
+                    face_load(cx, si, 2, 0.0, fn_q)?;
+                }
+                let rx = Rx { q_total: p.num("q_total")?.max(0.0), a: p.num("a")?.max(0.0), ta: p.num("ea")? * 1000.0 / 8.314462618, order: p.num("order")?.max(0.0), x: p.num("x0")?.clamp(0.0, 1.0), rate: 0.0 };
+                rt.sources.push(Source { comp: name.clone(), at, p: FnSpec::Const { v: 0.0 }, fn_q, q: 0.0, rx: Some(rx) });
             }
             "th_conduction" | "th_convection" | "th_radiation" => {
                 let (pa, pb) = match c.kind.as_str() {
@@ -539,12 +698,47 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                         fns[k] = fid;
                     }
                 }
+                if c.kind == "th_convection" && fns == [-1, -1] {
+                    let area = fe_area.unwrap_or(p.num("area").map_err(ctx)?);
+                    rt.conv.push((name.clone(), rt.links.len(), area));
+                }
                 let kind: &'static str = match c.kind.as_str() {
                     "th_conduction" => "th_conduction",
                     "th_convection" => "th_convection",
                     _ => "th_radiation",
                 };
-                rt.links.push(Link { comp: name.clone(), kind, path, a, b, free, fn_a: fns[0], fn_b: fns[1], q: 0.0, e: 0.0, rad, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0 });
+                rt.links.push(Link { comp: name.clone(), kind, path, a, b, free, fn_a: fns[0], fn_b: fns[1], q: 0.0, e: 0.0, rad, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new() });
+            }
+            "th_heat_pipe" => {
+                let (a, b) = (end(c.id, "evap"), end(c.id, "cond"));
+                if a == End::Free || b == End::Free {
+                    return Err(ctx("both ends (evaporator and condenser) must be wired".into()));
+                }
+                let (g, g_off, q_max) = (p.num("g").map_err(ctx)?, p.num("g_off").map_err(ctx)?, p.num("q_max").map_err(ctx)?);
+                let (t_min, t_max) = (p.num("t_min").map_err(ctx)?, p.num("t_max").map_err(ctx)?);
+                if g <= 0.0 || g_off < 0.0 || q_max <= 0.0 || t_max <= t_min {
+                    return Err(ctx("the conductance and the maximum heat flow must be positive, the wall conductance not negative and the operating range not empty".into()));
+                }
+                rt.hp.push(HeatPipe { link: rt.links.len(), g, g_off, q_max, t_min, t_max, limited: false });
+                rt.links.push(Link { comp: name.clone(), kind: "th_heat_pipe", path: Path::Lin(g), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new() });
+            }
+            "th_pump" => {
+                let (a, b) = (end(c.id, "in"), end(c.id, "out"));
+                if !matches!((a, b), (End::Node(_), End::Node(_))) {
+                    return Err(ctx("ports 'in' and 'out' must both be wired to lumped heat nodes".into()));
+                }
+                let Some(&sid) = shaft_ports.get(&(c.id, "shaft".to_string())) else {
+                    return Err(ctx("wire the 'shaft' port to a Shaft (motor, engine or turbine drive)".into()));
+                };
+                let (lpm, n_r, p_r) = (p.num("q").map_err(ctx)?.max(0.0), p.num("n_rated").map_err(ctx)?, p.num("p_rated").map_err(ctx)?.max(0.0));
+                if n_r <= 0.0 {
+                    return Err(ctx("the rated speed must be positive".into()));
+                }
+                let k = lpm / 60000.0 * p.num("rho").map_err(ctx)? * p.num("cp").map_err(ctx)?;
+                let g = cx.ground_shaft()?;
+                let item = cx.sim.shaft_couple_add(12, sid, g, -1, &[], -1, -1)?;
+                rt.pumps.push(Pump { link: rt.links.len(), comp: name.clone(), shaft: sid, item, w_r: n_r * std::f64::consts::PI / 30.0, p_r, frac: p.num("heat_frac").map_err(ctx)?.clamp(0.0, 1.0), omega: 0.0, power: 0.0, torque: 0.0 });
+                rt.links.push(Link { comp: name.clone(), kind: "th_pump", path: Path::Adv(k.max(0.0)), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 0.0 }, lpm, heat: 0.0, leader: String::new() });
             }
             "th_flow" => {
                 let (a, b) = (end(c.id, "in"), end(c.id, "out"));
@@ -556,7 +750,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 let lp = if leader.trim().is_empty() {
                     None
                 } else {
-                    let lc = project.components.iter().find(|x| x.kind == "th_flow" && x.name == leader.trim()).ok_or_else(|| ctx(format!("'{}' is not a Coolant Flow component", leader.trim())))?;
+                    let lc = project.components.iter().find(|x| matches!(x.kind.as_str(), "th_flow" | "th_pump") && x.name == leader.trim()).ok_or_else(|| ctx(format!("'{}' is not a Coolant Flow or Pump component", leader.trim())))?;
                     Some(P { comp: lc, project, case })
                 };
                 let src = lp.as_ref().unwrap_or(&p);
@@ -564,7 +758,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 let speed = src.func("speed");
                 let k = lpm / 60000.0 * src.num("rho").map_err(ctx)? * src.num("cp").map_err(ctx)?;
                 let heat = p.num("p_heat").map_err(ctx)?.max(0.0);
-                rt.links.push(Link { comp: name.clone(), kind: "th_flow", path: Path::Adv(k.max(0.0)), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed, lpm, heat });
+                rt.links.push(Link { comp: name.clone(), kind: "th_flow", path: Path::Adv(k.max(0.0)), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed, lpm, heat, leader: leader.trim().to_string() });
             }
             _ => {}
         }
@@ -597,11 +791,44 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 }
                 End::Free => continue,
             }
-            rt.attach.push(Attach { elem, at, fn_q, p: 0.0 });
+            rt.attach.push(Attach { elem, at, fn_q, p: 0.0, side: 0 });
+        }
+        // thermoelectric modules: Peltier and Joule heat into the hot and cold side nodes, the conduction
+        // between the sides as a heat path
+        for c in project.components.iter().filter(|c| c.kind == "el_peltier") {
+            let Some(elem) = crt.circuit.elems.iter().position(|e| e.comp == c.name && matches!(e.kind, eng::Kind::Tec(_))) else { continue };
+            let eng::Kind::Tec(m) = &crt.circuit.elems[elem].kind else { continue };
+            let k = m.k;
+            let (h, cl) = (end(c.id, "hot"), end(c.id, "cold"));
+            for (side, at) in [(1u8, h), (2u8, cl)] {
+                let mut fn_q = -1;
+                match at {
+                    End::Node(i) => {
+                        if rt.nodes[i].t.is_nan() {
+                            rt.nodes[i].t = t_amb + K0;
+                        }
+                    }
+                    End::Surf(si) => {
+                        fn_q = settable(cx, 0.0)?;
+                        face_load(cx, si, 2, 0.0, fn_q)?;
+                    }
+                    End::Free => continue,
+                }
+                rt.attach.push(Attach { elem, at, fn_q, p: 0.0, side });
+            }
+            if h != End::Free && cl != End::Free && k > 0.0 {
+                if matches!(h, End::Surf(_)) || matches!(cl, End::Surf(_)) {
+                    return Err(format!("{}: wire the sides of a thermoelectric module to lumped nodes (Thermal Masses, or through a Conduction component to an FE surface)", c.name));
+                }
+                rt.links.push(Link { comp: c.name.clone(), kind: "el_peltier", path: Path::Lin(k), a: h, b: cl, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new() });
+            }
         }
         for a in &rt.attach {
-            let t = rt.temp(a.at, 0.0) - K0;
-            eng::set_heat_temp(&mut crt.circuit.elems[a.elem].kind, t);
+            let t = rt.temp(a.at, 0.0);
+            match a.side {
+                0 => eng::set_heat_temp(&mut crt.circuit.elems[a.elem].kind, t - K0),
+                s => eng::set_side_temp(&mut crt.circuit.elems[a.elem].kind, s == 1, t),
+            }
         }
     }
     // remaining nodes without an initial temperature: room temperature
@@ -656,6 +883,78 @@ impl Surf {
 }
 
 impl Runtime {
+    /// Attaches an external heat exchange (a CFD body) to the node of heat port `port` of component `comp`.
+    /// None when the port is not wired to the network.
+    pub(crate) fn ext_attach(&mut self, comp: u32, port: &str) -> Result<Option<usize>, String> {
+        match self.ends.get(&(comp, port.to_string())).copied() {
+            None | Some(End::Free) => Ok(None),
+            Some(End::Surf(_)) => Err("a CFD heat port cannot be wired to a painted FE surface directly: connect it through a Conduction component or a Thermal Mass".into()),
+            Some(e) => {
+                self.ext.push(Ext { at: e, g: 0.0, t_f: 293.15, q: 0.0, out: 0.0 });
+                Ok(Some(self.ext.len() - 1))
+            }
+        }
+    }
+
+    /// Sets the heat exchange of an external coupling for the next step: heat leaving the node = g·(T − t_f) + q.
+    pub fn ext_set(&mut self, i: usize, g: f64, t_f: f64, q: f64) {
+        if let Some(e) = self.ext.get_mut(i) {
+            e.g = g.max(0.0);
+            e.t_f = t_f;
+            e.q = q;
+        }
+    }
+
+    /// Imposes an input of a component of the network (control blocks): the heat flow 'P' of a Heat Flow
+    /// Source, the speed fraction 'speed' of a Coolant Flow (and the sections following it), the temperature
+    /// 'T' of a Fixed Temperature, the film coefficient 'h' of a Convection between two lumped nodes (the
+    /// conductance h·A). False when the component is not part of the network (or the convection acts on an
+    /// FE surface, whose face load is fixed).
+    pub fn set_input(&mut self, comp: &str, key: &str, v: f64) -> bool {
+        let f = FnSpec::Const { v };
+        match key {
+            "P" => self.sources.iter_mut().filter(|s| s.comp == comp && s.rx.is_none()).fold(false, |_, s| {
+                s.p = f.clone();
+                true
+            }),
+            "speed" => {
+                let mut ok = false;
+                for l in self.links.iter_mut().filter(|l| l.kind == "th_flow" && (l.comp == comp || l.leader == comp)) {
+                    l.speed = f.clone();
+                    ok = true;
+                }
+                ok
+            }
+            "h" => {
+                // film coefficient of a convection between lumped ends: the conductance follows h·A
+                let mut ok = false;
+                for (_, li, area) in self.conv.iter().filter(|c| c.0 == comp) {
+                    self.links[*li].path = Path::Lin((v * area).max(0.0));
+                    ok = true;
+                }
+                ok
+            }
+            "T" => {
+                let Some(at) = self.fixed.iter().find(|x| x.comp == comp).map(|x| x.at) else { return false };
+                if let End::Node(i) = at {
+                    self.nodes[i].fixed = Some(f);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Temperature [K] of the node of an external coupling.
+    pub fn ext_temp(&self, i: usize) -> f64 {
+        self.ext.get(i).map(|e| self.temp(e.at, self.t)).unwrap_or(293.15)
+    }
+
+    /// Heat flow [W] that left the node of an external coupling in the last step.
+    pub fn ext_heat(&self, i: usize) -> f64 {
+        self.ext.get(i).map(|e| e.out).unwrap_or(0.0)
+    }
+
     /// Temperature [K] at an end (open ends: the function of the given link, room temperature here).
     fn temp(&self, e: End, _t: f64) -> f64 {
         match e {
@@ -682,9 +981,29 @@ impl Runtime {
 
     /// Before the Chrono step from `t`: circuit losses of the step just computed, FE face loads.
     pub fn before(&mut self, sim: &mut crate::chrono::Sim, circuit: Option<&mut Circuit>, t: f64, dt: f64) {
+        // shaft-driven pumps: flow from the shaft speed, load torque on the shaft (held over the step)
+        for k in 0..self.pumps.len() {
+            let pm = &mut self.pumps[k];
+            let w = sim.shaft_get(pm.shaft)[1];
+            let s = w.abs() / pm.w_r;
+            pm.omega = w;
+            pm.power = pm.p_r * s * s * s;
+            pm.torque = -w.signum() * pm.p_r * s * s / pm.w_r;
+            sim.shaft_torque_set(pm.item, pm.torque);
+            let (li, name, heat) = (pm.link, pm.comp.clone(), pm.frac * pm.power);
+            self.links[li].speed = FnSpec::Const { v: s };
+            self.links[li].heat = heat;
+            for l in self.links.iter_mut().filter(|l| l.leader == name) {
+                l.speed = FnSpec::Const { v: s };
+            }
+        }
         if let Some(c) = circuit {
             for a in self.attach.iter_mut() {
-                a.p = eng::take_heat(&mut c.elems[a.elem].kind) / dt.max(1e-300);
+                let e = match a.side {
+                    0 => eng::take_heat(&mut c.elems[a.elem].kind),
+                    s => eng::take_heat_side(&mut c.elems[a.elem].kind, s == 1),
+                };
+                a.p = e / dt.max(1e-300);
             }
         }
         for a in &self.attach {
@@ -694,7 +1013,8 @@ impl Runtime {
         }
         for s in &self.sources {
             if let End::Surf(si) = s.at {
-                sim.function_set_const(s.fn_q, s.p.eval(t + dt) / self.surfs[si].area);
+                let q = if s.rx.is_some() { s.q } else { s.p.eval(t + dt) };
+                sim.function_set_const(s.fn_q, q / self.surfs[si].area);
             }
         }
         for l in &self.links {
@@ -719,7 +1039,11 @@ impl Runtime {
         self.t = t1;
         if let Some(c) = circuit {
             for a in &self.attach {
-                eng::set_heat_temp(&mut c.elems[a.elem].kind, self.temp(a.at, t1) - K0);
+                let t = self.temp(a.at, t1);
+                match a.side {
+                    0 => eng::set_heat_temp(&mut c.elems[a.elem].kind, t - K0),
+                    s => eng::set_side_temp(&mut c.elems[a.elem].kind, s == 1, t),
+                }
             }
         }
         for l in self.links.iter_mut() {
@@ -732,6 +1056,10 @@ impl Runtime {
     /// Steady state of the network (Static study; circuit losses are not included).
     pub fn steady(&mut self) -> Result<(), String> {
         self.solve(0.0, None)?;
+        // heat pipes: the operating state follows the solution (fixed point)
+        for _ in 0..if self.hp.is_empty() { 0 } else { 30 } {
+            self.solve(0.0, None)?;
+        }
         self.outputs();
         Ok(())
     }
@@ -744,10 +1072,36 @@ impl Runtime {
                 nd.t = f.eval(t1);
             }
         }
+        // heat pipes: conductance of the operating state at the present end temperatures (capillary limit)
+        for k in 0..self.hp.len() {
+            let li = self.hp[k].link;
+            let (ta, tb) = (self.temp(self.links[li].a, t1), self.temp(self.links[li].b, t1));
+            let h = &mut self.hp[k];
+            let tm = 0.5 * (ta + tb);
+            let mut g = if tm >= h.t_min && tm <= h.t_max { h.g } else { h.g_off };
+            h.limited = false;
+            let dt = (ta - tb).abs();
+            if g * dt > h.q_max && g > h.g_off {
+                g = (h.q_max / dt.max(1e-12)).max(h.g_off);
+                h.limited = true;
+            }
+            self.links[li].path = Path::Lin(g);
+        }
         // heat input of sources and circuit components per node
         let mut q_in = vec![0.0; n];
-        for s in self.sources.iter_mut() {
-            s.q = s.p.eval(t1);
+        let t_now: Vec<f64> = self.sources.iter().map(|s| self.temp(s.at, t1)).collect();
+        for (s, tn) in self.sources.iter_mut().zip(t_now) {
+            s.q = match s.rx.as_mut() {
+                // the reaction runs at the temperature of the start of the step (explicit; steady state: the rate at X)
+                Some(rx) => match dt {
+                    Some(h) => rx.advance(tn, h),
+                    None => {
+                        rx.rate = rx.rate_at(tn);
+                        rx.q_total * rx.rate
+                    }
+                },
+                None => s.p.eval(t1),
+            };
             if let End::Node(i) = s.at {
                 q_in[i] += s.q;
             }
@@ -789,6 +1143,13 @@ impl Runtime {
                     }
                 }
                 rhs[i] += q_in[i];
+            }
+            for e in &self.ext {
+                if let End::Node(i) = e.at
+                    && self.nodes[i].fixed.is_none() {
+                        a.add(i, i, e.g);
+                        rhs[i] += e.g * e.t_f - e.q;
+                    }
             }
             for l in &self.links {
                 if let Path::Adv(k) = l.path {
@@ -853,6 +1214,10 @@ impl Runtime {
         for (nd, t) in self.nodes.iter_mut().zip(&it_t) {
             nd.t = *t;
         }
+        let ext_out: Vec<f64> = self.ext.iter().map(|e| e.g * (self.temp(e.at, t1) - e.t_f) + e.q).collect();
+        for (e, q) in self.ext.iter_mut().zip(ext_out) {
+            e.out = q;
+        }
         // heat flows of the paths at the new temperatures, reactions of fixed temperatures
         let mut flows: Vec<f64> = vec![];
         for l in &self.links {
@@ -880,6 +1245,11 @@ impl Runtime {
                     }
                 }
                 f.q += q_in[i];
+                for e in &self.ext {
+                    if e.at == End::Node(i) {
+                        f.q -= e.out;
+                    }
+                }
             }
         }
         for m in self.masses.iter_mut() {
@@ -903,21 +1273,35 @@ impl Runtime {
         for s in &self.sources {
             lab(&mut v, &s.comp, "temperature", "K");
             lab(&mut v, &s.comp, "heat flow", "W");
+            if s.rx.is_some() {
+                lab(&mut v, &s.comp, "conversion", "-");
+                lab(&mut v, &s.comp, "reaction rate", "1/s");
+                lab(&mut v, &s.comp, "heat released", "J");
+            }
         }
         for l in &self.links {
             let (a, b) = match l.kind {
                 "th_radiation" => ("surface temperature", "environment temperature"),
                 "th_convection" => ("surface temperature", "fluid temperature"),
                 "th_flow" => ("temperature in", "temperature out"),
+                "th_heat_pipe" => ("evaporator temperature", "condenser temperature"),
                 _ => ("temperature a", "temperature b"),
             };
-            lab(&mut v, &l.comp, if l.kind == "th_flow" { "enthalpy flow (rel. 0 °C)" } else { "heat flow" }, "W");
+            let (a, b) = if l.kind == "el_peltier" { ("hot node temperature", "cold node temperature") } else { (a, b) };
+            let adv = matches!(l.path, Path::Adv(_));
+            let (a, b) = if adv { ("temperature in", "temperature out") } else { (a, b) };
+            lab(&mut v, &l.comp, if adv { "enthalpy flow (rel. 0 °C)" } else if l.kind == "el_peltier" { "back-conduction heat flow" } else { "heat flow" }, "W");
             lab(&mut v, &l.comp, a, "K");
             lab(&mut v, &l.comp, b, "K");
             lab(&mut v, &l.comp, "heat transferred", "J");
-            if l.kind == "th_flow" {
+            if adv {
                 lab(&mut v, &l.comp, "flow rate", "L/min");
             }
+        }
+        for pm in &self.pumps {
+            lab(&mut v, &pm.comp, "speed", "rpm");
+            lab(&mut v, &pm.comp, "shaft power", "W");
+            lab(&mut v, &pm.comp, "load torque", "N·m");
         }
         v
     }
@@ -936,7 +1320,15 @@ impl Runtime {
         }
         for s in &self.sources {
             o.push(self.temp(s.at, t));
-            o.push(s.p.eval(t));
+            match &s.rx {
+                Some(rx) => {
+                    o.push(s.q);
+                    o.push(rx.x);
+                    o.push(rx.rate);
+                    o.push(rx.x * rx.q_total);
+                }
+                None => o.push(s.p.eval(t)),
+            }
         }
         for l in &self.links {
             o.push(l.q);
@@ -946,6 +1338,11 @@ impl Runtime {
             if matches!(l.path, Path::Adv(_)) {
                 o.push(l.lpm * l.speed.eval(t).max(0.0));
             }
+        }
+        for pm in &self.pumps {
+            o.push(pm.omega * 30.0 / std::f64::consts::PI);
+            o.push(pm.power);
+            o.push(pm.torque);
         }
         self.out = o;
     }
@@ -971,6 +1368,105 @@ impl Runtime {
 }
 
 // ------------------------------------------------------------------------------------------ checks
+
+/// Checks of the groups of thermal nodes linked by heat paths: a heated group needs a heat sink
+/// (a Fixed Temperature or an open Convection / Radiation port) in a Static study and some heat capacity
+/// or sink in a Transient one; coolant streams must leave every node they enter (mass balance).
+fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
+    let kind = |id: u32| p.comp(id).map(|c| c.kind.as_str()).unwrap_or("");
+    let n = nets.members.len();
+    let wired_net = |k: usize| nets.members[k].len() > 1 || !nets.fe[k].is_empty();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "th_conduction" | "th_convection" | "th_radiation" | "th_flow" | "el_peltier" | "th_heat_pipe" | "th_pump")) {
+        let (pa, pb) = match c.kind.as_str() {
+            "th_heat_pipe" => ("evap", "cond"),
+            "th_conduction" => ("a", "b"),
+            "el_peltier" => ("hot", "cold"),
+            "th_convection" => ("surface", "fluid"),
+            "th_radiation" => ("surface", "env"),
+            _ => ("in", "out"),
+        };
+        if let (Some(a), Some(b)) = (nets.net(c.id, pa).filter(|_| nets.wired(c.id, pa)), nets.net(c.id, pb).filter(|_| nets.wired(c.id, pb))) {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            parent[ra] = rb;
+        }
+    }
+    let transient = p.study.kind == StudyKind::Transient;
+    let groups: usize = n;
+    let (mut heated, mut sink, mut cap, mut fe, mut first) = (vec![false; groups], vec![false; groups], vec![false; groups], vec![false; groups], vec![None; groups]);
+    for k in 0..n {
+        if !wired_net(k) {
+            continue;
+        }
+        let g = find(&mut parent, k);
+        fe[g] |= !nets.fe[k].is_empty();
+        for (id, port) in &nets.members[k] {
+            first[g] = first[g].or(Some(*id));
+            match kind(*id) {
+                "th_heat_source" | "th_reaction" => heated[g] = true,
+                "th_temperature" => sink[g] = true,
+                "th_mass" => cap[g] = true,
+                // an open fluid / environment port is a fixed temperature
+                "th_convection" if port == "surface" && !nets.wired(*id, "fluid") => sink[g] = true,
+                "th_radiation" if port == "surface" && !nets.wired(*id, "env") => sink[g] = true,
+                // CFD bodies exchange heat only in the Transient study
+                "cfd_body" => sink[g] |= transient,
+                k if crate::circuit::is_circuit(k) => {
+                    heated[g] = true;
+                    if p.comp(*id).map(|c| matches!(c.params.get("thermal"), Some(Value::Bool(true)))).unwrap_or(false) {
+                        cap[g] = true;
+                    }
+                }
+                // heat ports of other solvers (refrigerant lines, gas volumes, …) exchange heat with the node
+                k if !is_thermal(k) => sink[g] = true,
+                _ => {}
+            }
+        }
+    }
+    for g in 0..groups {
+        if !heated[g] || sink[g] || fe[g] {
+            continue;
+        }
+        if p.study.kind == StudyKind::Static {
+            out.push(Issue { error: true, comp: first[g], conn: None, msg: "Static study: this heated group of thermal nodes has no heat sink. Add a Fixed Temperature, or leave the fluid / environment port of a Convection / Radiation open (thermal masses store heat and CFD bodies exchange heat only in the Transient study), otherwise there is no steady state".into() });
+        } else if transient && !cap[g] {
+            out.push(Issue { error: false, comp: first[g], conn: None, msg: "this heated group of thermal nodes has neither a heat sink nor any heat capacity: its temperature is not defined (add a Thermal Mass, a Fixed Temperature or an open Convection port)".into() });
+        }
+    }
+    // coolant streams: every stream that enters a lumped node must leave it with the same flow (same pump)
+    let leader = |c: &crate::model::Component| match c.params.get("same_as") {
+        Some(Value::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => c.name.clone(),
+    };
+    let mut ins: HashMap<usize, Vec<(String, u32)>> = HashMap::new();
+    let mut outs: HashMap<usize, Vec<(String, u32)>> = HashMap::new();
+    for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "th_flow" | "th_pump")) {
+        if let Some(a) = nets.net(c.id, "in").filter(|_| nets.wired(c.id, "in")) {
+            outs.entry(a).or_default().push((leader(c), c.id));
+        }
+        if let Some(b) = nets.net(c.id, "out").filter(|_| nets.wired(c.id, "out")) {
+            ins.entry(b).or_default().push((leader(c), c.id));
+        }
+    }
+    let mut keys: Vec<usize> = ins.keys().chain(outs.keys()).copied().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for k in keys {
+        if nets.members[k].iter().any(|(id, _)| kind(*id) == "th_temperature") {
+            continue;
+        }
+        let mut a: Vec<String> = ins.get(&k).map(|v| v.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
+        let mut b: Vec<String> = outs.get(&k).map(|v| v.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
+        a.sort();
+        b.sort();
+        let id = ins.get(&k).and_then(|v| v.first()).or_else(|| outs.get(&k).and_then(|v| v.first())).map(|x| x.1);
+        if a.len() != b.len() {
+            out.push(Issue { error: true, comp: id, conn: None, msg: format!("coolant mass balance: {} stream(s) enter this node and {} leave it. The fluid must leave every lumped volume it enters (close the loop with Coolant Flows, or end it on a Fixed Temperature)", a.len(), b.len()) });
+        } else if a != b {
+            out.push(Issue { error: false, comp: id, conn: None, msg: "coolant mass balance: the streams entering and leaving this node follow different pumps; unless their flow rates are equal at every instant, heat is created or lost (use 'Same flow as' with the pump's name)".into() });
+        }
+    }
+}
 
 /// Model checks of the heat transfer components and heat ports.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
@@ -1024,12 +1520,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             continue;
         }
         let kind = |id: u32| p.comp(id).map(|c| c.kind.as_str()).unwrap_or("");
-        let heated = mem.iter().any(|(id, _)| kind(*id) == "th_heat_source" || crate::circuit::is_circuit(kind(*id)));
-        let outlet = mem.iter().any(|(id, _)| matches!(kind(*id), "th_mass" | "th_temperature") || matches!(kind(*id), "th_conduction" | "th_convection" | "th_radiation" | "th_flow"));
+        let heated = mem.iter().any(|(id, _)| matches!(kind(*id), "th_heat_source" | "th_reaction") || crate::circuit::is_circuit(kind(*id)));
+        let outlet = mem.iter().any(|(id, _)| matches!(kind(*id), "th_mass" | "th_temperature") || matches!(kind(*id), "th_conduction" | "th_convection" | "th_radiation" | "th_flow" | "cfd_body"));
         if heated && !outlet {
             warn(out, mem.first().map(|m| m.0), "a heated node has no thermal mass and no heat path: its temperature grows without bound".into());
         }
     }
+    group_checks(p, &nets, out);
     let mut fixed_on: HashMap<usize, u32> = HashMap::new();
     for c in p.components.iter().filter(|c| is_thermal(&c.kind)) {
         let id = Some(c.id);
@@ -1041,7 +1538,10 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let neg = |k: &str| num(k).map(|v| v < 0.0).unwrap_or(false);
         let nonpos = |k: &str| num(k).map(|v| v <= 0.0).unwrap_or(false);
         match c.kind.as_str() {
-            "th_mass" | "th_temperature" | "th_heat_source" => {
+            "th_mass" | "th_temperature" | "th_heat_source" | "th_reaction" => {
+                if c.kind == "th_reaction" && (neg("q_total") || neg("a") || neg("order")) {
+                    err(out, id, "the heat of reaction, the pre-exponential factor and the order must not be negative".into());
+                }
                 if !nets.wired(c.id, "node") {
                     warn(out, id, "the port is not connected: it acts on a node of its own".into());
                 }
@@ -1072,6 +1572,25 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, id, "the thermal resistance / conductance data must be positive".into());
                 }
             }
+            "th_pump" => {
+                if !p.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == "shaft") || (x.b.comp == c.id && x.b.port == "shaft")) {
+                    err(out, id, "wire the 'shaft' port to a Shaft that drives the pump".into());
+                }
+                if !(nets.wired(c.id, "in") && nets.wired(c.id, "out")) {
+                    err(out, id, "a pump needs both ports in and out wired to heat nodes".into());
+                }
+                if nonpos("n_rated") || neg("q") || neg("p_rated") || nonpos("rho") || nonpos("cp") {
+                    err(out, id, "the rated speed, density and specific heat must be positive, flow and power not negative".into());
+                }
+            }
+            "th_heat_pipe" => {
+                if !(nets.wired(c.id, "evap") && nets.wired(c.id, "cond")) {
+                    err(out, id, "wire both ends (evaporator and condenser) of the heat pipe".into());
+                }
+                if nonpos("g") || nonpos("q_max") || neg("g_off") {
+                    err(out, id, "the conductance and the maximum heat flow must be positive".into());
+                }
+            }
             "th_flow" => {
                 if !nets.wired(c.id, "in") || !nets.wired(c.id, "out") {
                     err(out, id, "a coolant flow needs both ports in and out wired to heat nodes".into());
@@ -1084,8 +1603,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     _ => String::new(),
                 };
                 if !lead.is_empty() {
-                    match p.components.iter().find(|x| x.kind == "th_flow" && x.name == lead) {
-                        None => err(out, id, format!("'{lead}' is not a Coolant Flow component")),
+                    match p.components.iter().find(|x| matches!(x.kind.as_str(), "th_flow" | "th_pump") && x.name == lead) {
+                        None => err(out, id, format!("'{lead}' is not a Coolant Flow or Pump component")),
                         Some(l) if l.id == c.id => err(out, id, "a Coolant Flow cannot follow itself".into()),
                         Some(l) if matches!(l.params.get("same_as"), Some(Value::Text(s)) if !s.trim().is_empty()) => err(out, id, format!("'{lead}' itself follows another Coolant Flow: name the pump directly")),
                         _ => {}

@@ -74,7 +74,7 @@ fn role_of(kind: &str, p_heat: f64) -> &'static str {
         "th_convection" => "convection",
         "th_radiation" => "radiation",
         "th_temperature" => "fixed",
-        "th_heat_source" => "source",
+        "th_heat_source" | "th_reaction" => "source",
         _ => "device",
     }
 }
@@ -130,8 +130,11 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
                         ("th_radiation", "env") => chan(&c.name, "environment temperature"),
                         ("th_flow", "in") => chan(&c.name, "temperature in"),
                         ("th_flow", "out") => chan(&c.name, "temperature out"),
-                        ("th_heat_source", _) => chan(&c.name, "temperature"),
+                        ("th_heat_source", _) | ("th_reaction", _) => chan(&c.name, "temperature"),
                         ("th_temperature", _) => None,
+                        // refrigerant heat exchangers see the node as their secondary inlet / wall temperature
+                        ("ref_condenser" | "ref_evaporator", _) => chan(&c.name, "secondary inlet temperature"),
+                        ("ref_compressor", _) => None,
                         _ => chan(&c.name, "temperature"),
                     };
                     src[n] = match (ch, c.kind.as_str()) {

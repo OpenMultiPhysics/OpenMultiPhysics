@@ -60,7 +60,11 @@ fn heat_examples_run_and_heat() {
     let res = channel(&r, "NTC", "resistance");
     assert!(res.last().unwrap() < &(0.7 * res[0]));
     assert!(last(&r, "NTC", "temperature") > 50.0);
-    assert!(last(&r, "Iload", "current") > 1.2);
+    // capacitor-input load: the cold NTC limits the switch-on current to ≈ 325 V / 10 Ω, the hot one carries the
+    // load current 325 V / (330 Ω + R_NTC)
+    let i = channel(&r, "Iload", "current");
+    assert!(i.iter().cloned().fold(0.0, f64::max) > 25.0);
+    assert!(rel(*i.last().unwrap(), 325.0 / (330.0 + res.last().unwrap())) < 2e-3);
     // DC motor duty cycle: the winding heats under load, cools in the light-load phase and heats again
     let r = run(&demo_id("el_dc_motor_thermal"), 0);
     let tw = channel(&r, "Motor", "winding temperature");

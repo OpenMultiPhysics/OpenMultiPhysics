@@ -26,10 +26,25 @@ fn buck_converter() {
     let ripple = tail.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - tail.iter().cloned().fold(f64::INFINITY, f64::min);
     let (_, di, _) = calc::buck(24.0, 12.0, 60e-6, 47e-6, 100e3);
     assert!(rel(ripple, di) < 0.35, "ripple {ripple} vs {di}");
-    // power balance: input = output + losses of the devices and the inductor
-    let pin = mean_after(&r, "Vin", "power delivered", t0);
-    let pout = mean_after(&r, "Rload", "power", t0);
-    assert!(pin > pout && pout / pin > 0.9, "efficiency {}", pout / pin);
+    // power balance: input = output + losses of the devices and the inductor. The input power is pulsed at
+    // the switching frequency and the output samples (5 per period, landing on the gate edges) alias it, so
+    // the balance uses the energy integrated over every solver step by ammeters in the input and output lines
+    let mut b = B::new("x", "");
+    b.p = demo_id("el_buck");
+    let (vin, q) = (b.p.components.iter().find(|c| c.name == "Vin").unwrap().id, b.p.components.iter().find(|c| c.name == "Q1").unwrap().id);
+    b.p.connections.retain(|x| !((x.a.comp == vin && x.a.port == "p" && x.b.comp == q) || (x.b.comp == vin && x.b.port == "p" && x.a.comp == q)));
+    let am = b.add("el_ammeter", "Iin", 0.0, 0.0, &[]);
+    b.con(vin, "p", am, "p");
+    b.con(am, "n", q, "d");
+    let r2 = run(&b.p, 0);
+    let window = |comp: &str| {
+        let e = channel(&r2, comp, "energy");
+        let k = r2.time.iter().position(|t| *t >= t0 - 1e-12).unwrap();
+        (e.last().unwrap() - e[k]) / (r2.time.last().unwrap() - r2.time[k])
+    };
+    let (pin, pout) = (window("Iin"), window("Iout"));
+    println!("input {pin} W, output {pout} W, efficiency {} (sampled input power {})", pout / pin, mean_after(&r, "Vin", "power delivered", t0));
+    assert!(pin > pout && pout / pin > 0.9 && pout / pin < 0.99, "efficiency {}", pout / pin);
     let loss_q = last(&r, "Q1", "total loss (average)");
     let loss_d = last(&r, "D1", "total loss (average)");
     assert!(loss_q > 0.1 && loss_d > 0.3, "losses {loss_q} {loss_d}");

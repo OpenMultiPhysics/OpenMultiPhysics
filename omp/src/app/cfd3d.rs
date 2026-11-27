@@ -1,0 +1,1689 @@
+//! CFD domains in the 3D animation: the outline of every fluid box, its immersed bodies, rotors (resolved
+//! blades, or the hub, disk and blade lines of an actuator disk) and probes at their poses of the shown
+//! frame, and the flow in the whole volume:
+//!
+//! * slices: any number of planes across the box (x, y or z at any position, or the high-resolution output
+//!   plane), each with its own quantity, smooth-shaded at a chosen resolution (trilinear / bilinear
+//!   interpolation of the stored blocks / pixels), with a read-out under the pointer;
+//! * the volume: an isosurface of a quantity (optionally colored by another one) or a translucent point
+//!   cloud of it;
+//! * streamlines and velocity arrows throughout the volume and tracer particles carried by the flow from
+//!   frame to frame (seeded in the volume or released at the upstream face), colored by a quantity.
+//!
+//! The volume features use the volume output of the domains (`vol_cells`, 3D) or the plane of a 2D domain
+//! (which is the whole lattice). The bodies, rotors and probes become extra rigid-body visuals of the scene
+//! (shaded, labeled and pickable like the Chrono bodies): their poses are appended to the snapshot.
+
+use super::cfd_view::{self, Lines, Overlay};
+use super::view3d::NodeValues;
+use eframe::egui::{self, Color32, RichText};
+use omp::assemble::{Anchor, TriSurf, Visual};
+use omp::cfd::viz::{DomainViz, FieldFrame, ObjKind, VolFrame};
+use omp::model::fmt_num;
+use omp::run::{CaseResult, Snapshot};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+// ---- quantities ---------------------------------------------------------------------------------------------------
+
+/// A flow quantity of the 3D view (world components).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum VField {
+    Speed,
+    Ux,
+    Uy,
+    Uz,
+    Pressure,
+    Vorticity,
+    Temperature,
+}
+
+impl VField {
+    pub const ALL: [VField; 7] = [VField::Speed, VField::Ux, VField::Uy, VField::Uz, VField::Pressure, VField::Vorticity, VField::Temperature];
+    pub fn name(self) -> &'static str {
+        match self {
+            VField::Speed => "speed |u|",
+            VField::Ux => "velocity u_x",
+            VField::Uy => "velocity u_y",
+            VField::Uz => "velocity u_z",
+            VField::Pressure => "gauge pressure",
+            VField::Vorticity => "vorticity |ω|",
+            VField::Temperature => "temperature",
+        }
+    }
+    pub fn unit(self) -> &'static str {
+        match self {
+            VField::Speed | VField::Ux | VField::Uy | VField::Uz => "m/s",
+            VField::Pressure => "Pa",
+            VField::Vorticity => "1/s",
+            VField::Temperature => "K",
+        }
+    }
+    pub fn signed(self) -> bool {
+        matches!(self, VField::Ux | VField::Uy | VField::Uz | VField::Pressure)
+    }
+    pub fn available(self, d: &DomainViz) -> bool {
+        match self {
+            VField::Uz => d.dim3,
+            VField::Temperature => d.thermal,
+            _ => true,
+        }
+    }
+    fn label(self) -> String {
+        format!("{} [{}]", self.name(), self.unit())
+    }
+}
+
+// ---- settings -----------------------------------------------------------------------------------------------------
+
+/// Where a slice lies: the stored output plane (full resolution) or across the volume at a fraction of the box.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SliceAxis {
+    Plane,
+    X,
+    Y,
+    Z,
+}
+
+impl SliceAxis {
+    fn name(self) -> &'static str {
+        match self {
+            SliceAxis::Plane => "output plane",
+            SliceAxis::X => "x",
+            SliceAxis::Y => "y",
+            SliceAxis::Z => "z",
+        }
+    }
+    fn axis(self) -> Option<usize> {
+        match self {
+            SliceAxis::Plane => None,
+            SliceAxis::X => Some(0),
+            SliceAxis::Y => Some(1),
+            SliceAxis::Z => Some(2),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct SliceCfg {
+    pub on: bool,
+    pub axis: SliceAxis,
+    /// position along the axis as a fraction of the box (0 … 1)
+    pub pos: f64,
+    pub field: VField,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VolMode {
+    None,
+    Iso,
+    Cloud,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Seed {
+    /// spread over the fluid of the whole box
+    Volume,
+    /// released at the face the flow comes from (the whole volume when the flow has no clear direction)
+    Upstream,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Cfg {
+    /// domain outlines, bodies, rotors and probes
+    pub show: bool,
+    pub slices: Vec<SliceCfg>,
+    /// nodes along the longer side of a slice
+    pub res: usize,
+    /// color scales over the whole run (else per frame)
+    pub fixed: bool,
+    /// in-plane arrows or streamlines on the output plane
+    pub overlay: Overlay,
+    /// flexible FE parts coupled to the fluid colored by the fluid surface pressure
+    pub surf_p: bool,
+    pub vol_mode: VolMode,
+    pub vol_field: VField,
+    /// isosurface level as a fraction of the quantity's range
+    pub iso_level: f32,
+    /// color of the isosurface by another quantity (None: the color of its level)
+    pub iso_color: Option<VField>,
+    /// point cloud: shown from this fraction of the range (magnitude for signed quantities), dot size, opacity
+    pub cloud_min: f32,
+    pub cloud_size: f32,
+    pub cloud_alpha: f32,
+    pub streams: bool,
+    pub stream_n: usize,
+    pub stream_seed: Seed,
+    pub arrows: bool,
+    /// arrows along the longest side of the box
+    pub arrows_n: usize,
+    pub arrows_scale: f32,
+    pub particles: bool,
+    pub part_n: usize,
+    pub part_size: f32,
+    pub part_seed: Seed,
+    /// color of streamlines, arrows and particles (None: plain)
+    pub flow_color: Option<VField>,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Cfg {
+            show: true,
+            slices: vec![SliceCfg { on: true, axis: SliceAxis::Plane, pos: 0.5, field: VField::Speed }],
+            res: 200,
+            fixed: true,
+            overlay: Overlay::None,
+            surf_p: true,
+            vol_mode: VolMode::None,
+            vol_field: VField::Vorticity,
+            iso_level: 0.3,
+            iso_color: Some(VField::Speed),
+            cloud_min: 0.35,
+            cloud_size: 4.0,
+            cloud_alpha: 0.35,
+            streams: false,
+            stream_n: 150,
+            stream_seed: Seed::Upstream,
+            arrows: false,
+            arrows_n: 12,
+            arrows_scale: 1.0,
+            particles: false,
+            part_n: 2000,
+            part_size: 3.0,
+            part_seed: Seed::Upstream,
+            flow_color: Some(VField::Speed),
+        }
+    }
+}
+
+// ---- sampled field data -------------------------------------------------------------------------------------------
+
+/// The flow of one domain frame on a regular grid of block centers (the volume output, or the plane of a 2D
+/// domain with one layer), decoded for sampling.
+struct Grid {
+    n: [usize; 3],
+    /// world position of the box's lower corner, block size
+    lo: [f64; 3],
+    h: [f64; 3],
+    u: [Vec<f32>; 3],
+    p: Vec<f32>,
+    t: Vec<f32>,
+    /// solid fraction 0 … 1
+    solid: Vec<f32>,
+    speed: OnceLock<Vec<f32>>,
+    vort: OnceLock<Vec<f32>>,
+    zeros: OnceLock<Vec<f32>>,
+    /// values with the solid blocks filled from the fluid next to them, by quantity
+    filled: Mutex<HashMap<VField, Arc<Vec<f32>>>>,
+}
+
+/// Position in a grid: base node and fractions along the axes.
+#[derive(Clone, Copy)]
+struct Loc {
+    i: [usize; 3],
+    f: [f32; 3],
+}
+
+impl Grid {
+    fn new(n: [usize; 3], lo: [f64; 3], size: [f64; 3], u: [Vec<f32>; 3], p: Vec<f32>, t: Vec<f32>, solid: Vec<f32>) -> Grid {
+        let h = [0, 1, 2].map(|k| size[k] / n[k].max(1) as f64);
+        Grid { n, lo, h, u, p, t, solid, speed: OnceLock::new(), vort: OnceLock::new(), zeros: OnceLock::new(), filled: Default::default() }
+    }
+
+    fn from_vol(v: &VolFrame, lo: [f64; 3], size: [f64; 3]) -> Grid {
+        // the quantities decoded side by side
+        let ((ux, uy), (uz, (p, t))) = rayon::join(|| rayon::join(|| v.ux.decode(), || v.uy.decode()), || rayon::join(|| v.uz.decode(), || rayon::join(|| v.p.decode(), || v.temp.decode())));
+        Grid::new(v.n, lo, size, [ux, uy, uz], p, t, v.solid.iter().map(|s| *s as f32 / 255.0).collect())
+    }
+
+    /// The flow only (velocities and solids; no pressure or temperature): what tracing needs.
+    fn flow(d: &DomainViz, fi: usize) -> Option<Grid> {
+        let fr = d.frames.get(fi)?;
+        if !d.dim3 {
+            return Some(Grid::from_plane(fr, d));
+        }
+        let v = fr.vol.as_ref()?;
+        let ((ux, uy), uz) = rayon::join(|| rayon::join(|| v.ux.decode(), || v.uy.decode()), || v.uz.decode());
+        Some(Grid::new(v.n, fr.lo(d.axes), d.size, [ux, uy, uz], vec![], vec![], v.solid.iter().map(|s| *s as f32 / 255.0).collect()))
+    }
+
+    /// A 2D domain: its plane (x, y) is the whole lattice.
+    fn from_plane(fr: &FieldFrame, d: &DomainViz) -> Grid {
+        let np = fr.w * fr.h;
+        let lo = fr.lo(d.axes);
+        let size = [d.extent[0], d.extent[1], d.size[2].max(1e-9)];
+        let temp = if fr.temp.len() == np { fr.temp.clone() } else { vec![] };
+        Grid::new([fr.w, fr.h, 1], lo, size, [fr.ua.clone(), fr.ub.clone(), vec![0.0; np]], fr.p.clone(), temp, fr.solid.iter().map(|s| *s as f32 / 255.0).collect())
+    }
+
+    fn len(&self) -> usize {
+        self.n[0] * self.n[1] * self.n[2]
+    }
+
+    #[inline]
+    fn id(&self, i: usize, j: usize, k: usize) -> usize {
+        (k * self.n[1] + j) * self.n[0] + i
+    }
+
+    fn node(&self, i: usize, j: usize, k: usize) -> [f64; 3] {
+        [self.lo[0] + (i as f64 + 0.5) * self.h[0], self.lo[1] + (j as f64 + 0.5) * self.h[1], self.lo[2] + (k as f64 + 0.5) * self.h[2]]
+    }
+
+    fn center(&self) -> [f64; 3] {
+        [0, 1, 2].map(|k| self.lo[k] + 0.5 * self.n[k] as f64 * self.h[k])
+    }
+
+    fn hi(&self) -> [f64; 3] {
+        [0, 1, 2].map(|k| self.lo[k] + self.n[k] as f64 * self.h[k])
+    }
+
+    /// Location of a point (None outside the box; a one-layer axis is not checked).
+    fn locate(&self, p: [f64; 3]) -> Option<Loc> {
+        let mut l = Loc { i: [0; 3], f: [0.0; 3] };
+        for k in 0..3 {
+            let c = (p[k] - self.lo[k]) / self.h[k];
+            if self.n[k] > 1 && (c < 0.0 || c > self.n[k] as f64) {
+                return None;
+            }
+            let c = (c - 0.5).clamp(0.0, (self.n[k] - 1) as f64);
+            let i = (c.floor() as usize).min(self.n[k].saturating_sub(2));
+            l.i[k] = i;
+            l.f[k] = if self.n[k] > 1 { (c - i as f64) as f32 } else { 0.0 };
+        }
+        Some(l)
+    }
+
+    /// Trilinear interpolation of node values.
+    #[inline]
+    fn at(&self, v: &[f32], l: Loc) -> f32 {
+        let di = if self.n[0] > 1 { 1 } else { 0 };
+        let dj = if self.n[1] > 1 { self.n[0] } else { 0 };
+        let dk = if self.n[2] > 1 { self.n[0] * self.n[1] } else { 0 };
+        let b = self.id(l.i[0], l.i[1], l.i[2]);
+        let [fx, fy, fz] = l.f;
+        let lx = |o: usize| v[o] * (1.0 - fx) + v[o + di] * fx;
+        let ly = |o: usize| lx(o) * (1.0 - fy) + lx(o + dj) * fy;
+        ly(b) * (1.0 - fz) + ly(b + dk) * fz
+    }
+
+    fn vel(&self, l: Loc) -> [f32; 3] {
+        [self.at(&self.u[0], l), self.at(&self.u[1], l), self.at(&self.u[2], l)]
+    }
+
+    fn values(&self, f: VField) -> &[f32] {
+        match f {
+            VField::Ux => &self.u[0],
+            VField::Uy => &self.u[1],
+            VField::Uz => &self.u[2],
+            VField::Pressure => &self.p,
+            VField::Temperature if self.t.len() == self.len() => &self.t,
+            VField::Temperature => self.zeros.get_or_init(|| vec![0.0; self.len()]),
+            VField::Speed => self.speed.get_or_init(|| (0..self.len()).map(|i| (self.u[0][i].powi(2) + self.u[1][i].powi(2) + self.u[2][i].powi(2)).sqrt()).collect()),
+            VField::Vorticity => self.vort.get_or_init(|| self.vorticity()),
+        }
+    }
+
+    /// Values with the solid blocks filled from the fluid next to them (interpolation at walls keeps the fluid's colors).
+    fn fluid(&self, f: VField) -> Arc<Vec<f32>> {
+        if let Some(v) = self.filled.lock().unwrap().get(&f) {
+            return v.clone();
+        }
+        let v = Arc::new(fill_solids_3d(self, self.values(f)));
+        self.filled.lock().unwrap().insert(f, v.clone());
+        v
+    }
+
+    /// Largest speed in the fluid, without keeping the speed field.
+    fn umax_flow(&self) -> f32 {
+        (0..self.len()).filter(|i| self.solid[*i] < 0.5).map(|i| (self.u[0][i].powi(2) + self.u[1][i].powi(2) + self.u[2][i].powi(2)).sqrt()).fold(1e-12, f32::max)
+    }
+
+    /// |ω| by central differences (one-sided at the border; a one-layer axis has no derivative).
+    fn vorticity(&self) -> Vec<f32> {
+        let n = self.n;
+        let mut o = vec![0.0f32; self.len()];
+        let d = |c: usize, k: usize, i: usize, j: usize, m: usize| -> f32 {
+            if n[k] < 2 {
+                return 0.0;
+            }
+            let mut a = [i, j, m];
+            let mut b = [i, j, m];
+            let x = a[k];
+            a[k] = x.saturating_sub(1);
+            b[k] = (x + 1).min(n[k] - 1);
+            let dist = (b[k] - a[k]) as f64 * self.h[k];
+            ((self.u[c][self.id(b[0], b[1], b[2])] - self.u[c][self.id(a[0], a[1], a[2])]) as f64 / dist) as f32
+        };
+        for m in 0..n[2] {
+            for j in 0..n[1] {
+                for i in 0..n[0] {
+                    let wx = d(2, 1, i, j, m) - d(1, 2, i, j, m);
+                    let wy = d(0, 2, i, j, m) - d(2, 0, i, j, m);
+                    let wz = d(1, 0, i, j, m) - d(0, 1, i, j, m);
+                    o[self.id(i, j, m)] = (wx * wx + wy * wy + wz * wz).sqrt();
+                }
+            }
+        }
+        o
+    }
+
+    /// Mean velocity of the fluid.
+    fn mean_u(&self) -> [f64; 3] {
+        let mut s = [0.0; 3];
+        let mut c = 0usize;
+        for i in 0..self.len() {
+            if self.solid[i] < 0.5 {
+                for k in 0..3 {
+                    s[k] += self.u[k][i] as f64;
+                }
+                c += 1;
+            }
+        }
+        s.map(|x| x / c.max(1) as f64)
+    }
+
+    fn umax(&self) -> f32 {
+        self.values(VField::Speed).iter().zip(&self.solid).filter(|(_, s)| **s < 0.5).map(|(v, _)| *v).fold(1e-12, f32::max)
+    }
+}
+
+/// Values of a quantity on the output plane of a frame (world components).
+fn plane_values(f: VField, fr: &FieldFrame, d: &DomainViz) -> Vec<f32> {
+    let comp = |c: usize| if d.axes[0] == c { fr.ua.clone() } else if d.axes[1] == c { fr.ub.clone() } else { fr.normal() };
+    match f {
+        VField::Speed => fr.speed(),
+        VField::Ux => comp(0),
+        VField::Uy => comp(1),
+        VField::Uz => comp(2),
+        VField::Pressure => fr.p.clone(),
+        // the plane has the in-plane derivatives only: its normal component
+        VField::Vorticity => fr.vorticity(d.extent).into_iter().map(f32::abs).collect(),
+        VField::Temperature => if fr.temp.is_empty() { vec![0.0; fr.w * fr.h] } else { fr.temp.clone() },
+    }
+}
+
+/// Bilinear sample of plane pixels at pixel coordinates (centers at integers).
+fn bilinear(v: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let (i, j) = ((x as usize).min(w.saturating_sub(2)), (y as usize).min(h.saturating_sub(2)));
+    let (fx, fy) = (x - i as f32, y - j as f32);
+    let (i1, j1) = ((i + 1).min(w - 1), (j + 1).min(h - 1));
+    let a = v[j * w + i] * (1.0 - fx) + v[j * w + i1] * fx;
+    let b = v[j1 * w + i] * (1.0 - fx) + v[j1 * w + i1] * fx;
+    a * (1.0 - fy) + b * fy
+}
+
+/// Deterministic pseudo-random numbers (xorshift).
+struct Rng(u64);
+impl Rng {
+    fn f(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// The face the flow comes from: (axis, at the lower side), None without a clear direction.
+fn upstream_face(g: &Grid) -> Option<(usize, bool)> {
+    let m = g.mean_u();
+    let dims: Vec<usize> = (0..3).filter(|k| g.n[*k] > 1).collect();
+    let k = *dims.iter().max_by(|a, b| m[**a].abs().partial_cmp(&m[**b].abs()).unwrap_or(std::cmp::Ordering::Equal))?;
+    let um = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+    if um < 0.05 * g.umax() as f64 || m[k].abs() < 0.5 * um {
+        return None;
+    }
+    Some((k, m[k] > 0.0))
+}
+
+/// A seed point: in the fluid of the box, or on the upstream face (a fraction `depth` of a block inside).
+fn seed_point(g: &Grid, seed: Seed, face: Option<(usize, bool)>, rng: &mut Rng) -> [f64; 3] {
+    let hi = g.hi();
+    for _ in 0..30 {
+        let mut p = [0, 1, 2].map(|k| if g.n[k] > 1 { g.lo[k] + rng.f() * (hi[k] - g.lo[k]) } else { g.center()[k] });
+        if let (Seed::Upstream, Some((k, low))) = (seed, face) {
+            let inset = (0.5 + rng.f()) * g.h[k];
+            p[k] = if low { g.lo[k] + inset } else { hi[k] - inset };
+        }
+        if let Some(l) = g.locate(p)
+            && g.at(&g.solid, l) < 0.5 {
+                return p;
+            }
+    }
+    g.center()
+}
+
+/// A streamline through `seed` (both ways, RK2, steps of half a block; stops in solids, at stagnation and at
+/// the border): points with the speed at each.
+fn streamline(g: &Grid, seed: [f64; 3], umax: f32) -> (Vec<[f64; 3]>, Vec<f32>) {
+    let step = 0.5 * g.h.iter().zip(&g.n).filter(|(_, n)| **n > 1).map(|(h, _)| *h).fold(f64::INFINITY, f64::min);
+    let max_n = 2 * (g.n[0] + g.n[1] + g.n[2]);
+    let dir_at = |p: [f64; 3]| -> Option<([f64; 3], f32)> {
+        let l = g.locate(p)?;
+        if g.at(&g.solid, l) > 0.5 {
+            return None;
+        }
+        let u = g.vel(l);
+        let s = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        if s < 1e-3 * umax {
+            return None;
+        }
+        Some(([u[0] as f64 / s as f64, u[1] as f64 / s as f64, u[2] as f64 / s as f64], s))
+    };
+    let mut halves: [Vec<([f64; 3], f32)>; 2] = [vec![], vec![]];
+    for (hk, sgn) in [1.0f64, -1.0].iter().enumerate() {
+        let mut p = seed;
+        for _ in 0..max_n {
+            let Some((d0, _)) = dir_at(p) else { break };
+            let mid = [0, 1, 2].map(|k| p[k] + 0.5 * sgn * step * d0[k]);
+            let Some((d1, s1)) = dir_at(mid) else { break };
+            p = [0, 1, 2].map(|k| p[k] + sgn * step * d1[k]);
+            halves[hk].push((p, s1));
+        }
+    }
+    let s0 = dir_at(seed).map(|x| x.1).unwrap_or(0.0);
+    let mut pts: Vec<([f64; 3], f32)> = halves[1].iter().rev().copied().collect();
+    pts.push((seed, s0));
+    pts.extend(halves[0].iter().copied());
+    pts.into_iter().unzip()
+}
+
+// ---- isosurface (marching tetrahedra) -----------------------------------------------------------------------------
+
+type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<[f64; 3]>);
+
+/// Isosurface `v = level` of node values over the fluid blocks: vertices, triangles and normals (gradient).
+fn isosurface(g: &Grid, v: &[f32], level: f32) -> Mesh {
+    const TETS: [[usize; 4]; 6] = [[0, 1, 3, 7], [0, 3, 2, 7], [0, 2, 6, 7], [0, 6, 4, 7], [0, 4, 5, 7], [0, 5, 1, 7]];
+    const MAX_TRIS: usize = 400_000;
+    let n = g.n;
+    let (mut verts, mut tris, mut nrm): (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<[f64; 3]>) = (vec![], vec![], vec![]);
+    if n[0] < 2 || n[1] < 2 || n[2] < 2 {
+        return (verts, tris, nrm);
+    }
+    let grad = |i: usize, j: usize, k: usize| -> [f64; 3] {
+        let c = [i, j, k];
+        [0, 1, 2].map(|a| {
+            let (mut lo, mut hi) = (c, c);
+            lo[a] = c[a].saturating_sub(1);
+            hi[a] = (c[a] + 1).min(n[a] - 1);
+            (v[g.id(hi[0], hi[1], hi[2])] - v[g.id(lo[0], lo[1], lo[2])]) as f64 / ((hi[a] - lo[a]).max(1) as f64 * g.h[a])
+        })
+    };
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut vertex = |a: (usize, [usize; 3]), b: (usize, [usize; 3]), verts: &mut Vec<[f64; 3]>, nrm: &mut Vec<[f64; 3]>| -> u32 {
+        let key = (a.0.min(b.0), a.0.max(b.0));
+        *edges.entry(key).or_insert_with(|| {
+            let (va, vb) = (v[a.0], v[b.0]);
+            let t = if (vb - va).abs() > 1e-30 { ((level - va) / (vb - va)).clamp(0.0, 1.0) as f64 } else { 0.5 };
+            let (pa, pb) = (g.node(a.1[0], a.1[1], a.1[2]), g.node(b.1[0], b.1[1], b.1[2]));
+            let (ga, gb) = (grad(a.1[0], a.1[1], a.1[2]), grad(b.1[0], b.1[1], b.1[2]));
+            verts.push([0, 1, 2].map(|k| pa[k] + t * (pb[k] - pa[k])));
+            nrm.push([0, 1, 2].map(|k| ga[k] + t * (gb[k] - ga[k])));
+            verts.len() as u32 - 1
+        })
+    };
+    for k in 0..n[2] - 1 {
+        for j in 0..n[1] - 1 {
+            for i in 0..n[0] - 1 {
+                let c: [(usize, [usize; 3]); 8] = std::array::from_fn(|b| {
+                    let q = [i + (b & 1), j + ((b >> 1) & 1), k + ((b >> 2) & 1)];
+                    (g.id(q[0], q[1], q[2]), q)
+                });
+                if c.iter().any(|x| g.solid[x.0] > 0.5) {
+                    continue;
+                }
+                let inside: [bool; 8] = c.map(|x| v[x.0] >= level);
+                if inside.iter().all(|x| *x) || inside.iter().all(|x| !*x) {
+                    continue;
+                }
+                for t in TETS {
+                    let ins: Vec<usize> = t.iter().copied().filter(|q| inside[*q]).collect();
+                    let out: Vec<usize> = t.iter().copied().filter(|q| !inside[*q]).collect();
+                    match ins.len() {
+                        1 | 3 => {
+                            let (lone, rest) = if ins.len() == 1 { (ins[0], out) } else { (out[0], ins) };
+                            let p = rest.iter().map(|r| vertex(c[lone], c[*r], &mut verts, &mut nrm)).collect::<Vec<u32>>();
+                            tris.push([p[0], p[1], p[2]]);
+                        }
+                        2 => {
+                            let a = vertex(c[ins[0]], c[out[0]], &mut verts, &mut nrm);
+                            let b = vertex(c[ins[0]], c[out[1]], &mut verts, &mut nrm);
+                            let e = vertex(c[ins[1]], c[out[1]], &mut verts, &mut nrm);
+                            let f = vertex(c[ins[1]], c[out[0]], &mut verts, &mut nrm);
+                            tris.push([a, b, e]);
+                            tris.push([a, e, f]);
+                        }
+                        _ => {}
+                    }
+                }
+                if tris.len() > MAX_TRIS {
+                    return (verts, tris, nrm);
+                }
+            }
+        }
+    }
+    (verts, tris, nrm)
+}
+
+// ---- tracer particles -----------------------------------------------------------------------------------------------
+
+/// A random stream of its own per particle (the particles are traced in parallel).
+fn particle_rng(i: usize) -> Rng {
+    let mut z = (i as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    Rng((z ^ (z >> 31)) | 1)
+}
+
+/// Tracer particles of a domain, traced frame by frame. Each UI frame advances them for a few
+/// milliseconds (the particles in parallel), so switching them on or changing their count never
+/// stalls the view; the frames traced so far are shown at once.
+struct Tracers {
+    /// (domain, count, seeding)
+    key: (usize, usize, Seed),
+    face: Option<(usize, bool)>,
+    /// frame at which each particle is released
+    release: Vec<usize>,
+    pos: Vec<[f64; 3]>,
+    rng: Vec<Rng>,
+    /// positions at the traced frames (x, y, z per particle; NaN: not released yet)
+    out: Vec<Vec<f32>>,
+    /// flow of the last traced frame
+    g0: Option<Grid>,
+    /// nothing more to trace
+    done: bool,
+}
+
+impl Tracers {
+    fn new(key: (usize, usize, Seed), d: &DomainViz) -> Tracers {
+        let (n, seed) = (key.1, key.2);
+        let nf = d.frames.len();
+        let mut tr = Tracers { key, face: None, release: vec![], pos: vec![], rng: vec![], out: vec![], g0: None, done: true };
+        let Some(g0) = Grid::flow(d, 0) else { return tr };
+        let face = Grid::flow(d, nf - 1).and_then(|g| upstream_face(&g));
+        // released over the first half of the run (from the upstream face), all at once in the volume
+        tr.release = (0..n).map(|i| if seed == Seed::Upstream && face.is_some() { i * (nf / 2).max(1) / n.max(1) } else { 0 }).collect();
+        tr.rng = (0..n).map(particle_rng).collect();
+        tr.pos = tr.rng.par_iter_mut().map(|r| seed_point(&g0, seed, face, r)).collect();
+        tr.face = face;
+        tr.out.push(tr.pack(0));
+        tr.g0 = Some(g0);
+        tr.done = nf < 2;
+        tr
+    }
+
+    fn pack(&self, fi: usize) -> Vec<f32> {
+        self.pos.iter().zip(&self.release).flat_map(|(p, r)| if *r <= fi { [p[0] as f32, p[1] as f32, p[2] as f32] } else { [f32::NAN; 3] }).collect()
+    }
+
+    /// Traces further frames until `until` (at least one).
+    fn advance(&mut self, d: &DomainViz, until: std::time::Instant) {
+        let nf = d.frames.len();
+        let seed = self.key.2;
+        while !self.done {
+            let fi = self.out.len();
+            let (Some(g0), Some(g1)) = (self.g0.as_ref(), Grid::flow(d, fi)) else {
+                self.done = true;
+                break;
+            };
+            let dt = d.frames[fi].t - d.frames[fi - 1].t;
+            let umax = g0.umax_flow().max(g1.umax_flow()) as f64;
+            let hmin = g1.h.iter().zip(&g1.n).filter(|(_, n)| **n > 1).map(|(h, _)| *h).fold(f64::INFINITY, f64::min);
+            let sub = ((umax * dt / (0.5 * hmin)).ceil() as usize).clamp(1, 12);
+            let h = dt / sub as f64;
+            // velocity at time fraction s of the interval
+            let vel = |p: [f64; 3], s: f64| -> Option<[f64; 3]> {
+                let (l0, l1) = (g0.locate(p)?, g1.locate(p)?);
+                if g1.at(&g1.solid, l1) > 0.5 {
+                    return None;
+                }
+                let (a, b) = (g0.vel(l0), g1.vel(l1));
+                Some([0, 1, 2].map(|k| a[k] as f64 * (1.0 - s) + b[k] as f64 * s))
+            };
+            let (face, release) = (self.face, &self.release);
+            self.pos.par_iter_mut().zip(self.rng.par_iter_mut()).enumerate().for_each(|(i, (p, rng))| {
+                if release[i] > fi {
+                    return;
+                }
+                if release[i] == fi {
+                    *p = seed_point(&g1, seed, face, rng);
+                    return;
+                }
+                let mut q = *p;
+                let mut lost = false;
+                for m in 0..sub {
+                    let s = m as f64 / sub as f64;
+                    let Some(u0) = vel(q, s) else {
+                        lost = true;
+                        break;
+                    };
+                    let mid = [0, 1, 2].map(|k| q[k] + 0.5 * h * u0[k]);
+                    let Some(u1) = vel(mid, s + 0.5 / sub as f64) else {
+                        lost = true;
+                        break;
+                    };
+                    q = [0, 1, 2].map(|k| q[k] + h * u1[k]);
+                }
+                // a particle that left the box or ran into a solid starts again
+                *p = if lost || g1.locate(q).is_none() { seed_point(&g1, seed, face, rng) } else { q };
+            });
+            let packed = self.pack(fi);
+            self.out.push(packed);
+            self.g0 = Some(g1);
+            if self.out.len() >= nf {
+                self.done = true;
+                self.g0 = None;
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
+        }
+    }
+}
+
+// ---- the view -------------------------------------------------------------------------------------------------------
+
+/// Extra body of the scene: an object or a probe of a domain.
+#[derive(Clone, Copy)]
+enum Slot {
+    Shape(usize, usize),
+    Probe(usize, usize),
+}
+
+/// Where a drawn slice is (for the read-out).
+#[derive(Clone)]
+struct DrawnSlice {
+    di: usize,
+    fi: usize,
+    /// None: the output plane; else the axis and the coordinate
+    at: Option<(usize, f64)>,
+    field: VField,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// result (case, samples, visuals) the defaults and caches are for
+    init: Option<(usize, usize, usize)>,
+    /// the result's visuals with the CFD objects and probes, and their body slots
+    scene: Option<(Vec<Visual>, Vec<Slot>)>,
+    /// recently decoded grids by (domain, frame)
+    grids: Vec<((usize, usize), Rc<Grid>)>,
+    /// run-wide ranges
+    ranges: HashMap<VField, (f32, f32)>,
+    /// run-wide range of the surface pressure of the coupled FE surfaces
+    surf_range: Option<(f32, f32)>,
+    /// in-plane streamlines of the output plane by (domain, frame)
+    plane_lines: HashMap<(usize, usize), Lines>,
+    /// 3D streamlines by (domain, frame, count, seeding)
+    streams: HashMap<(usize, usize, usize, Seed), Rc<Vec<(Vec<[f64; 3]>, Vec<f32>)>>>,
+    /// isosurfaces by (domain, frame, quantity, level bits)
+    iso: HashMap<(usize, usize, VField, u32), Rc<Mesh>>,
+    /// tracer particles by domain
+    tracers: HashMap<usize, Tracers>,
+}
+
+pub struct Cfd3d {
+    pub cfg: Cfg,
+    cache: Cache,
+    /// slice row being edited: spread n slices along an axis
+    spread: (usize, SliceAxis, VField),
+}
+
+impl Default for Cfd3d {
+    fn default() -> Self {
+        Cfd3d { cfg: Cfg::default(), cache: Cache::default(), spread: (3, SliceAxis::X, VField::Speed) }
+    }
+}
+
+/// What the CFD domains add to one frame of the animation.
+#[derive(Default)]
+pub struct Frame {
+    /// snapshot with the poses of the extra bodies appended (None: nothing to add)
+    pub snap: Option<Snapshot>,
+    pub surfaces: Vec<(Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, bool)>,
+    pub meshes: Vec<(Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, Vec<[f64; 3]>)>,
+    pub lines: Vec<([f64; 3], [f64; 3], Color32)>,
+    pub dots: Vec<([f64; 3], Color32, f32)>,
+    /// first legend, further legends
+    pub legend: Option<(String, f32, f32)>,
+    pub legends: Vec<(String, f32, f32)>,
+    /// coloring of the flexible FE meshes by the fluid surface pressure (None: off or no coupled surface)
+    pub values: Option<NodeValues>,
+    pub bounds: Option<([f64; 3], [f64; 3])>,
+    drawn: Vec<DrawnSlice>,
+    /// tracer particles still being traced: (frames traced, frames) of the slowest domain
+    pub tracing: Option<(usize, usize)>,
+}
+
+fn domains(r: &CaseResult) -> &[DomainViz] {
+    r.cfd.as_ref().map(|c| c.domains.as_slice()).unwrap_or(&[])
+}
+
+/// Domains of a result that can be drawn in 3D (results from before the 3D view have no box size).
+pub fn has_data(r: &CaseResult) -> bool {
+    domains(r).iter().any(|d| d.size[0] > 0.0 && !d.frames.is_empty())
+}
+
+/// Whether a domain has the flow of its whole volume (a 3D volume output, or a 2D lattice).
+fn has_volume(d: &DomainViz) -> bool {
+    !d.dim3 || d.frames.iter().any(|f| f.vol.is_some())
+}
+
+fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    omp::assemble::qrot(q, v)
+}
+
+fn pose(p: &[f32; 7]) -> ([f64; 3], [f64; 4]) {
+    ([p[0] as f64, p[1] as f64, p[2] as f64], [p[3] as f64, p[4] as f64, p[5] as f64, p[6] as f64])
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-300);
+    a.map(|x| x / l)
+}
+
+/// Closed cylinder about z (hub of an actuator disk).
+fn hub_surf(r: f64, l: f64) -> TriSurf {
+    omp::cfd::viz::weld(&omp::cfd::geom::cylinder_mesh(r, l, 32))
+}
+
+/// Normalized position of a value in a range (0 … 1).
+fn norm_in(v: f32, rg: (f32, f32)) -> f32 {
+    ((v - rg.0) / (rg.1 - rg.0).max(1e-30)).clamp(0.0, 1.0)
+}
+
+fn combo_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut VField, ds: &[DomainViz]) {
+    egui::ComboBox::from_id_salt(id).selected_text(v.name()).width(130.0).show_ui(ui, |ui| {
+        for f in VField::ALL {
+            if ds.iter().any(|d| f.available(d)) {
+                ui.selectable_value(v, f, f.label());
+            }
+        }
+    });
+}
+
+fn combo_opt_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut Option<VField>, ds: &[DomainViz], none: &str) {
+    egui::ComboBox::from_id_salt(id).selected_text(v.map(|f| f.name()).unwrap_or(none)).width(130.0).show_ui(ui, |ui| {
+        ui.selectable_value(v, None, none);
+        for f in VField::ALL {
+            if ds.iter().any(|d| f.available(d)) {
+                ui.selectable_value(v, Some(f), f.label());
+            }
+        }
+    });
+}
+
+impl Cfd3d {
+    /// Tree section of the Animation tab.
+    pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        if !has_data(r) {
+            return;
+        }
+        let ds = domains(r);
+        let any_vol = ds.iter().any(has_volume);
+        let any3 = ds.iter().any(|d| d.dim3);
+        let c = &mut self.cfg;
+        ui.separator();
+        ui.label(RichText::new("CFD domains").strong());
+        ui.checkbox(&mut c.show, "boxes, bodies, rotors and probes").on_hover_text("Outline of every fluid domain with its immersed bodies, rotors and probes");
+        if ds.iter().any(|d| !d.surfs.is_empty()) {
+            ui.checkbox(&mut c.surf_p, "Surface pressure on flexible parts").on_hover_text("Color the flexible FE parts coupled to the fluid by the fluid pressure on their surface (shells: the pressure difference across them)");
+        }
+        // slices
+        egui::CollapsingHeader::new(RichText::new(format!("Slices ({})", c.slices.iter().filter(|s| s.on).count())).strong()).id_salt("cfd3d_slices").default_open(true).show(ui, |ui| {
+            let mut remove = None;
+            for (i, s) in c.slices.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.on, "");
+                    egui::ComboBox::from_id_salt(("cfd3d_sax", i)).selected_text(s.axis.name()).width(92.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.axis, SliceAxis::Plane, "output plane").on_hover_text("The stored output plane of the domain at full resolution (2D: the lattice)");
+                        if any3 {
+                            for a in [SliceAxis::X, SliceAxis::Y, SliceAxis::Z] {
+                                ui.selectable_value(&mut s.axis, a, format!("{} = const", a.name()));
+                            }
+                        }
+                    });
+                    combo_field(ui, ("cfd3d_sf", i), &mut s.field, ds);
+                    if ui.small_button("✕").on_hover_text("Remove the slice").clicked() {
+                        remove = Some(i);
+                    }
+                });
+                if s.axis != SliceAxis::Plane {
+                    ui.add(egui::Slider::new(&mut s.pos, 0.0..=1.0).text("position").fixed_decimals(3)).on_hover_text("Position across the box (0: lower face, 1: upper face)");
+                }
+            }
+            if let Some(i) = remove {
+                c.slices.remove(i);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("+ slice").clicked() {
+                    let field = c.slices.last().map(|s| s.field).unwrap_or(VField::Speed);
+                    c.slices.push(SliceCfg { on: true, axis: if any3 { SliceAxis::Z } else { SliceAxis::Plane }, pos: 0.5, field });
+                }
+                if ui.button("none").clicked() {
+                    c.slices.clear();
+                }
+            });
+            if any3 {
+                let sp = &mut self.spread;
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut sp.0).range(1..=40)).on_hover_text("number of slices");
+                    ui.label("along");
+                    egui::ComboBox::from_id_salt("cfd3d_spread_ax").selected_text(sp.1.name()).width(40.0).show_ui(ui, |ui| {
+                        for a in [SliceAxis::X, SliceAxis::Y, SliceAxis::Z] {
+                            ui.selectable_value(&mut sp.1, a, a.name());
+                        }
+                    });
+                    combo_field(ui, "cfd3d_spread_f", &mut sp.2, ds);
+                    if ui.button("set").on_hover_text("Replace the slices along this axis by evenly spaced ones").clicked() {
+                        c.slices.retain(|s| s.axis != sp.1);
+                        for k in 0..sp.0 {
+                            c.slices.push(SliceCfg { on: true, axis: sp.1, pos: (k as f64 + 0.5) / sp.0 as f64, field: sp.2 });
+                        }
+                    }
+                });
+            }
+            ui.add(egui::Slider::new(&mut c.res, 40..=480).text("points per side")).on_hover_text("Grid of every slice along its longer side (smooth-shaded; interpolated between the stored blocks / pixels)");
+            ui.checkbox(&mut c.fixed, "one color scale for the whole run");
+            ui.horizontal(|ui| {
+                ui.label("On the output plane");
+                ui.selectable_value(&mut c.overlay, Overlay::None, "–");
+                ui.selectable_value(&mut c.overlay, Overlay::Arrows, "arrows");
+                ui.selectable_value(&mut c.overlay, Overlay::Streamlines, "streamlines");
+            });
+        });
+        if !any_vol {
+            ui.label(RichText::new("The volume (slices across the box, isosurfaces, flow lines and particles throughout it) needs the domain's 'Volume output' (3D domains; run again).").small().weak());
+            return;
+        }
+        // the volume
+        egui::CollapsingHeader::new(RichText::new("Volume").strong()).id_salt("cfd3d_volume").default_open(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut c.vol_mode, VolMode::None, "none");
+                if any3 {
+                    ui.selectable_value(&mut c.vol_mode, VolMode::Iso, "isosurface");
+                }
+                ui.selectable_value(&mut c.vol_mode, VolMode::Cloud, "point cloud");
+            });
+            if c.vol_mode != VolMode::None {
+                ui.horizontal(|ui| {
+                    ui.label("Quantity");
+                    combo_field(ui, "cfd3d_vf", &mut c.vol_field, ds);
+                });
+            }
+            match c.vol_mode {
+                VolMode::Iso => {
+                    ui.add(egui::Slider::new(&mut c.iso_level, 0.0..=1.0).text("level (of the range)").fixed_decimals(3));
+                    ui.horizontal(|ui| {
+                        ui.label("Color by");
+                        combo_opt_field(ui, "cfd3d_ic", &mut c.iso_color, ds, "its level");
+                    });
+                }
+                VolMode::Cloud => {
+                    ui.add(egui::Slider::new(&mut c.cloud_min, 0.0..=0.99).text("from (of the range)").fixed_decimals(2)).on_hover_text("Points where the quantity (its magnitude for signed quantities) exceeds this fraction of its range; more opaque with larger values");
+                    ui.add(egui::Slider::new(&mut c.cloud_size, 1.0..=12.0).text("point size"));
+                    ui.add(egui::Slider::new(&mut c.cloud_alpha, 0.05..=1.0).text("opacity"));
+                }
+                VolMode::None => {}
+            }
+        });
+        egui::CollapsingHeader::new(RichText::new("Flow lines and particles").strong()).id_salt("cfd3d_flow").default_open(true).show(ui, |ui| {
+            ui.checkbox(&mut c.streams, "streamlines");
+            if c.streams {
+                ui.add(egui::Slider::new(&mut c.stream_n, 10..=2000).logarithmic(true).text("lines"));
+                ui.horizontal(|ui| {
+                    ui.label("from");
+                    ui.selectable_value(&mut c.stream_seed, Seed::Upstream, "upstream face");
+                    ui.selectable_value(&mut c.stream_seed, Seed::Volume, "whole volume");
+                });
+            }
+            ui.checkbox(&mut c.arrows, "velocity arrows");
+            if c.arrows {
+                ui.add(egui::Slider::new(&mut c.arrows_n, 3..=40).text("along the longest side"));
+                ui.add(egui::Slider::new(&mut c.arrows_scale, 0.1..=5.0).logarithmic(true).text("× length"));
+            }
+            ui.checkbox(&mut c.particles, "tracer particles").on_hover_text("Massless particles carried by the flow from frame to frame (they start again when they leave the box or hit a solid)");
+            if c.particles {
+                ui.add(egui::Slider::new(&mut c.part_n, 100..=20000).logarithmic(true).text("particles"));
+                ui.add(egui::Slider::new(&mut c.part_size, 1.0..=10.0).text("size"));
+                ui.horizontal(|ui| {
+                    ui.label("released");
+                    ui.selectable_value(&mut c.part_seed, Seed::Upstream, "at the upstream face");
+                    ui.selectable_value(&mut c.part_seed, Seed::Volume, "in the whole volume");
+                });
+            }
+            if c.streams || c.arrows || c.particles {
+                ui.horizontal(|ui| {
+                    ui.label("Color by");
+                    combo_opt_field(ui, "cfd3d_fc", &mut c.flow_color, ds, "plain");
+                });
+            }
+        });
+    }
+
+    /// Defaults and the extra visuals for a result shown for the first time (temperature for heat transfer).
+    pub fn prepare(&mut self, case: usize, r: &CaseResult) {
+        let key = (case, r.time.len(), r.visuals.len());
+        if self.cache.init == Some(key) {
+            return;
+        }
+        let new_case = self.cache.init.is_none_or(|k| k.0 != case);
+        self.cache = Cache { init: Some(key), ..Default::default() };
+        if !has_data(r) {
+            return;
+        }
+        let ds = domains(r);
+        if new_case && ds.iter().any(|d| d.thermal) {
+            for s in self.cfg.slices.iter_mut().filter(|s| s.field == VField::Speed) {
+                s.field = VField::Temperature;
+            }
+        }
+        let mut vis = r.visuals.clone();
+        let mut slots = vec![];
+        let base = r.frames.first().map(|f| f.bodies.len()).unwrap_or(0);
+        for (di, d) in ds.iter().enumerate() {
+            if d.size[0] <= 0.0 {
+                continue;
+            }
+            for (si, s) in d.shapes.iter().enumerate() {
+                let (surf, color) = match s.kind {
+                    ObjKind::Disk => (Some(hub_surf(s.hub, 0.5 * s.hub)), [70u8, 74, 82]),
+                    ObjKind::Rotor => (s.surf.clone(), [205, 170, 95]),
+                    ObjKind::Body => (s.surf.clone(), [150, 156, 168]),
+                };
+                let Some(surf) = surf else { continue };
+                let reach = surf.verts.iter().map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt()).fold(s.radius, f64::max);
+                vis.push(Visual::Body { id: (base + slots.len()) as i32, comp: s.id, shape: 4, dims: [reach; 3], offset: [0.0; 3], color, name: s.comp.clone(), surf: Some(Arc::new(surf)) });
+                slots.push(Slot::Shape(di, si));
+            }
+            for (pi, p) in d.probes3.iter().enumerate() {
+                vis.push(Visual::Marker { at: Anchor { body: (base + slots.len()) as i32, local: [0.0; 3] }, comp: p.id, name: p.comp.clone(), kind: '⌖' });
+                slots.push(Slot::Probe(di, pi));
+            }
+        }
+        self.cache.scene = Some((vis, slots));
+    }
+
+    /// The result's visuals, with the CFD objects and probes when they are shown (after [`Self::prepare`]).
+    pub fn visuals<'a>(&'a self, r: &'a CaseResult) -> &'a [Visual] {
+        match &self.cache.scene {
+            Some((v, _)) if self.cfg.show && has_data(r) => v,
+            _ => &r.visuals,
+        }
+    }
+
+    /// The flow of a domain frame on its grid (None: a 3D domain without volume output).
+    fn grid(&mut self, d: &DomainViz, di: usize, fi: usize) -> Option<Rc<Grid>> {
+        if let Some((_, g)) = self.cache.grids.iter().find(|(k, _)| *k == (di, fi)) {
+            return Some(g.clone());
+        }
+        let fr = &d.frames[fi];
+        let g = Rc::new(if d.dim3 { Grid::from_vol(fr.vol.as_ref()?, fr.lo(d.axes), d.size) } else { Grid::from_plane(fr, d) });
+        self.cache.grids.push(((di, fi), g.clone()));
+        if self.cache.grids.len() > 6 {
+            self.cache.grids.remove(0);
+        }
+        Some(g)
+    }
+
+    /// Run-wide range of a quantity over the fluid of all domains (the volumes where there are, else the planes).
+    fn range(&mut self, r: &CaseResult, f: VField, now: &[(usize, usize)]) -> (f32, f32) {
+        let ds = domains(r);
+        let mut acc = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut merge = |x: (f32, f32)| acc = (acc.0.min(x.0), acc.1.max(x.1));
+        let of_grid = |g: &Grid| {
+            let s: Vec<u8> = g.solid.iter().map(|s| (s * 255.0) as u8).collect();
+            cfd_view::range_of(g.values(f), &s, f.signed())
+        };
+        if self.cfg.fixed {
+            if let Some(rg) = self.cache.ranges.get(&f) {
+                return *rg;
+            }
+            for d in ds.iter().filter(|d| f.available(d) && d.size[0] > 0.0) {
+                // skip the start-up frame (impulsive start) when there are enough frames
+                let skip = if d.frames.len() > 4 { 1 } else { 0 };
+                for fr in d.frames.iter().skip(skip) {
+                    match (&fr.vol, d.dim3) {
+                        (Some(v), true) => merge(of_grid(&Grid::from_vol(v, fr.lo(d.axes), d.size))),
+                        _ => merge(cfd_view::range_of(&plane_values(f, fr, d), &fr.solid, f.signed())),
+                    }
+                }
+            }
+        } else {
+            for (di, fi) in now {
+                let d = &ds[*di];
+                if !f.available(d) {
+                    continue;
+                }
+                match self.grid(d, *di, *fi) {
+                    Some(g) => merge(of_grid(&g)),
+                    None => merge(cfd_view::range_of(&plane_values(f, &d.frames[*fi], d), &d.frames[*fi].solid, f.signed())),
+                }
+            }
+        }
+        let rg = if acc.0.is_finite() && acc.1 > acc.0 { acc } else { (0.0, 1.0) };
+        if self.cfg.fixed {
+            self.cache.ranges.insert(f, rg);
+        }
+        rg
+    }
+
+    /// Run-wide range of the surface pressure of the coupled FE surfaces over all frames.
+    fn surf_range(&mut self, ds: &[DomainViz]) -> (f32, f32) {
+        if let Some(rg) = self.cache.surf_range {
+            return rg;
+        }
+        let mut acc = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in ds.iter().flat_map(|d| &d.frames).flat_map(|f| &f.surf_p).flat_map(|s| &s.p).filter(|p| p.is_finite()) {
+            acc = (acc.0.min(*p), acc.1.max(*p));
+        }
+        let rg = if acc.0.is_finite() && acc.1 > acc.0 { acc } else if acc.0.is_finite() { (acc.0 - 0.5, acc.0 + 0.5) } else { (0.0, 1.0) };
+        self.cache.surf_range = Some(rg);
+        rg
+    }
+
+    /// Surface pressure of the coupled FE surfaces of the shown frames as mesh coloring (by global FE node id).
+    fn surface_pressure(&mut self, ds: &[DomainViz], shown: &[(usize, usize)]) -> Option<NodeValues> {
+        let max_id = shown.iter().flat_map(|(di, _)| ds[*di].surfs.iter().flat_map(|s| s.nodes.iter().copied())).max()?;
+        if max_id < 0 {
+            return None;
+        }
+        let mut global = vec![f32::NAN; max_id as usize + 1];
+        let mut any = false;
+        for (di, fi) in shown {
+            let d = &ds[*di];
+            for (s, f) in d.surfs.iter().zip(&d.frames[*fi].surf_p) {
+                for (n, p) in s.nodes.iter().zip(&f.p) {
+                    if *n >= 0 {
+                        global[*n as usize] = *p;
+                        any = true;
+                    }
+                }
+            }
+        }
+        any.then(|| NodeValues { global, range: self.surf_range(ds), ..Default::default() })
+    }
+
+    /// The CFD part of the frame at the snapshot's time: object poses, domain outlines, slices, the volume, flow
+    /// lines and particles.
+    pub fn frame(&mut self, r: &CaseResult, snap: &Snapshot, cm: &dyn Fn(f32) -> Color32, dark: bool) -> Frame {
+        let mut out = Frame::default();
+        if !has_data(r) {
+            return out;
+        }
+        let ds = domains(r);
+        let t = snap.t;
+        let shown: Vec<(usize, usize)> = ds.iter().enumerate().filter(|(_, d)| d.size[0] > 0.0 && !d.frames.is_empty()).map(|(i, d)| (i, cfd_view::frame_at(d, t))).collect();
+        // extent of all boxes over the run (camera fit, ground grid)
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for (di, _) in &shown {
+            let d = &ds[*di];
+            for fr in [&d.frames[0], d.frames.last().unwrap()] {
+                let a = fr.lo(d.axes);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(a[k] + d.size[k]);
+                }
+            }
+        }
+        if lo[0].is_finite() {
+            out.bounds = Some((lo, hi));
+        }
+        let line_c = if dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(150) };
+        if self.cfg.show {
+            self.objects(ds, &shown, snap, dark, &mut out);
+        }
+        // ranges of the quantities in use, in the order of their legends
+        let mut used: Vec<VField> = vec![];
+        let mut use_f = |f: VField| {
+            if !used.contains(&f) {
+                used.push(f);
+            }
+        };
+        for s in self.cfg.slices.iter().filter(|s| s.on) {
+            use_f(s.field);
+        }
+        let any_vol = shown.iter().any(|(di, _)| has_volume(&ds[*di]));
+        if any_vol {
+            match self.cfg.vol_mode {
+                VolMode::Iso => {
+                    use_f(self.cfg.vol_field);
+                    if let Some(f) = self.cfg.iso_color {
+                        use_f(f);
+                    }
+                }
+                VolMode::Cloud => use_f(self.cfg.vol_field),
+                VolMode::None => {}
+            }
+            if self.cfg.streams || self.cfg.arrows || self.cfg.particles {
+                if let Some(f) = self.cfg.flow_color {
+                    use_f(f);
+                }
+            }
+        }
+        let mut ranges: HashMap<VField, (f32, f32)> = HashMap::new();
+        for f in &used {
+            let rg = self.range(r, *f, &shown);
+            ranges.insert(*f, rg);
+        }
+        let solid_c = if dark { [70.0f32, 72.0, 78.0] } else { [150.0, 152.0, 158.0] };
+        let shade = |c: Color32, sf: f32| -> Color32 {
+            let mix = |a: u8, b: f32| (a as f32 * (1.0 - sf) + b * sf).round() as u8;
+            Color32::from_rgb(mix(c.r(), solid_c[0]), mix(c.g(), solid_c[1]), mix(c.b(), solid_c[2]))
+        };
+        let res = self.cfg.res.max(8);
+        for (di, fi) in shown.clone() {
+            let d = &ds[di];
+            let fr = &d.frames[fi];
+            let grid = self.grid(d, di, fi);
+            // ---- slices
+            for s in self.cfg.slices.clone().iter().filter(|s| s.on && s.field.available(d)) {
+                let rg = ranges[&s.field];
+                let plane = s.axis == SliceAxis::Plane || (!d.dim3 && s.axis == SliceAxis::Z);
+                if plane {
+                    let vals = plane_values(s.field, fr, d);
+                    let (w, h) = (fr.w, fr.h);
+                    if w < 2 || h < 2 || vals.len() != w * h {
+                        continue;
+                    }
+                    let solid: Vec<f32> = fr.solid.iter().map(|x| *x as f32 / 255.0).collect();
+                    // values of the fluid only (solids would smear into the colors at the walls)
+                    let fluid: Vec<f32> = fill_solids(&vals, &solid, w, h);
+                    let (nx, ny) = if w >= h { (res, (res * h / w).max(2)) } else { ((res * w / h).max(2), res) };
+                    let world = plane_map(d, fr);
+                    let mut verts = Vec::with_capacity(nx * ny);
+                    let mut cols = Vec::with_capacity(nx * ny);
+                    for j in 0..ny {
+                        for i in 0..nx {
+                            let (x, y) = (i as f32 / (nx - 1) as f32 * w as f32 - 0.5, j as f32 / (ny - 1) as f32 * h as f32 - 0.5);
+                            let v = bilinear(&fluid, w, h, x, y);
+                            let sf = bilinear(&solid, w, h, x, y);
+                            verts.push(world(x, y));
+                            cols.push(shade(cm(norm_in(v, rg)), sf));
+                        }
+                    }
+                    out.surfaces.push((verts, grid_tris(nx, ny), cols, false));
+                    out.drawn.push(DrawnSlice { di, fi, at: None, field: s.field });
+                    self.plane_overlay(d, di, fi, line_c, &mut out);
+                } else if let (Some(a), Some(g)) = (s.axis.axis(), grid.as_ref()) {
+                    if !d.dim3 {
+                        continue;
+                    }
+                    let (b0, b1) = match a {
+                        0 => (1, 2),
+                        1 => (0, 2),
+                        _ => (0, 1),
+                    };
+                    let ghi = g.hi();
+                    let c = g.lo[a] + s.pos.clamp(0.0, 1.0) * (ghi[a] - g.lo[a]);
+                    let (e0, e1) = (ghi[b0] - g.lo[b0], ghi[b1] - g.lo[b1]);
+                    let (nx, ny) = if e0 >= e1 { (res, ((res as f64 * e1 / e0) as usize).max(2)) } else { (((res as f64 * e0 / e1) as usize).max(2), res) };
+                    let fluid = g.fluid(s.field);
+                    let mut verts = Vec::with_capacity(nx * ny);
+                    let mut cols = Vec::with_capacity(nx * ny);
+                    for j in 0..ny {
+                        for i in 0..nx {
+                            let mut p = [0.0; 3];
+                            p[a] = c;
+                            p[b0] = g.lo[b0] + i as f64 / (nx - 1) as f64 * e0;
+                            p[b1] = g.lo[b1] + j as f64 / (ny - 1) as f64 * e1;
+                            let col = match g.locate(p) {
+                                Some(l) => shade(cm(norm_in(g.at(&fluid, l), rg)), g.at(&g.solid, l)),
+                                None => Color32::TRANSPARENT,
+                            };
+                            verts.push(p);
+                            cols.push(col);
+                        }
+                    }
+                    out.surfaces.push((verts, grid_tris(nx, ny), cols, false));
+                    out.drawn.push(DrawnSlice { di, fi, at: Some((a, c)), field: s.field });
+                }
+            }
+            let Some(g) = grid else { continue };
+            // ---- the volume
+            let vf = self.cfg.vol_field;
+            if vf.available(d) {
+                match self.cfg.vol_mode {
+                    VolMode::Iso => {
+                        let rg = ranges[&vf];
+                        let level = rg.0 + self.cfg.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0);
+                        let key = (di, fi, vf, level.to_bits());
+                        let mesh = self.cache.iso.entry(key).or_insert_with(|| Rc::new(isosurface(&g, g.values(vf), level))).clone();
+                        if self.cache.iso.len() > 8 {
+                            self.cache.iso.retain(|k, _| k.1 == fi);
+                        }
+                        let (verts, tris, nrm) = &*mesh;
+                        let cols: Vec<Color32> = match self.cfg.iso_color.filter(|f| f.available(d)) {
+                            Some(cf) => {
+                                let crg = ranges[&cf];
+                                let v = g.values(cf);
+                                verts.iter().map(|p| g.locate(*p).map(|l| cm(norm_in(g.at(v, l), crg))).unwrap_or(Color32::GRAY)).collect()
+                            }
+                            None => vec![cm(self.cfg.iso_level); verts.len()],
+                        };
+                        out.meshes.push((verts.clone(), tris.clone(), cols, nrm.clone()));
+                    }
+                    VolMode::Cloud => {
+                        let rg = ranges[&vf];
+                        let v = g.values(vf);
+                        let n = g.len();
+                        let stride = ((n as f64 / 40_000.0).cbrt().ceil() as usize).max(1);
+                        let m = rg.0.abs().max(rg.1.abs()).max(1e-30);
+                        for k in (0..g.n[2]).step_by(stride) {
+                            for j in (0..g.n[1]).step_by(stride) {
+                                for i in (0..g.n[0]).step_by(stride) {
+                                    let id = g.id(i, j, k);
+                                    if g.solid[id] > 0.5 {
+                                        continue;
+                                    }
+                                    let x = if vf.signed() { v[id].abs() / m } else { norm_in(v[id], rg) };
+                                    if x < self.cfg.cloud_min {
+                                        continue;
+                                    }
+                                    let a = self.cfg.cloud_alpha * (0.25 + 0.75 * (x - self.cfg.cloud_min) / (1.0 - self.cfg.cloud_min).max(1e-3));
+                                    let c = cm(norm_in(v[id], rg));
+                                    out.dots.push((g.node(i, j, k), Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8), self.cfg.cloud_size));
+                                }
+                            }
+                        }
+                    }
+                    VolMode::None => {}
+                }
+            }
+            // ---- flow lines and particles
+            let fcol = self.cfg.flow_color.filter(|f| f.available(d));
+            let color_at = |p: [f64; 3], alpha: u8| -> Color32 {
+                match (fcol, g.locate(p)) {
+                    (Some(f), Some(l)) => {
+                        let c = cm(norm_in(g.at(g.values(f), l), ranges[&f]));
+                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+                    }
+                    _ => line_c,
+                }
+            };
+            let umax = if self.cfg.streams || self.cfg.arrows { g.umax() } else { 1.0 };
+            if self.cfg.streams {
+                let key = (di, fi, self.cfg.stream_n, self.cfg.stream_seed);
+                let ls = self
+                    .cache
+                    .streams
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let face = upstream_face(&g);
+                        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+                        Rc::new((0..self.cfg.stream_n).map(|_| streamline(&g, seed_point(&g, self.cfg.stream_seed, face, &mut rng), umax)).filter(|(p, _)| p.len() > 4).collect())
+                    })
+                    .clone();
+                if self.cache.streams.len() > 8 {
+                    self.cache.streams.retain(|k, _| k.1 == fi);
+                }
+                for (pts, _) in ls.iter() {
+                    for s in pts.chunks(3).collect::<Vec<_>>().windows(2) {
+                        let (a, b) = (s[0][0], s[1][0]);
+                        out.lines.push((a, b, color_at(a, 220)));
+                    }
+                }
+            }
+            if self.cfg.arrows {
+                let longest = (0..3).filter(|k| g.n[*k] > 1).map(|k| g.n[k] as f64 * g.h[k]).fold(0.0, f64::max);
+                let sp = longest / self.cfg.arrows_n.max(2) as f64;
+                let counts = [0, 1, 2].map(|k| if g.n[k] > 1 { ((g.n[k] as f64 * g.h[k] / sp).round() as usize).max(1) } else { 1 });
+                for k in 0..counts[2] {
+                    for j in 0..counts[1] {
+                        for i in 0..counts[0] {
+                            let idx = [i, j, k];
+                            let p = [0, 1, 2].map(|a| if g.n[a] > 1 { g.lo[a] + (idx[a] as f64 + 0.5) * g.n[a] as f64 * g.h[a] / counts[a] as f64 } else { g.center()[a] });
+                            let Some(l) = g.locate(p) else { continue };
+                            if g.at(&g.solid, l) > 0.5 {
+                                continue;
+                            }
+                            let u = g.vel(l);
+                            let s = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+                            let len = 0.9 * sp * (s / umax) as f64 * self.cfg.arrows_scale as f64;
+                            if len < 0.03 * sp {
+                                continue;
+                            }
+                            let e = unit([u[0] as f64, u[1] as f64, u[2] as f64]);
+                            let a0 = [0, 1, 2].map(|q| p[q] - 0.5 * len * e[q]);
+                            let a1 = [0, 1, 2].map(|q| p[q] + 0.5 * len * e[q]);
+                            let col = color_at(p, 230);
+                            out.lines.push((a0, a1, col));
+                            // head: four strokes back from the tip in two planes through the shaft
+                            let ref_ax = if e[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                            let n1 = unit(cross(e, ref_ax));
+                            let n2 = cross(e, n1);
+                            let hl = 0.3 * len;
+                            for nn in [n1, n2] {
+                                for sg in [-1.0, 1.0] {
+                                    out.lines.push((a1, [0, 1, 2].map(|q| a1[q] - hl * e[q] + sg * 0.4 * hl * nn[q]), col));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if self.cfg.particles {
+                let key = (di, self.cfg.part_n, self.cfg.part_seed);
+                if self.cache.tracers.get(&di).is_none_or(|t| t.key != key) {
+                    self.cache.tracers.insert(di, Tracers::new(key, d));
+                }
+                let tr = self.cache.tracers.get_mut(&di).unwrap();
+                // a few milliseconds of tracing per frame of the view, the frame shown first
+                let budget = if tr.out.len() <= fi { 40 } else { 12 };
+                tr.advance(d, std::time::Instant::now() + std::time::Duration::from_millis(budget));
+                if !tr.done {
+                    let t = out.tracing.get_or_insert((tr.out.len(), d.frames.len()));
+                    t.0 = t.0.min(tr.out.len());
+                }
+                if let Some(pos) = tr.out.get(fi) {
+                    for q in pos.chunks_exact(3) {
+                        if !q[0].is_finite() {
+                            continue;
+                        }
+                        let p = [q[0] as f64, q[1] as f64, q[2] as f64];
+                        let c = match fcol {
+                            Some(_) => color_at(p, 255),
+                            None => if dark { Color32::from_rgb(235, 240, 250) } else { Color32::from_rgb(30, 40, 60) },
+                        };
+                        out.dots.push((p, c, self.cfg.part_size));
+                    }
+                }
+            }
+        }
+        // legends
+        let mut legends: Vec<(String, f32, f32)> = used.iter().filter(|f| ranges.contains_key(f)).map(|f| (f.label(), ranges[f].0, ranges[f].1)).collect();
+        if self.cfg.surf_p && let Some(nv) = self.surface_pressure(ds, &shown) {
+            legends.push(("surface pressure [Pa]".to_string(), nv.range.0, nv.range.1));
+            out.values = Some(nv);
+        }
+        if !legends.is_empty() {
+            out.legend = Some(legends.remove(0));
+            out.legends = legends;
+        }
+        out
+    }
+
+    /// Outlines of the boxes, actuator disks, and the poses of the objects and probes as extra bodies.
+    fn objects(&self, ds: &[DomainViz], shown: &[(usize, usize)], snap: &Snapshot, dark: bool, out: &mut Frame) {
+        if let Some((_, slots)) = &self.cache.scene {
+            let mut s = snap.clone();
+            let at = |di: usize| shown.iter().find(|x| x.0 == di).map(|x| &ds[di].frames[x.1]);
+            for slot in slots {
+                let p = match *slot {
+                    Slot::Shape(di, si) => at(di).and_then(|fr| fr.poses.get(si)).map(|p| {
+                        let (c, q) = pose(p);
+                        [c[0], c[1], c[2], q[0], q[1], q[2], q[3]]
+                    }),
+                    Slot::Probe(di, pi) => at(di).map(|fr| {
+                        let c = add(fr.lo(ds[di].axes), ds[di].probes3[pi].rel);
+                        [c[0], c[1], c[2], 1.0, 0.0, 0.0, 0.0]
+                    }),
+                };
+                // missing pose: far below the scene keeps the body indices aligned
+                s.bodies.push(p.unwrap_or([0.0, 0.0, -1e9, 1.0, 0.0, 0.0, 0.0]));
+            }
+            out.snap = Some(s);
+        }
+        let box_c = if dark { Color32::from_rgba_unmultiplied(140, 200, 255, 150) } else { Color32::from_rgba_unmultiplied(30, 90, 170, 150) };
+        for (di, fi) in shown {
+            let d = &ds[*di];
+            let fr = &d.frames[*fi];
+            let a = fr.lo(d.axes);
+            let s = d.size;
+            let c = |i: usize| [a[0] + if i & 1 != 0 { s[0] } else { 0.0 }, a[1] + if i & 2 != 0 { s[1] } else { 0.0 }, a[2] + if i & 4 != 0 { s[2] } else { 0.0 }];
+            for (i, j) in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)] {
+                out.lines.push((c(i), c(j), box_c));
+            }
+            // actuator disks: rim and blade lines at the rotor angle
+            for (si, sh) in d.shapes.iter().enumerate().filter(|(_, s)| s.kind == ObjKind::Disk) {
+                let Some(p) = fr.poses.get(si) else { continue };
+                let (c0, q) = pose(p);
+                let rim = |th: f64, r: f64| add(c0, qrot(q, [r * th.cos(), r * th.sin(), 0.0]));
+                let disk_c = Color32::from_rgba_unmultiplied(205, 170, 95, 200);
+                let n = 48;
+                for k in 0..n {
+                    let (a0, a1) = (std::f64::consts::TAU * k as f64 / n as f64, std::f64::consts::TAU * (k + 1) as f64 / n as f64);
+                    out.lines.push((rim(a0, sh.radius), rim(a1, sh.radius), disk_c));
+                }
+                for b in 0..sh.blades.max(1) {
+                    let th = std::f64::consts::TAU * b as f64 / sh.blades.max(1) as f64;
+                    out.lines.push((rim(th, sh.hub), rim(th, sh.radius), Color32::from_rgb(205, 170, 95)));
+                }
+            }
+        }
+    }
+
+    /// In-plane arrows or streamlines on the output plane.
+    fn plane_overlay(&mut self, d: &DomainViz, di: usize, fi: usize, line_c: Color32, out: &mut Frame) {
+        let fr = &d.frames[fi];
+        let (w, h) = (fr.w, fr.h);
+        let world = plane_map(d, fr);
+        match self.cfg.overlay {
+            Overlay::Arrows => {
+                let step = (w.max(h) / 28).max(2);
+                let umax = fr.ua.iter().zip(&fr.ub).map(|(a, b)| a.hypot(*b)).fold(1e-12f32, f32::max);
+                let len = step as f32 * 0.9;
+                for j in (step / 2..h).step_by(step) {
+                    for i in (step / 2..w).step_by(step) {
+                        let n = j * w + i;
+                        if fr.solid[n] > 100 {
+                            continue;
+                        }
+                        let (a, b) = (fr.ua[n] / umax * len, fr.ub[n] / umax * len);
+                        if a.hypot(b) < 0.15 {
+                            continue;
+                        }
+                        let (x0, y0, x1, y1) = (i as f32 - 0.5 * a, j as f32 - 0.5 * b, i as f32 + 0.5 * a, j as f32 + 0.5 * b);
+                        out.lines.push((world(x0, y0), world(x1, y1), line_c));
+                        let (ux, uy) = (a / a.hypot(b), b / a.hypot(b));
+                        let hl = (0.3 * a.hypot(b)).min(0.35 * step as f32);
+                        for sgn in [-1.0f32, 1.0] {
+                            let (bx, by) = (x1 - hl * (ux - sgn * 0.5 * uy), y1 - hl * (uy + sgn * 0.5 * ux));
+                            out.lines.push((world(x1, y1), world(bx, by), line_c));
+                        }
+                    }
+                }
+            }
+            Overlay::Streamlines => {
+                let ls = self.cache.plane_lines.entry((di, fi)).or_insert_with(|| cfd_view::streamlines(fr));
+                for l in ls.iter() {
+                    let pts: Vec<[f64; 3]> = l.iter().step_by(2).chain(l.last()).map(|p| world(p[0], p[1])).collect();
+                    for s in pts.windows(2) {
+                        out.lines.push((s[0], s[1], line_c));
+                    }
+                }
+            }
+            Overlay::None => {}
+        }
+    }
+
+    /// Read-out of the slice under the pointer (`p`: the world point under it).
+    pub fn readout(&mut self, r: &CaseResult, fr3: &Frame, p: [f64; 3]) -> Option<String> {
+        let ds = domains(r);
+        let ax = ["x", "y", "z"];
+        for s in &fr3.drawn {
+            let d = &ds[s.di];
+            let fr = &d.frames[s.fi];
+            let lo = fr.lo(d.axes);
+            let tol = 1e-4 * d.size.iter().cloned().fold(0.0, f64::max).max(1e-9);
+            let pos = format!("{} · x = {} m, y = {} m, z = {} m", d.comp, fmt_num(p[0]), fmt_num(p[1]), fmt_num(p[2]));
+            match s.at {
+                None => {
+                    if (p[d.axes[2]] - lo[d.axes[2]] - d.plane_at).abs() > tol && d.dim3 {
+                        continue;
+                    }
+                    let (xa, xb) = (p[d.axes[0]] - fr.origin[0], p[d.axes[1]] - fr.origin[1]);
+                    if xa < -tol || xb < -tol || xa > d.extent[0] + tol || xb > d.extent[1] + tol {
+                        continue;
+                    }
+                    let (x, y) = ((xa / d.extent[0] * fr.w as f64 - 0.5) as f32, (xb / d.extent[1] * fr.h as f64 - 0.5) as f32);
+                    let v = plane_values(s.field, fr, d);
+                    let b = |v: &[f32]| bilinear(v, fr.w, fr.h, x, y) as f64;
+                    let mut text = format!(
+                        "{pos}\n{} = {} {}\nu_{} = {}, u_{} = {} m/s, p = {} Pa",
+                        s.field.name(),
+                        fmt_num(b(&v)),
+                        s.field.unit(),
+                        ax[d.axes[0]],
+                        fmt_num(b(&fr.ua)),
+                        ax[d.axes[1]],
+                        fmt_num(b(&fr.ub)),
+                        fmt_num(b(&fr.p))
+                    );
+                    if !fr.temp.is_empty() {
+                        text += &format!(", T = {} K", fmt_num(b(&fr.temp)));
+                    }
+                    let (i, j) = ((x.round().max(0.0) as usize).min(fr.w - 1), (y.round().max(0.0) as usize).min(fr.h - 1));
+                    if fr.solid[j * fr.w + i] > 127 {
+                        text += "\n(solid)";
+                    }
+                    return Some(text);
+                }
+                Some((a, c)) => {
+                    if (p[a] - c).abs() > tol {
+                        continue;
+                    }
+                    let g = self.grid(d, s.di, s.fi)?;
+                    let l = g.locate(p)?;
+                    let u = g.vel(l);
+                    let mut text = format!(
+                        "{pos}\n{} = {} {}\nu = ({}, {}, {}) m/s, p = {} Pa",
+                        s.field.name(),
+                        fmt_num(g.at(g.values(s.field), l) as f64),
+                        s.field.unit(),
+                        fmt_num(u[0] as f64),
+                        fmt_num(u[1] as f64),
+                        fmt_num(u[2] as f64),
+                        fmt_num(g.at(&g.p, l) as f64)
+                    );
+                    if g.t.len() == g.len() {
+                        text += &format!(", T = {} K", fmt_num(g.at(&g.t, l) as f64));
+                    }
+                    if g.at(&g.solid, l) > 0.5 {
+                        text += "\n(solid)";
+                    }
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Triangles of an nx × ny node grid (row-major).
+fn grid_tris(nx: usize, ny: usize) -> Vec<[u32; 3]> {
+    let mut tris = Vec::with_capacity(2 * nx * ny);
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let k = (j * nx + i) as u32;
+            let (a, b, c, e) = (k, k + 1, k + nx as u32 + 1, k + nx as u32);
+            tris.push([a, b, c]);
+            tris.push([a, c, e]);
+        }
+    }
+    tris
+}
+
+/// Plane values with the solid pixels replaced by the mean of their fluid neighbors (a few sweeps), so that
+/// interpolation next to walls keeps the fluid's colors.
+fn fill_solids(v: &[f32], solid: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = v.to_vec();
+    let mut known: Vec<bool> = solid.iter().map(|s| *s < 0.5).collect();
+    for _ in 0..3 {
+        let mut next = known.clone();
+        for j in 0..h {
+            for i in 0..w {
+                let n = j * w + i;
+                if known[n] {
+                    continue;
+                }
+                let (mut s, mut c) = (0.0f32, 0);
+                for (di, dj) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                    let (x, y) = (i as i64 + di, j as i64 + dj);
+                    if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && known[y as usize * w + x as usize] {
+                        s += out[y as usize * w + x as usize];
+                        c += 1;
+                    }
+                }
+                if c > 0 {
+                    out[n] = s / c as f32;
+                    next[n] = true;
+                }
+            }
+        }
+        known = next;
+    }
+    out
+}
+
+/// Grid values with the solid blocks replaced by the mean of their fluid neighbors (two sweeps).
+fn fill_solids_3d(g: &Grid, v: &[f32]) -> Vec<f32> {
+    let mut out = v.to_vec();
+    let mut known: Vec<bool> = g.solid.iter().map(|s| *s < 0.5).collect();
+    if known.iter().all(|k| *k) {
+        return out;
+    }
+    let n = g.n;
+    for _ in 0..2 {
+        let mut next = known.clone();
+        for k in 0..n[2] {
+            for j in 0..n[1] {
+                for i in 0..n[0] {
+                    let id = g.id(i, j, k);
+                    if known[id] {
+                        continue;
+                    }
+                    let (mut s, mut c) = (0.0f32, 0);
+                    let q = [i as i64, j as i64, k as i64];
+                    for a in 0..3 {
+                        for sg in [-1i64, 1] {
+                            let mut r = q;
+                            r[a] += sg;
+                            if r.iter().zip(&n).all(|(x, m)| *x >= 0 && (*x as usize) < *m) {
+                                let o = g.id(r[0] as usize, r[1] as usize, r[2] as usize);
+                                if known[o] {
+                                    s += out[o];
+                                    c += 1;
+                                }
+                            }
+                        }
+                    }
+                    if c > 0 {
+                        out[id] = s / c as f32;
+                        next[id] = true;
+                    }
+                }
+            }
+        }
+        known = next;
+    }
+    out
+}
+
+/// World point of plane pixel coordinates (i, j at pixel centers, fractional) of a frame.
+fn plane_map(d: &DomainViz, fr: &FieldFrame) -> impl Fn(f32, f32) -> [f64; 3] {
+    let lo = fr.lo(d.axes);
+    let (axes, ext, at) = (d.axes, d.extent, d.plane_at);
+    let (w, h) = (fr.w as f64, fr.h as f64);
+    move |i: f32, j: f32| {
+        let mut p = lo;
+        p[axes[0]] += ((i as f64 + 0.5) / w).clamp(0.0, 1.0) * ext[0];
+        p[axes[1]] += ((j as f64 + 0.5) / h).clamp(0.0, 1.0) * ext[1];
+        p[axes[2]] += at;
+        p
+    }
+}

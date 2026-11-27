@@ -405,6 +405,54 @@ impl Prim3 {
         }
     }
 
+    /// Number of smooth surface patches: faces of a box, side and caps of a cylinder or cone,
+    /// the whole surface of the other primitives.
+    fn n_patches(&self) -> usize {
+        match self {
+            Prim3::Box { .. } => 6,
+            Prim3::Cyl { .. } | Prim3::Cone { .. } => 3,
+            _ => 1,
+        }
+    }
+
+    /// Implicit function (zero on the surface, positive outside) of patch `k`, extended beyond
+    /// the edges of the patch (planes of box faces and caps, infinite cylinders and cones).
+    fn patch(&self, k: usize, p: V3) -> f64 {
+        match self {
+            Prim3::Box { c, h, r } => {
+                let q = mat_vec(*r, sub(p, *c));
+                let ax = k / 2;
+                if k % 2 == 0 { -q[ax] - h[ax] } else { q[ax] - h[ax] }
+            }
+            Prim3::Cyl { a, b, r } => {
+                let l = dist(*a, *b);
+                let ax = scale(sub(*b, *a), 1.0 / l);
+                let pa = sub(p, *a);
+                let t = dot(pa, ax);
+                match k {
+                    0 => norm(sub(pa, scale(ax, t))) - r,
+                    1 => -t,
+                    _ => t - l,
+                }
+            }
+            Prim3::Cone { a, b, ra, rb } => {
+                let l = dist(*a, *b);
+                let ax = scale(sub(*b, *a), 1.0 / l);
+                let pa = sub(p, *a);
+                let t = dot(pa, ax);
+                match k {
+                    0 => {
+                        let s = (rb - ra) / l;
+                        (norm(sub(pa, scale(ax, t))) - (ra + s * t)) / (1.0 + s * s).sqrt()
+                    }
+                    1 => -t,
+                    _ => t - l,
+                }
+            }
+            _ => self.sdf(p),
+        }
+    }
+
     fn bbox(&self) -> Aabb {
         let mut b = Aabb::empty();
         match self {
@@ -537,6 +585,127 @@ impl Solid {
         b
     }
 
+    /// Number of smooth surface patches of all primitives (see `patches_at`).
+    pub fn n_patches(&self) -> usize {
+        self.items.iter().map(|(_, p)| p.n_patches()).sum()
+    }
+
+    fn patch_ref(&self, k: usize) -> (&Prim3, usize) {
+        let mut k = k;
+        for (_, p) in &self.items {
+            if k < p.n_patches() {
+                return (p, k);
+            }
+            k -= p.n_patches();
+        }
+        panic!("patch index out of range")
+    }
+
+    /// Implicit function of surface patch `k` (zero on the patch and on its smooth extension).
+    pub fn patch_value(&self, k: usize, p: V3) -> f64 {
+        let (prim, j) = self.patch_ref(k);
+        prim.patch(j, p)
+    }
+
+    /// Unit normal of patch `k` at `p` (central differences with step `h`).
+    pub fn patch_normal(&self, k: usize, p: V3, h: f64) -> V3 {
+        let mut g = [0.0; 3];
+        for i in 0..3 {
+            let mut a = p;
+            let mut b = p;
+            a[i] += h;
+            b[i] -= h;
+            g[i] = (self.patch_value(k, a) - self.patch_value(k, b)) / (2.0 * h);
+        }
+        unit(g)
+    }
+
+    /// Surface patches through `p` (a point on the surface of a primitive within `tol`), sorted.
+    /// A point on an edge or a corner of the solid lies on two or three patches.
+    pub fn patches_at(&self, p: V3, tol: f64) -> Vec<u16> {
+        let mut out = vec![];
+        let mut base = 0;
+        for (_, prim) in &self.items {
+            let n = prim.n_patches();
+            if prim.sdf(p).abs() <= tol {
+                for j in 0..n {
+                    if n == 1 || prim.patch(j, p).abs() <= tol {
+                        out.push((base + j) as u16);
+                    }
+                }
+            }
+            base += n;
+        }
+        out
+    }
+
+    /// Point nearest to `p` on the intersection of the patches `ks` (a surface, a curve or a
+    /// point; Gauss–Newton with minimum-norm steps, `h` the length scale). Coincident patches
+    /// count once. None if the patches do not meet near `p`.
+    pub fn project_patches(&self, ks: &[u16], p: V3, h: f64) -> Option<V3> {
+        if ks.is_empty() {
+            return Some(p);
+        }
+        let step = 1e-7 * h;
+        let tol = 1e-11 * h;
+        let mut x = p;
+        for _ in 0..40 {
+            let f: Vec<f64> = ks.iter().map(|k| self.patch_value(*k as usize, x)).collect();
+            if f.iter().all(|v| v.abs() <= tol) {
+                return Some(x);
+            }
+            // independent constraints (Gram–Schmidt on the normals)
+            let mut rows: Vec<(V3, f64)> = vec![];
+            let mut basis: Vec<V3> = vec![];
+            for (i, k) in ks.iter().enumerate() {
+                let g = self.patch_normal(*k as usize, x, step);
+                let mut o = g;
+                for b in &basis {
+                    o = sub(o, scale(*b, dot(o, *b)));
+                }
+                if norm(o) > 1e-6 && basis.len() < 3 {
+                    basis.push(unit(o));
+                    rows.push((g, f[i]));
+                }
+            }
+            // x -= Gᵀ (G Gᵀ)⁻¹ f
+            let m = rows.len();
+            if m == 0 {
+                return None;
+            }
+            let mut a = [[0.0; 4]; 3];
+            for i in 0..m {
+                for j in 0..m {
+                    a[i][j] = dot(rows[i].0, rows[j].0);
+                }
+                a[i][3] = rows[i].1;
+            }
+            for c in 0..m {
+                let piv = (c..m).max_by(|i, j| a[*i][c].abs().partial_cmp(&a[*j][c].abs()).unwrap()).unwrap();
+                a.swap(c, piv);
+                if a[c][c].abs() < 1e-14 {
+                    return None;
+                }
+                for r in 0..m {
+                    if r != c {
+                        let fct = a[r][c] / a[c][c];
+                        for j in c..4 {
+                            a[r][j] -= fct * a[c][j];
+                        }
+                    }
+                }
+            }
+            for i in 0..m {
+                x = sub(x, scale(rows[i].0, a[i][3] / a[i][i]));
+            }
+            if dist(x, p) > 1e3 * h {
+                return None;
+            }
+        }
+        let ok = ks.iter().all(|k| self.patch_value(*k as usize, x).abs() <= 1e3 * tol);
+        if ok { Some(x) } else { None }
+    }
+
     /// If the solid is a single unrotated box, its extent (structured meshes fit it exactly).
     pub fn single_box(&self) -> Option<Aabb> {
         if self.items.len() != 1 {
@@ -612,6 +781,36 @@ impl Prim2 {
             }
         }
     }
+    /// Number of smooth outline pieces: sides of a rectangle or polygon, the whole circle or ellipse.
+    fn n_patches(&self) -> usize {
+        match self {
+            Prim2::Rect { .. } => 4,
+            Prim2::Polygon(v) => v.len(),
+            _ => 1,
+        }
+    }
+
+    /// Implicit function of outline piece `k` (zero on it and on its extension: the line of a
+    /// side, the whole circle).
+    fn patch(&self, k: usize, p: V2) -> f64 {
+        match self {
+            Prim2::Rect { c, h, cs } => {
+                let x = p[0] - c[0];
+                let y = p[1] - c[1];
+                let q = [cs.1 * x + cs.0 * y, -cs.0 * x + cs.1 * y];
+                let ax = k / 2;
+                if k % 2 == 0 { -q[ax] - h[ax] } else { q[ax] - h[ax] }
+            }
+            Prim2::Polygon(v) => {
+                let (a, b) = (v[k], v[(k + 1) % v.len()]);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let l = (dx * dx + dy * dy).sqrt().max(1e-300);
+                (dx * (p[1] - a[1]) - dy * (p[0] - a[0])) / l
+            }
+            _ => self.sdf(p),
+        }
+    }
+
     fn bbox(&self) -> (V2, V2) {
         match self {
             Prim2::Rect { c, h, .. } => {
@@ -707,6 +906,100 @@ impl Region {
         }
         (lo, hi)
     }
+    fn patch_ref(&self, k: usize) -> (&Prim2, usize) {
+        let mut k = k;
+        for (_, p) in &self.items {
+            if k < p.n_patches() {
+                return (p, k);
+            }
+            k -= p.n_patches();
+        }
+        panic!("outline piece index out of range")
+    }
+
+    /// Implicit function of outline piece `k` (sides, circles, ellipses of all primitives).
+    pub fn patch_value(&self, k: usize, p: V2) -> f64 {
+        let (prim, j) = self.patch_ref(k);
+        prim.patch(j, p)
+    }
+
+    /// Unit normal of outline piece `k` at `p` (central differences with step `h`).
+    pub fn patch_normal(&self, k: usize, p: V2, h: f64) -> V2 {
+        let g = [
+            (self.patch_value(k, [p[0] + h, p[1]]) - self.patch_value(k, [p[0] - h, p[1]])) / (2.0 * h),
+            (self.patch_value(k, [p[0], p[1] + h]) - self.patch_value(k, [p[0], p[1] - h])) / (2.0 * h),
+        ];
+        let n = (g[0] * g[0] + g[1] * g[1]).sqrt();
+        if n < 1e-300 { [1.0, 0.0] } else { [g[0] / n, g[1] / n] }
+    }
+
+    /// Outline pieces through `p` (a point on the outline of a primitive within `tol`), sorted. A
+    /// corner of the region lies on two.
+    pub fn patches_at(&self, p: V2, tol: f64) -> Vec<u16> {
+        let mut out = vec![];
+        let mut base = 0;
+        for (_, prim) in &self.items {
+            let n = prim.n_patches();
+            if prim.sdf(p).abs() <= tol {
+                for j in 0..n {
+                    if n == 1 || prim.patch(j, p).abs() <= tol {
+                        // a polygon side only between its end points
+                        let on_seg = match prim {
+                            Prim2::Polygon(v) => seg_dist2(p, v[j], v[(j + 1) % v.len()]).sqrt() <= tol,
+                            _ => true,
+                        };
+                        if on_seg {
+                            out.push((base + j) as u16);
+                        }
+                    }
+                }
+            }
+            base += n;
+        }
+        out
+    }
+
+    /// Point nearest to `p` on the outline pieces `ks` (one piece: its curve; two: their
+    /// intersection, a corner); Gauss–Newton, `h` the length scale. None if they do not meet near
+    /// `p`.
+    pub fn project_patches(&self, ks: &[u16], p: V2, h: f64) -> Option<V2> {
+        if ks.is_empty() {
+            return Some(p);
+        }
+        let step = 1e-7 * h;
+        let tol = 1e-11 * h;
+        let mut x = p;
+        for _ in 0..40 {
+            let f: Vec<f64> = ks.iter().map(|k| self.patch_value(*k as usize, x)).collect();
+            if f.iter().all(|v| v.abs() <= tol) {
+                return Some(x);
+            }
+            // independent constraints (at most two in the plane)
+            let mut rows: Vec<(V2, f64)> = vec![];
+            for (i, k) in ks.iter().enumerate() {
+                let g = self.patch_normal(*k as usize, x, step);
+                if rows.is_empty() || (rows.len() == 1 && (rows[0].0[0] * g[1] - rows[0].0[1] * g[0]).abs() > 1e-6) {
+                    rows.push((g, f[i]));
+                }
+            }
+            x = if rows.len() == 1 {
+                [x[0] - rows[0].0[0] * rows[0].1, x[1] - rows[0].0[1] * rows[0].1]
+            } else {
+                // solve [g0; g1] dx = -f
+                let (a, b) = (rows[0].0, rows[1].0);
+                let det = a[0] * b[1] - a[1] * b[0];
+                let dx = (-rows[0].1 * b[1] + rows[1].1 * a[1]) / det;
+                let dy = (-a[0] * rows[1].1 + b[0] * rows[0].1) / det;
+                [x[0] + dx, x[1] + dy]
+            };
+            if ((x[0] - p[0]).powi(2) + (x[1] - p[1]).powi(2)).sqrt() > 1e3 * h {
+                return None;
+            }
+        }
+        let ok = ks.iter().all(|k| self.patch_value(*k as usize, x).abs() <= 1e3 * tol);
+        if ok { Some(x) } else { None }
+    }
+
     pub fn single_rect(&self) -> Option<(V2, V2)> {
         if self.items.len() != 1 {
             return None;

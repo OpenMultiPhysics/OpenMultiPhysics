@@ -1,7 +1,8 @@
 //! Line meshing: lines, arcs, polylines, helices and point files are discretized into
 //! segments of length ≤ `size`. With `min_size < size` the segments grow geometrically
 //! (ratio `growth`) from both ends of every curve towards its middle. Consecutive curves
-//! that share an end point share the node.
+//! that share an end point share the node. Nodes (and mid nodes of 3-node elements) on arcs and
+//! helices lie exactly on the curve.
 
 use super::geom::{self, V3, add, cross, dist, dot, scale, sub, unit};
 use super::{ElemShape, FePart, Mesh, MeshParams, Shape};
@@ -102,17 +103,40 @@ fn curve_points(s: &Shape) -> Result<Option<Vec<V3>>, String> {
     }))
 }
 
+/// Point at the fraction `t` of the length of an arc or helix (constant speed: the angle is
+/// proportional to the length), exactly on the curve.
+fn curve_at(s: &Shape, t: f64) -> Option<V3> {
+    match s {
+        Shape::Arc { center, start, axis, angle } => {
+            let ax = unit(*axis);
+            let r0 = sub(*start, *center);
+            let (sn, c) = (angle.to_radians() * t).sin_cos();
+            Some(add(*center, add(add(scale(r0, c), scale(cross(ax, r0), sn)), scale(ax, dot(ax, r0) * (1.0 - c)))))
+        }
+        Shape::Helix { center, axis, radius, pitch, turns } => {
+            let fr = geom::frame_z(*axis);
+            let th = std::f64::consts::TAU * turns * t;
+            Some(add(*center, geom::mat_t_vec(fr, [radius * th.cos(), radius * th.sin(), pitch * th / std::f64::consts::TAU])))
+        }
+        _ => None,
+    }
+}
+
 pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     let mut nodes: Vec<V3> = vec![];
     let mut elems: Vec<Vec<u32>> = vec![];
-    for f in &part.features {
+    // elements on an arc or helix: (feature, parameters of the end nodes), for quadratic mid nodes
+    let mut on_curve: Vec<Option<(usize, f64, f64)>> = vec![];
+    for (fi, f) in part.features.iter().enumerate() {
         let Some(pts) = curve_points(&f.shape)? else { continue };
         let len: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
         if len <= 0.0 {
             continue;
         }
         let ts = spacing(len, p);
-        let mut xs = sample(&pts, &ts);
+        // arcs and helices: nodes exactly on the curve
+        let analytic = curve_at(&f.shape, 0.0).is_some();
+        let mut xs: Vec<V3> = if analytic { ts.iter().filter_map(|t| curve_at(&f.shape, *t)).collect() } else { sample(&pts, &ts) };
         // a straight polyline with sharp corners keeps its corner points
         if matches!(f.shape, Shape::Polyline { .. } | Shape::PointsFile { .. }) && pts.len() > 2 {
             xs = vec![];
@@ -143,6 +167,7 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
             if let Some(a) = prev
                 && a != id {
                     elems.push(vec![a, id]);
+                    on_curve.push(analytic.then(|| (fi, ts[k - 1], ts[k])));
                 }
             prev = Some(id);
         }
@@ -152,6 +177,16 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     }
     let mut m = Mesh { nodes, elems, shape: ElemShape::Seg2, ..Default::default() };
     m.to_quadratic(p.shape, &|_| None);
+    // mid nodes of elements on an arc or helix on the curve (at the middle parameter)
+    if m.shape == ElemShape::Seg3 {
+        for (e, c) in m.elems.iter().zip(&on_curve) {
+            if let Some((fi, ta, tb)) = c
+                && let Some(x) = curve_at(&part.features[*fi].shape, 0.5 * (ta + tb))
+            {
+                m.nodes[e[2] as usize] = x;
+            }
+        }
+    }
     m.finalize();
     Ok(m)
 }

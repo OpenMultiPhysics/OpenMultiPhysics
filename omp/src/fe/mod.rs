@@ -403,6 +403,10 @@ pub struct Mesh {
     pub warnings: Vec<String>,
     /// fraction of surface nodes off the true surface (jagged boundary; 0 for exact meshes)
     pub jagged: f64,
+    /// surface patch of each boundary facet (in `bfaces` order; `u32::MAX` where unknown): solids: a
+    /// face, side or cap of a CSG primitive (`geom::Solid` patches); shells: a side, arc or circle of
+    /// the outline. Set by the meshers after the last `finalize`, which clears it.
+    pub face_patch: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -434,6 +438,7 @@ impl Mesh {
     /// Computes boundary facets, boundary flags, normals and display primitives.
     pub fn finalize(&mut self) {
         let n = self.nodes.len();
+        self.face_patch.clear();
         self.boundary = vec![false; n];
         self.bfaces.clear();
         self.tris.clear();
@@ -578,65 +583,250 @@ impl Mesh {
         if k == 0 { 1.0 } else { s / k as f64 }
     }
 
-    /// Nodes of a connection area.
-    pub fn select(&self, area: &Area, dim: PartDim) -> Vec<u32> {
-        let surf = area.surface_only && dim == PartDim::Solid;
+    /// Nodes picked by one selector, by position alone (`surf`: boundary nodes only).
+    fn selector_nodes(&self, s: &Selector, surf: bool) -> Vec<u32> {
         let ok = |i: usize| !surf || self.boundary.get(i).copied().unwrap_or(false);
         let mut out = vec![false; self.nodes.len()];
-        for s in &area.sel {
-            match s {
-                Selector::Paint { pts, radius } => {
-                    for (i, p) in self.nodes.iter().enumerate() {
-                        if ok(i) && pts.iter().any(|q| dist(*p, *q) <= *radius) {
-                            out[i] = true;
-                        }
-                    }
-                }
-                Selector::Nodes { ids } => {
-                    for i in ids {
-                        if (*i as usize) < out.len() {
-                            out[*i as usize] = true;
-                        }
-                    }
-                }
-                Selector::Box { min, max } => {
-                    for (i, p) in self.nodes.iter().enumerate() {
-                        if ok(i) && (0..3).all(|k| p[k] >= min[k] - 1e-12 && p[k] <= max[k] + 1e-12) {
-                            out[i] = true;
-                        }
-                    }
-                }
-                Selector::Sphere { center, r } => {
-                    for (i, p) in self.nodes.iter().enumerate() {
-                        if ok(i) && dist(*p, *center) <= *r {
-                            out[i] = true;
-                        }
-                    }
-                }
-                Selector::Plane { point, normal, tol } => {
-                    let nn = unit(*normal);
-                    let tol = tol.max(1e-9 * (1.0 + self.bbox().diag()));
-                    for (i, p) in self.nodes.iter().enumerate() {
-                        if ok(i) && dot(sub(*p, *point), nn).abs() <= tol {
-                            out[i] = true;
-                        }
-                    }
-                }
-                Selector::Nearest { point } => {
-                    if let Some((i, _)) = self.nodes.iter().enumerate().filter(|(i, _)| ok(*i)).min_by(|a, b| dist(*a.1, *point).partial_cmp(&dist(*b.1, *point)).unwrap()) {
+        match s {
+            Selector::Paint { pts, radius } => {
+                let near = brush(pts, *radius);
+                for (i, p) in self.nodes.iter().enumerate() {
+                    if ok(i) && near(*p) {
                         out[i] = true;
                     }
                 }
-                Selector::All => {
-                    for (i, o) in out.iter_mut().enumerate() {
-                        if ok(i) {
-                            *o = true;
-                        }
+            }
+            Selector::Nodes { ids } => {
+                for i in ids {
+                    if (*i as usize) < out.len() {
+                        out[*i as usize] = true;
+                    }
+                }
+            }
+            Selector::Box { min, max } => {
+                for (i, p) in self.nodes.iter().enumerate() {
+                    if ok(i) && (0..3).all(|k| p[k] >= min[k] - 1e-12 && p[k] <= max[k] + 1e-12) {
+                        out[i] = true;
+                    }
+                }
+            }
+            Selector::Sphere { center, r } => {
+                for (i, p) in self.nodes.iter().enumerate() {
+                    if ok(i) && dist(*p, *center) <= *r {
+                        out[i] = true;
+                    }
+                }
+            }
+            Selector::Plane { point, normal, tol } => {
+                let nn = unit(*normal);
+                let tol = tol.max(1e-9 * (1.0 + self.bbox().diag()));
+                for (i, p) in self.nodes.iter().enumerate() {
+                    if ok(i) && dot(sub(*p, *point), nn).abs() <= tol {
+                        out[i] = true;
+                    }
+                }
+            }
+            Selector::Nearest { point } => {
+                if let Some((i, _)) = self.nodes.iter().enumerate().filter(|(i, _)| ok(*i)).min_by(|a, b| dist(*a.1, *point).partial_cmp(&dist(*b.1, *point)).unwrap()) {
+                    out[i] = true;
+                }
+            }
+            Selector::All => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    if ok(i) {
+                        *o = true;
                     }
                 }
             }
         }
         out.iter().enumerate().filter(|(_, v)| **v).map(|(i, _)| i as u32).collect()
+    }
+
+    /// Corner nodes per boundary facet (triangle or quad of a solid, edge of a shell, end of a line).
+    pub fn facet_corners(&self) -> usize {
+        match self.shape.linear() {
+            ElemShape::Tet4 => 3,
+            ElemShape::Hex8 => 4,
+            ElemShape::Tri3 | ElemShape::Quad4 => 2,
+            _ => 1,
+        }
+    }
+
+    fn facet_centroid(&self, f: &BFace) -> V3 {
+        let nc = self.facet_corners();
+        scale(f.nodes[..nc].iter().fold([0.0; 3], |a, k| add(a, self.nodes[*k as usize])), 1.0 / nc as f64)
+    }
+
+    /// Distance of `x` from the (straight-sided) facet.
+    fn facet_dist(&self, f: &BFace, x: V3) -> f64 {
+        let p = |k: usize| self.nodes[f.nodes[k] as usize];
+        match self.facet_corners() {
+            3 => dist(x, geom::closest_on_tri(x, p(0), p(1), p(2))),
+            4 => dist(x, geom::closest_on_tri(x, p(0), p(1), p(2))).min(dist(x, geom::closest_on_tri(x, p(0), p(2), p(3)))),
+            2 => {
+                let (a, b) = (p(0), p(1));
+                let ab = sub(b, a);
+                let t = (dot(sub(x, a), ab) / dot(ab, ab).max(1e-300)).clamp(0.0, 1.0);
+                dist(x, add(a, scale(ab, t)))
+            }
+            _ => dist(x, p(0)),
+        }
+    }
+
+    /// Nodes of a connection area.
+    pub fn select(&self, area: &Area, dim: PartDim) -> Vec<u32> {
+        self.select_area(area, dim).0
+    }
+
+    /// Nodes and boundary facets (indices into `bfaces`) of a connection area. With the surface
+    /// patch of every facet known (`face_patch`: CSG solids and shell outlines), a brush or a box /
+    /// sphere selects whole facets of the patches it covers: a facet belongs to the area if it lies
+    /// on a patch the selector hits and its centre is inside the selector. A brush hits the patches
+    /// its points lie on (the patch of the facet nearest to each point on the surface; patches
+    /// under fewer than 5 % of the points, e.g. on an edge, do not count); a box or sphere hits the
+    /// patches of the facets it contains entirely, if they cover at least a fifth of the largest
+    /// such patch area. The nodes are then those of the selected facets, so a generous brush on a
+    /// bore selects exactly the bore and no thin facet of a neighbouring face. On a shell this
+    /// applies to outline selections (a brush with at least half of its points on the outline, a
+    /// box or sphere around outline nodes only). Other selectors, and meshes without patches, pick
+    /// nodes by position, and the facets are those whose corner nodes are all picked.
+    pub fn select_area(&self, area: &Area, dim: PartDim) -> (Vec<u32>, Vec<usize>) {
+        let surf = area.surface_only && dim == PartDim::Solid;
+        let nc = self.facet_corners();
+        let patches = self.face_patch.len() == self.bfaces.len() && !self.bfaces.is_empty() && dim != PartDim::Line;
+        let mut nodes = vec![false; self.nodes.len()];
+        let mut facets = vec![false; self.bfaces.len()];
+        let mut by_position: Vec<u32> = vec![];
+        let size = |f: &BFace| {
+            let mut s = 0.0f64;
+            for i in 0..nc {
+                for j in i + 1..nc {
+                    s = s.max(dist(self.nodes[f.nodes[i] as usize], self.nodes[f.nodes[j] as usize]));
+                }
+            }
+            s
+        };
+        for s in &area.sel {
+            let picked = self.selector_nodes(s, surf);
+            // shells: a brush along the outline (decided below), a box or sphere around outline nodes only
+            let face_aware = patches
+                && match s {
+                    Selector::Paint { .. } => (dim == PartDim::Solid && surf) || dim == PartDim::Shell,
+                    Selector::Box { .. } | Selector::Sphere { .. } => (dim == PartDim::Solid && surf) || (dim == PartDim::Shell && !picked.is_empty() && picked.iter().all(|i| self.boundary[*i as usize])),
+                    _ => false,
+                };
+            if !face_aware {
+                by_position.extend(picked);
+                continue;
+            }
+            let near = match s {
+                Selector::Paint { pts, radius } => Some(brush(pts, *radius)),
+                _ => None,
+            };
+            let inside = |x: V3| -> bool {
+                match s {
+                    Selector::Paint { .. } => near.as_ref().is_some_and(|f| f(x)),
+                    Selector::Box { min, max } => (0..3).all(|k| x[k] >= min[k] - 1e-12 && x[k] <= max[k] + 1e-12),
+                    Selector::Sphere { center, r } => dist(x, *center) <= *r,
+                    _ => false,
+                }
+            };
+            let set: std::collections::HashSet<u32> = picked.iter().copied().collect();
+            let mut along = true;
+            let hit: std::collections::HashSet<u32> = if let Selector::Paint { pts, .. } = s {
+                // the patch each brush point lies on: that of the nearest facet (a grid of facet
+                // centres with cells of twice the largest facet)
+                let cell = self.bfaces.iter().map(|f| size(f)).fold(0.0f64, f64::max).max(1e-12) * 2.0;
+                let key = |x: V3| x.map(|c| (c / cell).floor() as i64);
+                let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+                for (i, f) in self.bfaces.iter().enumerate() {
+                    grid.entry(key(self.facet_centroid(f))).or_default().push(i);
+                }
+                let mut count: HashMap<u32, usize> = HashMap::new();
+                for q in pts {
+                    let c = key(*q);
+                    let mut best = (f64::INFINITY, u32::MAX, 0.0);
+                    for i in -1..=1 {
+                        for j in -1..=1 {
+                            for k in -1..=1 {
+                                for fi in grid.get(&[c[0] + i, c[1] + j, c[2] + k]).into_iter().flatten() {
+                                    let d = self.facet_dist(&self.bfaces[*fi], *q);
+                                    if d < best.0 {
+                                        best = (d, self.face_patch[*fi], size(&self.bfaces[*fi]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // points not on the surface (beyond the part) say nothing about the patch
+                    if best.1 != u32::MAX && best.0 <= 0.1 * best.2 + 1e-12 {
+                        *count.entry(best.1).or_insert(0) += 1;
+                    }
+                }
+                let need = (0.05 * pts.len() as f64).ceil().max(1.0) as usize;
+                along = count.values().sum::<usize>() * 2 >= pts.len();
+                count.into_iter().filter(|(_, n)| *n >= need).map(|(k, _)| k).collect()
+            } else {
+                let mut area_of: HashMap<u32, f64> = HashMap::new();
+                for (i, f) in self.bfaces.iter().enumerate() {
+                    if self.face_patch[i] != u32::MAX && f.nodes[..nc].iter().all(|n| set.contains(n)) {
+                        *area_of.entry(self.face_patch[i]).or_insert(0.0) += size(f).powi(2);
+                    }
+                }
+                let top = area_of.values().fold(0.0f64, |a, b| a.max(*b));
+                area_of.into_iter().filter(|(_, a)| *a >= 0.2 * top).map(|(k, _)| k).collect()
+            };
+            if dim == PartDim::Shell && !along {
+                // a brush on the shell surface, not along its outline: nodes by position
+                by_position.extend(picked);
+                continue;
+            }
+            let mut any = false;
+            for (i, f) in self.bfaces.iter().enumerate() {
+                let k = self.face_patch[i];
+                let take = if k == u32::MAX { f.nodes[..nc].iter().all(|n| set.contains(n)) } else { hit.contains(&k) && inside(self.facet_centroid(f)) };
+                if take {
+                    facets[i] = true;
+                    any = true;
+                    for n in &f.nodes {
+                        nodes[*n as usize] = true;
+                    }
+                }
+            }
+            if !any {
+                // nothing facet-like (a single node, a point load): the nodes by position
+                by_position.extend(picked);
+            }
+        }
+        for n in &by_position {
+            nodes[*n as usize] = true;
+        }
+        let pos: std::collections::HashSet<u32> = by_position.iter().copied().collect();
+        for (i, f) in self.bfaces.iter().enumerate() {
+            if !facets[i] && !pos.is_empty() && f.nodes[..nc].iter().all(|n| pos.contains(n)) {
+                facets[i] = true;
+            }
+        }
+        (
+            nodes.iter().enumerate().filter(|(_, v)| **v).map(|(i, _)| i as u32).collect(),
+            facets.iter().enumerate().filter(|(_, v)| **v).map(|(i, _)| i).collect(),
+        )
+    }
+
+    /// `finalize` keeping the surface patches of the boundary facets (after a change of the
+    /// elements that leaves the boundary as it is, e.g. re-oriented diagonals).
+    pub fn finalize_keep_patches(&mut self) {
+        let nc = self.facet_corners();
+        let key = |f: &BFace| {
+            let mut k: Vec<u32> = f.nodes[..nc].to_vec();
+            k.sort_unstable();
+            k
+        };
+        let old: HashMap<Vec<u32>, u32> = if self.face_patch.len() == self.bfaces.len() { self.bfaces.iter().zip(&self.face_patch).map(|(f, p)| (key(f), *p)).collect() } else { HashMap::new() };
+        self.finalize();
+        if !old.is_empty() {
+            self.face_patch = self.bfaces.iter().map(|f| old.get(&key(f)).copied().unwrap_or(u32::MAX)).collect();
+        }
     }
 
     /// Boundary facets whose nodes all belong to `nodes`.
@@ -720,4 +910,19 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Arc<Mesh>, String> {
 /// Signed volume of a tetrahedron.
 pub fn tet_volume(a: V3, b: V3, c: V3, d: V3) -> f64 {
     dot(sub(b, a), cross(sub(c, a), sub(d, a))) / 6.0
+}
+
+/// Test "within `radius` of one of the brush points" (a grid of the points with cells of the
+/// radius).
+fn brush(pts: &[V3], radius: f64) -> impl Fn(V3) -> bool + '_ {
+    let cell = radius.max(1e-12);
+    let key = move |x: V3| x.map(|c| (c / cell).floor() as i64);
+    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    for (i, p) in pts.iter().enumerate() {
+        grid.entry(key(*p)).or_default().push(i);
+    }
+    move |x: V3| {
+        let c = key(x);
+        (-1..=1).any(|i| (-1..=1).any(|j| (-1..=1).any(|k| grid.get(&[c[0] + i, c[1] + j, c[2] + k]).is_some_and(|l| l.iter().any(|q| dist(x, pts[*q]) <= radius)))))
+    }
 }

@@ -2,6 +2,7 @@
 name = "wbm"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Wave based method (WBM) solver for steady-state 2D / 3D acoustics, with a GUI and CLI"
 build = "build.rs"
 

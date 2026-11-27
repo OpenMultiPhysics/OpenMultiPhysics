@@ -1,0 +1,9 @@
+Microsoft Visual C++ runtime libraries (vcruntime*.dll, msvcp*.dll, concrt140.dll, vcomp140.dll)
+
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+These files are "Distributable Code" of Microsoft Visual Studio. They are redistributed unmodified
+under the Microsoft Software License Terms of Visual Studio and its list of redistributable files:
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+https://visualstudio.microsoft.com/license-terms/
+They are not covered by the license of OpenMultiPhysics.

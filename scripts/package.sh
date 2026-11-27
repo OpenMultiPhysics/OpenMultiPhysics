@@ -228,6 +228,14 @@ bundle_linux() {
   command -v patchelf >/dev/null || die "patchelf is required"
   local skip="/($SKIP_NAMES)\\.so"
   local changed=1 f dep base miss ldpath
+  # The OpenCL ICD loader of the FluidX3D helpers is the distribution's (its license comes with that package). Take it
+  # before the extra folders are on the search path: oneAPI's compiler lib folder holds a loader of its own.
+  for f in ${FX_EXES[@]+"${FX_EXES[@]}"}; do
+    dep="$(env -u LD_LIBRARY_PATH ldd "$f" 2>/dev/null | awk '$1 ~ /^libOpenCL\.so/ && $3 ~ /^\// {p = $3} END {print p}')"
+    [ -n "$dep" ] || continue
+    base="$(basename "$dep")"
+    if ! have_lib "$base"; then place_lib "$dep" >/dev/null; echo "   + $base ($dep)"; fi
+  done
   while [ "$changed" = 1 ]; do
     changed=0
     ldpath="$(linux_ldpath)"

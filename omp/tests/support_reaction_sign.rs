@@ -1,0 +1,35 @@
+//! Support reactions are the force the support exerts on the part, for rigid bodies and FE parts
+//! alike: a body held by a Fixed Support under gravity reports Fz = +m·g, a cantilever's clamped end
+//! carries its weight upward (Fz > 0), and a partial support fixes the absolute axes also on a
+//! rotated body.
+
+mod common;
+use common::*;
+
+#[test]
+fn support_reaction_sign() {
+    let (m, g) = (2.0, 9.81);
+    let mut bld = B::new("supports", "");
+    let blk = bld.add("body", "Block", 100.0, 0.0, &[("size", v3(0.2, 0.2, 0.2)), ("mass", n(m)), ("pos", v3(0.0, 0.0, 1.0)), ("rot", v3(0.0, 0.0, 30.0))]);
+    let s1 = bld.add("fixed_support", "Clamp", 0.0, 0.0, &[]);
+    bld.con(s1, "to", blk, "frame");
+    // a second block on a roller: only Z fixed (absolute), free to slide in X and Y and to rotate
+    let blk2 = bld.add("body", "Slider", 100.0, 100.0, &[("size", v3(0.2, 0.2, 0.2)), ("mass", n(m)), ("pos", v3(1.0, 0.0, 1.0)), ("rot", v3(45.0, 0.0, 0.0)), ("vel", v3(0.5, 0.0, 0.0))]);
+    let s2 = bld.add("fixed_support", "Roller", 0.0, 100.0, &[("cx", b(false)), ("cy", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
+    bld.con(s2, "to", blk2, "frame");
+    let beam = bld.add("beam", "Beam", 200.0, 0.0, &[("a", v3(0.0, 2.0, 0.0)), ("b", v3(1.0, 2.0, 0.0)), ("nel", i(10))]);
+    let s3 = bld.add("fixed_support", "Root", 200.0, 100.0, &[]);
+    bld.con(s3, "to", beam, "end A");
+    let mut p = bld.p;
+    p.study.gravity = [0.0, 0.0, -g];
+    p.study.t_end = 0.5;
+    let r = run(&p, 0);
+    let fz = last(&r, "Clamp", "reaction Fz");
+    assert!(rel(fz, m * g) < 1e-3, "rigid support: Fz = {fz} vs +{}", m * g);
+    let fz = last(&r, "Roller", "reaction Fz");
+    assert!(rel(fz, m * g) < 1e-3, "roller: Fz = {fz} vs +{}", m * g);
+    let (x, z) = (last(&r, "Slider", "position x"), last(&r, "Slider", "position z"));
+    assert!(rel(x - 1.0, 0.25) < 1e-3 && (z - 1.0).abs() < 1e-6, "roller: moves along world X ({x}) at constant height ({z})");
+    let fz = last(&r, "Root", "reaction Fz");
+    assert!(fz > 0.0, "FE support: Fz = {fz} (expected the upward support force)");
+}

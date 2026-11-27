@@ -111,6 +111,13 @@ pub struct Vol {
     /// chemistry active from this time (combustor ignition)
     pub chem_t0: f64,
     pub q_wall: f64,
+    /// wall conductance h·A [W/K] of the last rate evaluation (wall and cylinder heat transfer), the step
+    /// integrals of it and of the wall heat, and their step means (heat port to the thermal network)
+    pub ha_now: f64,
+    q_int: f64,
+    ha_int: f64,
+    pub q_mean: f64,
+    pub ha_mean: f64,
     pub hrr: f64,
     pub junction: bool,
     /// cylinder index
@@ -172,6 +179,14 @@ pub struct Pipe {
     pub losses: bool,
     /// pressure of every cell at its last refill by the side injectors (fresh-layer model)
     pub fill: Vec<f64>,
+    /// wall heat into the gas [W] and wall conductance [W/K] of the last rate evaluation, step integrals
+    /// and step means (heat port)
+    pub q_now: f64,
+    pub ha_now: f64,
+    q_int: f64,
+    ha_int: f64,
+    pub q_mean: f64,
+    pub ha_mean: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -269,6 +284,11 @@ pub struct Cyl {
     pub burn: Vec<(usize, f64)>,
     pub xb: f64,
     pub burning: bool,
+    /// combustion has started in the current closed cycle (Woschni combustion term until the next IVC)
+    pub comb_seen: bool,
+    /// fuel energy [J] supplied to the combustion of the current cycle (fuel present at the start of
+    /// combustion, or at IVC for kinetics), before the combustion efficiency
+    pub cyc_supplied: f64,
     pub ivc: Option<(f64, f64, f64)>,
     pub q_rate: f64,
     pub h_coef: f64,
@@ -294,6 +314,8 @@ pub struct CycleStats {
     pub imep: f64,
     pub work: f64,
     pub fuel_energy: f64,
+    /// fuel energy supplied to the combustion (LHV of the fuel at its start, before the combustion efficiency)
+    pub fuel_supplied: f64,
     pub pmax: f64,
     pub pmax_deg: f64,
     pub ca50: f64,
@@ -486,6 +508,31 @@ impl Runtime {
         Runtime { mech, chem, ns, cfl: 0.8, chem_tmin: 700.0, vols: vec![], pipes: vec![], flows: vec![], cyls: vec![], shafts: vec![], mics: vec![], ecus: vec![], x: vec![], r: vec![], t: 0.0, substeps: 0, out: vec![], labels: vec![], report_species: vec![], pure: false, log: vec![], pending_torque: vec![], last_dt: 1.0 }
     }
 
+    /// Sets the opening of flow element `comp` from outside (control blocks): the fraction `open` of an orifice, the
+    /// fraction `f` of a valve opened by a time function, the position `pos` [%] of a throttle that follows a time
+    /// function. The value replaces the time function. False when no such element takes the value.
+    pub fn set_input(&mut self, comp: &str, key: &str, v: f64) -> bool {
+        let mut ok = false;
+        for f in self.flows.iter_mut().filter(|f| f.comp == comp) {
+            match (&mut f.kind, key) {
+                (FlowKind::Orifice { open, .. }, "open") => {
+                    *open = FnSpec::Const { v };
+                    ok = true;
+                }
+                (FlowKind::Valve { f: fr, cam: None, .. }, "f") => {
+                    *fr = FnSpec::Const { v };
+                    ok = true;
+                }
+                (FlowKind::Throttle(th), "pos") if th.pos.is_some() => {
+                    th.pos = Some(FnSpec::Const { v });
+                    ok = true;
+                }
+                _ => {}
+            }
+        }
+        ok
+    }
+
     // --------------------------------------------------------------------------------- set-up
 
     /// Adds a volume with initial state (p, T, Y); returns its index.
@@ -499,7 +546,7 @@ impl Runtime {
             self.x.push(m * mix.e(t));
             self.x.extend(y.iter().map(|yk| yk * m));
         }
-        self.vols.push(Vol { comp: comp.into(), tag: tag.into(), fixed, v, dvdt: 0.0, off, p, t, rho, m, h: mix.h(t), y, mix: Some(mix), wall: None, chem: ChemKind::None, chem_t0: 0.0, q_wall: 0.0, hrr: 0.0, junction: false, cyl: None, thru: 0.0, mdot_acc: 0.0, hdot_acc: 0.0, mdot_int: 0.0, hdot_int: 0.0, mdot_mean: 0.0, hdot_mean: 0.0, report: true });
+        self.vols.push(Vol { comp: comp.into(), tag: tag.into(), fixed, v, dvdt: 0.0, off, p, t, rho, m, h: mix.h(t), y, mix: Some(mix), wall: None, chem: ChemKind::None, chem_t0: 0.0, q_wall: 0.0, ha_now: 0.0, q_int: 0.0, ha_int: 0.0, q_mean: 0.0, ha_mean: 0.0, hrr: 0.0, junction: false, cyl: None, thru: 0.0, mdot_acc: 0.0, hdot_acc: 0.0, mdot_int: 0.0, hdot_int: 0.0, mdot_mean: 0.0, hdot_mean: 0.0, report: true });
         self.vols.len() - 1
     }
 
@@ -546,6 +593,12 @@ impl Runtime {
             injected: 0.0,
             losses: true,
             fill: vec![p; n],
+            q_now: 0.0,
+            ha_now: 0.0,
+            q_int: 0.0,
+            ha_int: 0.0,
+            q_mean: 0.0,
+            ha_mean: 0.0,
         });
         let _ = ns;
         self.pipes.len() - 1
@@ -778,6 +831,7 @@ impl Runtime {
         for v in self.vols.iter_mut() {
             v.thru = 0.0;
             v.q_wall = 0.0;
+            v.ha_now = 0.0;
             v.mdot_acc = 0.0;
             v.hdot_acc = 0.0;
         }
@@ -799,6 +853,7 @@ impl Runtime {
             if let Some((ha, tw)) = v.wall {
                 let q = ha * (tw - v.t);
                 v.q_wall += q;
+                v.ha_now += ha;
                 self.r[v.off] += q;
             }
         }
@@ -851,6 +906,7 @@ impl Runtime {
                 }
             }
             // sources: area change, friction, wall heat
+            let (mut q_sum, mut ha_sum) = (0.0, 0.0);
             for i in 0..n {
                 let q = &p.prim[i];
                 let o = p.off + i * (2 + ns);
@@ -874,9 +930,15 @@ impl Runtime {
                     let pr_n: f64 = 0.7;
                     let nu = if re > 2300.0 { 0.023 * re.powf(0.8) * pr_n.powf(0.4) } else { 3.66 };
                     let k = mu * q.cp / pr_n;
-                    self.r[o + 1] += nu * k / d * 4.0 / d * (tw - q.t);
+                    // h·(perimeter/area) per unit volume
+                    let hv = nu * k / d * 4.0 / d;
+                    self.r[o + 1] += hv * (tw - q.t);
+                    q_sum += hv * vol * (tw - q.t);
+                    ha_sum += hv * vol;
                 }
             }
+            self.pipes[pi].q_now = q_sum;
+            self.pipes[pi].ha_now = ha_sum;
         }
     }
 
@@ -1130,9 +1192,12 @@ impl Runtime {
                     let c_is = (2.0 * dh_is).sqrt().max(1e-6);
                     let bsr = w.abs() * r_tip / c_is;
                     let eta = (eta_max * (1.0 - ((bsr - bsr_opt) / bsr_opt).powi(2))).clamp(0.0, eta_max);
-                    let wsp = eta * dh_is;
-                    let power = md * wsp;
+                    // torque bounded near standstill; the gas gives exactly the shaft power torque·ω
                     let w_eff = w.abs().max(0.05 * c_is / r_tip);
+                    let wsp_ideal = eta * dh_is;
+                    let wsp = wsp_ideal * w.abs() / w_eff;
+                    let power = md * wsp;
+                    let sgn = if w < 0.0 { -1.0 } else { 1.0 };
                     if let FlowKind::Turbine { eta: e, pr, power: pw, .. } = &mut self.flows[fi].kind {
                         *e = eta;
                         *pr = ua.p0 / ub.p;
@@ -1141,7 +1206,7 @@ impl Runtime {
                     self.flows[fi].mdot = md;
                     self.flows[fi].g = k * slope / ua.p0;
                     self.transfer(a, Some(b), md, ua.h0, ua.h0 - wsp);
-                    self.shaft_torque(shaft, power / w_eff);
+                    self.shaft_torque(shaft, sgn * md * wsp_ideal / w_eff);
                 } else {
                     // reverse flow: a plain restriction
                     let (psi, slope) = orifice_psi(ua.p / ub.p0, ub.gamma);
@@ -1183,7 +1248,11 @@ impl Runtime {
                 let pr_c = ((ua.p0 + dp_c.max(0.0)) / ua.p0).max(1.0);
                 let eta = if s.is_finite() { (eta_max * (1.0 - ((phi - phi_opt) / phi_w).powi(2))).clamp(0.3, eta_max) } else { 0.3 };
                 let tis = mix.t_isentropic(ua.t0, ua.p0, ua.p0 * pr_c);
-                let dh = (mix.h(tis) - mix.h(ua.t0)).max(0.0) / eta;
+                let dh_req = (mix.h(tis) - mix.h(ua.t0)).max(0.0) / eta;
+                // load torque against the rotation; near standstill the torque is bounded and the gas
+                // receives exactly the shaft power torque·ω (energy conserved at every speed)
+                let w_eff = w.abs().max(10.0);
+                let dh = dh_req * w.abs() / w_eff;
                 let (power, g) = if md >= 0.0 {
                     self.transfer(a, Some(b), md, ua.h0, ua.h0 + dh);
                     (md * dh, 0.0)
@@ -1191,8 +1260,8 @@ impl Runtime {
                     self.transfer(b, Some(a), -md, ub.h0, ub.h0);
                     (0.0, 0.0)
                 };
-                let w_eff = w.abs().max(10.0);
-                self.shaft_torque(shaft, -power / w_eff);
+                let sgn = if w < 0.0 { -1.0 } else { 1.0 };
+                self.shaft_torque(shaft, -sgn * md.max(0.0) * dh_req / w_eff);
                 self.flows[fi].mdot = md;
                 self.flows[fi].g = g;
                 if let FlowKind::Compressor { eta: e, pr, power: pw, phi: ph, .. } = &mut self.flows[fi].kind {
@@ -1265,7 +1334,9 @@ impl Runtime {
         let h = match model {
             1 => {
                 let mut w = if open { 6.18 } else { 2.28 } * sp;
-                if let (Some((p1, v1, t1)), true) = (c.ivc, c.burning) {
+                // combustion term of the closed cycle: from the start of combustion (any model, also
+                // auto-ignition) through the expansion until the exhaust valve opens
+                if let (Some((p1, v1, t1)), false, true) = (c.ivc, open, c.comb_seen) {
                     let pm = p1 * (v1 / v.v).powf(1.32);
                     w += 3.24e-3 * c.vd() * t1 / (p1 * v1) * (p - pm).max(0.0);
                 }
@@ -1274,12 +1345,14 @@ impl Runtime {
             2 => 130.0 * v.v.powf(-0.06) * (p / 1e5).powf(0.8) * tt.powf(-0.4) * (sp + 1.4).powf(0.8),
             _ => 0.0,
         };
-        let area = 0.5 * PI * c.bore * c.bore + PI * c.bore * c.x;
+        // cylinder head and piston crown, and the liner over the whole gas height (clearance included): 4·V/B
+        let area = 0.5 * PI * c.bore * c.bore + 4.0 * v.v / c.bore;
         let q = mult * h * area * (tw - tt);
         let off = v.off;
         let vi = c.vol;
         self.r[off] += q;
         self.vols[vi].q_wall += q;
+        self.vols[vi].ha_now += mult * h * area;
         // direct injection
         if let Some((y, mass, soi, dur, hf)) = &c.di {
             let pos = (phi - soi).rem_euclid(c.period);
@@ -1346,11 +1419,15 @@ impl Runtime {
         for v in self.vols.iter_mut() {
             v.mdot_int += w * v.mdot_acc;
             v.hdot_int += w * v.hdot_acc;
+            v.q_int += w * v.q_wall;
+            v.ha_int += w * v.ha_now;
         }
         for p in self.pipes.iter_mut() {
             for e in 0..2 {
                 p.mdot_int[e] += w * p.mdot_end[e];
             }
+            p.q_int += w * p.q_now;
+            p.ha_int += w * p.ha_now;
         }
         for f in self.flows.iter_mut() {
             f.mdot_int += w * f.mdot;
@@ -1361,6 +1438,9 @@ impl Runtime {
             }
         }
         for c in self.cyls.iter_mut() {
+            // indicated work ∮p·dV with the weights of the Runge–Kutta stages (second order in time)
+            let v = &self.vols[c.vol];
+            c.cyc_work += w * v.p * v.dvdt;
             match &mut c.kin {
                 Kin::Crank(si) => self.shafts[*si].t_int += w * c.torque,
                 Kin::Piston { f_int, .. } => *f_int += w * c.force,
@@ -1416,9 +1496,13 @@ impl Runtime {
         for v in self.vols.iter_mut() {
             v.mdot_int = 0.0;
             v.hdot_int = 0.0;
+            v.q_int = 0.0;
+            v.ha_int = 0.0;
         }
         for p in self.pipes.iter_mut() {
             p.mdot_int = [0.0; 2];
+            p.q_int = 0.0;
+            p.ha_int = 0.0;
         }
         for f in self.flows.iter_mut() {
             f.mdot_int = 0.0;
@@ -1467,11 +1551,15 @@ impl Runtime {
         for v in self.vols.iter_mut() {
             v.mdot_mean = v.mdot_int / dt;
             v.hdot_mean = v.hdot_int / dt;
+            v.q_mean = v.q_int / dt;
+            v.ha_mean = v.ha_int / dt;
         }
         for p in self.pipes.iter_mut() {
             for e in 0..2 {
                 p.mdot_mean[e] = p.mdot_int[e] / dt;
             }
+            p.q_mean = p.q_int / dt;
+            p.ha_mean = p.ha_int / dt;
             if let Some(tr) = &mut p.track {
                 let (i, pmax) = p.prim.iter().enumerate().fold((0, f64::NEG_INFINITY), |a, (i, q)| if q.p > a.1 { (i, q.p) } else { a });
                 let mean = p.prim.iter().map(|q| q.p).sum::<f64>() / p.n as f64;
@@ -1538,27 +1626,34 @@ impl Runtime {
         let mech = self.mech.clone();
         for ci in 0..self.cyls.len() {
             let vi = self.cyls[ci].vol;
-            let (p, vv, dv) = (self.vols[vi].p, self.vols[vi].v, self.vols[vi].dvdt);
+            let (p, vv) = (self.vols[vi].p, self.vols[vi].v);
+            let kinetics = matches!(self.cyls[ci].comb, Comb::Kinetics(_));
+            let fe_ivc = if kinetics { mech.fuel_energy(&self.vols[vi].y) * self.vols[vi].m } else { 0.0 };
             let c = &mut self.cyls[ci];
             let phi = c.cycle_deg(c.theta);
-            c.cyc_work += p * dv * dt;
             if p > c.cyc_pmax.0 {
                 c.cyc_pmax = (p, phi);
             }
-            // IVC reference state (Woschni motored pressure)
+            // IVC reference state (Woschni motored pressure); a new closed cycle without combustion yet
             let ivc = c.valves[0].close;
             if crossed(c.phi_prev, phi, ivc, c.period) {
                 c.ivc = Some((p, vv, self.vols[vi].t));
+                c.comb_seen = false;
+                if kinetics {
+                    // fuel energy of the trapped charge (auto-ignition models)
+                    c.cyc_supplied = fe_ivc;
+                }
             }
             // cycle end at −period/2 (gas-exchange TDC)
             if phi < c.phi_prev - 0.5 * c.period {
                 c.cycles += 1;
                 if c.cycles >= 2 {
                     let period_s = c.period.to_radians() / c.omega.abs().max(1e-9);
-                    c.last = Some(CycleStats { imep: c.cyc_work / c.vd(), work: c.cyc_work, fuel_energy: c.cyc_fuel, pmax: c.cyc_pmax.0, pmax_deg: c.cyc_pmax.1, ca50: c.cyc_ca50.unwrap_or(f64::NAN), period_s });
+                    c.last = Some(CycleStats { imep: c.cyc_work / c.vd(), work: c.cyc_work, fuel_energy: c.cyc_fuel, fuel_supplied: c.cyc_supplied, pmax: c.cyc_pmax.0, pmax_deg: c.cyc_pmax.1, ca50: c.cyc_ca50.unwrap_or(f64::NAN), period_s });
                 }
                 c.cyc_work = 0.0;
                 c.cyc_fuel = 0.0;
+                c.cyc_supplied = 0.0;
                 c.cyc_pmax = (0.0, 0.0);
                 c.cyc_q = 0.0;
                 c.cyc_ca50 = None;
@@ -1596,10 +1691,13 @@ impl Runtime {
                     Some((y, mass, ..)) => fuels.iter().map(|k| (*k, y[*k] * mass)).filter(|x| x.1 > 0.0).collect(),
                     None => fuels.iter().map(|k| (*k, v.y[*k] * v.m)).filter(|x| x.1 > 0.0).collect(),
                 };
+                let supplied: f64 = burn.iter().map(|(k, m)| m * self.mech.lhv(*k)).sum();
                 let c = &mut self.cyls[ci];
                 c.burn = burn;
                 c.xb = 0.0;
                 c.burning = true;
+                c.comb_seen = true;
+                c.cyc_supplied += supplied;
             }
             let c = &self.cyls[ci];
             if !c.burning {
@@ -1660,6 +1758,10 @@ impl Runtime {
                 c.q_rate = hrr;
                 c.cyc_fuel += hrr.max(0.0) * dt;
                 c.cyc_q += hrr.max(0.0) * dt;
+                // auto-ignition: combustion has started once 2 % of the charge's fuel energy is released
+                if c.cyc_q > 0.02 * c.cyc_supplied.max(1e-9) {
+                    c.comb_seen = true;
+                }
             }
         }
         // reactive pipe cells
@@ -1825,6 +1927,7 @@ impl Runtime {
                 ("indicated torque", "N·m"),
                 ("gas force on piston", "N"),
                 ("IMEP (last cycle)", "bar"),
+                ("wall heat loss (step mean)", "W"),
             ] {
                 lab(&mut v, c, "", n, u);
             }
@@ -1884,7 +1987,9 @@ impl Runtime {
                 o.push(vol.hrr);
             }
             if vol.wall.is_some() {
-                o.push(vol.q_wall);
+                // mean over the step (what the thermal node exchanged), not the last rate evaluation: that one is
+                // taken at the predictor state before the operator-split chemistry and misses the step's heat
+                o.push(vol.q_mean);
             }
             for k in &self.report_species {
                 o.push(self.x_frac(&vol.y, *k));
@@ -1956,6 +2061,8 @@ impl Runtime {
             o.push(c.torque);
             o.push(c.force);
             o.push(c.last.as_ref().map(|s| s.imep * 1e-5).unwrap_or(0.0));
+            // heat from the gas to the walls, mean over the study step
+            o.push(-v.q_mean);
             if let Some(sp) = &c.spark {
                 o.extend([sp.advance, sp.phi_charge, sp.knock]);
             }
@@ -1998,7 +2105,12 @@ impl Runtime {
                 }
                 if s.fuel_energy > 0.0 {
                     out.push((n.clone(), "fuel energy released per cycle".into(), s.fuel_energy, "J".into()));
-                    out.push((n, "indicated efficiency".into(), s.work / s.fuel_energy, "-".into()));
+                    out.push((n.clone(), "indicated efficiency (per energy released)".into(), s.work / s.fuel_energy, "-".into()));
+                }
+                if s.fuel_supplied > 0.0 {
+                    // fuel conversion efficiency: work over the lower heating value of the fuel in the charge
+                    out.push((n.clone(), "fuel energy supplied per cycle".into(), s.fuel_supplied, "J".into()));
+                    out.push((n, "indicated efficiency".into(), s.work / s.fuel_supplied, "-".into()));
                 }
             }
         }

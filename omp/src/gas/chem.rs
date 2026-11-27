@@ -338,7 +338,9 @@ impl Chem {
 }
 
 /// Chapman–Jouguet detonation speed [m/s] of mixture `y` at (t0, p0), products of complete
-/// combustion at frozen composition (Rayleigh line tangent to the product Hugoniot).
+/// combustion at frozen composition (Rayleigh line tangent to the product Hugoniot). Without the
+/// dissociation of the products this is an upper bound (H2–air: ≈ 5 % above the equilibrium value);
+/// [`Chem::cj_speed`] gives the equilibrium value with Cantera.
 pub fn cj_speed(mech: &Mech, y: &[f64], t0: f64, p0: f64) -> Result<f64, String> {
     let m1 = mech.mix(y);
     let yb = mech.complete_combustion(y)?;
@@ -376,6 +378,82 @@ pub fn cj_speed(mech: &Mech, y: &[f64], t0: f64, p0: f64) -> Result<f64, String>
 }
 
 impl Chem {
+    /// Chapman–Jouguet detonation speed [m/s] with products at chemical equilibrium (Cantera, dissociation
+    /// included): for a density ratio r = ρ2/ρ1 the Hugoniot h2(T2, Y_eq(T2, ρ2)) − h1 = ½(p2 − p1)(1/ρ1 + 1/ρ2)
+    /// gives T2, the Rayleigh line D² = (p2 − p1)/(ρ1(1 − 1/r)); CJ is the minimum of D over r.
+    /// Without Cantera: the frozen complete-combustion value of [`cj_speed`] (an upper bound); the flag says
+    /// whether the products were at equilibrium.
+    pub fn cj_speed(&self, y: &[f64], t0: f64, p0: f64) -> Result<(f64, bool), String> {
+        let Some(g) = &self.gas else { return cj_speed(&self.mech, y, t0, p0).map(|d| (d, false)) };
+        let mech = &self.mech;
+        let m1 = mech.mix(y);
+        let rho1 = p0 / (m1.r * t0);
+        let h1 = m1.h(t0);
+        let yb = mech.complete_combustion(y)?;
+        let yct = self.to_ct(&yb);
+        let d_of = |r: f64| -> Option<f64> {
+            let rho2 = r * rho1;
+            // Hugoniot residual at T (increasing in T)
+            let f = |t: f64| -> Option<(f64, f64)> {
+                let (_, ye_ct) = g.equilibrate("TV", t, rho2, &yct).ok()?;
+                let mut ye = vec![0.0; ye_ct.len()];
+                self.ct_into(&ye_ct, &mut ye);
+                let m2 = mech.mix(&ye);
+                let p2 = rho2 * m2.r * t;
+                Some((m2.h(t) - h1 - 0.5 * (p2 - p0) * (1.0 / rho1 + 1.0 / rho2), p2))
+            };
+            let (mut lo, mut hi) = (t0.max(300.0), 7000.0);
+            let (flo, fhi) = (f(lo)?.0, f(hi)?.0);
+            if flo > 0.0 || fhi < 0.0 {
+                return None;
+            }
+            for _ in 0..40 {
+                let m = 0.5 * (lo + hi);
+                if f(m)?.0 < 0.0 { lo = m } else { hi = m }
+                if hi - lo < 0.05 {
+                    break;
+                }
+            }
+            let (_, p2) = f(0.5 * (lo + hi))?;
+            let d2 = (p2 - p0) / (rho1 * (1.0 - 1.0 / r));
+            (d2 > 0.0).then(|| d2.sqrt())
+        };
+        // coarse scan, then golden-section refinement around the minimum
+        let mut best = (f64::INFINITY, 0.0);
+        let mut r = 1.2;
+        while r <= 2.6 {
+            if let Some(d) = d_of(r)
+                && d < best.0 {
+                    best = (d, r);
+                }
+            r += 0.05;
+        }
+        if !best.0.is_finite() {
+            return Err("no Chapman–Jouguet solution with equilibrium products".into());
+        }
+        let gr = 0.5 * (5f64.sqrt() - 1.0);
+        let (mut a, mut b) = (best.1 - 0.05, best.1 + 0.05);
+        let mut c = b - gr * (b - a);
+        let mut d = a + gr * (b - a);
+        let (mut fc, mut fd) = (d_of(c).unwrap_or(f64::INFINITY), d_of(d).unwrap_or(f64::INFINITY));
+        for _ in 0..25 {
+            if fc < fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - gr * (b - a);
+                fc = d_of(c).unwrap_or(f64::INFINITY);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + gr * (b - a);
+                fd = d_of(d).unwrap_or(f64::INFINITY);
+            }
+        }
+        Ok((fc.min(fd).min(best.0), true))
+    }
+
     /// Burns `dm` kg of fuel species `k` in a parcel of species masses `ms` with the global
     /// reaction fuel + ν O2 → CO2 + H2O (limited by the fuel and oxygen present). Returns the mass burned.
     pub fn burn(&self, ms: &mut [f64], k: usize, dm: f64) -> f64 {

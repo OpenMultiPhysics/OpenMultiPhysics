@@ -87,6 +87,10 @@ impl Mixture {
         if g.n_species() != self.mech.n() {
             return Err(format!("{}: the species of the thermodynamic data ({}) and of Cantera ({}) differ", self.file, self.mech.n(), g.n_species()));
         }
+        // compositions are passed to Cantera by index: the species order must agree
+        if let Some((a, b)) = self.mech.names().iter().zip(g.species_names()).find(|(a, b)| **a != *b) {
+            return Err(format!("{}: the species order of the thermodynamic data ({a}) and of Cantera ({b}) differ; list the phase's species explicitly in the mechanism file", self.file));
+        }
         Ok(())
     }
 }

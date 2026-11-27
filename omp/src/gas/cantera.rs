@@ -102,6 +102,8 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: c_int,
     ) -> c_int;
+    fn omp_ct_pure_state(h: c_int, mode: *const c_char, a: c_double, b: c_double, out: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
+    fn omp_ct_pure_crit(h: c_int, out: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
 }
 
 const ERRLEN: usize = 2048;
@@ -321,6 +323,35 @@ impl Gas {
         }
         Ok(r)
     }
+}
+
+impl Gas {
+    /// State of a pure fluid phase (Cantera PureFluidPhase) from a property pair: "TP", "HP", "SP" (`a` = T / h / s,
+    /// `b` = p), "PX" (saturated at p = `a`, vapor fraction `b`), "TX" (saturated at T = `a`), "TD" (T, density).
+    pub fn pure_state(&self, mode: &str, a: f64, b: f64) -> Result<PureState, String> {
+        let m = cstr(mode)?;
+        let mut o = [0.0f64; 6];
+        call(|e, l| unsafe { omp_ct_pure_state(self.h, m.as_ptr(), a, b, o.as_mut_ptr(), e, l) })?;
+        Ok(PureState { t: o[0], p: o[1], rho: o[2], h: o[3], s: o[4], x: o[5] })
+    }
+
+    /// Critical temperature [K], pressure [Pa] and density [kg/m³] of a pure fluid phase.
+    pub fn pure_crit(&self) -> Result<(f64, f64, f64), String> {
+        let mut o = [0.0f64; 3];
+        call(|e, l| unsafe { omp_ct_pure_crit(self.h, o.as_mut_ptr(), e, l) })?;
+        Ok((o[0], o[1], o[2]))
+    }
+}
+
+/// State of a pure fluid (per unit mass, SI; `x` vapor fraction, -1 when undefined).
+#[derive(Clone, Copy, Debug)]
+pub struct PureState {
+    pub t: f64,
+    pub p: f64,
+    pub rho: f64,
+    pub h: f64,
+    pub s: f64,
+    pub x: f64,
 }
 
 /// Mixture state functions per unit mass (SI).

@@ -108,6 +108,13 @@ pub struct CylGeo {
     pub valve_lift: [f64; 2],
     /// the piston is a Chrono body (3D model) instead of the 0D crank kinematics
     pub piston_body: bool,
+    /// cycle length [deg]: 720 four-stroke, 360 two-stroke
+    #[serde(default = "default_cycle_deg")]
+    pub period: f64,
+}
+
+fn default_cycle_deg() -> f64 {
+    720.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -365,6 +372,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
             valve_d: [cy.valves[0].d, cy.valves[1].d],
             valve_lift: [cy.valves[0].lift, cy.valves[1].lift],
             piston_body: matches!(cy.kin, Kin::Piston { .. }),
+            period: cy.period,
         });
     }
 

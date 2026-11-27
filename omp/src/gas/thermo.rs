@@ -477,9 +477,15 @@ fn parse_species(v: &serde_yaml::Value) -> Result<Species, String> {
         }
         "constant-cp" => {
             // h(T) = h0 + cp0 (T − T0), s(T) = s0 + cp0 ln(T/T0), molar values in J/mol(·K) (default units)
-            let g = |k: &str, d: f64| th.get(k).and_then(num).unwrap_or(d);
-            let (t0, h0, s0, cp0) = (g("T0", 298.15), g("h0", 0.0) * 1e3 / RU, g("s0", 0.0) * 1e3 / RU, g("cp0", 0.0) * 1e3 / RU);
-            ranges.push(Range { tlo: g("T-min", 200.0), thi: g("T-max", 5000.0), a: [0.0, 0.0, cp0, 0.0, 0.0, 0.0, 0.0, h0 - cp0 * t0, s0 - cp0 * t0.ln()] });
+            // plain numbers only: a value with units ("-393.5 kJ/mol") would otherwise read as 0
+            let g = |k: &str, d: f64| -> Result<f64, String> {
+                match th.get(k) {
+                    None => Ok(d),
+                    Some(v) => num(v).ok_or_else(|| format!("{name}: constant-cp '{k}' = {v:?} is not a plain number (values with units are not supported: give it in J/mol, J/(mol·K), K)")),
+                }
+            };
+            let (t0, h0, s0, cp0) = (g("T0", 298.15)?, g("h0", 0.0)? * 1e3 / RU, g("s0", 0.0)? * 1e3 / RU, g("cp0", 0.0)? * 1e3 / RU);
+            ranges.push(Range { tlo: g("T-min", 200.0)?, thi: g("T-max", 5000.0)?, a: [0.0, 0.0, cp0, 0.0, 0.0, 0.0, 0.0, h0 - cp0 * t0, s0 - cp0 * t0.ln()] });
         }
         other => return Err(format!("{name}: thermo model '{other}' is not supported (NASA7, NASA9, constant-cp)")),
     }

@@ -1,7 +1,7 @@
 //! Library definitions of the gas dynamics and combustion components (`gas_*`).
 
 use super::chem::{CHEM_DUCT, CHEM_VOL};
-use crate::library::{boolean, choice, file, func, int, num, port, text, vec3, Cat, CompDef, Dim, Domain, ParamDef, PortDef, Side, FREQ_STUDY, TIME_STUDIES};
+use crate::library::{boolean, choice, file, func, housing_axis, housing_port, int, num, port, text, vec3, Cat, CompDef, Dim, Domain, ParamDef, PortDef, Side, FREQ_STUDY, TIME_STUDIES};
 use crate::model::FnSpec;
 
 /// Whether `kind` is a gas dynamics component.
@@ -127,16 +127,16 @@ pub fn defs() -> Vec<CompDef> {
         "gas_volume",
         "Volume / Plenum",
         "▢",
-        "0D control volume (plenum, intake / exhaust manifold collector, air box, receiver, cavity, pressure vessel): filling and emptying with mass, energy and species balances, optional wall heat transfer and chemistry (a stirred reactor). All three ports connect to the same volume.",
-        vec![g("a", Side::Left), g("b", Side::Right), g("c", Side::Top)],
+        "0D control volume (plenum, intake / exhaust manifold collector, air box, receiver, cavity, pressure vessel): filling and emptying with mass, energy and species balances, optional wall heat transfer and chemistry (a stirred reactor). All three gas ports connect to the same volume. The 'heat' port couples the wall to a node of the thermal network (its temperature is the wall temperature, the wall heat flows into it).",
+        vec![g("a", Side::Left), g("b", Side::Right), g("c", Side::Top), port("heat", Domain::Heat, false, Side::Bottom)],
         {
             let mut p = vec![num("v", "Volume", "Main", "m³", 1e-3)];
             p.extend(state_params(101325.0, 300.0));
             p.extend(comp_params("Initial state", COMP_MODES[0], "CH4", 1.0));
-            p.push(choice("wall", "Wall heat transfer", "Wall", &["Adiabatic", "Heat transfer (h·A)"], "Adiabatic"));
-            p.push(num("h_wall", "Heat transfer coefficient h", "Wall", "W/(m²·K)", 20.0).when("wall", &["Heat transfer (h·A)"]));
-            p.push(num("a_wall", "Wall area A", "Wall", "m²", 0.05).when("wall", &["Heat transfer (h·A)"]));
-            p.push(num("t_wall", "Wall temperature", "Wall", "K", 350.0).when("wall", &["Heat transfer (h·A)"]));
+            p.push(choice("wall", "Wall heat transfer", "Wall", &["Adiabatic", "Heat transfer (h·A)"], "Adiabatic").help("Heat transfer h·A·(T_wall − T) through the wall. With the 'heat' port wired to a thermal node, the wall temperature is the node's and h·A applies even when 'Adiabatic' is chosen."));
+            p.push(num("h_wall", "Heat transfer coefficient h", "Wall", "W/(m²·K)", 20.0));
+            p.push(num("a_wall", "Wall area A", "Wall", "m²", 0.05));
+            p.push(num("t_wall", "Wall temperature (heat port open)", "Wall", "K", 350.0).when("wall", &["Heat transfer (h·A)"]));
             p.push(chem_param(CHEM_VOL, CHEM_VOL[0]));
             p
         },
@@ -164,7 +164,7 @@ pub fn defs() -> Vec<CompDef> {
         "Engine Cylinder",
         "⛽",
         "Reciprocating engine cylinder (spark ignition, compression ignition, homogeneous-charge compression ignition (HCCI); four- or two-stroke). It models a slider-crank volume, intake and exhaust valves with lift profiles, combustion by a Wiebe burn rate, Cantera detailed kinetics or a global one-step rate, premixed charge or direct injection, and Woschni / Hohenberg wall heat transfer. Wire 'spark' to a Spark Plug and 'inj' to Fuel Injectors (port or direct) for spark-ignition engines controlled by an engine control unit (ECU). Wire 'crank' to a mechanical shaft: the indicated torque drives it, and its angle times the cycle. Or wire 'piston' to a body moving in the bore: the gas force pushes it, and 'block' takes the reaction. Unconnected, the crank turns at the given speed.",
-        vec![g("intake", Side::Left), g("exhaust", Side::Right), port("crank", Domain::Shaft, false, Side::Bottom), port("piston", Domain::Mech, false, Side::Top), port("block", Domain::Mech, false, Side::Top), port("spark", Domain::Signal, false, Side::Top), port("inj", Domain::Signal, false, Side::Bottom)],
+        vec![g("intake", Side::Left), g("exhaust", Side::Right), port("crank", Domain::Shaft, false, Side::Bottom), port("piston", Domain::Mech, false, Side::Top), port("block", Domain::Mech, false, Side::Top), port("spark", Domain::Signal, false, Side::Top), port("inj", Domain::Signal, false, Side::Bottom), port("heat", Domain::Heat, false, Side::Bottom)],
         {
             let mut p = vec![
                 num("bore", "Bore", "Geometry", "m", 0.086),
@@ -174,6 +174,7 @@ pub fn defs() -> Vec<CompDef> {
                 choice("strokes", "Cycle", "Geometry", &["4-stroke", "2-stroke"], "4-stroke"),
                 num("phase", "Crank angle offset (firing order)", "Geometry", "deg", 0.0).help("This cylinder is at firing TDC when the crank shaft angle is −offset (inline four, 1-3-4-2: 0, 180, 540, 360)."),
                 num("rpm", "Speed (crank not connected)", "Geometry", "rpm", 2000.0),
+                vec3("housing_axis", "Crank axis in the block frame", "Geometry", "-", [0.0, 0.0, 1.0]).help("With the crank shaft wired and no piston body (crank mode), the reaction of the gas torque on the crank acts on the body wired to 'block' about this axis (direction of positive crank rotation in the block frame): the engine's roll torque on its mounts. Open 'block': the reaction goes to the ground."),
                 num("p_cc", "Crankcase pressure", "Geometry", "Pa", 101325.0),
                 vec3("axis", "Cylinder axis (toward the head)", "Piston body", "-", [0.0, 0.0, 1.0]).help("Bore axis for a 3D piston body (absolute, initial frame of the block)."),
                 num("theta0", "Initial crank angle (piston body)", "Piston body", "deg", 0.0).help("Cycle crank angle at t = 0 when the timing comes from the piston motion (no crank port): sets the TDC reference."),
@@ -207,7 +208,7 @@ pub fn defs() -> Vec<CompDef> {
                 num("inj_dur", "Injection duration", "Fuel", "deg", 15.0).when("fueling", &["Direct injection"]),
                 num("inj_T", "Fuel temperature", "Fuel", "K", 350.0).when("fueling", &["Direct injection"]),
                 choice("ht", "Wall heat transfer", "Heat transfer", HEAT_MODELS, HEAT_MODELS[0]),
-                num("t_wall", "Wall temperature", "Heat transfer", "K", 450.0).when("ht", &["Woschni", "Hohenberg"]),
+                num("t_wall", "Wall temperature (heat port open)", "Heat transfer", "K", 450.0).when("ht", &["Woschni", "Hohenberg"]).help("With the 'heat' port wired to a thermal node (liner, head, coolant), the wall temperature is the node's and the wall heat flows into it."),
                 num("ht_mult", "Heat transfer multiplier", "Heat transfer", "-", 1.0).when("ht", &["Woschni", "Hohenberg"]),
                 choice("friction", "Engine friction", "Friction", &["None", "Chen–Flynn (FMEP)"], "None").help("Friction mean effective pressure FMEP = 0.4 bar + 0.005·p_max + 0.09·S_p + 0.0009·S_p² (p_max in bar, mean piston speed S_p in m/s) × multiplier, as a torque against the crank rotation (crank kinematics only; a piston body carries its own friction)."),
                 num("fric_mult", "Friction multiplier", "Friction", "-", 1.0).when("friction", &["Chen–Flynn (FMEP)"]),
@@ -232,8 +233,8 @@ pub fn defs() -> Vec<CompDef> {
         "gas_pipe",
         "Pipe / Duct",
         "═",
-        "Quasi-1D compressible pipe (intake runner, exhaust primary, manifold, tail pipe, generic, tapered, conical or horn-shaped tube): finite-volume Euler equations with species transport, friction, bends and wall heat transfer: gas-exchange waves, acoustics, shocks. Ends: closed when unconnected, open into volumes / ambient, joined to other pipes or fed by valves and orifices.",
-        vec![g("a", Side::Left), g("b", Side::Right)],
+        "Quasi-1D compressible pipe (intake runner, exhaust primary, manifold, tail pipe, generic, tapered, conical or horn-shaped tube): finite-volume Euler equations with species transport, friction, bends and wall heat transfer: gas-exchange waves, acoustics, shocks. Ends: closed when unconnected, open into volumes / ambient, joined to other pipes or fed by valves and orifices. The 'heat' port couples the pipe wall to a node of the thermal network (Dittus–Boelter convection to the node temperature; the heat flows into the node).",
+        vec![g("a", Side::Left), g("b", Side::Right), port("heat", Domain::Heat, false, Side::Bottom)],
         {
             let mut p = vec![
                 num("length", "Length", "Geometry", "m", 0.5),
@@ -333,7 +334,7 @@ pub fn defs() -> Vec<CompDef> {
         "Turbo Compressor",
         "⟴",
         "Centrifugal / axial compressor with a Moore–Greitzer pressure-rise characteristic Ψ(Φ) scaled with the tip speed of the shaft, duct inertia (surge and rotating-stall dynamics with a plenum) and a parabolic efficiency island. The shaft port takes the absorbed power from a mechanical shaft (turbocharger, gas-turbine spool); unconnected it turns at the given speed.",
-        vec![g("in", Side::Left), g("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom)],
+        vec![g("in", Side::Left), g("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom), housing_port(Side::Top)],
         vec![
             num("r_tip", "Tip radius", "Main", "m", 0.05),
             num("area", "Flow area", "Main", "m²", 0.004),
@@ -345,14 +346,15 @@ pub fn defs() -> Vec<CompDef> {
             num("phi_opt", "Flow coefficient at peak efficiency", "Efficiency", "-", 0.55),
             num("phi_w", "Efficiency island width", "Efficiency", "-", 0.4),
             num("rpm", "Speed (shaft not connected)", "Main", "rpm", 60000.0),
+            housing_axis("Main"),
         ],
     ));
     v.push(cg(
         "gas_turbine",
         "Turbine",
         "⟳",
-        "Radial or axial turbine: swallowing capacity of an equivalent nozzle (choked at high expansion ratios), isentropic efficiency over the blade-speed ratio U/c_s. The power drives the mechanical shaft wired to 'shaft' (turbocharger, gas-turbine spool, free power turbine); unconnected it turns at the given speed.",
-        vec![g("in", Side::Left), g("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom)],
+        "Radial or axial turbine: swallowing capacity of an equivalent nozzle (choked at high expansion ratios), isentropic efficiency over the blade-speed ratio U/c_s. The power drives the mechanical shaft wired to 'shaft' (turbocharger, gas-turbine spool, free power turbine); unconnected it turns at the given speed. The efficiency (and so the torque) vanishes at standstill: a gas-turbine spool needs a starter torque to light up.",
+        vec![g("in", Side::Left), g("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom), housing_port(Side::Top)],
         vec![
             num("area", "Equivalent nozzle area", "Main", "m²", 0.002),
             num("cd", "Discharge coefficient", "Main", "-", 1.0),
@@ -360,6 +362,7 @@ pub fn defs() -> Vec<CompDef> {
             num("eta_max", "Peak isentropic efficiency", "Efficiency", "-", 0.8),
             num("bsr_opt", "Blade-speed ratio at peak efficiency", "Efficiency", "-", 0.7),
             num("rpm", "Speed (shaft not connected)", "Main", "rpm", 60000.0),
+            housing_axis("Main"),
         ],
     ));
     v.push(cg(
@@ -397,6 +400,7 @@ pub fn defs() -> Vec<CompDef> {
             num("v", "Cavity volume", "Main", "m³", 1e-3),
             num("neck_l", "Neck length", "Main", "m", 0.05),
             num("neck_d", "Neck diameter", "Main", "m", 0.025),
+            boolean("end_corr", "Neck end corrections", "Main", true).help("Lengthens the 1D neck to L_eff = L + 0.85·r (flanged cavity end) + 0.61·r (open end at the pipe): the radiation mass of the air moving in and out of both neck ends (transient and frequency-domain studies alike). Off: L_eff = L."),
             int("ncells", "Neck cells", "Discretization", 6),
             num("T0", "Gas temperature", "Main", "K", 300.0),
         ],

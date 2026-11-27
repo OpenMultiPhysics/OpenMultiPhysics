@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, MulticoreMode, Project, StudyKind, Value}
 pub fn build() -> Project {
     let mut b = B::new(
         "Granular settling",
-        "After Chrono's btest_MCORE_settling: about 1200 spheres (r = 2 cm, ρ = 2000 kg/m³) generated on a lattice settle in a fixed bin under gravity with smooth (SMC) contact. With this many colliding bodies the model runs on Chrono::Multicore (ChSystemMulticoreSMC: parallel collision detection and solver; Run Setup → Multicore = Auto), many times faster than the standard ChSystemSMC. Results: bed height, maximum and mean sphere speed, kinetic energy.",
+        "After Chrono's btest_MCORE_settling: about 1200 spheres (r = 2 cm, ρ = 2000 kg/m³) generated on a lattice settle in a fixed bin under gravity with smooth (SMC) contact. With this many colliding bodies the model runs on Chrono::Multicore (ChSystemMulticoreSMC: parallel collision detection and solver; Run Setup → Multicore = Auto), about 5 times faster than the standard ChSystemSMC (7–8 s against 37 s on a 14-core machine). The number of OpenMP threads follows the body count (about one per 250 bodies, at least 2, at most the number of cores and 8: 4 threads here; the Threads setting of the Run Setup overrides it). The threads add little at this size: 1 / 2 / 4 / 8 threads took 8.3 / 7.3 / 7.3 / 11.2 s (idle machine, three runs each, spread below 0.2 s), so more than 4 threads are slower; the speed-up comes mostly from the Multicore system itself. Results: bed height, maximum and mean sphere speed, kinetic energy.",
     );
     b.add(
         "granular",

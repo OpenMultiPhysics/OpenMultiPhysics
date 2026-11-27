@@ -4,8 +4,8 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Bouncing balls", "Three spheres with different restitution and spin hit a floor (Chrono SMC smooth contact with Bullet collision detection, after demo_MBS_collisionSMC).");
-    b.add("floor", "Floor", 300.0, 380.0, &[("height", n(0.0)), ("size", n(3.0))]);
+    let mut b = B::new("Bouncing balls", "Three spheres with different restitution and spin hit a floor of restitution 1, so each ball bounces with its own coefficient (a contact pair uses the smaller value) (Chrono SMC Hertz contact with Bullet collision detection, after demo_MBS_collisionSMC). First rebound peaks of the centre: 0.673 m (Rubber, e = 0.8), 0.129 m (Clay, e = 0.2), 0.418 m (Spinning, e = 0.6); with an instantaneous impact they would be r + e²·h₀ = 0.676 / 0.136 / 0.424 m. The clay is lower because its weight acts during the soft 12 ms contact.");
+    b.add("floor", "Floor", 300.0, 380.0, &[("height", n(0.0)), ("size", n(3.0)), ("friction", n(0.5)), ("restitution", n(1.0))]);
     let mk = |b: &mut B, name: &str, x: f32, px: f64, e: f64, vx: f64, wy: f64| {
         b.add(
             "body",

@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Falling bricks", "After demo_MBS_bricks: a stack of contact-enabled bricks is knocked over by a ball (SMC contact).");
+    let mut b = B::new("Falling bricks", "After demo_MBS_bricks: a stack of contact-enabled bricks is knocked over by a ball (non-smooth NSC contact with the projected SOR solver, as in the Chrono demo).");
     b.add("floor", "Floor", 300.0, 420.0, &[("size", n(3.0))]);
     for k in 0..6 {
         b.add("body", &format!("Brick{}", k + 1), 120.0 + 90.0 * k as f32, 120.0, &[("size", v3(0.2, 0.1, 0.1)), ("density", n(1500.0)), ("pos", v3(0.0, 0.0, 0.05 + 0.1 * k as f64)), ("collide", Value::Bool(true)), ("friction", n(0.6)), ("restitution", n(0.1))]);

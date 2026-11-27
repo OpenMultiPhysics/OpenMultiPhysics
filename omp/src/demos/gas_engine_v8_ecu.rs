@@ -16,9 +16,11 @@ pub fn build() -> Project {
     let ecu = ek::ecu(&mut b, 520.0, 120.0, thr, plen, pedal, &[("idle_rpm", n(700.0)), ("idle_base", n(4.5))]);
     let shaft = ek::flywheel(&mut b, 900.0, 2900.0, 0.35, 750.0, FnSpec::Const { v: -25.0 });
     // firing angles of cylinders 1..8 (order 1-8-4-3-6-5-7-2)
-    let fire = [0.0, 630.0, 270.0, 180.0, 450.0, 360.0, 540.0, 90.0];
+    let fire: [f64; 8] = [0.0, 630.0, 270.0, 180.0, 450.0, 360.0, 540.0, 90.0];
     let (mut left, mut right) = (vec![], vec![]);
-    for (k, ph) in fire.iter().enumerate() {
+    // a cylinder is at firing TDC when the crank angle is −(its offset): offset = −(firing angle)
+    for (k, ph) in fire.iter().map(|a| (720.0 - a) % 720.0).enumerate() {
+        let ph = &ph;
         let n_ = k + 1;
         let bank_right = n_ % 2 == 0;
         let row = (k / 2) as f32;

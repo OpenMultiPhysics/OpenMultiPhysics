@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Vehicle assembled from subsystems",
-        "A wheeled vehicle built on the model map from Chrono::Vehicle subsystem templates (HMMWV chassis, double-wishbone axles, Pitman-arm steering, 2WD driveline, shafts engine and automatic transmission, TMeasy tires), accelerating and then braking on flat ground. The performance analysis reports acceleration time, stopping distance and ride metrics.",
+        "A wheeled vehicle built on the model map from Chrono::Vehicle subsystem templates (HMMWV chassis, double-wishbone axles, Pitman-arm steering, 2WD driveline, shafts engine and automatic transmission, TMeasy tires), accelerating and then braking on flat ground. The performance analysis reports acceleration time, stopping distance and ride metrics. The stopping distance is for the brake pedal at 0.2 from 6.0 s (24.6 m and 4.12 s from 12.4 m/s): there is no ABS, and the 4000 N·m brakes lock the wheels at pedal levels from about 0.4 (rear) so that a full-pedal stop would be much longer than the tire friction allows. The rear axle is driven: with the throttle released its wheel slip (−0.43, front axle −0.16) includes engine braking.",
     );
     let v = b.add("vehicle_custom", "Vehicle", 400.0, 260.0, &[("init_pos", v3(0.0, 0.0, 0.6))]);
     let parts: Vec<(&str, &str, f32, f32, Vec<(&str, Value)>)> = vec![
@@ -35,13 +35,13 @@ pub fn build() -> Project {
         "Driver",
         680.0,
         440.0,
-        &[("throttle", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.8], [5.9, 0.8], [6.0, 0.0], [9.0, 0.0]] })), ("braking", f(FnSpec::Step { t0: 6.0, y0: 0.0, t1: 6.2, y1: 1.0 }))],
+        &[("throttle", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.8], [5.9, 0.8], [6.0, 0.0], [14.0, 0.0]] })), ("braking", f(FnSpec::Step { t0: 6.0, y0: 0.0, t1: 6.2, y1: 0.2 }))],
     );
     b.con(d, "vehicle", v, "systems");
     let m = b.add("vehicle_metrics", "Performance", 680.0, 260.0, &[("v_target", n(5.0)), ("t_from", n(0.5))]);
     b.con(m, "vehicle", v, "systems");
     let s = &mut b.p.study;
-    s.t_end = 9.0;
+    s.t_end = 14.0;
     s.dt = 2e-3;
     s.out_dt = 0.02;
     s.solver_qr = true;

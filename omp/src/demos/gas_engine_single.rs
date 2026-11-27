@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Single-cylinder SI engine: gas exchange, combustion, exhaust noise",
-        "Four-stroke spark-ignition single (86 mm bore, 86 mm stroke, 0.5 L, compression ratio 10) on a premixed stoichiometric methane–air charge, burning by a Wiebe law (start 22° before TDC, 50° duration) with Woschni wall heat transfer. Intake: ambient → 0.35 m runner → intake valve. Exhaust: exhaust valve → 0.45 m primary → expansion chamber muffler → 0.7 m tail pipe → ambient, with a microphone 0.5 m from the tail pipe mouth. The crank drives a 0.12 kg·m² flywheel (Chrono shaft) loaded by a constant 48 N·m dynamometer torque; the indicated torque of the cylinder is applied to the shaft in every step. The engine starts at gas-exchange TDC with the flywheel at 3000 rpm; metrics (IMEP, power, peak pressure, indicated efficiency) belong to the last complete cycle, the microphone gives the overall radiated sound level.",
+        "Four-stroke spark-ignition single (86 mm bore, 86 mm stroke, 0.5 L, compression ratio 10) on a premixed stoichiometric methane–air charge, burning by a Wiebe law (start 22° before TDC, 50° duration) with Woschni wall heat transfer. Intake: ambient → 0.35 m runner → intake valve. Exhaust: exhaust valve → 0.45 m primary → expansion chamber muffler → 0.7 m tail pipe → ambient, with a microphone 0.5 m from the tail pipe mouth. The crank drives a 0.12 kg·m² flywheel (Chrono shaft) loaded by a constant 46 N·m dynamometer torque; the indicated torque of the cylinder is applied to the shaft in every step. The engine starts at gas-exchange TDC with the flywheel at 3000 rpm; metrics (IMEP, power, peak pressure, indicated efficiency) belong to the last complete cycle, the microphone gives the overall radiated sound level.",
     );
     let air_in = b.add("gas_ambient", "IntakeAir", 60.0, 120.0, &[("comp", ch("Fuel–air mixture")), ("fuel", Value::Text("CH4".into())), ("phi", n(1.0))]);
     let run = b.add(
@@ -53,7 +53,7 @@ pub fn build() -> Project {
     b.add("gas_setup", "GasSetup", 560.0, 340.0, &[("species_out", Value::Text("O2, CO2, H2O".into()))]);
     // crank, flywheel, dyno
     let fw = b.add("shaft", "Flywheel", 400.0, 380.0, &[("inertia", n(0.12)), ("angle0", n(-2.0 * std::f64::consts::PI)), ("speed0", n(314.16))]);
-    let load = b.add("applied_torque", "Dyno", 240.0, 380.0, &[("torque", f(FnSpec::Const { v: -48.0 }))]);
+    let load = b.add("applied_torque", "Dyno", 240.0, 380.0, &[("torque", f(FnSpec::Const { v: -46.0 }))]);
     b.con(air_in, "port", run, "a");
     b.con(run, "b", cyl, "intake");
     b.con(cyl, "exhaust", pri, "a");

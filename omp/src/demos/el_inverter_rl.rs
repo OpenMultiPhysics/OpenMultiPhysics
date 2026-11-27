@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Three-phase inverter with RL load",
-        "Power electronics: two-level three-phase inverter (switching model, generic 600 V IGBTs with free-wheeling diodes, 5 kHz carrier, SPWM, 3 µs dead time) from a 400 V DC link into a star-connected R-L load (10 Ω + 20 mH). Fundamental phase current: m·Vdc/2 / |R + jωL| = 13.5 A peak at 50 Hz. Device losses and junction temperatures are channels of the inverter.",
+        "Power electronics: two-level three-phase inverter (switching model, generic 600 V IGBTs with free-wheeling diodes, 5 kHz carrier, SPWM, 3 µs dead time) from a 400 V DC link into a star-connected R-L load (10 Ω + 20 mH). Fundamental phase current without dead time: m·Vdc/2 / |R + jωL| = 13.5 A peak at 50 Hz; the dead time removes about (4/π)·t_d·f_sw·V_dc ≈ 7.6 V of the 160 V fundamental (≈ 5 %), and the IGBT and diode drops a little more. Device losses and junction temperatures are channels of the inverter.",
     );
     let vdc = b.add("el_vsource", "Vdc", 60.0, 140.0, &[("dc", n(400.0))]);
     let inv = b.add(

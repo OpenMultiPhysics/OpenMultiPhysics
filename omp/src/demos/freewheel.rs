@@ -10,12 +10,12 @@ pub fn build() -> Project {
     let s1 = b.add("shaft", "Driver", 300.0, 100.0, &[("inertia", n(0.01))]);
     let fw = b.add("freewheel", "Freewheel", 460.0, 200.0, &[("mode", ch("Ratcheting")), ("teeth", i(24)), ("reverse", Value::Bool(true))]);
     let s2 = b.add("shaft", "Output", 620.0, 100.0, &[("inertia", n(0.2))]);
-    let fr = b.add("torque_source", "Friction", 780.0, 100.0, &[("torque", f(FnSpec::Const { v: -0.05 }))]);
+    let fr = b.add("brake", "Friction", 780.0, 100.0, &[("tmax", n(0.05)), ("modulation", f(FnSpec::Const { v: 1.0 }))]);
     b.con(m, "out", s1, "shaft");
     b.con(m, "stator", g, "shaft");
     b.con(fw, "A", s1, "shaft");
     b.con(fw, "B", s2, "shaft");
-    b.con(fr, "out", s2, "shaft");
+    b.con(fr, "shaft", s2, "shaft");
     let s = &mut b.p.study;
     // iterative VI solver: clutch / brake friction limits allow slip
     s.solver = Some(crate::model::LinearSolver::BarzilaiBorwein);

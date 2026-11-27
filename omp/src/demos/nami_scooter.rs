@@ -213,9 +213,10 @@ pub fn build() -> Project {
             ("vel", fwd()),
         ],
     );
-    // accelerometer (1 g, unit inertia) welded to the steerer
+    // accelerometer (1 g, unit inertia) welded to the steerer; like every moving body it starts with the scooter's speed
+    // (a body at rest welded to a body that moves at 11 m/s makes the first steps jump)
     let point = |b: &mut B, name: &str, x: f32, y: f32, p: [f64; 3]| {
-        b.add("body", name, x, y, &[("shape", ch("Point mass")), ("mass_mode", ch("Given mass and inertia")), ("mass", n(1e-3)), ("inertia", v3(1.0, 1.0, 1.0)), ("pos", mv(p[0], p[1], p[2]))])
+        b.add("body", name, x, y, &[("shape", ch("Point mass")), ("mass_mode", ch("Given mass and inertia")), ("mass", n(1e-3)), ("inertia", v3(1.0, 1.0, 1.0)), ("pos", mv(p[0], p[1], p[2])), ("vel", fwd())])
     };
     let accel = point(&mut b, "Accelerometer", 200.0, 20.0, [-0.50238, 0.37442, z0]);
     let acc_fix = b.add("fixed_joint", "AccelerometerMount", 200.0, 60.0, &[("pos", mv(-0.50238, 0.37442, z0))]);

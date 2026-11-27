@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("CSG bracket", "A bracket made with boolean operations (box ∪ box ∖ two bolt holes ∖ cylinder) and meshed with a graded tetrahedral mesh (8 mm near the surface, growing to 20 mm). The bolt holes are connection areas: one is clamped, the other carries a load through a rigid spider.");
+    let mut b = B::new("CSG bracket", "A bracket made with boolean operations (box ∪ box ∖ two bolt holes ∖ cylinder) and meshed with a graded tetrahedral mesh (8 mm near the surface, growing to 20 mm). The bolt holes are connection areas: one is clamped, the other carries a bolt load (2 kN down, 0.5 kN along x) spread over the hole surface in proportion to the face areas (total force, uniform traction).");
     let br = b.add("fe_solid", "Bracket", 360.0, 200.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.02)), ("min_size", n(0.008)), ("growth", n(1.4)), ("E", n(7e10)), ("nu", n(0.33)), ("rho", n(2700.0)), ("gravity", Value::Bool(false))]);
     let part = crate::fe::FePart {
         dim: crate::fe::PartDim::Solid,
@@ -16,8 +16,10 @@ pub fn build() -> Project {
         ],
         plane: Default::default(),
         areas: vec![
-            crate::fe::Area { name: "base hole".into(), sel: vec![Selector::Sphere { center: [0.15, 0.0, 0.01], r: 0.0135 }], surface_only: true },
-            crate::fe::Area { name: "wall hole".into(), sel: vec![Selector::Sphere { center: [0.01, 0.0, 0.12], r: 0.0135 }], surface_only: true },
+            // spheres about the hole centres reaching the whole bore (√(12² + 10²) mm = 15.6 mm) but
+            // no face of the plate around it
+            crate::fe::Area { name: "base hole".into(), sel: vec![Selector::Sphere { center: [0.15, 0.0, 0.01], r: 0.0162 }], surface_only: true },
+            crate::fe::Area { name: "wall hole".into(), sel: vec![Selector::Sphere { center: [0.01, 0.0, 0.12], r: 0.0162 }], surface_only: true },
         ],
     };
     b.set_fe(br, part);

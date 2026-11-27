@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Planetary gear set",
-        "A speed motor drives the sun gear; the ring gear is held by a brake that engages at t = 1 s, after which the carrier drives the load through a reduction of 1 − t0.",
+        "A speed motor drives the sun gear; the ring gear is held by a brake that engages at t = 1 s, after which the carrier drives the load through a reduction of 1 − t0 = 3.5 (carrier 150/3.5 = 42.9 rad/s). The load drags with a 20 N·m Coulomb brake.",
     );
     let g = b.add("shaft_ground", "Housing", 60.0, 360.0, &[]);
     let m = b.add("motor_speed", "Motor", 120.0, 160.0, &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.5, y1: 150.0 }))]);
@@ -17,7 +17,7 @@ pub fn build() -> Project {
     let car = b.add("shaft", "Carrier", 600.0, 80.0, &[("inertia", n(0.1))]);
     let load = b.add("shaft", "Load", 900.0, 80.0, &[("inertia", n(2.0))]);
     let cpl = b.add("torsion_spring", "OutputShaft", 760.0, 160.0, &[("k", n(5000.0)), ("c", n(5.0))]);
-    let drag = b.add("torque_source", "Drag", 1040.0, 160.0, &[("torque", f(FnSpec::Const { v: -20.0 }))]);
+    let drag = b.add("brake", "Drag", 1040.0, 160.0, &[("tmax", n(20.0)), ("modulation", f(FnSpec::Const { v: 1.0 }))]);
     b.con(m, "out", sun, "shaft");
     b.con(m, "stator", g, "shaft");
     b.con(pg, "sun", sun, "shaft");
@@ -26,7 +26,7 @@ pub fn build() -> Project {
     b.con(br, "shaft", ring, "shaft");
     b.con(cpl, "A", car, "shaft");
     b.con(cpl, "B", load, "shaft");
-    b.con(drag, "out", load, "shaft");
+    b.con(drag, "shaft", load, "shaft");
     let s = &mut b.p.study;
     // iterative VI solver: clutch / brake friction limits allow slip
     s.solver = Some(crate::model::LinearSolver::BarzilaiBorwein);

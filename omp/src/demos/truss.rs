@@ -15,14 +15,22 @@ pub fn build() -> Project {
             feats.push(union(Shape::Line { a: [x + 0.5 * l, 0.0, 0.8], b: [x + 1.5 * l, 0.0, 0.8] }));
         }
     }
-    let part = crate::fe::FePart { dim: crate::fe::PartDim::Line, features: feats, plane: Default::default(), areas: vec![near_area("left", [0.0; 3]), near_area("right", [4.0, 0.0, 0.0]), near_area("mid", [2.0, 0.0, 0.0])] };
+    let part = crate::fe::FePart { dim: crate::fe::PartDim::Line, features: feats, plane: Default::default(), areas: vec![
+            near_area("left", [0.0; 3]),
+            near_area("right", [4.0, 0.0, 0.0]),
+            near_area("mid", [2.0, 0.0, 0.0]),
+            crate::fe::Area { name: "inner joints".into(), sel: vec![Selector::Box { min: [0.01, -1.0, -1.0], max: [3.99, 1.0, 1.0] }], surface_only: false },
+        ] };
     b.set_fe(tr, part);
     b.fix(tr, "left", 120.0, 200.0);
     let rr = b.add("fixed_support", "Roller", 520.0, 200.0, &[("cx", Value::Bool(false)), ("crx", Value::Bool(false)), ("cry", Value::Bool(false)), ("crz", Value::Bool(false))]);
     b.con(rr, "to", tr, "right");
+    // a plane truss: pin-jointed bars have no stiffness out of their plane, so the joints are held in y
+    let pl = b.add("fixed_support", "In-plane guide", 520.0, 360.0, &[("cx", Value::Bool(false)), ("cz", Value::Bool(false)), ("crx", Value::Bool(false)), ("cry", Value::Bool(false)), ("crz", Value::Bool(false))]);
+    b.con(pl, "to", tr, "inner joints");
     let ld = b.add("force", "Load", 320.0, 360.0, &[("dir", v3(0.0, 0.0, -1e4))]);
     b.con(ld, "to", tr, "mid");
-    b.note(80.0, 40.0, "Out-of-plane motion is free: the support at 'left' fixes x,y,z.");
+    b.note(80.0, 40.0, "'left' fixes x,y,z; the roller at 'right' leaves x free; 'In-plane guide' holds the other joints in y (bars carry no out-of-plane load).");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.static_nonlinear = false;

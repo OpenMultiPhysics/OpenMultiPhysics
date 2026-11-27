@@ -3,17 +3,43 @@ use super::*;
 use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
+// A disc top: steel disc (r = 4 cm, 1 cm thick, 0.392 kg) on a stem whose 3 mm steel ball tip touches
+// the floor 4 cm below the disc center (smooth SMC contact; the tip is a separate sphere welded to the
+// disc, so the center of mass sits l = 4 cm above the contact point). I3 = m·r²/2 = 3.14e-4 kg·m²,
+// I1 about the tip = m·(3r² + t²)/12 + m·l² = 7.87e-4 kg·m². Sleeping/precessing needs
+// ω3 > √(4·I1·m·g·l)/I3 = 70 rad/s; the slow-precession rate is Ω = m·g·l/(I3·ω3). A small air-drag
+// moment (3.1 mN·m) slows the spin so that the top passes the stability limit and falls over.
 pub fn build() -> Project {
-    let mut b = B::new("Spinning top", "After demo_MBS_spinning_tops: a fast-spinning, slightly tilted ellipsoidal top on a contact floor precesses.");
-    b.add("floor", "Floor", 300.0, 420.0, &[("size", n(1.0)), ("friction", n(0.2))]);
-    b.add("body", "Top", 300.0, 160.0, &[("shape", ch("Ellipsoid")), ("semi", v3(0.05, 0.05, 0.03)), ("density", n(2000.0)), ("pos", v3(0.0, 0.0, 0.032)), ("rot", v3(10.0, 0.0, 0.0)), ("angvel", v3(0.0, -10.0, 60.0)), ("collide", Value::Bool(true)), ("friction", n(0.2))]);
+    let th = 15f64.to_radians();
+    let (l, rt, w3) = (0.04, 0.003, 120.0);
+    let ax = [0.0, -th.sin(), th.cos()];
+    let mut b = B::new(
+        "Spinning top",
+        "A steel disc top (r = 4 cm, 0.39 kg, center of mass 4 cm above a 3 mm ball tip) spun at 120 rad/s and tilted 15° on a floor with friction (smooth SMC contact). It precesses at 4.2 → 5.5 rad/s while air drag slows the spin from 110 to 90 rad/s, within 5 % of Ω = m·g·l/(I3·ω3) (nutation-averaged); once the spin drops below the sleeping limit √(4·I1·m·g·l)/I3 = 70 rad/s (about 5 s) the tilt grows and the top falls over.",
+    );
+    b.add("floor", "Floor", 300.0, 420.0, &[("size", n(1.0)), ("friction", n(0.3)), ("restitution", n(0.0))]);
+    let disc = b.add(
+        "body",
+        "Top",
+        300.0,
+        160.0,
+        &[("shape", ch("Cylinder")), ("radius", n(0.04)), ("length", n(0.01)), ("density", n(7800.0)), ("pos", v3(l * ax[0], l * ax[1], rt + l * ax[2])), ("rot", v3(15.0, 0.0, 0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
+    );
+    let tip = b.add(
+        "body",
+        "Tip",
+        150.0,
+        160.0,
+        &[("shape", ch("Sphere")), ("radius", n(rt)), ("density", n(7800.0)), ("pos", v3(0.0, 0.0, rt)), ("collide", Value::Bool(true)), ("friction", n(0.3)), ("restitution", n(0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
+    );
+    let stem = b.add("fixed_joint", "Stem", 225.0, 280.0, &[("loc_mode", ch("Relative to A"))]);
+    b.con(stem, "A", tip, "frame");
+    b.con(stem, "B", disc, "frame");
+    let drag = b.add("force", "AirDrag", 450.0, 160.0, &[("type", ch("Moment")), ("dir", v3(0.0, 0.0, -3.1e-3)), ("local", Value::Bool(true))]);
+    b.con(drag, "to", disc, "frame");
     let s = &mut b.p.study;
-    s.t_end = 3.0;
-    s.dt = 5e-4;
-    s.out_dt = 0.01;
-    // as in the Chrono demo: non-smooth contact with an iterative VI solver
-    s.contact_method = crate::model::ContactMethod::Nsc;
-    s.solver = Some(crate::model::LinearSolver::BarzilaiBorwein);
-    s.solver_qr = false;
+    s.t_end = 7.0;
+    s.dt = 1e-4;
+    s.out_dt = 5e-3;
     b.p
 }

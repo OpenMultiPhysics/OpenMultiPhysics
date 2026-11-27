@@ -28,7 +28,8 @@ pub fn build() -> Project {
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 5e-4;
-    s.dt = 1e-6;
+    // the reactor integrates on its own (n_out output points); the study step only paces the run
+    s.dt = 5e-7;
     s.out_dt = 5e-7;
     b.p
 }

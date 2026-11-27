@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Induction motor V/Hz start-up",
-        "Electric drive: a 2.2 kW / 400 V / 50 Hz squirrel-cage induction motor (inverse-Γ model: R_s = 3.7 Ω, R_R = 2.1 Ω, L_σ = 21 mH, L_M = 224 mH, 2 pole pairs) fed by an inverter (averaged, 600 V link) under open-loop V/Hz control: the stator frequency ramps from 0 to 50 Hz at 50 Hz/s with a 15 V boost; the voltage follows V/f up to 400 V. The load is a fan (quadratic) with 10 N·m at 150 rad/s and the built-in rotor mechanics (J = 0.015 kg·m²). Final speed is the synchronous speed 157.1 rad/s minus the slip.",
+        "Electric drive: a 2.2 kW / 400 V / 50 Hz squirrel-cage induction motor (inverse-Γ model: R_s = 3.7 Ω, R_R = 2.1 Ω, L_σ = 21 mH, L_M = 224 mH, 2 pole pairs) fed by an inverter (averaged, 600 V link) under open-loop V/Hz control: the stator frequency ramps from 0 to 50 Hz at 50 Hz/s with a 15 V boost; the voltage follows V/f up to 400 V. The load is a fan (quadratic) with 9.9 N·m at 150 rad/s and the built-in rotor mechanics (J = 0.015 kg·m²). Final speed is the synchronous speed 157.1 rad/s minus the slip.",
     );
     let vdc = b.add("el_vsource", "Vdc", 60.0, 120.0, &[("dc", n(600.0))]);
     let inv = b.add("el_inverter3", "Inverter", 240.0, 120.0, &[("fsw", n(10e3)), ("vdc_nom", n(600.0))]);

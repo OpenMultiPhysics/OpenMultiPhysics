@@ -17,7 +17,7 @@ pub fn build() -> Project {
         "DriveCtrl",
         340.0,
         20.0,
-        &[("ref", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.2, 0.0], [0.3, 100.0], [0.8, 100.0], [0.9, 0.0], [2.0, 0.0]] })), ("j_est", n(0.0012)), ("i_max", n(8.0))],
+        &[("ref", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.2, 0.0], [0.3, 100.0], [0.8, 100.0], [0.9, 0.0], [2.0, 0.0]] })), ("j_est", n(9.2e-4)), ("i_max", n(8.0))],
     );
     let rotor = b.add("shaft", "MotorShaft", 580.0, 40.0, &[("inertia", n(5e-4))]);
     let gear = b.add("gear", "Gear20", 720.0, 120.0, &[("ratio", n(1.0 / 20.0))]);

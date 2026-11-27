@@ -13,7 +13,7 @@ pub fn build() -> Project {
     let g = b.add("el_ground", "GND", 60.0, 260.0, &[]);
     let m = b.add("el_pmsm", "Motor", 420.0, 120.0, &[]);
     let profile = FnSpec::Table { pts: vec![[0.0, 0.0], [0.1, 0.0], [0.2, 300.0], [0.5, 300.0], [0.6, 0.0], [0.9, 0.0], [1.0, -300.0], [1.3, -300.0], [1.4, 0.0], [1.8, 0.0]] };
-    let foc = b.add("el_foc", "Servo", 340.0, 20.0, &[("mode", ch("Speed")), ("ref", f(profile)), ("alpha_c", n(400.0)), ("alpha_s", n(25.0)), ("j_est", n(0.015)), ("i_max", n(12.0))]);
+    let foc = b.add("el_foc", "Servo", 340.0, 20.0, &[("mode", ch("Speed")), ("ref", f(profile)), ("alpha_c", n(400.0)), ("alpha_s", n(25.0)), ("j_est", n(0.014)), ("i_max", n(12.0))]);
     let rotor = b.add("shaft", "MotorShaft", 580.0, 40.0, &[("inertia", n(2e-3))]);
     let gear = b.add("gear", "Gear10", 720.0, 120.0, &[("ratio", n(0.1))]);
     let out = b.add("shaft", "ArmShaft", 860.0, 40.0, &[("inertia", n(1e-3))]);

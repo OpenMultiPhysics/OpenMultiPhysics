@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Hydraulic actuator", "After demo_MBS_hydraulic_actuator: a ChHydraulicActuator2 (pump, tank, valve, cylinder) lifts a 500 kg mass along a vertical guide following a valve command history.");
+    let mut b = B::new("Hydraulic actuator", "After demo_MBS_hydraulic_actuator: a ChHydraulicActuator2 (pump, tank, valve, cylinder) lifts a 500 kg mass along a vertical guide following a valve command history. The initial load f0 = m·g sets the initial chamber pressures, so the mass rests until the valve opens; it then rises by 9.5 cm.");
     let gnd = b.add("ground", "Ground", 80.0, 320.0, &[]);
     let m = b.add("body", "Mass", 420.0, 120.0, &[("size", v3(0.2, 0.2, 0.2)), ("mass", n(500.0)), ("pos", v3(0.0, 0.0, 0.5))]);
     let pr = b.add("prismatic", "Guide", 260.0, 120.0, &[("axis", v3(0.0, 0.0, 1.0))]);

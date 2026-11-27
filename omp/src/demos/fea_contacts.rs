@@ -68,7 +68,8 @@ pub fn build() -> Project {
     b.add("energy_probe", "Energy", 620.0, 420.0, &[]);
     let s = &mut b.p.study;
     s.t_end = 0.8;
-    s.dt = 5e-4;
+    // 0.4 ms: the explicit SMC contact of the light cable nodes needs ω·dt below about 1 (contact stiffness against nodal mass)
+    s.dt = 4e-4;
     s.out_dt = 0.01;
     s.integrator = Integrator::EulerImplicitLinearized;
     s.solver_qr = false;

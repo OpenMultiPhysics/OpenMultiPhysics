@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Elastic gear pair", "A speed motor drives a pinion that meshes with a wheel through ChShaftsElasticGear: compliant teeth (stiffness and damping at the contact point) make the wheel speed oscillate around the ideal ratio rA/rB = 0.5.");
+    let mut b = B::new("Elastic gear pair", "A speed motor drives a pinion that meshes with a wheel through ChShaftsElasticGear: compliant teeth (stiffness and damping at the contact point) make the wheel speed oscillate around the ideal speed ratio −rA/rB = −0.5 (the wheel turns against the pinion).");
     let g = b.add("shaft_ground", "Ground", 60.0, 340.0, &[]);
     let m = b.add("motor_speed", "Motor", 160.0, 200.0, &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.2, y1: 20.0 }))]);
     let s1 = b.add("shaft", "Pinion", 300.0, 100.0, &[("inertia", n(0.01))]);

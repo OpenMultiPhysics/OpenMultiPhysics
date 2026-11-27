@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Particle cloud poured on a sphere",
-        "A cloud of granular particles (ChParticleCloud, smooth SMC contact) is poured onto a fixed sphere and spreads over the floor.",
+        "A cloud of granular particles (ChParticleCloud, smooth SMC contact) is poured onto a dome (a fixed sphere of radius 0.15 m with its centre in the floor plane, so it is half buried) and spreads over the floor.",
     );
     b.add("floor", "Floor", 420.0, 340.0, &[("height", n(0.0)), ("size", n(1.5)), ("friction", n(0.5)), ("young", n(2e6))]);
     let s = b.add(

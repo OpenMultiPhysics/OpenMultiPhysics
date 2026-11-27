@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Buck converter with MOSFET / diode losses",
-        "Power electronics: synchronous-free buck converter 24 V → 12 V (D = 0.5, 100 kHz, L = 60 µH, C = 47 µF, 2.4 Ω load). The high-side MOSFET (generic 100 V / 40 A data: R_ds,on(Tj), E_on / E_off, Foster thermal network) is driven by a PWM source; the free-wheeling diode is a generic 40 V Schottky. The run starts at the steady state; channels give the inductor ripple (≈ 1 A), the output ripple, conduction / switching losses and junction temperatures. Ideal estimate: V_out = D·V_in minus the semiconductor drops.",
+        "Power electronics: non-synchronous (diode) buck converter 24 V → 12 V (D = 0.5, 100 kHz, L = 60 µH, C = 47 µF, 2.4 Ω load). The high-side MOSFET (generic 100 V / 40 A data: R_ds,on(Tj), E_on / E_off, Foster thermal network) is driven by a PWM source; the free-wheeling diode is a generic 40 V Schottky. The run starts at the steady state; channels give the inductor ripple (≈ 1 A), the output ripple, conduction / switching losses and junction temperatures. Ideal estimate: V_out = D·V_in minus the semiconductor drops.",
     );
     let vin = b.add("el_vsource", "Vin", 60.0, 140.0, &[("dc", n(24.0))]);
     let q = b.add("el_mosfet", "Q1", 240.0, 40.0, &[("preset", ch("Generic 100 V / 40 A Si MOSFET"))]);

@@ -18,6 +18,6 @@ fn shock_tube_plateau_pressure_and_contact_velocity() {
     assert!(rel(u, 293.0) < 0.02, "contact velocity {u} m/s vs 293 m/s");
     let u2 = last(&r, "Driver", "velocity b");
     assert!(rel(u2, 293.0) < 0.02, "velocity at driver end {u2} m/s");
-    // the undisturbed driven gas ahead of the shock keeps its pressure (shock at x ≈ 0.36 m)
+    // the undisturbed driven gas ahead of the shock keeps its pressure (shock at x ≈ 0.33 m: 554 m/s × 0.6 ms)
     assert!(rel(last(&r, "Driven", "pressure b"), 1e4) < 1e-6);
 }

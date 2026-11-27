@@ -39,11 +39,13 @@ pub struct Mech {
     /// torque integral over the current outer step and its latest value
     pub t_int: f64,
     pub te: f64,
+    /// stiffness of a spring to the rest position (translational voice coil suspension) [N·m/rad or N/m]
+    pub k_s: f64,
 }
 
 impl Mech {
     pub fn new(j: f64, b: f64, load: FnSpec, load_quad: f64, omega0: f64, theta0: f64) -> Mech {
-        Mech { j: j.max(1e-12), b, load, load_quad, omega: omega0, theta: theta0, alpha: 0.0, ext: false, ext_w0: 0.0, ext_acc: 0.0, ext_t0: 0.0, t_int: 0.0, te: 0.0 }
+        Mech { j: j.max(1e-12), b, load, load_quad, omega: omega0, theta: theta0, alpha: 0.0, ext: false, ext_w0: 0.0, ext_acc: 0.0, ext_t0: 0.0, t_int: 0.0, te: 0.0, k_s: 0.0 }
     }
 
     /// Speed assumed over the step from `t` to `t + h` (mid-step prediction).
@@ -58,7 +60,9 @@ impl Mech {
             self.omega = self.ext_w0 + self.ext_acc * (t1 - self.ext_t0);
         } else {
             let tl = self.load.eval(t1) + self.load_quad * w0 * w0.abs();
-            self.omega = (self.j * w0 + h * (te_mean - tl)) / (self.j + h * self.b);
+            // spring with the trapezoidal position θ1 = θ0 + h·(ω0 + ω1)/2 (unconditionally stable)
+            let ks = self.k_s;
+            self.omega = (self.j * w0 + h * (te_mean - tl - ks * (self.theta + 0.5 * h * w0))) / (self.j + h * self.b + 0.5 * ks * h * h);
         }
         self.alpha = (self.omega - w0) / h;
         self.theta = theta_end.unwrap_or(self.theta + 0.5 * h * (w0 + self.omega));
@@ -68,7 +72,7 @@ impl Mech {
 
     /// Load torque at the present state (for reports).
     pub fn load_torque(&self, t: f64) -> f64 {
-        self.load.eval(t) + self.load_quad * self.omega * self.omega.abs()
+        self.load.eval(t) + self.load_quad * self.omega * self.omega.abs() + self.k_s * self.theta
     }
 }
 
@@ -407,11 +411,16 @@ pub struct Dcm {
     pub v: f64,
     pub p_el: f64,
     pub p_cu: f64,
+    /// moving-coil transducer (voice coil): translational labels, force factor Bl(x) from a table of the position
+    pub linear: bool,
+    pub bl_fn: Option<FnSpec>,
+    /// effective radiating area of a moving coil's diaphragm [m²] (volume velocity S_d·u)
+    pub sd: f64,
 }
 
 impl Dcm {
     pub fn new(p: usize, n: usize, ra: f64, la: f64, k: f64, mech: Mech) -> Dcm {
-        Dcm { p, n, ra, ra0: ra, heat: None, la, k, mech, i: 0.0, i_m: 0.0, vl: 0.0, te: 0.0, v: 0.0, p_el: 0.0, p_cu: 0.0 }
+        Dcm { p, n, ra, ra0: ra, heat: None, la, k, mech, i: 0.0, i_m: 0.0, vl: 0.0, te: 0.0, v: 0.0, p_el: 0.0, p_cu: 0.0, linear: false, bl_fn: None, sd: 0.0 }
     }
 
     pub fn commit(&mut self, t1: f64, h: f64, v: f64, i1: f64, vl: f64) {
@@ -426,5 +435,8 @@ impl Dcm {
         self.p_cu = self.ra * i1 * i1;
         self.mech.advance(t1, h, te_mean, None);
         self.mech.te = te1;
+        if let Some(f) = &self.bl_fn {
+            self.k = f.eval(self.mech.theta);
+        }
     }
 }

@@ -23,6 +23,8 @@ pub struct MotorLink {
     pub elem: usize,
     pub shaft: i32,
     pub item: i32,
+    /// reaction shaft turning with the body wired to the housing port (the machine sees the speed relative to it)
+    pub housing: Option<i32>,
 }
 
 /// The circuit of a model with its Chrono coupling.
@@ -38,8 +40,10 @@ pub struct Runtime {
 impl Runtime {
     pub fn summary(&self) -> String {
         let s = &self.circuit.stats;
+        // drives that were voltage- or current-limited for a noticeable share of the run: one note line each
+        let notes: String = self.circuit.limit_notes().into_iter().map(|n| format!("\n{n}")).collect();
         format!(
-            "circuit: {} nodes, {} elements, {} ({}) with sub-step {} s, {} solver steps ({} repeated), {} iterations, {} switching events{}",
+            "circuit: {} nodes, {} elements, {} ({}) with sub-step {} s, {} solver steps ({} repeated), {} iterations, {} switching events{}{notes}",
             self.circuit.n_nodes,
             self.circuit.elems.len(),
             self.circuit.opts.method.name(),
@@ -77,6 +81,49 @@ impl Runtime {
                 out.push((name, "peak temperature".into(), h.t_max, "°C".into()));
             }
         }
+        // drive controllers: share of the run spent at the voltage (DAB: phase-shift) and current limits
+        for c in &self.circuit.ctrls {
+            let l = c.kind.limits();
+            if l.t_run > 0.0 {
+                let v_name = if matches!(c.kind, CtrlKind::Dab(_)) { "phase-shift-limited share of the run" } else { "voltage-limited share of the run" };
+                out.push((c.comp.clone(), v_name.into(), 100.0 * l.t_v / l.t_run, "%".into()));
+                out.push((c.comp.clone(), "current-limited share of the run".into(), 100.0 * l.t_i / l.t_run, "%".into()));
+                out.push((c.comp.clone(), "largest demand per limit".into(), l.peak_v, "-".into()));
+            }
+        }
+    }
+}
+
+impl Runtime {
+    /// Makes the voltage or current source `comp` a DC source of value `v` (control blocks). False when the
+    /// component is not a source of the circuit.
+    pub fn set_source(&mut self, comp: &str, v: f64) -> bool {
+        let mut ok = false;
+        for e in self.circuit.elems.iter_mut().filter(|e| e.comp == comp) {
+            if let Kind::V(s) | Kind::I(s) = &mut e.kind {
+                s.wave = super::waveform::Waveform::Dc(v);
+                ok = true;
+            }
+        }
+        ok
+    }
+
+    /// Sets the reference of the drive controller `comp` (control blocks): the speed [rpm] or torque [N·m] of a
+    /// FOC Controller, the speed [rpm] of a DC Drive Controller, the stator frequency [Hz] of a V/Hz Controller.
+    /// False when the component is not such a controller of the circuit.
+    pub fn set_reference(&mut self, comp: &str, v: f64) -> bool {
+        let mut ok = false;
+        for c in self.circuit.ctrls.iter_mut().filter(|c| c.comp == comp) {
+            let r = match &mut c.kind {
+                CtrlKind::Foc(f) => &mut f.speed_ref,
+                CtrlKind::Dc(d) => &mut d.speed_ref,
+                CtrlKind::Vhz(f) => &mut f.f_ref,
+                _ => continue,
+            };
+            *r = FnSpec::Const { v };
+            ok = true;
+        }
+        ok
     }
 }
 
@@ -92,6 +139,9 @@ pub fn heat_wired(project: &Project, comp: u32) -> bool {
 fn heat_of_params(p: &P) -> Result<Option<Heat>, String> {
     if heat_wired(p.project, p.comp.id) {
         let mut h = if p.boolean("thermal") { Heat::new(p.num("c_th")?.max(0.0), 1.0, p.num("alpha_r")?, p.num("t_ref")?, p.num("dt0")?) } else { Heat::new(0.0, 1.0, 0.0, 25.0, 0.0) };
+        if p.boolean("thermal") {
+            h.beta = p.num("ntc_b").unwrap_or(0.0).max(0.0);
+        }
         h.ext = true;
         return Ok(Some(h));
     }
@@ -102,7 +152,9 @@ fn heat_of_params(p: &P) -> Result<Option<Heat>, String> {
     if c < 0.0 || rth <= 0.0 {
         return Err(format!("{}: the heat capacity must not be negative and the thermal resistance must be positive", p.comp.name));
     }
-    Ok(Some(Heat::new(c, rth, p.num("alpha_r")?, p.num("t_ref")?, p.num("dt0")?)))
+    let mut h = Heat::new(c, rth, p.num("alpha_r")?, p.num("t_ref")?, p.num("dt0")?);
+    h.beta = p.num("ntc_b").unwrap_or(0.0).max(0.0);
+    Ok(Some(h))
 }
 
 fn mech_of(kind: &mut Kind) -> Option<&mut Mech> {
@@ -119,10 +171,22 @@ impl Built {
     /// read back from Chrono), the resulting motor torques applied to the shafts, then Chrono.
     pub fn step(&mut self, dt: f64) -> Result<(), String> {
         let t0 = self.sim.time();
+        if let Some(mut ctl) = self.control.take() {
+            let r = ctl.step(self, t0);
+            self.control = Some(ctl);
+            r?;
+        }
         if let Some(rt) = self.circuit.as_mut() {
             let t0 = rt.circuit.t;
             for l in &rt.links {
-                let s = self.sim.shaft_get(l.shaft);
+                let mut s = self.sim.shaft_get(l.shaft);
+                // a machine on a moving housing turns relative to its stator
+                if let Some(h) = l.housing {
+                    let sh = self.sim.shaft_get(h);
+                    for k in 0..3 {
+                        s[k] -= sh[k];
+                    }
+                }
                 if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
                     m.ext_w0 = s[1];
                     m.ext_acc = s[2];
@@ -138,6 +202,8 @@ impl Built {
             }
         }
         self.gas_step(dt)?;
+        self.cfd_step(t0, dt)?;
+        self.refrig_step(t0, dt)?;
         if let Some(th) = self.thermal.as_mut() {
             th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0, dt);
         }
@@ -150,16 +216,36 @@ impl Built {
 
     /// Static study: DC operating point of the circuit, then the static equilibrium of the Chrono system.
     pub fn do_static(&mut self, nonlinear: bool) -> Result<(), String> {
-        if let Some(th) = self.thermal.as_mut() {
+        if let Some(r) = self.refrig.as_mut() {
+            // refrigerant loops and the thermal network together (fixed-point iteration)
+            r.steady(&mut self.sim, self.thermal.as_mut())?;
+        } else if let Some(th) = self.thermal.as_mut() {
             th.steady()?;
         }
         if let Some(rt) = self.circuit.as_mut() {
+            // static equilibrium: the coupled rotors stand still (no back-EMF), the DC torque acts on the shafts
+            for l in &rt.links {
+                if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
+                    m.omega = 0.0;
+                    m.ext_w0 = 0.0;
+                    m.ext_acc = 0.0;
+                }
+            }
             rt.circuit.dc_op()?;
             if rt.pure {
                 return Ok(());
             }
+            for l in &rt.links {
+                let te = match &rt.circuit.elems[l.elem].kind {
+                    Kind::Dcm(m) => m.k * m.i,
+                    Kind::Pmsm(m) => m.te,
+                    Kind::Im(m) => m.te,
+                    _ => 0.0,
+                };
+                self.sim.shaft_torque_set(l.item, te);
+            }
         }
-        if self.thermal.as_ref().is_some_and(|t| t.pure) {
+        if self.thermal.as_ref().is_some_and(|t| t.pure) || self.refrig.as_ref().is_some_and(|r| r.pure) {
             return Ok(());
         }
         self.sim.do_static(nonlinear)
@@ -390,7 +476,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
         return Ok(None);
     }
     let nets = Nets::new(project);
-    let pure = project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind));
+    let pure = project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind));
     let cs = &project.study.circuit;
     let opts = Options {
         method: cs.method,
@@ -436,6 +522,83 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                 "el_resistor" => {
                     let r = p.num("r")?;
                     push!(c, "", Kind::R { a: n("p"), b: n("n"), r, r0: r, heat: heat_of_params(&p)? });
+                }
+                "el_battery" => {
+                    let (ns, np) = (p.num("ns")?.round().max(1.0), p.num("np")?.round().max(1.0));
+                    let cap = p.num("capacity")?;
+                    let r0 = p.num("r0")?;
+                    if cap <= 0.0 || r0 < 0.0 {
+                        return Err("the capacity must be positive and the series resistance not negative".into());
+                    }
+                    let n_rc = match p.choice("n_rc").as_str() {
+                        s if s.starts_with('0') => 0,
+                        s if s.starts_with('1') => 1,
+                        _ => 2,
+                    };
+                    let mut rc = vec![];
+                    for k in 0..n_rc {
+                        let (r, c) = (p.num(["r1", "r2"][k])?, p.num(["c1", "c2"][k])?);
+                        if r <= 0.0 || c <= 0.0 {
+                            return Err(format!("RC pair {}: R and C must be positive", k + 1));
+                        }
+                        rc.push(super::cells::Rc { r: r * ns / np, c: c * np / ns, v: 0.0 });
+                    }
+                    let ocv = p.func("ocv");
+                    let soc = p.num("soc0")? / 100.0;
+                    let mut b = super::cells::Batt { p: n("p"), n: n("n"), ocv, ns, q: cap * np * 3600.0, soc, r0: r0 * ns / np, r0_ref: r0 * ns / np, rc, dudt: p.num("dudt")? * 1e-3, i: 0.0, v: 0.0, p_heat: 0.0, e_heat: 0.0, ah: 0.0, e_out: 0.0, heat: heat_of_params(&p)? };
+                    b.v = b.ocv_pack();
+                    push!(c, "", Kind::Batt(b));
+                }
+                "el_peltier" => {
+                    let (alpha, r, k) = if p.choice("spec") == super::defs::TEC_SPECS[1] {
+                        let (th, i_max, v_max, dt_max) = (p.num("t_rated")?, p.num("i_max")?, p.num("v_max")?, p.num("dt_max")?);
+                        if th <= dt_max || i_max <= 0.0 || v_max <= 0.0 || dt_max <= 0.0 {
+                            return Err("datasheet maxima: I_max, V_max and ΔT_max must be positive and ΔT_max below the rated hot side temperature".into());
+                        }
+                        super::cells::tec_from_datasheet(th, i_max, v_max, dt_max)
+                    } else {
+                        (p.num("alpha")?, p.num("r")?, p.num("k")?)
+                    };
+                    if r <= 0.0 || k < 0.0 {
+                        return Err("the electrical resistance must be positive and the thermal conductance not negative".into());
+                    }
+                    let wired = |port: &str| project.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == port) || (x.b.comp == c.id && x.b.port == port));
+                    let t0 = t_amb + 273.15;
+                    push!(c, "", Kind::Tec(super::cells::Tec { p: n("p"), n: n("n"), alpha, r, k, t_h: t0, t_c: t0, i: 0.0, v: 0.0, q_c: 0.0, q_h: 0.0, e_h: 0.0, e_c: 0.0, ext_h: wired("hot"), ext_c: wired("cold"), e_el: 0.0 }));
+                }
+                "el_pv" => {
+                    let (isc, voc, rs, rsh) = (p.num("isc")?, p.num("voc")?, p.num("rs")?.max(0.0), p.num("rsh")?);
+                    let (nid, ns) = (p.num("n_id")?, p.num("ns")?.round().max(1.0));
+                    if isc <= 0.0 || voc <= 0.0 || rsh <= 0.0 || nid <= 0.0 {
+                        return Err("I_sc, V_oc, the shunt resistance and the ideality factor must be positive".into());
+                    }
+                    let (area, absorb) = (p.num("area")?.max(0.0), p.num("absorb")?.clamp(0.0, 1.0));
+                    let heat = if heat_wired(project, c.id) {
+                        let mut h = super::thermal::Heat::new(0.0, 1.0, 0.0, 25.0, 0.0);
+                        h.ext = true;
+                        Some(h)
+                    } else {
+                        None
+                    };
+                    let mut cell = super::cells::Pv {
+                        p: n("p"), n: n("n"), isc, voc, n_id: nid, ns, rs, rsh, a_isc: p.num("a_isc")? / 100.0, b_voc: p.num("b_voc")? / 100.0,
+                        irr: p.func("irr"), g: 0.0, area, absorb, t_cell: p.num("t_cell")?, heat, iph: 0.0, i0: 0.0, a: 0.0, v0: 0.0, i_op: 0.0, g_op: 0.0, v: 0.0, i: 0.0, e: 0.0,
+                    };
+                    cell.refresh(0.0);
+                    push!(c, "", Kind::Pv(cell));
+                }
+                "el_thermostat" => {
+                    let (r_on, r_off) = (p.num("r_on")?.max(1e-9), p.num("r_off")?);
+                    let (t_lo, t_hi) = (p.num("t_lo")? - crate::thermal_net::K0, p.num("t_hi")? - crate::thermal_net::K0);
+                    if r_off <= r_on || t_hi <= t_lo {
+                        return Err("the open resistance must exceed the closed one and the upper switching temperature must exceed the lower one".into());
+                    }
+                    let open_on_rise = p.choice("action") != super::defs::TSTAT_ACTIONS[1];
+                    // sensing element: the node of the heat port, else the ambient temperature of the circuit setup
+                    let mut h = super::thermal::Heat::new(0.0, 1e-6, 0.0, 25.0, 0.0);
+                    h.ext = heat_wired(project, c.id);
+                    h.hyst = Some(super::thermal::Hyst { t_lo, t_hi, open_on_rise, latch: p.boolean("latch"), closed: open_on_rise, f_on: 1.0, f_off: r_off / r_on, ops: 0 });
+                    push!(c, "", Kind::R { a: n("p"), b: n("n"), r: r_on, r0: r_on, heat: Some(h) });
                 }
                 "el_capacitor" => {
                     let ic = p.num("ic")?;
@@ -581,8 +744,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     }
                     conv.insert(c.id, ConvInfo { legs: leg_ids, dcp, dcn, fsw, vdc_nom: p.num("vdc_nom").unwrap_or(48.0), modulation: if c.kind == "el_inverter3" { Modulation::from_name(&p.choice("modulation")) } else { Modulation::Svpwm }, taken: false, leg_elems });
                 }
-                "el_pmsm" | "el_induction" | "el_dc_motor" => {
-                    let mech = mech_of_params(&p, false)?;
+                "el_pmsm" | "el_induction" | "el_dc_motor" | "el_voice_coil" => {
+                    let mut mech = mech_of_params(&p, false)?;
                     let kind = match c.kind.as_str() {
                         "el_pmsm" => {
                             let preset = p.choice("preset");
@@ -599,6 +762,21 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                                 None => (p.int("pp")? as i64, p.num("rs")?, p.num("rr")?, p.num("lsgm")?, p.num("lm")?),
                             };
                             Kind::Im(Im::new([n("a"), n("b"), n("c")], pp as f64, rs, rr, lsgm, lm, mech))
+                        }
+                        "el_voice_coil" => {
+                            let (re, le) = (p.num("re")?, p.num("le")?.max(0.0));
+                            if re <= 0.0 || mech.j <= 0.0 {
+                                return Err("the coil resistance and the moving mass must be positive".into());
+                            }
+                            mech.k_s = p.num("kms")?.max(0.0);
+                            mech.theta = p.num("x0")?;
+                            let curve = p.boolean("bl_curve").then(|| p.func("bl_table"));
+                            let bl0 = curve.as_ref().map(|f| f.eval(mech.theta)).unwrap_or(p.num("bl")?);
+                            let mut d = Dcm::new(n("p"), n("n"), re, le, bl0, mech);
+                            d.linear = true;
+                            d.bl_fn = curve;
+                            d.sd = p.num("sd")?.max(0.0);
+                            Kind::Dcm(d)
                         }
                         _ => {
                             let preset = p.choice("preset");
@@ -701,14 +879,31 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     ci.vdc_nom,
                 );
                 f.ref_scale = if torque_mode { 1.0 } else { rpm };
+                let en = p.func("enable");
+                if en != (FnSpec::Const { v: 1.0 }) {
+                    f.enable = Some(en);
+                }
+                f.v_lim = ci.modulation.v_lim();
                 CtrlKind::Foc(f)
             }
-            "el_vhz" => CtrlKind::Vhz(Vhz::new(p.num("v_rated")?, p.num("f_rated")?, p.num("v_boost")?, p.func("f_ref"), p.num("ramp")?, ci.vdc_nom)),
+            "el_vhz" => {
+                let mut v = Vhz::new(p.num("v_rated")?, p.num("f_rated")?, p.num("v_boost")?, p.func("f_ref"), p.num("ramp")?, ci.vdc_nom);
+                v.v_lim = ci.modulation.v_lim();
+                let en = p.func("enable");
+                if en != (FnSpec::Const { v: 1.0 }) {
+                    v.enable = Some(en);
+                }
+                CtrlKind::Vhz(v)
+            }
             _ => {
                 let Some(Kind::Dcm(m)) = mi.map(|i| &elems[i].kind) else { return Err(format!("{name}: no DC motor")) };
                 let j_est = p.num("j_est")?;
                 let mut d = DcDrive::new(m.ra, m.la, m.k, if j_est > 0.0 { j_est } else { m.mech.j }, std::f64::consts::TAU * p.num("alpha_c")?, std::f64::consts::TAU * p.num("alpha_s")?, p.num("i_max")?, p.func("ref"), 48.0);
                 d.ref_scale = rpm;
+                let en = p.func("enable");
+                if en != (FnSpec::Const { v: 1.0 }) {
+                    d.enable = Some(en);
+                }
                 CtrlKind::Dc(d)
             }
         };
@@ -773,7 +968,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
             cx.log.push(format!("{}: the shaft port is connected to ground only: the built-in rotor mechanics are used", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")));
             continue;
         }
-        let item = cx.sim.shaft_couple_add(12, sid, gs, -1, &[], -1, -1)?;
+        // the reaction of the machine torque: the ground, or the body wired to the housing port (stator)
+        let axis = project.comp(cid).map(|c| P { comp: c, project, case }.vec3("housing_axis")).transpose()?.unwrap_or([0.0, 0.0, 1.0]);
+        let rs = cx.reaction_shaft(cid, "housing", axis).map_err(|e| format!("{}: {e}", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")))?;
+        let housing = (rs != gs).then_some(rs);
+        let item = cx.sim.shaft_couple_add(12, sid, rs, -1, &[], -1, -1)?;
         let s = cx.sim.shaft_get(sid);
         if let Some(m) = mech_of(&mut elems[ei].kind) {
             m.ext = true;
@@ -785,7 +984,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
         if let Kind::Pmsm(m) = &mut elems[ei].kind {
             m.th_e = m.pp * m.mech.theta + m.th_e0;
         }
-        links.push(MotorLink { elem: ei, shaft: sid, item });
+        links.push(MotorLink { elem: ei, shaft: sid, item, housing });
     }
 
     let mut circuit = Circuit::new(nets.n_nodes, elems, legs, ctrls, opts)?;
@@ -906,11 +1105,19 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             err(out, None, "Run Setup: the circuit tolerances must be positive".into());
         }
     }
-    let pure = p.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind));
+    let pure = p.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind));
     use crate::model::StudyKind;
     if pure && p.study.kind == StudyKind::Modal {
         err(out, None, "a modal analysis does not apply to a pure circuit: use Transient (time domain), Static (DC operating point) or Steady State (AC sweep)".into());
     }
+    if !pure && matches!(p.study.kind, StudyKind::Modal | StudyKind::Frequency) {
+        warn(out, None, "circuit components take no part in modal and frequency-domain analyses of the mechanical model (motor torques and electrical damping are left out; a Steady State study runs the circuit's own AC sweep separately)".into());
+    }
+    if !pure && p.study.kind == StudyKind::Static && comps.iter().any(|c| matches!(c.kind.as_str(), "el_pmsm" | "el_induction")) {
+        warn(out, None, "Static study: the circuit gives its DC operating point; three-phase machines carry no current there and apply no torque to their shafts (only DC motors do)".into());
+    }
+    machine_checks(p, &comps, &nets, out);
+    cutset_checks(p, &comps, &nets, out);
     if p.study.kind == StudyKind::Frequency && pure {
         let ac = comps.iter().any(|c| match c.kind.as_str() {
             "el_vsource" | "el_isource" | "el_pwm" => matches!(c.params.get("ac_mag"), Some(Value::Num(v)) if *v != 0.0) || (!c.params.contains_key("ac_mag") && c.kind != "el_pwm"),
@@ -933,9 +1140,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             if !connected(c.id, &pt.name) {
                 let must = matches!((c.kind.as_str(), pt.name.as_str()), ("el_ground", _) | ("el_mosfet" | "el_igbt" | "el_switch", "g") | ("el_half_bridge" | "el_hbridge" | "el_inverter3", "dcp" | "dcn"));
                 if must {
-                    err(out, id, format!("pin '{}' is not connected", pt.name));
+                    err(out, id, format!("pin '{}' is not connected: wire it to the circuit (a gate to its driver, the DC pins to the DC link)", pt.name));
                 } else if !matches!(c.kind.as_str(), "el_voltmeter") && !(c.kind == "el_zprobe") && !(c.kind == "el_afe_ctrl" && pt.name == "n") {
-                    warn(out, id, format!("pin '{}' is not connected (open)", pt.name));
+                    warn(out, id, format!("pin '{}' is not connected (open): wire it to another pin, or to an Electrical Ground if it should be at 0 V", pt.name));
                 }
             }
         }
@@ -1056,9 +1263,256 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 let n = nets.n(c.id, &pt.name);
                 let r = find(&mut cparent, n);
                 if r != g && reported.insert(r) {
-                    warn(out, Some(c.id), "part of the circuit has no connection to ground (its potential is arbitrary)".into());
+                    warn(out, Some(c.id), "part of the circuit has no connection to ground (its potential is arbitrary): wire one of its nodes to an Electrical Ground (an isolated transformer secondary needs its own ground too)".into());
                 }
             }
+        }
+    }
+}
+
+/// Numeric attribute of a component (its own value or the library default; None for a case parameter).
+fn attr_num(c: &crate::model::Component, key: &str) -> Option<f64> {
+    let v = c.params.get(key).cloned().or_else(|| library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone()))?;
+    match v {
+        Value::Num(x) => Some(x),
+        Value::Int(i) => Some(i as f64),
+        _ => None,
+    }
+}
+
+fn attr_choice(c: &crate::model::Component, key: &str) -> String {
+    match c.params.get(key).cloned().or_else(|| library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone())) {
+        Some(Value::Choice(s)) => s,
+        _ => String::new(),
+    }
+}
+
+/// Machine data checks and the stability of the explicit motor ↔ Chrono shaft coupling.
+fn machine_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, out: &mut Vec<Issue>) {
+    for c in comps.iter().filter(|c| matches!(c.kind.as_str(), "el_pmsm" | "el_induction" | "el_dc_motor" | "el_voice_coil")) {
+        let id = Some(c.id);
+        let custom = attr_choice(c, "preset") == "Custom";
+        let bad = |keys: &[&str], strict: bool| keys.iter().filter(|k| attr_num(c, k).is_some_and(|v| if strict { !(v > 0.0) } else { !(v >= 0.0) })).map(|k| k.to_string()).collect::<Vec<_>>();
+        if custom {
+            let (pos, nonneg): (&[&str], &[&str]) = match c.kind.as_str() {
+                "el_pmsm" => (&["ld", "lq"], &["rs", "psif"]),
+                "el_induction" => (&["rr", "lsgm", "lm"], &["rs"]),
+                _ => (&["la", "k"], &["ra"]),
+            };
+            let mut b = bad(pos, true);
+            b.extend(bad(nonneg, false));
+            if c.kind != "el_dc_motor" && attr_num(c, "pp").is_some_and(|v| v < 1.0) {
+                b.push("pp".into());
+            }
+            if !b.is_empty() {
+                out.push(Issue { error: true, comp: id, conn: None, msg: format!("machine data out of range ({}): inductances, rotor resistance and the torque constant must be positive, resistances and the magnet flux not negative, at least one pole pair", b.join(", ")) });
+            }
+        }
+        // shaft coupling: the rotor inertia attribute is not used; the shaft line must carry the inertia
+        let partners: Vec<u32> = p.connections.iter().filter_map(|x| if x.a.comp == c.id && x.a.port == "shaft" { Some(x.b.comp) } else if x.b.comp == c.id && x.b.port == "shaft" { Some(x.a.comp) } else { None }).collect();
+        if partners.is_empty() {
+            if attr_num(c, "j").is_some_and(|j| j <= 0.0) {
+                out.push(Issue { error: true, comp: id, conn: None, msg: "the rotor inertia must be positive".into() });
+            }
+            continue;
+        }
+        // with the shaft port wired the shaft speed drives the machine: the built-in rotor mechanics (inertia, friction,
+        // load torque, initial speed) are replaced by the mechanical model; say so for every attribute that was changed
+        let mech_keys: &[(&str, &str)] = if c.kind == "el_voice_coil" {
+            &[("j", "moving mass"), ("b", "mechanical resistance"), ("kms", "suspension stiffness"), ("load", "external force"), ("x0", "initial position"), ("w0", "initial velocity")]
+        } else {
+            &[("j", "rotor inertia"), ("b", "viscous friction"), ("load", "load torque"), ("load_quad", "fan load coefficient"), ("w0", "initial speed")]
+        };
+        let changed: Vec<&str> = mech_keys
+            .iter()
+            .filter(|(k, _)| match (c.params.get(*k), library::def(&c.kind).and_then(|d| d.param(k)).map(|d| &d.default)) {
+                (Some(Value::Num(v)), Some(Value::Num(d))) => (*v - *d).abs() > 1e-12 * d.abs().max(1e-30),
+                (Some(v), Some(d)) => v != d,
+                _ => false,
+            })
+            .map(|(_, n)| *n)
+            .collect();
+        if !changed.is_empty() {
+            let msg = if c.kind == "el_voice_coil" {
+                format!("the shaft port is wired: the built-in mechanics ({}) take no part in the transient run (the Shaft line moves the coil; they still give the motional impedance of the AC sweep)", changed.join(", "))
+            } else {
+                format!("the shaft port is wired: the built-in rotor mechanics ({}) are not used; the rotor inertia must be part of the Shaft components (give the Shaft wired here the rotor inertia), friction and loads are mechanical components on the shaft line", changed.join(", "))
+            };
+            out.push(Issue { error: false, comp: id, conn: None, msg });
+        }
+        // speed controllers that take their gains from this machine's (unused) inertia attribute
+        if c.kind != "el_voice_coil" {
+            for (cid, _) in nets.partners(c.id, "sense") {
+                let Some(ctl) = p.comp(cid) else { continue };
+                let speed_mode = match ctl.kind.as_str() {
+                    "el_foc" => attr_choice(ctl, "mode") != "Torque",
+                    "el_dc_ctrl" => true,
+                    _ => false,
+                };
+                if speed_mode && attr_num(ctl, "j_est").is_some_and(|v| v <= 0.0) {
+                    out.push(Issue {
+                        error: false,
+                        comp: Some(ctl.id),
+                        conn: None,
+                        msg: format!(
+                            "'Total inertia estimate' is 0, so the speed gains use the rotor inertia attribute of {} ({} kg·m²), which is not part of the dynamics while its shaft port is wired: set j_est to the total inertia of the shaft line seen by the motor (loads behind a gear count with the square of the ratio)",
+                            c.name,
+                            attr_num(c, "j").map(crate::model::fmt_num).unwrap_or_else(|| "?".into())
+                        ),
+                    });
+                }
+            }
+        }
+        // the shaft line (through gears and couplings) must carry some inertia
+        let mut seen = std::collections::HashSet::from([c.id]);
+        let mut stack = vec![c.id];
+        let mut line_j = 0.0;
+        while let Some(cid) = stack.pop() {
+            let Some(cc) = p.comp(cid) else { continue };
+            if cc.kind == "shaft" {
+                line_j += attr_num(cc, "inertia").unwrap_or(0.0).max(0.0);
+            }
+            let shaft_ports: Vec<String> = library::ports_of(cc).into_iter().filter(|pt| pt.domain == Domain::Shaft).map(|pt| pt.name.clone()).collect();
+            for x in &p.connections {
+                let other = if x.a.comp == cid && shaft_ports.contains(&x.a.port) {
+                    x.b.comp
+                } else if x.b.comp == cid && shaft_ports.contains(&x.b.port) {
+                    x.a.comp
+                } else {
+                    continue;
+                };
+                if seen.insert(other) {
+                    stack.push(other);
+                }
+            }
+        }
+        if line_j <= 0.0 {
+            out.push(Issue { error: false, comp: id, conn: None, msg: "the shaft line of this machine has no Shaft Inertia component: the rotor inertia is not part of the model (wire the machine to a Shaft carrying the rotor inertia)".into() });
+            continue;
+        }
+        // directly wired shaft inertia (load inertia behind gears is left out: a conservative estimate)
+        let j: f64 = partners.iter().filter_map(|pid| p.comp(*pid)).filter(|x| x.kind == "shaft").filter_map(|x| attr_num(x, "inertia")).sum();
+        if j <= 0.0 {
+            continue;
+        }
+        // explicit coupling (speed of the last step extrapolated): a voltage-fed machine damps the shaft with
+        // c = dT/dω; the staggered exchange is stable for Δt < J/c (DC motor: J·R_a/k²)
+        let dt = p.study.dt;
+        let damping = match c.kind.as_str() {
+            "el_dc_motor" => {
+                let (ra, k) = if custom {
+                    (attr_num(c, "ra"), attr_num(c, "k"))
+                } else {
+                    match dcm_preset(&attr_choice(c, "preset")) {
+                        Some((ra, _, k)) => (Some(ra), Some(k)),
+                        None => (None, None),
+                    }
+                };
+                // with a drive controller the current loop removes the back-EMF damping
+                let controlled = nets.partners(c.id, "sense").iter().any(|(pid, _)| p.comp(*pid).is_some_and(|x| x.kind == "el_dc_ctrl"));
+                match (ra, k) {
+                    (Some(ra), Some(k)) if ra > 0.0 && !controlled => Some(k * k / ra),
+                    _ => None,
+                }
+            }
+            "el_voice_coil" => match (attr_num(c, "bl"), attr_num(c, "re")) {
+                (Some(bl), Some(re)) if re > 0.0 => Some(bl * bl / re),
+                _ => library::def(&c.kind).and_then(|d| Some(match (&d.param("bl")?.default, &d.param("re")?.default) {
+                    (Value::Num(bl), Value::Num(re)) => bl * bl / re.max(1e-9),
+                    _ => return None,
+                })),
+            },
+            "el_induction" => {
+                let (pp, rr) = if custom {
+                    (attr_num(c, "pp"), attr_num(c, "rr"))
+                } else {
+                    match im_preset(&attr_choice(c, "preset")) {
+                        Some((pp, _, rr, _, _)) => (Some(pp as f64), Some(rr)),
+                        None => (None, None),
+                    }
+                };
+                // stator flux of a V/Hz drive or of sine sources on the terminals (open-loop voltage feed)
+                let psi = p.components.iter().find(|x| x.kind == "el_vhz").and_then(|x| Some(attr_num(x, "v_rated")? * (2.0f64 / 3.0).sqrt() / (std::f64::consts::TAU * attr_num(x, "f_rated")?.max(1e-9)))).or_else(|| {
+                    let na = nets.n(c.id, "a");
+                    comps.iter().filter(|x| x.kind == "el_vsource" && attr_choice(x, "wave") == "Sine" && (nets.n(x.id, "p") == na || nets.n(x.id, "n") == na)).find_map(|x| Some(attr_num(x, "amp")?.abs() / (std::f64::consts::TAU * attr_num(x, "freq")?.max(1e-9))))
+                });
+                match (pp, rr, psi) {
+                    (Some(pp), Some(rr), Some(psi)) if rr > 0.0 => Some(1.5 * pp * pp * psi * psi / rr),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(cd) = damping
+            && cd > 0.0 && dt > 0.8 * j / cd {
+                out.push(Issue { error: false, comp: id, conn: None, msg: format!("the motor ↔ shaft coupling is explicit (one exchange per Run Setup step): with the shaft inertia {} kg·m² and the electrical damping dT/dω ≈ {} N·m·s the time constant is {} s; a step of {} s may oscillate or diverge (stable below the time constant; use a step ≤ {} s or more inertia)", crate::model::fmt_num(j), crate::model::fmt_num(cd), crate::model::fmt_num(j / cd), crate::model::fmt_num(dt), crate::model::fmt_num(0.5 * j / cd)) });
+            }
+    }
+}
+
+/// Node groups whose voltage is undefined: connected to the rest only through current sources (singular
+/// in every analysis), or without a DC path to ground (capacitors and current sources only) in a DC operating point.
+fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, out: &mut Vec<Issue>) {
+    if !comps.iter().any(|c| c.kind == "el_ground") {
+        return;
+    }
+    let nn = nets.n_nodes + 1;
+    // (component, groups of pins joined by the element, joins in the DC analysis too)
+    let mut all: Vec<usize> = (0..nn).collect();
+    let mut tran: Vec<usize> = (0..nn).collect();
+    let mut dc: Vec<usize> = (0..nn).collect();
+    let mut stamped: Vec<(usize, u32)> = vec![];
+    let join = |par: &mut Vec<usize>, a: usize, b: usize| {
+        let (ra, rb) = (find(par, a), find(par, b));
+        par[ra] = rb;
+    };
+    for c in comps {
+        let Some(def) = library::def(&c.kind) else { continue };
+        let pins: Vec<usize> = def.ports.iter().filter(|x| x.domain == Domain::Electric).map(|x| nets.n(c.id, &x.name)).collect();
+        for w in pins.windows(2) {
+            join(&mut all, w[0], w[1]);
+        }
+        let n = |pin: &str| nets.n(c.id, pin);
+        // pin pairs an element ties together (a conductance or a voltage-defined branch); current sources and
+        // sense inputs tie nothing
+        let (pairs, dc_ok): (Vec<(usize, usize)>, bool) = match c.kind.as_str() {
+            "el_ground" | "el_voltmeter" | "el_zprobe" | "el_afe_ctrl" | "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_dab_ctrl" => continue,
+            "el_isource" | "el_vccs" => (vec![], true),
+            "el_cccs" => (vec![(n("cp"), n("cn"))], true),
+            "el_vcvs" => (vec![(n("p"), n("n"))], true),
+            "el_ccvs" => (vec![(n("p"), n("n")), (n("cp"), n("cn"))], true),
+            "el_capacitor" => (vec![(n("p"), n("n"))], false),
+            "el_pmsm" | "el_induction" => (vec![(n("a"), n("b")), (n("b"), n("c"))], false),
+            _ => (pins.windows(2).map(|w| (w[0], w[1])).collect(), true),
+        };
+        for pin in &pins {
+            stamped.push((*pin, c.id));
+        }
+        for (a, b) in pairs {
+            join(&mut tran, a, b);
+            if dc_ok {
+                join(&mut dc, a, b);
+            }
+        }
+    }
+    let use_dc = p.study.kind == crate::model::StudyKind::Static || p.study.circuit.dc_init;
+    let (ga, gt, gd) = (find(&mut all, 0), find(&mut tran, 0), find(&mut dc, 0));
+    let mut seen_t = std::collections::HashSet::new();
+    let mut seen_d = std::collections::HashSet::new();
+    for (node, cid) in stamped {
+        if node == 0 || find(&mut all, node) != ga {
+            continue; // isolated parts are reported separately
+        }
+        let rt = find(&mut tran, node);
+        if rt != gt {
+            if seen_t.insert(rt) {
+                out.push(Issue { error: true, comp: Some(cid), conn: None, msg: "a node of this component is connected to the rest of the circuit only through current sources: its voltage is undefined (e.g. two current sources in series). Add a resistor across a source or to ground".into() });
+            }
+            continue;
+        }
+        let rd = find(&mut dc, node);
+        if use_dc && rd != gd && seen_d.insert(rd) {
+            out.push(Issue { error: true, comp: Some(cid), conn: None, msg: "a node of this component has no DC path to ground (only capacitors, current sources or machine windings lead to it): the DC operating point is undefined. Add a resistor to ground (e.g. 1 MΩ) or switch off 'start from the DC operating point'".into() });
         }
     }
 }

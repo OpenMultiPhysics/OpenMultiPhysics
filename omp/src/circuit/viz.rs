@@ -192,6 +192,14 @@ pub struct MState {
     pub temp: Option<f32>,
     /// V/Hz controller: stator frequency [Hz]
     pub f_s: f32,
+    /// controller limitation at the last sample: modulation index, unlimited voltage demand per voltage limit
+    /// (≥ 1: voltage limited), current limit reached (0 / 1)
+    #[serde(default)]
+    pub m_idx: f32,
+    #[serde(default)]
+    pub v_ratio: f32,
+    #[serde(default)]
+    pub i_lim: f32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -327,6 +335,9 @@ fn contribs(e: &Elem, x: &[f64], nn: usize) -> Vec<(usize, f64)> {
         Kind::Pmsm(m) => (0..3).map(|k| (m.nodes[k], m.iabc[k])).collect(),
         Kind::Im(m) => (0..3).map(|k| (m.nodes[k], m.iabc[k])).collect(),
         Kind::Dcm(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
+        Kind::Batt(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
+        Kind::Tec(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
+        Kind::Pv(c) => vec![(c.p, -c.i), (c.n, c.i)],
         Kind::Ammeter(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
         Kind::Voltmeter(_) | Kind::Zprobe { .. } | Kind::LossSum { .. } => vec![],
     }
@@ -359,6 +370,8 @@ fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64) -> Vec<(usize, C
         Kind::Vcvs { p, n, .. } => vec![(*p, xs[br]), (*n, -xs[br])],
         Kind::Xfmr { p1, n1, p2, n2, ratio } => vec![(*p1, xs[br]), (*n1, -xs[br]), (*p2, -xs[br] * *ratio), (*n2, xs[br] * *ratio)],
         Kind::Dcm(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
+        Kind::Batt(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
+        Kind::Tec(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
         Kind::Ammeter(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
         Kind::I(s) => {
             let i = Complex64::from_polar(s.ac_mag, s.ac_phase.to_radians());
@@ -847,9 +860,10 @@ fn machine_geo(project: &Project, rt: &Runtime, c: &crate::model::Component, e: 
                 g.ctrl = "FOC".into();
                 g.i_max = f.i_max;
                 g.vdc = f.vdc_nom;
-                let vmax = f.k_u * f.vdc_nom / 3f64.sqrt();
+                // field weakening holds the steady-state voltage at (1 − headroom) of the limit: its envelope is the drive's
+                let vmax = f.k_u * f.vdc_nom * f.v_lim * if f.fw { 1.0 - super::control::FW_HEADROOM } else { 1.0 };
                 g.limit = pmsm_limit(&g, f.i_max, vmax);
-                g.limit_label = format!("torque limit: |i| ≤ {} A, |v| ≤ {} V", fmt_num(f.i_max), fmt_num((vmax * 10.0).round() / 10.0));
+                g.limit_label = format!("torque limit: |i| ≤ {} A, |v| ≤ {} V{}", fmt_num(f.i_max), fmt_num((vmax * 10.0).round() / 10.0), if f.fw { " (field weakening)" } else { "" });
             }
             CtrlKind::Vhz(f) => {
                 g.ctrl = "V/Hz".into();
@@ -967,6 +981,10 @@ fn motor_state(circ: &Circuit, mr: &MotorRec) -> MState {
             s.duty[j] = fin(circ.legs.get(*l).map(|l| l.duty).unwrap_or(0.0));
         }
         s.vdc = fin(vol_of(circ, k.dc.0) - vol_of(circ, k.dc.1));
+        let lim = k.kind.limits();
+        s.m_idx = fin(lim.m_idx);
+        s.v_ratio = fin(lim.v_ratio);
+        s.i_lim = if lim.i_lim { 1.0 } else { 0.0 };
         match &k.kind {
             CtrlKind::Foc(f) => {
                 s.idq_ref = f.idq_ref.map(fin);

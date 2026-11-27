@@ -238,6 +238,12 @@ pub enum Kind {
     Zprobe { p: Node, n: Node },
     /// sum of the losses of power devices (indices of the elements)
     LossSum { idx: Vec<usize> },
+    /// battery equivalent circuit (Thevenin branch)
+    Batt(super::cells::Batt),
+    /// thermoelectric module (Thevenin branch with the Seebeck EMF)
+    Tec(super::cells::Tec),
+    /// photovoltaic cell / module (single-diode model, Newton-linearized Norton equivalent)
+    Pv(super::cells::Pv),
 }
 
 /// Mutable thermal node of a component, if it has one.
@@ -248,6 +254,8 @@ pub fn heat_mut(kind: &mut Kind) -> Option<&mut Heat> {
         Kind::Pmsm(m) => m.heat.as_mut(),
         Kind::Im(m) => m.heat.as_mut(),
         Kind::Dcm(m) => m.heat.as_mut(),
+        Kind::Batt(b) => b.heat.as_mut(),
+        Kind::Pv(c) => c.heat.as_mut(),
         _ => None,
     }
 }
@@ -302,7 +310,39 @@ pub fn set_heat_temp(kind: &mut Kind, t: f64) {
                 m.ra = m.ra0 * h.factor();
             }
         }
+        Kind::Batt(b) => {
+            if let Some(h) = &mut b.heat {
+                h.set_temp(t);
+                b.r0 = b.r0_ref * h.factor();
+            }
+        }
+        Kind::Pv(c) => {
+            if let Some(h) = &mut c.heat {
+                h.set_temp(t);
+            }
+        }
         _ => {}
+    }
+}
+
+/// Heat [J] a thermoelectric module released into its hot (`hot` = true) or absorbed from its cold side
+/// since the last call (Peltier and Joule heat; negative: heat taken from the node).
+pub fn take_heat_side(kind: &mut Kind, hot: bool) -> f64 {
+    match kind {
+        Kind::Tec(m) if hot => std::mem::take(&mut m.e_h),
+        Kind::Tec(m) => -std::mem::take(&mut m.e_c),
+        _ => 0.0,
+    }
+}
+
+/// Imposes the temperature [K] of one side of a thermoelectric module (from the thermal network).
+pub fn set_side_temp(kind: &mut Kind, hot: bool, t: f64) {
+    if let Kind::Tec(m) = kind {
+        if hot {
+            m.t_h = t;
+        } else {
+            m.t_c = t;
+        }
     }
 }
 
@@ -314,6 +354,8 @@ pub fn heat_of(kind: &Kind) -> Option<&Heat> {
         Kind::Pmsm(m) => m.heat.as_ref(),
         Kind::Im(m) => m.heat.as_ref(),
         Kind::Dcm(m) => m.heat.as_ref(),
+        Kind::Batt(b) => b.heat.as_ref(),
+        Kind::Pv(c) => c.heat.as_ref(),
         _ => None,
     }
 }
@@ -338,7 +380,7 @@ impl Elem {
     fn n_branch(&self) -> usize {
         match &self.kind {
             Kind::Ind(l) => l.nw,
-            Kind::V(_) | Kind::Vcvs { .. } | Kind::Cccs { .. } | Kind::Xfmr { .. } | Kind::AvgLeg { .. } | Kind::Dcm(_) | Kind::Ammeter(_) => 1,
+            Kind::V(_) | Kind::Vcvs { .. } | Kind::Cccs { .. } | Kind::Xfmr { .. } | Kind::AvgLeg { .. } | Kind::Dcm(_) | Kind::Ammeter(_) | Kind::Batt(_) | Kind::Tec(_) => 1,
             Kind::Ccvs { .. } => 2,
             _ => 0,
         }
@@ -506,6 +548,10 @@ pub struct Circuit {
     lu_tol: f64,
     /// end of the step being taken (sources with edges hold their end value over the whole step when switching instants are not located)
     t_step_end: f64,
+    /// the restart of the next step is due only to a new controller output of an averaged leg (not counted as a switching event)
+    quiet_restart: bool,
+    /// the max-hold channels are reset by the result recorder at its output instants ([`Circuit::reset_holds`])
+    hold_by_reader: bool,
 }
 
 /// State saved at the start of a step so that a rejected step can be repeated.
@@ -555,7 +601,7 @@ impl Circuit {
             nb += e.n_branch();
         }
         let n_unk = n_nodes.saturating_sub(1) + nb;
-        let nonlinear = elems.iter().any(|e| matches!(e.kind, Kind::Diode { .. }));
+        let nonlinear = elems.iter().any(|e| matches!(e.kind, Kind::Diode { .. } | Kind::Pv(_)));
         // heated components start at the ambient temperature plus their initial rise
         let t_amb = opts.t_amb;
         for e in elems.iter_mut() {
@@ -588,6 +634,20 @@ impl Circuit {
                     if let Some(h) = &mut m.heat {
                         h.init(t_amb);
                         m.ra = m.ra0 * h.factor();
+                    }
+                }
+                Kind::Batt(b) => {
+                    if let Some(h) = &mut b.heat {
+                        h.init(t_amb);
+                        b.r0 = b.r0_ref * h.factor();
+                    }
+                }
+                Kind::Tec(m) => {
+                    if !m.ext_h {
+                        m.t_h = t_amb + 273.15;
+                    }
+                    if !m.ext_c {
+                        m.t_c = t_amb + 273.15;
                     }
                 }
                 _ => {}
@@ -651,6 +711,8 @@ impl Circuit {
             be_retry: false,
             lu_tol: 1e-18,
             t_step_end: 0.0,
+            quiet_restart: false,
+            hold_by_reader: false,
         };
         // channel labels from a dummy emission
         let mut labels = vec![];
@@ -662,11 +724,52 @@ impl Circuit {
         }
         for k in &c.ctrls {
             let names: &[(&str, &str)] = match &k.kind {
-                CtrlKind::Foc(_) => &[("speed reference", "rad/s"), ("torque reference", "N·m"), ("id reference", "A"), ("iq reference", "A"), ("id", "A"), ("iq", "A"), ("vd command", "V"), ("vq command", "V")],
-                CtrlKind::Vhz(_) => &[("stator frequency", "Hz"), ("voltage amplitude", "V")],
-                CtrlKind::Dc(_) => &[("speed reference", "rad/s"), ("current reference", "A"), ("voltage command", "V")],
-                CtrlKind::Afe(_) => &[("DC voltage reference", "V"), ("id reference", "A"), ("iq reference", "A"), ("id", "A"), ("iq", "A"), ("vd command", "V"), ("vq command", "V"), ("grid voltage d", "V"), ("grid frequency (PLL)", "Hz"), ("active power", "W"), ("reactive power", "var")],
-                CtrlKind::Dab(_) => &[("voltage reference", "V"), ("output voltage", "V"), ("primary link voltage", "V"), ("output current command", "A"), ("phase shift", "deg")],
+                // limitation channels are appended at the end so that the indices of the older channels stay
+                CtrlKind::Foc(_) => &[
+                    ("speed reference", "rad/s"),
+                    ("torque reference", "N·m"),
+                    ("id reference", "A"),
+                    ("iq reference", "A"),
+                    ("id", "A"),
+                    ("iq", "A"),
+                    ("vd command", "V"),
+                    ("vq command", "V"),
+                    ("modulation index", "-"),
+                    ("voltage demand / limit", "-"),
+                    ("current limited", "-"),
+                    ("realizable torque", "N·m"),
+                    ("id field weakening", "A"),
+                    ("voltage limited", "-"),
+                ],
+                CtrlKind::Vhz(_) => &[("stator frequency", "Hz"), ("voltage amplitude", "V"), ("modulation index", "-"), ("voltage demand / limit", "-"), ("voltage limited", "-")],
+                CtrlKind::Dc(_) => &[("speed reference", "rad/s"), ("current reference", "A"), ("voltage command", "V"), ("modulation index", "-"), ("voltage demand / limit", "-"), ("current limited", "-"), ("voltage limited", "-")],
+                CtrlKind::Afe(_) => &[
+                    ("DC voltage reference", "V"),
+                    ("id reference", "A"),
+                    ("iq reference", "A"),
+                    ("id", "A"),
+                    ("iq", "A"),
+                    ("vd command", "V"),
+                    ("vq command", "V"),
+                    ("grid voltage d", "V"),
+                    ("grid frequency (PLL)", "Hz"),
+                    ("active power", "W"),
+                    ("reactive power", "var"),
+                    ("modulation index", "-"),
+                    ("voltage demand / limit", "-"),
+                    ("current limited", "-"),
+                    ("voltage limited", "-"),
+                ],
+                CtrlKind::Dab(_) => &[
+                    ("voltage reference", "V"),
+                    ("output voltage", "V"),
+                    ("primary link voltage", "V"),
+                    ("output current command", "A"),
+                    ("phase shift", "deg"),
+                    ("phase shift demand / limit", "-"),
+                    ("current limited", "-"),
+                    ("phase shift limited", "-"),
+                ],
             };
             for (n, u) in names {
                 labels.push((k.comp.clone(), n.to_string(), u.to_string()));
@@ -774,6 +877,14 @@ impl Circuit {
                         let vcrit = *nvt * (*nvt / (std::f64::consts::SQRT_2 * *is)).ln();
                         *vd = pnjlim(vnew, *vd, *nvt, vcrit);
                         *id = *is * ((*vd / *nvt).min(80.0).exp() - 1.0);
+                    }
+                    if let Kind::Pv(c) = &mut e.kind {
+                        c.refresh(t);
+                        let v = Self::volt(&xk, c.p) - Self::volt(&xk, c.n);
+                        let (i, g) = c.current(v, c.i_op);
+                        c.v0 = v;
+                        c.i_op = i;
+                        c.g_op = g;
                     }
                 }
             }
@@ -1038,6 +1149,7 @@ impl Circuit {
         let gates = &self.gates;
         let legs = &self.legs;
         let mut jump = false;
+        let mut held = false;
         for e in self.elems.iter_mut() {
             match &mut e.kind {
                 Kind::Sw(s) => {
@@ -1045,7 +1157,17 @@ impl Circuit {
                         s.gate_on = gates[k];
                     }
                 }
-                Kind::AvgLeg { leg, duty, .. } => *duty = legs[*leg].duty,
+                Kind::AvgLeg { leg, duty, .. } => {
+                    // a controller output is held over its sampling period (zero-order hold): its change is a jump of
+                    // the leg voltage, so the step restarts with the derivatives of the new voltage (otherwise the
+                    // trapezoidal stage integrates it as a ramp from the old value and the plant receives a volt-second
+                    // error of ½·γ·h·Δv per sample)
+                    let l = &legs[*leg];
+                    if l.duty_fn.is_none() && l.mirror.is_none() && (l.duty - *duty).abs() > 1e-12 {
+                        held = true;
+                    }
+                    *duty = l.duty;
+                }
                 Kind::V(s) | Kind::I(s) => {
                     if s.wave.has_edges() {
                         let tv = if locate { t0 + 1e-6 * h } else { t1 };
@@ -1065,6 +1187,9 @@ impl Circuit {
         }
         if changed || jump {
             self.restart = true;
+        } else if held && !self.restart {
+            self.restart = true;
+            self.quiet_restart = true;
         }
     }
 
@@ -1368,8 +1493,10 @@ impl Circuit {
         }
         let t1 = if h == rem { t_end } else { t0 + h };
         self.t_step_end = t1;
+        self.quiet_restart = false;
         self.pre_step(t0, h);
         let restart_step = self.restart;
+        let quiet = std::mem::take(&mut self.quiet_restart);
         self.restart = false;
         let be_step = std::mem::take(&mut self.be_retry);
         if restart_step {
@@ -1454,7 +1581,7 @@ impl Circuit {
                 return Ok(Out::Retry(self.h_try));
             }
         }
-        if restart_step {
+        if restart_step && !quiet {
             self.stats.events += 1;
         }
         if !flips.is_empty() {
@@ -1563,8 +1690,10 @@ impl Circuit {
                         e_ev += en;
                     }
                     let p_new = (v * i_tr).max(0.0) + (-v * i_d).max(0.0);
-                    // conduction loss integrated with the trapezoidal rule (the value at the start of the stage is p_cond)
-                    s.e_cond += 0.5 * (s.p_cond + p_new) * h;
+                    // conduction loss integrated with the trapezoidal rule (the value at the start of the stage is p_cond);
+                    // the same energy is handed to a thermal network wired to the heat port
+                    let e_c = 0.5 * (s.p_cond + p_new) * h;
+                    s.e_cond += e_c;
                     s.p_cond = p_new;
                     s.v_ds_prev = v;
                     s.i_tr_prev = i_tr;
@@ -1579,7 +1708,7 @@ impl Circuit {
                     let p_loss = s.p_cond + e_ev / h;
                     if s.ext_case {
                         // case on a thermal network: junction = case + Foster junction → case stages
-                        s.e_step += p_loss * h;
+                        s.e_step += e_c + e_ev;
                         let rs = [th.r_jc * th.frac1, th.r_jc * (1.0 - th.frac1)];
                         let taus = [th.tau1.max(1e-9), th.tau2.max(1e-9)];
                         let mut sum = 0.0;
@@ -1632,6 +1761,21 @@ impl Circuit {
                         m.ra = m.ra0 * hh.step(m.p_cu, h, t_amb);
                     }
                 }
+                Kind::Batt(b) => {
+                    let v = Self::volt(&x, b.p) - Self::volt(&x, b.n);
+                    let q = b.commit(h, x[nn - 1 + br], v);
+                    if let Some(hh) = &mut b.heat {
+                        b.r0 = b.r0_ref * hh.step(q / h.max(1e-300), h, t_amb);
+                    }
+                }
+                Kind::Tec(m) => {
+                    let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                    m.commit(h, x[nn - 1 + br], v);
+                }
+                Kind::Pv(c) => {
+                    let v = Self::volt(&x, c.p) - Self::volt(&x, c.n);
+                    c.commit(h, v, t_amb);
+                }
                 Kind::Voltmeter(m) => {
                     let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
                     // trapezoidal accumulation (m.val: value at the start of the stage)
@@ -1677,16 +1821,60 @@ impl Circuit {
             }
             emit(e, &self.x, self.n_nodes, t, &mut |_, _, v| o.push(v));
         }
-        for c in &self.ctrls {
+        for c in self.ctrls.iter_mut() {
+            let l = *c.kind.limits();
             match &c.kind {
-                CtrlKind::Foc(f) => o.extend([f.w_ref, f.t_ref, f.idq_ref[0], f.idq_ref[1], f.idq[0], f.idq[1], f.vdq[0], f.vdq[1]]),
-                CtrlKind::Vhz(f) => o.extend([f.f, f.vpk]),
-                CtrlKind::Dc(f) => o.extend([f.w_ref, f.i_ref, f.u]),
-                CtrlKind::Afe(f) => o.extend([f.vdc_r, f.idq_ref[0], f.idq_ref[1], f.idq[0], f.idq[1], f.vdq[0], f.vdq[1], f.edq[0], f.f_pll, f.p, f.q]),
-                CtrlKind::Dab(f) => o.extend([f.v_r, f.v2, f.v1, f.i_cmd, f.d * 180.0]),
+                CtrlKind::Foc(f) => o.extend([f.w_ref, f.t_ref, f.idq_ref[0], f.idq_ref[1], f.idq[0], f.idq[1], f.vdq[0], f.vdq[1], l.m_idx, l.hold_v, l.hold_i, f.t_real, f.id_fw, l.hold_vf]),
+                CtrlKind::Vhz(f) => o.extend([f.f, f.vpk, l.m_idx, l.hold_v, l.hold_vf]),
+                CtrlKind::Dc(f) => o.extend([f.w_ref, f.i_ref, f.u, l.m_idx, l.hold_v, l.hold_i, l.hold_vf]),
+                CtrlKind::Afe(f) => o.extend([f.vdc_r, f.idq_ref[0], f.idq_ref[1], f.idq[0], f.idq[1], f.vdq[0], f.vdq[1], f.edq[0], f.f_pll, f.p, f.q, l.m_idx, l.hold_v, l.hold_i, l.hold_vf]),
+                CtrlKind::Dab(f) => o.extend([f.v_r, f.v2, f.v1, f.i_cmd, f.d * 180.0, l.hold_v, l.hold_i, l.hold_vf]),
+            }
+            // max-hold channels: a new interval starts at every refresh, unless the result recorder resets them
+            // itself at its output instants (see `reset_holds`)
+            if !self.hold_by_reader {
+                c.kind.limits_mut().reset_hold();
             }
         }
         self.out = o;
+    }
+
+    /// Starts a new interval of the max-hold channels of the controllers ('voltage limited', 'current limited').
+    /// Called by a result recorder right after it has read [`Circuit::out`] at an output instant: from then on the
+    /// max-hold covers the whole output interval instead of one call of [`Circuit::advance`].
+    pub fn reset_holds(&mut self) {
+        self.hold_by_reader = true;
+        for c in self.ctrls.iter_mut() {
+            c.kind.limits_mut().reset_hold();
+        }
+    }
+
+    /// Run-log notes on drives that were limited for a noticeable share of the run (more than 1 % of the time):
+    /// the share limited by the voltage and by the current, and the largest unlimited voltage per limit.
+    pub fn limit_notes(&self) -> Vec<String> {
+        let mut v = vec![];
+        for c in &self.ctrls {
+            let l = c.kind.limits();
+            if l.t_run <= 0.0 {
+                continue;
+            }
+            let (sv, si) = (l.t_v / l.t_run, l.t_i / l.t_run);
+            if sv <= 0.01 && si <= 0.01 {
+                continue;
+            }
+            let what = match c.kind {
+                CtrlKind::Dab(_) => "phase-shift limited",
+                _ => "voltage limited",
+            };
+            v.push(format!(
+                "{}: {what} for {:.1} % of the run (largest demand {:.2} × the limit), current limited for {:.1} %; see the channels 'voltage limited', 'voltage demand / limit' and 'current limited'",
+                c.comp,
+                100.0 * sv,
+                l.peak_v,
+                100.0 * si
+            ));
+        }
+        v
     }
 
     /// Advances by exactly `dt`: fixed sub-steps of the automatic / configured step, or adaptive steps, that
@@ -1761,6 +1949,14 @@ impl Circuit {
         self.prev_valid = false;
         self.h_try = 0.0;
         self.collect();
+        if !self.opts.dc_init {
+            // node voltages of the initial state (sources at t = 0, dynamic states held), so that the controllers sample
+            // the real DC link and grid voltages at t = 0, before the first step is solved (otherwise they see 0 V and fall
+            // back to a nominal value); the outputs at t = 0 stay those of the initial state collected above
+            if self.refresh_derivs(0.0, 1e-6).is_err() {
+                self.x.iter_mut().for_each(|v| *v = 0.0);
+            }
+        }
         Ok(())
     }
 
@@ -1825,6 +2021,19 @@ impl Circuit {
                     m.i = x[nn - 1 + br];
                     m.v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
                     m.te = m.k * m.i;
+                }
+                Kind::Batt(b) => {
+                    b.i = -x[nn - 1 + br];
+                    b.v = Self::volt(&x, b.p) - Self::volt(&x, b.n);
+                    // the polarization of a steady current
+                    let i = b.i;
+                    for k in b.rc.iter_mut() {
+                        k.v = k.r * i;
+                    }
+                }
+                Kind::Tec(m) => {
+                    m.i = x[nn - 1 + br];
+                    m.v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
                 }
                 Kind::Voltmeter(m) => m.val = Self::volt(&x, m.p) - Self::volt(&x, m.n),
                 Kind::Ammeter(m) => {
@@ -1981,7 +2190,32 @@ impl Circuit {
                     add(rw(m.n), Some(b), cm(-1.0, 0.0), &mut a);
                     add(Some(b), rw(m.p), cm(1.0, 0.0), &mut a);
                     add(Some(b), rw(m.n), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), Some(b), cm(-m.ra.max(R_MIN), -w * m.la), &mut a);
+                    let mut z = cm(m.ra.max(R_MIN), w * m.la);
+                    // moving coil: motional impedance Bl²/(R_ms + jωM_ms + K_ms/(jω)) of the built-in mechanics
+                    if m.linear && w > 0.0 {
+                        z += cm(m.k * m.k, 0.0) / cm(m.mech.b, w * m.mech.j - m.mech.k_s / w);
+                    }
+                    add(Some(b), Some(b), -z, &mut a);
+                }
+                Kind::Batt(bt) => {
+                    // small-signal impedance R0 + Σ R_k/(1 + jωR_kC_k), sources off
+                    let mut z = cm(bt.r0.max(R_MIN), 0.0);
+                    for k in &bt.rc {
+                        z += cm(k.r, 0.0) / cm(1.0, w * k.r * k.c);
+                    }
+                    add(rw(bt.p), Some(b), cm(1.0, 0.0), &mut a);
+                    add(rw(bt.n), Some(b), cm(-1.0, 0.0), &mut a);
+                    add(Some(b), rw(bt.p), cm(1.0, 0.0), &mut a);
+                    add(Some(b), rw(bt.n), cm(-1.0, 0.0), &mut a);
+                    add(Some(b), Some(b), -z, &mut a);
+                }
+                Kind::Pv(c) => admit(c.p, c.n, cm((-c.g_op).max(0.0), 0.0), &mut a, &mut add),
+                Kind::Tec(m) => {
+                    add(rw(m.p), Some(b), cm(1.0, 0.0), &mut a);
+                    add(rw(m.n), Some(b), cm(-1.0, 0.0), &mut a);
+                    add(Some(b), rw(m.p), cm(1.0, 0.0), &mut a);
+                    add(Some(b), rw(m.n), cm(-1.0, 0.0), &mut a);
+                    add(Some(b), Some(b), cm(-m.r.max(R_MIN), 0.0), &mut a);
                 }
                 Kind::Ammeter(m) => {
                     add(rw(m.p), Some(b), cm(1.0, 0.0), &mut a);
@@ -2041,6 +2275,14 @@ impl Circuit {
             Kind::Ammeter(_) => out("current", "A", xs[br]),
             Kind::Sw(s) => out("voltage Vds", "V", v(s.d) - v(s.s)),
             Kind::Dcm(m) => {
+                out("current", "A", xs[br]);
+                out("voltage", "V", v(m.p) - v(m.n));
+            }
+            Kind::Batt(b) => {
+                out("current", "A", -xs[br]);
+                out("voltage", "V", v(b.p) - v(b.n));
+            }
+            Kind::Tec(m) => {
                 out("current", "A", xs[br]);
                 out("voltage", "V", v(m.p) - v(m.n));
             }
@@ -2237,6 +2479,34 @@ fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
             st.m(Some(b), rw(m.p), 1.0);
             st.m(Some(b), rw(m.n), -1.0);
         }
+        Kind::Batt(bt) => {
+            let (r, emf) = bt.thevenin(match mode {
+                Mode::Dc => None,
+                Mode::Tran { h, .. } => Some(h),
+            });
+            st.m(rw(bt.p), Some(b), 1.0);
+            st.m(rw(bt.n), Some(b), -1.0);
+            st.m(Some(b), rw(bt.p), 1.0);
+            st.m(Some(b), rw(bt.n), -1.0);
+            st.m(Some(b), Some(b), -r.max(R_MIN));
+            st.rhs(b, emf);
+        }
+        Kind::Tec(m) => {
+            st.m(rw(m.p), Some(b), 1.0);
+            st.m(rw(m.n), Some(b), -1.0);
+            st.m(Some(b), rw(m.p), 1.0);
+            st.m(Some(b), rw(m.n), -1.0);
+            st.m(Some(b), Some(b), -m.r.max(R_MIN));
+            st.rhs(b, m.emf());
+        }
+        Kind::Pv(c) => {
+            // I(V) ≈ i_op + g_op·(V − v0) delivered into p (g_op = dI/dV < 0)
+            let g = (-c.g_op).max(GMIN);
+            let ieq = c.i_op - c.g_op * c.v0;
+            st.cond(c.p, c.n, g);
+            st.inj(c.p, ieq);
+            st.inj(c.n, -ieq);
+        }
         Kind::Pmsm(m) => {
             if let Mode::Tran { .. } = mode {
                 stamp_norton(st, m.nodes, m.y, m.ieq);
@@ -2280,6 +2550,10 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
                 f("resistance", "Ω", *r);
                 f("temperature", "°C", h.t);
                 f("heat energy", "J", h.e);
+                if let Some(hy) = &h.hyst {
+                    f("contacts closed", "-", if hy.closed { 1.0 } else { 0.0 });
+                    f("switching operations", "-", hy.ops as f64);
+                }
             }
         }
         Kind::C { a, b, c, i, .. } => {
@@ -2399,6 +2673,65 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             if let Some(h) = &m.heat {
                 f("winding temperature", "°C", h.t);
                 f("winding resistance", "Ω", m.rs);
+            }
+        }
+        Kind::Batt(b) => {
+            f("terminal voltage", "V", b.v);
+            f("current (discharge +)", "A", b.i);
+            f("power (discharge +)", "W", b.v * b.i);
+            f("state of charge", "%", 100.0 * b.soc);
+            f("open-circuit voltage", "V", b.ocv_pack());
+            for (k, rc) in b.rc.iter().enumerate() {
+                f(if k == 0 { "RC 1 voltage" } else { "RC 2 voltage" }, "V", rc.v);
+            }
+            f("heat generation", "W", b.p_heat);
+            f("heat energy", "J", b.e_heat);
+            f("charge delivered", "A·h", b.ah / 3600.0);
+            f("energy delivered", "W·h", b.e_out / 3600.0);
+            if let Some(h) = &b.heat {
+                f("temperature", "°C", h.t);
+                f("series resistance R0", "Ω", b.r0);
+            }
+        }
+        Kind::Pv(c) => {
+            f("voltage", "V", c.v);
+            f("current", "A", c.i);
+            f("power", "W", c.v * c.i);
+            f("irradiance", "W/m²", c.g);
+            f("energy", "W·h", c.e / 3600.0);
+            f("cell temperature", "°C", c.temp());
+        }
+        Kind::Tec(m) => {
+            f("voltage", "V", m.v);
+            f("current", "A", m.i);
+            f("electrical power", "W", m.v * m.i);
+            f("cooling power Q_c", "W", m.q_c);
+            f("heat rejected Q_h", "W", m.q_h);
+            let pe = m.v * m.i;
+            f("COP", "-", if pe > 1e-12 { m.q_c / pe } else { 0.0 });
+            f("generated power", "W", (-pe).max(0.0));
+            f("generator efficiency", "-", if pe < -1e-12 && m.q_h < 0.0 { pe / m.q_h } else { 0.0 });
+            f("hot side temperature", "K", m.t_h);
+            f("cold side temperature", "K", m.t_c);
+            f("temperature difference", "K", m.t_h - m.t_c);
+            f("Seebeck voltage", "V", m.emf());
+            f("electrical energy", "J", m.e_el);
+        }
+        Kind::Dcm(m) if m.linear => {
+            f("velocity", "m/s", m.mech.omega);
+            f("displacement", "m", m.mech.theta);
+            f("volume velocity", "m³/s", m.sd * m.mech.omega);
+            f("force", "N", m.te);
+            f("Bl", "T·m", m.k);
+            f("current", "A", m.i);
+            f("voltage", "V", m.v);
+            f("back EMF", "V", m.k * m.mech.omega);
+            f("electrical power", "W", m.p_el);
+            f("mechanical power", "W", m.te * m.mech.omega);
+            f("copper loss", "W", m.p_cu);
+            if let Some(h) = &m.heat {
+                f("coil temperature", "°C", h.t);
+                f("coil resistance", "Ω", m.ra);
             }
         }
         Kind::Dcm(m) => {

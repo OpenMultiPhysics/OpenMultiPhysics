@@ -8,6 +8,7 @@
 //! checks, result channels and the electro-mechanical co-simulation with Chrono shafts.
 
 pub mod calc;
+pub mod cells;
 pub mod control;
 pub mod defs;
 pub mod devices;

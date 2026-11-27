@@ -94,13 +94,16 @@ impl Lu {
         Self::factor_tol(m, 1e-18)
     }
 
-    /// LU factorization with partial pivoting; `tol`: relative size of the smallest accepted pivot.
+    /// LU factorization with partial pivoting; `tol`: size of the smallest accepted pivot relative to the largest
+    /// entry of its column in the original matrix.
     pub fn factor_tol(m: &Mat, tol: f64) -> Option<Lu> {
         let n = m.n;
         let mut lu = m.a.clone();
         let mut piv: Vec<usize> = (0..n).collect();
-        // scale for the singularity test
-        let scale = lu.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-300);
+        // scales for the singularity test, one per column: a pivot is compared with the size of its own unknown's
+        // coefficients, not with the largest entry of the whole matrix (unknowns of very different magnitude, e.g. a
+        // thermal mass of 1e9 J/K next to a node without heat capacity, are not a singular system)
+        let scale: Vec<f64> = (0..n).map(|j| (0..n).fold(0.0f64, |a, i| a.max(lu[i * n + j].abs()))).collect();
         for k in 0..n {
             let mut p = k;
             let mut best = lu[k * n + k].abs();
@@ -111,7 +114,7 @@ impl Lu {
                     p = i;
                 }
             }
-            if best <= tol * scale {
+            if best <= tol * scale[k] {
                 return None;
             }
             if p != k {
@@ -205,4 +208,41 @@ pub fn solve_complex(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Opti
         x[i] = s / a[i * n + i];
     }
     Some(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unknowns of very different magnitude are not a singular system: the pivot test is relative to the
+    /// column of the unknown (a thermal mass of 1e9 J/K next to a node with the minimum capacity 1e-9 J/K
+    /// used to be rejected, the ratio being exactly the tolerance 1e-18).
+    #[test]
+    fn badly_scaled_regular_matrix_is_not_singular() {
+        let mut m = Mat::zeros(3);
+        m.set(0, 0, 1e9);
+        m.set(1, 1, 1e-9);
+        m.set(2, 2, 1.0);
+        m.set(0, 2, 2.0);
+        let lu = Lu::factor(&m).expect("regular matrix");
+        let x = lu.solve(&[1e9 + 6.0, 5e-9, 3.0]);
+        for (a, b) in x.iter().zip([1.0, 5.0, 3.0]) {
+            assert!((a - b).abs() < 1e-12 * b, "{a} vs {b}");
+        }
+    }
+
+    /// A column of zeros (an unknown without any equation) and a dependent row are still detected.
+    #[test]
+    fn singular_matrices_are_rejected() {
+        let mut m = Mat::zeros(2);
+        m.set(0, 0, 1.0);
+        m.set(1, 0, 3.0);
+        assert!(Lu::factor(&m).is_none(), "zero column");
+        let mut m = Mat::zeros(2);
+        m.set(0, 0, 1.0);
+        m.set(0, 1, 2.0);
+        m.set(1, 0, 2.0);
+        m.set(1, 1, 4.0);
+        assert!(Lu::factor(&m).is_none(), "dependent rows");
+    }
 }

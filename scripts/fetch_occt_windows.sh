@@ -55,6 +55,16 @@ for f in \
   "$P3"/freeimage-*/bin/FreeImage.dll "$P3"/ffmpeg-*/bin/*.dll "$P3"/openvr-*/bin/win64/openvr_api.dll; do
   [ -f "$f" ] && cp "$f" "$RT/" || echo "warning: missing third-party DLL $f" >&2
 done
+# license files of OCCT and of the third-party libraries copied above (scripts/collect_licenses.py)
+LIC="$DEST/licenses"
+rm -rf "$LIC"; mkdir -p "$LIC"
+cp "$OCCT_ROOT"/LICENSE_LGPL_21.txt "$OCCT_ROOT"/OCCT_LGPL_EXCEPTION.txt "$LIC/"
+for d in "$P3"/tbb-* "$P3"/jemalloc-vc14-64 "$P3"/freetype-* "$P3"/freeimage-* "$P3"/ffmpeg-* "$P3"/openvr-*; do
+  [ -d "$d" ] || continue
+  for f in "$d"/LICENSE* "$d"/license* "$d"/COPYING* "$d"/share/*/copyright; do
+    [ -f "$f" ] && cp "$f" "$LIC/$(basename "$d")-$(basename "$f")"
+  done
+done
 rm -rf "$TMP"
 
 CMAKE_DIR="$OCCT_ROOT/cmake"

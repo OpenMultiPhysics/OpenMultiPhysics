@@ -11,10 +11,16 @@
 #       cantera/                Cantera and its dependencies (fmt, yaml-cpp, SUNDIALS, HDF5, BLAS / LAPACK)
 #       mkl/                    Intel oneMKL (Linux / Windows) with its Intel runtime libraries
 #       occt/                   OpenCASCADE (CAD import) and its third-party libraries
-#       runtime/                C++ / OpenMP runtimes and everything else
-#     data/                   Chrono data needed at run time (vehicle/, colormaps/, fonts/), cantera/ (mechanisms),
+#       runtime/                C++ / OpenMP runtimes (Linux: also the OpenCL ICD loader) and everything else
+#       fluidx3d/               the FluidX3D helper executables omp-fluidx3d-{2d,2d-thermal,3d,3d-thermal} (CFD,
+#                               omp/cfd/PROTOCOL.md; scripts/build_fluidx3d.sh); no libraries
+#     data/                   Chrono data needed at run time (vehicle/, colormaps/), cantera/ (mechanisms),
 #                             icon.png
-#     models/, README.md, README-*.md, LICENSE-chrono, RUN.txt
+#     models/, README.md, README-*.md, RUN.txt
+#     LICENSE (OpenMultiPhysics, MIT), THIRD_PARTY_NOTICES.md, LICENSE-chrono, LICENSE-fluidx3d.md
+#     licenses/               license texts of every bundled component, library and Rust crate, INVENTORY.txt
+#                             (scripts/collect_licenses.py; needs python and cargo)
+#     source/fluidx3d/        OpenMultiPhysics' alterations of FluidX3D (the license requires them with the binaries)
 #
 # and archives it (zip on Windows, tar.gz elsewhere) into dist/.
 #
@@ -28,6 +34,9 @@
 #            on PATH, which is also where the dependencies of those DLLs are searched. The executables use the static
 #            C runtime (.cargo/config.toml), so the package root holds no DLL at all (the MSVC runtime DLLs the bridge
 #            libraries need are in lib/runtime). The folder list is the same in omp/build.rs and omp/src/platform.rs.
+#   FluidX3D helpers (lib/fluidx3d): Linux RUNPATH $ORIGIN/../<each folder>, macOS @executable_path/../<each folder>,
+#            Windows static C runtime and only system DLLs, OpenCL.dll (installed with the GPU / OpenCL driver)
+#            delay-loaded. OpenCL drivers / ICDs are never bundled.
 #
 # Run after `scripts/fetch_chrono.sh` (or build_chrono.sh) and `cargo build --release -p omp --bins` (same environment
 # variables as the build, because the build output of the right omp build is looked up with scripts/bridge_dir.sh).
@@ -40,6 +49,11 @@
 #                        which are bundled from there (Linux: ldd, macOS: otool, Windows: dumpbin).
 #   OMP_REQUIRE_CANTERA  1 (release builds): the package must contain a working Cantera; without it (stub bridge library,
 #                        missing dependency, `omp-cli info --require-cantera` failing) the script stops with an error
+#   OMP_FLUIDX3D_BIN     directory of the FluidX3D helpers (default build/fluidx3d/bin, scripts/build_fluidx3d.sh)
+#   OMP_REQUIRE_FLUIDX3D 1 (release builds): the package must contain the FluidX3D helpers; without it a missing
+#                        helper only gives a warning (the package then has no CFD)
+#   OMP_REQUIRE_LICENSES 1 (release builds): every bundled library must come with a license text; without it a missing
+#                        text only gives a warning. GPL libraries are always an error.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -49,6 +63,9 @@ CHRONO="${OMP_CHRONO_DIR:-$ROOT/build/chrono}"
 CT_DIR="${OMP_CANTERA_DIR:-$ROOT/build/cantera}"
 REQUIRE_CT=0
 case "${OMP_REQUIRE_CANTERA:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_CT=1 ;; esac
+FX_BIN="${OMP_FLUIDX3D_BIN:-$ROOT/build/fluidx3d/bin}"
+REQUIRE_FX=0
+case "${OMP_REQUIRE_FLUIDX3D:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_FX=1 ;; esac
 
 case "$(uname -s)" in
   Linux*)  OS=linux;   EXE="";     LIBEXT=so ;;
@@ -68,6 +85,9 @@ rm -rf "$PKG"
 mkdir -p "$PKG" "$LIBDIR" "$ROOT/dist"
 
 die() { echo "error: $*" >&2; exit 1; }
+# where every copied library came from ("<copy><TAB><source>"), for scripts/collect_licenses.py
+MANIFEST="$ROOT/dist/$NAME.manifest.tsv"
+: > "$MANIFEST"
 
 IFS=':' read -r -a EXTRA <<< "${OMP_EXTRA_LIB_DIRS:-}"
 # prebuilt Cantera = a conda environment: its shared libraries are searched last (macOS) / by the library's own
@@ -89,6 +109,27 @@ cp "$TARGET/omp$EXE" "$GUI"
 cp "$TARGET/omp-cli$EXE" "$TARGET/omp-mcp$EXE" "$PKG/"
 CLI_EXES=("$PKG/omp-cli$EXE" "$PKG/omp-mcp$EXE")
 ALL_EXES=("$GUI" "${CLI_EXES[@]}")
+
+# ---- FluidX3D helpers (CFD) ----------------------------------------------------------------
+FX_VARIANTS=(2d 2d-thermal 3d 3d-thermal)
+FX_EXES=()
+FX_HAVE=0
+FX_MISSING=""
+for v in "${FX_VARIANTS[@]}"; do [ -f "$FX_BIN/omp-fluidx3d-$v$EXE" ] || FX_MISSING="$FX_MISSING omp-fluidx3d-$v$EXE"; done
+if [ -z "$FX_MISSING" ]; then
+  mkdir -p "$LIBDIR/fluidx3d"
+  for v in "${FX_VARIANTS[@]}"; do
+    cp "$FX_BIN/omp-fluidx3d-$v$EXE" "$LIBDIR/fluidx3d/"
+    chmod u+w,a+x "$LIBDIR/fluidx3d/omp-fluidx3d-$v$EXE"
+    FX_EXES+=("$LIBDIR/fluidx3d/omp-fluidx3d-$v$EXE")
+  done
+  FX_HAVE=1
+  echo "== FluidX3D helpers: ${FX_VARIANTS[*]} from $FX_BIN"
+elif [ "$REQUIRE_FX" = 1 ]; then
+  die "FluidX3D helpers missing in $FX_BIN:$FX_MISSING (scripts/build_fluidx3d.sh), but OMP_REQUIRE_FLUIDX3D is set"
+else
+  echo "warning: FluidX3D helpers missing in $FX_BIN:$FX_MISSING (scripts/build_fluidx3d.sh): the package has no CFD" >&2
+fi
 
 # ---- which library goes where ----------------------------------------------------------------
 # sub_for <file name> <origin: chrono | cantera | other>  ->  folder below lib/
@@ -121,6 +162,7 @@ place_lib() {
   mkdir -p "$LIBDIR/$sub"
   cp -L "$1" "$LIBDIR/$sub/$base"
   chmod u+w "$LIBDIR/$sub/$base"
+  printf '%s\t%s\n' "$LIBDIR/$sub/$base" "$1" >> "$MANIFEST"
   printf '%s' "$LIBDIR/$sub/$base"
 }
 # have_lib <file name>: a library of that name is already somewhere below lib/
@@ -133,10 +175,10 @@ have_lib() {
 list_libs() {
   find "$LIBDIR" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.dll' \) | sort
 }
-# lib_folders: the folders below lib/ that exist
+# lib_folders: the folders below lib/ that exist and hold libraries (not lib/fluidx3d, which holds executables)
 lib_folders() {
   local d
-  for d in "$LIBDIR"/*/; do if [ -d "$d" ]; then basename "$d"; fi; done
+  for d in "$LIBDIR"/*/; do if [ -d "$d" ] && [ "$(basename "$d")" != fluidx3d ]; then basename "$d"; fi; done
 }
 is_elf() { [ "$(head -c4 "$1" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; }
 
@@ -189,7 +231,7 @@ bundle_linux() {
   while [ "$changed" = 1 ]; do
     changed=0
     ldpath="$(linux_ldpath)"
-    for f in "${ALL_EXES[@]}" $(list_libs); do
+    for f in "${ALL_EXES[@]}" ${FX_EXES[@]+"${FX_EXES[@]}"} $(list_libs); do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
       is_elf "$f" || continue
       while read -r dep; do
@@ -226,6 +268,7 @@ bundle_linux() {
         *sycl*|*ilp64*|*scalapack*|*blacs*|*cdft*|*.a) continue ;;
       esac
       mkdir -p "$LIBDIR/mkl"; cp -L "$f" "$LIBDIR/mkl/" && n=$((n+1))
+      printf '%s\t%s\n' "$LIBDIR/mkl/$(basename "$f")" "$f" >> "$MANIFEST"
     done
     [ "$n" -gt 0 ] && echo "   + oneMKL kernels from $d ($n files)"
   done
@@ -243,6 +286,10 @@ bundle_linux() {
     for d in $folders; do [ "$d" = "$sub" ] || rp="$rp:\$ORIGIN/../$d"; done
     patchelf --set-rpath "$rp" "$f"
   done
+  # the FluidX3D helpers in lib/fluidx3d: the library folders next to their own
+  rp=""
+  for sub in $folders; do rp="$rp:\$ORIGIN/../$sub"; done
+  for f in ${FX_EXES[@]+"${FX_EXES[@]}"}; do patchelf --set-rpath "${rp#:}" "$f"; done
 }
 
 # macOS: every file's rpaths are removed and replaced by the relative ones, ids and dependencies become @rpath/<name>
@@ -257,6 +304,9 @@ macos_set_rpaths() { # <file> <executable|library>
     for sub in $(lib_folders); do
       [ "$sub" = "$own" ] || install_name_tool -add_rpath "@loader_path/../$sub" "$f" 2>/dev/null || true
     done
+  elif [ "$2" = helper ]; then
+    # a FluidX3D helper in lib/fluidx3d
+    for sub in $(lib_folders); do install_name_tool -add_rpath "@executable_path/../$sub" "$f"; done
   else
     # the app's executable sits in <package>/OpenMultiPhysics.app/Contents/MacOS
     local base="@executable_path/lib"
@@ -296,7 +346,7 @@ macos_check_deps() {
 bundle_macos() {
   local queue=() seen=" " f dep base src d dest
   while read -r f; do queue+=("$f"); done < <(list_libs)
-  queue+=("${ALL_EXES[@]}")
+  queue+=("${ALL_EXES[@]}" ${FX_EXES[@]+"${FX_EXES[@]}"})
   while [ ${#queue[@]} -gt 0 ]; do
     f="${queue[0]}"; queue=("${queue[@]:1}")
     case "$seen" in *" $f "*) continue ;; esac; seen="$seen$f "
@@ -319,7 +369,7 @@ bundle_macos() {
   done
   # ids -> @rpath/<name>, absolute dependencies -> @rpath/<name>, rpaths -> relative ones
   while read -r f; do install_name_tool -id "@rpath/$(basename "$f")" "$f"; done < <(list_libs)
-  for f in "${ALL_EXES[@]}" $(list_libs); do
+  for f in "${ALL_EXES[@]}" ${FX_EXES[@]+"${FX_EXES[@]}"} $(list_libs); do
     while read -r dep; do
       case "$dep" in
         /usr/lib/*|/System/*) continue ;;
@@ -330,6 +380,7 @@ bundle_macos() {
     done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
   done
   for f in "${ALL_EXES[@]}"; do macos_set_rpaths "$f" executable; done
+  for f in ${FX_EXES[@]+"${FX_EXES[@]}"}; do macos_set_rpaths "$f" helper; done
   while read -r f; do macos_set_rpaths "$f" library; done < <(list_libs)
   # the .app: Info.plist and the icon (.icns from the 1024 px PNG)
   mkdir -p "$APP/Contents/Resources"
@@ -363,13 +414,13 @@ PLIST
   iconutil -c icns -o "$APP/Contents/Resources/OpenMultiPhysics.icns" "$iconset" || die "iconutil failed"
   rm -rf "$iconset"
   # install_name_tool invalidated the signatures; Apple Silicon refuses unsigned code, so sign again (ad hoc)
-  for f in $(list_libs) "${CLI_EXES[@]}" "$GUI"; do
+  for f in $(list_libs) "${CLI_EXES[@]}" ${FX_EXES[@]+"${FX_EXES[@]}"} "$GUI"; do
     codesign --force --sign - "$f" >/dev/null 2>&1 || die "codesign failed for $f"
   done
   codesign --force --sign - "$APP" >/dev/null 2>&1 || die "codesign failed for $APP"
   echo "== checking that every dependency resolves inside the package"
   local bad=0
-  for f in "${ALL_EXES[@]}" $(list_libs); do macos_check_deps "$f" || bad=1; done
+  for f in "${ALL_EXES[@]}" ${FX_EXES[@]+"${FX_EXES[@]}"} $(list_libs); do macos_check_deps "$f" || bad=1; done
   [ "$bad" = 0 ] || die "the package has unresolved or non-relocatable dependencies (see above)"
 }
 
@@ -473,6 +524,22 @@ verify_windows() {
       dll_imports "$f" delay | grep -q '^mkl_rt' || { echo "   $(basename "$f") does not delay-load mkl_rt*.dll (omp/build.rs /DELAYLOAD)" >&2; bad=1; }
     done
   fi
+  # 1c. the FluidX3D helpers: static C runtime, only system DLLs at load time, OpenCL.dll (part of the GPU / OpenCL
+  #     driver, not bundled) delay-loaded so that a machine without OpenCL still gets HELLO / DEVICES = 0
+  for f in ${FX_EXES[@]+"${FX_EXES[@]}"}; do
+    while read -r dep; do
+      [ -n "$dep" ] || continue
+      if [ "$dep" = opencl.dll ]; then
+        echo "   $(basename "$f") imports OpenCL.dll at load time: it must be delay-loaded (omp/cfd/CMakeLists.txt)" >&2; bad=1
+      elif is_redist_dll "$dep" || ! is_system_dll "$dep"; then
+        echo "   $(basename "$f") imports $dep: a FluidX3D helper may only import Windows system DLLs" >&2; bad=1
+      fi
+    done < <(dll_imports "$f" regular)
+    while read -r dep; do
+      [ -n "$dep" ] || continue
+      [ "$dep" = opencl.dll ] || { echo "   $(basename "$f") delay-loads $dep (only OpenCL.dll expected)" >&2; bad=1; }
+    done < <(dll_imports "$f" delay)
+  done
   # 2. every bundled DLL: each import is a system DLL or in lib/ (which the PATH of omp::platform::init() covers)
   while read -r f; do
     while read -r dep; do
@@ -493,7 +560,8 @@ esac
 
 # ---- data, models, docs ---------------------------------------------------------------------------------
 # Chrono::Vehicle needs data/vehicle (JSON specifications, meshes, terrains); the rest of the 1.1 GB
-# data tree (sensor, robot, fsi, ...) is not used by OpenMultiPhysics.
+# data tree (sensor, robot, fsi, ...) is not used by OpenMultiPhysics. data/fonts (bitmaps of system fonts, used by
+# Chrono's visualization modules) is not used either and not redistributed.
 mkdir -p "$PKG/data"
 DATA_SRC=""
 if [ -d "$CHRONO/data/vehicle" ]; then
@@ -508,7 +576,6 @@ if [ -n "$DATA_SRC" ]; then
   cp -R "$DATA_SRC/vehicle" "$PKG/data/vehicle"
   rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
   [ -d "$DATA_SRC/colormaps" ] && cp -R "$DATA_SRC/colormaps" "$PKG/data/colormaps"
-  [ -d "$DATA_SRC/fonts" ] && cp -R "$DATA_SRC/fonts" "$PKG/data/fonts"
 fi
 # Cantera mechanism files (top-level *.yaml only), found by the app as <exe dir>/data/cantera
 CT_DATA=""
@@ -525,15 +592,84 @@ fi
 cp "$ROOT/omp/assets/icon.png" "$PKG/data/icon.png"
 mkdir -p "$PKG/models"
 cp "$ROOT"/wbm/models/* "$PKG/models/" 2>/dev/null || true
-cp README.md "$PKG/README.md"
-cp omp/README.md "$PKG/README-omp.md"
-cp wbm/README.md "$PKG/README-wbm.md"
+# documentation: the READMEs, with their links rewritten to the flat names of the package
+copy_doc() { # <source> <name in the package>
+  [ -f "$1" ] || die "missing document $1"
+  sed -e 's#](\(\.\./\)*omp/README\.md#](README-omp.md#g' -e 's#](\(\.\./\)*wbm/README\.md#](README-wbm.md#g' \
+      -e 's#](\(\.\./\)*omp/cfd/PROTOCOL\.md#](README-cfd-protocol.md#g' -e 's#](cfd/PROTOCOL\.md#](README-cfd-protocol.md#g' \
+      -e 's#](\.\./README\.md#](README.md#g' -e 's#](omp/)#](README-omp.md)#g' -e 's#](wbm/)#](README-wbm.md)#g' \
+      -e 's#](\.\./LICENSE)#](LICENSE)#g' -e 's#](\.\./THIRD_PARTY_NOTICES\.md#](THIRD_PARTY_NOTICES.md#g' \
+      -e 's#](\.\./licenses#](licenses#g' "$1" > "$PKG/$2"
+}
+copy_doc README.md README.md
+copy_doc omp/README.md README-omp.md
+copy_doc wbm/README.md README-wbm.md
+copy_doc omp/cfd/PROTOCOL.md README-cfd-protocol.md
+cp LICENSE THIRD_PARTY_NOTICES.md "$PKG/"
 if [ -f "$CHRONO/LICENSE-chrono" ]; then
   cp "$CHRONO/LICENSE-chrono" "$PKG/LICENSE-chrono"
 elif [ -f "$CHRONO/LICENSE" ]; then
   cp "$CHRONO/LICENSE" "$PKG/LICENSE-chrono"
 elif [ -f "$ROOT/chrono/LICENSE" ]; then
   cp "$ROOT/chrono/LICENSE" "$PKG/LICENSE-chrono"
+fi
+# FluidX3D: its license text unchanged (clause 7), after a note that marks the helpers as an altered version (clause 1)
+# and says where their source is (clause 5)
+if [ "$FX_HAVE" = 1 ]; then
+  [ -f "$ROOT/fluidx3d/LICENSE.md" ] || die "fluidx3d/LICENSE.md not found (git submodule update --init fluidx3d)"
+  FX_VER="$(sed -n 's/.*FluidX3D Version \([0-9.]*\).*/\1/p' "$ROOT/fluidx3d/src/info.cpp" | head -1)"
+  FX_COMMIT="$(git -C "$ROOT/fluidx3d" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  {
+    cat <<EOF
+# FluidX3D
+
+The programs \`lib/fluidx3d/omp-fluidx3d-*\` of this package are an **altered version** of
+[FluidX3D](https://github.com/ProjectPhysX/FluidX3D) v${FX_VER:-?} (commit $FX_COMMIT), Copyright (c) Dr. Moritz Lehmann.
+They are not the original FluidX3D software. Alterations: FluidX3D's \`main.cpp\` and \`setup.cpp\` are replaced by the
+OpenMultiPhysics helper \`omp/cfd/omp_fluidx3d.cpp\` (it drives FluidX3D over pipes, protocol \`omp/cfd/PROTOCOL.md\`),
+and \`src/defines.hpp\` is generated per variant (build configuration, \`omp/cfd/CMakeLists.txt\`). The complete source
+of these programs is in the OpenMultiPhysics source repository: \`omp/cfd/\` and the git submodule \`fluidx3d/\`.
+
+FluidX3D may only be used under the terms of its license below; among them: no commercial use and no military use.
+If you publish scientific work that uses FluidX3D, cite the articles listed at
+https://github.com/ProjectPhysX/FluidX3D#references.
+
+## FluidX3D license
+
+EOF
+    cat "$ROOT/fluidx3d/LICENSE.md"
+  } > "$PKG/LICENSE-fluidx3d.md"
+  # the source of the alterations travels with the altered binaries (clause 5): our files and the files generated from
+  # FluidX3D's (the rest of the source is the unmodified fluidx3d/ submodule at the commit named above)
+  mkdir -p "$PKG/source/fluidx3d"
+  cp "$ROOT/omp/cfd/CMakeLists.txt" "$ROOT/omp/cfd/omp_fluidx3d.cpp" "$ROOT/omp/cfd/omp_ibm.cl" "$ROOT/omp/cfd/PROTOCOL.md" \
+     "$ROOT/fluidx3d/LICENSE.md" "$PKG/source/fluidx3d/"
+  FX_BUILD="$(dirname "$FX_BIN")"
+  if [ -d "$FX_BUILD/altered" ]; then
+    cp -R "$FX_BUILD/altered" "$PKG/source/fluidx3d/altered"
+    for v in "${FX_VARIANTS[@]}"; do
+      d="$FX_BUILD/variants/omp-fluidx3d-$v/src/defines.hpp"
+      [ -f "$d" ] && cp "$d" "$PKG/source/fluidx3d/altered/defines-$v.hpp"
+    done
+  elif [ "$REQUIRE_FX" = 1 ]; then
+    die "altered FluidX3D sources not found in $FX_BUILD/altered (scripts/build_fluidx3d.sh)"
+  fi
+fi
+
+# ---- licenses of everything in the package ------------------------------------------------------------------
+PY=""
+for c in python3 python; do
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then PY="$c"; break; fi
+done
+[ -n "$PY" ] || die "python >= 3.8 is required to collect the license files"
+LIC_ARGS=(--pkg "$PKG" --manifest "$MANIFEST" --os "$OS")
+case "${OMP_REQUIRE_LICENSES:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) LIC_ARGS+=(--strict) ;; esac
+"$PY" -I "$ROOT/scripts/collect_licenses.py" "${LIC_ARGS[@]}"
+rm -f "$MANIFEST"
+if [ "$OS" = macos ]; then
+  # the app bundle carries the notices too (it is signed again because its contents changed)
+  cp -R "$PKG/LICENSE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
+  codesign --force --sign - "$APP" >/dev/null 2>&1 || die "codesign failed for $APP"
 fi
 
 # ---- launchers --------------------------------------------------------------------------------------------
@@ -586,9 +722,18 @@ OpenMultiPhysics $VERSION ($OS $ARCH), portable build.
 $START
 ./omp-mcp$EXE is the MCP server for Claude Desktop / Claude Code / Cursor (see README-omp.md, "AI assistant and MCP").
 Nothing needs to be installed. Keep the folders next to the programs:
-  lib/     shared libraries, one folder per library (omp, chrono, cantera, mkl, occt, runtime)
+  lib/     shared libraries, one folder per library (omp, chrono, cantera, mkl, occt, runtime), and fluidx3d/: the
+           FluidX3D helper programs of the fluid dynamics (CFD) components (they need an OpenCL driver for the GPU, or
+           an OpenCL CPU runtime; license: LICENSE-fluidx3d.md)
   data/    Chrono vehicle data, Cantera mechanisms (data/cantera), icon
   models/  example models
+
+Documentation: README.md, README-omp.md (user manual), README-wbm.md; in the application: ? > Documentation.
+
+Licenses: OpenMultiPhysics is under the MIT License (LICENSE). The bundled libraries keep their own licenses
+(THIRD_PARTY_NOTICES.md, licenses/). Keep these files with any copy you pass on. The CFD helpers in lib/fluidx3d
+may NOT be used commercially or for military purposes (LICENSE-fluidx3d.md); delete that folder to use the rest
+of the package without these restrictions.
 EOF
 
 # ---- smoke test: the packaged CLI has to start with only the bundled libraries -------------------------------------
@@ -628,10 +773,20 @@ printf '%s\n' "$SMOKE_OUT"
 if [ "$REQUIRE_CT" = 1 ]; then
   printf '%s\n' "$SMOKE_OUT" | grep -q '^Cantera [0-9]' || die "omp-cli info does not report a Cantera version"
 fi
+# the FluidX3D helpers start with only the bundled libraries and answer HELLO / DEVICES (DEVICES 0 without an OpenCL
+# driver is fine here; the CI runs a simulation with pocl separately, scripts/smoke_fluidx3d.py)
+for f in ${FX_EXES[@]+"${FX_EXES[@]}"}; do
+  SMOKE_RC=0
+  SMOKE_OUT=$(printf 'HELLO\nDEVICES\nQUIT\n' | ( cd "$PKG" && "${SMOKE_ENV[@]}" "$f" 2>&1 )) || SMOKE_RC=$?
+  printf '%s\n' "$SMOKE_OUT" | grep -E '^@@OMP (HELLO|DEVICE)' || true
+  [ "$SMOKE_RC" -eq 0 ] || { printf '%s\n' "$SMOKE_OUT" | tail -20 >&2; die "$(basename "$f") exited with $SMOKE_RC"; }
+  printf '%s\n' "$SMOKE_OUT" | grep -q '^@@OMP HELLO proto=1 ' || die "$(basename "$f") does not answer HELLO"
+  printf '%s\n' "$SMOKE_OUT" | grep -q '^@@OMP DEVICES [0-9]' || die "$(basename "$f") does not answer DEVICES"
+done
 if [ "$OS" = linux ]; then
   echo "== checking that every library resolves inside the package"
   BAD=0
-  for f in "${ALL_EXES[@]}" $(list_libs); do
+  for f in "${ALL_EXES[@]}" ${FX_EXES[@]+"${FX_EXES[@]}"} $(list_libs); do
     is_elf "$f" || continue
     miss="$(cd "$PKG" && env -u LD_LIBRARY_PATH ldd "$f" 2>/dev/null | awk '/=> not found/ {print $1}' | grep -Ev "^($SKIP_NAMES)\\.so" || true)"
     [ -z "$miss" ] || { echo "   $(basename "$f"): $(echo "$miss" | tr '\n' ' ')not found" >&2; BAD=1; }

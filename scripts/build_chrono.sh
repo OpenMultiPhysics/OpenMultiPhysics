@@ -13,6 +13,9 @@
 # here (as in chrono/contrib/build-scripts/macos/buildThrust.sh) and used with its OpenMP back
 # end, so no CUDA is needed. Set OMP_NO_MULTICORE=1 to build without Chrono::Multicore.
 #
+# Bullet collision is built in double precision (CH_USE_BULLET_DOUBLE=ON); prebuilt packages must match
+# (chrono/.github/workflows/build-releases.yml).
+#
 # Chrono::Modal needs the Krylov-Schur solver that only exists in the *develop* branch of
 # Spectra (see chrono/contrib/build-scripts/linux/buildSpectra.sh), so it is fetched here.
 set -euo pipefail
@@ -66,8 +69,10 @@ if [ -n "${MUMPS_DIR:-}" ]; then
 fi
 
 echo "== configuring Chrono"
+# double-precision Bullet: the single-precision GJK narrowphase loses accuracy on elongated or metre-sized curved shapes
 cmake -S "$NROOT/chrono" -B "$NBUILD/chrono" "${GEN[@]}" ${OPT[@]+"${OPT[@]}"} ${MC[@]+"${MC[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCH_USE_BULLET_DOUBLE=ON \
   -DBUILD_DEMOS=OFF -DBUILD_TESTING=OFF -DBUILD_BENCHMARKING=OFF \
   -DCH_ENABLE_MODULE_MODAL=ON \
   -DCH_ENABLE_MODULE_VEHICLE=ON -DCH_ENABLE_MODULE_VEHICLE_MODELS=ON \

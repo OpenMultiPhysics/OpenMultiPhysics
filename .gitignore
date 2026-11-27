@@ -41,6 +41,7 @@ compile_commands.json
 /_references
 *todo.md
 *planning*.md
+/SESSION_SUMMARY*.md
 
 ### Release packages ###
 /dist

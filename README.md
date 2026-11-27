@@ -5,12 +5,13 @@ multibody and multiphysics models. You place components on a 2D **model map** �
 finite element parts, joints, springs, motors, power-train shafts, loads and supports,
 vehicles, acoustic domains, electrical circuits, power converters and electric drives, lumped
 thermal networks, gas dynamics and combustion networks (engine cylinders, intake and exhaust
-systems, mufflers, gas turbines, detonation engines) — wire them together, and run a study. All structural and multibody physics is
+systems, mufflers, gas turbines, detonation engines), refrigeration and heat pump cycles with real refrigerants, CFD flow domains with immersed bodies and propellers — wire them together, and run a study. All structural and multibody physics is
 computed by [Project Chrono](https://projectchrono.org); steady-state acoustics is computed by
 the wave based method (WBM) crate in this repository; circuits, drives and heat networks are
 solved by a pure-Rust engine co-simulated with Chrono; gas dynamics, engines and exhaust
 acoustics by a pure-Rust finite-volume network with chemistry, thermodynamics and transport from
-[Cantera](https://cantera.org).
+[Cantera](https://cantera.org); vapor-compression refrigeration cycles by a dynamic finite-volume solver (and a quasi-steady cycle solver) on Cantera's real-fluid equations of state; 2D / 3D fluid flow by the lattice Boltzmann solver
+[FluidX3D](https://github.com/ProjectPhysX/FluidX3D) on the GPU, co-simulated with the mechanics and heat transfer.
 
 It is written in Rust (egui GUI, headless CLI, MCP server) on top of a thin C++ bridge to
 Chrono, can be driven by a language model (built-in assistant or any MCP client), and is
@@ -24,13 +25,15 @@ packaged as self-contained archives for Linux, Windows and macOS.
 | **Studies** | **Transient** (Chrono time steppers: Euler implicit, HHT, Newmark), **static** equilibrium (linear / Newton), **modal** analysis (Chrono::Modal, undamped and damped), and **steady state (frequency domain)**: the response to harmonic loads over a frequency sweep, from Chrono's linearized mass, damping, stiffness and constraint matrices. Circuits use the same studies (transient co-simulation, DC operating point, AC sweep). Parametric **cases** run in parallel. |
 | **Rigid & multibody** | Bodies from primitives, convex hulls or meshes; all Chrono joints, motors, springs, bushings, gears, belts; SMC or NSC contact; conveyors, particle clouds, granular material. Large contact models run on **Chrono::Multicore** automatically. |
 | **Finite elements** | FE line / shell / solid parts exposing every Chrono::FEA element (Euler, IGA, Timoshenko, ANCF beams and shells, corotational and ANCF bricks, tetrahedra), multiphysics (thermal, thermo-elastic, Neo-Hookean, electrostatics), CSG geometry and CAD / STL / mesh import, graded tetrahedral meshing with boundary-quality checks, connection areas, Craig-Bampton reduction, peridynamics. |
-| **Electrical & drives** | Pure-Rust circuit engine (modified nodal analysis, TR-BDF2 / trapezoidal / BDF2 / backward Euler with adaptive steps and located switching instants, switches and diodes iterated to consistency, Newton for Shockley diodes, AC small-signal sweep): R / L / C, transformers, sources, controlled sources, diodes, MOSFETs, IGBTs with loss and junction-temperature models, half / H-bridges and three-phase inverters, PMSM / induction / DC machines with FOC, V/Hz and DC-drive controllers, meters, impedance probes and engineering calculators. A motor's shaft port wired to a Chrono shaft co-simulates the drive with the mechanics. |
-| **Heat transfer** | Lumped thermal network (thermal masses, conduction, convection, radiation, coolant flow with pump, fixed temperatures, heat sources); electrical components carry a heat port and heat themselves; heat ports wire to painted surfaces of thermal FE parts to couple the network with the finite element temperature field. |
+| **Electrical & drives** | Pure-Rust circuit engine (modified nodal analysis, TR-BDF2 / trapezoidal / BDF2 / backward Euler with adaptive steps and located switching instants, switches and diodes iterated to consistency, Newton for Shockley diodes, AC small-signal sweep): R / L / C, transformers, sources, controlled sources, diodes, MOSFETs, IGBTs with loss and junction-temperature models, half / H-bridges and three-phase inverters, PMSM / induction / DC machines with FOC, V/Hz and DC-drive controllers, meters, impedance probes and engineering calculators; batteries (equivalent circuit with state of charge and heat), thermoelectric (Peltier) modules, photovoltaic modules, thermostats and voice-coil / loudspeaker transducers (their volume velocity drives an acoustic source). A motor's shaft port wired to a Chrono shaft co-simulates the drive with the mechanics, and its optional housing port takes the reaction torque on the mounting body. |
+| **Heat transfer** | Lumped thermal network (thermal masses, conduction, convection, radiation, coolant flow with pump, fixed temperatures, heat sources, exothermic reactions with Arrhenius kinetics, heat pipes with a capillary limit, shaft-driven coolant pumps); electrical components carry a heat port and heat themselves; heat ports wire to painted surfaces of thermal FE parts to couple the network with the finite element temperature field. A cross-domain **PID controller** measures any result channel and drives a heat source, pump speed (through a speed motor on its shaft), fan film coefficient, fixed temperature, electrical source, drive reference, Chrono motor / torque set-point, valve opening or compressor speed (battery cooling, thermoelectric fridge, liquid-cooled power electronics, cruise control). Gas volumes, pipes and engine cylinders have heat ports to the same network. |
 | **Vehicles** | 19 predefined Chrono::Vehicle models, JSON vehicles, vehicles assembled from subsystem templates, tracked vehicles, rigid and SCM terrains, drivers and vehicle performance metrics. |
 | **Gas dynamics & combustion** | Cantera mechanisms (thermodynamics, equilibrium, detailed kinetics, flame speeds) or calibrated global chemistry; 0D volumes, plenums and combustors; quasi-1D shock-capturing pipes (tapered, conical, horn, tabulated), mufflers, Helmholtz / quarter-wave resonators; valves, orifices, nozzles with thrust, turbo compressors (surge) and turbines; **engine cylinders** (Wiebe or Cantera kinetics, direct injection, Woschni / Hohenberg) driving Chrono crank shafts or 3D pistons; reactive annuli for rotating detonation engines; exhaust noise at microphones and plane-wave transmission loss in the frequency domain. |
+| **Refrigeration & heat pumps** | Vapor-compression loops with phase change in R-134a, R-744 (CO2, sub- and transcritical), R-718 (water), R-50 (methane) and the cryogens nitrogen, oxygen and hydrogen, properties tabulated from Cantera's pure-fluid equations of state; compressors (volumetric / isentropic efficiency; speed, thermostat or Chrono-shaft drive), segmented ε-NTU condensers / gas coolers and evaporators (air or water streams in cross / counter / parallel flow, or walls), thermostatic, capillary / orifice and high-pressure control valves, receivers, suction accumulators, internal heat exchangers; subcooling or refrigerant-charge closures; dynamic transients with refrigerant mass and energy storage, pressure drops, pressure equalization and refrigerant migration while a compressor stands (or quasi-steady); coupled to the thermal network (cold rooms, cabinets, cascade exchangers) and to motors; p–h and T–s diagrams. |
+| **CFD (lattice Boltzmann)** | [FluidX3D](https://github.com/ProjectPhysX/FluidX3D) on any OpenCL device (GPU or CPU runtime): 2D (D2Q9) and 3D (D3Q19, FP16 storage, Smagorinsky–Lilly LES) fluid domains with far-field / periodic / wall faces and an optional temperature field with buoyancy; **immersed bodies** that move with Chrono bodies (fluid force and torque back on them) and exchange heat with the thermal network (convection correlation from the local flow, or the resolved temperature field); **propellers and fans** (actuator disks with blade element theory, or resolved blades) spun by Chrono shafts (aerodynamic torque on the shaft, thrust on the mount, C_T / C_P / figure of merit, Gutin rotor tones as acoustic sources); flow probes; domains that follow a flying body; a CFD result view of the flow field. |
 | **Acoustics** | WBM acoustics as an additional analysis: sound radiated by a vibrating rigid body *or flexible FE Solid Part* (from a transient or a frequency-domain study), acoustic models built on the map (fluid domains, obstacles, walls, sources, plane waves, microphone arrays), or any model of the WBM application. Hybrid FE–wave based solver with native sparse solvers (Apple Accelerate, Intel oneMKL Pardiso) and parallel frequency sweeps. |
-| **AI assistant & MCP** | A built-in chat **assistant** (Anthropic, or any OpenAI-compatible endpoint including local Ollama / LM Studio) and an **MCP server** (`omp-mcp`) for Claude Desktop, Claude Code, Cursor and other MCP clients: both build, edit, run and inspect models through the same tool layer, working live in the open window with undo. |
-| **Results** | Time histories or FFT plots, frequency-response and acoustic spectra, 3D animation colored by displacement / stress / temperature / named scalar fields, force and moment vectors, mode shapes and operating deflection shapes, 3D pressure-field viewer, metrics, CSV export, models saved together with their results. |
+| **AI assistant & MCP** | A built-in chat **assistant** (Anthropic, or any OpenAI-compatible endpoint including local Ollama / LM Studio) and an **MCP server** (`omp-mcp`) for Claude Desktop, Claude Code, Cursor and other MCP clients: both build, edit, run and inspect models through the same tool layer, working live in the open window with undo. Screenshots and files can be attached to a chat message ([details](omp/README.md#ai-assistant-and-mcp)). |
+| **Results** | Time histories or FFT plots, frequency-response and acoustic spectra, 3D animation colored by displacement / stress / temperature / named scalar fields, force and moment vectors, mode shapes and operating deflection shapes, 3D pressure-field viewer, engine indicator diagrams (p–V, heat release, IMEP per cycle), metrics, CSV export, models saved together with their results. |
 
 ## Repository layout
 
@@ -39,9 +42,11 @@ packaged as self-contained archives for Linux, Windows and macOS.
 | [`omp/`](omp/README.md) | **OpenMultiPhysics** application: GUI (`omp`), CLI (`omp-cli`), MCP server (`omp-mcp`), model, assembly, studies, component library, circuit engine (`src/circuit`), lumped thermal network (`src/thermal_net.rs`), AI assistant and MCP tool layer (`src/mcp`), examples (`src/demos`, WBM examples in `src/demos/wbm`), the Chrono bridge (`bridge/`, C++), integration tests (`tests/`, one test per file). Full user documentation: [`omp/README.md`](omp/README.md). |
 | [`wbm/`](wbm/README.md) | **WBM acoustics** crate: wave based method solver for 2D / 3D steady-state acoustics (Pluymers 2006, Bergen 2010) with hybrid FE–WB, its own GUI (`wbm`) and CLI (`wbm-cli`), validation tests and models. Documentation: [`wbm/README.md`](wbm/README.md). |
 | `cantera/` | [Cantera](https://github.com/Cantera/cantera) v3.2.0 sources (git submodule), optional chemistry of the gas dynamics network: `scripts/fetch_cantera.sh` downloads the prebuilt conda-forge package into `build/cantera` (used by CI), `scripts/build_cantera.sh` builds these sources there instead. |
+| `fluidx3d/` | [FluidX3D](https://github.com/ProjectPhysX/FluidX3D) v3.9 sources (git submodule, pinned at the latest release), built by `scripts/build_fluidx3d.sh` into the `omp-fluidx3d-{2d,3d}[-thermal]` helper programs (`omp/cfd/`: driver, CMake project, protocol) that run the CFD domains. FluidX3D has its own license (non-commercial use only, see below). |
 | `chrono/` | Project Chrono sources (git submodule, `keonjoe/chrono` `develop`), with a few fixes marked "OpenMultiPhysics fix". Its own CI builds the prebuilt release packages that OpenMultiPhysics consumes. |
 | `scripts/` | `fetch_cantera.sh` (prebuilt Cantera), `build_cantera.sh` (Cantera from source), `build_chrono.sh` (local Chrono build), `fetch_chrono.sh` (prebuilt Chrono packages), `fetch_thrust.sh` (Thrust headers for Chrono::Multicore), `fetch_occt_windows.sh`, `package.sh` (portable archive). |
 | `.github/workflows/` | Cross-platform build and packaging of OpenMultiPhysics. |
+| `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` | MIT license of OpenMultiPhysics, acknowledgements of the software it builds on, and their license texts (see [License](#license)). |
 
 ```
 Rust GUI / CLI (omp)  ──►  model map · run & case setup · results
@@ -52,6 +57,7 @@ validate.rs (model rules) · fe/ (geometry, meshing, areas) · assemble.rs (port
         │  C ABI
         ▼
 bridge/*.cpp ──► Chrono::Core / FEA / Modal / Multicore / Vehicle / Peridynamics (+ PardisoMKL, MUMPS)
+cfd/ ──pipe──► omp-fluidx3d-* (FluidX3D lattice Boltzmann on OpenCL devices)
         │
         ▼
 run.rs: transient · static · modal · frequency-domain study ──► additional analyses (wbm crate: acoustics)
@@ -72,6 +78,7 @@ cd OpenMultiPhysics
 scripts/fetch_chrono.sh        # prebuilt Chrono package for this platform (or:)
 scripts/build_chrono.sh        # build the bundled Chrono (core, modal, vehicle, peridynamics, multicore)
 scripts/fetch_cantera.sh       # optional: prebuilt Cantera chemistry (or scripts/build_cantera.sh: from source, needs Boost headers)
+scripts/build_fluidx3d.sh      # optional: FluidX3D CFD helpers (needs an OpenCL device at run time: GPU driver or PoCL)
 cargo run --release -p omp                         # GUI
 cargo run --release -p omp --bin omp-cli -- list   # examples
 cargo run --release -p omp --bin omp-cli -- run slider_crank
@@ -79,9 +86,9 @@ cargo run --release -p omp --bin omp-mcp           # MCP server on stdio (see om
 cargo run --release -p wbm --bin wbm               # standalone WBM acoustics application
 ```
 
-The GUI opens with the **Example library** (161 models: Chrono demo ports, the Nami scooter / steering-column study, analytical
+The GUI's home view (🏠: Start, Recent and Examples pages) holds the **Example library** (208 models: Chrono demo ports, the Nami scooter / steering-column study, application examples (wind-turbine drivetrain, elevator hoist, washing machine), analytical
 validation cases, frequency-response and vibro-acoustic models, electrical circuits and drives,
-heat transfer, gas dynamics, engines, exhaust acoustics and propulsion, the WBM acoustics examples).
+heat transfer, gas dynamics, engines, exhaust acoustics and propulsion, refrigeration and heat pumps, cold room and engine-cooling systems, a micro-turbine genset, CFD flow and fluid–structure interaction, chemistry studies, the WBM acoustics examples).
 The **🤖 Assistant** button opens the chat window; its **ⓘ Info** tab shows how to connect
 Claude Desktop, Claude Code or Cursor to `omp-mcp`.
 
@@ -116,13 +123,56 @@ Windows x86_64 and macOS arm64, verifies that CAD import, Chrono::Multicore and 
 direct solvers are enabled, and uploads self-contained archives (`scripts/package.sh`: `omp`,
 `omp-cli`, `omp-mcp` (macOS: `OpenMultiPhysics.app` plus the two command line tools), the shared libraries
 grouped below `lib/` (`omp`, `chrono`, `cantera`, `mkl`, `occt`, `runtime`), Chrono vehicle data, the Cantera
-mechanisms and the READMEs; the packaged CLI is smoke-tested against only the bundled libraries, and a package
+mechanisms, the READMEs and the license files (see [License](#license)); the packaged CLI is smoke-tested against only the bundled libraries, and a package
 without a working Cantera is an error: CI sets `OMP_REQUIRE_CANTERA=1`); tags `v*` publish a release.
+
+## License
+
+OpenMultiPhysics (the code of this repository, `omp/`, `wbm/`, `scripts/`) is released under the
+[MIT License](LICENSE), a permissive, non-copyleft license.
+
+The libraries it builds on keep their own licenses: see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the texts in [licenses/](licenses). The main ones:
+
+| Component | License |
+|---|---|
+| Project Chrono, Cantera, SUNDIALS | BSD 3-Clause |
+| Rust crates (egui and others), yaml-cpp, fmt | mostly MIT / Apache 2.0 |
+| Eigen, Spectra | MPL 2.0 (file-level copyleft: applies to their files only) |
+| Open CASCADE (CAD import), FFmpeg in its Windows build | LGPL 2.1, linked as replaceable shared libraries |
+| Intel oneMKL (Linux / Windows packages) | Intel Simplified Software License (binary redistribution) |
+| **FluidX3D** (CFD helper programs) | **own license: no commercial or military use**, no AI training on its source |
+
+Parts that are not covered by the MIT license alone:
+
+* `fluidx3d/` and everything derived from it, including the FluidX3D code quoted and replaced in
+  `omp/cfd/CMakeLists.txt`, the altered sources it generates and the `omp-fluidx3d-*` programs, stay
+  under the [FluidX3D license](licenses/fluidx3d/LICENSE.md). The helpers are separate programs: remove
+  `lib/fluidx3d/` from a package (or do not build them) to use OpenMultiPhysics without these terms.
+* `chrono/`, `cantera/` and `fluidx3d/` are git submodules with their own license files.
+
+`scripts/package.sh` puts `LICENSE`, the notices, every license text, the licenses of all Rust crates,
+an inventory of the bundled libraries and the FluidX3D alterations into each package, and stops if a
+GPL library would be shipped (release builds also stop if a library has no license text). The same
+information is in the application (**? → Licenses and acknowledgements**, `omp-cli licenses`).
+
+Unless stated otherwise, contributions to this repository are made under the MIT License.
 
 ## References
 
 * Project Chrono: <https://projectchrono.org>, A. Tasora et al., *Chrono: An open source
   multi-physics dynamics engine*, 2016.
+* FluidX3D: M. Lehmann, <https://github.com/ProjectPhysX/FluidX3D> (v3.9), and the articles listed there (e.g. M. Lehmann et al.,
+  *Accuracy and performance of the lattice Boltzmann method with 64-bit, 32-bit, and customized 16-bit number formats*,
+  Phys. Rev. E 106, 015308, 2022). **License:** FluidX3D is free for public research, education and personal use only:
+  no commercial or military use, altered sources of published binaries must be published (the generated
+  `defines.hpp` build configurations and the altered `kernel.cpp` / `lbm.cpp` copies are such alterations; they are produced by
+  `omp/cfd/CMakeLists.txt` in this repository).
+  OpenMultiPhysics packages that contain the FluidX3D helpers (`lib/fluidx3d/`, `LICENSE-fluidx3d.md`) are bound by
+  these terms; the rest of OpenMultiPhysics is not. Rotor noise follows L. Gutin (1936) / M. E. Goldstein,
+  *Aeroacoustics* (1976); convection correlations Churchill & Bernstein (1977), Ranz & Marshall (1952), Churchill & Chu (1975);
+  moving-boundary forces after Wen et al., *J. Comput. Phys.* 266 (2014); battery decomposition kinetics after
+  Hatchard et al., *J. Electrochem. Soc.* 148 (2001).
 * Cantera: D. G. Goodwin, H. K. Moffat, I. Schoegl, R. L. Speth, B. W. Weber, *Cantera: An
   object-oriented software toolkit for chemical kinetics, thermodynamics, and transport
   processes*, <https://www.cantera.org> (v3.2). Engine and gas-dynamics models follow

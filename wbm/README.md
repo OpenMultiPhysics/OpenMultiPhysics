@@ -140,3 +140,9 @@ their neighbours automatically. Complex numbers are written `[re, im]`. See [`mo
   (each shell is tested for inside/outside by ray parity). Shells may overlap; the solid is their union.
 - Hybrid models factorise a sparse FE matrix at every frequency (about 1 s per frequency for the
   engine block with Accelerate; OpenMultiPhysics solves the frequencies of a sweep in parallel).
+
+## License
+
+MIT, as the rest of OpenMultiPhysics ([LICENSE](../LICENSE)). Third-party software (Intel oneMKL, Apple
+Accelerate, Rust crates): [third-party notices](../THIRD_PARTY_NOTICES.md).
+

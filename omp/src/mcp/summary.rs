@@ -53,6 +53,50 @@ impl Default for Opts {
     }
 }
 
+/// The channels to list when there are more than `max`: taken in turns from every component (so a
+/// rigid body with its two dozen kinematic channels cannot crowd out the circuit, shaft and heat
+/// channels), the primary quantities of a component before its derived ones (quaternions,
+/// accelerations, contact reactions). The order of the model is kept in the output.
+fn pick_channels(r: &CaseResult, idx: &[usize], max: usize) -> Vec<usize> {
+    if idx.len() <= max {
+        return idx.to_vec();
+    }
+    let derived = |i: usize| {
+        let n = r.channels[i].name.as_str();
+        n.contains("quaternion") || n.contains("acceleration") || n.starts_with("contact ") || n.contains("potential energy")
+    };
+    let mut comps: Vec<(&str, Vec<usize>)> = vec![];
+    for &i in idx {
+        let c = r.channels[i].comp.as_str();
+        match comps.iter_mut().find(|x| x.0 == c) {
+            Some(x) => x.1.push(i),
+            None => comps.push((c, vec![i])),
+        }
+    }
+    for (_, v) in comps.iter_mut() {
+        v.sort_by_key(|i| derived(*i));
+    }
+    let mut chosen: Vec<usize> = vec![];
+    let mut round = 0;
+    while chosen.len() < max {
+        let mut any = false;
+        for (_, v) in &comps {
+            if chosen.len() < max
+                && let Some(i) = v.get(round)
+            {
+                chosen.push(*i);
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+        round += 1;
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
 /// Summary of one case: status, channels (final / min / max), modes, spectra peaks, metrics,
 /// error and log tail.
 pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
@@ -77,13 +121,13 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     let varies = |i: usize| {
         let d = &r.data[i];
         let (mn, mx) = d.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
-        mx - mn > 1e-9 * mx.abs().max(mn.abs()).max(1e-3)
+        mx - mn > 1e-9 * mx.abs().max(mn.abs()).max(0.1)
     };
     let idx: Vec<usize> = if q.is_empty() { all.iter().copied().filter(|i| varies(*i)).collect() } else { all.clone() };
     if !idx.is_empty() || !all.is_empty() {
         s += &format!("  channels ({} of {}{}): comp | name [unit]: final, min, max\n", idx.len().min(o.max_channels), idx.len(), if idx.len() < all.len() { format!(", {} constant ones not listed", all.len() - idx.len()) } else { String::new() });
     }
-    for i in idx.iter().take(o.max_channels) {
+    for i in pick_channels(r, &idx, o.max_channels).iter() {
         let (ch, d) = (&r.channels[*i], &r.data[*i]);
         let mn = d.iter().cloned().fold(f64::INFINITY, f64::min);
         let mx = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);

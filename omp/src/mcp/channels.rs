@@ -1,0 +1,112 @@
+//! Result channels of a component kind, found by assembling a minimal model that holds one
+//! component of that kind (plus what it needs to exist: a circuit ground, a refrigerant loop).
+//! The channel names come from the same code that fills the results of a run, so they never go
+//! stale. Kinds that are expensive or need hardware to assemble (CFD, FE parts, vehicles,
+//! acoustics) are not probed.
+
+use crate::library::{self, Domain};
+use crate::model::Project;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Kinds that are not assembled for a probe, with the text shown instead.
+fn skipped(kind: &str) -> Option<&'static str> {
+    const FE: &[&str] = &["fe_line", "fe_shell", "fe_solid", "peri_solid"];
+    if kind.starts_with("cfd_") {
+        return Some("channels are created per domain and object when the run starts (forces, torques, loads, probe values); see the manual");
+    }
+    if FE.contains(&kind) {
+        return Some("channels (displacements, stresses, temperatures per connection area) exist after a run and depend on the mesh");
+    }
+    if kind.starts_with("vehicle_") || kind.starts_with("veh_") {
+        return Some("channels exist after a run: chassis motion (also roll / pitch rate and, with Cd > 0, the aerodynamic drag force), engine, transmission (also the torque converter: slippage, torques, output speed), driver inputs, per wheel tire forces, slip, camber angle, tire deflection and suspension values, tracked vehicles: sprocket and maximum track shoe tension; a vehicle terrain on SCM soil adds the soil sinkage under each wheel");
+    }
+    if kind.starts_with("ac_") || kind.starts_with("wbm_") {
+        return Some("results are spectra (sound pressure levels), not time channels");
+    }
+    if kind.starts_with("chem_") {
+        return Some("results are curves and metrics of the study, not time channels");
+    }
+    None
+}
+
+/// Result channels of `kind` as (name, unit), x / y / z variants collapsed, or `None` when the
+/// kind cannot be probed (see [`note`]). Cached.
+pub fn channels_of(kind: &str) -> Option<Vec<(String, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Vec<(String, String)>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(kind) {
+        return v.clone();
+    }
+    let v = if skipped(kind).is_some() || library::def(kind).is_none() {
+        None
+    } else {
+        // assembling can fail or even panic for an odd lone component: that only means "no list"
+        std::panic::catch_unwind(|| probe(kind)).ok().flatten()
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(kind.to_string(), v.clone());
+    v
+}
+
+/// Why no channel list is available for `kind` (a hint to read channels after a run).
+pub fn note(kind: &str) -> &'static str {
+    skipped(kind).unwrap_or("channels appear after the first run (this component needs other components around it to be assembled alone)")
+}
+
+fn first_port(kind: &str, domain: Domain) -> Option<&'static str> {
+    library::def(kind).and_then(|d| d.ports.iter().find(|p| p.domain == domain)).map(|p| p.name.as_str())
+}
+
+fn probe(kind: &str) -> Option<Vec<(String, String)>> {
+    let mut p = Project::default();
+    p.components.clear();
+    let id = p.add(kind, [0.0, 0.0]);
+    if kind.starts_with("el_") && kind != "el_ground" {
+        let g = p.add("el_ground", [150.0, 0.0]);
+        if let Some(pin) = first_port(kind, Domain::Electric) {
+            p.connect((id, pin), (g, "p"));
+        }
+    }
+    if matches!(kind, "ref_compressor" | "ref_condenser" | "ref_evaporator" | "ref_valve") {
+        let mut ids = vec![];
+        for (k, x) in [("ref_compressor", 0.0), ("ref_condenser", 150.0), ("ref_valve", 300.0), ("ref_evaporator", 450.0)] {
+            ids.push(if k == kind { id } else { p.add(k, [x, 0.0]) });
+        }
+        for w in 0..4 {
+            p.connect((ids[w], "out"), (ids[(w + 1) % 4], "in"));
+        }
+    }
+    p.study.t_end = 0.1;
+    let built = crate::assemble::assemble(&p, 0).ok()?;
+    let name = p.comp(id)?.name.clone();
+    let mut seen = std::collections::HashSet::new();
+    let own: Vec<(String, String)> = built.channels.iter().filter(|c| c.comp == name).map(|c| (c.name.clone(), c.unit.clone())).filter(|c| seen.insert(c.clone())).collect();
+    if own.is_empty() {
+        return None;
+    }
+    Some(collapse(own))
+}
+
+/// "position x", "position y", "position z" -> "position x/y/z".
+fn collapse(v: Vec<(String, String)>) -> Vec<(String, String)> {
+    // (name head or full name, axes collected, unit)
+    let mut rows: Vec<(String, String, String)> = vec![];
+    for (n, u) in v {
+        if let Some((head, last)) = n.rsplit_once(' ')
+            && matches!(last, "x" | "y" | "z")
+            && !head.is_empty()
+            && let Some(r) = rows.last_mut()
+            && r.0 == head
+            && r.2 == u
+            && !r.1.is_empty()
+        {
+            r.1 += &format!("/{last}");
+            continue;
+        }
+        match n.rsplit_once(' ') {
+            Some((head, last)) if matches!(last, "x" | "y" | "z") && !head.is_empty() => rows.push((head.to_string(), last.to_string(), u)),
+            _ => rows.push((n, String::new(), u)),
+        }
+    }
+    rows.into_iter().map(|(h, a, u)| (if a.is_empty() { h } else { format!("{h} {a}") }, u)).collect()
+}

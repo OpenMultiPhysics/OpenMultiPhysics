@@ -6,14 +6,15 @@
 use super::icons::{self, ui as ic};
 use eframe::egui::{self, Color32, RichText};
 use omp::mcp::acp;
+use omp::mcp::attach::{self, Attachment, File, Image};
 use omp::mcp::bridge::{Bridge, UiAccess, UiJob, ui_channel};
-use omp::mcp::config::{self, ANTHROPIC_MODELS, AcpAgent, DEFAULT_MCP_PORT, Provider, Settings};
+use omp::mcp::config::{self, ANTHROPIC_MODELS, AcpAgent, AcpCfg, AcpOption, CLAUDE_THINKING_MEDIUM, DEFAULT_MCP_PORT, OPENAI_EFFORTS, Provider, Settings};
 use omp::mcp::llm::{self, Event, Turn};
 use omp::mcp::setup::{self, Item};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -22,6 +23,12 @@ enum Tab {
     /// setup instructions: ACP, API keys, MCP clients
     Info,
 }
+
+/// Thinking budgets offered for the Claude Code agent.
+const THINKING_BUDGETS: &[(Option<u32>, &str)] = &[(None, "default"), (Some(0), "off"), (Some(4_000), "low"), (Some(CLAUDE_THINKING_MEDIUM), "medium"), (Some(32_000), "high")];
+
+/// Narrowest message box beside which the Send / Attach labels are kept on one line.
+const MIN_INPUT_W: f32 = 220.0;
 
 const EXAMPLES: &[&str] = &[
     "Load the slider-crank example, run it and tell me the maximum piston velocity.",
@@ -52,8 +59,17 @@ pub struct Assistant {
     copied: Option<String>,
     settings_msg: Option<String>,
     show_key: bool,
+    /// images and files attached to the message being written (pasted, dropped or picked)
+    pending: Vec<Attachment>,
+    /// thumbnails of the attached images, by the address of their bytes (the entry holds the
+    /// bytes, so that no other image can get the address while the entry exists)
+    thumbs: HashMap<usize, (Arc<Vec<u8>>, egui::TextureHandle)>,
+    /// why the last attachment was refused
+    attach_msg: Option<String>,
     /// what the running agent process was started for: provider, ACP agent, command line
     agent_key: (Provider, AcpAgent, String),
+    /// the agent setups ([`options_key`]) that listed their options since the app started
+    listed: HashSet<String>,
 }
 
 impl Assistant {
@@ -87,6 +103,10 @@ impl Assistant {
             copied: None,
             settings_msg: None,
             show_key: false,
+            pending: vec![],
+            thumbs: HashMap::new(),
+            attach_msg: None,
+            listed: HashSet::new(),
         };
         a.sync_bridge();
         a
@@ -127,20 +147,38 @@ impl Assistant {
 
     fn send(&mut self, ctx: &egui::Context) {
         let text = self.input.trim().to_string();
-        if text.is_empty() || self.busy {
+        if (text.is_empty() && self.pending.is_empty()) || self.busy {
             return;
         }
         self.input.clear();
-        self.history.push(Turn::User(text));
-        self.busy = true;
+        let attachments = std::mem::take(&mut self.pending);
+        self.attach_msg = None;
+        let text = if text.is_empty() { "See the attached file(s).".to_string() } else { text };
+        self.history.push(Turn::User { text, attachments });
         self.stick = true;
+        let (history, access) = (self.history.clone(), self.access.clone());
+        self.spawn(ctx, move |settings, cancel, tx, wake, agent| llm::run_agent(settings, history, access, cancel, tx, wake, agent));
+    }
+
+    /// Starts the ACP agent to list the models and thinking levels it offers.
+    fn load_options(&mut self, ctx: &egui::Context) {
+        if !self.busy {
+            self.spawn(ctx, |settings, cancel, tx, wake, agent| acp::connect(&settings, &agent, &cancel, &tx, &wake));
+        }
+    }
+
+    /// Runs `work` on a worker thread that reports to the window.
+    fn spawn(&mut self, ctx: &egui::Context, work: impl FnOnce(Settings, Arc<AtomicBool>, Sender<Event>, Box<dyn Fn()>, acp::Slot) + Send + 'static) {
+        // a change of agent settings not yet applied would end the process started here
+        self.sync_agent();
+        self.busy = true;
         self.status = "starting…".into();
         self.cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         self.rx = Some(rx);
-        let (settings, history, access, cancel, agent) = (self.settings.clone(), self.history.clone(), self.access.clone(), self.cancel.clone(), self.agent.clone());
+        let (settings, cancel, agent) = (self.settings.clone(), self.cancel.clone(), self.agent.clone());
         let c = ctx.clone();
-        let spawned = std::thread::Builder::new().stack_size(16 << 20).spawn(move || llm::run_agent(settings, history, access, cancel, tx, move || c.request_repaint(), agent));
+        let spawned = std::thread::Builder::new().stack_size(16 << 20).spawn(move || work(settings, cancel, tx, Box::new(move || c.request_repaint()), agent));
         if let Err(e) = spawned {
             self.finish(Some(format!("cannot start the assistant thread: {e}")));
         }
@@ -173,6 +211,12 @@ impl Assistant {
                     self.stick = true;
                 }
                 Ok(Event::Status(s)) => self.status = s,
+                Ok(Event::Options(a, o)) => {
+                    if a == self.settings.acp.agent {
+                        self.listed.insert(options_key(&self.settings.acp));
+                    }
+                    self.settings.acp.offered.insert(a.label().into(), o);
+                }
                 Ok(Event::Done) => done = Some(None),
                 Ok(Event::Failed(e)) => done = Some(Some(e)),
                 Err(TryRecvError::Empty) => break,
@@ -257,7 +301,8 @@ impl Assistant {
 
     fn chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let ready = self.settings.ready();
-        self.mode_bar(ui);
+        self.take_attachments(ui);
+        self.mode_bar(ui, ctx);
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.model_label()).weak().small());
             if let Some(b) = &self.bridge {
@@ -267,6 +312,7 @@ impl Assistant {
                 if ui.add_enabled(!self.history.is_empty(), icons::button(ic::TRASH, "Clear")).on_hover_text("Start a new conversation").clicked() {
                     self.stop();
                     self.history.clear();
+                    self.thumbs.clear();
                     acp::close(&self.agent);
                 }
             });
@@ -294,7 +340,7 @@ impl Assistant {
             });
         }
         // the conversation takes the space above the input box
-        let input_h = 92.0;
+        let input_h = 92.0 + if self.pending.is_empty() { 0.0 } else { 88.0 } + if self.attach_msg.is_some() { 18.0 } else { 0.0 };
         let h = (ui.available_height() - input_h).max(80.0);
         // results of tool calls by id
         let results: HashMap<&str, (&str, bool)> = self.history.iter().filter_map(|t| if let Turn::Tool { id, content, is_error, .. } = t { Some((id.as_str(), (content.as_str(), *is_error))) } else { None }).collect();
@@ -312,14 +358,28 @@ impl Assistant {
             }
             for (i, t) in self.history.iter().enumerate() {
                 match t {
-                    Turn::User(s) => {
+                    Turn::User { text, attachments } => {
                         egui::Frame::new().fill(ui.visuals().faint_bg_color.gamma_multiply(2.0)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(RichText::new("You").small().weak());
-                            ui.add(egui::Label::new(s.as_str()).selectable(true));
+                            if !attachments.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for a in attachments {
+                                        match a {
+                                            Attachment::Image(im) => {
+                                                if let Some(t) = thumb(&mut self.thumbs, ctx, im) {
+                                                    ui.add(egui::Image::new((t.id(), fit(t.size_vec2(), 96.0)))).on_hover_text(format!("{} × {} px", im.width, im.height));
+                                                }
+                                            }
+                                            Attachment::File(f) => file_chip(ui, f),
+                                        }
+                                    }
+                                });
+                            }
+                            ui.add(egui::Label::new(text.as_str()).selectable(true));
                         });
                     }
-                    Turn::Assistant { text, calls } => {
+                    Turn::Assistant { text, calls, .. } => {
                         if !text.is_empty() {
                             ui.label(RichText::new("Assistant").small().weak());
                             ui.add(egui::Label::new(text.as_str()).selectable(true));
@@ -348,26 +408,97 @@ impl Assistant {
         }
         ui.separator();
         let mut send = false;
+        if !self.pending.is_empty() {
+            let mut remove: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, a) in self.pending.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        match a {
+                            Attachment::Image(im) => {
+                                if let Some(t) = thumb(&mut self.thumbs, ctx, im) {
+                                    ui.add(egui::Image::new((t.id(), fit(t.size_vec2(), 56.0)))).on_hover_text(format!("{} × {} px", im.width, im.height));
+                                }
+                            }
+                            Attachment::File(f) => file_chip(ui, f),
+                        }
+                        if ui.add(icons::button(ic::CLOSE, "Remove").small()).on_hover_text("Do not send this attachment").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+            });
+            if let Some(i) = remove {
+                let a = self.pending.remove(i);
+                self.thumbs.remove(&a.key());
+            }
+        }
+        if let Some(m) = &self.attach_msg {
+            ui.colored_label(Color32::from_rgb(235, 170, 70), RichText::new(m).small());
+        }
         ui.horizontal(|ui| {
             let id = egui::Id::unique("assistant_input");
             // Enter sends: take it before the text field turns it into a new line
             if ui.memory(|m| m.has_focus(id)) && !self.busy && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 send = true;
             }
-            let te = egui::TextEdit::multiline(&mut self.input).id(id).desired_rows(3).desired_width(ui.available_width() - 70.0).hint_text("Message (Enter sends, Shift+Enter for a new line)");
+            // button labels stay on one line while the message box keeps a usable width beside them;
+            // in a narrower window they wrap in a narrow column instead
+            let text_w = ["Send", "Stop", "Attach"].into_iter().map(|t| egui::WidgetText::from(t).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x).fold(0.0, f32::max);
+            let sp = ui.spacing();
+            let full_w = (text_w + icons::SIZE + sp.icon_spacing + 2.0 * sp.button_padding.x).ceil() + 2.0;
+            let one_line = ui.available_width() - full_w - sp.item_spacing.x >= MIN_INPUT_W;
+            let field_w = ui.available_width() - if one_line { full_w + sp.item_spacing.x } else { 70.0 };
+            let te = egui::TextEdit::multiline(&mut self.input).id(id).desired_rows(3).desired_width(field_w).hint_text("Message (Enter sends, Shift+Enter for a new line; paste an image or drop a file to attach it)");
             ui.add_enabled(!self.busy, te);
             ui.vertical(|ui| {
+                if one_line {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                }
                 if self.busy {
                     if ui.add(icons::button(ic::STOP, "Stop")).on_hover_text("Stop the assistant (a running study is cancelled)").clicked() {
                         self.stop();
                     }
-                } else if ui.add_enabled(!self.input.trim().is_empty(), egui::Button::new(("Send", icons::atom(ic::SEND)))).clicked() {
+                } else if ui.add_enabled(!self.input.trim().is_empty() || !self.pending.is_empty(), egui::Button::new(("Send", icons::atom(ic::SEND)))).clicked() {
                     send = true;
+                }
+                let room = self.pending.len() < attach::MAX_PER_MESSAGE;
+                if ui.add_enabled(room, icons::button(ic::IMPORT, "Attach")).on_hover_text(format!("Attach an image or a file (PDF, text, data, an OpenMultiPhysics model; up to {} each). You can also paste an image with Ctrl/Cmd+V or drop files on this window.", attach::fmt_size(attach::MAX_FILE_BYTES))).clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                {
+                    let r = Attachment::from_path(&path);
+                    self.add_attachment(r);
                 }
             });
         });
         if send {
             self.send(ctx);
+        }
+    }
+
+    /// Images pasted (Ctrl/Cmd+V with an image on the clipboard) and files dropped on the window.
+    fn take_attachments(&mut self, ui: &egui::Ui) {
+        let (pasted, dropped) = ui.input(|i| (i.events.iter().filter_map(|e| if let egui::Event::PasteImage(im) = e { Some(im.clone()) } else { None }).collect::<Vec<_>>(), i.raw.dropped_files.clone()));
+        for im in pasted {
+            let rgba: Vec<u8> = im.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+            self.add_attachment(Image::from_rgba(im.size[0], im.size[1], rgba).map(Attachment::Image));
+        }
+        for f in dropped {
+            let r = Attachment::from_path(f.path());
+            self.add_attachment(r);
+        }
+    }
+
+    fn add_attachment(&mut self, r: Result<Attachment, String>) {
+        match r {
+            Ok(_) if self.pending.len() >= attach::MAX_PER_MESSAGE => self.attach_msg = Some(format!("At most {} attachments per message.", attach::MAX_PER_MESSAGE)),
+            Ok(a) if self.pending.iter().map(|p| p.size()).sum::<u64>() + a.size() > attach::MAX_TOTAL_BYTES => {
+                self.attach_msg = Some(format!("{} would take the attachments of this message over {} in total; remove one first.", a.name(), attach::fmt_size(attach::MAX_TOTAL_BYTES)))
+            }
+            Ok(im) => {
+                self.pending.push(im);
+                self.attach_msg = None;
+            }
+            Err(e) => self.attach_msg = Some(e),
         }
     }
 
@@ -381,8 +512,10 @@ impl Assistant {
     }
 
     /// The mode dropdown of the Chat tab: the Claude account through an ACP agent, or an API key,
-    /// with the agent or the provider and model next to it. A change applies to the next message.
-    fn mode_bar(&mut self, ui: &mut egui::Ui) {
+    /// with the agent or the provider, the model and its thinking level next to it, and the other
+    /// model settings below. A change applies to the next message.
+    fn mode_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut load = false;
         ui.add_enabled_ui(!self.busy, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let acp = self.settings.provider == Provider::Acp;
@@ -400,6 +533,7 @@ impl Assistant {
                             ui.selectable_value(&mut self.settings.acp.agent, a, a.label());
                         }
                     });
+                    load = self.acp_options(ui);
                 } else {
                     egui::ComboBox::from_id_salt("assistant_api").selected_text(self.settings.provider.label()).show_ui(ui, |ui| {
                         for p in [Provider::Anthropic, Provider::OpenAi] {
@@ -417,9 +551,103 @@ impl Assistant {
                     } else {
                         ui.add(egui::TextEdit::singleline(&mut self.settings.openai.model).desired_width(130.0).hint_text("model"));
                     }
+                    self.effort_box(ui);
                 }
             });
+            if self.settings.provider != Provider::Acp {
+                egui::CollapsingHeader::new(RichText::new("Model settings").small()).id_salt("assistant_model_settings").show(ui, |ui| self.model_limits(ui));
+            }
         });
+        if load {
+            self.load_options(ctx);
+        }
+    }
+
+    /// The thinking (reasoning) effort of an API model.
+    fn effort_box(&mut self, ui: &mut egui::Ui) {
+        let levels = match self.settings.provider {
+            Provider::Anthropic => config::anthropic_efforts(&self.settings.anthropic.model),
+            _ => OPENAI_EFFORTS,
+        };
+        if levels.is_empty() {
+            return;
+        }
+        let selected = format!("Thinking: {}", self.settings.effort().unwrap_or("default"));
+        let effort = &mut self.settings.active_mut().effort;
+        egui::ComboBox::from_id_salt("assistant_effort")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(effort, String::new(), "default");
+                for l in levels {
+                    ui.selectable_value(effort, l.to_string(), *l);
+                }
+            })
+            .response
+            .on_hover_text("How much the model thinks before it answers: higher levels are slower, use more tokens and may need a larger reply token limit. Not every OpenAI-compatible model accepts it");
+    }
+
+    /// The model and thinking selectors of the ACP agent. Returns whether the agent is to be
+    /// started to list them.
+    fn acp_options(&mut self, ui: &mut egui::Ui) -> bool {
+        // the list is missing, or left from an earlier run of the app or another agent command
+        let stale = !self.listed.contains(&options_key(&self.settings.acp));
+        let cfg = &mut self.settings.acp;
+        let agent = cfg.agent.label();
+        let offered: Vec<AcpOption> = cfg.offered.get(agent).cloned().unwrap_or_default();
+        for o in &offered {
+            let picked = cfg.wanted(o).unwrap_or_else(|| o.current.clone());
+            let shown = o.values.iter().find(|v| v.0 == picked).map_or(picked.as_str(), |v| v.1.as_str());
+            egui::ComboBox::from_id_salt(("assistant_acp", &o.id)).selected_text(format!("{}: {shown}", o.name)).show_ui(ui, |ui| {
+                for (value, name) in &o.values {
+                    if ui.selectable_label(picked == *value, name.as_str()).clicked() {
+                        cfg.chosen.entry(agent.into()).or_default().insert(o.id.clone(), value.clone());
+                    }
+                }
+            });
+        }
+        // Claude Code takes a thinking budget at start-up when it offers no thinking level
+        if cfg.agent == AcpAgent::Claude && !offered.iter().any(|o| o.category == "thought_level") {
+            let shown = THINKING_BUDGETS.iter().find(|b| b.0 == cfg.thinking_tokens).map_or("custom", |b| b.1);
+            egui::ComboBox::from_id_salt("assistant_thinking")
+                .selected_text(format!("Thinking: {shown}"))
+                .show_ui(ui, |ui| {
+                    for (v, name) in THINKING_BUDGETS {
+                        ui.selectable_value(&mut cfg.thinking_tokens, *v, *name);
+                    }
+                })
+                .response
+                .on_hover_text("Thinking token budget of the agent (some models only distinguish off and on). A change restarts the agent");
+        }
+        let label = if offered.is_empty() { "Load models" } else { "Refresh" };
+        let (button, tip) = if stale {
+            // colored while there is something to load or refresh
+            (egui::Button::new(RichText::new(label).color(Color32::BLACK)).fill(Color32::from_rgb(235, 170, 70)), "Start the agent to get the models and options it offers now")
+        } else {
+            (egui::Button::new(label), "Start the agent and list the models and options it offers")
+        };
+        ui.add_enabled(cfg.exe().is_some(), button).on_hover_text(tip).clicked()
+    }
+
+    /// Limits and sampling of the API modes (Chat and Settings tabs).
+    fn model_limits(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Reply token limit");
+            ui.add(egui::DragValue::new(&mut self.settings.max_tokens).range(512..=64000).speed(64)).on_hover_text("Most tokens of one reply, thinking included");
+            ui.label("Most tool round trips per message");
+            ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(1..=100));
+        });
+        if self.settings.provider == Provider::OpenAi {
+            ui.horizontal(|ui| {
+                let t = &mut self.settings.openai.temperature;
+                let mut set = t.is_some();
+                if ui.checkbox(&mut set, "Temperature").on_hover_text("Off: the server's default. Some reasoning models accept no other").changed() {
+                    *t = set.then_some(1.0);
+                }
+                if let Some(v) = t {
+                    ui.add(egui::Slider::new(v, 0.0..=2.0));
+                }
+            });
+        }
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
@@ -478,19 +706,14 @@ impl Assistant {
                 });
                 ui.label(RichText::new("Any server with the OpenAI chat-completions API and tool calling works. The model must support tool calls; for Ollama pull one that does (e.g. llama3.1, qwen2.5, mistral-nemo).").small().weak());
             } else {
-                ui.label(RichText::new("Default model claude-sonnet-5-5; also claude-opus-5-5 (strongest) and claude-haiku-5-5 (fastest, cheapest).").small().weak());
+                ui.label(RichText::new("Default model claude-sonnet-5-5; also claude-opus-5-5, claude-haiku-5-5 (fastest, cheapest) and claude-fable-5-2 (most capable). The thinking level is picked on the Chat tab.").small().weak());
             }
             ui.label(RichText::new(format!("Key in use: {}", self.settings.key_source())).small());
             ui.label(RichText::new(format!("The key is stored in {} (readable by your user only), never in model files. Environment variables {} are used when the field is empty.", Settings::path().display(), self.settings.key_env_vars().join(" / "))).small().weak());
             }
             ui.add_space(6.0);
             if provider != Provider::Acp {
-                ui.horizontal(|ui| {
-                    ui.label("Most tool round trips per message");
-                    ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(1..=100));
-                    ui.label("Reply token limit");
-                    ui.add(egui::DragValue::new(&mut self.settings.max_tokens).range(512..=64000).speed(64));
-                });
+                self.model_limits(ui);
             }
             ui.separator();
             ui.label(RichText::new("MCP server for other assistants").strong());
@@ -628,7 +851,12 @@ impl Assistant {
 
 /// What the agent process depends on (it is restarted when this changes).
 fn agent_key(s: &Settings) -> (Provider, AcpAgent, String) {
-    (s.provider, s.acp.agent, format!("{}|{}", s.acp.command_line(), s.acp.account_only))
+    (s.provider, s.acp.agent, s.acp.process_key())
+}
+
+/// What the options an agent offers depend on.
+fn options_key(c: &AcpCfg) -> String {
+    format!("{:?}|{}|{}", c.agent, c.command_line(), c.account_only)
 }
 
 /// One tool call of the assistant: a collapsed line with the outcome, details on demand.
@@ -673,4 +901,29 @@ fn brief_args(a: &serde_json::Value) -> String {
     let Some(o) = a.as_object() else { return String::new() };
     let s = o.iter().map(|(k, v)| format!("{k}={}", match v { serde_json::Value::String(s) => s.clone(), other => other.to_string() })).collect::<Vec<_>>().join(", ");
     clip(&s.replace('\n', " "), 70)
+}
+
+/// A non-image attachment: file icon, name and size.
+fn file_chip(ui: &mut egui::Ui, f: &File) {
+    egui::Frame::new().fill(ui.visuals().faint_bg_color.gamma_multiply(2.0)).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
+        let short: String = if f.name.chars().count() > 26 { format!("{}…", f.name.chars().take(25).collect::<String>()) } else { f.name.clone() };
+        icons::label(ui, ic::BOOK, format!("{short} · {}", attach::fmt_size(f.data.len() as u64))).on_hover_text(format!("{} ({})", f.name, f.mime));
+    });
+}
+
+/// The thumbnail texture of an attached image (made once).
+fn thumb(thumbs: &mut HashMap<usize, (Arc<Vec<u8>>, egui::TextureHandle)>, ctx: &egui::Context, im: &Image) -> Option<egui::TextureHandle> {
+    let key = Arc::as_ptr(&im.data) as usize;
+    if let Some((_, t)) = thumbs.get(&key) {
+        return Some(t.clone());
+    }
+    let (w, h, rgba) = im.thumbnail(192)?;
+    let t = ctx.load_texture("assistant_attachment", egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), egui::TextureOptions::LINEAR);
+    thumbs.insert(key, (im.data.clone(), t.clone()));
+    Some(t)
+}
+
+/// `size` scaled down to a height of at most `max_h`.
+fn fit(size: egui::Vec2, max_h: f32) -> egui::Vec2 {
+    size * (max_h / size.y.max(1.0)).min(1.0)
 }

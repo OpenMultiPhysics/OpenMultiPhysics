@@ -14,6 +14,28 @@ pub fn num_of(v: &Json) -> Option<f64> {
     }
 }
 
+/// Like [`num_of`], and a text with a unit suffix ("20 mm", "5 kN", "90 deg", "1500 rpm") is
+/// converted into `unit`, the unit of the attribute (units of one family only, see `units.rs`).
+pub fn num_in(v: &Json, unit: &str) -> Option<f64> {
+    if let Some(x) = num_of(v) {
+        return Some(x);
+    }
+    let Json::String(s) = v else { return None };
+    let t = s.trim();
+    // the longest number prefix followed by a known unit
+    let cuts: Vec<usize> = t.char_indices().map(|(i, _)| i).skip(1).collect();
+    for i in cuts {
+        let (num, rest) = (&t[..i], t[i..].trim());
+        if rest.is_empty() {
+            continue;
+        }
+        if let (Some(x), Some(_)) = (crate::model::parse_sci(num), crate::units::find(rest)) {
+            return crate::units::convert(x, rest, unit).filter(|y| y.is_finite());
+        }
+    }
+    None
+}
+
 /// `"[name]"` → `name` (a reference to a case-setup parameter).
 pub fn param_ref(v: &Json) -> Option<String> {
     if let Json::String(s) = v {
@@ -214,7 +236,7 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
             if let Some(p) = param_ref(v) {
                 return Ok(Value::Param(p));
             }
-            num_of(v).map(Value::Num).ok_or_else(|| bad(&format!("a number{} or a \"[case_param]\" reference", if u.is_empty() { String::new() } else { format!(" in {u}") })))
+            num_in(v, u).map(Value::Num).ok_or_else(|| bad(&format!("a number{} (a text with a unit of the same kind, such as \"20 mm\", is converted) or a \"[case_param]\" reference", if u.is_empty() { String::new() } else { format!(" in {u}") })))
         }
         ParamKind::Int => {
             if let Some(p) = param_ref(v) {

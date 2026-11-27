@@ -2,6 +2,7 @@
 //! folder (never in model files).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The per-user settings folder (`OMP_CONFIG_DIR` overrides it).
@@ -174,15 +175,62 @@ pub struct AcpCfg {
     pub command: String,
     /// drop the agent's API-key environment variables so the signed-in account is what runs
     pub account_only: bool,
+    /// thinking token budget of the Claude Code agent (`MAX_THINKING_TOKENS`, 0 = off);
+    /// medium to start with, `None` leaves the agent's default
+    pub thinking_tokens: Option<u32>,
+    /// the session options (model, thinking level) each agent offered last, by agent label
+    pub offered: BTreeMap<String, Vec<AcpOption>>,
+    /// the values picked for them: agent label, then option id
+    pub chosen: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// A session option an ACP agent offers, such as its model or thinking level.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpOption {
+    pub id: String,
+    pub name: String,
+    /// "model" or "thought_level"
+    pub category: String,
+    /// the value of the running session
+    pub current: String,
+    /// value and display name
+    pub values: Vec<(String, String)>,
 }
 
 impl Default for AcpCfg {
     fn default() -> Self {
-        AcpCfg { agent: AcpAgent::Claude, command: String::new(), account_only: true }
+        AcpCfg { agent: AcpAgent::Claude, command: String::new(), account_only: true, thinking_tokens: Some(CLAUDE_THINKING_MEDIUM), offered: BTreeMap::new(), chosen: BTreeMap::new() }
     }
 }
 
 impl AcpCfg {
+    /// The value an option of the running agent is to have: the one picked if it is on offer,
+    /// else for Claude Code a Sonnet model and medium thinking. `None` leaves the agent's own.
+    pub fn wanted(&self, o: &AcpOption) -> Option<String> {
+        let picked = self.chosen.get(self.agent.label()).and_then(|c| c.get(&o.id));
+        if let Some(p) = picked.filter(|p| o.values.iter().any(|v| v.0 == **p)) {
+            return Some(p.clone());
+        }
+        if self.agent != AcpAgent::Claude {
+            return None;
+        }
+        let find = |want: &dyn Fn(&str) -> bool| o.values.iter().find(|v| want(&v.0.to_lowercase())).map(|v| v.0.clone());
+        match o.category.as_str() {
+            // the plain Sonnet before variants of it, such as the long-context one
+            "model" => find(&|v| v == "sonnet").or_else(|| find(&|v| v.contains("sonnet") && !v.contains("1m"))).or_else(|| find(&|v| v.contains("sonnet"))),
+            "thought_level" => find(&|v| v == "medium"),
+            _ => None,
+        }
+    }
+
+    /// What the agent process is started with (it is restarted when this changes). The session
+    /// options are not part of it: they are changed in the running session.
+    pub fn process_key(&self) -> String {
+        let thinking = if self.agent == AcpAgent::Claude { self.thinking_tokens } else { None };
+        format!("{:?}|{}|{}|{thinking:?}", self.agent, self.command_line(), self.account_only)
+    }
+
     /// The command line in effect.
     pub fn command_line(&self) -> String {
         let c = self.command.trim();
@@ -444,6 +492,10 @@ pub struct ProviderCfg {
     pub base_url: String,
     /// stored in the config file; empty = use the environment variable
     pub api_key: String,
+    /// thinking (reasoning) effort; empty = the model's default
+    pub effort: String,
+    /// sampling temperature (OpenAI-compatible servers); `None` = the server's default
+    pub temperature: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -467,7 +519,26 @@ pub struct Settings {
     pub mcp_port: u16,
 }
 
-pub const ANTHROPIC_MODELS: &[&str] = &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"];
+pub const ANTHROPIC_MODELS: &[&str] = &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
+
+/// Effort levels offered for OpenAI-compatible reasoning models.
+pub const OPENAI_EFFORTS: &[&str] = &["low", "medium", "high"];
+
+/// The effort levels an Anthropic model accepts (none: the model has no effort setting).
+pub fn anthropic_efforts(model: &str) -> &'static [&'static str] {
+    let is = |p: &[&str]| p.iter().any(|p| model.starts_with(p));
+    if is(&["claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-opus-4-7", "claude-opus-4-8"]) {
+        &["low", "medium", "high", "xhigh", "max"]
+    } else if is(&["claude-opus-4-6", "claude-sonnet-4-6"]) {
+        &["low", "medium", "high", "max"]
+    } else if is(&["claude-opus-4-5"]) {
+        &["low", "medium", "high"]
+    } else {
+        &[]
+    }
+}
+/// The thinking budget that stands for "medium" with the Claude Code agent.
+pub const CLAUDE_THINKING_MEDIUM: u32 = 10_000;
 pub const DEFAULT_MCP_PORT: u16 = 27879;
 
 
@@ -477,8 +548,8 @@ impl Default for Settings {
             provider: Provider::Acp,
             provider_chosen: false,
             api_provider: Provider::Anthropic,
-            anthropic: ProviderCfg { model: "claude-sonnet-5-5".into(), base_url: "https://api.anthropic.com".into(), api_key: String::new() },
-            openai: ProviderCfg { model: "gpt-4.1".into(), base_url: "https://api.openai.com/v1".into(), api_key: String::new() },
+            anthropic: ProviderCfg { model: "claude-sonnet-5-5".into(), base_url: "https://api.anthropic.com".into(), api_key: String::new(), ..Default::default() },
+            openai: ProviderCfg { model: "gpt-4.1".into(), base_url: "https://api.openai.com/v1".into(), api_key: String::new(), ..Default::default() },
             acp: AcpCfg::default(),
             max_tokens: 8192,
             max_steps: 30,
@@ -571,6 +642,17 @@ impl Settings {
             Provider::Anthropic | Provider::Acp => &["ANTHROPIC_API_KEY"],
             Provider::OpenAi => &["OPENAI_API_KEY", "OMP_LLM_API_KEY"],
         }
+    }
+
+    /// The effort to send with an API request: the chosen one, if the model accepts it.
+    pub fn effort(&self) -> Option<&str> {
+        let c = self.active();
+        let offered = match self.provider {
+            Provider::Anthropic => anthropic_efforts(&c.model),
+            Provider::OpenAi => OPENAI_EFFORTS,
+            Provider::Acp => &[],
+        };
+        offered.contains(&c.effort.as_str()).then_some(c.effort.as_str())
     }
 
     /// The key to use: the stored one, else the environment's.

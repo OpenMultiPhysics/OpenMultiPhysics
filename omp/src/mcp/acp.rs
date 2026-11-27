@@ -8,9 +8,18 @@
 //! conversation ([`Slot`]).
 //!
 //! Permissions: the app does not offer file-system or terminal access to the agent, and answers
-//! its permission requests itself: tools of OpenMultiPhysics are allowed, anything else refused.
+//! its permission requests itself: tools of OpenMultiPhysics are allowed, and so is reading an
+//! attached file that the app saved for the agent (see below); anything else is refused.
+//!
+//! Attachments: pasted images go to the agent as `image` content blocks of `session/prompt` when
+//! it advertises `promptCapabilities.image`; other files as embedded `resource` blocks (text or
+//! base64 blob) when it advertises `promptCapabilities.embeddedContext`. Otherwise they are
+//! saved as files and passed as `resource_link` blocks (a baseline capability), with the paths
+//! named in the text. An OpenMultiPhysics model file is only named (with its saved path) so that
+//! the agent opens it with the `open_model` tool.
 
-use super::config::{self, AcpCfg, Settings};
+use super::attach::{Attachment, FileKind, attach_dir};
+use super::config::{self, AcpAgent, AcpCfg, AcpOption, Settings};
 use super::llm::{Event, ToolCall, Turn};
 use super::setup;
 use super::summary::clip;
@@ -51,8 +60,17 @@ pub struct Conn {
     session_id: String,
     key: String,
     auth_methods: Vec<String>,
+    /// the agent accepts `image` content blocks in prompts (`promptCapabilities.image`)
+    image_ok: bool,
+    /// ... and embedded `resource` blocks (`promptCapabilities.embeddedContext`)
+    embedded_ok: bool,
     /// the instructions (system prompt) went with an earlier prompt
     instructed: bool,
+    agent: AcpAgent,
+    /// the session options the agent offers (model, thinking level)
+    options: Vec<AcpOption>,
+    /// the model is listed the older way (`models`) and set with `session/set_model`
+    set_model: bool,
 }
 
 impl Drop for Conn {
@@ -134,7 +152,7 @@ impl<'a> Run<'a> {
     fn flush(&mut self, calls: Vec<ToolCall>) {
         let text = std::mem::take(&mut self.text).trim().to_string();
         if !text.is_empty() || !calls.is_empty() {
-            self.emit(Event::Turn(Turn::Assistant { text, calls }));
+            self.emit(Event::Turn(Turn::Assistant { text, calls, blocks: vec![] }));
         }
     }
 
@@ -208,7 +226,7 @@ impl<'a> Run<'a> {
             ident += " ";
             ident += &t.ident;
         }
-        let allowed = ident.to_lowercase().contains(MCP_NAME);
+        let allowed = ident.to_lowercase().contains(MCP_NAME) || reads_attachment(&params["toolCall"]);
         let options = params["options"].as_array().cloned().unwrap_or_default();
         let pick = |kinds: &[&str]| kinds.iter().find_map(|k| options.iter().find(|o| o["kind"] == *k)).and_then(|o| o["optionId"].as_str().map(str::to_string));
         let chosen = if allowed { pick(&["allow_once", "allow_always"]) } else { pick(&["reject_once", "reject_always"]) };
@@ -221,6 +239,82 @@ impl<'a> Run<'a> {
             None => json!({"outcome": {"outcome": "cancelled"}}),
         })
     }
+}
+
+/// A permission request to read only files of [`attach_dir`] (the files attached to a message).
+fn reads_attachment(call: &Json) -> bool {
+    reads_only_in(call, &attach_dir())
+}
+
+/// Every path the request names (`locations` and the `rawInput` path keys together) must be an
+/// absolute path that exists and, with symbolic links and `..` resolved, lies inside `dir`.
+fn reads_only_in(call: &Json, dir: &std::path::Path) -> bool {
+    if call["kind"] != "read" {
+        return false;
+    }
+    let mut paths: Vec<&str> = call["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).collect();
+    paths.extend(["file_path", "path"].iter().filter_map(|k| call["rawInput"][*k].as_str()));
+    let Ok(root) = dir.canonicalize() else { return false };
+    !paths.is_empty()
+        && paths.iter().all(|p| {
+            let p = std::path::Path::new(p);
+            p.is_absolute() && p.canonicalize().is_ok_and(|c| c.starts_with(&root))
+        })
+}
+
+/// `file:` URI of an absolute path (spaces and other reserved characters percent-encoded).
+fn file_uri(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let mut out = String::from(if s.starts_with('/') { "file://" } else { "file:///" });
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The content blocks of a prompt: the attachments, then the text. Images go inline when the
+/// agent takes them and other files as embedded resources when it takes those; the rest are
+/// saved files sent as resource links, with their paths added to `text`. Models only get a note
+/// with their saved path (for `open_model`).
+fn prompt_blocks(attachments: &[Attachment], image_ok: bool, embedded_ok: bool, text: String) -> Result<Vec<Json>, String> {
+    let dir = attach_dir();
+    let mut blocks: Vec<Json> = vec![];
+    let mut text = text;
+    let mut linked: Vec<String> = vec![];
+    for a in attachments {
+        match a {
+            Attachment::Image(i) if image_ok => blocks.push(json!({"type": "image", "data": i.base64(), "mimeType": i.mime})),
+            Attachment::File(f) if f.kind == FileKind::Model => text += &format!("\n\n{}", f.as_text()),
+            Attachment::File(f) if embedded_ok => {
+                let path = f.save(&dir)?;
+                let mut res = json!({"uri": file_uri(&path), "mimeType": f.mime});
+                match f.text() {
+                    Some(t) => res["text"] = json!(t),
+                    None => res["blob"] = json!(f.base64()),
+                }
+                blocks.push(json!({"type": "resource", "resource": res}));
+            }
+            other => {
+                let path = other.save(&dir)?;
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let mime = match other {
+                    Attachment::Image(i) => i.mime.to_string(),
+                    Attachment::File(f) => f.mime.clone(),
+                };
+                blocks.push(json!({"type": "resource_link", "uri": file_uri(&path), "name": name, "mimeType": mime}));
+                linked.push(path.display().to_string());
+            }
+        }
+    }
+    if !linked.is_empty() {
+        text += &format!("\n\n(The user attached {} file(s) that this agent cannot receive inline; read them with your file-reading tool: {}.)", linked.len(), linked.join(", "));
+    }
+    blocks.push(json!({"type": "text", "text": text}));
+    Ok(blocks)
 }
 
 /// Every name the agent gave a tool call, in one string.
@@ -285,6 +379,11 @@ impl Conn {
         let _ = std::fs::create_dir_all(&dir);
         // on Windows a .cmd / .bat (npx, gemini, …) runs through cmd.exe, and no console window opens
         let mut cmd = config::command(&exe, &argv[1..]).map_err(|e| format!("cannot start `{}`: {e}", cfg.command_line()))?;
+        if cfg.agent == AcpAgent::Claude
+            && let Some(t) = cfg.thinking_tokens
+        {
+            cmd.env("MAX_THINKING_TOKENS", t.to_string());
+        }
         cmd.current_dir(&dir).env("PATH", config::child_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if cfg.account_only {
             for v in cfg.agent.key_env_vars() {
@@ -323,7 +422,7 @@ impl Conn {
                 }
             }
         });
-        Ok(Conn { child, stdin, rx, stderr: log, next_id: 1, session_id: String::new(), key, auth_methods: vec![], instructed: false })
+        Ok(Conn { child, stdin, rx, stderr: log, next_id: 1, session_id: String::new(), key, auth_methods: vec![], image_ok: false, embedded_ok: false, instructed: false, agent: cfg.agent, options: vec![], set_model: false })
     }
 
     fn send(&mut self, v: &Json) -> Result<(), String> {
@@ -380,6 +479,9 @@ impl Conn {
                             if let Err(e) = self.send(&reply) {
                                 return Pump::Dead(e);
                             }
+                        } else if meth == "session/update" && m["params"]["update"]["sessionUpdate"] == "config_option_update" {
+                            self.options = config_options(&m["params"]["update"]["configOptions"]);
+                            run.emit(Event::Options(self.agent, self.options.clone()));
                         } else if meth == "session/update" {
                             run.update(&m["params"]["update"]);
                         }
@@ -400,6 +502,8 @@ impl Conn {
         let init = json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "openmultiphysics", "title": "OpenMultiPhysics", "version": env!("CARGO_PKG_VERSION")}});
         let r = c.call("initialize", init, run, cancel, Some(Duration::from_secs(120)));
         let r = c.finish(r, cfg)?;
+        c.image_ok = r["agentCapabilities"]["promptCapabilities"]["image"].as_bool().unwrap_or(false);
+        c.embedded_ok = r["agentCapabilities"]["promptCapabilities"]["embeddedContext"].as_bool().unwrap_or(false);
         c.auth_methods = r["authMethods"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
         let params = json!({
             "cwd": config::config_dir().join("acp").display().to_string(),
@@ -418,7 +522,52 @@ impl Conn {
         }
         let r = c.finish(r, cfg)?;
         c.session_id = r["sessionId"].as_str().ok_or("the agent did not open a session")?.to_string();
+        c.options = config_options(&r["configOptions"]);
+        if !c.options.iter().any(|o| o.category == "model")
+            && let Some(m) = model_option(&r["models"])
+        {
+            c.options.insert(0, m);
+            c.set_model = true;
+        }
         Ok(c)
+    }
+
+    /// Sets the session options to the values picked in the settings or the defaults
+    /// ([`AcpCfg::wanted`]), the model first (the
+    /// thinking levels on offer can depend on it). A value the agent refuses is reported in the
+    /// chat; the error is how the request ended when the agent cannot go on.
+    fn apply_options(&mut self, cfg: &AcpCfg, run: &mut Run, cancel: &AtomicBool) -> Result<(), Pump> {
+        let mut ids: Vec<(bool, String)> = self.options.iter().map(|o| (o.category != "model", o.id.clone())).collect();
+        ids.sort();
+        for (_, id) in ids {
+            let Some(o) = self.options.iter().find(|o| o.id == id) else { continue };
+            let Some(want) = cfg.wanted(o) else { continue };
+            if o.current == want {
+                continue;
+            }
+            let (name, legacy) = (o.name.clone(), self.set_model && o.category == "model");
+            let sid = self.session_id.clone();
+            let (method, params) = if legacy { ("session/set_model", json!({"sessionId": sid, "modelId": want})) } else { ("session/set_config_option", json!({"sessionId": sid, "configId": id, "value": want})) };
+            match self.call(method, params, run, cancel, Some(Duration::from_secs(60))) {
+                Pump::Done(r) => {
+                    let mut new = config_options(&r["configOptions"]);
+                    if new.is_empty() {
+                        if let Some(o) = self.options.iter_mut().find(|o| o.id == id) {
+                            o.current = want.clone();
+                        }
+                    } else {
+                        // keep a model listed the older way
+                        if self.set_model {
+                            new.splice(0..0, self.options.iter().filter(|o| o.category == "model").cloned());
+                        }
+                        self.options = new;
+                    }
+                }
+                Pump::Rpc(e) => run.emit(Event::Turn(Turn::Note(format!("error: the agent did not accept the {name} setting: {}", rpc_message(&e))))),
+                other => return Err(other),
+            }
+        }
+        Ok(())
     }
 
     /// The result of a request, or why there is none.
@@ -436,12 +585,86 @@ impl Conn {
     }
 }
 
+/// The model and thinking-level selectors of a `configOptions` list. Other options, such as
+/// the permission mode, are left to the agent.
+fn config_options(list: &Json) -> Vec<AcpOption> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            let id = o["id"].as_str()?;
+            let category = o["category"].as_str().unwrap_or(id);
+            if !matches!(category, "model" | "thought_level") {
+                return None;
+            }
+            // the values may be listed in groups
+            let values: Vec<(String, String)> = o["options"]
+                .as_array()?
+                .iter()
+                .flat_map(|v| v["options"].as_array().map(|g| g.iter().collect::<Vec<_>>()).unwrap_or_else(|| vec![v]))
+                .filter_map(|v| {
+                    let value = v["value"].as_str()?;
+                    Some((value.to_string(), v["name"].as_str().unwrap_or(value).to_string()))
+                })
+                .collect();
+            Some(AcpOption { id: id.into(), name: o["name"].as_str().unwrap_or(id).into(), category: category.into(), current: o["currentValue"].as_str().unwrap_or("").into(), values })
+        })
+        .collect()
+}
+
+/// The model selector of a session's `models` state (agents without `configOptions`).
+fn model_option(models: &Json) -> Option<AcpOption> {
+    let values: Vec<(String, String)> = models["availableModels"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| {
+            let id = m["modelId"].as_str()?;
+            Some((id.to_string(), m["name"].as_str().unwrap_or(id).to_string()))
+        })
+        .collect();
+    Some(AcpOption { id: "model".into(), name: "Model".into(), category: "model".into(), current: models["currentModelId"].as_str().unwrap_or("").into(), values })
+}
+
+/// Starts the agent (unless it runs already) to learn which models and thinking levels it
+/// offers, and keeps it for the next message.
+pub fn connect(settings: &Settings, slot: &Slot, cancel: &Arc<AtomicBool>, tx: &Sender<Event>, wake: &dyn Fn()) {
+    let cfg = &settings.acp;
+    let key = cfg.process_key();
+    let mut run = Run { tx, wake, text: String::new(), tools: HashMap::new(), status: "" };
+    let conn = slot.lock().ok().and_then(|mut g| g.take()).filter(|c| c.key == key);
+    let opened = match conn {
+        Some(c) => Ok(c),
+        None => Conn::open(cfg, key, &mut run, cancel),
+    };
+    let result = opened.and_then(|mut c| {
+        if let Err(p) = c.apply_options(cfg, &mut run, cancel) {
+            c.finish(p, cfg)?;
+        }
+        run.emit(Event::Options(c.agent, c.options.clone()));
+        if c.options.is_empty() {
+            run.emit(Event::Turn(Turn::Note(format!("{} offers no model or thinking options", cfg.agent.label()))));
+        }
+        if !cancel.load(Ordering::Relaxed)
+            && let Ok(mut g) = slot.lock()
+        {
+            *g = Some(c);
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => run.emit(Event::Done),
+        Err(e) if e == CANCELLED => {}
+        Err(e) => run.emit(Event::Failed(e)),
+    }
+}
+
 /// The earlier conversation as text, for an agent that starts without it.
 fn transcript(history: &[Turn]) -> String {
     let lines: Vec<String> = history
         .iter()
         .filter_map(|t| match t {
-            Turn::User(s) => Some(format!("User: {}", clip(s, 1500))),
+            Turn::User { text, attachments } if attachments.is_empty() => Some(format!("User: {}", clip(text, 1500))),
+            Turn::User { text, attachments } => Some(format!("User: {} [attached: {}]", clip(text, 1500), attachments.iter().map(|a| a.name()).collect::<Vec<_>>().join(", "))),
             Turn::Assistant { text, .. } if !text.is_empty() => Some(format!("Assistant: {}", clip(text, 1500))),
             _ => None,
         })
@@ -453,8 +676,8 @@ fn transcript(history: &[Turn]) -> String {
 /// reported through `tx` and `wake`.
 pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<AtomicBool>, tx: &Sender<Event>, wake: &dyn Fn()) {
     let cfg = &settings.acp;
-    let Some(Turn::User(user)) = history.last() else { return };
-    let key = format!("{:?}|{}|{}", cfg.agent, cfg.command_line(), cfg.account_only);
+    let Some(Turn::User { text: user, attachments }) = history.last() else { return };
+    let key = cfg.process_key();
     let mut run = Run { tx, wake, text: String::new(), tools: HashMap::new(), status: "" };
     // the agent of the conversation so far, unless the settings changed
     let mut conn = slot.lock().ok().and_then(|mut g| g.take()).filter(|c| c.key == key);
@@ -472,6 +695,22 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
                 }
             },
         };
+        match c.apply_options(cfg, &mut run, cancel) {
+            Ok(()) => run.emit(Event::Options(c.agent, c.options.clone())),
+            // the process of an earlier message is gone: start another
+            Err(Pump::Dead(_)) if reused => {
+                reused = false;
+                continue;
+            }
+            Err(p) => {
+                if let Err(e) = c.finish(p, cfg)
+                    && e != CANCELLED
+                {
+                    run.emit(Event::Failed(e));
+                }
+                return;
+            }
+        }
         let mut prompt = String::new();
         if !c.instructed {
             prompt += super::prompt::SYSTEM_PROMPT;
@@ -486,7 +725,11 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
         c.instructed = true;
         run.status("thinking…");
         let sid = c.session_id.clone();
-        let r = c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}), &mut run, cancel, None);
+        let blocks = match prompt_blocks(attachments, c.image_ok, c.embedded_ok, prompt) {
+            Ok(b) => b,
+            Err(e) => return run.emit(Event::Failed(e)),
+        };
+        let r = c.call("session/prompt", json!({"sessionId": sid, "prompt": blocks}), &mut run, cancel, None);
         let outcome = match r {
             // the process of an earlier message is gone: start another and send the message again
             Pump::Dead(_) if reused => {
@@ -529,6 +772,74 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_inline_embedded_or_as_files() {
+        use crate::mcp::attach::{File, Image};
+        let img = Attachment::Image(Image::from_rgba(4, 4, vec![255; 64]).unwrap());
+        let b = prompt_blocks(std::slice::from_ref(&img), true, false, "hi".into()).unwrap();
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0]["type"], "image");
+        assert_eq!(b[0]["mimeType"], "image/png");
+        assert_eq!(b[1]["text"], "hi");
+        assert_eq!(prompt_blocks(&[], false, false, "hi".into()).unwrap().len(), 1);
+        // a text file embedded as a text resource, a binary one as a blob
+        let t = Attachment::File(File::new("a.csv", b"x,y\n".to_vec()).unwrap());
+        let b = prompt_blocks(std::slice::from_ref(&t), false, true, "hi".into()).unwrap();
+        assert_eq!(b[0]["type"], "resource");
+        assert_eq!(b[0]["resource"]["text"], "x,y\n");
+        assert!(b[0]["resource"]["uri"].as_str().unwrap().starts_with("file://"));
+        let bin = Attachment::File(File::new("a.bin", vec![0, 1, 2]).unwrap());
+        let b = prompt_blocks(std::slice::from_ref(&bin), false, true, "hi".into()).unwrap();
+        assert_eq!(b[0]["resource"]["blob"], "AAEC");
+        // without embedded content: a resource link, and its path in the text
+        let b = prompt_blocks(std::slice::from_ref(&bin), false, false, "hi".into()).unwrap();
+        assert_eq!(b[0]["type"], "resource_link");
+        assert!(b[1]["text"].as_str().unwrap().contains("cannot receive inline"));
+    }
+
+    #[test]
+    fn file_uri_encodes_spaces() {
+        assert_eq!(file_uri(std::path::Path::new("/Users/a b/c.png")), "file:///Users/a%20b/c.png");
+    }
+
+    #[test]
+    fn only_attachments_may_be_read() {
+        let base = std::env::temp_dir().join(format!("omp_acp_perm_{}", std::process::id()));
+        let dir = base.join("attachments");
+        std::fs::create_dir_all(&dir).unwrap();
+        let inside = dir.join("a.png");
+        let outside = base.join("secret.txt");
+        std::fs::write(&inside, b"x").unwrap();
+        std::fs::write(&outside, b"y").unwrap();
+        let read = |locs: &[&std::path::Path], raw: Option<&std::path::Path>| {
+            let mut c = json!({"kind": "read", "locations": locs.iter().map(|p| json!({"path": p.display().to_string()})).collect::<Vec<_>>()});
+            if let Some(r) = raw {
+                c["rawInput"] = json!({"file_path": r.display().to_string()});
+            }
+            reads_only_in(&c, &dir)
+        };
+        assert!(read(&[&inside], None));
+        assert!(read(&[&inside], Some(&inside)));
+        assert!(!read(&[&outside], None));
+        // a path that climbs out of the folder
+        assert!(!read(&[&dir.join("..").join("secret.txt")], None));
+        // one good location does not excuse a bad raw input
+        assert!(!read(&[&inside], Some(&outside)));
+        // a path that does not exist, no paths, relative paths, other kinds of request
+        assert!(!read(&[&dir.join("missing.png")], None));
+        assert!(!read(&[], None));
+        assert!(!reads_only_in(&json!({"kind": "read", "rawInput": {"path": "a.png"}}), &dir));
+        assert!(!reads_only_in(&json!({"kind": "edit", "locations": [{"path": inside.display().to_string()}]}), &dir));
+        #[cfg(unix)]
+        {
+            // a link inside the folder that points outside it
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(!read(&[&link], None));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn missing_node_points_to_info_tab() {

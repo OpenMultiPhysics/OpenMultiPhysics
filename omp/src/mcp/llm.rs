@@ -3,7 +3,8 @@
 //! tool-use loop that drives the tool layer on the live model.
 
 use super::acp;
-use super::config::{Provider, Settings};
+use super::attach::{Attachment, File, FileKind, clean_name, fmt_size};
+use super::config::{AcpAgent, AcpOption, Provider, Settings};
 use super::summary::clip;
 use super::tools::{self, Access};
 use serde_json::{Value as Json, json};
@@ -23,8 +24,11 @@ pub struct ToolCall {
 /// One entry of the conversation.
 #[derive(Clone, Debug)]
 pub enum Turn {
-    User(String),
-    Assistant { text: String, calls: Vec<ToolCall> },
+    /// the user's message with what is attached to it (pasted screenshots, files)
+    User { text: String, attachments: Vec<Attachment> },
+    /// `blocks`: the reply's content as the Anthropic API sent it, kept when it has thinking
+    /// blocks, which go back unchanged while the tool-use loop runs; empty otherwise
+    Assistant { text: String, calls: Vec<ToolCall>, blocks: Vec<Json> },
     Tool { id: String, name: String, content: String, is_error: bool },
     /// shown to the user only (errors, "stopped")
     Note(String),
@@ -35,6 +39,8 @@ pub enum Event {
     Turn(Turn),
     /// what the worker is doing now ("thinking…", "running add_component")
     Status(String),
+    /// the session options an ACP agent offers now
+    Options(AcpAgent, Vec<AcpOption>),
     Done,
     Failed(String),
 }
@@ -42,6 +48,7 @@ pub enum Event {
 struct Reply {
     text: String,
     calls: Vec<ToolCall>,
+    blocks: Vec<Json>,
 }
 
 /// The conversation as the provider needs it: notes dropped, every tool call answered.
@@ -62,11 +69,11 @@ fn sanitize(h: &[Turn]) -> Vec<Turn> {
                     out.push(t.clone());
                 }
             }
-            Turn::User(_) => {
+            Turn::User { .. } => {
                 flush(&mut out, &mut pending);
                 out.push(t.clone());
             }
-            Turn::Assistant { calls, text } => {
+            Turn::Assistant { calls, text, .. } => {
                 flush(&mut out, &mut pending);
                 if text.is_empty() && calls.is_empty() {
                     continue;
@@ -77,7 +84,35 @@ fn sanitize(h: &[Turn]) -> Vec<Turn> {
         }
     }
     flush(&mut out, &mut pending);
-    out
+    compact(out)
+}
+
+/// Images and PDFs are sent with the latest message that has them only; earlier ones become a
+/// short note in that message's text, so that a long conversation (and every step of the
+/// tool-use loop) does not send them all again and run into the request size limit.
+fn compact(mut h: Vec<Turn>) -> Vec<Turn> {
+    let payload = |a: &Attachment| matches!(a, Attachment::Image(_) | Attachment::File(File { kind: FileKind::Pdf, .. }));
+    let last = h.iter().rposition(|t| matches!(t, Turn::User { attachments, .. } if attachments.iter().any(payload)));
+    for (i, t) in h.iter_mut().enumerate() {
+        let Turn::User { text, attachments } = t else { continue };
+        if Some(i) == last || !attachments.iter().any(payload) {
+            continue;
+        }
+        let mut notes: Vec<String> = vec![];
+        attachments.retain(|a| match a {
+            Attachment::Image(im) => {
+                notes.push(format!("image {}×{}", im.width, im.height));
+                false
+            }
+            Attachment::File(f) if f.kind == FileKind::Pdf => {
+                notes.push(format!("PDF {} ({})", clean_name(&f.name), fmt_size(f.data.len() as u64)));
+                false
+            }
+            Attachment::File(_) => true,
+        });
+        *text = format!("{text}\n[sent earlier, not included again: {}]", notes.join(", "));
+    }
+    h
 }
 
 fn post_json(url: &str, headers: &[(&str, String)], body: &Json) -> Result<(u16, Json), String> {
@@ -106,10 +141,33 @@ fn http_error(status: u16, v: &Json, key_hint: &str) -> String {
 
 fn anthropic_messages(h: &[Turn]) -> Vec<Json> {
     let mut out: Vec<Json> = vec![];
-    for t in sanitize(h) {
+    let turns = sanitize(h);
+    // thinking blocks are replayed within the current tool-use loop only: earlier messages are
+    // rebuilt without them, since `compact` may have changed the history they belong to
+    let last_user = turns.iter().rposition(|t| matches!(t, Turn::User { .. }));
+    for (i, t) in turns.into_iter().enumerate() {
         match t {
-            Turn::User(s) => out.push(json!({"role": "user", "content": s})),
-            Turn::Assistant { text, calls } => {
+            Turn::User { text, attachments } => {
+                if attachments.is_empty() {
+                    out.push(json!({"role": "user", "content": text}));
+                } else {
+                    // what is attached first, then the question about it
+                    let mut c: Vec<Json> = attachments
+                        .iter()
+                        .map(|a| match a {
+                            Attachment::Image(i) => json!({"type": "image", "source": {"type": "base64", "media_type": i.mime, "data": i.base64()}}),
+                            Attachment::File(f) if f.kind == FileKind::Pdf => json!({"type": "document", "title": f.name, "source": {"type": "base64", "media_type": "application/pdf", "data": f.base64()}}),
+                            Attachment::File(f) => json!({"type": "text", "text": f.as_text()}),
+                        })
+                        .collect();
+                    if !text.is_empty() {
+                        c.push(json!({"type": "text", "text": text}));
+                    }
+                    out.push(json!({"role": "user", "content": c}));
+                }
+            }
+            Turn::Assistant { blocks, .. } if !blocks.is_empty() && Some(i) > last_user => out.push(json!({"role": "assistant", "content": blocks})),
+            Turn::Assistant { text, calls, .. } => {
                 let mut c: Vec<Json> = vec![];
                 if !text.is_empty() {
                     c.push(json!({"type": "text", "text": text}));
@@ -143,7 +201,7 @@ fn anthropic(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
     let base = s.anthropic.base_url.trim_end_matches('/');
     let url = if base.ends_with("/v1") { format!("{base}/messages") } else { format!("{base}/v1/messages") };
     let tools: Vec<Json> = tools::tool_defs().iter().map(|d| json!({"name": d.name, "description": d.description, "input_schema": d.schema})).collect();
-    let body = json!({
+    let mut body = json!({
         "model": s.anthropic.model,
         "max_tokens": s.max_tokens,
         // the tools and the system prompt are the same on every call: cache them
@@ -151,11 +209,23 @@ fn anthropic(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
         "tools": tools,
         "messages": anthropic_messages(h),
     });
+    if let Some(e) = s.effort() {
+        body["output_config"] = json!({"effort": e});
+        // Opus 4.5 takes an effort but no adaptive thinking
+        if !s.anthropic.model.starts_with("claude-opus-4-5") {
+            body["thinking"] = json!({"type": "adaptive"});
+        }
+    }
     let (status, v) = post_json(&url, &[("x-api-key", key), ("anthropic-version", "2023-06-01".into()), ("content-type", "application/json".into())], &body)?;
     if status >= 400 {
         return Err(http_error(status, &v, "ANTHROPIC_API_KEY"));
     }
-    let mut r = Reply { text: String::new(), calls: vec![] };
+    let mut r = Reply { text: String::new(), calls: vec![], blocks: vec![] };
+    if let Some(a) = v["content"].as_array()
+        && a.iter().any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+    {
+        r.blocks = a.clone();
+    }
     for b in v["content"].as_array().into_iter().flatten() {
         match b["type"].as_str() {
             Some("text") => {
@@ -174,12 +244,28 @@ fn anthropic(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
     Ok(r)
 }
 
-fn openai_messages(h: &[Turn]) -> Vec<Json> {
+/// `pdf_ok`: the server takes PDFs as `file` content parts (OpenAI does; other servers get a note).
+fn openai_messages(h: &[Turn], pdf_ok: bool) -> Vec<Json> {
     let mut out = vec![json!({"role": "system", "content": super::prompt::SYSTEM_PROMPT})];
     for t in sanitize(h) {
         match t {
-            Turn::User(s) => out.push(json!({"role": "user", "content": s})),
-            Turn::Assistant { text, calls } => {
+            Turn::User { text, attachments } => {
+                if attachments.is_empty() {
+                    out.push(json!({"role": "user", "content": text}));
+                } else {
+                    let mut c: Vec<Json> = vec![];
+                    if !text.is_empty() {
+                        c.push(json!({"type": "text", "text": text}));
+                    }
+                    c.extend(attachments.iter().map(|a| match a {
+                        Attachment::Image(i) => json!({"type": "image_url", "image_url": {"url": i.data_uri()}}),
+                        Attachment::File(f) if f.kind == FileKind::Pdf && pdf_ok => json!({"type": "file", "file": {"filename": f.name, "file_data": format!("data:application/pdf;base64,{}", f.base64())}}),
+                        Attachment::File(f) => json!({"type": "text", "text": f.as_text()}),
+                    }));
+                    out.push(json!({"role": "user", "content": c}));
+                }
+            }
+            Turn::Assistant { text, calls, .. } => {
                 let mut m = json!({"role": "assistant", "content": text});
                 if !calls.is_empty() {
                     m["tool_calls"] = Json::Array(calls.iter().map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args.to_string()}})).collect());
@@ -214,9 +300,17 @@ fn openai(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
     if key.is_none() && !s.is_local() {
         return Err(format!("no API key: {}", s.key_source()));
     }
+    // PDFs are sent as file parts to OpenAI itself; other servers may not know them
+    let pdf_ok = s.openai.base_url.contains("api.openai.com");
     let url = format!("{}/chat/completions", s.openai.base_url.trim_end_matches('/'));
     let tools: Vec<Json> = tools::tool_defs().iter().map(|d| json!({"type": "function", "function": {"name": d.name, "description": d.description, "parameters": flatten_schema(&d.schema)}})).collect();
-    let body = json!({"model": s.openai.model, "messages": openai_messages(h), "tools": tools, "max_tokens": s.max_tokens});
+    let mut body = json!({"model": s.openai.model, "messages": openai_messages(h, pdf_ok), "tools": tools, "max_tokens": s.max_tokens});
+    if let Some(e) = s.effort() {
+        body["reasoning_effort"] = json!(e);
+    }
+    if let Some(t) = s.openai.temperature {
+        body["temperature"] = json!(t);
+    }
     let mut headers = vec![("content-type", "application/json".to_string())];
     if let Some(k) = key {
         headers.push(("authorization", format!("Bearer {k}")));
@@ -244,7 +338,7 @@ fn parse_openai(v: &Json) -> Result<Reply, String> {
     if m.is_null() {
         return Err(format!("unexpected reply: {}", clip(&v.to_string(), 300)));
     }
-    let mut r = Reply { text: m["content"].as_str().unwrap_or("").to_string(), calls: vec![] };
+    let mut r = Reply { text: m["content"].as_str().unwrap_or("").to_string(), calls: vec![], blocks: vec![] };
     for (i, c) in m["tool_calls"].as_array().into_iter().flatten().enumerate() {
         let raw = c["function"]["arguments"].as_str().unwrap_or("{}");
         let args = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(raw).unwrap_or_else(|_| Json::String(raw.to_string())) };
@@ -259,11 +353,20 @@ fn parse_openai(v: &Json) -> Result<Reply, String> {
 
 /// One model call.
 fn complete(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
-    match s.provider {
+    let r = match s.provider {
         Provider::Anthropic => anthropic(s, h),
         Provider::OpenAi => openai(s, h),
         Provider::Acp => Err("the ACP agent runs its own loop".into()),
-    }
+    };
+    // a rejected request with an image or a PDF in it: the model may not accept them
+    r.map_err(|e| {
+        let rejected = ["HTTP 400", "HTTP 413", "HTTP 415", "HTTP 422"].iter().any(|c| e.starts_with(c));
+        if rejected && h.iter().any(|t| matches!(t, Turn::User { attachments, .. } if attachments.iter().any(|a| matches!(a, Attachment::Image(_) | Attachment::File(File { kind: FileKind::Pdf, .. }))))) {
+            format!("{e} — the conversation contains an image or a PDF: check that the model accepts it and that it is not too large, or start a new conversation (Clear) without it")
+        } else {
+            e
+        }
+    })
 }
 
 /// The tool-use loop for one user message: asks the model, runs the tool calls it makes against
@@ -294,17 +397,24 @@ pub fn run_agent(settings: Settings, mut history: Vec<Turn>, access: Arc<dyn Acc
             return;
         }
         // providers may repeat ids; keep them unique within a conversation
+        let mut blocks = reply.blocks;
         let calls: Vec<ToolCall> = reply
             .calls
             .into_iter()
             .map(|mut c| {
+                let sent = c.id.clone();
                 while !seen_calls.insert(c.id.clone()) {
                     c.id.push('_');
+                }
+                if c.id != sent
+                    && let Some(b) = blocks.iter_mut().find(|b| b["type"] == "tool_use" && b["id"] == sent.as_str())
+                {
+                    b["id"] = json!(c.id);
                 }
                 c
             })
             .collect();
-        let turn = Turn::Assistant { text: reply.text.trim().to_string(), calls: calls.clone() };
+        let turn = Turn::Assistant { text: reply.text.trim().to_string(), calls: calls.clone(), blocks };
         history.push(turn.clone());
         send(Event::Turn(turn));
         if calls.is_empty() {
@@ -326,4 +436,87 @@ pub fn run_agent(settings: Settings, mut history: Vec<Turn>, access: Arc<dyn Acc
         }
     }
     send(Event::Failed(format!("stopped after {} steps without a final answer (raise the step limit in Settings, or ask it to continue)", settings.max_steps)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::attach::Image;
+
+    fn with_image() -> Vec<Turn> {
+        let img = Image::from_rgba(2, 2, vec![255; 16]).unwrap();
+        vec![Turn::User { text: "what is this?".into(), attachments: vec![Attachment::Image(img)] }]
+    }
+
+    fn with_files() -> Vec<Turn> {
+        let f = |n: &str, d: &[u8]| Attachment::File(File::new(n, d.to_vec()).unwrap());
+        vec![Turn::User { text: "summarize".into(), attachments: vec![f("t.csv", b"a,b\n1,2\n"), f("p.pdf", b"%PDF-1.4 x"), f("b.bin", &[0, 1, 2])] }]
+    }
+
+    #[test]
+    fn anthropic_image_block() {
+        let m = anthropic_messages(&with_image());
+        let c = m[0]["content"].as_array().unwrap();
+        assert_eq!(c[0]["type"], "image");
+        assert_eq!(c[0]["source"]["type"], "base64");
+        assert_eq!(c[0]["source"]["media_type"], "image/png");
+        assert!(c[0]["source"]["data"].as_str().is_some_and(|d| !d.is_empty()));
+        assert_eq!(c[1], json!({"type": "text", "text": "what is this?"}));
+        // a message without attachments stays a plain string
+        let m = anthropic_messages(&[Turn::User { text: "hi".into(), attachments: vec![] }]);
+        assert_eq!(m[0]["content"], "hi");
+    }
+
+    #[test]
+    fn anthropic_file_blocks() {
+        let m = anthropic_messages(&with_files());
+        let c = m[0]["content"].as_array().unwrap();
+        assert_eq!(c[0]["type"], "text");
+        assert!(c[0]["text"].as_str().unwrap().starts_with("<file name=\"t.csv\">"));
+        assert_eq!(c[1]["type"], "document");
+        assert_eq!(c[1]["source"]["media_type"], "application/pdf");
+        assert_eq!(c[2]["type"], "text");
+        assert!(c[2]["text"].as_str().unwrap().contains("could not be sent"));
+        assert_eq!(c[3], json!({"type": "text", "text": "summarize"}));
+    }
+
+    #[test]
+    fn earlier_images_and_pdfs_are_not_sent_again() {
+        let mut h = with_image();
+        h.push(Turn::Assistant { text: "a plot".into(), calls: vec![], blocks: vec![] });
+        h.extend(with_files());
+        let m = anthropic_messages(&h);
+        // the first message keeps its question and says what it had; the latest keeps its payloads
+        assert_eq!(m[0]["content"], "what is this?\n[sent earlier, not included again: image 2×2]");
+        let c = m[2]["content"].as_array().unwrap();
+        assert!(c.iter().any(|b| b["type"] == "document"));
+        // text files stay
+        h.push(Turn::Assistant { text: "ok".into(), calls: vec![], blocks: vec![] });
+        h.extend(with_image());
+        let m = anthropic_messages(&h);
+        let c = m[2]["content"].as_array().unwrap();
+        assert!(c.iter().all(|b| b["type"] != "document") && c.iter().any(|b| b["type"] == "text" && b["text"].as_str().unwrap().starts_with("<file name=")));
+        assert!(m[4]["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"));
+    }
+
+    #[test]
+    fn openai_image_url_block() {
+        let m = openai_messages(&with_image(), false);
+        let c = m[1]["content"].as_array().unwrap();
+        assert_eq!(c[0]["type"], "text");
+        assert_eq!(c[1]["type"], "image_url");
+        assert!(c[1]["image_url"]["url"].as_str().is_some_and(|u| u.starts_with("data:image/png;base64,")));
+    }
+
+    #[test]
+    fn openai_pdf_as_file_part_or_note() {
+        let c = &openai_messages(&with_files(), true)[1]["content"];
+        assert_eq!(c[2]["type"], "file");
+        assert_eq!(c[2]["file"]["filename"], "p.pdf");
+        assert!(c[2]["file"]["file_data"].as_str().unwrap().starts_with("data:application/pdf;base64,"));
+        let c = &openai_messages(&with_files(), false)[1]["content"];
+        assert_eq!(c[2]["type"], "text");
+        assert!(c[2]["text"].as_str().unwrap().contains("PDF"));
+        assert!(c[1]["text"].as_str().unwrap().starts_with("<file name="));
+    }
 }

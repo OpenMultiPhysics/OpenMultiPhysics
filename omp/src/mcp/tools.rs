@@ -117,6 +117,11 @@ impl ToolDef {
     }
 }
 
+/// A string that lives as long as the program (tool descriptions that are built from the library once).
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
 /// Time-stepping settings of the circuit engine (a separate object: the `set_study` schema is at the macro recursion limit).
 fn circuit_step_props() -> Json {
     json!({
@@ -180,16 +185,16 @@ fn build_defs() -> Vec<ToolDef> {
     use Effect::*;
     let t = |name, effect, description, schema| ToolDef { name, effect, description, schema };
     vec![
-        t("list_components", ReadOnly, "Search the component library. Without arguments lists every kind grouped by dimension and category (kind ids only); with a query or filter lists matching kinds with a one-line description. Use describe_component for ports and attributes.",
-            obj(json!({"query": st("words that must all occur in the kind id, name, description or physics object such as a Chrono class or Cantera reactor (e.g. 'revolute joint', 'beam', 'torque', 'IdealGasReactor')"), "dim": st("0D, 1D, 2D or 3D"), "category": st("rigid, flexible, connection, boundary, analysis or vehicle"), "physics": st("physics type: acoustics, chemistry, electrical, fluids, mechanics or thermal"), "limit": int("most results (default 40)")}), &[])),
-        t("describe_component", ReadOnly, "Ports and attributes of a library component kind: port names with domain (only ports of the same domain connect) and owner / connector role, attribute keys with type, unit, choices, default and help.",
+        t("list_components", ReadOnly, "Search the component library. Without arguments lists every kind grouped by dimension and category (kind ids only); with a query or filter lists matching kinds with a one-line description. Use describe_component for ports, attributes, the physics a component couples and its result channels.",
+            obj(json!({"query": st("words that must all occur in the kind id, name, description or physics object such as a Chrono class or Cantera reactor (e.g. 'revolute joint', 'beam', 'torque', 'IdealGasReactor')"), "dim": st("0D, 1D, 2D or 3D"), "category": st(&format!("a word of the category name: {}", category_words())), "physics": st(&format!("physics type: {}", physics_words())), "limit": int("most results (default 40)")}), &[])),
+        t("describe_component", ReadOnly, "Everything needed to use a library component kind: port names with domain (only ports of the same domain connect) and owner / connector role, a 'couples' line for kinds that bridge two physics (shaft<->3D body, motor<->circuit, heat<->electric ...), the result channels it produces (names and units, for the default attributes), and every attribute key with type, unit, choices, default and the full help.",
             obj(json!({"kind": st("component kind id from list_components, e.g. 'body' or 'revolute'")}), &["kind"])),
         t("model_summary", ReadOnly, "The open model in compact form: study, cases and case parameters, every component (id, name, kind, attributes that differ from the defaults), every connection and the number of model-check issues.",
             obj(json!({}), &[])),
         t("get_component", ReadOnly, "All attributes (with current values), ports and connections of one component.",
             obj(json!({"component": comp_ref("component id or name")}), &["component"])),
         t("add_component", Edits, "Place a component of a library kind on the model map. Optionally set attributes and connect it to another component in the same call (ports are chosen automatically when the pair is obvious). Returns the new id and the ports.",
-            obj(json!({"kind": st("component kind id (list_components)"), "name": st("unique name (default: generated)"), "params": json!({"type": "object", "description": "attributes to set, key -> value (see set_params for value formats)"}), "connect_to": comp_ref("existing component to connect to"), "port": st("port of the new component for connect_to"), "connect_port": st("port of connect_to"), "x": nu("map x (default: next free slot)"), "y": nu("map y")}), &["kind"])),
+            obj(json!({"kind": st("component kind id (list_components)"), "name": st("unique name (default: generated)"), "params": json!({"type": "object", "description": "attributes to set, key -> value (see set_params for value formats)"}), "connect_to": comp_ref("existing component to connect to"), "port": st("port of the new component for connect_to"), "connect_port": st("port of connect_to"), "x": nu("map x of the box centre, canvas units (default: next free slot of a 150 x 120 grid; boxes are 76 x 60; x grows right). arrange_layout replaces it"), "y": nu("map y of the box centre, canvas units (grows down)")}), &["kind"])),
         t("remove_component", Edits, "Delete a component and its connections.",
             obj(json!({"component": comp_ref("component id or name")}), &["component"])),
         t("rename_component", Edits, "Rename a component (names are unique).",
@@ -202,15 +207,15 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "port_a": st("port of a"), "port_b": st("port of b"), "links": json!({"type": "array", "description": "several connections: [{a, b, port_a?, port_b?}, …]", "items": {"type": "object"}})}), &[])),
         t("disconnect", Edits, "Remove the connections between two components (or, with only 'a', all connections of that component; with port_a, of that port).",
             obj(json!({"a": comp_ref("component"), "b": comp_ref("other component (optional)"), "port_a": st("only connections at this port of a"), "port_b": st("only connections at this port of b")}), &["a"])),
-        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency), time range and step, output interval, integrator, solver, gravity, modal and frequency-sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*). The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
+        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = steady-state frequency-domain / AC sweep), time range and step, output interval, integrator, solver, gravity, modal and frequency-sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*). The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
             obj(json!({
-                "kind": st("transient | static | modal | frequency"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 (scientific notation such as 1e-6 is fine)"), "out_dt": nu("output interval [s], at least 1e-8"),
+                "kind": st("transient | static | modal | frequency (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, and the AC sweep of a circuit). Static and modal studies ignore circuits, heat networks and gas networks; CFD runs in transient only"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 (scientific notation such as 1e-6 is fine)"), "out_dt": nu("output interval [s], at least 1e-8"),
                 "integrator": st("euler_linearized | euler_implicit | hht | newmark"), "solver": st("sparse_qr | sparse_lu | pardiso | mumps | admm | bb | apgd | psor"),
                 "gravity": json!({"type": "array", "items": {"type": "number"}, "description": "[gx, gy, gz] m/s²"}), "max_iters": int("Newton iterations"), "tol": nu("solver tolerance"),
                 "n_modes": int("number of modes (modal)"), "damped_modal": bo("damped modes"), "modal_preload": bo("static pre-load before the modal analysis"), "static_nonlinear": bo("nonlinear static"),
                 "f_min": nu("sweep start [Hz]"), "f_max": nu("sweep end [Hz]"), "n_freq": int("sweep points"), "freq_log": bo("logarithmic spacing"), "loss_factor": nu("structural loss factor η"),
                 "contact_method": st("smc | nsc"), "contact_model": st("hertz | hooke | flores | coulomb"), "multicore": st("auto | on | off"), "threads": int("OpenMP threads (0 = all)"),
-                "collision_envelope": nu("m (0 = default)"), "collision_margin": nu("m (0 = default)"), "stiff_contact": bo("SMC contact with Jacobians"),
+                "collision_envelope": nu("m (0 = automatic: NSC half the smallest half dimension of each body, at most 0.03; SMC none)"), "collision_margin": nu("m (0 = automatic: 2 % of the smallest half dimension of each body, at most 0.01)"), "stiff_contact": bo("SMC contact Jacobians in the implicit integration (stable for stiff contacts at large steps; needs a direct solver; impacts lose restitution through numerical damping at coarse steps)"),
                 "circuit_method": st("tr_bdf2 | trapezoidal | bdf2 | backward_euler (circuit integration rule)"), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-8"), "circuit_sw_points": nu("circuit steps per switching period"),
                 "circuit_max_iter": int("circuit iterations per step"), "circuit_reltol": nu("circuit relative tolerance"), "circuit_abstol": nu("circuit absolute tolerance"), "circuit_dc_init": bo("start the transient circuit from its DC operating point"), "ambient_temperature": nu("ambient temperature of the circuit self-heating models [°C]"),
                 "chem_rtol": nu("Cantera reactor relative tolerance (0 = default)"), "chem_atol": nu("Cantera reactor absolute tolerance (0 = default)"), "ignition_rise": nu("temperature rise [K] that marks an ignition"),
@@ -224,14 +229,14 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"index": int("case index (see model_summary)"), "name": st("new name"), "active": bo("run this case")}), &["index"])),
         t("add_case", Edits, "Add a case (it copies the parameter values of the last case).", obj(json!({"name": st("case name")}), &[])),
         t("remove_case", Edits, "Delete a case.", obj(json!({"index": int("case index")}), &["index"])),
-        t("arrange_layout", Edits, "Tidy the model map: place the components in a clean grid following their 3D positions and attach the connection lines to facing sides.", obj(json!({}), &[])),
+        t("arrange_layout", Edits, "Tidy the whole model map so people can follow it: components go into lanes by physics (controllers on top, then electrical, refrigerant, gas, CFD, shaft, 3D mechanics, acoustics, heat at the bottom) with the energy / signal flow left to right, grounds and boundary conditions beside what they act on, box sizes by role (central parts and devices larger, grounds and probes compact), and bend points for lines that would run through a box. Replaces every position and box size, so call it after the last add_component (again after later changes) on models you built, and not on a map the user arranged by hand unless asked. Returns what is left: box overlaps, lines through boxes, line crossings, label collisions (aim for 0 overlaps and 0 lines through boxes, few crossings).", obj(json!({}), &[])),
         t("validate_model", ReadOnly, "Run the model checks and list errors and warnings (errors block a run).", obj(json!({}), &[])),
         t("run_study", Runs, "Validate and run the study on the active cases (or the given case indices); returns compact results: per channel final / min / max, modes, spectrum peaks, metrics, error and log tail. Can take minutes for large models; the results also open in the app's Results view. Use get_results for more.",
             obj(json!({"cases": json!({"type": "array", "items": {"type": "integer"}, "description": "case indices to run (default: all active cases)"}), "channels": st("only report channels / spectra whose component or name contains this text"), "max_channels": int("most channels reported per case (default 24)"), "timeout_s": nu("stop after this many seconds (default 900)")}), &[])),
         t("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples).",
             obj(json!({"case": int("case index (default: all)"), "query": st("filter channels / spectra by component or name text"), "samples": int("return this many evenly spaced samples of each matching channel"), "max_channels": int("most channels (default 24)")}), &[])),
-        t("list_examples", ReadOnly, "Search the built-in example models, which are grouped by physics (acoustics, chemistry, electrical, fluids, mechanics, thermal; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples.",
-            obj(json!({"query": st("search words"), "physics": st("only examples of this physics: acoustics, chemistry, electrical, fluids, mechanics or thermal"), "limit": int("most results (default 25)")}), &[])),
+        t("list_examples", ReadOnly, leak(format!("Search the built-in example models, which are grouped by physics ({}; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples.", physics_words())),
+            obj(json!({"query": st("search words"), "physics": st(&format!("only examples of this physics: {}", physics_words())), "limit": int("most results (default 25)")}), &[])),
         t("load_example", Replaces, "Open a built-in example model (replaces the open model; the app can undo it).", obj(json!({"name": st("example id, number or part of its name (list_examples)")}), &["name"])),
         t("new_model", Replaces, "Start an empty model.", obj(json!({"name": st("model name")}), &[])),
         t("open_model", Files, "Open a model file (.json or .ompr, with results if it has any); replaces the open model.", obj(json!({"path": st("file path")}), &["path"])),
@@ -419,11 +424,29 @@ fn def_of(p: &Project, id: u32) -> Result<&'static CompDef, String> {
     library::def(&c.kind).ok_or_else(|| format!("{}: kind '{}' is not in the library", c.name, c.kind))
 }
 
+/// Spellings that name the same quantity under different attribute keys of different kinds (the
+/// library keeps both keys for compatibility): the first group member the kind has is used.
+const KEY_ALIASES: &[&[&str]] = &[
+    &["rho", "density", "mass_density"],
+    &["pos", "position", "center", "centre", "origin", "location"],
+    &["d", "diameter"],
+    &["E", "youngs_modulus", "elastic_modulus"],
+    &["nu", "poisson", "poisson_ratio"],
+    &["k", "stiffness"],
+];
+
+fn alias_param<'a>(def: &'a CompDef, key: &str) -> Option<&'a ParamDef> {
+    let low = key.to_lowercase();
+    let group = KEY_ALIASES.iter().find(|g| g.iter().any(|a| a.to_lowercase() == low))?;
+    group.iter().find_map(|a| def.param(a))
+}
+
 fn lookup_param<'a>(def: &'a CompDef, key: &str) -> Result<&'a ParamDef, String> {
     let n = norm(key);
     def.param(key)
         .or_else(|| def.params.iter().find(|p| p.key.to_lowercase() == key.to_lowercase()))
         .or_else(|| def.params.iter().find(|p| norm(p.label) == n))
+        .or_else(|| alias_param(def, key))
         .ok_or_else(|| {
             let mut near: Vec<&str> = def.params.iter().filter(|p| norm(p.key).contains(&n) || norm(p.label).contains(&n) || n.contains(&norm(p.key))).map(|p| p.key).collect();
             near.truncate(6);
@@ -525,7 +548,13 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         }
         "arrange_layout" => {
             *c.project = crate::demos::layout::arrange(c.project.clone());
-            Ok("model map arranged".into())
+            let q = crate::demos::layout_flow::quality(c.project);
+            let n = c.project.components.len();
+            let mut s = format!("model map arranged ({n} components): {} box overlaps, {} lines through boxes, {} line crossings, {} label collisions", q.overlap, q.line_box, q.line_line, q.label);
+            if q.overlap + q.line_box + q.line_line + q.label > 0 {
+                s += "\nto reduce what is left: remove redundant connections, or wire several parts through one common component, then arrange again";
+            }
+            Ok(s)
         }
         "validate_model" => Ok(validate_text(c.project)),
         "get_results" => get_results(c, a),
@@ -561,7 +590,7 @@ fn list_components(a: &Json) -> Result<String, String> {
     let dim = s_arg(a, "dim").map(|d| d.to_uppercase());
     let cat = s_arg(a, "category").map(|c| c.to_lowercase());
     let phys = match s_arg(a, "physics") {
-        Some(p) => Some(library::Physics::parse(p).ok_or("physics must be acoustics, chemistry, electrical, fluids, mechanics or thermal")?),
+        Some(p) => Some(library::Physics::parse(p).ok_or_else(|| format!("physics must be one of: {}", physics_words()))?),
         None => None,
     };
     let limit = u_arg(a, "limit")?.unwrap_or(40).max(1);
@@ -624,17 +653,51 @@ fn kind_or_suggest(kind: &str) -> Result<&'static CompDef, String> {
     Err(format!("unknown component kind '{kind}'{}; use list_components to search", if near.is_empty() { String::new() } else { format!(" (did you mean {}?)", near.join(", ")) }))
 }
 
+/// Words that select a library category in `list_components` (first word of each category name).
+fn category_words() -> String {
+    library::Cat::ALL.iter().map(|c| c.name().split(|ch: char| !ch.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", ")
+}
+
+/// Words that select a physics type in `list_components` / `list_examples`.
+fn physics_words() -> String {
+    library::Physics::ALL.iter().map(|p| p.name().split(|ch: char| !ch.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", ")
+}
+
+/// "Couples …" line of a kind with ports in two or more domains: where it bridges physics.
+fn couples_line(d: &CompDef) -> Option<String> {
+    let mut groups: Vec<(library::Domain, Vec<&str>)> = vec![];
+    for p in &d.ports {
+        match groups.iter_mut().find(|g| g.0 == p.domain) {
+            Some(g) => g.1.push(p.name.as_str()),
+            None => groups.push((p.domain, vec![p.name.as_str()])),
+        }
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+    let parts: Vec<String> = groups.iter().map(|(dm, ps)| format!("{} ({})", dm.name(), ps.join(", "))).collect();
+    Some(format!("couples: {}; each port connects only to ports of its own domain, so this component is the bridge between them", parts.join(" | ")))
+}
+
 fn describe_component(a: &Json) -> Result<String, String> {
     let d = kind_or_suggest(s_arg(a, "kind").unwrap_or(""))?;
-    let mut s = format!("{} — {} ({} {}; {})\n{}\n", d.kind, d.name, d.dim.short(), d.cat.name(), d.physics_ref(), clip(d.description, 500));
+    let mut s = format!("{} — {} ({} {}; {})\n{}\n", d.kind, d.name, d.dim.short(), d.cat.name(), d.physics_ref(), d.description);
     s += &format!("ports: {}\n", ports_str(&d.ports));
+    if let Some(c) = couples_line(d) {
+        s += &format!("{c}\n");
+    }
     if d.kind.starts_with("fe_") || d.kind == "plate" {
         s += "(finite element parts also get one owner port per connection area; geometry and meshing are edited in the app's FE part editor)\n";
+    }
+    match super::channels::channels_of(d.kind) {
+        Some(ch) => s += &format!("result channels (default attributes; each is reported as 'component name | channel'): {}\n", ch.iter().map(|(n, u)| if u.is_empty() || u == "-" { n.clone() } else { format!("{n} [{u}]") }).collect::<Vec<_>>().join(", ")),
+        None => s += &format!("result channels: {}\n", super::channels::note(d.kind)),
     }
     s += "attributes (key: type, default; * = shown only under a condition):\n";
     for p in &d.params {
         let cond = if p.show.is_some() { "*" } else { "" };
-        s += &format!("  {}{}: {}, default {}{}\n", p.key, cond, kind_str(&p.kind), show(&p.default), if p.help.is_empty() { String::new() } else { format!(" — {}", clip(p.help, 120)) });
+        let help = crate::docs::param_help(d.kind, p.key).replace("\n\n", " ").replace('\n', " ");
+        s += &format!("  {}{}: {}, default {}{}\n", p.key, cond, kind_str(&p.kind), show(&p.default), if help.is_empty() { String::new() } else { format!(" — {}", clip(&help, 350)) });
     }
     Ok(s)
 }
@@ -695,7 +758,12 @@ fn model_summary(c: &Ctx) -> String {
     if p.connections.len() > 200 {
         s += &format!("  … {} more\n", p.connections.len() - 200);
     }
-    s += &format!("model check: {ne} error(s), {} warning(s){}\n", issues.len() - ne, if issues.is_empty() { String::new() } else { " (validate_model)".into() });
+    s += &format!("model check: {ne} error(s), {} warning(s){}\n", issues.len() - ne, if issues.is_empty() { String::new() } else { " (validate_model lists all)".into() });
+    let mut first: Vec<&validate::Issue> = issues.iter().filter(|i| i.error).collect();
+    first.extend(issues.iter().filter(|i| !i.error));
+    for i in first.iter().take(3) {
+        s += &format!("  {} {}\n", if i.error { "ERROR  " } else { "warning" }, clip(&i.text(p), 200));
+    }
     s
 }
 
@@ -812,7 +880,13 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
     let mut s = format!("{}: set {}", comp.name, vals.iter().map(|(pd, v)| format!("{}={}", pd.key, clip(&show(v), 60))).collect::<Vec<_>>().join(", "));
     for (pd, _) in &vals {
         if !pd.visible_in(comp, Some(kind)) {
-            notes.push(format!("'{}' has no effect under the current settings of this component or study", pd.key));
+            let cond = |d: &Option<(&'static str, &'static [&'static str])>| d.map(|(k, v)| format!("{k} = {}", v.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(" or ")));
+            let need: Vec<String> = [cond(&pd.show), cond(&pd.show2)].into_iter().flatten().filter(|c| !c.starts_with('@')).collect();
+            notes.push(format!(
+                "'{}' has no effect under the current settings of this component or study{}",
+                pd.key,
+                if need.is_empty() { String::new() } else { format!(": it applies when {} (set that attribute first)", need.join(" and ")) }
+            ));
         }
     }
     undefined.sort();
@@ -824,6 +898,64 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
         s += &format!("\nnote: {n}");
     }
     Ok(s)
+}
+
+/// Why two components cannot be connected: the model rule that refuses each candidate port pair, or,
+/// when no ports share a domain, the library kinds that bridge the two domains.
+fn explain_no_pair(p: &Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&str>) -> String {
+    let (na, nb) = (name_of(p, ia), name_of(p, ib));
+    let (ports_a, ports_b) = (p.ports(ia), p.ports(ib));
+    let cand_a: Vec<&library::PortDef> = ports_a.iter().filter(|x| pa.is_none_or(|n| n == x.name)).collect();
+    let cand_b: Vec<&library::PortDef> = ports_b.iter().filter(|x| pb.is_none_or(|n| n == x.name)).collect();
+    let mut reasons: Vec<String> = vec![];
+    let mut same_domain = false;
+    for x in &cand_a {
+        for y in &cand_b {
+            if x.domain != y.domain && !crate::thermal_net::heat_fe_pair(p.comp(ia).map(|c| c.kind.as_str()).unwrap_or(""), x, p.comp(ib).map(|c| c.kind.as_str()).unwrap_or(""), y) {
+                continue;
+            }
+            same_domain = true;
+            let (ra, rb) = (PortRef { comp: ia, port: x.name.clone() }, PortRef { comp: ib, port: y.name.clone() });
+            let why = if p.connections.iter().any(|c| (c.a == ra && c.b == rb) || (c.a == rb && c.b == ra)) { "already connected".to_string() } else { validate::check_connection(p, &ra, &rb).err().unwrap_or_else(|| "no free port".into()) };
+            let line = format!("{na}.{} — {nb}.{}: {why}", x.name, y.name);
+            if !reasons.contains(&line) {
+                reasons.push(line);
+            }
+        }
+    }
+    if same_domain {
+        return format!("cannot connect {na} and {nb}: {}", reasons.iter().take(4).cloned().collect::<Vec<_>>().join("; "));
+    }
+    let doms = |v: &[&library::PortDef]| {
+        let mut d: Vec<library::Domain> = vec![];
+        for x in v {
+            if !d.contains(&x.domain) {
+                d.push(x.domain);
+            }
+        }
+        d
+    };
+    let (da, db) = (doms(&cand_a), doms(&cand_b));
+    let names = |d: &[library::Domain]| d.iter().map(|x| x.name()).collect::<Vec<_>>().join(" / ");
+    let mut bridges: Vec<&str> = vec![];
+    for x in &da {
+        for y in &db {
+            for k in library::library() {
+                if k.ports.iter().any(|q| q.domain == *x) && k.ports.iter().any(|q| q.domain == *y) && !bridges.contains(&k.kind) {
+                    bridges.push(k.kind);
+                }
+            }
+        }
+    }
+    bridges.truncate(8);
+    format!(
+        "cannot connect {na} and {nb}: their ports are in different domains ({na}: {}; {nb}: {}) and only ports of the same domain connect{}. Ports of {na}: {}; ports of {nb}: {}",
+        names(&da),
+        names(&db),
+        if bridges.is_empty() { ". No single component bridges them: chain through a middle domain (for example a motor to a 1D shaft, then shaft_body to a 3D body)".to_string() } else { format!(". Components that bridge them: {} (describe_component shows how)", bridges.join(", ")) },
+        ports_str(&ports_a),
+        ports_str(&ports_b)
+    )
 }
 
 fn connect_ids(p: &mut Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&str>) -> Result<String, String> {
@@ -839,7 +971,7 @@ fn connect_ids(p: &mut Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
             None => {
                 let pairs = validate::port_pairs(p, ia, pa.as_deref(), ib, pb.as_deref());
                 return Err(if pairs.is_empty() {
-                    format!("no compatible free ports between {} and {} (ports of {}: {}; ports of {}: {})", name_of(p, ia), name_of(p, ib), name_of(p, ia), ports_str(&p.ports(ia)), name_of(p, ib), ports_str(&p.ports(ib)))
+                    explain_no_pair(p, ia, ib, pa.as_deref(), pb.as_deref())
                 } else {
                     format!("ambiguous: give port_a / port_b. Valid pairs (a.port — b.port): {}", pairs.iter().take(10).map(|(x, y)| format!("{x} — {y}")).collect::<Vec<_>>().join("; "))
                 });
@@ -1191,7 +1323,7 @@ fn list_examples(a: &Json) -> Result<String, String> {
     let q = s_arg(a, "query").unwrap_or("").to_lowercase();
     let limit = u_arg(a, "limit")?.unwrap_or(25).max(1);
     let phys_f = match s_arg(a, "physics").filter(|p| !p.trim().is_empty()) {
-        Some(p) => Some(library::Physics::parse(p).ok_or("physics must be acoustics, chemistry, electrical, fluids, mechanics or thermal")?),
+        Some(p) => Some(library::Physics::parse(p).ok_or_else(|| format!("physics must be one of: {}", physics_words()))?),
         None => None,
     };
     let demos = crate::demos::demos();
@@ -1337,6 +1469,7 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
     if !errors.is_empty() {
         return Err(format!("cannot run: {} model error(s):\n{}", errors.len(), errors.iter().take(15).map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")));
     }
+    let warnings: Vec<String> = issues.iter().filter(|i| !i.error).map(|i| i.text(&project)).collect();
     if let Some(list) = arg(a, "cases") {
         let want: Vec<usize> = list.as_array().ok_or("'cases' must be a list of case indices")?.iter().filter_map(num_of).map(|x| x as usize).collect();
         if let Some(bad) = want.iter().find(|i| **i >= project.cases.cases.len()) {
@@ -1378,6 +1511,12 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
         s = format!("stopped after the {timeout:.0} s time limit\n{s}");
     } else if cancel.load(Ordering::Relaxed) {
         s = format!("cancelled\n{s}");
+    }
+    if !warnings.is_empty() {
+        s += &format!("model check warnings ({}; they did not block the run, check that they are intended):\n{}\n", warnings.len(), warnings.iter().take(6).map(|w| format!("  {w}")).collect::<Vec<_>>().join("\n"));
+        if warnings.len() > 6 {
+            s += &format!("  … {} more (validate_model)\n", warnings.len() - 6);
+        }
     }
     let stored = results.clone();
     let _ = acc.edit("run_study results", Box::new(move |c| {

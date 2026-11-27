@@ -6,11 +6,14 @@
 //! * [`bridge`] — the localhost endpoint of a running app, and the MCP server's way to use it
 //! * [`llm`] — Anthropic / OpenAI-compatible tool-use loop
 //! * [`acp`] — Agent Client Protocol client: Claude Code, Codex, Gemini CLI … on the user's own login
+//! * [`attach`] — images and files attached to a chat message (scaled PNG / JPEG, PDF, text, models)
 //! * [`config`] — assistant settings in the user's config folder
 //! * [`setup`] — setup instructions (assistant window, README)
 
 pub mod acp;
+pub mod attach;
 pub mod bridge;
+pub mod channels;
 pub mod config;
 pub mod llm;
 mod params;

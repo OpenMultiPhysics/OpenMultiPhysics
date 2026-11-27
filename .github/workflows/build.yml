@@ -4,6 +4,11 @@ name: Build portable packages
 # CLI, WBM acoustics, OpenCASCADE CAD import, Cantera chemistry) for Windows, Linux and macOS and packages it as a
 # self-contained archive (executables, shared libraries grouped below lib/, Chrono data; macOS: OpenMultiPhysics.app).
 # Cantera is required: a build whose omp_cantera library is the stub (no Cantera) fails instead of shipping.
+# The FluidX3D CFD helpers (omp/cfd, scripts/build_fluidx3d.sh) are required too; on Linux they run a small simulation
+# on the pocl OpenCL CPU runtime, and a notice reports a FluidX3D release newer than the pinned submodule.
+# The prebuilt Chrono package must have been built with the options of scripts/build_chrono.sh (Multicore, PardisoMKL on
+# Linux / Windows, double-precision Bullet CH_USE_BULLET_DOUBLE); the "Fetch prebuilt Chrono package" step checks them.
+# Four direct-solver tests run after the build ("Direct solver tests"); no other tests run in CI.
 # Runs only when a tag named v* is pushed (which also publishes the archives as a GitHub Release),
 # when the rolling tag `rolling` is pushed (publishes/replaces the "rolling" pre-release with the newest build;
 # move it with: git tag -f rolling && git push -f origin rolling),
@@ -26,6 +31,10 @@ env:
   # a release package without Cantera must not exist: CMake (bridge), build.rs, package.sh and the smoke test all fail
   # when Cantera is missing or does not link (see omp/bridge/CMakeLists.txt, scripts/package.sh)
   OMP_REQUIRE_CANTERA: "1"
+  # the FluidX3D helpers (lib/fluidx3d) must be in every package (scripts/package.sh)
+  OMP_REQUIRE_FLUIDX3D: "1"
+  # every bundled library must come with its license text (scripts/collect_licenses.py, run by package.sh)
+  OMP_REQUIRE_LICENSES: "1"
 
 jobs:
   package:
@@ -46,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true   # chrono (keonjoe/chrono, develop); the cantera submodule is only a fallback for the mechanism files (Cantera itself is downloaded prebuilt)
+          submodules: true   # chrono (keonjoe/chrono, develop); fluidx3d (FluidX3D sources of the CFD helpers); the cantera submodule is only a fallback for the mechanism files (Cantera itself is downloaded prebuilt)
 
       # ---- system dependencies ----------------------------------------------------------------
       - name: Free disk space (Linux)
@@ -69,6 +78,9 @@ jobs:
           sudo apt-get install -y libtbb-dev
           # OpenCASCADE's exported link interface (libTKService etc.) names these directly
           sudo apt-get install -y libfontconfig1-dev libfreetype-dev libfreeimage-dev
+          # FluidX3D helpers: OpenCL ICD loader to link against (bundled into lib/runtime) and the pocl CPU runtime for
+          # the smoke simulation (the runner has no GPU)
+          sudo apt-get install -y ocl-icd-opencl-dev pocl-opencl-icd clinfo
           OCC_CFG="$(dpkg -L libocct-foundation-dev | grep -i 'OpenCASCADEConfig.cmake$' | head -1 || true)"
           [ -n "$OCC_CFG" ] || { echo "::error::OpenCASCADE CMake config not found"; exit 1; }
           echo "OMP_OCC_DIR=$(dirname "$OCC_CFG")" >> "$GITHUB_ENV"
@@ -121,7 +133,7 @@ jobs:
           environment-name: mkl
           create-args: mkl-devel
           micromamba-root-path: ${{ runner.temp }}/micromamba
-          cache-environment: true
+          cache-environment: false   # a restored environment has no package cache, which holds the license files
           init-shell: none
 
       - name: Configure oneMKL (Windows)
@@ -175,6 +187,12 @@ jobs:
             [ -n "$CFG" ] && grep -Eqi 'Chrono_PARDISOMKL_AVAILABLE[[:space:]]+(ON|TRUE|1)\b' "$CFG" \
               || { echo "::error::prebuilt Chrono package was built without PardisoMKL"; exit 1; }
           fi
+          # every package must use double-precision Bullet collision (-DCH_USE_BULLET_DOUBLE=ON, scripts/build_chrono.sh).
+          # ChronoConfig.cmake / ChConfig.h do not record it (the define is private to Chrono_core), so the package
+          # workflow (chrono/.github/workflows/build-releases.yml) writes share/chrono/build_options.txt; an older package
+          # (also the rolling develop / latest fallbacks of fetch_chrono.sh) has no such file
+          grep -q '^CH_USE_BULLET_DOUBLE=ON' build/chrono/share/chrono/build_options.txt 2>/dev/null \
+            || { echo "::error::prebuilt Chrono package was built without double-precision Bullet (CH_USE_BULLET_DOUBLE=ON): push the chrono submodule commit and wait for its release build, then update the submodule pointer"; exit 1; }
 
       # ---- Cantera (required: chemistry / gas dynamics) ------------------------------------------------
       # Prebuilt conda-forge package libcantera-devel 3.2.0 (headers, libcantera.a, mechanism data) plus its
@@ -214,6 +232,47 @@ jobs:
           fi
           echo "CAD import, Chrono::Multicore and sparse direct solver enabled"
 
+      # The default static / direct solver of the release packages (oneMKL Pardiso on Linux / Windows, Apple Accelerate
+      # on macOS) is used by almost every FE model, so these four tests run in CI; each needs no GPU and takes seconds to
+      # about a minute: large static models with redundant / badly scaled constraints (static_solver_large_model),
+      # simultaneous solves in one process (parallel_static_solves: Accelerate's symbolic LU is not re-entrant), all
+      # available sparse solvers agree (sparse_solvers_agree) and redundant constraints in frequency / modal studies
+      # (frequency_redundant_constraints). It runs after the verification above, which fails first when the bridge has
+      # no Pardiso. The tests are not packaged and do not call omp::platform::init(), and the delay-load options of
+      # build.rs only apply to the executables (rustc-link-arg-bins), so the test executables import the bridge and
+      # oneMKL DLLs at load time: every library folder is put on PATH (Windows) / LD_LIBRARY_PATH (Linux; the build
+      # tree RUNPATHs do not cover oneMKL or the conda libraries of Cantera). macOS finds everything through the
+      # absolute rpaths of build.rs. Cost: compiling and (thin-LTO) linking four test executables, then running them.
+      - name: Direct solver tests
+        timeout-minutes: 45   # a regressed solver (rank-revealing QR on the 55k-unknown models) would otherwise run for hours
+        run: |
+          TESTS="--test static_solver_large_model --test parallel_static_solves --test sparse_solvers_agree --test frequency_redundant_constraints"
+          # shellcheck disable=SC2086
+          cargo test --release -p omp --locked $TESTS --no-run
+          # the bridge directory of the build that produced these test executables (see "Build omp (release)" above)
+          BRIDGE="$(OMP_BRIDGE_CARGO_ARGS="test --release -p omp --locked $TESTS --no-run" scripts/bridge_dir.sh)"
+          CHRONO="${OMP_CHRONO_DIR:-$PWD/build/chrono}"
+          CANTERA="${OMP_CANTERA_DIR:-$PWD/build/cantera}"
+          if command -v cygpath >/dev/null; then CHRONO="$(cygpath -u "$CHRONO")"; CANTERA="$(cygpath -u "$CANTERA")"; fi
+          LIBS=""
+          add_dir() { [ -d "$1" ] && LIBS="${LIBS:+$LIBS:}$1"; return 0; }
+          add_dir "$BRIDGE"; add_dir "$BRIDGE/Release"          # libomp_chrono, libomp_cantera (Ninja / Visual Studio layout)
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            add_dir "$CHRONO/bin"; add_dir "$CHRONO/bin/Release"   # Chrono DLLs
+          else
+            add_dir "$CHRONO/lib"
+          fi
+          IFS=':' read -r -a EXTRA <<< "${OMP_EXTRA_LIB_DIRS:-}"   # oneMKL (and, Windows, OpenCASCADE) libraries
+          for d in ${EXTRA[@]+"${EXTRA[@]}"}; do add_dir "$d"; done
+          if [ "$RUNNER_OS" = "Windows" ]; then add_dir "$CANTERA/Library/bin"; else add_dir "$CANTERA/lib"; fi   # fmt, yaml-cpp, SUNDIALS, HDF5, BLAS
+          echo "library directories: $LIBS"
+          case "$RUNNER_OS" in
+            Windows) export PATH="$LIBS:$PATH" ;;
+            Linux)   export LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+          esac
+          # shellcheck disable=SC2086
+          cargo test --release -p omp --locked $TESTS
+
       - name: Verify Cantera is linked into the bridge
         run: |
           BRIDGE="$(scripts/bridge_dir.sh)"
@@ -227,10 +286,59 @@ jobs:
             exit 1
           fi
 
+      # ---- FluidX3D CFD helpers ----------------------------------------------------------------------
+      # omp-fluidx3d-{2d,2d-thermal,3d,3d-thermal} into build/fluidx3d/bin (omp/cfd/CMakeLists.txt); package.sh bundles
+      # them into lib/fluidx3d
+      - name: Build FluidX3D helpers
+        run: scripts/build_fluidx3d.sh
+
+      # informational only: a FluidX3D release newer than the pinned submodule (fluidx3d/, version from its banner)
+      - name: Check for a newer FluidX3D release
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PINNED="$(sed -n 's/.*FluidX3D Version \([0-9.]*\).*/\1/p' fluidx3d/src/info.cpp | head -1)"
+          LATEST="$(gh api repos/ProjectPhysX/FluidX3D/releases/latest --jq .tag_name 2>/dev/null || true)"
+          [ -n "$LATEST" ] || LATEST="$(gh api 'repos/ProjectPhysX/FluidX3D/tags?per_page=100' --jq '.[].name' 2>/dev/null \
+            | grep -E '^v?[0-9]+(\.[0-9]+)*$' | sed 's/^v//' | sort -V | tail -1 || true)"
+          LATEST="${LATEST#v}"
+          if [ -z "$PINNED" ] || [ -z "$LATEST" ]; then
+            echo "could not determine the FluidX3D versions (pinned: '${PINNED}', latest: '${LATEST}')"; exit 0
+          fi
+          echo "FluidX3D pinned: v$PINNED, latest release: v$LATEST"
+          if [ "$LATEST" != "$PINNED" ] && [ "$(printf '%s\n%s\n' "$PINNED" "$LATEST" | sort -V | tail -1)" = "$LATEST" ]; then
+            echo "::notice title=FluidX3D v$LATEST available::The fluidx3d submodule is pinned at v$PINNED. To update: git -C fluidx3d fetch --tags && git -C fluidx3d checkout <v$LATEST commit>, then check omp/cfd/omp_fluidx3d.cpp and omp/cfd/CMakeLists.txt (defines.hpp switches) against the changes and run scripts/smoke_fluidx3d.py."
+          fi
+
       # assembles dist/<package> (libraries grouped below lib/, macOS: .app), then smoke-tests the packaged omp-cli with
-      # only the bundled libraries, including `omp-cli info --require-cantera`
+      # only the bundled libraries, including `omp-cli info --require-cantera`, and the FluidX3D helpers (HELLO, DEVICES)
       - name: Package
         run: scripts/package.sh
+
+      # the packaged FluidX3D helpers (bundled OpenCL ICD loader) simulate a small case of every variant on the pocl
+      # OpenCL CPU runtime: boundaries, static and moving objects, thermal walls, probes, field slice
+      - name: FluidX3D smoke simulation (Linux, pocl)
+        if: runner.os == 'Linux'
+        run: |
+          clinfo -l || true
+          FX_DIR="$(find dist -mindepth 3 -maxdepth 3 -type d -path '*/lib/fluidx3d' | head -1)"
+          [ -n "$FX_DIR" ] || { echo "::error::no lib/fluidx3d in the package"; exit 1; }
+          env -u LD_LIBRARY_PATH python3 -I scripts/smoke_fluidx3d.py "$FX_DIR"
+
+      # the package must carry its license, the third-party notices, the license texts and the documentation
+      - name: Verify licenses and documentation in the package
+        run: |
+          PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
+          [ -n "$PKG" ] || { echo "::error::no package folder in dist/"; exit 1; }
+          for f in LICENSE THIRD_PARTY_NOTICES.md LICENSE-chrono LICENSE-fluidx3d.md README.md README-omp.md README-wbm.md \
+                   README-cfd-protocol.md RUN.txt licenses/INVENTORY.txt licenses/rust/RUST_CRATES.txt \
+                   licenses/chrono/LICENSE.txt licenses/cantera/LICENSE.txt licenses/opencascade/LGPL-2.1.txt \
+                   licenses/fluidx3d/LICENSE.md source/fluidx3d/omp_fluidx3d.cpp source/fluidx3d/altered/kernel.cpp; do
+            [ -s "$PKG/$f" ] || { echo "::error::$f is missing from the package"; exit 1; }
+          done
+          cat "$PKG/licenses/INVENTORY.txt"
 
       - name: Upload package
         uses: actions/upload-artifact@v4

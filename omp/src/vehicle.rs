@@ -73,9 +73,22 @@ pub const VEHICLE_CHANNELS: &[(&str, &str, &str)] = &[
     ("Tracks", "sprocket speed R", "rad/s"),
     ("Tracks", "sprocket torque L", "N·m"),
     ("Tracks", "sprocket torque R", "N·m"),
+    ("Tracks", "max. track shoe tension L", "N"),
+    ("Tracks", "max. track shoe tension R", "N"),
+    ("Chassis", "aerodynamic drag force", "N"),
+    ("Chassis", "roll rate", "rad/s"),
+    ("Chassis", "pitch rate", "rad/s"),
+    ("Transmission", "torque converter slippage", "-"),
+    ("Transmission", "torque converter input torque", "N·m"),
+    ("Transmission", "torque converter output torque", "N·m"),
+    ("Transmission", "torque converter output speed", "rad/s"),
 ];
-/// Index of the first sprocket channel.
+/// Index of the first sprocket channel; the track channels (sprockets, shoe tension) end before `DRAG_CHANNEL`.
 const SPROCKET_BASE: usize = 18;
+/// Index of the chassis drag channel (only for vehicles with aerodynamic drag), of the roll rate that follows, and of the first
+/// torque converter channel (only for transmissions with a converter).
+const DRAG_CHANNEL: usize = 24;
+const CONVERTER_BASE: usize = 27;
 
 /// Output channels of every wheel: (subsystem, name, unit), in the order of the `omp_vehicle_get` output.
 /// The channel of a wheel is named "<wheel label> <name>".
@@ -95,6 +108,8 @@ pub const WHEEL_CHANNELS: &[(&str, &str, &str)] = &[
     ("Suspension", "shock force", "N"),
     ("Brakes", "brake torque", "N·m"),
     ("Driveline", "drive torque", "N·m"),
+    ("Wheels & tires", "camber angle", "rad"),
+    ("Wheels & tires", "tire deflection", "m"),
 ];
 
 /// Quantities derived from the vehicle channels after the run (see [`derived`]): (subsystem, name, unit).
@@ -109,7 +124,9 @@ pub const DERIVED_CHANNELS: &[(&str, &str, &str)] = &[
 
 /// Index of the first per-wheel value in the `omp_vehicle_get` output, and number of values per wheel.
 const WHEEL_BASE: usize = VEHICLE_CHANNELS.len();
-const WHEEL_STRIDE: usize = WHEEL_CHANNELS.len();
+/// Per-wheel values: the wheel channels, then the SCM soil sinkage under the wheel (a channel of the terrain component).
+const WHEEL_STRIDE: usize = WHEEL_CHANNELS.len() + 1;
+const SINKAGE_SLOT: usize = WHEEL_CHANNELS.len();
 
 /// A vehicle of the model for the Vehicle view of the results: its channels (component `name`) grouped by
 /// subsystem, and its wheels for the plan view.
@@ -306,7 +323,16 @@ fn init_params() -> Vec<crate::library::ParamDef> {
     vec![
         vec3("init_pos", "Initial position", "Initial conditions", "m", [0.0, 0.0, 0.6]),
         num("init_yaw", "Initial heading (yaw)", "Initial conditions", "deg", 0.0),
-        num("init_speed", "Initial forward speed", "Initial conditions", "m/s", 0.0),
+        num("init_speed", "Initial forward speed", "Initial conditions", "m/s", 0.0).help("forward speed along the initial heading. Wheeled vehicles start rolling: chassis, suspension and steering bodies move with this speed and the wheels spin at speed / tire radius (no slip). Tracked vehicles cannot start with a speed (the track would start at rest under the moving hull)"),
+    ]
+}
+
+/// Aerodynamic drag of the chassis (`ChChassis::SetAerodynamicDrag`): F = ½·ρ·Cd·A·v² along the chassis x axis, off for Cd = 0.
+fn aero_params() -> Vec<crate::library::ParamDef> {
+    vec![
+        num("cd", "Drag coefficient Cd", "Aerodynamics", "-", 0.0).help("aerodynamic drag of the chassis F = ½·ρ·Cd·A·v² against the forward speed; 0 = no aerodynamic drag"),
+        num("frontal_area", "Frontal area A", "Aerodynamics", "m²", 2.5).help("reference (frontal) area of the aerodynamic drag"),
+        num("air_density", "Air density ρ", "Aerodynamics", "kg/m³", 1.225).help("air density of the aerodynamic drag (1.225 kg/m³ at sea level, 15 °C)"),
     ]
 }
 
@@ -332,6 +358,7 @@ fn defs_main() -> Vec<CompDef> {
         choice("steering", "Steering", "Subsystems", STEERINGS, "Pitman arm"),
     ];
     wheeled.extend(init_params());
+    wheeled.extend(aero_params());
     let mut json = vec![
         file("vehicle_file", "Vehicle JSON", "Specification", "vehicle", &["json"]).help("wheeled vehicle specification (references chassis, suspensions, steering, driveline, wheels, brakes); empty = HMMWV"),
         file("engine_file", "Engine JSON", "Specification", "engine", &["json"]),
@@ -339,6 +366,7 @@ fn defs_main() -> Vec<CompDef> {
         file("tire_file", "Tire JSON", "Specification", "tire", &["json"]),
     ];
     json.extend(init_params());
+    json.extend(aero_params());
     let mut tracked = vec![
         choice("model", "Vehicle model", "Main", TRACKED_MODELS, "M113"),
         choice("shoe", "Track shoe", "Subsystems", &["Single pin", "Double pin"], "Single pin"),
@@ -348,6 +376,7 @@ fn defs_main() -> Vec<CompDef> {
         choice("brake", "Brakes", "Subsystems", BRAKES, "Simple"),
     ];
     tracked.extend(init_params());
+    tracked.extend(aero_params());
     vec![
         CompDef {
             kind: "vehicle_wheeled",
@@ -390,6 +419,7 @@ fn defs_main() -> Vec<CompDef> {
                     num("max_steer", "Maximum steering angle", "Main", "deg", 30.23),
                 ];
                 p.extend(init_params());
+                p.extend(aero_params());
                 p
             },
         },
@@ -448,12 +478,20 @@ fn defs_main() -> Vec<CompDef> {
             ports: vec![port("vehicle", Domain::Vehicle, false, Side::Top)],
             params: vec![
                 choice("type", "Driver type", "Main", DRIVERS, "Open-loop inputs"),
-                func("throttle", "Throttle", "Inputs", fx, fy, FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.5, y1: 0.6 }).when("type", &["Open-loop inputs"]),
-                func("steering", "Steering", "Inputs", fx, fy, FnSpec::Const { v: 0.0 }).when("type", &["Open-loop inputs"]),
-                func("braking", "Braking", "Inputs", fx, fy, FnSpec::Const { v: 0.0 }).when("type", &["Open-loop inputs"]),
-                func("speed", "Target speed", "Path", fx, "m/s", FnSpec::Const { v: 10.0 }).when("type", &["Path follower"]),
+                func("throttle", "Throttle", "Inputs", fx, fy, FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.5, y1: 0.6 })
+                    .when("type", &["Open-loop inputs"])
+                    .help("accelerator pedal over time, dimensionless 0 (released) to 1 (full throttle); values outside 0…1 are clamped"),
+                func("steering", "Steering", "Inputs", fx, fy, FnSpec::Const { v: 0.0 })
+                    .when("type", &["Open-loop inputs"])
+                    .help("normalized steering wheel input over time, −1 (full right) to +1 (full left); 1 is the maximum steering angle of the vehicle"),
+                func("braking", "Braking", "Inputs", fx, fy, FnSpec::Const { v: 0.0 })
+                    .when("type", &["Open-loop inputs"])
+                    .help("brake pedal over time, dimensionless 0 to 1: the fraction of the maximum brake torque of the vehicle. There is no ABS: a high level (above about 0.5–0.6 for the predefined road vehicles on dry ground) locks the wheels and the vehicle stops much farther than with a controlled brake"),
+                func("speed", "Target speed", "Path", fx, "m/s", FnSpec::Const { v: 10.0 })
+                    .when("type", &["Path follower"])
+                    .help("speed the path follower holds (PI speed controller: throttle or brake from the speed error; a vehicle that starts from rest accelerates at full throttle until it is within 2 m/s of the target). A very large value (e.g. 1000 m/s) means full throttle"),
                 choice("path", "Path", "Path", PATHS, "Straight line").when("type", &["Path follower"]),
-                num("path_length", "Straight / run-in length", "Path", "m", 100.0).when("type", &["Path follower"]),
+                num("path_length", "Straight / run-in length", "Path", "m", 100.0).when("type", &["Path follower"]).help("length of the straight path, or of the initial run of the circle and of the initial and final run of the double lane change. A path that is too short for the run (highest target speed, capped at 70 m/s, times the study time, plus 30 m) is extended automatically so that the driver never reaches its end: the straight line is made longer, the double lane change gets a longer final run, the circle more laps"),
                 num("radius", "Circle radius", "Path", "m", 20.0).when("type", &["Path follower"]),
                 num("offset", "Lane offset (− = right turn)", "Path", "m", 4.0).when("type", &["Path follower"]),
                 file("file", "Driver data file", "Main", "driver data", &["txt", "csv", "dat"]).when("type", &["Data file (t, steering, throttle, braking)"]),
@@ -474,6 +512,9 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
     let name = comp.name.as_str();
     let pos = p.vec3("init_pos")?;
     let init = [pos[0], pos[1], pos[2], p.num("init_yaw")?, p.num("init_speed")?];
+    if comp.kind == "vehicle_tracked" && init[4] != 0.0 {
+        return Err(format!("{name}: a tracked vehicle cannot start with an initial speed (Chrono initializes the hull only, the track would start at rest under it): set the initial speed to 0 and let the driver accelerate"));
+    }
     // supports come from components wired to the chassis port, never from attributes
     let fixed = 0.0;
     let v = match comp.kind.as_str() {
@@ -516,11 +557,18 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
         }
         _ => {
             let model = idx(TRACKED_MODELS, &p.choice("model")) as i32;
+            if p.choice("model") == "Marder" && p.choice("driveline") != "Simple" {
+                cx.log.push(format!("{name}: the Marder model has only the simple driveline (no braked differential steering in Chrono): it is used"));
+            }
+            if p.choice("model") == "Marder" && (p.choice("engine") == "Shafts" || p.choice("transmission").contains("shafts")) {
+                cx.log.push(format!("{name}: warning: with the Shafts engine / transmission the Marder (about 33 t, torque converter) hardly moves (engine at about 38 rad/s, 0.5 m/s after 3 s); use the Simple map engine with the Automatic (simple map) transmission"));
+            }
             let opts = [
                 if p.choice("shoe") == "Double pin" { 1.0 } else { 0.0 },
                 idx(ENGINES, &p.choice("engine")),
                 idx(TRANSMISSIONS, &p.choice("transmission")),
-                if p.choice("driveline") == "Simple" { 1.0 } else { 0.0 },
+                // the Marder model has only the simple driveline (Chrono leaves its braked differential steering unimplemented)
+                if p.choice("driveline") == "Simple" || p.choice("model") == "Marder" { 1.0 } else { 0.0 },
                 idx(BRAKES, &p.choice("brake")),
                 0.0,
                 fixed,
@@ -574,8 +622,18 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
     }
     // channels
     let tracked = comp.kind == "vehicle_tracked";
+    // aerodynamic drag of the chassis (Chrono switches it off for Cd = 0)
+    let (cd, area, rho) = (p.num("cd")?, p.num("frontal_area")?, p.num("air_density")?);
+    if cd > 0.0 {
+        if area <= 0.0 || rho <= 0.0 {
+            return Err("aerodynamic drag needs a positive frontal area and air density".into());
+        }
+        cx.sim.vehicle_set_aero(v, cd, area, rho)?;
+    }
+    let converter = cx.sim.vehicle_has_converter(v);
     for (k, (_, n, u)) in VEHICLE_CHANNELS.iter().enumerate() {
-        if k >= SPROCKET_BASE && !tracked {
+        let skip = (k >= SPROCKET_BASE && k < DRAG_CHANNEL && !tracked) || (k == DRAG_CHANNEL && cd <= 0.0) || (k >= CONVERTER_BASE && !converter);
+        if skip {
             continue;
         }
         cx.add_channel(name, n, u, Probe::Vehicle(v, k));
@@ -645,6 +703,17 @@ pub(crate) fn connect(cx: &mut Ctx, kind: &str, p: &P, v: i32, with_terrain: &mu
                     let parts: Vec<Probe> = (0..nw).map(|w| Probe::Vehicle(v, WHEEL_BASE + WHEEL_STRIDE * w + off)).collect();
                     cx.add_channel(&name, label, "N", Probe::Sum(std::sync::Arc::new(parts)));
                 }
+                // deformable soil: sinkage of the soil under each wheel
+                if ty == 4 {
+                    let info = cx.sim.vehicle_wheel_info(v);
+                    for w in 0..nw {
+                        let label = match info.get(w) {
+                            Some(i) => format!("wheel {}{}{}", i[0] as usize + 1, if i[1] > 0.5 { "R" } else { "L" }, ["", " inner", " outer"].get(i[2] as usize).copied().unwrap_or("")),
+                            None => format!("wheel {}{}", w / 2 + 1, if w % 2 == 0 { "L" } else { "R" }),
+                        };
+                        cx.add_channel(&name, &format!("{label} soil sinkage"), "m", Probe::Vehicle(v, WHEEL_BASE + WHEEL_STRIDE * w + SINKAGE_SLOT));
+                    }
+                }
             }
         }
         _ => {
@@ -663,7 +732,8 @@ pub(crate) fn connect(cx: &mut Ctx, kind: &str, p: &P, v: i32, with_terrain: &mu
                 }
                 1 => {
                     let f1 = cx.fn_id(&p.func("speed"))?;
-                    let par = [idx(PATHS, &p.choice("path")), p.num("path_length")?, p.num("radius")?, p.num("offset")?];
+                    // the path length the run needs is appended (older models and the bridge treat it as optional)
+                    let par = [idx(PATHS, &p.choice("path")), p.num("path_length")?, p.num("radius")?, p.num("offset")?, path_need(p)];
                     cx.sim.driver_add(v, 1, f1, -1, -1, &par, "")?;
                 }
                 _ => {
@@ -676,6 +746,38 @@ pub(crate) fn connect(cx: &mut Ctx, kind: &str, p: &P, v: i32, with_terrain: &mu
         }
     }
     Ok(())
+}
+
+/// Length of path [m] a path-follower driver needs for the run: the highest target speed of the study time (sampled over
+/// [0, t_end], capped at 70 m/s) times the study time, plus 30 m for the look-ahead and a margin. The bridge lengthens
+/// the path to at least this value.
+pub fn path_need(p: &P) -> f64 {
+    let f = p.func("speed");
+    let t_end = p.project.study.t_end.max(0.0);
+    let n = 200;
+    let vmax = (0..=n).map(|k| f.eval(t_end * k as f64 / n as f64)).fold(0.0f64, f64::max);
+    vmax.min(70.0) * t_end + 30.0
+}
+
+/// For a path-follower driver: (length of the path as given by its attributes [m], length the run needs [m], see
+/// [`path_need`]); `None` for other drivers. Given length: straight line `path_length`; circle: initial run plus the two
+/// laps the driver drives by default; double lane change: initial and final run plus ramps (2 · 13.5 m) and the
+/// 11 m lane.
+pub fn path_lengths(project: &crate::model::Project, comp: &Component) -> Option<(f64, f64)> {
+    if comp.kind != "vehicle_driver" {
+        return None;
+    }
+    let p = P { comp, project, case: 0 };
+    if p.choice("type") != "Path follower" {
+        return None;
+    }
+    let (run, radius) = (p.num("path_length").ok()?, p.num("radius").ok()?);
+    let given = match idx(PATHS, &p.choice("path")) as i32 {
+        1 => run + 2.0 * std::f64::consts::TAU * radius.abs(),
+        2 => 2.0 * run + 2.0 * 13.5 + 11.0,
+        _ => run,
+    };
+    Some((given, path_need(&p)))
 }
 
 /// Vehicles without a terrain component get flat rigid ground (with a log message).

@@ -63,10 +63,14 @@ pub enum Cat {
     Gas,
     /// chemistry, mixture thermodynamics and transport studies (`chem_*`, Cantera)
     Chemistry,
+    /// computational fluid dynamics: lattice Boltzmann flow domains, immersed bodies, rotors (`cfd_*`, FluidX3D)
+    Cfd,
+    /// refrigeration and heat pump cycles with real refrigerants (`ref_*`, Cantera pure fluids)
+    Refrigeration,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 10] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Thermal, Cat::Gas, Cat::Chemistry];
+    pub const ALL: [Cat; 12] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Thermal, Cat::Gas, Cat::Refrigeration, Cat::Chemistry, Cat::Cfd];
     pub fn name(self) -> &'static str {
         match self {
             Cat::Rigid => "Rigid bodies",
@@ -79,6 +83,8 @@ impl Cat {
             Cat::Thermal => "Heat transfer (lumped thermal network)",
             Cat::Gas => "Gas dynamics, combustion & engines (Cantera)",
             Cat::Chemistry => "Chemistry (Cantera)",
+            Cat::Cfd => "CFD (Lattice Boltzmann, FluidX3D)",
+            Cat::Refrigeration => "Refrigeration & heat pumps (real refrigerants, Cantera)",
         }
     }
 }
@@ -102,6 +108,10 @@ pub enum Domain {
     Heat,
     /// gas flow port of the gas dynamics network (pipe ends, volumes, valves)
     Gas,
+    /// CFD flow domain: immersed bodies, rotors and probes wired to a CFD Fluid Domain
+    Fluid,
+    /// refrigerant line of a vapor-compression loop (compressor, heat exchangers, valves)
+    Refrigerant,
 }
 
 impl Domain {
@@ -115,6 +125,8 @@ impl Domain {
             Domain::Signal => "control signal",
             Domain::Heat => "heat",
             Domain::Gas => "gas flow",
+            Domain::Fluid => "CFD flow domain",
+            Domain::Refrigerant => "refrigerant line",
         }
     }
     pub fn color(self) -> [u8; 3] {
@@ -127,6 +139,8 @@ impl Domain {
             Domain::Signal => [150, 150, 160],
             Domain::Heat => [255, 120, 40],
             Domain::Gas => [80, 200, 220],
+            Domain::Fluid => [70, 140, 235],
+            Domain::Refrigerant => [40, 190, 160],
         }
     }
 }
@@ -258,6 +272,18 @@ pub fn port(name: &str, domain: Domain, owner: bool, side: Side) -> PortDef {
     PortDef { name: name.into(), domain, owner, side }
 }
 
+/// Optional housing (stator) port of a machine that drives a shaft: wired to a body, the reaction of the shaft torque
+/// acts on that body about [`housing_axis`] (a motor's stator, an engine block, a compressor casing); unwired, the
+/// reaction goes to the ground.
+pub fn housing_port(side: Side) -> PortDef {
+    port("housing", Domain::Mech, false, side)
+}
+
+/// Direction of the shaft in the frame of the body wired to the housing port.
+pub fn housing_axis(group: &'static str) -> ParamDef {
+    vec3("housing_axis", "Shaft axis in the housing frame", group, "-", [0.0, 0.0, 1.0]).help("Direction of positive shaft rotation in the frame of the body wired to the 'housing' port: the reaction of the shaft torque acts on that body about this axis (the stator of a motor, an engine block, a compressor casing). Unused while the housing port is open (the reaction goes to the ground).")
+}
+
 fn pd(key: &'static str, label: &'static str, group: &'static str, kind: ParamKind, default: Value) -> ParamDef {
     ParamDef { key, label, group, kind, default, help: "", show: None, show2: None }
 }
@@ -340,7 +366,7 @@ fn joint(kind: &'static str, name: &'static str, icon: &'static str, chrono: &'s
 pub const BUSHING_TYPES: &[&str] = &["Generic (6 DOF)", "Spherical (translations only)", "Plastic (translations)", "Mate (6 DOF, ChLinkMate-style)"];
 
 /// Further Chrono core classes: lock-formulation links, driveline motors, particle clouds and
-/// inertia loads. (ChFeeder needs NSC contact; OpenMultiPhysics uses SMC: use a Conveyor.)
+/// inertia loads. (ChFeeder needs NSC contact: the model check asks for it.)
 fn more_chrono() -> Vec<CompDef> {
     use Domain::*;
     use Side::*;
@@ -579,6 +605,7 @@ fn more_chrono() -> Vec<CompDef> {
                     num("viscosity", "Viscosity", "Material", "Pa·s", 0.01).when("material", &["Liquid (ChMatterPeriLiquid)"]),
                     num("pstiff", "Pressure stiffness", "Material", "-", 100.0).when("material", &["Liquid (ChMatterPeriLiquid)"]),
                     num("density", "Density", "Material", "kg/m³", 1000.0),
+                    boolean("gravity", "Gravity (self weight)", "Material", true).help("The gravity of the Run Setup acts on the particles. Off: this solid or liquid is weightless."),
                     choice("shape", "Shape", "Geometry", &["Box", "Sphere"], "Box"),
                     vec3("size", "Box size", "Geometry", "m", [3.0, 1.5, 3.0]).when("shape", &["Box"]),
                     num("radius", "Sphere radius", "Geometry", "m", 1.0).when("shape", &["Sphere"]),
@@ -653,7 +680,9 @@ fn elems_3d() -> Vec<&'static str> {
 }
 
 const BEAMS: &[&str] = &["Euler beam", "IGA beam (Cosserat rod)", "Tapered Timoshenko beam", "Tapered Timoshenko beam (FPM)", "ANCF beam 3243", "ANCF beam 3333"];
-const ROT_BEAMS: &[&str] = &["Euler beam", "IGA beam (Cosserat rod)", "Tapered Timoshenko beam", "Tapered Timoshenko beam (FPM)"];
+/// beams with a mass-proportional Rayleigh damping α (the IGA Cosserat section damping is
+/// stiffness-proportional only)
+const ROT_BEAMS: &[&str] = &["Euler beam", "Tapered Timoshenko beam", "Tapered Timoshenko beam (FPM)"];
 const SHELL_REISSNER_LIKE: &[&str] = &["Reissner shell (4-node)", "BST thin shell (triangle)"];
 const SHELL_ANCF: &[&str] = &["ANCF shell 3423 (4-node)", "ANCF shell 3443 (4-node)", "ANCF shell 3833 (8-node)"];
 pub const PHYSICS_3D: &[&str] = &[
@@ -689,6 +718,9 @@ fn contact_params() -> Vec<ParamDef> {
             .help("Radius swept around faces / segments, or node sphere radius. Small positive values make contact robust (Chrono demos use 1–3 mm).")
             .when("contact", &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"]),
         num("contact_friction", "Friction coefficient", "Contact", "-", 0.3).when("contact", &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"]),
+        num("contact_restitution", "Restitution", "Contact", "-", 0.2)
+            .help("Coefficient of restitution of the contact surface (a contact pair uses the smaller of its two surfaces; SMC: the Hertz / Hooke damping is set to give it).")
+            .when("contact", &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"]),
         num("contact_young", "Contact Young's modulus", "Contact", "Pa", 1e7)
             .help("Penalty stiffness of the SMC (Hertz) contact model; lower values allow larger penetration but permit larger time steps.")
             .when("contact", &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"]),
@@ -738,10 +770,10 @@ fn fe_parts() -> Vec<CompDef> {
         num("hardening", "Hardening ratio", "Plasticity", "-", 0.0).when("plastic", &["true"]).when("element", &["IGA beam (Cosserat rod)"]).help("post-yield stiffness as a fraction of the elastic stiffness"),
         num("stress_c", "Outer fibre distance c", "Stress recovery", "m", 0.0)
             .when("element", &["IGA beam (Cosserat rod)"])
-            .help("Section data of the Beam Stress Monitor: σ = |N/A ± M_z·c/I| from the cut force N and the moment M_z about the section z axis. Enter 0 to use the circular section's own value (c = diameter / 2)."),
-        num("stress_area", "Area A for the axial stress", "Stress recovery", "m²", 0.0).when("element", &["IGA beam (Cosserat rod)"]).help("0: area of the circular section."),
-        num("stress_inertia", "Second moment of area I", "Stress recovery", "m⁴", 0.0).when("element", &["IGA beam (Cosserat rod)"]).help("0: second moment of area of the circular section."),
-        num("damping", "Damping coefficient", "Material", "-", 0.05).when("element", &["ANCF beam 3243", "ANCF beam 3333"]),
+            .help("Section data of the Beam Stress Monitor: σ = |N/A ± M_z·c/I| from the cut force N and the moment M_z about the section z axis. Enter 0 to use the section's own value (c = Width Y / 2, the diameter / 2 of a circular section)."),
+        num("stress_area", "Area A for the axial stress", "Stress recovery", "m²", 0.0).when("element", &["IGA beam (Cosserat rod)"]).help("0: area of the section (rectangular or circular)."),
+        num("stress_inertia", "Second moment of area I", "Stress recovery", "m⁴", 0.0).when("element", &["IGA beam (Cosserat rod)"]).help("0: second moment of area of the section about its z axis (Width Z · Width Y³ / 12, or π·d⁴/64)."),
+        num("damping", "Damping coefficient (stiffness-proportional)", "Material", "s", 0.05).when("element", &["ANCF beam 3243", "ANCF beam 3333"]),
         boolean("gravity", "Self weight (automatic gravity)", "Material", true),
         vec3("vel", "Initial velocity", "Initial conditions", "m/s", [0.0; 3]).help("Velocity of every node at t = 0 (a flexible part moving with the rigid bodies it is attached to)."),
     ]);
@@ -755,7 +787,7 @@ fn fe_parts() -> Vec<CompDef> {
         also: &[],
         icon: "〰",
         chrono: "ChMesh + ChElementBeam* / ChElementCableANCF / ChElementBar / ChElementSpring",
-        description: "General 1D finite element part: lines, arcs, polylines, helices or imported points, meshed with beam, cable, truss or spring elements. Connection areas (ends, painted or listed nodes) become ports.",
+        description: "General 1D finite element part: lines, arcs, polylines, helices or imported points, meshed with beam, cable, truss or spring elements. Connection areas (ends, painted or listed nodes) become ports. Results include the peak section forces and moments (N, Vy, Vz, T, My, Mz): evaluated in the Euler / Timoshenko / cable elements, recovered by equilibrium of the internal nodal forces for IGA and ANCF beams.",
         ports: vec![],
         params: p,
     });
@@ -776,7 +808,7 @@ fn fe_parts() -> Vec<CompDef> {
         num("Gyz", "Shear modulus G_yz", "Material", "Pa", 2.6e10).when("material", &["Orthotropic"]).when("element", &["Reissner shell (4-node)", "ANCF shell 3423 (4-node)", "ANCF shell 3443 (4-node)", "ANCF shell 3833 (8-node)"]),
         num("rho", "Density", "Material", "kg/m³", 2700.0),
         num("beta", "Rayleigh β (stiffness)", "Material", "s", 0.0).when("element", SHELL_REISSNER_LIKE),
-        num("damping", "Structural damping", "Material", "-", 0.01).when("element", SHELL_ANCF),
+        num("damping", "Structural damping (stiffness-proportional)", "Material", "s", 0.01).when("element", SHELL_ANCF),
         boolean("gravity", "Self weight (automatic gravity)", "Material", true),
     ]);
     p.extend(contact_params());
@@ -922,7 +954,7 @@ fn build_library() -> Vec<CompDef> {
             chrono: "ChShaftsGear",
             description: "Ideal gear: ω_out = ratio · ω_in. Use a negative ratio for an external gear pair.",
             ports: shaft2("in", "out"),
-            params: vec![num("ratio", "Transmission ratio", "Main", "-", -0.5).help("ω_out / ω_in")],
+            params: vec![num("ratio", "Transmission ratio", "Main", "-", -0.5).help("speed ratio ω_out / ω_in (the inverse of a reduction ratio i = ω_in / ω_out); negative for an external gear pair, so a 3.5:1 reduction of an external pair is −1/3.5")],
         },
         CompDef {
             kind: "gearbox",
@@ -936,7 +968,7 @@ fn build_library() -> Vec<CompDef> {
             ports: vec![port("in", Shaft, false, Left), port("out", Shaft, false, Right), port("housing", Mech, false, Bottom)],
             params: vec![
                 choice("type", "Type", "Main", &["Parallel shafts", "Angled (bevel)"], "Parallel shafts"),
-                num("ratio", "Transmission ratio", "Main", "-", 0.5),
+                num("ratio", "Transmission ratio", "Main", "-", 0.5).help("speed ratio ω_out / ω_in; negative when the output turns against the input (external gear pair)"),
                 vec3("dir", "Shaft direction (housing frame)", "Main", "-", [0.0, 0.0, 1.0]).when("type", &["Parallel shafts"]),
                 vec3("dir1", "Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0]).when("type", &["Angled (bevel)"]),
                 vec3("dir2", "Output direction (housing frame)", "Main", "-", [0.0, 1.0, 0.0]).when("type", &["Angled (bevel)"]),
@@ -970,7 +1002,7 @@ fn build_library() -> Vec<CompDef> {
             params: vec![
                 choice("mode", "Mode", "Main", &["Jamming", "Ratcheting"], "Jamming"),
                 int("teeth", "Ratchet teeth", "Main", 24).when("mode", &["Ratcheting"]),
-                boolean("reverse", "Free in reverse direction", "Main", false),
+                boolean("reverse", "Free in reverse direction", "Main", false).help("off: A may overrun B forward and drives B backward; on: A may turn backward relative to B and drives B forward (bicycle freewheel, A = sprocket)"),
             ],
         },
         CompDef {
@@ -1099,7 +1131,9 @@ fn build_library() -> Vec<CompDef> {
                     num("l2", "Initial chamber length 2", "Cylinder", "m", 0.221),
                     num("p1", "Initial chamber pressure 1", "Cylinder", "Pa", 4.163e6),
                     num("p2", "Initial chamber pressure 2", "Cylinder", "Pa", 3.461e6),
-                    num("f0", "Initial load (0 = none)", "Cylinder", "N", 0.0).help("Used for consistent initial pressures"),
+                    num("f0", "Initial load (0 = none)", "Cylinder", "N", 0.0).help("Force the cylinder carries at the start (positive pushes A and B apart): the piston-side initial pressure is then set to (f0 + p2·A2)/A1, replacing 'Initial chamber pressure 1'"),
+                    num("piston_d", "Piston diameter", "Cylinder", "m", 0.08).help("bore; piston-side area A1 = π·D²/4"),
+                    num("rod_d", "Rod diameter", "Cylinder", "m", 0.035).help("rod-side area A2 = π·(D² − d²)/4. The force is p1·A1 − p2·A2 minus Chrono's fixed viscous friction of 1e5 N·s/m and end-stop dampers"),
                 ]);
                 p
             },
@@ -1171,7 +1205,7 @@ fn build_library() -> Vec<CompDef> {
                 num("d", "Diameter", "Section", "m", 0.01),
                 num("E", "Young's modulus", "Material", "Pa", 1e9),
                 num("rho", "Density", "Material", "kg/m³", 1500.0),
-                num("damping", "Rayleigh damping", "Material", "-", 1e-3),
+                num("damping", "Rayleigh β (stiffness)", "Material", "s", 1e-3),
             ],
         },
         // ================================================================== 2D (parametric)
@@ -1236,9 +1270,9 @@ fn build_library() -> Vec<CompDef> {
                 boolean("fixed", "Fixed in space", "Placement", false).help("An immovable body, such as terrain, obstacles or walls for contact-enabled bodies. It needs no joint or ground connection."),
                 vec3("vel", "Initial velocity", "Initial conditions", "m/s", [0.0; 3]),
                 vec3("angvel", "Initial angular velocity", "Initial conditions", "rad/s", [0.0; 3]),
-                boolean("collide", "Contact (SMC)", "Contact", false).help("Enables collision with other contact-enabled bodies and parts"),
-                num("friction", "Friction coefficient", "Contact", "-", 0.4).when("collide", &["true"]),
-                num("restitution", "Restitution", "Contact", "-", 0.5).when("collide", &["true"]),
+                boolean("collide", "Contact", "Contact", false).help("Enables collision with other contact-enabled bodies and parts (SMC or NSC, as chosen in the Run Setup)"),
+                num("friction", "Friction coefficient", "Contact", "-", 0.4).when("collide", &["true"]).help("a contact pair uses the smaller friction coefficient of its two surfaces"),
+                num("restitution", "Restitution", "Contact", "-", 0.5).when("collide", &["true"]).help("a contact pair uses the smaller restitution of its two surfaces. NSC: Newton's law v' = −e·v at impact (above 0.15 m/s); SMC: the Hertz / Hooke damping is set to give this restitution"),
                 num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 2e7).when("collide", &["true"]),
             ],
         },
@@ -1297,7 +1331,15 @@ fn build_library() -> Vec<CompDef> {
         joint("spherical", "Spherical Joint", "●", "ChLinkMateSpherical", "Ball joint: keeps two points coincident and leaves rotation free.", false, vec![]),
         joint("prismatic", "Prismatic Joint", "▤", "ChLinkMatePrismatic / ChLinkLockPrismatic (limits)", "Constrains all motion except translation along the joint axis.", true, limit_params("m")),
         joint("cylindrical", "Cylindrical Joint", "◫", "ChLinkMateCylindrical", "Leaves translation along and rotation about the joint axis free.", true, vec![]),
-        joint("universal", "Universal Joint", "U", "ChLinkUniversal", "Cardan joint. The two cross axes are perpendicular to the given axis.", true, vec![]),
+        joint(
+            "universal",
+            "Universal Joint",
+            "U",
+            "ChLinkUniversal",
+            "Cardan joint. The cross arm on A is perpendicular to the shaft of A (the axis), the arm on B to the shaft of B. Without a shaft direction for B both arms are perpendicular to the axis.",
+            true,
+            vec![vec3("axis_b", "Shaft direction of B (absolute)", "Location", "-", [0.0; 3]).help("direction of B's shaft for an angled Cardan joint; 0 0 0: both cross arms perpendicular to the axis")],
+        ),
         joint("fixed_joint", "Fixed Joint", "▣", "ChLinkMateFix", "Welds two frames together.", false, vec![]),
         joint("planar", "Planar Joint", "▱", "ChLinkMatePlanar", "Keeps two planes coincident (plane normal = axis).", true, vec![]),
         joint("parallel", "Parallel Axes", "∥", "ChLinkMateParallel", "Keeps the two Z axes parallel (2 rotational constraints).", true, vec![]),
@@ -1387,7 +1429,7 @@ fn build_library() -> Vec<CompDef> {
                     num("c", "Damping", "Main", "N·s/m", 10.0),
                     func("f_defl", "Spring force F(deflection)", "Main", "deflection [m]", "N", FnSpec::Table { pts: vec![[-0.1, -200.0], [0.0, 0.0], [0.1, 100.0]] }).when("law", &["Nonlinear table"]),
                     num("l0", "Rest length (<0: initial)", "Main", "m", -1.0),
-                    func("force", "Actuator force", "Main", fx, "N", FnSpec::Const { v: 0.0 }),
+                    func("force", "Actuator force", "Main", fx, "N", FnSpec::Const { v: 0.0 }).help("positive pushes A and B apart. The 'force' output channel uses the same sign: a stretched spring reports a negative force"),
                 ]);
                 p
             },
@@ -1407,7 +1449,7 @@ fn build_library() -> Vec<CompDef> {
                 p.extend(vec![
                     num("k", "Stiffness", "Main", "N·m/rad", 100.0),
                     num("c", "Damping", "Main", "N·m·s/rad", 1.0),
-                    num("angle0", "Rest angle", "Main", "rad", 0.0),
+                    num("angle0", "Rest angle", "Main", "rad", 0.0).help("relative to the initial configuration; the 'angle' output is the deflection from this rest angle"),
                     func("torque", "Actuator torque", "Main", fx, "N·m", FnSpec::Const { v: 0.0 }),
                 ]);
                 p
@@ -1546,7 +1588,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[Dim::D1, Dim::D2],
             icon: "⊓",
             chrono: "ChLinkMateGeneric / ChLinkNodeFrameGeneric / fixed nodes",
-            description: "Clamps whatever it is connected to (body, beam end, edge, face or connection area). Release individual degrees of freedom to make symmetry, roller and pinned supports.",
+            description: "Clamps whatever it is connected to (body, beam end, edge, face or connection area). Release individual degrees of freedom to make symmetry, roller and pinned supports. On FE nodes the reaction channels sum the element forces on the supported nodes: loads acting directly on those nodes (their own share of the self weight, forces or pressure on them) go straight into the support and are not included.",
             ports: mech1("to"),
             params: vec![
                 boolean("cx", "Fix X", "DOFs", true),
@@ -1594,7 +1636,7 @@ fn build_library() -> Vec<CompDef> {
                 func("fy", "Y component", "Main", fx, "N | N·m", FnSpec::Const { v: 0.0 }).when("mode", &["Components fx(t), fy(t), fz(t)"]).when("@study", TIME_STUDIES),
                 func("fz", "Z component", "Main", fx, "N | N·m", FnSpec::Const { v: 1.0 }).when("mode", &["Components fx(t), fy(t), fz(t)"]).when("@study", TIME_STUDIES),
                 phase_param(),
-                vec3("point", "Application point (bodies)", "Main", "m", [0.0; 3]),
+                vec3("point", "Application point (bodies)", "Main", "m", [0.0; 3]).help("absolute coordinates (default: the world origin, so a force on a body elsewhere also adds a moment about its center of mass); with Body-fixed vectors, coordinates in the body's reference frame"),
                 boolean("local", "Body-fixed (local) vectors", "Main", false),
                 choice("distribute", "On node sets", "Main", &["Total (split equally)", "Per node"], "Total (split equally)"),
             ],
@@ -1720,8 +1762,8 @@ fn build_library() -> Vec<CompDef> {
             cat: Cat::Analysis,
             also: &[Dim::D0],
             icon: "Σ",
-            chrono: "ChBody / ChShaft kinetic and potential energies",
-            description: "Total kinetic energy (bodies and shafts) and gravitational potential energy of the whole model. Needs no connections.",
+            chrono: "ChBody / ChShaft kinetic and potential energies; ChTimestepperImplicit, ChIterativeSolver, ChLinkBase::GetConstraintViolation, ChContactContainer::ReportAllContacts",
+            description: "Total kinetic energy (bodies and shafts), gravitational and spring energy of the whole model, plus system diagnostics of the run: Newton iterations per step of an implicit integrator, iterations and residual of an iterative solver (0 for direct solvers), wall time per step and real-time factor, the largest constraint violation over all joints (position-level drift of the joints), and contact statistics (deepest penetration, largest and summed normal contact force; the number of contacts is listed with the energies). Needs no connections.",
             ports: vec![],
             params: vec![],
         },
@@ -1743,15 +1785,18 @@ fn build_library() -> Vec<CompDef> {
     v.extend(crate::wbm_link::defs());
     v.extend(crate::circuit::defs());
     v.extend(crate::thermal_net::defs());
+    v.extend(crate::control::defs());
     v.extend(crate::gas::defs());
+    v.extend(crate::refrig::defs());
     v.extend(crate::chem::defs());
+    v.extend(crate::cfd::defs());
     v.extend(crate::vehicle::defs());
     v
 }
 
 fn limit_params(unit: &'static str) -> Vec<ParamDef> {
     vec![
-        boolean("limits", "Limits", "Limits", false),
+        boolean("limits", "Limits", "Limits", false).help("end stops on the joint coordinate, measured from the initial configuration (0 = as assembled)"),
         num("lim_min", "Lower limit", "Limits", unit, -1.0).when("limits", &["true"]),
         num("lim_max", "Upper limit", "Limits", unit, 1.0).when("limits", &["true"]),
     ]
@@ -1829,6 +1874,8 @@ pub fn port_points(c: &Component) -> Vec<(PortDef, [f32; 2], [f32; 2])> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Physics {
     Acoustics,
+    /// computational fluid dynamics with the lattice Boltzmann method (FluidX3D, `cfd_*`)
+    Cfd,
     Chemistry,
     Electric,
     Fluids,
@@ -1838,12 +1885,13 @@ pub enum Physics {
 
 impl Physics {
     /// Alphabetical.
-    pub const ALL: [Physics; 6] = [Physics::Acoustics, Physics::Chemistry, Physics::Electric, Physics::Fluids, Physics::Mechanics, Physics::Thermal];
+    pub const ALL: [Physics; 7] = [Physics::Acoustics, Physics::Cfd, Physics::Chemistry, Physics::Electric, Physics::Fluids, Physics::Mechanics, Physics::Thermal];
     pub fn name(self) -> &'static str {
         match self {
             Physics::Acoustics => "Acoustics",
             Physics::Chemistry => "Chemistry",
             Physics::Electric => "Electrical",
+            Physics::Cfd => "CFD (Lattice Boltzmann)",
             Physics::Fluids => "Fluids & combustion",
             Physics::Mechanics => "Mechanics",
             Physics::Thermal => "Thermal",
@@ -1862,6 +1910,7 @@ impl Physics {
             Physics::Acoustics => "♫",
             Physics::Chemistry => "⚗",
             Physics::Electric => "⚡",
+            Physics::Cfd => "🌀",
             Physics::Fluids => "🔥",
             Physics::Mechanics => "⚙",
             Physics::Thermal => "🌡",
@@ -1875,7 +1924,7 @@ const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_b
 /// Physics libraries other than Chrono that compute components. The `chrono` text of such a
 /// component starts with "<library>: " followed by the primary object of that library
 /// (e.g. "Cantera: IdealGasReactor"); a text without such a prefix names a Chrono object.
-pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "Gas network", "Thermal network", "WBM"];
+pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "FluidX3D", "Gas network", "Refrigerant cycle", "Thermal network", "WBM"];
 
 /// Splits a `chrono` text into (library, object).
 pub fn split_physics_ref(text: &'static str) -> (&'static str, &'static str) {
@@ -1919,6 +1968,32 @@ impl CompDef {
         }
         if k.starts_with("chem_") {
             return vec![Physics::Chemistry];
+        }
+        // control blocks act on thermal and electrical inputs
+        if crate::control::is_control(k) {
+            return vec![Physics::Electric, Physics::Thermal];
+        }
+        if crate::cfd::is_cfd(k) {
+            let mut v = vec![Physics::Cfd];
+            if self.ports.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
+                v.push(Physics::Mechanics);
+            }
+            if self.ports.iter().any(|p| p.domain == Domain::Heat) || k == "cfd_domain" {
+                v.push(Physics::Thermal);
+            }
+            if k == "cfd_rotor" || k == "cfd_probe" {
+                v.push(Physics::Acoustics);
+            }
+            v.sort();
+            return v;
+        }
+        if crate::refrig::is_refrig(k) {
+            let mut v = vec![Physics::Fluids, Physics::Thermal];
+            if self.ports.iter().any(|p| p.domain == Domain::Shaft) {
+                v.push(Physics::Mechanics);
+            }
+            v.sort();
+            return v;
         }
         if crate::gas::is_gas(k) {
             let mut v = vec![Physics::Fluids];

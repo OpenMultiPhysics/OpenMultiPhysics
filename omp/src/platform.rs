@@ -6,6 +6,7 @@
 //! omp, omp-cli, omp-mcp            (macOS: OpenMultiPhysics.app/Contents/MacOS/omp + omp-cli, omp-mcp next to the app)
 //! lib/<omp|chrono|cantera|mkl|occt|runtime>/   bundled shared libraries, grouped by library
 //! data/ (vehicle, colormaps, cantera/)         run-time data
+//! LICENSE, THIRD_PARTY_NOTICES.md, licenses/   license texts
 //! ```
 //!
 //! On Linux and macOS the executables and libraries find each other through relative rpaths. Windows has no rpath:

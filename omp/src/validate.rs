@@ -71,7 +71,7 @@ fn owner_of(c: &crate::model::Component, port: &str) -> Option<Owner> {
         }
         _ => match pdef.domain {
             Domain::Shaft => Owner::Shaft,
-            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas => Owner::Vehicle,
+            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant => Owner::Vehicle,
             Domain::Mech => Owner::Body,
         },
     })
@@ -137,6 +137,162 @@ impl Net {
     }
 }
 
+/// Boolean attribute of a component (its value, else the library default).
+fn flag(c: &crate::model::Component, k: &str) -> bool {
+    match c.params.get(k) {
+        Some(Value::Bool(v)) => *v,
+        _ => library::def(&c.kind).and_then(|d| d.param(k)).map_or(false, |d| matches!(d.default, Value::Bool(true))),
+    }
+}
+
+/// What holds the end `port` of the connector `c` immovable: `Some(None)` the ground (an unconnected end, a ground or
+/// conveyor), `Some(Some(name))` a fixed part (a floor, or a body with `fixed` on; preferred over the ground), `None`
+/// when the end is on a movable part or on other connectors only.
+fn immovable_end(p: &Project, n: &Net, c: &crate::model::Component, port: &str) -> Option<Option<String>> {
+    let g = *n.group_of.get(&(c.id, port.to_string()))?;
+    let others: Vec<&(u32, String)> = n.members[g].iter().filter(|(cid, pn)| !(*cid == c.id && pn == port)).collect();
+    if others.is_empty() {
+        return Some(None);
+    }
+    let mut found: Option<Option<String>> = None;
+    for (cid, pn) in others {
+        let Some(o) = p.comp(*cid) else { continue };
+        let fixed = match owner_of(o, pn) {
+            Some(Owner::Ground) => Some(None),
+            Some(Owner::Body) if o.kind == "floor" || (o.kind == "body" && flag(o, "fixed")) => Some(Some(o.name.clone())),
+            _ => None,
+        };
+        match fixed {
+            Some(Some(name)) => return Some(Some(name)),
+            Some(None) => found = Some(None),
+            None => {}
+        }
+    }
+    found
+}
+
+/// Static study: mechanical parts (bodies, FE parts) that no support, joint, spring or tie holds to ground,
+/// and parts held to ground only by Fixed Supports that together leave a translation axis free.
+/// Detects free rigid-body translations of whole parts or groups of joined parts, one message per group.
+/// Parts held only by contact are reported too: a static analysis does not detect contact. Parts without
+/// displacements (thermal, scalar-field) and vehicles (which stand on their terrain) are left out. Not
+/// detected: rotations left free by supports that lie on one line or in one plane, and motions that a
+/// mechanism's joints leave free. Springs and joints count as holding in every direction.
+fn static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
+    // bodies and FE parts: rigid / flexible components with a mechanical owner port
+    // (thermal-only and scalar-field parts have no displacements: nothing to hold)
+    let is_part = |c: &crate::model::Component| {
+        library::def(&c.kind).map_or(false, |d| matches!(d.cat, Cat::Rigid | Cat::Flexible))
+            && library::ports_of(c).iter().any(|pd| {
+                pd.owner && pd.domain == Domain::Mech && !matches!(owner_of(c, &pd.name), Some(Owner::Set { mech: false, .. }) | Some(Owner::Set { scalar: true, .. }))
+            })
+    };
+    let mut parent: HashMap<u32, u32> = p.components.iter().filter(|c| is_part(c)).map(|c| (c.id, c.id)).collect();
+    fn root(parent: &mut HashMap<u32, u32>, mut i: u32) -> u32 {
+        while parent[&i] != i {
+            let next = parent[&i];
+            let grand = parent[&next];
+            parent.insert(i, grand);
+            i = next;
+        }
+        i
+    }
+    // (part, translations x, y, z it is held along)
+    let mut seeds: Vec<(u32, [bool; 3])> = vec![];
+    for c in &p.components {
+        if is_part(c) {
+            if flag(c, "fixed") {
+                seeds.push((c.id, [true; 3]));
+            }
+            continue;
+        }
+        let Some(def) = library::def(&c.kind) else { continue };
+        let mech: Vec<_> = library::ports_of(c).into_iter().filter(|pd| pd.domain == Domain::Mech && !pd.owner).collect();
+        if mech.is_empty() {
+            continue;
+        }
+        let mut parts: Vec<u32> = vec![];
+        let mut to_ground = false;
+        for pd in &mech {
+            match n.group_of.get(&(c.id, pd.name.clone())) {
+                Some(&g) if n.members[g].len() > 1 => {
+                    for (cid, pn) in &n.members[g] {
+                        let Some(cc) = p.comp(*cid) else { continue };
+                        if cc.kind == "floor" || matches!(owner_of(cc, pn), Some(Owner::Ground)) {
+                            to_ground = true;
+                        } else if *cid != c.id && is_part(cc) && owner_of(cc, pn).is_some() {
+                            parts.push(*cid);
+                        }
+                    }
+                }
+                // an unconnected joint port is attached to ground
+                _ => to_ground = true,
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        match c.kind.as_str() {
+            "fixed_support" => {
+                let mask = [flag(c, "cx"), flag(c, "cy"), flag(c, "cz")];
+                for &q in &parts {
+                    seeds.push((q, mask));
+                }
+            }
+            "prescribed_motion" => {
+                for &q in &parts {
+                    seeds.push((q, [true; 3]));
+                }
+            }
+            _ if def.cat == Cat::Connection => {
+                if to_ground {
+                    for &q in &parts {
+                        seeds.push((q, [true; 3]));
+                    }
+                }
+                for w in parts.windows(2) {
+                    let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+                    if a != b {
+                        parent.insert(a, b);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut held: HashMap<u32, [bool; 3]> = HashMap::new();
+    for (q, m) in seeds {
+        let r = root(&mut parent, q);
+        let h = held.entry(r).or_insert([false; 3]);
+        for k in 0..3 {
+            h[k] |= m[k];
+        }
+    }
+    let mut out = vec![];
+    let mut ids: Vec<u32> = parent.keys().copied().collect();
+    ids.sort();
+    let mut reported: HashSet<u32> = HashSet::new();
+    for id in ids {
+        // parts without any connection already have their own rule
+        let Some(c) = p.comp(id) else { continue };
+        if !library::ports_of(c).iter().any(|pd| n.connected(id, &pd.name)) {
+            continue;
+        }
+        let r = root(&mut parent, id);
+        if !reported.insert(r) {
+            continue; // one message per group of joined parts
+        }
+        let h = held.get(&r).copied().unwrap_or([false; 3]);
+        let free: Vec<&str> = ["x", "y", "z"].iter().zip(h).filter(|(_, v)| !*v).map(|(a, _)| *a).collect();
+        if free.len() == 3 {
+            out.push((id, "no support, joint, spring or tie holds this part (or the parts joined to it) to ground: its rigid-body motion is free in a static analysis (small models are solved by the slow sparse QR, large ones stop)".to_string()));
+        } else if !free.is_empty() {
+            out.push((id, format!("the Fixed Supports of this part (and of the parts joined to it) leave the translation along {} free in a static analysis", free.join(" and "))));
+        }
+    }
+    out
+}
+
 fn num(c: &crate::model::Component, key: &str) -> Option<f64> {
     match c.params.get(key).cloned().or_else(|| library::def(&c.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()))? {
         Value::Num(v) => Some(v),
@@ -151,6 +307,41 @@ fn choice(c: &crate::model::Component, key: &str) -> String {
         Some(v) => v.display(),
         None => String::new(),
     }
+}
+
+/// Initial speed |v| [m/s] of the body, FE part or vehicle a port belongs to (0 when it has none or cannot be evaluated).
+/// None for a part that starts rotating (`angvel`): the velocity of a point of it is then not its center's.
+fn initial_speed(p: &Project, c: &crate::model::Component) -> Option<f64> {
+    let q = crate::assemble::P { comp: c, project: p, case: 0 };
+    if crate::vehicle::is_vehicle(&c.kind) {
+        return Some(q.num("init_speed").unwrap_or(0.0).abs());
+    }
+    if library::def(&c.kind).and_then(|d| d.param("angvel")).is_some() && q.vec3("angvel").map_or(false, |w| w.iter().any(|x| *x != 0.0)) {
+        return None;
+    }
+    if library::def(&c.kind).and_then(|d| d.param("vel")).is_some() {
+        return Some(q.vec3("vel").map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).unwrap_or(0.0));
+    }
+    Some(0.0)
+}
+
+/// The attribute of `def` whose key is closest to the unknown `key` (a typo of at most two edits, or a
+/// key that contains / is contained in it).
+fn closest_key(def: &library::CompDef, key: &str) -> Option<&'static str> {
+    let k = key.to_lowercase();
+    let dist = |a: &str, b: &str| {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for i in 1..=a.len() {
+            let mut cur = vec![i];
+            for j in 1..=b.len() {
+                cur.push((prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1])));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    };
+    def.params.iter().map(|p| (dist(&k, &p.key.to_lowercase()), p.key)).filter(|(d, pk)| *d <= 2 || (k.len() >= 3 && (pk.to_lowercase().contains(&k) || k.contains(&pk.to_lowercase()) && pk.len() >= 3))).min_by_key(|(d, _)| *d).map(|(_, k)| k)
 }
 
 /// All issues of the project (fast checks; meshing is not attempted).
@@ -173,28 +364,37 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     for (i, con) in p.connections.iter().enumerate() {
         let pa = p.comp(con.a.comp).and_then(|c| library::ports_of(c).into_iter().find(|x| x.name == con.a.port));
         let pb = p.comp(con.b.comp).and_then(|c| library::ports_of(c).into_iter().find(|x| x.name == con.b.port));
-        let issue = |m: String| Issue { error: true, comp: None, conn: Some(i), msg: m };
+        let end = |r: &PortRef| format!("{}.{}", p.comp(r.comp).map(|c| c.name.as_str()).unwrap_or("?"), r.port);
+        let label = format!("{} — {}", end(&con.a), end(&con.b));
+        let issue = |m: String| Issue { error: true, comp: None, conn: Some(i), msg: format!("connection {label}: {m}") };
         match (pa, pb) {
             (Some(a), Some(b)) => {
                 let (ka, kb) = (p.comp(con.a.comp).map(|c| c.kind.as_str()).unwrap_or(""), p.comp(con.b.comp).map(|c| c.kind.as_str()).unwrap_or(""));
                 if a.domain != b.domain && !crate::thermal_net::heat_fe_pair(ka, &a, kb, &b) {
-                    out.push(issue(format!("connection joins a {} port to a {} port", a.domain.name(), b.domain.name())));
+                    out.push(issue(format!("joins a {} port to a {} port: only ports of the same domain connect (delete it, and use a bridging component such as shaft_body between a shaft and a 3D body)", a.domain.name(), b.domain.name())));
                 }
             }
-            _ => out.push(issue(format!("connection to a missing port ({} / {})", con.a.port, con.b.port))),
+            _ => out.push(issue("a port does not exist on its component (the component kind changed or the file was edited): delete this connection".to_string())),
         }
         if con.a.comp == con.b.comp {
-            out.push(issue("a component is connected to itself".into()));
+            out.push(issue("a component is connected to itself: delete it".into()));
         }
         let key = if con.a < con.b { (con.a.clone(), con.b.clone()) } else { (con.b.clone(), con.a.clone()) };
         if !pairs.insert(key) {
-            out.push(Issue { error: false, comp: None, conn: Some(i), msg: "duplicate connection".into() });
+            out.push(Issue { error: false, comp: None, conn: Some(i), msg: format!("connection {label}: duplicate of an earlier connection") });
         }
     }
     let n = net(p);
     for c in &p.components {
         let Some(def) = library::def(&c.kind) else { continue };
         let id = Some(c.id);
+        // attributes the library does not know (typos in a hand-edited file or a stale key): they are ignored by the run
+        let mut unknown: Vec<&String> = c.params.keys().filter(|k| def.param(k).is_none()).collect();
+        unknown.sort();
+        for k in unknown {
+            let hint = closest_key(def, k).map(|n| format!(" (did you mean '{n}'?)")).unwrap_or_default();
+            warn(&mut out, id, format!("unknown attribute '{k}' of {}: it is ignored{hint}", def.kind));
+        }
         let ports = library::ports_of(c);
         let mech_conn: Vec<&library::PortDef> = ports.iter().filter(|x| !x.owner && x.domain == Domain::Mech).collect();
         // ------------------------------------------------ connections category
@@ -212,6 +412,19 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                     }
                     if let Owner::Set { mech: false, .. } = o {
                         err(&mut out, id, format!("port '{port}' is connected to a thermal-only part"));
+                    }
+                }
+            }
+            // a constraint between two immovable parts has no effect: no Chrono link is created and its channels read 0
+            if !["tsda", "rsda", "bushing", "hydraulic_actuator"].contains(&def.kind) && !n.same_group(c.id, a, b) {
+                if let (Some(x), Some(y)) = (immovable_end(p, &n, c, a), immovable_end(p, &n, c, b)) {
+                    let what = match (x, y) {
+                        (Some(u), Some(v)) => Some(format!("two fixed parts ('{u}' and '{v}')")),
+                        (Some(u), None) | (None, Some(u)) => Some(format!("a fixed part ('{u}') and the ground")),
+                        (None, None) => None, // ground to ground: reported above
+                    };
+                    if let Some(what) = what {
+                        warn(&mut out, id, format!("connects {what}. It has no effect and carries no load; remove it, or unfix one of the parts."));
                     }
                 }
             }
@@ -266,9 +479,33 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                         }
                         if owners.iter().all(|o| *o == Owner::Ground) && !owners.is_empty() {
                             err(&mut out, id, "is connected to ground only".into());
+                        } else if c.kind != "force"
+                            && let Some(Some(part)) = immovable_end(p, &n, c, port) {
+                            warn(&mut out, id, format!("acts on the fixed part '{part}': it has no effect and carries no load (no constraint is created); remove it, or unfix the part."));
                         }
                         if c.kind == "force" && choice(c, "type") == "Moment" && has(&|o| matches!(o, Owner::Set { .. } | Owner::Node)) {
                             warn(&mut out, id, "moments on FEA nodes act through an automatic rigid connector frame".into());
+                        }
+                        // a force whose (absolute) application point is left at the world origin while the
+                        // body is elsewhere also applies the moment (0 − x_body) × F
+                        if c.kind == "force" && choice(c, "type") == "Force" && choice(c, "local") != "true" {
+                            let v3 = |cc: &crate::model::Component, k: &str| match cc.params.get(k).cloned().or_else(|| library::def(&cc.kind).and_then(|d| d.param(k)).map(|p| p.default.clone())) {
+                                Some(Value::Vec3(v)) => v,
+                                _ => [0.0; 3],
+                            };
+                            let pt = v3(c, "point");
+                            let body = n.group_of.get(&(c.id, port.to_string())).and_then(|g| n.members[*g].iter().filter_map(|(cid, _)| p.comp(*cid)).find(|x| x.kind == "body"));
+                            if let Some(bd) = body
+                                && pt == [0.0; 3] {
+                                    let bp = v3(bd, "pos");
+                                    let d = v3(c, "dir");
+                                    let cr = [bp[1] * d[2] - bp[2] * d[1], bp[2] * d[0] - bp[0] * d[2], bp[0] * d[1] - bp[1] * d[0]];
+                                    let comps = choice(c, "mode").starts_with("Components");
+                                    let off = bp.iter().any(|x| x.abs() > 1e-12);
+                                    if off && (comps || cr.iter().any(|x| x.abs() > 1e-12)) {
+                                        warn(&mut out, id, format!("the application point is the world origin (absolute), away from {}: the force also applies a moment about its center of mass — set the point (e.g. the body position) or Body-fixed vectors", bd.name));
+                                    }
+                                }
                         }
                     }
                     _ => {}
@@ -277,8 +514,8 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         }
         // ------------------------------------------------ analyses
         match c.kind.as_str() {
-            "point_probe" if !n.connected(c.id, "at") => err(&mut out, id, "is not connected".into()),
-            "relative_probe" if !n.connected(c.id, "A") || !n.connected(c.id, "B") => err(&mut out, id, "both ports must be connected to bodies".into()),
+            "point_probe" if !n.connected(c.id, "at") => err(&mut out, id, "is not connected: wire its 'at' port to the body (or FE connection area) whose point it records".into()),
+            "relative_probe" if !n.connected(c.id, "A") || !n.connected(c.id, "B") => err(&mut out, id, "both ports (A, B) must be wired to the bodies whose relative motion it records".into()),
             "wbm_acoustics" if choice(c, "mode").starts_with("Radiation") => {
                 let fe_solid = p.connections.iter().any(|x| {
                     let other = if x.a.comp == c.id && x.a.port == "body" { Some(x.b.comp) } else if x.b.comp == c.id && x.b.port == "body" { Some(x.a.comp) } else { None };
@@ -294,6 +531,17 @@ pub fn validate(p: &Project) -> Vec<Issue> {
             "wbm_acoustics" if choice(c, "mode").contains("file") && choice(c, "file").is_empty() => err(&mut out, id, "choose a WBM model file".into()),
             "vehicle_terrain" | "vehicle_driver" if !n.connected(c.id, "vehicle") => err(&mut out, id, "is not connected to a vehicle".into()),
             k if crate::vehicle::is_vehicle(k) => {
+                if k == "vehicle_tracked" && choice(c, "model") == "Marder" {
+                    if choice(c, "driveline") != "Simple" {
+                        warn(&mut out, id, "the Marder model has only the simple driveline (Chrono leaves its braked differential steering unimplemented): it is used".into());
+                    }
+                    if choice(c, "engine") == "Shafts" || choice(c, "transmission").contains("shafts") {
+                        warn(&mut out, id, "the Marder (about 33 t) hardly moves with the Shafts engine / transmission (the torque converter stalls the engine at about 38 rad/s): use the Simple map engine with the Automatic (simple map) transmission".into());
+                    }
+                }
+                if k == "vehicle_tracked" && num(c, "init_speed").unwrap_or(0.0) != 0.0 {
+                    err(&mut out, id, "a tracked vehicle cannot start with an initial speed (Chrono initializes the hull only, the track would start at rest under it): set the initial speed to 0 and accelerate with the driver".into());
+                }
                 let mates: Vec<String> = n.group_of.get(&(c.id, "systems".to_string())).map(|g| n.members[*g].iter().filter_map(|(cid, _)| p.comp(*cid).map(|x| x.kind.clone())).collect()).unwrap_or_default();
                 if !mates.iter().any(|k| k == "vehicle_terrain") {
                     warn(&mut out, id, "no terrain connected: flat rigid ground will be used".into());
@@ -360,6 +608,28 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                 if nc == 0 && p.study.kind == StudyKind::Static {
                     err(&mut out, id, "is unconstrained: a static analysis needs every body to be supported".into());
                 }
+                // collision margin: the edges of GJK shapes (hulls, cylinders) are rounded by it
+                if flag(c, "collide") {
+                    // (smallest half dimension, longest side / widest other side) of the collision shape, when known
+                    let size = match shape.as_str() {
+                        "Cylinder" => num(c, "radius").zip(num(c, "length")).map(|(r, l)| (r.min(0.5 * l), l / (2.0 * r))),
+                        "Convex hull (points file)" if !file.is_empty() => crate::fe::io::read_points(&file).ok().filter(|v| v.len() >= 4).map(|v| {
+                            let ext: Vec<f64> = (0..3).map(|k| v.iter().map(|q| q[k]).fold(f64::NEG_INFINITY, f64::max) - v.iter().map(|q| q[k]).fold(f64::INFINITY, f64::min)).collect();
+                            let (lo, hi) = (ext.iter().cloned().fold(f64::INFINITY, f64::min), ext.iter().cloned().fold(0.0, f64::max));
+                            let mid = ext.iter().sum::<f64>() - lo - hi;
+                            (0.5 * lo, hi / mid.max(1e-12))
+                        }),
+                        _ => None,
+                    };
+                    if let Some((half, aspect)) = size {
+                        let m = p.study.collision_margin;
+                        if half > 0.0 && m > 0.05 * half {
+                            warn(&mut out, id, format!("the collision margin of the Run Setup ({} m) is larger than 5 % of the smallest half dimension of this {} ({} m): its edges are rounded by the margin, which shrinks the supported footprint and the tipping stability; use a smaller margin, or 0 (automatic: 2 % of the half dimension of each body)", crate::model::fmt_num(m), shape.to_lowercase(), crate::model::fmt_num(half)));
+                        }
+                        // (slender hulls need no note: Chrono is built with double-precision Bullet, which resolves them)
+                        let _ = aspect;
+                    }
+                }
             }
             "fe_line" | "fe_shell" | "fe_solid" => {
                 for k in ["size", "rho"] {
@@ -394,6 +664,9 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                     if ph.contains("multiphysics") && ct.starts_with("Segments") {
                         err(&mut out, id, "multiphysics parts support surface or node-cloud contact".into());
                     }
+                    if ph.contains("multiphysics") && ph != "Thermal (multiphysics)" {
+                        warn(&mut out, id, "contact of multiphysics solids (Neo-Hookean, thermo-elastic) is not reliable yet: at an impact the part gains energy or the run diverges. Use the 'Elastic (corotational / ANCF)' physics for parts in contact, or check the energy balance of the result".into());
+                    }
                     if c.params.get("reduce").map(|v| matches!(v, crate::model::Value::Bool(true))).unwrap_or(false) {
                         err(&mut out, id, "contact is not available on modally reduced parts".into());
                     }
@@ -422,10 +695,10 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                     }
                 }
                 match &c.fe {
-                    None => err(&mut out, id, "the part has no geometry".into()),
+                    None => err(&mut out, id, "the part has no geometry: open it in the FE part editor and add a shape (a new part starts with a default box)".into()),
                     Some(fe) => {
                         if fe.features.is_empty() {
-                            err(&mut out, id, "the part has no geometry".into());
+                            err(&mut out, id, "the part has no geometry: open it in the FE part editor and add a shape (a new part starts with a default box)".into());
                         }
                         for ft in &fe.features {
                             if let crate::fe::Shape::SurfaceMesh { path, .. } = &ft.shape
@@ -481,9 +754,9 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         err(&mut out, None, "Run Setup: number of modes must be ≥ 1".into());
     }
     if p.components.is_empty() {
-        err(&mut out, None, "the model is empty".into());
+        err(&mut out, None, "the model is empty: add components (drag one from the library; add_component in the assistant) or open an example".into());
     }
-    let solver = st.linear_solver();
+    let solver = st.effective_solver();
     if !solver.available() {
         out.push(Issue { error: false, comp: None, conn: None, msg: format!("{} is not compiled into this build (Chrono without that module): ChSolverSparseLU is used instead", solver.name()) });
     }
@@ -494,10 +767,14 @@ pub fn validate(p: &Project) -> Vec<Issue> {
             err(&mut out, None, format!("Run Setup → Multicore is On, but {e} (set it to Auto or Off)"));
         }
     }
+    if st.kind == StudyKind::Transient && st.integrator != crate::model::Integrator::EulerImplicitLinearized
+        && let Some(why) = crate::assemble::needs_linearized_euler(p) {
+            out.push(Issue { error: false, comp: None, conn: None, msg: format!("{why} need(s) the linearized Euler integrator: it is used instead of {}", st.integrator.name()) });
+        }
     // frequency-domain study: harmonic inputs and what the linearization leaves out
     if st.kind == StudyKind::Frequency {
         let loads = p.components.iter().any(|c| library::HARMONIC_LOADS.iter().any(|(k, _, _)| *k == c.kind));
-        let acoustic_model = p.components.iter().any(|c| c.kind == "wbm_acoustics" && !choice(c, "mode").starts_with("Radiation")) || p.components.iter().any(|c| crate::circuit::is_circuit(&c.kind) || c.kind == "gas_source");
+        let acoustic_model = p.components.iter().any(|c| c.kind == "wbm_acoustics" && !choice(c, "mode").starts_with("Radiation")) || (!p.components.iter().any(|c| !crate::circuit::is_circuit(&c.kind) && !crate::gas::is_gas(&c.kind) && library::ports_of(c).iter().any(|x| x.domain == Domain::Mech)) && p.components.iter().any(|c| crate::circuit::is_circuit(&c.kind) || c.kind == "gas_source"));
         if !loads && !acoustic_model {
             out.push(Issue { error: false, comp: None, conn: None, msg: "frequency-domain study without a harmonic load (Force / Moment, Pressure, Torque Source, Applied Torque): the response is zero".into() });
         }
@@ -520,13 +797,19 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     // mesh quality of FE parts (from their latest mesh: preview, FE editor or run)
     for c in p.components.iter().filter(|c| c.kind.starts_with("fe_")) {
         if let Some(part) = &c.fe {
-            for w in crate::fe::mesh_warnings(part).into_iter().filter(|w| w.starts_with("jagged")) {
-                out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: format!("mesh: {w}") });
+            for w in crate::fe::mesh_warnings(part) {
+                // hexahedra that are invalid at a Gauss point (non-positive det J) give a wrong stiffness and mass:
+                // an error. A flat corner or a jagged boundary only degrades the accuracy.
+                if w.starts_with("invalid hexahedra") {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("mesh: {w}") });
+                } else if w.starts_with("jagged") || w.starts_with("flat hexahedron") {
+                    out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: format!("mesh: {w}") });
+                }
             }
         }
     }
     for c in &p.components {
-        let slip = matches!(c.kind.as_str(), "clutch" | "brake" | "freewheel") || (c.kind == "vehicle_tracked" || c.kind == "vehicle_json") || (c.kind == "vehicle_wheeled" && choice(c, "brake") == "Shafts");
+        let slip = matches!(c.kind.as_str(), "clutch" | "brake" | "freewheel") || c.kind == "vehicle_json" || (c.kind == "vehicle_wheeled" && choice(c, "brake") == "Shafts");
         if slip && solver.is_direct() && st.kind == StudyKind::Transient {
             warn(&mut out, Some(c.id), "direct solvers treat clutch / brake friction limits as rigid (no slip): choose ChSolverBB, APGD or PSOR in the Run Setup for slipping clutches and brakes (rigid / shaft systems)".into());
         }
@@ -542,7 +825,35 @@ pub fn validate(p: &Project) -> Vec<Issue> {
             warn(&mut out, Some(c.id), "ChSolverADMM does not enforce clutch / brake friction limits (they stay locked); ChSolverBB, APGD or PSOR do, for systems without FEA".into());
         }
         if crate::vehicle::is_vehicle(&c.kind) && c.kind != "vehicle_tracked" && solver == crate::model::LinearSolver::SparseLU {
-            err(&mut out, Some(c.id), "Chrono::Vehicle models contain redundant constraints: use ChSolverSparseQR or an iterative solver (Run Setup)".into());
+            err(&mut out, Some(c.id), "Chrono::Vehicle models contain redundant constraints: use the SparseQR solver or an iterative solver (Run Setup)".into());
+        }
+        // tracked vehicles: the braked differential (lock clutches) and the stiff sprocket-shoe contact set the numerics
+        if c.kind == "vehicle_tracked" && st.kind == StudyKind::Transient {
+            if solver != crate::model::LinearSolver::BarzilaiBorwein {
+                warn(&mut out, Some(c.id), "tracked vehicles: use the Barzilai-Borwein solver (Run Setup). A direct solver treats the lock clutches of the braked differential as rigid, so the vehicle cannot steer (SparseLU drifts straight ahead with saturated steering)".into());
+            }
+            if st.contact_method == crate::model::ContactMethod::Smc && st.dt > 5e-4 + 1e-12 {
+                warn(&mut out, Some(c.id), format!("tracked vehicle with SMC contact needs dt ≤ 5e-4 s (the stiff sprocket–shoe contact is unstable with the linearized Euler rule above that; Chrono's demo_VEH_M113 uses 5e-4): dt is {} s", crate::model::fmt_num(st.dt)));
+            }
+        }
+        // a connector between a part at rest and one that starts moving is stretched (or jumps) in the first steps
+        let ports = library::ports_of(c);
+        if ["A", "B"].iter().all(|pn| ports.iter().any(|d| d.name == *pn && !d.owner && d.domain == Domain::Mech)) {
+            let speed_at = |port: &str| -> Option<f64> {
+                let g = n.group_of.get(&(c.id, port.to_string()))?;
+                let mut s: Option<f64> = None;
+                for (cid, pn) in &n.members[*g] {
+                    let Some(o) = p.comp(*cid) else { continue };
+                    if o.kind != "floor" && matches!(owner_of(o, pn), Some(Owner::Body) | Some(Owner::Node) | Some(Owner::Set { .. })) {
+                        s = Some(s.unwrap_or(0.0).max(initial_speed(p, o)?));
+                    }
+                }
+                s
+            };
+            if let (Some(a), Some(b)) = (speed_at("A"), speed_at("B"))
+                && ((a == 0.0 && b > 0.1) || (b == 0.0 && a > 0.1)) {
+                warn(&mut out, Some(c.id), format!("connects a part at rest to one that starts at {:.1} m/s: give both the same initial velocity (vel / init_speed), otherwise the connection is stretched or jumps in the first steps", a.max(b)));
+            }
         }
     }
     // NSC (complementarity) contact needs a VI solver
@@ -556,13 +867,48 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         }
     }
     if st.contact_method == crate::model::ContactMethod::Smc {
+        if st.stiff_contact && matches!(solver, crate::model::LinearSolver::BarzilaiBorwein | crate::model::LinearSolver::Apgd | crate::model::LinearSolver::Psor) {
+            warn(&mut out, None, "Run Setup: stiff (implicit) contact needs a direct solver: ChSolverBB / APGD / PSOR ignore the contact Jacobians (stiffness blocks), so the setting has no effect".into());
+        }
         for c in p.components.iter().filter(|c| c.kind == "feeder") {
             err(&mut out, Some(c.id), "ChFeeder works with NSC contact only: select NSC in the Run Setup".into());
+        }
+        // SMC contact of FE surfaces is integrated explicitly: the step must resolve the contact spring against the
+        // light surface nodes. Hertz stiffness at a penetration of the sphere-swept thickness (effective radius
+        // 0.1 m, the value of flat contact faces) against the mass a contact carries: ω·dt = √(k/m)·dt. Measured
+        // limits: a solid block gains energy from ω·dt ≈ 2 (stable at 1.9, unstable at 3.8), a shell from ≈ 1
+        // (stable at 0.7, unstable at 1.7).
+        if st.kind == StudyKind::Transient && !st.stiff_contact && st.dt > 0.0 {
+            for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "fe_solid" | "fe_shell" | "fe_line") && choice(c, "contact") != "None") {
+                let rho = num(c, "rho").or_else(|| num(c, "density"));
+                let (Some(e_c), Some(r_s), Some(h), Some(rho)) = (num(c, "contact_young"), num(c, "contact_radius"), num(c, "size"), rho) else { continue };
+                if !(e_c > 0.0 && r_s > 0.0 && h > 0.0 && rho > 0.0) {
+                    continue;
+                }
+                let k = e_c * (0.1 * r_s).sqrt();
+                // contact mass: a face triangle of a solid (3 nodes of h³/8 each), one shell node, half a line element
+                let (m, limit) = match c.kind.as_str() {
+                    "fe_solid" => (3.0 * rho * h.powi(3) / 8.0, 2.0),
+                    "fe_shell" => (rho * num(c, "t").unwrap_or(0.005) * h * h / 4.0, 1.0),
+                    _ => (rho * std::f64::consts::PI * num(c, "d").unwrap_or(0.01).powi(2) / 4.0 * h / 2.0, 1.0),
+                };
+                let w_dt = (k / m).sqrt() * st.dt;
+                if w_dt > limit {
+                    warn(&mut out, Some(c.id), format!(
+                        "SMC contact of this FE part is not resolved by the time step: contact stiffness ≈ {k:.2e} N/m against a contact mass ≈ {m:.2e} kg gives ω·dt ≈ {w_dt:.2} (the contact force is explicit and creates energy above ≈ {limit}). Use a smaller step (dt ≲ {} s), a softer contact Young's modulus, or stiff contact with a direct solver (Run Setup)",
+                        crate::model::fmt_num(st.dt * limit / w_dt)
+                    ));
+                }
+            }
         }
     }
     crate::circuit::link::validate(p, &mut out);
     crate::thermal_net::validate(p, &mut out);
+    crate::control::validate(p, &mut out);
     crate::gas::link::validate(p, &mut out);
+    crate::cfd::link::validate(p, &mut out);
+    housing_checks(p, &mut out);
+    crate::refrig::validate(p, &mut out);
     crate::chem::check(p, &mut out);
     for r in p.referenced_params() {
         if !p.cases.params.iter().any(|x| x.name == r) {
@@ -571,6 +917,11 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     }
     if !p.cases.cases.iter().any(|c| c.active) {
         err(&mut out, None, "no active case in the Case Setup".into());
+    }
+    if p.study.kind == StudyKind::Static {
+        for (id, m) in static_free_parts(p, &n) {
+            warn(&mut out, Some(id), m);
+        }
     }
     out
 }
@@ -675,4 +1026,26 @@ pub fn obvious_pair(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&s
         return Some((best.1.clone(), best.2.clone()));
     }
     None
+}
+
+/// Housing (stator) ports of shaft drives: the body that takes the reaction torque.
+fn housing_checks(p: &Project, out: &mut Vec<Issue>) {
+    for x in &p.connections {
+        for (me, other) in [(&x.a, &x.b), (&x.b, &x.a)] {
+            if me.port != "housing" {
+                continue;
+            }
+            let Some(c) = p.comp(me.comp) else { continue };
+            if !crate::library::ports_of(c).iter().any(|pt| pt.name == "housing" && pt.domain == crate::library::Domain::Mech) {
+                continue;
+            }
+            let Some(o) = p.comp(other.comp) else { continue };
+            let fixed = o.kind == "body" && matches!(o.params.get("fixed"), Some(Value::Bool(true)));
+            if o.kind == "ground" || fixed {
+                out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: format!("the housing port is wired to {} (fixed): the reaction torque goes to the ground as with the port open", o.name) });
+            } else if o.kind.starts_with("fe_") || matches!(o.kind.as_str(), "beam" | "cable" | "plate") {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("the housing port must be wired to a rigid body, not to the FE part {}", o.name) });
+            }
+        }
+    }
 }

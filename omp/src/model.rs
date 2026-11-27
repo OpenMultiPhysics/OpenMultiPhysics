@@ -471,8 +471,8 @@ impl LinearSolver {
     ];
     pub fn name(self) -> &'static str {
         match self {
-            LinearSolver::SparseLU => "ChSolverSparseLU (direct, fast for large FEA)",
-            LinearSolver::SparseQR => "ChSolverSparseQR (direct, tolerates redundant constraints)",
+            LinearSolver::SparseLU => "SparseLU (direct, Eigen LU of the unscaled system; singular systems go to the SparseQR path)",
+            LinearSolver::SparseQR => "SparseQR (direct, tolerates redundant constraints: equilibrated fast LU / LDLᵀ, sparse QR only for free motions)",
             LinearSolver::BarzilaiBorwein => "ChSolverBB (iterative VI, rigid systems only)",
             LinearSolver::Apgd => "ChSolverAPGD (iterative VI, rigid systems only)",
             LinearSolver::Psor => "ChSolverPSOR (iterative VI, rigid systems only)",
@@ -670,18 +670,21 @@ pub struct Study {
     /// run a static equilibrium before the modal analysis (pre-load)
     pub modal_preload: bool,
     pub static_nonlinear: bool,
-    /// ChSolverSparseQR (robust to redundant constraints) instead of ChSolverSparseLU
+    /// the default direct solver (equilibrated fast sparse LU / LDLᵀ with redundant constraint rows left
+    /// out, rank-revealing sparse QR when motions are free) instead of SparseLU
     #[serde(default = "yes")]
     pub solver_qr: bool,
     /// contact formulation: smooth penalty (SMC) or non-smooth complementarity (NSC)
     #[serde(default)]
     pub contact_method: ContactMethod,
-    /// collision envelope / margin of contact shapes (0: Chrono defaults 0.03 m / 0.01 m)
+    /// collision envelope / margin of contact shapes (0 = automatic per body: margin 2 % of its smallest half dimension, at most 0.01 m; NSC envelope half of it, at most 0.03 m, SMC none; values above 0 apply to every body as given)
     #[serde(default)]
     pub collision_envelope: f64,
     #[serde(default)]
     pub collision_margin: f64,
-    /// SMC contact with Jacobians in the implicit integrator (stiffer contact, larger steps)
+    /// SMC contact Jacobians in the implicit integration: stable for stiff contacts at large steps; requires a
+    /// direct solver (the iterative VI solvers ignore stiffness blocks); impacts lose restitution through
+    /// numerical damping at coarse steps
     #[serde(default)]
     pub stiff_contact: bool,
     /// SMC normal force model: Hertz, Hooke, Flores, PlainCoulomb
@@ -737,6 +740,16 @@ fn loss_default() -> f64 {
 impl Study {
     pub fn linear_solver(&self) -> LinearSolver {
         self.solver.unwrap_or(if self.solver_qr { LinearSolver::SparseQR } else { LinearSolver::SparseLU })
+    }
+
+    /// Solver the study actually runs with. The rigid-system VI solvers cannot take stiffness
+    /// matrices, so static, modal and frequency analyses use SparseQR instead of them (except a
+    /// static analysis with NSC contact, which is a complementarity problem).
+    pub fn effective_solver(&self) -> LinearSolver {
+        let chosen = self.linear_solver();
+        let rigid_vi = matches!(chosen, LinearSolver::BarzilaiBorwein | LinearSolver::Apgd | LinearSolver::Psor);
+        let nsc_static = self.kind == StudyKind::Static && self.contact_method == ContactMethod::Nsc;
+        if rigid_vi && self.kind != StudyKind::Transient && !nsc_static { LinearSolver::SparseQR } else { chosen }
     }
 }
 

@@ -52,6 +52,46 @@ pub struct TerrainTile {
     pub h: Arc<Vec<f32>>,
 }
 
+/// [`soil_at`] for a playing animation: the tiles accumulated up to the frame asked last are kept,
+/// so stepping forward applies only the frames in between (stepping back starts over).
+#[derive(Default)]
+pub struct SoilAccum {
+    /// frames address and count the state belongs to
+    key: (usize, usize),
+    /// frames applied: 0..next
+    next: usize,
+    maps: Vec<HashMap<(i32, i32), Arc<Vec<f32>>>>,
+}
+
+impl SoilAccum {
+    /// Deformable terrain at frame `k` of `frames` (as [`soil_at`]).
+    pub fn at(&mut self, frames: &[Snapshot], k: usize) -> Vec<Vec<TerrainTile>> {
+        let key = (frames.as_ptr() as usize, frames.len());
+        if key != self.key || k + 1 < self.next {
+            *self = SoilAccum { key, ..Default::default() };
+        }
+        for f in frames.iter().take(k + 1).skip(self.next) {
+            if self.maps.len() < f.soil.len() {
+                self.maps.resize_with(f.soil.len(), HashMap::new);
+            }
+            for (m, tiles) in self.maps.iter_mut().zip(&f.soil) {
+                for t in tiles {
+                    m.insert((t.i, t.j), t.h.clone());
+                }
+            }
+        }
+        self.next = self.next.max((k + 1).min(frames.len()));
+        self.maps
+            .iter()
+            .map(|m| {
+                let mut v: Vec<TerrainTile> = m.iter().map(|(&(i, j), h)| TerrainTile { i, j, h: h.clone() }).collect();
+                v.sort_by_key(|t| (t.j, t.i));
+                v
+            })
+            .collect()
+    }
+}
+
 /// Deformable terrain at frame `k`: per terrain, the latest version of every tile stored in the frames
 /// 0..=k (sorted by row, then column).
 pub fn soil_at(frames: &[Snapshot], k: usize) -> Vec<Vec<TerrainTile>> {
@@ -79,6 +119,9 @@ pub fn soil_at(frames: &[Snapshot], k: usize) -> Vec<Vec<TerrainTile>> {
 pub struct Mode {
     pub freq: f64,
     pub damping: f64,
+    /// effective modal mass along x, y, z [kg] (zeros when not computed: frequency studies, modal-reduced parts)
+    #[serde(default)]
+    pub eff_mass: [f64; 3],
     /// one cycle of the mode shape
     pub frames: Vec<Snapshot>,
 }
@@ -287,6 +330,87 @@ pub struct CaseResult {
     /// vehicles with their subsystems and wheels (Vehicle view)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vehicles: Vec<crate::vehicle::VehicleViz>,
+    /// flow-field frames of the CFD domains (CFD view)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfd: Option<crate::cfd::viz::CfdViz>,
+}
+
+/// What a running case has computed since the last live message (appended to its partial result by
+/// [`CaseResult::apply`]): new time samples with their frames, new frequencies of a frequency
+/// response, and the spectra built from them so far.
+#[derive(Default)]
+pub struct LiveUpdate {
+    pub time: Vec<f64>,
+    /// new samples per channel
+    pub data: Vec<Vec<f64>>,
+    pub frames: Vec<Snapshot>,
+    pub flow_frames: Vec<crate::gas::viz::FlowFrame>,
+    pub harmonics: Vec<Harmonic>,
+    /// replaces `spectra[keep..]`: (keep, new tail)
+    pub spectra: Option<(usize, Vec<Spectrum>)>,
+}
+
+/// Live output of a running case: the start (a result without the samples to come) and the updates.
+pub enum LiveMsg {
+    Begin(Box<CaseResult>),
+    Update(LiveUpdate),
+}
+
+impl CaseResult {
+    /// Appends a live update to this partial result.
+    pub fn apply(&mut self, u: LiveUpdate) {
+        self.time.extend(u.time);
+        for (d, n) in self.data.iter_mut().zip(u.data) {
+            d.extend(n);
+        }
+        self.frames.extend(u.frames);
+        self.flow_frames.extend(u.flow_frames);
+        self.harmonics.extend(u.harmonics);
+        if let Some((keep, tail)) = u.spectra {
+            self.spectra.truncate(keep);
+            self.spectra.extend(tail);
+        }
+    }
+}
+
+/// Minimum wall time between two live updates of a case.
+const LIVE_EVERY: f64 = 0.4;
+
+/// Samples of the transient result from index `from` on.
+fn samples_since(res: &CaseResult, from: usize) -> LiveUpdate {
+    LiveUpdate {
+        time: res.time[from..].to_vec(),
+        data: res.data.iter().map(|d| d[from.min(d.len())..].to_vec()).collect(),
+        frames: res.frames[from..].to_vec(),
+        flow_frames: res.flow_frames.get(from..).map(|f| f.to_vec()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// Amplitude and phase spectra of the linear output channels of a frequency response, from its first
+/// `freqs.len()` frequencies (`re` / `im`: real and imaginary parts per channel and frequency).
+fn response_spectra(channels: &[ChannelMeta], freqs: &[f64], re: &[Vec<f64>], im: &[Vec<f64>]) -> Vec<Spectrum> {
+    let nf = freqs.len();
+    let mut out = vec![];
+    for (i, c) in channels.iter().enumerate() {
+        if !harmonic_channel(c) {
+            continue;
+        }
+        let amp: Vec<f64> = (0..nf).map(|k| re[i][k].hypot(im[i][k])).collect();
+        if amp.iter().all(|a| *a < 1e-300) {
+            continue;
+        }
+        let phase: Vec<f64> = (0..nf).map(|k| im[i][k].atan2(re[i][k]).to_degrees()).collect();
+        let spec = |name: String, unit: &str, data: Vec<f64>| Spectrum { comp: c.comp.clone(), name, unit: unit.into(), freq: freqs.to_vec(), data };
+        if c.unit == "m" && (c.name.starts_with("position") || c.name.contains("displacement")) {
+            let acc: Vec<f64> = amp.iter().zip(freqs).map(|(a, f)| a * (2.0 * std::f64::consts::PI * f).powi(2)).collect();
+            let an = if c.name.starts_with("position") { c.name.replacen("position", "acceleration", 1) } else { c.name.replacen("displacement", "acceleration", 1) };
+            out.push(spec(format!("{an} amplitude"), "m/s²", acc));
+        }
+        out.push(spec(format!("{} amplitude", c.name), &c.unit, amp));
+        out.push(spec(format!("{} phase", c.name), "deg", phase));
+    }
+    out
 }
 
 /// Channel samples where JSON `null` (a NaN when saved) reads back as NaN.
@@ -297,6 +421,10 @@ fn nan_vecs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::
 
 pub enum RunMsg {
     Progress { case: usize, frac: f32 },
+    /// a running case has its first results (channels, geometry, frame 0): the start of its live preview
+    Begin(Box<CaseResult>),
+    /// samples / frequencies computed since the previous message of the case
+    Update { case: usize, upd: Box<LiveUpdate> },
     /// a log line produced while the case is running (already time-stamped)
     Log { case: usize, line: String },
     Done(Box<CaseResult>),
@@ -376,14 +504,22 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
 
 fn record(b: &mut Built, data: &mut [Vec<f64>]) {
     let mut cache = EvalCache::default();
-    if let Some(c) = &b.circuit {
+    if let Some(c) = b.circuit.as_mut() {
         cache.circuit = c.circuit.out.clone();
+        // max-hold channels of the drive controllers ('voltage limited', 'current limited') cover the output interval
+        c.circuit.reset_holds();
     }
     if let Some(t) = &b.thermal {
         cache.thermal = t.out.clone();
     }
     if let Some(g) = &b.gas {
         cache.gas = g.net.out.clone();
+    }
+    if let Some(c) = &b.cfd {
+        cache.cfd = c.out.clone();
+    }
+    if let Some(r) = &b.refrig {
+        cache.refrig = r.out.clone();
     }
     for (i, ch) in b.channels.iter().enumerate() {
         data[i].push(assemble::eval_probe(&mut b.sim, &mut cache, &ch.probe));
@@ -460,7 +596,7 @@ struct FlexTrack {
 /// Channels that respond linearly to small state changes (positions, displacements,
 /// velocities, angles): they get amplitude / phase spectra in a frequency-domain study.
 fn harmonic_channel(c: &ChannelMeta) -> bool {
-    matches!(c.unit.as_str(), "m" | "m/s" | "rad" | "rad/s" | "deg") && !c.name.contains('|') && !c.name.contains("quaternion") && !c.name.contains("max")
+    matches!(c.unit.as_str(), "m" | "m/s" | "rad" | "rad/s" | "deg") && !c.name.contains('|') && !c.name.contains("quaternion") && !c.name.contains("max") && !c.name.contains("violation") && !c.name.contains("penetration") && !c.name.contains("wall time")
 }
 
 /// Name (with unit) of the scalar node field of a model's Tetra 4_P parts.
@@ -505,6 +641,56 @@ impl Logger<'_> {
     }
 }
 
+/// Per-step solver diagnostics of a transient run (`Sim::solver_stats`), summarized in the run log.
+#[derive(Default)]
+struct SolverLog {
+    steps: usize,
+    newton_sum: f64,
+    newton_max: f64,
+    iter_sum: f64,
+    iter_max: f64,
+    res_max: f64,
+    rtf_sum: f64,
+}
+
+impl SolverLog {
+    fn add(&mut self, s: [f64; 5]) {
+        self.steps += 1;
+        self.newton_sum += s[0];
+        self.newton_max = self.newton_max.max(s[0]);
+        self.iter_sum += s[1];
+        self.iter_max = self.iter_max.max(s[1]);
+        if s[2].is_finite() {
+            self.res_max = self.res_max.max(s[2]);
+        }
+        if s[4].is_finite() {
+            self.rtf_sum += s[4];
+        }
+    }
+
+    /// Log lines: Newton / linear solver iterations, residual and real-time factor.
+    fn summary(&self) -> Vec<String> {
+        let n = self.steps.max(1) as f64;
+        let mut v = vec![];
+        if self.newton_max > 0.0 {
+            v.push(format!("solver: Newton iterations per step mean {:.2}, max {}", self.newton_sum / n, self.newton_max as i64));
+        }
+        if self.iter_max > 0.0 {
+            v.push(format!("solver: linear / VI solver iterations per step mean {:.1}, max {}, max. residual {:.2e}", self.iter_sum / n, self.iter_max as i64, self.res_max));
+        }
+        if self.steps > 0 {
+            v.push(format!("solver: mean real-time factor {:.3} (wall time / simulated time)", self.rtf_sum / n));
+        }
+        v
+    }
+}
+
+/// Warning text when the links of the model drifted apart: the largest constraint residual relative to the size of the model.
+fn violation_warning(max_violation: f64, size: f64) -> Option<String> {
+    let tol = 1e-3 * size.max(1e-3);
+    (max_violation.is_finite() && max_violation > tol).then(|| format!("warning: constraint drift: the largest joint constraint violation at the end of the run is {max_violation:.3e} (limit {tol:.1e}, 1e-3 of the model size {size:.3} m): reduce the time step"))
+}
+
 /// Throttle for periodic progress lines: fires when the integer percentage advances or
 /// `secs` seconds passed since the last line.
 struct Tick {
@@ -541,14 +727,16 @@ fn eta(t0: Instant, frac: f64) -> String {
 
 /// [`run_case`] that also streams the log lines to `live` while the case runs.
 pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), live: &mut dyn FnMut(&str)) -> CaseResult {
-    let t0 = Instant::now();
-    let mut lg = Logger { t0, live, lines: vec![] };
-    let st = &project.study;
+    run_case_live(project, case, cancel, progress, live, None)
+}
+
+/// A result without data for `case` (filled in by the run).
+fn empty_result(project: &Project, case: usize) -> CaseResult {
     let case_name = project.cases.cases.get(case).map(|c| c.name.clone()).unwrap_or_else(|| format!("Case {}", case + 1));
-    let mut res = CaseResult {
+    CaseResult {
         case,
         case_name,
-        kind: st.kind,
+        kind: project.study.kind,
         channels: vec![],
         time: vec![],
         data: vec![],
@@ -574,7 +762,23 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         mech: None,
         therm: None,
         vehicles: vec![],
+        cfd: None,
+    }
+}
+
+/// [`run_case_logged`] that also hands the partial results of a transient run (the samples so far) and of
+/// a frequency response (the frequencies so far) to `sink` while the case runs.
+pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), live: &mut dyn FnMut(&str), mut sink: Option<&mut dyn FnMut(LiveMsg)>) -> CaseResult {
+    let live_on = sink.is_some();
+    let mut emit = |m: LiveMsg| {
+        if let Some(s) = sink.as_mut() {
+            s(m);
+        }
     };
+    let t0 = Instant::now();
+    let mut lg = Logger { t0, live, lines: vec![] };
+    let st = &project.study;
+    let mut res = empty_result(project, case);
     lg.say(format!("{}: {} study of '{}' started", res.case_name, st.kind.name(), project.name));
     lg.say(format!("checking the model ({} components, {} connections) …", project.components.len(), project.connections.len()));
     let issues = crate::validate::validate(project);
@@ -625,6 +829,13 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
     for l in std::mem::take(&mut b.log) {
         lg.say(l);
     }
+    // path-follower drivers: the path is lengthened to what the run needs (no model-check warning: this is automatic)
+    for c in project.components.iter().filter(|c| c.kind == "vehicle_driver") {
+        if let Some((given, need)) = crate::vehicle::path_lengths(project, c)
+            && given + 1e-9 < need {
+            lg.say(format!("{}: the path is {given:.0} m long but the run needs about {need:.0} m (highest target speed, capped at 70 m/s, times the study time, plus 30 m): it is lengthened automatically (longer straight / final run, more laps)", c.name));
+        }
+    }
     let n_nodes = b.sim.node_count();
     lg.say(format!(
         "assembled in {:.2} s: {} rigid bodies, {} FE nodes, {} output channels, {} visuals, {} reaction-force vectors",
@@ -635,6 +846,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         b.visuals.len(),
         b.arrows.len()
     ));
+    crate::control::label_units(&mut b, project);
     res.channels = b.channels.iter().map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() }).collect();
     res.visuals = b.visuals.clone();
     res.vehicles = b.vehicle_viz.clone();
@@ -642,20 +854,35 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
     res.flow = b.gas.as_ref().map(|g| g.layout.clone());
     res.size = b.size;
     res.data = vec![vec![]; b.channels.len()];
-    b.sim.set_solver(st.linear_solver().code());
-    b.sim.set_integrator(st.integrator.code(), st.max_iters, st.tol);
+    let solver = st.effective_solver();
+    if solver != st.linear_solver() {
+        lg.say(format!("stiffness matrices: this analysis uses {} instead of {}", solver.name(), st.linear_solver().name()));
+    }
+    b.sim.set_solver(solver.code());
+    // joint limits are one-sided constraints: only the linearized Euler rule solves them (the Newton
+    // integrators iterate on multiplier increments, whose sign says nothing about a stop)
+    // (the same holds for non-smooth NSC contacts)
+    let one_sided = crate::assemble::needs_linearized_euler(project);
+    let integrator = if one_sided.is_some() { crate::model::Integrator::EulerImplicitLinearized } else { st.integrator };
+    if integrator != st.integrator && st.kind == StudyKind::Transient {
+        lg.say(format!("{}: integrating with {} instead of {}", one_sided.unwrap_or_default(), integrator.name(), st.integrator.name()));
+    }
+    b.sim.set_integrator(integrator.code(), st.max_iters, st.tol);
     b.sim.set_contact(st.stiff_contact, st.contact_model.code());
     // `cancel` outlives `b` (dropped at the end of this function)
     b.sim.set_cancel(Some(cancel));
     lg.say(format!(
         "settings: integrator {}, linear solver {}, up to {} iterations, tolerance {:e}, contact model {}{}",
-        st.integrator.name(),
-        st.linear_solver().name(),
+        integrator.name(),
+        solver.name(),
         st.max_iters,
         st.tol,
         st.contact_model.name(),
         if st.stiff_contact { " (stiff contact Jacobians)" } else { "" }
     ));
+    if project.components.iter().any(|c| c.kind == "vehicle_tracked") && matches!(solver, crate::model::LinearSolver::BarzilaiBorwein | crate::model::LinearSolver::Apgd | crate::model::LinearSolver::Psor) {
+        lg.say("tracked vehicle: the iterations of the VI solver are capped at 150 per step (the solver-diagnostics channels report the iterations actually used)".into());
+    }
     let stop = || if cancel.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(()) };
     // bodies whose motion feeds additional analyses
     let tracked: Vec<i32> = b.analyses.iter().filter_map(|a| a.body.map(|x| x.0)).collect();
@@ -794,17 +1021,29 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 }
                 let mut energy: Vec<[f64; 4]> = vec![b.sim.energy()];
                 sample_bodies(&mut b, &mut hist, 0.0);
+                // live preview: the result so far, then the new samples every fraction of a second
+                let mut sent = 0;
+                let mut last_emit = Instant::now();
+                if live_on {
+                    emit(LiveMsg::Begin(Box::new(res.clone())));
+                    sent = res.time.len();
+                }
                 // acoustic signals at every study step (audio clips)
                 let mut rec = crate::audio::Recorder::new(&b, dt, st.out_dt, nsteps);
                 rec.sample(&b, 0);
                 let t_step = Instant::now();
                 let mut tick = Tick::new(5.0);
+                let mut slog = SolverLog::default();
                 for k in 1..=nsteps {
                     if cancel.load(Ordering::Relaxed) {
                         lg.say(format!("cancelled at t = {:.4} s (step {} of {nsteps})", b.sim.time(), k - 1));
                         break;
                     }
+                    if let Some(c) = b.cfd.as_mut() {
+                        c.want_field = k % every == 0 || k == nsteps;
+                    }
                     b.step(dt)?;
+                    slog.add(b.sim.solver_stats());
                     rec.sample(&b, k);
                     if tick.due(k as f64 / nsteps as f64) {
                         let e = b.sim.energy();
@@ -833,16 +1072,37 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                         sample_bodies(&mut b, &mut hist, t);
                         sample_flex(&mut b, &mut flex, t);
                         progress(chrono_frac * k as f32 / nsteps as f32);
+                        if live_on && sent < res.time.len() && last_emit.elapsed().as_secs_f64() >= LIVE_EVERY {
+                            emit(LiveMsg::Update(samples_since(&res, sent)));
+                            sent = res.time.len();
+                            last_emit = Instant::now();
+                        }
                     }
                 }
                 res.circ = crec.map(|r| r.finish());
                 res.mech = crate::mechviz::build(project, &res, &energy);
                 res.therm = crate::thermviz::build(project, &res);
+                if let Some(c) = b.cfd.as_mut() {
+                    for l in c.take_console().into_iter().filter(|l| l.contains("Warning") || l.contains("Error")).take(20) {
+                        lg.say(l);
+                    }
+                    res.cfd = c.viz();
+                }
                 res.audio = rec.finish();
                 if !res.audio.is_empty() {
                     lg.say(format!("{} acoustic signal(s) recorded at every study step for audio clips (Audio tab)", res.audio.len()));
                 }
                 lg.say(format!("time stepping done: {} frames stored, {:.2} s of solver time", res.time.len(), t_step.elapsed().as_secs_f64()));
+                let note = b.sim.solver_note();
+                if !note.is_empty() {
+                    lg.say(note);
+                }
+                for l in slog.summary() {
+                    lg.say(l);
+                }
+                if let Some(w) = violation_warning(b.sim.max_violation(), b.size) {
+                    lg.say(w);
+                }
             }
             StudyKind::Static => {
                 res.time.push(0.0);
@@ -859,7 +1119,12 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 base_energy.push(b.sim.energy());
                 lg.say(format!("solving the {} static equilibrium …", if st.static_nonlinear { "nonlinear" } else { "linear" }));
                 let t_s = Instant::now();
-                b.do_static(st.static_nonlinear)?;
+                let solved = b.do_static(st.static_nonlinear);
+                let note = b.sim.solver_note();
+                if !note.is_empty() {
+                    lg.say(note);
+                }
+                solved?;
                 stop()?;
                 lg.say(format!("static solve finished in {:.2} s", t_s.elapsed().as_secs_f64()));
                 res.time.push(1.0);
@@ -891,9 +1156,22 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 let t_m = Instant::now();
                 let modes = b.sim.modal_solve(st.n_modes.max(1), st.damped_modal)?;
                 stop()?;
+                // effective modal masses (fractions of the translating mass, and their running sums)
+                let eff = b.sim.modal_effective_mass(modes.len());
                 lg.say(format!("Chrono::Modal: {} {} modes found in {:.2} s", modes.len(), if st.damped_modal { "damped" } else { "undamped" }, t_m.elapsed().as_secs_f64()));
+                let mut cum = [0.0f64; 3];
                 for (i, (f, z)) in modes.iter().enumerate().take(30) {
-                    lg.say(format!("  mode {}: {} Hz, damping ratio {}", i + 1, crate::model::fmt_num(*f), crate::model::fmt_num(*z)));
+                    let mut line = format!("  mode {}: {} Hz, damping ratio {}", i + 1, crate::model::fmt_num(*f), crate::model::fmt_num(*z));
+                    if let Some((tot, m)) = &eff {
+                        if let Some(me) = m.get(i) {
+                            let pct = |j: usize| if tot[j] > 0.0 { 100.0 * me[j] / tot[j] } else { 0.0 };
+                            for j in 0..3 {
+                                cum[j] += pct(j);
+                            }
+                            line += &format!(", effective mass x/y/z {:.1} / {:.1} / {:.1} % (cumulative {:.1} / {:.1} / {:.1} %)", pct(0), pct(1), pct(2), cum[0], cum[1], cum[2]);
+                        }
+                    }
+                    lg.say(line);
                 }
                 if modes.len() > 30 {
                     lg.say(format!("  … and {} more", modes.len() - 30));
@@ -909,7 +1187,8 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                         b.sim.modal_show(i, amp, ph)?;
                         frames.push(snapshot(&mut b, ph));
                     }
-                    res.modes.push(Mode { freq: *f, damping: *z, frames });
+                    let eff_mass = eff.as_ref().and_then(|(_, m)| m.get(i).copied()).unwrap_or([0.0; 3]);
+                    res.modes.push(Mode { freq: *f, damping: *z, eff_mass, frames });
                     progress(chrono_frac * (0.1 + 0.9 * (i + 1) as f32 / modes.len().max(1) as f32));
                 }
                 b.sim.modal_restore();
@@ -951,9 +1230,9 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                     crate::model::fmt_num(*freqs.last().unwrap()),
                     if st.freq_log { "logarithmic" } else { "linear" }
                 ));
-                let ndof = b.sim.freq_response(&freqs, st.loss_factor)?;
+                let ndof = b.sim.freq_prepare(&freqs, st.loss_factor)?;
                 lg.say(format!(
-                    "frequency response: {} frequencies {}–{} Hz, {ndof} DOF, loss factor η = {} ({:.2} s)",
+                    "frequency response: {} frequencies {}–{} Hz, {ndof} DOF, loss factor η = {} (matrices assembled in {:.2} s)",
                     freqs.len(),
                     crate::model::fmt_num(freqs[0]),
                     crate::model::fmt_num(*freqs.last().unwrap()),
@@ -973,85 +1252,98 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                 let has_3d = !res.visuals.is_empty();
                 let mut ftick = Tick::new(5.0);
                 let mut body_vel: HashMap<i32, Vec<[num_complex::Complex64; 6]>> = tracked.iter().map(|id| (*id, vec![[num_complex::Complex64::new(0.0, 0.0); 6]; freqs.len()])).collect();
-                for k in 0..freqs.len() {
+                // frequencies are solved in chunks (parallel inside), each one post-processed and shown at once
+                let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
+                let nf = freqs.len();
+                let n_base_spectra = res.spectra.len();
+                let mut chunk = threads.min(nf);
+                let mut k0 = 0;
+                let mut sent_h = 0;
+                let mut solve_s = 0.0;
+                if live_on {
+                    emit(LiveMsg::Begin(Box::new(res.clone())));
+                }
+                while k0 < nf {
                     stop()?;
-                    let mx = b.sim.freq_maxabs(k);
-                    peak[k] = mx;
-                    let mut hk = has_3d.then(|| Harmonic::zeros(freqs[k], &x0));
-                    if mx > 0.0 {
-                        let sc = 1e-6 * b.size.max(1e-3) / mx;
-                        for (part, ph) in [(0usize, 0.0), (1, -std::f64::consts::FRAC_PI_2)] {
-                            b.sim.freq_show(k, ph, sc)?;
-                            if let Some(h) = hk.as_mut() {
-                                let s = raw_state(&mut b);
-                                h.set(part, &s, &x0, sc);
-                            }
-                            let mut v = vec![vec![]; nch];
-                            record(&mut b, &mut v);
-                            for i in 0..nch {
-                                let mut d = v[i][0] - base[i][0];
-                                if b.channels[i].unit == "deg" && d.abs() > 180.0 {
-                                    d -= 360.0 * d.signum();
+                    let k1 = (k0 + chunk).min(nf);
+                    let t_chunk = Instant::now();
+                    b.sim.freq_solve(k0, k1)?;
+                    solve_s += t_chunk.elapsed().as_secs_f64();
+                    for k in k0..k1 {
+                        stop()?;
+                        let mx = b.sim.freq_maxabs(k);
+                        peak[k] = mx;
+                        let mut hk = has_3d.then(|| Harmonic::zeros(freqs[k], &x0));
+                        if mx > 0.0 {
+                            let sc = 1e-6 * b.size.max(1e-3) / mx;
+                            for (part, ph) in [(0usize, 0.0), (1, -std::f64::consts::FRAC_PI_2)] {
+                                b.sim.freq_show(k, ph, sc)?;
+                                if let Some(h) = hk.as_mut() {
+                                    let s = raw_state(&mut b);
+                                    h.set(part, &s, &x0, sc);
                                 }
-                                if part == 0 { re[i][k] = d / sc } else { im[i][k] = d / sc }
-                            }
-                            for (id, vel) in body_vel.iter_mut() {
-                                let st6 = b.sim.body_get(*id);
-                                for j in 0..6 {
-                                    let x = st6[7 + j] / sc;
-                                    if part == 0 { vel[k][j].re = x } else { vel[k][j].im = x }
+                                let mut v = vec![vec![]; nch];
+                                record(&mut b, &mut v);
+                                for i in 0..nch {
+                                    let mut d = v[i][0] - base[i][0];
+                                    if b.channels[i].unit == "deg" && d.abs() > 180.0 {
+                                        d -= 360.0 * d.signum();
+                                    }
+                                    if part == 0 { re[i][k] = d / sc } else { im[i][k] = d / sc }
                                 }
-                            }
-                            // surface node velocity amplitudes iω·X of flexible radiators
-                            let w = 2.0 * std::f64::consts::PI * freqs[k];
-                            for f in flex.values_mut() {
-                                for (ni, id) in f.ids.iter().enumerate() {
-                                    let s = b.sim.node_get(*id);
-                                    for d in 0..3 {
-                                        let x = (s[d] - f.x0[ni][d]) / sc;
-                                        let h = &mut f.harmonic.as_mut().unwrap()[k][ni][d];
-                                        // V = iω(Re + i Im) → accumulate X first, multiply after
-                                        if part == 0 { h.re = x } else { h.im = x }
+                                for (id, vel) in body_vel.iter_mut() {
+                                    let st6 = b.sim.body_get(*id);
+                                    for j in 0..6 {
+                                        let x = st6[7 + j] / sc;
+                                        if part == 0 { vel[k][j].re = x } else { vel[k][j].im = x }
                                     }
                                 }
-                                if part == 1 {
-                                    for v in f.harmonic.as_mut().unwrap()[k].iter_mut() {
+                                // surface node velocity amplitudes iω·X of flexible radiators
+                                let w = 2.0 * std::f64::consts::PI * freqs[k];
+                                for f in flex.values_mut() {
+                                    for (ni, id) in f.ids.iter().enumerate() {
+                                        let s = b.sim.node_get(*id);
                                         for d in 0..3 {
-                                            v[d] *= num_complex::Complex64::new(0.0, w);
+                                            let x = (s[d] - f.x0[ni][d]) / sc;
+                                            let h = &mut f.harmonic.as_mut().unwrap()[k][ni][d];
+                                            // V = iω(Re + i Im) → accumulate X first, multiply after
+                                            if part == 0 { h.re = x } else { h.im = x }
+                                        }
+                                    }
+                                    if part == 1 {
+                                        for v in f.harmonic.as_mut().unwrap()[k].iter_mut() {
+                                            for d in 0..3 {
+                                                v[d] *= num_complex::Complex64::new(0.0, w);
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        res.harmonics.extend(hk);
+                        if ftick.due((k + 1) as f64 / freqs.len() as f64) {
+                            lg.say(format!("frequency {}/{} ({} Hz) post-processed", k + 1, freqs.len(), crate::model::fmt_num(freqs[k])));
+                        }
+                        progress(chrono_frac * (0.05 + 0.75 * (k + 1) as f32 / freqs.len() as f32));
                     }
-                    res.harmonics.extend(hk);
-                    if ftick.due((k + 1) as f64 / freqs.len() as f64) {
-                        lg.say(format!("frequency {}/{} ({} Hz) post-processed", k + 1, freqs.len(), crate::model::fmt_num(freqs[k])));
+                    if live_on {
+                        let tail = response_spectra(&res.channels, &freqs[..k1], &re, &im);
+                        emit(LiveMsg::Update(LiveUpdate { harmonics: res.harmonics[sent_h.min(res.harmonics.len())..].to_vec(), spectra: Some((n_base_spectra, tail)), ..Default::default() }));
+                        sent_h = res.harmonics.len();
                     }
-                    progress(chrono_frac * (0.05 + 0.75 * (k + 1) as f32 / freqs.len() as f32));
+                    // the next chunk takes about a second (at most 8 times as many frequencies as the last one)
+                    let el = t_chunk.elapsed().as_secs_f64().max(1e-3);
+                    chunk = ((chunk as f64 / el).ceil() as usize).clamp(threads, chunk.saturating_mul(8).max(threads));
+                    k0 = k1;
                 }
+                lg.say(format!("frequency response solved in {solve_s:.2} s ({:.2} s with the post-processing)", t1.elapsed().as_secs_f64()));
                 b.sim.modal_restore();
                 if !res.harmonics.is_empty() {
                     lg.say(format!("3D response amplitudes and phases stored at {} frequencies (Animation tab)", res.harmonics.len()));
                 }
-                for (i, c) in res.channels.iter().enumerate() {
-                    if !harmonic_channel(c) {
-                        continue;
-                    }
-                    let amp: Vec<f64> = (0..freqs.len()).map(|k| re[i][k].hypot(im[i][k])).collect();
-                    if amp.iter().all(|a| *a < 1e-300) {
-                        continue;
-                    }
-                    let phase: Vec<f64> = (0..freqs.len()).map(|k| im[i][k].atan2(re[i][k]).to_degrees()).collect();
-                    let spec = |name: String, unit: &str, data: Vec<f64>| crate::wbm_link::Spectrum { comp: c.comp.clone(), name, unit: unit.into(), freq: freqs.clone(), data };
-                    if c.unit == "m" && (c.name.starts_with("position") || c.name.contains("displacement")) {
-                        let acc: Vec<f64> = amp.iter().zip(&freqs).map(|(a, f)| a * (2.0 * std::f64::consts::PI * f).powi(2)).collect();
-                        let an = if c.name.starts_with("position") { c.name.replacen("position", "acceleration", 1) } else { c.name.replacen("displacement", "acceleration", 1) };
-                        res.spectra.push(spec(format!("{an} amplitude"), "m/s²", acc));
-                    }
-                    res.spectra.push(spec(format!("{} amplitude", c.name), &c.unit, amp));
-                    res.spectra.push(spec(format!("{} phase", c.name), "deg", phase));
-                }
+                res.spectra.truncate(n_base_spectra);
+                let tail = response_spectra(&res.channels, &freqs, &re, &im);
+                res.spectra.extend(tail);
                 // operating deflection shapes at the response peaks (shown like mode shapes)
                 let mut picks: Vec<usize> = (0..freqs.len()).filter(|&k| peak[k] > 0.0 && (k == 0 || peak[k] >= peak[k - 1]) && (k + 1 == freqs.len() || peak[k] >= peak[k + 1])).collect();
                 picks.sort_by(|a, b| peak[*b].partial_cmp(&peak[*a]).unwrap_or(std::cmp::Ordering::Equal));
@@ -1067,7 +1359,7 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
                         b.sim.freq_show(k, ph, amp)?;
                         frames.push(snapshot(&mut b, ph));
                     }
-                    res.modes.push(Mode { freq: freqs[k], damping: 0.0, frames });
+                    res.modes.push(Mode { freq: freqs[k], damping: 0.0, eff_mass: [0.0; 3], frames });
                 }
                 b.sim.modal_restore();
                 lg.say(format!("{} operating deflection shapes at the response peaks (Modes tab)", res.modes.len()));
@@ -1108,6 +1400,14 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
         if let Some(g) = &b.gas {
             g.net.metrics(&mut res.metrics);
             lg.say(g.net.summary());
+        }
+        if let Some(c) = &b.cfd {
+            c.metrics(&mut res.metrics);
+        }
+        if let Some(r) = &b.refrig {
+            r.metrics(&mut res.metrics);
+            r.curves(&mut res);
+            lg.say(r.summary());
         }
         for (c, n, v, u) in &res.metrics[n0..] {
             lg.say(format!("metric {c} / {n}: {} {u}", crate::model::fmt_num(*v)));
@@ -1194,35 +1494,147 @@ pub fn run_case_logged(project: &Project, case: usize, cancel: &AtomicBool, prog
 
 /// Runs all active cases in parallel threads, reporting through `tx`.
 pub fn run_all(project: Project, cancel: Arc<AtomicBool>, tx: std::sync::mpsc::Sender<RunMsg>) {
+    run_all_live(project, cancel, tx, false)
+}
+
+/// [`run_all`]; with `stream` the cases also send their partial results ([`RunMsg::Begin`] and
+/// [`RunMsg::Update`]) for a live preview.
+pub fn run_all_live(project: Project, cancel: Arc<AtomicBool>, tx: std::sync::mpsc::Sender<RunMsg>, stream: bool) {
     let cases: Vec<usize> = project.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| i).collect();
-    let project = Arc::new(project);
-    let handles: Vec<_> = cases
-        .into_iter()
-        .map(|ci| {
-            let p = project.clone();
-            let c = cancel.clone();
-            let tx = tx.clone();
-            std::thread::Builder::new()
-                .stack_size(64 << 20)
-                .spawn(move || {
-                    let tx2 = tx.clone();
-                    let mut prog = move |f: f32| {
-                        let _ = tx2.send(RunMsg::Progress { case: ci, frac: f });
-                    };
-                    let tx3 = tx.clone();
-                    let mut live = move |l: &str| {
-                        let _ = tx3.send(RunMsg::Log { case: ci, line: l.to_string() });
-                    };
-                    let r = run_case_logged(&p, ci, &c, &mut prog, &mut live);
-                    let _ = tx.send(RunMsg::Done(Box::new(r)));
-                })
-                .expect("spawn")
-        })
-        .collect();
-    for h in handles {
-        let _ = h.join();
-    }
+    run_cases(&project, &cases, &cancel, &tx, stream);
     let _ = tx.send(RunMsg::Finished);
+}
+
+/// Environment variable that sets how many cases may run at the same time (1: one after the other).
+/// Without it, as many cases run at once as there are cores for their OpenMP threads (see [`CasePlan`]).
+pub const MAX_PARALLEL_CASES_ENV: &str = "OMP_MAX_PARALLEL_CASES";
+
+/// How a set of cases shares the machine: `workers` cases run at the same time, each Chrono system with
+/// `threads` OpenMP threads (None: as the study says).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CasePlan {
+    pub workers: usize,
+    pub threads: Option<usize>,
+}
+
+impl CasePlan {
+    /// The plan for `ncases` cases of `project` on `cores` cores; `max_parallel` is the user limit
+    /// ([`MAX_PARALLEL_CASES_ENV`]).
+    ///
+    /// * One OpenMP team of the study's thread count (`Study::threads`, else all cores) per running case, so the
+    ///   number of cases at a time is the number of cores divided by it, and an automatic thread count is divided
+    ///   among the running cases (same rule as `assemble::assemble`: all cores, or 2..8 for Chrono::Multicore,
+    ///   but never more than the share of the cores).
+    /// * Cases of a model with CFD domains run one after the other unless the limit says otherwise: they share
+    ///   the OpenCL device(s), and the lattices of several helpers may not fit its memory together.
+    pub fn new(project: &Project, ncases: usize, cores: usize, max_parallel: Option<usize>) -> CasePlan {
+        let cores = cores.max(1);
+        let fixed = project.study.threads;
+        let by_cores = if fixed > 0 { (cores / fixed).max(1) } else { cores };
+        let has_cfd = project.components.iter().any(|c| c.kind == "cfd_domain");
+        let workers = match max_parallel {
+            Some(n) => ncases.min(n),
+            None if has_cfd => 1,
+            None => ncases.min(by_cores),
+        }
+        .max(1);
+        let threads = if fixed == 0 && workers > 1 {
+            let share = (cores / workers).max(1);
+            let multicore = assemble::use_multicore(project);
+            // same rule as assemble::assemble: all cores, or one thread per 250 colliding bodies (2..8) for Chrono::Multicore
+            let auto = if multicore { (assemble::multicore_compatible(project).unwrap_or(0) / 250).clamp(2, 8).min(cores) } else { cores };
+            Some(auto.min(share.max(if multicore { 2 } else { 1 })))
+        } else {
+            None
+        };
+        CasePlan { workers, threads }
+    }
+}
+
+/// The user limit of cases at a time ([`MAX_PARALLEL_CASES_ENV`]).
+fn max_parallel_cases() -> Option<usize> {
+    std::env::var(MAX_PARALLEL_CASES_ENV).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0)
+}
+
+/// Runs the given cases, [`CasePlan::workers`] at a time (the others wait in line, in the order given), and
+/// sends their progress, log lines, partial results ([`RunMsg::Begin`] and [`RunMsg::Update`] with `stream`)
+/// and [`RunMsg::Done`] through `tx`, in the order the cases end. Returns when every case is done; setting
+/// `cancel` stops the running cases, and the ones still waiting end as stopped without being assembled.
+///
+/// Every case runs on its own thread with its own Chrono system, Cantera handles and CFD helper. All other
+/// state shared between cases is either read-only after its creation or behind a lock (the assembly lock
+/// in `assemble::assemble`, the property caches, the Cantera handle table), so a case gives the same results
+/// as when it runs alone with the same OpenMP thread count.
+pub fn run_cases(project: &Project, cases: &[usize], cancel: &AtomicBool, tx: &std::sync::mpsc::Sender<RunMsg>, stream: bool) {
+    if cases.is_empty() {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let plan = CasePlan::new(project, cases.len(), cores, max_parallel_cases());
+    let scaled;
+    let project = match plan.threads {
+        Some(t) => {
+            let mut p = project.clone();
+            p.study.threads = t;
+            scaled = p;
+            &scaled
+        }
+        None => project,
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for w in 0..plan.workers {
+            let tx = tx.clone();
+            let next = &next;
+            std::thread::Builder::new()
+                .name(format!("omp-case-worker-{w}"))
+                .stack_size(64 << 20)
+                .spawn_scoped(s, move || case_worker(project, cases, next, cancel, &tx, stream, plan))
+                .expect("spawn");
+        }
+    });
+}
+
+/// One worker of [`run_cases`]: takes the next waiting case until none is left.
+fn case_worker(project: &Project, cases: &[usize], next: &std::sync::atomic::AtomicUsize, cancel: &AtomicBool, tx: &std::sync::mpsc::Sender<RunMsg>, stream: bool, plan: CasePlan) {
+    loop {
+        let k = next.fetch_add(1, Ordering::Relaxed);
+        let Some(&ci) = cases.get(k) else { return };
+        let res = if cancel.load(Ordering::Relaxed) {
+            let mut r = empty_result(project, ci);
+            r.error = Some(STOPPED.to_string());
+            r.log = vec![format!("run {STOPPED} before the case started")];
+            r
+        } else {
+            if plan.workers > 1 {
+                let t = plan.threads.map(|t| format!(", {t} OpenMP thread(s) each")).unwrap_or_default();
+                let _ = tx.send(RunMsg::Log { case: ci, line: format!("{} cases run at the same time{t}", plan.workers.min(cases.len())) });
+            }
+            let tx2 = tx.clone();
+            let mut prog = move |f: f32| {
+                let _ = tx2.send(RunMsg::Progress { case: ci, frac: f });
+            };
+            let tx3 = tx.clone();
+            let mut live = move |l: &str| {
+                let _ = tx3.send(RunMsg::Log { case: ci, line: l.to_string() });
+            };
+            let tx4 = tx.clone();
+            let mut sink = move |m: LiveMsg| {
+                let _ = tx4.send(match m {
+                    LiveMsg::Begin(r) => RunMsg::Begin(r),
+                    LiveMsg::Update(u) => RunMsg::Update { case: ci, upd: Box::new(u) },
+                });
+            };
+            // a panic of one case must not take the waiting cases down with it
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case_live(project, ci, cancel, &mut prog, &mut live, if stream { Some(&mut sink) } else { None }))).unwrap_or_else(|e| {
+                let what = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+                let mut r = empty_result(project, ci);
+                r.error = Some(format!("the run stopped on an internal error: {what}"));
+                r
+            })
+        };
+        let _ = tx.send(RunMsg::Done(Box::new(res)));
+    }
 }
 
 /// Builds the model at t = 0 without running it (3D preview while editing): visuals,
@@ -1237,7 +1649,7 @@ pub struct Preview {
 }
 
 pub fn preview(project: &Project) -> Preview {
-    match assemble::assemble(project, 0) {
+    match crate::cfd::link::without_helper(|| assemble::assemble(project, 0)) {
         Ok(mut b) => {
             let snap = snapshot(&mut b, 0.0);
             Preview { visuals: b.visuals.clone(), snap, resolved: b.resolved.clone(), error: None, log: b.log.clone(), size: b.size }

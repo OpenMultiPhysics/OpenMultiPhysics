@@ -1,5 +1,5 @@
 //! Headless runner: `omp-cli list`, `omp-cli run <demo number | demo id | model.json> [--case N]`,
-//! `omp-cli info [--require-cantera]` (library versions), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
+//! `omp-cli info [--require-cantera] [--require-fluidx3d]` (library versions), `omp-cli cfd-devices` (OpenCL devices of the CFD helper), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
 //! `run … --save out.ompr` writes the model together with its results; `omp-cli show out.ompr`
 //! summarizes a saved model with results.
 //! `omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S]
@@ -26,27 +26,86 @@ fn load(arg: &str) -> Result<Project, String> {
     Ok(p)
 }
 
+/// Runs `cases` of `p` (at the same time where the cores allow, see `omp::run::CasePlan`), handing the log
+/// lines of every case to `log` while they run; the results come back in case order.
+fn run_cases_collect(p: &Project, cases: &[usize], mut log: impl FnMut(usize, &str)) -> Vec<omp::run::CaseResult> {
+    let cancel = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut all = vec![];
+    std::thread::scope(|s| {
+        let cancel = &cancel;
+        s.spawn(move || omp::run::run_cases(p, cases, cancel, &tx, false));
+        // the loop ends when the runner has returned and dropped its sender
+        for m in rx {
+            match m {
+                omp::run::RunMsg::Log { case, line } => log(case, &line),
+                omp::run::RunMsg::Done(r) => all.push(*r),
+                _ => {}
+            }
+        }
+    });
+    all.sort_by_key(|r| r.case);
+    all
+}
+
+const USAGE: &str = "\
+usage: omp-cli <command> [arguments]
+
+  list [physics]                         the built-in examples (physics: %PHYSICS%)
+  info [--require-cantera] [--require-fluidx3d]   versions and data folders of the loaded libraries
+  licenses                               license of OpenMultiPhysics, third-party notices and acknowledgements
+  cfd-devices                            OpenCL devices the CFD helper sees
+  check <example | model.json>           model check: errors and warnings (exit code 2 on errors)
+  run <example | model.json> [--case N] [--save out.ompr]   run the active cases and print the results
+  show <saved.ompr>                      summarize a saved model with results
+  export <example> <file.json>           write an example as a model file
+  visuals <example | model.json>         assembly diagnostics (visual entities, joint locations)
+  audio <saved.ompr | example | model.json> [out_dir] [options]   WAV clips of acoustic results (see the README)
+
+An example is its number or id from `omp-cli list`. -h / --help prints this text.";
+
+fn usage_text() -> String {
+    USAGE.replace("%PHYSICS%", &omp::library::Physics::ALL.iter().map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", "))
+}
+
+/// Loads the example / model named on the command line, or says why not and exits.
+fn load_or_exit(arg: Option<&String>) -> Project {
+    let a = arg.map(|s| s.as_str()).unwrap_or("0");
+    load(a).unwrap_or_else(|e| {
+        let hint = if std::path::Path::new(a).exists() || a.parse::<usize>().is_ok() { "" } else { " (an example number or id from `omp-cli list`, or a model file)" };
+        eprintln!("error: cannot load '{a}': {e}{hint}");
+        std::process::exit(1)
+    })
+}
+
 fn main() {
     omp::platform::init();   // first: bundled libraries on the search path (Windows)
     wbm::sparse::init_runtime();   // before MKL loads: Intel OpenMP busy-wait
     omp::platform::preload();
     let args: Vec<String> = std::env::args().collect();
+    // `help` only as the command, so that an option value spelled "help" (e.g. `--source help`) is not taken for it
+    if args.get(1).is_some_and(|a| a == "help") || args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("{}", usage_text());
+        return;
+    }
     match args.get(1).map(|s| s.as_str()) {
         Some("list") | None => {
             println!("Chrono {}", omp::chrono::chrono_version());
-            // `list [physics]`: physics groups (acoustics, chemistry, electrical, fluids, mechanics, thermal) per example
+            // `list [physics]`: physics groups (see omp::library::Physics) per example
             let want = args.get(2).map(|w| omp::library::Physics::parse(w).unwrap_or_else(|| {
-                    eprintln!("unknown physics '{w}': use acoustics, chemistry, electrical, fluids, mechanics or thermal");
+                    eprintln!("unknown physics '{w}': use {}", omp::library::Physics::ALL.iter().map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", "));
                     std::process::exit(2)
                 }));
             let all = demos();
             let phys = omp::demos::demo_physics();
+            let w_topic = all.iter().map(|d| d.topic.chars().count()).max().unwrap_or(0);
+            let w_id = all.iter().map(|d| d.id.len()).max().unwrap_or(0);
             for (i, d) in all.iter().enumerate() {
                 if want.is_some_and(|w| !phys[i].contains(&w)) {
                     continue;
                 }
                 let names: Vec<&str> = phys[i].iter().map(|p| p.name()).collect();
-                println!("{i:3}  [{:5}] {:18} {:22} {}  <{}>", d.dim, d.topic, d.id, d.name, names.join(", "));
+                println!("{i:3}  [{:5}] {:w_topic$} {:w_id$} {}  <{}>", d.dim, d.topic, d.id, d.name, names.join(", "));
             }
             println!();
             for ph in omp::library::Physics::ALL {
@@ -54,6 +113,10 @@ fn main() {
                 let n = phys.iter().filter(|v| v.contains(&ph)).count();
                 println!("{} {}: {n} examples; problem types: {}", ph.icon(), ph.name(), t.iter().map(|(t, n)| format!("{t} ({n})")).collect::<Vec<_>>().join(", "));
             }
+        }
+        Some("licenses") => {
+            // ignore a closed pipe (`omp-cli licenses | head`)
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), omp::docs::LICENSES.as_bytes());
         }
         // `info [--require-cantera]`: versions and data folders of the libraries this build loaded; the package
         // smoke test (scripts/package.sh) uses --require-cantera to make sure Cantera is really linked in
@@ -67,13 +130,38 @@ fn main() {
             } else {
                 println!("Cantera: not available (the bridge was built without it)");
             }
+            let cfd = omp::cfd::helper::available();
+            if cfd.is_empty() {
+                println!("FluidX3D CFD helpers: not installed (scripts/build_fluidx3d.sh)");
+            } else {
+                for (v, path) in &cfd {
+                    println!("FluidX3D CFD helper {v}: {}", path.display());
+                }
+            }
             if args.iter().any(|a| a == "--require-cantera") && !ct {
                 eprintln!("error: --require-cantera: the Cantera library is not available in this build");
                 std::process::exit(3);
             }
+            if args.iter().any(|a| a == "--require-fluidx3d") && cfd.len() < omp::cfd::helper::VARIANTS.len() {
+                eprintln!("error: --require-fluidx3d: not every FluidX3D CFD helper is installed");
+                std::process::exit(4);
+            }
         }
+        // `cfd-devices`: OpenCL devices the FluidX3D helper sees (ids for the CFD domain's device attribute)
+        Some("cfd-devices") => match omp::cfd::helper::devices() {
+            Ok(v) if v.is_empty() => println!("no OpenCL device found (install a GPU driver, or a CPU OpenCL runtime such as PoCL)"),
+            Ok(v) => {
+                for (id, mb, gpu, name) in v {
+                    println!("{id}: {name} ({} MB, {})", mb, if gpu { "GPU" } else { "CPU / other" });
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
         Some("check") => {
-            let p = load(args.get(2).map(|s| s.as_str()).unwrap_or("0")).unwrap();
+            let p = load_or_exit(args.get(2));
             let issues = omp::validate::validate(&p);
             for i in &issues {
                 println!("{} {}", if i.error { "ERROR  " } else { "warning" }, i.text(&p));
@@ -85,7 +173,7 @@ fn main() {
         }
         Some("visuals") => {
             // assembly diagnostics: visual entities and resolved connector locations
-            let p = load(args.get(2).map(|s| s.as_str()).unwrap_or("0")).unwrap();
+            let p = load_or_exit(args.get(2));
             let pv = omp::run::preview(&p);
             if let Some(e) = &pv.error {
                 println!("ERROR: {e}");
@@ -100,8 +188,19 @@ fn main() {
             }
         }
         Some("export") => {
-            let p = load(&args[2]).unwrap();
-            std::fs::write(&args[3], serde_json::to_string_pretty(&p).unwrap()).unwrap();
+            let (Some(from), Some(to)) = (args.get(2), args.get(3)) else {
+                eprintln!("usage: omp-cli export <example | model.json> <file.json>");
+                std::process::exit(1);
+            };
+            let p = load_or_exit(Some(from));
+            let text = serde_json::to_string_pretty(&p).unwrap_or_else(|e| {
+                eprintln!("error: cannot serialize the model: {e}");
+                std::process::exit(1)
+            });
+            if let Err(e) = std::fs::write(to, text) {
+                eprintln!("error: cannot write {to}: {e}");
+                std::process::exit(1);
+            }
         }
         Some("run") => {
             let p = match load(args.get(2).map(|s| s.as_str()).unwrap_or("0")) {
@@ -112,17 +211,27 @@ fn main() {
                 }
             };
             let cases: Vec<usize> = if let Some(i) = args.iter().position(|a| a == "--case") {
-                vec![args[i + 1].parse().unwrap()]
+                match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(c) if c < p.cases.cases.len() => vec![c],
+                    _ => {
+                        eprintln!("error: --case needs a case number 0..{}", p.cases.cases.len().saturating_sub(1));
+                        std::process::exit(1);
+                    }
+                }
             } else {
                 (0..p.cases.cases.len()).filter(|i| p.cases.cases[*i].active).collect()
             };
             println!("== {} ({:?})", p.name, p.study.kind);
             let mut failed = false;
-            let mut all = vec![];
-            for c in cases {
-                let cancel = AtomicBool::new(false);
-                // the log is printed while the case runs
-                let r = omp::run::run_case_logged(&p, c, &cancel, &mut |_| {}, &mut |l| println!("   log: {l}"));
+            // cases run at the same time (OMP_MAX_PARALLEL_CASES limits it); the log is printed while they run
+            let all = run_cases_collect(&p, &cases, |case, l| {
+                if cases.len() > 1 {
+                    println!("   log [{}]: {l}", p.cases.cases.get(case).map(|c| c.name.as_str()).unwrap_or("?"));
+                } else {
+                    println!("   log: {l}");
+                }
+            });
+            for r in &all {
                 println!("-- case '{}': {:.2} s wall, coords {:?}", r.case_name, r.wall_time, r.n_coords);
                 let nc = r.frames.iter().filter(|f| !f.contacts.is_empty()).count();
                 if nc > 0 {
@@ -161,10 +270,13 @@ fn main() {
                     let mx = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                     println!("   {:>22} | {:<34} final {:>12.5e}  [{:.4e}, {:.4e}] {}", ch.comp, ch.name, d[last.min(d.len() - 1)], mn, mx, ch.unit);
                 }
-                all.push(r);
             }
             if let Some(i) = args.iter().position(|a| a == "--save") {
-                let path = std::path::Path::new(&args[i + 1]);
+                let Some(file) = args.get(i + 1) else {
+                    eprintln!("error: --save needs a file name");
+                    std::process::exit(1);
+                };
+                let path = std::path::Path::new(file);
                 match omp::run::save_file(path, &p, Some(&all)) {
                     Ok(()) => println!("saved model with {} result case(s) to {}", all.len(), path.display()),
                     Err(e) => eprintln!("save failed: {e}"),
@@ -189,16 +301,14 @@ fn main() {
                         eprintln!("{e}");
                         std::process::exit(1)
                     });
-                    (0..p.cases.cases.len())
-                        .filter(|i| p.cases.cases[*i].active)
-                        .map(|c| {
-                            let r = omp::run::run_case(&p, c, &AtomicBool::new(false), &mut |_| {});
-                            if let Some(e) = &r.error {
-                                eprintln!("case '{}': {e}", r.case_name);
-                            }
-                            r
-                        })
-                        .collect()
+                    let cases: Vec<usize> = (0..p.cases.cases.len()).filter(|i| p.cases.cases[*i].active).collect();
+                    let r = run_cases_collect(&p, &cases, |_, _| {});
+                    for r in &r {
+                        if let Some(e) = &r.error {
+                            eprintln!("case '{}': {e}", r.case_name);
+                        }
+                    }
+                    r
                 }
             };
             let out = args.get(3).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from);
@@ -272,15 +382,21 @@ fn main() {
                 std::process::exit(2);
             }
         }
-        Some("show") => match omp::run::load_file(std::path::Path::new(&args[2])) {
+        Some("show") => match omp::run::load_file(std::path::Path::new(args.get(2).map(|s| s.as_str()).unwrap_or(""))) {
             Ok((p, r)) => {
                 println!("{}: {} components, {} result case(s)", p.name, p.components.len(), r.len());
                 for c in &r {
                     println!("  {}: {} channels, {} samples, {} frames, {} modes, {} spectra, {} visuals", c.case_name, c.channels.len(), c.time.len(), c.frames.len(), c.modes.len(), c.spectra.len(), c.visuals.len());
                 }
             }
-            Err(e) => eprintln!("{e}"),
+            Err(e) => {
+                eprintln!("error: {e}\nusage: omp-cli show <saved.ompr>");
+                std::process::exit(1);
+            }
         },
-        Some(x) => eprintln!("unknown command {x}"),
+        Some(x) => {
+            eprintln!("unknown command '{x}'\n{}", usage_text());
+            std::process::exit(2);
+        }
     }
 }

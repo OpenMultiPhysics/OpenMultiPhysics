@@ -12,6 +12,8 @@
 //! * [`circuit`] — electrical circuits, power electronics and electric drives (`el_*` components)
 //! * [`wbm_link`] — WBM acoustics as an additional analysis
 //! * [`gas`] — gas dynamics, combustion and engines (`gas_*` components, Cantera)
+//! * [`cfd`] — computational fluid dynamics (`cfd_*` components, FluidX3D lattice Boltzmann helper process)
+//! * [`refrig`] — refrigeration and heat pump cycles with real refrigerants (`ref_*` components, Cantera pure fluids)
 //! * [`chem`] — chemistry, mixture thermodynamics and transport studies (`chem_*` components, Cantera)
 //! * [`audio`] — audio clips (WAV) from the acoustic results of a run
 //! * [`demos`] — example models (one file each)
@@ -21,9 +23,11 @@
 
 pub mod assemble;
 pub mod audio;
+pub mod cfd;
 pub mod chem;
 pub mod chrono;
 pub mod circuit;
+pub mod control;
 pub mod demos;
 pub mod docs;
 pub mod fe;
@@ -34,6 +38,7 @@ pub mod mechviz;
 pub mod migrate;
 pub mod model;
 pub mod platform;
+pub mod refrig;
 pub mod run;
 pub mod scope;
 pub mod thermal_net;

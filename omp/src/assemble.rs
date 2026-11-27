@@ -47,12 +47,26 @@ pub enum Probe {
     Field(Arc<Vec<i32>>, usize),
     /// von Mises stress of a part: (part, elements, 0 max / 1 mean)
     Stress(i32, usize, usize),
+    /// other stress scalars of a part: (part, elements, 1 max principal (max over elements) / 2 min principal (min) /
+    /// 3 mean hydrostatic (value of largest magnitude))
+    StressKind(i32, usize, usize),
+    /// section resultant of a line part (`Sim::fe_part_section`): 0 N, 1 Vy, 2 Vz, 3 T, 4 My, 5 Mz, 6 bar axial stress
+    Section(i32, usize),
+    /// velocity (0-2, magnitude 3) and acceleration (4-6, magnitude 7) of an FEA node
+    NodeKin(i32, usize),
     /// peak beam stress [MPa] over IGA beam parts (part, c, A, I) once t >= t_skip
     BeamStress(Arc<Vec<(i32, f64, f64, f64)>>, f64),
     /// a ChFunction value times a scale
     Func(i32, f64),
     /// whole model: 0 KE bodies, 1 KE shafts, 2 PE gravity, 3 contacts, 4 total mechanical energy
     Energy(usize),
+    /// solver and contact diagnostics of the whole model: 0 Newton iterations of the last step, 1 iterative
+    /// solver iterations, 2 iterative solver error, 3 wall time of the step [s], 4 real-time factor,
+    /// 5 largest link constraint violation, 6 deepest contact penetration, 7 largest normal contact force,
+    /// 8 total normal contact force
+    SysStat(usize),
+    /// number of contacts of a body
+    BodyContacts(i32),
     /// peridynamic matter: 0 nodes, 1 bonds, 2 broken bonds, 3 mean / 4 max node speed,
     /// 5 broken fraction
     Peri(i32, usize),
@@ -67,6 +81,10 @@ pub enum Probe {
     Thermal(usize),
     /// output of the gas dynamics network (index into its output vector)
     Gas(usize),
+    /// output of the CFD domains (index into their output vector)
+    Cfd(usize),
+    /// output of the refrigerant loops (index into their output vector)
+    Refrig(usize),
     /// a constant (parameter of a boundary condition)
     Value(f64),
     /// another probe times a factor
@@ -225,6 +243,12 @@ pub struct Built {
     pub thermal: Option<crate::thermal_net::Runtime>,
     /// gas dynamics network (`gas_*` components), coupled to Chrono shafts and bodies
     pub gas: Option<crate::gas::link::GasRt>,
+    /// CFD domains (`cfd_*` components, FluidX3D helper processes), coupled to bodies, shafts and the thermal network
+    pub cfd: Option<crate::cfd::link::CfdRt>,
+    /// refrigerant loops (`ref_*` components), coupled to the thermal network and Chrono shafts
+    pub refrig: Option<crate::refrig::link::RefRt>,
+    /// control blocks (`ctl_*` components) sampling channels and driving inputs of the other solvers
+    pub control: Option<crate::control::CtlRt>,
 }
 
 /// A deformable terrain, sampled in tiles (see `run::TerrainTile`) within `reach` of a vehicle body.
@@ -261,6 +285,13 @@ pub struct NodeSet {
     pub node_vol: Vec<f64>,
     pub thermal: bool,
     pub center: [f64; 3],
+    /// dimension of the part the set belongs to: 1 line, 2 shell, 3 solid (0: unknown)
+    pub part_dim: u8,
+    /// line elements inside the set: global ids of their end nodes
+    pub segs: Vec<[i32; 2]>,
+    /// section of the line elements: circular, width y (diameter), width z, section y direction
+    /// (shells: false, thickness, 0, 0)
+    pub section: Option<(bool, f64, f64, [f64; 3])>,
 }
 
 #[derive(Clone, Debug)]
@@ -438,7 +469,13 @@ pub struct Ctx {
     pub(crate) vehicle_viz: Vec<crate::vehicle::VehicleViz>,
     pub(crate) log: Vec<String>,
     fn_cache: HashMap<String, i32>,
+    /// set-point functions of the Chrono components that a control block drives, per (component, attribute)
+    pub(crate) driven: HashMap<(String, String), i32>,
     ground_shaft: Option<i32>,
+    /// bodies of the 3D mechanical connector ports (housing ports of shaft drives) and the reaction shafts made for
+    /// them, per (body, axis in the body frame ×1e6)
+    pub(crate) frame_ports: HashMap<(u32, String), FrameRef>,
+    reaction_shafts: HashMap<(i32, [i64; 3]), i32>,
     max_body: i32,
     mp_solids: Vec<i32>,
     stress_parts: Vec<(i32, usize)>,
@@ -466,6 +503,17 @@ impl Ctx {
         Ok(id)
     }
 
+    /// Function id of attribute `key` of component `comp`: a function of its own, updated every step, while a control
+    /// block drives the attribute (the shared functions of equal specifications must stay untouched), else as [`Self::func`].
+    fn func_of(&mut self, project: &Project, comp: &str, key: &str, f: &FnSpec) -> Result<i32, String> {
+        if !crate::control::drives(project, comp, key) {
+            return self.func(f);
+        }
+        let id = self.sim.function(0, &[f.eval(0.0)])?;
+        self.driven.insert((comp.to_string(), key.to_string()), id);
+        Ok(id)
+    }
+
     /// Function id, or -1 for the constant `none`.
     fn func_or(&mut self, f: &FnSpec, none: f64) -> Result<i32, String> {
         if *f == (FnSpec::Const { v: none }) { Ok(-1) } else { self.func(f) }
@@ -474,6 +522,31 @@ impl Ctx {
     /// The ground shaft, if one was created.
     pub(crate) fn ground_shaft_id(&self) -> Option<i32> {
         self.ground_shaft
+    }
+
+    /// Body wired to the housing port `port` of component `comp` (None: open, ground or an FE node).
+    pub(crate) fn housing_body(&self, comp: u32, port: &str) -> Option<i32> {
+        self.frame_ports.get(&(comp, port.to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0)
+    }
+
+    /// The shaft an externally driven shaft torque of component `comp` reacts on: the ground shaft while its housing
+    /// port `port` is open, else a shaft that turns with the housing body about `axis` (body frame; ChShaftBodyRotation), so
+    /// that the reaction torque acts on that body. One per (body, axis).
+    pub(crate) fn reaction_shaft(&mut self, comp: u32, port: &str, axis: [f64; 3]) -> Result<i32, String> {
+        let Some(b) = self.housing_body(comp, port) else { return self.ground_shaft() };
+        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        if l < 1e-12 {
+            return Err("the shaft axis in the housing frame must not be zero".into());
+        }
+        let a = axis.map(|x| x / l);
+        let key = (b, a.map(|x| (x * 1e6).round() as i64));
+        if let Some(s) = self.reaction_shafts.get(&key) {
+            return Ok(*s);
+        }
+        let s = self.sim.shaft_add(1e-6, 0.0, 0.0, false)?;
+        self.sim.shaft_body_add(0, s, b, a, [0.0; 3])?;
+        self.reaction_shafts.insert(key, s);
+        Ok(s)
     }
 
     pub(crate) fn ground_shaft(&mut self) -> Result<i32, String> {
@@ -575,7 +648,7 @@ impl Ctx {
                 self.aux.insert(key, b);
                 FrameRef::Body(b)
             }
-            Ref::Shaft(_) | Ref::Vehicle(_) => return Err("a mechanical port is connected to a shaft or vehicle-system port".into()),
+            Ref::Shaft(_) | Ref::Vehicle(_) => return Err("a 3D mechanical port is wired (directly or through other connectors) to a shaft or vehicle-system port: only ports of the same domain connect; use a Shaft–Body coupling between a shaft and a body".into()),
         })
     }
 
@@ -586,6 +659,12 @@ impl Ctx {
             self.ch(comp, &format!("{label} displacement {ax}"), "m", Probe::NodeDisp(node, k, r));
         }
         self.ch(comp, &format!("{label} displacement |u|"), "m", Probe::NodeDisp(node, 3, r));
+        for (k, ax) in ["x", "y", "z", "|v|"].iter().enumerate() {
+            self.ch(comp, &format!("{label} velocity {ax}"), "m/s", Probe::NodeKin(node, k));
+        }
+        for (k, ax) in ["x", "y", "z", "|a|"].iter().enumerate() {
+            self.ch(comp, &format!("{label} acceleration {ax}"), "m/s²", Probe::NodeKin(node, 4 + k));
+        }
     }
 
     fn set_channels(&mut self, comp: &str, label: &str, s: &NodeSet) {
@@ -645,11 +724,12 @@ impl Ctx {
         }
         self.ch(name, "kinetic energy", "J", Probe::BodyExt(id, 9));
         self.ch(name, "potential energy (gravity)", "J", Probe::BodyExt(id, 11));
+        self.ch(name, "number of contacts", "-", Probe::BodyContacts(id));
     }
 
     /// Reaction of a support on FE nodes: the constraint items (partial supports; rotational ones add the moments) plus the
     /// internal element forces on the fixed nodes (`fixed`, global node ids, or local ids of the multiphysics part `mp`;
-    /// forces only, in the absolute frame).
+    /// in the absolute frame; moments about the centroid of fully fixed rotational nodes).
     fn support_channels(&mut self, name: &str, items: &[i32], fixed: &[i32], mp: Option<i32>, moments: bool) -> Result<(), String> {
         let mon = if fixed.is_empty() {
             None
@@ -676,10 +756,13 @@ impl Ctx {
             fs.push(comp(k));
         }
         self.ch(name, "reaction |F|", "N", Probe::Norm(Arc::new(fs)));
-        if moments && !items.is_empty() {
+        // moments: of the constraint items, or (fully fixed rotational nodes) of the element loads on
+        // the fixed nodes about their centroid
+        let mon_moments = items.is_empty() && mp.is_none() && mon.is_some();
+        if moments && (!items.is_empty() || mon_moments) {
             let mut ts = vec![];
             for (k, l) in ["Tx", "Ty", "Tz"].iter().enumerate() {
-                let p = Probe::ItemSum(items.clone(), 3 + k);
+                let p = if mon_moments { Probe::Monitor(mon.unwrap(), 3 + k) } else { Probe::ItemSum(items.clone(), 3 + k) };
                 self.ch(name, &format!("reaction {l}"), "N·m", p.clone());
                 ts.push(p);
             }
@@ -702,6 +785,7 @@ impl Ctx {
                 self.ch(name, &format!("relative rotation {l} (joint frame)"), "rad", Probe::Item(id, 10 + k));
             }
         }
+        self.ch(name, "constraint violation", "m", Probe::Item(id, 13));
     }
 }
 
@@ -751,6 +835,36 @@ const MULTICORE_KINDS: &[&str] = &[
     "ground", "floor", "body", "granular", "fixed_joint", "revolute", "spherical", "prismatic", "cylindrical", "universal", "motor_rot", "motor_lin", "point_probe", "relative_probe", "energy_probe",
 ];
 
+/// Whether any joint of the project has its limits (end stops) switched on.
+pub fn has_joint_limits(project: &Project) -> bool {
+    project.components.iter().any(joint_limited)
+}
+
+/// Why the transient study must use the linearized Euler rule, if it must: one-sided constraints
+/// (joint end stops, non-smooth NSC contacts). The Newton integrators (Euler implicit, HHT, Newmark)
+/// iterate on multiplier increments, whose sign says nothing about a one-sided constraint: NSC
+/// contacts then pull or explode.
+pub fn needs_linearized_euler(project: &Project) -> Option<&'static str> {
+    if has_joint_limits(project) {
+        return Some("joint limits");
+    }
+    if project.study.contact_method == crate::model::ContactMethod::Nsc && project.components.iter().any(crate::scope::has_contact) {
+        return Some("NSC contact");
+    }
+    // Chrono::Vehicle couples engine, transmission and driveline by overwriting shaft speeds
+    // (ChShaft::SetPosDt) before every step. The Newton integrators (Euler implicit, HHT, Newmark)
+    // never remove that mismatch on constraints without a position residual (ChShaftsGearbox,
+    // ChShaftBodyRotation), so no torque reaches the wheels or sprockets.
+    if project.components.iter().any(|c| crate::vehicle::is_vehicle(&c.kind)) {
+        return Some("Chrono::Vehicle power-train coupling");
+    }
+    None
+}
+
+fn joint_limited(c: &crate::model::Component) -> bool {
+    matches!(c.kind.as_str(), "revolute" | "prismatic") && matches!(c.params.get("limits"), Some(crate::model::Value::Bool(true)))
+}
+
 /// Whether the project can run on a Chrono::Multicore system: Ok(number of colliding bodies) or
 /// the reason it cannot.
 pub fn multicore_compatible(project: &Project) -> Result<usize, String> {
@@ -769,6 +883,9 @@ pub fn multicore_compatible(project: &Project) -> Result<usize, String> {
         };
         if matches!(c.kind.as_str(), "motor_rot" | "motor_lin") && choice("mode") != "Speed" {
             return Err(format!("{}: Chrono::Multicore drives motors in speed mode only", c.name));
+        }
+        if joint_limited(c) {
+            return Err(format!("{}: Chrono::Multicore does not enforce joint limits", c.name));
         }
         match c.kind.as_str() {
             "floor" => colliders += 1,
@@ -810,30 +927,54 @@ pub fn use_multicore(project: &Project) -> bool {
     }
 }
 
+/// True when curved collision shapes can touch the boxes of the model (a collide-enabled body that is not a box, FE contact
+/// surfaces, particles, vehicles): slender boxes then collide as compounds of short segments (single-precision GJK against
+/// curved shapes loses accuracy on long shapes; box-box contact is exact at any aspect ratio and needs no split).
+fn curved_contacts(project: &Project) -> bool {
+    project.components.iter().any(|c| match c.kind.as_str() {
+        "body" => {
+            let on = matches!(c.params.get("collide"), Some(Value::Bool(true)));
+            let boxy = matches!(c.params.get("shape"), None) || matches!(c.params.get("shape"), Some(Value::Choice(s)) if s == "Box");
+            on && !boxy
+        }
+        "particle_cloud" | "granular" | "peri_solid" => true,
+        k if crate::vehicle::is_vehicle(k) => true,
+        k if k.starts_with("fe_") => matches!(c.params.get("contact"), Some(Value::Choice(s)) if s != "None"),
+        _ => false,
+    })
+}
+
 /// Builds the Chrono system for case `case` of the project.
 pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
-    crate::chrono::set_collision_envelope(project.study.collision_envelope, project.study.collision_margin);
+    // One assembly at a time: Chrono keeps the default collision envelope and margin as process-wide values
+    // that every system constructor resets and every new collision shape reads, so two models assembled at
+    // the same time (cases or tests running in parallel threads) could take each other's settings.
+    static ASSEMBLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = ASSEMBLY.lock().unwrap_or_else(|e| e.into_inner());
     let nsc = project.study.contact_method == crate::model::ContactMethod::Nsc;
     let multicore = use_multicore(project);
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     // OpenMP threads: the study setting, else all cores for the standard system; Chrono::Multicore
-    // spends more on thread synchronization than it gains below ~1000 bodies per thread
-    // (measured: 1 thread is fastest for 100 spheres, 4 threads for 5000)
+    // one thread per 250 colliding bodies, at least 2 and at most 8 (and the available cores)
     let threads = if project.study.threads > 0 {
         project.study.threads
     } else if multicore {
-        (multicore_compatible(project).unwrap_or(0) / 1250).clamp(1, cores.min(8))
+        (multicore_compatible(project).unwrap_or(0) / 250).clamp(2, 8).min(cores)
     } else {
         cores
     };
     let mut sim = Sim::new_ex(nsc, multicore, threads)?;
+    // after the system is created (its constructor resets the defaults to those of its contact method) and before any
+    // collision shape is created (Chrono::Vehicle models create theirs when they are initialized, later)
+    crate::chrono::set_collision_envelope(project.study.collision_envelope, project.study.collision_margin);
+    sim.set_collision_split(curved_contacts(project));
     if multicore {
         // SMC: no envelope; NSC: a small one so contacts are found before they penetrate
         let env = if project.study.collision_envelope > 0.0 { project.study.collision_envelope } else if nsc { 0.005 } else { 0.0 };
         sim.set_multicore_envelope(env);
     }
     sim.set_gravity(project.study.gravity);
-    sim.set_solver(project.study.linear_solver().code());
+    sim.set_solver(project.study.effective_solver().code());
     let mut cx = Ctx {
         sim,
         channels: vec![],
@@ -844,7 +985,10 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         vehicle_viz: vec![],
         log: vec![],
         fn_cache: HashMap::new(),
+        driven: HashMap::new(),
         ground_shaft: None,
+        frame_ports: HashMap::new(),
+        reaction_shafts: HashMap::new(),
         max_body: -1,
         mp_solids: vec![],
         stress_parts: vec![],
@@ -926,7 +1070,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 });
                 let fix = if supported { Some((p.vec3("region_lo")?, p.vec3("region_hi")?)) } else { None };
                 let spacing = p.num("spacing")?;
-                let id = cx.sim.peri_add(mat, &mp, shape, size, pos, euler_quat(p.vec3("rot")?), spacing, p.num("density")?, p.num("horizon")?, p.num("collision")?, fix, p.vec3("vel")?, p.num("friction")?, p.num("young")?)?;
+                let id = cx.sim.peri_add(mat, &mp, shape, size, pos, euler_quat(p.vec3("rot")?), spacing, p.num("density")?, p.num("horizon")?, p.num("collision")?, fix, p.vec3("vel")?, p.num("friction")?, p.num("young")?, p.boolean("gravity"))?;
                 let n = cx.sim.peri_nodes(id).len();
                 cx.log.push(format!("{name}: {n} peridynamic nodes (spacing {spacing} m)"));
                 cx.clouds.push((-(id + 1), n));
@@ -1137,7 +1281,14 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                     let q = cx.sim.node_get(*i);
                     [q[0], q[1], q[2]]
                 }).collect();
-                let set = node_set(format!("{name}:all nodes"), nodes.clone(), pos, None, rot, false, false);
+                let mut set = node_set(format!("{name}:all nodes"), nodes.clone(), pos, None, rot, false, false);
+                set.part_dim = 1;
+                set.segs = nodes.windows(2).map(|w| [w[0], w[1]]).collect();
+                set.section = Some(if def.kind == "beam" {
+                    (p.choice("section") == "Circular", p.num("wy")?, p.num("wz")?, p.vec3("ydir")?)
+                } else {
+                    (true, p.num("d")?, p.num("d")?, [0.0, 1.0, 0.0])
+                });
                 out.push(("all nodes".into(), Target::Set(Arc::new(set))));
                 let lines: Vec<[u32; 2]> = (0..n as u32 - 1).map(|i| [i, i + 1]).collect();
                 cx.visuals.push(Visual::Mesh {
@@ -1154,6 +1305,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 });
                 cx.node_disp_channels(name, "end B", first + n - 1);
                 cx.node_disp_channels(name, "mid-span", first + n / 2);
+                builder_section_channels(&mut cx, name, def.kind == "cable");
             }
             "plate" => {
                 let mesh = cx.sim.mesh_add(true)?;
@@ -1162,6 +1314,9 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 let (nx, ny) = (p.int("nx")?.max(1), p.int("ny")?.max(1));
                 let mat = [p.num("t")?, p.num("E")?, p.num("nu")?, p.num("rho")?, p.num("damping")?];
                 let (first, _) = cx.sim.plate_add(mesh, o, lx, ly, nx, ny, mat)?;
+                // the plate's elements are the last registered part (element k = i·ny + j, like the visual quads)
+                cx.stress_parts.push((cx.sim.part_count() - 1, (nx * ny) as usize));
+                let plate_stress = cx.stress_parts.len() - 1;
                 cx.pts.push(o);
                 cx.pts.push([o[0] + lx, o[1] + ly, o[2]]);
                 let id = |i: i32, j: i32| first + i * (ny + 1) + j;
@@ -1174,7 +1329,8 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                     ("edge y1", (0..=nx).map(|i| (i, ny)).collect()),
                 ];
                 for (port, ij) in edges {
-                    let set = node_set(format!("{name}:{port}"), ij.iter().map(|(i, j)| id(*i, *j)).collect(), ij.iter().map(|(i, j)| posf(*i, *j)).collect(), None, true, false, false);
+                    let mut set = node_set(format!("{name}:{port}"), ij.iter().map(|(i, j)| id(*i, *j)).collect(), ij.iter().map(|(i, j)| posf(*i, *j)).collect(), None, true, false, false);
+                    set.part_dim = 2;
                     out.push((port.into(), Target::Set(Arc::new(set))));
                 }
                 // whole surface: facets = elements (normal +Z)
@@ -1187,6 +1343,8 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                     }
                 }
                 let mut surf = node_set(format!("{name}:surface"), all.clone(), allp, None, true, false, false);
+                surf.part_dim = 2;
+                surf.section = Some((false, p.num("t")?, 0.0, [0.0; 3]));
                 let da = lx / nx as f64 * ly / ny as f64;
                 let mut tris = vec![];
                 for i in 0..nx {
@@ -1207,11 +1365,12 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                     lines: Arc::new(vec![]),
                     color: [150, 180, 210],
                     name: name.into(),
-                    stress: None,
+                    stress: Some(plate_stress),
                     scalar: false,
                 });
                 cx.node_disp_channels(name, "center", id(nx / 2, ny / 2));
                 cx.node_disp_channels(name, "corner (x1,y1)", id(nx, ny));
+                stress_channels(&mut cx, name, plate_stress);
             }
             "fe_line" | "fe_shell" | "fe_solid" => {
                 out = fe_part(&mut cx, comp, &p).map_err(|e| format!("{name}: {e}"))?;
@@ -1280,7 +1439,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         let label = |i: usize| plabel(&all_ports[i]);
         match dom {
             // acoustic models are not Chrono items: they are read by the WBM analysis
-            Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas => {}
+            Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant => {}
             Domain::Mech => {
                 let primary = owners
                     .iter()
@@ -1406,12 +1565,24 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
     crate::vehicle::finish(&mut cx, &vehicles_with_terrain)?;
     // electrical circuit (el_* components), coupled to the shafts of the power-train
     let shaft_ports: HashMap<(u32, String), i32> = refs.iter().filter_map(|(k, r)| if let Ref::Shaft(s) = r { Some((k.clone(), *s)) } else { None }).collect();
+    cx.frame_ports = refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
     let mut circuit = crate::circuit::link::build(&mut cx, project, case, &shaft_ports)?;
     // lumped heat transfer network, coupled to the circuit losses and to painted FE surfaces
-    let thermal = crate::thermal_net::build(&mut cx, project, case, &targets, &mut circuit)?;
+    let mut thermal = crate::thermal_net::build(&mut cx, project, case, &targets, &mut circuit, &shaft_ports)?;
     // gas dynamics network, coupled to the shafts and the bodies of its mechanical ports
     let mech_ports: HashMap<(u32, String), FrameRef> = refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
-    let gas = crate::gas::link::build(&mut cx, project, case, &shaft_ports, &mech_ports)?;
+    let gas = crate::gas::link::build(&mut cx, project, case, &shaft_ports, &mech_ports, &mut thermal)?;
+    // CFD domains (FluidX3D), coupled to the bodies and shafts of their ports and to the thermal network
+    let set_ports: HashMap<(u32, String), Arc<NodeSet>> = refs.iter().filter_map(|(k, r)| if let Ref::Set(s) = r { Some((k.clone(), s.clone())) } else { None }).collect();
+    let cfd = crate::cfd::link::build(&mut cx, project, case, &shaft_ports, &mech_ports, &set_ports, &mut thermal)?;
+    // refrigerant loops, coupled to the thermal network (heat exchanger and sensor ports) and the compressor shafts
+    let refrig = crate::refrig::link::build(&mut cx, project, case, &shaft_ports, &mut thermal)?;
+    // control blocks (PID) across the solvers
+    let control = crate::control::build(&mut cx, project, case)?;
+    if (cfd.is_some() || refrig.is_some()) && cx.max_body < 0 {
+        // keeps the Chrono clock running for a model without bodies
+        cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
+    }
 
     // characteristic size
     let mut lo = [f64::INFINITY; 3];
@@ -1449,6 +1620,9 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         circuit,
         thermal,
         gas,
+        cfd,
+        refrig,
+        control,
     })
 }
 
@@ -1459,12 +1633,58 @@ fn node_set(label: String, nodes: Vec<i32>, pos: Vec<[f64; 3]>, mp: Option<i32>,
     }
     let center = scale(c, 1.0 / pos.len().max(1) as f64);
     let n = nodes.len();
-    NodeSet { label, nodes, pos, mp, rot, scalar, facets: vec![], facet_elems: vec![], elems: vec![], node_vol: vec![0.0; n], thermal, center }
+    NodeSet { label, nodes, pos, mp, rot, scalar, facets: vec![], facet_elems: vec![], elems: vec![], node_vol: vec![0.0; n], thermal, center, part_dim: 0, segs: vec![], section: None }
 }
 
 // ------------------------------------------------------------------ FE parts
 
 /// Builds a finite element part and returns its ports.
+/// Stress channels of a part in `Ctx::stress_parts[si]` (solids at the element centres, shells at the critical surface).
+fn stress_channels(cx: &mut Ctx, name: &str, si: usize) {
+    let (pid, ne) = cx.stress_parts[si];
+    cx.ch(name, "von Mises stress max", "Pa", Probe::Stress(pid, ne, 0));
+    cx.ch(name, "von Mises stress mean", "Pa", Probe::Stress(pid, ne, 1));
+    cx.ch(name, "max principal stress", "Pa", Probe::StressKind(pid, ne, 1));
+    cx.ch(name, "min principal stress", "Pa", Probe::StressKind(pid, ne, 2));
+    cx.ch(name, "hydrostatic stress (peak)", "Pa", Probe::StressKind(pid, ne, 3));
+}
+
+/// Section resultant channels of a line part (signed peak over the part, `Probe::Section`). Euler / Timoshenko beams and
+/// cables evaluate them in the elements (ends and middle); IGA and ANCF beams recover them by equilibrium from the
+/// assembled internal nodal forces of the beam on one side of each cut (`omp_fe_part_section`). Beams: all six resultants,
+/// cables N and bending moments, bars N and axial stress, springs the spring force. `code`: element code (`fe::ELEMENTS`).
+fn section_channels(cx: &mut Ctx, name: &str, pid: i32, code: i32) {
+    let all: [(usize, &str, &str); 7] = [
+        (0, "section axial force N (peak)", "N"),
+        (1, "section shear force Vy (peak)", "N"),
+        (2, "section shear force Vz (peak)", "N"),
+        (3, "section torque T (peak)", "N·m"),
+        (4, "section bending moment My (peak)", "N·m"),
+        (5, "section bending moment Mz (peak)", "N·m"),
+        (6, "axial stress (peak)", "Pa"),
+    ];
+    let keep: &[usize] = match code {
+        0..=5 => &[0, 1, 2, 3, 4, 5],
+        6 => &[0, 4, 5],
+        7 => &[0, 6],
+        _ => &[],
+    };
+    if code == 8 {
+        cx.ch(name, "spring force (peak)", "N", Probe::Section(pid, 0));
+    }
+    for (k, l, u) in all.iter().filter(|c| keep.contains(&c.0)) {
+        cx.ch(name, l, u, Probe::Section(pid, *k));
+    }
+}
+
+/// Section resultant channels of the simple beam / cable kinds: their elements are the last registered part.
+fn builder_section_channels(cx: &mut Ctx, name: &str, cable: bool) {
+    let pid = cx.sim.part_count() - 1;
+    if pid >= 0 {
+        section_channels(cx, name, pid, if cable { 6 } else { 0 });
+    }
+}
+
 fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(String, Target)>, String> {
     let name = comp.name.as_str();
     let part = comp.fe.clone().ok_or("the part has no geometry")?;
@@ -1495,7 +1715,19 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         return Err("Tetra 4_P is a scalar-field element: choose a 'Scalar field' physics".into());
     }
     let mpar = MeshParams { shape, size: p.num("size")?, min_size: p.num("min_size")?, growth: p.num("growth")? };
-    let mesh = fe::mesh(&part, &mpar)?;
+    let mut mesh = fe::mesh(&part, &mpar)?;
+    // hexahedra that are invalid at a Gauss point (det J ≤ 0) would give a wrong stiffness and mass: stop (the model check reports
+    // the same from the latest mesh)
+    if let Some(w) = mesh.warnings.iter().find(|w| w.starts_with("invalid hexahedra")) {
+        return Err(format!("{name}: mesh: {w}"));
+    }
+    if code == 24 {
+        let mut m = (*mesh).clone();
+        if bst_parallel_diagonals(&mut m) > 0 {
+            m.finalize_keep_patches();
+            mesh = Arc::new(m);
+        }
+    }
     for w in &mesh.warnings {
         cx.log.push(format!("{name}: {w}"));
     }
@@ -1530,7 +1762,9 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         }
     }
     // connection areas
-    let area_nodes: Vec<Vec<u32>> = part.areas.iter().map(|a| mesh.select(a, part.dim)).collect();
+    // nodes and boundary facets of each area (facets: whole facets of the surface patches it covers)
+    let area_sel: Vec<(Vec<u32>, Vec<usize>)> = part.areas.iter().map(|a| mesh.select_area(a, part.dim)).collect();
+    let area_nodes: Vec<Vec<u32>> = area_sel.iter().map(|s| s.0.clone()).collect();
     for (a, n) in part.areas.iter().zip(&area_nodes) {
         if n.is_empty() {
             cx.log.push(format!("{name}: connection area '{}' contains no nodes", a.name));
@@ -1546,6 +1780,9 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
     let mat: Vec<f64> = match part.dim {
         PartDim::Line => {
             let y = p.vec3("ydir")?;
+            if label.starts_with("ANCF beam") && p.choice("section") == "Circular" {
+                cx.log.push(format!("{name}: ANCF beams have rectangular sections: the circular section is modelled as the square of equal bending stiffness (side 0.877·d, area 2 % smaller)"));
+            }
             vec![
                 p.num("E")?,
                 p.num("nu")?,
@@ -1603,6 +1840,8 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         }
     };
     // create the Chrono objects; `gid` maps mesh nodes to bridge node ids
+    let mut section_part: Option<i32> = None;
+    let section_code = code;
     let (gid, mp, stress): (Vec<i32>, Option<i32>, Option<usize>) = if let Some(mode) = mp_mode {
         let etype = if shape == ElemShape::Tet4 { 0 } else { 1 };
         let m8 = [p.num("rho")?, p.num("E")?, p.num("nu")?, p.num("k")?, p.num("c")?, p.num("alpha")?, p.num("T0")?, gravity as i32 as f64];
@@ -1613,7 +1852,12 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
             let ty = if ct.starts_with("Node") { 0 } else { 1 };
             cx.sim.mp_contact(solid, ty, p.num("contact_radius")?, p.num("contact_friction")?, p.num("contact_young")?)?;
         }
-        ((0..mesh.nodes.len() as i32).collect(), Some(solid), None)
+        // stress of deforming parts: the multiphysics solid as stress part −solid − 1 (`omp_fe_part_stress_kind`)
+        let stress = (mode != 0).then(|| {
+            cx.stress_parts.push((-solid - 1, mesh.elems.len()));
+            cx.stress_parts.len() - 1
+        });
+        ((0..mesh.nodes.len() as i32).collect(), Some(solid), stress)
     } else {
         let mesh_id = if reduce {
             let method = if p.choice("reduction") == "Herting" { 1 } else { 0 };
@@ -1635,7 +1879,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         let ct = p.choice("contact");
         if ct != "None" && !ct.is_empty() {
             let ty = if ct.starts_with("Node") { 0 } else if ct.starts_with("Segments") { 2 } else { 1 };
-            cx.sim.fe_contact(mesh_id, ty, p.num("contact_radius")?, p.num("contact_friction")?, p.num("contact_young")?)?;
+            cx.sim.fe_contact_restitution(mesh_id, ty, p.num("contact_radius")?, p.num("contact_friction")?, p.num("contact_young")?, p.num("contact_restitution")?)?;
         }
         let gid: Vec<i32> = if n as usize == mesh.nodes.len() {
             (first..first + n).collect()
@@ -1653,7 +1897,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
                 })
                 .collect()
         };
-        let stress = if (40..=43).contains(&code) {
+        let stress = if (40..=43).contains(&code) || code == 20 || code == 24 {
             cx.stress_parts.push((pid, mesh.elems.len()));
             Some(cx.stress_parts.len() - 1)
         } else {
@@ -1661,6 +1905,9 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         };
         if scalar {
             cx.has_field = true;
+        }
+        if matches!(code, 0..=8) {
+            section_part = Some(pid);
         }
         if code == 1 {
             // stress recovery data of the Beam Stress Monitor: the section's own, unless overridden
@@ -1695,7 +1942,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         }
     }
     let mut out = vec![];
-    for (a, nodes) in part.areas.iter().zip(&area_nodes) {
+    for ((a, nodes), (_, area_facets)) in part.areas.iter().zip(&area_nodes).zip(&area_sel) {
         let ids: Vec<i32> = nodes.iter().map(|n| gid[*n as usize]).collect();
         if ids.len() == 1 && mp.is_none() && !scalar {
             out.push((a.name.clone(), Target::Node(ids[0], rot)));
@@ -1704,10 +1951,15 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         let pos: Vec<[f64; 3]> = nodes.iter().map(|n| mesh.nodes[*n as usize]).collect();
         let mut s = node_set(format!("{name}:{}", a.name), ids, pos, mp, rot, scalar, thermal);
         s.node_vol = nodes.iter().map(|n| node_vol[*n as usize]).collect();
+        s.part_dim = match part.dim {
+            PartDim::Line => 1,
+            PartDim::Shell => 2,
+            PartDim::Solid => 3,
+        };
         let set: std::collections::HashSet<u32> = nodes.iter().copied().collect();
         match part.dim {
             PartDim::Solid => {
-                for f in mesh.facets_in(nodes) {
+                for f in area_facets.iter().map(|i| &mesh.bfaces[*i]) {
                     s.facets.push((f.nodes.iter().map(|n| gid[*n as usize]).collect(), mesh.facet_area(f)));
                     let nc = if shape.linear() == ElemShape::Tet4 { 3 } else { 4 };
                     s.facet_elems.push((f.elem as i32, f.nodes[..nc].iter().map(|n| *n as i32).collect()));
@@ -1719,6 +1971,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
                 }
             }
             PartDim::Shell => {
+                s.section = Some((false, p.num("t")?, 0.0, [0.0; 3]));
                 for (ei, e) in mesh.elems.iter().enumerate() {
                     if e.iter().all(|n| set.contains(n)) {
                         let a = mesh.elem_area(ei);
@@ -1727,7 +1980,20 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
                     }
                 }
             }
-            PartDim::Line => {}
+            PartDim::Line => {
+                // line elements (end nodes: the first two of Chrono's node order) and the section for fluid loads
+                for e in &mesh.elems {
+                    if e.len() >= 2 && e.iter().all(|n| set.contains(n)) {
+                        s.segs.push([gid[e[0] as usize], gid[e[1] as usize]]);
+                    }
+                }
+                s.segs.retain(|g| g[0] != g[1]);
+                s.section = match label.as_str() {
+                    "Spring-damper" => None,
+                    "ANCF cable" | "Truss bar" => Some((true, p.num("d")?, p.num("d")?, [0.0, 1.0, 0.0])),
+                    _ => Some((p.choice("section") == "Circular", p.num("wy")?, p.num("wz")?, p.vec3("ydir")?)),
+                };
+            }
         }
         out.push((a.name.clone(), Target::Set(Arc::new(s))));
     }
@@ -1777,9 +2043,10 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
     let whole = node_set(format!("{name}:all"), gid.clone(), mesh.nodes.clone(), mp, rot, scalar, thermal);
     cx.set_channels(name, "part", &whole);
     if let Some(si) = stress {
-        let (pid, ne) = cx.stress_parts[si];
-        cx.ch(name, "von Mises stress max", "Pa", Probe::Stress(pid, ne, 0));
-        cx.ch(name, "von Mises stress mean", "Pa", Probe::Stress(pid, ne, 1));
+        stress_channels(cx, name, si);
+    }
+    if let Some(pid) = section_part {
+        section_channels(cx, name, pid, section_code);
     }
     for (port, t) in &out {
         match t {
@@ -1839,7 +2106,7 @@ fn attach(cx: &mut Ctx, primary: FrameRef, t: &Target) -> Result<(), String> {
                 }
             }
         }
-        _ => return Err("this combination cannot be connected directly; join both to a rigid body".into()),
+        _ => return Err("these two parts (finite element nodes, node sets or a body in this combination) cannot be welded directly: add a rigid body and wire both parts to its frame port".into()),
     }
     Ok(())
 }
@@ -2154,7 +2421,15 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
         let extra: Vec<f64> = match jt {
             10 => vec![p.num("distance")?],
             16 => ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|k| p.boolean(k) as i32 as f64).collect(),
-            17 | 18 => vec![p.num("lim_min")?, p.num("lim_max")?],
+            // universal joint: shaft direction of B (absolute; zero = both cross arms normal to the axis)
+            4 => p.vec3("axis_b")?.to_vec(),
+            17 | 18 => {
+                let (lo, hi) = (p.num("lim_min")?, p.num("lim_max")?);
+                if lo > hi {
+                    return Err(format!("{name}: the lower limit is above the upper limit"));
+                }
+                vec![lo, hi]
+            }
             _ => vec![],
         };
         let id = cx.sim.joint_add_x(jt, a, b, pos, axis, pos, &extra)?;
@@ -2258,7 +2533,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                 "Speed" => 1,
                 _ => 2,
             };
-            let fid = cx.func(&p.func("fn"))?;
+            let fid = cx.func_of(p.project, name, "fn", &p.func("fn"))?;
             let (pa, pb) = if rot { ("rotor", "stator") } else { ("slider", "guide") };
             let (a, b) = (frame(cx, pa)?, frame(cx, pb)?);
             let (pos, axis) = resolve_location(cx, p, a, b, [0.0, 0.0, 1.0])?;
@@ -2291,7 +2566,10 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             let (pa, pb) = two_points(cx, p, fa, fb)?;
             let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
             let fid = cx.func(&p.func("input"))?;
-            let prm = [p.num("p_pump")?, p.num("p_tank")?, p.num("l1")?, p.num("l2")?, p.num("p1")?, p.num("p2")?, p.num("f0")?];
+            let prm = [p.num("p_pump")?, p.num("p_tank")?, p.num("l1")?, p.num("l2")?, p.num("p1")?, p.num("p2")?, p.num("f0")?, p.num("piston_d")?, p.num("rod_d")?];
+            if prm[7] <= 0.0 || prm[8] < 0.0 || prm[8] >= prm[7] {
+                return Err(format!("{name}: the rod diameter must be smaller than the piston diameter (both positive)"));
+            }
             let id = cx.sim.hydraulic_add(ia, ib, pa, pb, fid, prm)?;
             cx.ch(name, "actuator force", "N", Probe::Item(id, 0));
             cx.ch(name, "chamber pressure 1", "Pa", Probe::Item(id, 1));
@@ -2344,7 +2622,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                     cx.ch(name, "relative speed", "rad/s", Probe::Item(id, 1));
                 }
                 "applied_torque" => {
-                    let f = cx.func(&p.func("torque"))?;
+                    let f = cx.func_of(p.project, name, "torque", &p.func("torque"))?;
                     let id = cx.sim.shaft_couple_add(11, sh("shaft"), gs, -1, &[], f, -1)?;
                     cx.ch(name, "applied torque", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "shaft speed", "rad/s", Probe::Shaft(sh("shaft"), 1));
@@ -2370,7 +2648,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                         "motor_angle" => (4, "angle"),
                         _ => (5, "torque"),
                     };
-                    let f = cx.func(&p.func(key))?;
+                    let f = cx.func_of(p.project, name, key, &p.func(key))?;
                     let id = cx.sim.shaft_couple_add(ty, sh("out"), sh("stator"), -1, &[], f, -1)?;
                     cx.ch(name, "motor torque", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "relative angle", "rad", Probe::Item(id, 1));
@@ -2416,11 +2694,11 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                 }
                 return Ok(());
             }
-            let Some(r) = rf(port) else { return Err("is not connected to anything".into()) };
+            let Some(r) = rf(port) else { return Err("is not connected to anything: wire its port to the body, node or connection area it acts on".into()) };
             boundary_condition(cx, comp, def.kind, p, &r)?;
         }
         "point_probe" => {
-            let Some(r) = rf("at") else { return Err("is not connected to anything".into()) };
+            let Some(r) = rf("at") else { return Err("is not connected to anything: wire its 'at' port to the body or connection area it measures".into()) };
             match r {
                 Ref::Frame(FrameRef::Body(b)) => {
                     let lp = p.vec3("point")?;
@@ -2459,8 +2737,23 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             cx.ch(name, "max. beam stress (axial + bending)", "MPa", Probe::BeamStress(parts, p.num("t_skip")?));
         }
         "energy_probe" => {
-            for (k, (l, u)) in [("kinetic energy (bodies)", "J"), ("kinetic energy (shafts)", "J"), ("potential energy (gravity)", "J"), ("number of contacts", "-"), ("total mechanical energy", "J")].iter().enumerate() {
+            for (k, (l, u)) in [("kinetic energy (bodies)", "J"), ("kinetic energy (shafts)", "J"), ("potential energy (gravity)", "J"), ("number of contacts", "-"), ("total mechanical energy", "J"), ("elastic energy (springs)", "J")].iter().enumerate() {
                 cx.ch(name, l, u, Probe::Energy(k));
+            }
+            // solver diagnostics, constraint drift and contact statistics of the whole model
+            let diag = [
+                ("Newton iterations per step", "-"),
+                ("linear solver iterations", "-"),
+                ("linear solver residual", "-"),
+                ("wall time per step", "s"),
+                ("real-time factor (wall time / simulated time)", "-"),
+                ("max. constraint violation (all links)", "m"),
+                ("max. contact penetration depth", "m"),
+                ("max. normal contact force", "N"),
+                ("total normal contact force", "N"),
+            ];
+            for (k, (l, u)) in diag.iter().enumerate() {
+                cx.ch(name, l, u, Probe::SysStat(k));
             }
         }
         // consumed when the assembled vehicle is built / evaluated after the run
@@ -2582,6 +2875,13 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                                 items.push(cx.sim.node_support_add(*n, [mask[0], mask[1], mask[2]])?);
                             }
                         }
+                        // BST shells have no rotational node coordinates: fixed rotations clamp the boundary edges
+                        if !s.rot && s.part_dim == 2 && mask[3..].iter().all(|m| *m > 0.5) {
+                            let k = cx.sim.bst_clamp_edges(&s.nodes)?;
+                            if k > 0 {
+                                cx.log.push(format!("{name}: {k} boundary edges of BST shells clamped"));
+                            }
+                        }
                         cx.support_channels(name, &items, &fixed, None, s.rot)?;
                     }
                 }
@@ -2595,7 +2895,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             let fa = cx.func_or(&p.func("angle"), 0.0)?;
             let b = match r {
                 Ref::Frame(FrameRef::Body(b)) => *b,
-                Ref::Frame(FrameRef::Ground) => return Err("is connected to ground only".into()),
+                Ref::Frame(FrameRef::Ground) => return Err("is connected to ground only: wire it to a body or FE part (a support or load on ground does nothing)".into()),
                 other => match other {
                     Ref::Set(s) if s.mp.is_some() => {
                         let b = cx.aux_body(s.center)?;
@@ -2610,7 +2910,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                             cx.sim.node_attach(n, b)?;
                             b
                         }
-                        FrameRef::Ground => return Err("is connected to ground only".into()),
+                        FrameRef::Ground => return Err("is connected to ground only: wire it to a body or FE part (a support or load on ground does nothing)".into()),
                     },
                 },
             };
@@ -2660,20 +2960,59 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                         if s.scalar {
                             return Err("forces cannot act on a scalar-field part".into());
                         }
-                        let per = if p.choice("distribute").starts_with("Per") { 1.0 } else { 1.0 / s.nodes.len().max(1) as f64 };
-                        for n in &s.nodes {
+                        let per_node = p.choice("distribute").starts_with("Per");
+                        // total force on a surface: shared like a uniform traction (consistent nodal
+                        // loads over the faces); otherwise, or per node, equal shares
+                        let mut shares: Vec<(i32, f64)> = vec![];
+                        if !per_node && !s.facets.is_empty() {
+                            let mut acc: HashMap<i32, f64> = HashMap::new();
+                            let mut area = 0.0;
+                            for (nodes, a) in &s.facets {
+                                let fa = norm(*a);
+                                area += fa;
+                                for (n, w) in nodes.iter().zip(facet_weights(nodes.len())) {
+                                    *acc.entry(*n).or_insert(0.0) += w * fa;
+                                }
+                            }
+                            if area > 0.0 {
+                                let mut v: Vec<(i32, f64)> = acc.into_iter().map(|(n, w)| (n, w / area)).collect();
+                                v.sort_by_key(|x| x.0);
+                                shares = v;
+                            }
+                        }
+                        if shares.is_empty() {
+                            let per = if per_node { 1.0 } else { 1.0 / s.nodes.len().max(1) as f64 };
+                            shares = s.nodes.iter().map(|n| (*n, per)).collect();
+                        }
+                        for (n, w) in shares {
                             match s.mp {
-                                Some(m) => cx.sim.mp_node_load(m, *n, scale(*d, per), fid)?,
+                                Some(m) => cx.sim.mp_node_load(m, n, scale(*d, w), fid)?,
                                 None => {
-                                    cx.sim.node_load(*n, scale(*d, per), fid)?;
+                                    cx.sim.node_load(n, scale(*d, w), fid)?;
                                 }
                             }
                         }
                     }
-                    Ref::Frame(FrameRef::Ground) => return Err("is connected to ground only".into()),
+                    Ref::Frame(FrameRef::Ground) => return Err("is connected to ground only: wire it to a body or FE part (a support or load on ground does nothing)".into()),
                     other => {
-                        // moments on nodes / node sets act through a rigid spider frame
-                        let b = cx.frame_of(other)?.body_id().unwrap_or(-1);
+                        // moments on nodes / node sets act through a rigid spider frame (a rotational
+                        // node gets a small auxiliary body welded to it)
+                        let b = match other {
+                            Ref::Frame(FrameRef::Node(n)) => {
+                                let key = 1_000_000_000 + *n as usize;
+                                match cx.aux.get(&key) {
+                                    Some(b) => *b,
+                                    None => {
+                                        let q = cx.sim.node_get(*n);
+                                        let b = cx.aux_body([q[0], q[1], q[2]])?;
+                                        cx.sim.node_attach(*n, b)?;
+                                        cx.aux.insert(key, b);
+                                        b
+                                    }
+                                }
+                            }
+                            _ => cx.frame_of(other)?.body_id().unwrap_or(-1),
+                        };
                         cx.sim.body_load(b, torque, [0.0; 3], *d, false, fid)?;
                     }
                 }
@@ -2689,8 +3028,9 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             let mut total = [0.0; 3];
             let mut acc: HashMap<i32, [f64; 3]> = HashMap::new();
             for (nodes, a) in &s.facets {
-                let f = scale(*a, -pr / nodes.len() as f64);
-                for n in nodes {
+                // consistent nodal loads of a uniform pressure (quadratic faces: not equal shares)
+                for (n, w) in nodes.iter().zip(facet_weights(nodes.len())) {
+                    let f = scale(*a, -pr * w);
                     let e = acc.entry(*n).or_insert([0.0; 3]);
                     *e = add(*e, f);
                 }
@@ -2820,6 +3160,93 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
     Ok(())
 }
 
+/// Shares of a uniform surface load taken by the nodes of a facet (corners first, then mid-edge
+/// nodes), i.e. the integrals of the shape functions over the face divided by its area: 3- and
+/// 4-node faces equal shares, 6-node triangles 0 at the corners and 1/3 at the mid nodes, 8-node
+/// (serendipity) quadrilaterals −1/12 at the corners and 1/3 at the mid nodes.
+/// Splits the nearly rectangular lattice cells of a triangle mesh (pairs of triangles forming a cell) along parallel
+/// diagonals; returns the number of flipped cells. BST shells recover the curvature of an element from its six
+/// patch nodes, which has soft modes on lattices with alternating ("union jack") diagonals: a simply supported
+/// square plate deflects about 1.7× the plate-theory value there, and does not converge with mesh refinement.
+fn bst_parallel_diagonals(mesh: &mut fe::Mesh) -> usize {
+    if mesh.shape != ElemShape::Tri3 {
+        return 0;
+    }
+    // a generic direction: of the two diagonals of every cell of a lattice, the one closer to it is kept
+    let u = [0.802, 0.535, 0.267];
+    let p = |i: u32| mesh.nodes[i as usize];
+    let len = |a: [f64; 3]| norm(a);
+    let mut edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (ei, e) in mesh.elems.iter().enumerate() {
+        for k in 0..3 {
+            edge.entry((e[k].min(e[(k + 1) % 3]), e[k].max(e[(k + 1) % 3]))).or_default().push(ei);
+        }
+    }
+    let mut used = vec![false; mesh.elems.len()];
+    let mut flips: Vec<(usize, usize, [u32; 3], [u32; 3])> = vec![];
+    for ei in 0..mesh.elems.len() {
+        for k in 0..3 {
+            if used[ei] {
+                break;
+            }
+            let e = &mesh.elems[ei];
+            let (a, b, c) = (e[k], e[(k + 1) % 3], e[(k + 2) % 3]);
+            let Some(&ej) = edge[&(a.min(b), a.max(b))].iter().find(|j| **j != ei) else { continue };
+            if used[ej] {
+                continue;
+            }
+            let Some(&d) = mesh.elems[ej].iter().find(|n| **n != a && **n != b) else { continue };
+            let (ab, cd) = (sub(p(b), p(a)), sub(p(d), p(c)));
+            let l = len(ab);
+            let mid = sub(add(p(a), p(b)), add(p(c), p(d)));
+            // a lattice cell, also after the mesher has moved its nodes (by up to ~0.3 element sizes):
+            // diagonals of similar length that cross near their midpoints
+            if (len(ab) - len(cd)).abs() > 0.3 * l || 0.5 * len(mid) > 0.3 * l {
+                continue;
+            }
+            let dot = |v: [f64; 3]| (v[0] * u[0] + v[1] * u[1] + v[2] * u[2]).abs();
+            if dot(cd) <= dot(ab) + 1e-6 * l {
+                continue;
+            }
+            // only flips that keep the orientation of both triangles and do not make their smallest angle worse
+            let nrm = cross(ab, sub(p(c), p(a)));
+            let oriented = |x: u32, y: u32, z: u32| {
+                let w = cross(sub(p(y), p(x)), sub(p(z), p(x)));
+                w[0] * nrm[0] + w[1] * nrm[1] + w[2] * nrm[2] > 0.0
+            };
+            let min_angle = |x: u32, y: u32, z: u32| {
+                [(x, y, z), (y, z, x), (z, x, y)]
+                    .iter()
+                    .map(|&(o, s, t)| {
+                        let (e1, e2) = (sub(p(s), p(o)), sub(p(t), p(o)));
+                        ((e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (len(e1) * len(e2))).clamp(-1.0, 1.0).acos()
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            if !oriented(a, d, c) || !oriented(d, b, c) || min_angle(a, d, c).min(min_angle(d, b, c)) < 0.7 * min_angle(a, b, c).min(min_angle(b, a, d)) {
+                continue;
+            }
+            // a-b-c and b-a-d become a-d-c and d-b-c (same orientation)
+            flips.push((ei, ej, [a, d, c], [d, b, c]));
+            used[ei] = true;
+            used[ej] = true;
+        }
+    }
+    for (ei, ej, ti, tj) in &flips {
+        mesh.elems[*ei] = ti.to_vec();
+        mesh.elems[*ej] = tj.to_vec();
+    }
+    flips.len()
+}
+
+fn facet_weights(n: usize) -> Vec<f64> {
+    match n {
+        6 => vec![0.0, 0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        8 => vec![-1.0 / 12.0, -1.0 / 12.0, -1.0 / 12.0, -1.0 / 12.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        _ => vec![1.0 / n.max(1) as f64; n],
+    }
+}
+
 fn describe(r: &Ref) -> String {
     match r {
         Ref::Frame(FrameRef::Ground) => "ground".into(),
@@ -2854,10 +3281,20 @@ pub struct EvalCache {
     pub thermal: Vec<f64>,
     /// gas network outputs of the sample (filled from `Built::gas`)
     pub gas: Vec<f64>,
+    /// CFD outputs of the sample (filled from `Built::cfd`)
+    pub cfd: Vec<f64>,
+    /// refrigerant loop outputs of the sample (filled from `Built::refrig`)
+    pub refrig: Vec<f64>,
     mp: HashMap<i32, Vec<f64>>,
     stress: HashMap<i32, Vec<f64>>,
     energy: Option<[f64; 4]>,
+    solver: Option<[f64; 5]>,
+    contacts: Option<[f64; 5]>,
     veh: HashMap<i32, Vec<f64>>,
+    /// per-element stress scalars by (part, kind) (`Sim::fe_part_stress_kind`)
+    stress_kind: HashMap<(i32, usize), Vec<f64>>,
+    /// section resultants of line parts (`Sim::fe_part_section`)
+    section: HashMap<i32, [f64; 7]>,
 }
 
 fn set_pos(sim: &mut Sim, cache: &mut EvalCache, s: &SetRef, i: usize) -> [f64; 3] {
@@ -2903,6 +3340,8 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
         Probe::Circuit(i) => cache.circuit.get(*i).copied().unwrap_or(0.0),
         Probe::Thermal(i) => cache.thermal.get(*i).copied().unwrap_or(0.0),
         Probe::Gas(i) => cache.gas.get(*i).copied().unwrap_or(0.0),
+        Probe::Cfd(i) => cache.cfd.get(*i).copied().unwrap_or(0.0),
+        Probe::Refrig(i) => cache.refrig.get(*i).copied().unwrap_or(0.0),
         Probe::Body(id, k) => {
             let s = sim.body_get(*id);
             match *k {
@@ -3026,6 +3465,27 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
             let v = cache.stress.entry(*part).or_insert_with(|| sim.fe_part_stress(*part, *ne));
             if *k == 0 { v.iter().cloned().fold(0.0, f64::max) } else { v.iter().sum::<f64>() / v.len().max(1) as f64 }
         }
+        Probe::StressKind(part, ne, k) => {
+            let v = cache.stress_kind.entry((*part, *k)).or_insert_with(|| sim.fe_part_stress_kind(*part, *k as i32, *ne));
+            match *k {
+                1 => v.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+                2 => v.iter().cloned().fold(f64::INFINITY, f64::min),
+                _ => v.iter().cloned().fold(0.0, |a: f64, x| if x.abs() > a.abs() { x } else { a }),
+            }
+        }
+        Probe::Section(part, k) => {
+            let v = cache.section.entry(*part).or_insert_with(|| sim.fe_part_section(*part));
+            v.get(*k).copied().unwrap_or(f64::NAN)
+        }
+        Probe::NodeKin(n, k) => {
+            let s = sim.node_kin(*n);
+            match *k {
+                0..=2 => s[*k],
+                3 => norm([s[0], s[1], s[2]]),
+                4..=6 => s[*k - 1],
+                _ => norm([s[3], s[4], s[5]]),
+            }
+        }
         Probe::BeamStress(parts, t_skip) => {
             if sim.time() < *t_skip {
                 return 0.0;
@@ -3038,8 +3498,19 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
         }
         Probe::Energy(k) => {
             let e = *cache.energy.get_or_insert_with(|| sim.energy());
-            if *k == 4 { e[0] + e[1] + e[2] } else { e[*k] }
+            match *k {
+                // kinetic + gravitational + elastic energy of the springs
+                4 => e[0] + e[1] + e[2] + sim.elastic_energy(),
+                5 => sim.elastic_energy(),
+                _ => e[*k],
+            }
         }
+        Probe::SysStat(k) => match *k {
+            0..=4 => cache.solver.get_or_insert_with(|| sim.solver_stats())[*k],
+            5 => sim.max_violation(),
+            _ => cache.contacts.get_or_insert_with(|| sim.contact_stats(-1))[*k - 5],
+        },
+        Probe::BodyContacts(id) => sim.contact_stats(*id)[4],
         Probe::Vehicle(v, k) => {
             let d = cache.veh.entry(*v).or_insert_with(|| sim.vehicle_get(*v));
             d.get(*k).copied().unwrap_or(f64::NAN)

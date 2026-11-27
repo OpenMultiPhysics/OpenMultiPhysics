@@ -10,6 +10,10 @@ fn all_demos_run() {
         if std::env::var("OMP_SKIP_SLOW").is_ok() && (d.topic == "Vehicle" || d.topic.starts_with("Acoustics")) {
             continue;
         }
+        // CFD examples need the FluidX3D helper and an OpenCL device (GPU) and run for minutes: opt in with OMP_RUN_CFD=1
+        if d.id.starts_with("cfd_") && std::env::var("OMP_RUN_CFD").is_err() {
+            continue;
+        }
         for (i, c) in p.cases.cases.iter().enumerate() {
             if !c.active {
                 continue;

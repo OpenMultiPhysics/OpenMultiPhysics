@@ -28,7 +28,11 @@ fn mixer_nsc() {
         bld.con(fx, "A", w, "frame");
         bld.con(fx, "B", gnd, "frame");
     }
-    let paddle = bld.add("body", "Paddle", 600.0, 100.0, &mat(&[("size", v3(3.0, 0.2, 0.6)), ("pos", v3(0.0, 0.0, 0.35)), ("density", n(4000.0))]));
+    // paddle 2.4 m long: its tips pass the walls at 0.8 m, more than the largest object (0.69 m, the diagonal of a
+    // box), so no object can be jammed between a tip and a wall. (With a 3 m paddle, 0.5 m clearance, objects do
+    // jam; a rigid speed motor and rigid contacts then contradict each other and the solver has to violate one
+    // of them: the motor speed, or the object is pressed into the wall.)
+    let paddle = bld.add("body", "Paddle", 600.0, 100.0, &mat(&[("size", v3(2.4, 0.2, 0.6)), ("pos", v3(0.0, 0.0, 0.35)), ("density", n(4000.0))]));
     let m = bld.add("motor_rot", "Motor", 600.0, 200.0, &[("mode", ch("Speed")), ("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.35)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", f(FnSpec::Const { v: std::f64::consts::FRAC_PI_2 }))]);
     bld.con(m, "rotor", paddle, "frame");
     bld.con(m, "stator", gnd, "frame");
@@ -49,19 +53,31 @@ fn mixer_nsc() {
     }
     let mut p = bld.p;
     p.study.contact_method = omp::model::ContactMethod::Nsc;
-    p.study.solver = Some(omp::model::LinearSolver::BarzilaiBorwein);
-    p.study.max_iters = 50;
     p.study.t_end = 3.0;
     p.study.dt = 5e-3;
     p.study.out_dt = 0.02;
-    let r = run(&p, 0);
-    let w = channel(&r, "Paddle", "angular velocity z");
-    assert!((w.last().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-3, "paddle speed {}", w.last().unwrap());
-    for o in &objs {
-        let (x, y, z) = (channel(&r, o, "position x"), channel(&r, o, "position y"), channel(&r, o, "position z"));
-        for k in 0..x.len() {
-            assert!(x[k].abs() < 2.0 && y[k].abs() < 2.0, "{o} left the bin: ({}, {})", x[k], y[k]);
-            assert!(z[k] > 0.1, "{o} fell through the floor: z = {}", z[k]);
+    // The motor speed needs a converged constraint solve. All three VI solvers hold it (measured rms: projected SOR
+    // 3e-12, APGD 2e-12, Barzilai-Borwein 2e-10 rad/s). The bin walls overlap at the corners and are welded to
+    // ground: bodies that cannot move do not collide with each other (before that was so, the wall-wall contacts
+    // contradicted the welds, no solver could converge, and the paddle speed carried 0.06 rad/s rms of noise).
+    for (solver, tol) in [(omp::model::LinearSolver::Psor, 1e-6), (omp::model::LinearSolver::Apgd, 1e-6), (omp::model::LinearSolver::BarzilaiBorwein, 1e-6)] {
+        p.study.solver = Some(solver);
+        let r = run(&p, 0);
+        let w = channel(&r, "Paddle", "angular velocity z");
+        // over the whole stirring phase (rms error), and at the end
+        let e: Vec<f64> = r.time.iter().zip(&w).filter(|(t, _)| **t > 0.5).map(|(_, w)| w - std::f64::consts::FRAC_PI_2).collect();
+        let rms = (e.iter().map(|x| x * x).sum::<f64>() / e.len() as f64).sqrt();
+        assert!(rms < tol, "{solver:?}: paddle speed rms error {rms} rad/s");
+        assert!(e.last().unwrap().abs() < tol, "{solver:?}: paddle speed error {} rad/s at the end", e.last().unwrap());
+        // every object stays inside the bin and on the floor: the smallest half extent is 0.2 m, so a centre is at
+        // most at 1.8 m from the middle and at least 0.2 m above the floor (2 … 3 cm allowed for the penetration of
+        // an impact within one 5 ms step)
+        for o in &objs {
+            let (x, y, z) = (channel(&r, o, "position x"), channel(&r, o, "position y"), channel(&r, o, "position z"));
+            for k in 0..x.len() {
+                assert!(x[k].abs() < 1.82 && y[k].abs() < 1.82, "{solver:?}: {o} is pressed into a wall: ({}, {})", x[k], y[k]);
+                assert!(z[k] > 0.17, "{solver:?}: {o} fell into the floor: z = {}", z[k]);
+            }
         }
     }
 }

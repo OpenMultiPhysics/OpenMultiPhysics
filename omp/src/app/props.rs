@@ -1429,7 +1429,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         });
                         ui.end_row();
                         let smc = st.contact_method == omp::model::ContactMethod::Smc;
-                        label_info(ui, "Contact (SMC)", "Smooth contact model of all contacts. 'Stiff contact' adds the contact Jacobians to the implicit integrator (ChSystemSMC::SetContactStiff): stiffer, more stable contact with larger time steps, at the cost of a larger system. The normal force model is Hertz (default), Hooke (linear), Flores or plain Coulomb. Not used with NSC.");
+                        label_info(ui, "Contact (SMC)", "Smooth contact model of all contacts. 'Stiff contact' includes the contact Jacobians in the implicit integration (ChSystemSMC::SetContactStiff): stable for stiff contacts at large steps; requires a direct solver; impacts lose restitution through numerical damping at coarse steps. The normal force model is Hertz (default), Hooke (linear), Flores or plain Coulomb. Not used with NSC.");
                         ui.add_enabled_ui(smc, |ui| {
                             ui.horizontal(|ui| {
                                 changed |= ui.checkbox(&mut st.stiff_contact, "stiff (implicit) contact").changed();
@@ -1444,7 +1444,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             })
                         });
                         ui.end_row();
-                        label_info(ui, "Collision envelope / margin", "Envelope: distance at which contacts are detected before touching; margin: inner rounding of the collision shapes (ChCollisionModel::SetDefaultSuggestedEnvelope / Margin). 0 = Chrono defaults (0.03 m / 0.01 m). Small parts need small values (e.g. 0.002 m).");
+                        label_info(ui, "Collision envelope / margin", "Envelope: distance at which contacts are detected before touching; margin: inner rounding of the collision shapes (ChCollisionModel::SetDefaultSuggestedEnvelope / Margin). 0 = automatic: every body gets a margin of 2 % of its smallest half dimension (at most 0.01 m, at least 0.1 mm) and, with NSC, an envelope of half of it (at most 0.03 m, at least 1 mm); SMC has no envelope. A value above 0 is applied to every body as given. Hulls and cylinders are rounded by the margin, which shrinks their supported footprint (the model check warns above 5 % of the half dimension). On Chrono::Multicore the envelope default is 0 (SMC) / 0.005 m (NSC) and the margin is not used. Small parts need small values (e.g. 0.002 m).");
                         ui.horizontal(|ui| {
                             let mut d = unit_get(&st.units, "collision");
                             let before = d.clone();

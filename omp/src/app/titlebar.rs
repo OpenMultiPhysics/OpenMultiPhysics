@@ -311,8 +311,13 @@ impl OmpApp {
                 self.manual = Some((0, None));
                 ui.close();
             }
+            if ui.button("Licenses and acknowledgements").clicked() {
+                let section = omp::docs::manual().iter().position(|(t, _)| *t == omp::docs::LICENSES_SECTION);
+                self.manual = Some((section.unwrap_or(0), None));
+                ui.close();
+            }
             if ui.button("Example library…").clicked() {
-                self.examples.open = true;
+                self.show_home(super::home::HomeTab::Examples);
                 ui.close();
             }
             ui.separator();
@@ -337,8 +342,13 @@ impl OmpApp {
         if ui.add(b).on_hover_text("Chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Cursor").clicked() {
             self.assistant.open = !self.assistant.open;
         }
-        if ui.add(egui::Button::new(icon_atoms(ic::LIBRARY, "Examples", compact)).selected(self.examples.open).frame_when_inactive(false)).on_hover_text("Open the example library").clicked() {
-            self.examples.open = !self.examples.open;
+        let ex_shown = self.home && self.home_tab == super::home::HomeTab::Examples;
+        if ui.add(egui::Button::new(icon_atoms(ic::LIBRARY, "Examples", compact)).selected(ex_shown).frame_when_inactive(false)).on_hover_text("Example library (home page)").clicked() {
+            if ex_shown {
+                self.home = false;
+            } else {
+                self.show_home(super::home::HomeTab::Examples);
+            }
         }
         vsep(ui);
         // model check badge
@@ -395,7 +405,7 @@ impl OmpApp {
             });
         });
         if ui.button("Example library…").clicked() {
-            self.examples.open = true;
+            self.show_home(super::home::HomeTab::Examples);
             ui.close();
         }
         ui.separator();
@@ -407,10 +417,7 @@ impl OmpApp {
             ui.close();
             self.save_active(true, false);
         }
-        let has_res = {
-            let d = &self.docs[self.active];
-            !d.results.is_empty() && d.results_name == d.project.name
-        };
+        let has_res = self.docs[self.active].has_saveable_results();
         if ui.add_enabled(has_res, egui::Button::new("Save with results…")).on_hover_text("Store the model and its simulation results in one .ompr file").on_disabled_hover_text("Run the model first").clicked() {
             ui.close();
             self.save_active(true, true);
@@ -446,6 +453,13 @@ impl OmpApp {
                     self.show_preview = !self.show_preview;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // right-to-left: the button ends up to the right of the study type
+                    let open = d.view == View::Map && d.canvas.selected.is_none() && d.canvas.show_info;
+                    if ui.selectable_label(open, (icons::atom(ic::INFO), RichText::new("Model info").size(14.0))).on_hover_text("Show the model's name, description and size in the side panel of the model map").clicked() {
+                        d.view = View::Map;
+                        d.canvas.selected = None;
+                        d.canvas.show_info = !open;
+                    }
                     ui.label(RichText::new(d.project.study.kind.name()).small().weak()).on_hover_text("Study type (change it in Run Setup)");
                 });
             });

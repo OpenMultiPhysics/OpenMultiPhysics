@@ -146,6 +146,7 @@ pub fn physics(p: omp::library::Physics) -> Icon {
         Ph::Acoustics => Icon("phys_acoustics"),
         Ph::Chemistry => Icon("phys_chemistry"),
         Ph::Electric => Icon("phys_electric"),
+        Ph::Cfd => Icon("phys_cfd"),
         Ph::Fluids => Icon("phys_fluids"),
         Ph::Mechanics => Icon("phys_mechanics"),
         Ph::Thermal => Icon("phys_thermal"),
@@ -166,7 +167,7 @@ mod tests {
                 assert!(!p.ops.is_empty(), "{:?} draws nothing", i.0);
             }
         }
-        for name in ["component", "phys_acoustics", "phys_chemistry", "phys_electric", "phys_fluids", "phys_mechanics", "phys_thermal"] {
+        for name in ["component", "phys_acoustics", "phys_chemistry", "phys_electric", "phys_cfd", "phys_fluids", "phys_mechanics", "phys_thermal"] {
             assert!(ui::draw(name, &mut Pen::new()), "{name} not drawn");
         }
         for d in omp::library::library() {

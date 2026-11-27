@@ -27,6 +27,31 @@ pub fn unsaved(dark: bool) -> Color32 {
     if dark { Color32::from_rgb(235, 170, 60) } else { Color32::from_rgb(160, 90, 0) }
 }
 
+/// Fill of the home page's navigation sidebar (a slightly blue tint of the title bar).
+pub fn sidebar_fill(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(22, 28, 40) } else { Color32::from_rgb(226, 231, 240) }
+}
+
+/// Fill of cards and tables on the home page, and when hovered.
+pub fn card_fill(dark: bool, hovered: bool) -> Color32 {
+    match (dark, hovered) {
+        (true, false) => Color32::from_gray(33),
+        (true, true) => Color32::from_gray(40),
+        (false, false) => Color32::from_gray(253),
+        (false, true) => Color32::WHITE,
+    }
+}
+
+/// Outline of cards and tables on the home page.
+pub fn card_stroke(dark: bool) -> Color32 {
+    if dark { Color32::from_gray(52) } else { Color32::from_gray(212) }
+}
+
+/// Accent of selected / primary items on the home page (non-text: 3:1 on the panel fill).
+pub fn accent(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(80, 145, 235) } else { Color32::from_rgb(35, 100, 200) }
+}
+
 fn visuals(dark: bool) -> Visuals {
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
     // body text 8.8:1 / 13:1, weak text 4.8:1 / 5.9:1 on the panel fill (egui's defaults give weak

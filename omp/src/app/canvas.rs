@@ -54,6 +54,10 @@ pub struct Canvas {
     pub pan: Vec2,
     pub zoom: f32,
     pub selected: Option<Selection>,
+    /// the "Model info" side panel is wanted (shown while nothing is selected)
+    pub show_info: bool,
+    /// bend point last clicked, as (connection, point): Del removes only it while its connection is selected
+    bend: Option<(usize, usize)>,
     pub placing: Option<&'static str>,
     drag: Drag,
     pub message: Option<String>,
@@ -74,6 +78,8 @@ impl Default for Canvas {
             pan: Vec2::new(40.0, 40.0),
             zoom: 1.0,
             selected: None,
+            show_info: true,
+            bend: None,
             placing: None,
             drag: Drag::None,
             message: None,
@@ -114,6 +120,64 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
     let l2 = ab.length_sq();
     let t = if l2 > 0.0 { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
     ((a + ab * t).distance(p), t)
+}
+
+/// Signal links of the PID controllers, as (from, to) component ids: measured component -> controller and
+/// controller -> driven component. The names are read like `control.rs` does: 'Component | channel' /
+/// 'Component | attribute', the part before the first '|' trimmed and compared with the component names.
+/// Names that do not resolve (or point at the controller itself) give no link.
+pub fn signal_links(project: &Project) -> Vec<(u32, u32)> {
+    let mut out = vec![];
+    for c in project.components.iter().filter(|c| c.kind == "ctl_pid") {
+        for (key, into) in [("meas", true), ("target", false)] {
+            let Some(omp::model::Value::Text(s)) = c.params.get(key) else { continue };
+            let Some((name, _)) = s.split_once('|') else { continue };
+            let name = name.trim();
+            let Some(other) = project.components.iter().find(|x| x.name == name && x.id != c.id) else { continue };
+            out.push(if into { (other.id, c.id) } else { (c.id, other.id) });
+        }
+    }
+    out
+}
+
+/// Where the line from the center of `r` towards `to` leaves the box `r`.
+fn rect_exit(r: Rect, to: Pos2) -> Pos2 {
+    let d = to - r.center();
+    let tx = if d.x.abs() > 1e-6 { r.width() * 0.5 / d.x.abs() } else { f32::INFINITY };
+    let ty = if d.y.abs() > 1e-6 { r.height() * 0.5 / d.y.abs() } else { f32::INFINITY };
+    let t = tx.min(ty);
+    if t.is_finite() { r.center() + d * t } else { r.center() }
+}
+
+/// Thin dashed arrow from box `a` to box `b` (signal link: not a physical connection).
+fn paint_signal_link(painter: &egui::Painter, a: Rect, b: Rect, col: Color32, zoom: f32) {
+    let (ca, cb) = (a.center(), b.center());
+    let dir = (cb - ca).normalized();
+    if !dir.x.is_finite() || !dir.y.is_finite() {
+        return;
+    }
+    // shifted to the right of the travel direction: the two links of a controller whose measured and driven
+    // component are the same one then run side by side
+    let off = Vec2::new(-dir.y, dir.x) * 3.0 * zoom.sqrt();
+    let p0 = rect_exit(a, cb) + off;
+    let p1 = rect_exit(b, ca) + off;
+    let len = p0.distance(p1);
+    if len < 8.0 || (p1 - p0).dot(dir) <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new(1.2, col);
+    let (dash, gap) = (6.0, 4.0);
+    let mut s = 0.0;
+    while s < len {
+        let e = (s + dash).min(len);
+        painter.line_segment([p0 + dir * s, p0 + dir * e], stroke);
+        s += dash + gap;
+    }
+    let head = (7.0 * zoom.sqrt()).clamp(5.0, 10.0);
+    let n = Vec2::new(-dir.y, dir.x);
+    for sg in [-1.0_f32, 1.0] {
+        painter.line_segment([p1, p1 - dir * head + n * (head * 0.45 * sg)], stroke);
+    }
 }
 
 /// Box of a component on the map (canvas units).
@@ -329,7 +393,8 @@ impl Canvas {
         }
         for n in &project.notes {
             lo = lo.min(Pos2::new(n.pos[0], n.pos[1]));
-            hi = hi.max(Pos2::new(n.pos[0] + 200.0, n.pos[1] + 20.0));
+            let w = (n.text.chars().count() as f32 * 6.4).min(omp::demos::layout::NOTE_WRAP);
+            hi = hi.max(Pos2::new(n.pos[0] + w, n.pos[1] + omp::demos::layout::note_lines(&n.text) as f32 * 16.0));
         }
         for c in &project.connections {
             for p in &c.pts {
@@ -337,6 +402,8 @@ impl Canvas {
                 hi = hi.max(Pos2::new(p[0], p[1]));
             }
         }
+        // margin: a line bend or a note at the edge of the content keeps clear of the panel border
+        let (lo, hi) = (lo - Vec2::splat(24.0), hi + Vec2::splat(24.0));
         let size = hi - lo;
         self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(0.3, 1.6);
         let center = (lo.to_vec2() + hi.to_vec2()) * 0.5;
@@ -437,17 +504,23 @@ impl Canvas {
                 })
             })
         };
-        let zf = self.zoom.max(0.6);
+        // notes wrap at a fixed width of the map (the example layouts reserve room for the wrapped text)
+        let note_font = FontId::proportional((13.0 * self.zoom).clamp(8.0, 20.0));
+        let note_wrap = omp::demos::layout::NOTE_WRAP * self.zoom;
         let note_rects: Vec<Rect> = project
             .notes
             .iter()
-            .map(|n| Rect::from_min_size(self.to_screen(origin, Pos2::new(n.pos[0], n.pos[1])), Vec2::new(n.text.len() as f32 * 7.0 * zf, 18.0)))
+            .map(|n| {
+                let sz = painter.layout(n.text.clone(), note_font.clone(), text_col, note_wrap).size();
+                Rect::from_min_size(self.to_screen(origin, Pos2::new(n.pos[0], n.pos[1])), sz.max(Vec2::new(18.0, 18.0)))
+            })
             .collect();
         let hit_note = |p: Pos2| -> Option<usize> { note_rects.iter().position(|r| r.contains(p)) };
 
         // ---------------------------------------------------------------- interaction
         if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos() {
+                self.bend = None;
                 if let Some(i) = hit_port(p) {
                     self.drag = Drag::Wire(ports[i].0.clone(), ports[i].1);
                 } else if let Some(id) = hit_corner(p).filter(|_| !self.edit_conn) {
@@ -458,6 +531,7 @@ impl Canvas {
                     self.drag = Drag::WireComp(id, p);
                 } else if let Some((ci, k)) = hit_ctrl(p) {
                     self.selected = Some(Selection::Conn(ci));
+                    self.bend = Some((ci, k));
                     self.drag = Drag::Ctrl(ci, k);
                 } else if let Some(id) = hit_comp(p) {
                     self.selected = Some(Selection::Comp(id));
@@ -467,6 +541,7 @@ impl Canvas {
                     let cp = self.to_canvas(origin, p);
                     project.connections[ci].pts.insert(seg, [cp.x, cp.y]);
                     self.selected = Some(Selection::Conn(ci));
+                    self.bend = Some((ci, seg));
                     self.drag = Drag::Ctrl(ci, seg);
                     changed = true;
                 } else if let Some(i) = hit_note(p) {
@@ -615,6 +690,7 @@ impl Canvas {
         let dnd_hover = resp.dnd_hover_payload::<&'static str>().map(|k| *k);
         if (resp.clicked() || resp.secondary_clicked())
             && let Some(p) = resp.interact_pointer_pos() {
+                self.bend = None;
                 if let Some(kind) = self.placing.take().filter(|_| resp.clicked()) {
                     let cp = self.to_canvas(origin, p);
                     let id = project.add(kind, [(cp.x / 10.0).round() * 10.0, (cp.y / 10.0).round() * 10.0]);
@@ -638,12 +714,15 @@ impl Canvas {
                     self.selected = Some(Selection::Comp(id));
                 } else if let Some(i) = hit_note(p) {
                     self.selected = Some(Selection::Note(i));
-                } else if let Some((ci, _)) = hit_ctrl(p) {
+                } else if let Some((ci, k)) = hit_ctrl(p) {
                     self.selected = Some(Selection::Conn(ci));
+                    // a double-click has just removed the point under the pointer
+                    self.bend = Some((ci, k)).filter(|_| !resp.double_clicked());
                 } else if let Some((i, _, _)) = hit_conn(p) {
                     self.selected = Some(Selection::Conn(i));
                 } else if resp.clicked() {
                     self.selected = None;
+                    self.show_info = false;
                     self.pick = None;
                 }
             }
@@ -672,8 +751,13 @@ impl Canvas {
             }
         }
         let del = ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) && !ui.ctx().egui_wants_keyboard_input();
+        // removals shift the connection indices used by the geometry above: applied after drawing
+        let mut delete_bend = None;
+        let mut delete = false;
+        let mut disconnect = None;
         if del && resp.hovered() {
-            changed |= self.delete_selected(project);
+            delete_bend = self.selected_bend(project);
+            delete = delete_bend.is_none();
         }
         resp.context_menu(|ui| match self.selected.clone() {
             Some(Selection::Comp(id)) => {
@@ -726,16 +810,20 @@ impl Canvas {
                     ui.close();
                 }
                 if ui.button("Disconnect all ports").clicked() {
-                    project.connections.retain(|c| c.a.comp != id && c.b.comp != id);
-                    changed = true;
+                    disconnect = Some(id);
                     ui.close();
                 }
                 if ui.button("Delete").clicked() {
-                    changed |= self.delete_selected(project);
+                    delete = true;
                     ui.close();
                 }
             }
             Some(Selection::Conn(i)) => {
+                if let Some(b) = self.selected_bend(project)
+                    && ui.button("Delete bend point").clicked() {
+                        delete_bend = Some(b);
+                        ui.close();
+                    }
                 if ui.button("Straighten (remove control points)").clicked() {
                     if let Some(c) = project.connections.get_mut(i) {
                         c.pts.clear();
@@ -743,14 +831,14 @@ impl Canvas {
                     }
                     ui.close();
                 }
-                if ui.button("Delete").clicked() {
-                    changed |= self.delete_selected(project);
+                if ui.button("Delete connection").clicked() {
+                    delete = true;
                     ui.close();
                 }
             }
             Some(Selection::Note(_)) => {
                 if ui.button("Delete").clicked() {
-                    changed |= self.delete_selected(project);
+                    delete = true;
                     ui.close();
                 }
             }
@@ -799,11 +887,22 @@ impl Canvas {
                 }
             }
             if sel || hover_conn == Some(i) {
-                for p in &pts[1..pts.len() - 1] {
-                    let r = Rect::from_center_size(*p, Vec2::splat(7.0));
-                    painter.rect_filled(r, 1.0, col);
-                    painter.rect_stroke(r, 1.0, Stroke::new(1.0, bg), StrokeKind::Inside);
+                let bend = self.selected_bend(project);
+                for (k, p) in pts[1..pts.len() - 1].iter().enumerate() {
+                    let picked = bend == Some((i, k));
+                    let r = Rect::from_center_size(*p, Vec2::splat(if picked { 10.0 } else { 7.0 }));
+                    painter.rect_filled(r, 1.0, if picked { Color32::WHITE } else { col });
+                    painter.rect_stroke(r, 1.0, Stroke::new(if picked { 2.0 } else { 1.0 }, if picked { text_col } else { bg }), StrokeKind::Inside);
                 }
+            }
+        }
+        // signal links of PID controllers (no ports: the measured channel and the driven input are named in the
+        // attributes): thin dashed arrows plant -> controller and controller -> plant, under the boxes
+        {
+            let sig_col = if dark { Color32::from_rgb(150, 160, 185) } else { Color32::from_rgb(105, 115, 140) };
+            for (a, b) in signal_links(project) {
+                let (Some(ra), Some(rb)) = (comp_rects.iter().find(|x| x.0 == a).map(|x| x.1), comp_rects.iter().find(|x| x.0 == b).map(|x| x.1)) else { continue };
+                paint_signal_link(&painter, ra, rb, sig_col, self.zoom);
             }
         }
         if let Drag::Wire(from, start) = &self.drag {
@@ -876,7 +975,11 @@ impl Canvas {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
                 }
             }
-            painter.text(Pos2::new(r.center().x, r.bottom() + 3.0), Align2::CENTER_TOP, &c.name, FontId::proportional(fs), text_col);
+            // the name sits on a background patch: a line leaving the bottom side stays readable under it
+            let name_galley = painter.layout_no_wrap(c.name.clone(), FontId::proportional(fs), text_col);
+            let name_rect = Rect::from_min_size(Pos2::new(r.center().x - name_galley.size().x * 0.5, r.bottom() + 3.0), name_galley.size());
+            painter.rect_filled(name_rect.expand2(Vec2::new(3.0, 0.0)), 2.0, bg.gamma_multiply(0.92));
+            painter.galley(name_rect.min, name_galley, text_col);
             // validation badge
             let mine: Vec<&Issue> = issues.iter().filter(|i| i.comp == Some(c.id)).collect();
             if !mine.is_empty() {
@@ -900,7 +1003,9 @@ impl Canvas {
             if let Some(l) = label {
                 // beside the line, on the side away from the box
                 let perp = Vec2::new(dir.y, -dir.x);
-                let off = |sg: f32| *at + *dir * 14.0 * self.zoom.sqrt() + perp * 9.0 * sg;
+                // a line leaving the bottom side runs past the name of the box: the label goes below the name
+                let along = 14.0 * self.zoom.sqrt() + if dir.y > 0.5 { fs * 1.4 } else { 0.0 };
+                let off = |sg: f32| *at + *dir * along + perp * 9.0 * sg;
                 let lp = if off(1.0).distance(*center) >= off(-1.0).distance(*center) { off(1.0) } else { off(-1.0) };
                 painter.text(lp, Align2::CENTER_CENTER, l, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), text_col.gamma_multiply(0.75));
             }
@@ -937,7 +1042,8 @@ impl Canvas {
         for (i, n) in project.notes.iter().enumerate() {
             let s = self.to_screen(origin, Pos2::new(n.pos[0], n.pos[1]));
             let sel = self.selected == Some(Selection::Note(i));
-            painter.text(s, Align2::LEFT_TOP, &n.text, FontId::proportional((13.0 * self.zoom).clamp(8.0, 20.0)), if sel { Color32::from_rgb(255, 210, 60) } else { text_col.gamma_multiply(0.75) });
+            let galley = painter.layout(n.text.clone(), note_font.clone(), if sel { Color32::from_rgb(255, 210, 60) } else { text_col.gamma_multiply(0.75) }, note_wrap);
+            painter.galley(s, galley, text_col);
         }
         if let Some(t) = hovered_port
             && let Some(p) = pointer {
@@ -996,7 +1102,7 @@ impl Canvas {
         } else if project.components.is_empty() {
             "Drag a component from the library on the left onto the map (or click it, then click here). Drag from a port to another port to connect.".into()
         } else {
-            "drag: move / pan · drag from a port or a box border onto another box: connect · drag a port onto a side of its box: move it · drag a box corner: resize · drag a line: add a bend point · double-click a bend point: remove · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
+            "drag: move / pan · drag from a port or a box border onto another box: connect · drag a port onto a side of its box: move it · drag a box corner: resize · drag a line: add a bend point · click a bend point + Del (or double-click it): remove it · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
         };
         changed |= self.pending_window(ui.ctx(), project);
         let hc = if self.message.is_some() && self.placing.is_none() { Color32::from_rgb(235, 110, 90) } else { Color32::GRAY };
@@ -1015,7 +1121,29 @@ impl Canvas {
                     painter.rect_stroke(Rect::from_center_size(p, Vec2::new(BOX_W, BOX_H) * self.zoom), 8.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
+        if delete || delete_bend.is_some() || disconnect.is_some() {
+            // a drag in progress holds indices into the lists that change here
+            self.drag = Drag::None;
+            self.bend = None;
+            if let Some((ci, k)) = delete_bend {
+                project.connections[ci].pts.remove(k);
+                changed = true;
+            }
+            if let Some(id) = disconnect {
+                project.connections.retain(|c| c.a.comp != id && c.b.comp != id);
+                changed = true;
+            }
+            if delete {
+                changed |= self.delete_selected(project);
+            }
+            ui.ctx().request_repaint();
+        }
         changed
+    }
+
+    /// The clicked bend point, if its connection is still selected and the point still exists.
+    fn selected_bend(&self, project: &Project) -> Option<(usize, usize)> {
+        self.bend.filter(|&(ci, k)| self.selected == Some(Selection::Conn(ci)) && project.connections.get(ci).is_some_and(|c| k < c.pts.len()))
     }
 
     /// Texture of a component's user image (decoded once, refreshed when the image changes).

@@ -129,6 +129,11 @@ impl Doc {
         !self.results.is_empty() && self.results_project.as_ref() == Some(&self.project)
     }
 
+    /// There are finished results of this model that a save can store.
+    pub fn has_saveable_results(&self) -> bool {
+        !self.results.is_empty() && !self.running() && self.results_name == self.project.name
+    }
+
     /// Stops the run and the sound; call before the tab goes away.
     pub fn dispose(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -233,6 +238,7 @@ impl Doc {
             self.fresh = false;
             self.rview.audio.stop();
             self.canvas.selected = None;
+            self.canvas.show_info = true;
             self.canvas.fit_request = true;
             self.preview = None;
             self.preview_view.fitted = false;
@@ -279,7 +285,7 @@ impl Doc {
         self.cancel = Arc::new(AtomicBool::new(false));
         let p = self.project.clone();
         let c = self.cancel.clone();
-        std::thread::spawn(move || run::run_all(p, c, tx));
+        std::thread::spawn(move || run::run_all_live(p, c, tx, true));
         self.rx = Some(rx);
         self.results.clear();
         self.results_project = None;
@@ -337,6 +343,23 @@ impl Doc {
                     self.messages.push((results::log_kind(&line) == 2, format!("{prefix}{line}")));
                     self.rview.live.push((name, line));
                 }
+                RunMsg::Begin(r) => {
+                    // the first samples of a running case: its partial result is shown until the final one replaces it
+                    let first = self.results.is_empty();
+                    let at = self.results.iter().position(|x| x.case > r.case).unwrap_or(self.results.len());
+                    self.results.insert(at, *r);
+                    if first {
+                        self.rview.live_begin(&self.results);
+                    } else {
+                        self.rview.live_update(&self.results);
+                    }
+                }
+                RunMsg::Update { case, upd } => {
+                    if let Some(r) = self.results.iter_mut().find(|r| r.case == case) {
+                        r.apply(*upd);
+                        self.rview.live_update(&self.results);
+                    }
+                }
                 RunMsg::Done(r) => {
                     // log lines were streamed already; a failure is repeated in red with its full text
                     if let Some(e) = &r.error {
@@ -345,7 +368,11 @@ impl Doc {
                     if let Some(p) = self.progress.iter_mut().find(|p| p.0 == r.case) {
                         p.1 = 1.0;
                     }
-                    self.results.push(*r);
+                    // the final result replaces the partial one of the case
+                    match self.results.iter().position(|x| x.case == r.case) {
+                        Some(i) => self.results[i] = *r,
+                        None => self.results.push(*r),
+                    }
                 }
                 RunMsg::Finished => finished = true,
             }
@@ -379,8 +406,9 @@ impl Doc {
     /// Saves the model. A `.ompr` path (or `with_results`) also stores the simulation results.
     /// Returns the file written.
     pub fn save(&mut self, as_new: bool, with_results: bool) -> Option<PathBuf> {
-        let cur_is_ompr = self.path.as_ref().map(|p| p.extension().map(|e| e == "ompr").unwrap_or(false)).unwrap_or(false);
-        let path = if as_new || self.path.is_none() || (with_results && !cur_is_ompr) {
+        let is_ompr = |p: &std::path::Path| p.extension().is_some_and(|e| e == "ompr");
+        let first = self.path.is_none();
+        let path = if as_new || first || (with_results && !self.path.as_deref().is_some_and(is_ompr)) {
             let base = self.project.name.replace(' ', "_");
             if with_results {
                 rfd::FileDialog::new().add_filter("Model with results", &["ompr"]).set_file_name(format!("{base}.ompr")).save_file()
@@ -390,12 +418,21 @@ impl Doc {
         } else {
             self.path.clone()
         };
-        let path = path?;
-        let ompr = path.extension().map(|e| e == "ompr").unwrap_or(false);
+        let mut path = path?;
+        // the file type follows the explicit choice, also when a name with the other extension was typed
+        if (with_results || first) && is_ompr(&path) != with_results {
+            path.set_extension(if with_results { "ompr" } else { "omp.json" });
+            // the file dialog did not ask about overwriting this name
+            if path.exists() {
+                self.messages.push((true, format!("not saved: {} already exists", path.display())));
+                return None;
+            }
+        }
+        let ompr = is_ompr(&path);
         // results are only stored if they belong to this model
-        let res = (ompr && !self.results.is_empty() && self.results_name == self.project.name).then_some(&self.results[..]);
+        let res = (ompr && self.has_saveable_results()).then_some(&self.results[..]);
         if ompr && res.is_none() && !self.results.is_empty() {
-            self.messages.push((true, "the results belong to another model and were not saved".into()));
+            self.messages.push((true, if self.running() { "the run is still in progress: the partial results were not saved" } else { "the results belong to another model and were not saved" }.into()));
         }
         match run::save_file(&path, &self.project, if ompr { Some(res.unwrap_or(&[])) } else { None }) {
             Ok(()) => {

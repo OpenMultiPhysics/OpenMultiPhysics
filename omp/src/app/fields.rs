@@ -225,7 +225,7 @@ impl Default for FieldView {
             surfaces: true,
             outlines: true,
             slices: vec![],
-            slice_res: 100,
+            slice_res: 180,
             slices_for: String::new(),
             bounds: ([0.0; 3], [1.0; 3]),
             geo: None,
@@ -410,7 +410,7 @@ impl FieldView {
                 self.slices = self.default_slices();
             }
         });
-        ui.add(egui::Slider::new(&mut self.slice_res, 10..=250).text("points per side")).on_hover_text("Grid resolution of every slice (circular slices: half as many rings, twice as many sectors)");
+        ui.add(egui::Slider::new(&mut self.slice_res, 10..=400).text("points per side")).on_hover_text("Grid resolution of every slice (circular slices: half as many rings, twice as many sectors)");
     }
 
     /// Polls the running slice evaluation and starts the one needed for frequency `k`.

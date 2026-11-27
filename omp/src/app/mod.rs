@@ -10,7 +10,10 @@ mod circuit_view;
 mod curves;
 mod detach;
 mod doc;
+mod engine_view;
 mod fields;
+mod cfd_view;
+mod cfd3d;
 mod flow;
 mod harmonic;
 mod icons;
@@ -24,6 +27,7 @@ mod results;
 mod theme;
 mod titlebar;
 mod view3d;
+mod view3d_gpu;
 mod viewkit;
 
 use canvas::Selection;
@@ -54,9 +58,8 @@ enum BottomTab {
     Checks,
 }
 
-/// Example library window state.
+/// Example library state (shown in the Examples tab of the home page).
 struct ExampleBrowser {
-    open: bool,
     filter: String,
     /// first tier: physics group (None: all)
     physics: Option<omp::library::Physics>,
@@ -92,7 +95,7 @@ fn sketch_of(p: &Project) -> Sketch {
     sk
 }
 
-fn draw_sketch(ui: &mut egui::Ui, sk: &Sketch, rect: egui::Rect) {
+fn draw_sketch(ui: &egui::Ui, sk: &Sketch, rect: egui::Rect) {
     let pnt = ui.painter().with_clip_rect(rect);
     pnt.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
     if sk.boxes.is_empty() {
@@ -133,7 +136,13 @@ fn spawn_thumbs(dark: bool, ctx: egui::Context) -> Receiver<(usize, Option<egui:
         .spawn(move || {
             let dir = thumb_dir();
             let _ = std::fs::create_dir_all(&dir);
-            for (i, d) in omp::demos::demos().iter().enumerate() {
+            let demos = omp::demos::demos();
+            // the examples featured on the home page's Start page first, then library order
+            let mut order: Vec<usize> = home::FEATURED.iter().filter_map(|id| demos.iter().position(|d| d.id == *id)).collect();
+            let rest: Vec<usize> = (0..demos.len()).filter(|i| !order.contains(i)).collect();
+            order.extend(rest);
+            for i in order {
+                let d = &demos[i];
                 let p = (d.build)();
                 // the cache key changes when the example changes
                 use std::hash::{Hash, Hasher};
@@ -182,6 +191,17 @@ enum Pending {
     Quit,
     /// run the study of this document although its results are already calculated
     Rerun(u64),
+    /// first save of this document: with or without results?
+    SaveChoice(u64, AfterSave),
+}
+
+/// What follows a successful first save.
+#[derive(Clone, Copy)]
+enum AfterSave {
+    Nothing,
+    CloseTab,
+    /// go on saving the other changed models, then quit
+    Quit,
 }
 
 /// FE part editor window state (one per open model).
@@ -199,8 +219,11 @@ fn recent_file() -> PathBuf {
     omp::mcp::config::config_dir().join("recent.txt")
 }
 
+/// Length of the recent-models list.
+const MAX_RECENT: usize = 30;
+
 fn load_recent() -> Vec<PathBuf> {
-    std::fs::read_to_string(recent_file()).map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).take(12).collect()).unwrap_or_default()
+    std::fs::read_to_string(recent_file()).map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).take(MAX_RECENT).collect()).unwrap_or_default()
 }
 
 pub struct OmpApp {
@@ -209,6 +232,10 @@ pub struct OmpApp {
     active: usize,
     /// the home page is shown instead of the active model
     home: bool,
+    /// page shown on the home page (start, recent models, example library)
+    home_tab: home::HomeTab,
+    /// filter of the Recent page of the home view
+    recent_filter: String,
     /// bring the active tab into view on the next frame
     scroll_tab: bool,
     recent: Vec<PathBuf>,
@@ -239,6 +266,8 @@ pub struct OmpApp {
 impl OmpApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        // the 3D views render on the GPU through wgpu (software rasterizer otherwise)
+        view3d_gpu::init(cc.wgpu_render_state.as_ref());
         let demos = omp::demos::demos();
         // OMP_DEMO=<n|id> opens a demo at start-up; OMP_AUTORUN=1 runs it (scripted checks)
         let demo_env = std::env::var("OMP_DEMO").ok();
@@ -264,7 +293,15 @@ impl OmpApp {
         let mut app = OmpApp {
             docs: vec![doc],
             active: 0,
-            home: false,
+            // OMP_HOME=start|recent|examples (or OMP_EXAMPLES): start on that home page (scripted checks)
+            home: std::env::var("OMP_HOME").is_ok() || std::env::var("OMP_EXAMPLES").is_ok(),
+            home_tab: match std::env::var("OMP_HOME").as_deref() {
+                Ok("recent") => home::HomeTab::Recent,
+                Ok("examples") => home::HomeTab::Examples,
+                _ if std::env::var("OMP_EXAMPLES").is_ok() => home::HomeTab::Examples,
+                _ => home::HomeTab::Start,
+            },
+            recent_filter: String::new(),
             scroll_tab: true,
             recent: load_recent(),
             pending: None,
@@ -278,7 +315,7 @@ impl OmpApp {
             shot: std::env::var("OMP_SCREENSHOT").ok().map(|p| (p, 0)),
             show_preview: std::env::var("OMP_PREVIEW").is_ok(),
             bottom: BottomTab::Messages,
-            examples: ExampleBrowser { open: std::env::var("OMP_EXAMPLES").is_ok(), filter: String::new(), physics: None, topic: None, selected: di, descriptions: Default::default(), thumbs: Default::default(), sketches: Default::default(), thumb_rx: None },
+            examples: ExampleBrowser { filter: String::new(), physics: None, topic: None, selected: di, descriptions: Default::default(), thumbs: Default::default(), sketches: Default::default(), thumb_rx: None },
             doc_kind: None,
             manual: None,
             manual_filter: String::new(),
@@ -381,14 +418,22 @@ impl OmpApp {
             let mut doc = Doc::loaded((d.build)(), None);
             doc.fresh = false;
             self.add_doc(doc, true);
-            self.examples.open = false;
         }
     }
 
     fn add_recent(&mut self, p: &Path) {
         self.recent.retain(|q| q != p);
         self.recent.insert(0, p.to_path_buf());
-        self.recent.truncate(12);
+        self.recent.truncate(MAX_RECENT);
+        self.save_recent();
+    }
+
+    fn remove_recent(&mut self, p: &Path) {
+        self.recent.retain(|q| q != p);
+        self.save_recent();
+    }
+
+    fn save_recent(&self) {
         let f = recent_file();
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -428,14 +473,74 @@ impl OmpApp {
         }
     }
 
-    fn save_doc(&mut self, i: usize, as_new: bool, with_results: bool) {
-        if let Some(p) = self.docs[i].save(as_new, with_results) {
-            self.add_recent(&p);
+    /// Saves tab `i`; false when it was cancelled or failed.
+    fn save_doc(&mut self, i: usize, as_new: bool, with_results: bool) -> bool {
+        let Some(p) = self.docs[i].save(as_new, with_results) else { return false };
+        self.add_recent(&p);
+        true
+    }
+
+    /// Save / Save as / Save with results. A model without a file asks first whether to store
+    /// the results, unless "with results" was already chosen.
+    fn save_active(&mut self, as_new: bool, with_results: bool) {
+        let d = &self.docs[self.active];
+        if d.path.is_none() && !with_results {
+            self.pending = Some(Pending::SaveChoice(d.id, AfterSave::Nothing));
+        } else {
+            self.save_doc(self.active, as_new, with_results);
         }
     }
 
-    fn save_active(&mut self, as_new: bool, with_results: bool) {
-        self.save_doc(self.active, as_new, with_results);
+    /// "Save all" on quit: saves the changed models one by one, then quits. Pauses at a model
+    /// without a file (the first-save dialog resumes here); stops when a save does not succeed.
+    fn save_all_and_quit(&mut self, ctx: &egui::Context) {
+        self.pending = None;
+        while let Some(i) = self.docs.iter().position(|d| d.dirty()) {
+            if self.docs[i].path.is_none() {
+                self.activate(i);
+                self.pending = Some(Pending::SaveChoice(self.docs[i].id, AfterSave::Quit));
+                return;
+            }
+            if !self.save_doc(i, false, false) {
+                return;
+            }
+        }
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// The first-save dialog. Neither choice is a default: the user has to click one.
+    fn save_choice_dialog(ctx: &egui::Context, d: &Doc) -> Option<Option<bool>> {
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("save_choice")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("Save model");
+            ui.label(format!("Choose what to store in the file of '{}'.", d.title()));
+            ui.add_space(10.0);
+            let has_res = d.has_saveable_results();
+            let why = if d.running() {
+                "Not available while the run is in progress."
+            } else if d.results.is_empty() {
+                "Not available: run the model first."
+            } else {
+                "Not available: the results belong to another model."
+            };
+            let size = egui::vec2(ui.available_width(), 28.0);
+            if ui.add_enabled(has_res, egui::Button::new("Save with results (.ompr)").min_size(size)).clicked() {
+                choice = Some(Some(true));
+            }
+            ui.label(RichText::new(if has_res { "The model and its simulation results in one compressed file." } else { why }).small().weak());
+            ui.add_space(6.0);
+            if ui.add(egui::Button::new("Save without results (.omp.json)").min_size(size)).clicked() {
+                choice = Some(Some(false));
+            }
+            ui.label(RichText::new("The model only, as JSON.").small().weak());
+            ui.add_space(10.0);
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                choice = Some(None);
+            }
+        });
+        choice
     }
 
     /// The Run button / F5: asks first when results of this very model already exist.
@@ -470,6 +575,9 @@ impl OmpApp {
                 i.modifiers.command && i.key_pressed(Key::S),
             )
         });
+        if self.home && self.doc_kind.is_none() && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape)) {
+            self.home = false;
+        }
         if new {
             self.new_tab();
         }
@@ -529,8 +637,8 @@ impl OmpApp {
         choice
     }
 
-    /// Dialogs for a pending action: unsaved changes on closing a tab / quitting, and the
-    /// re-run of an already calculated model.
+    /// Dialogs for a pending action: unsaved changes on closing a tab / quitting, the first
+    /// save of a model, and the re-run of an already calculated model.
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(a) = self.pending.clone() else { return };
         match a {
@@ -542,9 +650,10 @@ impl OmpApp {
                 let text = format!("'{}' has unsaved changes. Save them before closing the tab?", self.docs[i].title());
                 match Self::modal_choice(ctx, "Unsaved changes", &text, &["Save", "Don't save", "Cancel"]) {
                     Some(0) => {
-                        self.save_doc(i, false, false);
                         self.pending = None;
-                        if !self.docs[i].dirty() {
+                        if self.docs[i].path.is_none() {
+                            self.pending = Some(Pending::SaveChoice(id, AfterSave::CloseTab));
+                        } else if self.save_doc(i, false, false) {
                             self.close_doc(i);
                         }
                     }
@@ -560,18 +669,7 @@ impl OmpApp {
                 let names: Vec<String> = self.docs.iter().filter(|d| d.dirty()).map(|d| format!("'{}'", d.title())).collect();
                 let text = format!("{} {} unsaved changes. Save before quitting?", names.join(", "), if names.len() == 1 { "has" } else { "have" });
                 match Self::modal_choice(ctx, "Unsaved changes", &text, &["Save all", "Don't save", "Cancel"]) {
-                    Some(0) => {
-                        for i in 0..self.docs.len() {
-                            if self.docs[i].dirty() {
-                                self.save_doc(i, false, false);
-                            }
-                        }
-                        self.pending = None;
-                        if !self.docs.iter().any(|d| d.dirty()) {
-                            self.allow_close = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    }
+                    Some(0) => self.save_all_and_quit(ctx),
                     Some(1) => {
                         self.pending = None;
                         self.allow_close = true;
@@ -579,6 +677,22 @@ impl OmpApp {
                     }
                     Some(_) => self.pending = None,
                     None => {}
+                }
+            }
+            Pending::SaveChoice(id, then) => {
+                let Some(i) = self.docs.iter().position(|d| d.id == id) else {
+                    self.pending = None;
+                    return;
+                };
+                let Some(choice) = Self::save_choice_dialog(ctx, &self.docs[i]) else { return };
+                self.pending = None;
+                let Some(with_results) = choice else { return };
+                if self.save_doc(i, true, with_results) {
+                    match then {
+                        AfterSave::Nothing => {}
+                        AfterSave::CloseTab => self.close_doc(i),
+                        AfterSave::Quit => self.save_all_and_quit(ctx),
+                    }
                 }
             }
             Pending::Rerun(id) => {
@@ -698,6 +812,27 @@ impl OmpApp {
         let issues = d.issues.clone();
         let mut open_fe = None;
         let mut changed = false;
+        let title = match d.canvas.selected {
+            Some(Selection::Comp(_)) => "Component",
+            Some(Selection::Conn(_)) => "Connection",
+            Some(Selection::Note(_)) => "Note",
+            None => "Model info",
+        };
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Close the panel").clicked();
+            });
+        });
+        ui.separator();
+        if close {
+            d.canvas.selected = None;
+            d.canvas.show_info = false;
+            // the panel was laid out for this frame: draw it away on the next one
+            ui.ctx().request_repaint();
+            return;
+        }
         egui::ScrollArea::vertical().id_salt("props").show(ui, |ui| match d.canvas.selected.clone() {
             Some(Selection::Comp(id)) => {
                 let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_fe_editor: &mut open_fe, open_doc: &mut *doc_kind };
@@ -713,12 +848,10 @@ impl OmpApp {
             }
             Some(Selection::Note(i)) => {
                 if let Some(nt) = d.project.notes.get_mut(i) {
-                    ui.label(RichText::new("Note").strong());
                     changed |= ui.add(egui::TextEdit::multiline(&mut nt.text).desired_width(f32::INFINITY)).changed();
                 }
             }
             None => {
-                ui.label(RichText::new("Model").strong());
                 ui.horizontal(|ui| {
                     ui.label("Name");
                     changed |= ui.text_edit_singleline(&mut d.project.name).changed();
@@ -843,207 +976,6 @@ impl OmpApp {
                 }
             }
         });
-    }
-
-    fn example_window(&mut self, ctx: &egui::Context) {
-        if !self.examples.open {
-            return;
-        }
-        let demos = omp::demos::demos();
-        // physics groups of the examples are derived from the models (computed in the background)
-        omp::demos::demo_physics_prefetch();
-        let phys: Option<&'static [Vec<omp::library::Physics>]> = omp::demos::demo_physics_ready();
-        if phys.is_none() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        if self.examples.thumb_rx.is_none() && self.examples.thumbs.len() < demos.len() {
-            self.examples.thumb_rx = Some(spawn_thumbs(ctx.style_of(ctx.theme()).visuals.dark_mode, ctx.clone()));
-        }
-        if let Some(rx) = &self.examples.thumb_rx {
-            while let Ok((i, img, sk)) = rx.try_recv() {
-                let tex = img.map(|im| ctx.load_texture(format!("thumb_{i}"), im, egui::TextureOptions::LINEAR));
-                self.examples.thumbs.insert(i, tex);
-                self.examples.sketches.insert(i, sk);
-            }
-        }
-        let sketches = self.examples.sketches.clone();
-        let thumb = |ui: &mut egui::Ui, thumbs: &std::collections::HashMap<usize, Option<egui::TextureHandle>>, i: usize, size: egui::Vec2| -> egui::Response {
-            match thumbs.get(&i) {
-                Some(Some(t)) => ui.add(egui::Image::new(t).fit_to_exact_size(size).corner_radius(4).sense(egui::Sense::click())),
-                other => {
-                    let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-                    match (other, sketches.get(&i)) {
-                        (Some(None), Some(sk)) => draw_sketch(ui, sk, r),
-                        _ => {
-                            ui.painter().rect_filled(r, 4.0, ui.visuals().extreme_bg_color);
-                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(size.y * 0.3), Color32::GRAY);
-                        }
-                    }
-                    resp
-                }
-            }
-        };
-        if self.examples.thumbs.len() < demos.len() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(150));
-        }
-        let mut open = true;
-        let mut load = None;
-        detach::native_window(ctx, "example_library", "Example Library", [940.0, 660.0], &mut open, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.examples.filter).hint_text("search all examples…").desired_width(240.0));
-                if !self.examples.filter.is_empty() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Clear the search").clicked() {
-                    self.examples.filter.clear();
-                }
-            });
-            let searching = !self.examples.filter.trim().is_empty();
-            // tier 1: physics groups (an example belongs to every physics it simulates)
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Physics").weak());
-                if ui.selectable_label(self.examples.physics.is_none(), format!("All ({})", demos.len())).clicked() {
-                    self.examples.physics = None;
-                    self.examples.topic = None;
-                }
-                match phys {
-                    Some(ph) => {
-                        for p in omp::library::Physics::ALL {
-                            let n = ph.iter().filter(|v| v.contains(&p)).count();
-                            if n == 0 {
-                                continue;
-                            }
-                            let r = ui.selectable_label(self.examples.physics == Some(p), (icons::atom(icons::physics(p)), format!("{} ({n})", p.name()))).on_hover_text(format!("{n} examples simulate {}; an example can belong to several physics", p.name().to_lowercase()));
-                            if r.clicked() {
-                                self.examples.physics = Some(p);
-                                self.examples.topic = None;
-                            }
-                        }
-                    }
-                    None => {
-                        ui.label(RichText::new("sorting examples by physics…").weak());
-                    }
-                }
-            });
-            ui.add_space(2.0);
-            ui.separator();
-            ui.add_space(2.0);
-            // tier 2: problem types of the selected physics
-            let topics = omp::demos::topics_in(&demos, phys.unwrap_or(&[]), if phys.is_some() { self.examples.physics } else { None });
-            if self.examples.topic.is_some_and(|t| !topics.iter().any(|x| x.0 == t)) {
-                self.examples.topic = None;
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Problem type").weak());
-                let total: usize = topics.iter().map(|t| t.1).sum();
-                if ui.selectable_label(self.examples.topic.is_none(), format!("All ({total})")).clicked() {
-                    self.examples.topic = None;
-                }
-                for (t, n) in &topics {
-                    if ui.selectable_label(self.examples.topic == Some(*t), format!("{t} ({n})")).clicked() {
-                        self.examples.topic = Some(t);
-                    }
-                }
-            });
-            if searching {
-                ui.label(RichText::new("Searching all physics groups and problem types.").small().weak());
-            }
-            ui.separator();
-            let f = self.examples.filter.trim().to_lowercase();
-            let sel_phys = if phys.is_some() { self.examples.physics } else { None };
-            let phys_names = |i: usize| -> String { phys.and_then(|v| v.get(i)).map(|v| v.iter().map(|p| p.name().to_lowercase()).collect::<Vec<_>>().join(" ")).unwrap_or_default() };
-            let mut order: Vec<&'static str> = vec![];
-            for d in &demos {
-                if !order.contains(&d.topic) {
-                    order.push(d.topic);
-                }
-            }
-            let mut list: Vec<usize> = (0..demos.len())
-                .filter(|i| {
-                    let d = &demos[*i];
-                    if searching {
-                        return d.name.to_lowercase().contains(&f) || d.id.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.topic.to_lowercase().contains(&f) || phys_names(*i).contains(&f);
-                    }
-                    sel_phys.is_none_or(|p| phys.is_some_and(|v| v[*i].contains(&p))) && self.examples.topic.is_none_or(|t| t == d.topic)
-                })
-                .collect();
-            list.sort_by_key(|i| order.iter().position(|t| *t == demos[*i].topic).unwrap_or(0));
-            let list_h = (ui.available_height() - 6.0).max(240.0);
-            ui.columns(2, |cols| {
-                egui::ScrollArea::vertical().id_salt("ex_list").max_height(list_h).show(&mut cols[0], |ui| {
-                    let mut last = "";
-                    for i in &list {
-                        let d = &demos[*i];
-                        if d.topic != last {
-                            ui.label(RichText::new(d.topic).strong().color(Color32::from_rgb(140, 170, 230)));
-                            last = d.topic;
-                        }
-                        let (tr, r) = ui
-                            .horizontal(|ui| {
-                                let tr = thumb(ui, &self.examples.thumbs, *i, egui::vec2(64.0, 40.0));
-                                (tr, ui.selectable_label(self.examples.selected == *i, format!("[{}] {}", d.dim, d.name)))
-                            })
-                            .inner;
-                        if r.clicked() || tr.clicked() {
-                            self.examples.selected = *i;
-                        }
-                        if r.double_clicked() || tr.double_clicked() {
-                            load = Some(*i);
-                        }
-                    }
-                    if list.is_empty() {
-                        ui.label(RichText::new("no example matches").weak());
-                    }
-                });
-                let ui = &mut cols[1];
-                if let Some(d) = demos.get(self.examples.selected) {
-                    let (desc, nc, ncon) = self
-                        .examples
-                        .descriptions
-                        .entry(self.examples.selected)
-                        .or_insert_with(|| {
-                            let p = (d.build)();
-                            (p.description.clone(), p.components.len(), p.connections.len())
-                        })
-                        .clone();
-                    // Open button stays above the scroll area so long descriptions never push it out of reach
-                    ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Open example").strong()).clicked() {
-                            load = Some(self.examples.selected);
-                        }
-                        ui.label(RichText::new("or double-click the preview").small().weak());
-                    });
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical().id_salt("ex_detail").max_height(list_h - 34.0).auto_shrink([false, false]).show(ui, |ui| {
-                        let wpx = ui.available_width().min(420.0);
-                        if thumb(ui, &self.examples.thumbs, self.examples.selected, egui::vec2(wpx, wpx * 0.625)).double_clicked() {
-                            load = Some(self.examples.selected);
-                        }
-                        ui.heading(d.name);
-                        ui.label(RichText::new(format!("{} · {}", d.dim, d.topic)).weak());
-                        if let Some(v) = phys.and_then(|v| v.get(self.examples.selected)) {
-                            ui.horizontal_wrapped(|ui| {
-                                let col = Color32::from_rgb(140, 170, 230);
-                                for p in v {
-                                    icons::show(ui, icons::physics(*p), 13.0, col);
-                                    ui.label(RichText::new(p.name()).small().color(col));
-                                    ui.add_space(8.0);
-                                }
-                            });
-                        }
-                        if !d.chrono.is_empty() {
-                            ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(Color32::from_rgb(120, 200, 255)));
-                        }
-                        ui.add_space(6.0);
-                        ui.label(desc);
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
-                    });
-                }
-            });
-        });
-        if let Some(i) = load {
-            self.open_example(i);
-            return;
-        }
-        self.examples.open = open;
     }
 
     fn fe_editor_window(ctx: &egui::Context, d: &mut Doc) {
@@ -1408,7 +1340,6 @@ impl eframe::App for OmpApp {
         }
         self.screenshot_step(&ctx);
         // windows of their own (native OS windows where the backend allows) and dialogs
-        self.example_window(&ctx);
         if !self.home {
             Self::fe_editor_window(&ctx, &mut self.docs[self.active]);
             Self::preview_window(&ctx, &mut self.docs[self.active], &mut self.show_preview);
@@ -1429,7 +1360,13 @@ impl eframe::App for OmpApp {
             match d.view {
                 View::Map => {
                     egui::Panel::left("library").default_size(270.0).resizable(true).show(ui, |ui| Self::library_panel(ui, d, lib_filter, lib_physics));
-                    egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| Self::props_panel(ui, d, doc_kind));
+                    // a selection takes over the panel; dismissing it does not bring the model info back
+                    if d.canvas.selected.is_some() {
+                        d.canvas.show_info = false;
+                    }
+                    if d.canvas.selected.is_some() || d.canvas.show_info {
+                        egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| Self::props_panel(ui, d, doc_kind));
+                    }
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let r = ui.toggle_value(&mut d.canvas.edit_conn, (icons::atom(ic::LINK), "Edit connections")).on_hover_text(
@@ -1501,7 +1438,6 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
     let mut changed = false;
     let Some(c) = project.connections.get(i).cloned() else { return false };
     let (name_a, name_b) = (project.comp(c.a.comp).map(|c| c.name.clone()).unwrap_or_default(), project.comp(c.b.comp).map(|c| c.name.clone()).unwrap_or_default());
-    ui.label(RichText::new("Connection").strong());
     ui.label(RichText::new(format!("{name_a} ↔ {name_b}")).weak());
     ui.add_space(6.0);
     // candidate ports for each end, with the other end fixed (excluding this connection)
@@ -1565,7 +1501,7 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
             }
         }
     }
-    ui.label(RichText::new(format!("{} bend point(s) — drag the line to add one, double-click one to remove it", cn.pts.len())).small().weak());
+    ui.label(RichText::new(format!("{} bend point(s) — drag the line to add one; double-click one, or click it and press Del, to remove it", cn.pts.len())).small().weak());
     let mut delete = false;
     ui.horizontal(|ui| {
         if !cn.pts.is_empty() && ui.button("Straighten").clicked() {

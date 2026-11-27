@@ -22,8 +22,9 @@ kinds! {
     "el_diode", "el_switch", "el_mosfet", "el_igbt", "el_half_bridge", "el_hbridge", "el_inverter3",
     "el_pmsm", "el_induction", "el_dc_motor", "el_foc", "el_vhz", "el_dc_ctrl", "el_afe_ctrl", "el_dab_ctrl",
     "el_voltmeter", "el_ammeter", "el_zprobe",
+    "el_thermostat", "el_battery", "el_peltier", "el_voice_coil", "ctl_pid", "el_pv",
     // heat transfer
-    "th_mass", "th_temperature", "th_heat_source", "th_conduction", "th_convection", "th_radiation", "th_flow",
+    "th_mass", "th_temperature", "th_heat_source", "th_reaction", "th_conduction", "th_convection", "th_radiation", "th_flow", "th_heat_pipe", "th_pump",
     // gas dynamics and engines
     "gas_setup", "gas_ambient", "gas_volume", "gas_combustor", "gas_cylinder", "gas_pipe", "gas_duct",
     "gas_orifice", "gas_valve", "gas_nozzle", "gas_compressor", "gas_turbine", "gas_injector", "gas_source",
@@ -31,6 +32,10 @@ kinds! {
     "gas_ecu", "gas_mic",
     // chemistry
     "chem_equilibrium", "chem_properties", "chem_transport", "chem_ignition", "chem_flame", "chem_reactor",
+    // computational fluid dynamics
+    "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe",
+    // refrigeration and heat pumps
+    "ref_compressor", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
 }
 
 /// Small box with a diagonal blade: one power switch of a converter leg.
@@ -252,6 +257,55 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.poly(&[[6.0, 10.5], [9.0, 10.5], [9.0, 7.5], [14.0, 7.5], [14.0, 10.5], [18.0, 10.5]]);
             p.poly(&[[6.0, 16.5], [11.0, 16.5], [11.0, 13.5], [16.0, 13.5], [16.0, 16.5], [18.0, 16.5]]);
         }
+        "el_thermostat" => {
+            // switch contact with a thermometer bulb beneath it
+            p.line([2.5, 9.0], [6.5, 9.0]);
+            p.line([6.5, 9.0], [16.0, 4.0]);
+            p.line([17.5, 9.0], [21.5, 9.0]);
+            p.dot([6.5, 9.0], 1.3);
+            p.dot([17.5, 9.0], 1.3);
+            p.line([12.0, 10.5], [12.0, 16.0]);
+            p.dot([12.0, 18.5], 2.4);
+        }
+        "el_battery" => {
+            // two cells: long (+) and short (−) plates
+            p.line([2.5, 12.0], [7.0, 12.0]);
+            p.line([7.0, 5.0], [7.0, 19.0]);
+            p.line([10.0, 8.5], [10.0, 15.5]);
+            p.line([14.0, 5.0], [14.0, 19.0]);
+            p.line([17.0, 8.5], [17.0, 15.5]);
+            p.line([17.0, 12.0], [21.5, 12.0]);
+        }
+        "el_peltier" => {
+            // cold and hot plates with the pellets between them, heat pumped upward
+            p.line([4.0, 6.0], [20.0, 6.0]);
+            p.line([4.0, 18.0], [20.0, 18.0]);
+            for x in [6.5, 17.5] {
+                p.rect(x - 1.5, 8.5, x + 1.5, 15.5, 0.3);
+            }
+            p.arrow([12.0, 16.0], [12.0, 8.0], 2.4);
+        }
+        "el_voice_coil" => {
+            // loudspeaker: magnet / coil box and cone
+            p.rect(4.0, 9.0, 9.0, 15.0, 0.5);
+            p.closed(&[[9.0, 9.0], [18.0, 4.0], [18.0, 20.0], [9.0, 15.0]]);
+            p.line([21.0, 9.5], [21.0, 14.5]);
+        }
+        "el_pv" => {
+            // tilted panel with cell grid under a sun
+            p.closed(&[[4.0, 19.0], [16.0, 19.0], [20.0, 11.0], [8.0, 11.0]]);
+            p.line([10.0, 19.0], [14.0, 11.0]);
+            p.line([6.0, 15.0], [18.0, 15.0]);
+            p.dot([6.0, 5.5], 2.2);
+            p.line([9.0, 5.5], [11.0, 5.5]);
+            p.line([6.0, 8.5], [6.0, 10.0]);
+        }
+        "ctl_pid" => {
+            // controller block with a step response settling on its setpoint
+            block(p);
+            p.line([6.0, 9.0], [18.0, 9.0]);
+            p.bezier([6.0, 17.0], [9.0, 4.0], [11.0, 11.0], [18.0, 9.2]);
+        }
         "el_voltmeter" => {
             meter(p);
             p.poly(&[[8.0, 8.0], [12.0, 16.5], [16.0, 8.0]]);
@@ -267,6 +321,21 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
 
         // ---------------------------------------------------------------- heat transfer
+        "th_heat_pipe" => {
+            // sealed tube: evaporator heat in, condenser heat out
+            p.rect(3.0, 9.5, 21.0, 14.5, 2.5);
+            p.line([7.0, 12.0], [17.0, 12.0]);
+            p.arrow([6.0, 20.0], [6.0, 15.5], 2.0);
+            p.arrow([18.0, 8.5], [18.0, 4.0], 2.0);
+        }
+        "th_pump" => {
+            // pump symbol: circle with a triangle pointing in the flow direction, inlet stub, outlet arrow, drive shaft
+            p.circle([11.5, 11.5], 6.5);
+            p.closed(&[[9.0, 8.0], [9.0, 15.0], [14.5, 11.5]]);
+            p.line([2.0, 11.5], [5.0, 11.5]);
+            p.arrow([18.0, 11.5], [22.5, 11.5], 2.0);
+            p.line([11.5, 18.0], [11.5, 22.0]);
+        }
         "th_mass" => {
             p.rect(4.0, 5.5, 20.0, 18.5, 2.5);
             p.dot([12.0, 12.0], 2.4);
@@ -283,6 +352,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             for x in [6.5, 12.0, 17.5] {
                 p.bezier([x, 20.0], [x - 3.6, 15.5], [x + 3.6, 8.5], [x, 4.0]);
             }
+        }
+        "th_reaction" => {
+            // flame over a flask
+            p.bezier([12.0, 3.0], [6.0, 8.5], [7.5, 13.0], [12.0, 14.0]);
+            p.bezier([12.0, 3.0], [18.0, 8.5], [16.5, 13.0], [12.0, 14.0]);
+            p.bezier([12.0, 8.0], [10.0, 10.5], [10.5, 12.5], [12.0, 13.0]);
+            p.line([7.0, 20.5], [17.0, 20.5]);
+            p.line([9.0, 17.0], [7.0, 20.5]);
+            p.line([15.0, 17.0], [17.0, 20.5]);
+            p.line([9.0, 17.0], [15.0, 17.0]);
         }
         "th_conduction" => {
             p.rect(8.5, 5.0, 15.5, 19.0, 0.5);
@@ -472,6 +551,81 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.rect(5.0, 6.5, 19.0, 20.5, 3.0);
             p.line([12.0, 2.5], [12.0, 15.0]);
             p.line([8.5, 15.0], [15.5, 15.0]);
+        }
+
+        // ---------------------------------------------------------------- computational fluid dynamics
+        "cfd_domain" => {
+            p.rect(2.5, 4.0, 21.5, 20.0, 1.0);
+            p.thin(|p| {
+                for x in [7.25, 12.0, 16.75] {
+                    p.line([x, 4.0], [x, 20.0]);
+                }
+                for y in [8.0, 12.0, 16.0] {
+                    p.line([2.5, y], [21.5, y]);
+                }
+            });
+        }
+        "cfd_body" => {
+            p.ellipse([13.5, 12.0], 5.0, 3.5);
+            p.wave(2.0, 8.0, 7.0, 0.8, 1.0);
+            p.wave(2.0, 8.0, 17.0, 0.8, 1.0);
+            p.bezier([18.5, 12.0], [20.0, 9.5], [21.0, 14.5], [22.0, 12.0]);
+        }
+        "cfd_rotor" => {
+            p.circle([12.0, 12.0], 2.0);
+            p.bezier([12.0, 10.0], [9.0, 2.0], [14.0, 1.5], [14.5, 5.0]);
+            p.line([14.5, 5.0], [12.8, 10.2]);
+            p.bezier([12.0, 14.0], [15.0, 22.0], [10.0, 22.5], [9.5, 19.0]);
+            p.line([9.5, 19.0], [11.2, 13.8]);
+        }
+        "cfd_probe" => {
+            p.circle([12.0, 12.0], 6.5);
+            p.line([12.0, 2.5], [12.0, 7.0]);
+            p.line([12.0, 17.0], [12.0, 21.5]);
+            p.line([2.5, 12.0], [7.0, 12.0]);
+            p.line([17.0, 12.0], [21.5, 12.0]);
+            p.dot([12.0, 12.0], 1.4);
+        }
+
+        // ---------------------------------------------------------------- refrigeration (ISO 1219-style cycle symbols)
+        "ref_compressor" => {
+            // circle with the two lines converging towards the discharge
+            p.circle([12.0, 12.0], 8.0);
+            p.line([5.5, 7.3], [19.5, 10.0]);
+            p.line([5.5, 16.7], [19.5, 14.0]);
+        }
+        "ref_condenser" | "ref_evaporator" => {
+            p.rect(3.0, 6.0, 21.0, 18.0, 1.5);
+            p.zigzag([3.0, 12.0], [21.0, 12.0], 5, 3.5);
+            if name == "ref_condenser" {
+                p.arrow([12.0, 5.5], [12.0, 1.0], 2.2);
+            } else {
+                p.arrow([12.0, 23.0], [12.0, 18.5], 2.2);
+            }
+        }
+        "ref_valve" => {
+            // two-way valve (bow tie) with the thermostatic bulb line
+            p.closed(&[[3.0, 8.0], [12.0, 12.0], [3.0, 16.0]]);
+            p.closed(&[[21.0, 8.0], [12.0, 12.0], [21.0, 16.0]]);
+            p.line([12.0, 12.0], [12.0, 5.0]);
+            p.circle([12.0, 3.5], 1.5);
+        }
+        "ref_receiver" => {
+            p.rect(7.0, 3.0, 17.0, 21.0, 4.0);
+            p.thin(|p| p.wave(7.5, 16.5, 13.0, 0.7, 1.5));
+            p.line([3.0, 6.0], [7.0, 6.0]);
+            p.line([17.0, 18.0], [21.0, 18.0]);
+        }
+        "ref_accumulator" => {
+            p.rect(7.0, 3.0, 17.0, 21.0, 4.0);
+            p.thin(|p| p.wave(7.5, 16.5, 17.0, 0.7, 1.5));
+            p.poly(&[[3.0, 6.0], [10.0, 6.0], [10.0, 14.0]]);
+            p.poly(&[[14.0, 8.0], [14.0, 6.0], [21.0, 6.0]]);
+        }
+        "ref_ihx" => {
+            p.rect(3.0, 6.0, 21.0, 18.0, 1.5);
+            p.arrow([5.0, 10.0], [19.0, 10.0], 2.2);
+            p.arrow([19.0, 14.0], [5.0, 14.0], 2.2);
         }
         _ => return false,
     }

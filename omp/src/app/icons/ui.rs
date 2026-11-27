@@ -50,19 +50,21 @@ pub const SEND: Icon = Icon("send");
 pub const BRUSH: Icon = Icon("brush");
 pub const ARROW_UP: Icon = Icon("arrow_up");
 pub const MINUS: Icon = Icon("minus");
+pub const MENU: Icon = Icon("menu");
 pub const DOT: Icon = Icon("dot");
 pub const VEHICLE: Icon = Icon("vehicle");
 pub const PHYS_ACOUSTICS: Icon = Icon("phys_acoustics");
 pub const PHYS_CHEMISTRY: Icon = Icon("phys_chemistry");
 pub const PHYS_ELECTRIC: Icon = Icon("phys_electric");
 pub const PHYS_FLUIDS: Icon = Icon("phys_fluids");
+pub const PHYS_CFD: Icon = Icon("phys_cfd");
 pub const PHYS_MECHANICS: Icon = Icon("phys_mechanics");
 pub const PHYS_THERMAL: Icon = Icon("phys_thermal");
 
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
     HOME, SAVE, PLUS, CLOSE, WIN_MIN, WIN_MAX, WIN_RESTORE, PLAY, PAUSE, STOP, SETTINGS, WARNING, ERROR, CHECK, INFO, HELP, TRASH, FOLDER_OPEN, IMPORT, EXPORT, BOOK, CHART, COPY, RELOAD, UNDO, REDO, SEARCH, CHEVRON_DOWN, CHEVRON_RIGHT, POP_OUT,
-    CUBE, EDIT, LINK, BUSY, FIT, ASSISTANT, CHAT, LIBRARY, MAP, CASES, SEND, BRUSH, ARROW_UP, MINUS, DOT, VEHICLE, Icon("component"), PHYS_ACOUSTICS, PHYS_CHEMISTRY, PHYS_ELECTRIC, PHYS_FLUIDS, PHYS_MECHANICS, PHYS_THERMAL,
+    CUBE, EDIT, LINK, BUSY, FIT, ASSISTANT, CHAT, LIBRARY, MAP, CASES, SEND, BRUSH, ARROW_UP, MINUS, MENU, DOT, VEHICLE, Icon("component"), PHYS_ACOUSTICS, PHYS_CHEMISTRY, PHYS_ELECTRIC, PHYS_CFD, PHYS_FLUIDS, PHYS_MECHANICS, PHYS_THERMAL,
 ];
 
 /// Draws icon `name` if this module owns it.
@@ -273,6 +275,11 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "arrow_up" => p.arrow([12.0, 19.0], [12.0, 5.0], 5.0),
         "minus" => p.line([5.0, 12.0], [19.0, 12.0]),
+        "menu" => {
+            for y in [6.5, 12.0, 17.5] {
+                p.line([4.5, y], [19.5, y]);
+            }
+        }
         "dot" => p.dot([12.0, 12.0], 5.0),
         "vehicle" => {
             p.poly(&[[5.3, 16.5], [3.0, 16.5], [3.0, 12.5], [6.0, 11.5], [8.5, 7.5], [15.0, 7.5], [18.0, 11.5], [21.0, 12.5], [21.0, 16.5], [18.7, 16.5]]);
@@ -293,6 +300,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "phys_electric" => {
             p.closed(&[[13.5, 3.0], [6.0, 13.5], [11.5, 13.5], [10.5, 21.0], [18.0, 10.0], [12.5, 10.0]]);
+        }
+        "phys_cfd" => {
+            // streamlines around a cylinder
+            p.circle([13.0, 12.0], 3.2);
+            p.bezier([2.5, 12.0], [7.0, 12.0], [8.0, 6.5], [13.0, 6.5]);
+            p.bezier([13.0, 6.5], [18.0, 6.5], [19.0, 12.0], [21.5, 12.0]);
+            p.bezier([2.5, 12.0], [7.0, 12.0], [8.0, 17.5], [13.0, 17.5]);
+            p.bezier([13.0, 17.5], [18.0, 17.5], [19.0, 12.0], [21.5, 12.0]);
+            p.line([2.5, 3.5], [21.5, 3.5]);
+            p.line([2.5, 20.5], [21.5, 20.5]);
         }
         "phys_fluids" => {
             p.bezier([12.0, 3.0], [13.0, 8.0], [18.5, 10.5], [18.5, 15.0]);

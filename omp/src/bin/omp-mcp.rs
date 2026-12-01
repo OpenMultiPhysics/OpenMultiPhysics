@@ -1,4 +1,4 @@
-//! `omp-mcp`: MCP server (stdio, JSON-RPC 2.0) for AI assistants (Claude Desktop / Code, Cursor, …).
+//! `omp-mcp`: MCP server (stdio, JSON-RPC 2.0) for AI assistants (Claude Desktop / Code, Antigravity, Cursor, …).
 //!
 //! Uses the running OpenMultiPhysics app when there is one (edits its open model live) and an
 //! in-memory model otherwise. Options: `--headless` (never connect to the app), `--connect PORT`,

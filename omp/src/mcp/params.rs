@@ -36,15 +36,46 @@ pub fn num_in(v: &Json, unit: &str) -> Option<f64> {
     None
 }
 
-/// `"[name]"` → `name` (a reference to a case-setup parameter).
+/// `"[name]"` → `name`: a reference to a case-setup parameter, or an expression of parameters with units
+/// (`"[2*k + 5[mm]]"`, `"[min(a, b)]"`, `"[x*2; 0; 0]"` for a vector). The text between the outer brackets is
+/// returned; its inner brackets (units, `[name]` references) must be balanced.
 pub fn param_ref(v: &Json) -> Option<String> {
     if let Json::String(s) = v {
         let t = s.trim();
-        if t.len() > 2 && t.starts_with('[') && t.ends_with(']') && !t[1..t.len() - 1].contains(['[', ',']) {
-            return Some(t[1..t.len() - 1].trim().to_string());
+        if t.len() > 2 && t.starts_with('[') && t.ends_with(']') {
+            // the opening bracket must close at the very end: "[a]*[b]" is an expression, not a bracketed one
+            let mut depth = 0i32;
+            for (i, c) in t.char_indices() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth < 0 || (depth == 0 && i != t.len() - 1) {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if depth == 0 {
+                return Some(t[1..t.len() - 1].trim().to_string());
+            }
         }
     }
     None
+}
+
+/// Syntax check of the text of a parameter reference: plain names (anything without operator characters) are
+/// accepted as they are; an expression must parse. `;` separates the parts of a vector.
+pub fn check_param_syntax(text: &str) -> Result<(), String> {
+    for part in text.split(';') {
+        let t = part.trim();
+        if t.is_empty() || !t.contains(|c: char| "+-*/^(),[]".contains(c)) {
+            continue;
+        }
+        crate::expr::parse(t).map_err(|e| format!("expression '{t}': {}", e.msg))?;
+    }
+    Ok(())
 }
 
 pub fn bool_of(v: &Json) -> Option<bool> {
@@ -135,6 +166,7 @@ pub fn kind_str(kind: &ParamKind) -> String {
         }
         ParamKind::Func(x, y) => format!("function of {x} -> {y}"),
         ParamKind::Text => "text".into(),
+        ParamKind::Geom2D => "2D geometry (JSON text of the feature list; see the attribute's default)".into(),
         ParamKind::File(d, _) => format!("file path ({d})"),
     }
 }
@@ -142,17 +174,75 @@ pub fn kind_str(kind: &ParamKind) -> String {
 fn fnum(o: &serde_json::Map<String, Json>, keys: &[&str], default: Option<f64>) -> Result<f64, String> {
     for k in keys {
         if let Some(v) = o.get(*k) {
-            return num_of(v).ok_or_else(|| format!("function field '{k}' must be a number"));
+            // a "[expression]" field is stored in Component::fn_exprs (see `fn_expr_entries`); the number is its fallback
+            if let Some(e) = param_ref(v) {
+                check_param_syntax(&e).map_err(|m| format!("function field '{k}': {m}"))?;
+                return Ok(default.unwrap_or(0.0));
+            }
+            return num_of(v).ok_or_else(|| format!("function field '{k}' must be a number or a \"[expression]\" of case parameters"));
         }
     }
     default.ok_or_else(|| format!("function needs the field '{}'", keys[0]))
+}
+
+/// The fields of a function object that are given as `"[expression]"`, as `(key, text)` entries for
+/// `Component::fn_exprs`: key `<attribute>.<function type>.<field>` for the function `f` that [`parse_func`]
+/// built from `v` (`attr` is the attribute key). Table points and polynomial coefficients are covered too
+/// (`"pts": [[0, "[a]"], ...]`, `"c": ["[k]", 1]`). Replace all entries of the attribute with these.
+pub fn fn_expr_entries(attr: &str, v: &Json, f: &FnSpec) -> Vec<(String, String)> {
+    let Json::Object(o) = v else { return vec![] };
+    let mut out: Vec<(String, String)> = vec![];
+    let base = format!("{attr}.{}.", f.variant_key());
+    let fields: &[(&str, &[&str])] = match f {
+        FnSpec::Const { .. } => &[("v", &["v", "value"])],
+        FnSpec::Ramp { .. } => &[("y0", &["y0", "offset"]), ("slope", &["slope"])],
+        FnSpec::Sine { .. } => &[("amp", &["amp", "amplitude"]), ("freq", &["freq", "frequency"]), ("phase", &["phase"]), ("offset", &["offset"])],
+        FnSpec::Step { .. } => &[("t0", &["t0"]), ("y0", &["y0"]), ("t1", &["t1"]), ("y1", &["y1"])],
+        FnSpec::Pulse { .. } => &[("t_on", &["t_on", "on"]), ("t_off", &["t_off", "off"]), ("value", &["value", "v"])],
+        _ => &[],
+    };
+    for (field, keys) in fields {
+        if let Some(e) = keys.iter().filter_map(|k| o.get(*k)).find_map(param_ref) {
+            out.push((format!("{base}{field}"), e));
+        }
+    }
+    match f {
+        FnSpec::Table { .. } => {
+            if let Some(Json::Array(rows)) = o.get("pts").or_else(|| o.get("points")) {
+                for (i, r) in rows.iter().enumerate() {
+                    if let Json::Array(xy) = r {
+                        for (a, axis) in ["x", "y"].iter().enumerate() {
+                            if let Some(e) = xy.get(a).and_then(param_ref) {
+                                out.push((format!("{base}{i}.{axis}"), e));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        FnSpec::Poly { .. } => {
+            if let Some(Json::Array(c)) = o.get("c").or_else(|| o.get("coeffs")) {
+                for (i, x) in c.iter().enumerate() {
+                    if let Some(e) = param_ref(x) {
+                        out.push((format!("{base}c{i}"), e));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn points(v: &Json) -> Result<Vec<[f64; 2]>, String> {
     let Json::Array(a) = v else { return Err("a table is a list of [x, y] pairs".into()) };
     a.iter()
         .map(|p| match p {
-            Json::Array(xy) if xy.len() == 2 => Ok([num_of(&xy[0]).ok_or("table point is not numeric")?, num_of(&xy[1]).ok_or("table point is not numeric")?]),
+            Json::Array(xy) if xy.len() == 2 => {
+                // a "[expression]" coordinate keeps 0 as its fallback number (see `fn_expr_entries`)
+                let one = |x: &Json| if param_ref(x).is_some() { Some(0.0) } else { num_of(x) };
+                Ok([one(&xy[0]).ok_or("table point is not numeric")?, one(&xy[1]).ok_or("table point is not numeric")?])
+            }
             _ => Err("a table is a list of [x, y] pairs".to_string()),
         })
         .collect()
@@ -212,7 +302,7 @@ pub fn parse_func(v: &Json) -> Result<FnSpec, String> {
                 "table" | "points" | "pts" => FnSpec::Table { pts: points(o.get("pts").or_else(|| o.get("points")).ok_or("a table needs \"pts\": [[x, y], …]")?)? },
                 "poly" | "polynomial" => {
                     let c = o.get("c").or_else(|| o.get("coeffs")).and_then(|c| c.as_array()).ok_or("a polynomial needs \"c\": [c0, c1, …]")?;
-                    FnSpec::Poly { c: c.iter().map(|x| num_of(x).ok_or("coefficient is not a number")).collect::<Result<_, _>>()? }
+                    FnSpec::Poly { c: c.iter().map(|x| if param_ref(x).is_some() { Some(0.0) } else { num_of(x) }.ok_or("coefficient is not a number")).collect::<Result<_, _>>()? }
                 }
                 "file" | "csv" => {
                     let path = o.get("path").and_then(|p| p.as_str()).ok_or("a file function needs \"path\"")?;
@@ -234,9 +324,10 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
     match &def.kind {
         ParamKind::Num(u) => {
             if let Some(p) = param_ref(v) {
+                check_param_syntax(&p).map_err(|e| format!("'{key}': {e}"))?;
                 return Ok(Value::Param(p));
             }
-            num_in(v, u).map(Value::Num).ok_or_else(|| bad(&format!("a number{} (a text with a unit of the same kind, such as \"20 mm\", is converted) or a \"[case_param]\" reference", if u.is_empty() { String::new() } else { format!(" in {u}") })))
+            num_in(v, u).map(Value::Num).ok_or_else(|| bad(&format!("a number{} (a text with a unit of the same kind, such as \"20 mm\", is converted) or a \"[case_param]\" reference or expression with units such as \"[2*k + 5[mm]]\"", if u.is_empty() { String::new() } else { format!(" in {u}") })))
         }
         ParamKind::Int => {
             if let Some(p) = param_ref(v) {
@@ -247,7 +338,17 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
                 _ => Err(bad("an integer")),
             }
         }
-        ParamKind::Vec3(u) => vec3_of(v).map(Value::Vec3).ok_or_else(|| bad(&format!("a vector [x, y, z]{}", if u.is_empty() { String::new() } else { format!(" in {u}") }))),
+        ParamKind::Vec3(u) => {
+            // "[a; b; c]": three expressions of case parameters, separated by ';'
+            if let Some(p) = param_ref(v) {
+                if p.split(';').count() == 3 {
+                    check_param_syntax(&p).map_err(|e| format!("'{key}': {e}"))?;
+                    return Ok(Value::Param(p));
+                }
+                return Err(bad("three expressions separated by ';' inside one \"[a; b; c]\""));
+            }
+            vec3_of(v).map(Value::Vec3).ok_or_else(|| bad(&format!("a vector [x, y, z]{} or \"[a; b; c]\" with expressions of case parameters", if u.is_empty() { String::new() } else { format!(" in {u}") })))
+        }
         ParamKind::Bool => bool_of(v).map(Value::Bool).ok_or_else(|| bad("true or false")),
         ParamKind::Choice(_) | ParamKind::DynChoice(_) => {
             let s = match v {
@@ -265,9 +366,11 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
             }
             parse_func(v).map(Value::Func).map_err(|e| format!("'{key}': {e}"))
         }
-        ParamKind::Text | ParamKind::File(..) => match v {
+        ParamKind::Text | ParamKind::File(..) | ParamKind::Geom2D => match v {
             Json::String(s) => Ok(Value::Text(s.clone())),
             Json::Number(n) => Ok(Value::Text(n.to_string())),
+            // a 2D geometry may be given as the JSON object itself
+            Json::Object(_) if matches!(def.kind, ParamKind::Geom2D) => Ok(Value::Text(v.to_string())),
             _ => Err(bad("text")),
         },
     }

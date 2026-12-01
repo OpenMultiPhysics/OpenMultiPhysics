@@ -3,7 +3,7 @@
 //! Every tool works on a [`Ctx`] (the model, its file and the last results) that an [`Access`]
 //! hands out: in the headless server it is an in-memory session ([`Local`]), in the GUI it is the
 //! live model of the open window (edits run on the UI thread, through the normal change / undo
-//! path). Components, ports and attributes come from the component library, so a new library
+//! path). Components, interfaces and attributes come from the component library, so a new library
 //! component is available here without any change. Results are compact text.
 
 use super::params::{self, kind_str, match_choice, num_of, parse_value, show};
@@ -185,16 +185,16 @@ fn build_defs() -> Vec<ToolDef> {
     use Effect::*;
     let t = |name, effect, description, schema| ToolDef { name, effect, description, schema };
     vec![
-        t("list_components", ReadOnly, "Search the component library. Without arguments lists every kind grouped by dimension and category (kind ids only); with a query or filter lists matching kinds with a one-line description. Use describe_component for ports, attributes, the physics a component couples and its result channels.",
+        t("list_components", ReadOnly, "Search the component library. Without arguments lists every kind grouped by dimension and category (kind ids only); with a query or filter lists matching kinds with a one-line description. Use describe_component for interfaces, attributes, the physics a component couples and its result channels.",
             obj(json!({"query": st("words that must all occur in the kind id, name, description or physics object such as a Chrono class or Cantera reactor (e.g. 'revolute joint', 'beam', 'torque', 'IdealGasReactor')"), "dim": st("0D, 1D, 2D or 3D"), "category": st(&format!("a word of the category name: {}", category_words())), "physics": st(&format!("physics type: {}", physics_words())), "limit": int("most results (default 40)")}), &[])),
-        t("describe_component", ReadOnly, "Everything needed to use a library component kind: port names with domain (only ports of the same domain connect) and owner / connector role, a 'couples' line for kinds that bridge two physics (shaft<->3D body, motor<->circuit, heat<->electric ...), the result channels it produces (names and units, for the default attributes), and every attribute key with type, unit, choices, default and the full help.",
+        t("describe_component", ReadOnly, "Everything needed to use a library component kind: interface names with domain (only interfaces of the same domain connect) and owner / connector role, a 'couples' line for kinds that bridge two physics (shaft<->3D body, motor<->circuit, heat<->electric ...), the result channels it produces (names and units, for the default attributes), and every attribute key with type, unit, choices, default and the full help.",
             obj(json!({"kind": st("component kind id from list_components, e.g. 'body' or 'revolute'")}), &["kind"])),
         t("model_summary", ReadOnly, "The open model in compact form: study, cases and case parameters, every component (id, name, kind, attributes that differ from the defaults), every connection and the number of model-check issues.",
             obj(json!({}), &[])),
-        t("get_component", ReadOnly, "All attributes (with current values), ports and connections of one component.",
+        t("get_component", ReadOnly, "All attributes (with current values), interfaces and connections of one component.",
             obj(json!({"component": comp_ref("component id or name")}), &["component"])),
-        t("add_component", Edits, "Place a component of a library kind on the model map. Optionally set attributes and connect it to another component in the same call (ports are chosen automatically when the pair is obvious). Returns the new id and the ports.",
-            obj(json!({"kind": st("component kind id (list_components)"), "name": st("unique name (default: generated)"), "params": json!({"type": "object", "description": "attributes to set, key -> value (see set_params for value formats)"}), "connect_to": comp_ref("existing component to connect to"), "port": st("port of the new component for connect_to"), "connect_port": st("port of connect_to"), "x": nu("map x of the box centre, canvas units (default: next free slot of a 150 x 120 grid; boxes are 76 x 60; x grows right). arrange_layout replaces it"), "y": nu("map y of the box centre, canvas units (grows down)")}), &["kind"])),
+        t("add_component", Edits, "Place a component of a library kind on the model map. Optionally set attributes and connect it to another component in the same call (interfaces are chosen automatically when the pair is obvious). Returns the new id and the interfaces.",
+            obj(json!({"kind": st("component kind id (list_components)"), "name": st("unique name (default: generated)"), "params": json!({"type": "object", "description": "attributes to set, key -> value (see set_params for value formats)"}), "connect_to": comp_ref("existing component to connect to"), "interface": st("interface of the new component for connect_to"), "connect_interface": st("interface of connect_to"), "x": nu("map x of the box centre, canvas units (default: next free slot of a 150 x 120 grid; boxes are 76 x 60; x grows right). arrange_layout replaces it"), "y": nu("map y of the box centre, canvas units (grows down)")}), &["kind"])),
         t("remove_component", Edits, "Delete a component and its connections.",
             obj(json!({"component": comp_ref("component id or name")}), &["component"])),
         t("rename_component", Edits, "Rename a component (names are unique).",
@@ -203,10 +203,10 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"component": comp_ref("component id or name"), "params": json!({"type": "object", "description": "attribute key (or label) -> value"})}), &["component", "params"])),
         t("set_param", Edits, "Set a single attribute (same value formats as set_params).",
             obj(json!({"component": comp_ref("component id or name"), "key": st("attribute key"), "value": any("new value")}), &["component", "key", "value"])),
-        t("connect", Edits, "Wire ports together. Ports may be omitted when the pair is unambiguous (otherwise the compatible pairs are listed). Only ports of the same domain connect; the model rules are checked. Use 'links' for several connections at once.",
-            obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "port_a": st("port of a"), "port_b": st("port of b"), "links": json!({"type": "array", "description": "several connections: [{a, b, port_a?, port_b?}, …]", "items": {"type": "object"}})}), &[])),
-        t("disconnect", Edits, "Remove the connections between two components (or, with only 'a', all connections of that component; with port_a, of that port).",
-            obj(json!({"a": comp_ref("component"), "b": comp_ref("other component (optional)"), "port_a": st("only connections at this port of a"), "port_b": st("only connections at this port of b")}), &["a"])),
+        t("connect", Edits, "Wire interfaces together. Interfaces may be omitted when the pair is unambiguous (otherwise the compatible pairs are listed). Only interfaces of the same domain connect; the model rules are checked. Use 'links' for several connections at once.",
+            obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "interface_a": st("interface of a"), "interface_b": st("interface of b"), "links": json!({"type": "array", "description": "several connections: [{a, b, interface_a?, interface_b?}, …]", "items": {"type": "object"}})}), &[])),
+        t("disconnect", Edits, "Remove the connections between two components (or, with only 'a', all connections of that component; with interface_a, of that interface).",
+            obj(json!({"a": comp_ref("component"), "b": comp_ref("other component (optional)"), "interface_a": st("only connections at this interface of a"), "interface_b": st("only connections at this interface of b")}), &["a"])),
         t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = steady-state frequency-domain / AC sweep), time range and step, output interval, integrator, solver, gravity, modal and frequency-sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*). The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
             obj(json!({
                 "kind": st("transient | static | modal | frequency (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, and the AC sweep of a circuit). Static and modal studies ignore circuits, heat networks and gas networks; CFD runs in transient only"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 (scientific notation such as 1e-6 is fine)"), "out_dt": nu("output interval [s], at least 1e-8"),
@@ -226,13 +226,13 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"name": st("parameter name"), "values": json!({"type": "array", "items": {"type": "number"}, "description": "one value per case"}), "value": nu("same value in every case"), "unit": st("unit text"), "description": st("description")}), &["name"])),
         t("remove_case_param", Edits, "Delete a case parameter.", obj(json!({"name": st("parameter name")}), &["name"])),
         t("update_case", Edits, "Rename a case or activate / deactivate it (only active cases run).",
-            obj(json!({"index": int("case index (see model_summary)"), "name": st("new name"), "active": bo("run this case")}), &["index"])),
+            obj(json!({"case": int("case index (see model_summary)"), "name": st("new name"), "active": bo("run this case")}), &["case"])),
         t("add_case", Edits, "Add a case (it copies the parameter values of the last case).", obj(json!({"name": st("case name")}), &[])),
-        t("remove_case", Edits, "Delete a case.", obj(json!({"index": int("case index")}), &["index"])),
+        t("remove_case", Edits, "Delete a case.", obj(json!({"case": int("case index (see model_summary)")}), &["case"])),
         t("arrange_layout", Edits, "Tidy the whole model map so people can follow it: components go into lanes by physics (controllers on top, then electrical, refrigerant, gas, CFD, shaft, 3D mechanics, acoustics, heat at the bottom) with the energy / signal flow left to right, grounds and boundary conditions beside what they act on, box sizes by role (central parts and devices larger, grounds and probes compact), and bend points for lines that would run through a box. Replaces every position and box size, so call it after the last add_component (again after later changes) on models you built, and not on a map the user arranged by hand unless asked. Returns what is left: box overlaps, lines through boxes, line crossings, label collisions (aim for 0 overlaps and 0 lines through boxes, few crossings).", obj(json!({}), &[])),
         t("validate_model", ReadOnly, "Run the model checks and list errors and warnings (errors block a run).", obj(json!({}), &[])),
         t("run_study", Runs, "Validate and run the study on the active cases (or the given case indices); returns compact results: per channel final / min / max, modes, spectrum peaks, metrics, error and log tail. Can take minutes for large models; the results also open in the app's Results view. Use get_results for more.",
-            obj(json!({"cases": json!({"type": "array", "items": {"type": "integer"}, "description": "case indices to run (default: all active cases)"}), "channels": st("only report channels / spectra whose component or name contains this text"), "max_channels": int("most channels reported per case (default 24)"), "timeout_s": nu("stop after this many seconds (default 900)")}), &[])),
+            obj(json!({"cases": json!({"type": "array", "items": {"type": "integer"}, "description": "case indices to run (default: all active cases)"}), "query": st("only report channels / spectra whose component or name contains this text"), "max_channels": int("most channels reported per case (default 24)"), "timeout_s": nu("stop after this many seconds (default 900)")}), &[])),
         t("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples).",
             obj(json!({"case": int("case index (default: all)"), "query": st("filter channels / spectra by component or name text"), "samples": int("return this many evenly spaced samples of each matching channel"), "max_channels": int("most channels (default 24)")}), &[])),
         t("list_examples", ReadOnly, leak(format!("Search the built-in example models, which are grouped by physics ({}; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples.", physics_words())),
@@ -285,10 +285,40 @@ pub fn check_args(def: &ToolDef, args: &Json) -> Result<(), String> {
     Ok(())
 }
 
+/// Arguments under their former names are still accepted: they are renamed before the schema check. A new name that
+/// is given as well wins. "port" became "interface" in every tool (also inside the items of `links`); `update_case`
+/// and `remove_case` took the case as `index` (now `case`, as in `get_results`) and `run_study` filtered with
+/// `channels` (now `query`, as in `get_results`).
+fn former_names(tool: &str, mut args: Json) -> Json {
+    const RENAMED: [(&str, &str); 4] = [("port_a", "interface_a"), ("port_b", "interface_b"), ("connect_port", "connect_interface"), ("port", "interface")];
+    // (tool, former name, name)
+    const TOOL_RENAMED: [(&str, &str, &str); 3] = [("update_case", "index", "case"), ("remove_case", "index", "case"), ("run_study", "channels", "query")];
+    fn rename(o: &mut serde_json::Map<String, Json>, pairs: &[(&str, &str)]) {
+        for (old, new) in pairs {
+            if let Some(v) = o.remove(*old)
+                && !o.contains_key(*new)
+            {
+                o.insert(new.to_string(), v);
+            }
+        }
+    }
+    let own: Vec<(&str, &str)> = TOOL_RENAMED.iter().filter(|(t, _, _)| *t == tool).map(|(_, old, new)| (*old, *new)).collect();
+    if let Some(o) = args.as_object_mut() {
+        rename(o, &RENAMED);
+        rename(o, &own);
+        for l in o.get_mut("links").and_then(|l| l.as_array_mut()).into_iter().flatten() {
+            if let Some(lo) = l.as_object_mut() {
+                rename(lo, &RENAMED);
+            }
+        }
+    }
+    args
+}
+
 /// Runs a tool and returns its text result, or the error text. Model edits go through `acc`.
 pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let def = tool_def(name).ok_or_else(|| format!("unknown tool '{name}'; tools: {}", tool_defs().iter().map(|d| d.name).collect::<Vec<_>>().join(", ")))?;
-    let args = if args.is_null() { json!({}) } else { args.clone() };
+    let args = if args.is_null() { json!({}) } else { former_names(name, args.clone()) };
     check_args(def, &args)?;
     let out = if name == "run_study" {
         run_study(acc, &args, cancel)
@@ -402,21 +432,21 @@ fn dom(d: library::Domain) -> &'static str {
     }
 }
 
-fn ports_str(ports: &[library::PortDef]) -> String {
-    ports.iter().map(|x| format!("{} ({}, {})", x.name, dom(x.domain), if x.owner { "owner" } else { "connector" })).collect::<Vec<_>>().join("; ")
+fn interfaces_str(interfaces: &[library::InterfaceDef]) -> String {
+    interfaces.iter().map(|x| format!("{} ({}, {})", x.name, dom(x.domain), if x.owner { "owner" } else { "connector" })).collect::<Vec<_>>().join("; ")
 }
 
-fn port_of(p: &Project, id: u32, want: &str) -> Result<String, String> {
-    let ports = p.ports(id);
-    if let Some(x) = ports.iter().find(|x| x.name == want) {
+fn interface_of(p: &Project, id: u32, want: &str) -> Result<String, String> {
+    let interfaces = p.interfaces(id);
+    if let Some(x) = interfaces.iter().find(|x| x.name == want) {
         return Ok(x.name.clone());
     }
     let n = norm(want);
-    let hits: Vec<_> = ports.iter().filter(|x| norm(&x.name) == n).collect();
+    let hits: Vec<_> = interfaces.iter().filter(|x| norm(&x.name) == n).collect();
     if hits.len() == 1 {
         return Ok(hits[0].name.clone());
     }
-    Err(format!("{} has no port '{want}'; ports: {}", name_of(p, id), ports_str(&ports)))
+    Err(format!("{} has no interface '{want}'; interfaces: {}", name_of(p, id), interfaces_str(&interfaces)))
 }
 
 fn def_of(p: &Project, id: u32) -> Result<&'static CompDef, String> {
@@ -476,10 +506,10 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
             let id = find_arg(c.project, a, "component")?;
             let new = s_arg(a, "name").unwrap_or("").trim().to_string();
             if new.is_empty() {
-                return Err("name is empty".into());
+                return Err("'name' is empty".into());
             }
             if c.project.components.iter().any(|x| x.name == new && x.id != id) {
-                return Err(format!("another component is already named '{new}'"));
+                return Err(format!("a component named '{new}' exists already"));
             }
             let old = name_of(c.project, id);
             c.project.rename(id, &new);
@@ -516,7 +546,7 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
             if c.project.cases.params.len() == len { Err(format!("no case parameter '{n}'")) } else { Ok(format!("removed case parameter {n}")) }
         }
         "update_case" => {
-            let i = u_arg(a, "index")?.unwrap_or(0);
+            let i = u_arg(a, "case")?.unwrap_or(0);
             let n = c.project.cases.cases.len();
             let cs = c.project.cases.cases.get_mut(i).ok_or_else(|| format!("no case {i} (cases 0..{})", n.saturating_sub(1)))?;
             if let Some(nm) = s_arg(a, "name") {
@@ -536,12 +566,12 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
             Ok(format!("added case [{i}] '{}'", c.project.cases.cases[i].name))
         }
         "remove_case" => {
-            let i = u_arg(a, "index")?.unwrap_or(0);
+            let i = u_arg(a, "case")?.unwrap_or(0);
             if c.project.cases.cases.len() <= 1 {
                 return Err("the last case cannot be removed".into());
             }
             if i >= c.project.cases.cases.len() {
-                return Err(format!("no case {i}"));
+                return Err(format!("no case {i} (cases 0..{})", c.project.cases.cases.len() - 1));
             }
             c.project.cases.remove_case(i);
             Ok(format!("removed case {i}; {} case(s) left", c.project.cases.cases.len()))
@@ -622,7 +652,7 @@ fn list_components(a: &Json) -> Result<String, String> {
     let lib = library::library();
     let mut s = String::new();
     if q.is_empty() && dim.is_none() && cat.is_none() && phys.is_none() {
-        s += &format!("{} component kinds (describe_component for ports and attributes; list_components with a query for descriptions)\n", lib.len());
+        s += &format!("{} component kinds (describe_component for interfaces and attributes; list_components with a query for descriptions)\n", lib.len());
         for dm in Dim::ALL {
             for ct in library::Cat::ALL {
                 let kinds: Vec<&str> = lib.iter().filter(|d| d.dim == dm && d.cat == ct).map(|d| d.kind).collect();
@@ -663,10 +693,10 @@ fn physics_words() -> String {
     library::Physics::ALL.iter().map(|p| p.name().split(|ch: char| !ch.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", ")
 }
 
-/// "Couples …" line of a kind with ports in two or more domains: where it bridges physics.
+/// "Couples …" line of a kind with interfaces in two or more domains: where it bridges physics.
 fn couples_line(d: &CompDef) -> Option<String> {
     let mut groups: Vec<(library::Domain, Vec<&str>)> = vec![];
-    for p in &d.ports {
+    for p in &d.interfaces {
         match groups.iter_mut().find(|g| g.0 == p.domain) {
             Some(g) => g.1.push(p.name.as_str()),
             None => groups.push((p.domain, vec![p.name.as_str()])),
@@ -676,18 +706,18 @@ fn couples_line(d: &CompDef) -> Option<String> {
         return None;
     }
     let parts: Vec<String> = groups.iter().map(|(dm, ps)| format!("{} ({})", dm.name(), ps.join(", "))).collect();
-    Some(format!("couples: {}; each port connects only to ports of its own domain, so this component is the bridge between them", parts.join(" | ")))
+    Some(format!("couples: {}; each interface connects only to interfaces of its own domain, so this component is the bridge between them", parts.join(" | ")))
 }
 
 fn describe_component(a: &Json) -> Result<String, String> {
     let d = kind_or_suggest(s_arg(a, "kind").unwrap_or(""))?;
     let mut s = format!("{} — {} ({} {}; {})\n{}\n", d.kind, d.name, d.dim.short(), d.cat.name(), d.physics_ref(), d.description);
-    s += &format!("ports: {}\n", ports_str(&d.ports));
+    s += &format!("interfaces: {}\n", interfaces_str(&d.interfaces));
     if let Some(c) = couples_line(d) {
         s += &format!("{c}\n");
     }
     if d.kind.starts_with("fe_") || d.kind == "plate" {
-        s += "(finite element parts also get one owner port per connection area; geometry and meshing are edited in the app's FE part editor)\n";
+        s += "(finite element parts also get one owner interface per connection area; geometry and meshing are edited in the app's FE part editor)\n";
     }
     match super::channels::channels_of(d.kind) {
         Some(ch) => s += &format!("result channels (default attributes; each is reported as 'component name | channel'): {}\n", ch.iter().map(|(n, u)| if u.is_empty() || u == "-" { n.clone() } else { format!("{n} [{u}]") }).collect::<Vec<_>>().join(", ")),
@@ -707,7 +737,7 @@ fn describe_component(a: &Json) -> Result<String, String> {
 // ---------------------------------------------------------------------------------------------
 
 fn conn_str(p: &Project, c: &Connection) -> String {
-    format!("{}.{} — {}.{}", name_of(p, c.a.comp), c.a.port, name_of(p, c.b.comp), c.b.port)
+    format!("{}.{} — {}.{}", name_of(p, c.a.comp), c.a.interface, name_of(p, c.b.comp), c.b.interface)
 }
 
 fn study_str(s: &Study) -> String {
@@ -788,12 +818,12 @@ fn get_component(c: &Ctx, a: &Json) -> Result<String, String> {
             s += &format!("  {k} = {}\n", show(v));
         }
     }
-    s += "ports:\n";
-    for pt in p.ports(id) {
+    s += "interfaces:\n";
+    for pt in p.interfaces(id) {
         let to: Vec<String> = p
             .connections
             .iter()
-            .filter_map(|cn| if cn.a.comp == id && cn.a.port == pt.name { Some(format!("{}.{}", name_of(p, cn.b.comp), cn.b.port)) } else if cn.b.comp == id && cn.b.port == pt.name { Some(format!("{}.{}", name_of(p, cn.a.comp), cn.a.port)) } else { None })
+            .filter_map(|cn| if cn.a.comp == id && cn.a.interface == pt.name { Some(format!("{}.{}", name_of(p, cn.b.comp), cn.b.interface)) } else if cn.b.comp == id && cn.b.interface == pt.name { Some(format!("{}.{}", name_of(p, cn.a.comp), cn.a.interface)) } else { None })
             .collect();
         s += &format!("  {} ({}, {}){}\n", pt.name, dom(pt.domain), if pt.owner { "owner" } else { "connector" }, if to.is_empty() { " — not connected".into() } else { format!(" — {}", to.join(", ")) });
     }
@@ -811,6 +841,22 @@ fn free_slot(p: &Project) -> [f32; 2] {
     }
 }
 
+/// Stores the `"[expression]"` fields of a function value in `Component::fn_exprs` (replacing the earlier ones of the attribute).
+fn omp_expr_names(text: &str) -> Vec<String> {
+    crate::model::expr_params(text)
+}
+
+fn store_fn_exprs(p: &mut Project, id: u32, key: &str, json: &Json, v: &Value) {
+    let Some(c) = p.comp_mut(id) else { return };
+    let prefix = format!("{key}.");
+    c.fn_exprs.retain(|k, _| !k.starts_with(&prefix));
+    if let Value::Func(f) = v {
+        for (k, t) in params::fn_expr_entries(key, json, f) {
+            c.fn_exprs.insert(k, t);
+        }
+    }
+}
+
 fn add_component(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let def = kind_or_suggest(s_arg(a, "kind").unwrap_or(""))?;
     let p = &mut *c.project;
@@ -820,10 +866,12 @@ fn add_component(c: &mut Ctx, a: &Json) -> Result<String, String> {
         None => None,
     };
     let mut vals = vec![];
+    let mut jsons: Vec<&Json> = vec![];
     if let Some(m) = arg(a, "params") {
         for (k, v) in m.as_object().ok_or("'params' must be an object")? {
             let pd = lookup_param(def, k)?;
             vals.push((pd.key, parse_value(pd, v)?));
+            jsons.push(v);
         }
     }
     let name = s_arg(a, "name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
@@ -842,12 +890,13 @@ fn add_component(c: &mut Ctx, a: &Json) -> Result<String, String> {
     if let Some(n) = name {
         p.rename(id, &n);
     }
-    for (k, v) in vals {
+    for ((k, v), j) in vals.into_iter().zip(jsons) {
+        store_fn_exprs(p, id, k, j, &v);
         p.set(id, k, v);
     }
-    let mut s = format!("added #{id} '{}' [{}]; ports: {}", name_of(p, id), def.kind, ports_str(&p.ports(id)));
+    let mut s = format!("added #{id} '{}' [{}]; interfaces: {}", name_of(p, id), def.kind, interfaces_str(&p.interfaces(id)));
     if let Some(t) = target {
-        match connect_ids(p, t, id, s_arg(a, "connect_port"), s_arg(a, "port")) {
+        match connect_ids(p, t, id, s_arg(a, "connect_interface"), s_arg(a, "interface")) {
             Ok(m) => s += &format!("\n{m}"),
             Err(e) => s += &format!("\nnot connected: {e}"),
         }
@@ -861,18 +910,31 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
     }
     let def = def_of(p, id)?;
     let mut vals = vec![];
+    let mut jsons: Vec<&Json> = vec![];
     for (k, v) in m {
         let pd = lookup_param(def, k)?;
         vals.push((pd, parse_value(pd, v)?));
+        jsons.push(v);
     }
     let kind = p.study.kind;
     let mut notes = vec![];
     let mut undefined: Vec<String> = vec![];
-    for (pd, v) in &vals {
-        if let Value::Param(n) = v
-            && !p.cases.params.iter().any(|x| &x.name == n)
-        {
-            undefined.push(n.clone());
+    for ((pd, v), j) in vals.iter().zip(&jsons) {
+        // an attribute text can be an expression: every parameter it names must exist
+        if let Value::Param(n) = v {
+            let whole = n.trim().to_string();
+            if p.cases.params.iter().any(|x| x.name == whole) {
+                // a defined name taken as it is
+            } else {
+                undefined.extend(omp_expr_names(n).into_iter().filter(|u| !p.cases.params.iter().any(|x| &x.name == u)));
+            }
+        }
+        // "[expression]" fields of a function value
+        store_fn_exprs(p, id, pd.key, j, v);
+        if let Some(c) = p.comp(id) {
+            for t in c.fn_exprs.values() {
+                undefined.extend(omp_expr_names(t).into_iter().filter(|u| !p.cases.params.iter().any(|x| &x.name == u)));
+            }
         }
         p.set(id, pd.key, v.clone());
     }
@@ -900,13 +962,13 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
     Ok(s)
 }
 
-/// Why two components cannot be connected: the model rule that refuses each candidate port pair, or,
-/// when no ports share a domain, the library kinds that bridge the two domains.
+/// Why two components cannot be connected: the model rule that refuses each candidate interface pair, or,
+/// when no interfaces share a domain, the library kinds that bridge the two domains.
 fn explain_no_pair(p: &Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&str>) -> String {
     let (na, nb) = (name_of(p, ia), name_of(p, ib));
-    let (ports_a, ports_b) = (p.ports(ia), p.ports(ib));
-    let cand_a: Vec<&library::PortDef> = ports_a.iter().filter(|x| pa.is_none_or(|n| n == x.name)).collect();
-    let cand_b: Vec<&library::PortDef> = ports_b.iter().filter(|x| pb.is_none_or(|n| n == x.name)).collect();
+    let (interfaces_a, interfaces_b) = (p.interfaces(ia), p.interfaces(ib));
+    let cand_a: Vec<&library::InterfaceDef> = interfaces_a.iter().filter(|x| pa.is_none_or(|n| n == x.name)).collect();
+    let cand_b: Vec<&library::InterfaceDef> = interfaces_b.iter().filter(|x| pb.is_none_or(|n| n == x.name)).collect();
     let mut reasons: Vec<String> = vec![];
     let mut same_domain = false;
     for x in &cand_a {
@@ -915,8 +977,8 @@ fn explain_no_pair(p: &Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
                 continue;
             }
             same_domain = true;
-            let (ra, rb) = (PortRef { comp: ia, port: x.name.clone() }, PortRef { comp: ib, port: y.name.clone() });
-            let why = if p.connections.iter().any(|c| (c.a == ra && c.b == rb) || (c.a == rb && c.b == ra)) { "already connected".to_string() } else { validate::check_connection(p, &ra, &rb).err().unwrap_or_else(|| "no free port".into()) };
+            let (ra, rb) = (InterfaceRef { comp: ia, interface: x.name.clone() }, InterfaceRef { comp: ib, interface: y.name.clone() });
+            let why = if p.connections.iter().any(|c| (c.a == ra && c.b == rb) || (c.a == rb && c.b == ra)) { "already connected".to_string() } else { validate::check_connection(p, &ra, &rb).err().unwrap_or_else(|| "no free interface".into()) };
             let line = format!("{na}.{} — {nb}.{}: {why}", x.name, y.name);
             if !reasons.contains(&line) {
                 reasons.push(line);
@@ -926,7 +988,7 @@ fn explain_no_pair(p: &Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
     if same_domain {
         return format!("cannot connect {na} and {nb}: {}", reasons.iter().take(4).cloned().collect::<Vec<_>>().join("; "));
     }
-    let doms = |v: &[&library::PortDef]| {
+    let doms = |v: &[&library::InterfaceDef]| {
         let mut d: Vec<library::Domain> = vec![];
         for x in v {
             if !d.contains(&x.domain) {
@@ -941,7 +1003,7 @@ fn explain_no_pair(p: &Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
     for x in &da {
         for y in &db {
             for k in library::library() {
-                if k.ports.iter().any(|q| q.domain == *x) && k.ports.iter().any(|q| q.domain == *y) && !bridges.contains(&k.kind) {
+                if k.interfaces.iter().any(|q| q.domain == *x) && k.interfaces.iter().any(|q| q.domain == *y) && !bridges.contains(&k.kind) {
                     bridges.push(k.kind);
                 }
             }
@@ -949,12 +1011,12 @@ fn explain_no_pair(p: &Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
     }
     bridges.truncate(8);
     format!(
-        "cannot connect {na} and {nb}: their ports are in different domains ({na}: {}; {nb}: {}) and only ports of the same domain connect{}. Ports of {na}: {}; ports of {nb}: {}",
+        "cannot connect {na} and {nb}: their interfaces are in different domains ({na}: {}; {nb}: {}) and only interfaces of the same domain connect{}. Interfaces of {na}: {}; interfaces of {nb}: {}",
         names(&da),
         names(&db),
         if bridges.is_empty() { ". No single component bridges them: chain through a middle domain (for example a motor to a 1D shaft, then shaft_body to a 3D body)".to_string() } else { format!(". Components that bridge them: {} (describe_component shows how)", bridges.join(", ")) },
-        ports_str(&ports_a),
-        ports_str(&ports_b)
+        interfaces_str(&interfaces_a),
+        interfaces_str(&interfaces_b)
     )
 }
 
@@ -962,23 +1024,23 @@ fn connect_ids(p: &mut Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
     if ia == ib {
         return Err("a component cannot be connected to itself".into());
     }
-    let pa = pa.map(|x| port_of(p, ia, x)).transpose()?;
-    let pb = pb.map(|x| port_of(p, ib, x)).transpose()?;
+    let pa = pa.map(|x| interface_of(p, ia, x)).transpose()?;
+    let pb = pb.map(|x| interface_of(p, ib, x)).transpose()?;
     let (xa, xb) = match (&pa, &pb) {
         (Some(x), Some(y)) => (x.clone(), y.clone()),
         _ => match validate::obvious_pair(p, ia, pa.as_deref(), ib, pb.as_deref()) {
             Some(v) => v,
             None => {
-                let pairs = validate::port_pairs(p, ia, pa.as_deref(), ib, pb.as_deref());
+                let pairs = validate::interface_pairs(p, ia, pa.as_deref(), ib, pb.as_deref());
                 return Err(if pairs.is_empty() {
                     explain_no_pair(p, ia, ib, pa.as_deref(), pb.as_deref())
                 } else {
-                    format!("ambiguous: give port_a / port_b. Valid pairs (a.port — b.port): {}", pairs.iter().take(10).map(|(x, y)| format!("{x} — {y}")).collect::<Vec<_>>().join("; "))
+                    format!("ambiguous: give interface_a / interface_b. Valid pairs (a.interface — b.interface): {}", pairs.iter().take(10).map(|(x, y)| format!("{x} — {y}")).collect::<Vec<_>>().join("; "))
                 });
             }
         },
     };
-    let (ra, rb) = (PortRef { comp: ia, port: xa.clone() }, PortRef { comp: ib, port: xb.clone() });
+    let (ra, rb) = (InterfaceRef { comp: ia, interface: xa.clone() }, InterfaceRef { comp: ib, interface: xb.clone() });
     validate::check_connection(p, &ra, &rb)?;
     if !p.connect_auto((ia, &xa), (ib, &xb)) {
         return Err(format!("{}.{xa} — {}.{xb} are connected already", name_of(p, ia), name_of(p, ib)));
@@ -1002,7 +1064,7 @@ fn connect(p: &mut Project, a: &Json) -> Result<String, String> {
     for l in &links {
         let r = (|| {
             let (ia, ib) = (find_arg(p, l, "a")?, find_arg(p, l, "b")?);
-            connect_ids(p, ia, ib, s_arg(l, "port_a"), s_arg(l, "port_b"))
+            connect_ids(p, ia, ib, s_arg(l, "interface_a"), s_arg(l, "interface_b"))
         })();
         match r {
             Ok(m) => out.push(m),
@@ -1021,8 +1083,8 @@ fn disconnect(p: &mut Project, a: &Json) -> Result<String, String> {
         Some(v) => Some(find(p, v)?),
         None => None,
     };
-    let (pa, pb) = (s_arg(a, "port_a").map(|x| port_of(p, ia, x)).transpose()?, match (ib, s_arg(a, "port_b")) {
-        (Some(b), Some(x)) => Some(port_of(p, b, x)?),
+    let (pa, pb) = (s_arg(a, "interface_a").map(|x| interface_of(p, ia, x)).transpose()?, match (ib, s_arg(a, "interface_b")) {
+        (Some(b), Some(x)) => Some(interface_of(p, b, x)?),
         _ => None,
     });
     let before = p.connections.len();
@@ -1033,9 +1095,9 @@ fn disconnect(p: &mut Project, a: &Json) -> Result<String, String> {
             p.connections.push(cn);
             continue;
         };
-        let m = pa.as_ref().is_none_or(|q| &x.port == q) && ib.is_none_or(|b| y.comp == b) && pb.as_ref().is_none_or(|q| &y.port == q);
+        let m = pa.as_ref().is_none_or(|q| &x.interface == q) && ib.is_none_or(|b| y.comp == b) && pb.as_ref().is_none_or(|q| &y.interface == q);
         if m {
-            removed.push(format!("{}.{} — {}.{}", name_of(p, cn.a.comp), cn.a.port, name_of(p, cn.b.comp), cn.b.port));
+            removed.push(format!("{}.{} — {}.{}", name_of(p, cn.a.comp), cn.a.interface, name_of(p, cn.b.comp), cn.b.interface));
         } else {
             p.connections.push(cn);
         }
@@ -1505,7 +1567,7 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
         }
     }
     results.sort_by_key(|r| r.case);
-    let o = summary::Opts { query: s_arg(a, "channels").unwrap_or("").to_string(), max_channels: u_arg(a, "max_channels")?.unwrap_or(24).max(1), log_tail: 6 };
+    let o = summary::Opts { query: s_arg(a, "query").unwrap_or("").to_string(), max_channels: u_arg(a, "max_channels")?.unwrap_or(24).max(1), log_tail: 6 };
     let mut s = summary::summarize(&results, &o);
     if timed_out {
         s = format!("stopped after the {timeout:.0} s time limit\n{s}");

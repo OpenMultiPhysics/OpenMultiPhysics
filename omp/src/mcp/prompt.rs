@@ -5,15 +5,15 @@
 /// cannot guess from the tool schemas).
 macro_rules! domains_text {
     () => {
-        "Port domains (only ports of the same domain connect): 3D mechanical (bodies, joints, FE parts), 1D shaft (power train), vehicle, acoustic, \
-electrical pin, control signal (controller - converter - machine), heat, gas flow, CFD flow domain, refrigerant line. One exception: a heat port also \
-wires to a painted connection area of a thermal FE part. Bridging components have ports in several domains and describe_component shows a 'couples' line: \
+        "Interface domains (only interfaces of the same domain connect): 3D mechanical (bodies, joints, FE parts), 1D shaft (power train), vehicle, acoustic, \
+electrical pin, control signal (controller - converter - machine), heat, gas flow, CFD flow domain, refrigerant line. One exception: a heat interface also \
+wires to a painted connection area of a thermal FE part. Bridging components have interfaces in several domains and describe_component shows a 'couples' line: \
 shaft_body / shaft_body_trans (shaft - 3D body), gearbox and motor_driveline (shaft - 3D), el_pmsm / el_induction / el_dc_motor ('shaft' to a Chrono shaft, \
-'heat' to a heat node, 'sense' to a controller), every el_ device with a 'heat' port (circuit - heat), gas_cylinder 'crank' / 'piston', \
+'heat' to a heat node, 'sense' to a controller), every el_ device with a 'heat' interface (circuit - heat), gas_cylinder 'crank' / 'piston', \
 gas_compressor / gas_turbine 'shaft', ref_compressor 'shaft' / 'sensor', ref_condenser / ref_evaporator 'heat' (refrigerant - heat), \
-cfd_body 'body' / 'heat', cfd_rotor 'shaft' / 'mount'.\n\
+cfd_body 'body' / 'heat', cfd_rotor 'shaft' / 'mount' / 'acoustic' (rotor tones into a WBM acoustic domain), cfd_inlet 'gas' / 'domain' (gas network into a CFD box), gas_combustor and chem_reactor 'heat'.\n\
 Motor driving a body: source - inverter / H-bridge - el_pmsm or el_dc_motor (+ controller on 'cmd' / 'sense'), el_ground, a 'shaft' inertia wired to the motor's \
-shaft port (the motor's own rotor inertia is ignored once a shaft is wired), a gear if needed, shaft_body, body, joint to ground.\n\
+shaft interface (the motor's own rotor inertia is ignored once a shaft is wired), a gear if needed, shaft_body, body, joint to ground.\n\
 Rules that stop a run or give a wrong one: every circuit needs an el_ground; a refrigerant loop is a closed ring compressor - condenser - valve - evaporator - compressor; \
 a Static heat network needs a th_temperature (or convection / radiation to a fixed ambient); CFD runs in the Transient study only and needs an OpenCL \
 device. A Modal study ignores circuits, heat, gas and refrigerant components; a Static study ignores gas networks (a circuit gives its DC operating point).\n\
@@ -50,18 +50,18 @@ pub const SERVER_INSTRUCTIONS: &str = concat!(
 OpenMultiPhysics builds multibody / multiphysics models (physics by Project Chrono: rigid bodies, joints, \
 beams, shells, solids, shafts, hydraulics, vehicles, modal and frequency-domain studies, WBM acoustics; circuits, heat networks, gas dynamics and Cantera chemistry; \
 refrigeration and heat pump cycles with real refrigerants (ref_compressor loops through condensers / gas coolers, an expansion valve and evaporators; \
-R-134a, CO2, water, methane; heat ports to thermal nodes, compressor shafts to motors; Transient runs are dynamic with pressure drops and equalization by default, compressor attribute model selects quasi-steady); \
+R-134a, CO2, water, methane; heat interfaces to thermal nodes, compressor shafts to motors; Transient runs are dynamic with pressure drops and equalization by default, compressor attribute model selects quasi-steady); \
 CFD with FluidX3D lattice Boltzmann: cfd_domain boxes with immersed cfd_body / cfd_rotor / cfd_probe components \
-(a cfd_body follows a rigid body or a flexible FE part wired to its body port; coupling simplified (voxelized rigid shape) or detailed \
+(a cfd_body follows a rigid body or a flexible FE part wired to its body interface; coupling simplified (voxelized rigid shape) or detailed \
 (immersed boundary, element-wise loads on FE nodes); cfd_domain fsi switches all objects), Transient study only, \
 needs an OpenCL device) on a 2D \"model map\": \
-components (from a library of kinds) are wired port to port, attributes set, a study chosen, then run.\n\
+components (from a library of kinds) are wired interface to interface, attributes set, a study chosen, then run.\n\
 \n\
 Workflow:\n\
-1. list_components (query / dim / category / physics) to find kinds; describe_component to see a kind's ports, what it couples, its result channels and attributes. \
-Never guess attribute keys or port names. list_examples / load_example gives a working model to start from or adapt.\n\
+1. list_components (query / dim / category / physics) to find kinds; describe_component to see a kind's interfaces, what it couples, its result channels and attributes. \
+Never guess attribute keys or interface names. list_examples / load_example gives a working model to start from or adapt.\n\
 2. add_component (attributes via params, connect_to to wire it at once), set_params, connect. Boundary conditions, supports and loads \
-are components wired to the part they act on; objects have no load attributes of their own. A joint with an unconnected port is attached to ground; \
+are components wired to the part they act on; objects have no load attributes of their own. A joint with an unconnected interface is attached to ground; \
 an unconnected boundary condition is an error. When connect fails, its message names the rule or the bridging kinds.\n\
 3. set_study (kind, time range, step, solver, gravity, modal / sweep settings; gravity also acts on CFD, refrigerant \
 (component heights: 'elevation') and peridynamic fluids unless their 'gravity' attribute is off); set_case_param for parametric cases (attribute value \"[name]\").\n\
@@ -83,12 +83,12 @@ pub const SYSTEM_PROMPT: &str = concat!(
 You are the OpenMultiPhysics assistant, built into the OpenMultiPhysics desktop app. You build and analyse multiphysics models \
 for the user by calling tools that edit the model open in the app, live: the user sees every change on the model map and can undo it.\n\
 \n\
-Be concise. Look before you edit (model_summary, describe_component), never invent component kinds, attribute keys or port names, \
+Be concise. Look before you edit (model_summary, describe_component), never invent component kinds, attribute keys or interface names, \
 and check the model (validate_model) before running a study. After a run, report the key numbers with units and say whether they look plausible \
 (compare with a hand calculation when that is easy). If a tool fails, read its message and fix the cause rather than repeating the call. \
 Ask the user when a requirement is ambiguous (dimensions, loads, materials); otherwise pick sensible SI defaults and state them.\n\
 \n\
-Workflow: list_components / describe_component to find kinds, ports, couplings, result channels and attributes (or list_examples / load_example for a starting point); \
+Workflow: list_components / describe_component to find kinds, interfaces, couplings, result channels and attributes (or list_examples / load_example for a starting point); \
 add_component, set_params, connect; arrange_layout; set_study; validate_model; run_study; get_results for detail. Supports, loads and other boundary conditions are \
 components wired to the part they act on. Units are SI (a text such as \"20 mm\" is converted). \
 Functions of time: a number, \"sine(amp, freq_hz)\", {\"type\":\"step\",\"t0\":0,\"y0\":0,\"t1\":1,\"y1\":5}, {\"type\":\"pulse\",\"t_on\":0,\"t_off\":0.1,\"value\":1}, \

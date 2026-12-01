@@ -1,10 +1,10 @@
 //! The assistant's way to use a coding agent through the Agent Client Protocol (ACP).
 //!
-//! The app is the ACP *client*: it starts the agent (Claude Code, Codex, Gemini CLI, … — an ACP
-//! server on stdio, newline-delimited JSON-RPC 2.0), opens a session that lists `omp-mcp` as an
-//! MCP server (so the agent edits the open model through the same tools as everywhere else), sends
-//! the user's messages as prompts and shows the agent's replies and tool calls in the chat. The
-//! agent signs in with its own account (no API key), and one agent process serves a whole
+//! The app is the ACP *client*: it starts the agent (Claude Code, Codex, Antigravity,
+//! … — an ACP server on stdio, newline-delimited JSON-RPC 2.0), opens a session that lists `omp-mcp`
+//! as an MCP server (so the agent edits the open model through the same tools as everywhere else),
+//! sends the user's messages as prompts and shows the agent's replies and tool calls in the chat.
+//! The agent signs in with its own account (no API key), and one agent process serves a whole
 //! conversation ([`Slot`]).
 //!
 //! Permissions: the app does not offer file-system or terminal access to the agent, and answers
@@ -319,15 +319,28 @@ fn prompt_blocks(attachments: &[Attachment], image_ok: bool, embedded_ok: bool, 
 
 /// Every name the agent gave a tool call, in one string.
 fn identity(u: &Json) -> String {
-    [&u["name"], &u["title"], &u["_meta"]["claudeCode"]["toolName"]].iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")
+    [&u["name"], &u["title"], &u["_meta"]["claudeCode"]["toolName"], &u["_meta"]["toolName"], &u["_meta"]["mcp"]["serverName"]].iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")
 }
 
-/// The tool's own name for the chat: `mcp__openmultiphysics__add_component` → `add_component`.
+/// The tool's own name for the chat: `mcp__openmultiphysics__add_component`,
+/// `mcp_openmultiphysics_add_component`, `openmultiphysics:add_component` or
+/// `openmultiphysics/add_component` → `add_component`.
 fn tool_name(u: &Json) -> Option<String> {
-    let raw = [&u["_meta"]["claudeCode"]["toolName"], &u["name"], &u["title"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))?;
+    let raw = [&u["_meta"]["claudeCode"]["toolName"], &u["_meta"]["toolName"], &u["name"], &u["title"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))?;
+    let lower = raw.to_ascii_lowercase();
     let s = if let Some(r) = raw.strip_prefix("mcp__") {
         r.rsplit("__").next().unwrap_or(r)
+    } else if let Some(rest) = lower.strip_prefix(&format!("mcp_{MCP_NAME}_")) {
+        &raw[raw.len() - rest.len()..]
     } else if let Some((server, tool)) = raw.split_once(':')
+        && server.to_lowercase().contains(MCP_NAME)
+    {
+        tool.trim()
+    } else if let Some((server, tool)) = raw.split_once('/')
+        && server.to_lowercase().contains(MCP_NAME)
+    {
+        tool.trim()
+    } else if let Some((server, tool)) = raw.split_once("__")
         && server.to_lowercase().contains(MCP_NAME)
     {
         tool.trim()
@@ -377,7 +390,7 @@ impl Conn {
         let exe = config::find_exe(prog).ok_or_else(|| not_found(prog, &cfg.command_line()))?;
         let dir = config::config_dir().join("acp");
         let _ = std::fs::create_dir_all(&dir);
-        // on Windows a .cmd / .bat (npx, gemini, …) runs through cmd.exe, and no console window opens
+        // on Windows a .cmd / .bat (npx, …) runs through cmd.exe, and no console window opens
         let mut cmd = config::command(&exe, &argv[1..]).map_err(|e| format!("cannot start `{}`: {e}", cfg.command_line()))?;
         if cfg.agent == AcpAgent::Claude
             && let Some(t) = cfg.thinking_tokens
@@ -594,7 +607,7 @@ fn config_options(list: &Json) -> Vec<AcpOption> {
         .filter_map(|o| {
             let id = o["id"].as_str()?;
             let category = o["category"].as_str().unwrap_or(id);
-            if !matches!(category, "model" | "thought_level") {
+            if !matches!(category, "model" | "thought_level" | "effort" | "reasoning_effort") {
                 return None;
             }
             // the values may be listed in groups
@@ -847,7 +860,16 @@ mod tests {
             let m = not_found(p, "npx -y x");
             assert!(m.contains("Node.js") && m.contains("Info tab"), "{p}: {m}");
         }
-        let m = not_found("gemini", "gemini --experimental-acp");
-        assert!(m.contains("cannot find `gemini`") && m.contains("Info tab"));
+        let m = not_found("agy", "agy acp");
+        assert!(m.contains("cannot find `agy`") && m.contains("Info tab"));
+    }
+
+    #[test]
+    fn tool_name_strips_mcp_prefixes() {
+        assert_eq!(tool_name(&json!({"name": "mcp__openmultiphysics__add_component"})).as_deref(), Some("add_component"));
+        assert_eq!(tool_name(&json!({"name": "mcp_openmultiphysics_add_component"})).as_deref(), Some("add_component"));
+        assert_eq!(tool_name(&json!({"name": "openmultiphysics:add_component"})).as_deref(), Some("add_component"));
+        assert_eq!(tool_name(&json!({"name": "openmultiphysics/add_component"})).as_deref(), Some("add_component"));
+        assert_eq!(tool_name(&json!({"name": "openmultiphysics__add_component"})).as_deref(), Some("add_component"));
     }
 }

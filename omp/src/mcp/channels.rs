@@ -24,6 +24,9 @@ fn skipped(kind: &str) -> Option<&'static str> {
     if kind.starts_with("ac_") || kind.starts_with("wbm_") {
         return Some("results are spectra (sound pressure levels), not time channels");
     }
+    if kind == "chem_reactor" {
+        return None;
+    }
     if kind.starts_with("chem_") {
         return Some("results are curves and metrics of the study, not time channels");
     }
@@ -53,8 +56,8 @@ pub fn note(kind: &str) -> &'static str {
     skipped(kind).unwrap_or("channels appear after the first run (this component needs other components around it to be assembled alone)")
 }
 
-fn first_port(kind: &str, domain: Domain) -> Option<&'static str> {
-    library::def(kind).and_then(|d| d.ports.iter().find(|p| p.domain == domain)).map(|p| p.name.as_str())
+fn first_interface(kind: &str, domain: Domain) -> Option<&'static str> {
+    library::def(kind).and_then(|d| d.interfaces.iter().find(|p| p.domain == domain)).map(|p| p.name.as_str())
 }
 
 fn probe(kind: &str) -> Option<Vec<(String, String)>> {
@@ -63,7 +66,7 @@ fn probe(kind: &str) -> Option<Vec<(String, String)>> {
     let id = p.add(kind, [0.0, 0.0]);
     if kind.starts_with("el_") && kind != "el_ground" {
         let g = p.add("el_ground", [150.0, 0.0]);
-        if let Some(pin) = first_port(kind, Domain::Electric) {
+        if let Some(pin) = first_interface(kind, Domain::Electric) {
             p.connect((id, pin), (g, "p"));
         }
     }

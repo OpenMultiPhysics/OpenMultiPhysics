@@ -117,7 +117,7 @@ fn connect_errors_give_the_reason() {
     // different domains: the bridging kinds are named
     let e = call(&l, "connect", json!({"a": "S", "b": "B"})).unwrap_err();
     assert!(e.contains("different domains") && e.contains("shaft_body"), "{e}");
-    // both ends of a joint on the same body: the rule is named even with one port given
+    // both ends of a joint on the same body: the rule is named even with one interface given
     ok(&l, "add_component", json!({"kind": "revolute", "name": "J"}));
     ok(&l, "connect", json!({"a": "J", "b": "B", "port_a": "A"}));
     let e = call(&l, "connect", json!({"a": "J", "b": "B", "port_a": "B"})).unwrap_err();
@@ -128,7 +128,7 @@ fn connect_errors_give_the_reason() {
 fn run_study_reports_model_check_warnings() {
     let l = Local::new();
     ok(&l, "add_component", json!({"kind": "shaft", "name": "S"}));
-    // a shaft-body coupling whose body port is open: a warning, not an error
+    // a shaft-body coupling whose body interface is open: a warning, not an error
     ok(&l, "add_component", json!({"kind": "shaft_body", "name": "SB", "connect_to": "S"}));
     ok(&l, "set_study", json!({"kind": "transient", "t_end": 0.05, "dt": 0.01, "out_dt": 0.01}));
     assert!(ok(&l, "validate_model", json!({})).contains("warning"));
@@ -150,7 +150,7 @@ fn set_study_schema_explains_frequency() {
 #[test]
 fn prompts_name_every_domain_and_the_bridges() {
     for p in [omp::mcp::prompt::SERVER_INSTRUCTIONS, omp::mcp::prompt::SYSTEM_PROMPT] {
-        for w in ["control signal", "refrigerant line", "shaft_body", "el_ground", "OpenCL", "heat port also"] {
+        for w in ["control signal", "refrigerant line", "shaft_body", "el_ground", "OpenCL", "heat interface also"] {
             assert!(p.contains(w), "prompt lacks '{w}'");
         }
     }
@@ -164,7 +164,7 @@ fn every_kind_can_be_described() {
     let mut without = vec![];
     for d in omp::library::library() {
         let text = ok(&l, "describe_component", json!({"kind": d.kind}));
-        assert!(text.contains("ports:") && text.contains("result channels"), "{}: {text}", d.kind);
+        assert!(text.contains("interfaces:") && text.contains("result channels"), "{}: {text}", d.kind);
         // the description is complete: no 'more characters' cut inside the first lines
         assert!(!text.lines().take(2).any(|x| x.contains("more characters]")), "{}: description cut", d.kind);
         if text.contains("result channels (default attributes") {

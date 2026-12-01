@@ -82,7 +82,7 @@ pub enum Provider {
     Anthropic,
     /// OpenAI chat completions API (OpenAI, Ollama, LM Studio, vLLM, OpenRouter, …)
     OpenAi,
-    /// A coding agent that speaks the Agent Client Protocol (Claude Code, Codex, Gemini CLI, …),
+    /// A coding agent that speaks the Agent Client Protocol (Claude Code, Codex, Antigravity, …),
     /// run as a child process. It uses the account that is signed in to that agent, so no API
     /// key is involved. This is the default.
     #[default]
@@ -90,11 +90,11 @@ pub enum Provider {
 }
 
 impl Provider {
-    /// The two ways to use the assistant, for the mode dropdown: the account of an ACP agent or
+    /// The two ways to use the assistant, for the mode dropdown: a signed-in ACP agent or
     /// an API key.
     pub fn mode_label(self) -> &'static str {
         match self {
-            Provider::Acp => "Claude account (ACP)",
+            Provider::Acp => "Signed-in agent (ACP)",
             Provider::Anthropic | Provider::OpenAi => "API key",
         }
     }
@@ -117,20 +117,21 @@ pub enum AcpAgent {
     Claude,
     /// Codex, through its ACP adapter
     Codex,
-    /// Gemini CLI in ACP mode
-    Gemini,
+    /// Google Antigravity CLI in ACP mode
+    #[serde(alias = "gemini")]
+    Antigravity,
     /// any other ACP agent, from [`AcpCfg::command`]
     Custom,
 }
 
 impl AcpAgent {
-    pub const ALL: [AcpAgent; 4] = [AcpAgent::Claude, AcpAgent::Codex, AcpAgent::Gemini, AcpAgent::Custom];
+    pub const ALL: [AcpAgent; 4] = [AcpAgent::Claude, AcpAgent::Codex, AcpAgent::Antigravity, AcpAgent::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             AcpAgent::Claude => "Claude Code",
             AcpAgent::Codex => "Codex",
-            AcpAgent::Gemini => "Gemini CLI",
+            AcpAgent::Antigravity => "Antigravity",
             AcpAgent::Custom => "Custom",
         }
     }
@@ -141,7 +142,7 @@ impl AcpAgent {
         match self {
             AcpAgent::Claude => "npx -y @zed-industries/claude-agent-acp",
             AcpAgent::Codex => "npx -y @zed-industries/codex-acp",
-            AcpAgent::Gemini => "gemini --experimental-acp",
+            AcpAgent::Antigravity => "agy acp",
             AcpAgent::Custom => "",
         }
     }
@@ -151,7 +152,7 @@ impl AcpAgent {
         match self {
             AcpAgent::Claude => "run `claude` in a terminal and sign in (/login)",
             AcpAgent::Codex => "run `codex login` in a terminal",
-            AcpAgent::Gemini => "run `gemini` in a terminal and sign in",
+            AcpAgent::Antigravity => "run `agy` (or `agy acp --login`) in a terminal and sign in",
             AcpAgent::Custom => "sign in with the agent's own login command",
         }
     }
@@ -161,7 +162,7 @@ impl AcpAgent {
         match self {
             AcpAgent::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
             AcpAgent::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-            AcpAgent::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            AcpAgent::Antigravity => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             AcpAgent::Custom => &[],
         }
     }
@@ -342,6 +343,9 @@ pub fn extra_bin_dirs() -> Vec<PathBuf> {
         }
     }
     if cfg!(windows) {
+        if let Some(p) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            v.push(p.join("agy").join("bin"));
+        }
         v.extend(windows_node_dirs(&|k| std::env::var(k).ok()));
         // nvm-windows: the installed versions, newest name first, when no version is linked
         if let Some(nvm) = std::env::var_os("NVM_HOME")
@@ -514,7 +518,7 @@ pub struct Settings {
     pub max_tokens: u32,
     /// most model <-> tool round trips per user message
     pub max_steps: u32,
-    /// let MCP clients (Claude Desktop / Code, Cursor, …) drive the open model
+    /// let MCP clients (Claude Desktop / Code, Antigravity, Cursor, …) drive the open model
     pub mcp_server: bool,
     pub mcp_port: u16,
 }
@@ -787,7 +791,7 @@ mod tests {
         assert_eq!(line, "/d /s /c \"\"C:\\Program Files\\nodejs\\npx.cmd\" -y @zed-industries/claude-agent-acp\"");
         assert_eq!(plan_launch("C:\\x\\NPX.CMD", &args).unwrap(), Launch::Batch("/d /s /c \"\"C:\\x\\NPX.CMD\" -y @zed-industries/claude-agent-acp\"".into()));
         assert_eq!(plan_launch("C:\\x\\a.bat", &[]).unwrap(), Launch::Batch("/d /s /c \"\"C:\\x\\a.bat\"\"".into()));
-        assert_eq!(plan_launch("C:\\x\\gemini.exe", &args).unwrap(), Launch::Direct);
+        assert_eq!(plan_launch("C:\\x\\agy.exe", &args).unwrap(), Launch::Direct);
         assert!(batch_command_line("C:\\x\\a.cmd", &["a\"&calc".to_string()]).is_err());
     }
 
@@ -809,5 +813,20 @@ mod tests {
         s.set_acp_mode(false);
         assert_eq!(s.provider, Provider::OpenAi);
         assert!(s.provider_chosen);
+    }
+
+    #[test]
+    fn antigravity_acp_agent_defaults() {
+        assert!(AcpAgent::ALL.contains(&AcpAgent::Antigravity));
+        assert_eq!(AcpAgent::Antigravity.label(), "Antigravity");
+        assert_eq!(AcpAgent::Antigravity.default_command(), "agy acp");
+        assert!(AcpAgent::Antigravity.login_hint().contains("agy"));
+        assert_eq!(AcpAgent::Antigravity.key_env_vars(), &["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+        let json = serde_json::to_string(&AcpAgent::Antigravity).unwrap();
+        assert_eq!(json, "\"antigravity\"");
+        assert_eq!(serde_json::from_str::<AcpAgent>(&json).unwrap(), AcpAgent::Antigravity);
+        let cfg = AcpCfg { agent: AcpAgent::Antigravity, ..Default::default() };
+        assert_eq!(cfg.command_line(), "agy acp");
+        assert_eq!(cfg.argv(), vec!["agy", "acp"]);
     }
 }

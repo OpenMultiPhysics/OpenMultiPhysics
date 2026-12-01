@@ -13,6 +13,10 @@
 # here (as in chrono/contrib/build-scripts/macos/buildThrust.sh) and used with its OpenMP back
 # end, so no CUDA is needed. Set OMP_NO_MULTICORE=1 to build without Chrono::Multicore.
 #
+# The Chrono unit tests (GoogleTest, chrono/src/tests/unit_tests) are built too, so that they can be run during
+# development: `ctest --test-dir build/chrono -R <name>` or the executables in build/chrono/bin. Set
+# OMP_CHRONO_TESTS=OFF to leave them out (faster incremental builds; prebuilt packages are built without them).
+#
 # Bullet collision is built in double precision (CH_USE_BULLET_DOUBLE=ON); prebuilt packages must match
 # (chrono/.github/workflows/build-releases.yml).
 #
@@ -73,7 +77,7 @@ echo "== configuring Chrono"
 cmake -S "$NROOT/chrono" -B "$NBUILD/chrono" "${GEN[@]}" ${OPT[@]+"${OPT[@]}"} ${MC[@]+"${MC[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
   -DCH_USE_BULLET_DOUBLE=ON \
-  -DBUILD_DEMOS=OFF -DBUILD_TESTING=OFF -DBUILD_BENCHMARKING=OFF \
+  -DBUILD_DEMOS=OFF -DBUILD_TESTING="${OMP_CHRONO_TESTS:-ON}" -DBUILD_BENCHMARKING=OFF \
   -DCH_ENABLE_MODULE_MODAL=ON \
   -DCH_ENABLE_MODULE_VEHICLE=ON -DCH_ENABLE_MODULE_VEHICLE_MODELS=ON \
   -DCH_ENABLE_MODULE_PERIDYNAMICS=ON \

@@ -14,7 +14,7 @@ const RMS: f64 = 1.5;
 const KMS: f64 = 2000.0;
 
 fn coil(b: &mut B) -> u32 {
-    b.add("el_voice_coil", "Driver", 150.0, 0.0, &[("re", n(RE)), ("le", n(0.0)), ("bl", n(BL)), ("j", n(M)), ("b", n(RMS)), ("kms", n(KMS))])
+    b.add("el_voice_coil", "Driver", 150.0, 0.0, &[("re", n(RE)), ("le", n(0.0)), ("bl", n(BL)), ("mms", n(M)), ("b", n(RMS)), ("kms", n(KMS))])
 }
 
 #[test]

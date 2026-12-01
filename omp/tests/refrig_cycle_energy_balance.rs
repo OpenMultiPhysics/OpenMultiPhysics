@@ -22,9 +22,9 @@ fn steady_cycle_closes_the_energy_balance() {
         0.0,
         &[("fluid", ch("R-134a (HFC-134a)")), ("disp", n(disp)), ("eta_is", n(eta_is)), ("f_loss", n(0.0)), ("eta_motor", n(1.0)), ("subcool", n(3.0)), ("rpm", f(FnSpec::Const { v: rpm }))],
     );
-    let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(120.0)), ("flow", n(0.25)), ("cp", n(1006.0)), ("t_in", f(FnSpec::Const { v: 308.15 }))]);
+    let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(120.0)), ("flow", n(0.25)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 308.15 }))]);
     let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
-    let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(150.0)), ("flow", n(0.15)), ("cp", n(1006.0)), ("t_in", f(FnSpec::Const { v: 300.0 }))]);
+    let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(150.0)), ("flow", n(0.15)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 300.0 }))]);
     b.con(comp, "out", cond, "in");
     b.con(cond, "out", valve, "in");
     b.con(valve, "out", evap, "in");

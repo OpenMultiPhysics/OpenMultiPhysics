@@ -32,7 +32,7 @@ fn fe_radiation_exact() {
             exact += res / (k / l + 4.0 * SIGMA * exact.powi(3));
         }
         let mut bld = B::new("radiating bar", "");
-        let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.01)), ("min_size", n(0.01)), ("k", n(k)), ("rho", n(1000.0)), ("c", n(100.0)), ("T0", n(t0))]);
+        let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.01)), ("min_size", n(0.01)), ("k", n(k)), ("rho", n(1000.0)), ("cp", n(100.0)), ("T0", n(t0))]);
         bld.set_fe(bar, solid_box([0.0; 3], [l, side, side], vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
         let tb = bld.add("temperature_bc", "Root", 100.0, 100.0, &[("T", f(FnSpec::Const { v: t0 }))]);
         bld.con(tb, "surface", bar, "x0");

@@ -4,6 +4,8 @@
 //! * boundary conditions and loads stored on objects (plate / solid edges and faces, beam
 //!   tip loads, plate pressure, thermal face conditions) → boundary-condition components
 //! * elastic and thermo-elastic bricks → FE Solid Parts with face connection areas
+//! * format 0 → 1 (`renames_v1`): attributes, interfaces and choice values renamed for consistency between the
+//!   physics domains (tables in `renames_v1`), chemistry pressures from bar to Pa
 
 use crate::fe::{Area, BoolOp, FePart, Feature, PartDim, Plane, Selector, Shape};
 use crate::model::{Component, FnSpec, Project, Value};
@@ -33,7 +35,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
     for id in ids {
         let Some(c) = p.comp(id).cloned() else { continue };
         let mut c = c;
-        let mut new_bcs: Vec<(String, Vec<(String, Value)>, String, [f32; 2])> = vec![]; // (kind, params, port on c, offset)
+        let mut new_bcs: Vec<(String, Vec<(String, Value)>, String, [f32; 2])> = vec![]; // (kind, params, interface on c, offset)
         match c.kind.as_str() {
             "wbm_acoustics" if matches!(c.params.get("mode"), Some(Value::Choice(m)) if m == "Radiation of the connected rigid body") => {
                 c.params.insert("mode".into(), Value::Choice("Radiation of the connected body (rigid or FE solid)".into()));
@@ -59,6 +61,13 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }
                 // "fixed" (an immovable body) used to become a Fixed Support component; it is a body
                 // attribute again with the same meaning (ChBody::SetFixed), so it stays as it is
+            }
+            "cfd_domain" => {
+                // the output plane of the field frames is chosen in the CFD result view now
+                let had = take(&mut c, "slice").is_some() | take(&mut c, "slice_pos").is_some();
+                if had {
+                    log.push(format!("{}: 'Field output plane' and 'Plane position' were removed: the CFD result view chooses the plane (stored plane, or x / y / z across the box cut from the volume output)", c.name));
+                }
             }
             "force" => {
                 if s(&c.params.get("type").cloned()) == "Torque" {
@@ -134,20 +143,20 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     let bc = s(&take(&mut c, &format!("bc_{f}")));
                     let v1 = take(&mut c, &format!("v1_{f}"));
                     let v2 = take(&mut c, &format!("v2_{f}"));
-                    let port = format!("face {f}");
+                    let interface = format!("face {f}");
                     let n = |v: &Option<Value>| match v {
                         Some(Value::Num(x)) => *x,
                         _ => 0.0,
                     };
                     let fixed = bc == "Fixed" || bc == "Fixed + Temperature";
                     if fixed {
-                        new_bcs.push(("fixed_support".into(), vec![], port.clone(), [-90.0, 0.0]));
+                        new_bcs.push(("fixed_support".into(), vec![], interface.clone(), [-90.0, 0.0]));
                     }
                     match bc.as_str() {
-                        "Temperature" | "Fixed + Temperature" => new_bcs.push(("temperature_bc".into(), vec![("T".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], port.clone(), [-90.0, 70.0])),
-                        "Heat flux" => new_bcs.push(("heat_flux_bc".into(), vec![("q".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], port.clone(), [90.0, 0.0])),
-                        "Convection" => new_bcs.push(("convection_bc".into(), vec![("h".into(), Value::Num(n(&v1))), ("Tinf".into(), Value::Func(FnSpec::Const { v: n(&v2) }))], port.clone(), [90.0, 70.0])),
-                        "Radiation" => new_bcs.push(("radiation_bc".into(), vec![("Tenv".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], port.clone(), [90.0, -70.0])),
+                        "Temperature" | "Fixed + Temperature" => new_bcs.push(("temperature_bc".into(), vec![("T".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], interface.clone(), [-90.0, 70.0])),
+                        "Heat flux" => new_bcs.push(("heat_flux_bc".into(), vec![("q".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], interface.clone(), [90.0, 0.0])),
+                        "Convection" => new_bcs.push(("convection_bc".into(), vec![("h".into(), Value::Num(n(&v1))), ("Tinf".into(), Value::Func(FnSpec::Const { v: n(&v2) }))], interface.clone(), [90.0, 70.0])),
+                        "Radiation" => new_bcs.push(("radiation_bc".into(), vec![("Tenv".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], interface.clone(), [90.0, -70.0])),
                         _ => {}
                     }
                 }
@@ -179,20 +188,227 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         if changed {
             *p.comp_mut(id).unwrap() = c.clone();
         }
-        for (k, prm, port, off) in new_bcs {
+        for (k, prm, interface, off) in new_bcs {
             let nid = p.add(&k, [c.pos[0] + off[0], c.pos[1] + off[1]]);
             for (key, v) in prm {
                 p.set(nid, &key, v);
             }
-            let to = crate::library::def(&k).map(|d| d.ports[0].name.clone()).unwrap_or_default();
-            p.connect((nid, &to), (id, &port));
-            log.push(format!("{}: '{port}' condition moved to a {} component", c.name, crate::library::def(&k).map(|d| d.name).unwrap_or(&k)));
+            let to = crate::library::def(&k).map(|d| d.interfaces[0].name.clone()).unwrap_or_default();
+            p.connect((nid, &to), (id, &interface));
+            log.push(format!("{}: '{interface}' condition moved to a {} component", c.name, crate::library::def(&k).map(|d| d.name).unwrap_or(&k)));
         }
     }
     wbm_frequencies(p, &mut log);
     circuit_setup(p, &mut log);
     circuit_method(p, &mut log);
+    if p.format < 1 {
+        renames_v1(p, &mut log);
+    }
+    p.format = crate::model::FORMAT;
     log
+}
+
+/// Renames attribute `old` of the components of kind `kind` to `new` and multiplies its value by `scale` (a change
+/// of the stored unit; 1 = none). The unit it is shown in, its parameterized function fields and the control blocks
+/// that drive it ('Component | attribute') follow. Returns the number of components changed.
+fn rename_param(p: &mut Project, kind: &str, old: &str, new: &str, scale: f64) -> usize {
+    let mut owners = vec![];
+    for c in p.components.iter_mut().filter(|c| c.kind == kind) {
+        let mut hit = false;
+        if let Some(v) = c.params.remove(old) {
+            let v = match v {
+                Value::Num(x) if scale != 1.0 => Value::Num(x * scale),
+                Value::Int(x) if scale != 1.0 => Value::Num(x as f64 * scale),
+                Value::Param(t) if scale != 1.0 => Value::Param(format!("({t})*{scale}")),
+                v => v,
+            };
+            c.params.entry(new.to_string()).or_insert(v);
+            hit = true;
+        }
+        if let Some(u) = c.units.remove(old) {
+            c.units.entry(new.to_string()).or_insert(u);
+            hit = true;
+        }
+        let prefix = format!("{old}.");
+        let keys: Vec<String> = c.fn_exprs.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        for k in keys {
+            if let Some(t) = c.fn_exprs.remove(&k) {
+                c.fn_exprs.insert(format!("{new}.{}", &k[prefix.len()..]), t);
+                hit = true;
+            }
+        }
+        if hit {
+            owners.push(c.name.clone());
+        }
+    }
+    let all: Vec<String> = p.components.iter().filter(|c| c.kind == kind).map(|c| c.name.clone()).collect();
+    for c in p.components.iter_mut().filter(|c| c.kind == "ctl_pid") {
+        if let Some(Value::Text(t)) = c.params.get_mut("target") {
+            let renamed = t.split_once('|').filter(|(a, b)| b.trim() == old && all.iter().any(|n| n == a.trim())).map(|(a, _)| format!("{} | {new}", a.trim()));
+            if let Some(r) = renamed {
+                *t = r;
+            }
+        }
+    }
+    owners.len()
+}
+
+/// Renames interface `old` of the components of kind `kind` to `new` in the connections and in the interface
+/// positions moved by the user. Returns the number of components that have the kind.
+fn rename_interface(p: &mut Project, kind: &str, old: &str, new: &str) -> usize {
+    let ids: Vec<u32> = p.components.iter().filter(|c| c.kind == kind).map(|c| c.id).collect();
+    for c in p.components.iter_mut().filter(|c| c.kind == kind) {
+        if let Some(place) = c.interface_places.remove(old) {
+            c.interface_places.entry(new.to_string()).or_insert(place);
+        }
+    }
+    for k in p.connections.iter_mut() {
+        for r in [&mut k.a, &mut k.b] {
+            if r.interface == old && ids.contains(&r.comp) {
+                r.interface = new.to_string();
+            }
+        }
+    }
+    ids.len()
+}
+
+/// Renames the value `old` of choice attribute `key` of the components of kind `kind` to `new`.
+fn rename_choice(p: &mut Project, kind: &str, key: &str, old: &str, new: &str) -> usize {
+    let mut n = 0;
+    for c in p.components.iter_mut().filter(|c| c.kind == kind) {
+        if let Some(Value::Choice(v)) = c.params.get_mut(key)
+            && v.as_str() == old
+        {
+            *v = new.to_string();
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Format 1: attributes, interfaces and choice values renamed for consistency between the physics domains
+/// ("port" became "interface" in the choice texts; temperatures are `T_…`; chemistry pressures in Pa; and more, see
+/// the tables).
+fn renames_v1(p: &mut Project, log: &mut Vec<String>) {
+    // (kind, key, old value, new value) of renamed choice values
+    const CHOICES: &[(&str, &str, &str, &str)] = &[
+        ("gas_valve", "control", "Crank angle (cycle, crank port)", "Crank angle (cycle, crank interface)"),
+        ("gas_throttle", "control", "ECU (cmd port)", "ECU (cmd interface)"),
+        ("ref_compressor", "drive", "Thermostat on / off (sensor port)", "Thermostat on / off (sensor interface)"),
+        ("ref_compressor", "drive", "Shaft (shaft port)", "Shaft (shaft interface)"),
+        ("ref_condenser", "secondary", "Wall at the heat port temperature", "Wall at the heat interface temperature"),
+        ("ref_evaporator", "secondary", "Wall at the heat port temperature", "Wall at the heat interface temperature"),
+    ];
+    // (kind, old key, new key, scale) of renamed attributes; scale converts the stored value (bar → Pa: 1e5)
+    const PARAMS: &[(&str, &str, &str, f64)] = &[
+        // chemistry pressures were stored in bar (a pressure sweep bound is a pressure whatever the sweep variable)
+        ("chem_equilibrium", "p0", "p0", 1e5),
+        ("chem_properties", "p0", "p0", 1e5),
+        ("chem_transport", "p0", "p0", 1e5),
+        ("chem_ignition", "p0", "p0", 1e5),
+        ("chem_flame", "p0", "p0", 1e5),
+        ("chem_reactor", "p0", "p0", 1e5),
+        ("chem_equilibrium", "p_a", "p_a", 1e5),
+        ("chem_equilibrium", "p_b", "p_b", 1e5),
+        ("chem_flame", "p_a", "p_a", 1e5),
+        ("chem_flame", "p_b", "p_b", 1e5),
+        // temperatures are `T_…` (`t_…` is a time)
+        ("gas_volume", "t_wall", "T_wall", 1.0),
+        ("gas_combustor", "t_wall", "T_wall", 1.0),
+        ("gas_cylinder", "t_wall", "T_wall", 1.0),
+        ("gas_pipe", "t_wall", "T_wall", 1.0),
+        ("gas_duct", "t_wall", "T_wall", 1.0),
+        ("chem_reactor", "t_wall", "T_wall", 1.0),
+        ("ref_condenser", "t_in", "T_in", 1.0),
+        ("ref_evaporator", "t_in", "T_in", 1.0),
+        ("ref_compressor", "t_cut_in", "T_cut_in", 1.0),
+        ("ref_compressor", "t_cut_out", "T_cut_out", 1.0),
+        ("th_heat_pipe", "t_min", "T_min", 1.0),
+        ("th_heat_pipe", "t_max", "T_max", 1.0),
+        ("el_thermostat", "t_hi", "T_hi", 1.0),
+        ("el_thermostat", "t_lo", "T_lo", 1.0),
+        ("el_peltier", "t_rated", "T_rated", 1.0),
+        ("el_pv", "t_cell", "T_cell", 1.0),
+        ("el_resistor", "t_ref", "T_ref", 1.0),
+        ("el_inductor", "t_ref", "T_ref", 1.0),
+        ("el_battery", "t_ref", "T_ref", 1.0),
+        ("el_voice_coil", "t_ref", "T_ref", 1.0),
+        ("el_pmsm", "t_ref", "T_ref", 1.0),
+        ("el_induction", "t_ref", "T_ref", 1.0),
+        ("el_dc_motor", "t_ref", "T_ref", 1.0),
+        // the moving mass of a voice coil (`j` is the inertia of the machines)
+        ("el_voice_coil", "j", "mms", 1.0),
+        // specific heat of an FE solid part ([J/(kg·K)]; `c` is a damping coefficient or a heat capacity elsewhere)
+        ("fe_solid", "c", "cp", 1.0),
+    ];
+    // (kind, old name, new name) of renamed interfaces
+    const INTERFACES: &[(&str, &str, &str)] = &[
+        ("gas_cylinder", "block", "housing"),
+        ("gas_ambient", "port", "node"),
+        ("gas_injector", "port", "node"),
+        ("gas_source", "port", "node"),
+        ("gas_helmholtz", "port", "node"),
+        ("gas_quarter_wave", "port", "node"),
+        ("gas_fuel_injector", "port", "node"),
+        ("gas_mic", "port", "node"),
+    ];
+    let mut n = 0;
+    for (kind, key, old, new) in CHOICES {
+        n += rename_choice(p, kind, key, old, new);
+    }
+    for (kind, old, new, scale) in PARAMS {
+        n += rename_param(p, kind, old, new, *scale);
+    }
+    for (kind, old, new) in INTERFACES {
+        let wired = p.connections.iter().any(|k| [&k.a, &k.b].iter().any(|r| r.interface == *old && p.comp(r.comp).is_some_and(|c| c.kind == *kind)));
+        rename_interface(p, kind, old, new);
+        n += wired as usize;
+    }
+    n += cylinder_wiebe(p);
+    n += ecu_speed_measurements(p);
+    if n > 0 {
+        log.push(format!("{n} attribute(s), choice(s) or interface(s) renamed to the current names"));
+    }
+}
+
+/// `gas_cylinder`: the spark-ignition combustion model had a copy of the Wiebe parameters (`wiebe_a_si`,
+/// `wiebe_m_si`); both combustion models use `wiebe_a` and `wiebe_m` now. With spark ignition stored, the copy's value
+/// becomes the parameter; the copies are removed in every case.
+fn cylinder_wiebe(p: &mut Project) -> usize {
+    let mut n = 0;
+    for c in p.components.iter_mut().filter(|c| c.kind == "gas_cylinder") {
+        let spark = matches!(c.params.get("comb"), Some(Value::Choice(m)) if m == "Spark ignition (spark plug / ECU)");
+        for (si, key) in [("wiebe_a_si", "wiebe_a"), ("wiebe_m_si", "wiebe_m")] {
+            let (v, u) = (c.params.remove(si), c.units.remove(si));
+            if spark {
+                if let Some(v) = v {
+                    c.params.insert(key.to_string(), v);
+                    n += 1;
+                }
+                if let Some(u) = u {
+                    c.units.insert(key.to_string(), u);
+                }
+            }
+        }
+    }
+    n
+}
+
+/// The engine speed channel of an Engine Control Unit (`gas_ecu`) is called 'engine speed (rpm)': the measured
+/// channel of control blocks ('Component | engine speed') follows.
+fn ecu_speed_measurements(p: &mut Project) -> usize {
+    let ecus: Vec<String> = p.components.iter().filter(|c| c.kind == "gas_ecu").map(|c| c.name.clone()).collect();
+    let mut n = 0;
+    for c in p.components.iter_mut().filter(|c| c.kind == "ctl_pid") {
+        if let Some(Value::Text(t)) = c.params.get_mut("meas") {
+            let renamed = t.split_once('|').filter(|(a, b)| b.trim() == "engine speed" && ecus.iter().any(|e| e == a.trim())).map(|(a, _)| format!("{} | engine speed (rpm)", a.trim()));
+            if let Some(r) = renamed {
+                *t = r;
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 /// Acoustics (WBM) analyses: pressure fields are stored at every frequency ("store_fields"

@@ -94,7 +94,7 @@ pub struct Sw {
     pub tj: f64,
     pub tj_max: f64,
     foster: [f64; 3],
-    /// case temperature imposed by a thermal network wired to the heat port (°C); the losses of
+    /// case temperature imposed by a thermal network wired to the heat interface (°C); the losses of
     /// the steps since the network last read them are collected in `e_step` [J]
     pub ext_case: bool,
     pub t_case: f64,
@@ -1691,7 +1691,7 @@ impl Circuit {
                     }
                     let p_new = (v * i_tr).max(0.0) + (-v * i_d).max(0.0);
                     // conduction loss integrated with the trapezoidal rule (the value at the start of the stage is p_cond);
-                    // the same energy is handed to a thermal network wired to the heat port
+                    // the same energy is handed to a thermal network wired to the heat interface
                     let e_c = 0.5 * (s.p_cond + p_new) * h;
                     s.e_cond += e_c;
                     s.p_cond = p_new;

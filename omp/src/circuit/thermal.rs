@@ -27,7 +27,7 @@ pub struct Heat {
     pub p: f64,
     /// dissipated heat energy [J]
     pub e: f64,
-    /// temperature imposed by a thermal network wired to the component's heat port: the node does
+    /// temperature imposed by a thermal network wired to the component's heat interface: the node does
     /// not integrate its own temperature, the losses since the last read are collected in `e_step`
     pub ext: bool,
     pub e_step: f64,

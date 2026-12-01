@@ -32,7 +32,7 @@ fn buck_converter() {
     let mut b = B::new("x", "");
     b.p = demo_id("el_buck");
     let (vin, q) = (b.p.components.iter().find(|c| c.name == "Vin").unwrap().id, b.p.components.iter().find(|c| c.name == "Q1").unwrap().id);
-    b.p.connections.retain(|x| !((x.a.comp == vin && x.a.port == "p" && x.b.comp == q) || (x.b.comp == vin && x.b.port == "p" && x.a.comp == q)));
+    b.p.connections.retain(|x| !((x.a.comp == vin && x.a.interface == "p" && x.b.comp == q) || (x.b.comp == vin && x.b.interface == "p" && x.a.comp == q)));
     let am = b.add("el_ammeter", "Iin", 0.0, 0.0, &[]);
     b.con(vin, "p", am, "p");
     b.con(am, "n", q, "d");

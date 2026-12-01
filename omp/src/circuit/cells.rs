@@ -185,10 +185,10 @@ pub struct Pv {
     /// irradiance [W/m²] versus time and its present value
     pub irr: FnSpec,
     pub g: f64,
-    /// absorbing area [m²] and absorptance (heat into the heat port: α·G·A − V·I)
+    /// absorbing area [m²] and absorptance (heat into the heat interface: α·G·A − V·I)
     pub area: f64,
     pub absorb: f64,
-    /// cell temperature [°C] when no heat port is wired
+    /// cell temperature [°C] when no heat interface is wired
     pub t_cell: f64,
     pub heat: Option<Heat>,
     // derived at the present temperature and irradiance

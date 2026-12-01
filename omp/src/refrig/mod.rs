@@ -1,7 +1,7 @@
 //! Refrigeration and heat pump cycles (`ref_*` components): vapor-compression loops of real refrigerants
 //! with phase change (R-134a, R-744 / CO2 including transcritical operation, R-718 / water, R-50 / methane;
 //! properties from Cantera's pure-fluid equations of state), coupled to the lumped thermal network (cold
-//! rooms, cabinets, water tanks, cascade heat exchanger walls) through the heat ports of the heat
+//! rooms, cabinets, water tanks, cascade heat exchanger walls) through the heat interfaces of the heat
 //! exchangers and to Chrono shafts (motor- or engine-driven compressors).
 //!
 //! * [`fluid`]: tabulated refrigerant properties from Cantera.
@@ -15,7 +15,7 @@ pub mod dynamic;
 pub mod fluid;
 pub mod link;
 
-use crate::library::{boolean, choice, func, housing_axis, housing_port, int, num, port, Cat, CompDef, Dim, Domain, ParamDef, PortDef, Side};
+use crate::library::{boolean, choice, func, housing_axis, housing_interface, int, num, interface, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side};
 use crate::model::{FnSpec, Project, StudyKind};
 use crate::validate::Issue;
 use std::collections::{HashMap, HashSet};
@@ -27,8 +27,8 @@ pub fn is_refrig(kind: &str) -> bool {
 
 pub const CLOSURES: &[&str] = &["Condenser subcooling", "Refrigerant charge"];
 pub const ETA_V: &[&str] = &["Clearance (re-expansion)", "Constant"];
-pub const DRIVES: &[&str] = &["Speed over time", "Thermostat on / off (sensor port)", "Shaft (shaft port)"];
-pub const SECONDARY: &[&str] = &["Air / liquid stream", "Wall at the heat port temperature"];
+pub const DRIVES: &[&str] = &["Speed over time", "Thermostat on / off (sensor interface)", "Shaft (shaft interface)"];
+pub const SECONDARY: &[&str] = &["Air / liquid stream", "Wall at the heat interface temperature"];
 pub const ARRANGEMENTS: &[&str] = &["Cross flow (coil)", "Counter flow", "Parallel flow"];
 pub const VALVES: &[&str] = &["Thermostatic (superheat setpoint)", "Fixed orifice / capillary tube", "High-pressure control (setpoint)"];
 pub const MODELS: &[&str] = &["Dynamic (storage and pressure drops)", "Quasi-steady cycle"];
@@ -50,8 +50,8 @@ fn dp_params(dp: f64, cw: f64) -> Vec<ParamDef> {
     ]
 }
 
-fn rp(name: &str, side: Side) -> PortDef {
-    port(name, Domain::Refrigerant, false, side)
+fn rp(name: &str, side: Side) -> InterfaceDef {
+    interface(name, Domain::Refrigerant, false, side)
 }
 
 fn object(kind: &str) -> &'static str {
@@ -67,8 +67,8 @@ fn object(kind: &str) -> &'static str {
     }
 }
 
-fn cr(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, ports: Vec<PortDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Refrigeration, also: &[], icon, chrono: object(kind), description, ports, params }
+fn cr(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, interfaces: Vec<InterfaceDef>, params: Vec<ParamDef>) -> CompDef {
+    CompDef { kind, name, dim: Dim::D0, cat: Cat::Refrigeration, also: &[], icon, chrono: object(kind), description, interfaces, params }
 }
 
 fn hx_params(evap: bool) -> Vec<ParamDef> {
@@ -77,12 +77,12 @@ fn hx_params(evap: bool) -> Vec<ParamDef> {
         num("ua1", "Single-phase factor", "Main", "-", 0.4).help("Conductance of the superheated vapor and subcooled liquid parts relative to the two-phase part (lower refrigerant-side film coefficient). Use 1 for a CO2 gas cooler."),
         int("nseg", "Segments", "Main", 20).help("Segments along the refrigerant path (more resolve the superheat / subcooling zones and counter flow better)."),
         num("vol", "Internal volume", "Main", "L", if evap { 0.5 } else { 0.4 }).help("Refrigerant-side volume: it sets the charge (Refrigerant charge closure) and, in the dynamic model, the refrigerant stored."),
-        choice("secondary", "Secondary side", "Secondary", SECONDARY, SECONDARY[0]).help("Stream: air through a coil or water / brine through a plate or coaxial exchanger, entering at the temperature of the thermal node wired to the heat port (or the inlet temperature below with the port open). Wall: the refrigerant exchanges heat with a surface at that temperature (cold plate, cascade exchanger wall, tank wall)."),
+        choice("secondary", "Secondary side", "Secondary", SECONDARY, SECONDARY[0]).help("Stream: air through a coil or water / brine through a plate or coaxial exchanger, entering at the temperature of the thermal node wired to the heat interface (or the inlet temperature below with the interface open). Wall: the refrigerant exchanges heat with a surface at that temperature (cold plate, cascade exchanger wall, tank wall)."),
         num("flow", "Secondary mass flow", "Secondary", "kg/s", if evap { 0.15 } else { 0.25 }).when("secondary", &["Air / liquid stream"]).help("≈ 1.2 kg/s per m³/s of air; water 1 kg/s per L/s."),
         num("cp", "Secondary specific heat", "Secondary", "J/(kg·K)", 1006.0).when("secondary", &["Air / liquid stream"]).help("≈ 1006 air, 4180 water, 3500 brine."),
         choice("arrangement", "Flow arrangement", "Secondary", ARRANGEMENTS, if evap { ARRANGEMENTS[0] } else { ARRANGEMENTS[0] }).when("secondary", &["Air / liquid stream"]),
         func("fan", "Fan / pump speed (fraction)", "Secondary", "t [s]", "-", FnSpec::Const { v: 1.0 }).when("secondary", &["Air / liquid stream"]).help("Multiplies the secondary mass flow: 1 full speed, 0 off."),
-        func("t_in", "Secondary temperature (heat port open)", "Secondary", "t [s]", "K", FnSpec::Const { v: if evap { 300.0 } else { 308.15 } }).help("Inlet temperature of the stream, or the wall temperature, when the heat port is not wired to a thermal node."),
+        func("T_in", "Secondary temperature (heat interface open)", "Secondary", "t [s]", "K", FnSpec::Const { v: if evap { 300.0 } else { 308.15 } }).help("Inlet temperature of the stream, or the wall temperature, when the heat interface is not wired to a thermal node."),
     ];
     v.extend(dp_params(if evap { 15e3 } else { 20e3 }, 200.0));
     v
@@ -94,8 +94,8 @@ pub fn defs() -> Vec<CompDef> {
             "ref_compressor",
             "Refrigerant Compressor",
             "⊚",
-            "Positive-displacement compressor that owns a refrigerant loop: the ring of components from its discharge 'out' back to its suction 'in'. Mass flow ṁ = η_v·ρ_suction·V_d·n, shaft power ṁ·(h_2s − h_1)/η_is (h_2s at the discharge pressure and the suction entropy). Drive: a speed over time, a thermostat on a heat node (cut-in / cut-out temperatures on the 'sensor' port) or the Chrono shaft wired to 'shaft' (motor, engine belt), which it loads with its torque (the quasi-steady model starts pumping above 300 rpm). The loop's refrigerant and the high-side closure are set here.",
-            vec![rp("in", Side::Left), rp("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom), port("sensor", Domain::Heat, false, Side::Top), housing_port(Side::Bottom)],
+            "Positive-displacement compressor that owns a refrigerant loop: the ring of components from its discharge 'out' back to its suction 'in'. Mass flow ṁ = η_v·ρ_suction·V_d·n, shaft power ṁ·(h_2s − h_1)/η_is (h_2s at the discharge pressure and the suction entropy). Drive: a speed over time, a thermostat on a heat node (cut-in / cut-out temperatures on the 'sensor' interface) or the Chrono shaft wired to 'shaft' (motor, engine belt), which it loads with its torque (the quasi-steady model starts pumping above 300 rpm). The loop's refrigerant and the high-side closure are set here.",
+            vec![rp("in", Side::Left), rp("out", Side::Right), interface("shaft", Domain::Shaft, false, Side::Bottom), interface("sensor", Domain::Heat, false, Side::Top), housing_interface(Side::Bottom)],
             vec![
                 choice("fluid", "Refrigerant", "Refrigerant loop", fluid::FLUIDS, fluid::FLUIDS[0]).help("Real-fluid equation of state of Cantera's pure fluids (liquidvapor.yaml): R-134a (Tillner-Roth & Baehr), R-744 CO2 (transcritical above 31 °C / 73.8 bar), R-718 water (vacuum), R-50 methane (cryogenic, LNG cascades), R-728 nitrogen, R-732 oxygen and R-702 hydrogen (cryogenic cycles)."),
                 choice("model", "Transient model", "Refrigerant loop", MODELS, MODELS[0]).help("Dynamic: refrigerant mass and energy stored in every exchanger cell and vessel, pressure drops, and equalization and migration while the compressor stands. Quasi-steady: the steady cycle at every step (no pressure drops; faster). The Static study is always quasi-steady."),
@@ -119,10 +119,10 @@ pub fn defs() -> Vec<CompDef> {
                 choice("drive", "Drive", "Drive", DRIVES, DRIVES[0]),
                 housing_axis("Drive"),
                 func("rpm", "Speed", "Drive", "t [s]", "rpm", FnSpec::Const { v: 3000.0 }).when("drive", &["Speed over time"]),
-                num("rpm_on", "Speed when on", "Drive", "rpm", 3000.0).when("drive", &["Thermostat on / off (sensor port)"]),
-                num("t_cut_in", "Cut-in temperature (starts above)", "Drive", "K", 278.15).when("drive", &["Thermostat on / off (sensor port)"]),
-                num("t_cut_out", "Cut-out temperature (stops below)", "Drive", "K", 275.15).when("drive", &["Thermostat on / off (sensor port)"]),
-                num("rpm_static", "Speed in the Static study", "Drive", "rpm", 3000.0).when("drive", &["Shaft (shaft port)"]),
+                num("rpm_on", "Speed when on", "Drive", "rpm", 3000.0).when("drive", &["Thermostat on / off (sensor interface)"]),
+                num("T_cut_in", "Cut-in temperature (starts above)", "Drive", "K", 278.15).when("drive", &["Thermostat on / off (sensor interface)"]),
+                num("T_cut_out", "Cut-out temperature (stops below)", "Drive", "K", 275.15).when("drive", &["Thermostat on / off (sensor interface)"]),
+                num("rpm_static", "Speed in the Static study", "Drive", "rpm", 3000.0).when("drive", &["Shaft (shaft interface)"]),
                 num("tau", "Start-up time constant", "Drive", "s", 0.0).help("First-order lag of the speed (and so of the capacity) after a speed step or a thermostat start; 0 instant."),
             ],
         ),
@@ -130,16 +130,16 @@ pub fn defs() -> Vec<CompDef> {
             "ref_condenser",
             "Condenser / Gas Cooler",
             "⧉",
-            "High-side heat exchanger: desuperheats, condenses and subcools the refrigerant (or cools supercritical CO2 as a gas cooler) against an air or water stream, or a wall. The secondary inlet / wall temperature is that of the thermal node wired to 'heat' (the rejected heat enters that node), or a temperature function with the port open.",
-            vec![rp("in", Side::Left), rp("out", Side::Right), port("heat", Domain::Heat, false, Side::Top)],
+            "High-side heat exchanger: desuperheats, condenses and subcools the refrigerant (or cools supercritical CO2 as a gas cooler) against an air or water stream, or a wall. The secondary inlet / wall temperature is that of the thermal node wired to 'heat' (the rejected heat enters that node), or a temperature function with the interface open.",
+            vec![rp("in", Side::Left), rp("out", Side::Right), interface("heat", Domain::Heat, false, Side::Top)],
             hx_params(false),
         ),
         cr(
             "ref_evaporator",
             "Evaporator",
             "⧈",
-            "Low-side heat exchanger: the refrigerant boils and superheats taking heat from an air or liquid stream, or a wall (cold plate, cascade exchanger). The secondary inlet / wall temperature is that of the thermal node wired to 'heat' (the absorbed heat leaves that node: a cold room, cabinet, water tank), or a temperature function with the port open.",
-            vec![rp("in", Side::Left), rp("out", Side::Right), port("heat", Domain::Heat, false, Side::Bottom)],
+            "Low-side heat exchanger: the refrigerant boils and superheats taking heat from an air or liquid stream, or a wall (cold plate, cascade exchanger). The secondary inlet / wall temperature is that of the thermal node wired to 'heat' (the absorbed heat leaves that node: a cold room, cabinet, water tank), or a temperature function with the interface open.",
+            vec![rp("in", Side::Left), rp("out", Side::Right), interface("heat", Domain::Heat, false, Side::Bottom)],
             hx_params(true),
         ),
         cr(
@@ -154,8 +154,8 @@ pub fn defs() -> Vec<CompDef> {
                 num("cda", "Flow coefficient C_d·A", "Main", "mm²", 0.05).when("mode", &["Fixed orifice / capillary tube"]).help("Equivalent orifice area: ≈ 0.02–0.06 mm² for a household capillary tube (0.6–0.8 mm × 2–3 m), 1–3 mm² for an automotive orifice tube."),
                 func("p_set", "High-pressure setpoint", "Main", "t [s]", "Pa", FnSpec::Const { v: 9e6 }).when("mode", &["High-pressure control (setpoint)"]),
                 num("tau_s", "Sensor time constant", "Dynamics", "s", 10.0).when("mode", &["Thermostatic (superheat setpoint)"]).help("Lag of the superheat bulb (dynamic model)."),
-                num("kp", "Controller gain", "Dynamics", "-", 0.03).when("mode", &["Thermostatic (superheat setpoint)"]).help("Opening (fraction of the design flow area) per kelvin of superheat error."),
-                num("kp_p", "Controller gain", "Dynamics", "-", 2.0).when("mode", &["High-pressure control (setpoint)"]).help("Opening (fraction of the design flow area) per relative pressure error."),
+                num("kp", "Controller gain (superheat)", "Dynamics", "-", 0.03).when("mode", &["Thermostatic (superheat setpoint)"]).help("Opening (fraction of the design flow area) per kelvin of superheat error."),
+                num("kp_p", "Controller gain (pressure)", "Dynamics", "-", 2.0).when("mode", &["High-pressure control (setpoint)"]).help("Opening (fraction of the design flow area) per relative pressure error."),
                 num("ti", "Controller integral time", "Dynamics", "s", 60.0).when("mode", &["Thermostatic (superheat setpoint)", "High-pressure control (setpoint)"]),
                 num("bleed", "Bleed area C_d·A when closed", "Dynamics", "mm²", 0.02).when("mode", &["Thermostatic (superheat setpoint)", "High-pressure control (setpoint)"]).help("Smallest flow area; the controlled valve closes when the compressor stops and the pressures equalize through this area."),
                 elevation(),
@@ -211,7 +211,7 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_refrig(kind) {
         return "";
     }
-    "A refrigerant loop is the ring of refrigerant ports (teal) from a compressor's discharge 'out' through the condensers / gas cooler, a receiver, an internal heat exchanger, exactly one expansion valve, the evaporators and an accumulator back to its suction 'in'. Wire every 'out' to the next 'in'. The elements between the compressor and the valve are the high side, the others the low side.\n\nTransient study, dynamic model (default): every exchanger cell and vessel stores refrigerant mass and energy, each component has a rated pressure drop, controlled valves follow their setpoint with a sensor lag, and while the compressor stands the pressures equalize through the expansion device and the refrigerant migrates. The total charge is conserved. Gravity: the Run Setup's gravity adds the static head of the refrigerant between components of different 'Elevation' (liquid columns, risers, thermosiphon loops); switch it off with 'Gravity' on the compressor. Quasi-steady model (compressor attribute, and always in the Static study): the steady cycle at every step, without pressure drops. Cold rooms, cabinets, products, water tanks and exchanger walls are Thermal Masses wired to the heat ports of the evaporators and condensers.\n\nClosures (steady cycle, and the design cycle that sizes the dynamic model): the low pressure follows from the valve (superheat setpoint, or the orifice flow) or a suction accumulator; the high pressure from a receiver, a high-pressure control valve, or the compressor's subcooling / charge setting.\n\nCascades: wire the condenser of the low stage and the evaporator of the high stage (both 'Wall' secondary sides) to one Thermal Mass, the cascade heat exchanger wall.\n\nResults: channels of every element (pressures, temperatures, superheat, subcooling, quality, heat flows, COP), and the p–h and T–s diagrams of the last running state of every loop in the Curves tab.\n\nRefrigerant properties come from Cantera's pure fluids (needs a build with Cantera)."
+    "A refrigerant loop is the ring of refrigerant interfaces (teal) from a compressor's discharge 'out' through the condensers / gas cooler, a receiver, an internal heat exchanger, exactly one expansion valve, the evaporators and an accumulator back to its suction 'in'. Wire every 'out' to the next 'in'. The elements between the compressor and the valve are the high side, the others the low side.\n\nTransient study, dynamic model (default): every exchanger cell and vessel stores refrigerant mass and energy, each component has a rated pressure drop, controlled valves follow their setpoint with a sensor lag, and while the compressor stands the pressures equalize through the expansion device and the refrigerant migrates. The total charge is conserved. Gravity: the Run Setup's gravity adds the static head of the refrigerant between components of different 'Elevation' (liquid columns, risers, thermosiphon loops); switch it off with 'Gravity' on the compressor. Quasi-steady model (compressor attribute, and always in the Static study): the steady cycle at every step, without pressure drops. Cold rooms, cabinets, products, water tanks and exchanger walls are Thermal Masses wired to the heat interfaces of the evaporators and condensers.\n\nClosures (steady cycle, and the design cycle that sizes the dynamic model): the low pressure follows from the valve (superheat setpoint, or the orifice flow) or a suction accumulator; the high pressure from a receiver, a high-pressure control valve, or the compressor's subcooling / charge setting.\n\nCascades: wire the condenser of the low stage and the evaporator of the high stage (both 'Wall' secondary sides) to one Thermal Mass, the cascade heat exchanger wall.\n\nResults: channels of every element (pressures, temperatures, superheat, subcooling, quality, heat flows, COP), and the p–h and T–s diagrams of the last running state of every loop in the Curves tab.\n\nRefrigerant properties come from Cantera's pure fluids (needs a build with Cantera)."
 }
 
 // ------------------------------------------------------------------------------------- topology
@@ -233,35 +233,35 @@ pub struct Topo {
     pub seq: Vec<(u32, Role)>,
 }
 
-fn outlet(port: &str) -> bool {
-    port.ends_with("out")
+fn outlet(interface: &str) -> bool {
+    interface.ends_with("out")
 }
 
 /// Loops of the model: one per compressor. Errors: (component, message).
 pub fn topology(p: &Project) -> Result<Vec<Topo>, (Option<u32>, String)> {
-    let is_ref_port = |id: u32, port: &str| p.comp(id).map(|c| crate::library::ports_of(c).iter().any(|x| x.name == port && x.domain == Domain::Refrigerant)).unwrap_or(false);
+    let is_ref_interface = |id: u32, interface: &str| p.comp(id).map(|c| crate::library::interfaces_of(c).iter().any(|x| x.name == interface && x.domain == Domain::Refrigerant)).unwrap_or(false);
     let mut next: HashMap<(u32, String), (u32, String)> = HashMap::new();
     let mut uses: HashMap<(u32, String), usize> = HashMap::new();
     for con in &p.connections {
         let (a, b) = (&con.a, &con.b);
-        if !is_ref_port(a.comp, &a.port) || !is_ref_port(b.comp, &b.port) {
+        if !is_ref_interface(a.comp, &a.interface) || !is_ref_interface(b.comp, &b.interface) {
             continue;
         }
-        *uses.entry((a.comp, a.port.clone())).or_default() += 1;
-        *uses.entry((b.comp, b.port.clone())).or_default() += 1;
-        let (o, i) = match (outlet(&a.port), outlet(&b.port)) {
+        *uses.entry((a.comp, a.interface.clone())).or_default() += 1;
+        *uses.entry((b.comp, b.interface.clone())).or_default() += 1;
+        let (o, i) = match (outlet(&a.interface), outlet(&b.interface)) {
             (true, false) => (a, b),
             (false, true) => (b, a),
-            _ => return Err((Some(a.comp), format!("refrigerant port '{}' is wired to '{}': wire an outlet (out) to an inlet (in)", a.port, b.port))),
+            _ => return Err((Some(a.comp), format!("refrigerant interface '{}' is wired to '{}': wire an outlet (out) to an inlet (in)", a.interface, b.interface))),
         };
-        next.insert((o.comp, o.port.clone()), (i.comp, i.port.clone()));
+        next.insert((o.comp, o.interface.clone()), (i.comp, i.interface.clone()));
     }
     for c in p.components.iter().filter(|c| is_refrig(&c.kind)) {
-        for pt in crate::library::ports_of(c).iter().filter(|x| x.domain == Domain::Refrigerant) {
+        for pt in crate::library::interfaces_of(c).iter().filter(|x| x.domain == Domain::Refrigerant) {
             match uses.get(&(c.id, pt.name.clone())).copied().unwrap_or(0) {
-                0 => return Err((Some(c.id), format!("refrigerant port '{}' is not connected: every element sits in a closed loop (compressor out → condenser → expansion valve → evaporator → compressor in); wire it to the next element's 'in' or the previous element's 'out'", pt.name))),
+                0 => return Err((Some(c.id), format!("refrigerant interface '{}' is not connected: every element sits in a closed loop (compressor out → condenser → expansion valve → evaporator → compressor in); wire it to the next element's 'in' or the previous element's 'out'", pt.name))),
                 1 => {}
-                _ => return Err((Some(c.id), format!("refrigerant port '{}' is wired more than once (loops do not branch)", pt.name))),
+                _ => return Err((Some(c.id), format!("refrigerant interface '{}' is wired more than once (loops do not branch)", pt.name))),
             }
         }
     }
@@ -272,7 +272,7 @@ pub fn topology(p: &Project) -> Result<Vec<Topo>, (Option<u32>, String)> {
         let mut cur = (c.id, "out".to_string());
         loop {
             let Some((nid, pin)) = next.get(&cur).cloned() else {
-                return Err((Some(cur.0), format!("refrigerant port '{}' is not connected", cur.1)));
+                return Err((Some(cur.0), format!("refrigerant interface '{}' is not connected", cur.1)));
             };
             if nid == c.id && pin == "in" {
                 break;
@@ -337,7 +337,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             return;
         }
     };
-    let wired = |id: u32, port: &str| p.connections.iter().any(|x| (x.a.comp == id && x.a.port == port) || (x.b.comp == id && x.b.port == port));
+    let wired = |id: u32, interface: &str| p.connections.iter().any(|x| (x.a.comp == id && x.a.interface == interface) || (x.b.comp == id && x.b.interface == interface));
     let choice = |id: u32, key: &str| -> String {
         let c = p.comp(id);
         match c.and_then(|c| c.params.get(key)) {
@@ -382,7 +382,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         }
         let drive = choice(l.comp, "drive");
         if drive.starts_with("Thermostat") && !wired(l.comp, "sensor") {
-            err(out, Some(l.comp), "the thermostat drive reads the temperature of the thermal node wired to the 'sensor' port: wire it".into());
+            err(out, Some(l.comp), "the thermostat drive reads the temperature of the thermal node wired to the 'sensor' interface: wire it".into());
         }
         if drive.starts_with("Thermostat") {
             let num = |key: &str| -> Option<f64> {
@@ -393,13 +393,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     _ => None,
                 }
             };
-            if let (Some(t_in), Some(t_out)) = (num("t_cut_in"), num("t_cut_out"))
+            if let (Some(t_in), Some(t_out)) = (num("T_cut_in"), num("T_cut_out"))
                 && t_out >= t_in {
                     err(out, Some(l.comp), format!("the cut-out temperature ({t_out} K) must lie below the cut-in temperature ({t_in} K): the compressor starts above cut-in and stops below cut-out"));
                 }
         }
         if drive.starts_with("Shaft") && !wired(l.comp, "shaft") {
-            err(out, Some(l.comp), "the shaft drive needs a shaft wired to the 'shaft' port".into());
+            err(out, Some(l.comp), "the shaft drive needs a shaft wired to the 'shaft' interface".into());
         }
     }
 }

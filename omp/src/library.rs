@@ -1,5 +1,5 @@
 //! Component library ("templates"): every component type that can be placed on the model
-//! map, with its ports, attributes and the Chrono object(s) it maps to.
+//! map, with its interfaces, attributes and the Chrono object(s) it maps to.
 //!
 //! The library is organised by dimension (0D, 1D, 2D, 3D) and, inside each dimension, by
 //! category: rigid bodies, flexible bodies, connections, boundary conditions and additional
@@ -89,7 +89,7 @@ impl Cat {
     }
 }
 
-/// Physical domain of a port: what can be wired to what.
+/// Physical domain of an interface: what can be wired to what.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Domain {
     /// 3D mechanical frame (rigid body, FEA node or node set / surface)
@@ -104,9 +104,9 @@ pub enum Domain {
     Electric,
     /// control signal bundle between a controller, a converter and a machine
     Signal,
-    /// heat port of the lumped thermal network (also wires to painted surfaces of thermal FE parts)
+    /// heat interface of the lumped thermal network (also wires to painted surfaces of thermal FE parts)
     Heat,
-    /// gas flow port of the gas dynamics network (pipe ends, volumes, valves)
+    /// gas flow interface of the gas dynamics network (pipe ends, volumes, valves)
     Gas,
     /// CFD flow domain: immersed bodies, rotors and probes wired to a CFD Fluid Domain
     Fluid,
@@ -154,11 +154,11 @@ pub enum Side {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PortDef {
+pub struct InterfaceDef {
     pub name: String,
     pub domain: Domain,
-    /// Owner ports expose the component's own body/shaft/nodes; connector ports attach
-    /// to an owner (unconnected connector ports of joints are grounded).
+    /// Owner interfaces expose the component's own body/shaft/nodes; connector interfaces attach
+    /// to an owner (unconnected connector interfaces of joints are grounded).
     pub owner: bool,
     pub side: Side,
 }
@@ -177,6 +177,9 @@ pub enum ParamKind {
     Text,
     /// file path: (description, extensions)
     File(&'static str, &'static [&'static str]),
+    /// 2D geometry ([`crate::geom2d::Geom2D`]) stored as JSON text in a `Value::Text`; open profiles
+    /// are read back by name (`Geom2D::profile`)
+    Geom2D,
 }
 
 #[derive(Clone, Debug)]
@@ -251,7 +254,7 @@ pub struct CompDef {
     pub icon: &'static str,
     pub chrono: &'static str,
     pub description: &'static str,
-    pub ports: Vec<PortDef>,
+    pub interfaces: Vec<InterfaceDef>,
     pub params: Vec<ParamDef>,
 }
 
@@ -268,20 +271,20 @@ fn phase_param() -> ParamDef {
     num("phase", "Phase", "Main", "deg", 0.0).when("@study", FREQ_STUDY).help("phase of the harmonic load in the frequency-domain study: A·cos(ωt + φ)")
 }
 
-pub fn port(name: &str, domain: Domain, owner: bool, side: Side) -> PortDef {
-    PortDef { name: name.into(), domain, owner, side }
+pub fn interface(name: &str, domain: Domain, owner: bool, side: Side) -> InterfaceDef {
+    InterfaceDef { name: name.into(), domain, owner, side }
 }
 
-/// Optional housing (stator) port of a machine that drives a shaft: wired to a body, the reaction of the shaft torque
+/// Optional housing (stator) interface of a machine that drives a shaft: wired to a body, the reaction of the shaft torque
 /// acts on that body about [`housing_axis`] (a motor's stator, an engine block, a compressor casing); unwired, the
 /// reaction goes to the ground.
-pub fn housing_port(side: Side) -> PortDef {
-    port("housing", Domain::Mech, false, side)
+pub fn housing_interface(side: Side) -> InterfaceDef {
+    interface("housing", Domain::Mech, false, side)
 }
 
-/// Direction of the shaft in the frame of the body wired to the housing port.
+/// Direction of the shaft in the frame of the body wired to the housing interface.
 pub fn housing_axis(group: &'static str) -> ParamDef {
-    vec3("housing_axis", "Shaft axis in the housing frame", group, "-", [0.0, 0.0, 1.0]).help("Direction of positive shaft rotation in the frame of the body wired to the 'housing' port: the reaction of the shaft torque acts on that body about this axis (the stator of a motor, an engine block, a compressor casing). Unused while the housing port is open (the reaction goes to the ground).")
+    vec3("housing_axis", "Shaft axis in the housing frame", group, "-", [0.0, 0.0, 1.0]).help("Direction of positive shaft rotation in the frame of the body wired to the 'housing' interface: the reaction of the shaft torque acts on that body about this axis (the stator of a motor, an engine block, a compressor casing). Unused while the housing interface is open (the reaction goes to the ground).")
 }
 
 fn pd(key: &'static str, label: &'static str, group: &'static str, kind: ParamKind, default: Value) -> ParamDef {
@@ -311,11 +314,15 @@ pub fn text(key: &'static str, label: &'static str, group: &'static str, v: &str
 pub fn file(key: &'static str, label: &'static str, group: &'static str, desc: &'static str, ext: &'static [&'static str]) -> ParamDef {
     pd(key, label, group, ParamKind::File(desc, ext), Value::Text(String::new()))
 }
+/// 2D geometry attribute: `json` is the default [`crate::geom2d::Geom2D`] as JSON text (empty: no geometry).
+pub fn geom2d(key: &'static str, label: &'static str, group: &'static str, json: &str) -> ParamDef {
+    pd(key, label, group, ParamKind::Geom2D, Value::Text(json.into()))
+}
 
 pub const FACES: [&str; 6] = ["x0", "x1", "y0", "y1", "z0", "z1"];
 
-/// Port name for a solid face.
-pub fn face_port(face: &str) -> &'static str {
+/// Interface name for a solid face.
+pub fn face_interface(face: &str) -> &'static str {
     match face {
         "x0" => "face x0",
         "x1" => "face x1",
@@ -332,16 +339,16 @@ pub const AXIS_MODES: &[&str] = &["Absolute", "In A frame", "In B frame"];
 
 fn location_params(axis: bool, default_axis: [f64; 3]) -> Vec<ParamDef> {
     let mut p = vec![
-        choice("loc_mode", "Location", "Location", LOC_MODES, "Auto (between parts)").help(
+        choice("loc_mode", "Location", "Placement", LOC_MODES, "Auto (between parts)").help(
             "Auto: at the finite element node if a beam or shell node is connected. Otherwise at the center of the overlap of the two parts' bounding boxes \
              (or the midpoint of their closest points), or at the body origin when the other side is ground.",
         ),
-        vec3("pos", "Absolute position", "Location", "m", [0.0; 3]).when("loc_mode", &["Absolute"]),
-        vec3("offset", "Offset in the part frame", "Location", "m", [0.0; 3]).when("loc_mode", &["Relative to A", "Relative to B"]),
+        vec3("pos", "Absolute position", "Placement", "m", [0.0; 3]).when("loc_mode", &["Absolute"]),
+        vec3("offset", "Offset in the part frame", "Placement", "m", [0.0; 3]).when("loc_mode", &["Relative to A", "Relative to B"]),
     ];
     if axis {
-        p.push(choice("axis_mode", "Axis given", "Location", AXIS_MODES, "Absolute"));
-        p.push(vec3("axis", "Axis direction", "Location", "-", default_axis));
+        p.push(choice("axis_mode", "Axis given", "Placement", AXIS_MODES, "Absolute"));
+        p.push(vec3("axis", "Axis direction", "Placement", "-", default_axis));
     }
     p
 }
@@ -358,7 +365,7 @@ fn joint(kind: &'static str, name: &'static str, icon: &'static str, chrono: &'s
         icon,
         chrono,
         description: desc,
-        ports: vec![port("A", Domain::Mech, false, Side::Left), port("B", Domain::Mech, false, Side::Right)],
+        interfaces: vec![interface("A", Domain::Mech, false, Side::Left), interface("B", Domain::Mech, false, Side::Right)],
         params,
     }
 }
@@ -408,7 +415,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "⇼",
             chrono: "ChLinkLockLinActuator",
             description: "Imposes the distance between a point on A and a point on B: d(t) = offset + f(t). Rotations about the points stay free.",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: {
                 let mut p = two_point([0.0, 0.0, 0.5]);
                 p.extend(vec![
@@ -427,7 +434,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "∿",
             chrono: "ChLinkLockPointSpline",
             description: "Constrains a point of part A to slide along a spline curve fixed to part B (cam or guide track).",
-            ports: vec![port("A (follower)", Mech, false, Left), port("B (curve)", Mech, false, Right)],
+            interfaces: vec![interface("A (follower)", Mech, false, Left), interface("B (curve)", Mech, false, Right)],
             params: vec![
                 vec3("pa", "Follower point (absolute)", "Main", "m", [0.0; 3]),
                 text("points", "Curve points", "Main", "0 0 0; 0.5 0.2 0; 1 0 0").help(pts_help),
@@ -442,7 +449,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "⤳",
             chrono: "ChLinkLockTrajectory",
             description: "Moves a point of part A along a spline curve on part B following a time law s(t), where the curve parameter runs from 0 to 1.",
-            ports: vec![port("A (follower)", Mech, false, Left), port("B (curve)", Mech, false, Right)],
+            interfaces: vec![interface("A (follower)", Mech, false, Left), interface("B (curve)", Mech, false, Right)],
             params: vec![
                 vec3("pa", "Follower point (absolute)", "Main", "m", [0.0; 3]),
                 text("points", "Curve points", "Main", "0 0 0; 0.5 0.2 0; 1 0 0").help(pts_help),
@@ -457,8 +464,8 @@ fn more_chrono() -> Vec<CompDef> {
             also: &[Dim::D0],
             icon: "Ⓜ",
             chrono: "ChLinkMotorRotationDriveline",
-            description: "Revolute joint whose rotor and stator couple to 1D shafts. Build the drive (engines, gears, clutches, torsion springs) in the 0D power-train domain and wire it to the shaft ports.",
-            ports: vec![port("rotor", Mech, false, Left), port("stator", Mech, false, Right), port("rotor shaft", Shaft, false, Top), port("stator shaft", Shaft, false, Bottom)],
+            description: "Revolute joint whose rotor and stator couple to 1D shafts. Build the drive (engines, gears, clutches, torsion springs) in the 0D power-train domain and wire it to the shaft interfaces.",
+            interfaces: vec![interface("rotor", Mech, false, Left), interface("stator", Mech, false, Right), interface("rotor shaft", Shaft, false, Top), interface("stator shaft", Shaft, false, Bottom)],
             params: location_params(true, [0.0, 0.0, 1.0]),
         },
         CompDef {
@@ -470,12 +477,12 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "Ⓛ",
             chrono: "ChLinkMotorLinearDriveline",
             description: "Prismatic joint whose slider and guide couple to 1D shafts. The translational shafts carry forces, and the rotational shaft carries the reaction torque.",
-            ports: vec![
-                port("slider", Mech, false, Left),
-                port("guide", Mech, false, Right),
-                port("slider shaft", Shaft, false, Top),
-                port("guide shaft", Shaft, false, Bottom),
-                port("guide rot. shaft", Shaft, false, Bottom),
+            interfaces: vec![
+                interface("slider", Mech, false, Left),
+                interface("guide", Mech, false, Right),
+                interface("slider shaft", Shaft, false, Top),
+                interface("guide shaft", Shaft, false, Bottom),
+                interface("guide rot. shaft", Shaft, false, Bottom),
             ],
             params: location_params(true, [1.0, 0.0, 0.0]),
         },
@@ -488,7 +495,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "≋",
             chrono: "ChFeeder",
             description: "Turns a fixed body into a vibratory feeder. Objects touching it move as if its surface vibrated with the given velocity amplitudes, while the body itself stays still. Needs non-smooth contact (NSC) in Run Setup.",
-            ports: vec![port("body", Mech, false, Left)],
+            interfaces: vec![interface("body", Mech, false, Left)],
             params: vec![
                 vec3("pos", "Vibration reference point", "Main", "m", [0.0; 3]),
                 vec3("v", "Translational vibration velocity", "Main", "m/s", [0.1, 0.0, 0.05]).help("velocity amplitudes of the virtual vibration. Feeders vibrate along an inclined line, so transport needs a component normal to the surface"),
@@ -504,7 +511,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "⁘",
             chrono: "ChParticleCloud",
             description: "Many identical spherical particles (granular material) simulated efficiently as one group. They collide with each other and with contact-enabled bodies and floors.",
-            ports: vec![],
+            interfaces: vec![],
             params: vec![
                 int("n", "Number of particles", "Main", 200),
                 vec3("lo", "Box min. corner", "Main", "m", [-0.2, -0.2, 0.3]).help("Particles fill the box on a lattice (spacing 2.3 radii) from this corner upwards."),
@@ -512,7 +519,9 @@ fn more_chrono() -> Vec<CompDef> {
                 num("radius", "Particle radius", "Main", "m", 0.01),
                 num("density", "Density", "Main", "kg/m³", 2500.0),
                 num("friction", "Friction coefficient", "Contact", "-", 0.4),
-                num("young", "Contact stiffness", "Contact", "Pa", 1e7),
+                num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 1e7),
+                num("rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0).help(ROLLING_HELP),
+                num("spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0).help(SPINNING_HELP),
                 int("seed", "Random seed", "Main", 1),
             ],
         },
@@ -525,7 +534,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "⠿",
             chrono: "ChBody (spheres) · ChSystemMulticore",
             description: "A bed of identical rigid spheres generated on a lattice in a box, optionally inside a walled bin. Each sphere is its own rigid body. Run large granular models with Multicore in Run Setup, which adds parallel collision detection.",
-            ports: vec![],
+            interfaces: vec![],
             params: vec![
                 vec3("lo", "Fill box min. corner", "Main", "m", [-0.2, -0.2, 0.0]).help("Spheres fill the box layer by layer from this corner upwards, on a lattice of spacing 2.02 radii (slightly jittered)."),
                 vec3("hi", "Fill box max. corner", "Main", "m", [0.2, 0.2, 0.4]),
@@ -534,7 +543,9 @@ fn more_chrono() -> Vec<CompDef> {
                 num("density", "Density", "Main", "kg/m³", 2000.0),
                 num("friction", "Friction coefficient", "Contact", "-", 0.4),
                 num("restitution", "Restitution", "Contact", "-", 0.1),
-                num("young", "Contact stiffness", "Contact", "Pa", 2e6),
+                num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 2e6),
+                num("rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0).help(ROLLING_HELP),
+                num("spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0).help(SPINNING_HELP),
                 boolean("bin", "Walled bin", "Container", true).help("adds a fixed floor and four walls around the fill box"),
                 num("bin_height", "Wall height", "Container", "m", 0.5),
                 int("seed", "Random seed", "Main", 1).help("seed of the small random offsets that break the lattice symmetry"),
@@ -549,7 +560,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "⊾",
             chrono: "ChLinkNodeSlopeFrame",
             description: "Constrains the slope (gradient direction, xyzD) of absolute nodal coordinate formulation (ANCF) cable, beam and shell nodes to a body or ground. With a Fixed Support it makes a clamped ANCF end; alone it keeps the direction but lets the node move.",
-            ports: vec![port("to", Mech, false, Left), port("frame", Mech, false, Right)],
+            interfaces: vec![interface("to", Mech, false, Left), interface("frame", Mech, false, Right)],
             params: vec![
                 choice("dir_mode", "Direction", "Main", &["Current slope", "Direction (absolute)"], "Current slope"),
                 vec3("dir", "Direction (absolute)", "Main", "-", [1.0, 0.0, 0.0]).when("dir_mode", &["Direction (absolute)"]),
@@ -564,7 +575,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "⧈",
             chrono: "ChLinkNodeFace",
             description: "Ties every node of one FE connection area to the nearest triangle of another part's connection area. Use it to glue non-matching meshes, such as a shell on a solid or two solids with different mesh sizes.",
-            ports: vec![port("nodes", Mech, false, Left), port("faces", Mech, false, Right)],
+            interfaces: vec![interface("nodes", Mech, false, Left), interface("faces", Mech, false, Right)],
             params: vec![num("max_gap", "Max. gap", "Main", "m", 0.01).help("nodes farther than this from the other surface are not tied")],
         },
         CompDef {
@@ -576,7 +587,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "⊸",
             chrono: "ChLinkBeamIGAFrame",
             description: "An isogeometric analysis (IGA) beam slides through a body frame, with the outlet along the body's X axis. Use it for a cable fed through a guide or a drill string through a rotary table. The beam keeps its contact point on the outlet axis.",
-            ports: vec![port("beam", Mech, false, Left), port("body", Mech, false, Right)],
+            interfaces: vec![interface("beam", Mech, false, Left), interface("body", Mech, false, Right)],
             params: vec![vec3("pos", "Outlet position (absolute)", "Main", "m", [0.0; 3])],
         },
         CompDef {
@@ -587,8 +598,8 @@ fn more_chrono() -> Vec<CompDef> {
             also: &[],
             icon: "⁙",
             chrono: "Chrono::Peridynamics: ChPeridynamics, ChMatterPeri*",
-            description: "Meshless continuum of particles bonded to their neighbours within a horizon. It models elastic solids that crack and fragment when bonds exceed their critical stretch, springy media, or liquids. Boundary particles collide with bodies, floors and FE parts. Wire a Fixed Support to the region port to clamp the particles inside the region box.",
-            ports: vec![port("region", Mech, true, Left)],
+            description: "Meshless continuum of particles bonded to their neighbours within a horizon. It models elastic solids that crack and fragment when bonds exceed their critical stretch, springy media, or liquids. Boundary particles collide with bodies, floors and FE parts. Wire a Fixed Support to the region interface to clamp the particles inside the region box.",
+            interfaces: vec![interface("region", Mech, true, Left)],
             params: {
                 let peri_mats: &'static [&'static str] = crate::assemble::PERI_MATERIALS;
                 let elastic: &'static [&'static str] = &["Bond-based (ChMatterPeriBB)", "Bond-based implicit (ChMatterPeriBBimplicit)", "Linear elastic state-based (ChMatterPeriLinearElastic)"];
@@ -614,11 +625,11 @@ fn more_chrono() -> Vec<CompDef> {
                     num("spacing", "Particle spacing", "Discretization", "m", 0.2).help("lattice step h of the particles"),
                     num("horizon", "Horizon (× spacing)", "Discretization", "-", 1.6).help("bonds connect particles closer than horizon × spacing"),
                     num("collision", "Collision radius (× spacing)", "Discretization", "-", 0.4).help("radius of the contact spheres of the boundary particles"),
-                    vec3("vel", "Initial velocity", "Initial conditions", "m/s", [0.0; 3]),
-                    vec3("region_lo", "Region box min.", "Connection region", "m", [-10.0, -10.0, -10.0]).help("particles inside this box form the 'region' port (e.g. clamped by a Fixed Support)"),
+                    vec3("vel", "Initial velocity", "Initial state", "m/s", [0.0; 3]),
+                    vec3("region_lo", "Region box min.", "Connection region", "m", [-10.0, -10.0, -10.0]).help("particles inside this box form the 'region' interface (e.g. clamped by a Fixed Support)"),
                     vec3("region_hi", "Region box max.", "Connection region", "m", [-1.3, 10.0, 10.0]),
                     num("friction", "Contact friction", "Contact", "-", 0.2),
-                    num("young", "Contact stiffness", "Contact", "Pa", 1e7),
+                    num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 1e7),
                 ]
             },
         },
@@ -631,7 +642,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "⊕",
             chrono: "ChLoadBodyInertia",
             description: "Adds mass and inertia to the connected body without changing its geometry. Use it for payloads or fluid added mass in all directions.",
-            ports: vec![port("body", Mech, false, Left)],
+            interfaces: vec![interface("body", Mech, false, Left)],
             params: vec![
                 num("mass", "Added mass", "Main", "kg", 1.0),
                 vec3("offset", "Center of the added mass (body frame)", "Main", "m", [0.0; 3]),
@@ -648,7 +659,7 @@ fn more_chrono() -> Vec<CompDef> {
             icon: "≈",
             chrono: "ChLoadHydrodynamics",
             description: "Adds direction-dependent hydrodynamic mass to a floating or submerged body: a diagonal 6×6 block in surge, sway, heave, roll, pitch and yaw.",
-            ports: vec![port("body", Mech, false, Left)],
+            interfaces: vec![interface("body", Mech, false, Left)],
             params: vec![
                 vec3("m", "Added mass (x, y, z)", "Main", "kg", [10.0, 10.0, 10.0]),
                 vec3("j", "Added inertia (rx, ry, rz)", "Main", "kg·m²", [0.0; 3]),
@@ -660,9 +671,9 @@ fn more_chrono() -> Vec<CompDef> {
 
 fn two_point(default_b: [f64; 3]) -> Vec<ParamDef> {
     vec![
-        choice("pt_mode", "Points given", "Location", &["Absolute", "Relative to parts", "Part origins"], "Absolute"),
-        vec3("pa", "Point on A", "Location", "m", [0.0; 3]).when("pt_mode", &["Absolute", "Relative to parts"]),
-        vec3("pb", "Point on B", "Location", "m", default_b).when("pt_mode", &["Absolute", "Relative to parts"]),
+        choice("pt_mode", "Points given", "Placement", &["Absolute", "Relative to parts", "Part origins"], "Absolute"),
+        vec3("pa", "Point on A", "Placement", "m", [0.0; 3]).when("pt_mode", &["Absolute", "Relative to parts"]),
+        vec3("pb", "Point on B", "Placement", "m", default_b).when("pt_mode", &["Absolute", "Relative to parts"]),
     ]
 }
 
@@ -706,6 +717,11 @@ fn mesh_params(size: f64) -> Vec<ParamDef> {
     ]
 }
 
+/// Help of the rolling / spinning friction coefficients of contact materials (ChContactMaterial::SetRollingFriction /
+/// SetSpinningFriction; both are lengths).
+const ROLLING_HELP: &str = "Rolling friction coefficient μ_r, a length (typical 1e-4 … 1e-3 m): the contact resists rolling with a torque of up to μ_r × normal force (a sphere rolling on a plane decelerates at 5·μ_r·g/(7·R)). 0 = off. A contact pair uses the smaller coefficient of its two surfaces, so both need a nonzero value.";
+const SPINNING_HELP: &str = "Spinning friction coefficient μ_s, a length (typical 1e-4 … 1e-3 m): the contact resists relative rotation about the contact normal with a torque of up to μ_s × normal force. 0 = off. A contact pair uses the smaller coefficient of its two surfaces, so both need a nonzero value.";
+
 pub const CONTACT_TYPES: &[&str] = &["None", "Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"];
 
 /// Contact settings of FE parts (ChContactSurfaceMesh / NodeCloud / SegmentSet, SMC material).
@@ -720,6 +736,12 @@ fn contact_params() -> Vec<ParamDef> {
         num("contact_friction", "Friction coefficient", "Contact", "-", 0.3).when("contact", &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"]),
         num("contact_restitution", "Restitution", "Contact", "-", 0.2)
             .help("Coefficient of restitution of the contact surface (a contact pair uses the smaller of its two surfaces; SMC: the Hertz / Hooke damping is set to give it).")
+            .when("contact", &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"]),
+        num("contact_rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0)
+            .help(ROLLING_HELP)
+            .when("contact", &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"]),
+        num("contact_spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0)
+            .help(SPINNING_HELP)
             .when("contact", &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"]),
         num("contact_young", "Contact Young's modulus", "Contact", "Pa", 1e7)
             .help("Penalty stiffness of the SMC (Hertz) contact model; lower values allow larger penetration but permit larger time steps.")
@@ -775,7 +797,7 @@ fn fe_parts() -> Vec<CompDef> {
         num("stress_inertia", "Second moment of area I", "Stress recovery", "m⁴", 0.0).when("element", &["IGA beam (Cosserat rod)"]).help("0: second moment of area of the section about its z axis (Width Z · Width Y³ / 12, or π·d⁴/64)."),
         num("damping", "Damping coefficient (stiffness-proportional)", "Material", "s", 0.05).when("element", &["ANCF beam 3243", "ANCF beam 3333"]),
         boolean("gravity", "Self weight (automatic gravity)", "Material", true),
-        vec3("vel", "Initial velocity", "Initial conditions", "m/s", [0.0; 3]).help("Velocity of every node at t = 0 (a flexible part moving with the rigid bodies it is attached to)."),
+        vec3("vel", "Initial velocity", "Initial state", "m/s", [0.0; 3]).help("Velocity of every node at t = 0 (a flexible part moving with the rigid bodies it is attached to)."),
     ]);
     p.extend(contact_params());
     p.extend(reduction_params());
@@ -787,8 +809,8 @@ fn fe_parts() -> Vec<CompDef> {
         also: &[],
         icon: "〰",
         chrono: "ChMesh + ChElementBeam* / ChElementCableANCF / ChElementBar / ChElementSpring",
-        description: "General 1D finite element part: lines, arcs, polylines, helices or imported points, meshed with beam, cable, truss or spring elements. Connection areas (ends, painted or listed nodes) become ports. Results include the peak section forces and moments (N, Vy, Vz, T, My, Mz): evaluated in the Euler / Timoshenko / cable elements, recovered by equilibrium of the internal nodal forces for IGA and ANCF beams.",
-        ports: vec![],
+        description: "General 1D finite element part: lines, arcs, polylines, helices or imported points, meshed with beam, cable, truss or spring elements. Connection areas (ends, painted or listed nodes) become interfaces. Results include the peak section forces and moments (N, Vy, Vz, T, My, Mz): evaluated in the Euler / Timoshenko / cable elements, recovered by equilibrium of the internal nodal forces for IGA and ANCF beams.",
+        interfaces: vec![],
         params: p,
     });
     // ------------------------------------------------------------------ 2D part
@@ -822,7 +844,7 @@ fn fe_parts() -> Vec<CompDef> {
         icon: "▱",
         chrono: "ChMesh + ChElementShellReissner4 / ChElementShellANCF_3423|3443|3833 / ChElementShellBST",
         description: "General shell part: rectangles, circles, ellipses and polygons combined with boolean operations in a plane, or an imported STL/OBJ surface, meshed with any shell element.",
-        ports: vec![],
+        interfaces: vec![],
         params: p,
     });
     // ------------------------------------------------------------------ 3D part
@@ -845,10 +867,10 @@ fn fe_parts() -> Vec<CompDef> {
         num("friction_angle", "Friction angle", "Plasticity", "deg", 10.0).when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"]),
         num("dilatancy", "Dilatancy angle", "Plasticity", "deg", 0.0).when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"]),
         num("k", "Thermal conductivity", "Material", "W/(m·K)", 45.0).when("physics", PH_THERMAL),
-        num("c", "Specific heat", "Material", "J/(kg·K)", 460.0).when("physics", PH_THERMAL),
+        num("cp", "Specific heat", "Material", "J/(kg·K)", 460.0).when("physics", PH_THERMAL),
         num("alpha", "Thermal expansion", "Material", "1/K", 1.2e-5).when("physics", &["Thermo-elastic (multiphysics)"]),
         num("eps", "Permittivity", "Material", "F/m", 8.854e-12).when("physics", &["Scalar field: electrostatics (Tetra 4_P)"]),
-        num("T0", "Initial temperature", "Initial conditions", "K", 293.0).when("physics", PH_THERMAL),
+        num("T0", "Initial temperature", "Initial state", "K", 293.0).when("physics", PH_THERMAL),
         boolean("gravity", "Self weight (automatic gravity)", "Material", true).when("physics", &["Elastic (corotational / ANCF)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)"]),
     ]);
     p.extend(contact_params());
@@ -871,7 +893,7 @@ fn fe_parts() -> Vec<CompDef> {
         icon: "◭",
         chrono: "ChMesh + ChElementTetraCorot_4|10 / ChElementHexaCorot_8|20 / ChElementHexaANCF_3813|3813_9|3843 / ChElementTetraCorot_4_P; ChFEModel* (multiphysics)",
         description: "General solid part: boxes, spheres, cylinders, cones, tori and ellipsoids combined with boolean operations, imported STL/OBJ surfaces (CAD exports) or imported volume meshes; meshed with tetrahedra or hexahedra of order 1 or 2. Physics: elastic, thermal, thermo-elastic, hyperelastic or electrostatic.",
-        ports: vec![],
+        interfaces: vec![],
         params: p,
     });
     let _ = (Mech, Left);
@@ -881,8 +903,8 @@ fn fe_parts() -> Vec<CompDef> {
 fn build_library() -> Vec<CompDef> {
     use Domain::*;
     use Side::*;
-    let shaft2 = |a: &str, b: &str| vec![port(a, Shaft, false, Left), port(b, Shaft, false, Right)];
-    let mech1 = |n: &str| vec![port(n, Mech, false, Right)];
+    let shaft2 = |a: &str, b: &str| vec![interface(a, Shaft, false, Left), interface(b, Shaft, false, Right)];
+    let mech1 = |n: &str| vec![interface(n, Mech, false, Right)];
     let (fx, fy) = FN_T;
     let mut v = vec![
         // ================================================================== 0D
@@ -895,11 +917,11 @@ fn build_library() -> Vec<CompDef> {
             icon: "J",
             chrono: "ChShaft",
             description: "Rotational inertia with one rotational degree of freedom (1D power-train element).",
-            ports: vec![port("shaft", Shaft, true, Right)],
+            interfaces: vec![interface("shaft", Shaft, true, Right)],
             params: vec![
                 num("inertia", "Inertia", "Main", "kg·m²", 1.0).help("Polar moment of inertia"),
-                num("angle0", "Initial angle", "Initial conditions", "rad", 0.0),
-                num("speed0", "Initial speed", "Initial conditions", "rad/s", 0.0),
+                num("angle0", "Initial angle", "Initial state", "rad", 0.0),
+                num("speed0", "Initial speed", "Initial state", "rad/s", 0.0),
             ],
         },
         CompDef {
@@ -910,8 +932,8 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "⏚",
             chrono: "ChShaft (fixed)",
-            description: "Fixed rotational reference (housing, chassis). Unconnected shaft ports of couplings are grounded automatically.",
-            ports: vec![port("shaft", Shaft, true, Top)],
+            description: "Fixed rotational reference (housing, chassis). Unconnected shaft interfaces of couplings are grounded automatically.",
+            interfaces: vec![interface("shaft", Shaft, true, Top)],
             params: vec![],
         },
         CompDef {
@@ -923,7 +945,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⌇",
             chrono: "ChShaftsTorsionSpringDamper",
             description: "Torsional spring-damper between two shafts.",
-            ports: shaft2("A", "B"),
+            interfaces: shaft2("A", "B"),
             params: vec![num("k", "Torsional stiffness", "Main", "N·m/rad", 1000.0), num("c", "Torsional damping", "Main", "N·m·s/rad", 1.0), num("phase", "Rest phase", "Main", "rad", 0.0)],
         },
         CompDef {
@@ -935,10 +957,12 @@ fn build_library() -> Vec<CompDef> {
             icon: "⚙",
             chrono: "ChShaftsElasticGear",
             description: "Gear pair with compliant teeth (stiffness and damping at the contact point).",
-            ports: shaft2("A", "B"),
+            interfaces: shaft2("A", "B"),
             params: vec![
                 num("ra", "Primitive radius A", "Main", "m", 0.05),
                 num("rb", "Primitive radius B", "Main", "m", 0.1),
+                int("teeth_a", "Teeth A", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"),
+                int("teeth_b", "Teeth B", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"),
                 boolean("internal", "Internal gear", "Main", false),
                 num("k", "Teeth stiffness", "Main", "N/m", 1e8),
                 num("c", "Teeth damping", "Main", "N·s/m", 1e3),
@@ -953,8 +977,12 @@ fn build_library() -> Vec<CompDef> {
             icon: "⚙",
             chrono: "ChShaftsGear",
             description: "Ideal gear: ω_out = ratio · ω_in. Use a negative ratio for an external gear pair.",
-            ports: shaft2("in", "out"),
-            params: vec![num("ratio", "Transmission ratio", "Main", "-", -0.5).help("speed ratio ω_out / ω_in (the inverse of a reduction ratio i = ω_in / ω_out); negative for an external gear pair, so a 3.5:1 reduction of an external pair is −1/3.5")],
+            interfaces: shaft2("in", "out"),
+            params: vec![
+                num("ratio", "Transmission ratio", "Main", "-", -0.5).help("speed ratio ω_out / ω_in (the inverse of a reduction ratio i = ω_in / ω_out); negative for an external gear pair, so a 3.5:1 reduction of an external pair is −1/3.5"),
+                int("teeth_in", "Teeth input", "Main", 0).help("number of teeth of the input gear; give both counts (0 = not given: the ratio is used as entered); then |ratio| = z_in / z_out and the sign of the ratio is kept"),
+                int("teeth_out", "Teeth output", "Main", 0).help("number of teeth of the output gear (see Teeth input)"),
+            ],
         },
         CompDef {
             kind: "gearbox",
@@ -965,10 +993,12 @@ fn build_library() -> Vec<CompDef> {
             icon: "G",
             chrono: "ChShaftsGearbox / ChShaftsGearboxAngled",
             description: "Gear pair whose reaction torque acts on a 3D housing body. The shafts are parallel or angled (bevel).",
-            ports: vec![port("in", Shaft, false, Left), port("out", Shaft, false, Right), port("housing", Mech, false, Bottom)],
+            interfaces: vec![interface("in", Shaft, false, Left), interface("out", Shaft, false, Right), interface("housing", Mech, false, Bottom)],
             params: vec![
                 choice("type", "Type", "Main", &["Parallel shafts", "Angled (bevel)"], "Parallel shafts"),
                 num("ratio", "Transmission ratio", "Main", "-", 0.5).help("speed ratio ω_out / ω_in; negative when the output turns against the input (external gear pair)"),
+                int("teeth_in", "Teeth input", "Main", 0).help("number of teeth of the input gear; give both counts (0 = not given: the ratio is used as entered); then |ratio| = z_in / z_out and the sign of the ratio is kept"),
+                int("teeth_out", "Teeth output", "Main", 0).help("number of teeth of the output gear (see Teeth input)"),
                 vec3("dir", "Shaft direction (housing frame)", "Main", "-", [0.0, 0.0, 1.0]).when("type", &["Parallel shafts"]),
                 vec3("dir1", "Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0]).when("type", &["Angled (bevel)"]),
                 vec3("dir2", "Output direction (housing frame)", "Main", "-", [0.0, 1.0, 0.0]).when("type", &["Angled (bevel)"]),
@@ -983,7 +1013,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⊜",
             chrono: "ChShaftsClutch",
             description: "Friction clutch with a torque limit and a time-dependent engagement (modulation from 0 to 1).",
-            ports: shaft2("A", "B"),
+            interfaces: shaft2("A", "B"),
             params: vec![
                 num("tmax", "Max. transmitted torque", "Main", "N·m", 200.0),
                 func("modulation", "Engagement", "Main", fx, fy, FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.0, y1: 1.0 }).help("0 = open, 1 = fully engaged"),
@@ -998,7 +1028,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⟳",
             chrono: "ChShaftsFreewheel",
             description: "One-way clutch in ratcheting (with teeth) or jamming (sprag) mode.",
-            ports: shaft2("A", "B"),
+            interfaces: shaft2("A", "B"),
             params: vec![
                 choice("mode", "Mode", "Main", &["Jamming", "Ratcheting"], "Jamming"),
                 int("teeth", "Ratchet teeth", "Main", 24).when("mode", &["Ratcheting"]),
@@ -1014,7 +1044,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⊝",
             chrono: "ChShaftsClutch (to ground)",
             description: "Friction brake acting between the shaft and the ground.",
-            ports: vec![port("shaft", Shaft, false, Left)],
+            interfaces: vec![interface("shaft", Shaft, false, Left)],
             params: vec![
                 num("tmax", "Max. braking torque", "Main", "N·m", 100.0),
                 func("modulation", "Brake command", "Main", fx, fy, FnSpec::Step { t0: 1.0, y0: 0.0, t1: 1.2, y1: 1.0 }).help("0 to 1"),
@@ -1029,7 +1059,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "ω",
             chrono: "ChShaftsMotorSpeed",
             description: "Imposes the relative speed between output and stator shafts.",
-            ports: shaft2("out", "stator"),
+            interfaces: shaft2("out", "stator"),
             params: vec![func("speed", "Speed", "Main", fx, "rad/s", FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.5, y1: 100.0 })],
         },
         CompDef {
@@ -1041,7 +1071,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "θ",
             chrono: "ChShaftsMotorPosition",
             description: "Imposes the relative angle between output and stator shafts.",
-            ports: shaft2("out", "stator"),
+            interfaces: shaft2("out", "stator"),
             params: vec![func("angle", "Angle", "Main", fx, "rad", FnSpec::Sine { amp: 0.5, freq: 1.0, phase: 0.0, offset: 0.0 })],
         },
         CompDef {
@@ -1053,7 +1083,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "τ",
             chrono: "ChShaftsMotorLoad",
             description: "Applies a torque between output and stator shafts (the stator is grounded if unconnected). Import the torque history from a CSV file.",
-            ports: shaft2("out", "stator"),
+            interfaces: shaft2("out", "stator"),
             params: vec![func("torque", "Torque", "Main", fx, "N·m", FnSpec::Const { v: 10.0 }).when("@study", TIME_STUDIES), num("amp", "Torque amplitude", "Main", "N·m", 10.0).when("@study", FREQ_STUDY), phase_param()],
         },
         CompDef {
@@ -1065,7 +1095,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "T",
             chrono: "ChShaftsAppliedTorque",
             description: "External torque applied to a single shaft, with no reaction. Import the history from a CSV file.",
-            ports: vec![port("shaft", Shaft, false, Left)],
+            interfaces: vec![interface("shaft", Shaft, false, Left)],
             params: vec![func("torque", "Torque", "Main", fx, "N·m", FnSpec::Const { v: 10.0 }).when("@study", TIME_STUDIES), num("amp", "Torque amplitude", "Main", "N·m", 10.0).when("@study", FREQ_STUDY), phase_param()],
         },
         CompDef {
@@ -1077,7 +1107,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "E",
             chrono: "ChShaftsThermalEngine",
             description: "Engine defined by a full-load torque curve versus speed, scaled by the throttle.",
-            ports: shaft2("crank", "block"),
+            interfaces: shaft2("crank", "block"),
             params: vec![
                 func("curve", "Torque curve", "Main", "ω [rad/s]", "N·m", FnSpec::Table { pts: vec![[-100.0, 0.0], [0.0, 150.0], [200.0, 300.0], [400.0, 320.0], [600.0, 250.0], [700.0, 0.0]] })
                     .help("Full-load torque as a function of crankshaft speed"),
@@ -1093,8 +1123,12 @@ fn build_library() -> Vec<CompDef> {
             icon: "☉",
             chrono: "ChShaftsPlanetary",
             description: "Planetary gear set obeying Willis' formula. The ordinary ratio t0 = ω_sun/ω_ring with the carrier held equals −Z_ring/Z_sun.",
-            ports: vec![port("carrier", Shaft, false, Left), port("ring", Shaft, false, Right), port("sun", Shaft, false, Bottom)],
-            params: vec![num("t0", "Ordinary ratio", "Main", "-", -2.5)],
+            interfaces: vec![interface("carrier", Shaft, false, Left), interface("ring", Shaft, false, Right), interface("sun", Shaft, false, Bottom)],
+            params: vec![
+                num("t0", "Ordinary ratio", "Main", "-", -2.5),
+                int("teeth_sun", "Teeth sun", "Main", 0).help("number of teeth of the sun gear; give both counts (0 = not given: t0 is used as entered); then t0 = −z_ring / z_sun"),
+                int("teeth_ring", "Teeth ring", "Main", 0).help("number of teeth of the ring gear (see Teeth sun)"),
+            ],
         },
         CompDef {
             kind: "torque_converter",
@@ -1105,7 +1139,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "TC",
             chrono: "ChShaftsTorqueConverter",
             description: "Hydrodynamic torque converter with capacity-factor and torque-ratio curves versus speed ratio.",
-            ports: vec![port("impeller", Shaft, false, Left), port("turbine", Shaft, false, Right), port("stator", Shaft, false, Bottom)],
+            interfaces: vec![interface("impeller", Shaft, false, Left), interface("turbine", Shaft, false, Right), interface("stator", Shaft, false, Bottom)],
             params: vec![
                 func("capacity", "Capacity factor K(SR)", "Main", "speed ratio", "rad/s/√(N·m)", FnSpec::Table { pts: vec![[0.0, 15.0], [0.25, 15.0], [0.5, 15.5], [0.75, 17.0], [0.9, 26.0], [1.0, 1000.0]] }),
                 func("torque_ratio", "Torque ratio TR(SR)", "Main", "speed ratio", "-", FnSpec::Table { pts: vec![[0.0, 2.0], [0.25, 1.8], [0.5, 1.5], [0.75, 1.15], [1.0, 1.0]] }),
@@ -1120,7 +1154,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "H",
             chrono: "ChHydraulicActuator2",
             description: "Hydraulic circuit (pump, tank, directional valve, hoses) driving a cylinder mounted between two bodies.",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: {
                 let mut p = two_point([0.5, 0.0, 0.0]);
                 p.extend(vec![
@@ -1147,7 +1181,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "↻",
             chrono: "ChShaftBodyRotation",
             description: "Couples a 1D shaft to the rotation of a 3D body about an axis (power-train to mechanism).",
-            ports: vec![port("shaft", Shaft, false, Left), port("body", Mech, false, Right)],
+            interfaces: vec![interface("shaft", Shaft, false, Left), interface("body", Mech, false, Right)],
             params: vec![vec3("axis", "Axis (body frame)", "Main", "-", [0.0, 0.0, 1.0])],
         },
         CompDef {
@@ -1159,7 +1193,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⇄",
             chrono: "ChShaftBodyTranslation",
             description: "Couples a 1D shaft (as a translational DOF) to the translation of a 3D body along a direction.",
-            ports: vec![port("shaft", Shaft, false, Left), port("body", Mech, false, Right)],
+            interfaces: vec![interface("shaft", Shaft, false, Left), interface("body", Mech, false, Right)],
             params: vec![vec3("axis", "Direction (body frame)", "Main", "-", [1.0, 0.0, 0.0]), vec3("pos", "Point (body frame)", "Main", "m", [0.0; 3])],
         },
         // ================================================================== 1D (parametric)
@@ -1172,7 +1206,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "━",
             chrono: "ChElementBeamEuler (ChBuilderBeamEuler)",
             description: "Straight beam of corotational Euler-Bernoulli elements between two points, defined by parameters. See FE Line Part for other elements and geometries.",
-            ports: vec![port("end A", Mech, true, Left), port("end B", Mech, true, Right), port("all nodes", Mech, true, Bottom)],
+            interfaces: vec![interface("end A", Mech, true, Left), interface("end B", Mech, true, Right), interface("all nodes", Mech, true, Bottom)],
             params: vec![
                 vec3("a", "End A position", "Geometry", "m", [0.0, 0.0, 0.0]),
                 vec3("b", "End B position", "Geometry", "m", [1.0, 0.0, 0.0]),
@@ -1197,7 +1231,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "∿",
             chrono: "ChElementCableANCF (ChBuilderCableANCF)",
             description: "Slender cable with bending stiffness, built from gradient-deficient absolute nodal coordinate formulation (ANCF) elements. Ends attach to bodies (pinned) or ground.",
-            ports: vec![port("end A", Mech, true, Left), port("end B", Mech, true, Right), port("all nodes", Mech, true, Bottom)],
+            interfaces: vec![interface("end A", Mech, true, Left), interface("end B", Mech, true, Right), interface("all nodes", Mech, true, Bottom)],
             params: vec![
                 vec3("a", "End A position", "Geometry", "m", [0.0, 0.0, 0.0]),
                 vec3("b", "End B position", "Geometry", "m", [1.0, 0.0, 0.0]),
@@ -1217,13 +1251,13 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "▭",
             chrono: "ChElementShellReissner4",
-            description: "Rectangular Reissner-Mindlin shell plate in the XY plane, defined by parameters. Edges and the whole surface are ports for supports and loads.",
-            ports: vec![
-                port("edge x0", Mech, true, Left),
-                port("edge x1", Mech, true, Right),
-                port("edge y0", Mech, true, Bottom),
-                port("edge y1", Mech, true, Top),
-                port("surface", Mech, true, Bottom),
+            description: "Rectangular Reissner-Mindlin shell plate in the XY plane, defined by parameters. Edges and the whole surface are interfaces for supports and loads.",
+            interfaces: vec![
+                interface("edge x0", Mech, true, Left),
+                interface("edge x1", Mech, true, Right),
+                interface("edge y0", Mech, true, Bottom),
+                interface("edge y1", Mech, true, Top),
+                interface("surface", Mech, true, Bottom),
             ],
             params: vec![
                 vec3("origin", "Corner position", "Geometry", "m", [0.0; 3]),
@@ -1248,7 +1282,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "■",
             chrono: "ChBodyEasy{Box,Sphere,Cylinder,Ellipsoid,ConvexHull,Mesh} / ChBody",
             description: "Rigid body. Mass and inertia come from the shape and density, from the shape scaled to a given mass, or are given explicitly.",
-            ports: vec![port("frame", Mech, true, Right)],
+            interfaces: vec![interface("frame", Mech, true, Right)],
             params: vec![
                 choice("shape", "Shape", "Shape", &["Box", "Sphere", "Cylinder", "Ellipsoid", "Convex hull (points file)", "Mesh (OBJ)", "Point mass"], "Box"),
                 vec3("size", "Size (lx, ly, lz)", "Shape", "m", [0.2, 0.2, 0.2]).when("shape", &["Box"]),
@@ -1268,12 +1302,14 @@ fn build_library() -> Vec<CompDef> {
                 vec3("pos", "Position", "Placement", "m", [0.0; 3]),
                 vec3("rot", "Orientation (Euler XYZ)", "Placement", "deg", [0.0; 3]),
                 boolean("fixed", "Fixed in space", "Placement", false).help("An immovable body, such as terrain, obstacles or walls for contact-enabled bodies. It needs no joint or ground connection."),
-                vec3("vel", "Initial velocity", "Initial conditions", "m/s", [0.0; 3]),
-                vec3("angvel", "Initial angular velocity", "Initial conditions", "rad/s", [0.0; 3]),
+                vec3("vel", "Initial velocity", "Initial state", "m/s", [0.0; 3]),
+                vec3("angvel", "Initial angular velocity", "Initial state", "rad/s", [0.0; 3]),
                 boolean("collide", "Contact", "Contact", false).help("Enables collision with other contact-enabled bodies and parts (SMC or NSC, as chosen in the Run Setup)"),
                 num("friction", "Friction coefficient", "Contact", "-", 0.4).when("collide", &["true"]).help("a contact pair uses the smaller friction coefficient of its two surfaces"),
                 num("restitution", "Restitution", "Contact", "-", 0.5).when("collide", &["true"]).help("a contact pair uses the smaller restitution of its two surfaces. NSC: Newton's law v' = −e·v at impact (above 0.15 m/s); SMC: the Hertz / Hooke damping is set to give this restitution"),
                 num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 2e7).when("collide", &["true"]),
+                num("rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0).when("collide", &["true"]).help(ROLLING_HELP),
+                num("spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0).when("collide", &["true"]).help(SPINNING_HELP),
             ],
         },
         CompDef {
@@ -1284,8 +1320,8 @@ fn build_library() -> Vec<CompDef> {
             also: &[Dim::D1, Dim::D2],
             icon: "⏚",
             chrono: "ChBody (fixed)",
-            description: "Fixed 3D reference frame. Anything wired to it is clamped; unconnected joint ports are grounded automatically.",
-            ports: vec![port("frame", Mech, true, Top)],
+            description: "Fixed 3D reference frame. Anything wired to it is clamped; unconnected joint interfaces are grounded automatically.",
+            interfaces: vec![interface("frame", Mech, true, Top)],
             params: vec![],
         },
         CompDef {
@@ -1297,13 +1333,15 @@ fn build_library() -> Vec<CompDef> {
             icon: "≡",
             chrono: "ChBodyEasyBox (fixed, collision)",
             description: "Fixed horizontal slab for smooth contact (SMC) with contact-enabled bodies. Its top surface sits at the given height.",
-            ports: vec![port("frame", Mech, true, Top)],
+            interfaces: vec![interface("frame", Mech, true, Top)],
             params: vec![
                 num("height", "Top surface height (Z)", "Main", "m", 0.0),
                 num("size", "Half extent", "Main", "m", 5.0),
                 num("friction", "Friction coefficient", "Main", "-", 0.4),
                 num("restitution", "Restitution", "Main", "-", 0.5),
-                num("young", "Contact stiffness", "Main", "Pa", 2e7),
+                num("young", "Contact stiffness (Young's modulus)", "Main", "Pa", 2e7),
+                num("rolling_friction", "Rolling friction coefficient", "Main", "m", 0.0).help(ROLLING_HELP),
+                num("spinning_friction", "Spinning friction coefficient", "Main", "m", 0.0).help(SPINNING_HELP),
             ],
         },
         CompDef {
@@ -1315,7 +1353,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⇶",
             chrono: "ChConveyor",
             description: "Fixed conveyor belt: contact-enabled bodies on its surface are transported at the belt speed.",
-            ports: vec![port("frame", Mech, true, Top)],
+            interfaces: vec![interface("frame", Mech, true, Top)],
             params: vec![
                 vec3("pos", "Center", "Main", "m", [0.0; 3]),
                 vec3("rot", "Orientation (Euler XYZ)", "Main", "deg", [0.0; 3]),
@@ -1338,7 +1376,7 @@ fn build_library() -> Vec<CompDef> {
             "ChLinkUniversal",
             "Cardan joint. The cross arm on A is perpendicular to the shaft of A (the axis), the arm on B to the shaft of B. Without a shaft direction for B both arms are perpendicular to the axis.",
             true,
-            vec![vec3("axis_b", "Shaft direction of B (absolute)", "Location", "-", [0.0; 3]).help("direction of B's shaft for an angled Cardan joint; 0 0 0: both cross arms perpendicular to the axis")],
+            vec![vec3("axis_b", "Shaft direction of B (absolute)", "Placement", "-", [0.0; 3]).help("direction of B's shaft for an angled Cardan joint; 0 0 0: both cross arms perpendicular to the axis")],
         ),
         joint("fixed_joint", "Fixed Joint", "▣", "ChLinkMateFix", "Welds two frames together.", false, vec![]),
         joint("planar", "Planar Joint", "▱", "ChLinkMatePlanar", "Keeps two planes coincident (plane normal = axis).", true, vec![]),
@@ -1375,10 +1413,10 @@ fn build_library() -> Vec<CompDef> {
             icon: "⊙",
             chrono: "ChLinkRevoluteSpherical",
             description: "Composite joint: a revolute on A and a spherical on B at a fixed distance (massless link).",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: {
                 let mut p = two_point([1.0, 0.0, 0.0]);
-                p.push(vec3("axis", "Revolute axis (absolute)", "Location", "-", [0.0, 0.0, 1.0]));
+                p.push(vec3("axis", "Revolute axis (absolute)", "Placement", "-", [0.0, 0.0, 1.0]));
                 p
             },
         },
@@ -1391,11 +1429,11 @@ fn build_library() -> Vec<CompDef> {
             icon: "⊘",
             chrono: "ChLinkRevoluteTranslational",
             description: "Composite joint: a revolute on A and a translational joint on B connected by a massless link.",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: {
                 let mut p = two_point([1.0, 0.0, 0.0]);
-                p.push(vec3("axis", "Revolute axis (absolute)", "Location", "-", [0.0, 0.0, 1.0]));
-                p.push(vec3("dir_x", "Translation direction (absolute)", "Location", "-", [1.0, 0.0, 0.0]));
+                p.push(vec3("axis", "Revolute axis (absolute)", "Placement", "-", [0.0, 0.0, 1.0]));
+                p.push(vec3("dir_x", "Translation direction (absolute)", "Placement", "-", [1.0, 0.0, 0.0]));
                 p
             },
         },
@@ -1408,7 +1446,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "↔",
             chrono: "ChLinkDistance",
             description: "Massless rigid rod: keeps the distance between two points constant.",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: two_point([1.0, 0.0, 0.0]),
         },
         CompDef {
@@ -1420,7 +1458,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⌇",
             chrono: "ChLinkTSDA",
             description: "Translational spring-damper-actuator between two points (linear or nonlinear force law).",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: {
                 let mut p = two_point([0.0, 0.0, -0.5]);
                 p.extend(vec![
@@ -1443,7 +1481,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "@",
             chrono: "ChLinkRSDA",
             description: "Rotational spring-damper-actuator about an axis (combine with a revolute joint).",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: {
                 let mut p = location_params(true, [0.0, 0.0, 1.0]);
                 p.extend(vec![
@@ -1464,7 +1502,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "◍",
             chrono: "ChLoadBodyBodyBushingGeneric / Spherical",
             description: "Elastic bushing between two bodies: translational and rotational stiffness and damping in the bushing frame.",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: {
                 let mut p = location_params(true, [0.0, 0.0, 1.0]);
                 p.extend(vec![
@@ -1487,10 +1525,12 @@ fn build_library() -> Vec<CompDef> {
             icon: "⚙",
             chrono: "ChLinkLockGear",
             description: "Kinematic gear coupling between two rotating bodies (spur, helical, internal or epicyclic). The shafts are the bodies' axes through their origins. Combine with revolute joints.",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: vec![
                 num("ra", "Primitive radius A", "Main", "m", 0.1),
                 num("rb", "Primitive radius B", "Main", "m", 0.2),
+                int("teeth_a", "Teeth A", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"),
+                int("teeth_b", "Teeth B", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"),
                 boolean("epicyclic", "Internal (epicyclic) gear", "Main", false),
                 vec3("axis", "Shaft axis (body frames)", "Main", "-", [0.0, 0.0, 1.0]),
                 num("alpha", "Pressure angle", "Main", "deg", 20.0),
@@ -1506,8 +1546,8 @@ fn build_library() -> Vec<CompDef> {
             icon: "⊚",
             chrono: "ChLinkLockPulley",
             description: "Inextensible belt between two pulleys on two rotating bodies (axes through the body origins).",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
-            params: vec![num("ra", "Pulley radius A", "Main", "m", 0.1), num("rb", "Pulley radius B", "Main", "m", 0.2), vec3("axis", "Shaft axis (body frames)", "Main", "-", [0.0, 0.0, 1.0])],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
+            params: vec![num("ra", "Pulley radius A", "Main", "m", 0.1), num("rb", "Pulley radius B", "Main", "m", 0.2), int("teeth_a", "Teeth A (toothed belt)", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"), int("teeth_b", "Teeth B (toothed belt)", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"), vec3("axis", "Shaft axis (body frames)", "Main", "-", [0.0, 0.0, 1.0])],
         },
         CompDef {
             kind: "screw",
@@ -1518,7 +1558,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⧉",
             chrono: "ChLinkLockScrew",
             description: "Screw: rotation about the axis coupled to translation along it by the thread pitch.",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: {
                 let mut p = location_params(true, [0.0, 0.0, 1.0]);
                 p.push(num("pitch", "Thread pitch (per turn)", "Main", "m", 0.01));
@@ -1534,7 +1574,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⫶",
             chrono: "ChLinkMateRackPinion",
             description: "Pinion on body A (axis = pinion Z) meshing with a rack on body B (rack along X).",
-            ports: vec![port("pinion", Mech, false, Left), port("rack", Mech, false, Right)],
+            interfaces: vec![interface("pinion", Mech, false, Left), interface("rack", Mech, false, Right)],
             params: vec![
                 num("radius", "Pinion radius", "Main", "m", 0.05),
                 num("alpha", "Pressure angle", "Main", "deg", 20.0),
@@ -1552,7 +1592,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "M",
             chrono: "ChLinkMotorRotation{Angle,Speed,Torque}",
             description: "Revolute joint that drives the rotation of the rotor relative to the stator.",
-            ports: vec![port("rotor", Mech, false, Left), port("stator", Mech, false, Right)],
+            interfaces: vec![interface("rotor", Mech, false, Left), interface("stator", Mech, false, Right)],
             params: {
                 let mut p = location_params(true, [0.0, 0.0, 1.0]);
                 p.insert(0, choice("mode", "Control", "Main", &["Angle", "Speed", "Torque"], "Speed"));
@@ -1570,7 +1610,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "L",
             chrono: "ChLinkMotorLinear{Position,Speed,Force}",
             description: "Prismatic guide that drives the translation of the slider relative to the guide along the axis.",
-            ports: vec![port("slider", Mech, false, Left), port("guide", Mech, false, Right)],
+            interfaces: vec![interface("slider", Mech, false, Left), interface("guide", Mech, false, Right)],
             params: {
                 let mut p = location_params(true, [1.0, 0.0, 0.0]);
                 p.insert(0, choice("mode", "Control", "Main", &["Position", "Speed", "Force"], "Position"));
@@ -1589,7 +1629,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⊓",
             chrono: "ChLinkMateGeneric / ChLinkNodeFrameGeneric / fixed nodes",
             description: "Clamps whatever it is connected to (body, beam end, edge, face or connection area). Release individual degrees of freedom to make symmetry, roller and pinned supports. On FE nodes the reaction channels sum the element forces on the supported nodes: loads acting directly on those nodes (their own share of the self weight, forces or pressure on them) go straight into the support and are not included.",
-            ports: mech1("to"),
+            interfaces: mech1("to"),
             params: vec![
                 boolean("cx", "Fix X", "DOFs", true),
                 boolean("cy", "Fix Y", "DOFs", true),
@@ -1608,7 +1648,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⇝",
             chrono: "ChLinkMotionImposed (+ driven frame for FEA nodes)",
             description: "Imposes a displacement and rotation history (relative to the initial position) on a body or node set. Import histories from CSV files.",
-            ports: mech1("to"),
+            interfaces: mech1("to"),
             params: vec![
                 func("x", "Displacement X", "Motion", fx, "m", FnSpec::Const { v: 0.0 }),
                 func("y", "Displacement Y", "Motion", fx, "m", FnSpec::Const { v: 0.0 }),
@@ -1626,7 +1666,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "F",
             chrono: "ChBody force accumulator / nodal forces",
             description: "Force or moment on a body, or force on a node set (beam end, edge, face, connection area). Import time histories from CSV files.",
-            ports: mech1("to"),
+            interfaces: mech1("to"),
             params: vec![
                 choice("type", "Type", "Main", &["Force", "Moment"], "Force"),
                 choice("mode", "Definition", "Main", &["Direction × f(t)", "Components fx(t), fy(t), fz(t)"], "Direction × f(t)").when("@study", TIME_STUDIES),
@@ -1650,7 +1690,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "P",
             chrono: "lumped nodal forces (shell elements, solid boundary faces)",
             description: "Pressure on a shell surface or on the boundary faces of a solid connection area. Positive pressure pushes into the surface (shells: against the normal). Import the history from a CSV file.",
-            ports: mech1("surface"),
+            interfaces: mech1("surface"),
             params: vec![
                 num("p", "Pressure", "Main", "Pa", 1000.0).help("pressure (amplitude in a frequency-domain study)"),
                 func("fn", "Time history", "Main", fx, fy, FnSpec::Const { v: 1.0 }).when("@study", TIME_STUDIES),
@@ -1667,8 +1707,8 @@ fn build_library() -> Vec<CompDef> {
             icon: "T°",
             chrono: "fixed temperature nodes (ChFieldTemperature / ChNodeFEAxyzP)",
             description: "Imposed temperature on a face or connection area of a thermal part. Import the history from a CSV file.",
-            ports: mech1("surface"),
-            params: vec![func("T", "Temperature", "Main", fx, "K", FnSpec::Const { v: 293.0 })],
+            interfaces: mech1("surface"),
+            params: vec![func("T", "Temperature", "Main", fx, "K", FnSpec::Const { v: 293.15 })],
         },
         CompDef {
             kind: "heat_flux_bc",
@@ -1679,32 +1719,32 @@ fn build_library() -> Vec<CompDef> {
             icon: "q",
             chrono: "ChLoaderHeatFlux",
             description: "Heat flux into a face or connection area of a thermal part (W/m²). Import the history from a CSV file.",
-            ports: mech1("surface"),
+            interfaces: mech1("surface"),
             params: vec![func("q", "Heat flux", "Main", fx, "W/m²", FnSpec::Const { v: 1e4 })],
         },
         CompDef {
             kind: "convection_bc",
-            name: "Convection",
+            name: "Convection (FE surface)",
             dim: Dim::D3,
             cat: Cat::Boundary,
             also: &[],
             icon: "h",
             chrono: "ChLoaderHeatConvection",
             description: "Convective heat exchange with a fluid at T∞. Import the history from a CSV file.",
-            ports: mech1("surface"),
-            params: vec![num("h", "Film coefficient", "Main", "W/(m²·K)", 25.0), func("Tinf", "Fluid temperature", "Main", fx, "K", FnSpec::Const { v: 293.0 })],
+            interfaces: mech1("surface"),
+            params: vec![num("h", "Heat transfer coefficient h", "Main", "W/(m²·K)", 25.0), func("Tinf", "Fluid temperature", "Main", fx, "K", FnSpec::Const { v: 293.15 })],
         },
         CompDef {
             kind: "radiation_bc",
-            name: "Radiation",
+            name: "Radiation (FE surface)",
             dim: Dim::D3,
             cat: Cat::Boundary,
             also: &[],
             icon: "☀",
             chrono: "ChLoaderHeatRadiation",
             description: "Radiative exchange with an environment at T_env (Stefan-Boltzmann). Import the environment temperature history from a CSV file.",
-            ports: mech1("surface"),
-            params: vec![func("Tenv", "Environment temperature", "Main", fx, "K", FnSpec::Const { v: 293.0 }), num("emissivity", "Emissivity", "Main", "-", 1.0)],
+            interfaces: mech1("surface"),
+            params: vec![func("Tenv", "Environment temperature", "Main", fx, "K", FnSpec::Const { v: 293.15 }), num("emissivity", "Emissivity", "Main", "-", 1.0)],
         },
         CompDef {
             kind: "heat_source",
@@ -1715,7 +1755,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "♨",
             chrono: "ChLoaderHeatVolumetricSource",
             description: "Heat generated inside the elements of a connection area (W/m³). Import the history from a CSV file.",
-            ports: mech1("region"),
+            interfaces: mech1("region"),
             params: vec![func("q", "Heat generation", "Main", fx, "W/m³", FnSpec::Const { v: 1e5 })],
         },
         CompDef {
@@ -1727,7 +1767,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "V",
             chrono: "fixed ChNodeFEAxyzP (ChContinuumElectrostatics)",
             description: "Imposed electric potential on a connection area of an electrostatics part.",
-            ports: mech1("surface"),
+            interfaces: mech1("surface"),
             params: vec![num("V", "Potential", "Main", "V", 100.0)],
         },
         // ================================================================== additional analysis
@@ -1740,7 +1780,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⌖",
             chrono: "ChBody::GetFrameRefToAbs / FEA node state",
             description: "Records position, velocity, acceleration and displacement of a point on a body (given in body coordinates), or the average over the nodes of a connection area.",
-            ports: mech1("at"),
+            interfaces: mech1("at"),
             params: vec![vec3("point", "Point (body frame)", "Main", "m", [0.0; 3])],
         },
         CompDef {
@@ -1752,7 +1792,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "⇿",
             chrono: "ChFrame / ChBody::GetFrameRefToAbs (relative motion of two body frames)",
             description: "Distance, relative velocity and relative rotation between points on two bodies.",
-            ports: vec![port("A", Mech, false, Left), port("B", Mech, false, Right)],
+            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: vec![vec3("pa", "Point on A (body frame)", "Main", "m", [0.0; 3]), vec3("pb", "Point on B (body frame)", "Main", "m", [0.0; 3])],
         },
         CompDef {
@@ -1764,7 +1804,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "Σ",
             chrono: "ChBody / ChShaft kinetic and potential energies; ChTimestepperImplicit, ChIterativeSolver, ChLinkBase::GetConstraintViolation, ChContactContainer::ReportAllContacts",
             description: "Total kinetic energy (bodies and shafts), gravitational and spring energy of the whole model, plus system diagnostics of the run: Newton iterations per step of an implicit integrator, iterations and residual of an iterative solver (0 for direct solvers), wall time per step and real-time factor, the largest constraint violation over all joints (position-level drift of the joints), and contact statistics (deepest penetration, largest and summed normal contact force; the number of contacts is listed with the energies). Needs no connections.",
-            ports: vec![],
+            interfaces: vec![],
             params: vec![],
         },
         CompDef {
@@ -1776,7 +1816,7 @@ fn build_library() -> Vec<CompDef> {
             icon: "σ",
             chrono: "ChElementBeamIGA::GetStressN / GetStressM",
             description: "Peak axial-plus-bending stress |N/A ± M_z·c/I| over all elements of all isogeometric analysis (IGA) beam parts (FE Line Part, IGA beam). N and M_z are the cut force and the moment about the section z axis at the first Gauss point of each element. A, c and I are the part's stress-recovery section data. Needs no connections.",
-            ports: vec![],
+            interfaces: vec![],
             params: vec![num("t_skip", "Ignore until", "Main", "s", 0.0).help("Initial transient (settling) during which the stress is reported as zero.")],
         },
     ];
@@ -1811,14 +1851,14 @@ pub fn def(kind: &str) -> Option<&'static CompDef> {
     library().iter().find(|d| d.kind == kind)
 }
 
-/// All ports of a placed component: the library ports plus one owner port per connection
+/// All interfaces of a placed component: the library interfaces plus one owner interface per connection
 /// area of a finite element part.
-pub fn ports_of(c: &Component) -> Vec<PortDef> {
-    let mut v = def(&c.kind).map(|d| d.ports.clone()).unwrap_or_default();
+pub fn interfaces_of(c: &Component) -> Vec<InterfaceDef> {
+    let mut v = def(&c.kind).map(|d| d.interfaces.clone()).unwrap_or_default();
     if let Some(fe) = &c.fe {
         let sides = [Side::Left, Side::Right, Side::Bottom, Side::Top];
         for (i, a) in fe.areas.iter().enumerate() {
-            v.push(port(&a.name, Domain::Mech, true, sides[i % 4]));
+            v.push(interface(&a.name, Domain::Mech, true, sides[i % 4]));
         }
     }
     v
@@ -1832,20 +1872,20 @@ pub fn map_size(c: &Component) -> [f32; 2] {
     c.size.unwrap_or(MAP_BOX)
 }
 
-/// Port positions of a component on the model map (canvas units, box centered at `c.pos`) with
-/// the outward direction of their side. Ports keep their default side unless moved by the user;
-/// the ports of each side are spread evenly along it (one port sits in the middle).
-pub fn port_points(c: &Component) -> Vec<(PortDef, [f32; 2], [f32; 2])> {
-    let ports = ports_of(c);
+/// Interface positions of a component on the model map (canvas units, box centered at `c.pos`) with
+/// the outward direction of their side. Interfaces keep their default side unless moved by the user;
+/// the interfaces of each side are spread evenly along it (one interface sits in the middle).
+pub fn interface_points(c: &Component) -> Vec<(InterfaceDef, [f32; 2], [f32; 2])> {
+    let interfaces = interfaces_of(c);
     let [cx, cy] = c.pos;
     let [bw, bh] = map_size(c);
-    // (port, side, order key)
-    let mut placed: Vec<(&PortDef, Side, f32)> = vec![];
+    // (interface, side, order key)
+    let mut placed: Vec<(&InterfaceDef, Side, f32)> = vec![];
     for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-        let def: Vec<_> = ports.iter().filter(|p| p.side == side).collect();
+        let def: Vec<_> = interfaces.iter().filter(|p| p.side == side).collect();
         let n = def.len();
         for (i, p) in def.into_iter().enumerate() {
-            match c.port_places.get(&p.name) {
+            match c.interface_places.get(&p.name) {
                 Some(pl) => placed.push((p, pl.side, pl.order)),
                 None => placed.push((p, side, (i as f32 + 1.0) / (n as f32 + 1.0))),
             }
@@ -1955,7 +1995,7 @@ impl CompDef {
 
     /// Physics types the component belongs to: acoustic components (`ac_*`, the WBM analysis),
     /// electrical ones (`el_*` circuits, drives and power electronics, electrostatic potentials;
-    /// motors and other electro-mechanical converters with a shaft or mechanical port count as
+    /// motors and other electro-mechanical converters with a shaft or mechanical interface count as
     /// mechanics too), thermal loads and conditions, and mechanics for the rest. FE solid parts
     /// carry all three of mechanics, thermal and electric (their physics attribute).
     pub fn physics(&self) -> Vec<Physics> {
@@ -1967,7 +2007,12 @@ impl CompDef {
             return vec![Physics::Thermal];
         }
         if k.starts_with("chem_") {
-            return vec![Physics::Chemistry];
+            let mut v = vec![Physics::Chemistry];
+            if self.interfaces.iter().any(|p| p.domain == Domain::Heat) {
+                v.push(Physics::Thermal);
+            }
+            v.sort();
+            return v;
         }
         // control blocks act on thermal and electrical inputs
         if crate::control::is_control(k) {
@@ -1975,21 +2020,25 @@ impl CompDef {
         }
         if crate::cfd::is_cfd(k) {
             let mut v = vec![Physics::Cfd];
-            if self.ports.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
+            if self.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
                 v.push(Physics::Mechanics);
             }
-            if self.ports.iter().any(|p| p.domain == Domain::Heat) || k == "cfd_domain" {
+            if self.interfaces.iter().any(|p| p.domain == Domain::Heat) || k == "cfd_domain" {
                 v.push(Physics::Thermal);
             }
             if k == "cfd_rotor" || k == "cfd_probe" {
                 v.push(Physics::Acoustics);
             }
+            if k == "cfd_inlet" {
+                v.extend([Physics::Fluids, Physics::Chemistry, Physics::Thermal]);
+            }
             v.sort();
+            v.dedup();
             return v;
         }
         if crate::refrig::is_refrig(k) {
             let mut v = vec![Physics::Fluids, Physics::Thermal];
-            if self.ports.iter().any(|p| p.domain == Domain::Shaft) {
+            if self.interfaces.iter().any(|p| p.domain == Domain::Shaft) {
                 v.push(Physics::Mechanics);
             }
             v.sort();
@@ -2000,7 +2049,7 @@ impl CompDef {
             if matches!(k, "gas_pipe" | "gas_helmholtz" | "gas_quarter_wave" | "gas_muffler" | "gas_mic" | "gas_source" | "gas_ambient") {
                 v.push(Physics::Acoustics);
             }
-            if self.ports.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
+            if self.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
                 v.push(Physics::Mechanics);
             }
             if matches!(k, "gas_cylinder" | "gas_combustor" | "gas_duct") {
@@ -2019,8 +2068,8 @@ impl CompDef {
             return vec![Physics::Electric, Physics::Mechanics, Physics::Thermal];
         }
         if k.starts_with("el_") {
-            let mech = self.ports.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Vehicle));
-            let heat = self.ports.iter().any(|p| p.domain == Domain::Heat);
+            let mech = self.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Vehicle));
+            let heat = self.interfaces.iter().any(|p| p.domain == Domain::Heat);
             let mut v = vec![Physics::Electric];
             if mech {
                 v.push(Physics::Mechanics);
@@ -2033,8 +2082,8 @@ impl CompDef {
         vec![Physics::Mechanics]
     }
 
-    pub fn port(&self, name: &str) -> Option<&PortDef> {
-        self.ports.iter().find(|p| p.name == name)
+    pub fn interface(&self, name: &str) -> Option<&InterfaceDef> {
+        self.interfaces.iter().find(|p| p.name == name)
     }
     pub fn param(&self, key: &str) -> Option<&ParamDef> {
         self.params.iter().find(|p| p.key == key)

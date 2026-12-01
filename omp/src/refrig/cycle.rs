@@ -57,7 +57,7 @@ pub struct Hx {
     pub sec: Sec,
     pub fan: FnSpec,
     pub t_in_fn: FnSpec,
-    /// thermal network coupling of the heat port
+    /// thermal network coupling of the heat interface
     pub ext: Option<usize>,
     // inputs of the solve
     pub t_sec: f64,

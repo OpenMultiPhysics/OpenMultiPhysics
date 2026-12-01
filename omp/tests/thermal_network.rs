@@ -1,5 +1,5 @@
 //! Lumped heat transfer network (th_* components): analytic steady states and time constants,
-//! energy conservation, circuit losses on heat ports and the coupling to painted FE surfaces.
+//! energy conservation, circuit losses on heat interfaces and the coupling to painted FE surfaces.
 
 mod common;
 use common::*;
@@ -126,23 +126,23 @@ fn heat_examples_and_fe_connection_rules() {
     assert!((last(&r, "PowerResistor", "temperature") - 59.3).abs() < 1.5);
     let q = last(&r, "AirCooling", "heat flow") + last(&r, "Radiation", "heat flow");
     assert!(rel(q, last(&r, "PowerResistor", "power")) < 0.02, "{q}");
-    // a heat port wires to a painted area of a thermal FE part, but not of an elastic one
+    // a heat interface wires to a painted area of a thermal FE part, but not of an elastic one
     let mut p = demo_id("th_fe_heatsink_plate");
     let plate = p.components.iter().find(|c| c.name == "Plate").unwrap().id;
     let mut b = B { p: p.clone() };
     let extra = b.add("th_convection", "Extra", 0.0, 0.0, &[]);
     p = b.p;
-    let pa = omp::model::PortRef { comp: extra, port: "surface".into() };
-    let pb = omp::model::PortRef { comp: plate, port: "top".into() };
+    let pa = omp::model::InterfaceRef { comp: extra, interface: "surface".into() };
+    let pb = omp::model::InterfaceRef { comp: plate, interface: "top".into() };
     assert!(check_connection(&p, &pa, &pb).is_ok(), "{:?}", check_connection(&p, &pa, &pb));
     p.comp_mut(plate).unwrap().params.insert("physics".into(), ch("Elastic (corotational / ANCF)"));
     assert!(errors(&p).iter().any(|e| e.contains("multiphysics thermal")), "{:?}", errors(&p));
-    // a heat port never wires to a mechanical port of a rigid body
+    // a heat interface never wires to a mechanical interface of a rigid body
     let mut b = B::new("x", "");
     let body = b.add("body", "Box", 0.0, 0.0, &[]);
     let m = b.add("th_mass", "M", 100.0, 0.0, &[]);
     let p = b.p;
-    assert!(check_connection(&p, &omp::model::PortRef { comp: m, port: "node".into() }, &omp::model::PortRef { comp: body, port: "frame".into() }).is_err());
+    assert!(check_connection(&p, &omp::model::InterfaceRef { comp: m, interface: "node".into() }, &omp::model::InterfaceRef { comp: body, interface: "frame".into() }).is_err());
 }
 
 #[test]

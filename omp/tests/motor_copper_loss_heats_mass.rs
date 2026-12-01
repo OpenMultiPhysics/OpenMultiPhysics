@@ -1,5 +1,5 @@
 //! Electro-thermal coupling of a motor winding: a stalled DC motor carries 10 A from a current source; its
-//! copper loss i²·R(T), R = R0·(1 + α·(T − T_ref)), goes through the heat port into a 200 J/K thermal mass
+//! copper loss i²·R(T), R = R0·(1 + α·(T − T_ref)), goes through the heat interface into a 200 J/K thermal mass
 //! cooled through G = 1 W/K to T_a = 300 K. Linear in T: ΔT∞·G = i²R0·(1 + α·(T_a + ΔT∞ − T_ref)) and
 //! ΔT(t) = ΔT∞·(1 − e^(−t/τ)), τ = C/(G − i²R0·α).
 
@@ -12,7 +12,7 @@ fn motor_copper_loss_heats_mass() {
     let mut b = B::new("winding heat", "");
     let src = b.add("el_isource", "I", 0.0, 0.0, &[("dc", n(i))]);
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(r0)), ("la", n(1e-3)), ("k", n(0.06)), ("j", n(1e9)), ("thermal", Value::Bool(true)), ("c_th", n(0.0)), ("alpha_r", n(alpha)), ("t_ref", n(t_ref))]);
+    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(r0)), ("la", n(1e-3)), ("k", n(0.06)), ("j", n(1e9)), ("thermal", Value::Bool(true)), ("c_th", n(0.0)), ("alpha_r", n(alpha)), ("T_ref", n(t_ref))]);
     let mass = b.add("th_mass", "Stator", 0.0, 0.0, &[("c", n(c)), ("T0", n(ta))]);
     let k = b.add("th_conduction", "Cooling", 0.0, 0.0, &[("mode", ch("Thermal conductance")), ("g", n(gth))]);
     let amb = b.add("th_temperature", "Ambient", 0.0, 0.0, &[("T", f(FnSpec::Const { v: ta }))]);

@@ -2,7 +2,7 @@
 
 mod common;
 use common::*;
-use omp::model::{Connection, PortRef};
+use omp::model::{Connection, InterfaceRef};
 use omp::validate::validate;
 
 fn texts(p: &Project) -> Vec<String> {
@@ -31,11 +31,11 @@ fn connection_issues_name_both_ends() {
     p.rename(sh, "Flywheel");
     p.rename(body, "Arm");
     // such a connection cannot be made in the app; a hand-edited file can contain it
-    p.connections.push(Connection { a: PortRef { comp: sh, port: "shaft".into() }, b: PortRef { comp: body, port: "frame".into() }, pts: vec![], ends: None, auto_sides: false });
+    p.connections.push(Connection { a: InterfaceRef { comp: sh, interface: "shaft".into() }, b: InterfaceRef { comp: body, interface: "frame".into() }, pts: vec![], ends: None, auto_sides: false });
     let t = texts(&p);
     let m = t.iter().find(|m| m.contains("joins a")).unwrap_or_else(|| panic!("{t:?}"));
     assert!(m.contains("Flywheel.shaft — Arm.frame") && m.contains("shaft_body"), "{m}");
-    p.connections[0].b.port = "nope".into();
+    p.connections[0].b.interface = "nope".into();
     let t = texts(&p);
     assert!(t.iter().any(|m| m.contains("Flywheel.shaft — Arm.nope") && m.contains("does not exist")), "{t:?}");
 }

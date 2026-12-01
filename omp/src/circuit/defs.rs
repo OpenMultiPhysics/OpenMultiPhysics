@@ -3,7 +3,7 @@
 
 use super::devices::{DIODE_PRESETS, IGBT_PRESETS, MOSFET_PRESETS};
 use super::waveform::Carrier;
-use crate::library::{boolean, choice, func, housing_axis, housing_port, int, num, port, Cat, CompDef, Dim, Domain, ParamDef, PortDef, Side, FREQ_STUDY};
+use crate::library::{boolean, choice, func, housing_axis, housing_interface, int, num, interface, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side, FREQ_STUDY};
 use crate::model::FnSpec;
 
 /// Whether `kind` is a circuit component.
@@ -35,7 +35,7 @@ pub fn nmc_ocv() -> FnSpec {
 }
 pub const THERMAL_NOTE: &str = "Junction temperature from a two-stage Foster impedance driven by the conduction and switching losses; it feeds back on R_ds,on / V_ce0 / V_f.";
 
-pub const HEAT_NOTE: &str = "Lumped heat transfer. The dissipated electrical power P heats a thermal mass C and leaves through a thermal resistance R_th to the ambient temperature (Run Setup): C·dT/dt = P − (T − T_amb)/R_th. The resistance follows the temperature: R(T) = R_ref·(1 + α·(T − T_ref)). Wire the heat port to Heat Transfer components or to a painted surface of a thermal FE part, and the heat flows there instead. R_th is then not used, C is added to the node the port is wired to, and the temperature comes from that node or surface.";
+pub const HEAT_NOTE: &str = "Lumped heat transfer. The dissipated electrical power P heats a thermal mass C and leaves through a thermal resistance R_th to the ambient temperature (Run Setup): C·dT/dt = P − (T − T_amb)/R_th. The resistance follows the temperature: R(T) = R_ref·(1 + α·(T − T_ref)). Wire the heat interface to Heat Transfer components or to a painted surface of a thermal FE part, and the heat flows there instead. R_th is then not used, C is added to the node the interface is wired to, and the temperature comes from that node or surface.";
 
 /// Self-heating attributes (heat capacity, thermal resistance to ambient, temperature coefficient of the resistance).
 fn heat_params(c_th: f64, r_th: f64, alpha: f64) -> Vec<ParamDef> {
@@ -44,7 +44,7 @@ fn heat_params(c_th: f64, r_th: f64, alpha: f64) -> Vec<ParamDef> {
         num("c_th", "Heat capacity", "Thermal", "J/K", c_th).when("thermal", &["true"]).help("Heat capacity (mass × specific heat) of the heated body, winding or core."),
         num("r_th", "Thermal resistance to ambient", "Thermal", "K/W", r_th).when("thermal", &["true"]).help("Heat transfer to the ambient by conduction / convection / radiation: the steady-state temperature rise is P·R_th."),
         num("alpha_r", "Resistance temperature coefficient α", "Thermal", "1/K", alpha).when("thermal", &["true"]).help("Relative change of the resistance per kelvin: ≈ +0.0039 copper, +0.0043 aluminium, negative for NTC elements, 0 for no feedback."),
-        num("t_ref", "Reference temperature of R", "Thermal", "°C", 25.0).when("thermal", &["true"]).help("Temperatures of circuit components are in °C (ambient: Run Setup, 25 °C by default); the Heat Transfer components and their channels use kelvin."),
+        num("T_ref", "Reference temperature of R", "Thermal", "°C", 25.0).when("thermal", &["true"]).help("Temperatures of circuit components are in °C (ambient: Run Setup, 25 °C by default); the Heat Transfer components and their channels use kelvin."),
         num("dt0", "Initial temperature rise", "Thermal", "K", 0.0).when("thermal", &["true"]).help("Starting temperature above the ambient (a pre-heated component)."),
     ]
 }
@@ -75,7 +75,7 @@ fn engine_object(kind: &str) -> &'static str {
         "el_dc_ctrl" => "Circuit engine: DC drive controller block (cascaded current and speed loops)",
         "el_afe_ctrl" => "Circuit engine: grid-converter controller block (PLL, DC link voltage loop and dq current loops)",
         "el_dab_ctrl" => "Circuit engine: dual-active-bridge controller block (output voltage loop and phase-shift modulator)",
-        "el_thermostat" => "Circuit engine: temperature-controlled switch (two-valued conductance with hysteresis, sensed at the heat port node)",
+        "el_thermostat" => "Circuit engine: temperature-controlled switch (two-valued conductance with hysteresis, sensed at the heat interface node)",
         "el_battery" => "Circuit engine: battery equivalent circuit (OCV(SOC) source, series resistance, RC polarization pairs, Thevenin branch)",
         "el_pv" => "Circuit engine: photovoltaic single-diode model (photocurrent, diode, shunt and series resistance; Newton-linearized)",
         "el_peltier" => "Circuit engine: thermoelectric module (Seebeck EMF and series resistance; Peltier, Joule and conduction heat to two thermal nodes)",
@@ -85,30 +85,30 @@ fn engine_object(kind: &str) -> &'static str {
     }
 }
 
-fn ce(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, ports: Vec<PortDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Electric, also: &[], icon, chrono: engine_object(kind), description, ports, params }
+fn ce(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, interfaces: Vec<InterfaceDef>, params: Vec<ParamDef>) -> CompDef {
+    CompDef { kind, name, dim: Dim::D0, cat: Cat::Electric, also: &[], icon, chrono: engine_object(kind), description, interfaces, params }
 }
 
-fn pin(name: &str, side: Side) -> PortDef {
-    port(name, Domain::Electric, false, side)
+fn pin(name: &str, side: Side) -> InterfaceDef {
+    interface(name, Domain::Electric, false, side)
 }
 
-fn sig(name: &str, side: Side) -> PortDef {
-    port(name, Domain::Signal, false, side)
+fn sig(name: &str, side: Side) -> InterfaceDef {
+    interface(name, Domain::Signal, false, side)
 }
 
-fn two_pin() -> Vec<PortDef> {
+fn two_pin() -> Vec<InterfaceDef> {
     vec![pin("p", Side::Left), pin("n", Side::Right)]
 }
 
-/// Heat port: wired to a thermal network (Heat Transfer components) or to a painted surface of a
+/// Heat interface: wired to a thermal network (Heat Transfer components) or to a painted surface of a
 /// thermal FE part, the component's losses flow there and its temperature comes from there.
-fn heat_port(side: Side) -> PortDef {
-    port("heat", Domain::Heat, false, side)
+fn heat_interface(side: Side) -> InterfaceDef {
+    interface("heat", Domain::Heat, false, side)
 }
 
-fn two_pin_heat() -> Vec<PortDef> {
-    vec![pin("p", Side::Left), pin("n", Side::Right), heat_port(Side::Bottom)]
+fn two_pin_heat() -> Vec<InterfaceDef> {
+    vec![pin("p", Side::Left), pin("n", Side::Right), heat_interface(Side::Bottom)]
 }
 
 fn source_params(unit: &'static str) -> Vec<ParamDef> {
@@ -136,8 +136,8 @@ fn source_params(unit: &'static str) -> Vec<ParamDef> {
 fn mech_params(preset: &'static [&'static str], first: &'static str) -> Vec<ParamDef> {
     let _ = (preset, first);
     vec![
-        num("j", "Rotor inertia", "Mechanics", "kg·m²", 0.01).help("Rotor inertia of the built-in rotor mechanics, used only while the shaft port is not connected. With the shaft port wired, the rotor turns with the connected Shaft line and this attribute is not used (nor are friction, load torque, fan load and initial speed): put the rotor inertia on the Shaft wired to the machine (J of that Shaft = rotor + load on it), and set a speed controller's 'Total inertia estimate' to the inertia of the whole shaft line. The model check warns when one of these attributes is changed on a wired machine. The default suits kilowatt machines; small DC motors have 1e-6 to 1e-4 kg·m²."),
-        num("b", "Viscous friction", "Mechanics", "N·m·s/rad", 1e-4).help("Built-in mechanics only (shaft port not connected); on a Shaft line use a damper / friction component."),
+        num("j", "Rotor inertia", "Mechanics", "kg·m²", 0.01).help("Rotor inertia of the built-in rotor mechanics, used only while the shaft interface is not connected. With the shaft interface wired, the rotor turns with the connected Shaft line and this attribute is not used (nor are friction, load torque, fan load and initial speed): put the rotor inertia on the Shaft wired to the machine (J of that Shaft = rotor + load on it), and set a speed controller's 'Total inertia estimate' to the inertia of the whole shaft line. The model check warns when one of these attributes is changed on a wired machine. The default suits kilowatt machines; small DC motors have 1e-6 to 1e-4 kg·m²."),
+        num("b", "Viscous friction", "Mechanics", "N·m·s/rad", 1e-4).help("Built-in mechanics only (shaft interface not connected); on a Shaft line use a damper / friction component."),
         func("load", "Load torque", "Mechanics", "t [s]", "N·m", FnSpec::Const { v: 0.0 }).help("Load torque T_L(t) of the built-in mechanics: a positive value opposes positive rotation. It keeps its sign when the rotor turns backwards (an active load like a hoist or gravity); use the viscous friction or the fan load coefficient for passive loads that always oppose the motion."),
         num("load_quad", "Fan load coefficient", "Mechanics", "N·m·s²/rad²", 0.0).help("Quadratic load torque k·ω·|ω| (built-in mechanics only)."),
         num("w0", "Initial speed", "Initial state", "rad/s", 0.0),
@@ -209,8 +209,8 @@ fn leg_params() -> Vec<ParamDef> {
     v
 }
 
-fn machine_ports() -> Vec<PortDef> {
-    vec![pin("a", Side::Left), pin("b", Side::Left), pin("c", Side::Left), port("shaft", Domain::Shaft, false, Side::Right), sig("sense", Side::Top), heat_port(Side::Bottom), housing_port(Side::Right)]
+fn machine_interfaces() -> Vec<InterfaceDef> {
+    vec![pin("a", Side::Left), pin("b", Side::Left), pin("c", Side::Left), interface("shaft", Domain::Shaft, false, Side::Right), sig("sense", Side::Top), heat_interface(Side::Bottom), housing_interface(Side::Right)]
 }
 
 pub fn defs() -> Vec<CompDef> {
@@ -241,12 +241,12 @@ pub fn defs() -> Vec<CompDef> {
         "el_thermostat",
         "Thermostat / Thermal Switch",
         "🌡",
-        "Temperature-controlled switch between p and n (bimetal thermostat, thermal cut-out, klixon motor protector, fan switch). The temperature is that of the thermal node wired to the heat port (a Thermal Mass, a heat sink, a winding, a painted FE surface), or the ambient temperature of the circuit setup with the port open. The contacts switch with a hysteresis: 'Opens on rising temperature' opens at T ≥ T_upper and closes again at T ≤ T_lower (a heater held between the two temperatures, an over-temperature cut-out); 'Closes on rising temperature' closes at T ≥ T_upper and opens at T ≤ T_lower (a fan or cooling pump switched on when hot). Closed it is the resistance R_on, open R_off. The switch takes the node temperature once per Run Setup step, so the band T_upper − T_lower should exceed the temperature change of one step. Channels: voltage, current, power, contacts closed (1/0), switching operations, sensed temperature.",
+        "Temperature-controlled switch between p and n (bimetal thermostat, thermal cut-out, klixon motor protector, fan switch). The temperature is that of the thermal node wired to the heat interface (a Thermal Mass, a heat sink, a winding, a painted FE surface), or the ambient temperature of the circuit setup with the interface open. The contacts switch with a hysteresis: 'Opens on rising temperature' opens at T ≥ T_upper and closes again at T ≤ T_lower (a heater held between the two temperatures, an over-temperature cut-out); 'Closes on rising temperature' closes at T ≥ T_upper and opens at T ≤ T_lower (a fan or cooling pump switched on when hot). Closed it is the resistance R_on, open R_off. The switch takes the node temperature once per Run Setup step, so the band T_upper − T_lower should exceed the temperature change of one step. Channels: voltage, current, power, contacts closed (1/0), switching operations, sensed temperature.",
         two_pin_heat(),
         vec![
             choice("action", "Switching action", "Main", TSTAT_ACTIONS, TSTAT_ACTIONS[0]),
-            num("t_hi", "Upper switching temperature", "Main", "K", 333.15).help("Opens (heating action) or closes (cooling action) when the sensed temperature reaches it."),
-            num("t_lo", "Lower switching temperature", "Main", "K", 328.15).help("Closes (heating action) or opens (cooling action) when the sensed temperature falls to it. The difference to the upper temperature is the hysteresis (differential), typically 2–10 K for bimetal thermostats."),
+            num("T_hi", "Upper switching temperature", "Main", "K", 333.15).help("Opens (heating action) or closes (cooling action) when the sensed temperature reaches it."),
+            num("T_lo", "Lower switching temperature", "Main", "K", 328.15).help("Closes (heating action) or opens (cooling action) when the sensed temperature falls to it. The difference to the upper temperature is the hysteresis (differential), typically 2–10 K for bimetal thermostats."),
             boolean("latch", "Manual reset (latches open)", "Main", false).help("Heating action only: once the contacts opened they stay open (one-shot thermal fuse / manual-reset cut-out)."),
             num("r_on", "Closed resistance R_on", "Contacts", "Ω", 0.01),
             num("r_off", "Open resistance R_off", "Contacts", "Ω", 1e8),
@@ -335,13 +335,13 @@ pub fn defs() -> Vec<CompDef> {
             num("ac_mag", "AC magnitude", "AC analysis", "V", 0.0).when("@study", FREQ_STUDY),
         ],
     ));
-    for (kind, name, desc, c_ports, gain, unit) in [
+    for (kind, name, desc, c_interfaces, gain, unit) in [
         ("el_vcvs", "Voltage-Controlled Voltage Source", "Output voltage v(p, n) = μ·v(cp, cn).", true, "mu", "-"),
         ("el_vccs", "Voltage-Controlled Current Source", "Output current gm·v(cp, cn) delivered out of p into the circuit.", true, "gm", "S"),
         ("el_ccvs", "Current-Controlled Voltage Source", "Output voltage v(p, n) = rm·i(c), the current i(c) flowing from cp to cn through the control branch (a 0 V sense branch).", false, "rm", "Ω"),
         ("el_cccs", "Current-Controlled Current Source", "Output current β·i(c) delivered out of p, i(c) flowing from cp to cn through the control branch (a 0 V sense branch).", false, "beta", "-"),
     ] {
-        let _ = c_ports;
+        let _ = c_interfaces;
         v.push(ce(kind, name, "◇", desc, vec![pin("p", Side::Top), pin("n", Side::Bottom), pin("cp", Side::Left), pin("cn", Side::Left)], vec![num(gain, "Gain", "Main", unit, 1.0)]));
     }
     // ---------------------------------------------------------------- energy storage and conversion
@@ -365,7 +365,7 @@ pub fn defs() -> Vec<CompDef> {
             "el_battery",
             "Battery (Cell / Pack)",
             "🔋",
-            "Battery cell or pack as an equivalent circuit (Thevenin model): open-circuit voltage OCV(SOC) from a table, series resistance R0 and up to two RC polarization pairs, ns cells in series and np in parallel. The state of charge follows the current, SOC = SOC0 − ∫I dt/Q (Coulomb counting; it may leave 0–100 %, the OCV is then held at the table ends). The heat generation is the Joule heat I²·R0 plus the dissipation v_k²/R_k of the RC pairs plus the reversible heat −I·T·dU/dT. Wire the heat port to a Thermal Mass (cell mass × c_p ≈ 0.045 kg × 900 J/(kg·K) per 18650 cell) and a cooling path, or switch on the self-heating model. Terminal p is the positive pole; the discharge current flows out of p. Channels: terminal voltage, current and power (discharge positive), state of charge, OCV, RC voltages, heat generation and energy, charge and energy delivered, temperature.",
+            "Battery cell or pack as an equivalent circuit (Thevenin model): open-circuit voltage OCV(SOC) from a table, series resistance R0 and up to two RC polarization pairs, ns cells in series and np in parallel. The state of charge follows the current, SOC = SOC0 − ∫I dt/Q (Coulomb counting; it may leave 0–100 %, the OCV is then held at the table ends). The heat generation is the Joule heat I²·R0 plus the dissipation v_k²/R_k of the RC pairs plus the reversible heat −I·T·dU/dT. Wire the heat interface to a Thermal Mass (cell mass × c_p ≈ 0.045 kg × 900 J/(kg·K) per 18650 cell) and a cooling path, or switch on the self-heating model. Terminal p is the positive pole; the discharge current flows out of p. Channels: terminal voltage, current and power (discharge positive), state of charge, OCV, RC voltages, heat generation and energy, charge and energy delivered, temperature.",
             two_pin_heat(),
             p,
         ));
@@ -374,7 +374,7 @@ pub fn defs() -> Vec<CompDef> {
         "el_pv",
         "Photovoltaic Module",
         "☀",
-        "Photovoltaic cell or module (ns cells in series), single-diode model: I = I_ph − I_0·(exp((V + I·R_s)/a) − 1) − (V + I·R_s)/R_sh with a = n·ns·k·T/q, I the current delivered out of the + terminal p. The photocurrent follows the irradiance G(t) (I_ph ∝ G/1000 W/m²); I_0 and I_ph are fitted to the datasheet short-circuit current I_sc and open-circuit voltage V_oc at standard test conditions, shifted by their temperature coefficients at the cell temperature (attribute, or the node of the heat port). With an area and absorptance given and the heat port wired, the absorbed irradiance α·G·A minus the electrical output heats that node (a module with its mass and convection / radiation to the ambient: the NOCT behaviour). Load lines: a resistor (fixed operating point), a battery (voltage clamped by the battery) or a DC–DC converter. Channels: voltage, current, power, irradiance, energy, cell temperature.",
+        "Photovoltaic cell or module (ns cells in series), single-diode model: I = I_ph − I_0·(exp((V + I·R_s)/a) − 1) − (V + I·R_s)/R_sh with a = n·ns·k·T/q, I the current delivered out of the + terminal p. The photocurrent follows the irradiance G(t) (I_ph ∝ G/1000 W/m²); I_0 and I_ph are fitted to the datasheet short-circuit current I_sc and open-circuit voltage V_oc at standard test conditions, shifted by their temperature coefficients at the cell temperature (attribute, or the node of the heat interface). With an area and absorptance given and the heat interface wired, the absorbed irradiance α·G·A minus the electrical output heats that node (a module with its mass and convection / radiation to the ambient: the NOCT behaviour). Load lines: a resistor (fixed operating point), a battery (voltage clamped by the battery) or a DC–DC converter. Channels: voltage, current, power, irradiance, energy, cell temperature.",
         two_pin_heat(),
         vec![
             num("isc", "Short-circuit current I_sc (STC)", "Datasheet", "A", 9.5).help("At 1000 W/m², 25 °C (≈ 9–14 A for 60–72-cell silicon modules)."),
@@ -386,8 +386,8 @@ pub fn defs() -> Vec<CompDef> {
             num("a_isc", "Temperature coefficient of I_sc", "Datasheet", "%/K", 0.05),
             num("b_voc", "Temperature coefficient of V_oc", "Datasheet", "%/K", -0.3),
             func("irr", "Irradiance G", "Operation", "t [s]", "W/m²", FnSpec::Const { v: 1000.0 }),
-            num("t_cell", "Cell temperature (heat port open)", "Operation", "°C", 25.0),
-            num("area", "Area (heat to the heat port)", "Thermal", "m²", 0.0).help("Absorbing area; 0: no heat to the heat port (≈ 1.6 m² for a 60-cell module)."),
+            num("T_cell", "Cell temperature (heat interface open)", "Operation", "°C", 25.0),
+            num("area", "Area (heat to the heat interface)", "Thermal", "m²", 0.0).help("Absorbing area; 0: no heat to the heat interface (≈ 1.6 m² for a 60-cell module)."),
             num("absorb", "Absorptance", "Thermal", "-", 0.9),
         ],
     ));
@@ -395,8 +395,8 @@ pub fn defs() -> Vec<CompDef> {
         "el_peltier",
         "Thermoelectric Module (Peltier)",
         "❄",
-        "Thermoelectric module (Peltier cooler, TEC, or thermoelectric generator, TEG) between the circuit and two heat ports. Electrically: the Seebeck voltage α·(T_h − T_c) in series with the resistance R, v(p) − v(n) = α·ΔT + R·I. Thermally, a current I into p pumps heat from the cold to the hot side: Q_c = α·I·T_c − ½·I²·R − K·ΔT is absorbed at the cold side, Q_h = α·I·T_h + ½·I²·R − K·ΔT released at the hot side (Q_h = Q_c + V·I). With a temperature difference and a load resistor it is a generator delivering α·ΔT/(R + R_load). Give α, R, K of the whole module or the datasheet maxima (I_max, V_max, ΔT_max at the rated hot side temperature): α = V_max/T_h, R = V_max·(T_h − ΔT_max)/(I_max·T_h), K = I_max·V_max·(T_h − ΔT_max)/(2·T_h·ΔT_max). Wire 'cold' to the cooled object and 'hot' to the heat sink (Thermal Masses with Convection / Coolant Flow); an open side sits at the ambient temperature of the circuit setup. Channels: voltage, current, electrical power, cooling power Q_c, heat rejected Q_h, COP, side temperatures, ΔT, Seebeck voltage.",
-        vec![pin("p", Side::Left), pin("n", Side::Left), port("cold", Domain::Heat, false, Side::Top), port("hot", Domain::Heat, false, Side::Bottom)],
+        "Thermoelectric module (Peltier cooler, TEC, or thermoelectric generator, TEG) between the circuit and two heat interfaces. Electrically: the Seebeck voltage α·(T_h − T_c) in series with the resistance R, v(p) − v(n) = α·ΔT + R·I. Thermally, a current I into p pumps heat from the cold to the hot side: Q_c = α·I·T_c − ½·I²·R − K·ΔT is absorbed at the cold side, Q_h = α·I·T_h + ½·I²·R − K·ΔT released at the hot side (Q_h = Q_c + V·I). With a temperature difference and a load resistor it is a generator delivering α·ΔT/(R + R_load). Give α, R, K of the whole module or the datasheet maxima (I_max, V_max, ΔT_max at the rated hot side temperature): α = V_max/T_h, R = V_max·(T_h − ΔT_max)/(I_max·T_h), K = I_max·V_max·(T_h − ΔT_max)/(2·T_h·ΔT_max). Wire 'cold' to the cooled object and 'hot' to the heat sink (Thermal Masses with Convection / Coolant Flow); an open side sits at the ambient temperature of the circuit setup. Channels: voltage, current, electrical power, cooling power Q_c, heat rejected Q_h, COP, side temperatures, ΔT, Seebeck voltage.",
+        vec![pin("p", Side::Left), pin("n", Side::Left), interface("cold", Domain::Heat, false, Side::Top), interface("hot", Domain::Heat, false, Side::Bottom)],
         vec![
             choice("spec", "Data", "Main", TEC_SPECS, TEC_SPECS[1]),
             num("alpha", "Seebeck coefficient α (module)", "Main", "V/K", 0.05).when("spec", TEC_P).help("Sum over the couples: ≈ 2·N·200 µV/K for N Bi₂Te₃ couples (127 couples: ≈ 0.05 V/K)."),
@@ -405,15 +405,15 @@ pub fn defs() -> Vec<CompDef> {
             num("i_max", "Maximum current I_max", "Main", "A", 6.0).when("spec", TEC_D).help("Datasheet of a 40 × 40 mm, 127-couple module (TEC1-12706 class): I_max ≈ 6 A, V_max ≈ 15.4 V, ΔT_max ≈ 68 K, Q_max ≈ 50–60 W at T_h = 300 K."),
             num("v_max", "Maximum voltage V_max", "Main", "V", 15.4).when("spec", TEC_D),
             num("dt_max", "Maximum temperature difference ΔT_max", "Main", "K", 68.0).when("spec", TEC_D),
-            num("t_rated", "Hot side temperature of the ratings", "Main", "K", 300.0).when("spec", TEC_D),
+            num("T_rated", "Hot side temperature of the ratings", "Main", "K", 300.0).when("spec", TEC_D),
         ],
     ));
     v.push(ce(
         "el_voice_coil",
         "Voice Coil / Moving-Coil Actuator",
         "🔊",
-        "Moving-coil transducer: loudspeaker driver, shaker, voice-coil linear actuator, haptic actuator, moving-coil valve. Electrically v = R_e·i + L_e·di/dt + Bl·u (u: coil velocity), mechanically the force F = Bl·i drives the moving mass M_ms on a suspension of stiffness K_ms with the mechanical resistance R_ms (Thiele–Small parameters). Wire the 'shaft' port to a Shaft used as a translational coordinate (Shaft–Body Translation to a 3D cone / plunger body, with springs and dampers there); then M_ms, R_ms and K_ms of the built-in mechanics are not used in the transient run (they still give the motional impedance of the AC sweep). The force factor may follow the position (Bl(x) table, a coil leaving its gap). Resonance f_s = √(K_ms/M_ms)/(2π), impedance maximum R_e + Bl²/R_ms there, Q_ms = 2π·f_s·M_ms/R_ms, Q_es = 2π·f_s·M_ms·R_e/Bl². Channels: velocity, displacement, force, Bl, current, voltage, back EMF, powers, copper loss.",
-        vec![pin("p", Side::Left), pin("n", Side::Left), port("shaft", Domain::Shaft, false, Side::Right), heat_port(Side::Bottom)],
+        "Moving-coil transducer: loudspeaker driver, shaker, voice-coil linear actuator, haptic actuator, moving-coil valve. Electrically v = R_e·i + L_e·di/dt + Bl·u (u: coil velocity), mechanically the force F = Bl·i drives the moving mass M_ms on a suspension of stiffness K_ms with the mechanical resistance R_ms (Thiele–Small parameters). Wire the 'shaft' interface to a Shaft used as a translational coordinate (Shaft–Body Translation to a 3D cone / plunger body, with springs and dampers there); then M_ms, R_ms and K_ms of the built-in mechanics are not used in the transient run (they still give the motional impedance of the AC sweep). The force factor may follow the position (Bl(x) table, a coil leaving its gap). Resonance f_s = √(K_ms/M_ms)/(2π), impedance maximum R_e + Bl²/R_ms there, Q_ms = 2π·f_s·M_ms/R_ms, Q_es = 2π·f_s·M_ms·R_e/Bl². Channels: velocity, displacement, force, Bl, current, voltage, back EMF, powers, copper loss.",
+        vec![pin("p", Side::Left), pin("n", Side::Left), interface("shaft", Domain::Shaft, false, Side::Right), heat_interface(Side::Bottom)],
         {
             let mut p = vec![
                 num("re", "Coil resistance R_e", "Electrical", "Ω", 6.0).help("DC resistance of the voice coil (≈ 3.2 / 6 / 7 Ω for 4 / 8 Ω loudspeakers)."),
@@ -421,7 +421,7 @@ pub fn defs() -> Vec<CompDef> {
                 num("bl", "Force factor Bl", "Electrical", "T·m", 7.0).help("Flux density in the gap × coil wire length in it: force per ampere = back EMF per m/s."),
                 boolean("bl_curve", "Bl depends on the position", "Electrical", false),
                 func("bl_table", "Bl(x)", "Electrical", "x [m]", "T·m", FnSpec::Table { pts: vec![[-0.01, 3.5], [-0.004, 6.8], [0.0, 7.0], [0.004, 6.8], [0.01, 3.5]] }).when("bl_curve", &["true"]),
-                num("j", "Moving mass M_ms", "Mechanics", "kg", 0.02).help("Cone, coil and air load. Used while the shaft port is not connected, and for the motional impedance of the AC sweep. With the shaft port wired the Shaft line (and the bodies on it) is the moving mass in the transient run; the model check warns when M_ms, R_ms, K_ms or the external force are changed on a wired coil."),
+                num("mms", "Moving mass M_ms", "Mechanics", "kg", 0.02).help("Cone, coil and air load. Used while the shaft interface is not connected, and for the motional impedance of the AC sweep. With the shaft interface wired the Shaft line (and the bodies on it) is the moving mass in the transient run; the model check warns when M_ms, R_ms, K_ms or the external force are changed on a wired coil."),
                 num("b", "Mechanical resistance R_ms", "Mechanics", "N·s/m", 1.5),
                 num("kms", "Suspension stiffness K_ms", "Mechanics", "N/m", 2000.0).help("Spider and surround (compliance C_ms = 1/K_ms)."),
                 func("load", "External force", "Mechanics", "t [s]", "N", FnSpec::Const { v: 0.0 }).help("Force opposing the motion (built-in mechanics only)."),
@@ -468,7 +468,7 @@ pub fn defs() -> Vec<CompDef> {
         "MOSFET",
         "⊣▷",
         "Power MOSFET with body diode: R_ds,on(Tj) channel conducting in both directions while v(g) − v(s) > V_th, body diode, switching energies E_on / E_off / E_rr scaled with current, voltage and temperature, conduction loss and junction temperature (Foster network). Generic device presets.",
-        vec![pin("d", Side::Top), pin("g", Side::Left), pin("s", Side::Bottom), heat_port(Side::Right)],
+        vec![pin("d", Side::Top), pin("g", Side::Left), pin("s", Side::Bottom), heat_interface(Side::Right)],
         semi_params("mosfet"),
     ));
     v.push(ce(
@@ -476,7 +476,7 @@ pub fn defs() -> Vec<CompDef> {
         "IGBT",
         "⊣▶",
         "IGBT with free-wheeling diode: unidirectional channel V_ce0(Tj) + r_ce·i while v(g) − v(e) > V_th, diode, switching energies E_on / E_off / E_rr scaled with current, voltage and temperature, losses and junction temperature. Pins: c = collector, g = gate, e = emitter.",
-        vec![pin("c", Side::Top), pin("g", Side::Left), pin("e", Side::Bottom), heat_port(Side::Right)],
+        vec![pin("c", Side::Top), pin("g", Side::Left), pin("e", Side::Bottom), heat_interface(Side::Right)],
         semi_params("igbt"),
     ));
     // ---------------------------------------------------------------- converters
@@ -494,14 +494,14 @@ pub fn defs() -> Vec<CompDef> {
     }
     {
         let mut p = leg_params();
-        p.push(choice("ctrl", "Open-loop mode (without controller)", "Converter", &["Complementary legs (duty)", "Zero", SQUARE_WAVE], "Complementary legs (duty)").help("Complementary legs: bipolar PWM with the duty ratio below. Square wave (phase shift): switching model only; both legs run at 50 % duty in anti-phase, so the output is a ±V_dc square wave at the switching frequency, delayed against the common switching clock by the phase shift below (dual-active-bridge operation; every bridge in this mode shares the same clock, the carrier is a sawtooth). A dual-active-bridge controller wired to the cmd port sets the phase shift instead."));
+        p.push(choice("ctrl", "Open-loop mode (without controller)", "Converter", &["Complementary legs (duty)", "Zero", SQUARE_WAVE], "Complementary legs (duty)").help("Complementary legs: bipolar PWM with the duty ratio below. Square wave (phase shift): switching model only; both legs run at 50 % duty in anti-phase, so the output is a ±V_dc square wave at the switching frequency, delayed against the common switching clock by the phase shift below (dual-active-bridge operation; every bridge in this mode shares the same clock, the carrier is a sawtooth). A dual-active-bridge controller wired to the cmd interface sets the phase shift instead."));
         p.push(func("shift", "Phase shift (square wave)", "Converter", "t [s]", "deg", FnSpec::Const { v: 0.0 }).help("Delay of the output square wave against the common switching clock as a function of time, in degrees of the switching period (180° = half a period); the power flow of a dual active bridge is positive when the bridge on the power-source side leads.").when("ctrl", &[SQUARE_WAVE]));
         p.push(func("duty", "Duty ratio of leg A", "Converter", "t [s]", "-", FnSpec::Const { v: 0.75 }).help("Leg B uses 1 − duty (bipolar PWM): the mean output voltage is (2·duty − 1)·V_dc."));
         v.push(ce(
             "el_hbridge",
             "H-Bridge",
             "H",
-            "Full bridge (two legs) for DC motors and DC/DC converters. Duty ratio from a function of time or a DC drive controller wired to the 'cmd' port.",
+            "Full bridge (two legs) for DC motors and DC/DC converters. Duty ratio from a function of time or a DC drive controller wired to the 'cmd' interface.",
             vec![pin("dcp", Side::Top), pin("dcn", Side::Bottom), pin("a", Side::Left), pin("b", Side::Right), sig("cmd", Side::Top)],
             p,
         ));
@@ -516,7 +516,7 @@ pub fn defs() -> Vec<CompDef> {
             "el_inverter3",
             "Three-Phase Inverter",
             "3~",
-            "Two-level three-phase voltage-source inverter (three legs) with PWM modulator (carrier PWM with SPWM, SVPWM or DPWM). Voltage references come from a drive controller (FOC, V/Hz) wired to the 'cmd' port, or open loop (sinusoidal reference).",
+            "Two-level three-phase voltage-source inverter (three legs) with PWM modulator (carrier PWM with SPWM, SVPWM or DPWM). Voltage references come from a drive controller (FOC, V/Hz) wired to the 'cmd' interface, or open loop (sinusoidal reference).",
             vec![pin("dcp", Side::Top), pin("dcn", Side::Bottom), pin("a", Side::Right), pin("b", Side::Right), pin("c", Side::Right), sig("cmd", Side::Left)],
             p,
         ));
@@ -538,8 +538,8 @@ pub fn defs() -> Vec<CompDef> {
             "el_pmsm",
             "PMSM",
             "Ⓜ",
-            "Permanent-magnet synchronous machine (PMSM): dq model with flux-linkage states and magnetic saliency, star connected. Wire the shaft port to a mechanical shaft and the rotor becomes part of the mechanical model: the electromagnetic torque drives the shaft, and the shaft speed is read back. Otherwise the built-in rotor mechanics (inertia, friction, load) apply. The 'sense' port gives a controller access to currents, angle and speed.",
-            machine_ports(),
+            "Permanent-magnet synchronous machine (PMSM): dq model with flux-linkage states and magnetic saliency, star connected. Wire the shaft interface to a mechanical shaft and the rotor becomes part of the mechanical model: the electromagnetic torque drives the shaft, and the shaft speed is read back. Otherwise the built-in rotor mechanics (inertia, friction, load) apply. The 'sense' interface gives a controller access to currents, angle and speed.",
+            machine_interfaces(),
             p,
         ));
     }
@@ -559,7 +559,7 @@ pub fn defs() -> Vec<CompDef> {
             "Induction Motor",
             "Ⓘ",
             "Squirrel-cage induction machine, inverse-Γ model in stationary coordinates (stator and rotor flux states), star connected. Shaft coupling like the PMSM.",
-            machine_ports(),
+            machine_interfaces(),
             p,
         ));
     }
@@ -577,7 +577,7 @@ pub fn defs() -> Vec<CompDef> {
             "DC Motor",
             "Ⓓ",
             "Permanent-magnet (constant flux) DC motor: v = R_a·i + L_a·di/dt + k·ω, T = k·i. Shaft coupling like the other machines.",
-            vec![pin("p", Side::Left), pin("n", Side::Left), port("shaft", Domain::Shaft, false, Side::Right), sig("sense", Side::Top), heat_port(Side::Bottom), housing_port(Side::Right)],
+            vec![pin("p", Side::Left), pin("n", Side::Left), interface("shaft", Domain::Shaft, false, Side::Right), sig("sense", Side::Top), heat_interface(Side::Bottom), housing_interface(Side::Right)],
             p,
         ));
     }
@@ -586,7 +586,7 @@ pub fn defs() -> Vec<CompDef> {
         "el_foc",
         "FOC Controller (PMSM)",
         "FOC",
-        "Field-oriented control (FOC) of a permanent-magnet synchronous machine (PMSM): speed PI → torque → current references (id = 0 or MTPA, optional field weakening) → dq current PI controllers with decoupling and voltage limitation → space-vector PWM (SVPWM) duty ratios. Wire 'meas' to the PMSM's sense port and 'cmd' to a three-phase inverter. Gains follow from the bandwidths and the machine data (internal-model design).",
+        "Field-oriented control (FOC) of a permanent-magnet synchronous machine (PMSM): speed PI → torque → current references (id = 0 or MTPA, optional field weakening) → dq current PI controllers with decoupling and voltage limitation → space-vector PWM (SVPWM) duty ratios. Wire 'meas' to the PMSM's sense interface and 'cmd' to a three-phase inverter. Gains follow from the bandwidths and the machine data (internal-model design).",
         vec![sig("meas", Side::Left), sig("cmd", Side::Right)],
         vec![
             choice("mode", "Control mode", "Main", &["Speed", "Torque"], "Speed"),
@@ -594,7 +594,7 @@ pub fn defs() -> Vec<CompDef> {
             func("enable", "Drive enable", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }).help("1 = running, 0 = torque off: the current loops hold zero current and the speed loop is reset (e.g. after a holding brake has engaged). Default: always on."),
             num("alpha_c", "Current loop bandwidth", "Gains", "Hz", 300.0).help("Bandwidth of the dq current loops (internal-model design: k_p = 2π·α_c·L, integral gain cancelling the stator pole R/L): the closed current loop is first order with the time constant 1/(2π·α_c) while the voltage is not limited. Keep it below about a tenth of the sampling frequency."),
             num("alpha_s", "Speed loop bandwidth", "Gains", "Hz", 10.0).help("Speed PI k_p = 2·(2π·α_s)·J_est, k_i = (2π·α_s)²·J_est: a double closed-loop pole at 2π·α_s when J_est is the true inertia. Keep it well below the current loop bandwidth."),
-            num("j_est", "Total inertia estimate (0 = motor inertia)", "Gains", "kg·m²", 0.0).help("Inertia used for the speed controller gains: the total inertia the motor accelerates, rotor plus load (a load behind a gear counts with the square of the speed ratio). 0 takes the machine's rotor inertia attribute, which is right only for the built-in mechanics: with the machine's shaft port wired that attribute is not part of the dynamics, and the model check warns. An estimate r times the true inertia gives ζ = √r (r > 1 slower and over-damped, r < 1 faster and oscillatory)."),
+            num("j_est", "Total inertia estimate (0 = motor inertia)", "Gains", "kg·m²", 0.0).help("Inertia used for the speed controller gains: the total inertia the motor accelerates, rotor plus load (a load behind a gear counts with the square of the speed ratio). 0 takes the machine's rotor inertia attribute, which is right only for the built-in mechanics: with the machine's shaft interface wired that attribute is not part of the dynamics, and the model check warns. An estimate r times the true inertia gives ζ = √r (r > 1 slower and over-damped, r < 1 faster and oscillatory)."),
             num("i_max", "Current limit (amplitude)", "Limits", "A", 10.0).help("Largest amplitude of the dq current vector (peak phase current). The torque reference is limited to the torque of i_max on the MTPA curve (or at the fixed d current); the channel 'current limited' shows when the limit acts."),
             boolean("mtpa", "MTPA (salient machine)", "Limits", true).help("Maximum torque per ampere: the d current of a salient machine (L_d ≠ L_q) is chosen for the least current at the requested torque. Off: the fixed d-axis current reference below, with the q current set for the torque including the reluctance torque of that d current."),
             boolean("fw", "Field weakening", "Limits", false).help("Above base speed the d current is lowered so that the steady-state stator voltage of the requested torque stays at 95 % of the voltage limit (the rest is headroom for the current loops), with the q current recomputed so that the torque is kept. The d current is found from the machine's steady-state voltage equation at every sample (plus a slow integral trim on the commanded voltage) and is bounded by −i_max and by the maximum-torque-per-voltage (MTPV) point; beyond that the q current is reduced (MTPV operation, shown as voltage limited). The drive then follows the voltage / current-limit envelope at 0.95·v_max; the speed loop has no steady-state error wherever the reference speed can be reached. 'id field weakening' is the weakening share of the d current."),
@@ -623,14 +623,14 @@ pub fn defs() -> Vec<CompDef> {
         "el_dc_ctrl",
         "DC Drive Controller",
         "PI",
-        "Cascaded speed PI → current PI controller of a DC machine behind an H-bridge. Wire 'meas' to the DC motor's sense port and 'cmd' to the H-bridge.",
+        "Cascaded speed PI → current PI controller of a DC machine behind an H-bridge. Wire 'meas' to the DC motor's sense interface and 'cmd' to the H-bridge.",
         vec![sig("meas", Side::Left), sig("cmd", Side::Right)],
         vec![
             func("ref", "Speed reference", "Main", "t [s]", "rpm", FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.06, y1: 1000.0 }),
             func("enable", "Drive enable", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }).help("1 = running, 0 = torque off: the current loop holds zero current and the speed loop is reset. Default: always on."),
             num("alpha_c", "Current loop bandwidth", "Gains", "Hz", 400.0).help("Armature current loop (internal-model design, k_p = 2π·α_c·L_a, back-EMF fed forward): first order with the time constant 1/(2π·α_c) while the armature voltage is within ±V_dc."),
             num("alpha_s", "Speed loop bandwidth", "Gains", "Hz", 15.0).help("Speed PI k_p = 2·(2π·α_s)·J_est/k, k_i = (2π·α_s)²·J_est/k: a double closed-loop pole at 2π·α_s when J_est is the true inertia."),
-            num("j_est", "Total inertia estimate (0 = motor inertia)", "Gains", "kg·m²", 0.0).help("Total inertia the motor accelerates, rotor plus load (a load behind a gear counts with the square of the speed ratio). 0 takes the motor's rotor inertia attribute, which is right only for the built-in mechanics: with the shaft port wired the model check warns. An estimate r times the true inertia gives ζ = √r."),
+            num("j_est", "Total inertia estimate (0 = motor inertia)", "Gains", "kg·m²", 0.0).help("Total inertia the motor accelerates, rotor plus load (a load behind a gear counts with the square of the speed ratio). 0 takes the motor's rotor inertia attribute, which is right only for the built-in mechanics: with the shaft interface wired the model check warns. An estimate r times the true inertia gives ζ = √r."),
             num("i_max", "Current limit", "Limits", "A", 5.0).help("Limit of the armature current reference. Channels: 'modulation index' |u|/V_dc, 'voltage demand / limit' (largest |u_unlimited|/V_dc over each output interval, ≥ 1: limited), 'current limited' and 'voltage limited' (0/1 flags)."),
             num("ts", "Sampling time (0 = PWM period)", "Timing", "s", 0.0),
         ],
@@ -690,18 +690,18 @@ pub fn defs() -> Vec<CompDef> {
 /// Usage notes of a circuit component kind (component documentation).
 pub fn notes(kind: &str) -> &'static str {
     match kind {
-        "el_ground" => "Electrical connections: ports wired together form a node; the node connected to an Electrical Ground is the 0 V reference. Pins of the same node are shorted. All voltage channels refer to ground.",
+        "el_ground" => "Electrical connections: interfaces wired together form a node; the node connected to an Electrical Ground is the 0 V reference. Pins of the same node are shorted. All voltage channels refer to ground.",
         "el_resistor" | "el_capacitor" | "el_inductor" => "Passive two-terminal element. Channels: voltage (p − n), current (p → n), power / energy. With the self-heating model on, resistors and inductors also give their temperature and (winding) resistance, and the metrics list the average heat dissipation and the peak temperature.",
         "el_vsource" | "el_isource" | "el_pwm" => "Sources use the passive sign convention for their channels: 'current' is the current delivered into the circuit. In the Steady State study the AC magnitude and phase attributes define the small-signal excitation.",
-        "el_mosfet" | "el_igbt" | "el_diode" | "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Power semiconductors are piecewise-linear: gate edges of PWM converters are landed on exactly, diode and transistor commutations are located inside the step (the step is repeated up to the crossing), and every other on / off decision is iterated until it is consistent with the circuit solution. After a switching event the circuit is restarted with a second-order, L-stable TR-BDF2 step (no numerical ringing, almost no numerical loss).\n\nLosses:\n• conduction loss from the on-state voltage and current\n• switching energies E_on, E_off (transistor) and E_rr (diode recovery), scaled with current, blocking voltage and junction temperature and evaluated at the switching events\nThe average loss channels are totals over the run divided by the elapsed time. The Foster network turns the losses into a junction temperature that feeds back on the on-state parameters.\n\nWire the heat port to a heat sink (Heat Transfer components or a painted surface of a thermal FE part) and the case sits at that temperature. The junction is then the case plus the junction → case Foster stages, and the losses flow into the heat sink.",
-        "el_pmsm" | "el_induction" | "el_dc_motor" => "Electro-mechanical coupling: wire the shaft port to a Shaft (or a power-train element). The circuit is advanced in sub-steps within each step of the Run Setup. The motor torque (mean over the step) is applied to the shaft, and the shaft speed is read back with one step of lag. A pure circuit model without mechanical parts runs with the built-in rotor mechanics.\n\nRotor mechanics: with the shaft port unconnected (or wired to ground only), the built-in mechanics J·dω/dt = T_e − b·ω − T_load − k_fan·ω·|ω| apply with the attributes of the Mechanics group. With the shaft port wired to a Shaft line, the machine turns with that shaft and the Mechanics attributes (rotor inertia, friction, load torque, fan load, initial speed) are not used: the rotor inertia belongs on the Shaft wired to the machine, loads and friction are components on the shaft line. The same holds for the voice coil (moving mass, suspension) in the transient run.\n\nWith the self-heating model on, the copper loss (R·i²) heats the winding (lumped thermal mass and thermal resistance to the ambient of the Run Setup), and the winding resistance follows the temperature. Channels: winding temperature (°C) and resistance.\n\nThe Chrono coupling is explicit (the speed of the last step is extrapolated): a stiff motor on a light shaft needs a Run Setup step below the electromechanical time constant (DC motor on a voltage source: J·R_a/k²); the model check warns.\n\nIn the AC sweep (Steady State study) three-phase machines are open terminals and a DC motor is its armature R_a + jωL_a (locked rotor, no back-EMF); the DC operating point (Static study) applies the stall torque k·i (DC motor) to a connected shaft.",
-        "el_thermostat" => "Thermostat: a two-valued resistance (R_on / R_off) switched by the temperature of the node wired to its heat port, with a hysteresis band. The node temperature is exchanged once per Run Setup step, so the band T_upper − T_lower should be larger than the temperature change of one step. A heater on a Thermal Mass behind an 'Opens on rising temperature' thermostat cycles between the two temperatures; its duty ratio is the heat loss at the mean temperature divided by the heater power. Channels: contacts closed (1/0), switching operations, sensed temperature (°C).",
+        "el_mosfet" | "el_igbt" | "el_diode" | "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Power semiconductors are piecewise-linear: gate edges of PWM converters are landed on exactly, diode and transistor commutations are located inside the step (the step is repeated up to the crossing), and every other on / off decision is iterated until it is consistent with the circuit solution. After a switching event the circuit is restarted with a second-order, L-stable TR-BDF2 step (no numerical ringing, almost no numerical loss).\n\nLosses:\n• conduction loss from the on-state voltage and current\n• switching energies E_on, E_off (transistor) and E_rr (diode recovery), scaled with current, blocking voltage and junction temperature and evaluated at the switching events\nThe average loss channels are totals over the run divided by the elapsed time. The Foster network turns the losses into a junction temperature that feeds back on the on-state parameters.\n\nWire the heat interface to a heat sink (Heat Transfer components or a painted surface of a thermal FE part) and the case sits at that temperature. The junction is then the case plus the junction → case Foster stages, and the losses flow into the heat sink.",
+        "el_pmsm" | "el_induction" | "el_dc_motor" => "Electro-mechanical coupling: wire the shaft interface to a Shaft (or a power-train element). The circuit is advanced in sub-steps within each step of the Run Setup. The motor torque (mean over the step) is applied to the shaft, and the shaft speed is read back with one step of lag. A pure circuit model without mechanical parts runs with the built-in rotor mechanics.\n\nRotor mechanics: with the shaft interface unconnected (or wired to ground only), the built-in mechanics J·dω/dt = T_e − b·ω − T_load − k_fan·ω·|ω| apply with the attributes of the Mechanics group. With the shaft interface wired to a Shaft line, the machine turns with that shaft and the Mechanics attributes (rotor inertia, friction, load torque, fan load, initial speed) are not used: the rotor inertia belongs on the Shaft wired to the machine, loads and friction are components on the shaft line. The same holds for the voice coil (moving mass, suspension) in the transient run.\n\nWith the self-heating model on, the copper loss (R·i²) heats the winding (lumped thermal mass and thermal resistance to the ambient of the Run Setup), and the winding resistance follows the temperature. Channels: winding temperature (°C) and resistance.\n\nThe Chrono coupling is explicit (the speed of the last step is extrapolated): a stiff motor on a light shaft needs a Run Setup step below the electromechanical time constant (DC motor on a voltage source: J·R_a/k²); the model check warns.\n\nIn the AC sweep (Steady State study) three-phase machines are open terminals and a DC motor is its armature R_a + jωL_a (locked rotor, no back-EMF); the DC operating point (Static study) applies the stall torque k·i (DC motor) to a connected shaft.",
+        "el_thermostat" => "Thermostat: a two-valued resistance (R_on / R_off) switched by the temperature of the node wired to its heat interface, with a hysteresis band. The node temperature is exchanged once per Run Setup step, so the band T_upper − T_lower should be larger than the temperature change of one step. A heater on a Thermal Mass behind an 'Opens on rising temperature' thermostat cycles between the two temperatures; its duty ratio is the heat loss at the mean temperature divided by the heater power. Channels: contacts closed (1/0), switching operations, sensed temperature (°C).",
         "el_battery" => "Battery equivalent circuit: v = n_s·OCV(SOC) − R0·I − Σ v_k (I discharge positive), dv_k/dt = (R_k·I − v_k)/(R_k·C_k). The RC voltages are integrated exactly for the current of each circuit step, the state of charge by Coulomb counting. Heat: I²·R0 + Σ v_k²/R_k − I·T·dU/dT (per cell × n_s). Wired to a thermal network, the heat goes to that node and the series resistance follows its temperature through α. For thermal runaway studies, wire an Exothermic Reaction (th_reaction, SEI decomposition) to the same node.",
         "el_peltier" => "Thermoelectric module: electrically α·(T_h − T_c) + R·I between p and n; the heat flows Q_c = α·I·T_c − ½·I²·R − K·ΔT (absorbed at the cold side) and Q_h = α·I·T_h + ½·I²·R − K·ΔT (released at the hot side) use the side temperatures of the start of each Run Setup step (Peltier and Joule heat as heat sources of the nodes, the conductance K as a heat path between them). Cooling performance at a given current: maximum ΔT = Z·T_c²/2 with Z = α²/(R·K) at the optimum current α·T_c/R. Generator mode: open-circuit voltage α·ΔT, matched-load power (α·ΔT)²/(4R).",
-        "el_pv" => "Photovoltaic module: the single-diode equation is solved for the current inside the device at every Newton iteration of the circuit; I_0 = (I_sc − V_oc/R_sh)/(exp(V_oc/a) − 1) and I_ph = I_sc·(1 + R_s/R_sh) + I_0·(exp(I_sc·R_s/a) − 1) reproduce I_sc and V_oc exactly at standard test conditions. The maximum power point and the fill factor follow from the curve; a directly coupled battery fixes the voltage (no MPP tracking). Wire the heat port to a Thermal Mass with Convection / Radiation and give the area for the cell temperature to follow the irradiance.",
-        "el_voice_coil" => "Moving-coil transducer: the DC machine equations with translational mechanics (force factor Bl in place of the torque constant). Without the shaft port the built-in mechanics M_ms·ẍ = Bl·i − R_ms·ẋ − K_ms·x − F_ext applies; with the shaft port wired the Shaft (as a translational coordinate, e.g. through a Shaft–Body Translation) moves the coil. The AC sweep (Steady State study) includes the motional impedance Bl²/(R_ms + jωM_ms + K_ms/jω) of the built-in mechanics, so an Impedance Probe across the coil gives the loudspeaker impedance curve (peak R_e + Bl²/R_ms at f_s).",
+        "el_pv" => "Photovoltaic module: the single-diode equation is solved for the current inside the device at every Newton iteration of the circuit; I_0 = (I_sc − V_oc/R_sh)/(exp(V_oc/a) − 1) and I_ph = I_sc·(1 + R_s/R_sh) + I_0·(exp(I_sc·R_s/a) − 1) reproduce I_sc and V_oc exactly at standard test conditions. The maximum power point and the fill factor follow from the curve; a directly coupled battery fixes the voltage (no MPP tracking). Wire the heat interface to a Thermal Mass with Convection / Radiation and give the area for the cell temperature to follow the irradiance.",
+        "el_voice_coil" => "Moving-coil transducer: the DC machine equations with translational mechanics (force factor Bl in place of the torque constant). Without the shaft interface the built-in mechanics M_ms·ẍ = Bl·i − R_ms·ẋ − K_ms·x − F_ext applies; with the shaft interface wired the Shaft (as a translational coordinate, e.g. through a Shaft–Body Translation) moves the coil. The AC sweep (Steady State study) includes the motional impedance Bl²/(R_ms + jωM_ms + K_ms/jω) of the built-in mechanics, so an Impedance Probe across the coil gives the loudspeaker impedance curve (peak R_e + Bl²/R_ms at f_s).",
         "el_afe_ctrl" | "el_dab_ctrl" => "Converter controllers are sampled-data blocks: at every sampling instant they read the DC link voltages, the sensed grid voltages or converter leg currents and update the duty ratios (active front end) or the phase shift of the secondary bridge (dual active bridge) held for the next period. The converters must use the switching model. Wire 'cmd' to the controlled converter.\n\nLimits: the active front end has the channels 'modulation index' (|v|/(V_dc/√3)), 'voltage demand / limit' (largest |v_unlimited|/v_max over each output interval, ≥ 1: the converter voltage was limited), 'current limited' and 'voltage limited' (0/1 flags of the interval); the dual active bridge has 'phase shift demand / limit' (largest requested share of the maximum power transfer, ≥ 1: limited by d_max, the slew limit or D = ½), 'current limited' and 'phase shift limited' (flags). The integrators of the outer loops stop while the limited inner quantity falls short of the demand, so they do not wind up. A run-log note lists every controller that was limited for more than 1 % of the run.",
-        "el_foc" | "el_vhz" | "el_dc_ctrl" => "Controllers are sampled-data blocks: at every sampling instant they read the machine currents, angle and speed and the DC link voltage and update the duty ratios, which are applied from that instant and held over the next period (no computation delay; the FOC rotates its voltage with the rotor angle in the middle of that period). The FOC limits the voltage to the linear range of the modulator: V_dc/√3 (SVPWM, DPWM) or V_dc/2 (SPWM). Wire 'meas' to the machine's sense port and 'cmd' to the converter.\n\nLimits (channels appended after the control signals): 'modulation index' |v|/(V_dc/√3) (DC drive: |u|/V_dc); 'voltage demand / limit', the largest ratio of the unlimited voltage command to the voltage limit over each output interval (≥ 1: the voltage was limited, even for a few samples); the 0/1 flags 'voltage limited' and 'current limited' of the interval; for the FOC also 'realizable torque', the torque the limited current and voltage can deliver (next to the requested 'torque reference' in torque mode), and 'id field weakening'. The metrics give the share of the run at each limit, and the run log notes every drive limited for more than 1 % of the run.\n\nInertia: with the machine's shaft port wired, the machine's own inertia attribute is not part of the dynamics (the Shaft line is); set 'Total inertia estimate' of a speed controller to the inertia of that line.",
+        "el_foc" | "el_vhz" | "el_dc_ctrl" => "Controllers are sampled-data blocks: at every sampling instant they read the machine currents, angle and speed and the DC link voltage and update the duty ratios, which are applied from that instant and held over the next period (no computation delay; the FOC rotates its voltage with the rotor angle in the middle of that period). The FOC limits the voltage to the linear range of the modulator: V_dc/√3 (SVPWM, DPWM) or V_dc/2 (SPWM). Wire 'meas' to the machine's sense interface and 'cmd' to the converter.\n\nLimits (channels appended after the control signals): 'modulation index' |v|/(V_dc/√3) (DC drive: |u|/V_dc); 'voltage demand / limit', the largest ratio of the unlimited voltage command to the voltage limit over each output interval (≥ 1: the voltage was limited, even for a few samples); the 0/1 flags 'voltage limited' and 'current limited' of the interval; for the FOC also 'realizable torque', the torque the limited current and voltage can deliver (next to the requested 'torque reference' in torque mode), and 'id field weakening'. The metrics give the share of the run at each limit, and the run log notes every drive limited for more than 1 % of the run.\n\nInertia: with the machine's shaft interface wired, the machine's own inertia attribute is not part of the dynamics (the Shaft line is); set 'Total inertia estimate' of a speed controller to the inertia of that line.",
         _ => "",
     }
 }

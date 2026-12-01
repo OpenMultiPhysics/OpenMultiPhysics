@@ -40,8 +40,8 @@ fn circuit_model_checks() {
     b.add("el_ground", "GND", 0.0, 0.0, &[]);
     b.add("el_foc", "FOC", 100.0, 0.0, &[]);
     let e = errors(&b.p);
-    assert!(e.iter().any(|x| x.contains("cmd port")) && e.iter().any(|x| x.contains("meas port")), "{e:?}");
-    // electrical and shaft ports cannot be mixed
+    assert!(e.iter().any(|x| x.contains("cmd interface")) && e.iter().any(|x| x.contains("meas interface")), "{e:?}");
+    // electrical and shaft interfaces cannot be mixed
     let mut b = B::new("x", "");
     let m = b.add("el_pmsm", "M", 0.0, 0.0, &[]);
     let s = b.add("shaft", "S", 100.0, 0.0, &[]);

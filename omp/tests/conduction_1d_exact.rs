@@ -18,7 +18,7 @@ fn conduction_1d_exact() {
     // convecting bar
     let (l, k, h, t0, tinf) = (0.2f64, 50.0f64, 500.0f64, 400.0f64, 300.0f64);
     let mut bld = B::new("fin", "");
-    let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.01)), ("min_size", n(0.01)), ("k", n(k)), ("rho", n(1000.0)), ("c", n(100.0)), ("T0", n(t0))]);
+    let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.01)), ("min_size", n(0.01)), ("k", n(k)), ("rho", n(1000.0)), ("cp", n(100.0)), ("T0", n(t0))]);
     bld.set_fe(bar, solid_box([0.0; 3], [l, 0.02, 0.02], vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
     let tb = bld.add("temperature_bc", "Root", 100.0, 100.0, &[("T", f(FnSpec::Const { v: t0 }))]);
     bld.con(tb, "surface", bar, "x0");

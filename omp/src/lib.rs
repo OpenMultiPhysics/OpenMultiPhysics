@@ -19,7 +19,8 @@
 //! * [`demos`] — example models (one file each)
 //! * [`mcp`] — AI assistant: tool layer, MCP server (`omp-mcp`), LLM client
 //! * [`chrono`] — safe wrapper over the `omp_chrono` C bridge
-//! * [`units`] — unit families and display conversions (attribute inputs, plot axes)
+//! * [`units`] — unit families and display conversions (attribute inputs, plot axes), dimensions and compound unit text
+//! * [`expr`] — expressions of case parameters with units and dimension checks (attribute values)
 
 pub mod assemble;
 pub mod audio;
@@ -30,7 +31,9 @@ pub mod circuit;
 pub mod control;
 pub mod demos;
 pub mod docs;
+pub mod expr;
 pub mod fe;
+pub mod geom2d;
 pub mod gas;
 pub mod library;
 pub mod mcp;

@@ -1,6 +1,6 @@
 //! Energy conservation across the electro-thermal coupling: the heat a switching power device hands to a
-//! thermal network through its heat port equals the loss energy it reports (conduction + E_on + E_off + E_rr).
-//! Buck converter (MOSFET + Schottky diode, 100 kHz); both heat ports go through a 1 K/W conduction to a
+//! thermal network through its heat interface equals the loss energy it reports (conduction + E_on + E_off + E_rr).
+//! Buck converter (MOSFET + Schottky diode, 100 kHz); both heat interfaces go through a 1 K/W conduction to a
 //! fixed 300 K node, so the heat transferred by each conduction is the device's dissipated energy.
 
 mod common;

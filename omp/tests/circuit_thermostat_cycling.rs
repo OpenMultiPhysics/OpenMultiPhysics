@@ -11,7 +11,7 @@ fn thermostat_cycles_between_its_switching_temperatures() {
     let (t_lo, t_hi) = (323.15, 333.15);
     let mut b = B::new("Thermostat", "");
     let src = b.add("el_vsource", "Supply", 0.0, 0.0, &[("dc", n(v))]);
-    let ts = b.add("el_thermostat", "Thermostat", 150.0, 0.0, &[("t_lo", n(t_lo)), ("t_hi", n(t_hi))]);
+    let ts = b.add("el_thermostat", "Thermostat", 150.0, 0.0, &[("T_lo", n(t_lo)), ("T_hi", n(t_hi))]);
     let h = b.add("el_resistor", "Heater", 300.0, 0.0, &[("r", n(r))]);
     let gnd = b.add("el_ground", "GND", 150.0, 120.0, &[]);
     let m = b.add("th_mass", "Mass", 300.0, 120.0, &[("c", n(c)), ("T0", n(ta))]);

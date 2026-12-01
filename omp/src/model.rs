@@ -1,5 +1,5 @@
 //! Project data model: components placed on a 2D model map, connections between their
-//! ports, the run setup (study) and the case setup (parametric cases). Serialized as JSON.
+//! interfaces, the run setup (study) and the case setup (parametric cases). Serialized as JSON.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -172,6 +172,136 @@ impl FnSpec {
         }
     }
 
+    /// Short name of the function type, used in the keys of parameterized fields (`Component::fn_exprs`).
+    pub fn variant_key(&self) -> &'static str {
+        match self {
+            FnSpec::Const { .. } => "const",
+            FnSpec::Ramp { .. } => "ramp",
+            FnSpec::Sine { .. } => "sine",
+            FnSpec::Step { .. } => "step",
+            FnSpec::Pulse { .. } => "pulse",
+            FnSpec::Table { .. } => "table",
+            FnSpec::Poly { .. } => "poly",
+            FnSpec::File { .. } => "file",
+        }
+    }
+
+    /// Names of the numeric fields that can be given as an expression of case parameters: `v`, `y0`, `slope`,
+    /// `amp`, `freq`, `phase`, `offset`, `t0`, `y1`, ... , `<row>.x` / `<row>.y` for table points and `c<i>`
+    /// for polynomial coefficients. Data-file functions have none (their points come from the file).
+    pub fn field_names(&self) -> Vec<String> {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        match self {
+            FnSpec::Const { .. } => s(&["v"]),
+            FnSpec::Ramp { .. } => s(&["y0", "slope"]),
+            FnSpec::Sine { .. } => s(&["amp", "freq", "phase", "offset"]),
+            FnSpec::Step { .. } => s(&["t0", "y0", "t1", "y1"]),
+            FnSpec::Pulse { .. } => s(&["t_on", "t_off", "value"]),
+            FnSpec::Table { pts } => (0..pts.len()).flat_map(|i| [format!("{i}.x"), format!("{i}.y")]).collect(),
+            FnSpec::Poly { c } => (0..c.len()).map(|i| format!("c{i}")).collect(),
+            FnSpec::File { .. } => vec![],
+        }
+    }
+
+    /// Value of a field named by [`FnSpec::field_names`].
+    pub fn field(&self, name: &str) -> Option<f64> {
+        match (self, name) {
+            (FnSpec::Const { v }, "v") => Some(*v),
+            (FnSpec::Ramp { y0, .. }, "y0") => Some(*y0),
+            (FnSpec::Ramp { slope, .. }, "slope") => Some(*slope),
+            (FnSpec::Sine { amp, .. }, "amp") => Some(*amp),
+            (FnSpec::Sine { freq, .. }, "freq") => Some(*freq),
+            (FnSpec::Sine { phase, .. }, "phase") => Some(*phase),
+            (FnSpec::Sine { offset, .. }, "offset") => Some(*offset),
+            (FnSpec::Step { t0, .. }, "t0") => Some(*t0),
+            (FnSpec::Step { y0, .. }, "y0") => Some(*y0),
+            (FnSpec::Step { t1, .. }, "t1") => Some(*t1),
+            (FnSpec::Step { y1, .. }, "y1") => Some(*y1),
+            (FnSpec::Pulse { t_on, .. }, "t_on") => Some(*t_on),
+            (FnSpec::Pulse { t_off, .. }, "t_off") => Some(*t_off),
+            (FnSpec::Pulse { value, .. }, "value") => Some(*value),
+            (FnSpec::Table { pts }, n) => {
+                let (i, axis) = n.split_once('.')?;
+                let p = pts.get(i.parse::<usize>().ok()?)?;
+                match axis {
+                    "x" => Some(p[0]),
+                    "y" => Some(p[1]),
+                    _ => None,
+                }
+            }
+            (FnSpec::Poly { c }, n) => c.get(n.strip_prefix('c')?.parse::<usize>().ok()?).copied(),
+            _ => None,
+        }
+    }
+
+    /// Sets a field named by [`FnSpec::field_names`]; false when the function has no such field.
+    pub fn set_field(&mut self, name: &str, val: f64) -> bool {
+        let slot: Option<&mut f64> = match (&mut *self, name) {
+            (FnSpec::Const { v }, "v") => Some(v),
+            (FnSpec::Ramp { y0, .. }, "y0") => Some(y0),
+            (FnSpec::Ramp { slope, .. }, "slope") => Some(slope),
+            (FnSpec::Sine { amp, .. }, "amp") => Some(amp),
+            (FnSpec::Sine { freq, .. }, "freq") => Some(freq),
+            (FnSpec::Sine { phase, .. }, "phase") => Some(phase),
+            (FnSpec::Sine { offset, .. }, "offset") => Some(offset),
+            (FnSpec::Step { t0, .. }, "t0") => Some(t0),
+            (FnSpec::Step { y0, .. }, "y0") => Some(y0),
+            (FnSpec::Step { t1, .. }, "t1") => Some(t1),
+            (FnSpec::Step { y1, .. }, "y1") => Some(y1),
+            (FnSpec::Pulse { t_on, .. }, "t_on") => Some(t_on),
+            (FnSpec::Pulse { t_off, .. }, "t_off") => Some(t_off),
+            (FnSpec::Pulse { value, .. }, "value") => Some(value),
+            (FnSpec::Table { pts }, n) => n.split_once('.').and_then(|(i, axis)| {
+                let p = pts.get_mut(i.parse::<usize>().ok()?)?;
+                match axis {
+                    "x" => Some(&mut p[0]),
+                    "y" => Some(&mut p[1]),
+                    _ => None,
+                }
+            }),
+            (FnSpec::Poly { c }, n) => n.strip_prefix('c').and_then(|k| k.parse::<usize>().ok()).and_then(|k| c.get_mut(k)),
+            _ => None,
+        };
+        match slot {
+            Some(r) => {
+                *r = val;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Unit of a field for a function of `x_unit` with values in `y_unit` (what an expression for the field
+    /// is checked against): x fields in `x_unit`, y fields in `y_unit`, slope `y/x`, frequency `1/x`
+    /// (`Hz` when x is time), phase `rad`, polynomial coefficient `i` `y/x^i`.
+    pub fn field_unit(&self, name: &str, x_unit: &str, y_unit: &str) -> String {
+        let per = |y: &str, x: &str, n: usize| -> String {
+            if x.is_empty() || y.is_empty() {
+                return String::new();
+            }
+            match n {
+                0 => y.to_string(),
+                1 => format!("{y}/({x})"),
+                n => format!("{y}/({x})^{n}"),
+            }
+        };
+        match (self, name) {
+            (FnSpec::Ramp { .. }, "slope") => per(y_unit, x_unit, 1),
+            (FnSpec::Sine { .. }, "freq") => {
+                if x_unit == "s" {
+                    "Hz".into()
+                } else {
+                    per("1", x_unit, 1)
+                }
+            }
+            (FnSpec::Sine { .. }, "phase") => "rad".into(),
+            (FnSpec::Step { .. }, "t0" | "t1") | (FnSpec::Pulse { .. }, "t_on" | "t_off") => x_unit.to_string(),
+            (FnSpec::Table { .. }, n) if n.ends_with(".x") => x_unit.to_string(),
+            (FnSpec::Poly { .. }, n) => per(y_unit, x_unit, n.strip_prefix('c').and_then(|k| k.parse().ok()).unwrap_or(0)),
+            _ => y_unit.to_string(),
+        }
+    }
+
     /// Re-reads the data file of a `File` function.
     pub fn reload(&mut self) -> Result<(), String> {
         if let FnSpec::File { path, x_col, y_col, scale, pts } = self {
@@ -276,9 +406,9 @@ pub struct Component {
     /// Geometry, mesh settings and connection areas of a finite element part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fe: Option<crate::fe::FePart>,
-    /// ports moved by the user on the model map: side of the box and order along it (0..1)
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub port_places: BTreeMap<String, PortPlace>,
+    /// interfaces moved by the user on the model map: side of the box and order along it (0..1)
+    #[serde(default, rename = "interface_places", alias = "port_places", skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_places: BTreeMap<String, InterfacePlace>,
     /// box size on the model map (canvas units; None = default)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<[f32; 2]>,
@@ -289,6 +419,12 @@ pub struct Component {
     /// differ from the definition's unit); stored values always stay in the definition's unit
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub units: BTreeMap<String, String>,
+    /// Numeric fields of function attributes (amplitude of a sine, a table value, ...) given as expressions
+    /// of case parameters instead of numbers: key `<attribute>.<function type>.<field>` (for example
+    /// `fn.sine.amp`, `fn.table.2.y`, see [`FnSpec::field_names`]), value the expression text as in
+    /// [`Value::Param`]. The number stored in the function is the fallback shown while the expression is on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fn_exprs: BTreeMap<String, String>,
 }
 
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -341,28 +477,30 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PortPlace {
+pub struct InterfacePlace {
     pub side: crate::library::Side,
     pub order: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct PortRef {
+pub struct InterfaceRef {
     pub comp: u32,
-    pub port: String,
+    /// name of the interface (files written before the rename call it "port")
+    #[serde(rename = "interface", alias = "port")]
+    pub interface: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Connection {
-    pub a: PortRef,
-    pub b: PortRef,
+    pub a: InterfaceRef,
+    pub b: InterfaceRef,
     /// Control points of the (straight-segment) connection line on the model map.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pts: Vec<[f32; 2]>,
     /// Where the line attaches to the boxes of `a` and `b` (side and position along it). None:
-    /// at the ports themselves. The ports (the logical ends) do not depend on it.
+    /// at the interfaces themselves. The interfaces (the logical ends) do not depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ends: Option<[PortPlace; 2]>,
+    pub ends: Option<[InterfacePlace; 2]>,
     /// Attach the line to the sides of the two boxes that face each other (shortest line),
     /// recomputed when the boxes move.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -472,13 +610,39 @@ impl LinearSolver {
     pub fn name(self) -> &'static str {
         match self {
             LinearSolver::SparseLU => "SparseLU (direct, Eigen LU of the unscaled system; singular systems go to the SparseQR path)",
-            LinearSolver::SparseQR => "SparseQR (direct, tolerates redundant constraints: equilibrated fast LU / LDLᵀ, sparse QR only for free motions)",
+            LinearSolver::SparseQR => "SparseQR (direct, tolerates redundant constraints: equilibrated fast LU / LDL^T, sparse QR only for free motions)",
             LinearSolver::BarzilaiBorwein => "ChSolverBB (iterative VI, rigid systems only)",
             LinearSolver::Apgd => "ChSolverAPGD (iterative VI, rigid systems only)",
             LinearSolver::Psor => "ChSolverPSOR (iterative VI, rigid systems only)",
             LinearSolver::Admm => "ChSolverADMM (VI with springs / FEA: clutch & brake slip)",
             LinearSolver::PardisoMkl => if cfg!(target_os = "macos") { "Apple Accelerate sparse QR (multithreaded direct; replaces Pardiso MKL)" } else { "ChSolverPardisoMKL (Intel oneMKL Pardiso, multithreaded direct)" },
             LinearSolver::Mumps => "ChSolverMumps (MUMPS, direct)",
+        }
+    }
+    /// Solver name only (what the solver dropdown shows): the text of [`LinearSolver::name`] before the parenthesis.
+    pub fn label(self) -> &'static str {
+        match self {
+            LinearSolver::SparseLU => "SparseLU",
+            LinearSolver::SparseQR => "SparseQR",
+            LinearSolver::BarzilaiBorwein => "ChSolverBB",
+            LinearSolver::Apgd => "ChSolverAPGD",
+            LinearSolver::Psor => "ChSolverPSOR",
+            LinearSolver::Admm => "ChSolverADMM",
+            LinearSolver::PardisoMkl => if cfg!(target_os = "macos") { "Apple Accelerate sparse QR" } else { "ChSolverPardisoMKL" },
+            LinearSolver::Mumps => "ChSolverMumps",
+        }
+    }
+    /// What the solver is, shown in a row under the dropdown (plain ASCII: every glyph exists in the GUI fonts).
+    pub fn detail(self) -> &'static str {
+        match self {
+            LinearSolver::SparseLU => "Direct, Eigen LU of the unscaled system; singular systems go to the SparseQR path.",
+            LinearSolver::SparseQR => "Direct, tolerates redundant constraints: equilibrated fast LU / LDL^T, sparse QR only for free motions.",
+            LinearSolver::BarzilaiBorwein => "Iterative VI solver, rigid systems only.",
+            LinearSolver::Apgd => "Iterative VI solver, rigid systems only.",
+            LinearSolver::Psor => "Iterative VI solver, rigid systems only.",
+            LinearSolver::Admm => "VI solver that also handles springs and FEA: clutch and brake slip.",
+            LinearSolver::PardisoMkl => if cfg!(target_os = "macos") { "Multithreaded direct solver; replaces Pardiso MKL on macOS." } else { "Intel oneMKL Pardiso, multithreaded direct solver." },
+            LinearSolver::Mumps => "MUMPS, direct solver.",
         }
     }
     pub fn code(self) -> i32 {
@@ -796,6 +960,9 @@ impl Default for Study {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CaseParam {
     pub name: String,
+    /// unit the values are given in (`mm`, `N/m^2`, `L/min`, `-` for a plain number); empty = unspecified.
+    /// Plain expressions use the values as typed; expressions with `[unit]` annotations convert by this unit
+    /// and check dimensions (see [`crate::expr`]).
     #[serde(default)]
     pub unit: String,
     #[serde(default)]
@@ -811,7 +978,7 @@ pub struct Case {
 }
 
 /// Parametric case setup: each parameter has one value per case; component attributes
-/// refer to parameters as `[name]`.
+/// refer to parameters as `[name]`, or as expressions of them with units (see [`crate::expr`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CaseSetup {
     pub cases: Vec<Case>,
@@ -828,22 +995,27 @@ impl CaseSetup {
     pub fn value(&self, name: &str, case: usize) -> Option<f64> {
         self.params.iter().find(|p| p.name == name).and_then(|p| p.values.get(case).copied())
     }
-    /// Value of an attribute written `[text]`: a case parameter name, or an arithmetic expression
-    /// over case parameters (`+ - * / ^`, parentheses, `pi`, `sqrt abs sin cos tan atan atan2 exp ln
-    /// min max pow eq lt gt if(c, a, b)`), e.g. `-speed_kph/3.6` or `if(eq(shape, 1), 0.2, -5)`.
+    /// Lookup of the parameters for case `case`: value as typed in the Case Setup and the unit text.
+    pub fn lookup(&self, case: usize) -> impl Fn(&str) -> Option<(f64, String)> + '_ {
+        move |n: &str| self.params.iter().find(|p| p.name == n).and_then(|p| p.values.get(case).map(|v| (*v, p.unit.clone())))
+    }
+    /// Value of an attribute written `[text]`: a case parameter name, or an expression over case
+    /// parameters with units (see [`crate::expr`]), e.g. `-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)` or
+    /// `2*L + 5[mm]`. Without a target unit an expression with `[unit]` annotations gives its SI value.
     pub fn eval(&self, text: &str, case: usize) -> Result<f64, String> {
-        let t = text.trim();
-        if let Some(v) = self.value(t, case) {
-            return Ok(v);
-        }
-        let lookup = |n: &str| self.value(n, case);
-        let mut ex = Expr { s: t.as_bytes(), i: 0, vars: &lookup };
-        let v = ex.sum()?;
-        ex.skip();
-        if ex.i < ex.s.len() {
-            return Err(format!("unexpected '{}' in [{t}]", &t[ex.i..]));
-        }
-        Ok(v)
+        self.eval_attr(text, case, "")
+    }
+    /// [`CaseSetup::eval`] for an attribute whose unit is `unit`: an expression with `[unit]` annotations is
+    /// converted into it and its dimension is checked against it.
+    pub fn eval_attr(&self, text: &str, case: usize, unit: &str) -> Result<f64, String> {
+        let lk = self.lookup(case);
+        crate::expr::eval(text, &lk, unit)
+    }
+    /// Unit check of an attribute expression for case `case` (the verdict, message and value the property
+    /// editor shows); one entry per `;`-separated part of a vector text.
+    pub fn check_attr(&self, text: &str, case: usize, unit: &str) -> Vec<crate::expr::Check> {
+        let lk = self.lookup(case);
+        crate::expr::check_parts(text, &lk, unit)
     }
     pub fn add_case(&mut self) {
         let n = self.cases.len();
@@ -873,178 +1045,36 @@ impl CaseSetup {
 }
 
 /// Names of the case parameters used by an attribute `[text]` (one name, or the identifiers of an
-/// expression; `;` separates the components of a vector attribute).
+/// expression; `;` separates the components of a vector attribute). See [`crate::expr`].
 pub fn expr_params(text: &str) -> Vec<String> {
-    let t = text.trim();
-    if !t.contains(|c: char| "+-*/^();,".contains(c)) {
-        return vec![t.to_string()];
-    }
-    let b = t.as_bytes();
-    let (mut out, mut i) = (vec![], 0);
-    while i < b.len() {
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            let st = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            let mut j = i;
-            while j < b.len() && b[j] == b' ' {
-                j += 1;
-            }
-            let id = &t[st..i];
-            let num_exp = st > 0 && b[st - 1].is_ascii_digit() && (id.starts_with('e') || id.starts_with('E')) && id[1..].chars().all(|c| c.is_ascii_digit());
-            if !(j < b.len() && b[j] == b'(') && id != "pi" && !num_exp {
-                out.push(id.to_string());
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+    crate::expr::names(text)
 }
 
-/// Recursive-descent evaluator of the case-parameter expressions (see [`CaseSetup::eval`]).
-struct Expr<'a> {
-    s: &'a [u8],
-    i: usize,
-    vars: &'a dyn Fn(&str) -> Option<f64>,
+/// Unit an attribute is written in: the unit of a number / vector attribute, the y unit of a function
+/// attribute, empty for the others (and for unknown kinds / keys).
+pub fn attr_unit(kind: &str, key: &str) -> String {
+    use crate::library::ParamKind;
+    match crate::library::def(kind).and_then(|d| d.param(key)).map(|p| &p.kind) {
+        Some(ParamKind::Num(u)) | Some(ParamKind::Vec3(u)) => u.to_string(),
+        Some(ParamKind::Func(_, y)) => y.to_string(),
+        _ => String::new(),
+    }
 }
 
-impl Expr<'_> {
-    fn skip(&mut self) {
-        while self.i < self.s.len() && self.s[self.i] == b' ' {
-            self.i += 1;
-        }
+/// x unit of a function attribute: the text in square brackets of its x label (`"t [s]"` gives `s`).
+pub fn attr_x_unit(kind: &str, key: &str) -> String {
+    use crate::library::ParamKind;
+    match crate::library::def(kind).and_then(|d| d.param(key)).map(|p| &p.kind) {
+        Some(ParamKind::Func(x, _)) => x_unit_of_label(x),
+        _ => String::new(),
     }
-    fn eat(&mut self, c: u8) -> bool {
-        self.skip();
-        if self.i < self.s.len() && self.s[self.i] == c {
-            self.i += 1;
-            true
-        } else {
-            false
-        }
-    }
-    fn sum(&mut self) -> Result<f64, String> {
-        let mut v = self.product()?;
-        loop {
-            if self.eat(b'+') {
-                v += self.product()?;
-            } else if self.eat(b'-') {
-                v -= self.product()?;
-            } else {
-                return Ok(v);
-            }
-        }
-    }
-    fn product(&mut self) -> Result<f64, String> {
-        let mut v = self.unary()?;
-        loop {
-            if self.eat(b'*') {
-                v *= self.unary()?;
-            } else if self.eat(b'/') {
-                v /= self.unary()?;
-            } else {
-                return Ok(v);
-            }
-        }
-    }
-    fn unary(&mut self) -> Result<f64, String> {
-        if self.eat(b'-') {
-            return Ok(-self.unary()?);
-        }
-        if self.eat(b'+') {
-            return self.unary();
-        }
-        let base = self.atom()?;
-        if self.eat(b'^') {
-            return Ok(base.powf(self.unary()?));
-        }
-        Ok(base)
-    }
-    fn atom(&mut self) -> Result<f64, String> {
-        self.skip();
-        let st = self.i;
-        let c = *self.s.get(self.i).ok_or("incomplete expression")?;
-        if c == b'(' {
-            self.i += 1;
-            let v = self.sum()?;
-            return if self.eat(b')') { Ok(v) } else { Err("missing ')'".into()) };
-        }
-        if c == b'[' {
-            self.i += 1;
-            while self.i < self.s.len() && self.s[self.i] != b']' {
-                self.i += 1;
-            }
-            let name = String::from_utf8_lossy(&self.s[st + 1..self.i]).trim().to_string();
-            self.i += 1;
-            return (self.vars)(&name).ok_or_else(|| format!("case parameter [{name}] is not defined"));
-        }
-        if c.is_ascii_digit() || c == b'.' {
-            while self.i < self.s.len() && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.') {
-                self.i += 1;
-            }
-            if self.i < self.s.len() && (self.s[self.i] == b'e' || self.s[self.i] == b'E') {
-                let mut j = self.i + 1;
-                if j < self.s.len() && (self.s[j] == b'+' || self.s[j] == b'-') {
-                    j += 1;
-                }
-                if j < self.s.len() && self.s[j].is_ascii_digit() {
-                    while j < self.s.len() && self.s[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    self.i = j;
-                }
-            }
-            let t = std::str::from_utf8(&self.s[st..self.i]).unwrap_or("");
-            return t.parse().map_err(|_| format!("bad number '{t}'"));
-        }
-        if c.is_ascii_alphabetic() || c == b'_' {
-            while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
-                self.i += 1;
-            }
-            let id = String::from_utf8_lossy(&self.s[st..self.i]).to_string();
-            if self.eat(b'(') {
-                let mut args = vec![];
-                if !self.eat(b')') {
-                    loop {
-                        args.push(self.sum()?);
-                        if self.eat(b')') {
-                            break;
-                        }
-                        if !self.eat(b',') {
-                            return Err(format!("missing ')' after the arguments of {id}"));
-                        }
-                    }
-                }
-                let a = |k: usize| args.get(k).copied().ok_or_else(|| format!("{id}() needs more arguments"));
-                let b = |x: bool| if x { 1.0 } else { 0.0 };
-                return Ok(match id.as_str() {
-                    "sqrt" => a(0)?.sqrt(),
-                    "abs" => a(0)?.abs(),
-                    "sin" => a(0)?.sin(),
-                    "cos" => a(0)?.cos(),
-                    "tan" => a(0)?.tan(),
-                    "atan" => a(0)?.atan(),
-                    "atan2" => a(0)?.atan2(a(1)?),
-                    "exp" => a(0)?.exp(),
-                    "ln" => a(0)?.ln(),
-                    "min" => a(0)?.min(a(1)?),
-                    "max" => a(0)?.max(a(1)?),
-                    "pow" => a(0)?.powf(a(1)?),
-                    "eq" => b((a(0)? - a(1)?).abs() < 1e-9),
-                    "lt" => b(a(0)? < a(1)?),
-                    "gt" => b(a(0)? > a(1)?),
-                    "if" => if a(0)? != 0.0 { a(1)? } else { a(2)? },
-                    _ => return Err(format!("unknown function {id}()")),
-                });
-            }
-            if id == "pi" {
-                return Ok(std::f64::consts::PI);
-            }
-            return (self.vars)(&id).ok_or_else(|| format!("case parameter [{id}] is not defined"));
-        }
-        Err(format!("unexpected '{}'", c as char))
+}
+
+/// `"t [s]"` → `"s"`; a label without brackets has no unit.
+pub fn x_unit_of_label(label: &str) -> String {
+    match (label.find('['), label.rfind(']')) {
+        (Some(a), Some(b)) if b > a => label[a + 1..b].trim().to_string(),
+        _ => String::new(),
     }
 }
 
@@ -1068,7 +1098,14 @@ pub struct Project {
     #[serde(default)]
     pub cases: CaseSetup,
     pub next_id: u32,
+    /// Version of the model format ([`FORMAT`]); 0 for files written before versions were stored. `migrate` upgrades
+    /// older models (renamed attributes, interfaces and choices) and sets it.
+    #[serde(default)]
+    pub format: u32,
 }
+
+/// Current version of the model format (see [`Project::format`] and `migrate`).
+pub const FORMAT: u32 = 1;
 
 impl Default for Project {
     fn default() -> Self {
@@ -1081,6 +1118,7 @@ impl Default for Project {
             study: Study::default(),
             cases: CaseSetup::default(),
             next_id: 1,
+            format: FORMAT,
         }
     }
 }
@@ -1109,7 +1147,7 @@ impl Project {
         };
         let params = def.map(|d| d.params.iter().map(|p| (p.key.to_string(), p.default.clone())).collect()).unwrap_or_default();
         let fe = crate::fe::FePart::default_for(kind);
-        self.components.push(Component { id, kind: kind.into(), name, pos, params, note: String::new(), fe, port_places: BTreeMap::new(), size: None, image: None, units: BTreeMap::new() });
+        self.components.push(Component { id, kind: kind.into(), name, pos, params, note: String::new(), fe, interface_places: BTreeMap::new(), size: None, image: None, units: BTreeMap::new(), fn_exprs: BTreeMap::new() });
         id
     }
 
@@ -1120,8 +1158,8 @@ impl Project {
 
     /// Adds a connection (ignored if it already exists); returns true if it was added.
     pub fn connect(&mut self, a: (u32, &str), b: (u32, &str)) -> bool {
-        let ca = PortRef { comp: a.0, port: a.1.into() };
-        let cb = PortRef { comp: b.0, port: b.1.into() };
+        let ca = InterfaceRef { comp: a.0, interface: a.1.into() };
+        let cb = InterfaceRef { comp: b.0, interface: b.1.into() };
         if ca == cb || self.connections.iter().any(|c| (c.a == ca && c.b == cb) || (c.a == cb && c.b == ca)) {
             return false;
         }
@@ -1129,7 +1167,7 @@ impl Project {
         true
     }
 
-    /// Connects two ports with a line attached to the facing sides of the two boxes.
+    /// Connects two interfaces with a line attached to the facing sides of the two boxes.
     pub fn connect_auto(&mut self, a: (u32, &str), b: (u32, &str)) -> bool {
         if !self.connect(a, b) {
             return false;
@@ -1140,9 +1178,9 @@ impl Project {
         true
     }
 
-    /// Ports of component `id` (static library ports plus connection areas of FE parts).
-    pub fn ports(&self, id: u32) -> Vec<crate::library::PortDef> {
-        self.comp(id).map(crate::library::ports_of).unwrap_or_default()
+    /// Interfaces of component `id` (static library interfaces plus connection areas of FE parts).
+    pub fn interfaces(&self, id: u32) -> Vec<crate::library::InterfaceDef> {
+        self.comp(id).map(crate::library::interfaces_of).unwrap_or_default()
     }
 
     /// Sets a parameter (builder-style helper used by demos).
@@ -1158,24 +1196,139 @@ impl Project {
         }
     }
 
-    /// Case-parameter names referenced by component attributes.
+    /// Case-parameter names referenced by component attributes (including the expressions of function fields).
     pub fn referenced_params(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .components
-            .iter()
-            .flat_map(|c| c.params.values())
-            .filter_map(|p| match p {
-                // a defined parameter name is taken as it is, anything else as an expression
-                Value::Param(n) if self.cases.params.iter().any(|x| x.name == n.trim()) => Some(vec![n.trim().to_string()]),
-                Value::Param(n) => Some(expr_params(n)),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        let mut v: Vec<String> = vec![];
+        let mut add = |text: &str| {
+            let t = text.trim();
+            // a defined parameter name is taken as it is, anything else as an expression
+            if self.cases.params.iter().any(|x| x.name == t) {
+                v.push(t.to_string());
+            } else {
+                v.extend(expr_params(text));
+            }
+        };
+        for c in &self.components {
+            for p in c.params.values() {
+                if let Value::Param(n) = p {
+                    add(n);
+                }
+            }
+            for t in c.fn_exprs.values() {
+                add(t);
+            }
+        }
         v.sort();
         v.dedup();
         v
     }
+
+    /// The function `f` of attribute `key` of `comp` with the fields that are expressions of case parameters
+    /// (`Component::fn_exprs`) evaluated for `case`. Fields whose expression does not belong to the current
+    /// function type are ignored. A table is kept sorted by x.
+    pub fn resolve_fn_fields(&self, comp: &Component, key: &str, f: &FnSpec, case: usize) -> Result<FnSpec, String> {
+        let prefix = format!("{key}.{}.", f.variant_key());
+        let mut out = f.clone();
+        let (xu, yu) = (attr_x_unit(&comp.kind, key), attr_unit(&comp.kind, key));
+        let mut touched = false;
+        for (k, text) in comp.fn_exprs.range(prefix.clone()..) {
+            let Some(field) = k.strip_prefix(&prefix) else { break };
+            if f.field(field).is_none() {
+                continue;
+            }
+            let unit = f.field_unit(field, &xu, &yu);
+            let v = self.cases.eval_attr(text, case, &unit).map_err(|e| format!("{}: '{key}' {field} [{}]: {e} (Case Setup)", comp.name, text.trim()))?;
+            out.set_field(field, v);
+            touched = true;
+        }
+        if touched && let FnSpec::Table { pts } = &mut out {
+            pts.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        Ok(out)
+    }
+
+    /// Every attribute text of the model that is an expression: `[...]` attributes and parameterized function
+    /// fields, with the unit each is checked against.
+    pub fn expr_sites(&self) -> Vec<ExprSite> {
+        let mut out = vec![];
+        for c in &self.components {
+            for (key, v) in &c.params {
+                if let Value::Param(text) = v {
+                    out.push(ExprSite { comp: c.id, comp_name: c.name.clone(), key: key.clone(), field: None, text: text.clone(), unit: attr_unit(&c.kind, key) });
+                }
+            }
+            for (k, text) in &c.fn_exprs {
+                // `<attribute>.<function type>.<field>`: only entries that belong to the current function
+                let Some((key, rest)) = k.split_once('.') else { continue };
+                let Some((variant, field)) = rest.split_once('.') else { continue };
+                let Some(Value::Func(f)) = c.params.get(key) else { continue };
+                if f.variant_key() != variant || f.field(field).is_none() {
+                    continue;
+                }
+                let unit = f.field_unit(field, &attr_x_unit(&c.kind, key), &attr_unit(&c.kind, key));
+                out.push(ExprSite { comp: c.id, comp_name: c.name.clone(), key: key.to_string(), field: Some(field.to_string()), text: text.clone(), unit });
+            }
+        }
+        out
+    }
+
+    /// Problems of the attribute expressions for the model check: syntax errors, undefined parameters and unit
+    /// mismatches (see [`crate::expr::Check::severity`]); notes are left out. Evaluated for the first active case.
+    pub fn expr_issues(&self) -> Vec<ExprIssue> {
+        // every active case: a function field that fails to resolve in one case would otherwise
+        // fall back to its stored number in that case's run without notice
+        let mut cases: Vec<usize> = self.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| i).collect();
+        if cases.is_empty() {
+            cases.push(0);
+        }
+        let mut out: Vec<ExprIssue> = vec![];
+        for site in self.expr_sites() {
+            for &case in &cases {
+                for ck in self.cases.check_attr(&site.text, case, &site.unit) {
+                    let error = match ck.severity() {
+                        crate::expr::Severity::Error => true,
+                        crate::expr::Severity::Warning => false,
+                        _ => continue,
+                    };
+                    let what = match &site.field {
+                        Some(f) => format!("'{}' ({f})", site.key),
+                        None => format!("'{}'", site.key),
+                    };
+                    let mut msg = format!("{what}: [{}]: {}", site.text.trim(), ck.message);
+                    if cases.len() > 1 {
+                        msg.push_str(&format!(" (case {})", case + 1));
+                    }
+                    // the same problem in every case is reported once
+                    let base = format!("{what}: [{}]: {}", site.text.trim(), ck.message);
+                    if !out.iter().any(|o| o.comp == site.comp && o.msg.starts_with(&base)) {
+                        out.push(ExprIssue { comp: site.comp, error, msg });
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One attribute text that is an expression of case parameters ([`Project::expr_sites`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExprSite {
+    pub comp: u32,
+    pub comp_name: String,
+    pub key: String,
+    /// field of a function attribute (None: the attribute itself)
+    pub field: Option<String>,
+    pub text: String,
+    /// unit of the attribute (or function field) the text is checked against
+    pub unit: String,
+}
+
+/// A problem found in an attribute expression ([`Project::expr_issues`]); `msg` is prefixed with the attribute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExprIssue {
+    pub comp: u32,
+    pub error: bool,
+    pub msg: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]

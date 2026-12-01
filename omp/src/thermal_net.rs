@@ -1,15 +1,15 @@
 //! Lumped heat transfer network (`th_*` components) and its coupling to circuits and thermal FE parts.
 //!
-//! * Heat ports wired together form a thermal node. Thermal Masses give a node its heat capacity,
+//! * Heat interfaces wired together form a thermal node. Thermal Masses give a node its heat capacity,
 //!   a Fixed Temperature holds it, Heat Flow Sources feed it; Conduction, Convection and Radiation
-//!   carry heat between two nodes (or to a fluid / environment temperature when their second port
+//!   carry heat between two nodes (or to a fluid / environment temperature when their second interface
 //!   is left open); a Coolant Flow carries the enthalpy of a moving fluid from its `in` node to its
 //!   `out` node (upwind, one-way, with optional pump losses). Nodes without heat capacity are
 //!   algebraic (steady heat balance).
-//! * Circuit components with a heat port (resistors, inductors, power semiconductors, motors) put
+//! * Circuit components with a heat interface (resistors, inductors, power semiconductors, motors) put
 //!   their losses into the node they are wired to and take its temperature (the case temperature
 //!   of a power device); with the self-heating model on, their heat capacity is added to the node.
-//! * A heat port may also be wired to a painted surface (connection area) of a multiphysics thermal
+//! * A heat interface may also be wired to a painted surface (connection area) of a multiphysics thermal
 //!   or thermo-elastic FE part. That surface is then a node whose temperature is the area-weighted
 //!   mean of the FE surface: conduction / convection / radiation to it become Chrono face loads
 //!   (ChLoaderHeatConvection with h = G/A, ChLoaderHeatRadiation) whose fluid / environment
@@ -26,7 +26,7 @@
 use crate::assemble::{Ctx, NodeSet, Probe, Target, P};
 use crate::circuit::engine::{self as eng, Circuit};
 use crate::circuit::linalg::{Lu, Mat};
-use crate::library::{choice, func, num, port, text, Cat, CompDef, Dim, Domain, ParamDef, PortDef, Side};
+use crate::library::{choice, func, num, interface, text, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 use crate::validate::Issue;
 use std::collections::HashMap;
@@ -47,8 +47,8 @@ pub fn is_thermal(kind: &str) -> bool {
     kind.starts_with("th_")
 }
 
-fn hp(name: &str, side: Side) -> PortDef {
-    port(name, Domain::Heat, false, side)
+fn hp(name: &str, side: Side) -> InterfaceDef {
+    interface(name, Domain::Heat, false, side)
 }
 
 /// Primary object of the built-in lumped thermal network that computes the component.
@@ -68,8 +68,8 @@ fn network_object(kind: &str) -> &'static str {
     }
 }
 
-fn ct(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, ports: Vec<PortDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Thermal, also: &[Dim::D3], icon, chrono: network_object(kind), description, ports, params }
+fn ct(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, interfaces: Vec<InterfaceDef>, params: Vec<ParamDef>) -> CompDef {
+    CompDef { kind, name, dim: Dim::D0, cat: Cat::Thermal, also: &[Dim::D3], icon, chrono: network_object(kind), description, interfaces, params }
 }
 
 fn t_fn(key: &'static str, label: &'static str) -> ParamDef {
@@ -83,7 +83,7 @@ pub fn defs() -> Vec<CompDef> {
             "th_mass",
             "Thermal Mass",
             "▣",
-            "Heat capacity of a lumped body (heat sink, housing, coolant volume, …): C·dT/dt equals the net heat flow into its node. Wire its port to the other heat ports of the node.",
+            "Heat capacity of a lumped body (heat sink, housing, coolant volume, …): C·dT/dt equals the net heat flow into its node. Wire its interface to the other heat interfaces of the node.",
             vec![hp("node", Side::Top)],
             vec![
                 choice("mode", "Definition", "Main", MASS_MODES, "Heat capacity"),
@@ -140,19 +140,19 @@ pub fn defs() -> Vec<CompDef> {
         ),
         ct(
             "th_convection",
-            "Convection",
+            "Convection (heat network)",
             "≋",
             "Convective heat transfer from a surface to a fluid: Q = h·A·(T_surface − T_fluid). The fluid is the node wired to 'fluid', or, with 'fluid' open, a fluid temperature T_f(t). On a painted FE surface it acts as a convective heat load on those faces.",
             vec![hp("surface", Side::Left), hp("fluid", Side::Right)],
             vec![
-                num("h", "Film coefficient h", "Main", "W/(m²·K)", 10.0).help("≈ 5–25 natural convection in air, 25–250 forced air, 500–10 000 liquid cooling."),
+                num("h", "Heat transfer coefficient h", "Main", "W/(m²·K)", 10.0).help("≈ 5–25 natural convection in air, 25–250 forced air, 500–10 000 liquid cooling."),
                 num("area", "Area A", "Main", "m²", 0.01).help(area_help),
-                t_fn("Tf", "Fluid temperature (fluid port open)"),
+                t_fn("Tf", "Fluid temperature (fluid interface open)"),
             ],
         ),
         ct(
             "th_radiation",
-            "Radiation",
+            "Radiation (heat network)",
             "☀",
             "Thermal radiation from a surface to its surroundings: Q = ε·F·σ·A·(T_surface⁴ − T_env⁴). The environment is the node wired to 'env', or, with 'env' open, a temperature T_env(t). On a painted FE surface it acts as a radiative heat load on those faces.",
             vec![hp("surface", Side::Left), hp("env", Side::Right)],
@@ -160,7 +160,7 @@ pub fn defs() -> Vec<CompDef> {
                 num("emissivity", "Emissivity ε", "Main", "-", 0.9).help("≈ 0.05 polished aluminium, 0.8–0.9 anodized / painted, 0.95 black."),
                 num("view", "View factor F", "Main", "-", 1.0),
                 num("area", "Area A", "Main", "m²", 0.01).help(area_help),
-                t_fn("Tenv", "Environment temperature (env port open)"),
+                t_fn("Tenv", "Environment temperature (env interface open)"),
             ],
         ),
         CompDef {
@@ -172,7 +172,7 @@ pub fn defs() -> Vec<CompDef> {
             icon: "⊛",
             chrono: network_object("th_pump"),
             description: "Shaft-driven pump (or fan) of a coolant stream from 'in' to 'out', following the affinity laws: the flow rate is proportional to the shaft speed, Q = Q_rated·n/n_rated, the shaft power to its cube, P = P_rated·(n/n_rated)³, and the pump loads its shaft with the torque P/ω against the rotation (an electric motor, an engine belt or a turbine drives it through a Shaft). Like a Coolant Flow it carries the enthalpy ṁ·c_p·T of the upstream node downstream; a fraction of the shaft power ends up as heat in the fluid. Coolant Flows of the same loop follow its flow with 'Same flow as' = this pump. Channels: enthalpy flow, temperatures, flow rate, speed, shaft power, load torque.",
-            ports: vec![hp("in", Side::Left), hp("out", Side::Right), port("shaft", Domain::Shaft, false, Side::Bottom)],
+            interfaces: vec![hp("in", Side::Left), hp("out", Side::Right), interface("shaft", Domain::Shaft, false, Side::Bottom)],
             params: vec![
                 num("q", "Flow rate at the rated speed", "Main", "L/min", 10.0),
                 num("n_rated", "Rated speed", "Main", "rpm", 3000.0),
@@ -191,8 +191,8 @@ pub fn defs() -> Vec<CompDef> {
             vec![
                 num("g", "Effective conductance G", "Main", "W/K", 5.0).help("1 / (evaporator + vapor + condenser resistances): ≈ 2–10 W/K for a 6–8 mm copper–water heat pipe, 20–100 W/K for vapor chambers."),
                 num("q_max", "Maximum heat flow Q_max (capillary limit)", "Main", "W", 30.0),
-                num("t_min", "Lowest operating temperature", "Operating range", "K", 278.15).help("Below it the working fluid is frozen / too viscous (water: ≈ 5 °C)."),
-                num("t_max", "Highest operating temperature", "Operating range", "K", 523.15).help("Above it the pipe dries out or over-pressurizes (water: ≈ 250 °C)."),
+                num("T_min", "Lowest operating temperature", "Operating range", "K", 278.15).help("Below it the working fluid is frozen / too viscous (water: ≈ 5 °C)."),
+                num("T_max", "Highest operating temperature", "Operating range", "K", 523.15).help("Above it the pipe dries out or over-pressurizes (water: ≈ 250 °C)."),
                 num("g_off", "Wall conductance G_off", "Operating range", "W/K", 0.05).help("Conduction of the empty wall outside the operating range."),
             ],
         ),
@@ -219,7 +219,7 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_thermal(kind) {
         return "";
     }
-    "Heat ports wired together form a thermal node (kelvin).\n\nA heat port wired to a painted surface (connection area) of a multiphysics thermal or thermo-elastic FE part couples the network to that surface. The surface temperature is its area-weighted mean, and conduction, convection, radiation, heat sources and circuit losses act on the FE faces. The network exchanges data with the finite element parts once per Run Setup step: the FE loads use the network temperatures of the start of the step.\n\nCircuit components with a heat port (resistor, inductor, diode, MOSFET, IGBT, motors) feed their losses into the node they are wired to.\n\nA Coolant Flow carries heat with a moving fluid between two lumped nodes (upwind: the downstream node receives ṁ·c_p·T of the upstream node). For a liquid cooling loop, wire Thermal Masses (coolant volumes) and Coolant Flows into a ring. A flow named in 'Same flow as' follows the pump."
+    "Heat interfaces wired together form a thermal node (kelvin).\n\nA heat interface wired to a painted surface (connection area) of a multiphysics thermal or thermo-elastic FE part couples the network to that surface. The surface temperature is its area-weighted mean, and conduction, convection, radiation, heat sources and circuit losses act on the FE faces. The network exchanges data with the finite element parts once per Run Setup step: the FE loads use the network temperatures of the start of the step.\n\nCircuit components with a heat interface (resistor, inductor, diode, MOSFET, IGBT, motors) feed their losses into the node they are wired to.\n\nA Coolant Flow carries heat with a moving fluid between two lumped nodes (upwind: the downstream node receives ṁ·c_p·T of the upstream node). For a liquid cooling loop, wire Thermal Masses (coolant volumes) and Coolant Flows into a ring. A flow named in 'Same flow as' follows the pump."
 }
 
 // ------------------------------------------------------------------------------------------ model
@@ -229,7 +229,7 @@ pub fn notes(kind: &str) -> &'static str {
 enum End {
     Node(usize),
     Surf(usize),
-    /// open port: the fluid / environment temperature function of the component
+    /// open interface: the fluid / environment temperature function of the component
     Free,
 }
 
@@ -350,7 +350,7 @@ struct Attach {
     fn_q: i32,
     /// loss of the last step [W]
     p: f64,
-    /// port: 0 the heat port of a lossy device, 1 / 2 the hot / cold side of a thermoelectric module
+    /// interface: 0 the heat interface of a lossy device, 1 / 2 the hot / cold side of a thermoelectric module
     side: u8,
 }
 
@@ -369,7 +369,7 @@ pub struct Runtime {
     iterations: usize,
     /// no Chrono parts (circuit and heat transfer components only)
     pub pure: bool,
-    /// node / surface of every heat port of the model (external couplings attach through it)
+    /// node / surface of every heat interface of the model (external couplings attach through it)
     ends: HashMap<(u32, String), End>,
     /// heat exchanged with other solvers (CFD bodies): heat leaving the node = g·(T − t_f) + q
     ext: Vec<Ext>,
@@ -422,7 +422,7 @@ struct Ext {
     out: f64,
 }
 
-/// Groups of heat ports (thermal nets): members and the FE areas among them.
+/// Groups of heat interfaces (thermal nets): members and the FE areas among them.
 pub(crate) struct HeatNets {
     net_of: HashMap<(u32, String), usize>,
     pub(crate) members: Vec<Vec<(u32, String)>>,
@@ -439,10 +439,10 @@ fn find(p: &mut [usize], i: usize) -> usize {
     r
 }
 
-/// Whether a connection between ports `a` (of a `ka` component) and `b` (of a `kb` component)
-/// links a heat port to a painted surface (connection area) of an FE solid part.
-pub fn heat_fe_pair(ka: &str, a: &PortDef, kb: &str, b: &PortDef) -> bool {
-    let fe = |k: &str, p: &PortDef| k == "fe_solid" && p.owner && p.domain == Domain::Mech;
+/// Whether a connection between interfaces `a` (of a `ka` component) and `b` (of a `kb` component)
+/// links a heat interface to a painted surface (connection area) of an FE solid part.
+pub fn heat_fe_pair(ka: &str, a: &InterfaceDef, kb: &str, b: &InterfaceDef) -> bool {
+    let fe = |k: &str, p: &InterfaceDef| k == "fe_solid" && p.owner && p.domain == Domain::Mech;
     (a.domain == Domain::Heat && fe(kb, b)) || (b.domain == Domain::Heat && fe(ka, a))
 }
 
@@ -450,7 +450,7 @@ impl HeatNets {
     pub(crate) fn new(project: &Project) -> HeatNets {
         let mut keys: Vec<(u32, String)> = vec![];
         for c in &project.components {
-            for pt in crate::library::ports_of(c) {
+            for pt in crate::library::interfaces_of(c) {
                 if pt.domain == Domain::Heat {
                     keys.push((c.id, pt.name.clone()));
                 }
@@ -460,8 +460,8 @@ impl HeatNets {
         let mut parent: Vec<usize> = (0..keys.len()).collect();
         let mut fe_of: Vec<(usize, (u32, String))> = vec![];
         for con in &project.connections {
-            let ka = (con.a.comp, con.a.port.clone());
-            let kb = (con.b.comp, con.b.port.clone());
+            let ka = (con.a.comp, con.a.interface.clone());
+            let kb = (con.b.comp, con.b.interface.clone());
             match (idx.get(&ka), idx.get(&kb)) {
                 (Some(&i), Some(&j)) => {
                     let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
@@ -495,27 +495,27 @@ impl HeatNets {
         HeatNets { net_of, members, fe }
     }
 
-    pub(crate) fn net(&self, comp: u32, port: &str) -> Option<usize> {
-        self.net_of.get(&(comp, port.to_string())).copied()
+    pub(crate) fn net(&self, comp: u32, interface: &str) -> Option<usize> {
+        self.net_of.get(&(comp, interface.to_string())).copied()
     }
 
-    /// Whether a heat port is wired to anything (another heat port or an FE surface).
-    pub(crate) fn wired(&self, comp: u32, port: &str) -> bool {
-        self.net(comp, port).map(|n| self.members[n].len() > 1 || !self.fe[n].is_empty()).unwrap_or(false)
+    /// Whether a heat interface is wired to anything (another heat interface or an FE surface).
+    pub(crate) fn wired(&self, comp: u32, interface: &str) -> bool {
+        self.net(comp, interface).map(|n| self.members[n].len() > 1 || !self.fe[n].is_empty()).unwrap_or(false)
     }
 }
 
-/// Whether a model has a lumped network or heat ports in use.
+/// Whether a model has a lumped network or heat interfaces in use.
 fn uses_network(project: &Project) -> bool {
     project.components.iter().any(|c| is_thermal(&c.kind))
         || project.connections.iter().any(|x| {
-            let heat = |id: u32, port: &str| project.comp(id).and_then(|c| crate::library::ports_of(c).into_iter().find(|p| p.name == port)).map(|p| p.domain == Domain::Heat).unwrap_or(false);
-            heat(x.a.comp, &x.a.port) || heat(x.b.comp, &x.b.port)
+            let heat = |id: u32, interface: &str| project.comp(id).and_then(|c| crate::library::interfaces_of(c).into_iter().find(|p| p.name == interface)).map(|p| p.domain == Domain::Heat).unwrap_or(false);
+            heat(x.a.comp, &x.a.interface) || heat(x.b.comp, &x.b.interface)
         })
 }
 
-/// Builds the network; None when the model has no heat transfer components or wired heat ports.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &HashMap<(u32, String), Target>, circuit: &mut Option<crate::circuit::link::Runtime>, shaft_ports: &HashMap<(u32, String), i32>) -> Result<Option<Runtime>, String> {
+/// Builds the network; None when the model has no heat transfer components or wired heat interfaces.
+pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &HashMap<(u32, String), Target>, circuit: &mut Option<crate::circuit::link::Runtime>, shaft_interfaces: &HashMap<(u32, String), i32>) -> Result<Option<Runtime>, String> {
     if !uses_network(project) {
         return Ok(None);
     }
@@ -536,7 +536,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 _ => return Err(format!("{pname}:{area} is not a surface of an FE part")),
             };
             let (Some(mp), true) = (set.mp, set.thermal) else {
-                return Err(format!("{pname}:{area}: heat ports need a multiphysics thermal or thermo-elastic part (Physics attribute)"));
+                return Err(format!("{pname}:{area}: heat interfaces need a multiphysics thermal or thermo-elastic part (Physics attribute)"));
             };
             if !transient {
                 return Err(format!("{pname}:{area}: the thermal network is coupled to FE parts in the Transient study only"));
@@ -553,11 +553,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
             end_of_net.push(End::Node(nodes.len() - 1));
         }
     }
-    let end = |comp: u32, port: &str| -> End {
-        if !nets.wired(comp, port) {
+    let end = |comp: u32, interface: &str| -> End {
+        if !nets.wired(comp, interface) {
             return End::Free;
         }
-        nets.net(comp, port).map(|n| end_of_net[n]).unwrap_or(End::Free)
+        nets.net(comp, interface).map(|n| end_of_net[n]).unwrap_or(End::Free)
     };
     let mut ends = HashMap::new();
     for m in &nets.members {
@@ -658,10 +658,10 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 };
                 let (a, b) = (end(c.id, pa), end(c.id, pb));
                 if a == End::Free {
-                    return Err(ctx(format!("port '{pa}' is not connected")));
+                    return Err(ctx(format!("interface '{pa}' is not connected")));
                 }
                 if c.kind == "th_conduction" && b == End::Free {
-                    return Err(ctx("port 'b' is not connected: conduction needs both ends".into()));
+                    return Err(ctx("interface 'b' is not connected: conduction needs both ends".into()));
                 }
                 // exchange area: the painted FE surface, else the attribute
                 let fe_area = [a, b].iter().find_map(|e| if let End::Surf(s) = e { Some(rt.surfs[*s].area) } else { None });
@@ -715,7 +715,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                     return Err(ctx("both ends (evaporator and condenser) must be wired".into()));
                 }
                 let (g, g_off, q_max) = (p.num("g").map_err(ctx)?, p.num("g_off").map_err(ctx)?, p.num("q_max").map_err(ctx)?);
-                let (t_min, t_max) = (p.num("t_min").map_err(ctx)?, p.num("t_max").map_err(ctx)?);
+                let (t_min, t_max) = (p.num("T_min").map_err(ctx)?, p.num("T_max").map_err(ctx)?);
                 if g <= 0.0 || g_off < 0.0 || q_max <= 0.0 || t_max <= t_min {
                     return Err(ctx("the conductance and the maximum heat flow must be positive, the wall conductance not negative and the operating range not empty".into()));
                 }
@@ -725,10 +725,10 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
             "th_pump" => {
                 let (a, b) = (end(c.id, "in"), end(c.id, "out"));
                 if !matches!((a, b), (End::Node(_), End::Node(_))) {
-                    return Err(ctx("ports 'in' and 'out' must both be wired to lumped heat nodes".into()));
+                    return Err(ctx("interfaces 'in' and 'out' must both be wired to lumped heat nodes".into()));
                 }
-                let Some(&sid) = shaft_ports.get(&(c.id, "shaft".to_string())) else {
-                    return Err(ctx("wire the 'shaft' port to a Shaft (motor, engine or turbine drive)".into()));
+                let Some(&sid) = shaft_interfaces.get(&(c.id, "shaft".to_string())) else {
+                    return Err(ctx("wire the 'shaft' interface to a Shaft (motor, engine or turbine drive)".into()));
                 };
                 let (lpm, n_r, p_r) = (p.num("q").map_err(ctx)?.max(0.0), p.num("n_rated").map_err(ctx)?, p.num("p_rated").map_err(ctx)?.max(0.0));
                 if n_r <= 0.0 {
@@ -743,7 +743,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
             "th_flow" => {
                 let (a, b) = (end(c.id, "in"), end(c.id, "out"));
                 if !matches!((a, b), (End::Node(_), End::Node(_))) {
-                    return Err(ctx("ports 'in' and 'out' must both be wired to lumped heat nodes (a coolant stream cannot end on an FE surface or an open port)".into()));
+                    return Err(ctx("interfaces 'in' and 'out' must both be wired to lumped heat nodes (a coolant stream cannot end on an FE surface or an open interface)".into()));
                 }
                 // flow data: this component's own, or those of the pump named in 'same_as'
                 let leader = p.text("same_as");
@@ -763,14 +763,14 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
             _ => {}
         }
     }
-    // circuit components with a wired heat port
+    // circuit components with a wired heat interface
     if let Some(crt) = circuit.as_mut() {
         let t_amb = crt.circuit.opts.t_amb;
         for c in project.components.iter().filter(|c| crate::circuit::is_circuit(&c.kind) && nets.wired(c.id, "heat")) {
             let at = end(c.id, "heat");
             let idx: Vec<usize> = crt.circuit.elems.iter().enumerate().filter(|(_, e)| e.comp == c.name && e.tag.is_empty()).map(|(i, _)| i).collect();
             let Some(&elem) = idx.iter().find(|i| eng::heat_of(&crt.circuit.elems[**i].kind).is_some() || matches!(&crt.circuit.elems[**i].kind, eng::Kind::Sw(s) if s.ext_case)) else {
-                cx.log.push(format!("{}: the heat port is wired, but this device model has no losses (ignored)", c.name));
+                cx.log.push(format!("{}: the heat interface is wired, but this device model has no losses (ignored)", c.name));
                 continue;
             };
             let (cap, t0) = match eng::heat_of(&crt.circuit.elems[elem].kind) {
@@ -845,7 +845,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
     for (i, (c, n, u)) in rt.labels().into_iter().enumerate() {
         cx.ch(&c, &n, &u, Probe::Thermal(i));
     }
-    cx.log.push(format!("thermal network: {} node(s), {} FE surface(s), {} heat path(s), {} circuit component(s) on heat ports", rt.nodes.len(), rt.surfs.len(), rt.links.len(), rt.attach.len()));
+    cx.log.push(format!("thermal network: {} node(s), {} FE surface(s), {} heat path(s), {} circuit component(s) on heat interfaces", rt.nodes.len(), rt.surfs.len(), rt.links.len(), rt.attach.len()));
     Ok(Some(rt))
 }
 
@@ -883,12 +883,12 @@ impl Surf {
 }
 
 impl Runtime {
-    /// Attaches an external heat exchange (a CFD body) to the node of heat port `port` of component `comp`.
-    /// None when the port is not wired to the network.
-    pub(crate) fn ext_attach(&mut self, comp: u32, port: &str) -> Result<Option<usize>, String> {
-        match self.ends.get(&(comp, port.to_string())).copied() {
+    /// Attaches an external heat exchange (a CFD body) to the node of heat interface `interface` of component `comp`.
+    /// None when the interface is not wired to the network.
+    pub(crate) fn ext_attach(&mut self, comp: u32, interface: &str) -> Result<Option<usize>, String> {
+        match self.ends.get(&(comp, interface.to_string())).copied() {
             None | Some(End::Free) => Ok(None),
-            Some(End::Surf(_)) => Err("a CFD heat port cannot be wired to a painted FE surface directly: connect it through a Conduction component or a Thermal Mass".into()),
+            Some(End::Surf(_)) => Err("a CFD heat interface cannot be wired to a painted FE surface directly: connect it through a Conduction component or a Thermal Mass".into()),
             Some(e) => {
                 self.ext.push(Ext { at: e, g: 0.0, t_f: 293.15, q: 0.0, out: 0.0 });
                 Ok(Some(self.ext.len() - 1))
@@ -1370,7 +1370,7 @@ impl Runtime {
 // ------------------------------------------------------------------------------------------ checks
 
 /// Checks of the groups of thermal nodes linked by heat paths: a heated group needs a heat sink
-/// (a Fixed Temperature or an open Convection / Radiation port) in a Static study and some heat capacity
+/// (a Fixed Temperature or an open Convection / Radiation interface) in a Static study and some heat capacity
 /// or sink in a Transient one; coolant streams must leave every node they enter (mass balance).
 fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
     let kind = |id: u32| p.comp(id).map(|c| c.kind.as_str()).unwrap_or("");
@@ -1400,15 +1400,15 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
         }
         let g = find(&mut parent, k);
         fe[g] |= !nets.fe[k].is_empty();
-        for (id, port) in &nets.members[k] {
+        for (id, interface) in &nets.members[k] {
             first[g] = first[g].or(Some(*id));
             match kind(*id) {
                 "th_heat_source" | "th_reaction" => heated[g] = true,
                 "th_temperature" => sink[g] = true,
                 "th_mass" => cap[g] = true,
-                // an open fluid / environment port is a fixed temperature
-                "th_convection" if port == "surface" && !nets.wired(*id, "fluid") => sink[g] = true,
-                "th_radiation" if port == "surface" && !nets.wired(*id, "env") => sink[g] = true,
+                // an open fluid / environment interface is a fixed temperature
+                "th_convection" if interface == "surface" && !nets.wired(*id, "fluid") => sink[g] = true,
+                "th_radiation" if interface == "surface" && !nets.wired(*id, "env") => sink[g] = true,
                 // CFD bodies exchange heat only in the Transient study
                 "cfd_body" => sink[g] |= transient,
                 k if crate::circuit::is_circuit(k) => {
@@ -1417,7 +1417,7 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
                         cap[g] = true;
                     }
                 }
-                // heat ports of other solvers (refrigerant lines, gas volumes, …) exchange heat with the node
+                // heat interfaces of other solvers (refrigerant lines, gas volumes, …) exchange heat with the node
                 k if !is_thermal(k) => sink[g] = true,
                 _ => {}
             }
@@ -1428,9 +1428,9 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
             continue;
         }
         if p.study.kind == StudyKind::Static {
-            out.push(Issue { error: true, comp: first[g], conn: None, msg: "Static study: this heated group of thermal nodes has no heat sink. Add a Fixed Temperature, or leave the fluid / environment port of a Convection / Radiation open (thermal masses store heat and CFD bodies exchange heat only in the Transient study), otherwise there is no steady state".into() });
+            out.push(Issue { error: true, comp: first[g], conn: None, msg: "Static study: this heated group of thermal nodes has no heat sink. Add a Fixed Temperature, or leave the fluid / environment interface of a Convection / Radiation open (thermal masses store heat and CFD bodies exchange heat only in the Transient study), otherwise there is no steady state".into() });
         } else if transient && !cap[g] {
-            out.push(Issue { error: false, comp: first[g], conn: None, msg: "this heated group of thermal nodes has neither a heat sink nor any heat capacity: its temperature is not defined (add a Thermal Mass, a Fixed Temperature or an open Convection port)".into() });
+            out.push(Issue { error: false, comp: first[g], conn: None, msg: "this heated group of thermal nodes has neither a heat sink nor any heat capacity: its temperature is not defined (add a Thermal Mass, a Fixed Temperature or an open Convection interface)".into() });
         }
     }
     // coolant streams: every stream that enters a lumped node must leave it with the same flow (same pump)
@@ -1468,7 +1468,7 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
     }
 }
 
-/// Model checks of the heat transfer components and heat ports.
+/// Model checks of the heat transfer components and heat interfaces.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     if !uses_network(p) {
         return;
@@ -1493,7 +1493,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         for (pid, _) in areas {
             let ph = fe_physics(*pid).unwrap_or_default();
             if ph != "Thermal (multiphysics)" && ph != "Thermo-elastic (multiphysics)" {
-                err(out, first, format!("heat ports need a multiphysics thermal or thermo-elastic FE part ({} is '{ph}')", p.comp(*pid).map(|c| c.name.as_str()).unwrap_or("")));
+                err(out, first, format!("heat interfaces need a multiphysics thermal or thermo-elastic FE part ({} is '{ph}')", p.comp(*pid).map(|c| c.name.as_str()).unwrap_or("")));
             }
         }
         for (cid, _) in &nets.members[n] {
@@ -1543,7 +1543,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, id, "the heat of reaction, the pre-exponential factor and the order must not be negative".into());
                 }
                 if !nets.wired(c.id, "node") {
-                    warn(out, id, "the port is not connected: it acts on a node of its own".into());
+                    warn(out, id, "the interface is not connected: it acts on a node of its own".into());
                 }
                 if c.kind == "th_mass" && (neg("c") || neg("m") || neg("cp")) {
                     err(out, id, "the heat capacity must not be negative".into());
@@ -1557,7 +1557,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             "th_conduction" => {
                 if !nets.wired(c.id, "a") || !nets.wired(c.id, "b") {
-                    err(out, id, "conduction needs both ports a and b connected".into());
+                    err(out, id, "conduction needs both interfaces a and b connected".into());
                 }
                 let mode = match c.params.get("mode") {
                     Some(Value::Choice(s)) => s.clone(),
@@ -1573,11 +1573,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             "th_pump" => {
-                if !p.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == "shaft") || (x.b.comp == c.id && x.b.port == "shaft")) {
-                    err(out, id, "wire the 'shaft' port to a Shaft that drives the pump".into());
+                if !p.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == "shaft") || (x.b.comp == c.id && x.b.interface == "shaft")) {
+                    err(out, id, "wire the 'shaft' interface to a Shaft that drives the pump".into());
                 }
                 if !(nets.wired(c.id, "in") && nets.wired(c.id, "out")) {
-                    err(out, id, "a pump needs both ports in and out wired to heat nodes".into());
+                    err(out, id, "a pump needs both interfaces in and out wired to heat nodes".into());
                 }
                 if nonpos("n_rated") || neg("q") || neg("p_rated") || nonpos("rho") || nonpos("cp") {
                     err(out, id, "the rated speed, density and specific heat must be positive, flow and power not negative".into());
@@ -1593,7 +1593,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             "th_flow" => {
                 if !nets.wired(c.id, "in") || !nets.wired(c.id, "out") {
-                    err(out, id, "a coolant flow needs both ports in and out wired to heat nodes".into());
+                    err(out, id, "a coolant flow needs both interfaces in and out wired to heat nodes".into());
                 }
                 if ["in", "out"].iter().any(|pt| nets.net(c.id, pt).map(|n| !nets.fe[n].is_empty()).unwrap_or(false)) {
                     err(out, id, "a coolant stream cannot end on an FE surface: wire it to a Thermal Mass and connect that to the surface through a Conduction or Convection".into());
@@ -1616,7 +1616,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             "th_convection" | "th_radiation" => {
                 if !nets.wired(c.id, "surface") {
-                    err(out, id, "the 'surface' port is not connected".into());
+                    err(out, id, "the 'surface' interface is not connected".into());
                 }
                 if nonpos("area") {
                     err(out, id, "the area must be positive".into());
@@ -1631,10 +1631,10 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             _ => {}
         }
     }
-    // circuit heat ports on devices without a loss model
+    // circuit heat interfaces on devices without a loss model
     for c in p.components.iter().filter(|c| crate::circuit::is_circuit(&c.kind) && nets.wired(c.id, "heat")) {
         if c.kind == "el_diode" && matches!(c.params.get("mode"), Some(Value::Choice(m)) if m.starts_with("Shockley")) {
-            warn(out, Some(c.id), "the Shockley diode model has no loss model: its heat port is ignored".into());
+            warn(out, Some(c.id), "the Shockley diode model has no loss model: its heat interface is ignored".into());
         }
     }
 }

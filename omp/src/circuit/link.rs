@@ -23,7 +23,7 @@ pub struct MotorLink {
     pub elem: usize,
     pub shaft: i32,
     pub item: i32,
-    /// reaction shaft turning with the body wired to the housing port (the machine sees the speed relative to it)
+    /// reaction shaft turning with the body wired to the housing interface (the machine sees the speed relative to it)
     pub housing: Option<i32>,
 }
 
@@ -127,18 +127,18 @@ impl Runtime {
     }
 }
 
-/// Whether the heat port of a component is wired to a thermal network or an FE part.
+/// Whether the heat interface of a component is wired to a thermal network or an FE part.
 pub fn heat_wired(project: &Project, comp: u32) -> bool {
-    project.connections.iter().any(|x| (x.a.comp == comp && x.a.port == "heat") || (x.b.comp == comp && x.b.port == "heat"))
+    project.connections.iter().any(|x| (x.a.comp == comp && x.a.interface == "heat") || (x.b.comp == comp && x.b.interface == "heat"))
 }
 
 /// Thermal node of an electrically heated component from its Thermal attributes (None: model off).
-/// With the heat port wired the temperature comes from the thermal network (the losses go there):
+/// With the heat interface wired the temperature comes from the thermal network (the losses go there):
 /// the node then only collects the losses, and without the self-heating model its resistance
 /// does not follow the temperature.
 fn heat_of_params(p: &P) -> Result<Option<Heat>, String> {
     if heat_wired(p.project, p.comp.id) {
-        let mut h = if p.boolean("thermal") { Heat::new(p.num("c_th")?.max(0.0), 1.0, p.num("alpha_r")?, p.num("t_ref")?, p.num("dt0")?) } else { Heat::new(0.0, 1.0, 0.0, 25.0, 0.0) };
+        let mut h = if p.boolean("thermal") { Heat::new(p.num("c_th")?.max(0.0), 1.0, p.num("alpha_r")?, p.num("T_ref")?, p.num("dt0")?) } else { Heat::new(0.0, 1.0, 0.0, 25.0, 0.0) };
         if p.boolean("thermal") {
             h.beta = p.num("ntc_b").unwrap_or(0.0).max(0.0);
         }
@@ -152,7 +152,7 @@ fn heat_of_params(p: &P) -> Result<Option<Heat>, String> {
     if c < 0.0 || rth <= 0.0 {
         return Err(format!("{}: the heat capacity must not be negative and the thermal resistance must be positive", p.comp.name));
     }
-    let mut h = Heat::new(c, rth, p.num("alpha_r")?, p.num("t_ref")?, p.num("dt0")?);
+    let mut h = Heat::new(c, rth, p.num("alpha_r")?, p.num("T_ref")?, p.num("dt0")?);
     h.beta = p.num("ntc_b").unwrap_or(0.0).max(0.0);
     Ok(Some(h))
 }
@@ -259,7 +259,7 @@ pub struct Nets {
     /// circuit node of every electrical pin (0 = ground)
     pub node: HashMap<(u32, String), usize>,
     pub n_nodes: usize,
-    /// members of every signal net (by net index) and the net of every signal port
+    /// members of every signal net (by net index) and the net of every signal interface
     pub sig_of: HashMap<(u32, String), usize>,
     pub sig_members: Vec<Vec<(u32, String)>>,
     /// number of pins on each electrical node
@@ -284,7 +284,7 @@ impl Nets {
     pub fn new(project: &Project) -> Nets {
         let mut keys: Vec<(u32, String, Domain)> = vec![];
         for c in project.components.iter().filter(|c| super::is_circuit(&c.kind)) {
-            for pt in library::ports_of(c) {
+            for pt in library::interfaces_of(c) {
                 if matches!(pt.domain, Domain::Electric | Domain::Signal) {
                     keys.push((c.id, pt.name.clone(), pt.domain));
                 }
@@ -293,7 +293,7 @@ impl Nets {
         let idx: HashMap<(u32, String), usize> = keys.iter().enumerate().map(|(i, k)| ((k.0, k.1.clone()), i)).collect();
         let mut parent: Vec<usize> = (0..keys.len()).collect();
         for con in &project.connections {
-            if let (Some(&a), Some(&b)) = (idx.get(&(con.a.comp, con.a.port.clone())), idx.get(&(con.b.comp, con.b.port.clone())))
+            if let (Some(&a), Some(&b)) = (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
                 && keys[a].2 == keys[b].2 {
                     let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
                     parent[ra] = rb;
@@ -344,10 +344,10 @@ impl Nets {
         self.node.get(&(comp, pin.to_string())).copied().unwrap_or(0)
     }
 
-    /// Other ports on the signal net of a port.
-    pub fn partners(&self, comp: u32, port: &str) -> Vec<(u32, String)> {
-        match self.sig_of.get(&(comp, port.to_string())) {
-            Some(s) => self.sig_members[*s].iter().filter(|m| !(m.0 == comp && m.1 == port)).cloned().collect(),
+    /// Other interfaces on the signal net of an interface.
+    pub fn partners(&self, comp: u32, interface: &str) -> Vec<(u32, String)> {
+        match self.sig_of.get(&(comp, interface.to_string())) {
+            Some(s) => self.sig_members[*s].iter().filter(|m| !(m.0 == comp && m.1 == interface)).cloned().collect(),
             None => vec![],
         }
     }
@@ -452,9 +452,9 @@ fn leg_spec(p: &P) -> Result<SwitchSpec, String> {
     Ok(spec)
 }
 
-fn mech_of_params(p: &P, ext_default: bool) -> Result<Mech, String> {
-    let _ = ext_default;
-    Ok(Mech::new(p.num("j")?, p.num("b")?, p.func("load"), p.num("load_quad")?, p.num("w0")?, 0.0))
+/// Built-in mechanics of a machine or voice coil; `inertia` is the key of the rotor inertia ('j') or moving mass ('mms').
+fn mech_of_params(p: &P, inertia: &str) -> Result<Mech, String> {
+    Ok(Mech::new(p.num(inertia)?, p.num("b")?, p.func("load"), p.num("load_quad")?, p.num("w0")?, 0.0))
 }
 
 struct ConvInfo {
@@ -470,7 +470,7 @@ struct ConvInfo {
 }
 
 /// Builds the circuit of the model's `el_*` components; None without any.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &HashMap<(u32, String), i32>) -> Result<Option<Runtime>, String> {
+pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfaces: &HashMap<(u32, String), i32>) -> Result<Option<Runtime>, String> {
     let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| super::is_circuit(&c.kind)).collect();
     if comps.is_empty() {
         return Ok(None);
@@ -551,7 +551,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                 }
                 "el_peltier" => {
                     let (alpha, r, k) = if p.choice("spec") == super::defs::TEC_SPECS[1] {
-                        let (th, i_max, v_max, dt_max) = (p.num("t_rated")?, p.num("i_max")?, p.num("v_max")?, p.num("dt_max")?);
+                        let (th, i_max, v_max, dt_max) = (p.num("T_rated")?, p.num("i_max")?, p.num("v_max")?, p.num("dt_max")?);
                         if th <= dt_max || i_max <= 0.0 || v_max <= 0.0 || dt_max <= 0.0 {
                             return Err("datasheet maxima: I_max, V_max and ΔT_max must be positive and ΔT_max below the rated hot side temperature".into());
                         }
@@ -562,7 +562,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     if r <= 0.0 || k < 0.0 {
                         return Err("the electrical resistance must be positive and the thermal conductance not negative".into());
                     }
-                    let wired = |port: &str| project.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == port) || (x.b.comp == c.id && x.b.port == port));
+                    let wired = |interface: &str| project.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == interface) || (x.b.comp == c.id && x.b.interface == interface));
                     let t0 = t_amb + 273.15;
                     push!(c, "", Kind::Tec(super::cells::Tec { p: n("p"), n: n("n"), alpha, r, k, t_h: t0, t_c: t0, i: 0.0, v: 0.0, q_c: 0.0, q_h: 0.0, e_h: 0.0, e_c: 0.0, ext_h: wired("hot"), ext_c: wired("cold"), e_el: 0.0 }));
                 }
@@ -582,19 +582,19 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     };
                     let mut cell = super::cells::Pv {
                         p: n("p"), n: n("n"), isc, voc, n_id: nid, ns, rs, rsh, a_isc: p.num("a_isc")? / 100.0, b_voc: p.num("b_voc")? / 100.0,
-                        irr: p.func("irr"), g: 0.0, area, absorb, t_cell: p.num("t_cell")?, heat, iph: 0.0, i0: 0.0, a: 0.0, v0: 0.0, i_op: 0.0, g_op: 0.0, v: 0.0, i: 0.0, e: 0.0,
+                        irr: p.func("irr"), g: 0.0, area, absorb, t_cell: p.num("T_cell")?, heat, iph: 0.0, i0: 0.0, a: 0.0, v0: 0.0, i_op: 0.0, g_op: 0.0, v: 0.0, i: 0.0, e: 0.0,
                     };
                     cell.refresh(0.0);
                     push!(c, "", Kind::Pv(cell));
                 }
                 "el_thermostat" => {
                     let (r_on, r_off) = (p.num("r_on")?.max(1e-9), p.num("r_off")?);
-                    let (t_lo, t_hi) = (p.num("t_lo")? - crate::thermal_net::K0, p.num("t_hi")? - crate::thermal_net::K0);
+                    let (t_lo, t_hi) = (p.num("T_lo")? - crate::thermal_net::K0, p.num("T_hi")? - crate::thermal_net::K0);
                     if r_off <= r_on || t_hi <= t_lo {
                         return Err("the open resistance must exceed the closed one and the upper switching temperature must exceed the lower one".into());
                     }
                     let open_on_rise = p.choice("action") != super::defs::TSTAT_ACTIONS[1];
-                    // sensing element: the node of the heat port, else the ambient temperature of the circuit setup
+                    // sensing element: the node of the heat interface, else the ambient temperature of the circuit setup
                     let mut h = super::thermal::Heat::new(0.0, 1e-6, 0.0, 25.0, 0.0);
                     h.ext = heat_wired(project, c.id);
                     h.hyst = Some(super::thermal::Hyst { t_lo, t_hi, open_on_rise, latch: p.boolean("latch"), closed: open_on_rise, f_on: 1.0, f_off: r_off / r_on, ops: 0 });
@@ -745,7 +745,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     conv.insert(c.id, ConvInfo { legs: leg_ids, dcp, dcn, fsw, vdc_nom: p.num("vdc_nom").unwrap_or(48.0), modulation: if c.kind == "el_inverter3" { Modulation::from_name(&p.choice("modulation")) } else { Modulation::Svpwm }, taken: false, leg_elems });
                 }
                 "el_pmsm" | "el_induction" | "el_dc_motor" | "el_voice_coil" => {
-                    let mut mech = mech_of_params(&p, false)?;
+                    let mut mech = mech_of_params(&p, if c.kind == "el_voice_coil" { "mms" } else { "j" })?;
                     let kind = match c.kind.as_str() {
                         "el_pmsm" => {
                             let preset = p.choice("preset");
@@ -797,7 +797,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                     }
                     let i = push!(c, "", kind);
                     motor.insert(c.id, i);
-                    let connected = project.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == "shaft") || (x.b.comp == c.id && x.b.port == "shaft"));
+                    let connected = project.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == "shaft") || (x.b.comp == c.id && x.b.interface == "shaft"));
                     if connected {
                         links_wanted.push((i, c.id));
                     }
@@ -834,10 +834,10 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
             _ => "el_induction",
         };
         let cv_id = nets.partners(c.id, "cmd").into_iter().find(|(id, pt)| pt == "cmd" && project.comp(*id).map(|x| x.kind == want_conv).unwrap_or(false)).map(|x| x.0);
-        let Some(cv_id) = cv_id else { return Err(format!("{name}: wire the cmd port to a {} ('cmd' port)", if want_conv == "el_hbridge" { "H-Bridge" } else { "Three-Phase Inverter" })) };
+        let Some(cv_id) = cv_id else { return Err(format!("{name}: wire the cmd interface to a {} ('cmd' interface)", if want_conv == "el_hbridge" { "H-Bridge" } else { "Three-Phase Inverter" })) };
         let m_id = nets.partners(c.id, "meas").into_iter().find(|(_, pt)| pt == "sense").and_then(|(id, _)| project.comp(id).filter(|x| x.kind == want_motor).map(|x| x.id));
         if m_id.is_none() && c.kind != "el_vhz" {
-            return Err(format!("{name}: wire the meas port to the sense port of a {}", if want_motor == "el_pmsm" { "PMSM" } else { "DC Motor" }));
+            return Err(format!("{name}: wire the meas interface to the sense interface of a {}", if want_motor == "el_pmsm" { "PMSM" } else { "DC Motor" }));
         }
         let ci = conv.get_mut(&cv_id).ok_or_else(|| format!("{name}: the converter is not part of the circuit"))?;
         if ci.taken {
@@ -915,8 +915,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
         let p = P { comp: c, project, case };
         let name = c.name.clone();
         let want_conv = if c.kind == "el_afe_ctrl" { "el_inverter3" } else { "el_hbridge" };
-        let find_conv = |port: &str| nets.partners(c.id, port).into_iter().find(|(id, pt)| pt == "cmd" && project.comp(*id).map(|x| x.kind == want_conv).unwrap_or(false)).map(|x| x.0);
-        let Some(cv_id) = find_conv("cmd") else { return Err(format!("{name}: wire the cmd port to the cmd port of a {}", if want_conv == "el_hbridge" { "H-Bridge (secondary bridge)" } else { "Three-Phase Inverter" })) };
+        let find_conv = |interface: &str| nets.partners(c.id, interface).into_iter().find(|(id, pt)| pt == "cmd" && project.comp(*id).map(|x| x.kind == want_conv).unwrap_or(false)).map(|x| x.0);
+        let Some(cv_id) = find_conv("cmd") else { return Err(format!("{name}: wire the cmd interface to the cmd interface of a {}", if want_conv == "el_hbridge" { "H-Bridge (secondary bridge)" } else { "Three-Phase Inverter" })) };
         let ci = conv.get_mut(&cv_id).ok_or_else(|| format!("{name}: the converter is not part of the circuit"))?;
         if ci.taken {
             return Err(format!("{name}: the converter already has a controller"));
@@ -940,7 +940,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
             (CtrlKind::Afe(afe), Some([nets.n(c.id, "a"), nets.n(c.id, "b"), nets.n(c.id, "c"), nets.n(c.id, "n")]), (0, 0))
         } else {
             let pri = nets.partners(c.id, "pri").into_iter().find(|(id, pt)| pt == "cmd" && project.comp(*id).map(|x| x.kind == "el_hbridge").unwrap_or(false)).map(|x| x.0);
-            let Some(pri) = pri else { return Err(format!("{name}: wire the pri port to the cmd port of the primary H-Bridge")) };
+            let Some(pri) = pri else { return Err(format!("{name}: wire the pri interface to the cmd interface of the primary H-Bridge")) };
             let pi = conv.get(&pri).ok_or_else(|| format!("{name}: the primary bridge is not part of the circuit"))?;
             let aux = (pi.dcp, pi.dcn);
             let ci = conv.get(&cv_id).ok_or_else(|| format!("{name}: the converter is not part of the circuit"))?;
@@ -963,12 +963,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
     }
     let gs = if links_wanted.is_empty() { 0 } else { cx.ground_shaft()? };
     for (ei, cid) in links_wanted {
-        let Some(&sid) = shaft_ports.get(&(cid, "shaft".to_string())) else { continue };
+        let Some(&sid) = shaft_interfaces.get(&(cid, "shaft".to_string())) else { continue };
         if sid == gs {
-            cx.log.push(format!("{}: the shaft port is connected to ground only: the built-in rotor mechanics are used", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")));
+            cx.log.push(format!("{}: the shaft interface is connected to ground only: the built-in rotor mechanics are used", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")));
             continue;
         }
-        // the reaction of the machine torque: the ground, or the body wired to the housing port (stator)
+        // the reaction of the machine torque: the ground, or the body wired to the housing interface (stator)
         let axis = project.comp(cid).map(|c| P { comp: c, project, case }.vec3("housing_axis")).transpose()?.unwrap_or([0.0, 0.0, 1.0]);
         let rs = cx.reaction_shaft(cid, "housing", axis).map_err(|e| format!("{}: {e}", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")))?;
         let housing = (rs != gs).then_some(rs);
@@ -1128,7 +1128,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             warn(out, None, "AC sweep without excitation: set the AC magnitude of a source or add an Impedance Probe".into());
         }
     }
-    let connected = |c: u32, port: &str| p.connections.iter().any(|x| (x.a.comp == c && x.a.port == port) || (x.b.comp == c && x.b.port == port));
+    let connected = |c: u32, interface: &str| p.connections.iter().any(|x| (x.a.comp == c && x.a.interface == interface) || (x.b.comp == c && x.b.interface == interface));
     let mut vparent: Vec<usize> = (0..nets.n_nodes + 1).collect();
     for c in &comps {
         let id = Some(c.id);
@@ -1136,7 +1136,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             Some(d) => d,
             None => continue,
         };
-        for pt in def.ports.iter().filter(|x| x.domain == Domain::Electric) {
+        for pt in def.interfaces.iter().filter(|x| x.domain == Domain::Electric) {
             if !connected(c.id, &pt.name) {
                 let must = matches!((c.kind.as_str(), pt.name.as_str()), ("el_ground", _) | ("el_mosfet" | "el_igbt" | "el_switch", "g") | ("el_half_bridge" | "el_hbridge" | "el_inverter3", "dcp" | "dcn"));
                 if must {
@@ -1190,33 +1190,33 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 };
                 let cmd: Vec<_> = nets.partners(c.id, "cmd").into_iter().filter(|(id, pt)| pt == "cmd" && p.comp(*id).map(|x| x.kind == want_conv).unwrap_or(false)).collect();
                 if cmd.is_empty() {
-                    err(out, id, format!("the cmd port must be wired to the cmd port of a {}", if want_conv == "el_hbridge" { "H-Bridge" } else { "Three-Phase Inverter" }));
+                    err(out, id, format!("the cmd interface must be wired to the cmd interface of a {}", if want_conv == "el_hbridge" { "H-Bridge" } else { "Three-Phase Inverter" }));
                 } else if cmd.len() > 1 {
-                    err(out, id, "the cmd port is wired to several converters".into());
+                    err(out, id, "the cmd interface is wired to several converters".into());
                 }
                 let meas: Vec<_> = nets.partners(c.id, "meas").into_iter().filter(|(_, pt)| pt == "sense").collect();
                 let ok = meas.iter().filter(|(id, _)| p.comp(*id).map(|x| x.kind == want_motor).unwrap_or(false)).count();
                 if ok == 0 && c.kind != "el_vhz" {
-                    err(out, id, format!("the meas port must be wired to the sense port of a {}", if want_motor == "el_pmsm" { "PMSM" } else { "DC Motor" }));
+                    err(out, id, format!("the meas interface must be wired to the sense interface of a {}", if want_motor == "el_pmsm" { "PMSM" } else { "DC Motor" }));
                 } else if ok > 1 {
-                    err(out, id, "the meas port is wired to several machines".into());
+                    err(out, id, "the meas interface is wired to several machines".into());
                 }
                 if !meas.is_empty() && ok == 0 && c.kind == "el_vhz" {
-                    warn(out, id, "the meas port is only used with a machine (it has no effect here)".into());
+                    warn(out, id, "the meas interface is only used with a machine (it has no effect here)".into());
                 }
             }
             "el_afe_ctrl" | "el_dab_ctrl" => {
                 let want_conv = if c.kind == "el_afe_ctrl" { "el_inverter3" } else { "el_hbridge" };
                 let cmd: Vec<_> = nets.partners(c.id, "cmd").into_iter().filter(|(id, pt)| pt == "cmd" && p.comp(*id).map(|x| x.kind == want_conv).unwrap_or(false)).collect();
                 if cmd.is_empty() {
-                    err(out, id, format!("the cmd port must be wired to the cmd port of a {}", if want_conv == "el_hbridge" { "H-Bridge (the secondary bridge)" } else { "Three-Phase Inverter" }));
+                    err(out, id, format!("the cmd interface must be wired to the cmd interface of a {}", if want_conv == "el_hbridge" { "H-Bridge (the secondary bridge)" } else { "Three-Phase Inverter" }));
                 } else if cmd.len() > 1 {
-                    err(out, id, "the cmd port is wired to several converters".into());
+                    err(out, id, "the cmd interface is wired to several converters".into());
                 }
                 if c.kind == "el_dab_ctrl" {
                     let pri: Vec<_> = nets.partners(c.id, "pri").into_iter().filter(|(id, pt)| pt == "cmd" && p.comp(*id).map(|x| x.kind == "el_hbridge").unwrap_or(false)).collect();
                     if pri.len() != 1 {
-                        err(out, id, "the pri port must be wired to the cmd port of the primary H-Bridge".into());
+                        err(out, id, "the pri interface must be wired to the cmd interface of the primary H-Bridge".into());
                     }
                 } else if !(connected(c.id, "a") && connected(c.id, "b") && connected(c.id, "c")) {
                     err(out, id, "the grid voltage sense pins a, b, c must be connected (the phase voltages of the grid)".into());
@@ -1230,7 +1230,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let n = nets.partners(c.id, "cmd").iter().filter(|(id, pt)| pt != "cmd" || *id != c.id).count();
         let ctl = nets.partners(c.id, "cmd").iter().filter(|(id, _)| p.comp(*id).map(|x| matches!(x.kind.as_str(), "el_foc" | "el_vhz" | "el_dc_ctrl")).unwrap_or(false)).count();
         if ctl > 1 {
-            err(out, Some(c.id), "more than one controller is wired to the cmd port".into());
+            err(out, Some(c.id), "more than one controller is wired to the cmd interface".into());
         }
         let _ = n;
     }
@@ -1239,16 +1239,16 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         if !connected(c.id, "shaft") {
             continue;
         }
-        let sh = p.connections.iter().filter(|x| (x.a.comp == c.id && x.a.port == "shaft") || (x.b.comp == c.id && x.b.port == "shaft")).count();
+        let sh = p.connections.iter().filter(|x| (x.a.comp == c.id && x.a.interface == "shaft") || (x.b.comp == c.id && x.b.interface == "shaft")).count();
         if sh > 1 {
-            warn(out, Some(c.id), "the shaft port is wired more than once: the connected shafts are tied together".into());
+            warn(out, Some(c.id), "the shaft interface is wired more than once: the connected shafts are tied together".into());
         }
     }
     // isolated parts: groups of nodes without a path to ground through any component
     let mut cparent: Vec<usize> = (0..nets.n_nodes + 1).collect();
     for c in &comps {
         let Some(def) = library::def(&c.kind) else { continue };
-        let ns: Vec<usize> = def.ports.iter().filter(|x| x.domain == Domain::Electric).map(|x| nets.n(c.id, &x.name)).collect();
+        let ns: Vec<usize> = def.interfaces.iter().filter(|x| x.domain == Domain::Electric).map(|x| nets.n(c.id, &x.name)).collect();
         for w in ns.windows(2) {
             let (a, b) = (find(&mut cparent, w[0]), find(&mut cparent, w[1]));
             cparent[a] = b;
@@ -1259,7 +1259,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let mut reported = std::collections::HashSet::new();
         for c in &comps {
             let Some(def) = library::def(&c.kind) else { continue };
-            for pt in def.ports.iter().filter(|x| x.domain == Domain::Electric) {
+            for pt in def.interfaces.iter().filter(|x| x.domain == Domain::Electric) {
                 let n = nets.n(c.id, &pt.name);
                 let r = find(&mut cparent, n);
                 if r != g && reported.insert(r) {
@@ -1309,17 +1309,17 @@ fn machine_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, 
             }
         }
         // shaft coupling: the rotor inertia attribute is not used; the shaft line must carry the inertia
-        let partners: Vec<u32> = p.connections.iter().filter_map(|x| if x.a.comp == c.id && x.a.port == "shaft" { Some(x.b.comp) } else if x.b.comp == c.id && x.b.port == "shaft" { Some(x.a.comp) } else { None }).collect();
+        let partners: Vec<u32> = p.connections.iter().filter_map(|x| if x.a.comp == c.id && x.a.interface == "shaft" { Some(x.b.comp) } else if x.b.comp == c.id && x.b.interface == "shaft" { Some(x.a.comp) } else { None }).collect();
         if partners.is_empty() {
-            if attr_num(c, "j").is_some_and(|j| j <= 0.0) {
-                out.push(Issue { error: true, comp: id, conn: None, msg: "the rotor inertia must be positive".into() });
+            if attr_num(c, if c.kind == "el_voice_coil" { "mms" } else { "j" }).is_some_and(|j| j <= 0.0) {
+                out.push(Issue { error: true, comp: id, conn: None, msg: (if c.kind == "el_voice_coil" { "the moving mass must be positive" } else { "the rotor inertia must be positive" }).into() });
             }
             continue;
         }
-        // with the shaft port wired the shaft speed drives the machine: the built-in rotor mechanics (inertia, friction,
+        // with the shaft interface wired the shaft speed drives the machine: the built-in rotor mechanics (inertia, friction,
         // load torque, initial speed) are replaced by the mechanical model; say so for every attribute that was changed
         let mech_keys: &[(&str, &str)] = if c.kind == "el_voice_coil" {
-            &[("j", "moving mass"), ("b", "mechanical resistance"), ("kms", "suspension stiffness"), ("load", "external force"), ("x0", "initial position"), ("w0", "initial velocity")]
+            &[("mms", "moving mass"), ("b", "mechanical resistance"), ("kms", "suspension stiffness"), ("load", "external force"), ("x0", "initial position"), ("w0", "initial velocity")]
         } else {
             &[("j", "rotor inertia"), ("b", "viscous friction"), ("load", "load torque"), ("load_quad", "fan load coefficient"), ("w0", "initial speed")]
         };
@@ -1334,9 +1334,9 @@ fn machine_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, 
             .collect();
         if !changed.is_empty() {
             let msg = if c.kind == "el_voice_coil" {
-                format!("the shaft port is wired: the built-in mechanics ({}) take no part in the transient run (the Shaft line moves the coil; they still give the motional impedance of the AC sweep)", changed.join(", "))
+                format!("the shaft interface is wired: the built-in mechanics ({}) take no part in the transient run (the Shaft line moves the coil; they still give the motional impedance of the AC sweep)", changed.join(", "))
             } else {
-                format!("the shaft port is wired: the built-in rotor mechanics ({}) are not used; the rotor inertia must be part of the Shaft components (give the Shaft wired here the rotor inertia), friction and loads are mechanical components on the shaft line", changed.join(", "))
+                format!("the shaft interface is wired: the built-in rotor mechanics ({}) are not used; the rotor inertia must be part of the Shaft components (give the Shaft wired here the rotor inertia), friction and loads are mechanical components on the shaft line", changed.join(", "))
             };
             out.push(Issue { error: false, comp: id, conn: None, msg });
         }
@@ -1355,7 +1355,7 @@ fn machine_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, 
                         comp: Some(ctl.id),
                         conn: None,
                         msg: format!(
-                            "'Total inertia estimate' is 0, so the speed gains use the rotor inertia attribute of {} ({} kg·m²), which is not part of the dynamics while its shaft port is wired: set j_est to the total inertia of the shaft line seen by the motor (loads behind a gear count with the square of the ratio)",
+                            "'Total inertia estimate' is 0, so the speed gains use the rotor inertia attribute of {} ({} kg·m²), which is not part of the dynamics while its shaft interface is wired: set j_est to the total inertia of the shaft line seen by the motor (loads behind a gear count with the square of the ratio)",
                             c.name,
                             attr_num(c, "j").map(crate::model::fmt_num).unwrap_or_else(|| "?".into())
                         ),
@@ -1372,11 +1372,11 @@ fn machine_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, 
             if cc.kind == "shaft" {
                 line_j += attr_num(cc, "inertia").unwrap_or(0.0).max(0.0);
             }
-            let shaft_ports: Vec<String> = library::ports_of(cc).into_iter().filter(|pt| pt.domain == Domain::Shaft).map(|pt| pt.name.clone()).collect();
+            let shaft_interfaces: Vec<String> = library::interfaces_of(cc).into_iter().filter(|pt| pt.domain == Domain::Shaft).map(|pt| pt.name.clone()).collect();
             for x in &p.connections {
-                let other = if x.a.comp == cid && shaft_ports.contains(&x.a.port) {
+                let other = if x.a.comp == cid && shaft_interfaces.contains(&x.a.interface) {
                     x.b.comp
-                } else if x.b.comp == cid && shaft_ports.contains(&x.b.port) {
+                } else if x.b.comp == cid && shaft_interfaces.contains(&x.b.interface) {
                     x.a.comp
                 } else {
                     continue;
@@ -1468,7 +1468,7 @@ fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, o
     };
     for c in comps {
         let Some(def) = library::def(&c.kind) else { continue };
-        let pins: Vec<usize> = def.ports.iter().filter(|x| x.domain == Domain::Electric).map(|x| nets.n(c.id, &x.name)).collect();
+        let pins: Vec<usize> = def.interfaces.iter().filter(|x| x.domain == Domain::Electric).map(|x| nets.n(c.id, &x.name)).collect();
         for w in pins.windows(2) {
             join(&mut all, w[0], w[1]);
         }

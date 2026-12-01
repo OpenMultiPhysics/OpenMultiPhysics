@@ -62,7 +62,7 @@ fn ctxe(name: &str) -> impl Fn(String) -> String + '_ {
 }
 
 /// Builds the loops; None when the model has no refrigerant components.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &HashMap<(u32, String), i32>, thermal: &mut Option<crate::thermal_net::Runtime>) -> Result<Option<RefRt>, String> {
+pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfaces: &HashMap<(u32, String), i32>, thermal: &mut Option<crate::thermal_net::Runtime>) -> Result<Option<RefRt>, String> {
     if !project.components.iter().any(|c| super::is_refrig(&c.kind)) {
         return Ok(None);
     }
@@ -143,7 +143,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
                         Some(th) => th.ext_attach(c.id, "heat").map_err(&e)?,
                         None => None,
                     };
-                    let t_in_fn = q.func("t_in");
+                    let t_in_fn = q.func("T_in");
                     hxs.push(Hx {
                         comp: c.name.clone(),
                         evap,
@@ -225,16 +225,16 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
             _ => None,
         };
         if drive == Drive::Thermostat && sensor.is_none() {
-            return Err(ce("the thermostat drive needs the 'sensor' port wired to a thermal node".into()));
+            return Err(ce("the thermostat drive needs the 'sensor' interface wired to a thermal node".into()));
         }
-        let shaft = match (drive, shaft_ports.get(&(cc.id, "shaft".to_string()))) {
+        let shaft = match (drive, shaft_interfaces.get(&(cc.id, "shaft".to_string()))) {
             (Drive::Shaft, Some(&sid)) if Some(sid) != gs => {
                 // the reaction of the compressor torque: the ground, or the body wired to 'housing' (casing)
                 let g = cx.reaction_shaft(cc.id, "housing", p.vec3("housing_axis").map_err(&ce)?).map_err(&ce)?;
                 let item = cx.sim.shaft_couple_add(12, sid, g, -1, &[], -1, -1)?;
                 Some((sid, item))
             }
-            (Drive::Shaft, _) => return Err(ce("the shaft drive needs a shaft wired to the 'shaft' port".into())),
+            (Drive::Shaft, _) => return Err(ce("the shaft drive needs a shaft wired to the 'shaft' interface".into())),
             _ => None,
         };
         let lp = Loop {
@@ -286,8 +286,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_ports: &
             rpm: p.func("rpm"),
             rpm_on: p.num("rpm_on").map_err(&ce)?,
             rpm_static: p.num("rpm_static").map_err(&ce)?,
-            t_cut_in: p.num("t_cut_in").map_err(&ce)?,
-            t_cut_out: p.num("t_cut_out").map_err(&ce)?,
+            t_cut_in: p.num("T_cut_in").map_err(&ce)?,
+            t_cut_out: p.num("T_cut_out").map_err(&ce)?,
             sensor,
             tau: p.num("tau").map_err(&ce)?.max(0.0),
             n_eff: 0.0,

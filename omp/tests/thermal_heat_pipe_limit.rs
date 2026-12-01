@@ -11,7 +11,7 @@ fn heat_pipe_conductance_and_capillary_limit() {
     let mut pipe = |name: &str, th: f64, tc: f64, y: f32| {
         let e = b.add("th_temperature", &format!("{name}Evap"), 0.0, y, &[("T", f(FnSpec::Const { v: th }))]);
         let c = b.add("th_temperature", &format!("{name}Cond"), 300.0, y, &[("T", f(FnSpec::Const { v: tc }))]);
-        let hp = b.add("th_heat_pipe", name, 150.0, y, &[("g", n(g)), ("q_max", n(q_max)), ("g_off", n(g_off)), ("t_min", n(278.15)), ("t_max", n(523.15))]);
+        let hp = b.add("th_heat_pipe", name, 150.0, y, &[("g", n(g)), ("q_max", n(q_max)), ("g_off", n(g_off)), ("T_min", n(278.15)), ("T_max", n(523.15))]);
         b.con(hp, "evap", e, "node");
         b.con(hp, "cond", c, "node");
     };

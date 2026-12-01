@@ -19,7 +19,7 @@ fn model(kind: StudyKind) -> Project {
         0.0,
         &[("fluid", ch("R-134a (HFC-134a)")), ("model", ch("Quasi-steady cycle")), ("disp", n(4.0)), ("eta_is", n(0.65)), ("eta_motor", n(0.85)), ("rpm", f(FnSpec::Const { v: 3000.0 }))],
     );
-    let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(80.0)), ("flow", n(0.2)), ("cp", n(1006.0)), ("t_in", f(FnSpec::Const { v: TA }))]);
+    let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(80.0)), ("flow", n(0.2)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: TA }))]);
     let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
     let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(40.0)), ("flow", n(0.1)), ("cp", n(1006.0))]);
     b.con(comp, "out", cond, "in");

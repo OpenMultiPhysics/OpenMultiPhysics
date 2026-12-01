@@ -5,13 +5,13 @@ use common::*;
 
 #[test]
 fn validation_refuses_bad_connections() {
-    use omp::model::PortRef;
+    use omp::model::InterfaceRef;
     let mut p = Project::default();
     let body = p.add("body", [0.0, 0.0]);
     let t = p.add("temperature_bc", [100.0, 0.0]);
     let pr = p.add("pressure", [200.0, 0.0]);
     let sh = p.add("shaft", [300.0, 0.0]);
-    let r = |c: u32, port: &str| PortRef { comp: c, port: port.into() };
+    let r = |c: u32, interface: &str| InterfaceRef { comp: c, interface: interface.into() };
     // thermal BC on a rigid body, pressure on a rigid body, shaft to frame
     assert!(omp::validate::check_connection(&p, &r(t, "surface"), &r(body, "frame")).is_err());
     assert!(omp::validate::check_connection(&p, &r(pr, "surface"), &r(body, "frame")).is_err());

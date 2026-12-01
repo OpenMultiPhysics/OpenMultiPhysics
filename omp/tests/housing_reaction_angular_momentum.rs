@@ -1,4 +1,4 @@
-//! Reaction torques of shaft drives on their housing (the 'housing' port): a free body (no gravity, no joints) carries
+//! Reaction torques of shaft drives on their housing (the 'housing' interface): a free body (no gravity, no joints) carries
 //! a DC motor whose shaft spins a flywheel J_f, the motor's housing wired to the body (J_b about the shaft axis). The
 //! motor torque acts between the rotor and the stator, so the angular momentum about the axis stays zero:
 //! ω_body = −J_f·ω_f/J_b. The same for a turbo compressor braking a spinning flywheel with its casing on a free body:

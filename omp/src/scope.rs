@@ -70,7 +70,7 @@ impl RunScope {
             } else {
                 s.mech = true;
                 if let Some(d) = crate::library::def(k) {
-                    let massive = matches!(d.cat, Cat::Rigid | Cat::Flexible | Cat::Vehicle) && (d.cat != Cat::Rigid || d.ports.iter().any(|x| matches!(x.domain, Domain::Mech)));
+                    let massive = matches!(d.cat, Cat::Rigid | Cat::Flexible | Cat::Vehicle) && (d.cat != Cat::Rigid || d.interfaces.iter().any(|x| matches!(x.domain, Domain::Mech)));
                     s.bodies |= massive;
                 }
                 s.contact |= has_contact(c);

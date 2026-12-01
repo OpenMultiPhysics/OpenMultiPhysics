@@ -233,7 +233,7 @@ fn si(v: f64, unit: &str) -> String {
     format!("{}{p}{unit}", fmt_num((s * 1000.0).round() / 1000.0))
 }
 
-/// Orthogonal wire between two ports: each leaves along its outward direction, the elbows are
+/// Orthogonal wire between two interfaces: each leaves along its outward direction, the elbows are
 /// chosen so that neither end is approached from inside its component.
 pub fn route(a: [f32; 2], da: [f32; 2], b: [f32; 2], db: [f32; 2]) -> Vec<[f32; 2]> {
     let stub = 14.0f32;
@@ -424,13 +424,13 @@ impl Recorder {
         let mut pin_tab: Vec<(usize, usize)> = vec![];
         // (component, index in the geometry pin list, pin table index of an electrical pin)
         let mut pin_of: HashMap<(u32, String), (usize, usize, Option<usize>)> = HashMap::new();
-        let mut port_geo: HashMap<(u32, String), ([f32; 2], [f32; 2])> = HashMap::new();
+        let mut interface_geo: HashMap<(u32, String), ([f32; 2], [f32; 2])> = HashMap::new();
         let mut machines: Vec<MotorGeo> = vec![];
         let mut motors: Vec<MotorRec> = vec![];
         let mut lo = [f32::INFINITY; 2];
         let mut hi = [f32::NEG_INFINITY; 2];
         for c in project.components.iter().filter(|c| super::is_circuit(&c.kind)) {
-            let pts = library::port_points(c);
+            let pts = library::interface_points(c);
             let size = library::map_size(c);
             let mut pins = vec![];
             let mut rec_pins = vec![];
@@ -439,7 +439,7 @@ impl Recorder {
                     continue;
                 }
                 let node = if pd.domain == Domain::Electric { nets.n(c.id, &pd.name) as i32 } else { -1 };
-                port_geo.insert((c.id, pd.name.clone()), (*pos, *dir));
+                interface_geo.insert((c.id, pd.name.clone()), (*pos, *dir));
                 let gi = comps.len();
                 if pd.domain == Domain::Electric {
                     pin_tab.push((gi, rec_pins.len()));
@@ -490,10 +490,10 @@ impl Recorder {
         // wires along the connections
         let mut ewires: Vec<(usize, usize, usize)> = vec![];
         for con in &project.connections {
-            let ka = (con.a.comp, con.a.port.clone());
-            let kb = (con.b.comp, con.b.port.clone());
+            let ka = (con.a.comp, con.a.interface.clone());
+            let kb = (con.b.comp, con.b.interface.clone());
             let (Some(&(ca, ga, ta)), Some(&(cb, gb, tb))) = (pin_of.get(&ka), pin_of.get(&kb)) else { continue };
-            let (Some(&(posa, dira)), Some(&(posb, dirb))) = (port_geo.get(&ka), port_geo.get(&kb)) else { continue };
+            let (Some(&(posa, dira)), Some(&(posb, dirb))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else { continue };
             let pts = if con.pts.is_empty() {
                 route(posa, dira, posb, dirb)
             } else {
@@ -509,7 +509,7 @@ impl Recorder {
                 hi[1] = hi[1].max(q[1]);
             }
             let node = match (ta, tb) {
-                (Some(_), Some(_)) => nets.n(con.a.comp, &con.a.port) as i32,
+                (Some(_), Some(_)) => nets.n(con.a.comp, &con.a.interface) as i32,
                 _ => -1,
             };
             if let (Some(ta), Some(tb)) = (ta, tb) {

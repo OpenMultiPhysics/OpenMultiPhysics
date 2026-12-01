@@ -1,11 +1,12 @@
 //! The chemistry studies: parsing of the attributes (shared by the model check and the run) and the sweeps.
 
+use super::reactor::{heat_wired, Reactor};
 use super::*;
 use crate::assemble::P;
 use crate::gas::cantera::{self, Gas};
 use crate::gas::thermo::{self, Mech};
 use crate::model::Component;
-use crate::run::{ChannelMeta, CaseResult, Curve, STOPPED};
+use crate::run::{CaseResult, Curve, STOPPED};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -13,26 +14,26 @@ const NEEDS_CANTERA: &str = "needs Cantera (run scripts/build_cantera.sh and reb
 
 // ---- mixture ------------------------------------------------------------------------------------------------------
 
-struct Mixture {
+pub(super) struct Mixture {
     file: String,
     phase: String,
-    mech: Arc<Mech>,
+    pub(super) mech: Arc<Mech>,
     comp: String,
     fuel: String,
     oxidizer: String,
     x: String,
-    phi: f64,
+    pub(super) phi: f64,
     /// K
-    t: f64,
+    pub(super) t: f64,
     /// Pa
-    p: f64,
+    pub(super) p: f64,
 }
 
 fn has(p: &P, key: &str) -> bool {
     crate::library::def(&p.comp.kind).and_then(|d| d.param(key)).is_some()
 }
 
-fn mixture(p: &P) -> Result<Mixture, String> {
+pub(super) fn mixture(p: &P) -> Result<Mixture, String> {
     let name = &p.comp.name;
     let m = p.choice("mech");
     let (file, phase) = if m == MECHS[MECHS.len() - 1] {
@@ -46,7 +47,7 @@ fn mixture(p: &P) -> Result<Mixture, String> {
     };
     let mech = thermo::load(&file, &phase).map_err(|e| format!("{name}: {e}"))?;
     let t = if has(p, "T0") { p.num("T0")? } else { 300.0 };
-    let pr = p.num("p0")? * 1e5;
+    let pr = p.num("p0")?;
     if !(t > 0.0) || !(pr > 0.0) {
         return Err(format!("{name}: temperature and pressure must be positive"));
     }
@@ -61,7 +62,7 @@ fn mixture(p: &P) -> Result<Mixture, String> {
 
 impl Mixture {
     /// Mass fractions of the mixture at equivalence ratio `phi` (used by the fuel–air modes only).
-    fn y(&self, phi: f64) -> Result<Vec<f64>, String> {
+    pub(super) fn y(&self, phi: f64) -> Result<Vec<f64>, String> {
         let m = &self.mech;
         match self.comp.as_str() {
             c if c == COMP_MODES[0] => m.fuel_air(&self.fuel, &self.oxidizer, phi),
@@ -74,7 +75,7 @@ impl Mixture {
     fn fuel_air(&self) -> bool {
         self.comp == COMP_MODES[0] || self.comp == COMP_MODES[2]
     }
-    fn gas(&self) -> Result<Gas, String> {
+    pub(super) fn gas(&self) -> Result<Gas, String> {
         if !cantera::available() {
             return Err(format!("the Cantera library is not available: this study {NEEDS_CANTERA}"));
         }
@@ -83,7 +84,7 @@ impl Mixture {
     fn gas_opt(&self) -> Result<Option<Gas>, String> {
         if cantera::available() { Gas::new(&self.file, &self.phase).map(Some) } else { Ok(None) }
     }
-    fn cantera_species(&self, g: &Gas) -> Result<(), String> {
+    pub(super) fn cantera_species(&self, g: &Gas) -> Result<(), String> {
         if g.n_species() != self.mech.n() {
             return Err(format!("{}: the species of the thermodynamic data ({}) and of Cantera ({}) differ", self.file, self.mech.n(), g.n_species()));
         }
@@ -96,7 +97,7 @@ impl Mixture {
 }
 
 /// Species of a list "CO2, H2O" with their index in the mechanism.
-fn species(mech: &Mech, list: &str, who: &str) -> Result<Vec<(String, usize)>, String> {
+pub(super) fn species(mech: &Mech, list: &str, who: &str) -> Result<Vec<(String, usize)>, String> {
     let mut v = vec![];
     for tok in list.split([',', ';']).flat_map(|t| t.split_whitespace()) {
         let k = mech.index(tok).ok_or_else(|| format!("{who}: species '{tok}' is not in the mechanism"))?;
@@ -105,7 +106,7 @@ fn species(mech: &Mech, list: &str, who: &str) -> Result<Vec<(String, usize)>, S
     Ok(v)
 }
 
-fn grid(a: f64, b: f64, n: usize, log: bool) -> Vec<f64> {
+pub(super) fn grid(a: f64, b: f64, n: usize, log: bool) -> Vec<f64> {
     if n <= 1 {
         return vec![a];
     }
@@ -136,7 +137,7 @@ impl Var {
         match self {
             Var::Phi => "-",
             Var::T => "K",
-            Var::P => "bar",
+            Var::P => "Pa",
         }
     }
 }
@@ -185,8 +186,9 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
         return;
     }
     let mut err = |id: Option<u32>, m: String| out.push(crate::validate::Issue { error: true, comp: id, conn: None, msg: m });
-    if comps.len() != project.components.len() {
-        err(None, "chemistry components (chem_*) cannot be combined with other components in one model".into());
+    // heat transfer components may accompany the reactor: its 'heat' interface wires to a node of the thermal network
+    if let Some(c) = project.components.iter().find(|c| !is_chem(&c.kind) && !crate::thermal_net::is_thermal(&c.kind)) {
+        err(Some(c.id), "chemistry components (chem_*) can only be combined with heat transfer components (th_*), wired to the 'heat' interface of the Reactor Time History, in one model".into());
     }
     if comps.iter().filter(|c| c.kind == "chem_reactor").count() > 1 {
         err(comps.iter().filter(|c| c.kind == "chem_reactor").nth(1).map(|c| c.id), "only one Reactor Time History per model (its time histories are the model's channels)".into());
@@ -199,7 +201,12 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
             "chem_transport" => Transport::parse(&p).map(|_| ()),
             "chem_ignition" => Ignition::parse(&p).map(|_| ()),
             "chem_flame" => Flame::parse(&p).map(|_| ()),
-            "chem_reactor" => Reactor::parse(&p).map(|_| ()),
+            "chem_reactor" => {
+                if heat_wired(project, c.id) && project.study.kind != crate::model::StudyKind::Transient {
+                    err(Some(c.id), "the 'heat' interface is wired: the reactor is stepped together with the thermal network, which needs the Transient study".into());
+                }
+                Reactor::parse(&p).map(|_| ())
+            }
             k => Err(format!("unknown chemistry component '{k}'")),
         };
         if let Err(e) = r {
@@ -208,20 +215,20 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
     }
 }
 
-struct Ctx<'a> {
-    cancel: &'a AtomicBool,
+pub(super) struct Ctx<'a> {
+    pub(super) cancel: &'a AtomicBool,
     log: &'a mut dyn FnMut(String),
     /// fraction of the component done
-    prog: &'a mut dyn FnMut(f32),
+    pub(super) prog: &'a mut dyn FnMut(f32),
     /// numerical settings of the Run Setup
-    set: &'a crate::model::ChemSettings,
+    pub(super) set: &'a crate::model::ChemSettings,
 }
 
 impl Ctx<'_> {
-    fn stop(&self) -> Result<(), String> {
+    pub(super) fn stop(&self) -> Result<(), String> {
         if self.cancel.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(()) }
     }
-    fn say(&mut self, s: String) {
+    pub(super) fn say(&mut self, s: String) {
         (self.log)(s)
     }
 }
@@ -243,7 +250,11 @@ pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &Atomic
             "chem_transport" => Transport::parse(&p)?.run(&mut cx, res)?,
             "chem_ignition" => Ignition::parse(&p)?.run(&mut cx, res)?,
             "chem_flame" => Flame::parse(&p)?.run(&mut cx, res)?,
-            "chem_reactor" => Reactor::parse(&p)?.run(&mut cx, res)?,
+            "chem_reactor" => {
+                let rx = Reactor::parse(&p)?;
+                // with the 'heat' interface wired the reactor runs together with the thermal network
+                if heat_wired(project, c.id) { rx.run_coupled(project, case, c.id, &mut cx, res)? } else { rx.run(&mut cx, res)? }
+            }
             k => return Err(format!("unknown chemistry component '{k}'")),
         }
         cx.say(format!("{}: done in {:.2} s ({} curves)", c.name, t0.elapsed().as_secs_f64(), res.curves.len() - before));
@@ -256,7 +267,7 @@ fn curve(res: &mut CaseResult, comp: &str, name: &str, x_name: &str, x_unit: &st
     res.curves.push(Curve { comp: comp.into(), name: name.into(), x_name: x_name.into(), x_unit: x_unit.into(), unit: unit.into(), x, y, log_x: false, log_y });
 }
 
-fn metric(res: &mut CaseResult, comp: &str, name: &str, v: f64, unit: &str) {
+pub(super) fn metric(res: &mut CaseResult, comp: &str, name: &str, v: f64, unit: &str) {
     res.metrics.push((comp.into(), name.into(), v, unit.into()));
 }
 
@@ -265,7 +276,7 @@ fn point(m: &Mixture, var: Var, v: f64) -> Result<(Vec<f64>, f64, f64), String> 
     let (phi, t, p) = match var {
         Var::Phi => (v, m.t, m.p),
         Var::T => (m.phi, v, m.p),
-        Var::P => (m.phi, m.t, v * 1e5),
+        Var::P => (m.phi, m.t, v),
     };
     Ok((m.y(phi)?, t, p))
 }
@@ -343,7 +354,7 @@ impl Equilibrium {
             if mode == EQ_UV {
                 // ideal gas at the initial density
                 let rho = p / (m.mech.mix(&y).r * t);
-                pp.push(rho * m.mech.mix(&ye).r * te / 1e5);
+                pp.push(rho * m.mech.mix(&ye).r * te);
             }
             (cx.prog)((i + 1) as f32 / n as f32);
         }
@@ -353,7 +364,7 @@ impl Equilibrium {
             curve(res, &name, tname, xn, xu, "K", sw.vals.clone(), tt.clone(), false);
         }
         if mode == EQ_UV {
-            curve(res, &name, "p_eq", xn, xu, "bar", sw.vals.clone(), pp, false);
+            curve(res, &name, "p_eq", xn, xu, "Pa", sw.vals.clone(), pp, false);
         }
         for ((s, _), x) in sp.iter().zip(xs) {
             curve(res, &name, &format!("X_{s}"), xn, xu, "-", sw.vals.clone(), x, true);
@@ -647,71 +658,6 @@ impl Flame {
         if t_ad && !xt.is_empty() {
             curve(res, &name, "T_ad", xn, xu, "K", xt, tad, false);
         }
-        Ok(())
-    }
-}
-
-// ---- reactor ------------------------------------------------------------------------------------------------------
-
-struct Reactor {
-    name: String,
-    m: Mixture,
-    constant_p: bool,
-    t_end: f64,
-    n: usize,
-    sp: Vec<(String, usize)>,
-}
-
-impl Reactor {
-    fn parse(p: &P) -> Result<Self, String> {
-        let m = mixture(p)?;
-        let t_end = p.num("t_end")?;
-        let n = p.int("n_out")?;
-        if !(t_end > 0.0) || !(2..=100000).contains(&n) {
-            return Err(format!("{}: the end time must be positive and the output points between 2 and 100000", p.comp.name));
-        }
-        let sp = species(&m.mech, &p.text("species"), &p.comp.name)?;
-        Ok(Reactor { name: p.comp.name.clone(), constant_p: p.choice("reactor") == R_CP, m, t_end, n: n as usize, sp })
-    }
-
-    fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
-        let Reactor { name, m, constant_p, t_end, n, sp } = self;
-        let g = m.gas()?;
-        m.cantera_species(&g)?;
-        let y = m.y(m.phi)?;
-        let second = if constant_p { m.p } else { g.props(m.t, m.p, &y)?.rho };
-        let times = grid(0.0, t_end, n, false);
-        cx.say(format!("{name}: integrating {} reactor to {t_end} s ({n} output points) …", if constant_p { "constant-pressure" } else { "constant-volume" }));
-        let h = g.reactor(constant_p, m.t, second, &y, &times, cx.set.rtol, cx.set.atol).map_err(|e| format!("{name}: {e}"))?;
-        (cx.prog)(0.9);
-        res.time = times;
-        let add = |res: &mut CaseResult, n: &str, unit: &str, d: Vec<f64>| {
-            res.channels.push(ChannelMeta { comp: name.clone(), name: n.into(), unit: unit.into() });
-            res.data.push(d);
-        };
-        add(res, "T", "K", h.t.clone());
-        add(res, "p", "bar", h.p.iter().map(|p| p / 1e5).collect());
-        add(res, "rho", "kg/m³", h.rho.clone());
-        let xs: Vec<Vec<f64>> = h.y.iter().map(|y| m.mech.y_to_x(y)).collect();
-        for (s, k) in &sp {
-            add(res, &format!("X_{s}"), "-", xs.iter().map(|x| x[*k]).collect());
-        }
-        // ignition: steepest temperature rise
-        let (mut best, mut t_ign) = (0.0, f64::NAN);
-        for i in 1..res.time.len() {
-            let r = (h.t[i] - h.t[i - 1]) / (res.time[i] - res.time[i - 1]);
-            if r > best {
-                best = r;
-                t_ign = 0.5 * (res.time[i] + res.time[i - 1]);
-            }
-        }
-        let rise = h.t.last().copied().unwrap_or(m.t) - m.t;
-        if rise > 200.0 {
-            metric(res, &name, "t_ign (steepest T rise)", t_ign, "s");
-        }
-        metric(res, &name, "T_final", h.t.last().copied().unwrap_or(f64::NAN), "K");
-        metric(res, &name, "p_final", h.p.last().copied().unwrap_or(f64::NAN) / 1e5, "bar");
-        cx.say(format!("{name}: final T = {:.1} K, p = {:.3} bar{}", h.t.last().unwrap_or(&f64::NAN), h.p.last().unwrap_or(&f64::NAN) / 1e5, if rise > 200.0 { format!(", ignition at {t_ign:.3e} s") } else { String::new() }));
         Ok(())
     }
 }

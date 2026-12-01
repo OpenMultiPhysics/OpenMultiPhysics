@@ -13,7 +13,7 @@ pub fn build() -> Project {
         "CH4-air",
         100.0,
         100.0,
-        &[("sweep", ch("Equivalence ratio φ")), ("phi_a", n(0.6)), ("phi_b", n(1.4)), ("n", i(9)), ("fuel", Value::Text("CH4".into())), ("T0", n(300.0)), ("p0", n(1.01325))],
+        &[("sweep", ch("Equivalence ratio φ")), ("phi_a", n(0.6)), ("phi_b", n(1.4)), ("n", i(9)), ("fuel", Value::Text("CH4".into())), ("T0", n(300.0)), ("p0", n(101325.0))],
     );
     b.add(
         "chem_flame",
@@ -28,7 +28,7 @@ pub fn build() -> Project {
             ("n", i(9)),
             ("fuel", Value::Text("H2".into())),
             ("T0", n(300.0)),
-            ("p0", n(1.01325)),
+            ("p0", n(101325.0)),
         ],
     );
     b.p.study.kind = StudyKind::Static;

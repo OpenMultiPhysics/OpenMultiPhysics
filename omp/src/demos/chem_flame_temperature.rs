@@ -21,7 +21,7 @@ pub fn build() -> Project {
             ("mode", ch("HP: adiabatic, constant pressure (flame temperature)")),
             ("fuel", Value::Text("CH4".into())),
             ("T0", n(300.0)),
-            ("p0", n(1.01325)),
+            ("p0", n(101325.0)),
             ("species", Value::Text("CO2, H2O, CO, H2, O2, NO, OH, H".into())),
         ],
     );
@@ -38,7 +38,7 @@ pub fn build() -> Project {
             ("mode", ch("UV: adiabatic, constant volume (explosion)")),
             ("fuel", Value::Text("CH4".into())),
             ("T0", n(300.0)),
-            ("p0", n(1.01325)),
+            ("p0", n(101325.0)),
             ("species", Value::Text("CO2".into())),
         ],
     );

@@ -1,0 +1,1657 @@
+//! Chemistry view: results of the chemistry studies (`chem_*` components) and of gas-network reactors with
+//! Cantera kinetics (`gas_volume` / `gas_cylinder` with species channels: `gas_cv_ignition`, `gas_hcci`, the
+//! `cfd_chem_*` stirred reactors).
+//!
+//! Five panels:
+//! * Histories: species mole or mass fractions over time (linear or logarithmic scale, the `top N` species by
+//!   their peak value, a name search, pinned and hidden species), the temperature, pressure and heat release
+//!   rate traces below, and vertical markers at the ignition delay of every case.
+//! * Composition: horizontal bars of the species at a chosen time (start, ignition, end, or a slider), as
+//!   fractions (linear or logarithmic) or as the change since the start of the run (consumed species point left,
+//!   formed species right; the net effect of the reaction path).
+//! * Pathways: reaction-path diagrams of the reactor (net flux of an element between species from Cantera's
+//!   ReactionPathDiagram, stored at the ignition, the peak of the heat release and the end of the run): layered
+//!   graph with the element, the instant and a flux threshold chosen, edge width and colour by flux, node size by the
+//!   flux through it, node colour by the mole fraction.
+//! * Sweeps: x–y curves of the study components over their sweep variable (flame temperature, composition,
+//!   laminar flame speed, ignition delay over 1000 / T, properties), grouped per component and per unit, with
+//!   the maximum marked, the equilibrium composition as bars at a chosen point of the sweep, and the metrics
+//!   (apparent activation energy, peak temperature).
+//! * Overview: a table of the reactors (start, peak and final temperature, peak pressure, ignition delay under
+//!   every criterion) and of the study metrics.
+//!
+//! Everything is derived from the result channels, curves and path graphs (`CaseResult::pathways`); nothing is
+//! recomputed. A reactor is a component
+//! with a temperature channel (`T` or `temperature`, in K) and species fractions named `X_<s>` / `X <s>` (mole)
+//! or `Y_<s>` / `Y <s>` (mass); the pressure (`p` or `pressure` in Pa, or in bar in results saved earlier; shown in bar), `heat release rate` and `wall heat
+//! flow` channels are optional. The ignition delay is taken from the temperature (steepest rise, or a rise of
+//! 400 K), from the peak of OH or from the peak of the heat release rate; the accuracy follows the output interval
+//! of the run. Every number on screen and in the tooltips has at most two decimals ([`fmt2`]: scientific notation
+//! below 0.01).
+
+use super::viewkit::{self, fmt2, UnitSel};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui_plot::{Line, LineStyle, PlotPoint, PlotPoints, PlotTransform, PlotUi, Points};
+use omp::chem::PathGraph;
+use omp::run::{CaseResult, Curve};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Mole / mass fractions below this value are not drawn on logarithmic scales.
+const FLOOR: f64 = 1e-12;
+/// Temperature rise [K] of the "rise" ignition criterion (as the `ign_rise` setting of the chemistry studies).
+const RISE: f64 = 400.0;
+/// Temperature rise [K] below which a run counts as not ignited.
+const MIN_RISE: f64 = 100.0;
+/// Rows of a hover box.
+const TIP_ROWS: usize = 12;
+
+// ------------------------------------------------------------------------------------------ data access
+
+/// `("X_H2" | "X H2")` → `(false, "H2")`, `("Y_H2" | "Y H2")` → `(true, "H2")`.
+fn species_name(n: &str) -> Option<(bool, &str)> {
+    let (mass, rest) = if let Some(s) = n.strip_prefix("X_").or_else(|| n.strip_prefix("X ")) {
+        (false, s)
+    } else if let Some(s) = n.strip_prefix("Y_").or_else(|| n.strip_prefix("Y ")) {
+        (true, s)
+    } else {
+        return None;
+    };
+    (!rest.is_empty() && !rest.contains(' ')).then_some((mass, rest))
+}
+
+fn is_inert(name: &str) -> bool {
+    matches!(name.to_ascii_uppercase().as_str(), "N2" | "AR" | "HE")
+}
+
+fn finite_max(v: &[f64]) -> f64 {
+    v.iter().copied().filter(|x| x.is_finite()).fold(f64::NEG_INFINITY, f64::max)
+}
+
+fn finite_min(v: &[f64]) -> f64 {
+    v.iter().copied().filter(|x| x.is_finite()).fold(f64::INFINITY, f64::min)
+}
+
+/// Species channels of a reactor: mole and mass fraction histories.
+struct Sp<'a> {
+    name: &'a str,
+    x: Option<&'a [f64]>,
+    y: Option<&'a [f64]>,
+}
+
+/// The channels of one reactor component of one case.
+struct Rx<'a> {
+    time: &'a [f64],
+    temp: &'a [f64],
+    /// pressure and the factor to bar
+    p: Option<(&'a [f64], f64)>,
+    /// heat release rate and its unit
+    hrr: Option<(&'a [f64], &'a str)>,
+    wall: Option<&'a [f64]>,
+    sp: Vec<Sp<'a>>,
+}
+
+impl<'a> Rx<'a> {
+    /// All species have a mass fraction channel.
+    fn has_mass(&self) -> bool {
+        !self.sp.is_empty() && self.sp.iter().all(|s| s.y.is_some())
+    }
+
+    /// History of species `k` on the mass or mole basis (the other one when the basis is missing).
+    fn vals(&self, k: usize, mass: bool) -> Option<&'a [f64]> {
+        let s = &self.sp[k];
+        if mass { s.y.or(s.x) } else { s.x.or(s.y) }
+    }
+
+    fn index(&self, name: &str) -> Option<usize> {
+        self.sp.iter().position(|s| s.name == name)
+    }
+}
+
+fn rx<'a>(r: &'a CaseResult, comp: &str) -> Option<Rx<'a>> {
+    let (mut temp, mut p_bar, mut p_pa, mut hrr, mut wall) = (None, None, None, None, None);
+    let mut sp: Vec<Sp<'a>> = vec![];
+    for (i, c) in r.channels.iter().enumerate() {
+        if c.comp != comp {
+            continue;
+        }
+        let Some(d) = r.data.get(i).map(|d| d.as_slice()) else { continue };
+        if d.len() != r.time.len() {
+            continue;
+        }
+        match c.name.as_str() {
+            "T" | "temperature" if c.unit == "K" => temp = Some(d),
+            "p" | "pressure (bar)" if c.unit == "bar" => p_bar = Some(d),
+            "p" | "pressure" if c.unit == "Pa" => p_pa = Some(d),
+            "wall heat flow" => wall = Some(d),
+            n if n.starts_with("heat release rate") => hrr = Some((d, c.unit.as_str())),
+            n => {
+                if let Some((mass, s)) = species_name(n) {
+                    let k = match sp.iter().position(|e| e.name == s) {
+                        Some(k) => k,
+                        None => {
+                            sp.push(Sp { name: s, x: None, y: None });
+                            sp.len() - 1
+                        }
+                    };
+                    if mass {
+                        sp[k].y = Some(d);
+                    } else {
+                        sp[k].x = Some(d);
+                    }
+                }
+            }
+        }
+    }
+    // Pa channels (shown in bar); results saved earlier stored bar
+    let p = p_pa.map(|d| (d, 1e-5)).or(p_bar.map(|d| (d, 1.0)));
+    Some(Rx { time: &r.time, temp: temp?, p, hrr, wall, sp }).filter(|x| !x.sp.is_empty() && x.time.len() >= 2)
+}
+
+/// A reactor: temperature and species, and a heat release rate or several species (not a pipe or a plenum that
+/// happens to record one species).
+fn is_reactor(x: &Rx) -> bool {
+    x.hrr.is_some() || x.sp.len() >= 2
+}
+
+/// Names of the reactor components of the results, in order of appearance.
+fn reactors(results: &[CaseResult]) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for r in results {
+        let mut seen: Vec<&str> = vec![];
+        for c in &r.channels {
+            if species_name(&c.name).is_some() && !seen.contains(&c.comp.as_str()) {
+                seen.push(&c.comp);
+                if !v.contains(&c.comp) && rx(r, &c.comp).is_some_and(|x| is_reactor(&x)) {
+                    v.push(c.comp.clone());
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Whether the results have anything the chemistry view shows: reactor histories or sweep curves.
+pub fn has_data(results: &[CaseResult]) -> bool {
+    results.iter().any(|r| !r.curves.is_empty() || !r.pathways.is_empty()) || !reactors(results).is_empty()
+}
+
+/// Cases that are switched on (and have no error), with their index.
+fn enabled<'a>(results: &'a [CaseResult], on: &[bool]) -> Vec<(usize, &'a CaseResult)> {
+    results.iter().enumerate().filter(|(i, r)| on.get(*i).copied().unwrap_or(true) && r.error.is_none()).collect()
+}
+
+/// Index of the sample nearest to time `t`.
+fn nearest(time: &[f64], t: f64) -> usize {
+    let i = time.partition_point(|x| *x < t);
+    if i == 0 {
+        0
+    } else if i >= time.len() {
+        time.len() - 1
+    } else if (t - time[i - 1]).abs() <= (time[i] - t).abs() {
+        i - 1
+    } else {
+        i
+    }
+}
+
+// ----------------------------------------------------------------------------------------- ignition
+
+/// How the ignition delay is read from a run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ign {
+    Steepest,
+    Rise,
+    Oh,
+    Heat,
+}
+
+impl Ign {
+    const ALL: [Ign; 4] = [Ign::Steepest, Ign::Rise, Ign::Oh, Ign::Heat];
+
+    fn name(self) -> &'static str {
+        match self {
+            Ign::Steepest => "steepest temperature rise",
+            Ign::Rise => "temperature rise of 400 K",
+            Ign::Oh => "peak of OH",
+            Ign::Heat => "peak heat release rate",
+        }
+    }
+
+    fn short(self) -> &'static str {
+        match self {
+            Ign::Steepest => "dT/dt max",
+            Ign::Rise => "+400 K",
+            Ign::Oh => "OH peak",
+            Ign::Heat => "q peak",
+        }
+    }
+}
+
+fn argmax_time(time: &[f64], v: &[f64]) -> Option<f64> {
+    v.iter().enumerate().filter(|(_, x)| x.is_finite()).max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(Ordering::Equal)).and_then(|(i, _)| time.get(i).copied())
+}
+
+/// Ignition delay [s] of a reactor run (None: the temperature rises by less than 100 K, or the criterion needs a
+/// channel the run does not have).
+fn ignition(x: &Rx, crit: Ign) -> Option<f64> {
+    let (t, temp) = (x.time, x.temp);
+    if t.len() < 3 {
+        return None;
+    }
+    let t0 = temp.iter().copied().find(|v| v.is_finite())?;
+    let tmax = finite_max(temp);
+    if !(tmax - t0 >= MIN_RISE) {
+        return None;
+    }
+    match crit {
+        Ign::Steepest => {
+            let (mut best, mut at) = (0.0, None);
+            for i in 1..t.len() {
+                let dt = t[i] - t[i - 1];
+                if dt <= 0.0 {
+                    continue;
+                }
+                let r = (temp[i] - temp[i - 1]) / dt;
+                if r > best {
+                    best = r;
+                    at = Some(0.5 * (t[i] + t[i - 1]));
+                }
+            }
+            at
+        }
+        Ign::Rise => {
+            // a smaller total rise than 400 K: half of it
+            let target = t0 + RISE.min(0.5 * (tmax - t0));
+            (1..t.len()).find(|i| temp[*i] >= target && temp[*i - 1] < target).map(|i| {
+                let f = (target - temp[i - 1]) / (temp[i] - temp[i - 1]);
+                t[i - 1] + f * (t[i] - t[i - 1])
+            })
+        }
+        Ign::Oh => {
+            let k = x.sp.iter().position(|s| s.name.eq_ignore_ascii_case("OH"))?;
+            argmax_time(t, x.vals(k, false)?)
+        }
+        Ign::Heat => argmax_time(t, x.hrr?.0),
+    }
+}
+
+// ------------------------------------------------------------------------------------------- state
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sub {
+    Hist,
+    Comp,
+    Path,
+    Sweep,
+    Over,
+}
+
+pub struct ChemView {
+    sub: Sub,
+    /// reactor component shown
+    comp: String,
+    /// mass instead of mole fractions
+    mass: bool,
+    log_y: bool,
+    log_t: bool,
+    top_n: usize,
+    search: String,
+    /// species always shown / never shown, whatever their rank
+    pinned: BTreeSet<String>,
+    hidden: BTreeSet<String>,
+    /// leave N2, Ar and He out of the automatic selection
+    no_inert: bool,
+    ign: Ign,
+    /// composition panel: position in the run (0..1), at the ignition delay, logarithmic bars, change since the start
+    at: f64,
+    at_ign: bool,
+    bars_log: bool,
+    delta: bool,
+    /// sweep plots: logarithmic axes per plot key
+    sweep_log: HashMap<String, (bool, bool)>,
+    /// equilibrium composition of a sweep: position along the sweep (0..1) per component
+    sweep_at: HashMap<String, f64>,
+    /// pathways panel: case (index into the results), element, instant (time of the snapshot), flux threshold as a
+    /// fraction of the largest flux, flux labels
+    path_case: usize,
+    path_el: String,
+    path_t: Option<f64>,
+    path_thr: f64,
+    path_labels: bool,
+}
+
+impl Default for ChemView {
+    fn default() -> Self {
+        ChemView {
+            sub: Sub::Hist,
+            comp: String::new(),
+            mass: false,
+            log_y: true,
+            log_t: false,
+            top_n: 8,
+            search: String::new(),
+            pinned: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            no_inert: true,
+            ign: Ign::Steepest,
+            at: 1.0,
+            at_ign: false,
+            bars_log: false,
+            delta: false,
+            sweep_log: HashMap::new(),
+            sweep_at: HashMap::new(),
+            path_case: 0,
+            path_el: String::new(),
+            path_t: None,
+            path_thr: 0.02,
+            path_labels: true,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------- plot helpers
+
+/// One line of a plot, in the native units of the data.
+struct Series {
+    label: String,
+    color: Color32,
+    width: f32,
+    /// 0 solid, 1 dashed, 2 dotted
+    style: u8,
+    pts: Vec<[f64; 2]>,
+}
+
+struct Axis<'a> {
+    name: &'a str,
+    /// native unit ("-" or "": dimensionless)
+    unit: &'a str,
+    log: bool,
+    /// smallest value drawn on a logarithmic axis
+    floor: f64,
+}
+
+/// Vertical marker at a native x value (ignition delay).
+struct VMark {
+    x: f64,
+    color: Color32,
+    label: String,
+}
+
+/// Marked point of a curve (its maximum), native values.
+struct PeakMark {
+    x: f64,
+    y: f64,
+    color: Color32,
+    label: String,
+}
+
+fn line_style(s: u8) -> LineStyle {
+    match s {
+        0 => LineStyle::Solid,
+        1 => LineStyle::dashed_dense(),
+        _ => LineStyle::dotted_dense(),
+    }
+}
+
+fn native(u: &str) -> &str {
+    if u == "-" { "" } else { u }
+}
+
+/// Tick label of a logarithmic axis from the exponent `v`.
+fn log_label(v: f64) -> String {
+    viewkit::log_tick(v)
+}
+
+/// Value of the curve `pts` at `x` (linear interpolation on a monotone curve, else the nearest point).
+fn interp(pts: &[[f64; 2]], x: f64) -> Option<f64> {
+    if pts.len() < 2 || !x.is_finite() {
+        return None;
+    }
+    let asc = pts.windows(2).all(|w| w[0][0] <= w[1][0]);
+    let desc = pts.windows(2).all(|w| w[0][0] >= w[1][0]);
+    if asc || desc {
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let (lo, hi) = if a[0] <= b[0] { (a[0], b[0]) } else { (b[0], a[0]) };
+            if x >= lo && x <= hi {
+                let t = if hi > lo { (x - a[0]) / (b[0] - a[0]) } else { 0.0 };
+                return Some(a[1] + (b[1] - a[1]) * t);
+            }
+        }
+        return None;
+    }
+    pts.iter().min_by(|a, b| (a[0] - x).abs().partial_cmp(&(b[0] - x).abs()).unwrap_or(Ordering::Equal)).map(|p| p[1])
+}
+
+/// Hover read-out of a plot: a vertical line at the pointer, a marker on every line and a box with the values
+/// (two decimals at most).
+struct Tip {
+    x: Option<f64>,
+    rows: Vec<(String, Color32, f64, String)>,
+}
+
+impl Tip {
+    fn begin(pu: &mut PlotUi<'_>, keep0: [bool; 2]) -> Tip {
+        viewkit::axis_input(pu, keep0);
+        let ctx = pu.ctx().clone();
+        let frame = *pu.transform().frame();
+        let ptr = ctx.input(|i| i.pointer.hover_pos());
+        let x = ptr.filter(|p| frame.contains(*p)).and_then(|_| pu.pointer_coordinate()).map(|p| p.x).filter(|x| x.is_finite());
+        Tip { x, rows: vec![] }
+    }
+
+    /// Adds the line (plot coordinates) to the plot and tracks it.
+    #[allow(clippy::too_many_arguments)]
+    fn line(&mut self, pu: &mut PlotUi<'_>, name: &str, color: Color32, width: f32, style: u8, unit: &str, pts: Vec<[f64; 2]>) {
+        if let Some(y) = self.x.and_then(|x| interp(&pts, x)) {
+            self.rows.push((name.to_string(), color, y, unit.to_string()));
+        }
+        if pts.len() == 1 {
+            pu.points(Points::new(name.to_string(), pts).radius(4.0).color(color));
+        } else {
+            pu.line(Line::new(name.to_string(), PlotPoints::from(pts)).color(color).width(width).style(line_style(style)));
+        }
+    }
+
+    /// Paints the pointer line, the markers and the box; `show_x` / `show_y` map plot coordinates to the numbers shown.
+    fn paint(&self, ui: &egui::Ui, tr: &PlotTransform, head: &str, x_unit: &str, show_x: &dyn Fn(f64) -> f64, show_y: &dyn Fn(f64) -> f64) {
+        let Some(x) = self.x else { return };
+        let frame = *tr.frame();
+        let painter = ui.painter_at(frame);
+        let px = tr.position_from_point_x(x);
+        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, Color32::from_white_alpha(80)));
+        if self.rows.is_empty() {
+            return;
+        }
+        let mut rows: Vec<&(String, Color32, f64, String)> = self.rows.iter().collect();
+        rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(Ordering::Equal));
+        for (_, col, y, _) in &rows {
+            let c = tr.position_from_point(&PlotPoint::new(x, *y));
+            painter.circle_filled(c, 5.0, Color32::from_black_alpha(200));
+            painter.circle_filled(c, 3.2, *col);
+        }
+        let mut text = format!("{head} = {} {x_unit}", fmt2(show_x(x))).trim_end().to_string();
+        for (n, _, y, u) in rows.iter().take(TIP_ROWS) {
+            text.push_str(&format!("\n{n}: {} {u}", fmt2(show_y(*y))));
+        }
+        if rows.len() > TIP_ROWS {
+            text.push_str(&format!("\n… {} more", rows.len() - TIP_ROWS));
+        }
+        if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+            viewkit::tip(&painter, frame, p, text.trim_end(), ui.visuals().dark_mode);
+        }
+    }
+}
+
+/// A plot of lines over `xa` / `ya` with hover values, vertical markers, marked peaks and unit chips on the axes.
+#[allow(clippy::too_many_arguments)]
+fn line_plot(ui: &mut egui::Ui, salt: &str, h: f32, w: Option<f32>, series: &[Series], xa: &Axis, ya: &Axis, marks: &[VMark], peaks: &[PeakMark], link: Option<egui::Id>) {
+    let ctx = ui.ctx().clone();
+    let (xs, ys) = (UnitSel::get(&ctx, native(xa.unit)), UnitSel::get(&ctx, native(ya.unit)));
+    let (lx, ly) = (xa.log, ya.log);
+    let tx = |v: f64| if lx { v.log10() } else { v };
+    let ty = |v: f64| if ly { v.log10() } else { v };
+    let mut plot = viewkit::with_legend(ui, viewkit::plot((salt, &xs.shown, &ys.shown, lx, ly)).height(h));
+    if let Some(w) = w {
+        plot = plot.width(w);
+    }
+    if let Some(id) = link {
+        plot = plot.link_axis(id, [true, false]);
+    }
+    let spacer = |i: egui_plot::GridInput| if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] };
+    plot = if lx { plot.x_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).x_axis_formatter(|m, _| log_label(m.value)) } else { plot.x_axis_formatter(|m, _| fmt2(m.value)) };
+    plot = if ly { plot.y_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).y_axis_formatter(|m, _| log_label(m.value)) } else { plot.y_axis_formatter(|m, _| fmt2(m.value)) };
+    let (xfloor, yfloor) = (0.0, ya.floor);
+    let resp = plot.show(ui, |pu| {
+        let mut tip = Tip::begin(pu, [!lx, !ly]);
+        for s in series {
+            let pts: Vec<[f64; 2]> = s
+                .pts
+                .iter()
+                .filter(|p| p[0].is_finite() && p[1].is_finite())
+                .map(|p| [xs.v(p[0]), ys.v(p[1])])
+                .filter(|p| (!lx || p[0] > xfloor) && (!ly || p[1] > yfloor.max(0.0)))
+                .map(|p| [tx(p[0]), ty(p[1])])
+                .collect();
+            if pts.is_empty() {
+                continue;
+            }
+            tip.line(pu, &s.label, s.color, s.width, s.style, &ys.shown, pts);
+        }
+        tip
+    });
+    let frame = *resp.transform.frame();
+    let painter = ui.painter_at(frame);
+    let dark = ui.visuals().dark_mode;
+    for (i, m) in marks.iter().enumerate() {
+        let xv = xs.v(m.x);
+        if !xv.is_finite() || (lx && xv <= 0.0) {
+            continue;
+        }
+        let px = resp.transform.position_from_point_x(tx(xv));
+        if !px.is_finite() || px < frame.left() || px > frame.right() {
+            continue;
+        }
+        // dashed vertical line
+        let mut y = frame.top();
+        while y < frame.bottom() {
+            painter.line_segment([Pos2::new(px, y), Pos2::new(px, (y + 5.0).min(frame.bottom()))], Stroke::new(1.3, m.color));
+            y += 9.0;
+        }
+        painter.text(Pos2::new(px + 4.0, frame.top() + 3.0 + 13.0 * i as f32), Align2::LEFT_TOP, &m.label, FontId::proportional(11.0), m.color);
+    }
+    for pk in peaks {
+        let (xv, yv) = (xs.v(pk.x), ys.v(pk.y));
+        if !xv.is_finite() || !yv.is_finite() || (lx && xv <= 0.0) || (ly && yv <= 0.0) {
+            continue;
+        }
+        let c = resp.transform.position_from_point(&PlotPoint::new(tx(xv), ty(yv)));
+        if !frame.contains(c) {
+            continue;
+        }
+        painter.circle_filled(c, 5.0, Color32::from_black_alpha(200));
+        painter.circle_filled(c, 3.4, pk.color);
+        let (anchor, dx) = if c.x > frame.center().x { (Align2::RIGHT_BOTTOM, -7.0) } else { (Align2::LEFT_BOTTOM, 7.0) };
+        let tc = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
+        painter.text(Pos2::new(c.x + dx, c.y - 4.0), anchor, &pk.label, FontId::proportional(11.0), tc);
+    }
+    tip_paint(&resp.inner, ui, &resp.transform, xa, &xs.shown, lx, ly);
+    let (xname, yname) = (if lx { format!("{} (log scale)", xa.name) } else { xa.name.to_string() }, if ly { "log scale".to_string() } else { ya.name.to_string() });
+    viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((xname.as_str(), native(xa.unit))), Some((yname.as_str(), native(ya.unit))));
+}
+
+fn tip_paint(tip: &Tip, ui: &egui::Ui, tr: &PlotTransform, xa: &Axis, x_shown: &str, lx: bool, ly: bool) {
+    tip.paint(ui, tr, xa.name, x_shown, &move |x| if lx { 10f64.powf(x) } else { x }, &move |y| if ly { 10f64.powf(y) } else { y });
+}
+
+/// One row of a bar block.
+struct BarRow {
+    name: String,
+    value: f64,
+    color: Color32,
+}
+
+/// Horizontal bars, one per species: linear or logarithmic (decades from the smallest value down to 1e-12), or
+/// signed around a centre line (`signed`: a change). Labels carry the value (two decimals at most).
+fn bar_block(ui: &mut egui::Ui, title: &str, rows: &[BarRow], log: bool, signed: bool) {
+    ui.label(RichText::new(title).strong());
+    if rows.is_empty() {
+        ui.label(RichText::new("no species selected").weak());
+        return;
+    }
+    let (rh, label_w, val_w) = (18.0f32, 74.0f32, 70.0f32);
+    let w = (ui.available_width() - 8.0).max(label_w + val_w + 80.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, rh * rows.len() as f32 + 4.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let dark = ui.visuals().dark_mode;
+    let tc = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
+    let weak = ui.visuals().weak_text_color();
+    let area = Rect::from_min_max(Pos2::new(rect.left() + label_w, rect.top() + 2.0), Pos2::new(rect.right() - val_w, rect.bottom() - 2.0));
+    let log = log && !signed;
+    let vmax = rows.iter().map(|r| r.value.abs()).fold(0.0, f64::max).max(1e-300);
+    let vmin = rows.iter().map(|r| r.value).filter(|v| *v > FLOOR).fold(f64::INFINITY, f64::min);
+    let (lo, hi) = if vmin.is_finite() { ((vmin.log10().floor()).max(FLOOR.log10()) - 0.5, vmax.log10().ceil().max(vmin.log10().floor() + 1.0)) } else { (FLOOR.log10(), 0.0) };
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+    let centre = if signed { area.center().x } else { area.left() };
+    let half = if signed { area.width() * 0.5 } else { area.width() };
+    for (i, r) in rows.iter().enumerate() {
+        let y0 = area.top() + rh * i as f32;
+        let row = Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y0 + rh));
+        if hover.is_some_and(|p| row.contains(p)) {
+            painter.rect_filled(row, CornerRadius::same(2), Color32::from_white_alpha(if dark { 18 } else { 40 }));
+        }
+        painter.text(Pos2::new(rect.left() + label_w - 6.0, y0 + 0.5 * rh), Align2::RIGHT_CENTER, &r.name, FontId::proportional(12.0), tc);
+        let frac = if signed {
+            (r.value / vmax).clamp(-1.0, 1.0) as f32
+        } else if log {
+            (((r.value.max(FLOOR).log10() - lo) / (hi - lo)).clamp(0.0, 1.0)) as f32
+        } else {
+            (r.value / vmax).clamp(0.0, 1.0) as f32
+        };
+        let (a, b) = (centre, centre + frac * half);
+        let bar = Rect::from_min_max(Pos2::new(a.min(b), y0 + 2.5), Pos2::new(a.max(b).max(a.min(b) + 1.0), y0 + rh - 2.5));
+        let col = if signed && r.value < 0.0 { Color32::from_rgb(210, 80, 90) } else { r.color };
+        painter.rect_filled(bar, CornerRadius::same(2), col);
+        let tx = if signed && r.value < 0.0 { Pos2::new(bar.left() - 5.0, y0 + 0.5 * rh) } else { Pos2::new(bar.right() + 5.0, y0 + 0.5 * rh) };
+        let anchor = if signed && r.value < 0.0 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        // the value label stays inside the plot area
+        let tx = Pos2::new(tx.x.clamp(rect.left() + label_w + 30.0, rect.right() - 4.0), tx.y);
+        painter.text(tx, anchor, fmt2(r.value), FontId::proportional(11.5), weak);
+    }
+    if signed {
+        painter.line_segment([Pos2::new(centre, area.top()), Pos2::new(centre, area.bottom())], Stroke::new(1.0, weak));
+    } else if log {
+        painter.text(Pos2::new(area.right(), rect.bottom() - 1.0), Align2::RIGHT_BOTTOM, format!("log scale: {} … {}", fmt2(10f64.powf(lo)), fmt2(10f64.powf(hi))), FontId::proportional(10.0), weak);
+    }
+    if let (Some(p), true) = (hover, resp.hovered()) {
+        let i = (((p.y - area.top()) / rh).floor().max(0.0) as usize).min(rows.len() - 1);
+        viewkit::tip(&painter, rect, p, &format!("{}: {}", rows[i].name, fmt2(rows[i].value)), dark);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ selection
+
+impl ChemView {
+    /// Called when a new set of results arrives: keeps the choices that still apply.
+    pub fn reset(&mut self, results: &[CaseResult]) {
+        let comps = reactors(results);
+        if !comps.contains(&self.comp) {
+            self.comp = comps.first().cloned().unwrap_or_default();
+        }
+        let curves = results.iter().any(|r| !r.curves.is_empty());
+        let ok = match self.sub {
+            Sub::Hist | Sub::Comp => !comps.is_empty(),
+            Sub::Path => results.iter().any(|r| !r.pathways.is_empty()),
+            Sub::Sweep => curves,
+            Sub::Over => true,
+        };
+        if !ok {
+            self.sub = if !comps.is_empty() { Sub::Hist } else { Sub::Sweep };
+        }
+        self.sweep_at.clear();
+    }
+
+    /// The species to draw out of `peaks` (name, largest value; sorted by it, largest first): the `top_n` that match
+    /// the search and are not hidden, plus the pinned ones, in the order of `peaks`.
+    fn select(&self, peaks: &[(String, f64)]) -> Vec<String> {
+        let f = self.search.trim().to_lowercase();
+        let mut out: Vec<String> = peaks
+            .iter()
+            .filter(|(n, _)| (f.is_empty() || n.to_lowercase().contains(&f)) && !self.hidden.contains(n) && !(self.no_inert && is_inert(n) && !self.pinned.contains(n)))
+            .take(self.top_n)
+            .map(|p| p.0.clone())
+            .collect();
+        for (n, _) in peaks {
+            if self.pinned.contains(n) && !out.contains(n) {
+                out.push(n.clone());
+            }
+        }
+        out.sort_by_key(|n| peaks.iter().position(|p| &p.0 == n).unwrap_or(usize::MAX));
+        out
+    }
+
+    /// Species of the shown reactor with their largest value over the enabled cases, largest first.
+    fn peaks_reactor(&self, results: &[CaseResult], on: &[bool], mass: bool) -> Vec<(String, f64)> {
+        let mut m: BTreeMap<String, f64> = BTreeMap::new();
+        for (_, r) in enabled(results, on) {
+            let Some(x) = rx(r, &self.comp) else { continue };
+            for k in 0..x.sp.len() {
+                if let Some(v) = x.vals(k, mass) {
+                    let e = m.entry(x.sp[k].name.to_string()).or_insert(f64::NEG_INFINITY);
+                    *e = e.max(finite_max(v));
+                }
+            }
+        }
+        sorted(m)
+    }
+
+    /// Species curves of the enabled cases (all components, or one) with their largest value.
+    fn peaks_sweep(&self, results: &[CaseResult], on: &[bool], comp: Option<&str>) -> Vec<(String, f64)> {
+        let mut m: BTreeMap<String, f64> = BTreeMap::new();
+        for (_, r) in enabled(results, on) {
+            for c in r.curves.iter().filter(|c| comp.is_none_or(|k| c.comp == k) && is_species_curve(c)) {
+                if let Some((_, s)) = species_name(&c.name) {
+                    let e = m.entry(s.to_string()).or_insert(f64::NEG_INFINITY);
+                    *e = e.max(finite_max(&c.y));
+                }
+            }
+        }
+        sorted(m)
+    }
+
+    fn mass_ok(&self, results: &[CaseResult], on: &[bool]) -> bool {
+        let cases = enabled(results, on);
+        !cases.is_empty() && cases.iter().all(|(_, r)| rx(r, &self.comp).is_some_and(|x| x.has_mass()))
+    }
+
+    /// Panel on the left of the results view: reactor, species search and the species list.
+    pub fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool]) {
+        ui.label(RichText::new("Chemistry").strong());
+        let comps = reactors(results);
+        if self.sub != Sub::Sweep && !comps.is_empty() {
+            self.reactor_combo(ui, &comps);
+        }
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("search species…"));
+        ui.horizontal(|ui| {
+            ui.label("show top");
+            ui.add(egui::DragValue::new(&mut self.top_n).range(1..=40)).on_hover_text("Number of species drawn: the largest by their peak value among those matching the search");
+            ui.checkbox(&mut self.no_inert, "no N2, Ar").on_hover_text("Leave the inert gases out of the automatic selection");
+        });
+        let mass = self.mass && self.mass_ok(results, on);
+        let peaks = if self.sub == Sub::Sweep { self.peaks_sweep(results, on, None) } else { self.peaks_reactor(results, on, mass) };
+        let plotted = self.select(&peaks);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} of {} species", plotted.len(), peaks.len())).small().weak());
+            if (!self.pinned.is_empty() || !self.hidden.is_empty()) && ui.small_button("reset picks").on_hover_text("Forget the species ticked or unticked by hand").clicked() {
+                self.pinned.clear();
+                self.hidden.clear();
+            }
+        });
+        let f = self.search.trim().to_lowercase();
+        egui::ScrollArea::vertical().id_salt("chem_species").show(ui, |ui| {
+            for (n, peak) in peaks.iter().filter(|(n, _)| f.is_empty() || n.to_lowercase().contains(&f)) {
+                let mut on = plotted.contains(n);
+                let was = on;
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut on, n);
+                    ui.label(RichText::new(fmt2(*peak)).small().weak());
+                });
+                if on != was {
+                    if on {
+                        self.hidden.remove(n);
+                        self.pinned.insert(n.clone());
+                    } else {
+                        self.pinned.remove(n);
+                        self.hidden.insert(n.clone());
+                    }
+                }
+            }
+        });
+    }
+
+    fn reactor_combo(&mut self, ui: &mut egui::Ui, comps: &[String]) {
+        if comps.len() < 2 {
+            ui.label(RichText::new(format!("Reactor: {}", comps.first().cloned().unwrap_or_default())).small().weak());
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Reactor");
+            egui::ComboBox::from_id_salt("chem_reactor").selected_text(self.comp.clone()).width(150.0).show_ui(ui, |ui| {
+                for c in comps {
+                    ui.selectable_value(&mut self.comp, c.clone(), c);
+                }
+            });
+        });
+    }
+}
+
+fn sorted(m: BTreeMap<String, f64>) -> Vec<(String, f64)> {
+    let mut v: Vec<(String, f64)> = m.into_iter().filter(|(_, x)| x.is_finite()).collect();
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
+/// A mole / mass fraction curve of a sweep (equilibrium composition).
+fn is_species_curve(c: &Curve) -> bool {
+    c.unit == "-" && species_name(&c.name).is_some()
+}
+
+// ----------------------------------------------------------------------------------------------- show
+
+impl ChemView {
+    pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool]) {
+        let comps = reactors(results);
+        let has_curves = results.iter().any(|r| !r.curves.is_empty());
+        let has_paths = results.iter().any(|r| !r.pathways.is_empty());
+        if comps.is_empty() && !has_curves {
+            ui.label(RichText::new("No chemistry results: run a chem_* study or a gas network with Cantera kinetics and species channels.").weak());
+            return;
+        }
+        if !comps.contains(&self.comp) {
+            self.comp = comps.first().cloned().unwrap_or_default();
+        }
+        if (matches!(self.sub, Sub::Hist | Sub::Comp) && comps.is_empty()) || (self.sub == Sub::Sweep && !has_curves) || (self.sub == Sub::Path && !has_paths) {
+            self.sub = if comps.is_empty() { Sub::Sweep } else { Sub::Hist };
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !comps.is_empty() {
+                ui.selectable_value(&mut self.sub, Sub::Hist, "Histories");
+                ui.selectable_value(&mut self.sub, Sub::Comp, "Composition");
+                if has_paths {
+                    ui.selectable_value(&mut self.sub, Sub::Path, "Pathways");
+                }
+            }
+            if has_curves {
+                ui.selectable_value(&mut self.sub, Sub::Sweep, "Sweeps");
+            }
+            ui.selectable_value(&mut self.sub, Sub::Over, "Overview");
+        });
+        let mass_ok = !comps.is_empty() && self.mass_ok(results, on);
+        let mass = self.mass && mass_ok;
+        ui.horizontal_wrapped(|ui| {
+            if matches!(self.sub, Sub::Hist | Sub::Comp) {
+                ui.radio_value(&mut self.mass, false, "mole fraction");
+                ui.add_enabled_ui(mass_ok, |ui| ui.radio_value(&mut self.mass, true, "mass fraction")).response.on_hover_text(if mass_ok { "Species mass fractions Y" } else { "This run recorded mole fractions only" });
+                ui.separator();
+            }
+            match self.sub {
+                Sub::Hist => {
+                    ui.radio_value(&mut self.log_y, true, "log");
+                    ui.radio_value(&mut self.log_y, false, "linear");
+                    ui.label("fractions");
+                    ui.separator();
+                    ui.checkbox(&mut self.log_t, "log time").on_hover_text("Logarithmic time axis (fast ignition events)");
+                    ui.separator();
+                    self.ign_combo(ui);
+                }
+                Sub::Comp => {
+                    ui.checkbox(&mut self.bars_log, "log bars");
+                    ui.checkbox(&mut self.delta, "change since the start").on_hover_text("Bars show the species formed (right) and consumed (left) between the start of the run and the chosen time");
+                    ui.separator();
+                    self.ign_combo(ui);
+                }
+                Sub::Path => {
+                    ui.label(RichText::new("net flux of an element between species (Cantera reaction-path diagram) at a few instants of the run").small().weak());
+                }
+                Sub::Sweep => {
+                    ui.label(RichText::new("species: mole fractions of the sweep curves").small().weak());
+                }
+                Sub::Over => {
+                    ui.label(RichText::new("ignition delays from every criterion; peaks over the whole run").small().weak());
+                }
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt(("chem_body", self.sub as u8)).auto_shrink([false, false]).show(ui, |ui| match self.sub {
+            Sub::Hist => self.histories(ui, results, on, mass),
+            Sub::Comp => self.composition(ui, results, on, mass),
+            Sub::Path => self.pathways(ui, results, on),
+            Sub::Sweep => self.sweeps(ui, results, on),
+            Sub::Over => self.overview(ui, results, on),
+        });
+    }
+
+    fn ign_combo(&mut self, ui: &mut egui::Ui) {
+        ui.label("ignition:");
+        egui::ComboBox::from_id_salt("chem_ign").selected_text(self.ign.name()).width(190.0).show_ui(ui, |ui| {
+            for c in Ign::ALL {
+                ui.selectable_value(&mut self.ign, c, c.name());
+            }
+        });
+    }
+
+    /// Color of case `ci` of `n` cases: species keep their color with one case, the case takes it with several.
+    fn case_color(ci: usize, n: usize, otherwise: Color32) -> Color32 {
+        if n > 1 { viewkit::pal(ci) } else { otherwise }
+    }
+
+    // ------------------------------------------------------------------------------- histories
+
+    fn histories(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool], mass: bool) {
+        let cases: Vec<(usize, &CaseResult, Rx)> = enabled(results, on).into_iter().filter_map(|(i, r)| rx(r, &self.comp).map(|x| (i, r, x))).collect();
+        if cases.is_empty() {
+            ui.label(RichText::new("Switch on a case with this reactor.").weak());
+            return;
+        }
+        let n = cases.len();
+        let peaks = self.peaks_reactor(results, on, mass);
+        let plotted = self.select(&peaks);
+        let comp = self.comp.clone();
+        let ign = self.ign;
+        let marks: Vec<VMark> = cases
+            .iter()
+            .filter_map(|(i, r, x)| {
+                ignition(x, ign).map(|t| VMark { x: t, color: if n > 1 { viewkit::pal(*i) } else { Color32::from_rgb(230, 200, 70) }, label: if n > 1 { format!("{}: τ = {}", r.case_name, viewkit::fmt_time(t)) } else { format!("ignition τ = {}", viewkit::fmt_time(t)) } })
+            })
+            .collect();
+        // species
+        let mut series: Vec<Series> = vec![];
+        for (ci, (_, r, x)) in cases.iter().enumerate() {
+            for (si, name) in plotted.iter().enumerate() {
+                let Some(k) = x.index(name) else { continue };
+                let Some(v) = x.vals(k, mass) else { continue };
+                series.push(Series {
+                    label: if n > 1 { format!("{name} — {}", r.case_name) } else { name.clone() },
+                    color: viewkit::pal(si),
+                    width: 1.9,
+                    style: if n > 1 { (ci % 3) as u8 } else { 0 },
+                    pts: x.time.iter().zip(v).map(|(t, y)| [*t, *y]).collect(),
+                });
+            }
+        }
+        let basis = if mass { "mass fraction" } else { "mole fraction" };
+        ui.label(RichText::new(format!("{comp}: {basis} of {} species{}", plotted.len(), if self.search.trim().is_empty() { String::new() } else { format!(" matching '{}'", self.search.trim()) })).strong());
+        if series.is_empty() {
+            ui.label(RichText::new("No species match the search.").weak());
+        } else {
+            let (xa, ya) = (Axis { name: "t", unit: "s", log: self.log_t, floor: 0.0 }, Axis { name: basis, unit: "-", log: self.log_y, floor: FLOOR });
+            line_plot(ui, &format!("chem_sp_{comp}"), 310.0, None, &series, &xa, &ya, &marks, &[], Some(egui::Id::unique(("chem_time_link", &comp))));
+        }
+        if self.log_y {
+            ui.label(RichText::new(format!("values below {} are not drawn", fmt2(FLOOR))).small().weak());
+        }
+        ui.add_space(6.0);
+        // temperature, pressure, heat release
+        let have_p = cases.iter().any(|(_, _, x)| x.p.is_some());
+        let have_q = cases.iter().any(|(_, _, x)| x.hrr.is_some());
+        let nplots = 1 + have_p as usize + have_q as usize;
+        let gap = ui.spacing().item_spacing.x;
+        let w = ((ui.available_width() - gap * (nplots as f32 - 1.0) - 6.0) / nplots as f32).max(200.0);
+        let link = Some(egui::Id::unique(("chem_time_link", &comp)));
+        let tlog = self.log_t;
+        ui.horizontal(|ui| {
+            let mut temp: Vec<Series> = vec![];
+            let mut pres: Vec<Series> = vec![];
+            let mut heat: Vec<Series> = vec![];
+            let mut q_unit = "W";
+            for (ci, (_, r, x)) in cases.iter().enumerate() {
+                let name = |base: &str| if n > 1 { format!("{base} — {}", r.case_name) } else { base.to_string() };
+                temp.push(Series { label: name("T"), color: Self::case_color(ci, n, Color32::from_rgb(236, 128, 72)), width: 2.0, style: 0, pts: x.time.iter().zip(x.temp).map(|(t, v)| [*t, *v]).collect() });
+                if let Some((p, f)) = x.p {
+                    pres.push(Series { label: name("p"), color: Self::case_color(ci, n, Color32::from_rgb(86, 156, 236)), width: 2.0, style: 0, pts: x.time.iter().zip(p).map(|(t, v)| [*t, *v * f]).collect() });
+                }
+                if let Some((q, u)) = x.hrr {
+                    q_unit = u;
+                    heat.push(Series { label: name("heat release"), color: Self::case_color(ci, n, Color32::from_rgb(110, 200, 110)), width: 2.0, style: 0, pts: x.time.iter().zip(q).map(|(t, v)| [*t, *v]).collect() });
+                    if let (Some(wl), "W") = (x.wall, u) {
+                        heat.push(Series { label: name("wall heat flow"), color: Self::case_color(ci, n, Color32::from_rgb(214, 100, 200)), width: 1.6, style: 1, pts: x.time.iter().zip(wl).map(|(t, v)| [*t, *v]).collect() });
+                    }
+                }
+            }
+            let xa = Axis { name: "t", unit: "s", log: tlog, floor: 0.0 };
+            line_plot(ui, &format!("chem_T_{comp}"), 200.0, Some(w), &temp, &xa, &Axis { name: "temperature", unit: "K", log: false, floor: 0.0 }, &marks, &[], link);
+            if have_p {
+                line_plot(ui, &format!("chem_p_{comp}"), 200.0, Some(w), &pres, &xa, &Axis { name: "pressure", unit: "bar", log: false, floor: 0.0 }, &marks, &[], link);
+            }
+            if have_q {
+                line_plot(ui, &format!("chem_q_{comp}"), 200.0, Some(w), &heat, &xa, &Axis { name: "heat release rate", unit: q_unit, log: false, floor: 0.0 }, &marks, &[], link);
+            }
+        });
+        if marks.is_empty() {
+            ui.label(RichText::new("No ignition: the temperature rises by less than 100 K (or the chosen criterion has no channel).").small().weak());
+        }
+    }
+
+    // ----------------------------------------------------------------------------- composition
+
+    fn composition(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool], mass: bool) {
+        let cases: Vec<(usize, &CaseResult, Rx)> = enabled(results, on).into_iter().filter_map(|(i, r)| rx(r, &self.comp).map(|x| (i, r, x))).collect();
+        if cases.is_empty() {
+            ui.label(RichText::new("Switch on a case with this reactor.").weak());
+            return;
+        }
+        let ign = self.ign;
+        let peaks = self.peaks_reactor(results, on, mass);
+        let plotted = self.select(&peaks);
+        let first = &cases[0].2;
+        let t_of = |frac: f64| first.time[0] + frac.clamp(0.0, 1.0) * (first.time[first.time.len() - 1] - first.time[0]);
+        ui.horizontal(|ui| {
+            ui.label("time");
+            if ui.add(egui::Slider::new(&mut self.at, 0.0..=1.0).show_value(false)).changed() {
+                self.at_ign = false;
+            }
+            if ui.small_button("start").clicked() {
+                self.at = 0.0;
+                self.at_ign = false;
+            }
+            if ui.small_button("ignition").on_hover_text("The ignition delay of every case (criterion above)").clicked() {
+                self.at_ign = true;
+            }
+            if ui.small_button("end").clicked() {
+                self.at = 1.0;
+                self.at_ign = false;
+            }
+            if !self.at_ign {
+                ui.label(viewkit::fmt_time(t_of(self.at)));
+            } else {
+                ui.label("at ignition");
+            }
+        });
+        ui.add_space(4.0);
+        let basis = if mass { "mass fraction" } else { "mole fraction" };
+        let n = cases.len();
+        for (_, r, x) in &cases {
+            let idx = if self.at_ign {
+                match ignition(x, ign) {
+                    Some(t) => nearest(x.time, t),
+                    None => x.time.len() - 1,
+                }
+            } else {
+                nearest(x.time, x.time[0] + self.at.clamp(0.0, 1.0) * (x.time[x.time.len() - 1] - x.time[0]))
+            };
+            let rows: Vec<BarRow> = plotted
+                .iter()
+                .enumerate()
+                .filter_map(|(si, name)| {
+                    let k = x.index(name)?;
+                    let v = x.vals(k, mass)?;
+                    let value = if self.delta { v[idx] - v[0] } else { v[idx] };
+                    value.is_finite().then(|| BarRow { name: name.clone(), value, color: viewkit::pal(si) })
+                })
+                .collect();
+            let note = if self.at_ign && ignition(x, ign).is_none() { " (no ignition: end of the run)" } else { "" };
+            let title = format!("{}{}: {} at t = {}, T = {} K{}{}", if n > 1 { format!("{} — ", r.case_name) } else { String::new() }, self.comp, if self.delta { format!("change of the {basis}") } else { basis.to_string() }, viewkit::fmt_time(x.time[idx]), fmt2(x.temp[idx]), x.p.map(|(p, f)| format!(", p = {} bar", fmt2(p[idx] * f))).unwrap_or_default(), note);
+            bar_block(ui, &title, &rows, self.bars_log, self.delta);
+            ui.add_space(8.0);
+        }
+        ui.label(RichText::new("The bars of the change since the start show the net effect of the reaction path (reactants left, products right); the Pathways panel shows the element fluxes between the species.").small().weak());
+    }
+
+    // ---------------------------------------------------------------------------------- sweeps
+
+    fn sweeps(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool]) {
+        let cases = enabled(results, on);
+        let mut comps: Vec<String> = vec![];
+        for (_, r) in &cases {
+            for c in &r.curves {
+                if !comps.contains(&c.comp) {
+                    comps.push(c.comp.clone());
+                }
+            }
+        }
+        if comps.is_empty() {
+            ui.label(RichText::new("No sweep curves in the enabled cases.").weak());
+            return;
+        }
+        let ncase = cases.len();
+        let peaks = self.peaks_sweep(results, on, None);
+        let plotted = self.select(&peaks);
+        for comp in comps {
+            // curves of this component: (case index, case, curve)
+            let curves: Vec<(usize, &CaseResult, &Curve)> = cases.iter().flat_map(|(i, r)| r.curves.iter().filter(|c| c.comp == comp).map(move |c| (*i, *r, c))).collect();
+            egui::CollapsingHeader::new(RichText::new(&comp).strong()).id_salt(("chem_sweep", &comp)).default_open(true).show(ui, |ui| {
+                // plots: (x name, x unit, y unit, species?) in order of appearance
+                let mut groups: Vec<(String, String, String, bool)> = vec![];
+                for (_, _, c) in &curves {
+                    let sp = is_species_curve(c);
+                    let g = (c.x_name.clone(), c.x_unit.clone(), c.unit.clone(), sp);
+                    if !groups.contains(&g) && (!sp || species_name(&c.name).is_some_and(|(_, s)| plotted.iter().any(|p| p == s))) {
+                        groups.push(g);
+                    }
+                }
+                // species plots last
+                groups.sort_by_key(|g| g.3);
+                for (gi, (xn, xu, unit, sp)) in groups.iter().enumerate() {
+                    let members: Vec<&(usize, &CaseResult, &Curve)> = curves.iter().filter(|(_, _, c)| &c.x_name == xn && &c.x_unit == xu && &c.unit == unit && is_species_curve(c) == *sp && (!*sp || species_name(&c.name).is_some_and(|(_, s)| plotted.iter().any(|p| p == s)))).collect();
+                    if members.is_empty() {
+                        continue;
+                    }
+                    let key = format!("{comp}|{xn}|{unit}|{sp}");
+                    let default = (members.iter().any(|m| m.2.log_x), members.iter().any(|m| m.2.log_y) || (*sp && spans_decades(&members)));
+                    let (mut lx, mut ly) = *self.sweep_log.entry(key.clone()).or_insert(default);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(if *sp { "mole fraction".to_string() } else if unit == "-" { "dimensionless".to_string() } else { format!("[{unit}]") }).strong());
+                        ui.checkbox(&mut lx, "log x");
+                        ui.checkbox(&mut ly, "log y");
+                    });
+                    self.sweep_log.insert(key.clone(), (lx, ly));
+                    let mut series: Vec<Series> = vec![];
+                    let mut peaks_m: Vec<PeakMark> = vec![];
+                    let mut names: Vec<&str> = vec![];
+                    for (ci, r, c) in members.iter().map(|m| (m.0, m.1, m.2)) {
+                        if !names.contains(&c.name.as_str()) {
+                            names.push(&c.name);
+                        }
+                        let idx = names.iter().position(|n| *n == c.name).unwrap_or(0);
+                        let color = if *sp {
+                            species_name(&c.name).and_then(|(_, s)| plotted.iter().position(|p| p == s)).map(viewkit::pal).unwrap_or(Color32::GRAY)
+                        } else if ncase > 1 {
+                            viewkit::pal(ci)
+                        } else {
+                            viewkit::pal(idx)
+                        };
+                        let pts: Vec<[f64; 2]> = c.x.iter().zip(&c.y).map(|(x, y)| [*x, *y]).collect();
+                        series.push(Series { label: if ncase > 1 { format!("{} — {}", c.name, r.case_name) } else { c.name.clone() }, color, width: 2.0, style: if ncase > 1 { (idx % 3) as u8 } else { 0 }, pts });
+                        if !*sp {
+                            if let Some(i) = interior_max(&c.x, &c.y) {
+                                peaks_m.push(PeakMark { x: c.x[i], y: c.y[i], color, label: format!("max {} {} at {} {}", fmt2(c.y[i]), unit_text(unit), fmt2(c.x[i]), unit_text(xu)).trim_end().to_string() });
+                            }
+                        }
+                    }
+                    let xa = Axis { name: xn.as_str(), unit: xu.as_str(), log: lx, floor: 0.0 };
+                    let ya = Axis { name: if *sp { "mole fraction" } else { unit.as_str() }, unit: unit.as_str(), log: ly, floor: FLOOR };
+                    line_plot(ui, &format!("chem_sw_{comp}_{gi}"), 250.0, None, &series, &xa, &ya, &[], &peaks_m, None);
+                    ui.add_space(6.0);
+                }
+                // equilibrium composition at one point of the sweep
+                let spc: Vec<&(usize, &CaseResult, &Curve)> = curves.iter().filter(|(_, _, c)| is_species_curve(c)).collect();
+                if let Some(first) = spc.first() {
+                    let c0 = first.2;
+                    let n = c0.x.len();
+                    if n >= 2 {
+                        let default = curves.iter().find(|(_, _, c)| c.unit == "K" && c.x.len() == n).and_then(|(_, _, c)| interior_max(&c.x, &c.y)).map(|i| i as f64 / (n - 1) as f64).unwrap_or(0.5);
+                        let at = self.sweep_at.entry(comp.clone()).or_insert(default);
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} =", c0.x_name));
+                            ui.add(egui::Slider::new(&mut *at, 0.0..=1.0).show_value(false));
+                        });
+                        let idx = ((*at).clamp(0.0, 1.0) * (n - 1) as f64).round() as usize;
+                        let mut head = format!("{comp}: composition at {} = {} {}", c0.x_name, fmt2(c0.x[idx]), unit_text(&c0.x_unit));
+                        if let Some((_, _, t)) = curves.iter().find(|(_, _, c)| c.unit == "K" && c.x.len() == n) {
+                            head.push_str(&format!(", {} = {} K", t.name, fmt2(t.y[idx])));
+                        }
+                        let rows: Vec<BarRow> = plotted
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(si, name)| {
+                                let c = spc.iter().find(|m| species_name(&m.2.name).is_some_and(|(_, s)| s == name) && m.2.x.len() == n)?;
+                                let v = *c.2.y.get(idx)?;
+                                v.is_finite().then(|| BarRow { name: name.clone(), value: v, color: viewkit::pal(si) })
+                            })
+                            .collect();
+                        bar_block(ui, &head, &rows, self.bars_log, false);
+                        ui.checkbox(&mut self.bars_log, "log bars");
+                    }
+                }
+                // metrics of the component
+                egui::Grid::new(("chem_sweep_metrics", &comp)).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                    for (_, r) in &cases {
+                        for (_, name, v, u) in r.metrics.iter().filter(|m| m.0 == comp) {
+                            if ncase > 1 {
+                                ui.label(RichText::new(&r.case_name).weak());
+                            }
+                            ui.label(name);
+                            ui.label(format!("{} {}", fmt2(*v), unit_text(u)).trim_end().to_string());
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    // --------------------------------------------------------------------------------- overview
+
+    fn overview(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool]) {
+        let cases = enabled(results, on);
+        let comps = reactors(results);
+        if !comps.is_empty() {
+            ui.label(RichText::new("Reactors").strong());
+            egui::ScrollArea::horizontal().id_salt("chem_over_scroll").show(ui, |ui| {
+                egui::Grid::new("chem_over_reactors").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                    for h in ["case", "reactor", "T start [K]", "T max [K]", "T end [K]", "p max [bar]", "q max"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    for c in Ign::ALL {
+                        ui.label(RichText::new(format!("τ {} [s]", c.short())).strong()).on_hover_text(c.name());
+                    }
+                    ui.end_row();
+                    for (_, r) in &cases {
+                        for comp in &comps {
+                            let Some(x) = rx(r, comp) else { continue };
+                            ui.label(&r.case_name);
+                            ui.label(comp);
+                            ui.label(fmt2(x.temp.iter().copied().find(|v| v.is_finite()).unwrap_or(f64::NAN)));
+                            ui.label(fmt2(finite_max(x.temp)));
+                            ui.label(fmt2(x.temp.last().copied().unwrap_or(f64::NAN)));
+                            ui.label(x.p.map(|(p, f)| fmt2(finite_max(p) * f)).unwrap_or_else(|| "–".into()));
+                            ui.label(x.hrr.map(|(q, u)| format!("{} {u}", fmt2(finite_max(q)))).unwrap_or_else(|| "–".into()));
+                            for c in Ign::ALL {
+                                ui.label(ignition(&x, c).map(fmt2).unwrap_or_else(|| "–".into()));
+                            }
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+            ui.label(RichText::new("– : no ignition (temperature rise below 100 K) or the channel is missing").small().weak());
+            ui.add_space(8.0);
+            // final composition of the shown reactor
+            let mass = self.mass && self.mass_ok(results, on);
+            let peaks = self.peaks_reactor(results, on, mass);
+            let plotted = self.select(&peaks);
+            let basis = if mass { "mass fraction" } else { "mole fraction" };
+            ui.label(RichText::new(format!("{} at the end of the run, {basis} (species chosen on the left)", self.comp)).strong());
+            egui::Grid::new("chem_over_final").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                ui.label(RichText::new("species").strong());
+                for (_, r) in &cases {
+                    ui.label(RichText::new(&r.case_name).strong());
+                }
+                ui.end_row();
+                for name in &plotted {
+                    ui.label(name);
+                    for (_, r) in &cases {
+                        let v = rx(r, &self.comp).and_then(|x| x.index(name).and_then(|k| x.vals(k, mass)).and_then(|v| v.last().copied()));
+                        ui.label(v.map(fmt2).unwrap_or_else(|| "–".into()));
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+        }
+        let mut rows: Vec<(String, String, String, f64, String)> = vec![];
+        for (_, r) in &cases {
+            for (c, n, v, u) in &r.metrics {
+                if r.curves.iter().any(|k| &k.comp == c) || comps.contains(c) {
+                    rows.push((r.case_name.clone(), c.clone(), n.clone(), *v, u.clone()));
+                }
+            }
+        }
+        if !rows.is_empty() {
+            ui.label(RichText::new("Study metrics").strong());
+            egui::Grid::new("chem_over_metrics").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                for (case, c, n, v, u) in &rows {
+                    if cases.len() > 1 {
+                        ui.label(RichText::new(case).weak());
+                    }
+                    ui.label(c);
+                    ui.label(n);
+                    ui.label(format!("{} {}", fmt2(*v), unit_text(u)).trim_end().to_string());
+                    ui.end_row();
+                }
+            });
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ helpers
+
+/// Unit text for labels ("-" is dimensionless: nothing).
+fn unit_text(u: &str) -> &str {
+    native(u)
+}
+
+/// Index of the maximum of a curve when it lies strictly inside the sweep (a peak, not a monotone trend).
+fn interior_max(x: &[f64], y: &[f64]) -> Option<usize> {
+    let n = x.len().min(y.len());
+    if n < 3 {
+        return None;
+    }
+    let (i, v) = y[..n].iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(Ordering::Equal))?;
+    let lo = finite_min(&y[..n]);
+    (i > 0 && i < n - 1 && *v > lo + 1e-9 * v.abs().max(1.0)).then_some(i)
+}
+
+/// Whether the positive values of the curves span more than three decades.
+fn spans_decades(members: &[&(usize, &CaseResult, &Curve)]) -> bool {
+    let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+    for m in members {
+        for v in m.2.y.iter().copied().filter(|v| v.is_finite() && *v > FLOOR) {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    hi > 0.0 && lo.is_finite() && hi / lo > 1e3
+}
+
+// ---------------------------------------------------------------------------------------------- pathways
+
+/// Edges `(from, to, flux)` of a reaction-path graph that carry at least `thr` times the largest flux.
+fn visible_edges(g: &PathGraph, thr: f64) -> Vec<(usize, usize, f64)> {
+    let fmax = g.edges.iter().map(|e| e.flux).fold(0.0, f64::max);
+    g.edges.iter().filter(|e| e.flux > 0.0 && e.flux >= thr * fmax).map(|e| (e.from as usize, e.to as usize, e.flux)).collect()
+}
+
+/// Layered placement of a reaction-path graph: the species run from the fuel on the left to the products on the right.
+struct Placed {
+    /// column of every node (nodes without an edge: 0)
+    layer: Vec<usize>,
+    /// nodes of every column, top to bottom
+    rows: Vec<Vec<usize>>,
+    /// per edge: it runs against the layering (a cycle of the net flux) or inside one column
+    back: Vec<bool>,
+}
+
+/// Places the nodes `0..n` joined by `edges` (from, to, flux): the greedy cycle-breaking order of Eades, Lin and Smyth
+/// (sources first, sinks last, else the node with the largest net outflow), the columns by the longest path, and the
+/// order inside the columns by a few barycentre sweeps weighted by the fluxes, so the major paths run straight. Nodes
+/// with a large `weight` come first in a column before the sweeps.
+fn place(n: usize, edges: &[(usize, usize, f64)], weight: &[f64]) -> Placed {
+    let mut alive = vec![false; n];
+    for e in edges {
+        alive[e.0] = true;
+        alive[e.1] = true;
+    }
+    let mut left = alive.iter().filter(|a| **a).count();
+    let (mut head, mut tail): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    while left > 0 {
+        let mut moved = true;
+        while moved && left > 0 {
+            moved = false;
+            for v in 0..n {
+                if !alive[v] {
+                    continue;
+                }
+                let out = edges.iter().any(|e| e.0 == v && e.1 != v && alive[e.1]);
+                let inn = edges.iter().any(|e| e.1 == v && e.0 != v && alive[e.0]);
+                if !out {
+                    alive[v] = false;
+                    tail.push(v);
+                    left -= 1;
+                    moved = true;
+                } else if !inn {
+                    alive[v] = false;
+                    head.push(v);
+                    left -= 1;
+                    moved = true;
+                }
+            }
+        }
+        if left > 0 {
+            let score = |v: usize| -> f64 { edges.iter().map(|e| if e.0 == v && e.1 != v && alive[e.1] { e.2 } else if e.1 == v && e.0 != v && alive[e.0] { -e.2 } else { 0.0 }).sum() };
+            let best = (0..n).filter(|v| alive[*v]).max_by(|a, b| score(*a).partial_cmp(&score(*b)).unwrap_or(Ordering::Equal));
+            if let Some(v) = best {
+                alive[v] = false;
+                head.push(v);
+                left -= 1;
+            }
+        }
+    }
+    let mut order = head;
+    order.extend(tail.into_iter().rev());
+    let mut pos = vec![usize::MAX; n];
+    for (i, v) in order.iter().enumerate() {
+        pos[*v] = i;
+    }
+    // columns: longest path over the edges that follow the order
+    let mut layer = vec![0usize; n];
+    for &v in &order {
+        for e in edges {
+            if e.1 == v && e.0 != v && pos[e.0] < pos[v] {
+                layer[v] = layer[v].max(layer[e.0] + 1);
+            }
+        }
+    }
+    let back: Vec<bool> = edges.iter().map(|e| e.0 == e.1 || pos[e.0] > pos[e.1] || layer[e.0] == layer[e.1]).collect();
+    let nl = order.iter().map(|v| layer[*v] + 1).max().unwrap_or(0);
+    let mut rows: Vec<Vec<usize>> = vec![vec![]; nl];
+    for &v in &order {
+        rows[layer[v]].push(v);
+    }
+    for r in rows.iter_mut() {
+        r.sort_by(|a, b| weight[*b].partial_cmp(&weight[*a]).unwrap_or(Ordering::Equal));
+    }
+    // barycentre sweeps, left to right and back
+    for sweep in 0..8 {
+        let down = sweep % 2 == 0;
+        let cols: Vec<usize> = if down { (1..nl).collect() } else { (0..nl.saturating_sub(1)).rev().collect() };
+        for l in cols {
+            let other = if down { l - 1 } else { l + 1 };
+            let idx: HashMap<usize, f64> = rows[other].iter().enumerate().map(|(i, v)| (*v, (i as f64 + 0.5) / rows[other].len() as f64)).collect();
+            let mut key: Vec<(usize, f64)> = rows[l]
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let (mut s, mut w) = (0.0, 0.0);
+                    for e in edges {
+                        let nb = if e.0 == *v { e.1 } else if e.1 == *v { e.0 } else { continue };
+                        if let Some(p) = idx.get(&nb) {
+                            s += e.2 * p;
+                            w += e.2;
+                        }
+                    }
+                    (*v, if w > 0.0 { s / w } else { (i as f64 + 0.5) / rows[l].len() as f64 })
+                })
+                .collect();
+            key.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+            rows[l] = key.into_iter().map(|k| k.0).collect();
+        }
+    }
+    Placed { layer, rows, back }
+}
+
+/// Points of the cubic Bézier curve through the control points `p`.
+fn bezier(p: [Pos2; 4], n: usize) -> Vec<Pos2> {
+    (0..=n)
+        .map(|i| {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            Pos2::new(a * p[0].x + b * p[1].x + c * p[2].x + d * p[3].x, a * p[0].y + b * p[1].y + c * p[2].y + d * p[3].y)
+        })
+        .collect()
+}
+
+/// Draws one reaction-path graph: nodes (species) in columns from the fuel to the products, sized by the flux through
+/// them and filled by their mole fraction (logarithmic), edges as curves whose width and colour follow the flux. The
+/// pointer highlights a species with its edges or one edge, with the numbers in a box.
+fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: &str) {
+    let edges = visible_edges(g, thr);
+    if edges.is_empty() {
+        ui.label(RichText::new("No edge carries this element above the threshold.").weak());
+        return;
+    }
+    let n = g.nodes.len();
+    let mut weight = vec![0.0; n];
+    for e in &edges {
+        weight[e.0] += e.2;
+        weight[e.1] += e.2;
+    }
+    let wmax = weight.iter().copied().fold(0.0, f64::max).max(1e-300);
+    let fmax = edges.iter().map(|e| e.2).fold(0.0, f64::max).max(1e-300);
+    let pl = place(n, &edges, &weight);
+    let nl = pl.rows.len().max(1);
+    let kmax = pl.rows.iter().map(|r| r.len()).max().unwrap_or(1);
+    let (w, h) = ((ui.available_width() - 8.0).max(480.0), (kmax as f32 * 44.0 + 70.0).clamp(340.0, 780.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let (bg, tc, outline) = viewkit::theme(ui.visuals().dark_mode);
+    let dark = ui.visuals().dark_mode;
+    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    // node rectangles: the size follows the flux through the node
+    let sq = |v: usize| (weight[v] / wmax).sqrt() as f32;
+    let mut rects: Vec<Option<Rect>> = vec![None; n];
+    let col_w = (rect.width() - 40.0) / nl as f32;
+    for (l, row) in pl.rows.iter().enumerate() {
+        let x = rect.left() + 20.0 + (l as f32 + 0.5) * col_w;
+        for (i, v) in row.iter().enumerate() {
+            let y = rect.top() + 28.0 + (i as f32 + 0.5) * (h - 56.0) / row.len() as f32;
+            let s = sq(*v);
+            let gl = painter.layout_no_wrap(g.nodes[*v].name.clone(), FontId::proportional(11.5 + 3.5 * s), tc);
+            rects[*v] = Some(Rect::from_center_size(Pos2::new(x, y), gl.size() + Vec2::new(14.0, 8.0 + 6.0 * s)));
+        }
+    }
+    // the geometry of every edge
+    let mut curves: Vec<Vec<Pos2>> = Vec::with_capacity(edges.len());
+    for (j, e) in edges.iter().enumerate() {
+        let (Some(ra), Some(rb)) = (rects[e.0], rects[e.1]) else {
+            curves.push(vec![]);
+            continue;
+        };
+        let pts = if !pl.back[j] {
+            let (a, b) = (ra.right_center(), rb.left_center());
+            let dx = ((b.x - a.x) * 0.5).max(24.0);
+            bezier([a, a + Vec2::new(dx, 0.0), b - Vec2::new(dx, 0.0), b], 24)
+        } else if pl.layer[e.0] == pl.layer[e.1] {
+            // inside one column: an arc on the right
+            let (a, b) = (ra.right_center(), rb.right_center());
+            let out = 36.0 + 8.0 * (j % 3) as f32;
+            bezier([a, a + Vec2::new(out, 0.0), b + Vec2::new(out, 0.0), b], 24)
+        } else {
+            // against the flow of the layout: an arc over (even) or under (odd) the nodes
+            let up = j % 2 == 0;
+            let (a, b) = if up { (ra.center_top(), rb.center_top()) } else { (ra.center_bottom(), rb.center_bottom()) };
+            let lift = (if up { -1.0 } else { 1.0 }) * (30.0 + 0.12 * (a.x - b.x).abs());
+            bezier([a, a + Vec2::new(0.0, lift), b + Vec2::new(0.0, lift), b], 24)
+        };
+        curves.push(pts);
+    }
+    // what the pointer is on
+    let ptr = resp.hover_pos();
+    let hover_node = ptr.and_then(|p| (0..n).find(|v| rects[*v].is_some_and(|r| r.expand(2.0).contains(p))));
+    let hover_edge = if hover_node.is_some() {
+        None
+    } else {
+        ptr.and_then(|p| {
+            (0..edges.len())
+                .map(|j| (j, viewkit::poly_dist(p, &curves[j])))
+                .filter(|(j, d)| *d < 4.0 + 3.5 * (edges[*j].2 / fmax).sqrt() as f32)
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
+                .map(|x| x.0)
+        })
+    };
+    let focus = hover_node.is_some() || hover_edge.is_some();
+    let lit = |j: usize| -> bool {
+        let e = &edges[j];
+        !focus || hover_edge == Some(j) || hover_node.is_some_and(|v| e.0 == v || e.1 == v)
+    };
+    let (cool, hot) = (Color32::from_rgba_unmultiplied(90, 140, 205, 150), Color32::from_rgba_unmultiplied(236, 100, 56, 240));
+    // edges, the weakest first so the major paths lie on top
+    for j in (0..edges.len()).rev() {
+        let pts = &curves[j];
+        if pts.len() < 2 {
+            continue;
+        }
+        let f = (edges[j].2 / fmax) as f32;
+        let wd = 1.0 + 7.0 * f.sqrt();
+        let mut col = viewkit::mix(cool, hot, f.powf(0.4));
+        if !lit(j) {
+            col = col.gamma_multiply(0.22);
+        }
+        painter.add(egui::Shape::line(pts.clone(), Stroke::new(wd, col)));
+        let tip_pt = pts[pts.len() - 1];
+        let u = (tip_pt - pts[pts.len() - 3]).normalized();
+        let hd = 7.0 + 1.3 * wd;
+        painter.add(egui::Shape::convex_polygon(vec![tip_pt, tip_pt - u * hd + viewkit::rot(u) * hd * 0.45, tip_pt - u * hd - viewkit::rot(u) * hd * 0.45], col, Stroke::NONE));
+    }
+    // flux labels of the strong edges and of the hovered one
+    if labels {
+        for j in 0..edges.len() {
+            if !(edges[j].2 >= 0.3 * fmax || hover_edge == Some(j)) || !lit(j) || curves[j].len() < 3 {
+                continue;
+            }
+            let mid = curves[j][curves[j].len() / 2];
+            let gl = painter.layout_no_wrap(fmt2(edges[j].2), FontId::proportional(10.5), tc);
+            let r = Rect::from_center_size(mid, gl.size() + Vec2::new(6.0, 2.0));
+            painter.rect_filled(r, CornerRadius::same(3), bg.gamma_multiply(0.85));
+            painter.galley(r.min + Vec2::new(3.0, 1.0), gl, tc);
+        }
+    }
+    // nodes
+    let base = if dark { Color32::from_rgb(46, 50, 58) } else { Color32::from_rgb(232, 236, 242) };
+    let accent = Color32::from_rgb(86, 156, 236);
+    let q = search.trim().to_lowercase();
+    for v in 0..n {
+        let Some(r) = rects[v] else { continue };
+        let s = sq(v);
+        let tx = ((g.nodes[v].x.max(1e-12).log10() + 8.0) / 8.0).clamp(0.0, 1.0) as f32;
+        let near = !focus || hover_node == Some(v) || hover_edge.is_some_and(|j| edges[j].0 == v || edges[j].1 == v) || (hover_node.is_some() && edges.iter().any(|e| (e.0 == v && hover_node == Some(e.1)) || (e.1 == v && hover_node == Some(e.0))));
+        let mut fill = viewkit::mix(base, accent, 0.7 * tx);
+        let marked = !q.is_empty() && g.nodes[v].name.to_lowercase().contains(&q);
+        let mut border = if marked { Color32::from_rgb(255, 210, 60) } else { outline };
+        let mut text = tc;
+        if !near {
+            fill = fill.gamma_multiply(0.35);
+            border = border.gamma_multiply(0.35);
+            text = text.gamma_multiply(0.4);
+        }
+        painter.rect_filled(r, CornerRadius::same(6), fill);
+        painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0 + 1.5 * s + if marked { 1.5 } else { 0.0 }, border), egui::StrokeKind::Inside);
+        let gl = painter.layout_no_wrap(g.nodes[v].name.clone(), FontId::proportional(11.5 + 3.5 * s), text);
+        painter.galley(r.center() - gl.size() * 0.5, gl, text);
+    }
+    // numbers of the species or the edge under the pointer
+    if let (Some(p), true) = (ptr, resp.hovered()) {
+        let text = if let Some(v) = hover_node {
+            let nd = &g.nodes[v];
+            let out: f64 = edges.iter().filter(|e| e.0 == v).map(|e| e.2).sum();
+            let inn: f64 = edges.iter().filter(|e| e.1 == v).map(|e| e.2).sum();
+            Some(format!("{}\nmole fraction {}\n{} atoms of {} per molecule\nflux out {}, in {} kmol/(m³·s)\nnet {} (formed when positive)", nd.name, fmt2(nd.x), fmt2(nd.atoms), g.element, fmt2(out), fmt2(inn), fmt2(inn - out)))
+        } else {
+            hover_edge.map(|j| {
+                let e = &edges[j];
+                let out: f64 = edges.iter().filter(|x| x.0 == e.0).map(|x| x.2).sum();
+                format!("{} → {}\nflux {} kmol/(m³·s)\n{} % of the largest flux\n{} % of the flux out of {}", g.nodes[e.0].name, g.nodes[e.1].name, fmt2(e.2), fmt2(100.0 * e.2 / fmax), fmt2(100.0 * e.2 / out.max(1e-300)), g.nodes[e.0].name)
+            })
+        };
+        if let Some(t) = text {
+            viewkit::tip(&painter, rect, p, &t, dark);
+        }
+    }
+    ui.label(RichText::new(format!("{} of {} edges shown; edge width and colour follow the flux, node size the flux through it, node colour the mole fraction (logarithmic); arcs above or below run against the layout", edges.len(), g.n_edges_total.max(g.edges.len()))).small().weak());
+    // the largest fluxes as a list
+    ui.add_space(4.0);
+    ui.label(RichText::new("largest fluxes").strong());
+    for e in edges.iter().take(8) {
+        ui.label(format!("{} → {}: {} kmol/(m³·s), {} % of the largest", g.nodes[e.0].name, g.nodes[e.1].name, fmt2(e.2), fmt2(100.0 * e.2 / fmax)));
+    }
+}
+
+impl ChemView {
+    /// Reaction-path diagrams of the shown reactor: element and instant selectors, flux threshold, the graph.
+    fn pathways(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool]) {
+        let comp = self.comp.clone();
+        let cases: Vec<(usize, &CaseResult)> = enabled(results, on).into_iter().filter(|(_, r)| r.pathways.iter().any(|g| g.comp == comp)).collect();
+        if cases.is_empty() {
+            ui.label(RichText::new("No reaction-path diagrams for this reactor: they are computed for a Reactor Time History (Cantera) at the ignition, the peak of the heat release and the end of the run.").weak());
+            return;
+        }
+        if !cases.iter().any(|(i, _)| *i == self.path_case) {
+            self.path_case = cases[0].0;
+        }
+        let r = cases.iter().find(|(i, _)| *i == self.path_case).map(|c| c.1).unwrap_or(cases[0].1);
+        let graphs: Vec<&PathGraph> = r.pathways.iter().filter(|g| g.comp == comp).collect();
+        let mut elements: Vec<&str> = vec![];
+        for g in &graphs {
+            if !elements.contains(&g.element.as_str()) {
+                elements.push(g.element.as_str());
+            }
+        }
+        if !elements.contains(&self.path_el.as_str()) {
+            self.path_el = elements.first().map(|e| e.to_string()).unwrap_or_default();
+        }
+        let mut snaps: Vec<&PathGraph> = graphs.iter().copied().filter(|g| g.element == self.path_el).collect();
+        snaps.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal));
+        if snaps.is_empty() {
+            ui.label(RichText::new("The element has no flux in this run.").weak());
+            return;
+        }
+        // the instant: the nearest to the last choice, first the ignition
+        let cur = match self.path_t {
+            Some(t) => (0..snaps.len()).min_by(|a, b| (snaps[*a].time - t).abs().partial_cmp(&(snaps[*b].time - t).abs()).unwrap_or(Ordering::Equal)).unwrap_or(0),
+            None => snaps.iter().position(|g| g.label.contains("ignition")).unwrap_or(snaps.len() - 1),
+        };
+        if cases.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label("case");
+                egui::ComboBox::from_id_salt("chem_path_case").selected_text(r.case_name.clone()).show_ui(ui, |ui| {
+                    for (i, c) in &cases {
+                        ui.selectable_value(&mut self.path_case, *i, c.case_name.clone());
+                    }
+                });
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("element");
+            for e in &elements {
+                if ui.selectable_label(self.path_el == *e, *e).clicked() {
+                    self.path_el = e.to_string();
+                }
+            }
+            ui.separator();
+            ui.label("time");
+            for (i, g) in snaps.iter().enumerate() {
+                if ui.selectable_label(i == cur, format!("{} (t = {} s)", g.label, fmt2(g.time))).clicked() {
+                    self.path_t = Some(g.time);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("flux threshold");
+            ui.add(egui::Slider::new(&mut self.path_thr, 0.001..=0.5).logarithmic(true).show_value(false)).on_hover_text("Edges below this fraction of the largest flux are hidden");
+            ui.label(format!("{} of the largest flux", fmt2(self.path_thr)));
+            ui.separator();
+            ui.checkbox(&mut self.path_labels, "flux labels").on_hover_text("Print the flux on the strong edges (kmol of atoms per m³ and s)");
+        });
+        ui.add_space(4.0);
+        let g = snaps[cur];
+        ui.label(RichText::new(format!("{comp}: flux of {} atoms at {}, t = {} s, T = {} K, p = {} bar", g.element, g.label, fmt2(g.time), fmt2(g.temperature), fmt2(g.pressure * 1e-5))).strong());
+        draw_graph(ui, g, self.path_thr, self.path_labels, &self.search);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omp::chem::{PathEdge, PathNode};
+
+    #[test]
+    fn chain_runs_left_to_right() {
+        // A → B → C and a weaker B → D
+        let edges = [(0, 1, 1.0), (1, 2, 0.8), (1, 3, 0.2)];
+        let weight = [1.0, 2.0, 0.8, 0.2];
+        let p = place(4, &edges, &weight);
+        assert_eq!(p.layer, vec![0, 1, 2, 2]);
+        assert!(p.back.iter().all(|b| !b));
+        assert_eq!(p.rows.len(), 3);
+        // the stronger branch comes first in its column
+        assert_eq!(p.rows[2], vec![2, 3]);
+    }
+
+    #[test]
+    fn a_cycle_is_broken_by_its_weaker_edge() {
+        // A ⇄ B with a net flux A → B and a weaker B → A in a cycle through C
+        let edges = [(0, 1, 1.0), (1, 2, 0.5), (2, 0, 0.1)];
+        let p = place(3, &edges, &[1.1, 1.5, 0.6]);
+        assert!(p.layer[0] < p.layer[1] && p.layer[1] < p.layer[2]);
+        assert_eq!(p.back, vec![false, false, true]);
+    }
+
+    #[test]
+    fn threshold_keeps_the_largest_edges() {
+        let g = PathGraph { nodes: vec![PathNode::default(); 3], edges: vec![PathEdge { from: 0, to: 1, flux: 1.0 }, PathEdge { from: 1, to: 2, flux: 0.01 }], ..Default::default() };
+        assert_eq!(visible_edges(&g, 0.05).len(), 1);
+        assert_eq!(visible_edges(&g, 0.001).len(), 2);
+    }
+}

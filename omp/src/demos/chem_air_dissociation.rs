@@ -21,7 +21,7 @@ pub fn build() -> Project {
             ("t_b", n(6000.0)),
             ("n", i(45)),
             ("mode", ch("TP: fixed temperature and pressure")),
-            ("p0", n(1.01325)),
+            ("p0", n(101325.0)),
             ("species", Value::Text("N2, O2, NO, O, N".into())),
         ],
     );

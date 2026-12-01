@@ -102,6 +102,37 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: c_int,
     ) -> c_int;
+    fn omp_ct_reactor_step(
+        h: c_int,
+        mode: c_int,
+        t: *mut c_double,
+        p_or_rho: c_double,
+        y: *mut c_double,
+        dt: c_double,
+        ua: c_double,
+        t_wall: c_double,
+        rtol: c_double,
+        atol: c_double,
+        p_out: *mut c_double,
+        rho_out: *mut c_double,
+        de: *mut c_double,
+        err: *mut c_char,
+        errlen: c_int,
+    ) -> c_int;
+    fn omp_ct_rxn_path(
+        h: c_int,
+        t: c_double,
+        p: c_double,
+        y: *const c_double,
+        element: *const c_char,
+        cap: c_int,
+        from: *mut c_int,
+        to: *mut c_int,
+        flux: *mut c_double,
+        n_edges: *mut c_int,
+        err: *mut c_char,
+        errlen: c_int,
+    ) -> c_int;
     fn omp_ct_pure_state(h: c_int, mode: *const c_char, a: c_double, b: c_double, out: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
     fn omp_ct_pure_crit(h: c_int, out: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
 }
@@ -322,6 +353,61 @@ impl Gas {
             row.copy_from_slice(&yy[i * self.n..(i + 1) * self.n]);
         }
         Ok(r)
+    }
+}
+
+/// State at the end of a [`Gas::reactor_step`].
+#[derive(Clone, Copy, Debug)]
+pub struct StepOut {
+    /// temperature [K]
+    pub t: f64,
+    /// pressure [Pa]
+    pub p: f64,
+    /// density [kg/m³]
+    pub rho: f64,
+    /// change over the step of the specific internal energy (constant volume) or enthalpy (constant pressure) [J/kg]:
+    /// what a closed reactor gains through its wall, per unit mass
+    pub de: f64,
+}
+
+/// Net element flux between species (one reaction-path graph, see [`Gas::rxn_path`]).
+#[derive(Clone, Debug, Default)]
+pub struct PathEdges {
+    /// donor and receiver species (mechanism indices) and the flux [kmol of atoms/(m³·s)] of every edge, largest first
+    pub from: Vec<usize>,
+    pub to: Vec<usize>,
+    pub flux: Vec<f64>,
+    /// edges the mechanism has (more than the ones returned when it exceeds the cap asked for)
+    pub total: usize,
+}
+
+impl Gas {
+    /// One step of `dt` seconds of a closed reactor whose wall exchanges heat with a reservoir at `t_wall`: the heat
+    /// into the gas is `ua·(t_wall − T)`, with `ua` [W/K] per m³ of the gas at the state given (a reactor of volume V
+    /// and wall conductance h·A has ua = h·A / V). `constant_p`: `p_or_rho` is the pressure (the volume follows),
+    /// else the density (the volume is fixed). `y` is the composition (updated). `ua = 0` is the adiabatic reactor.
+    /// `rtol` / `atol` <= 0 select the defaults (1e-9 / 1e-15).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reactor_step(&mut self, constant_p: bool, t: f64, p_or_rho: f64, y: &mut [f64], dt: f64, ua: f64, t_wall: f64, rtol: f64, atol: f64) -> Result<StepOut, String> {
+        self.check_len(y)?;
+        let (mut tt, mut p, mut rho, mut de) = (t, 0.0, 0.0, 0.0);
+        call(|e, l| unsafe { omp_ct_reactor_step(self.h, constant_p as c_int, &mut tt, p_or_rho, y.as_mut_ptr(), dt, ua, t_wall, rtol, atol, &mut p, &mut rho, &mut de, e, l) })?;
+        Ok(StepOut { t: tt, p, rho, de })
+    }
+
+    /// Reaction-path graph of `element` ("C", "H", "O", "N", …) at the state (`t`, `p`, `y`): the net flux of the element
+    /// from species to species by the reactions of the mechanism (Cantera ReactionPathDiagram). At most `cap` edges, the
+    /// largest ones, are returned.
+    pub fn rxn_path(&self, t: f64, p: f64, y: &[f64], element: &str, cap: usize) -> Result<PathEdges, String> {
+        self.check_len(y)?;
+        let el = cstr(element)?;
+        let cap = cap.max(1);
+        let (mut from, mut to, mut flux) = (vec![0 as c_int; cap], vec![0 as c_int; cap], vec![0.0f64; cap]);
+        let mut n: c_int = 0;
+        call(|e, l| unsafe { omp_ct_rxn_path(self.h, t, p, y.as_ptr(), el.as_ptr(), cap as c_int, from.as_mut_ptr(), to.as_mut_ptr(), flux.as_mut_ptr(), &mut n, e, l) })?;
+        let total = n.max(0) as usize;
+        let m = total.min(cap);
+        Ok(PathEdges { from: from[..m].iter().map(|k| *k as usize).collect(), to: to[..m].iter().map(|k| *k as usize).collect(), flux: flux[..m].to_vec(), total })
     }
 }
 

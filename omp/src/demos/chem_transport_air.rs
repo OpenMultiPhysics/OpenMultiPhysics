@@ -14,7 +14,7 @@ pub fn build() -> Project {
         100.0,
         100.0,
         &[("comp", ch("Air (oxidizer)")),
-            ("oxidizer", Value::Text("O2:1, N2:3.76, AR:0.045".into())), ("t_a", n(250.0)), ("t_b", n(2500.0)), ("n", i(46)), ("p0", n(1.01325)), ("species", Value::Text("O2".into()))],
+            ("oxidizer", Value::Text("O2:1, N2:3.76, AR:0.045".into())), ("t_a", n(250.0)), ("t_b", n(2500.0)), ("n", i(46)), ("p0", n(101325.0)), ("species", Value::Text("O2".into()))],
     );
     b.p.study.kind = StudyKind::Static;
     b.p

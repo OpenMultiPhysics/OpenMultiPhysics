@@ -17,7 +17,7 @@ pub fn build() -> Project {
             ("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")),
             ("fuel", Value::Text("H2".into())),
             ("phi", n(1.0)),
-            ("p0", n(1.01325)),
+            ("p0", n(101325.0)),
             ("t_a", n(950.0)),
             ("t_b", n(1800.0)),
             ("n", i(12)),
@@ -32,7 +32,7 @@ pub fn build() -> Project {
         &[
             ("fuel", Value::Text("CH4".into())),
             ("phi", n(1.0)),
-            ("p0", n(20.265)),
+            ("p0", n(2026500.0)),
             ("t_a", n(1100.0)),
             ("t_b", n(1800.0)),
             ("n", i(10)),

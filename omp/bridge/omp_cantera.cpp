@@ -10,6 +10,9 @@
 #include <vector>
 #include <memory>
 #include <cmath>
+#include <algorithm>
+#include <map>
+#include <utility>
 
 #ifdef OMP_HAVE_CANTERA
 #include "cantera/base/Solution.h"
@@ -19,6 +22,7 @@
 #include "cantera/zerodim.h"
 #include "cantera/onedim.h"
 #include "cantera/oneD/DomainFactory.h"
+#include "cantera/kinetics/ReactionPath.h"
 #endif
 
 namespace {
@@ -33,6 +37,17 @@ void put(char* buf, int len, const std::string& s) {
 namespace {
 using namespace Cantera;
 
+// Closed reactor of 1 m^3 with a wall (heat transfer coefficient U on 1 m^2) to a reservoir whose temperature is
+// set at every step: a reactor in a heat network. Members are listed so that they are destroyed in the order net,
+// wall, reservoir, reactor (the reactor keeps a plain pointer to its wall).
+struct CtWall {
+  shared_ptr<Reactor> reactor;
+  shared_ptr<Reservoir> reservoir;
+  shared_ptr<Wall> wall;
+  shared_ptr<ReactorNet> net;
+  int mode = -1;
+};
+
 struct CtGas {
   shared_ptr<Solution> sol;
   std::string file, phase;
@@ -41,6 +56,7 @@ struct CtGas {
   shared_ptr<ReactorNet> net;
   shared_ptr<Reactor> reactor_p;  // persistent constant-pressure reactor (own cloned Solution)
   shared_ptr<ReactorNet> net_p;
+  CtWall rw;                      // reactor with a wall (omp_ct_reactor_step)
 };
 
 std::mutex g_mu;
@@ -64,6 +80,25 @@ void ensure_reactor_p(CtGas& g) {
   g.reactor_p = newReactor4("IdealGasConstPressureReactor", g.sol, true);
   g.reactor_p->setInitialVolume(1.0);
   g.net_p = std::make_shared<ReactorNet>(g.reactor_p);
+}
+
+// Creates (or keeps, when the mode is the same) the wall reactor: mode 0 constant volume, 1 constant pressure.
+void ensure_wall_reactor(CtGas& g, int mode) {
+  if (g.rw.reactor && g.rw.mode == mode) return;
+  g.rw = CtWall();
+  auto reactor = newReactor4(mode == 1 ? "IdealGasConstPressureReactor" : "IdealGasReactor", g.sol, true);
+  reactor->setInitialVolume(1.0);
+  auto reservoir = newReservoir(g.sol, true);
+  shared_ptr<ReactorBase> left = reactor;
+  shared_ptr<ReactorBase> right = reservoir;
+  auto wall = std::make_shared<Wall>(left, right);
+  wall->setArea(1.0);
+  wall->setHeatTransferCoeff(0.0);
+  g.rw.reactor = reactor;
+  g.rw.reservoir = reservoir;
+  g.rw.wall = wall;
+  g.rw.net = std::make_shared<ReactorNet>(reactor);
+  g.rw.mode = mode;
 }
 
 std::string map_mode(const char* mode) {
@@ -357,6 +392,91 @@ int omp_ct_reactor_run(int h, int mode, double T, double p_or_rho, const double*
   });
 }
 
+// One step of dt seconds of a closed reactor (mode 0: constant volume, 1: constant pressure) whose wall exchanges heat
+// with a reservoir at T_wall: the heat into the gas is U_a (T_wall - T), with U_a [W/K] per m^3 of gas at the state
+// given (the reactor is 1 m^3 at the start of the step, so a real reactor of volume V has U_a = h*A / V).
+// In: T, the state variable (pressure for mode 1, density for mode 0), the composition Y.
+// Out: T, Y, the pressure and density at the end, and the change of the specific internal energy (mode 0) or enthalpy
+// (mode 1) over the step, which a closed reactor gains only through the wall: m * de / dt is the mean wall heat flow.
+int omp_ct_reactor_step(int h, int mode, double* T, double p_or_rho, double* Y, double dt, double ua, double T_wall, double rtol, double atol,
+                        double* p_out, double* rho_out, double* de, char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    ensure_wall_reactor(*g, mode);
+    auto& rw = g->rw;
+    auto th = rw.reactor->phase()->thermo();
+    rw.reactor->setInitialVolume(1.0);
+    if (mode == 1) {
+      th->setState_TPY(*T, p_or_rho, Y);
+    } else {
+      th->setMassFractions(Y);
+      th->setTemperature(*T);
+      th->setDensity(p_or_rho);
+    }
+    rw.reactor->syncState();
+    const double e0 = mode == 1 ? th->enthalpy_mass() : th->intEnergy_mass();
+    auto tr = rw.reservoir->phase()->thermo();
+    tr->setTemperature(T_wall);
+    rw.reservoir->syncState();
+    rw.wall->setHeatTransferCoeff(ua > 0.0 ? ua : 0.0);
+    rw.net->setTolerances(rtol > 0 ? rtol : 1e-9, atol > 0 ? atol : 1e-15);
+    rw.net->setInitialTime(0.0);
+    rw.net->advance(dt);
+    *T = rw.reactor->temperature();
+    th->getMassFractions(Y);
+    *p_out = th->pressure();
+    *rho_out = th->density();
+    *de = (mode == 1 ? th->enthalpy_mass() : th->intEnergy_mass()) - e0;
+    return 0;
+  });
+}
+
+// Reaction-path graph of an element at the state (T, p, Y): the net flux of the element between species pairs (the
+// reaction rates times the atoms of the element that go from the reactant to the product, Cantera's
+// ReactionPathDiagram), kmol of atoms / m^3 / s. Edges are directed from the donor to the receiver (positive net flux),
+// sorted by decreasing flux; the largest `cap` are returned in from / to (species indices) and flux, the number of
+// edges found in n_edges. An element that the mechanism does not have gives no edges.
+int omp_ct_rxn_path(int h, double T, double p, const double* Y, const char* element, int cap, int* from, int* to, double* flux, int* n_edges,
+                    char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    g->sol->thermo()->setState_TPY(T, p, Y);
+    ReactionPathDiagram d(g->sol->kinetics(), element ? element : "");
+    d.build();
+    // net flux between the two species of a pair: positive from the lower to the higher index
+    std::map<std::pair<size_t, size_t>, double> net;
+    for (size_t i = 0; i < d.nPaths(); ++i) {
+      Path* path = d.path(i);
+      size_t a = path->begin()->number, b = path->end()->number;
+      if (a == b) continue;
+      net[{std::min(a, b), std::max(a, b)}] += (a < b ? 1.0 : -1.0) * path->flow();
+    }
+    struct Edge {
+      int from, to;
+      double flux;
+    };
+    std::vector<Edge> edges;
+    for (const auto& kv : net) {
+      double f = kv.second;
+      if (f > 0.0) {
+        edges.push_back({(int)kv.first.first, (int)kv.first.second, f});
+      } else if (f < 0.0) {
+        edges.push_back({(int)kv.first.second, (int)kv.first.first, -f});
+      }
+    }
+    std::sort(edges.begin(), edges.end(), [](const Edge& x, const Edge& y) { return x.flux > y.flux; });
+    *n_edges = (int)edges.size();
+    for (int i = 0; i < cap && i < (int)edges.size(); ++i) {
+      from[i] = edges[(size_t)i].from;
+      to[i] = edges[(size_t)i].to;
+      flux[i] = edges[(size_t)i].flux;
+    }
+    return 0;
+  });
+}
+
 // transport: 0 mixture-averaged, 1 multicomponent, 2 unity Lewis number; refinement criteria <= 0: 10 / 0.08 / 0.1
 int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport, double ratio, double slope, double curve, double* sl, char* err, int errlen) {
   CtGas* g = get(h);
@@ -489,6 +609,8 @@ int omp_ct_ignition_delay_mode(int, int, double, double, const double*, double, 
 int omp_ct_props(int, double, double, const double*, double*, char* err, int errlen) { return nope(err, errlen); }
 int omp_ct_mix_diff(int, double, double, const double*, double*, char* err, int errlen) { return nope(err, errlen); }
 int omp_ct_reactor_run(int, int, double, double, const double*, int, const double*, double, double, double*, double*, double*, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_reactor_step(int, int, double*, double, double*, double, double, double, double, double, double*, double*, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_rxn_path(int, double, double, const double*, const char*, int, int*, int*, double*, int*, char* err, int errlen) { return nope(err, errlen); }
 int omp_ct_pure_state(int, const char*, double, double, double*, char* err, int errlen) { return nope(err, errlen); }
 int omp_ct_pure_crit(int, double*, char* err, int errlen) { return nope(err, errlen); }
 }

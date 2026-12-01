@@ -18,7 +18,7 @@ pub fn build() -> Project {
             ("fuel", Value::Text("H2".into())),
             ("phi", n(1.0)),
             ("T0", n(1100.0)),
-            ("p0", n(1.01325)),
+            ("p0", n(101325.0)),
             ("reactor", ch("Constant pressure (adiabatic)")),
             ("t_end", n(5e-4)),
             ("n_out", i(1000)),

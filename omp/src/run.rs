@@ -318,6 +318,9 @@ pub struct CaseResult {
     /// x–y curves over an arbitrary axis (chemistry studies)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curves: Vec<Curve>,
+    /// reaction-path graphs of a chemistry reactor (Pathways panel of the chemistry view)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pathways: Vec<crate::chem::PathGraph>,
     /// electrical circuit and electric machines on the model map (Circuit and Motor views)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circ: Option<crate::circuit::viz::CircuitViz>,
@@ -758,6 +761,7 @@ fn empty_result(project: &Project, case: usize) -> CaseResult {
         flow_frames: vec![],
         audio: vec![],
         curves: vec![],
+        pathways: vec![],
         circ: None,
         mech: None,
         therm: None,
@@ -1253,7 +1257,9 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
                 let mut ftick = Tick::new(5.0);
                 let mut body_vel: HashMap<i32, Vec<[num_complex::Complex64; 6]>> = tracked.iter().map(|id| (*id, vec![[num_complex::Complex64::new(0.0, 0.0); 6]; freqs.len()])).collect();
                 // frequencies are solved in chunks (parallel inside), each one post-processed and shown at once
-                let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
+                // (the solver starts one thread per frequency of a chunk: all cores for a case that runs alone, its
+                // share of them while cases run at the same time)
+                let threads = thread_budget();
                 let nf = freqs.len();
                 let n_base_spectra = res.spectra.len();
                 let mut chunk = threads.min(nf);
@@ -1397,9 +1403,13 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
             th.metrics(&mut res.metrics);
             lg.say(th.summary());
         }
-        if let Some(g) = &b.gas {
+        if let Some(g) = b.gas.as_mut() {
             g.net.metrics(&mut res.metrics);
             lg.say(g.net.summary());
+            // steady analysis of the rocket nozzles from the final chamber state (curves and metrics)
+            for nz in g.nozzles.iter_mut() {
+                nz.finish(&g.net, &mut res.metrics, &mut res.curves, &mut |s| lg.say(s));
+            }
         }
         if let Some(c) = &b.cfd {
             c.metrics(&mut res.metrics);
@@ -1416,6 +1426,8 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
     // additional analyses
     if res.error.is_none() {
         let n = b.analyses.len().max(1) as f32;
+        // the CFD rotors as tonal sources of wave based acoustics (loads averaged over the second half of the run)
+        let rotor_src = b.cfd.as_ref().map(|c| c.rotor_tones()).unwrap_or_default();
         for (i, a) in b.analyses.clone().iter().enumerate() {
             let name = project.comp(a.comp).map(|c| c.name.clone()).unwrap_or_default();
             if cancel.load(Ordering::Relaxed) {
@@ -1459,7 +1471,7 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
                 crate::wbm_link::Radiator::None
             };
             // output histories of a transient run: acoustic excitations may be their Fourier transforms
-            let signals = (st.kind == StudyKind::Transient).then(|| crate::wbm_link::TransientSignals { time: &res.time, channels: &res.channels, data: &res.data, t_end: st.t_end });
+            let signals = (st.kind == StudyKind::Transient).then(|| crate::wbm_link::TransientSignals { time: &res.time, channels: &res.channels, data: &res.data, t_end: st.t_end, rotors: &rotor_src });
             match crate::wbm_link::run(project, case, a.comp, rad, signals.as_ref(), cancel, &mut prog) {
                 Ok((mut s, field)) => {
                     lg.say(format!("{name}: WBM analysis done in {:.2} s ({} spectra{})", t_a.elapsed().as_secs_f64(), s.len(), if field.is_some() { ", pressure fields" } else { "" }));
@@ -1509,35 +1521,72 @@ pub fn run_all_live(project: Project, cancel: Arc<AtomicBool>, tx: std::sync::mp
 /// Without it, as many cases run at once as there are cores for their OpenMP threads (see [`CasePlan`]).
 pub const MAX_PARALLEL_CASES_ENV: &str = "OMP_MAX_PARALLEL_CASES";
 
+/// Fraction of the memory of an OpenCL device that the lattices of the cases sharing it may fill.
+const DEVICE_FILL: f64 = 0.8;
+
 /// How a set of cases shares the machine: `workers` cases run at the same time, each Chrono system with
-/// `threads` OpenMP threads (None: as the study says).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `threads` OpenMP threads (None: as the study says), and the cases with CFD domains are spread over `devices`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct CasePlan {
     pub workers: usize,
     pub threads: Option<usize>,
+    /// Cores of the machine the plan was made for.
+    pub cores: usize,
+    /// OpenCL devices (id, memory in bytes) that cases with CFD domains are assigned to, the least loaded one
+    /// first (see [`DeviceLedger`]); empty: not planned, the helper picks its device itself.
+    pub devices: Vec<(i32, f64)>,
+    /// The model has CFD domains but the cases run one after the other: they share a single OpenCL device.
+    pub cfd_serial: bool,
 }
 
 impl CasePlan {
-    /// The plan for `ncases` cases of `project` on `cores` cores; `max_parallel` is the user limit
-    /// ([`MAX_PARALLEL_CASES_ENV`]).
+    /// The plan for `ncases` cases of `project` on `cores` cores with one OpenCL device (or none known);
+    /// `max_parallel` is the user limit ([`MAX_PARALLEL_CASES_ENV`]). See [`CasePlan::with_devices`].
+    pub fn new(project: &Project, ncases: usize, cores: usize, max_parallel: Option<usize>) -> CasePlan {
+        CasePlan::with_devices(project, ncases, cores, max_parallel, &[])
+    }
+
+    /// The plan for `ncases` cases of `project` on `cores` cores and the OpenCL devices `devices` (id, memory in MB,
+    /// as listed by the CFD helper, GPUs only); `max_parallel` is the user limit ([`MAX_PARALLEL_CASES_ENV`]).
     ///
     /// * One OpenMP team of the study's thread count (`Study::threads`, else all cores) per running case, so the
     ///   number of cases at a time is the number of cores divided by it, and an automatic thread count is divided
     ///   among the running cases (same rule as `assemble::assemble`: all cores, or 2..8 for Chrono::Multicore,
     ///   but never more than the share of the cores).
     /// * Cases of a model with CFD domains run one after the other unless the limit says otherwise: they share
-    ///   the OpenCL device(s), and the lattices of several helpers may not fit its memory together.
-    pub fn new(project: &Project, ncases: usize, cores: usize, max_parallel: Option<usize>) -> CasePlan {
+    ///   the OpenCL device, and the lattices of several helpers may not fit its memory together. With two or more
+    ///   devices (and domains that leave the device to the program: attribute -1), the cases run at the same time,
+    ///   as many as the devices hold lattices ([`DEVICE_FILL`] of each device's memory over the largest lattice
+    ///   of the cases, at least one per device), and each is assigned to the least loaded device when it starts.
+    ///   A device the user chose in a domain is never changed.
+    pub fn with_devices(project: &Project, ncases: usize, cores: usize, max_parallel: Option<usize>, devices: &[(i32, u64)]) -> CasePlan {
         let cores = cores.max(1);
         let fixed = project.study.threads;
         let by_cores = if fixed > 0 { (cores / fixed).max(1) } else { cores };
         let has_cfd = project.components.iter().any(|c| c.kind == "cfd_domain");
+        // the devices of the pool: with several, the domains that do not name a device are spread over them
+        let mut pool: Vec<(i32, f64)> = vec![];
+        let mut slots = 0usize;
+        if has_cfd && devices.len() >= 2 {
+            let demand: Vec<f64> = (0..project.cases.cases.len().max(1)).map(|c| crate::cfd::link::lattice_demand(project, c).0).collect();
+            let largest = demand.iter().copied().fold(0.0, f64::max);
+            if largest > 0.0 {
+                pool = devices.iter().map(|d| (d.0, d.1 as f64 * 1048576.0)).collect();
+                slots = pool.iter().map(|d| ((DEVICE_FILL * d.1 / largest).floor() as usize).max(1)).sum();
+            }
+        }
+        let cfd_serial = has_cfd && pool.is_empty();
         let workers = match max_parallel {
             Some(n) => ncases.min(n),
-            None if has_cfd => 1,
+            None if cfd_serial => 1,
+            None if has_cfd => ncases.min(slots).min(by_cores),
             None => ncases.min(by_cores),
         }
         .max(1);
+        if workers == 1 {
+            // a case that runs alone keeps the helper's own choice of the fastest device
+            pool.clear();
+        }
         let threads = if fixed == 0 && workers > 1 {
             let share = (cores / workers).max(1);
             let multicore = assemble::use_multicore(project);
@@ -1547,7 +1596,170 @@ impl CasePlan {
         } else {
             None
         };
-        CasePlan { workers, threads }
+        CasePlan { workers, threads, cores, devices: pool, cfd_serial: cfd_serial && max_parallel.is_none() }
+    }
+
+    /// Threads one running case may use for work of its own outside the Chrono system (the chunks of a
+    /// frequency sweep): all cores for a case that runs alone, else its share of them.
+    pub fn thread_budget(&self) -> usize {
+        if self.workers > 1 { (self.cores / self.workers).max(1) } else { self.cores }
+    }
+
+    /// One line for the log that says how the `ncases` cases share the machine.
+    pub fn describe(&self, ncases: usize, limit: Option<usize>) -> String {
+        let at_once = self.workers.min(ncases);
+        let mut s = format!("{ncases} cases, {at_once} at a time");
+        s += &match self.threads {
+            Some(t) if at_once > 1 => format!(", {t} OpenMP thread(s) each"),
+            _ if at_once > 1 => ", OpenMP threads as the study says".to_string(),
+            _ => String::new(),
+        };
+        if !self.devices.is_empty() {
+            let list: Vec<String> = self.devices.iter().map(|d| format!("{} ({} MB)", d.0, (d.1 / 1048576.0).round())).collect();
+            s += &format!(", CFD lattices spread over the OpenCL devices {}", list.join(", "));
+        } else if self.cfd_serial {
+            s += ", one after the other because the CFD domains share one OpenCL device";
+        }
+        if let Some(n) = limit {
+            s += &format!(" ({MAX_PARALLEL_CASES_ENV} = {n})");
+        }
+        s
+    }
+}
+
+/// Device memory booked by the cases that are running: [`CasePlan::devices`] decides which device a case with
+/// CFD domains gets, the one with the smallest share of its memory taken once the case's lattices are on it
+/// (a device where they fit comes first). Cases that named a device themselves are booked there.
+struct DeviceLedger {
+    used: std::sync::Mutex<Vec<f64>>,
+}
+
+/// The booking of one running case, returned when the case ends.
+struct DeviceLease<'a> {
+    ledger: &'a DeviceLedger,
+    charges: Vec<(usize, f64)>,
+    /// Device for the domains of the case that leave the choice to the program (None: no such domain).
+    device: Option<i32>,
+}
+
+impl DeviceLedger {
+    fn new(devices: &[(i32, f64)]) -> DeviceLedger {
+        DeviceLedger { used: std::sync::Mutex::new(vec![0.0; devices.len()]) }
+    }
+
+    /// Books `auto` bytes on the least loaded device for the free-choice domains and `explicit` (device id, bytes)
+    /// where the case's other domains name their device.
+    fn lease(&self, devices: &[(i32, f64)], auto: f64, explicit: &[(i32, f64)]) -> DeviceLease<'_> {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let mut charges = vec![];
+        for (id, bytes) in explicit {
+            if let Some(k) = devices.iter().position(|d| d.0 == *id) {
+                used[k] += bytes;
+                charges.push((k, *bytes));
+            }
+        }
+        let mut device = None;
+        if auto > 0.0 {
+            // (does not fit, share of the memory taken): ties go to the first device, so the choice follows the loads only
+            let key = |k: usize| {
+                let after = used[k] + auto;
+                (u8::from(after > DEVICE_FILL * devices[k].1), after / devices[k].1)
+            };
+            let best = (0..devices.len()).min_by(|a, b| key(*a).partial_cmp(&key(*b)).unwrap_or(std::cmp::Ordering::Equal));
+            if let Some(k) = best {
+                used[k] += auto;
+                charges.push((k, auto));
+                device = Some(devices[k].0);
+            }
+        }
+        DeviceLease { ledger: self, charges, device }
+    }
+}
+
+impl Drop for DeviceLease<'_> {
+    fn drop(&mut self) {
+        let mut used = self.ledger.used.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, bytes) in &self.charges {
+            used[*k] = (used[*k] - bytes).max(0.0);
+        }
+    }
+}
+
+thread_local! {
+    /// Thread budget of the case running on this thread, see [`thread_budget`].
+    static CASE_THREAD_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Threads the case running on the calling thread may use for its own parallel work (the chunks of a frequency
+/// sweep): the share of the cores that [`CasePlan`] gives it while cases run at the same time, else all cores.
+pub fn thread_budget() -> usize {
+    CASE_THREAD_BUDGET.with(|b| b.get()).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1)
+}
+
+/// The lock that lets only one model be assembled at a time (`assemble::assemble`). Chrono keeps the default
+/// collision envelope and margin as process-wide values that every system constructor resets and every new
+/// collision shape reads, so two models assembled at the same time (cases or tests running in parallel
+/// threads) could take each other's settings.
+///
+/// The guard of the running assembly is kept in the thread, so a part of the assembly that creates no Chrono
+/// collision shapes and takes long (starting a CFD helper) can let the other cases assemble meanwhile:
+/// see [`release`].
+pub mod assembly_lock {
+    use std::cell::RefCell;
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static HELD: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
+    }
+
+    fn take() -> bool {
+        HELD.try_with(|h| h.borrow_mut().take().is_some()).unwrap_or(false)
+    }
+
+    fn hold() {
+        let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = HELD.try_with(|h| *h.borrow_mut() = Some(g));
+    }
+
+    /// Scope of one assembly, see [`enter`].
+    pub struct Assembly(bool);
+
+    /// Waits for the lock and holds it until the returned value is dropped. A second call on a thread that
+    /// holds the lock already returns at once (the outer scope keeps it).
+    pub fn enter() -> Assembly {
+        if HELD.try_with(|h| h.borrow().is_some()).unwrap_or(false) {
+            return Assembly(false);
+        }
+        hold();
+        Assembly(true)
+    }
+
+    impl Drop for Assembly {
+        fn drop(&mut self) {
+            if self.0 {
+                take();
+            }
+        }
+    }
+
+    /// The lock given up for a stretch of the assembly, see [`release`].
+    pub struct Released(bool);
+
+    /// Gives the lock up until the returned value is dropped, which waits for it again. Without a running
+    /// [`enter`] on this thread it does nothing. Only for work that does not create Chrono collision shapes
+    /// or read the collision defaults, and that holds no other lock the assembling threads wait for.
+    pub fn release() -> Released {
+        Released(take())
+    }
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            if self.0 {
+                hold();
+            }
+        }
     }
 }
 
@@ -1556,21 +1768,53 @@ fn max_parallel_cases() -> Option<usize> {
     std::env::var(MAX_PARALLEL_CASES_ENV).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0)
 }
 
+/// GPUs the CFD helper finds (id, memory in MB) that cases of `project` can be spread over: empty without CFD
+/// domains in a Transient study, without a helper or with a single GPU. `OMP_CFD_DEVICES=0,2` restricts the
+/// pool to the listed ids (for machines whose GPUs differ a lot, e.g. an integrated one next to a discrete one);
+/// without it the GPUs with at least half the memory of the largest one are used.
+fn cfd_devices(project: &Project) -> Vec<(i32, u64)> {
+    if project.study.kind != StudyKind::Transient || !project.components.iter().any(|c| c.kind == "cfd_domain") {
+        return vec![];
+    }
+    let Some(all) = crate::cfd::link::device_list() else { return vec![] };
+    let mut gpus: Vec<(i32, u64)> = all.iter().filter(|d| d.2).map(|d| (d.0, d.1)).collect();
+    match std::env::var(CFD_DEVICES_ENV).ok().map(|v| v.split(',').filter_map(|x| x.trim().parse::<i32>().ok()).collect::<Vec<_>>()) {
+        Some(ids) if !ids.is_empty() => gpus.retain(|d| ids.contains(&d.0)),
+        _ => {
+            let big = gpus.iter().map(|d| d.1).max().unwrap_or(0);
+            gpus.retain(|d| d.1 * 2 >= big);
+        }
+    }
+    gpus
+}
+
+/// Environment variable with the ids of the OpenCL devices (comma separated, ids as listed by `omp-cli cfd-devices`)
+/// that cases with CFD domains are spread over, see [`CasePlan`].
+pub const CFD_DEVICES_ENV: &str = "OMP_CFD_DEVICES";
+
 /// Runs the given cases, [`CasePlan::workers`] at a time (the others wait in line, in the order given), and
 /// sends their progress, log lines, partial results ([`RunMsg::Begin`] and [`RunMsg::Update`] with `stream`)
 /// and [`RunMsg::Done`] through `tx`, in the order the cases end. Returns when every case is done; setting
 /// `cancel` stops the running cases, and the ones still waiting end as stopped without being assembled.
+/// With several cases, the first one's log starts with the plan ([`CasePlan::describe`]), once per run.
 ///
 /// Every case runs on its own thread with its own Chrono system, Cantera handles and CFD helper. All other
 /// state shared between cases is either read-only after its creation or behind a lock (the assembly lock
-/// in `assemble::assemble`, the property caches, the Cantera handle table), so a case gives the same results
-/// as when it runs alone with the same OpenMP thread count.
+/// in `assemble::assemble`, which a case gives up while its CFD helper starts, the property caches, the Cantera
+/// handle table), so a case gives the same results as when it runs alone with the same OpenMP thread count.
+/// The entry points of the application and of `omp-cli` all come through here, so they share the plan and the
+/// environment variables ([`MAX_PARALLEL_CASES_ENV`], [`CFD_DEVICES_ENV`]).
 pub fn run_cases(project: &Project, cases: &[usize], cancel: &AtomicBool, tx: &std::sync::mpsc::Sender<RunMsg>, stream: bool) {
     if cases.is_empty() {
         return;
     }
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let plan = CasePlan::new(project, cases.len(), cores, max_parallel_cases());
+    let limit = max_parallel_cases();
+    let devices = if cases.len() > 1 { cfd_devices(project) } else { vec![] };
+    let plan = CasePlan::with_devices(project, cases.len(), cores, limit, &devices);
+    if cases.len() > 1 {
+        let _ = tx.send(RunMsg::Log { case: cases[0], line: plan.describe(cases.len(), limit) });
+    }
     let scaled;
     let project = match plan.threads {
         Some(t) => {
@@ -1582,21 +1826,28 @@ pub fn run_cases(project: &Project, cases: &[usize], cancel: &AtomicBool, tx: &s
         None => project,
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let ledger = DeviceLedger::new(&plan.devices);
     std::thread::scope(|s| {
         for w in 0..plan.workers {
             let tx = tx.clone();
             let next = &next;
+            let plan = &plan;
+            let ledger = &ledger;
             std::thread::Builder::new()
                 .name(format!("omp-case-worker-{w}"))
                 .stack_size(64 << 20)
-                .spawn_scoped(s, move || case_worker(project, cases, next, cancel, &tx, stream, plan))
+                .spawn_scoped(s, move || case_worker(project, cases, next, cancel, &tx, stream, plan, ledger))
                 .expect("spawn");
         }
     });
 }
 
 /// One worker of [`run_cases`]: takes the next waiting case until none is left.
-fn case_worker(project: &Project, cases: &[usize], next: &std::sync::atomic::AtomicUsize, cancel: &AtomicBool, tx: &std::sync::mpsc::Sender<RunMsg>, stream: bool, plan: CasePlan) {
+#[allow(clippy::too_many_arguments)]
+fn case_worker(project: &Project, cases: &[usize], next: &std::sync::atomic::AtomicUsize, cancel: &AtomicBool, tx: &std::sync::mpsc::Sender<RunMsg>, stream: bool, plan: &CasePlan, ledger: &DeviceLedger) {
+    if plan.workers > 1 {
+        CASE_THREAD_BUDGET.with(|b| b.set(Some(plan.thread_budget())));
+    }
     loop {
         let k = next.fetch_add(1, Ordering::Relaxed);
         let Some(&ci) = cases.get(k) else { return };
@@ -1606,10 +1857,6 @@ fn case_worker(project: &Project, cases: &[usize], next: &std::sync::atomic::Ato
             r.log = vec![format!("run {STOPPED} before the case started")];
             r
         } else {
-            if plan.workers > 1 {
-                let t = plan.threads.map(|t| format!(", {t} OpenMP thread(s) each")).unwrap_or_default();
-                let _ = tx.send(RunMsg::Log { case: ci, line: format!("{} cases run at the same time{t}", plan.workers.min(cases.len())) });
-            }
             let tx2 = tx.clone();
             let mut prog = move |f: f32| {
                 let _ = tx2.send(RunMsg::Progress { case: ci, frac: f });
@@ -1625,13 +1872,22 @@ fn case_worker(project: &Project, cases: &[usize], next: &std::sync::atomic::Ato
                     LiveMsg::Update(u) => RunMsg::Update { case: ci, upd: Box::new(u) },
                 });
             };
+            // the OpenCL device of the case's CFD domains that name none, booked until the case ends
+            let lease = (!plan.devices.is_empty()).then(|| {
+                let (auto, explicit) = crate::cfd::link::lattice_demand(project, ci);
+                ledger.lease(&plan.devices, auto, &explicit)
+            });
+            crate::cfd::link::set_case_device(lease.as_ref().and_then(|l| l.device));
             // a panic of one case must not take the waiting cases down with it
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case_live(project, ci, cancel, &mut prog, &mut live, if stream { Some(&mut sink) } else { None }))).unwrap_or_else(|e| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case_live(project, ci, cancel, &mut prog, &mut live, if stream { Some(&mut sink) } else { None }))).unwrap_or_else(|e| {
                 let what = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
                 let mut r = empty_result(project, ci);
                 r.error = Some(format!("the run stopped on an internal error: {what}"));
                 r
-            })
+            });
+            crate::cfd::link::set_case_device(None);
+            drop(lease);
+            r
         };
         let _ = tx.send(RunMsg::Done(Box::new(res)));
     }

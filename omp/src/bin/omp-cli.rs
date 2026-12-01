@@ -223,7 +223,8 @@ fn main() {
             };
             println!("== {} ({:?})", p.name, p.study.kind);
             let mut failed = false;
-            // cases run at the same time (OMP_MAX_PARALLEL_CASES limits it); the log is printed while they run
+            // cases run at the same time as the application's (same plan and environment variables: OMP_MAX_PARALLEL_CASES limits
+            // it, OMP_CFD_DEVICES picks the OpenCL devices CFD cases are spread over); the first case's log starts with the plan
             let all = run_cases_collect(&p, &cases, |case, l| {
                 if cases.len() > 1 {
                     println!("   log [{}]: {l}", p.cases.cases.get(case).map(|c| c.name.as_str()).unwrap_or("?"));

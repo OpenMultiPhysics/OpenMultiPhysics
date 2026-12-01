@@ -58,16 +58,19 @@ impl Backend {
     }
 }
 
-/// Number of frequencies currently being solved concurrently (1 outside a parallel sweep).
-static PARALLEL_SOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// Number of frequencies currently being solved concurrently, summed over the sweeps running in the process
+/// (0 outside a parallel sweep).
+static PARALLEL_SOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Tells the native multithreaded solvers (MKL Pardiso) that `n` solves run at the same time, so
 /// each uses about `cores / n` threads instead of all of them. Without it a parallel frequency sweep
 /// starts one full-size OpenMP team per rayon worker, which oversubscribes the machine (OpenMP
-/// threads busy-wait, so this is dramatically slow on Windows). Dropping the guard restores the
-/// previous value.
+/// threads busy-wait, so this is dramatically slow on Windows). Sweeps running at the same time (parallel
+/// cases) add up, and dropping the guard takes its `n` out again, in any order.
 pub fn parallel_solves(n: usize) -> ParallelSolves {
-    ParallelSolves(PARALLEL_SOLVES.swap(n.max(1), std::sync::atomic::Ordering::Relaxed))
+    let n = n.max(1);
+    PARALLEL_SOLVES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    ParallelSolves(n)
 }
 
 /// Guard returned by [`parallel_solves`].
@@ -75,7 +78,7 @@ pub struct ParallelSolves(usize);
 
 impl Drop for ParallelSolves {
     fn drop(&mut self) {
-        PARALLEL_SOLVES.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        PARALLEL_SOLVES.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

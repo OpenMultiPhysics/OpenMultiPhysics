@@ -1,7 +1,7 @@
 //! Line meshing: lines, arcs, polylines, helices and point files are discretized into
 //! segments of length ≤ `size`. With `min_size < size` the segments grow geometrically
-//! (ratio `growth`) from both ends of every curve towards its middle. Consecutive curves
-//! that share an end point share the node. Nodes (and mid nodes of 3-node elements) on arcs and
+//! (ratio `growth`) from both ends of every curve towards its middle. Curves that meet at an
+//! end point or at a corner point of a polyline share the node (a joint). Nodes (and mid nodes of 3-node elements) on arcs and
 //! helices lie exactly on the curve.
 
 use super::geom::{self, V3, add, cross, dist, dot, scale, sub, unit};
@@ -137,7 +137,9 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         // arcs and helices: nodes exactly on the curve
         let analytic = curve_at(&f.shape, 0.0).is_some();
         let mut xs: Vec<V3> = if analytic { ts.iter().filter_map(|t| curve_at(&f.shape, *t)).collect() } else { sample(&pts, &ts) };
-        // a straight polyline with sharp corners keeps its corner points
+        // a straight polyline with sharp corners keeps its corner points; they are joints, which share their node
+        // with the other curves that pass through them (as the end points of every curve do)
+        let mut corners: Vec<usize> = vec![];
         if matches!(f.shape, Shape::Polyline { .. } | Shape::PointsFile { .. }) && pts.len() > 2 {
             xs = vec![];
             for w in pts.windows(2) {
@@ -150,13 +152,14 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
                     }
                     xs.push(x);
                 }
+                corners.push(xs.len() - 1);
             }
         }
         let tol = 1e-9 * (1.0 + len);
         let mut prev: Option<u32> = None;
         let last = xs.len() - 1;
         for (k, x) in xs.into_iter().enumerate() {
-            let shared = if k == 0 || k == last { nodes.iter().position(|q| dist(*q, x) <= tol) } else { None };
+            let shared = if k == 0 || k == last || corners.contains(&k) { nodes.iter().position(|q| dist(*q, x) <= tol) } else { None };
             let id = match shared {
                 Some(i) => i as u32,
                 None => {

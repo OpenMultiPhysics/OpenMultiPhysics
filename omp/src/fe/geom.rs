@@ -2,9 +2,11 @@
 //! and in the plane, closed triangle surface meshes (STL / OBJ) and their signed distance
 //! functions (negative inside), used by the meshers.
 
+use super::cache::KeyedOnce;
+use super::patch::PatchInfo;
 use super::{BoolOp, Feature, Shape};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 pub type V3 = [f64; 3];
 
@@ -105,6 +107,11 @@ pub struct TriSurface {
     pub verts: Vec<V3>,
     pub tris: Vec<[u32; 3]>,
     pub bbox: Aabb,
+    /// surface patch of each triangle for an import (B-rep face, group or smooth region, see
+    /// [`patch`](super::patch)); empty for surfaces built in code
+    pub face_of: Vec<u32>,
+    /// description of every patch, indexed by patch number
+    pub patches: Vec<PatchInfo>,
     cell: f64,
     dims: [usize; 3],
     grid: HashMap<[usize; 3], Vec<u32>>,
@@ -124,7 +131,7 @@ impl TriSurface {
         let maxdim = ext[0].max(ext[1]).max(ext[2]).max(1e-9);
         let cell = (mean_edge * 2.0).max(maxdim / 128.0).max(1e-9);
         let dims = [((ext[0] / cell).ceil() as usize).max(1), ((ext[1] / cell).ceil() as usize).max(1), ((ext[2] / cell).ceil() as usize).max(1)];
-        let mut s = TriSurface { verts, tris, bbox, cell, dims, grid: HashMap::new() };
+        let mut s = TriSurface { verts, tris, bbox, face_of: vec![], patches: vec![], cell, dims, grid: HashMap::new() };
         for (i, t) in s.tris.clone().iter().enumerate() {
             let mut b = Aabb::empty();
             for k in t {
@@ -153,8 +160,15 @@ impl TriSurface {
 
     /// Closest point on the surface and its distance.
     pub fn closest(&self, p: V3) -> (V3, f64) {
+        let (q, d, _) = self.closest_tri(p);
+        (q, d)
+    }
+
+    /// Closest point on the surface, its distance and the triangle it lies on (`usize::MAX` if
+    /// the surface is empty).
+    pub fn closest_tri(&self, p: V3) -> (V3, f64, usize) {
         let c = self.cell_of(p);
-        let mut best = (p, f64::INFINITY);
+        let mut best = (p, f64::INFINITY, usize::MAX);
         // distance from p to the grid box (cells outside the grid are clamped, so the search
         // radius must cover the outside distance)
         let mut out = 0.0f64;
@@ -179,7 +193,7 @@ impl TriSurface {
                                 let q = closest_on_tri(p, self.verts[t[0] as usize], self.verts[t[1] as usize], self.verts[t[2] as usize]);
                                 let d = dist(p, q);
                                 if d < best.1 {
-                                    best = (q, d);
+                                    best = (q, d, ti as usize);
                                 }
                             }
                         }
@@ -310,19 +324,22 @@ pub fn closest_on_tri(p: V3, a: V3, b: V3, c: V3) -> V3 {
     add(a, add(scale(ab, vb * denom), scale(ac, vc * denom)))
 }
 
-/// Loaded surface meshes, cached by (path, scale, offset).
-pub fn load_surface(path: &str, sc: f64, offset: V3) -> Result<Arc<TriSurface>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<TriSurface>>>> = OnceLock::new();
-    let key = format!("{path}|{sc}|{offset:?}");
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(s) = cache.lock().unwrap().get(&key) {
-        return Ok(s.clone());
-    }
-    let (v, t) = super::io::read_surface(path)?;
-    let v = v.into_iter().map(|p| add(scale(p, sc), offset)).collect();
-    let s = Arc::new(TriSurface::new(v, t)?);
-    cache.lock().unwrap().insert(key, s.clone());
-    Ok(s)
+/// Loaded surface meshes with their surface patches, cached by (path, scale, offset, crease angle).
+/// `crease` (deg) cuts STL / OBJ surfaces into patches (see [`patch`](super::patch)); CAD files have
+/// their B-rep faces and ignore it.
+pub fn load_surface(path: &str, sc: f64, offset: V3, crease: f64) -> Result<Arc<TriSurface>, String> {
+    static CACHE: OnceLock<KeyedOnce<Arc<TriSurface>>> = OnceLock::new();
+    let crease = if super::io::is_cad(path) { 0.0 } else { crease };
+    let key = format!("{path}|{sc}|{offset:?}|{crease}");
+    CACHE.get_or_init(|| KeyedOnce::new(32)).try_get(&key, || {
+        let r = super::io::read_surface_patches(path, crease)?;
+        let v: Vec<V3> = r.verts.into_iter().map(|p| add(scale(p, sc), offset)).collect();
+        let patches = super::patch::describe(&v, &r.tris, &r.patch_of, &r.origin);
+        let mut s = TriSurface::new(v, r.tris)?;
+        s.face_of = r.patch_of;
+        s.patches = patches;
+        Ok(Arc::new(s))
+    })
 }
 
 // ------------------------------------------------------------------ 3D CSG
@@ -508,7 +525,7 @@ impl Solid {
                 Shape::Cone { a, b, ra, rb } => Prim3::Cone { a: *a, b: *b, ra: *ra, rb: *rb },
                 Shape::Torus { center, axis, major, minor } => Prim3::Torus { c: *center, r: frame_z(*axis), big: *major, small: *minor },
                 Shape::Ellipsoid { center, semi } => Prim3::Ellipsoid { c: *center, s: *semi },
-                Shape::SurfaceMesh { path, scale: sc, offset } => Prim3::Mesh(load_surface(path, *sc, *offset)?),
+                Shape::SurfaceMesh { path, scale: sc, offset, crease } => Prim3::Mesh(load_surface(path, *sc, *offset, *crease)?),
                 _ => continue,
             };
             items.push((f.op, p));

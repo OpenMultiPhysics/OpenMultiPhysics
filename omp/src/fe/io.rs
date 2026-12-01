@@ -2,6 +2,7 @@
 //! meshes (Gmsh .msh v2 and v4 ASCII, Abaqus .inp, TetGen .node/.ele).
 
 use super::geom::V3;
+use super::patch::{MIN_PATCH_AREA_FRACTION, PatchOrigin, segment_triangles};
 use super::{ElemShape, Mesh};
 use std::collections::HashMap;
 
@@ -13,9 +14,18 @@ pub fn is_cad(path: &str) -> bool {
     CAD_EXT.iter().any(|e| l.ends_with(&format!(".{e}")))
 }
 
-/// Reads a triangle surface: STL or OBJ, or a CAD file (STEP / IGES / BREP, triangulated by
-/// OpenCASCADE with a chord deflection of 0.1 % of the model size), chosen by extension.
-pub fn read_surface(path: &str) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
+/// Triangle surface as read from a file, with the groups of the file and, for a CAD file, the
+/// B-rep face of each triangle.
+struct RawSurface {
+    verts: Vec<V3>,
+    tris: Vec<[u32; 3]>,
+    /// B-rep face of each triangle (CAD files)
+    cad_faces: Option<Vec<u32>>,
+    /// group names and the group of each triangle (OBJ `g` / `o`, ASCII STL `solid` blocks)
+    groups: Option<(Vec<String>, Vec<u32>)>,
+}
+
+fn read_raw(path: &str) -> Result<RawSurface, String> {
     let lower = path.to_lowercase();
     if is_cad(path) {
         // coarse pass for the size, then the final deflection
@@ -30,16 +40,83 @@ pub fn read_surface(path: &str) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
         }
         let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
         let (v, t) = crate::chrono::cad_load(path, (diag * 1e-3).max(1e-6))?;
-        return Ok((v, t));
+        let faces = cad_face_ids(&t, v.len());
+        return Ok(RawSurface { verts: v, tris: t, cad_faces: Some(faces), groups: None });
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if lower.ends_with(".obj") {
-        parse_obj(&String::from_utf8_lossy(&bytes))
+    let (v, t, g) = if lower.ends_with(".obj") {
+        parse_obj_groups(&String::from_utf8_lossy(&bytes))?
     } else if lower.ends_with(".stl") {
-        parse_stl(&bytes)
+        parse_stl_groups(&bytes)?
     } else {
-        Err(format!("{path}: unsupported surface format (use .stl, .obj, or .step / .iges / .brep with OpenCASCADE)"))
+        return Err(format!("{path}: unsupported surface format (use .stl, .obj, or .step / .iges / .brep with OpenCASCADE)"));
+    };
+    Ok(RawSurface { verts: v, tris: t, cad_faces: None, groups: Some(g) })
+}
+
+/// Reads a triangle surface: STL or OBJ, or a CAD file (STEP / IGES / BREP, triangulated by
+/// OpenCASCADE with a chord deflection of 0.1 % of the model size), chosen by extension.
+pub fn read_surface(path: &str) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
+    read_raw(path).map(|r| (r.verts, r.tris))
+}
+
+/// A triangle surface with its surface patches (see [`patch`](super::patch)).
+pub struct ImportedSurface {
+    pub verts: Vec<V3>,
+    pub tris: Vec<[u32; 3]>,
+    /// patch number of each triangle
+    pub patch_of: Vec<u32>,
+    pub origin: PatchOrigin,
+}
+
+/// [`read_surface`] and the surface patch of each triangle: the B-rep faces of a CAD file; the
+/// groups of an OBJ / STL file with at least two of them (named `g` / `o` / `solid` blocks, in file
+/// order); otherwise the smooth regions of the surface, cut at edges that turn by more than
+/// `crease` degrees ([`segment_triangles`]).
+pub fn read_surface_patches(path: &str, crease: f64) -> Result<ImportedSurface, String> {
+    let r = read_raw(path)?;
+    if let Some(f) = r.cad_faces {
+        return Ok(ImportedSurface { verts: r.verts, tris: r.tris, patch_of: f, origin: PatchOrigin::Cad });
     }
+    if let Some((names, of)) = r.groups
+        && names.len() >= 2
+    {
+        return Ok(ImportedSurface { verts: r.verts, tris: r.tris, patch_of: of, origin: PatchOrigin::Groups(names) });
+    }
+    let of = segment_triangles(&r.verts, &r.tris, crease, MIN_PATCH_AREA_FRACTION);
+    Ok(ImportedSurface { verts: r.verts, tris: r.tris, patch_of: of, origin: PatchOrigin::Segmented })
+}
+
+/// B-rep face of each triangle of a CAD triangulation. The bridge (`omp_cad_load`) triangulates
+/// every face on vertices of its own, so the triangles of one face are exactly a connected
+/// component of the vertex-sharing graph. Faces are numbered by their first triangle, which is the
+/// order OpenCASCADE returns them in (`TopExp_Explorer`) and does not change between imports of the
+/// same file or with the chord deflection. (A face whose triangulation falls apart into pieces
+/// without shared vertices would count as several.)
+pub fn cad_face_ids(tris: &[[u32; 3]], nverts: usize) -> Vec<u32> {
+    fn find(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            p[x as usize] = p[p[x as usize] as usize];
+            x = p[x as usize];
+        }
+        x
+    }
+    let mut parent: Vec<u32> = (0..nverts as u32).collect();
+    for t in tris {
+        let (a, b, c) = (find(&mut parent, t[0]), find(&mut parent, t[1]), find(&mut parent, t[2]));
+        parent[b as usize] = a;
+        let c = find(&mut parent, c);
+        let a = find(&mut parent, a);
+        parent[c as usize] = a;
+    }
+    let mut label: HashMap<u32, u32> = HashMap::new();
+    tris.iter()
+        .map(|t| {
+            let r = find(&mut parent, t[0]);
+            let n = label.len() as u32;
+            *label.entry(r).or_insert(n)
+        })
+        .collect()
 }
 
 /// Path of an OBJ version of a surface file (Chrono's mesh bodies read Wavefront OBJ): OBJ
@@ -65,9 +142,50 @@ pub fn surface_as_obj(path: &str) -> Result<String, String> {
     Ok(out.to_string_lossy().to_string())
 }
 
+/// Group names of a surface file and the group of every triangle (indices into the names, in order
+/// of first appearance; triangles outside any group form a group with an empty name).
+type Groups = (Vec<String>, Vec<u32>);
+
+/// Group of `name` (added on first use).
+fn group_index(names: &mut Vec<String>, name: &str) -> u32 {
+    match names.iter().position(|n| n == name) {
+        Some(i) => i as u32,
+        None => {
+            names.push(name.to_string());
+            (names.len() - 1) as u32
+        }
+    }
+}
+
+/// Keeps the groups that have triangles, numbered in order of first appearance.
+fn used_groups(names: Vec<String>, of: Vec<u32>) -> Groups {
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut out = vec![];
+    let of = of
+        .iter()
+        .map(|g| {
+            let n = map.len() as u32;
+            let k = *map.entry(*g).or_insert(n);
+            if k == n {
+                out.push(names[*g as usize].clone());
+            }
+            k
+        })
+        .collect();
+    (out, of)
+}
+
 pub fn parse_obj(text: &str) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
+    parse_obj_groups(text).map(|(v, t, _)| (v, t))
+}
+
+/// [`parse_obj`] with the groups (`g` and `o` lines) of the faces.
+pub fn parse_obj_groups(text: &str) -> Result<(Vec<V3>, Vec<[u32; 3]>, Groups), String> {
     let mut v = vec![];
     let mut t = vec![];
+    let mut names: Vec<String> = vec![];
+    let mut of: Vec<u32> = vec![];
+    let mut cur: Option<u32> = None;
     for line in text.lines() {
         let mut it = line.split_whitespace();
         match it.next() {
@@ -77,12 +195,25 @@ pub fn parse_obj(text: &str) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
                     v.push([c[0], c[1], c[2]]);
                 }
             }
+            Some("g") | Some("o") => {
+                let name = it.collect::<Vec<_>>().join(" ");
+                cur = Some(group_index(&mut names, &name));
+            }
             Some("f") => {
                 let idx: Vec<i64> = it.filter_map(|s| s.split('/').next().and_then(|x| x.parse::<i64>().ok())).collect();
                 let n = v.len() as i64;
                 let idx: Vec<u32> = idx.iter().map(|&i| if i < 0 { (n + i) as u32 } else { (i - 1) as u32 }).collect();
                 for k in 1..idx.len().saturating_sub(1) {
                     t.push([idx[0], idx[k], idx[k + 1]]);
+                    let g = match cur {
+                        Some(g) => g,
+                        None => {
+                            let g = group_index(&mut names, "");
+                            cur = Some(g);
+                            g
+                        }
+                    };
+                    of.push(g);
                 }
             }
             _ => {}
@@ -91,13 +222,21 @@ pub fn parse_obj(text: &str) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
     if t.is_empty() {
         return Err("OBJ file has no faces".into());
     }
-    Ok((v, t))
+    let (names, of) = used_groups(names, of);
+    Ok((v, t, (names, of)))
 }
 
 pub fn parse_stl(bytes: &[u8]) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
+    parse_stl_groups(bytes).map(|(v, t, _)| (v, t))
+}
+
+/// [`parse_stl`] with the `solid` blocks of an ASCII file as groups (a binary file is one group).
+pub fn parse_stl_groups(bytes: &[u8]) -> Result<(Vec<V3>, Vec<[u32; 3]>, Groups), String> {
     let mut map: HashMap<[i64; 3], u32> = HashMap::new();
     let mut v: Vec<V3> = vec![];
     let mut t = vec![];
+    let mut names: Vec<String> = vec![String::new()];
+    let mut of: Vec<u32> = vec![];
     let mut push = |p: V3, v: &mut Vec<V3>| -> u32 {
         let key = [(p[0] * 1e9).round() as i64, (p[1] * 1e9).round() as i64, (p[2] * 1e9).round() as i64];
         *map.entry(key).or_insert_with(|| {
@@ -109,17 +248,23 @@ pub fn parse_stl(bytes: &[u8]) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
     if is_ascii {
         let text = String::from_utf8_lossy(bytes);
         let mut cur: Vec<u32> = vec![];
+        let mut group = 0u32;
         for line in text.lines() {
             let mut it = line.split_whitespace();
-            if it.next() == Some("vertex") {
-                let c: Vec<f64> = it.take(3).filter_map(|s| s.parse().ok()).collect();
-                if c.len() == 3 {
-                    cur.push(push([c[0], c[1], c[2]], &mut v));
+            match it.next() {
+                Some("solid") => group = group_index(&mut names, &it.collect::<Vec<_>>().join(" ")),
+                Some("vertex") => {
+                    let c: Vec<f64> = it.take(3).filter_map(|s| s.parse().ok()).collect();
+                    if c.len() == 3 {
+                        cur.push(push([c[0], c[1], c[2]], &mut v));
+                    }
+                    if cur.len() == 3 {
+                        t.push([cur[0], cur[1], cur[2]]);
+                        of.push(group);
+                        cur.clear();
+                    }
                 }
-                if cur.len() == 3 {
-                    t.push([cur[0], cur[1], cur[2]]);
-                    cur.clear();
-                }
+                _ => {}
             }
         }
     } else {
@@ -139,12 +284,14 @@ pub fn parse_stl(bytes: &[u8]) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
                 tri[k] = push([f(q), f(q + 4), f(q + 8)], &mut v);
             }
             t.push(tri);
+            of.push(0);
         }
     }
     if t.is_empty() {
         return Err("STL file has no triangles".into());
     }
-    Ok((v, t))
+    let (names, of) = used_groups(names, of);
+    Ok((v, t, (names, of)))
 }
 
 /// Reads a CSV / text file of points (x, y, z per row).
@@ -377,4 +524,111 @@ fn parse_tetgen(node: &str, ele: &str) -> Result<Mesh, String> {
         elems.push((ElemShape::Tet4, f[1..5].iter().map(|t| *id_map.get(t).unwrap_or(&0)).collect()));
     }
     finish(nodes, elems)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fe::patch::describe;
+    use crate::fe::patch::fixtures::{circle, cube, prism, stl_solid, tmp_file};
+
+    fn patches(path: &str, crease: f64) -> (ImportedSurface, Vec<crate::fe::PatchInfo>) {
+        let s = read_surface_patches(path, crease).unwrap();
+        let info = describe(&s.verts, &s.tris, &s.patch_of, &s.origin);
+        (s, info)
+    }
+
+    #[test]
+    fn cube_stl_has_six_patches() {
+        let (v, t) = cube();
+        let path = tmp_file("cube", "stl", stl_solid("cube", &v, &t).as_bytes());
+        let (s, info) = patches(&path, 30.0);
+        assert_eq!(s.origin, PatchOrigin::Segmented);
+        assert_eq!(info.len(), 6);
+        assert!(info.iter().all(|p| p.tris == 2 && p.name.ends_with("(plane)")));
+        assert!((info.iter().map(|p| p.area).sum::<f64>() - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cylinder_stl_has_three_patches() {
+        let (v, t) = prism(&circle(32, 0.5), 2.0);
+        let path = tmp_file("cyl", "stl", stl_solid("cyl", &v, &t).as_bytes());
+        let (_, info) = patches(&path, 30.0);
+        assert_eq!(info.len(), 3);
+        assert!(info[0].name.ends_with("(cylinder)"), "{}", info[0].name);
+        assert!(info[1].name.ends_with("(plane)") && info[2].name.ends_with("(plane)"));
+        // a crease angle below the 11.25 degrees between the facets of the side cuts it apart
+        let (_, fine) = patches(&path, 5.0);
+        assert_eq!(fine.len(), 2 + 32);
+    }
+
+    #[test]
+    fn binary_stl_is_segmented_too() {
+        let (v, t) = cube();
+        let mut b = vec![0u8; 80];
+        b.extend((t.len() as u32).to_le_bytes());
+        for tr in &t {
+            b.extend([0u8; 12]);
+            for k in tr {
+                for c in v[*k as usize] {
+                    b.extend((c as f32).to_le_bytes());
+                }
+            }
+            b.extend([0u8; 2]);
+        }
+        let path = tmp_file("cube_bin", "stl", &b);
+        let (_, info) = patches(&path, 30.0);
+        assert_eq!(info.len(), 6);
+    }
+
+    #[test]
+    fn patch_numbers_do_not_depend_on_vertex_and_triangle_order() {
+        let (v, t) = prism(&circle(16, 1.0), 1.0);
+        let a = tmp_file("ord_a", "stl", stl_solid("a", &v, &t).as_bytes());
+        // other vertex numbering (the STL reader numbers by first use) and reversed triangle order
+        let t2: Vec<[u32; 3]> = t.iter().rev().map(|tr| [tr[1], tr[2], tr[0]]).collect();
+        let b = tmp_file("ord_b", "stl", stl_solid("b", &v, &t2).as_bytes());
+        let (_, ia) = patches(&a, 30.0);
+        let (_, ib) = patches(&b, 30.0);
+        assert_eq!(ia.len(), ib.len());
+        for (p, q) in ia.iter().zip(&ib) {
+            assert_eq!((p.tris, &p.name), (q.tris, &q.name));
+            assert!((p.area - q.area).abs() < 1e-9);
+            assert!((0..3).all(|k| (p.centroid[k] - q.centroid[k]).abs() < 1e-9));
+        }
+    }
+
+    #[test]
+    fn obj_groups_are_the_patches() {
+        let obj = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\n\
+                   g bottom\nf 1 3 2\nf 1 4 3\ng top\nf 5 6 7 8\ng bottom\nf 1 2 6 5\n";
+        let (_, _, (names, of)) = parse_obj_groups(obj).unwrap();
+        assert_eq!(names, vec!["bottom".to_string(), "top".to_string()]);
+        // 2 + 2 + 2 triangles (the quads are split); the repeated group joins "bottom"
+        assert_eq!(of, vec![0, 0, 1, 1, 0, 0]);
+        let path = tmp_file("groups", "obj", obj.as_bytes());
+        let (s, info) = patches(&path, 30.0);
+        assert!(matches!(s.origin, PatchOrigin::Groups(_)));
+        assert_eq!(info.len(), 2);
+        assert!(info[0].name.starts_with("bottom") && info[1].name.starts_with("top"));
+        // a single group is segmented instead
+        let one = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\ng only\nf 1 2 3 4\nf 1 2 5\n";
+        let (_, _, (names, _)) = parse_obj_groups(one).unwrap();
+        assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn stl_solid_blocks_are_the_patches() {
+        let (v, t) = cube();
+        let (lo, hi) = t.split_at(6);
+        let text = format!("{}{}", stl_solid("left half", &v, lo), stl_solid("right half", &v, hi));
+        let (_, _, (names, of)) = parse_stl_groups(text.as_bytes()).unwrap();
+        assert_eq!(names, vec!["left half".to_string(), "right half".to_string()]);
+        assert_eq!(of.iter().filter(|g| **g == 0).count(), 6);
+        assert_eq!(of.iter().filter(|g| **g == 1).count(), 6);
+        let path = tmp_file("solids", "stl", text.as_bytes());
+        let (s, info) = patches(&path, 30.0);
+        assert!(matches!(s.origin, PatchOrigin::Groups(_)));
+        assert_eq!(info.len(), 2);
+    }
 }

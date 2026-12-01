@@ -1,16 +1,25 @@
 //! Finite element parts: geometry (primitives with boolean operations, imported surface or
 //! volume meshes), meshing (element type, order, size, growth rate) and connection areas
-//! (painted or explicitly selected node sets) that become ports on the model map.
+//! (painted or explicitly selected node sets) that become interfaces on the model map.
 //!
 //! * [`geom`] — CSG signed distance functions and triangle surfaces
 //! * [`mesh1d`], [`mesh2d`], [`mesh3d`] — meshers for lines, planar shells and solids
 //! * [`io`] — STL / OBJ / Gmsh / Abaqus / TetGen import
+//! * [`select`] — tangent-chain and surface-patch selection of connection areas
+//! * [`patch`] — surface patches of imported solids (B-rep faces, groups, smooth regions)
+//! * [`cache`] — per-key lazily computed caches
 
+pub mod cache;
 pub mod geom;
 pub mod io;
 pub mod mesh1d;
 pub mod mesh2d;
 pub mod mesh3d;
+pub mod patch;
+pub mod select;
+
+pub use patch::{PatchInfo, PatchOrigin, SurfKind};
+pub use select::{CadFaceId, DEFAULT_CREASE_ANGLE, DEFAULT_TANGENT_ANGLE, IMPORT_PATCH_BASE, Picked, SelCache, SurfaceGraph, WHOLE_PATCH_COVER};
 
 use geom::{V3, add, cross, dist, dot, scale, sub, unit};
 use serde::{Deserialize, Serialize};
@@ -56,8 +65,18 @@ pub enum Shape {
     Cone { a: V3, b: V3, ra: f64, rb: f64 },
     Torus { center: V3, axis: V3, major: f64, minor: f64 },
     Ellipsoid { center: V3, semi: V3 },
-    /// Closed triangle surface (STL / OBJ export of a CAD model), usable in booleans.
-    SurfaceMesh { path: String, scale: f64, offset: V3 },
+    /// Closed triangle surface (STL / OBJ export of a CAD model, or a STEP / IGES / BREP file),
+    /// usable in booleans. Its surface is divided into patches that areas can select by number
+    /// ([`Selector::CadFace`]): the B-rep faces of a CAD file, the groups of an OBJ / STL file, or
+    /// for other STL / OBJ the smooth regions bounded by edges that turn by more than `crease`
+    /// degrees (see [`patch`]).
+    SurfaceMesh {
+        path: String,
+        scale: f64,
+        offset: V3,
+        #[serde(default = "default_crease")]
+        crease: f64,
+    },
     /// Ready-made volume mesh (Gmsh .msh, Abaqus .inp, TetGen); replaces the mesher.
     VolumeMesh { path: String, scale: f64, offset: V3 },
     // ---- planar regions (2D, in the part plane's u-v coordinates)
@@ -111,7 +130,7 @@ impl Shape {
                 Shape::Cone { a: [0.0, 0.0, 0.0], b: [0.0, 0.0, 0.1], ra: 0.05, rb: 0.02 },
                 Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.1, minor: 0.02 },
                 Shape::Ellipsoid { center: [0.0; 3], semi: [0.1, 0.05, 0.03] },
-                Shape::SurfaceMesh { path: String::new(), scale: 1.0, offset: [0.0; 3] },
+                Shape::SurfaceMesh { path: String::new(), scale: 1.0, offset: [0.0; 3], crease: DEFAULT_CREASE_ANGLE },
                 Shape::VolumeMesh { path: String::new(), scale: 1.0, offset: [0.0; 3] },
             ],
             PartDim::Shell => vec![
@@ -182,6 +201,31 @@ pub enum Selector {
     Nearest { point: V3 },
     /// Every node (or every boundary node of a solid).
     All,
+    /// Tangent chain on the surface: the facets (solids: boundary facets, shells: elements)
+    /// reachable from the facet nearest to `seed` across shared edges, while neighbouring facet
+    /// normals differ by less than `angle` degrees. Evaluated on every mesh, so it survives
+    /// remeshing (see [`select`]).
+    Tangent { seed: V3, angle: f64 },
+    /// Tangent chain of edges from the edge nearest to `seed`, turning by less than `angle`
+    /// degrees at every node. Solids follow crease edges (dihedral angle above `crease` degrees),
+    /// shells their outline, lines their elements.
+    TangentEdge {
+        seed: V3,
+        angle: f64,
+        #[serde(default = "default_crease")]
+        crease: f64,
+    },
+    /// One surface patch of an imported solid (or shell): `feature` is the index of the
+    /// imported-surface feature in the part, `face` the patch number of the import: the B-rep face
+    /// of a STEP / IGES / BREP file, the group of an OBJ / STL file, or the smooth region of other
+    /// STL / OBJ files (see [`patch`]; [`select::import_patches`] lists them). Parts without an
+    /// imported surface select nothing. (The name is from the CAD-only first version; stored files
+    /// keep it.)
+    CadFace { feature: u32, face: u32 },
+}
+
+fn default_crease() -> f64 {
+    DEFAULT_CREASE_ANGLE
 }
 
 impl Selector {
@@ -194,11 +238,14 @@ impl Selector {
             Selector::Plane { .. } => "On plane",
             Selector::Nearest { .. } => "Nearest node to point",
             Selector::All => "All nodes",
+            Selector::Tangent { .. } => "Tangent chain",
+            Selector::TangentEdge { .. } => "Edge chain",
+            Selector::CadFace { .. } => "Surface patch",
         }
     }
 }
 
-/// Named node set through which the part connects to other objects (one port per area).
+/// Named node set through which the part connects to other objects (one interface per area).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Area {
     pub name: String,
@@ -407,6 +454,12 @@ pub struct Mesh {
     /// face, side or cap of a CSG primitive (`geom::Solid` patches); shells: a side, arc or circle of
     /// the outline. Set by the meshers after the last `finalize`, which clears it.
     pub face_patch: Vec<u32>,
+    /// Patch of the imported surface each surface facet lies on (solids: in `bfaces` order, shells:
+    /// in `elems` order), see [`patch`]; empty if the part has no imported surface, `None` for
+    /// facets on no patch of the import (e.g. a hole cut by a primitive). Set by [`mesh`].
+    pub cad_face: Vec<Option<CadFaceId>>,
+    /// cached surface graph and topological selections (see [`select`])
+    pub cache: SelCache,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -439,6 +492,8 @@ impl Mesh {
     pub fn finalize(&mut self) {
         let n = self.nodes.len();
         self.face_patch.clear();
+        self.cad_face.clear();
+        self.reset_selection_cache();
         self.boundary = vec![false; n];
         self.bfaces.clear();
         self.tris.clear();
@@ -638,6 +693,11 @@ impl Mesh {
                     }
                 }
             }
+            Selector::Tangent { .. } | Selector::TangentEdge { .. } | Selector::CadFace { .. } => {
+                for n in self.topology_select(s).map(|p| p.nodes.clone()).unwrap_or_default() {
+                    out[n as usize] = true;
+                }
+            }
         }
         out.iter().enumerate().filter(|(_, v)| **v).map(|(i, _)| i as u32).collect()
     }
@@ -686,7 +746,9 @@ impl Mesh {
     /// under fewer than 5 % of the points, e.g. on an edge, do not count); a box or sphere hits the
     /// patches of the facets it contains entirely, if they cover at least a fifth of the largest
     /// such patch area. The nodes are then those of the selected facets, so a generous brush on a
-    /// bore selects exactly the bore and no thin facet of a neighbouring face. On a shell this
+    /// bore selects exactly the bore and no thin facet of a neighbouring face. For an imported
+    /// solid the patches are those of the import (`Mesh::cad_face`, see [`patch`]) and a patch the
+    /// selector covers by at least [`WHOLE_PATCH_COVER`] of its area is selected whole. On a shell this
     /// applies to outline selections (a brush with at least half of its points on the outline, a
     /// box or sphere around outline nodes only). Other selectors, and meshes without patches, pick
     /// nodes by position, and the facets are those whose corner nodes are all picked.
@@ -707,6 +769,16 @@ impl Mesh {
             s
         };
         for s in &area.sel {
+            // tangent chains and CAD faces: whole surface facets found by topology
+            if let Some(p) = self.topology_select(s) {
+                for n in &p.nodes {
+                    nodes[*n as usize] = true;
+                }
+                for f in &p.facets {
+                    facets[*f] = true;
+                }
+                continue;
+            }
             let picked = self.selector_nodes(s, surf);
             // shells: a brush along the outline (decided below), a box or sphere around outline nodes only
             let face_aware = patches
@@ -781,10 +853,25 @@ impl Mesh {
                 by_position.extend(picked);
                 continue;
             }
+            // patches of an imported surface (CAD faces, groups, smooth regions) that the selector
+            // covers to the greater part are taken whole: painting a face of an imported part
+            // selects that face, not the ragged strip the brush happened to leave out at its edge
+            let mut cover: HashMap<u32, (f64, f64)> = HashMap::new();
+            for (i, f) in self.bfaces.iter().enumerate() {
+                let k = self.face_patch[i];
+                if k != u32::MAX && k >= IMPORT_PATCH_BASE && hit.contains(&k) {
+                    let e = cover.entry(k).or_insert((0.0, 0.0));
+                    e.1 += size(f).powi(2);
+                    if inside(self.facet_centroid(f)) {
+                        e.0 += size(f).powi(2);
+                    }
+                }
+            }
+            let whole: std::collections::HashSet<u32> = cover.into_iter().filter(|(_, (got, all))| *got >= WHOLE_PATCH_COVER * *all).map(|(k, _)| k).collect();
             let mut any = false;
             for (i, f) in self.bfaces.iter().enumerate() {
                 let k = self.face_patch[i];
-                let take = if k == u32::MAX { f.nodes[..nc].iter().all(|n| set.contains(n)) } else { hit.contains(&k) && inside(self.facet_centroid(f)) };
+                let take = if k == u32::MAX { f.nodes[..nc].iter().all(|n| set.contains(n)) } else { hit.contains(&k) && (whole.contains(&k) || inside(self.facet_centroid(f))) };
                 if take {
                     facets[i] = true;
                     any = true;
@@ -863,7 +950,7 @@ impl Mesh {
     }
 }
 
-/// Meshes a part (cached by geometry and settings).
+/// Warnings of the most recent mesh of each geometry (see [`mesh_warnings`]).
 fn last_warnings() -> &'static Mutex<HashMap<String, Vec<String>>> {
     static W: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
     W.get_or_init(|| Mutex::new(HashMap::new()))
@@ -879,32 +966,29 @@ pub fn mesh_warnings(part: &FePart) -> Vec<String> {
     last_warnings().lock().unwrap().get(&geometry_key(part)).cloned().unwrap_or_default()
 }
 
+/// Meshes a part (cached by geometry and settings). The cache has one slot per key
+/// ([`cache::KeyedOnce`]) and is locked only to find the slot, so cases that mesh different parts
+/// run in parallel and cases that need the same mesh wait for one meshing and share it.
 pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Arc<Mesh>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Mesh>>>> = OnceLock::new();
+    static CACHE: OnceLock<cache::KeyedOnce<Arc<Mesh>>> = OnceLock::new();
     let key = format!("{}|{:?}", serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(), p);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(m) = cache.lock().unwrap().get(&key) {
-        return Ok(m.clone());
-    }
-    if !(p.size > 0.0) {
-        return Err("element size must be positive".into());
-    }
-    let m = match part.dim {
-        PartDim::Line => mesh1d::mesh(part, p)?,
-        PartDim::Shell => mesh2d::mesh(part, p)?,
-        PartDim::Solid => mesh3d::mesh(part, p)?,
-    };
-    if m.elems.is_empty() {
-        return Err("meshing produced no elements (geometry smaller than the element size?)".into());
-    }
-    let m = Arc::new(m);
-    last_warnings().lock().unwrap().insert(geometry_key(part), m.warnings.clone());
-    let mut c = cache.lock().unwrap();
-    if c.len() > 64 {
-        c.clear();
-    }
-    c.insert(key, m.clone());
-    Ok(m)
+    CACHE.get_or_init(|| cache::KeyedOnce::new(64)).try_get(&key, || {
+        if !(p.size > 0.0) {
+            return Err("element size must be positive".into());
+        }
+        let mut m = match part.dim {
+            PartDim::Line => mesh1d::mesh(part, p)?,
+            PartDim::Shell => mesh2d::mesh(part, p)?,
+            PartDim::Solid => mesh3d::mesh(part, p)?,
+        };
+        if m.elems.is_empty() {
+            return Err("meshing produced no elements (geometry smaller than the element size?)".into());
+        }
+        select::tag_cad_faces(&mut m, part);
+        let m = Arc::new(m);
+        last_warnings().lock().unwrap().insert(geometry_key(part), m.warnings.clone());
+        Ok(m)
+    })
 }
 
 /// Signed volume of a tetrahedron.

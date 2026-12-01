@@ -788,7 +788,7 @@ for f in ${FX_EXES[@]+"${FX_EXES[@]}"}; do
   SMOKE_OUT=$(printf 'HELLO\nDEVICES\nQUIT\n' | ( cd "$PKG" && "${SMOKE_ENV[@]}" "$f" 2>&1 )) || SMOKE_RC=$?
   printf '%s\n' "$SMOKE_OUT" | grep -E '^@@OMP (HELLO|DEVICE)' || true
   [ "$SMOKE_RC" -eq 0 ] || { printf '%s\n' "$SMOKE_OUT" | tail -20 >&2; die "$(basename "$f") exited with $SMOKE_RC"; }
-  printf '%s\n' "$SMOKE_OUT" | grep -q '^@@OMP HELLO proto=1 ' || die "$(basename "$f") does not answer HELLO"
+  printf '%s\n' "$SMOKE_OUT" | grep -q '^@@OMP HELLO proto=2 ' || die "$(basename "$f") does not answer HELLO"
   printf '%s\n' "$SMOKE_OUT" | grep -q '^@@OMP DEVICES [0-9]' || die "$(basename "$f") does not answer DEVICES"
 done
 if [ "$OS" = linux ]; then

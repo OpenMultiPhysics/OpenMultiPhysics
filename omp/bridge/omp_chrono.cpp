@@ -205,9 +205,11 @@ ChQuaterniond QuatZ(const ChVector3d& axis_in) {
     return R.GetQuaternion();
 }
 
-std::shared_ptr<ChContactMaterialSMC> SmcMat(double friction, double restitution, double young) {
+std::shared_ptr<ChContactMaterialSMC> SmcMat(double friction, double restitution, double young, double rolling, double spinning) {
     auto mat = chrono_types::make_shared<ChContactMaterialSMC>();
     mat->SetFriction((float)friction);
+    mat->SetRollingFriction((float)rolling);
+    mat->SetSpinningFriction((float)spinning);
     mat->SetRestitution((float)restitution);
     mat->SetYoungModulus((float)(young > 0 ? young : 2e7));
     return mat;
@@ -357,14 +359,16 @@ OmpSys::OmpSys(bool use_nsc, bool use_multicore)
     sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT_LINEARIZED);
 }
 
-std::shared_ptr<ChContactMaterial> OmpSys::Mat(double friction, double restitution, double young) {
+std::shared_ptr<ChContactMaterial> OmpSys::Mat(double friction, double restitution, double young, double rolling, double spinning) {
     if (nsc) {
         auto m = chrono_types::make_shared<ChContactMaterialNSC>();
         m->SetFriction((float)friction);
+        m->SetRollingFriction((float)rolling);
+        m->SetSpinningFriction((float)spinning);
         m->SetRestitution((float)restitution);
         return m;
     }
-    return SmcMat(friction, restitution, young);
+    return SmcMat(friction, restitution, young, rolling, spinning);
 }
 
 // Bodies that cannot move (fixed, or welded to a fixed body through a chain of fixed joints and fully
@@ -661,11 +665,11 @@ void omp_function_set_const(OmpSys* s, int fn, double v) {
 int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, int npts, const char* path,
                  int mass_mode, double density, double mass, const double inertia[6], const double pos[3],
                  const double quat[4], const double vel[3], const double angvel[3], int fixed, int collide,
-                 double friction, double restitution, double young) {
+                 double friction, double restitution, double young, double rolling, double spinning) {
     OMP_TRY
     std::shared_ptr<ChContactMaterial> mat;
     if (collide)
-        mat = s->Mat(friction, restitution, young);
+        mat = s->Mat(friction, restitution, young, rolling, spinning);
     double rho = density > 0 ? density : 1000.0;
     bool col = collide != 0;
     std::shared_ptr<ChBody> b;
@@ -2616,13 +2620,14 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
 }
 
 int omp_fe_contact(OmpSys* s, int mesh, int type, double radius, double friction, double young) {
-    return omp_fe_contact_e(s, mesh, type, radius, friction, young, 0.2);
+    return omp_fe_contact_e(s, mesh, type, radius, friction, young, 0.2, 0.0, 0.0);
 }
 
-int omp_fe_contact_e(OmpSys* s, int mesh, int type, double radius, double friction, double young, double restitution) {
+int omp_fe_contact_e(OmpSys* s, int mesh, int type, double radius, double friction, double young, double restitution,
+                     double rolling, double spinning) {
     OMP_TRY
     auto m = GetMesh(s, mesh);
-    auto mat = s->Mat(friction, restitution, young);
+    auto mat = s->Mat(friction, restitution, young, rolling, spinning);
     if (type == 0) {
         auto c = chrono_types::make_shared<ChContactSurfaceNodeCloud>(mat);
         c->AddAllNodes(*m, radius);
@@ -2641,14 +2646,22 @@ int omp_fe_contact_e(OmpSys* s, int mesh, int type, double radius, double fricti
     OMP_CATCH(-1)
 }
 
-int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double friction, double young) {
+int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double friction, double young, double restitution,
+                   double rolling, double spinning) {
     OMP_TRY
     if (solid < 0 || solid >= (int)s->mp.size())
         throw std::runtime_error("bad multiphysics part");
     auto& m = s->mp[solid];
     if (!m.df)
         throw std::runtime_error("contact needs a deforming multiphysics part (thermo-elastic, St. Venant or Neo-Hookean)");
-    auto mat = s->Mat(friction, 0.2, young);
+    auto mat = s->Mat(friction, restitution, young, rolling, spinning);
+    // lumped (row-sum) mass for parts in contact: the SMC contact forces are explicit, and the consistent mass
+    // matrices of the linear tetrahedra / hexahedra have modes with 1/5 / 1/27 of the nodal mass, whose explicit
+    // penalty response diverges at the usual steps (the corotational elements lump their mass as well)
+    if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(m.model))
+        md->SetLumpedMass(true);
+    else if (auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(m.model))
+        mt->SetLumpedMass(true);
     // contact surfaces of ChFEModel parts live in a helper ChMesh (as in demo_FEA_multiphysics_contacts)
     auto holder = chrono_types::make_shared<ChMesh>();
     s->sys.Add(holder);
@@ -4328,6 +4341,9 @@ class OmpDirectCore {
             sol.resize(0);
             return true;
         }
+        // no factorization (it failed or was refused): there is nothing to solve with
+        if (m_path == Path::None)
+            return false;
         ChVectorDynamic<double> b = m_scale.cwiseProduct(rhs);
         if (m_path == Path::Fast) {
             const bool red = !m_drop.empty();
@@ -6296,13 +6312,13 @@ int omp_feeder_add(OmpSys* s, int body, const double pos[3], const double v[6]) 
 }
 
 int omp_particles_add(OmpSys* s, int n, const double lo[3], const double hi[3], double radius, double density, double friction,
-                      double young, int seed) {
+                      double young, int seed, double rolling, double spinning) {
     OMP_TRY
     auto c = chrono_types::make_shared<ChParticleCloud>();
     double m = density * 4.0 / 3.0 * CH_PI * radius * radius * radius;
     c->SetMass(m);
     c->SetInertiaXX(ChVector3d(1, 1, 1) * (0.4 * m * radius * radius));
-    auto mat = s->Mat(friction, 0.2, young);
+    auto mat = s->Mat(friction, 0.2, young, rolling, spinning);
     c->AddCollisionShape(chrono_types::make_shared<ChCollisionShapeSphere>(mat, radius));
     c->EnableCollision(true);
     unsigned int st = (unsigned int)seed * 2654435761u + 12345u;

@@ -56,6 +56,8 @@ unsafe extern "C" {
         friction: c_double,
         restitution: c_double,
         young: c_double,
+        rolling: c_double,
+        spinning: c_double,
     ) -> c_int;
     fn omp_body_get(s: *mut OmpSys, body: c_int, out: *mut c_double);
     fn omp_nodes_set_vel(s: *mut OmpSys, first: c_int, count: c_int, vel: D) -> c_int;
@@ -110,11 +112,11 @@ unsafe extern "C" {
         part: *mut c_int,
     ) -> c_int;
     fn omp_fe_contact(s: *mut OmpSys, mesh: c_int, ty: c_int, radius: c_double, friction: c_double, young: c_double) -> c_int;
-    fn omp_fe_contact_e(s: *mut OmpSys, mesh: c_int, ty: c_int, radius: c_double, friction: c_double, young: c_double, restitution: c_double) -> c_int;
+    fn omp_fe_contact_e(s: *mut OmpSys, mesh: c_int, ty: c_int, radius: c_double, friction: c_double, young: c_double, restitution: c_double, rolling: c_double, spinning: c_double) -> c_int;
     fn omp_lock_link_add(s: *mut OmpSys, ty: c_int, ia: c_int, ib: c_int, pa: *const c_double, pb: *const c_double, axis: *const c_double, p: *const c_double, np: c_int, f: c_int, pts: *const c_double, npts: c_int) -> c_int;
     fn omp_motor_driveline_add(s: *mut OmpSys, linear: c_int, ka: c_int, ia: c_int, kb: c_int, ib: c_int, pos: *const c_double, axis: *const c_double, s1: c_int, s2: c_int, s3: c_int) -> c_int;
     fn omp_feeder_add(s: *mut OmpSys, body: c_int, pos: *const c_double, v: *const c_double) -> c_int;
-    fn omp_particles_add(s: *mut OmpSys, n: c_int, lo: *const c_double, hi: *const c_double, radius: c_double, density: c_double, friction: c_double, young: c_double, seed: c_int) -> c_int;
+    fn omp_particles_add(s: *mut OmpSys, n: c_int, lo: *const c_double, hi: *const c_double, radius: c_double, density: c_double, friction: c_double, young: c_double, seed: c_int, rolling: c_double, spinning: c_double) -> c_int;
     fn omp_particles_get(s: *mut OmpSys, cloud: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_body_inertia_add(s: *mut OmpSys, body: c_int, offset: *const c_double, mass: c_double, ixx: *const c_double, ixy: *const c_double) -> c_int;
     fn omp_added_mass_add(s: *mut OmpSys, body: c_int, diag: *const c_double, body_frame: c_int) -> c_int;
@@ -138,7 +140,7 @@ unsafe extern "C" {
     fn omp_cad_load(path: *const std::os::raw::c_char, deflection: c_double, nv: *mut c_int, nt: *mut c_int) -> c_int;
     fn omp_cad_get(verts: *mut c_double, tris: *mut c_int);
     fn omp_body_visual(s: *mut OmpSys, body: c_int, verts: *mut c_double, maxv: c_int, tris: *mut c_int, maxt: c_int, rgb: *mut f32, nv: *mut c_int, nt: *mut c_int) -> c_int;
-    fn omp_mp_contact(s: *mut OmpSys, solid: c_int, ty: c_int, radius: c_double, friction: c_double, young: c_double) -> c_int;
+    fn omp_mp_contact(s: *mut OmpSys, solid: c_int, ty: c_int, radius: c_double, friction: c_double, young: c_double, restitution: c_double, rolling: c_double, spinning: c_double) -> c_int;
     fn omp_fe_part_stress(s: *mut OmpSys, part: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_fe_part_stress_kind(s: *mut OmpSys, part: c_int, what: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_fe_part_section(s: *mut OmpSys, part: c_int, out: *mut c_double) -> c_int;
@@ -259,6 +261,10 @@ pub struct BodySpec {
     pub friction: f64,
     pub restitution: f64,
     pub young: f64,
+    /// rolling friction coefficient [m] of the contact material (resistance torque = coefficient · normal force, 0 = off)
+    pub rolling_friction: f64,
+    /// spinning friction coefficient [m] (resistance torque about the contact normal, 0 = off)
+    pub spinning_friction: f64,
 }
 
 impl Default for BodySpec {
@@ -281,6 +287,8 @@ impl Default for BodySpec {
             friction: 0.4,
             restitution: 0.5,
             young: 2e7,
+            rolling_friction: 0.0,
+            spinning_friction: 0.0,
         }
     }
 }
@@ -449,6 +457,8 @@ impl Sim {
                 b.friction,
                 b.restitution,
                 b.young,
+                b.rolling_friction,
+                b.spinning_friction,
             )
         };
         self.check(r)
@@ -729,9 +739,11 @@ impl Sim {
         self.check(r).map(|_| ())
     }
 
-    /// Contact surface of an FE mesh with its restitution coefficient (`fe_contact`: 0.2)
-    pub fn fe_contact_restitution(&mut self, mesh: i32, ty: i32, radius: f64, friction: f64, young: f64, restitution: f64) -> R<()> {
-        let r = unsafe { omp_fe_contact_e(self.p, mesh, ty, radius, friction, young, restitution) };
+    /// Contact surface of an FE mesh with its restitution coefficient (`fe_contact`: 0.2) and its rolling and spinning
+    /// friction coefficients [m] (0 = off)
+    #[allow(clippy::too_many_arguments)]
+    pub fn fe_contact_restitution(&mut self, mesh: i32, ty: i32, radius: f64, friction: f64, young: f64, restitution: f64, rolling: f64, spinning: f64) -> R<()> {
+        let r = unsafe { omp_fe_contact_e(self.p, mesh, ty, radius, friction, young, restitution, rolling, spinning) };
         self.check(r).map(|_| ())
     }
 
@@ -774,8 +786,8 @@ impl Sim {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn particles_add(&mut self, n: i32, lo: [f64; 3], hi: [f64; 3], radius: f64, density: f64, friction: f64, young: f64, seed: i32) -> R<i32> {
-        let r = unsafe { omp_particles_add(self.p, n, lo.as_ptr(), hi.as_ptr(), radius, density, friction, young, seed) };
+    pub fn particles_add(&mut self, n: i32, lo: [f64; 3], hi: [f64; 3], radius: f64, density: f64, friction: f64, young: f64, seed: i32, rolling: f64, spinning: f64) -> R<i32> {
+        let r = unsafe { omp_particles_add(self.p, n, lo.as_ptr(), hi.as_ptr(), radius, density, friction, young, seed, rolling, spinning) };
         self.check(r)
     }
 
@@ -853,8 +865,10 @@ impl Sim {
         o.iter().map(|v| *v as f32).collect()
     }
 
-    pub fn mp_contact(&mut self, solid: i32, ty: i32, radius: f64, friction: f64, young: f64) -> R<()> {
-        let r = unsafe { omp_mp_contact(self.p, solid, ty, radius, friction, young) };
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mp_contact(&mut self, solid: i32, ty: i32, radius: f64, friction: f64, young: f64, restitution: f64, rolling: f64, spinning: f64) -> R<()> {
+        let r = unsafe { omp_mp_contact(self.p, solid, ty, radius, friction, young, restitution, rolling, spinning) };
         self.check(r).map(|_| ())
     }
 

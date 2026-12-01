@@ -197,8 +197,10 @@ struct OmpSys {
     bool Cancelled() const { return cancel && cancel->load(std::memory_order_relaxed) != 0; }
 
     OmpSys(bool nsc, bool multicore);
-    // contact material of the system's contact method (friction, restitution, SMC Young's modulus)
-    std::shared_ptr<chrono::ChContactMaterial> Mat(double friction, double restitution, double young);
+    // contact material of the system's contact method (friction, restitution, SMC Young's modulus; rolling and spinning
+    // friction coefficients [m], 0 = off)
+    std::shared_ptr<chrono::ChContactMaterial> Mat(double friction, double restitution, double young, double rolling = 0,
+                                                   double spinning = 0);
     // one-time ChSystem::Initialize (protected in ChSystem)
     void InitializeSystem();
     std::shared_ptr<chrono::ChBody> Ground();

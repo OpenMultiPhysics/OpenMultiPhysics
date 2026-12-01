@@ -5,10 +5,10 @@
 //! open-loop, path-follower and data-file drivers.
 //!
 //! The vehicle chassis is an ordinary rigid body of the model: other components (payload,
-//! trailer hitch, crane, sensors, FE parts) can be wired to its `chassis` port.
+//! trailer hitch, crane, sensors, FE parts) can be wired to its `chassis` interface.
 
 use crate::assemble::{Anchor, Ctx, P, Probe, Target, Visual};
-use crate::library::{CompDef, Cat, Dim, Domain, Side, choice, file, func, num, port, vec3};
+use crate::library::{CompDef, Cat, Dim, Domain, Side, choice, file, func, num, interface, vec3};
 use crate::model::{Component, FnSpec};
 
 pub const WHEELED_MODELS: &[&str] = &[
@@ -253,7 +253,7 @@ fn dynfile(key: &'static str, label: &'static str, list: fn() -> Vec<&'static st
 }
 
 fn sub(kind: &'static str, name: &'static str, icon: &'static str, chrono: &'static str, desc: &'static str, params: Vec<crate::library::ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D3, cat: Cat::Vehicle, also: &[], icon, chrono, description: desc, ports: vec![port("vehicle", Domain::Vehicle, false, Side::Top)], params }
+    CompDef { kind, name, dim: Dim::D3, cat: Cat::Vehicle, also: &[], icon, chrono, description: desc, interfaces: vec![interface("vehicle", Domain::Vehicle, false, Side::Top)], params }
 }
 
 /// Subsystem template components and vehicle analyses.
@@ -303,7 +303,7 @@ fn subsystem_defs() -> Vec<CompDef> {
             icon: "⏱",
             chrono: "post-processing of Chrono::Vehicle outputs",
             description: "Computes vehicle dynamics metrics from the run: acceleration time to a target speed, stopping distance after the brake input, maximum lateral acceleration, roll and yaw rate, and ride-comfort RMS vertical acceleration. It also adds longitudinal, lateral and vertical acceleration and yaw rate channels in the vehicle frame. Shown in Results → Summary.",
-            ports: vec![port("vehicle", Domain::Vehicle, false, Side::Top)],
+            interfaces: vec![interface("vehicle", Domain::Vehicle, false, Side::Top)],
             params: vec![
                 num("v_target", "Acceleration target speed", "Main", "m/s", 20.0),
                 num("t_from", "Evaluate from time", "Main", "s", 0.0).help("ignore the settling phase at the start of the run"),
@@ -321,9 +321,9 @@ pub fn is_vehicle_connector(kind: &str) -> bool {
 
 fn init_params() -> Vec<crate::library::ParamDef> {
     vec![
-        vec3("init_pos", "Initial position", "Initial conditions", "m", [0.0, 0.0, 0.6]),
-        num("init_yaw", "Initial heading (yaw)", "Initial conditions", "deg", 0.0),
-        num("init_speed", "Initial forward speed", "Initial conditions", "m/s", 0.0).help("forward speed along the initial heading. Wheeled vehicles start rolling: chassis, suspension and steering bodies move with this speed and the wheels spin at speed / tire radius (no slip). Tracked vehicles cannot start with a speed (the track would start at rest under the moving hull)"),
+        vec3("init_pos", "Initial position", "Initial state", "m", [0.0, 0.0, 0.6]),
+        num("init_yaw", "Initial heading (yaw)", "Initial state", "deg", 0.0),
+        num("init_speed", "Initial forward speed", "Initial state", "m/s", 0.0).help("forward speed along the initial heading. Wheeled vehicles start rolling: chassis, suspension and steering bodies move with this speed and the wheels spin at speed / tire radius (no slip; the nodes of deformable tires move with their wheel). Tracked vehicles start with the track in motion: shoes on the ground at rest, shoes on the top run at twice the speed, sprocket, idler and road wheels spinning. Engine and driveline start at the matching speeds. Parts wired to the chassis interface keep their own initial velocity"),
     ]
 }
 
@@ -336,8 +336,8 @@ fn aero_params() -> Vec<crate::library::ParamDef> {
     ]
 }
 
-fn veh_ports() -> Vec<crate::library::PortDef> {
-    vec![port("chassis", Domain::Mech, true, Side::Top), port("systems", Domain::Vehicle, true, Side::Bottom)]
+fn veh_interfaces() -> Vec<crate::library::InterfaceDef> {
+    vec![interface("chassis", Domain::Mech, true, Side::Top), interface("systems", Domain::Vehicle, true, Side::Bottom)]
 }
 
 pub fn defs() -> Vec<CompDef> {
@@ -386,8 +386,8 @@ fn defs_main() -> Vec<CompDef> {
             also: &[],
             icon: "🚙",
             chrono: "chrono_models::vehicle (HMMWV, Sedan, UAZ, Gator, CityBus, MAN, FEDA, Cherokee, BMW E90, ARTcar, Duro, G500, U401, MTV, LMTV, M-Role)",
-            description: "Predefined wheeled vehicle with selectable tire, engine, transmission, driveline, brake and steering templates. Wire a Terrain and a Driver to its ‘systems’ port. Its chassis is a rigid body.",
-            ports: veh_ports(),
+            description: "Predefined wheeled vehicle with selectable tire, engine, transmission, driveline, brake and steering templates. Wire a Terrain and a Driver to its ‘systems’ interface. Its chassis is a rigid body.",
+            interfaces: veh_interfaces(),
             params: wheeled,
         },
         CompDef {
@@ -399,7 +399,7 @@ fn defs_main() -> Vec<CompDef> {
             icon: "{}",
             chrono: "WheeledVehicle + ReadEngineJSON / ReadTransmissionJSON / ReadTireJSON",
             description: "Wheeled vehicle built from Chrono::Vehicle JSON specification files. Combine any chassis, suspension (double wishbone, MacPherson, multi-link, solid axle, leaf spring, …), steering, driveline, engine, transmission, brake and tire templates.",
-            ports: veh_ports(),
+            interfaces: veh_interfaces(),
             params: json,
         },
         CompDef {
@@ -410,8 +410,8 @@ fn defs_main() -> Vec<CompDef> {
             also: &[],
             icon: "🛠",
             chrono: "WheeledVehicle (assembled from subsystem components)",
-            description: "Wheeled vehicle you assemble on the model map from subsystem components wired to its systems port: chassis, axles (suspension, wheels, brakes), steering mechanisms, driveline, engine, transmission and tires. Each is a Chrono::Vehicle template. Terrain and driver connect to the same port.",
-            ports: veh_ports(),
+            description: "Wheeled vehicle you assemble on the model map from subsystem components wired to its systems interface: chassis, axles (suspension, wheels, brakes), steering mechanisms, driveline, engine, transmission and tires. Each is a Chrono::Vehicle template. Terrain and driver connect to the same interface.",
+            interfaces: veh_interfaces(),
             params: {
                 let mut p = vec![
                     num("wheelbase", "Wheelbase", "Main", "m", 3.378),
@@ -432,7 +432,7 @@ fn defs_main() -> Vec<CompDef> {
             icon: "⛟",
             chrono: "chrono_models::vehicle::m113 / marder (ChTrackedVehicle)",
             description: "Predefined tracked vehicle (M113, Marder) with track shoes, sprockets, idlers and road-wheel suspensions.",
-            ports: veh_ports(),
+            interfaces: veh_interfaces(),
             params: tracked,
         },
         CompDef {
@@ -444,7 +444,7 @@ fn defs_main() -> Vec<CompDef> {
             icon: "⛰",
             chrono: "RigidTerrain / SCMTerrain",
             description: "Terrain for a vehicle: flat rigid ground, box patch, OBJ mesh, BMP height map or deformable soil from the soil contact model (SCM, Bekker–Wong / Janosi).",
-            ports: vec![port("vehicle", Domain::Vehicle, false, Side::Top)],
+            interfaces: vec![interface("vehicle", Domain::Vehicle, false, Side::Top)],
             params: vec![
                 choice("type", "Terrain type", "Main", TERRAINS, "Flat rigid"),
                 num("length", "Length", "Main", "m", 200.0),
@@ -454,7 +454,7 @@ fn defs_main() -> Vec<CompDef> {
                 num("hmax", "Height map max. height", "Main", "m", 1.0).when("type", &["Height map (BMP)"]),
                 num("friction", "Friction coefficient", "Contact", "-", 0.9),
                 num("restitution", "Restitution", "Contact", "-", 0.01),
-                num("young", "Contact stiffness", "Contact", "Pa", 2e7),
+                num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 2e7),
                 num("kphi", "Bekker Kφ", "Soil (SCM)", "Pa/m^n", 0.2e6).when("type", &["SCM deformable soil"]),
                 num("kc", "Bekker Kc", "Soil (SCM)", "Pa/m^(n-1)", 0.0).when("type", &["SCM deformable soil"]),
                 num("n", "Bekker n", "Soil (SCM)", "-", 1.1).when("type", &["SCM deformable soil"]),
@@ -475,7 +475,7 @@ fn defs_main() -> Vec<CompDef> {
             icon: "🕹",
             chrono: "ChDriver / ChPathFollowerDriver / ChDataDriver",
             description: "Driver inputs: open-loop throttle, steering and braking histories (import each from CSV), a path follower with a target speed, or a data file.",
-            ports: vec![port("vehicle", Domain::Vehicle, false, Side::Top)],
+            interfaces: vec![interface("vehicle", Domain::Vehicle, false, Side::Top)],
             params: vec![
                 choice("type", "Driver type", "Main", DRIVERS, "Open-loop inputs"),
                 func("throttle", "Throttle", "Inputs", fx, fy, FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.5, y1: 0.6 })
@@ -512,10 +512,7 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
     let name = comp.name.as_str();
     let pos = p.vec3("init_pos")?;
     let init = [pos[0], pos[1], pos[2], p.num("init_yaw")?, p.num("init_speed")?];
-    if comp.kind == "vehicle_tracked" && init[4] != 0.0 {
-        return Err(format!("{name}: a tracked vehicle cannot start with an initial speed (Chrono initializes the hull only, the track would start at rest under it): set the initial speed to 0 and let the driver accelerate"));
-    }
-    // supports come from components wired to the chassis port, never from attributes
+    // supports come from components wired to the chassis interface, never from attributes
     let fixed = 0.0;
     let v = match comp.kind.as_str() {
         "vehicle_wheeled" => {
@@ -855,7 +852,7 @@ fn assembled_json(comp: &Component, p: &P) -> Result<(String, String, String, St
         .connections
         .iter()
         .filter_map(|c| {
-            let other = if c.a.comp == comp.id && c.a.port == "systems" { Some(c.b.comp) } else if c.b.comp == comp.id && c.b.port == "systems" { Some(c.a.comp) } else { None };
+            let other = if c.a.comp == comp.id && c.a.interface == "systems" { Some(c.b.comp) } else if c.b.comp == comp.id && c.b.interface == "systems" { Some(c.a.comp) } else { None };
             other.and_then(|id| project.comp(id))
         })
         .filter(|c| is_subsystem(&c.kind))
@@ -865,7 +862,7 @@ fn assembled_json(comp: &Component, p: &P) -> Result<(String, String, String, St
         P { comp: c, project, case }
     }
     let one = |kind: &str| subs.iter().find(|c| c.kind == kind).copied();
-    let chassis = one("veh_chassis").ok_or("connect a Chassis component to the systems port")?;
+    let chassis = one("veh_chassis").ok_or("connect a Chassis component to the systems interface")?;
     let mut axles: Vec<&Component> = subs.iter().filter(|c| c.kind == "veh_axle").copied().collect();
     if axles.is_empty() {
         return Err("connect at least one Axle component".into());

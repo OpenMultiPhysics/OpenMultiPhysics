@@ -77,10 +77,12 @@ void omp_function_set_const(OmpSys* s, int fn, double v);
 //       6 point mass (no geometry)
 // mass_mode 0 from density; 1 given mass, inertia scaled from the shape; 2 given mass and
 //       inertia [Ixx, Iyy, Izz, Ixy, Ixz, Iyz]
+// rolling / spinning: rolling and spinning friction coefficients [m] of the contact material (resistance torque =
+//       coefficient x normal force, 0 = off)
 int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, int npts, const char* path,
                  int mass_mode, double density, double mass, const double inertia[6], const double pos[3],
                  const double quat[4], const double vel[3], const double angvel[3], int fixed, int collide,
-                 double friction, double restitution, double young);
+                 double friction, double restitution, double young, double rolling, double spinning);
 // out: pos[3], quat[4] (w,x,y,z), vel[3], angvel_abs[3], acc[3]   (16 values)
 void omp_body_get(OmpSys* s, int body, double out[16]);
 // Collision model of a body as applied: out = envelope [m], safe margin [m], number of collision shapes (a long cylinder or
@@ -216,10 +218,14 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                     int* first_node, int* part);
 // Contact surface for a mesh: type 0 node cloud (radius), 1 triangle surface mesh (thickness = radius)
 int omp_fe_contact(OmpSys* s, int mesh, int type, double radius, double friction, double young);
-// the same with the restitution coefficient of the contact surface (omp_fe_contact: 0.2)
-int omp_fe_contact_e(OmpSys* s, int mesh, int type, double radius, double friction, double young, double restitution);
-// contact surface of a multiphysics (ChFEModel) part: type 0 node cloud, 1 boundary faces
-int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double friction, double young);
+// the same with the restitution coefficient of the contact surface (omp_fe_contact: 0.2) and the rolling and spinning
+// friction coefficients [m] (0 = off; omp_fe_contact: 0)
+int omp_fe_contact_e(OmpSys* s, int mesh, int type, double radius, double friction, double young, double restitution,
+                     double rolling, double spinning);
+// contact surface of a multiphysics (ChFEModel) part: type 0 node cloud, 1 boundary faces; rolling and spinning friction
+// coefficients [m] (0 = off)
+int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double friction, double young, double restitution,
+                   double rolling, double spinning);
 // von Mises stress per element (corotational solids; 0 for other elements). Returns count.
 int omp_fe_part_stress(OmpSys* s, int part, double* out, int max);
 double omp_beam_stress(OmpSys* s, int part, double c, double area, double inertia);
@@ -389,7 +395,7 @@ int omp_motor_driveline_add(OmpSys* s, int linear, int ka, int ia, int kb, int i
 int omp_feeder_add(OmpSys* s, int body, const double pos[3], const double v[6]);
 // ChParticleCloud of n spheres placed randomly in a box. Returns a cloud id.
 int omp_particles_add(OmpSys* s, int n, const double lo[3], const double hi[3], double radius, double density, double friction,
-                      double young, int seed);
+                      double young, int seed, double rolling, double spinning);
 int omp_particles_get(OmpSys* s, int cloud, double* out, int max);
 // ChLoadBodyInertia (added mass / inertia) and ChLoadHydrodynamics (6x6 diagonal added mass).
 int omp_body_inertia_add(OmpSys* s, int body, const double offset[3], double mass, const double ixx[3], const double ixy[3]);

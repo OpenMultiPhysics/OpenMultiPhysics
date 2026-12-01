@@ -13,9 +13,10 @@
 //!   own weight: ρ·g·h²/(2·E) = 0.02 mm, contact indentation below 1 mm);
 //! * every result is finite.
 //!
-//! `corotational_block_drop` runs the corotational tetrahedron (it passes); `multiphysics_block_drop` runs the
-//! multiphysics field elements with the Neo-Hookean and the thermo-elastic material (tetrahedra and hexahedra) and is
-//! ignored until their contact is fixed.
+//! `corotational_block_drop` runs the corotational tetrahedron; `multiphysics_block_drop` runs the multiphysics field
+//! elements with the Neo-Hookean and the thermo-elastic material (tetrahedra and hexahedra). The multiphysics cases
+//! gained energy at the impact (tetrahedra) or diverged (hexahedra) while Chrono's SMC contact container counted the
+//! contacts of a mesh surface twice (once per collision model of the two meshes that share the surface).
 
 mod common;
 use common::*;
@@ -25,10 +26,7 @@ fn corotational_block_drop() {
     drop_blocks(&[("Elastic (corotational / ANCF)", "Tetra 4 (corotational)")]);
 }
 
-/// Known defect (see the model-check warning on multiphysics parts with contact): the multiphysics solids gain energy
-/// at the impact (tetrahedra: the block leaves the floor higher than it started) or diverge (hexahedra).
 #[test]
-#[ignore = "multiphysics solids in contact gain energy or diverge at the impact (open defect)"]
 fn multiphysics_block_drop() {
     drop_blocks(&[
         ("Hyperelastic Neo-Hookean (multiphysics)", "Tetra 4 (corotational)"),

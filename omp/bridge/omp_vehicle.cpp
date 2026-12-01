@@ -175,7 +175,8 @@ static ChCoordsys<> InitCsys(const double init[5]) {
 // and the shafts of driveline, transmission and engine (ChVehicle::InitializePowertrain) their initial speeds. The
 // bridge only has to give the wheel angular speed v / r, r being the tire radius, which is not known before Initialize:
 // for the predefined models it comes from a probe vehicle in a temporary system, for vehicles from JSON files from the
-// tire template. The nodes of deformable tires start at rest.
+// tire template (deformable tires: their unloaded radius). Chrono gives the nodes of deformable tires the velocity of
+// their spinning wheel, and tracked vehicles their track motion (ChTrackAssembly::Initialize).
 
 // Subsystem options of a predefined wheeled model (the same for the vehicle and its probe).
 template <class M>
@@ -201,7 +202,8 @@ static void ConfigureWheeled(M& m, ChSystem* sys, const std::function<double(int
 // flat rigid ground in the temporary system `tmp`, with zero driver inputs. The tire models compute their longitudinal
 // slip with R_eff = R - delta / 3 (Rill; Pac89: R - delta), delta being the static deflection, and report it from
 // GetRadius() only after the first in-contact Synchronize: the vehicle is let settle for 0.8 s (400 steps of 2 ms, the
-// ground touching the tires at the start). Empty when a tire is missing or deformable (not spun up).
+// ground touching the tires at the start). Rigid and deformable tires keep their unloaded radius (no settling run).
+// Empty when a tire is missing.
 static std::vector<double> SettledTireRadii(ChSystem& tmp,
                                             ChWheeledVehicle& pv,
                                             const std::function<void(double, const DriverInputs&, const ChTerrain&)>& sync,
@@ -213,18 +215,20 @@ static std::vector<double> SettledTireRadii(ChSystem& tmp,
     for (size_t a = 0; a < axles.size(); a++)
         for (auto& wheel : axles[a]->GetWheels()) {
             auto tire = wheel->GetTire();
-            if (!tire || std::dynamic_pointer_cast<ChDeformableTire>(tire))
+            if (!tire)
                 return {};
             double r = tire->GetRadius();
             radius[2 * a + (wheel->GetSide() == VehicleSide::LEFT ? 0 : 1)] = r;
             h = std::min(h, wheel->GetSpindle()->GetPos().z() - r);
         }
     unloaded = radius;
-    // rigid tires (collision shapes) roll on their geometric radius
+    // rigid tires (collision shapes) roll on their geometric radius; deformable tires on their unloaded radius (a
+    // settling run of the FEA tires would be expensive, the slip of the first steps is small)
     bool rigid = false;
     for (auto& axle : axles)
         for (auto& wheel : axle->GetWheels())
-            rigid = rigid || std::dynamic_pointer_cast<ChRigidTire>(wheel->GetTire()) != nullptr;
+            rigid = rigid || std::dynamic_pointer_cast<ChRigidTire>(wheel->GetTire()) != nullptr ||
+                    std::dynamic_pointer_cast<ChDeformableTire>(wheel->GetTire()) != nullptr;
     if (rigid)
         return radius;
     RigidTerrain terrain(&tmp);
@@ -263,11 +267,9 @@ static std::unique_ptr<ChSystem> MakeProbeSystem(ChSystem* sys) {
 }
 
 // Initial wheel angular speeds v / R_eff of a predefined model (per wheel, axle 0 left, axle 0 right, ...), from a probe
-// vehicle of the same model and options that settles on flat ground. Empty for deformable tires.
+// vehicle of the same model and options that settles on flat ground (deformable tires: unloaded radius).
 template <class M>
 static std::vector<double> ProbeWheelSpeeds(ChSystem* sys, const std::function<double(int, double)>& O, double v0) {
-    if ((int)O(0, 0) >= 7)
-        return {};
     auto tmp = MakeProbeSystem(sys);
     std::vector<double> omega;
     {
@@ -311,10 +313,9 @@ static std::shared_ptr<VehicleBase> MakeWheeled(ChSystem* sys, const double* o, 
 template <class M>
 static std::shared_ptr<VehicleBase> MakeTracked(ChSystem* sys, const double* o, int no, const double init[5]) {
     auto O = [&](int i, double d = 0) { return i < no ? o[i] : d; };
-    // Chrono::Vehicle gives the hull the initial velocity but not the track (shoes, road wheels, sprocket, idler), which
-    // would start at rest under a moving hull: a moving start of a tracked vehicle is not supported
-    if (init[4] != 0)
-        throw std::runtime_error("a tracked vehicle cannot start with an initial speed (the track would start at rest): set the initial speed to 0 and accelerate with the driver");
+    // With an initial speed, Chrono starts the track in a steady motion without slip (shoes of the lower run at rest,
+    // upper run at twice the hull speed, sprocket, idler and road wheels spinning) and the driveline and power train
+    // shafts at the corresponding speeds
     auto w = std::make_shared<TrackedModel<M>>();
     w->m = std::make_unique<M>(sys);
     M& m = *w->m;

@@ -325,29 +325,32 @@ macos_set_rpaths() { # <file> <executable|library>
 # macos_check_deps <file>: every dependency must be a system library or resolve through the file's own rpaths (for a
 # library also through those of the executable that loads it, which is how dyld searches)
 macos_check_deps() {
-  local f="$1" fdir rp dep base found bad=0 e edir
-  local rps=()
+  local f="$1" fdir rp dep base found bad=0 e edir rps="" out
   fdir="$(dirname "$f")"
-  while read -r rp; do
+  echo "   checking $(basename "$f")" >&2
+  out="$(otool -l "$f" | awk '/LC_RPATH/{r=1} r&&/path /{print $2; r=0}')" || true
+  for rp in $out; do
     rp="${rp//@executable_path/$fdir}"; rp="${rp//@loader_path/$fdir}"
-    rps+=("$rp")
-  done < <(otool -l "$f" | awk '/LC_RPATH/{r=1} r&&/path /{print $2; r=0}')
+    rps="$rps $rp"
+  done
   case "$f" in "$LIBDIR"/*)
     for e in "${CLI_EXES[0]}" "$GUI"; do
       edir="$(dirname "$e")"
-      while read -r rp; do rps+=("${rp//@executable_path/$edir}"); done < <(otool -l "$e" | awk '/LC_RPATH/{r=1} r&&/path /{print $2; r=0}')
+      out="$(otool -l "$e" | awk '/LC_RPATH/{r=1} r&&/path /{print $2; r=0}')" || true
+      for rp in $out; do rps="$rps ${rp//@executable_path/$edir}"; done
     done ;;
   esac
-  while read -r dep; do
+  out="$(otool -L "$f" | tail -n +2 | awk '{print $1}')" || true
+  for dep in $out; do
     case "$dep" in
       /usr/lib/*|/System/*) ;;
       @rpath/*)
         base="${dep#@rpath/}"; found=0
-        for rp in ${rps[@]+"${rps[@]}"}; do if [ -e "$rp/$base" ]; then found=1; break; fi; done
-        [ "$found" = 1 ] || { echo "   unresolved: $(basename "$f") -> $dep" >&2; bad=1; } ;;
+        for rp in $rps; do if [ -e "$rp/$base" ]; then found=1; break; fi; done
+        if [ "$found" != 1 ]; then echo "   unresolved: $(basename "$f") -> $dep" >&2; bad=1; fi ;;
       *) echo "   not relocatable: $(basename "$f") -> $dep" >&2; bad=1 ;;
     esac
-  done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+  done
   return $bad
 }
 

@@ -21,7 +21,7 @@ pub fn build() -> Project {
         if pid {
             cp.extend([("drive", ch("Speed over time")), ("rpm", f(FnSpec::Const { v: 3000.0 }))]);
         } else {
-            cp.extend([("drive", ch("Thermostat on / off (sensor port)")), ("rpm_on", n(4000.0)), ("t_cut_in", n(297.65)), ("t_cut_out", n(296.65))]);
+            cp.extend([("drive", ch("Thermostat on / off (sensor interface)")), ("rpm_on", n(4000.0)), ("T_cut_in", n(297.65)), ("T_cut_out", n(296.65))]);
         }
         let comp = b.add("ref_compressor", &format!("Compressor{tag}"), 300.0, y + 120.0, &cp);
         let cond = b.add("ref_condenser", &format!("Condenser{tag}"), 450.0, y + 240.0, &[("ua", n(400.0)), ("ua1", n(0.45)), ("vol", n(0.6)), ("flow", n(0.5)), ("cp", n(1006.0))]);

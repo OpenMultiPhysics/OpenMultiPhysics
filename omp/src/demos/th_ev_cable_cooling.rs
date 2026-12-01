@@ -19,11 +19,11 @@ pub fn build() -> Project {
     let (r_cond, c_cond) = (1.72e-8 * 4.5 / 35e-6, 4.5 * 35e-6 * 8960.0 * 385.0);
     let session = FnSpec::Table { pts: vec![[0.0, 0.0], [20.0, 0.0], [50.0, 500.0], [1200.0, 500.0], [1260.0, 150.0], [1800.0, 150.0]] };
     let isrc = b.add("el_isource", "ChargerCurrent", 450.0, 600.0, &[("wave", ch("Function")), ("fn", f(session))]);
-    let cond_p = b.add("el_resistor", "ConductorPlus", 600.0, 240.0, &[("r", n(r_cond)), ("thermal", Value::Bool(true)), ("c_th", n(c_cond)), ("alpha_r", n(0.0039)), ("t_ref", n(20.0))]);
-    let pin_p = b.add("el_resistor", "PinPlus", 900.0, 240.0, &[("r", Value::Param("r_pin".into())), ("thermal", Value::Bool(true)), ("c_th", n(15.0)), ("alpha_r", n(0.0039)), ("t_ref", n(20.0))]);
+    let cond_p = b.add("el_resistor", "ConductorPlus", 600.0, 240.0, &[("r", n(r_cond)), ("thermal", Value::Bool(true)), ("c_th", n(c_cond)), ("alpha_r", n(0.0039)), ("T_ref", n(20.0))]);
+    let pin_p = b.add("el_resistor", "PinPlus", 900.0, 240.0, &[("r", Value::Param("r_pin".into())), ("thermal", Value::Bool(true)), ("c_th", n(15.0)), ("alpha_r", n(0.0039)), ("T_ref", n(20.0))]);
     let batt = b.add("el_vsource", "VehicleBattery", 1350.0, 600.0, &[("dc", n(800.0))]);
-    let pin_n = b.add("el_resistor", "PinMinus", 1050.0, 960.0, &[("r", Value::Param("r_pin".into())), ("thermal", Value::Bool(true)), ("c_th", n(15.0)), ("alpha_r", n(0.0039)), ("t_ref", n(20.0))]);
-    let cond_n = b.add("el_resistor", "ConductorMinus", 750.0, 960.0, &[("r", n(r_cond)), ("thermal", Value::Bool(true)), ("c_th", n(c_cond)), ("alpha_r", n(0.0039)), ("t_ref", n(20.0))]);
+    let pin_n = b.add("el_resistor", "PinMinus", 1050.0, 960.0, &[("r", Value::Param("r_pin".into())), ("thermal", Value::Bool(true)), ("c_th", n(15.0)), ("alpha_r", n(0.0039)), ("T_ref", n(20.0))]);
+    let cond_n = b.add("el_resistor", "ConductorMinus", 750.0, 960.0, &[("r", n(r_cond)), ("thermal", Value::Bool(true)), ("c_th", n(c_cond)), ("alpha_r", n(0.0039)), ("T_ref", n(20.0))]);
     let gnd = b.add("el_ground", "GND", 450.0, 840.0, &[]);
     b.con(isrc, "p", cond_p, "p");
     b.con(cond_p, "n", pin_p, "p");

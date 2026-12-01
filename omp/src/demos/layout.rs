@@ -85,7 +85,7 @@ fn own_position(c: &crate::model::Component) -> Option<[f64; 3]> {
             _ => None,
         },
         "fe_line" | "fe_shell" | "fe_solid" => c.fe.as_ref().and_then(fe_center),
-        "ac_obstacle" | "ac_domain" => vec3(c, "center"),
+        "ac_obstacle" | "ac_domain" | "ac_level" | "ac_cutout" => vec3(c, "center"),
         "ac_mic" | "ac_source" => vec3(c, "pos"),
         _ if absolute => vec3(c, "pos"),
         _ => None,
@@ -263,7 +263,7 @@ fn arrange_grid(mut p: Project) -> (Project, bool) {
     for c in &mut p.components {
         let q = placed[&c.id];
         c.pos = [q[0] - mx + 120.0, q[1] - my + top];
-        c.port_places.clear();
+        c.interface_places.clear();
     }
     place_notes(&mut p);
     for c in &mut p.connections {
@@ -323,7 +323,7 @@ fn finish(mut p: Project) -> Project {
     let top = 80.0 + notes_height(&p);
     for c in &mut p.components {
         c.pos = [(c.pos[0] - mx + 80.0).round(), (c.pos[1] - my + top).round()];
-        c.port_places.clear();
+        c.interface_places.clear();
     }
     for c in &mut p.connections {
         c.auto_sides = true;

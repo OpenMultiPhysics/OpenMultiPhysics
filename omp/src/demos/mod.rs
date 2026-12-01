@@ -1,4 +1,4 @@
-//! Example models: one file per example, registered in [`demos`]. Most are ports of the
+//! Example models: one file per example, registered in [`demos`]. Most are interfaces of the
 //! Project Chrono demo programs (named in `Demo::chrono`) built from library components.
 
 use crate::fe::{Area, BoolOp, FePart, Feature, PartDim, Plane, Selector, Shape};
@@ -103,7 +103,13 @@ demos! {
     earthquake: "3D", "Mechanisms", "Earthquake shaking of a frame", "demo_MBS_earthquake";
     bouncing_balls: "3D", "Contact", "Bouncing balls (SMC contact)", "demo_MBS_collisionSMC";
     collision_nsc: "3D", "Contact", "Bouncing balls (NSC contact)", "demo_MBS_collisionNSC";
-    feeder: "3D", "Contact", "Vibratory feeder (ChFeeder, NSC)", "demo_MBS_feeder";
+    feeder: "3D", "Contact", "Vibratory feeder: parts hop along a shaken tray", "";
+    feeder_virtual: "3D", "Contact", "Vibratory feeder (ChFeeder, NSC)", "demo_MBS_feeder";
+    robot_two_link_pd: "3D", "Robotics", "Two-link arm: PD control with gravity compensation", "";
+    robot_scara: "3D", "Robotics", "SCARA robot pick and place", "";
+    robot_arm6_pick_place: "0D+3D", "Robotics", "Six-axis robot pick and place (PMSM joint drives)", "";
+    robot_delta: "3D", "Robotics", "Delta robot pick and place (parallelogram forearms)", "";
+    robot_diff_drive: "0D+3D", "Robotics", "Differential-drive robot: PMSM wheel drives", "";
     bricks: "3D", "Contact", "Falling stack of bricks", "demo_MBS_bricks";
     friction: "3D", "Contact", "Rolling and sliding friction", "demo_MBS_friction";
     conveyor: "3D", "Contact", "Conveyor belt", "demo_MBS_conveyor";
@@ -194,6 +200,7 @@ demos! {
     gas_microturbine_genset: "0D+1D", "Propulsion", "Micro gas-turbine genset: spool-up, shaft power balance and electrical output", "";
     gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2–air)", "";
     gas_pulse_detonation: "1D", "Propulsion", "Pulse detonation tube", "";
+    rocket_nozzle: "1D", "Propulsion", "Rocket nozzle: H2/O2 bell, start-up, chemistry and shock position (cases)", "";
     ref_fridge_r134a: "0D", "Refrigeration", "Household refrigerator (R-134a): capillary tube, thermostat cycling", "";
     ref_co2_heat_pump: "0D", "Refrigeration", "Transcritical CO2 heat pump water heater: optimum gas cooler pressure (cases)", "";
     ref_cascade_freezer: "0D", "Refrigeration", "CO2 / R-134a cascade freezer: cold store pull-down", "";
@@ -212,7 +219,7 @@ demos! {
     cfd_chem_reactor_wall_3d: "0D+3D", "Reactive heat transfer", "Hydrogen–air stirred reactor with a flow-cooled shell (Cantera kinetics)", "";
     cfd_chem_combustor_hx_3d: "0D+3D", "Reactive heat transfer", "Methane combustor with a finned-tube flue-gas heat exchanger in a duct (Cantera)", "";
     cfd_chem_thermal_explosion_3d: "0D+3D", "Reactive heat transfer", "Thermal explosion of hydrogen–air in a heated vessel: the cooling flow decides ignition", "";
-    cfd_propeller: "0D+3D", "Propellers and rotors", "Propeller thrust stand: thrust, torque, figure of merit, rotor noise", "";
+    cfd_propeller: "0D+3D", "Propellers and rotors", "Propeller thrust stand: thrust, torque, figure of merit, rotor noise (FW-H and wave based)", "";
     cfd_drone: "0D+3D", "Propellers and rotors", "Electric quadcopter take-off: battery, ESCs, PMSMs, propellers, motor cooling", "";
     chem_flame_temperature: "0D", "Equilibrium", "Adiabatic flame temperature and equilibrium composition (CH4–air)", "";
     chem_air_dissociation: "0D", "Equilibrium", "Dissociation of air at high temperature", "";
@@ -221,6 +228,7 @@ demos! {
     chem_ignition_arrhenius: "0D", "Ignition", "Ignition delay versus temperature (Arrhenius plot)", "";
     chem_flame_speed: "0D", "Flames", "Laminar flame speed versus equivalence ratio", "";
     chem_reactor_h2: "0D", "Reactors", "Constant-pressure reactor: hydrogen–air auto-ignition", "";
+    chem_reactor_cooled_shell: "0D", "Reactors", "Hydrogen–air reactor with a heat-sink shell: wall heat through the heat interface (Cantera)", "";
     @ wbm::wbm_radiation: "3D", "Acoustics (WBM)", "Sound radiated by a vibrating box (WBM)", "";
     @ wbm::wbm_example: "3D", "Acoustics (WBM)", "WBM acoustic model sweep (pulsating sphere)", "";
     @ wbm::wbm_cyl_rigid: "2D", "Acoustics (WBM)", "Rigid cylinder (exact reference)", "";
@@ -265,7 +273,7 @@ demos! {
 
 /// Physics groups a model simulates, derived from its components (a model belongs to every
 /// group it uses): the library's component physics, refined per instance. Electrical components
-/// count as mechanics / thermal only when a connection reaches their mechanical / heat port, and
+/// count as mechanics / thermal only when a connection reaches their mechanical / heat interface, and
 /// an FE solid part follows its Physics attribute. `gas_setup` (global settings) is ignored.
 pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
     use crate::library::{Domain, Physics};
@@ -317,7 +325,7 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
             k if crate::refrig::is_refrig(k) => {
                 set.insert(Physics::Fluids);
                 set.insert(Physics::Thermal);
-                if k == "ref_compressor" && p.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == "shaft") || (x.b.comp == c.id && x.b.port == "shaft")) {
+                if k == "ref_compressor" && p.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == "shaft") || (x.b.comp == c.id && x.b.interface == "shaft")) {
                     set.insert(Physics::Mechanics);
                 }
             }
@@ -328,7 +336,7 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
                     Some(Value::Bool(b)) => b.to_string(),
                     _ => String::new(),
                 };
-                let wired = |port: &str| p.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == port) || (x.b.comp == c.id && x.b.port == port));
+                let wired = |interface: &str| p.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == interface) || (x.b.comp == c.id && x.b.interface == interface));
                 match k {
                     "cfd_domain" if get("thermal") == "true" => {
                         set.insert(Physics::Thermal);
@@ -358,13 +366,13 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
                 if matches!(c.params.get("thermal"), Some(Value::Bool(true))) && matches!(def.param("thermal").map(|d| &d.default), Some(Value::Bool(false))) {
                     set.insert(Physics::Thermal);
                 }
-                let ports = crate::library::ports_of(c);
+                let interfaces = crate::library::interfaces_of(c);
                 for cn in &p.connections {
                     for me in [&cn.a, &cn.b] {
                         if me.comp != c.id {
                             continue;
                         }
-                        let dom = |r: &crate::model::PortRef| ports.iter().find(|x| x.name == r.port).map(|x| x.domain);
+                        let dom = |r: &crate::model::InterfaceRef| interfaces.iter().find(|x| x.name == r.interface).map(|x| x.domain);
                         match dom(me) {
                             Some(Domain::Mech | Domain::Shaft | Domain::Vehicle) => {
                                 set.insert(Physics::Mechanics);
@@ -465,6 +473,26 @@ pub fn i(v: i64) -> Value {
 pub fn b(v: bool) -> Value {
     Value::Bool(v)
 }
+/// Text attribute value.
+pub fn txt(s: &str) -> Value {
+    Value::Text(s.into())
+}
+/// Boolean attribute value `true` (`b` is taken by the builder variable in most examples).
+pub fn yes() -> Value {
+    Value::Bool(true)
+}
+/// Boolean attribute value `false`.
+pub fn no() -> Value {
+    Value::Bool(false)
+}
+/// Function attribute with a constant value.
+pub fn fc(v: f64) -> Value {
+    Value::Func(FnSpec::Const { v })
+}
+/// Minimum-jerk blend of a move from rest to rest: 0 at s = 0, 1 at s = 1, zero velocity and acceleration at both ends.
+pub fn min_jerk(s: f64) -> f64 {
+    s * s * s * (10.0 - 15.0 * s + 6.0 * s * s)
+}
 
 /// Builder used by the examples.
 pub struct B {
@@ -499,10 +527,10 @@ impl B {
     pub fn note(&mut self, x: f32, y: f32, text: &str) {
         self.p.notes.push(Note { pos: [x, y], text: text.into() });
     }
-    /// Fixed support wired to `port` of component `c`.
-    pub fn fix(&mut self, c: u32, port: &str, x: f32, y: f32) -> u32 {
+    /// Fixed support wired to `interface` of component `c`.
+    pub fn fix(&mut self, c: u32, interface: &str, x: f32, y: f32) -> u32 {
         let s = self.add("fixed_support", &format!("Support{}", self.p.components.len()), x, y, &[]);
-        self.con(s, "to", c, port);
+        self.con(s, "to", c, interface);
         s
     }
     pub fn set_fe(&mut self, c: u32, part: FePart) {

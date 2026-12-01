@@ -27,7 +27,7 @@ pub fn build() -> Project {
             // internal short: a 50 mΩ path across the cell, inside it (its heat goes to the cell)
             // the short path breaks down once the cell is destroyed (separator melt-down, current collapse at 300 °C): a latching cut-out
             let short = b.add("el_resistor", "InternalShort", -150.0, 0.0, &[("r", n(0.05))]);
-            let melt = b.add("el_thermostat", "ShortBreakdown", -150.0, 120.0, &[("t_hi", n(573.15)), ("t_lo", n(298.15)), ("latch", Value::Bool(true))]);
+            let melt = b.add("el_thermostat", "ShortBreakdown", -150.0, 120.0, &[("T_hi", n(573.15)), ("T_lo", n(298.15)), ("latch", Value::Bool(true))]);
             b.con(short, "p", cell, "p");
             b.con(short, "n", melt, "p");
             b.con(melt, "n", gnd, "p");

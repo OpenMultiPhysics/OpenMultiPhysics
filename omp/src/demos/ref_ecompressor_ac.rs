@@ -32,12 +32,12 @@ pub fn build() -> Project {
             ("disp", n(24.0)),
             ("eta_is", n(0.68)),
             ("clearance", n(0.02)),
-            ("drive", ch("Shaft (shaft port)")),
+            ("drive", ch("Shaft (shaft interface)")),
             ("rpm_static", n(3500.0)),
         ],
     );
     b.con(comp, "shaft", shaft, "shaft");
-    let cond = b.add("ref_condenser", "Condenser", 700.0, 240.0, &[("ua", n(350.0)), ("ua1", n(0.45)), ("vol", n(0.6)), ("flow", n(0.6)), ("cp", n(1006.0)), ("t_in", f(FnSpec::Const { v: t_amb }))]);
+    let cond = b.add("ref_condenser", "Condenser", 700.0, 240.0, &[("ua", n(350.0)), ("ua1", n(0.45)), ("vol", n(0.6)), ("flow", n(0.6)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: t_amb }))]);
     let rec = b.add("ref_receiver", "ReceiverDrier", 1000.0, 240.0, &[]);
     let txv = b.add("ref_valve", "TXV", 1000.0, 480.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(6.0))]);
     let evap = b.add("ref_evaporator", "Evaporator", 700.0, 480.0, &[("ua", n(200.0)), ("ua1", n(0.4)), ("vol", n(0.5)), ("flow", n(0.12)), ("cp", n(1006.0))]);

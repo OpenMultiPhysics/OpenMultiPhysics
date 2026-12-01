@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Truss bridge", "After demo_FEA_truss: a Warren truss of ChElementBar bars (one FE Line Part made of polylines) pinned at both ends and loaded at mid-span (static).");
+    let mut b = B::new("Truss bridge", "After demo_FEA_truss: a Warren truss of ChElementBar bars (one FE Line Part made of polylines) pinned at both ends and loaded with 10 kN at mid-span (static). Round bars of 20 mm diameter (A = π d²/4), E = 210 GPa: the mid-span joint moves down 1.05 mm (virtual work, Σ N² L / (E A F)), the largest bar force is 12.5 kN (centre bar of the top chord) and each support carries 5 kN.");
     let tr = b.add("fe_line", "Truss", 320.0, 200.0, &[("element", ch("Truss bar")), ("d", n(0.02)), ("size", n(1.0)), ("min_size", n(1.0)), ("E", n(2.1e11)), ("gravity", Value::Bool(false))]);
     let mut feats = vec![];
     let l = 1.0;

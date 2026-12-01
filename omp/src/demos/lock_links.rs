@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Brake, trajectory and actuator links",
-        "Chrono's ChLinkLock family: a spinning wheel is stopped by a joint brake (ChLinkLockBrake) engaged at t = 0.5 s, a slider follows a spline track with a prescribed time law (ChLinkLockTrajectory), and a lock linear actuator (ChLinkLockLinActuator) oscillates a hanging mass.",
+        "Chrono's ChLinkLock family: a spinning wheel on a bearing is stopped by a joint brake (ChLinkLockBrake) engaged at t = 0.5 s, a slider follows a spline track with a prescribed time law (ChLinkLockTrajectory), and a lock linear actuator (ChLinkLockLinActuator) oscillates a hanging mass.",
     );
     let wheel = b.add(
         "body",
@@ -22,6 +22,9 @@ pub fn build() -> Project {
         &[("tmax", n(30.0)), ("modulation", f(FnSpec::Step { t0: 0.5, y0: 0.0, t1: 0.55, y1: 1.0 }))],
     );
     b.con(br, "A", wheel, "frame");
+    // the brake only applies a torque: the wheel needs its own bearing (about its spin axis z)
+    let bearing = b.add("revolute", "WheelBearing", 120.0, 440.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
+    b.con(bearing, "A", wheel, "frame");
     let slider = b.add("body", "Slider", 320.0, 120.0, &[("shape", ch("Box")), ("size", v3(0.1, 0.1, 0.1)), ("density", n(1000.0)), ("pos", v3(1.0, 0.0, 0.0))]);
     let tr = b.add(
         "trajectory",

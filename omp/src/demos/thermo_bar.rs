@@ -36,6 +36,9 @@ pub fn build() -> Project {
     s.out_dt = 10.0;
     s.integrator = Integrator::EulerImplicit;
     s.max_iters = 20;
+    // residuals of the heat equation are in W: the default absolute tolerance (1e-10) is never met and every step
+    // would use all iterations
+    s.tol = 1e-6;
     s.gravity = [0.0; 3];
     s.solver_qr = false;
     b.p

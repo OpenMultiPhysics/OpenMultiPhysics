@@ -8,7 +8,7 @@ pub fn build() -> Project {
     let g = b.add("shaft_ground", "Ground", 60.0, 340.0, &[]);
     let m = b.add("motor_speed", "Motor", 160.0, 200.0, &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.2, y1: 20.0 }))]);
     let s1 = b.add("shaft", "Pinion", 300.0, 100.0, &[("inertia", n(0.01))]);
-    let eg = b.add("elastic_gear", "Mesh", 460.0, 200.0, &[("ra", n(0.05)), ("rb", n(0.1)), ("k", n(1e5)), ("c", n(10.0))]);
+    let eg = b.add("elastic_gear", "Mesh", 460.0, 200.0, &[("ra", n(0.05)), ("rb", n(0.1)), ("teeth_a", i(20)), ("teeth_b", i(40)), ("k", n(1e5)), ("c", n(10.0))]);
     let s2 = b.add("shaft", "Wheel", 620.0, 100.0, &[("inertia", n(0.05))]);
     b.con(m, "out", s1, "shaft");
     b.con(m, "stator", g, "shaft");

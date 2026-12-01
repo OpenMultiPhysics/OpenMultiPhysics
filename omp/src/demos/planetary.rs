@@ -11,7 +11,7 @@ pub fn build() -> Project {
     let g = b.add("shaft_ground", "Housing", 60.0, 360.0, &[]);
     let m = b.add("motor_speed", "Motor", 120.0, 160.0, &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.5, y1: 150.0 }))]);
     let sun = b.add("shaft", "Sun", 280.0, 80.0, &[("inertia", n(0.01))]);
-    let pg = b.add("planetary", "PlanetarySet", 440.0, 200.0, &[("t0", n(-2.5))]);
+    let pg = b.add("planetary", "PlanetarySet", 440.0, 200.0, &[("t0", n(-2.5)), ("teeth_sun", i(24)), ("teeth_ring", i(60))]);
     let ring = b.add("shaft", "Ring", 600.0, 320.0, &[("inertia", n(0.05))]);
     let br = b.add("brake", "RingBrake", 760.0, 360.0, &[("tmax", n(400.0)), ("modulation", f(FnSpec::Step { t0: 1.0, y0: 0.0, t1: 1.3, y1: 1.0 }))]);
     let car = b.add("shaft", "Carrier", 600.0, 80.0, &[("inertia", n(0.1))]);

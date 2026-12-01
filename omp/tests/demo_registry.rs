@@ -11,7 +11,7 @@ const TOPICS: &[&str] = &[
     "Acoustics (WBM)", "Applications", "Combustion", "Contact", "Convective heat transfer", "Electrical circuits", "Electrical drives", "Electrostatics",
     "Engines", "Equilibrium", "Exhaust acoustics", "FEA beams", "FEA shells", "FEA solids", "Flames", "Flow past bodies", "Fluid–structure interaction",
     "Frequency response", "Gas dynamics", "Heat transfer", "Ignition", "Joints", "Mechanisms", "Modal", "Peridynamics", "Power-train",
-    "Propellers and rotors", "Propulsion", "Reactive heat transfer", "Reactors", "Refrigeration", "Springs", "Thermo-elastic",
+    "Propellers and rotors", "Propulsion", "Reactive heat transfer", "Reactors", "Refrigeration", "Robotics", "Springs", "Thermo-elastic",
     "Thermodynamic properties", "Transport properties", "Vehicle",
 ];
 

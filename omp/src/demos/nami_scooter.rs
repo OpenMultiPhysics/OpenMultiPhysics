@@ -2,7 +2,7 @@
 use super::*;
 use crate::model::{Case, CaseParam, FnSpec, Integrator, Project, StudyKind, Value};
 
-// Nami Burn-E scooter over a bump: port of keonjoe/Nami-Simulator (nami_stem.cpp, "beam" column).
+// Nami Burn-E scooter over a bump: interface of keonjoe/Nami-Simulator (nami_stem.cpp, "beam" column).
 //
 // Coordinates. The original model is Y-up and drives toward -x; OMP is Z-up, so every point is
 // mapped (x, y, z) -> (-x, z, y) (a proper rotation): the scooter drives toward +x, the lateral
@@ -75,7 +75,7 @@ pub fn build() -> Project {
         "Nami Burn-E scooter over a bump",
         "After keonjoe/Nami-Simulator (nami_stem.cpp): a scooter (chassis, steerer, two single-sided trailing arms, two wheels with suspension springs, 75 kg rider on a bushing) rides over a round, square or triangle bump or a pothole on a flat road (a Contact Floor at z = 0; a pothole lowers the floor and raises two rim slabs). \
          The steering column is a chain of seven IGA Cosserat-rod segments (4140 steel) carried by two bearing bushings; its loads are the reaction of the steerer bushing (channels of 'SteererLink'; \
-         the original's fx fy fz mx my mz = -Fx, Fz, Fy, -Tx, Tz, Ty in the bushing frame, mz = Ty is the bending moment about the lateral axis) and the peak column stress (BeamStress, MPa, ignored for t < 0.15 s). \
+         the original's fx fy fz mx my mz = -Fx, Fz, Fy, -Tx, Tz, Ty in the bushing frame, mz = Ty is the bending moment about the lateral axis) and the peak column stress (BeamStress, Pa, ignored for t < 0.15 s). \
          Case parameters: rider_kg, speed_kph, bump_type (0 round, 1 square, 2 triangle), bump_h (m, negative = pothole for the square type), bump_len (m); the cases mirror the original .bat sweeps (only the first is active). \
          The scooter starts 1 s of travel before the bump; run at least 1 + (3 + bump_len) / speed seconds.",
     );

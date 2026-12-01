@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Hydraulic crane",
-        "Port of Chrono's demo_MBS_hydraulic_crane: a 500 kg boom hinged to the ground is lifted by a hydraulic cylinder (pump, tank, directional valve, hoses — ChHydraulicActuator2) and carries a 100 kg pendulum.",
+        "Interface of Chrono's demo_MBS_hydraulic_crane: a 500 kg boom hinged to the ground is lifted by a hydraulic cylinder (pump, tank, directional valve, hoses — ChHydraulicActuator2) and carries a 100 kg pendulum.",
     );
     let a = std::f64::consts::PI / 6.0;
     let cp = [0.5 * a.cos(), 0.0, 0.5 * a.sin()];

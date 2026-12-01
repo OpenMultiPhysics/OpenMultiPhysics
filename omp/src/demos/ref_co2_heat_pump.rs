@@ -39,7 +39,7 @@ pub fn build() -> Project {
             ("flow", n(0.02)),
             ("cp", n(4180.0)),
             ("arrangement", ch("Counter flow")),
-            ("t_in", f(FnSpec::Const { v: 288.15 })),
+            ("T_in", f(FnSpec::Const { v: 288.15 })),
         ],
     );
     let ihx = b.add("ref_ihx", "InternalHX", 750.0, 360.0, &[("eps", n(0.5))]);
@@ -49,7 +49,7 @@ pub fn build() -> Project {
         "Evaporator",
         750.0,
         600.0,
-        &[("ua", n(450.0)), ("ua1", n(0.4)), ("vol", n(1.2)), ("flow", n(0.5)), ("cp", n(1006.0)), ("t_in", f(FnSpec::Const { v: 280.15 }))],
+        &[("ua", n(450.0)), ("ua1", n(0.4)), ("vol", n(1.2)), ("flow", n(0.5)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 280.15 }))],
     );
     let acc = b.add("ref_accumulator", "Accumulator", 450.0, 600.0, &[]);
     b.con(comp, "out", gc, "in");

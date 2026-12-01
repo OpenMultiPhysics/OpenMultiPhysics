@@ -366,8 +366,8 @@ enum Lane {
 
 fn lane_of(c: &Component) -> Lane {
     let k = c.kind.as_str();
-    let ports = library::ports_of(c);
-    if ports.iter().all(|x| x.domain == Domain::Signal) || crate::control::is_control(k) || k == "gas_ecu" {
+    let interfaces = library::interfaces_of(c);
+    if interfaces.iter().all(|x| x.domain == Domain::Signal) || crate::control::is_control(k) || k == "gas_ecu" {
         return Lane::Ctrl;
     }
     if k.starts_with("el_") {
@@ -388,7 +388,7 @@ fn lane_of(c: &Component) -> Lane {
     if k.starts_with("ac_") || k.starts_with("wbm_") {
         return Lane::Acoustic;
     }
-    let d = ports.iter().find(|x| x.owner).or(ports.first()).map(|x| x.domain).unwrap_or(Domain::Mech);
+    let d = interfaces.iter().find(|x| x.owner).or(interfaces.first()).map(|x| x.domain).unwrap_or(Domain::Mech);
     match d {
         Domain::Mech | Domain::Vehicle => Lane::Mech,
         Domain::Shaft => Lane::Shaft,
@@ -533,7 +533,7 @@ pub fn flow(p: &Project, sizes: &[[f32; 2]]) -> Flow {
             Role::Core
         };
     }
-    // a ground that touches a satellite (a motor's stator port) sits with that satellite
+    // a ground that touches a satellite (a motor's stator interface) sits with that satellite
     for i in 0..n {
         if role[i] == Role::GroundHub && nbr[i].iter().any(|j| role[*j] == Role::Sat && !is_ground(&p.components[*j].kind)) {
             role[i] = Role::Sat;

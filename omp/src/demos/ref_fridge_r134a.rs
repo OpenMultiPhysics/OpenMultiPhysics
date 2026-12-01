@@ -52,10 +52,10 @@ pub fn build() -> Project {
             ("eta_is", n(0.65)),
             ("eta_motor", n(0.85)),
             ("f_loss", n(0.3)),
-            ("drive", ch("Thermostat on / off (sensor port)")),
+            ("drive", ch("Thermostat on / off (sensor interface)")),
             ("rpm_on", n(2900.0)),
-            ("t_cut_in", n(278.15)),
-            ("t_cut_out", n(275.15)),
+            ("T_cut_in", n(278.15)),
+            ("T_cut_out", n(275.15)),
             ("tau", n(20.0)),
         ],
     );

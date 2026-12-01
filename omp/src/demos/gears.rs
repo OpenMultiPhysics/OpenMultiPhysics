@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Gear train and pulley", "After demo_MBS_gears: a motor drives gear A, which meshes with gear B (ChLinkLockGear); a belt pulley (ChLinkLockPulley) couples gear B to wheel C. Shafts are revolute joints at each body origin.");
+    let mut b = B::new("Gear train and pulley", "After demo_MBS_gears: a motor drives gear A, which meshes with gear B (ChLinkLockGear); a belt pulley (ChLinkLockPulley) couples gear B to wheel C. The gears and pulleys carry tooth counts (20 : 40 gear pair, 40 : 30 toothed belt) that are consistent with the pitch radii. Shafts are revolute joints at each body origin.");
     let gnd = b.add("ground", "Truss", 80.0, 360.0, &[]);
     let ga = b.add("body", "GearA", 280.0, 80.0, &[("shape", ch("Cylinder")), ("radius", n(0.1)), ("length", n(0.05)), ("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.0))]);
     let gb = b.add("body", "GearB", 520.0, 80.0, &[("shape", ch("Cylinder")), ("radius", n(0.2)), ("length", n(0.05)), ("density", n(1000.0)), ("pos", v3(0.3, 0.0, 0.0))]);
@@ -12,8 +12,8 @@ pub fn build() -> Project {
     let mot = b.add("motor_rot", "Motor", 280.0, 240.0, &[("mode", ch("Speed")), ("fn", f(FnSpec::Const { v: 6.0 }))]);
     let rb = b.add("revolute", "ShaftB", 520.0, 240.0, &[]);
     let rc = b.add("revolute", "ShaftC", 760.0, 240.0, &[]);
-    let gear = b.add("gear_3d", "GearAB", 400.0, 160.0, &[("ra", n(0.1)), ("rb", n(0.2))]);
-    let pul = b.add("pulley", "Belt", 640.0, 160.0, &[("ra", n(0.2)), ("rb", n(0.15))]);
+    let gear = b.add("gear_3d", "GearAB", 400.0, 160.0, &[("ra", n(0.1)), ("rb", n(0.2)), ("teeth_a", i(20)), ("teeth_b", i(40))]);
+    let pul = b.add("pulley", "Belt", 640.0, 160.0, &[("ra", n(0.2)), ("rb", n(0.15)), ("teeth_a", i(40)), ("teeth_b", i(30))]);
     b.con(mot, "rotor", ga, "frame");
     b.con(mot, "stator", gnd, "frame");
     b.con(rb, "A", gb, "frame");

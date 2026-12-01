@@ -30,13 +30,13 @@ pub fn build() -> Project {
             ("clearance", n(0.03)),
             ("n_poly", n(1.2)),
             ("eta_motor", n(0.88)),
-            ("drive", ch("Thermostat on / off (sensor port)")),
+            ("drive", ch("Thermostat on / off (sensor interface)")),
             ("rpm_on", n(3000.0)),
-            ("t_cut_in", n(250.15)),
-            ("t_cut_out", n(247.15)),
+            ("T_cut_in", n(250.15)),
+            ("T_cut_out", n(247.15)),
         ],
     );
-    let lt_cond = b.add("ref_condenser", "CO2Condenser", 450.0, 300.0, &[("ua", n(300.0)), ("ua1", n(0.5)), ("vol", n(0.3)), ("secondary", ch("Wall at the heat port temperature"))]);
+    let lt_cond = b.add("ref_condenser", "CO2Condenser", 450.0, 300.0, &[("ua", n(300.0)), ("ua1", n(0.5)), ("vol", n(0.3)), ("secondary", ch("Wall at the heat interface temperature"))]);
     let lt_rec = b.add("ref_receiver", "CO2Receiver", 750.0, 300.0, &[]);
     let lt_valve = b.add("ref_valve", "CO2Valve", 750.0, 180.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(6.0))]);
     let lt_evap = b.add("ref_evaporator", "StoreCoil", 450.0, 120.0, &[("ua", n(160.0)), ("ua1", n(0.4)), ("vol", n(1.0)), ("flow", n(0.6)), ("cp", n(1006.0))]);
@@ -60,14 +60,14 @@ pub fn build() -> Project {
             ("disp", n(45.0)),
             ("eta_is", n(0.68)),
             ("eta_motor", n(0.88)),
-            ("drive", ch("Thermostat on / off (sensor port)")),
+            ("drive", ch("Thermostat on / off (sensor interface)")),
             ("rpm_on", n(3000.0)),
-            ("t_cut_in", n(259.15)),
-            ("t_cut_out", n(251.15)),
+            ("T_cut_in", n(259.15)),
+            ("T_cut_out", n(251.15)),
         ],
     );
-    let ht_evap = b.add("ref_evaporator", "CascadeEvaporator", 450.0, 540.0, &[("ua", n(300.0)), ("ua1", n(0.4)), ("vol", n(0.8)), ("secondary", ch("Wall at the heat port temperature"))]);
-    let ht_cond = b.add("ref_condenser", "AirCondenser", 450.0, 780.0, &[("ua", n(260.0)), ("ua1", n(0.4)), ("vol", n(1.5)), ("flow", n(0.9)), ("cp", n(1006.0)), ("t_in", f(FnSpec::Const { v: t_amb }))]);
+    let ht_evap = b.add("ref_evaporator", "CascadeEvaporator", 450.0, 540.0, &[("ua", n(300.0)), ("ua1", n(0.4)), ("vol", n(0.8)), ("secondary", ch("Wall at the heat interface temperature"))]);
+    let ht_cond = b.add("ref_condenser", "AirCondenser", 450.0, 780.0, &[("ua", n(260.0)), ("ua1", n(0.4)), ("vol", n(1.5)), ("flow", n(0.9)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: t_amb }))]);
     let ht_rec = b.add("ref_receiver", "R134aReceiver", 750.0, 780.0, &[]);
     let ht_valve = b.add("ref_valve", "R134aValve", 750.0, 660.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
     b.con(ht, "out", ht_cond, "in");

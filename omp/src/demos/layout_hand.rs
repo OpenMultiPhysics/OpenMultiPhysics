@@ -530,6 +530,36 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.via("ConductorMinus", "ChargerCurrent", &[(40.0, 860.0)]);
             h.via("FlowReturnToTank", "Tank", &[(150.0, 540.0)]);
         }
+        "cfd_propeller" => {
+            h.at("Motor", 0.0, 0.0).size("Motor", 92.0, 64.0);
+            h.at("Prop shaft", 190.0, 0.0).size("Prop shaft", 64.0, 52.0);
+            h.at("Prop", 420.0, 0.0).size("Prop", 170.0, 110.0);
+            h.at("Test cell", 420.0, -210.0).size("Test cell", 240.0, 120.0);
+            h.at("Slipstream probe", 690.0, -90.0).size("Slipstream probe", 76.0, 52.0);
+            h.at("Stand", 420.0, 200.0).size("Stand", 100.0, 64.0);
+            h.at("Rail", 230.0, 200.0).size("Rail", 70.0, 52.0);
+            h.at("Load cell", 610.0, 200.0).size("Load cell", 76.0, 52.0);
+            h.at("Ground", 420.0, 350.0).size("Ground", 60.0, 48.0);
+            h.at("Air (acoustic)", 880.0, 0.0).size("Air (acoustic)", 170.0, 96.0);
+            h.at("Rotor acoustics", 1130.0, 0.0).size("Rotor acoustics", 150.0, 96.0);
+            h.at("Floor", 780.0, 170.0).size("Floor", 76.0, 52.0);
+            h.at("Dome", 920.0, 170.0).size("Dome", 84.0, 56.0);
+            h.at("Observers", 1070.0, 170.0).size("Observers", 100.0, 60.0);
+        }
+        "robot_delta" => {
+            h.size("Base", 140.0, 560.0).at("Base", 0.0, 230.0);
+            h.size("Platform", 140.0, 560.0).at("Platform", 960.0, 230.0);
+            h.size("Grip", 56.0, 40.0).at("Grip", 1130.0, 230.0).size("Payload", 80.0, 60.0).at("Payload", 1260.0, 230.0);
+            for k in 0..3usize {
+                let y = 230.0 * k as f32;
+                let n = k + 1;
+                h.at(&format!("J{n}"), 250.0, y + 35.0).at(&format!("J{n} PID"), 250.0, y - 70.0);
+                h.size(&format!("Arm{n}"), 110.0, 56.0).at(&format!("Arm{n}"), 490.0, y);
+                for (tag, dy) in [("a", -50.0f32), ("b", 50.0)] {
+                    h.size(&format!("Rod{n}{tag}"), 70.0, 40.0).at(&format!("Rod{n}{tag}"), 730.0, y + dy);
+                }
+            }
+        }
         _ => return false,
     }
     true

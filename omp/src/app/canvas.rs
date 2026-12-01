@@ -1,10 +1,10 @@
-//! Model map: a 2D canvas on which components are placed and their ports wired together.
+//! Model map: a 2D canvas on which components are placed and their interfaces wired together.
 //! Connections are straight line segments through optional control points: drag anywhere
 //! on a line to insert a control point and move it, double-click a control point to remove it.
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use omp::library::{self, Domain, Side};
-use omp::model::{PortPlace, PortRef, Project};
+use omp::model::{InterfacePlace, InterfaceRef, Project};
 use std::collections::HashMap;
 use omp::validate::Issue;
 
@@ -28,25 +28,25 @@ enum Drag {
     Pan,
     Move(u32),
     MoveNote(usize),
-    Wire(PortRef, Pos2),
+    Wire(InterfaceRef, Pos2),
     /// control point `1` of connection `0`
     Ctrl(usize, usize),
     /// resizing a component box from its bottom-right corner
     Resize(u32),
-    /// drawing a connection from a component (its port is chosen on release)
+    /// drawing a connection from a component (its interface is chosen on release)
     WireComp(u32, Pos2),
 }
 
-/// A connection waiting for the user to choose its ports (several valid port pairs).
+/// A connection waiting for the user to choose its interfaces (several valid interface pairs).
 #[derive(Clone, Debug)]
 pub struct PendingConn {
     pub a: u32,
     pub b: u32,
-    /// valid (port of a, port of b) pairs, best first
+    /// valid (interface of a, interface of b) pairs, best first
     pub pairs: Vec<(String, String)>,
     pub pa: String,
     pub pb: String,
-    pub ends: Option<[PortPlace; 2]>,
+    pub ends: Option<[InterfacePlace; 2]>,
     pub auto_sides: bool,
 }
 
@@ -68,7 +68,7 @@ pub struct Canvas {
     pub edit_conn: bool,
     /// first component picked in edit-connections mode
     pub pick: Option<u32>,
-    /// connection waiting for the port choice (popup)
+    /// connection waiting for the interface choice (popup)
     pub pending: Option<PendingConn>,
 }
 
@@ -92,19 +92,30 @@ impl Default for Canvas {
     }
 }
 
+impl Canvas {
+    /// Forgets what refers to ids and indices of the model state that was replaced (undo / redo): the
+    /// drag in progress, the bend point, the first pick of the connect mode and the interface-choice popup.
+    pub fn reset_transient(&mut self) {
+        self.drag = Drag::None;
+        self.bend = None;
+        self.pick = None;
+        self.pending = None;
+    }
+}
+
 fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
-/// Port positions (canvas units) of a component placed at `pos` (box center). Ports keep their
-/// default side unless moved by the user; the ports of each side are spread evenly along it
-/// (one port sits in the middle).
-pub fn port_positions(c: &omp::model::Component) -> Vec<(String, Pos2, Domain, bool, Vec2)> {
-    library::port_points(c).into_iter().map(|(p, pt, d)| (p.name, Pos2::new(pt[0], pt[1]), p.domain, p.owner, Vec2::new(d[0], d[1]))).collect()
+/// Interface positions (canvas units) of a component placed at `pos` (box center). Interfaces keep their
+/// default side unless moved by the user; the interfaces of each side are spread evenly along it
+/// (one interface sits in the middle).
+pub fn interface_positions(c: &omp::model::Component) -> Vec<(String, Pos2, Domain, bool, Vec2)> {
+    library::interface_points(c).into_iter().map(|(p, pt, d)| (p.name, Pos2::new(pt[0], pt[1]), p.domain, p.owner, Vec2::new(d[0], d[1]))).collect()
 }
 
 /// Adds the connection with its line attachment.
-fn finish_connection(project: &mut Project, a: u32, pa: &str, b: u32, pb: &str, ends: Option<[PortPlace; 2]>, auto_sides: bool) -> bool {
+fn finish_connection(project: &mut Project, a: u32, pa: &str, b: u32, pb: &str, ends: Option<[InterfacePlace; 2]>, auto_sides: bool) -> bool {
     if !project.connect((a, pa), (b, pb)) {
         return false;
     }
@@ -196,7 +207,7 @@ pub fn side_point(r: Rect, side: Side, order: f32) -> Pos2 {
 }
 
 /// Side of a box nearest to `p`, with the position of `p` along it.
-pub fn nearest_side(r: Rect, p: Pos2) -> PortPlace {
+pub fn nearest_side(r: Rect, p: Pos2) -> InterfacePlace {
     let (dl, dr, dt, db) = ((p.x - r.left()).abs(), (p.x - r.right()).abs(), (p.y - r.top()).abs(), (p.y - r.bottom()).abs());
     let m = dl.min(dr).min(dt).min(db);
     let (side, order) = if m == dl {
@@ -208,7 +219,7 @@ pub fn nearest_side(r: Rect, p: Pos2) -> PortPlace {
     } else {
         (Side::Bottom, (p.x - r.left()) / r.width())
     };
-    PortPlace { side, order: order.clamp(0.08, 0.92) }
+    InterfacePlace { side, order: order.clamp(0.08, 0.92) }
 }
 
 /// Sides of two boxes that face each other (the shortest line between them).
@@ -224,15 +235,15 @@ pub fn facing_sides(a: Rect, b: Rect) -> (Side, Side) {
     }
 }
 
-/// Canvas points where each connection leaves its two boxes: at the ports, at the stored side
+/// Canvas points where each connection leaves its two boxes: at the interfaces, at the stored side
 /// anchors, or (auto sides) on the facing sides, spread evenly when several lines share a side.
 pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
     let rects: HashMap<u32, Rect> = project.components.iter().map(|c| (c.id, comp_rect(c))).collect();
-    let mut port_pos: HashMap<(u32, &str), Pos2> = HashMap::new();
-    let ports: Vec<(u32, Vec<(String, Pos2, Domain, bool, Vec2)>)> = project.components.iter().map(|c| (c.id, port_positions(c))).collect();
-    for (id, ps) in &ports {
+    let mut interface_pos: HashMap<(u32, &str), Pos2> = HashMap::new();
+    let interfaces: Vec<(u32, Vec<(String, Pos2, Domain, bool, Vec2)>)> = project.components.iter().map(|c| (c.id, interface_positions(c))).collect();
+    for (id, ps) in &interfaces {
         for (n, p, ..) in ps {
-            port_pos.insert((*id, n.as_str()), *p);
+            interface_pos.insert((*id, n.as_str()), *p);
         }
     }
     let mut out: Vec<Option<(Pos2, Pos2)>> = vec![None; project.connections.len()];
@@ -241,7 +252,7 @@ pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
     let mut sides: Vec<Option<(Side, Side)>> = vec![None; project.connections.len()];
     for (i, c) in project.connections.iter().enumerate() {
         let (Some(ra), Some(rb)) = (rects.get(&c.a.comp), rects.get(&c.b.comp)) else { continue };
-        let (Some(pa), Some(pb)) = (port_pos.get(&(c.a.comp, c.a.port.as_str())), port_pos.get(&(c.b.comp, c.b.port.as_str()))) else { continue };
+        let (Some(pa), Some(pb)) = (interface_pos.get(&(c.a.comp, c.a.interface.as_str())), interface_pos.get(&(c.b.comp, c.b.interface.as_str()))) else { continue };
         if c.auto_sides {
             // with bend points, each end faces its nearest bend point
             let ta = c.pts.first().map(|p| Rect::from_center_size(Pos2::new(p[0], p[1]), Vec2::ZERO)).unwrap_or(*rb);
@@ -279,27 +290,27 @@ pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
     out
 }
 
-/// Side and position of a port on its box.
-fn port_place(c: &omp::model::Component, port: &str) -> Option<PortPlace> {
-    let (_, p, ..) = port_positions(c).into_iter().find(|x| x.0 == port)?;
+/// Side and position of an interface on its box.
+fn interface_place(c: &omp::model::Component, interface: &str) -> Option<InterfacePlace> {
+    let (_, p, ..) = interface_positions(c).into_iter().find(|x| x.0 == interface)?;
     Some(nearest_side(comp_rect(c), p))
 }
 
 impl Canvas {
-    /// Connects `a` and `b` (optionally with fixed ports): directly when the port pair is
-    /// obvious, else through the port-choice popup. Returns true if the project changed.
-    pub fn request_connection(&mut self, project: &mut Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>, ends: Option<[PortPlace; 2]>, auto_sides: bool) -> bool {
+    /// Connects `a` and `b` (optionally with fixed interfaces): directly when the interface pair is
+    /// obvious, else through the interface-choice popup. Returns true if the project changed.
+    pub fn request_connection(&mut self, project: &mut Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>, ends: Option<[InterfacePlace; 2]>, auto_sides: bool) -> bool {
         let names = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
-        let pairs = omp::validate::port_pairs(project, a, pa, b, pb);
+        let pairs = omp::validate::interface_pairs(project, a, pa, b, pb);
         if pairs.is_empty() {
             // explain with the reason of the most likely pair
             let why = match (pa, pb) {
-                (Some(x), Some(y)) => omp::validate::check_connection(project, &PortRef { comp: a, port: x.into() }, &PortRef { comp: b, port: y.into() }).err(),
+                (Some(x), Some(y)) => omp::validate::check_connection(project, &InterfaceRef { comp: a, interface: x.into() }, &InterfaceRef { comp: b, interface: y.into() }).err(),
                 _ => None,
             };
             self.message = Some(match why {
                 Some(e) => format!("connection refused: {e}"),
-                None => format!("connection refused: no compatible ports between {} and {} (or they are already connected)", names(a), names(b)),
+                None => format!("connection refused: no compatible interfaces between {} and {} (or they are already connected)", names(a), names(b)),
             });
             return false;
         }
@@ -313,36 +324,36 @@ impl Canvas {
         false
     }
 
-    /// Port-choice popup of a pending connection. Returns true if the project changed.
+    /// Interface-choice popup of a pending connection. Returns true if the project changed.
     fn pending_window(&mut self, ctx: &egui::Context, project: &mut Project) -> bool {
         let Some(pc) = self.pending.as_mut() else { return false };
         let name = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
         let (na, nb) = (name(pc.a), name(pc.b));
         let mut done: Option<bool> = None;
-        egui::Window::new("Choose the ports to connect").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            ui.label(format!("Several ports of {na} and {nb} can be connected. Choose the pair:"));
+        egui::Window::new("Choose the interfaces to connect").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            ui.label(format!("Several interfaces of {na} and {nb} can be connected. Choose the pair:"));
             ui.add_space(4.0);
-            let mut a_ports: Vec<String> = vec![];
+            let mut a_interfaces: Vec<String> = vec![];
             for (x, _) in &pc.pairs {
-                if !a_ports.contains(x) {
-                    a_ports.push(x.clone());
+                if !a_interfaces.contains(x) {
+                    a_interfaces.push(x.clone());
                 }
             }
-            egui::Grid::new("pending_ports").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label(format!("{na} port"));
+            egui::Grid::new("pending_interfaces").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label(format!("{na} interface"));
                 egui::ComboBox::from_id_salt("pa").selected_text(pc.pa.clone()).show_ui(ui, |ui| {
-                    for x in &a_ports {
+                    for x in &a_interfaces {
                         ui.selectable_value(&mut pc.pa, x.clone(), x);
                     }
                 });
                 ui.end_row();
-                let b_ports: Vec<String> = pc.pairs.iter().filter(|(x, _)| *x == pc.pa).map(|(_, y)| y.clone()).collect();
-                if !b_ports.contains(&pc.pb) {
-                    pc.pb = b_ports.first().cloned().unwrap_or_default();
+                let b_interfaces: Vec<String> = pc.pairs.iter().filter(|(x, _)| *x == pc.pa).map(|(_, y)| y.clone()).collect();
+                if !b_interfaces.contains(&pc.pb) {
+                    pc.pb = b_interfaces.first().cloned().unwrap_or_default();
                 }
-                ui.label(format!("{nb} port"));
+                ui.label(format!("{nb} interface"));
                 egui::ComboBox::from_id_salt("pb").selected_text(pc.pb.clone()).show_ui(ui, |ui| {
-                    for y in &b_ports {
+                    for y in &b_interfaces {
                         ui.selectable_value(&mut pc.pb, y.clone(), y);
                     }
                 });
@@ -447,18 +458,18 @@ impl Canvas {
 
         let pointer = resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()));
 
-        // port screen positions
-        let mut ports: Vec<(PortRef, Pos2, Domain, bool, Vec2)> = vec![];
+        // interface screen positions
+        let mut interfaces: Vec<(InterfaceRef, Pos2, Domain, bool, Vec2)> = vec![];
         for c in &project.components {
-            for (name, p, d, owner, dir) in port_positions(c) {
-                ports.push((PortRef { comp: c.id, port: name }, self.to_screen(origin, p), d, owner, dir));
+            for (name, p, d, owner, dir) in interface_positions(c) {
+                interfaces.push((InterfaceRef { comp: c.id, interface: name }, self.to_screen(origin, p), d, owner, dir));
             }
         }
-        let port_r = (6.0 * self.zoom).clamp(4.5, 9.0);
+        let interface_r = (6.0 * self.zoom).clamp(4.5, 9.0);
         // generous pick radius: starting a connection should not need pixel precision
-        let port_hit = (port_r + 7.0).max(12.0);
-        let hit_port = |p: Pos2| -> Option<usize> {
-            ports.iter().enumerate().filter(|(_, x)| x.1.distance(p) < port_hit).min_by(|a, b| a.1.1.distance(p).partial_cmp(&b.1.1.distance(p)).unwrap()).map(|(i, _)| i)
+        let interface_hit = (interface_r + 7.0).max(12.0);
+        let hit_interface = |p: Pos2| -> Option<usize> {
+            interfaces.iter().enumerate().filter(|(_, x)| x.1.distance(p) < interface_hit).min_by(|a, b| a.1.1.distance(p).partial_cmp(&b.1.1.distance(p)).unwrap()).map(|(i, _)| i)
         };
         let comp_rects: Vec<(u32, Rect)> = project
             .components
@@ -472,7 +483,7 @@ impl Canvas {
         };
         // bottom-right corner handle of a box
         let hit_corner = |p: Pos2| -> Option<u32> { comp_rects.iter().rev().find(|(_, r)| r.right_bottom().distance(p) < 9.0).map(|(id, _)| *id) };
-        let find_port = |r: &PortRef| ports.iter().find(|x| &x.0 == r);
+        let find_interface = |r: &InterfaceRef| interfaces.iter().find(|x| &x.0 == r);
         // connection polylines (screen)
         let ends = conn_points(project);
         let paths: Vec<Option<(Vec<Pos2>, Domain)>> = project
@@ -480,8 +491,8 @@ impl Canvas {
             .iter()
             .zip(&ends)
             .map(|(c, e)| {
-                let a = find_port(&c.a)?;
-                find_port(&c.b)?;
+                let a = find_interface(&c.a)?;
+                find_interface(&c.b)?;
                 let (pa, pb) = (*e)?;
                 let mut v = vec![self.to_screen(origin, pa)];
                 v.extend(c.pts.iter().map(|p| self.to_screen(origin, Pos2::new(p[0], p[1]))));
@@ -521,8 +532,8 @@ impl Canvas {
         if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos() {
                 self.bend = None;
-                if let Some(i) = hit_port(p) {
-                    self.drag = Drag::Wire(ports[i].0.clone(), ports[i].1);
+                if let Some(i) = hit_interface(p) {
+                    self.drag = Drag::Wire(interfaces[i].0.clone(), interfaces[i].1);
                 } else if let Some(id) = hit_corner(p).filter(|_| !self.edit_conn) {
                     self.selected = Some(Selection::Comp(id));
                     self.drag = Drag::Resize(id);
@@ -599,48 +610,48 @@ impl Canvas {
             match &start_drag {
                 Drag::Wire(_, _) | Drag::WireComp(_, _) if pointer.is_some() => {
                     let p = pointer.unwrap();
-                    let (from_comp, from_port, start) = match &start_drag {
-                        Drag::Wire(f, s0) => (f.comp, Some(f.port.clone()), *s0),
+                    let (from_comp, from_interface, start) = match &start_drag {
+                        Drag::Wire(f, s0) => (f.comp, Some(f.interface.clone()), *s0),
                         Drag::WireComp(c, s0) => (*c, None, *s0),
                         _ => unreachable!(),
                     };
                     let own = comp_rects.iter().find(|(id, _)| *id == from_comp).map(|x| x.1);
-                    // releasing on another port of the same box also moves the port (reordering)
-                    let on_port = hit_port(p).filter(|i| ports[*i].0.comp != from_comp);
+                    // releasing on another interface of the same box also moves the interface (reordering)
+                    let on_interface = hit_interface(p).filter(|i| interfaces[*i].0.comp != from_comp);
                     let target = hit_comp(p).filter(|id| *id != from_comp);
-                    if let (Some(port), None, None, Some(r)) = (&from_port, on_port, target, own.filter(|r| r.expand(18.0 * self.zoom).contains(p))) {
-                        // released on (or next to) its own box: move the port to the nearest side
+                    if let (Some(interface), None, None, Some(r)) = (&from_interface, on_interface, target, own.filter(|r| r.expand(18.0 * self.zoom).contains(p))) {
+                        // released on (or next to) its own box: move the interface to the nearest side
                         let pl = nearest_side(r, p);
                         if let Some(c) = project.comp_mut(from_comp) {
-                            c.port_places.insert(port.clone(), PortPlace { side: pl.side, order: pl.order });
+                            c.interface_places.insert(interface.clone(), InterfacePlace { side: pl.side, order: pl.order });
                             changed = true;
                         }
                         self.message = None;
-                    } else if let Some(i) = on_port {
-                        // dropped on a port: that port is the other end
-                        let to = ports[i].0.clone();
-                        let ends = if from_port.is_some() || self.edit_conn {
+                    } else if let Some(i) = on_interface {
+                        // dropped on an interface: that interface is the other end
+                        let to = interfaces[i].0.clone();
+                        let ends = if from_interface.is_some() || self.edit_conn {
                             None
                         } else {
                             let ra = own.unwrap();
                             let a_place = nearest_side(Rect::from_min_max(self.to_canvas(origin, ra.min), self.to_canvas(origin, ra.max)), self.to_canvas(origin, start));
-                            project.comp(to.comp).and_then(|c| port_place(c, &to.port)).map(|b_place| [a_place, b_place])
+                            project.comp(to.comp).and_then(|c| interface_place(c, &to.interface)).map(|b_place| [a_place, b_place])
                         };
-                        changed |= self.request_connection(project, from_comp, from_port.as_deref(), to.comp, Some(&to.port), ends, self.edit_conn);
+                        changed |= self.request_connection(project, from_comp, from_interface.as_deref(), to.comp, Some(&to.interface), ends, self.edit_conn);
                     } else if let Some(b) = target {
                         // dropped anywhere on another box: the line attaches where it was drawn
                         let crect = |id: u32| project.comp(id).map(comp_rect);
                         let ends = match (crect(from_comp), crect(b)) {
                             (Some(ra), Some(rb)) if !self.edit_conn => {
-                                let a_place = match &from_port {
-                                    Some(port) => project.comp(from_comp).and_then(|c| port_place(c, port)).unwrap_or(nearest_side(ra, self.to_canvas(origin, start))),
+                                let a_place = match &from_interface {
+                                    Some(interface) => project.comp(from_comp).and_then(|c| interface_place(c, interface)).unwrap_or(nearest_side(ra, self.to_canvas(origin, start))),
                                     None => nearest_side(ra, self.to_canvas(origin, start)),
                                 };
                                 Some([a_place, nearest_side(rb, self.to_canvas(origin, p))])
                             }
                             _ => None,
                         };
-                        changed |= self.request_connection(project, from_comp, from_port.as_deref(), b, None, ends, self.edit_conn);
+                        changed |= self.request_connection(project, from_comp, from_interface.as_deref(), b, None, ends, self.edit_conn);
                     }
                 }
                 _ => {}
@@ -773,9 +784,9 @@ impl Canvas {
                     }
                     ui.close();
                 }
-                if project.comp(id).map(|c| !c.port_places.is_empty()).unwrap_or(false) && ui.button("Reset port positions").clicked() {
+                if project.comp(id).map(|c| !c.interface_places.is_empty()).unwrap_or(false) && ui.button("Reset interface positions").clicked() {
                     if let Some(c) = project.comp_mut(id) {
-                        c.port_places.clear();
+                        c.interface_places.clear();
                         changed = true;
                     }
                     ui.close();
@@ -809,7 +820,7 @@ impl Canvas {
                     }
                     ui.close();
                 }
-                if ui.button("Disconnect all ports").clicked() {
+                if ui.button("Disconnect all interfaces").clicked() {
                     disconnect = Some(id);
                     ui.close();
                 }
@@ -861,9 +872,9 @@ impl Canvas {
         // ---------------------------------------------------------------- drawing
         let bad_conn: Vec<usize> = issues.iter().filter(|i| i.error).filter_map(|i| i.conn).collect();
         // ends of side-attached lines, painted over the boxes so they stay visible:
-        // (point, direction into the line, color, port label)
+        // (point, direction into the line, color, interface label)
         let mut end_marks: Vec<(Pos2, Vec2, Pos2, Color32, Option<String>)> = vec![];
-        let hover_conn = pointer.and_then(|p| if hit_port(p).is_none() && hit_comp(p).is_none() { hit_conn(p).map(|x| x.0) } else { None });
+        let hover_conn = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() { hit_conn(p).map(|x| x.0) } else { None });
         for (i, c) in paths.iter().enumerate() {
             let Some((pts, dom)) = c else { continue };
             let sel = self.selected == Some(Selection::Conn(i));
@@ -876,14 +887,14 @@ impl Canvas {
                 rgb(dom.color())
             };
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, col)));
-            // lines attached to a box side (not at the port): dot + port name on multi-port boxes
+            // lines attached to a box side (not at the interface): dot + interface name on multi-interface boxes
             let conn = &project.connections[i];
             if conn.auto_sides || conn.ends.is_some() {
                 for (end, r, q) in [(0usize, &conn.a, pts[1]), (1, &conn.b, pts[pts.len() - 2])] {
                     let at = if end == 0 { pts[0] } else { pts[pts.len() - 1] };
-                    let multi = project.comp(r.comp).map(|c| library::ports_of(c).len() > 1).unwrap_or(false);
+                    let multi = project.comp(r.comp).map(|c| library::interfaces_of(c).len() > 1).unwrap_or(false);
                     let center = comp_rects.iter().find(|x| x.0 == r.comp).map(|x| x.1.center()).unwrap_or(at);
-                    end_marks.push((at, (q - at).normalized(), center, col, if multi && self.zoom > 0.55 { Some(r.port.clone()) } else { None }));
+                    end_marks.push((at, (q - at).normalized(), center, col, if multi && self.zoom > 0.55 { Some(r.interface.clone()) } else { None }));
                 }
             }
             if sel || hover_conn == Some(i) {
@@ -896,7 +907,7 @@ impl Canvas {
                 }
             }
         }
-        // signal links of PID controllers (no ports: the measured channel and the driven input are named in the
+        // signal links of PID controllers (no interfaces: the measured channel and the driven input are named in the
         // attributes): thin dashed arrows plant -> controller and controller -> plant, under the boxes
         {
             let sig_col = if dark { Color32::from_rgb(150, 160, 185) } else { Color32::from_rgb(105, 115, 140) };
@@ -907,11 +918,11 @@ impl Canvas {
         }
         if let Drag::Wire(from, start) = &self.drag {
             if let Some(r) = comp_rects.iter().find(|(id, _)| *id == from.comp).map(|x| x.1)
-                && pointer.map(|p| r.expand(18.0 * self.zoom).contains(p) && hit_port(p).is_none() && hit_comp(p).is_none_or(|c| c == from.comp)).unwrap_or(false) {
+                && pointer.map(|p| r.expand(18.0 * self.zoom).contains(p) && hit_interface(p).is_none() && hit_comp(p).is_none_or(|c| c == from.comp)).unwrap_or(false) {
                     painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(1.5, Color32::from_rgb(120, 200, 255)), StrokeKind::Outside);
                 }
             if let Some(p) = pointer {
-                let dom = ports.iter().find(|x| x.0 == *from).map(|x| x.2).unwrap_or(Domain::Mech);
+                let dom = interfaces.iter().find(|x| x.0 == *from).map(|x| x.2).unwrap_or(Domain::Mech);
                 painter.line_segment([*start, p], Stroke::new(2.0, rgb(dom.color()).gamma_multiply(0.7)));
             }
         }
@@ -989,7 +1000,7 @@ impl Canvas {
                 painter.circle_filled(bc, 8.0, col);
                 painter.text(bc, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), Color32::WHITE);
                 if pointer.map(|p| p.distance(bc) < 10.0 || r.contains(p)).unwrap_or(false) && matches!(self.drag, Drag::None) {
-                    // painted last (over every box, line and port) once all boxes are drawn
+                    // painted last (over every box, line and interface) once all boxes are drawn
                     let t = mine.iter().map(|i| (i.error, i.msg.clone())).collect::<Vec<_>>();
                     issue_tip = Some((r, t, err));
                 }
@@ -1010,31 +1021,31 @@ impl Canvas {
                 painter.text(lp, Align2::CENTER_CENTER, l, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), text_col.gamma_multiply(0.75));
             }
         }
-        // ports
-        let connected: std::collections::HashSet<&PortRef> = project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
-        let mut hovered_port: Option<String> = None;
-        for (pr, p, dom, owner, _) in &ports {
+        // interfaces
+        let connected: std::collections::HashSet<&InterfaceRef> = project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
+        let mut hovered_interface: Option<String> = None;
+        for (pr, p, dom, owner, _) in &interfaces {
             let col = rgb(dom.color());
             let is_con = connected.contains(pr);
             if *owner {
-                let r = Rect::from_center_size(*p, Vec2::splat(port_r * 1.8));
+                let r = Rect::from_center_size(*p, Vec2::splat(interface_r * 1.8));
                 painter.rect_filled(r, 1.0, if is_con { col } else { bg });
                 painter.rect_stroke(r, 1.0, Stroke::new(1.5, col), StrokeKind::Inside);
             } else {
-                painter.circle_filled(*p, port_r, if is_con { col } else { bg });
-                painter.circle_stroke(*p, port_r, Stroke::new(1.5, col));
+                painter.circle_filled(*p, interface_r, if is_con { col } else { bg });
+                painter.circle_stroke(*p, interface_r, Stroke::new(1.5, col));
             }
             if let Some(pp) = pointer {
-                if pp.distance(*p) < port_hit && matches!(self.drag, Drag::None) {
-                    painter.circle_stroke(*p, port_r + 3.0, Stroke::new(1.5, col.gamma_multiply(0.6)));
+                if pp.distance(*p) < interface_hit && matches!(self.drag, Drag::None) {
+                    painter.circle_stroke(*p, interface_r + 3.0, Stroke::new(1.5, col.gamma_multiply(0.6)));
                 }
-                if pp.distance(*p) < port_hit {
+                if pp.distance(*p) < interface_hit {
                     let cname = project.comp(pr.comp).map(|c| c.name.clone()).unwrap_or_default();
-                    hovered_port = Some(format!(
+                    hovered_interface = Some(format!(
                         "{cname} : {}\n{} · {}",
-                        pr.port,
+                        pr.interface,
                         dom.name(),
-                        if *owner { "owner port (body / shaft / node set)" } else { "connector port" }
+                        if *owner { "owner interface (body / shaft / node set)" } else { "connector interface" }
                     ));
                 }
             }
@@ -1045,7 +1056,7 @@ impl Canvas {
             let galley = painter.layout(n.text.clone(), note_font.clone(), if sel { Color32::from_rgb(255, 210, 60) } else { text_col.gamma_multiply(0.75) }, note_wrap);
             painter.galley(s, galley, text_col);
         }
-        if let Some(t) = hovered_port
+        if let Some(t) = hovered_interface
             && let Some(p) = pointer {
                 let galley = painter.layout_no_wrap(t, FontId::proportional(12.0), text_col);
                 let r = Rect::from_min_size(p + Vec2::new(14.0, 10.0), galley.size() + Vec2::splat(8.0));
@@ -1093,16 +1104,16 @@ impl Canvas {
             if let Some(a) = self.pick.and_then(|c| project.comp(c)) {
                 format!("Edit connections: click the component to connect {} to (Esc: cancel)", a.name)
             } else {
-                "Edit connections: click a component, then another to connect them (or drag from one to the other) · click a line to edit its ports · Esc: leave the mode".into()
+                "Edit connections: click a component, then another to connect them (or drag from one to the other) · click a line to edit its interfaces · Esc: leave the mode".into()
             }
         } else if let Some(k) = self.placing {
             format!("Click on the map to place a {} (Esc to cancel)", library::def(k).map(|d| d.name).unwrap_or(k))
         } else if let Some(m) = &self.message {
             m.clone()
         } else if project.components.is_empty() {
-            "Drag a component from the library on the left onto the map (or click it, then click here). Drag from a port to another port to connect.".into()
+            "Drag a component from the library on the left onto the map (or click it, then click here). Drag from an interface to another interface to connect.".into()
         } else {
-            "drag: move / pan · drag from a port or a box border onto another box: connect · drag a port onto a side of its box: move it · drag a box corner: resize · drag a line: add a bend point · click a bend point + Del (or double-click it): remove it · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
+            "drag: move / pan · drag from an interface or a box border onto another box: connect · drag an interface onto a side of its box: move it · drag a box corner: resize · drag a line: add a bend point · click a bend point + Del (or double-click it): remove it · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
         };
         changed |= self.pending_window(ui.ctx(), project);
         let hc = if self.message.is_some() && self.placing.is_none() { Color32::from_rgb(235, 110, 90) } else { Color32::GRAY };

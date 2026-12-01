@@ -337,7 +337,8 @@ impl OmpApp {
                 if !self.examples.filter.is_empty() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Clear the search").clicked() {
                     self.examples.filter.clear();
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.examples.filter).hint_text("search all examples…").desired_width(260.0));
+                // fixed id: the clear button before it appears once there is text, which would shift an automatic id and drop the focus
+                ui.add(egui::TextEdit::singleline(&mut self.examples.filter).id(egui::Id::unique("examples_search")).hint_text("search examples…").desired_width(260.0));
                 icons::show(ui, ic::SEARCH, 16.0, ui.visuals().weak_text_color());
             });
         });
@@ -410,7 +411,7 @@ impl OmpApp {
             }
         });
         if searching {
-            ui.label(RichText::new("Searching all physics groups and problem types.").small().weak());
+            ui.label(RichText::new("The search narrows the selected physics and problem type.").small().weak());
         }
         ui.add_space(10.0);
         // the examples that pass the filters, grouped by topic in alphabetical order (as in the menu)
@@ -427,10 +428,9 @@ impl OmpApp {
         let mut list: Vec<usize> = (0..demos.len())
             .filter(|i| {
                 let d = &demos[*i];
-                if searching {
-                    return d.name.to_lowercase().contains(&f) || d.id.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.topic.to_lowercase().contains(&f) || phys_names(*i).contains(&f);
-                }
-                sel_phys.is_none_or(|p| phys.is_some_and(|v| v[*i].contains(&p))) && self.examples.topic.is_none_or(|t| t == d.topic)
+                // the text search is one more filter on top of the physics and problem type selection
+                let text_ok = !searching || d.name.to_lowercase().contains(&f) || d.id.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.topic.to_lowercase().contains(&f) || phys_names(*i).contains(&f);
+                text_ok && sel_phys.is_none_or(|p| phys.is_some_and(|v| v[*i].contains(&p))) && self.examples.topic.is_none_or(|t| t == d.topic)
             })
             .collect();
         list.sort_by_key(|i| order.iter().position(|t| *t == demos[*i].topic).unwrap_or(0));

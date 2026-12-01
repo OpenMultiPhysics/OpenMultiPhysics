@@ -36,7 +36,7 @@ fn key(c: &Curve) -> (String, String) {
 }
 
 fn log_label(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-9 { format!("1e{}", v.round() as i32) } else { format!("{:.2e}", 10f64.powf(v)) }
+    viewkit::log_tick(v)
 }
 
 impl CurveView {

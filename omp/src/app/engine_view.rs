@@ -18,7 +18,8 @@
 use super::viewkit::{self, Hover, UnitSel};
 use eframe::egui::{self, Color32, Id, RichText, Stroke};
 use egui_plot::{Line, LineStyle, PlotPoint, PlotPoints, Points};
-use omp::model::{StudyKind, fmt_num};
+use super::viewkit::fmt2;
+use omp::model::StudyKind;
 use omp::run::CaseResult;
 use std::cmp::Ordering;
 use std::f64::consts::PI;
@@ -365,7 +366,7 @@ struct PlotSpec {
 }
 
 fn log_label(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-9 { format!("1e{}", v.round() as i32) } else { format!("{:.2e}", 10f64.powf(v)) }
+    viewkit::log_tick(v)
 }
 
 fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
@@ -444,7 +445,7 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
             let c = tr.position_from_point(&PlotPoint::new(tx(xs.v(p[0])), ty(ys.v(p[1]))));
             painter.circle_filled(c, 4.5, ln.color);
             painter.circle_stroke(c, 4.5, Stroke::new(1.0, Color32::WHITE));
-            viewkit::tip(&painter, frame, ptr, &format!("{}\n{} = {} {}\n{} = {} {}", ln.name, s.x.0, fmt_num(xs.v(p[0])), xs.shown, s.y.0, fmt_num(ys.v(p[1])), ys.shown), ui.visuals().dark_mode);
+            viewkit::tip(&painter, frame, ptr, &format!("{}\n{} = {} {}\n{} = {} {}", ln.name, s.x.0, fmt2(xs.v(p[0])), xs.shown, s.y.0, fmt2(ys.v(p[1])), ys.shown), ui.visuals().dark_mode);
         }
     }
     viewkit::axis_chips(ui, &resp.response, &tr, Some((s.x.0, s.x.1)), Some((s.y.0, s.y.1)));
@@ -547,7 +548,7 @@ impl EngineView {
         // header: what is shown and hints
         let ncyc = c.cyls.iter().map(|x| x.cycles.iter().filter(|y| y.st.is_some()).count()).max().unwrap_or(0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{} · {} cylinder(s) · {} complete cycle(s) · mean speed {} rpm", r.case_name, c.cyls.len(), ncyc, fmt_num(c.rpm_mean.round()))).weak());
+            ui.label(RichText::new(format!("{} · {} cylinder(s) · {} complete cycle(s) · mean speed {} rpm", r.case_name, c.cyls.len(), ncyc, fmt2(c.rpm_mean))).weak());
             if let Some(&i) = sel.first() {
                 if let Some(j) = cycles[i] {
                     let cy = &c.cyls[i].cycles[j];
@@ -608,7 +609,7 @@ impl EngineView {
                     ui.label(RichText::new(h).strong());
                 }
                 ui.end_row();
-                let num = |v: f64| if v.is_finite() { viewkit::fmt_val(v) } else { "–".into() };
+                let num = |v: f64| if v.is_finite() { fmt2(v) } else { "–".into() };
                 let (mut w_sum, mut p_sum, mut q_sum, mut vd_sum, mut nst, mut pmax) = (0.0, 0.0, 0.0, 0.0, 0, f64::NEG_INFINITY);
                 for (i, cd) in c.cyls.iter().enumerate() {
                     let on = self.sel.get(i).copied().unwrap_or(false);

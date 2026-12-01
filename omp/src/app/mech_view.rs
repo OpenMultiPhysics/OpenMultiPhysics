@@ -1,6 +1,8 @@
 //! Mechanics view: the mechanical system on the model-map layout as a schematic of its parts.
 //! Shafts turn with their angle, springs stretch and compress with their deflection (zigzag
-//! length) next to a dashpot, gears spin with the shafts they connect, clutches close with their
+//! length) next to a dashpot, gears spin with the shafts they connect (toothed pitch outlines with the
+//! tooth counts, belts wrapped around pulleys, planetary sets, motors with housing and rotor; the
+//! "drivetrain detail" option), clutches close with their
 //! engagement, sources and loads carry torque / force arrows. The connections carry the POWER
 //! flow: line width ∝ √|P|, dots moving in the direction of the energy transfer. The tree lists every
 //! part as a collapsible node with its quantities (recorded channels such as reaction forces of joints,
@@ -15,8 +17,9 @@
 
 use super::viewkit::{self, along, arrow, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, FreqCurve, QSel, Qty, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
+use omp::mechviz::glyph::{self, Glyph, GlyphKind, Side, Tone};
+use omp::mechviz::teeth;
 use omp::mechviz::{MechGeo, MechViz};
-use omp::model::fmt_num;
 use omp::run::CaseResult;
 use std::f32::consts::{PI, TAU};
 
@@ -50,6 +53,9 @@ pub struct MechView {
     pub labels: bool,
     pub values: bool,
     pub panel: bool,
+    /// detailed drivetrain glyphs: toothed gears with the tooth counts, belt around the pulleys,
+    /// planetary sets, motors with housing and rotor
+    pub detail: bool,
     pub sel: Option<usize>,
     cam: Cam,
     cache: Option<Cache>,
@@ -57,7 +63,7 @@ pub struct MechView {
 
 impl Default for MechView {
     fn default() -> Self {
-        MechView { qs: QSel::default(), ftab: FTab::Bode, ref_sel: None, flows: true, dots: true, labels: true, values: true, panel: true, sel: None, cam: Cam::default(), cache: None }
+        MechView { qs: QSel::default(), ftab: FTab::Bode, ref_sel: None, flows: true, dots: true, labels: true, values: true, panel: true, detail: true, sel: None, cam: Cam::default(), cache: None }
     }
 }
 
@@ -148,6 +154,7 @@ impl MechView {
         ui.checkbox(&mut self.labels, "labels");
         ui.checkbox(&mut self.values, "values").on_hover_text("Angle / deflection / speed next to the parts");
         ui.checkbox(&mut self.panel, "plots of the checked quantities");
+        ui.checkbox(&mut self.detail, "drivetrain detail").on_hover_text("Toothed gears with tooth counts, belt wrapped around the pulleys, planetary sets (sun, planets, ring, carrier) and motors with housing and rotor, turning with the recorded angles");
         ui.separator();
         ui.label(RichText::new("Components").strong());
         let freq = r.kind == omp::model::StudyKind::Frequency && freqs(r, m).is_some();
@@ -235,7 +242,7 @@ impl MechView {
             if d < 6.0 {
                 let (na, nb) = (&lay.comps[l.a.0].name, &lay.comps[l.b.0].name);
                 let (from, tow) = if p >= 0.0 { (na, nb) } else { (nb, na) };
-                tips.push((d + 4.0, format!("{na}.{} – {nb}.{}\npower {} W  {from} → {tow}\n{}", lay.comps[l.a.0].pins[l.a.1].name, lay.comps[l.b.0].pins[l.b.1].name, fmt_num(p.abs() as f64), if l.shaft { "rotational (shaft) connection" } else { "frame connection" })));
+                tips.push((d + 4.0, format!("{na}.{} – {nb}.{}\npower {} W  {from} → {tow}\n{}", lay.comps[l.a.0].pins[l.a.1].name, lay.comps[l.b.0].pins[l.b.1].name, viewkit::fmt2(p.abs() as f64), if l.shaft { "rotational (shaft) connection" } else { "frame connection" })));
             }
         }
 
@@ -285,11 +292,11 @@ impl MechView {
             let mut s = format!("{}  ({})", g.name, g.kind);
             let pw = power.get(ci).copied().unwrap_or(0.0);
             if !matches!(g.role.as_str(), "ground" | "joint" | "other") || pw != 0.0 {
-                s += &format!("\npower {} W ({})", fmt_num(pw.abs() as f64), if pw < 0.0 { "delivers" } else { "absorbs" });
+                s += &format!("\npower {} W ({})", viewkit::fmt2(pw.abs() as f64), if pw < 0.0 { "delivers" } else { "absorbs" });
             }
             for (n, i) in g.ch.iter().take(14) {
                 if let Some(v) = r.data.get(*i).and_then(|d| d.get(k)) {
-                    s += &format!("\n{n}: {} {}", fmt_num(*v), r.channels[*i].unit);
+                    s += &format!("\n{n}: {} {}", viewkit::fmt2(*v), r.channels[*i].unit);
                 }
             }
             if let Some(f) = kf {
@@ -307,10 +314,10 @@ impl MechView {
             self.sel = None;
         }
         let title = match (r.kind, kf) {
-            (_, Some(f)) => format!("{} · f = {} Hz (base state shown; ring = response amplitude)", r.case_name, fmt_num(fr.as_ref().map(|x| x[f]).unwrap_or(0.0))),
+            (_, Some(f)) => format!("{} · f = {} Hz (base state shown; ring = response amplitude)", r.case_name, viewkit::fmt2(fr.as_ref().map(|x| x[f]).unwrap_or(0.0))),
             (omp::model::StudyKind::Static, _) => format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "static equilibrium" }),
             (omp::model::StudyKind::Modal, _) => format!("{} · base state (modal study, mode shapes in the Modes tab)", r.case_name),
-            _ => format!("{} · t = {} s", r.case_name, fmt_num(r.time[k])),
+            _ => format!("{} · t = {}", r.case_name, viewkit::fmt_time(r.time[k])),
         };
         painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
         // legend of the power marks
@@ -439,8 +446,8 @@ impl MechView {
                                 ui.end_row();
                                 for (i, m) in r.modes.iter().enumerate().take(30) {
                                     ui.label(format!("{}", i + 1));
-                                    ui.label(viewkit::fmt_val(m.freq));
-                                    ui.label(viewkit::fmt_val(m.damping));
+                                    ui.label(viewkit::fmt2(m.freq));
+                                    ui.label(viewkit::fmt2(m.damping));
                                     ui.end_row();
                                 }
                             });
@@ -592,21 +599,11 @@ impl MechView {
             }
             "gear" => {
                 leads(c, &[]);
-                let ratio = g.par.iter().find(|x| x.0 == "ratio").map(|x| x.1.abs() as f32).filter(|x| *x > 1e-6).unwrap_or(1.0);
-                let (r1, r2) = (15.0 * z * (1.0 / ratio).clamp(0.6, 1.6).sqrt(), 15.0 * z * ratio.clamp(0.6, 1.6).sqrt());
-                let c1 = c - Vec2::new(r1 * 0.95, 0.0);
-                let c2 = c + Vec2::new(r2 * 0.95, 0.0);
-                let th = neighbor_angle(r, mv, ci, k);
-                for (cc, rr, a0, teeth) in [(c1, r1, th.0, (r1 / z * 0.8).round() as i32), (c2, r2, th.1, (r2 / z * 0.8).round() as i32)] {
-                    let n = teeth.max(6) as usize;
-                    let mut pts = vec![];
-                    for j in 0..n * 4 {
-                        let ang = a0 + TAU * j as f32 / (n * 4) as f32;
-                        let rt = if (j / 2) % 2 == 0 { rr } else { rr * 0.84 };
-                        pts.push(cc + Vec2::new(ang.cos(), -ang.sin()) * rt);
-                    }
-                    p.add(Shape::closed_line(pts, stroke));
-                    p.circle_filled(cc, 2.0 * z.sqrt(), ctx.tc);
+                let ang = derive_angles(r, mv, k);
+                if g.kind == "planetary" {
+                    draw_planetary(ctx, mv, ci, g, &ang, c, stroke, self.detail);
+                } else {
+                    draw_gear_pair(ctx, mv, ci, g, &ang, c, stroke, self.detail);
                 }
             }
             "clutch" => {
@@ -624,20 +621,52 @@ impl MechView {
             "source" | "load" => {
                 leads(c, &[]);
                 let rad = 15.0 * z;
-                p.circle(c, rad, mix(fill, Color32::from_rgb(255, 150, 70), 0.18), stroke);
+                let orange = Color32::from_rgb(255, 150, 70);
+                let rotary = matches!(g.kind.as_str(), "motor_rot" | "motor_speed" | "motor_angle" | "motor_driveline" | "engine");
+                let linear = matches!(g.kind.as_str(), "motor_lin" | "lin_actuator" | "hydraulic_actuator" | "motor_driveline_lin");
+                if self.detail && rotary {
+                    // stator housing with end bells, rotor disc with spokes turning with the recorded angle
+                    let hb = Rect::from_center_size(c, Vec2::new(rad * 2.6, rad * 2.1));
+                    p.rect(hb, CornerRadius::same(4), mix(fill, orange, 0.12), stroke, StrokeKind::Inside);
+                    for s in [-1.0f32, 1.0] {
+                        let x = c.x + s * rad * 1.05;
+                        p.line_segment([Pos2::new(x, hb.top() + 2.0), Pos2::new(x, hb.bottom() - 2.0)], Stroke::new(1.0, ctx.wall));
+                    }
+                    let th = ch(r, g, "angle", k).unwrap_or(0.0);
+                    p.circle(c, rad * 0.62, mix(fill, orange, 0.3), Stroke::new(1.2, ctx.tc.gamma_multiply(0.85)));
+                    for j in 0..3 {
+                        let a0 = th + TAU * j as f32 / 3.0;
+                        p.line_segment([c, c + Vec2::new(a0.cos(), -a0.sin()) * rad * 0.6], Stroke::new(1.4, ctx.tc.gamma_multiply(0.85)));
+                    }
+                    p.circle_filled(c, rad * 0.14, ctx.tc);
+                } else if self.detail && linear {
+                    // cylinder housing with a rod that extends with the recorded position
+                    let hb = Rect::from_center_size(c - Vec2::new(rad * 0.55, 0.0), Vec2::new(rad * 1.7, rad * 1.1));
+                    p.rect(hb, CornerRadius::same(2), mix(fill, orange, 0.12), stroke, StrokeKind::Inside);
+                    let frac = v("position").map(|x| (x / ch_max(r, g, "position").max(1e-9)).clamp(-1.0, 1.0)).unwrap_or(0.0);
+                    let tip = Pos2::new(hb.right() + rad * (0.5 + 0.5 * frac), c.y);
+                    p.line_segment([Pos2::new(hb.center().x, c.y), tip], Stroke::new(stroke.width + 0.8, ctx.tc));
+                    p.line_segment([tip - Vec2::new(0.0, rad * 0.4), tip + Vec2::new(0.0, rad * 0.4)], Stroke::new(stroke.width + 1.0, ctx.tc));
+                } else {
+                    p.circle(c, rad, mix(fill, orange, 0.18), stroke);
+                }
                 let q = v("motor torque").or(v("applied torque")).or(v("torque")).or(v("engine torque")).or(v("force")).or(v("applied force")).unwrap_or(0.0);
                 let a = (q.abs() / cache.f_max).clamp(0.0, 1.0);
                 let lin = matches!(g.kind.as_str(), "force" | "motor_lin" | "lin_actuator" | "motor_driveline_lin" | "hydraulic_actuator" | "pressure");
                 if lin {
                     let l = (0.3 + 0.7 * a) * rad * 1.6;
                     let d = if q >= 0.0 { 1.0 } else { -1.0 };
-                    arrow(p, c - Vec2::new(l * 0.5 * d, 0.0), c + Vec2::new(l * 0.5 * d, 0.0), Color32::from_rgb(255, 170, 70), 2.4, 9.0 * z.sqrt());
+                    // above the cylinder of the detailed linear motors
+                    let ac = if self.detail && linear { c - Vec2::new(0.0, rad * 1.25) } else { c };
+                    arrow(p, ac - Vec2::new(l * 0.5 * d, 0.0), ac + Vec2::new(l * 0.5 * d, 0.0), Color32::from_rgb(255, 170, 70), 2.4, 9.0 * z.sqrt());
                 } else {
                     let sgn = if q >= 0.0 { 1.0 } else { -1.0 };
                     let a0 = -sgn;
+                    // between the rotor disc and the housing of the detailed rotary motors
+                    let (ra0, ra1) = if self.detail && rotary { (0.72, 0.25) } else { (0.35, 0.5) };
                     let pts: Vec<Pos2> = (0..=12).map(|i| {
                         let ang = a0 + sgn * 2.1 * i as f32 / 12.0 + PI * 0.5;
-                        c + Vec2::new(ang.cos(), -ang.sin()) * rad * (0.35 + 0.5 * a)
+                        c + Vec2::new(ang.cos(), -ang.sin()) * rad * (ra0 + ra1 * a)
                     }).collect();
                     p.add(Shape::line(pts.clone(), Stroke::new(2.4, Color32::from_rgb(255, 170, 70))));
                     if pts.len() > 2 {
@@ -663,6 +692,23 @@ impl MechView {
                     "spherical" => {
                         p.circle_filled(c, rad, mix(fill, ctx.tc, 0.5));
                         p.circle_stroke(c, rad, stroke);
+                    }
+                    "cylindrical" if self.detail => {
+                        // rail with a sleeve that also turns
+                        p.line_segment([c - Vec2::new(rad * 1.8, 0.0), c + Vec2::new(rad * 1.8, 0.0)], Stroke::new(stroke.width + 1.0, ctx.wall));
+                        p.rect(Rect::from_center_size(c, Vec2::new(rad * 1.5, rad * 1.5)), CornerRadius::same(3), fill, stroke, StrokeKind::Inside);
+                        p.circle_stroke(c, rad * 0.45, Stroke::new(1.2, ctx.tc));
+                    }
+                    "universal" if self.detail => {
+                        p.circle(c, rad, fill, stroke);
+                        p.line_segment([c - Vec2::new(rad, 0.0), c + Vec2::new(rad, 0.0)], Stroke::new(1.3, ctx.tc));
+                        p.line_segment([c - Vec2::new(0.0, rad), c + Vec2::new(0.0, rad)], Stroke::new(1.3, ctx.tc));
+                    }
+                    "fixed_joint" if self.detail => {
+                        let sq = Rect::from_center_size(c, Vec2::splat(rad * 1.8));
+                        p.rect(sq, CornerRadius::same(1), fill, stroke, StrokeKind::Inside);
+                        p.line_segment([sq.left_top(), sq.right_bottom()], Stroke::new(1.2, ctx.tc));
+                        p.line_segment([sq.right_top(), sq.left_bottom()], Stroke::new(1.2, ctx.tc));
                     }
                     _ => {
                         p.rect(Rect::from_center_size(c, Vec2::splat(rad * 1.8)), CornerRadius::same(3), fill, stroke, StrokeKind::Inside);
@@ -693,31 +739,231 @@ struct Ctx<'a> {
     small: FontId,
 }
 
-/// Angles of the shafts at the first two shaft pins of a gear-like part (through the links).
-fn neighbor_angle(r: &CaseResult, mv: &MechViz, ci: usize, k: usize) -> (f32, f32) {
-    let mut out = vec![];
-    for l in &mv.layout.links {
-        for (me, other) in [(l.a, l.b), (l.b, l.a)] {
-            if me.0 == ci
-                && mv.layout.comps[ci].pins[me.1].shaft
-                && let Some(a) = ch(r, &mv.layout.comps[other.0], "angle", k) {
-                    out.push((me.1, a));
-                }
+fn gpar(g: &MechGeo, k: &str) -> Option<f32> {
+    g.par.iter().find(|x| x.0 == k).map(|x| x.1 as f32)
+}
+
+fn pin_idx(g: &MechGeo, name: &str) -> Option<usize> {
+    g.pins.iter().position(|x| x.name == name)
+}
+
+/// The part connected to pin `pi` of part `ci`.
+fn pin_peer(mv: &MechViz, ci: usize, pi: usize) -> Option<usize> {
+    mv.layout.links.iter().find_map(|l| if l.a == (ci, pi) { Some(l.b.0) } else if l.b == (ci, pi) { Some(l.a.0) } else { None })
+}
+
+/// Drawing data of a gear pair, belt drive or gearbox.
+struct GearSpec {
+    /// pitch radius of the first (input) gear over that of the second
+    rho: f32,
+    /// tooth counts, when given by the attributes
+    teeth: Option<(u32, u32)>,
+    internal: bool,
+    /// angle of the second gear over that of the first (kinematics of the contact)
+    ratio: f32,
+    pins: (&'static str, &'static str),
+}
+
+fn gear_spec(g: &MechGeo) -> GearSpec {
+    let teeth_of = |a: &str, b: &str| match (gpar(g, a), gpar(g, b)) {
+        (Some(x), Some(y)) if x >= 1.0 && y >= 1.0 => Some((x.round() as u32, y.round() as u32)),
+        _ => None,
+    };
+    // pitch radius ratio ra / rb: from the tooth counts (common module), else from the radii
+    let radii = |t: Option<(u32, u32)>| match t {
+        Some((a, b)) => a as f32 / b as f32,
+        None => match (gpar(g, "ra"), gpar(g, "rb")) {
+            (Some(a), Some(b)) if b > 1e-9 && a > 1e-9 => a / b,
+            _ => 1.0,
+        },
+    };
+    match g.kind.as_str() {
+        "gear" | "gearbox" => {
+            let t = teeth_of("teeth_in", "teeth_out");
+            let mut ratio = gpar(g, "ratio").unwrap_or(-1.0);
+            if let Some((a, b)) = t {
+                ratio = teeth::speed_ratio(ratio as f64, a as i64, b as i64).map(|x| x as f32).unwrap_or(ratio);
+            }
+            // no slip at the contact: ω_out / ω_in = r_in / r_out
+            GearSpec { rho: ratio.abs().max(1e-3), teeth: t, internal: false, ratio, pins: ("in", "out") }
+        }
+        "pulley" => {
+            let t = teeth_of("teeth_a", "teeth_b");
+            let rho = radii(t);
+            GearSpec { rho, teeth: t, internal: false, ratio: rho, pins: ("A", "B") }
+        }
+        _ => {
+            let t = teeth_of("teeth_a", "teeth_b");
+            let rho = radii(t);
+            let internal = gpar(g, "epicyclic").unwrap_or(0.0) > 0.5 || gpar(g, "internal").unwrap_or(0.0) > 0.5;
+            GearSpec { rho, teeth: t, internal, ratio: if internal { rho } else { -rho }, pins: ("A", "B") }
         }
     }
-    out.sort_by_key(|x| x.0);
-    (out.first().map(|x| x.1).unwrap_or(0.0), out.get(1).map(|x| x.1).unwrap_or(0.0))
+}
+
+/// Rotation angle of every part at frame `k`: the recorded angles of shafts and motors, the rotor
+/// body of a rotary motor, and the shafts / bodies reached through gear pairs and belts
+/// (θ_b = ratio · θ_a), so that the gears of a 3D model turn with the motor that drives them.
+fn derive_angles(r: &CaseResult, mv: &MechViz, k: usize) -> Vec<Option<f32>> {
+    let comps = &mv.layout.comps;
+    let mut a: Vec<Option<f32>> = comps.iter().map(|g| ch(r, g, "angle", k)).collect();
+    for l in &mv.layout.links {
+        for (me, other) in [(l.a, l.b), (l.b, l.a)] {
+            if comps[me.0].kind == "motor_rot" && comps[me.0].pins[me.1].name == "rotor" && comps[other.0].role == "body" && a[other.0].is_none() {
+                a[other.0] = a[me.0];
+            }
+        }
+    }
+    for _ in 0..comps.len().min(8) {
+        let mut changed = false;
+        for (gi, g) in comps.iter().enumerate().filter(|(_, g)| g.role == "gear" && g.kind != "planetary") {
+            let sp = gear_spec(g);
+            let peer = |n: &str| pin_idx(g, n).and_then(|i| pin_peer(mv, gi, i));
+            let (Some(pa), Some(pb)) = (peer(sp.pins.0), peer(sp.pins.1)) else { continue };
+            if comps[pa].role == "ground" || comps[pb].role == "ground" {
+                continue;
+            }
+            match (a[pa], a[pb]) {
+                (Some(x), None) => {
+                    a[pb] = Some(x * sp.ratio);
+                    changed = true;
+                }
+                (None, Some(y)) if sp.ratio.abs() > 1e-6 => {
+                    a[pa] = Some(y / sp.ratio);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    a
+}
+
+/// Gear pair or belt drive: toothed pitch outlines meshing on the line of centers (radii ∝ the
+/// pitch radii or, with tooth counts, ∝ z over a common module), or the belt wrapped around both
+/// pulleys; both turn with the angles of the connected parts. Shared geometry with the 3D viewer
+/// (`omp::mechviz::glyph`).
+#[allow(clippy::too_many_arguments)]
+fn draw_gear_pair(ctx: &Ctx, mv: &MechViz, ci: usize, g: &MechGeo, ang: &[Option<f32>], c: Pos2, stroke: Stroke, detail: bool) {
+    let (p, z) = (ctx.p, ctx.zoom);
+    let sp = gear_spec(g);
+    let rho = sp.rho.clamp(0.36, 2.8);
+    let pulley = g.kind == "pulley";
+    let (r1, r2) = if sp.internal { (23.0 * z * rho.clamp(0.3, 0.75), 23.0 * z) } else { (15.0 * z * rho.sqrt(), 15.0 * z / rho.sqrt()) };
+    let th = |n: &str| pin_idx(g, n).and_then(|i| pin_peer(mv, ci, i)).and_then(|j| ang.get(j).copied().flatten()).unwrap_or(0.0);
+    let (th1, th2) = (th(sp.pins.0), th(sp.pins.1));
+    // centers relative to c: pitch circles touch (gears) or are spread for the belt
+    let (x1, x2) = if sp.internal {
+        (-(r2 - r1), 0.0)
+    } else if pulley {
+        let d = 1.35 * (r1 + r2);
+        (-(d + r2 - r1) * 0.5, (d - r2 + r1) * 0.5)
+    } else {
+        (-r2, r1)
+    };
+    let dot = Stroke::new(1.2, ctx.tc.gamma_multiply(0.8));
+    if !detail {
+        for (x, rr, t) in [(x1, r1, th1), (x2, r2, th2)] {
+            let cc = c + Vec2::new(x, 0.0);
+            p.circle_stroke(cc, rr, stroke);
+            p.line_segment([cc, cc + Vec2::new(t.cos(), -t.sin()) * rr], dot);
+            p.circle_filled(cc, 2.0 * z.sqrt(), ctx.tc);
+        }
+        return;
+    }
+    // drawn tooth counts: those given, scaled down together when too fine for the glyph
+    let cap = |r: f32| ((TAU * r / (4.5 * z)).floor() as u32).max(6);
+    let (n1, n2) = match sp.teeth {
+        Some((a, b)) => {
+            let s = (cap(r1) as f32 / a as f32).min(cap(r2) as f32 / b as f32).min(1.0);
+            (((a as f32 * s).round() as u32).max(6), ((b as f32 * s).round() as u32).max(6))
+        }
+        None => {
+            let n1 = teeth::DRAW_DEFAULT.min(cap(r1));
+            (n1, (((n1 as f32) * r2 / r1).round() as u32).clamp(6, cap(r2)))
+        }
+    };
+    let gl = Glyph::coupling(if pulley { GlyphKind::Pulley } else { GlyphKind::Gear }, [0.0, 0.0, 1.0], [r1 as f64, r2 as f64], [n1, n2], sp.internal);
+    let sides = (Side { pos: [x1 as f64, 0.0, 0.0], phase: th1 as f64 }, Side { pos: [x2 as f64, 0.0, 0.0], phase: th2 as f64 });
+    let accent = Color32::from_rgb(230, 160, 60);
+    for poly in glyph::polys(&gl, [0.0, 0.0, 1.0], (12.0 * z) as f64, sides.0, sides.1) {
+        let pts: Vec<Pos2> = poly.pts.iter().map(|q| c + Vec2::new(q[0] as f32, -(q[1] as f32))).collect();
+        if pts.len() < 2 {
+            continue;
+        }
+        let st = match poly.tone {
+            Tone::Housing => Stroke::new(1.0, ctx.wall),
+            Tone::Moving => Stroke::new(stroke.width * 0.8, ctx.tc),
+            Tone::Pin => continue,
+            Tone::Belt => Stroke::new(2.4 * z.sqrt(), mix(ctx.tc, accent, 0.6)),
+            Tone::Tick => Stroke::new(1.0, ctx.tc.gamma_multiply(0.5)),
+        };
+        p.add(Shape::line(pts, st));
+    }
+    for x in [x1, x2] {
+        p.circle_filled(c + Vec2::new(x, 0.0), 2.0 * z.sqrt(), ctx.tc);
+    }
+    if let Some((a, b)) = sp.teeth {
+        p.text(c - Vec2::new(0.0, r1.max(r2) + 9.0 * z), Align2::CENTER_CENTER, format!("z {a} : {b}"), ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
+    }
+}
+
+/// Planetary set: ring with inner teeth, sun, three planets on the carrier. Sun, ring and carrier
+/// turn with the angles of their shafts; the planets spin by Willis' relation
+/// θ_p − θ_c = −(θ_s − θ_c) r_s / r_p. The sun / ring radius ratio follows the tooth counts or t0.
+#[allow(clippy::too_many_arguments)]
+fn draw_planetary(ctx: &Ctx, mv: &MechViz, ci: usize, g: &MechGeo, ang: &[Option<f32>], c: Pos2, stroke: Stroke, detail: bool) {
+    let (p, z) = (ctx.p, ctx.zoom);
+    let t0 = match (gpar(g, "teeth_sun"), gpar(g, "teeth_ring")) {
+        (Some(s), Some(r)) if s >= 1.0 && r >= 1.0 => -r / s,
+        _ => gpar(g, "t0").unwrap_or(-2.5),
+    };
+    // z_sun / z_ring = 1 / |t0| (drawn within sensible limits)
+    let rr = 24.0 * z;
+    let rs = rr * (1.0 / t0.abs().max(1e-3)).clamp(0.2, 0.7);
+    let rp = (rr - rs) * 0.5;
+    let th = |n: &str| pin_idx(g, n).and_then(|i| pin_peer(mv, ci, i)).and_then(|j| ang.get(j).copied().flatten()).unwrap_or(0.0);
+    let (ths, thr, thc) = (th("sun"), th("ring"), th("carrier"));
+    let pt = |a: f32, r: f32| c + Vec2::new(a.cos(), -a.sin()) * r;
+    if !detail {
+        p.circle_stroke(c, rr, stroke);
+        p.circle_stroke(c, rs, stroke);
+        p.line_segment([c, pt(ths, rs)], Stroke::new(1.2, ctx.tc.gamma_multiply(0.8)));
+        return;
+    }
+    let n_s = ((TAU * rs / (5.0 * z)).round() as u32).clamp(8, 40);
+    let m = 2.0 * rs / n_s as f32;
+    let n_p = ((2.0 * rp / m).round() as u32).max(6);
+    let n_r = ((2.0 * rr / m).round() as u32).max(12);
+    let outline = |center: Pos2, rad: f32, n: u32, phi: f32, internal: bool| -> Vec<Pos2> {
+        glyph::outline_2d(rad as f64, n, phi as f64, internal).into_iter().map(|q| center + Vec2::new(q[0] as f32, -(q[1] as f32))).collect()
+    };
+    p.add(Shape::closed_line(outline(c, rr, n_r, thr, true), Stroke::new(1.0, ctx.wall)));
+    p.circle_stroke(c, rr * 1.14, Stroke::new(1.0, ctx.wall));
+    let thp = thc - (ths - thc) * rs / rp;
+    for kk in 0..3 {
+        let al = thc + TAU * kk as f32 / 3.0;
+        let pc = pt(al, rs + rp);
+        p.line_segment([c, pc], Stroke::new(1.0, ctx.wall.gamma_multiply(0.8)));
+        p.add(Shape::closed_line(outline(pc, rp, n_p, thp, false), Stroke::new(stroke.width * 0.8, ctx.tc.gamma_multiply(0.9))));
+        p.circle_filled(pc, 1.6 * z.sqrt(), ctx.tc);
+    }
+    p.add(Shape::closed_line(outline(c, rs, n_s, ths, false), Stroke::new(stroke.width * 0.8, ctx.tc)));
+    p.circle_filled(c, 2.0 * z.sqrt(), ctx.tc);
 }
 
 /// Short value text under a part's name.
 fn value_text(r: &CaseResult, g: &MechGeo, k: usize) -> String {
-    let f = |v: f32| fmt_num(((v as f64) * 1000.0).round() / 1000.0);
+    let f = |v: f32| viewkit::fmt2(v as f64);
     match g.role.as_str() {
-        "shaft" => ch(r, g, "speed (rpm)", k).map(|w| format!("\n{} rpm", fmt_num(w.round() as f64))).unwrap_or_default(),
+        "shaft" => ch(r, g, "speed (rpm)", k).map(|w| format!("\n{} rpm", viewkit::fmt2(w as f64))).unwrap_or_default(),
         "body" => ch(r, g, "speed |v|", k).map(|s| format!("\n|v| {} m/s", f(s))).unwrap_or_default(),
-        "spring" => format!("\nΔl {} m, F {} N", ch(r, g, "deflection", k).map(f).unwrap_or_default(), ch(r, g, "force", k).map(|x| fmt_num(x as f64)).unwrap_or_default()),
-        "rspring" => format!("\n{} rad, {} N·m", ch(r, g, "angle", k).or(ch(r, g, "twist angle", k)).map(f).unwrap_or_default(), ch(r, g, "torque", k).map(|x| fmt_num(x as f64)).unwrap_or_default()),
-        "source" | "load" => ch(r, g, "power", k).map(|p| format!("\ndelivers {} W", fmt_num(p.round() as f64))).or_else(|| ch(r, g, "applied force", k).map(|p| format!("\n{} N", fmt_num(p as f64)))).unwrap_or_default(),
+        "spring" => format!("\nΔl {} m, F {} N", ch(r, g, "deflection", k).map(f).unwrap_or_default(), ch(r, g, "force", k).map(|x| viewkit::fmt2(x as f64)).unwrap_or_default()),
+        "rspring" => format!("\n{} rad, {} N·m", ch(r, g, "angle", k).or(ch(r, g, "twist angle", k)).map(f).unwrap_or_default(), ch(r, g, "torque", k).map(|x| viewkit::fmt2(x as f64)).unwrap_or_default()),
+        "source" | "load" => ch(r, g, "power", k).map(|p| format!("\ndelivers {} W", viewkit::fmt2(p as f64))).or_else(|| ch(r, g, "applied force", k).map(|p| format!("\n{} N", viewkit::fmt2(p as f64)))).unwrap_or_default(),
         "clutch" => ch(r, g, "engagement", k).map(|p| format!("\nengaged {}", f(p))).unwrap_or_default(),
         _ => String::new(),
     }

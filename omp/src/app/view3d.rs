@@ -47,6 +47,8 @@ pub struct View3D {
     pub show_ground: bool,
     /// draw an axis arrow at each joint
     pub show_axes: bool,
+    /// draw joints, motors, gears and belts as parts (revolute pin, motor housing and rotor, gear teeth, belt)
+    pub show_glyphs: bool,
     /// smoothed corner normals (local frame) and bounding radius of rigid surface meshes
     pub(super) surf_cache: Mutex<HashMap<usize, (Weak<TriSurf>, Arc<SurfInfo>)>>,
     /// node → triangle adjacency of FE meshes, by triangle list (and node count)
@@ -79,6 +81,7 @@ impl Default for View3D {
             tex: None,
             show_ground: true,
             show_axes: false,
+            show_glyphs: true,
             surf_cache: Default::default(),
             adj_cache: Default::default(),
             frame: None,
@@ -191,6 +194,8 @@ pub(super) struct Tri {
     pub(super) d: [f32; 3],
     pub(super) colors: [Color32; 3],
     pub(super) comp: u32,
+    /// drawn alpha-blended (after the opaque surfaces, no depth write) with the colors' alpha
+    pub(super) blend: bool,
 }
 
 /// Near clipping distance of the camera.
@@ -251,7 +256,8 @@ fn shade_k(n: [f64; 3], light: [f64; 3]) -> f64 {
 
 fn mul(c: Color32, k: f64) -> Color32 {
     let f = |x: u8| ((x as f64) * k).clamp(0.0, 255.0) as u8;
-    Color32::from_rgba_unmultiplied(f(c.r()), f(c.g()), f(c.b()), c.a())
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(f(r), f(g), f(b), a)
 }
 
 /// Node → triangle adjacency of a triangle mesh (compressed rows).
@@ -338,6 +344,8 @@ pub(super) struct Scene<'a> {
     anchors: Vec<(u32, Pos2)>,
     pub(super) light: [f64; 3],
     comp: u32,
+    /// triangles whose colors carry alpha are drawn translucent (set while building colored surfaces)
+    blend: bool,
 }
 
 /// Runs `f(scene, i)` for i in 0..n, in parallel chunks of at least `grain` items each drawing
@@ -371,11 +379,11 @@ where
 
 impl<'a> Scene<'a> {
     fn new(cam: &'a Cam, light: [f64; 3]) -> Self {
-        Scene { cam, tris: vec![], spheres: vec![], segs: vec![], overlay: vec![], labels: vec![], anchors: vec![], light, comp: u32::MAX }
+        Scene { cam, tris: vec![], spheres: vec![], segs: vec![], overlay: vec![], labels: vec![], anchors: vec![], light, comp: u32::MAX, blend: false }
     }
     /// An empty scene with the same camera, light and component.
     fn sub(&self) -> Scene<'a> {
-        Scene { comp: self.comp, ..Scene::new(self.cam, self.light) }
+        Scene { comp: self.comp, blend: self.blend, ..Scene::new(self.cam, self.light) }
     }
     fn append(&mut self, o: Scene<'a>) {
         self.tris.extend(o.tris);
@@ -426,7 +434,7 @@ impl<'a> Scene<'a> {
         self.push_clipped(v, colors);
     }
     fn push_tri(&mut self, p: [(Pos2, f64); 3], colors: [Color32; 3]) {
-        self.tris.push(Tri { p: p.map(|x| x.0), d: p.map(|x| x.1 as f32), colors, comp: self.comp });
+        self.tris.push(Tri { p: p.map(|x| x.0), d: p.map(|x| x.1 as f32), colors, comp: self.comp, blend: self.blend && colors.iter().any(|c| c.a() < 255) });
     }
     /// Projects a triangle (colors already shaded) into the scene, clipped against the near plane:
     /// a large triangle (the floor) that reaches behind the camera keeps its visible part instead of
@@ -568,6 +576,10 @@ fn bbox_iter<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snapshot) -> 
                 addp(anchor_world(b, snap), 0.0);
             }
             Visual::Joint { at, .. } | Visual::Marker { at, .. } => addp(anchor_world(at, snap), 0.0),
+            Visual::Glyph { at, first, glyph, .. } => {
+                addp(anchor_world(at, snap), 0.0);
+                addp(anchor_world(first, snap), glyph.r[0].max(glyph.r[1]));
+            }
             Visual::Particles { cloud, radius, .. } => {
                 for q in snap.particles.get(*cloud).map(|v| v.as_slice()).unwrap_or(&[]) {
                     addp([q[0] as f64, q[1] as f64, q[2] as f64], *radius);
@@ -608,7 +620,8 @@ pub struct DrawOpts<'a> {
     /// vectors: application point, vector (world units), color, double head (moments)
     pub arrows: Vec<([f64; 3], [f64; 3], Color32, bool)>,
     /// colored surfaces (fields on cut planes / boundaries): vertices, triangles, per-vertex
-    /// colors (fully transparent = not drawn) and whether to shade them
+    /// colors (fully transparent = not drawn; partly transparent = drawn translucent, blended over
+    /// the opaque surfaces) and whether to shade them
     pub surfaces: Vec<(Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, bool)>,
     /// 3D line segments (outlines)
     pub lines3d: Vec<([f64; 3], [f64; 3], Color32)>,
@@ -810,6 +823,17 @@ impl KeyHasher {
                 self.u64(*comp as u64);
                 self.str(name);
             }
+            Visual::Glyph { at, first, glyph, comp, name } => {
+                self.u64(9);
+                self.anchor(at);
+                self.anchor(first);
+                self.pod(&glyph.axis);
+                self.pod(&glyph.r);
+                self.pod(&glyph.teeth);
+                self.u64(glyph.kind as u64 | (glyph.internal as u64) << 8 | (glyph.body_frame as u64) << 9);
+                self.u64(*comp as u64);
+                self.str(name);
+            }
             Visual::Marker { at, comp, name, kind } => {
                 self.u64(6);
                 self.anchor(at);
@@ -916,6 +940,41 @@ impl<'a> Ctx<'a> {
     }
     fn hl(&self, c: u32) -> bool {
         self.highlight.contains(&c)
+    }
+
+    /// Joint dot with optional axis arrow and name.
+    fn joint_dot(&self, sc: &mut Scene, at: &Anchor, axis: &[f64; 3], comp: u32, name: &str) {
+        let (cam, snap, reference, view) = (self.cam, self.snap, self.reference, self.view);
+        let tc = self.tc;
+        let (comp, axis) = (&comp, axis);
+        let p = anchor_world(at, snap);
+        let hc = self.hl(*comp);
+        if let Some(s) = cam.p(p) {
+            sc.anchors.push((*comp, s.0));
+            let sz = if hc { 13.0 } else { 9.0 };
+            sc.overlay.push((vec![s.0, s.0 + Vec2::new(0.1, 0.0)], Stroke::new(sz, Color32::from_rgb(230, 230, 230))));
+            sc.overlay.push((vec![s.0, s.0 + Vec2::new(0.1, 0.0)], Stroke::new(sz - 4.0, if hc { HL_COL } else { Color32::from_rgb(220, 60, 60) })));
+            if view.show_axes || hc {
+                // axis arrow (body rotation applied for body anchors)
+                let ax = if at.body >= 0 {
+                    snap.bodies
+                        .get(at.body as usize)
+                        .zip(reference.bodies.get(at.body as usize))
+                        .map(|(b, b0)| {
+                            let q0 = [b0[3], -b0[4], -b0[5], -b0[6]];
+                            qrot([b[3], b[4], b[5], b[6]], qrot(q0, *axis))
+                        })
+                        .unwrap_or(*axis)
+                } else {
+                    *axis
+                };
+                let len = self.ext * 0.08;
+                sc.line(&[p, add(p, scale(norm(ax), len))], Stroke::new(if hc { 3.0 } else { 2.0 }, if hc { HL_COL } else { Color32::from_rgb(240, 120, 120) }));
+            }
+            if view.show_names || hc {
+                sc.labels.push((s.0, name.to_string(), if hc { HL_COL } else { tc }));
+            }
+        }
     }
 
     /// Draws visual `i` into `sc`.
@@ -1276,34 +1335,44 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
-            Visual::Joint { at, axis, comp, name } => {
-                let p = anchor_world(at, snap);
+            Visual::Joint { at, axis, comp, name } => self.joint_dot(sc, at, axis, *comp, name),
+            Visual::Glyph { at, glyph, comp, name, .. } if !view.show_glyphs => self.joint_dot(sc, at, &glyph.axis, *comp, name),
+            Visual::Glyph { at, first, glyph, comp, name } => {
+                use omp::mechviz::glyph::{polys, twist_about, Side, Tone};
                 let hc = self.hl(*comp);
-                if let Some(s) = cam.p(p) {
+                let (pa, pb) = (anchor_world(first, snap), anchor_world(at, snap));
+                if let Some(s) = cam.p(pb) {
                     sc.anchors.push((*comp, s.0));
-                    let sz = if hc { 13.0 } else { 9.0 };
-                    sc.overlay.push((vec![s.0, s.0 + Vec2::new(0.1, 0.0)], Stroke::new(sz, Color32::from_rgb(230, 230, 230))));
-                    sc.overlay.push((vec![s.0, s.0 + Vec2::new(0.1, 0.0)], Stroke::new(sz - 4.0, if hc { HL_COL } else { Color32::from_rgb(220, 60, 60) })));
-                    if view.show_axes || hc {
-                        // axis arrow (body rotation applied for body anchors)
-                        let ax = if at.body >= 0 {
-                            snap.bodies
-                                .get(at.body as usize)
-                                .zip(reference.bodies.get(at.body as usize))
-                                .map(|(b, b0)| {
-                                    let q0 = [b0[3], -b0[4], -b0[5], -b0[6]];
-                                    qrot([b[3], b[4], b[5], b[6]], qrot(q0, *axis))
-                                })
-                                .unwrap_or(*axis)
-                        } else {
-                            *axis
-                        };
-                        let len = self.ext * 0.08;
-                        sc.line(&[p, add(p, scale(norm(ax), len))], Stroke::new(if hc { 3.0 } else { 2.0 }, if hc { HL_COL } else { Color32::from_rgb(240, 120, 120) }));
-                    }
                     if view.show_names || hc {
                         sc.labels.push((s.0, name.clone(), if hc { HL_COL } else { tc }));
                     }
+                }
+                // rotation of a body since the reference pose
+                let rel = |a: &Anchor| -> [f64; 4] {
+                    match (snap.bodies.get(a.body.max(0) as usize), reference.bodies.get(a.body.max(0) as usize)) {
+                        (Some(b), Some(b0)) if a.body >= 0 => omp::assemble::qmul([b[3], b[4], b[5], b[6]], [b0[3], -b0[4], -b0[5], -b0[6]]),
+                        _ => [1.0, 0.0, 0.0, 0.0],
+                    }
+                };
+                // joints: axis given at the reference pose, follows the guide body; gears: axis in the frame of the first body
+                let axis = if glyph.body_frame {
+                    match snap.bodies.get(first.body.max(0) as usize) {
+                        Some(b) if first.body >= 0 => qrot([b[3], b[4], b[5], b[6]], glyph.axis),
+                        _ => glyph.axis,
+                    }
+                } else {
+                    qrot(rel(at), glyph.axis)
+                };
+                let side = |p: [f64; 3], a: &Anchor| Side { pos: p, phase: twist_about(rel(a), axis) };
+                for poly in polys(glyph, axis, self.ext * 0.04, side(pa, first), side(pb, at)) {
+                    let (w, col) = match poly.tone {
+                        Tone::Housing => (1.5, Color32::from_rgb(150, 160, 180)),
+                        Tone::Moving => (2.0, Color32::from_rgb(95, 160, 215)),
+                        Tone::Pin => (1.2, Color32::from_rgb(200, 200, 205)),
+                        Tone::Belt => (3.0, Color32::from_rgb(200, 150, 70)),
+                        Tone::Tick => (1.5, Color32::from_rgb(230, 190, 110)),
+                    };
+                    sc.line(&poly.pts, Stroke::new(w, if hc { HL_COL } else { col }));
                 }
             }
             Visual::Particles { comp, cloud, radius, color, name } => {
@@ -1533,6 +1602,7 @@ impl View3D {
         par_build(&mut sc, visuals.len(), 8, |sc, i| ctx.visual(sc, i));
 
         sc.comp = u32::MAX;
+        sc.blend = true;
         for (verts, tris, cols, shade) in &o.surfaces {
             par_build(&mut sc, tris.len(), 8192, |sc, ti| {
                 let t = tris[ti];
@@ -1549,6 +1619,7 @@ impl View3D {
                 }
             });
         }
+        sc.blend = false;
         for (verts, tris, cols, nrm) in &o.meshes {
             par_build(&mut sc, tris.len(), 8192, |sc, ti| {
                 let t = tris[ti];
@@ -1583,7 +1654,7 @@ impl View3D {
         }
         k.pod(&self.target);
         k.u64(self.field as u64);
-        k.u64(self.show_names as u64 | (self.show_ground as u64) << 1 | (self.show_axes as u64) << 2 | (dark as u64) << 3 | (gpu as u64) << 4);
+        k.u64(self.show_names as u64 | (self.show_ground as u64) << 1 | (self.show_axes as u64) << 2 | (dark as u64) << 3 | (gpu as u64) << 4 | (self.show_glyphs as u64) << 5);
         k.str(self.cmap.map(|c| c.name()).unwrap_or(""));
         for x in [rect.min.x, rect.min.y, rect.max.x, rect.max.y] {
             k.f32(x);
@@ -1912,7 +1983,7 @@ fn draw_legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f3
         let y0 = bar.bottom() - (i + 1) as f32 / n as f32 * h;
         painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)), 0.0, cm(t0 + 0.5 / n as f32));
     }
-    let f = |v: f32| if v.abs() >= 1e4 || (v != 0.0 && v.abs() < 1e-2) { format!("{v:.2e}") } else { format!("{v:.3}") };
+    let f = |v: f32| super::viewkit::fmt2(v as f64);
     painter.text(bar.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(hi), FontId::proportional(11.0), tc);
     painter.text(bar.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(11.0), tc);
     painter.text(bar.center_top() + Vec2::new(0.0, -6.0), Align2::CENTER_BOTTOM, label, FontId::proportional(11.0), tc);
@@ -2053,73 +2124,97 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
             let y_last = y_base + nrows - 1;
             // inverse depth (larger = nearer)
             let mut zb = vec![0f32; rows.len()];
-            let mut idb = vec![BG_ID; if pick { rows.len() } else { 0 }];
+            // component per pixel (also kept without picking: edge detection for the antialiasing)
+            let mut idb = vec![BG_ID; rows.len()];
             let mut col = vec![[bg.r() as f32, bg.g() as f32, bg.b() as f32]; rows.len()];
-            for &ti in bin {
-                let t = &tris[ti as usize];
-                let p = tri_px[ti as usize];
-                let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[1].1 - p[0].1) * (p[2].0 - p[0].0);
-                if area.abs() < 1e-12 {
-                    continue;
-                }
-                let x0 = p[0].0.min(p[1].0).min(p[2].0).floor().max(0.0) as usize;
-                let x1 = (p[0].0.max(p[1].0).max(p[2].0).ceil().max(0.0) as usize).min(w - 1);
-                let ty0 = p[0].1.min(p[1].1).min(p[2].1).floor().max(y_base as f32) as usize;
-                let ty1 = (p[0].1.max(p[1].1).max(p[2].1).ceil().max(0.0) as usize).min(y_last);
-                if x0 > x1 || ty0 > ty1 {
-                    continue;
-                }
-                // barycentric weights as linear functions w = a·x + b·y + c
-                let inv = 1.0 / area;
-                let edge = |pa: (f32, f32), pb: (f32, f32)| ((pa.1 - pb.1) * inv, (pb.0 - pa.0) * inv, (pa.0 * pb.1 - pa.1 * pb.0) * inv);
-                let e0 = edge(p[1], p[2]);
-                let e1 = edge(p[2], p[0]);
-                let e2 = (-e0.0 - e1.0, -e0.1 - e1.1, 1.0 - e0.2 - e1.2);
-                let iz = t.d.map(|d| 1.0 / d.max(1e-9));
-                let cs = t.colors.map(|c| [c.r() as f32, c.g() as f32, c.b() as f32]);
-                for y in ty0..=ty1 {
-                    let py = y as f32 + 0.5;
-                    // pixel centers of the row inside all three edges
-                    let (mut xl, mut xr) = (x0 as f32 + 0.5, x1 as f32 + 0.5);
-                    let mut empty = false;
-                    let rowc = [e0, e1, e2].map(|e| e.1 * py + e.2);
-                    for (e, c) in [e0, e1, e2].iter().zip(rowc) {
-                        if e.0 > 1e-12 {
-                            xl = xl.max((-EPS - c) / e.0);
-                        } else if e.0 < -1e-12 {
-                            xr = xr.min((-EPS - c) / e.0);
-                        } else if c < -EPS {
-                            empty = true;
+            // opaque triangles first, translucent ones after the spheres
+            let tri_pass = |translucent: bool, zb: &mut [f32], col: &mut [[f32; 3]], idb: &mut [u32]| {
+                for &ti in bin {
+                    let t = &tris[ti as usize];
+                    if t.blend != translucent {
+                        continue;
+                    }
+                    let p = tri_px[ti as usize];
+                    let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[1].1 - p[0].1) * (p[2].0 - p[0].0);
+                    if area.abs() < 1e-12 {
+                        continue;
+                    }
+                    let x0 = p[0].0.min(p[1].0).min(p[2].0).floor().max(0.0) as usize;
+                    let x1 = (p[0].0.max(p[1].0).max(p[2].0).ceil().max(0.0) as usize).min(w - 1);
+                    let ty0 = p[0].1.min(p[1].1).min(p[2].1).floor().max(y_base as f32) as usize;
+                    let ty1 = (p[0].1.max(p[1].1).max(p[2].1).ceil().max(0.0) as usize).min(y_last);
+                    if x0 > x1 || ty0 > ty1 {
+                        continue;
+                    }
+                    // barycentric weights as linear functions w = a·x + b·y + c
+                    let inv = 1.0 / area;
+                    let edge = |pa: (f32, f32), pb: (f32, f32)| ((pa.1 - pb.1) * inv, (pb.0 - pa.0) * inv, (pa.0 * pb.1 - pa.1 * pb.0) * inv);
+                    let e0 = edge(p[1], p[2]);
+                    let e1 = edge(p[2], p[0]);
+                    let e2 = (-e0.0 - e1.0, -e0.1 - e1.1, 1.0 - e0.2 - e1.2);
+                    let iz = t.d.map(|d| 1.0 / d.max(1e-9));
+                    let cs = t.colors.map(|c| {
+                        let [r, g, b, _] = c.to_srgba_unmultiplied();
+                        [r as f32, g as f32, b as f32]
+                    });
+                    let alpha = t.colors.iter().map(|c| c.a() as f32).sum::<f32>() / 765.0;
+                    for y in ty0..=ty1 {
+                        let py = y as f32 + 0.5;
+                        // pixel centers of the row inside all three edges
+                        let (mut xl, mut xr) = (x0 as f32 + 0.5, x1 as f32 + 0.5);
+                        let mut empty = false;
+                        let rowc = [e0, e1, e2].map(|e| e.1 * py + e.2);
+                        for (e, c) in [e0, e1, e2].iter().zip(rowc) {
+                            if e.0 > 1e-12 {
+                                xl = xl.max((-EPS - c) / e.0);
+                            } else if e.0 < -1e-12 {
+                                xr = xr.min((-EPS - c) / e.0);
+                            } else if c < -EPS {
+                                empty = true;
+                            }
                         }
-                    }
-                    if empty || xl > xr {
-                        continue;
-                    }
-                    let xs = ((xl - 0.5).ceil().max(x0 as f32)) as usize;
-                    let xe = ((xr - 0.5).floor().min(x1 as f32)).max(-1.0);
-                    if xe < xs as f32 {
-                        continue;
-                    }
-                    for x in xs..=xe as usize {
-                        let pxx = x as f32 + 0.5;
-                        let w0 = e0.0 * pxx + rowc[0];
-                        let w1 = e1.0 * pxx + rowc[1];
-                        let w2 = e2.0 * pxx + rowc[2];
-                        if w0 < -EPS || w1 < -EPS || w2 < -EPS {
+                        if empty || xl > xr {
                             continue;
                         }
-                        let z = w0 * iz[0] + w1 * iz[1] + w2 * iz[2];
-                        let k = (y - y_base) * w + x;
-                        if z > zb[k] {
-                            zb[k] = z;
-                            col[k] = [0, 1, 2].map(|j| w0 * cs[0][j] + w1 * cs[1][j] + w2 * cs[2][j]);
-                            if pick {
-                                idb[k] = t.comp;
+                        let xs = ((xl - 0.5).ceil().max(x0 as f32)) as usize;
+                        let xe = ((xr - 0.5).floor().min(x1 as f32)).max(-1.0);
+                        if xe < xs as f32 {
+                            continue;
+                        }
+                        for x in xs..=xe as usize {
+                            let pxx = x as f32 + 0.5;
+                            let w0 = e0.0 * pxx + rowc[0];
+                            let w1 = e1.0 * pxx + rowc[1];
+                            let w2 = e2.0 * pxx + rowc[2];
+                            if w0 < -EPS || w1 < -EPS || w2 < -EPS {
+                                continue;
+                            }
+                            let z = w0 * iz[0] + w1 * iz[1] + w2 * iz[2];
+                            let k = (y - y_base) * w + x;
+                            if z > zb[k] {
+                                let c = [0, 1, 2].map(|j| w0 * cs[0][j] + w1 * cs[1][j] + w2 * cs[2][j]);
+                                if translucent {
+                                    // blended over what is behind, no depth write
+                                    col[k] = [0, 1, 2].map(|j| col[k][j] * (1.0 - alpha) + c[j] * alpha);
+                                } else {
+                                    zb[k] = z;
+                                    col[k] = c;
+                                    idb[k] = t.comp;
+                                }
                             }
                         }
                     }
                 }
-            }
+            };
+            // lighting of a sphere pixel (same as shade_k, with n of length r)
+            let sphere_col = |s: &Sphere, n: [f32; 3]| -> [f32; 3] {
+                let d3 = |a: [f32; 3]| n[0] * a[0] + n[1] * a[1] + n[2] * a[2];
+                let octant = s.axes.iter().fold(false, |odd, a| odd ^ (d3(*a) < 0.0));
+                let d = (d3(light) / s.r).abs().min(1.0);
+                let lum = 0.32 + 0.6 * d + 0.12 * d.powi(24);
+                s.colors[octant as usize].map(|c| c * lum)
+            };
+            tri_pass(false, &mut zb, &mut col, &mut idb);
             for &si in sbin {
                 let s = &spheres[si as usize];
                 let (a, b) = (px(s.bounds.min), px(s.bounds.max));
@@ -2141,18 +2236,135 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                             continue;
                         }
                         zb[k] = z;
-                        let d3 = |a: [f32; 3]| n[0] * a[0] + n[1] * a[1] + n[2] * a[2];
-                        let octant = s.axes.iter().fold(false, |odd, a| odd ^ (d3(*a) < 0.0));
-                        // same lighting as shade_k, with n of length r
-                        let d = (d3(light) / s.r).abs().min(1.0);
-                        let lum = 0.32 + 0.6 * d + 0.12 * d.powi(24);
-                        col[k] = s.colors[octant as usize].map(|c| c * lum);
-                        if pick {
-                            idb[k] = s.comp;
+                        col[k] = sphere_col(s, n);
+                        idb[k] = s.comp;
+                    }
+                }
+            }
+            // Edge antialiasing: where the surface changes (component, depth or color jumps between
+            // neighbors) the opaque triangles and spheres are sampled again at 2x2 positions inside the
+            // pixel and the pixel gets the mean. Pixels elsewhere, the depth and component buffers
+            // (picking), the translucent pass and the lines are untouched.
+            {
+                let mut slot = vec![u32::MAX; rows.len()];
+                let mut n_edge = 0u32;
+                let differs = |a: usize, b: usize| -> bool {
+                    if idb[a] != idb[b] {
+                        return true;
+                    }
+                    let (za, zc) = (zb[a], zb[b]);
+                    if (za > 0.0) != (zc > 0.0) {
+                        return true;
+                    }
+                    if za > 0.0 && (za - zc).abs() > 0.02 * za.max(zc) {
+                        return true;
+                    }
+                    (0..3).map(|j| (col[a][j] - col[b][j]).abs()).sum::<f32>() > 60.0
+                };
+                for y in 0..nrows {
+                    for x in 0..w {
+                        let k = y * w + x;
+                        let edge = (x + 1 < w && differs(k, k + 1)) || (x > 0 && differs(k, k - 1)) || (y + 1 < nrows && differs(k, k + w)) || (y > 0 && differs(k, k - w));
+                        if edge {
+                            slot[k] = n_edge;
+                            n_edge += 1;
+                        }
+                    }
+                }
+                if n_edge > 0 {
+                    const OFF: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+                    let bgc = [bg.r() as f32, bg.g() as f32, bg.b() as f32];
+                    let mut sz = vec![[0f32; 4]; n_edge as usize];
+                    let mut scol = vec![[bgc; 4]; n_edge as usize];
+                    for &ti in bin {
+                        let t = &tris[ti as usize];
+                        if t.blend {
+                            continue;
+                        }
+                        let p = tri_px[ti as usize];
+                        let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[1].1 - p[0].1) * (p[2].0 - p[0].0);
+                        if area.abs() < 1e-12 {
+                            continue;
+                        }
+                        let x0 = p[0].0.min(p[1].0).min(p[2].0).floor().max(0.0) as usize;
+                        let x1 = (p[0].0.max(p[1].0).max(p[2].0).ceil().max(0.0) as usize).min(w - 1);
+                        let ty0 = p[0].1.min(p[1].1).min(p[2].1).floor().max(y_base as f32) as usize;
+                        let ty1 = (p[0].1.max(p[1].1).max(p[2].1).ceil().max(0.0) as usize).min(y_last);
+                        if x0 > x1 || ty0 > ty1 {
+                            continue;
+                        }
+                        let inv = 1.0 / area;
+                        let edge = |pa: (f32, f32), pb: (f32, f32)| ((pa.1 - pb.1) * inv, (pb.0 - pa.0) * inv, (pa.0 * pb.1 - pa.1 * pb.0) * inv);
+                        let e0 = edge(p[1], p[2]);
+                        let e1 = edge(p[2], p[0]);
+                        let e2 = (-e0.0 - e1.0, -e0.1 - e1.1, 1.0 - e0.2 - e1.2);
+                        let iz = t.d.map(|d| 1.0 / d.max(1e-9));
+                        let cs = t.colors.map(|c| {
+                            let [r, g, b, _] = c.to_srgba_unmultiplied();
+                            [r as f32, g as f32, b as f32]
+                        });
+                        for y in ty0..=ty1 {
+                            for x in x0..=x1 {
+                                let sl = slot[(y - y_base) * w + x];
+                                if sl == u32::MAX {
+                                    continue;
+                                }
+                                for (si, (ox, oy)) in OFF.iter().enumerate() {
+                                    let (sx, sy) = (x as f32 + ox, y as f32 + oy);
+                                    let w0 = e0.0 * sx + e0.1 * sy + e0.2;
+                                    let w1 = e1.0 * sx + e1.1 * sy + e1.2;
+                                    let w2 = e2.0 * sx + e2.1 * sy + e2.2;
+                                    if w0 < -EPS || w1 < -EPS || w2 < -EPS {
+                                        continue;
+                                    }
+                                    let z = w0 * iz[0] + w1 * iz[1] + w2 * iz[2];
+                                    if z > sz[sl as usize][si] {
+                                        sz[sl as usize][si] = z;
+                                        scol[sl as usize][si] = [0, 1, 2].map(|j| w0 * cs[0][j] + w1 * cs[1][j] + w2 * cs[2][j]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for &si in sbin {
+                        let s = &spheres[si as usize];
+                        let (a, b) = (px(s.bounds.min), px(s.bounds.max));
+                        let x0 = a.0.floor().max(0.0) as usize;
+                        let x1 = (b.0.ceil().max(0.0) as usize).min(w - 1);
+                        let y0 = a.1.floor().max(y_base as f32) as usize;
+                        let y1 = (b.1.ceil().max(0.0) as usize).min(y_last);
+                        if x0 > x1 || y0 > y1 {
+                            continue;
+                        }
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let sl = slot[(y - y_base) * w + x];
+                                if sl == u32::MAX {
+                                    continue;
+                                }
+                                for (sj, (ox, oy)) in OFF.iter().enumerate() {
+                                    let ry = (center.y - origin.y - (y as f32 + oy) / scale) * ifocal;
+                                    let rx = ((x as f32 + ox) / scale + origin.x - center.x) * ifocal;
+                                    let Some((depth, n)) = s.hit(rx, ry) else { continue };
+                                    let z = 1.0 / depth;
+                                    if z > sz[sl as usize][sj] {
+                                        sz[sl as usize][sj] = z;
+                                        scol[sl as usize][sj] = sphere_col(s, n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for k in 0..rows.len() {
+                        let sl = slot[k];
+                        if sl != u32::MAX {
+                            let sc4 = &scol[sl as usize];
+                            col[k] = [0, 1, 2].map(|j| (sc4[0][j] + sc4[1][j] + sc4[2][j] + sc4[3][j]) * 0.25);
                         }
                     }
                 }
             }
+            tri_pass(true, &mut zb, &mut col, &mut idb);
             if pick {
                 idc.copy_from_slice(&idb);
                 izc.copy_from_slice(&zb);

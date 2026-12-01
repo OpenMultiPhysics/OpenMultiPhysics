@@ -12,7 +12,8 @@
 
 use super::viewkit::{self, arrow, mix, theme, tip, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
-use omp::model::{fmt_num, StudyKind};
+use super::viewkit::fmt2;
+use omp::model::StudyKind;
 use omp::run::CaseResult;
 use omp::vehicle::{VehicleViz, DERIVED_CHANNELS, SUBSYSTEMS, VEHICLE_CHANNELS, WHEEL_CHANNELS};
 use std::collections::HashMap;
@@ -351,7 +352,7 @@ impl VehicleView {
                 let a = to(xc, 0.0);
                 let b = to(xc + len * u / sp, len * w / sp);
                 arrow(&painter, a, b, VEL_COL, 2.2, 10.0);
-                painter.text(b + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, format!("{} km/h", fmt_num(viewkit::sig(sp * 3.6, 3))), small.clone(), VEL_COL);
+                painter.text(b + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, format!("{} km/h", fmt2(sp * 3.6)), small.clone(), VEL_COL);
             }
         }
 
@@ -367,7 +368,7 @@ impl VehicleView {
                 painter.rect_stroke(tr, CornerRadius::same(6), Stroke::new(1.0, wall), StrokeKind::Inside);
                 if tr.contains(pointer.unwrap_or(Pos2::new(-1e5, -1e5))) {
                     let w = val(&format!("sprocket speed {label}")).unwrap_or(f64::NAN);
-                    tips.push((0.0, format!("track {label}\nsprocket speed: {} rad/s\nsprocket torque: {} N·m", fmt_num(w), fmt_num(tq))));
+                    tips.push((0.0, format!("track {label}\nsprocket speed: {} rad/s\nsprocket torque: {} N·m", fmt2(w), fmt2(tq))));
                 }
             }
         }
@@ -421,7 +422,7 @@ impl VehicleView {
                         arrow(&painter, wc, to(w.x + len * gx / f, w.y + len * gy / f), FORCE_COL, 2.4, 9.0);
                     }
                 }
-            painter.text(wc + Vec2::new(outer * ((w_w / 2.0) as f32 * s + 18.0), 0.0), if outer < 0.0 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, format!("{}\n{} kN", w.label.trim_start_matches("wheel "), fmt_num(viewkit::sig(fz / 1000.0, 3))), small.clone(), tc);
+            painter.text(wc + Vec2::new(outer * ((w_w / 2.0) as f32 * s + 18.0), 0.0), if outer < 0.0 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, format!("{}\n{} kN", w.label.trim_start_matches("wheel "), fmt2(fz / 1000.0)), small.clone(), tc);
             if let Some(p) = pointer {
                 let d = (p - wc).length();
                 if d < (r_w as f32 * s).max(14.0) && hit.is_none_or(|h| d < h.1) {
@@ -447,7 +448,7 @@ impl VehicleView {
         }
         let title = match r.kind {
             StudyKind::Static => format!("{} · {} · {}", r.case_name, v.name, if k == 0 { "initial state" } else { "static equilibrium" }),
-            _ => format!("{} · {} · t = {} s", r.case_name, v.name, fmt_num(r.time[k])),
+            _ => format!("{} · {} · t = {}", r.case_name, v.name, viewkit::fmt_time(r.time[k])),
         };
         painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
         legend(&painter, rect, &font, tc, self.forces, self.gauges);
@@ -497,7 +498,7 @@ impl VehicleView {
         let panel = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 28.0), Vec2::new(176.0, (rect.height() - 40.0).min(330.0)));
         painter.rect_filled(panel, CornerRadius::same(6), if dark { Color32::from_rgba_unmultiplied(30, 33, 38, 220) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 230) });
         let speed = val("speed").unwrap_or(0.0);
-        painter.text(Pos2::new(x0, y), Align2::LEFT_TOP, format!("{} km/h", fmt_num(viewkit::sig(speed * 3.6, 3))), big, tc);
+        painter.text(Pos2::new(x0, y), Align2::LEFT_TOP, format!("{} km/h", fmt2(speed * 3.6)), big, tc);
         y += 26.0;
         let mut line = |t: String| {
             painter.text(Pos2::new(x0, y), Align2::LEFT_TOP, t, font.clone(), tc);
@@ -507,24 +508,24 @@ impl VehicleView {
             line(format!("gear {}", g.round() as i64));
         }
         if let Some(w) = val("engine speed") {
-            line(format!("engine {} rpm", fmt_num(viewkit::sig(w * 60.0 / std::f64::consts::TAU, 4))));
+            line(format!("engine {} rpm", fmt2(w * 60.0 / std::f64::consts::TAU)));
         }
         if let Some(tq) = val("engine torque") {
-            line(format!("engine torque {} N·m", fmt_num(viewkit::sig(tq, 4))));
+            line(format!("engine torque {} N·m", fmt2(tq)));
         }
         if let Some(p) = val("engine power") {
-            line(format!("engine power {} kW", fmt_num(viewkit::sig(p / 1000.0, 3))));
+            line(format!("engine power {} kW", fmt2(p / 1000.0)));
         }
         for (n, label) in [("longitudinal acceleration", "a long"), ("lateral acceleration", "a lat")] {
             if let Some(a) = val(n) {
-                line(format!("{label} {} g", fmt_num(viewkit::sig(a / 9.81, 3))));
+                line(format!("{label} {} g", fmt2(a / 9.81)));
             }
         }
         if let Some(b) = val("sideslip angle") {
-            line(format!("sideslip {}°", fmt_num(viewkit::sig(b.to_degrees(), 3))));
+            line(format!("sideslip {}°", fmt2(b.to_degrees())));
         }
         if let Some(d) = val("distance travelled") {
-            line(format!("distance {} m", fmt_num(viewkit::sig(d, 4))));
+            line(format!("distance {} m", fmt2(d)));
         }
         // driver inputs: throttle and brake bars, steering dial
         y += 6.0;
@@ -547,7 +548,7 @@ impl VehicleView {
             painter.line_segment([cpos, cpos + dir * rad], Stroke::new(3.0, wall));
             painter.line_segment([cpos - Vec2::new(dir.y, -dir.x) * rad, cpos + Vec2::new(dir.y, -dir.x) * rad], Stroke::new(3.0, wall));
             painter.text(Pos2::new(x0, y + 18.0), Align2::LEFT_TOP, "steering", FontId::proportional(10.0), weak);
-            painter.text(Pos2::new(x0 + 100.0, y + 18.0), Align2::LEFT_TOP, fmt_num(viewkit::sig(st, 2)), FontId::proportional(10.0), weak);
+            painter.text(Pos2::new(x0 + 100.0, y + 18.0), Align2::LEFT_TOP, fmt2(st), FontId::proportional(10.0), weak);
         }
     }
 }
@@ -564,9 +565,9 @@ fn chassis_text(r: &CaseResult, c: &Cache, k: usize) -> String {
         if let Some(v) = c.val(r, n, k) {
             let u = c.unit(r, n);
             if u == "rad" {
-                s += &format!("\n{n}: {}°", fmt_num(viewkit::sig(v.to_degrees(), 4)));
+                s += &format!("\n{n}: {}°", fmt2(v.to_degrees()));
             } else {
-                s += &format!("\n{n}: {} {u}", fmt_num(viewkit::sig(v, 4)));
+                s += &format!("\n{n}: {} {u}", fmt2(v));
             }
         }
     }
@@ -581,9 +582,9 @@ fn wheel_text(r: &CaseResult, c: &Cache, v: &VehicleViz, wi: usize, k: usize) ->
         if let Some(x) = c.val(r, &name, k) {
             let u = c.unit(r, &name);
             if u == "rad" && *n != "angular speed" {
-                s += &format!("\n{n}: {}°", fmt_num(viewkit::sig(x.to_degrees(), 4)));
+                s += &format!("\n{n}: {}°", fmt2(x.to_degrees()));
             } else {
-                s += &format!("\n{n}: {} {u}", fmt_num(viewkit::sig(x, 4)));
+                s += &format!("\n{n}: {} {u}", fmt2(x));
             }
         }
     }
@@ -626,7 +627,7 @@ fn path_inset(painter: &egui::Painter, ir: Rect, r: &CaseResult, c: &Cache, k: u
         let d = Vec2::new(yaw.cos() as f32, -(yaw.sin() as f32));
         painter.line_segment([here, here + d * 12.0], Stroke::new(2.0, Color32::from_rgb(255, 210, 60)));
     }
-    painter.text(ir.right_bottom() - Vec2::new(6.0, 4.0), Align2::RIGHT_BOTTOM, format!("{} m", fmt_num(viewkit::sig(span, 2))), FontId::proportional(9.0), tc.gamma_multiply(0.6));
+    painter.text(ir.right_bottom() - Vec2::new(6.0, 4.0), Align2::RIGHT_BOTTOM, format!("{} m", fmt2(span)), FontId::proportional(9.0), tc.gamma_multiply(0.6));
 }
 
 fn legend(painter: &egui::Painter, rect: Rect, font: &FontId, tc: Color32, forces: bool, gauges: bool) {

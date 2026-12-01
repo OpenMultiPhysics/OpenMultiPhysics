@@ -172,6 +172,12 @@ fn tri_fs(i: TriOut) -> @location(0) vec4<f32> {
     return vec4<f32>(i.color.rgb, 1.0);
 }
 
+// translucent surfaces (slices): alpha-blended over the opaque ones, no depth write
+@fragment
+fn tri_a_fs(i: TriOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(i.color.rgb, i.color.a);
+}
+
 @fragment
 fn tri_id_fs(i: TriOut) -> @location(0) vec2<u32> {
     return vec2<u32>(i.id, bitcast<u32>(i.z));
@@ -324,6 +330,7 @@ struct Pipes {
     layout: wgpu::BindGroupLayout,
     samples: u32,
     tri: wgpu::RenderPipeline,
+    tri_a: wgpu::RenderPipeline,
     tri_id: wgpu::RenderPipeline,
     sph: wgpu::RenderPipeline,
     sph_id: wgpu::RenderPipeline,
@@ -383,6 +390,7 @@ impl Pipes {
         };
         use wgpu::CompareFunction::{Greater, GreaterEqual};
         let tri = make(P { vs: "tri_vs", fs: "tri_fs", buf: &tri_buf, format: COLOR, blend: None, samples, write: true, cmp: Greater });
+        let tri_a = make(P { vs: "tri_vs", fs: "tri_a_fs", buf: &tri_buf, format: COLOR, blend: Some(wgpu::BlendState::ALPHA_BLENDING), samples, write: false, cmp: Greater });
         let tri_id = make(P { vs: "tri_vs", fs: "tri_id_fs", buf: &tri_buf, format: ID, blend: None, samples: 1, write: true, cmp: Greater });
         let sph = make(P { vs: "sph_vs", fs: "sph_fs", buf: &sph_buf, format: COLOR, blend: None, samples, write: true, cmp: Greater });
         let sph_id = make(P { vs: "sph_vs", fs: "sph_id_fs", buf: &sph_buf, format: ID, blend: None, samples: 1, write: true, cmp: Greater });
@@ -390,7 +398,7 @@ impl Pipes {
         if let Some(e) = block_on(scope.pop()).flatten() {
             return Err(e.to_string());
         }
-        Ok(Pipes { layout, samples, tri, tri_id, sph, sph_id, seg })
+        Ok(Pipes { layout, samples, tri, tri_a, tri_id, sph, sph_id, seg })
     }
 }
 
@@ -490,6 +498,8 @@ pub struct GpuView {
     tex_id: Option<egui::TextureId>,
     /// vertices of triangles, spheres, segments uploaded
     counts: [u32; 3],
+    /// vertices of the translucent triangles (stored after the opaque ones)
+    n_blend: u32,
     /// the picking target is older than the image
     id_dirty: bool,
     /// render generation (picks of older images are stale)
@@ -563,7 +573,25 @@ impl GpuView {
 
         // vertex and instance data, relative to the view's corner
         let o = origin;
-        let tris: Vec<TriV> = sc.tris.par_iter().flat_map_iter(|t| (0..3).map(move |k| TriV { p: [t.p[k].x - o.x, t.p[k].y - o.y], z: t.d[k].max(1e-6), c: [t.colors[k].r(), t.colors[k].g(), t.colors[k].b(), 255], id: t.comp })).collect();
+        let vertices = |blend: bool| -> Vec<TriV> {
+            sc.tris
+                .par_iter()
+                .filter(|t| t.blend == blend)
+                .flat_map_iter(|t| {
+                    (0..3).map(move |k| {
+                        let [r, g, b, a] = t.colors[k].to_srgba_unmultiplied();
+                        TriV { p: [t.p[k].x - o.x, t.p[k].y - o.y], z: t.d[k].max(1e-6), c: [r, g, b, if blend { a } else { 255 }], id: t.comp }
+                    })
+                })
+                .collect()
+        };
+        let mut tris = vertices(false);
+        let n_opaque = tris.len();
+        // translucent triangles last, far to near, so overlapping slices blend in order
+        let mut blended: Vec<[TriV; 3]> = vertices(true).chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        blended.sort_by(|a, b| b.iter().map(|v| v.z).sum::<f32>().total_cmp(&a.iter().map(|v| v.z).sum::<f32>()));
+        tris.extend(blended.iter().flatten().copied());
+        self.n_blend = (tris.len() - n_opaque) as u32;
         let rgb = |c: [f32; 3]| [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255];
         let sph: Vec<SphI> = sc
             .spheres
@@ -583,7 +611,7 @@ impl GpuView {
         res.tri.upload(dev, q, bytes(&tris));
         res.sph.upload(dev, q, bytes(&sph));
         res.seg.upload(dev, q, bytes(&seg));
-        self.counts = [tris.len() as u32, sph.len() as u32, seg.len() as u32];
+        self.counts = [n_opaque as u32, sph.len() as u32, seg.len() as u32];
         let cam = sc.cam;
         let light = [cam.r, cam.u, cam.f].map(|a| (a[0] * sc.light[0] + a[1] * sc.light[1] + a[2] * sc.light[2]) as f32);
         let un = Uniforms { size: [w as f32 / px, h as f32 / px], center: [cam.c.x - o.x, cam.c.y - o.y], light: [light[0], light[1], light[2], 0.0], focal: cam.focal as f32, near: NEAR_Z, px, pad: 0.0 };
@@ -608,6 +636,13 @@ impl GpuView {
             pass.set_bind_group(0, &res.bind, &[]);
             draw(&mut pass, &g.p.tri, &res.tri, self.counts[0], false);
             draw(&mut pass, &g.p.sph, &res.sph, self.counts[1], true);
+            if self.n_blend > 0 {
+                if let Some(b) = &res.tri.buf {
+                    pass.set_pipeline(&g.p.tri_a);
+                    pass.set_vertex_buffer(0, b.slice(..));
+                    pass.draw(self.counts[0]..self.counts[0] + self.n_blend, 0..1);
+                }
+            }
             draw(&mut pass, &g.p.seg, &res.seg, self.counts[2], true);
         }
         q.submit([enc.finish()]);

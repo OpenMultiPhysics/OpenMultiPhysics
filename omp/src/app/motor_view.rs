@@ -13,7 +13,7 @@ use super::icons::{self, views, Icon};
 use super::viewkit::{self, arrow, max_abs, mix, rot, theme, QSel, Qty, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use omp::circuit::viz::{im_characteristic, MState, MotorGeo};
-use omp::model::fmt_num;
+use super::viewkit::fmt2;
 use omp::run::CaseResult;
 use std::f32::consts::{PI, TAU};
 
@@ -72,22 +72,22 @@ impl MotorView {
             let mut rows: Vec<(String, String)> = vec![];
             match m.kind.as_str() {
                 "pmsm" => {
-                    rows.push(("pole pairs".into(), fmt_num(m.pp)));
-                    rows.push(("R_s".into(), format!("{} Ω", fmt_num(m.rs))));
-                    rows.push(("L_d / L_q".into(), format!("{} / {} mH", fmt_num(m.ld * 1e3), fmt_num(m.lq * 1e3))));
-                    rows.push(("ψ_f".into(), format!("{} Wb", fmt_num(m.psif))));
+                    rows.push(("pole pairs".into(), fmt2(m.pp)));
+                    rows.push(("R_s".into(), format!("{} Ω", fmt2(m.rs))));
+                    rows.push(("L_d / L_q".into(), format!("{} / {} mH", fmt2(m.ld * 1e3), fmt2(m.lq * 1e3))));
+                    rows.push(("ψ_f".into(), format!("{} Wb", fmt2(m.psif))));
                 }
                 "im" => {
-                    rows.push(("pole pairs".into(), fmt_num(m.pp)));
-                    rows.push(("R_s / R_R".into(), format!("{} / {} Ω", fmt_num(m.rs), fmt_num(m.rr))));
-                    rows.push(("L_σ / L_M".into(), format!("{} / {} mH", fmt_num(m.lsgm * 1e3), fmt_num(m.lm * 1e3))));
+                    rows.push(("pole pairs".into(), fmt2(m.pp)));
+                    rows.push(("R_s / R_R".into(), format!("{} / {} Ω", fmt2(m.rs), fmt2(m.rr))));
+                    rows.push(("L_σ / L_M".into(), format!("{} / {} mH", fmt2(m.lsgm * 1e3), fmt2(m.lm * 1e3))));
                 }
                 _ => {
-                    rows.push(("R_a / L_a".into(), format!("{} Ω / {} mH", fmt_num(m.rs), fmt_num(m.la * 1e3))));
-                    rows.push(("k".into(), format!("{} N·m/A", fmt_num(m.psif))));
+                    rows.push(("R_a / L_a".into(), format!("{} Ω / {} mH", fmt2(m.rs), fmt2(m.la * 1e3))));
+                    rows.push(("k".into(), format!("{} N·m/A", fmt2(m.psif))));
                 }
             }
-            rows.push(("rotor inertia".into(), format!("{} kg·m²", fmt_num(m.j))));
+            rows.push(("rotor inertia".into(), format!("{} kg·m²", fmt2(m.j))));
             if !m.ctrl.is_empty() {
                 rows.push(("controller".into(), format!("{} ({})", m.ctrl_comp, m.ctrl)));
             }
@@ -131,7 +131,7 @@ impl MotorView {
         let rect = resp.rect;
         painter.rect_filled(rect, 0.0, bg);
         let painter = painter.with_clip_rect(rect);
-        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, format!("{} · {} · t = {} s", r.case_name, m.comp, fmt_num(times.get(k).copied().unwrap_or(0.0))), FontId::proportional(13.0), tc);
+        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, format!("{} · {} · t = {}", r.case_name, m.comp, viewkit::fmt_time(times.get(k).copied().unwrap_or(0.0))), FontId::proportional(13.0), tc);
 
         // layout of the panels
         let h = rect.height() - 34.0;
@@ -307,7 +307,7 @@ impl MotorView {
             icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 10.0, y - 6.0), Vec2::splat(13.0)), *icon, *col);
             p.text(Pos2::new(rect.left() + 19.0, y), Align2::LEFT_BOTTOM, *t, FontId::proportional(10.0), *col);
         }
-        p.text(Pos2::new(rect.right() - 2.0, rect.top() + 4.0), Align2::RIGHT_TOP, format!("{} rpm", fmt_num((s.w * 30.0 / PI).round() as f64)), FontId::proportional(12.0), tc);
+        p.text(Pos2::new(rect.right() - 2.0, rect.top() + 4.0), Align2::RIGHT_TOP, format!("{} rpm", fmt2((s.w * 30.0 / PI) as f64)), FontId::proportional(12.0), tc);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,7 +329,7 @@ impl MotorView {
                 p.rect_filled(Rect::from_min_size(Pos2::new(rect.left() + 20.0, y), Vec2::new(w, 14.0)), 2.0, tc.gamma_multiply(0.08));
                 let x1 = x0 + w * 0.5 * (val / vmax).clamp(-1.0, 1.0);
                 p.rect_filled(Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), y..=y + 14.0), 2.0, col);
-                p.text(Pos2::new(rect.left() + 22.0, y + 16.0), Align2::LEFT_TOP, format!("{name} {} V", fmt_num(((val * 100.0).round() / 100.0) as f64)), f10.clone(), tc);
+                p.text(Pos2::new(rect.left() + 22.0, y + 16.0), Align2::LEFT_TOP, format!("{name} {} V", fmt2(val as f64)), f10.clone(), tc);
             };
             let y0 = rect.top() + 34.0;
             bar(p, y0, v, VOLT, "supply v");
@@ -375,14 +375,14 @@ impl MotorView {
         };
         let nrm = |a: [f32; 2]| a[0].hypot(a[1]) as f64;
         if pm {
-            row(format!("i  d {}  q {} A", fmt_num((s.idq[0] as f64 * 100.0).round() / 100.0), fmt_num((s.idq[1] as f64 * 100.0).round() / 100.0)), AMBER);
-            row(format!("v  d {}  q {} V", fmt_num((s.vdq[0] as f64 * 10.0).round() / 10.0), fmt_num((s.vdq[1] as f64 * 10.0).round() / 10.0)), VOLT);
-            row(format!("ψ  d {}  q {} Wb", fmt_num((s.psi[0] as f64 * 1000.0).round() / 1000.0), fmt_num((s.psi[1] as f64 * 1000.0).round() / 1000.0)), CYAN);
+            row(format!("i  d {}  q {} A", fmt2(s.idq[0] as f64), fmt2(s.idq[1] as f64)), AMBER);
+            row(format!("v  d {}  q {} V", fmt2(s.vdq[0] as f64), fmt2(s.vdq[1] as f64)), VOLT);
+            row(format!("ψ  d {}  q {} Wb", fmt2(s.psi[0] as f64), fmt2(s.psi[1] as f64)), CYAN);
         } else {
-            row(format!("|i| {} A", fmt_num((nrm(s.iab) * 100.0).round() / 100.0)), AMBER);
-            row(format!("|v| {} V", fmt_num((nrm([s.vdq[0], s.vdq[1]]) * 10.0).round() / 10.0)), VOLT);
-            row(format!("|ψ_s| {} Wb", fmt_num((nrm(s.psi) * 1000.0).round() / 1000.0)), CYAN);
-            row(format!("|ψ_R| {} Wb", fmt_num((nrm(s.psir) * 1000.0).round() / 1000.0)), Color32::from_rgb(150, 220, 130));
+            row(format!("|i| {} A", fmt2(nrm(s.iab))), AMBER);
+            row(format!("|v| {} V", fmt2(nrm([s.vdq[0], s.vdq[1]]))), VOLT);
+            row(format!("|ψ_s| {} Wb", fmt2(nrm(s.psi))), CYAN);
+            row(format!("|ψ_R| {} Wb", fmt2(nrm(s.psir))), Color32::from_rgb(150, 220, 130));
         }
         if pm && !m.ctrl.is_empty() {
             let r = p.text(rect.right_top() + Vec2::new(-6.0, 4.0), Align2::RIGHT_TOP, "reference i*", f10, AMBER);
@@ -402,7 +402,7 @@ impl MotorView {
             let v = cur.vdq[0].hypot(cur.vdq[1]) as f64;
             let ws = std::f64::consts::TAU * cur.f_s as f64;
             ch = im_characteristic(m, ws, v, (ws / m.pp.max(1.0)).abs().max(1.0));
-            ch_label = format!("steady state at f = {} Hz, |v| = {} V", fmt_num((cur.f_s as f64 * 10.0).round() / 10.0), fmt_num((v * 10.0).round() / 10.0));
+            ch_label = format!("steady state at f = {} Hz, |v| = {} V", fmt2(cur.f_s as f64), fmt2(v));
         }
         // the run sets the ranges; the limit only adds its peak torque (the curve is clipped)
         let (mut x0, mut x1, mut y0, mut y1) = (rg.w_min * 1.3, rg.w_max * 1.3, rg.t_min, rg.t_max);
@@ -451,12 +451,12 @@ impl MotorView {
         for t in ticks(xa * rpm, xb * rpm, 6) {
             let x = sx(t / rpm);
             clip.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], Stroke::new(1.0, wall.gamma_multiply(if t.abs() < 1e-6 { 0.7 } else { 0.18 })));
-            p.text(Pos2::new(x, plot.bottom() + 3.0), Align2::CENTER_TOP, fmt_num(t as f64), f10.clone(), tc);
+            p.text(Pos2::new(x, plot.bottom() + 3.0), Align2::CENTER_TOP, fmt2(t as f64), f10.clone(), tc);
         }
         for t in ticks(ya, yb, 5) {
             let y = sy(t);
             clip.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, wall.gamma_multiply(if t.abs() < 1e-6 { 0.7 } else { 0.18 })));
-            p.text(Pos2::new(plot.left() - 4.0, y), Align2::RIGHT_CENTER, fmt_num(t as f64), f10.clone(), tc);
+            p.text(Pos2::new(plot.left() - 4.0, y), Align2::RIGHT_CENTER, fmt2(t as f64), f10.clone(), tc);
         }
         p.text(Pos2::new(plot.center().x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, "speed [rpm]", FontId::proportional(11.0), tc);
         p.text(rect.left_top() + Vec2::new(2.0, 4.0), Align2::LEFT_TOP, "torque–speed plane  (torque [N·m])", FontId::proportional(11.0), tc.gamma_multiply(0.8));
@@ -519,14 +519,14 @@ impl MotorView {
             p.circle_filled(Pos2::new(plot.left() + 10.0, y + 6.0), 3.0, *col);
             p.text(Pos2::new(plot.left() + 18.0, y), Align2::LEFT_TOP, *t, f10.clone(), *col);
         }
-        p.text(Pos2::new(plot.left() + 6.0, plot.bottom() - 4.0), Align2::LEFT_BOTTOM, format!("now: {} rpm, {} N·m (load {} N·m)", fmt_num((cur.w * rpm).round() as f64), fmt_num((cur.te as f64 * 100.0).round() / 100.0), fmt_num((cur.tl as f64 * 100.0).round() / 100.0)), f10, tc);
+        p.text(Pos2::new(plot.left() + 6.0, plot.bottom() - 4.0), Align2::LEFT_BOTTOM, format!("now: {} rpm, {} N·m (load {} N·m)", fmt2((cur.w * rpm) as f64), fmt2(cur.te as f64), fmt2(cur.tl as f64)), f10, tc);
         let _ = rot;
     }
 
     #[allow(clippy::too_many_arguments)]
     fn duty_power(&self, p: &egui::Painter, rect: Rect, m: &MotorGeo, s: &MState, rg: &Ranges, tc: Color32, wall: Color32) {
         let f10 = FontId::proportional(10.0);
-        p.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, if m.n_legs > 0 { format!("inverter duty (V_dc {} V)", fmt_num((s.vdc as f64 * 10.0).round() / 10.0)) } else { "inverter (open loop)".to_string() }, FontId::proportional(11.0), tc.gamma_multiply(0.8));
+        p.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, if m.n_legs > 0 { format!("inverter duty (V_dc {} V)", fmt2(s.vdc as f64)) } else { "inverter (open loop)".to_string() }, FontId::proportional(11.0), tc.gamma_multiply(0.8));
         let top = rect.top() + 24.0;
         let h = rect.height() - 56.0;
         let half = rect.width() * 0.46;
@@ -539,7 +539,7 @@ impl MotorView {
             let d = s.duty[j].clamp(0.0, 1.0);
             p.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), bar.bottom() - d * h), bar.right_bottom()), 2.0, PHASE[j]);
             p.line_segment([Pos2::new(bar.left(), bar.bottom() - 0.5 * h), Pos2::new(bar.right(), bar.bottom() - 0.5 * h)], Stroke::new(1.0, wall.gamma_multiply(0.6)));
-            p.text(Pos2::new(bar.center().x, bar.bottom() + 2.0), Align2::CENTER_TOP, fmt_num((d as f64 * 100.0).round() / 100.0).to_string(), f10.clone(), tc);
+            p.text(Pos2::new(bar.center().x, bar.bottom() + 2.0), Align2::CENTER_TOP, fmt2(d as f64).to_string(), f10.clone(), tc);
         }
         // power balance bars: electrical in, copper loss, mechanical out
         let px = rect.left() + rect.width() * 0.5;
@@ -553,10 +553,10 @@ impl MotorView {
             p.rect_filled(Rect::from_min_size(Pos2::new(px + 6.0, y), Vec2::new(bw, 14.0)), 2.0, tc.gamma_multiply(0.08));
             let x1 = zero + bw * 0.5 * (val / pm).clamp(-1.0, 1.0);
             p.rect_filled(Rect::from_x_y_ranges(zero.min(x1)..=zero.max(x1), y..=y + 14.0), 2.0, *col);
-            p.text(Pos2::new(px + 6.0, y + 16.0), Align2::LEFT_TOP, format!("{name} {} W", fmt_num((*val as f64).round())), f10.clone(), tc);
+            p.text(Pos2::new(px + 6.0, y + 16.0), Align2::LEFT_TOP, format!("{name} {} W", fmt2(*val as f64)), f10.clone(), tc);
         }
         if let Some(t) = s.temp {
-            p.text(Pos2::new(px + 6.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, format!("winding {} °C", fmt_num((t as f64 * 10.0).round() / 10.0)), f10, tc);
+            p.text(Pos2::new(px + 6.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, format!("winding {} °C", fmt2(t as f64)), f10, tc);
         }
     }
 }

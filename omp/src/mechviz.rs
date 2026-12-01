@@ -1,5 +1,5 @@
 //! Visualization data of the mechanical system on the model map (Mechanics view): the layout of
-//! every mechanical component (glyph kind, ports, the recorded channels that drive it) and
+//! every mechanical component (glyph kind, interfaces, the recorded channels that drive it) and
 //! connection, with the power flow along the connections and the energy balance derived from the
 //! channels of a run.
 //!
@@ -51,7 +51,8 @@ pub struct MechGeo {
     pub pins: Vec<MechPin>,
     /// recorded channels of the component: (name, index into the case's channels)
     pub ch: Vec<(String, usize)>,
-    /// numeric attributes that matter for the glyph (stiffness k, damping c, inertia j, ratio)
+    /// numeric attributes that matter for the glyph (stiffness k, damping c, inertia j, ratio,
+    /// pitch radii ra / rb, planetary ratio t0, tooth counts teeth_*)
     pub par: Vec<(String, f64)>,
 }
 
@@ -60,7 +61,7 @@ pub struct MechPin {
     pub name: String,
     pub pos: [f32; 2],
     pub dir: [f32; 2],
-    /// 1D shaft port (otherwise 3D frame)
+    /// 1D shaft interface (otherwise 3D frame)
     pub shaft: bool,
 }
 
@@ -83,6 +84,7 @@ fn role_of(kind: &str) -> &'static str {
         "clutch" | "brake" | "freewheel" | "torque_converter" => "clutch",
         "motor_speed" | "motor_angle" | "torque_source" | "applied_torque" | "engine" | "motor_rot" | "motor_lin" | "motor_driveline" | "motor_driveline_lin" | "lin_actuator" | "hydraulic_actuator" | "prescribed_motion" => "source",
         "force" | "pressure" => "load",
+        "revolute" | "spherical" | "prismatic" | "cylindrical" | "universal" | "fixed_joint" | "planar" | "rev_sph" | "rev_trans" | "oldham" | "rev_prismatic" => "joint",
         _ => "other",
     }
 }
@@ -95,7 +97,7 @@ fn is_mech(c: &crate::model::Component) -> bool {
         return false;
     }
     match library::def(&c.kind) {
-        Some(d) => d.cat != Cat::Electric && d.ports.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)),
+        Some(d) => d.cat != Cat::Electric && d.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)),
         None => false,
     }
 }
@@ -111,16 +113,16 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
     let mut index: HashMap<u32, usize> = HashMap::new();
     let mut lo = [f32::INFINITY; 2];
     let mut hi = [f32::NEG_INFINITY; 2];
-    let mut port_geo: HashMap<(u32, String), (usize, usize, [f32; 2], [f32; 2])> = HashMap::new();
+    let mut interface_geo: HashMap<(u32, String), (usize, usize, [f32; 2], [f32; 2])> = HashMap::new();
     for c in project.components.iter().filter(|c| is_mech(c)) {
         let ci = layout.comps.len();
         let size = library::map_size(c);
         let mut pins = vec![];
-        for (pd, pos, dir) in library::port_points(c) {
+        for (pd, pos, dir) in library::interface_points(c) {
             if !matches!(pd.domain, Domain::Mech | Domain::Shaft) {
                 continue;
             }
-            port_geo.insert((c.id, pd.name.clone()), (ci, pins.len(), pos, dir));
+            interface_geo.insert((c.id, pd.name.clone()), (ci, pins.len(), pos, dir));
             pins.push(MechPin { name: pd.name.clone(), pos, dir, shaft: pd.domain == Domain::Shaft });
         }
         if pins.is_empty() {
@@ -133,7 +135,7 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         let ch: Vec<(String, usize)> = res.channels.iter().enumerate().filter(|(_, m)| m.comp == c.name).map(|(i, m)| (m.name.clone(), i)).collect();
         let p = crate::assemble::P { comp: c, project, case: res.case };
         let mut par = vec![];
-        for k in ["k", "c", "inertia", "ratio", "tmax"] {
+        for k in ["k", "c", "inertia", "ratio", "tmax", "ra", "rb", "t0", "epicyclic", "internal", "teeth_a", "teeth_b", "teeth_in", "teeth_out", "teeth_sun", "teeth_ring"] {
             if let Ok(v) = p.num(k)
                 && library::def(&c.kind).is_some_and(|d| d.param(k).is_some()) {
                     par.push((k.to_string(), v));
@@ -146,9 +148,9 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         return None;
     }
     for con in &project.connections {
-        let ka = (con.a.comp, con.a.port.clone());
-        let kb = (con.b.comp, con.b.port.clone());
-        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (port_geo.get(&ka), port_geo.get(&kb)) else { continue };
+        let ka = (con.a.comp, con.a.interface.clone());
+        let kb = (con.b.comp, con.b.interface.clone());
+        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else { continue };
         let pts = if con.pts.is_empty() {
             route(pa, da, pb, db)
         } else {
@@ -295,4 +297,501 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         viz.flow.push(flow.iter().map(|x| fin(*x)).collect());
     }
     Some(viz)
+}
+
+/// Tooth counts of gears. A gear component either gives no tooth counts (0 = unspecified: the
+/// radii or the ratio are used as given and the viewer picks a drawing count) or gives the counts
+/// of both gears, which then fix the geometry through one module m = 2 r / z:
+///
+/// * pitch radii of a pair (3D gear, elastic gear, toothed belt): the first radius is kept and the
+///   second follows, r_b = m z_b / 2 = r_a z_b / z_a, so the transmission ratio is z_b / z_a;
+/// * speed ratio of an ideal 1D gear: ω_out / ω_in = ∓ z_in / z_out (the sign of the `ratio`
+///   attribute is kept: negative = external pair, positive = internal pair or belt);
+/// * ordinary ratio of a planetary set (Willis): t0 = ω_sun / ω_ring = −z_ring / z_sun.
+pub mod teeth {
+    /// Smallest and largest tooth count the viewer draws for a gear without a given count.
+    pub const DRAW_MIN: u32 = 8;
+    pub const DRAW_MAX: u32 = 200;
+    /// Tooth count of the smaller gear when none is given.
+    pub const DRAW_DEFAULT: u32 = 20;
+
+    fn counts(za: i64, zb: i64) -> Result<Option<(f64, f64)>, String> {
+        if za < 0 || zb < 0 {
+            return Err("the number of teeth cannot be negative".into());
+        }
+        match (za, zb) {
+            (0, 0) => Ok(None),
+            (0, _) | (_, 0) => Err("give the number of teeth of both gears (or leave both at 0 to use the radii / ratio)".into()),
+            (a, b) => Ok(Some((a as f64, b as f64))),
+        }
+    }
+
+    /// Pitch radii [m] of a gear pair or toothed-belt pulleys: radii as given for 0 / 0 teeth,
+    /// otherwise `ra` and r_b = ra z_b / z_a (the common module is 2 ra / z_a).
+    pub fn pair_radii(ra: f64, rb: f64, za: i64, zb: i64) -> Result<[f64; 2], String> {
+        Ok(match counts(za, zb)? {
+            None => [ra, rb],
+            Some((a, b)) => [ra, ra * b / a],
+        })
+    }
+
+    /// Speed ratio ω_out / ω_in of an ideal 1D gear: `ratio` as given for 0 / 0 teeth, otherwise
+    /// ±z_in / z_out with the sign of `ratio` (negative, the default, for an external pair).
+    pub fn speed_ratio(ratio: f64, z_in: i64, z_out: i64) -> Result<f64, String> {
+        Ok(match counts(z_in, z_out)? {
+            None => ratio,
+            Some((a, b)) => (if ratio > 0.0 { 1.0 } else { -1.0 }) * a / b,
+        })
+    }
+
+    /// Ordinary ratio t0 = ω_sun / ω_ring (carrier held) of a planetary set: `t0` as given for
+    /// 0 / 0 teeth, otherwise −z_ring / z_sun.
+    pub fn willis_t0(t0: f64, z_sun: i64, z_ring: i64) -> Result<f64, String> {
+        Ok(match counts(z_sun, z_ring)? {
+            None => t0,
+            Some((s, r)) => -r / s,
+        })
+    }
+
+    /// Tooth counts used to draw a pair with pitch radii (ra, rb): the given counts, or a common
+    /// module chosen so that the smaller gear has `DRAW_DEFAULT` teeth.
+    pub fn draw_counts(ra: f64, rb: f64, za: i64, zb: i64) -> [u32; 2] {
+        if za > 0 && zb > 0 {
+            return [za as u32, zb as u32];
+        }
+        let small = ra.abs().min(rb.abs()).max(1e-12);
+        let z = |r: f64| ((DRAW_DEFAULT as f64) * r.abs() / small).round().clamp(DRAW_MIN as f64, DRAW_MAX as f64) as u32;
+        [z(ra), z(rb)]
+    }
+}
+
+/// Mechanical joint and drivetrain glyphs of the 3D animation viewer: pure geometry (world-space
+/// polylines) of revolute / prismatic / spherical / cylindrical / universal / fixed joints, rotary
+/// and linear motors, gear pairs (toothed outlines on the pitch circles) and belt pulleys (belt
+/// path wrapped around both pulleys with moving tick marks). The viewer supplies the current
+/// positions of the anchor points on the two bodies and the rotation of each body about the joint
+/// axis since the reference pose (`twist_about`), and draws the polylines by tone.
+pub mod glyph {
+    use serde::{Deserialize, Serialize};
+    use std::f64::consts::{PI, TAU};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GlyphKind {
+        Revolute,
+        Prismatic,
+        Spherical,
+        Cylindrical,
+        Universal,
+        Fixed,
+        MotorRot,
+        MotorLin,
+        Gear,
+        Pulley,
+    }
+
+    impl GlyphKind {
+        /// Glyph of a component kind (None: the kind is drawn as a plain joint dot).
+        pub fn of(kind: &str) -> Option<GlyphKind> {
+            Some(match kind {
+                "revolute" => GlyphKind::Revolute,
+                "prismatic" => GlyphKind::Prismatic,
+                "spherical" => GlyphKind::Spherical,
+                "cylindrical" => GlyphKind::Cylindrical,
+                "universal" => GlyphKind::Universal,
+                "fixed_joint" => GlyphKind::Fixed,
+                "motor_rot" => GlyphKind::MotorRot,
+                "motor_lin" => GlyphKind::MotorLin,
+                "gear_3d" => GlyphKind::Gear,
+                "pulley" => GlyphKind::Pulley,
+                _ => return None,
+            })
+        }
+    }
+
+    /// What the viewer needs to draw a joint or drivetrain component (stored in the visuals).
+    #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+    pub struct Glyph {
+        pub kind: GlyphKind,
+        /// joint / shaft axis: absolute at the reference pose, or in the frame of the first anchor's
+        /// body when `body_frame` (gears and pulleys)
+        pub axis: [f64; 3],
+        pub body_frame: bool,
+        /// pitch radii of a gear pair or pulleys [m]
+        pub r: [f64; 2],
+        /// tooth counts (0: not given, see `teeth::draw_counts`)
+        pub teeth: [u32; 2],
+        /// internal (epicyclic) gear: the second gear is a ring around the first
+        pub internal: bool,
+    }
+
+    impl Glyph {
+        /// Joint or motor at a point with an axis (absolute at the reference pose).
+        pub fn joint(kind: GlyphKind, axis: [f64; 3]) -> Glyph {
+            Glyph { kind, axis, body_frame: false, r: [0.0; 2], teeth: [0; 2], internal: false }
+        }
+        /// Gear pair or pulleys on the two bodies' origins; `axis` in the frame of the first body.
+        pub fn coupling(kind: GlyphKind, axis: [f64; 3], r: [f64; 2], teeth: [u32; 2], internal: bool) -> Glyph {
+            Glyph { kind, axis, body_frame: true, r, teeth, internal }
+        }
+    }
+
+    /// Role of a polyline (the viewer picks its color and width).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Tone {
+        /// stationary part (housing, guide)
+        Housing,
+        /// part that moves with the first body (rotor, slider, gear teeth, spokes)
+        Moving,
+        /// axis pin and similar construction lines
+        Pin,
+        /// belt
+        Belt,
+        /// belt tick marks (move with the belt)
+        Tick,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Poly {
+        pub pts: Vec<[f64; 3]>,
+        pub tone: Tone,
+    }
+
+    /// An anchor point on one of the two connected bodies: current world position and rotation of
+    /// the body about the axis since the reference pose [rad].
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Side {
+        pub pos: [f64; 3],
+        pub phase: f64,
+    }
+
+    type Frame = ([f64; 3], [f64; 3], [f64; 3]);
+
+    fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    }
+    fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+    fn mul(a: [f64; 3], s: f64) -> [f64; 3] {
+        [a[0] * s, a[1] * s, a[2] * s]
+    }
+    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+    fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    }
+    fn unit(a: [f64; 3]) -> [f64; 3] {
+        let l = dot(a, a).sqrt();
+        if l < 1e-12 { [0.0, 0.0, 1.0] } else { mul(a, 1.0 / l) }
+    }
+
+    /// Right-handed frame (u, v, w) with w along the axis.
+    fn frame(axis: [f64; 3]) -> Frame {
+        let w = unit(axis);
+        let h = if w[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let u = unit(cross(h, w));
+        (u, cross(w, u), w)
+    }
+
+    /// Point at angle `a` and radius `r` in the plane through `c` spanned by (u, v), offset `z` along w.
+    fn at(c: [f64; 3], f: &Frame, r: f64, a: f64, z: f64) -> [f64; 3] {
+        add(c, add(add(mul(f.0, r * a.cos()), mul(f.1, r * a.sin())), mul(f.2, z)))
+    }
+
+    fn arc(c: [f64; 3], f: &Frame, r: f64, a0: f64, a1: f64, z: f64, n: usize) -> Vec<[f64; 3]> {
+        (0..=n).map(|i| at(c, f, r, a0 + (a1 - a0) * i as f64 / n as f64, z)).collect()
+    }
+
+    /// Rotation of `q_rel` (the body's rotation since the reference, [w, x, y, z]) about `axis`
+    /// (swing-twist decomposition), in (−π, π].
+    pub fn twist_about(q_rel: [f64; 4], axis: [f64; 3]) -> f64 {
+        let w = unit(axis);
+        let s = q_rel[1] * w[0] + q_rel[2] * w[1] + q_rel[3] * w[2];
+        let mut t = 2.0 * s.atan2(q_rel[0]);
+        while t > PI {
+            t -= TAU;
+        }
+        while t <= -PI {
+            t += TAU;
+        }
+        t
+    }
+
+    /// Wireframe box centered at `c` with half sizes `h` along the frame axes.
+    fn wire_box(c: [f64; 3], f: &Frame, h: [f64; 3], tone: Tone, out: &mut Vec<Poly>) {
+        let p = |a: f64, b: f64, d: f64| add(c, add(add(mul(f.0, a * h[0]), mul(f.1, b * h[1])), mul(f.2, d * h[2])));
+        for d in [-1.0, 1.0] {
+            out.push(Poly { pts: vec![p(-1.0, -1.0, d), p(1.0, -1.0, d), p(1.0, 1.0, d), p(-1.0, 1.0, d), p(-1.0, -1.0, d)], tone });
+        }
+        for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            out.push(Poly { pts: vec![p(a, b, -1.0), p(a, b, 1.0)], tone });
+        }
+    }
+
+    /// Wireframe cylinder along the axis from z0 to z1.
+    fn wire_cyl(c: [f64; 3], f: &Frame, r: f64, z0: f64, z1: f64, tone: Tone, out: &mut Vec<Poly>) {
+        for z in [z0, z1] {
+            out.push(Poly { pts: arc(c, f, r, 0.0, TAU, z, 24), tone });
+        }
+        for k in 0..4 {
+            let a = k as f64 * PI * 0.5;
+            out.push(Poly { pts: vec![at(c, f, r, a, z0), at(c, f, r, a, z1)], tone });
+        }
+    }
+
+    /// Radial spokes of a rotor / pulley, the first at angle `phase`.
+    #[allow(clippy::too_many_arguments)]
+    fn spokes(c: [f64; 3], f: &Frame, r: f64, phase: f64, z: f64, n: usize, tone: Tone, out: &mut Vec<Poly>) {
+        for k in 0..n {
+            let a = phase + TAU * k as f64 / n as f64;
+            out.push(Poly { pts: vec![at(c, f, 0.0, 0.0, z), at(c, f, r, a, z)], tone });
+        }
+    }
+
+    /// Glyph of a joint or motor. `axis` is the current world axis, `size` the glyph radius [m]
+    /// (about 5 % of the model size), `a` / `b` the anchors on the first / second connected body.
+    /// Joints: `a` is the moving side, `b` the guide / housing.
+    pub fn joint(g: &Glyph, axis: [f64; 3], size: f64, a: Side, b: Side) -> Vec<Poly> {
+        let f = frame(axis);
+        let s = size;
+        let mut out = vec![];
+        let rel = a.phase - b.phase;
+        // translation of the moving side relative to the guide along the axis
+        let slide = dot(sub(a.pos, b.pos), f.2);
+        match g.kind {
+            GlyphKind::Revolute => {
+                let c = b.pos;
+                wire_cyl(c, &f, s, -0.3 * s, 0.3 * s, Tone::Housing, &mut out);
+                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -1.6 * s), at(c, &f, 0.0, 0.0, 1.6 * s)], tone: Tone::Pin });
+                // marker of the moving body: radial tick on the front face
+                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, 0.3 * s), at(c, &f, 1.15 * s, rel, 0.3 * s)], tone: Tone::Moving });
+            }
+            GlyphKind::Cylindrical => {
+                let ext = (2.0 * s).max(slide.abs() + s);
+                out.push(Poly { pts: vec![at(b.pos, &f, 0.0, 0.0, -ext), at(b.pos, &f, 0.0, 0.0, ext)], tone: Tone::Pin });
+                let c = add(b.pos, mul(f.2, slide));
+                wire_cyl(c, &f, 0.8 * s, -0.4 * s, 0.4 * s, Tone::Housing, &mut out);
+                out.push(Poly { pts: vec![c, at(c, &f, 1.1 * s, rel, 0.4 * s)], tone: Tone::Moving });
+            }
+            GlyphKind::Prismatic => {
+                let ext = (2.0 * s).max(slide.abs() + 1.2 * s);
+                wire_box(b.pos, &f, [0.35 * s, 0.35 * s, ext], Tone::Housing, &mut out);
+                let c = add(b.pos, mul(f.2, slide));
+                wire_box(c, &f, [0.7 * s, 0.7 * s, 0.6 * s], Tone::Moving, &mut out);
+            }
+            GlyphKind::Spherical => {
+                let c = b.pos;
+                for k in 0..3 {
+                    let ff = match k {
+                        0 => f,
+                        1 => (f.1, f.2, f.0),
+                        _ => (f.2, f.0, f.1),
+                    };
+                    out.push(Poly { pts: arc(c, &ff, 0.8 * s, 0.0, TAU, 0.0, 24), tone: Tone::Housing });
+                }
+            }
+            GlyphKind::Universal => {
+                let c = b.pos;
+                out.push(Poly { pts: arc(c, &f, 0.9 * s, 0.0, TAU, 0.0, 24), tone: Tone::Housing });
+                let ff = (f.1, f.2, f.0);
+                out.push(Poly { pts: arc(c, &ff, 0.9 * s, 0.0, TAU, 0.0, 24), tone: Tone::Housing });
+                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -1.5 * s), at(c, &f, 0.0, 0.0, 1.5 * s)], tone: Tone::Pin });
+            }
+            GlyphKind::Fixed => {
+                let c = b.pos;
+                wire_box(c, &f, [0.5 * s, 0.5 * s, 0.5 * s], Tone::Housing, &mut out);
+                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -0.9 * s), at(c, &f, 0.0, 0.0, 0.9 * s)], tone: Tone::Pin });
+            }
+            GlyphKind::MotorRot => {
+                let c = b.pos;
+                // stator housing, shaft stub and rotor disc with spokes turning with the rotor body
+                wire_cyl(c, &f, s, -s, 0.4 * s, Tone::Housing, &mut out);
+                let cr = add(c, mul(f.2, 0.4 * s));
+                out.push(Poly { pts: vec![cr, at(cr, &f, 0.0, 0.0, 0.9 * s)], tone: Tone::Pin });
+                out.push(Poly { pts: arc(cr, &f, 0.65 * s, 0.0, TAU, 0.0, 20), tone: Tone::Moving });
+                spokes(cr, &f, 0.65 * s, rel, 0.0, 3, Tone::Moving, &mut out);
+                out.push(Poly { pts: vec![at(cr, &f, 0.65 * s, rel, 0.0), at(cr, &f, s, rel, 0.0)], tone: Tone::Moving });
+            }
+            GlyphKind::MotorLin => {
+                let c = b.pos;
+                wire_cyl(c, &f, 0.7 * s, -1.4 * s, 0.4 * s, Tone::Housing, &mut out);
+                // rod and piston follow the slider; the rod starts inside the housing
+                let tip = add(b.pos, mul(f.2, slide));
+                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -0.4 * s), add(tip, mul(f.2, 0.4 * s))], tone: Tone::Moving });
+                wire_box(tip, &f, [0.5 * s, 0.5 * s, 0.15 * s], Tone::Moving, &mut out);
+            }
+            GlyphKind::Gear | GlyphKind::Pulley => {}
+        }
+        out
+    }
+
+    /// Outline of a gear with `z` teeth and pitch radius `rp` about `c` in the plane of `f`,
+    /// first tooth centered at angle `phi`, at offset `zo` along the axis. Internal gears have
+    /// their teeth pointing inward.
+    fn gear_outline(c: [f64; 3], f: &Frame, rp: f64, z: u32, phi: f64, zo: f64, internal: bool) -> Vec<[f64; 3]> {
+        let m = 2.0 * rp / z as f64;
+        let (tip, root) = if internal { (rp - m, rp + 1.25 * m) } else { (rp + m, (rp - 1.25 * m).max(0.4 * rp)) };
+        let d = TAU / z as f64;
+        let mut pts = Vec::with_capacity(4 * z as usize + 1);
+        for k in 0..z {
+            let t = phi + k as f64 * d;
+            for (da, r) in [(-0.30, root), (-0.15, tip), (0.15, tip), (0.30, root)] {
+                pts.push(at(c, f, r, t + da * d, zo));
+            }
+        }
+        let first = pts[0];
+        pts.push(first);
+        pts
+    }
+
+    /// Planar tooth outline (x right, y up) of a gear with pitch radius `rp` and `z` teeth, the
+    /// first tooth centered at angle `phi`, for 2D schematics.
+    pub fn outline_2d(rp: f64, z: u32, phi: f64, internal: bool) -> Vec<[f64; 2]> {
+        let f = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        gear_outline([0.0; 3], &f, rp, z.max(3), phi, 0.0, internal).into_iter().map(|p| [p[0], p[1]]).collect()
+    }
+
+    /// In-plane frame of a two-center drawing: u along the line of centers, w along the axis.
+    fn plane(axis: [f64; 3], pa: [f64; 3], pb: [f64; 3]) -> Frame {
+        let w = unit(axis);
+        let d = sub(pb, pa);
+        let e = sub(d, mul(w, dot(d, w)));
+        if dot(e, e) < 1e-18 {
+            return frame(axis);
+        }
+        let u = unit(e);
+        (u, cross(w, u), w)
+    }
+
+    /// Gear pair on the body origins `a.pos` / `b.pos`: toothed outlines (front and back face)
+    /// meshing at the line of centers, spokes marking the rotation of each body.
+    pub fn gear(g: &Glyph, axis: [f64; 3], a: Side, b: Side) -> Vec<Poly> {
+        let f = plane(axis, a.pos, b.pos);
+        let [ra, rb] = g.r;
+        if ra <= 0.0 || rb <= 0.0 {
+            return vec![];
+        }
+        let [za, zb] = super::teeth::draw_counts(ra, rb, g.teeth[0] as i64, g.teeth[1] as i64);
+        // at the contact point (line of centers) gear A has a tooth and gear B a gap
+        let (dir_a, dir_b) = if g.internal { (PI, PI) } else { (0.0, PI) };
+        let phi_a = dir_a + a.phase;
+        let phi_b = dir_b + PI / zb as f64 + b.phase;
+        let hw = 0.15 * ra.min(rb);
+        let mut out = vec![];
+        for z in [-hw, hw] {
+            out.push(Poly { pts: gear_outline(a.pos, &f, ra, za, phi_a, z, false), tone: Tone::Moving });
+            out.push(Poly { pts: gear_outline(b.pos, &f, rb, zb, phi_b, z, g.internal), tone: Tone::Moving });
+        }
+        spokes(a.pos, &f, ra * 0.9, a.phase, hw, 3, Tone::Moving, &mut out);
+        spokes(b.pos, &f, rb * 0.9, b.phase, hw, 3, Tone::Moving, &mut out);
+        out.push(Poly { pts: vec![at(a.pos, &f, 0.0, 0.0, -1.4 * hw), at(a.pos, &f, 0.0, 0.0, 1.4 * hw)], tone: Tone::Pin });
+        out.push(Poly { pts: vec![at(b.pos, &f, 0.0, 0.0, -1.4 * hw), at(b.pos, &f, 0.0, 0.0, 1.4 * hw)], tone: Tone::Pin });
+        out
+    }
+
+    /// Path of an open belt around two pulleys (radii r[0] at c[0], r[1] at c[1], centers apart
+    /// along u): clockwise in the (u, v) plane, as points with the cumulative length. The two
+    /// tangent lines leave the pulleys at angle ±(π/2 − α), sin α = (r0 − r1) / d.
+    fn belt_path(c: [[f64; 3]; 2], f: &Frame, r: [f64; 2]) -> (Vec<[f64; 3]>, Vec<f64>) {
+        let d = dot(sub(c[1], c[0]), f.0).max(1e-9);
+        let al = ((r[0] - r[1]) / d).clamp(-0.999, 0.999).asin();
+        let top = PI * 0.5 - al;
+        // upper tangent from A to B, wrap around B (through angle 0), lower tangent back,
+        // wrap around A (through angle π)
+        let mut pts = vec![at(c[0], f, r[0], top, 0.0)];
+        pts.extend(arc(c[1], f, r[1], top, -top, 0.0, 16));
+        pts.extend(arc(c[0], f, r[0], -top, top - TAU, 0.0, 28));
+        let mut len = vec![0.0];
+        for i in 1..pts.len() {
+            let e = sub(pts[i], pts[i - 1]);
+            len.push(len[i - 1] + dot(e, e).sqrt());
+        }
+        (pts, len)
+    }
+
+    /// Belt (open, around both pulleys) between pulleys at `a.pos` / `b.pos`; tick marks run
+    /// along the belt with the first pulley's rotation (belt speed r_a ω_a).
+    pub fn pulley(g: &Glyph, axis: [f64; 3], a: Side, b: Side, size: f64) -> Vec<Poly> {
+        let f = plane(axis, a.pos, b.pos);
+        let r = g.r;
+        if r[0] <= 0.0 || r[1] <= 0.0 {
+            return vec![];
+        }
+        let hw = 0.15 * r[0].min(r[1]);
+        let mut out = vec![];
+        for (s, ri) in [(a, r[0]), (b, r[1])] {
+            out.push(Poly { pts: arc(s.pos, &f, ri, 0.0, TAU, 0.0, 32), tone: Tone::Housing });
+            spokes(s.pos, &f, ri, s.phase, 0.0, 4, Tone::Moving, &mut out);
+            out.push(Poly { pts: vec![at(s.pos, &f, 0.0, 0.0, -1.4 * hw), at(s.pos, &f, 0.0, 0.0, 1.4 * hw)], tone: Tone::Pin });
+        }
+        let (pts, len) = belt_path([a.pos, b.pos], &f, r);
+        let total = len.last().copied().unwrap_or(0.0);
+        out.push(Poly { pts: pts.clone(), tone: Tone::Belt });
+        if total > 1e-9 {
+            // a tick every ~ 0.7 size along the belt, shifted by the belt travel r_a θ_a (the path
+            // runs clockwise: a positive rotation about the axis moves the belt backwards along it)
+            let n = ((total / (0.7 * size).max(1e-9)).round() as usize).clamp(6, 80);
+            let pitch = total / n as f64;
+            let shift = (-(r[0] * a.phase)).rem_euclid(pitch);
+            for j in 0..n {
+                let s = (shift + j as f64 * pitch).rem_euclid(total);
+                let i = len.partition_point(|x| *x < s).clamp(1, pts.len() - 1);
+                let t = (s - len[i - 1]) / (len[i] - len[i - 1]).max(1e-12);
+                let p = add(pts[i - 1], mul(sub(pts[i], pts[i - 1]), t));
+                let tang = unit(sub(pts[i], pts[i - 1]));
+                let nrm = cross(f.2, tang);
+                out.push(Poly { pts: vec![add(p, mul(nrm, -0.25 * size)), add(p, mul(nrm, 0.25 * size))], tone: Tone::Tick });
+            }
+        }
+        out
+    }
+
+    /// Polylines of a glyph. `axis` is the current world axis; `size` the nominal glyph size [m].
+    pub fn polys(g: &Glyph, axis: [f64; 3], size: f64, a: Side, b: Side) -> Vec<Poly> {
+        match g.kind {
+            GlyphKind::Gear => gear(g, axis, a, b),
+            GlyphKind::Pulley => pulley(g, axis, a, b, size),
+            _ => joint(g, axis, size, a, b),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn twist_recovers_the_rotation_about_the_axis() {
+            let th: f64 = 0.7;
+            let q = [(th / 2.0).cos(), 0.0, 0.0, (th / 2.0).sin()];
+            assert!((twist_about(q, [0.0, 0.0, 1.0]) - th).abs() < 1e-12);
+            assert!(twist_about(q, [1.0, 0.0, 0.0]).abs() < 1e-12);
+        }
+
+        #[test]
+        fn belt_length_matches_the_open_belt_formula() {
+            let (ra, rb, d) = (0.2, 0.15, 0.6);
+            let f = frame([0.0, 0.0, 1.0]);
+            let (pts, len) = belt_path([[0.0; 3], [d, 0.0, 0.0]], &f, [ra, rb]);
+            let al = ((ra - rb) / d).asin();
+            // L = 2 sqrt(d² − (ra − rb)²) + ra (π + 2α) + rb (π − 2α); the polyline is slightly shorter
+            let exact = 2.0 * (d * d - (ra - rb) * (ra - rb)).sqrt() + ra * (PI + 2.0 * al) + rb * (PI - 2.0 * al);
+            let e = sub(pts[0], *pts.last().unwrap());
+            let l = *len.last().unwrap() + dot(e, e).sqrt();
+            assert!((l - exact).abs() / exact < 5e-3, "{l} vs {exact}");
+        }
+
+        #[test]
+        fn teeth_rules() {
+            use super::super::teeth::*;
+            assert_eq!(pair_radii(0.1, 0.2, 0, 0).unwrap(), [0.1, 0.2]);
+            let r = pair_radii(0.1, 0.9, 20, 60).unwrap();
+            assert!((r[1] - 0.3).abs() < 1e-12);
+            assert!(pair_radii(0.1, 0.2, 20, 0).is_err());
+            assert!((speed_ratio(-0.5, 20, 60).unwrap() + 1.0 / 3.0).abs() < 1e-12);
+            assert!((speed_ratio(0.5, 20, 60).unwrap() - 1.0 / 3.0).abs() < 1e-12);
+            assert!((willis_t0(-2.5, 24, 84).unwrap() + 3.5).abs() < 1e-12);
+            assert_eq!(draw_counts(0.1, 0.2, 0, 0), [20, 40]);
+        }
+    }
 }

@@ -68,6 +68,8 @@ pub fn install(ctx: &egui::Context) {
         ctx.set_visuals_of(theme, visuals(theme == Theme::Dark));
         ctx.style_mut_of(theme, |s| {
             s.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
+            // tooltips (the info buttons next to inputs) appear after 0.15 s instead of egui's 0.5 s
+            s.interaction.tooltip_delay = 0.15;
         });
     }
 }

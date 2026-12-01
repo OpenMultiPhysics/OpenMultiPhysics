@@ -15,7 +15,7 @@
 use super::viewkit::{self, along, arrow, legend, max_abs, mix, phasor_text, poly_dist, poly_len, rot, theme, tip, Cam, EeCache, EeRow, FreqCurve, Phasor, QSel, Qty, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use omp::circuit::viz::{CircGeo, CircuitViz, CompSt};
-use omp::model::fmt_num;
+use super::viewkit::fmt2;
 use omp::run::CaseResult;
 use wbm::render::Colormap;
 
@@ -407,7 +407,7 @@ impl CircuitView {
                 let txt = if let Some(a) = draw.ac.map(|a| &circ.ac[a]) {
                     format!("wire {} – {}  (node {})\nV = {}\nI = {}", lay.comps[w.a.0].name, lay.comps[w.b.0].name, w.node, phasor_text(a.v.get(w.node as usize).copied().unwrap_or([0.0; 2]), "V"), phasor_text(a.w.get(wi).copied().unwrap_or([0.0; 2]), "A"))
                 } else {
-                    format!("wire {} – {}  (node {})\nV = {} V\nI = {} A", lay.comps[w.a.0].name, lay.comps[w.b.0].name, w.node, fmt_num(v as f64), fmt_num(i as f64))
+                    format!("wire {} – {}  (node {})\nV = {} V\nI = {} A", lay.comps[w.a.0].name, lay.comps[w.b.0].name, w.node, fmt2(v as f64), fmt2(i as f64))
                 };
                 tips.push((d + 4.0, txt));
             }
@@ -485,11 +485,11 @@ impl CircuitView {
 
         // overlay: title, legend
         let title = if ac_mode {
-            format!("{} · f = {} Hz (steady state, amplitude animated)", r.case_name, fmt_num((circ.ac[k].f * 100.0).round() / 100.0))
+            format!("{} · f = {} Hz (steady state, amplitude animated)", r.case_name, fmt2(circ.ac[k].f))
         } else if stat {
             format!("{} · DC operating point ({})", r.case_name, if k == 0 { "initial state" } else { "equilibrium" })
         } else {
-            format!("{} · t = {} s", r.case_name, fmt_num(circ.frames[k].t))
+            format!("{} · t = {}", r.case_name, viewkit::fmt_time(circ.frames[k].t))
         };
         painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
         legend(&painter, rect, "node voltage [V]", -vr, vr, tc, &cm);
@@ -662,7 +662,7 @@ impl CircuitView {
                     ph.push(Phasor { tag: format!("{}", n + 1), label: l, unit: q.unit, z: [st.amp1 * a.cos(), st.amp1 * a.sin()], color: viewkit::pal(n) });
                 }
                 if let Some(f) = f0 {
-                    ui.label(RichText::new(format!("fundamental {} Hz (of the first quantity); amplitudes of the fundamental, the first phasor at 0°", fmt_num(viewkit::sig(f, 5)))).small().weak());
+                    ui.label(RichText::new(format!("fundamental {} Hz (of the first quantity); amplitudes of the fundamental, the first phasor at 0°", fmt2(f))).small().weak());
                 }
                 viewkit::phasor_diagram(ui, body - 14.0, &ph, None);
             }
@@ -679,7 +679,7 @@ fn comp_tip(r: &CaseResult, circ: &CircuitViz, g: &CircGeo, ci: usize, st: &Comp
         let z = circ.ac[a].c.get(ci).copied().unwrap_or_default();
         s += &format!("\nV = {}\nI = {}", phasor_text(z[0], "V"), phasor_text(z[1], "A"));
     } else if g.kind != "el_ground" {
-        s += &format!("\nV = {} V\nI = {} A\nP = {} W{}", fmt_num(st.v as f64), fmt_num(st.i as f64), fmt_num(st.p as f64), if st.p < -1e-9 { " (delivers)" } else { " (absorbs)" });
+        s += &format!("\nV = {} V\nI = {} A\nP = {} W{}", fmt2(st.v as f64), fmt2(st.i as f64), fmt2(st.p as f64), if st.p < -1e-9 { " (delivers)" } else { " (absorbs)" });
         match g.kind.as_str() {
             "el_mosfet" | "el_igbt" | "el_switch" | "el_diode" => {
                 s += match st.on {
@@ -693,7 +693,7 @@ fn comp_tip(r: &CaseResult, circ: &CircuitViz, g: &CircGeo, ci: usize, st: &Comp
         }
     }
     if let Some(t) = st.temp {
-        s += &format!("\ntemperature {} °C", fmt_num(t as f64));
+        s += &format!("\ntemperature {} °C", fmt2(t as f64));
     }
     // the component's recorded channels at this frame
     if ac.is_none() {
@@ -707,7 +707,7 @@ fn comp_tip(r: &CaseResult, circ: &CircuitViz, g: &CircGeo, ci: usize, st: &Comp
                 break;
             }
             let v = r.data.get(i).and_then(|d| d.get(k)).copied().unwrap_or(0.0);
-            s += &format!("\n{}: {} {}", ch.name, fmt_num(v), ch.unit);
+            s += &format!("\n{}: {} {}", ch.name, fmt2(v), ch.unit);
             n += 1;
         }
     }
@@ -752,10 +752,10 @@ fn label(ctx: &Ctx, g: &CircGeo, st: &CompSt, values: bool, to: &dyn Fn([f32; 2]
     if values && !matches!(g.kind.as_str(), "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl") {
         if ac {
             if let Some(z) = acz {
-                text += &format!("\n{} V  {} A", fmt_num(z[0][0].hypot(z[0][1]) as f64), fmt_num(z[1][0].hypot(z[1][1]) as f64));
+                text += &format!("\n{} V  {} A", fmt2(z[0][0].hypot(z[0][1]) as f64), fmt2(z[1][0].hypot(z[1][1]) as f64));
             }
         } else if matches!(g.kind.as_str(), "el_resistor" | "el_capacitor" | "el_inductor" | "el_vsource" | "el_isource" | "el_pwm" | "el_diode" | "el_switch" | "el_mosfet" | "el_igbt" | "el_dc_motor" | "el_ammeter" | "el_voltmeter") {
-            text += &format!("\n{} V  {} A", fmt_num(st.v as f64), fmt_num(st.i as f64));
+            text += &format!("\n{} V  {} A", fmt2(st.v as f64), fmt2(st.i as f64));
         }
     }
     let (pos, al) = if vertical {
@@ -1099,11 +1099,11 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             }
             let x = |i: usize| st.x.get(i).copied().unwrap_or(0.0) as f64;
             let txt = match g.kind.as_str() {
-                "el_foc" => format!("n* {} rpm\nid* {}  iq* {} A", fmt_num(x(0).round()), fmt_num((x(2) * 10.0).round() / 10.0), fmt_num((x(3) * 10.0).round() / 10.0)),
-                "el_vhz" => format!("f = {} Hz\nV̂ = {} V", fmt_num((x(0) * 10.0).round() / 10.0), fmt_num((x(1) * 10.0).round() / 10.0)),
-                "el_afe_ctrl" => format!("Vdc* {} V\nid* {} A  P {} kW", fmt_num(x(0).round()), fmt_num((x(1) * 10.0).round() / 10.0), fmt_num((x(3) / 100.0).round() / 10.0)),
-                "el_dab_ctrl" => format!("Vout* {} V\nD = {}°  i* {} A", fmt_num(x(0).round()), fmt_num((x(2) * 10.0).round() / 10.0), fmt_num((x(3) * 10.0).round() / 10.0)),
-                _ => format!("n* {} rpm\ni* {} A", fmt_num(x(0).round()), fmt_num((x(1) * 100.0).round() / 100.0)),
+                "el_foc" => format!("n* {} rpm\nid* {}  iq* {} A", fmt2(x(0)), fmt2(x(2)), fmt2(x(3))),
+                "el_vhz" => format!("f = {} Hz\nV̂ = {} V", fmt2(x(0)), fmt2(x(1))),
+                "el_afe_ctrl" => format!("Vdc* {} V\nid* {} A  P {} kW", fmt2(x(0)), fmt2(x(1)), fmt2(x(3) / 1000.0)),
+                "el_dab_ctrl" => format!("Vout* {} V\nD = {}°  i* {} A", fmt2(x(0)), fmt2(x(2)), fmt2(x(3))),
+                _ => format!("n* {} rpm\ni* {} A", fmt2(x(0)), fmt2(x(1))),
             };
             p.text(r.center(), Align2::CENTER_CENTER, txt, ctx.small.clone(), ctx.tc);
             let _ = ac;

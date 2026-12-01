@@ -155,7 +155,7 @@ pub fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32
         painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)), 0.0, cm(lo + (t0 + 0.5 / n as f32) * (hi - lo)));
     }
     painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
-    let f = |v: f32| omp::model::fmt_num(v as f64);
+    let f = |v: f32| fmt2(v as f64);
     painter.text(bar.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(hi), FontId::proportional(11.0), tc);
     painter.text(bar.left_center() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(0.5 * (lo + hi)), FontId::proportional(11.0), tc);
     painter.text(bar.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(11.0), tc);
@@ -166,7 +166,176 @@ pub fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32
 pub fn phasor_text(z: [f32; 2], unit: &str) -> String {
     let m = (z[0] * z[0] + z[1] * z[1]).sqrt() as f64;
     let ph = (z[1] as f64).atan2(z[0] as f64).to_degrees();
-    format!("{} {unit} ∠ {}°", omp::model::fmt_num(m), omp::model::fmt_num((ph * 10.0).round() / 10.0))
+    format!("{} {unit} ∠ {}°", fmt2(m), fmt2(ph))
+}
+
+// ------------------------------------------------------------------------ number formatting
+//
+// One policy for every number a results viewer shows (tooltips, overlays, legends, colour-bar
+// ticks, table cells, plot read-outs):
+//  * [`fmt2`]: at most two decimal digits, trailing zeros trimmed, scientific notation with a
+//    two-digit fraction below 0.01 and from 1e5. Rounding is only ever done by this function: callers
+//    pass the raw value (no pre-rounding, no significant-digit rounding), so a value reads the same in
+//    every viewer.
+//  * [`fmt_unit`]: value and unit; times (`"s"`) go through [`fmt_time`].
+//  * [`fmt_time`]: seconds from 1 s, otherwise ms / µs / ns (0.0125 s reads 12.5 ms).
+//  * [`fmt_deg`], [`fmt_pct`]: angle in degrees, percentage (the argument is already in percent).
+//  * [`fmt_tick`]: plot axis ticks: [`fmt2`], but with as many decimals as a grid step finer than 0.01 needs.
+//  * counts are plain integers (`to_string`).
+// Input fields keep their precision (`omp::model::fmt_num`): they are not results.
+
+/// A number for tooltips, legends and on-screen labels: at most two decimal digits (0.5, 0.03,
+/// 1.23, 1234.57); scientific notation with a two-digit fraction below 0.01 and from 1e5
+/// (3.4e-3, 1.23e5), so small values do not show as 0. NaN shows as "–", infinities as "∞" / "-∞".
+pub fn fmt2(v: f64) -> String {
+    if v.is_nan() {
+        return "–".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "∞".into() } else { "-∞".into() };
+    }
+    let a = v.abs();
+    if a == 0.0 {
+        return "0".into();
+    }
+    let sci = || {
+        let s = format!("{v:.2e}");
+        match s.split_once('e') {
+            Some((m, e)) => format!("{}e{e}", trim_zeros(m)),
+            None => s,
+        }
+    };
+    if a >= 1e5 || a < 1e-2 {
+        return sci();
+    }
+    let s = format!("{v:.2}");
+    // 99999.996 rounds to 100000.00: shown in scientific notation like every value from 1e5
+    if s.parse::<f64>().is_ok_and(|r| r.abs() >= 1e5) {
+        return sci();
+    }
+    trim_zeros(&s)
+}
+
+/// "1.50" -> "1.5", "2.00" -> "2", "-0.00" -> "0".
+fn trim_zeros(s: &str) -> String {
+    let t = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s };
+    if t == "-0" { "0".into() } else { t.to_string() }
+}
+
+/// A duration with its unit: seconds from 1 s, else ms, µs or ns (12.5 ms, 3.4 µs); 0 is "0 s".
+pub fn fmt_time(t: f64) -> String {
+    if !t.is_finite() {
+        return format!("{} s", fmt2(t));
+    }
+    let a = t.abs();
+    if a == 0.0 || a >= 1.0 || a < 1e-9 {
+        format!("{} s", fmt2(t))
+    } else if a >= 1e-3 {
+        format!("{} ms", fmt2(t * 1e3))
+    } else if a >= 1e-6 {
+        format!("{} µs", fmt2(t * 1e6))
+    } else {
+        format!("{} ns", fmt2(t * 1e9))
+    }
+}
+
+/// A value with its unit ("12.5 V"); no unit for dimensionless values ("" or "-"), "s" goes through
+/// [`fmt_time`], degrees and percent attach as in [`fmt_deg`] / [`fmt_pct`].
+pub fn fmt_unit(v: f64, unit: &str) -> String {
+    match unit.trim() {
+        "" | "-" => fmt2(v),
+        "s" => fmt_time(v),
+        "°" | "deg" => fmt_deg(v),
+        "%" => fmt_pct(v),
+        u => format!("{} {u}", fmt2(v)),
+    }
+}
+
+/// An angle in degrees.
+pub fn fmt_deg(a: f64) -> String {
+    format!("{}°", fmt2(a))
+}
+
+/// A percentage (`p` already in percent).
+pub fn fmt_pct(p: f64) -> String {
+    format!("{} %", fmt2(p))
+}
+
+/// A length with its unit: metres from 1 m, else mm, µm or nm (12.5 mm); 0 is "0 m".
+pub fn fmt_length(m: f64) -> String {
+    if !m.is_finite() {
+        return format!("{} m", fmt2(m));
+    }
+    let a = m.abs();
+    if a == 0.0 || a >= 1.0 || a < 1e-9 {
+        format!("{} m", fmt2(m))
+    } else if a >= 1e-3 {
+        format!("{} mm", fmt2(m * 1e3))
+    } else if a >= 1e-6 {
+        format!("{} µm", fmt2(m * 1e6))
+    } else {
+        format!("{} nm", fmt2(m * 1e9))
+    }
+}
+
+/// A "nice" length (1, 2 or 5 times a power of ten) not above `v`, for scale bars.
+pub fn nice_length(v: f64) -> f64 {
+    if !(v > 0.0) || !v.is_finite() {
+        return 1.0;
+    }
+    let p = 10f64.powf(v.log10().floor());
+    let m = v / p;
+    p * if m >= 5.0 { 5.0 } else if m >= 2.0 { 2.0 } else { 1.0 }
+}
+
+/// Label of a plot axis tick at `v` on a grid of spacing `step`: [`fmt2`], except that a grid finer than
+/// 0.01 gets the decimals it needs (else neighboring ticks would read the same).
+pub fn fmt_tick(v: f64, step: f64) -> String {
+    if !(step > 0.0) || step >= 0.01 || !v.is_finite() || v == 0.0 {
+        return fmt2(v);
+    }
+    let dec = (-step.log10()).ceil().clamp(2.0, 9.0) as usize;
+    trim_zeros(&format!("{v:.dec$}"))
+}
+
+/// Label of a tick of a logarithmic axis holding log10 of the values: "1e-3" on a decade, else the value.
+pub fn log_tick(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 { format!("1e{}", v.round() as i32) } else { fmt2(10f64.powf(v)) }
+}
+
+/// What the field viewers (fields, CFD, ...) let the user switch: the primary field (the colored
+/// boundary surfaces or mesh) and how opaque the slices drawn over it are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldVis {
+    /// draw the primary field; off leaves slices, particles and outlines unobstructed
+    pub primary: bool,
+    /// opacity of the slices, 0.05 (almost clear) to 1 (opaque)
+    pub slice_alpha: f32,
+}
+
+impl Default for FieldVis {
+    fn default() -> Self {
+        FieldVis { primary: true, slice_alpha: 1.0 }
+    }
+}
+
+impl FieldVis {
+    /// Check box "primary field" and, when `slices`, the slider "slice opacity".
+    pub fn controls(&mut self, ui: &mut egui::Ui, primary_label: &str, slices: bool) {
+        ui.checkbox(&mut self.primary, primary_label).on_hover_text("Hide the primary field to see slices and particles more easily");
+        if slices {
+            ui.add(egui::Slider::new(&mut self.slice_alpha, 0.05..=1.0).text("slice opacity").max_decimals(2)).on_hover_text("Transparency of the slices: lower values show what lies behind them");
+        }
+    }
+
+    /// `c` with the slice opacity applied (colors that are not drawn stay as they are).
+    pub fn slice_color(&self, c: Color32) -> Color32 {
+        if self.slice_alpha >= 0.999 || c.a() == 0 {
+            return c;
+        }
+        let [r, g, b, a] = c.to_srgba_unmultiplied();
+        Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * self.slice_alpha).round().max(1.0) as u8)
+    }
 }
 
 /// Largest value of a list that is not NaN (0 for an empty list).
@@ -222,7 +391,8 @@ pub fn quiet(plot: Plot<'_>) -> Plot<'_> {
 /// mark a position (pointer line, "now" cursor) must be painted ([`Hover::paint`], [`now_line`]),
 /// never added as `VLine`s inside the plot closure.
 pub fn plot<'a>(salt: impl egui::AsIdSalt) -> Plot<'a> {
-    calm(quiet(Plot::new(salt)))
+    // tick labels follow the number policy; plots with their own axis formatter replace these
+    calm(quiet(Plot::new(salt))).x_axis_formatter(|m, _| fmt_tick(m.value, m.step_size)).y_axis_formatter(|m, _| fmt_tick(m.value, m.step_size))
 }
 
 /// Only the interaction settings of [`plot`] (no wheel panning, no built-in axis-drag zoom) for plots that keep
@@ -668,8 +838,8 @@ impl Hover {
             return;
         }
         let font = FontId::proportional(11.5);
-        let head = painter.layout_no_wrap(format!("{x_name} = {} {x_unit}", omp::model::fmt_num(show(x))).trim_end().to_string(), FontId::proportional(11.5), tc.gamma_multiply(0.8));
-        let gal: Vec<_> = self.rows.iter().take(12).map(|(n, _, y, u)| painter.layout_no_wrap(format!("{n}: {} {u}", omp::model::fmt_num(show_y(*y))).trim_end().to_string(), font.clone(), tc)).collect();
+        let head = painter.layout_no_wrap(format!("{x_name} = {}", fmt_unit(show(x), x_unit)).trim_end().to_string(), FontId::proportional(11.5), tc.gamma_multiply(0.8));
+        let gal: Vec<_> = self.rows.iter().take(12).map(|(n, _, y, u)| painter.layout_no_wrap(format!("{n}: {}", fmt_unit(show_y(*y), u)).trim_end().to_string(), font.clone(), tc)).collect();
         let lh = gal.iter().map(|g| g.size().y).fold(0.0, f32::max).max(13.0) + 2.0;
         let w = gal.iter().map(|g| g.size().x + 14.0).fold(head.size().x, f32::max) + 12.0;
         let h = head.size().y + lh * gal.len() as f32 + 12.0;
@@ -918,7 +1088,7 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
                         let ys = UnitSel::get(&ctx, &r.unit);
                         ui.label(egui::RichText::new(&r.label).color(r.color));
                         for v in &r.vals {
-                            ui.label(fmt_val(ys.v(*v)));
+                            ui.label(fmt2(ys.v(*v)));
                         }
                         ui.label(egui::RichText::new(&ys.shown).weak());
                         ui.end_row();
@@ -946,24 +1116,6 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
             axis_chips(ui, &resp.response, &resp.transform, None, Some((cols.last().copied().unwrap_or(""), unit)));
         }
     });
-}
-
-/// A number for a table cell (four significant digits).
-pub fn fmt_val(x: f64) -> String {
-    if !x.is_finite() {
-        return "–".into();
-    }
-    omp::model::fmt_num(sig(x, 4))
-}
-
-/// `x` rounded to `n` significant digits.
-pub fn sig(x: f64, n: i32) -> f64 {
-    if x == 0.0 || !x.is_finite() {
-        return x;
-    }
-    let d = n - 1 - x.abs().log10().floor() as i32;
-    let p = 10f64.powi(d);
-    (x * p).round() / p
 }
 
 // ----------------------------------------------------------------- frequency-domain plots
@@ -1029,7 +1181,7 @@ pub fn bode(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f
     let now = now_f.map(lx);
     for part in 0..2 {
         let name = if part == 0 { "magnitude [dB]" } else { "phase [deg]" };
-        let base = plot((salt, "bode", part, &xs.shown)).height(hh).link_axis(axis, [true, false]).x_grid_spacer(log_marks).x_axis_formatter(move |m, _| omp::model::fmt_num(sig(unf(m.value), 3)));
+        let base = plot((salt, "bode", part, &xs.shown)).height(hh).link_axis(axis, [true, false]).x_grid_spacer(log_marks).x_axis_formatter(move |m, _| fmt2(unf(m.value)));
         let base = if part == 0 { with_legend(ui, base) } else { base };
         let resp = base.show(ui, |pu| {
             let mut hv = Hover::begin_scaled(pu, Some(cur), [false, true]);
@@ -1092,7 +1244,7 @@ pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, 
             painter.circle_stroke(s, 6.0, Stroke::new(1.5, Color32::WHITE));
             let mag = q[0].hypot(q[1]);
             let un = &ys.shown;
-            tip(&painter, *tr.frame(), p, &format!("{}\nf = {} Hz\nRe = {} {un}\nIm = {} {un}\n|z| = {} {un}  ∠ {}°", c.label, fmt_val(c.f[k]), fmt_val(q[0]), fmt_val(q[1]), fmt_val(mag), fmt_val(q[1].atan2(q[0]).to_degrees())), ui.visuals().dark_mode);
+            tip(&painter, *tr.frame(), p, &format!("{}\nf = {} Hz\nRe = {} {un}\nIm = {} {un}\n|z| = {} {un}  ∠ {}°", c.label, fmt2(c.f[k]), fmt2(q[0]), fmt2(q[1]), fmt2(mag), fmt2(q[1].atan2(q[0]).to_degrees())), ui.visuals().dark_mode);
         }
     }
     axis_chips(ui, &resp.response, &resp.transform, Some(("real part", unit)), Some(("imaginary part", unit)));
@@ -1393,19 +1545,125 @@ pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
                     continue;
                 };
                 // a shown unit with an offset (°C) only shifts the mean and the extremes
-                let d = |x: f64| fmt_val(ys.a * x);
-                ui.label(fmt_val(ys.v(s.mean)));
+                let d = |x: f64| fmt2(ys.a * x);
+                ui.label(fmt2(ys.v(s.mean)));
                 ui.label(d(s.rms));
                 ui.label(d(s.ac_rms()));
                 ui.label(d(s.pk_pk()));
-                ui.label(s.ripple_pct().map(|p| format!("{} %", fmt_val(p))).unwrap_or("–".into()));
-                ui.label(s.f0.map(fmt_val).unwrap_or("–".into()));
+                ui.label(s.ripple_pct().map(|p| fmt_pct(p)).unwrap_or("–".into()));
+                ui.label(s.f0.map(fmt2).unwrap_or("–".into()));
                 ui.label(if s.f0.is_some() { d(s.amp1) } else { "–".into() });
-                ui.label(if s.f0.is_some() { format!("{}°", fmt_val(s.phase1.to_degrees())) } else { "–".into() });
-                ui.label(s.thd.map(|t| format!("{} %", fmt_val(100.0 * t))).unwrap_or("–".into()));
+                ui.label(if s.f0.is_some() { fmt_deg(s.phase1.to_degrees()) } else { "–".into() });
+                ui.label(s.thd.map(|t| fmt_pct(100.0 * t)).unwrap_or("–".into()));
                 ui.end_row();
             }
         });
     });
     ui.label(egui::RichText::new("Over the last full periods of the dominant frequency f₀ (up to 20; the whole run for a signal without one). Ripple = pk–pk / |mean|; THD = harmonics 2 … 50 over the fundamental; phase of A·cos(2π f₀ t + φ).").small().weak());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt2_plain_values() {
+        assert_eq!(fmt2(0.0), "0");
+        assert_eq!(fmt2(-0.0), "0");
+        assert_eq!(fmt2(1.0), "1");
+        assert_eq!(fmt2(0.5), "0.5");
+        assert_eq!(fmt2(1.234), "1.23");
+        assert_eq!(fmt2(1.235_1), "1.24");
+        assert_eq!(fmt2(-1.5), "-1.5");
+        assert_eq!(fmt2(1234.567), "1234.57");
+        assert_eq!(fmt2(0.01), "0.01");
+        assert_eq!(fmt2(-0.03), "-0.03");
+    }
+
+    #[test]
+    fn fmt2_scientific_ends() {
+        assert_eq!(fmt2(0.003_4), "3.4e-3");
+        assert_eq!(fmt2(-0.003_4), "-3.4e-3");
+        assert_eq!(fmt2(1e-12), "1e-12");
+        assert_eq!(fmt2(-1e-300), "-1e-300");
+        assert_eq!(fmt2(123_456.0), "1.23e5");
+        assert_eq!(fmt2(1e5), "1e5");
+        assert_eq!(fmt2(-2.5e9), "-2.5e9");
+    }
+
+    #[test]
+    fn fmt2_rounding_at_the_notation_switch() {
+        // would print as 100000 without switching notation
+        assert_eq!(fmt2(99_999.999), "1e5");
+        assert_eq!(fmt2(99_999.996), "1e5");
+        assert_eq!(fmt2(99_999.99), "99999.99");
+        // 0.00999 is below the plain range: scientific, never "0" or "0.01" with a wrong digit
+        assert_eq!(fmt2(0.009_99), "9.99e-3");
+        assert_eq!(fmt2(0.009_999_9), "1e-2");
+        // a value that rounds to a whole number loses its decimals
+        assert_eq!(fmt2(2.999), "3");
+        assert_eq!(fmt2(-2.999), "-3");
+    }
+
+    #[test]
+    fn fmt2_non_finite() {
+        assert_eq!(fmt2(f64::NAN), "–");
+        assert_eq!(fmt2(f64::INFINITY), "∞");
+        assert_eq!(fmt2(f64::NEG_INFINITY), "-∞");
+    }
+
+    #[test]
+    fn fmt_time_picks_the_unit() {
+        assert_eq!(fmt_time(0.0), "0 s");
+        assert_eq!(fmt_time(2.5), "2.5 s");
+        assert_eq!(fmt_time(1234.5), "1234.5 s");
+        assert_eq!(fmt_time(0.012_5), "12.5 ms");
+        assert_eq!(fmt_time(-0.012_5), "-12.5 ms");
+        assert_eq!(fmt_time(3.4e-6), "3.4 µs");
+        assert_eq!(fmt_time(2e-9), "2 ns");
+        assert_eq!(fmt_time(1e-12), "1e-12 s");
+        assert_eq!(fmt_time(f64::NAN), "– s");
+    }
+
+    #[test]
+    fn lengths_and_scale_bars() {
+        assert_eq!(fmt_length(0.0), "0 m");
+        assert_eq!(fmt_length(2.5), "2.5 m");
+        assert_eq!(fmt_length(0.0125), "12.5 mm");
+        assert_eq!(fmt_length(3.4e-6), "3.4 µm");
+        assert_eq!(nice_length(0.37), 0.2);
+        assert_eq!(nice_length(7.0), 5.0);
+        assert_eq!(nice_length(1.9), 1.0);
+        assert_eq!(nice_length(0.0), 1.0);
+    }
+
+    #[test]
+    fn fmt_unit_and_friends() {
+        assert_eq!(fmt_unit(12.5, "V"), "12.5 V");
+        assert_eq!(fmt_unit(12.5, ""), "12.5");
+        assert_eq!(fmt_unit(12.5, "-"), "12.5");
+        assert_eq!(fmt_unit(0.001, "s"), "1 ms");
+        assert_eq!(fmt_unit(90.0, "°"), "90°");
+        assert_eq!(fmt_unit(12.345, "%"), "12.35 %");
+        assert_eq!(fmt_deg(-45.678), "-45.68°");
+        assert_eq!(fmt_pct(3.0), "3 %");
+    }
+
+    #[test]
+    fn fmt_tick_keeps_fine_grids_distinct() {
+        assert_eq!(fmt_tick(0.5, 0.5), "0.5");
+        assert_eq!(fmt_tick(1234.0, 100.0), "1234");
+        assert_eq!(fmt_tick(0.0, 0.001), "0");
+        // finer than 0.01: decimals of the grid, not fmt2
+        assert_eq!(fmt_tick(0.501, 0.001), "0.501");
+        assert_eq!(fmt_tick(0.502, 0.001), "0.502");
+        assert_eq!(fmt_tick(0.0005, 0.0001), "0.0005");
+    }
+
+    #[test]
+    fn log_ticks() {
+        assert_eq!(log_tick(-3.0), "1e-3");
+        assert_eq!(log_tick(2.0), "1e2");
+        assert_eq!(log_tick(2.0f64.log10()), "2");
+    }
 }

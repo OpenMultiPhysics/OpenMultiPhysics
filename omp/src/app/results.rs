@@ -6,6 +6,12 @@
 //! results, schematic views of circuits, machines, mechanics and heat networks with coolant
 //! loops, summary table and run log.
 //!
+//! The Plots tab selects quantities in a tree grouped by type (position, velocity, force, voltage,
+//! temperature, ...): a group's check box shows or hides all of it, its arrow lists single quantities;
+//! nothing is plotted until chosen. Every view with a playback bar can export its animation (PNG frames,
+//! GIF, MP4 through ffmpeg) from the bar's "Export…" menu. The log colors errors, warnings, progress and
+//! section lines.
+//!
 //! The schematic views (Circuit, Motor, Mechanics, Thermal) and the Flow view exist for every study kind
 //! with data: transient (animation + traces), static (initial / equilibrium state, value table and bars),
 //! modal (base state of mechanics and heat network) and frequency-domain (AC circuits and mechanics:
@@ -57,6 +63,7 @@ pub enum RTab {
     Motor,
     Mechanics,
     Thermal,
+    Chemistry,
     Vehicle,
     Audio,
     Table,
@@ -123,32 +130,81 @@ pub struct ResultsView {
     ee: viewkit::EeCache,
     /// x–y curves of chemistry studies (Curves tab)
     pub curves: super::curves::CurveView,
+    /// chemistry results: species histories, composition, sweeps (Chemistry tab)
+    pub chem: super::chem_view::ChemView,
     /// live log of the run in progress: (case name, time-stamped line)
     pub live: Vec<(String, String)>,
     /// progress of the run in progress: (case name, fraction done)
     pub live_progress: Vec<(String, f32)>,
     /// a run is in progress: the results shown are partial (previews of the running cases)
     running: bool,
+    /// primary field (colored model surfaces) and slice opacity of the Animation tab's flow overlays
+    pub vis: viewkit::FieldVis,
+    /// channel tree grouped by quantity type (position, velocity, force, ...), else by component
+    pub by_type: bool,
+    /// video / GIF / PNG frame export of the animations (see [`playback`](ResultsView::playback))
+    export: anim_export::State,
 }
 
-/// 2 = error, 1 = warning, 0 = plain, judged from a (time-stamped) log line.
+/// Judges a (time-stamped) log line: 2 = error, 1 = warning, 3 = progress / time-step line (dimmed),
+/// 4 = section header (a phase that starts, the study header), 5 = a step that finished, 0 = plain.
 pub fn log_kind(l: &str) -> u8 {
-    let t = l.split_once("] ").map(|x| x.1).unwrap_or(l);
-    if t.starts_with("error") || t.contains("failed") || t.starts_with("cancelled") {
+    let t = l.split_once("] ").map(|x| x.1).unwrap_or(l).trim_start();
+    let low = t.to_lowercase();
+    if low.starts_with("error") || low.contains(": error") || low.contains("failed") || low.starts_with("cancelled") || low.contains("cancelled at") {
         2
-    } else if t.starts_with("warning") {
+    } else if low.starts_with("warning") || low.contains(": warning") || low.contains("warning(s)") {
         1
+    } else if low.contains(" %") || low.contains("% ") || low.starts_with("frequency ") && low.contains("post-processed") || (low.contains("step") && low.contains(" of ") && low.contains("t =")) || low.contains("frames stored") && low.contains("time stepping") {
+        3
+    } else if low.contains("study of '") || low.starts_with("outputs (") || low.ends_with(" …") || low.ends_with("...") {
+        4
+    } else if low.contains("passed") || low.contains(" done") || low.contains("finished") || low.contains("reached") || low.contains("initialized in") || low.contains("modes found") || low.contains("analysis done") {
+        5
     } else {
         0
     }
 }
 
+/// Color of a log line of kind [`log_kind`] (`None`: the default text color); the theme's error,
+/// warning and accent colors, a green for finished steps and the weak text color for progress.
+pub fn log_color(kind: u8, ui: &egui::Ui) -> Option<Color32> {
+    let dark = ui.visuals().dark_mode;
+    match kind {
+        2 => Some(super::theme::error(dark)),
+        1 => Some(super::theme::warn(dark)),
+        3 => Some(ui.visuals().weak_text_color()),
+        4 => Some(super::theme::accent(dark)),
+        5 => Some(if dark { Color32::from_rgb(120, 205, 130) } else { Color32::from_rgb(25, 110, 50) }),
+        _ => None,
+    }
+}
+
+/// One line of a run log, colored by its kind: the time stamp is always dimmed, errors are red,
+/// warnings amber, section headers accented (and bold), finished steps green, progress lines weak.
 pub fn log_label(ui: &mut egui::Ui, l: &str) {
-    match log_kind(l) {
-        2 => ui.label(RichText::new(l).monospace().small().color(Color32::from_rgb(235, 100, 80))),
-        1 => ui.label(RichText::new(l).monospace().small().color(Color32::from_rgb(230, 170, 70))),
-        _ => ui.label(RichText::new(l).monospace().small()),
+    use egui::text::{LayoutJob, TextFormat};
+    let kind = log_kind(l);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let font = egui::FontId::monospace(font.size * 0.9);
+    let weak = ui.visuals().weak_text_color();
+    let base = ui.visuals().text_color();
+    let (stamp, text) = match l.split_once("] ") {
+        Some((a, b)) if a.starts_with('[') => (Some(format!("{a}] ")), b),
+        _ => (None, l),
     };
+    let mut job = LayoutJob::default();
+    if let Some(st) = stamp {
+        job.append(&st, 0.0, TextFormat { font_id: font.clone(), color: weak, ..Default::default() });
+    }
+    let color = log_color(kind, ui).unwrap_or(base);
+    job.append(text, 0.0, TextFormat { font_id: font, color, italics: kind == 3, ..Default::default() });
+    let resp = ui.label(job);
+    if kind == 4 {
+        // section headers: a thin accent bar on the left
+        let r = resp.rect;
+        ui.painter().line_segment([r.left_top() + egui::vec2(-4.0, 1.0), r.left_bottom() + egui::vec2(-4.0, -1.0)], egui::Stroke::new(2.0, color));
+    }
 }
 
 /// Display options of the force / moment vectors drawn in the animation.
@@ -215,9 +271,13 @@ impl Default for ResultsView {
             ee_on: false,
             ee: Default::default(),
             curves: Default::default(),
+            chem: Default::default(),
             live: vec![],
             live_progress: vec![],
             running: false,
+            vis: Default::default(),
+            by_type: true,
+            export: Default::default(),
         }
     }
 }
@@ -305,45 +365,8 @@ impl ResultsView {
         self.engine.reset(r);
         self.selected.retain(|(c, n)| r.channels.iter().any(|ch| &ch.comp == c && &ch.name == n));
 
-        if self.selected.is_empty() {
-            // default selection: the most telling channel of each of the first components that has one.
-            // Preference order of the channel names, over every physics of the library: motion, then
-            // temperature, electrical, fluid and thermodynamic quantities, then loads.
-            const PREFERRED: &[&str] = &[
-                "speed (rpm)", "speed |v|", "speed", "displacement z", "displacement |u|", "angle", "length", "position z",
-                "temperature max", "junction temperature", "winding temperature", "temperature", "voltage", "current",
-                "pressure", "mass flow", "heat flow", "COP", "thrust", "drag", "lift", "force", "torque",
-            ];
-            let mut comps: Vec<&str> = vec![];
-            for ch in &r.channels {
-                if !comps.contains(&ch.comp.as_str()) {
-                    comps.push(&ch.comp);
-                }
-            }
-            let mut picks = 0;
-            for c in comps.iter() {
-                if picks >= 4 {
-                    break;
-                }
-                // a channel that stays constant over the run (a fixed joint, a body at rest) tells nothing: the
-                // next preferred channel of the component is taken, and a component with only such channels is skipped
-                let moves = |ch: &omp::run::ChannelMeta| -> bool {
-                    let Some(k) = r.channels.iter().position(|x| x.comp == ch.comp && x.name == ch.name) else { return true };
-                    let d = &r.data[k];
-                    let (lo, hi) = d.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
-                    !(lo.is_finite() && hi - lo <= 1e-9 * (1.0 + lo.abs().max(hi.abs())))
-                };
-                let own: Vec<&omp::run::ChannelMeta> = r.channels.iter().filter(|ch| &ch.comp == c && !ch.name.starts_with("contact ")).collect();
-                if let Some(ch) = PREFERRED.iter().find_map(|k| own.iter().find(|ch| ch.name.contains(k) && moves(ch))) {
-                    self.selected.insert((ch.comp.clone(), ch.name.clone()));
-                    picks += 1;
-                }
-            }
-            if self.selected.is_empty()
-                && let Some(ch) = r.channels.first() {
-                    self.selected.insert((ch.comp.clone(), ch.name.clone()));
-                }
-        }
+        // every plotted quantity starts hidden: the tree on the left (grouped by quantity type) switches
+        // whole groups or single quantities on; a selection of the previous run stays for the channels it still has
         self.pick_spectra(results);
         self.harm.freq = self.harm.freq.min(r.harmonics.len().saturating_sub(1));
         let hf = super::harmonic::fields(r);
@@ -443,8 +466,13 @@ impl ResultsView {
         // Bode plots for amplitude / phase pairs of a frequency study
         self.spec_mode = if r.kind == StudyKind::Frequency && !freq_groups(r).is_empty() { SpecMode::Bode } else { SpecMode::Amplitude };
         self.curves.reset(results);
+        self.chem.reset(results);
         if super::curves::has_curves(results) && r.channels.is_empty() && self.tab != RTab::Flow {
             self.tab = RTab::Curves;
+        }
+        // chemistry studies and stirred reactors: the dedicated viewer first (unless a flow / CFD / 3D view applies)
+        if super::chem_view::has_data(results) && r.flow.is_none() && r.visuals.is_empty() && !super::cfd_view::has_data(r) {
+            self.tab = RTab::Chemistry;
         }
         self.fields.view.fitted = false;
         if !tab_available(self.tab, results) {
@@ -452,8 +480,20 @@ impl ResultsView {
         }
     }
 
+    /// Stops everything that plays or captures: the animation, a running frame export and the audio
+    /// player. Called when the model is switched or the Results view is left.
+    pub fn pause(&mut self) {
+        self.playing = false;
+        self.export.cancel();
+        self.audio.stop();
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], running: bool) {
         self.running = running;
+        // a frame export follows its playback bar: when another tab (without one) opens, it stops
+        if self.export.active() && !std::mem::take(&mut self.export.touched) {
+            self.export.cancel();
+        }
         if running && results.is_empty() {
             self.live_view(ui);
             return;
@@ -496,6 +536,7 @@ impl ResultsView {
                 (RTab::Motor, views::MOTOR, "Motor"),
                 (RTab::Mechanics, views::MECHANICS, "Mechanics"),
                 (RTab::Thermal, views::THERMOMETER, "Thermal"),
+                (RTab::Chemistry, views::CURVES, "Chemistry"),
                 (RTab::Modes, views::MODES, "Modes"),
                 (RTab::Spectra, views::SPECTRUM, "Spectra"),
                 (RTab::Curves, views::CURVES, "Curves"),
@@ -519,7 +560,7 @@ impl ResultsView {
                 ui.checkbox(&mut self.fft, "FFT").on_hover_text("Single-sided amplitude spectrum of the selected channels");
                 ui.checkbox(&mut self.ee_on, "RMS / THD").on_hover_text("Mean, RMS, peak-to-peak, ripple, fundamental frequency and THD of the selected channels over the last full periods of their dominant frequency");
             }
-            if matches!(self.tab, RTab::Plots | RTab::Spectra | RTab::Curves | RTab::Flow | RTab::Engine | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle) {
+            if matches!(self.tab, RTab::Plots | RTab::Spectra | RTab::Curves | RTab::Chemistry | RTab::Flow | RTab::Engine | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle) {
                 viewkit::legend_checkbox(ui);
             }
             if ui.button("Export CSV…").on_hover_text("Selected channels of every case, in the units shown in the plots").clicked() {
@@ -545,9 +586,10 @@ impl ResultsView {
             RTab::Modes => self.modes(ui, results),
             RTab::Spectra => self.spectra(ui, results),
             RTab::Curves => self.curves.show(ui, results, &self.case_on),
+            RTab::Chemistry => self.chem.show(ui, results, &self.case_on),
             RTab::Fields => {
                 let c = self.anim_case.min(results.len() - 1);
-                self.fields.show(ui, results, c);
+                self.fields.show(ui, results, c, &mut self.export);
             }
             RTab::Flow => self.flow_tab(ui, results),
             RTab::Engine => self.engine_tab(ui, results),
@@ -584,7 +626,7 @@ impl ResultsView {
                 if let Some(e) = &r.error {
                     icons::show(ui, ui::WARNING, 14.0, Color32::from_rgb(230, 90, 70)).on_hover_text(e);
                 } else {
-                    ui.label(RichText::new(format!("{:.2} s", r.wall_time)).small().weak());
+                    ui.label(RichText::new(viewkit::fmt_time(r.wall_time)).small().weak());
                 }
             });
         }
@@ -593,6 +635,7 @@ impl ResultsView {
         match self.tab {
             RTab::Spectra => self.spec_tree(ui, results),
             RTab::Curves => self.curves.tree(ui, results),
+            RTab::Chemistry => self.chem.tree(ui, results, &self.case_on),
             RTab::Fields => {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("fields_tree").show(ui, |ui| self.fields.tree(ui, results, c));
@@ -647,35 +690,76 @@ impl ResultsView {
         }
     }
 
+    /// Channel selector of the Plots tab (and the other tabs without a tree of their own). Quantities are
+    /// grouped by type (position, velocity, force, voltage, temperature, ...): the check box of a group
+    /// shows or hides all of its quantities, its arrow opens the list of single quantities. "by component"
+    /// lists the quantities of each component instead. Everything starts hidden.
     fn channel_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Channels").strong());
-            if ui.small_button("clear").clicked() {
+            ui.label(RichText::new("Quantities").strong());
+            if ui.small_button("clear").on_hover_text("Hide every quantity").clicked() {
                 self.selected.clear();
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("group by").weak());
+            ui.selectable_value(&mut self.by_type, true, "type");
+            ui.selectable_value(&mut self.by_type, false, "component");
+        });
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
         let r = &results[0];
-        let mut comps: Vec<&str> = vec![];
-        for ch in &r.channels {
-            if !comps.contains(&ch.comp.as_str()) {
-                comps.push(&ch.comp);
+        let f = self.filter.clone();
+        // (group title, hover text, members as (component, name, unit)), groups in a fixed order of quantity types
+        let mut groups: Vec<(String, String, Vec<(&str, &str, &str)>)> = vec![];
+        for ch in r.channels.iter().filter(|ch| matches_filter(&f, &[&ch.comp, &ch.name, &ch.unit, quantity_group(&ch.name, &ch.unit)])) {
+            let title = if self.by_type { quantity_group(&ch.name, &ch.unit).to_string() } else { ch.comp.clone() };
+            match groups.iter_mut().find(|g| g.0 == title) {
+                Some(g) => g.2.push((ch.comp.as_str(), ch.name.as_str(), ch.unit.as_str())),
+                None => groups.push((title, String::new(), vec![(ch.comp.as_str(), ch.name.as_str(), ch.unit.as_str())])),
             }
         }
-        let f = self.filter.clone();
+        if self.by_type {
+            groups.sort_by_key(|g| (QUANTITY_GROUPS.iter().position(|q| *q == g.0).unwrap_or(QUANTITY_GROUPS.len()), g.0.clone()));
+            for g in groups.iter_mut() {
+                g.2.sort();
+            }
+        } else {
+            groups.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let total: usize = groups.iter().map(|g| g.2.len()).sum();
+        let nsel_all = self.selected.len();
+        ui.label(RichText::new(format!("{nsel_all} of {} shown", r.channels.len())).small().weak());
+        let by_type = self.by_type;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for c in comps {
-                let chans: Vec<_> = r.channels.iter().filter(|ch| ch.comp == c && matches_filter(&f, &[&ch.comp, &ch.name, &ch.unit])).collect();
-                if chans.is_empty() {
-                    continue;
-                }
-                let nsel = chans.iter().filter(|ch| self.selected.contains(&(ch.comp.clone(), ch.name.clone()))).count();
-                let title = if nsel > 0 { format!("{c}  ({nsel})") } else { c.to_string() };
-                egui::CollapsingHeader::new(title).id_salt(format!("tree_{c}")).default_open(nsel > 0 || !f.is_empty()).show(ui, |ui| {
-                    for ch in chans {
-                        let key = (ch.comp.clone(), ch.name.clone());
+            if total == 0 {
+                ui.label(RichText::new("No quantity matches the filter.").weak());
+            }
+            for (title, _, members) in &groups {
+                let keys: Vec<(String, String)> = members.iter().map(|m| (m.0.to_string(), m.1.to_string())).collect();
+                let nsel = keys.iter().filter(|k| self.selected.contains(*k)).count();
+                let all = nsel == keys.len();
+                let id = ui.make_persistent_id(("tree_group", by_type, title));
+                let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !f.is_empty());
+                let head = state.show_header(ui, |ui| {
+                    let mut on = all;
+                    let text = if nsel > 0 { format!("{title}  ({nsel}/{})", keys.len()) } else { format!("{title}  ({})", keys.len()) };
+                    let resp = ui.add(egui::Checkbox::new(&mut on, RichText::new(text).strong()).indeterminate(nsel > 0 && !all)).on_hover_text(if by_type { "Show / hide every quantity of this type; the arrow lists them one by one" } else { "Show / hide every quantity of this component; the arrow lists them one by one" });
+                    if resp.changed() {
+                        if on {
+                            self.selected.extend(keys.iter().cloned());
+                        } else {
+                            for k in &keys {
+                                self.selected.remove(k);
+                            }
+                        }
+                    }
+                });
+                head.body(|ui| {
+                    for (comp, name, unit) in members {
+                        let key = (comp.to_string(), name.to_string());
                         let mut on = self.selected.contains(&key);
-                        if ui.checkbox(&mut on, format!("{} [{}]", ch.name, ch.unit)).changed() {
+                        let label = if by_type { format!("{comp}: {name} [{unit}]") } else { format!("{name} [{unit}]") };
+                        if ui.checkbox(&mut on, label).changed() {
                             if on {
                                 self.selected.insert(key);
                             } else {
@@ -786,7 +870,7 @@ impl ResultsView {
             egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", r.harmonics.len())).strong()).id_salt("harm_freqs").default_open(true).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("harm_freq_list").max_height(260.0).show(ui, |ui| {
                     for (k, hk) in r.harmonics.iter().enumerate() {
-                        ui.selectable_value(&mut self.harm.freq, k, format!("{} Hz", omp::model::fmt_num(hk.freq)));
+                        ui.selectable_value(&mut self.harm.freq, k, format!("{} Hz", viewkit::fmt2(hk.freq)));
                     }
                 });
             });
@@ -819,22 +903,29 @@ impl ResultsView {
             ui.checkbox(&mut h.auto_range, "auto range").on_hover_text("Color range from this frequency's values (fixed over the cycle while animating)");
             if !h.auto_range {
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut h.range.0).speed(0.01).prefix("min "));
-                    ui.add(egui::DragValue::new(&mut h.range.1).speed(0.01).prefix("max "));
+                    ui.add(egui::DragValue::new(&mut h.range.0).speed(0.01).prefix("min ").custom_formatter(|v, _| viewkit::fmt2(v)));
+                    ui.add(egui::DragValue::new(&mut h.range.1).speed(0.01).prefix("max ").custom_formatter(|v, _| viewkit::fmt2(v)));
                 });
             }
             ui.checkbox(&mut h.auto_scale, "auto deformation").on_hover_text("The largest displacement amplitude at this frequency is drawn as 8 % of the model size × the factor");
             if h.auto_scale {
-                ui.add(egui::Slider::new(&mut h.factor, 0.0..=10.0).text("× factor"));
+                ui.add(egui::Slider::new(&mut h.factor, 0.0..=10.0).text("× factor").max_decimals(2));
             } else {
-                ui.add(egui::DragValue::new(&mut h.manual).speed(0.1).range(0.0..=1e9).prefix("deformation × ").max_decimals(4)).on_hover_text("Factor on the true displacement amplitude (1 = true scale)");
+                ui.add(egui::DragValue::new(&mut h.manual).speed(0.1).range(0.0..=1e9).prefix("deformation × ").custom_formatter(|v, _| viewkit::fmt2(v))).on_hover_text("Factor on the true displacement amplitude (1 = true scale)");
             }
         }
         ui.checkbox(&mut self.view.show_names, "labels");
         ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("Show floors and vehicle terrains (deformable soil included)");
         ui.checkbox(&mut self.view.show_axes, "joint axes").on_hover_text("Show each joint's axis direction");
+        ui.checkbox(&mut self.view.show_glyphs, "joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts that turn and slide with the bodies");
         if !self.harmonic_mode(r) {
             self.cfd3.tree(ui, r);
+            if super::cfd3d::has_data(r) {
+                // slices, particles and outlines of the flow domains over the colored model: hide the model's field or fade the slices
+                ui.separator();
+                ui.label(RichText::new("Flow overlays").strong());
+                self.vis.controls(ui, "primary field", true);
+            }
         }
         if !r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty()) {
             ui.separator();
@@ -851,10 +942,10 @@ impl ResultsView {
             });
             ui.checkbox(&mut f.auto, "automatic scale").on_hover_text("The largest vector over the whole animation is drawn a quarter of the model size long (reaction forces, moments and contact forces are scaled separately)");
             if f.auto {
-                ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale"));
+                ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale").max_decimals(2));
             } else {
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut f.manual).speed(1e-5).range(1e-12..=1e6).max_decimals(8));
+                    ui.add(egui::DragValue::new(&mut f.manual).speed(1e-5).range(1e-12..=1e6).custom_formatter(|v, _| viewkit::fmt2(v)));
                     ui.label("m per N (N·m)");
                 });
             }
@@ -887,7 +978,7 @@ impl ResultsView {
 
     fn plots(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         if self.selected.is_empty() {
-            ui.label(RichText::new("Select channels in the tree on the left.").weak());
+            ui.label(RichText::new("No quantity is shown yet: tick a quantity type (position, velocity, force, ...) or single quantities in the tree on the left.").weak());
             return;
         }
         let r0 = &results[0];
@@ -1074,13 +1165,13 @@ impl ResultsView {
         let comp = ["", " (x)", " (y)", " (z)"][f.component];
         let mut parts = vec![];
         if f.forces && fmax > 0.0 {
-            parts.push(format!("max force {} N", omp::model::fmt_num(fmax)));
+            parts.push(format!("max force {} N", viewkit::fmt2(fmax)));
         }
         if f.moments && mmax > 0.0 {
-            parts.push(format!("max moment {} N·m", omp::model::fmt_num(mmax)));
+            parts.push(format!("max moment {} N·m", viewkit::fmt2(mmax)));
         }
         if f.contacts && cmax > 0.0 {
-            parts.push(format!("max contact force {} N", omp::model::fmt_num(cmax)));
+            parts.push(format!("max contact force {} N", viewkit::fmt2(cmax)));
         }
         let legend = if f.auto && !parts.is_empty() { format!("vectors{comp}: {}", parts.join(", ")) } else { String::new() };
         (out, legend)
@@ -1135,7 +1226,7 @@ impl ResultsView {
             soil = Some((key, s));
         }
         let snap = soil.as_ref().map(|(_, s)| s).unwrap_or(&r.frames[self.frame]);
-        let overlay = format!("{} · t = {:.4} s", r.case_name, snap.t);
+        let overlay = format!("{} · t = {}", r.case_name, viewkit::fmt_time(snap.t));
         let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
         // CFD domains: objects and probes at their poses, box outlines, the flow quantity on the output planes
@@ -1151,8 +1242,16 @@ impl ResultsView {
             }
         };
         let dark = ui.visuals().dark_mode;
+        let hide_primary = !self.vis.primary && super::cfd3d::has_data(r);
         let mut cfd = self.cfd3.frame(r, snap, &cm, dark);
         let snap = cfd.snap.as_ref().unwrap_or(snap);
+        if self.vis.slice_alpha < 0.999 {
+            for sf in cfd.surfaces.iter_mut() {
+                for c in sf.2.iter_mut() {
+                    *c = self.vis.slice_color(*c);
+                }
+            }
+        }
         // tracer particles are traced a little every frame until done
         let overlay = match cfd.tracing {
             Some((k, n)) => {
@@ -1174,12 +1273,17 @@ impl ResultsView {
             legends: std::mem::take(&mut cfd.legends),
             meshes: std::mem::take(&mut cfd.meshes),
             dots: std::mem::take(&mut cfd.dots),
-            values: cfd.values.as_ref(),
+            values: if hide_primary { None } else { cfd.values.as_ref() },
             bounds: cfd.bounds,
             ..Default::default()
         };
         let view_rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
+        let shown_field = self.view.field;
+        if hide_primary {
+            self.view.field = Field::None;
+        }
         let ev = self.view.show(ui, self.cfd3.visuals(r), snap, &o);
+        self.view.field = shown_field;
         // read-out of the flow quantity under the pointer
         if let (Some(p), Some(pos)) = (ev.hover_point, ui.input(|i| i.pointer.hover_pos()))
             && view_rect.contains(pos)
@@ -1190,12 +1294,30 @@ impl ResultsView {
     }
 
     /// Play / pause, speed and frame slider over frames at `times`. `short` runs (gas dynamics:
-    /// milliseconds) play in slow motion: the whole run takes a few seconds at speed 1.
+    /// milliseconds) play in slow motion: the whole run takes a few seconds at speed 1. The bar also
+    /// carries the "Export…" menu (PNG frames, GIF, MP4) that captures the viewer below it frame by frame,
+    /// so every animated viewer that shows this bar can be exported.
     fn playback(&mut self, ui: &mut egui::Ui, times: &[f64], short: bool) {
         let n = times.len();
         if n == 0 {
             return;
         }
+        self.export.touched = true;
+        self.export.cyclic = false;
+        match self.export.pre(ui.ctx()) {
+            anim_export::Step::Frame(k) => {
+                self.frame = k.min(n - 1);
+                self.playing = false;
+            }
+            anim_export::Step::Done(f, p) => {
+                self.frame = f.min(n - 1);
+                self.playing = p;
+                self.play_t = times[self.frame];
+            }
+            anim_export::Step::Idle => {}
+        }
+        let exporting = self.export.active();
+        let locked_frame = self.frame;
         self.frame = self.frame.min(n - 1);
         let span = times[n - 1] - times[0];
         // long simulations (e.g. thermal) play in ~10 s, very short ones (shock waves) in ~6 s
@@ -1212,14 +1334,25 @@ impl ResultsView {
                 self.frame = 0;
                 self.playing = false;
             }
-            ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("× speed")).on_hover_text(if (rate - 1.0).abs() > 1e-12 { format!("at 1× the run plays at {} × real time", omp::model::fmt_num(rate)) } else { "1× = real time".into() });
+            ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("× speed").max_decimals(2)).on_hover_text(if (rate - 1.0).abs() > 1e-12 { format!("at 1× the run plays at {} × real time", viewkit::fmt2(rate)) } else { "1× = real time".into() });
             let mut f = self.frame;
-            ui.spacing_mut().slider_width = (ui.available_width() - 120.0).max(100.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - 260.0).max(100.0);
             if ui.add(egui::Slider::new(&mut f, 0..=n - 1).text("frame")).changed() {
                 self.frame = f;
                 self.playing = false;
             }
+            if let Some((f, p)) = self.export.controls(ui, n, self.frame, self.playing) {
+                self.frame = f.min(n - 1);
+                self.playing = p;
+            }
         });
+        if exporting && self.export.active() {
+            // the bar is locked while frames are captured
+            self.frame = locked_frame.min(n - 1);
+            self.playing = false;
+        }
+        // the viewer below the bar is what an export captures
+        self.export.rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
         if self.playing {
             let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
             self.play_t += dt * self.speed as f64 * rate;
@@ -1366,6 +1499,7 @@ impl ResultsView {
             "modes" => RTab::Modes,
             "spectra" => RTab::Spectra,
             "curves" => RTab::Curves,
+            "chemistry" | "chem" => RTab::Chemistry,
             "fields" => RTab::Fields,
             "flow" => RTab::Flow,
             "engine" | "cylinders" => RTab::Engine,
@@ -1390,25 +1524,33 @@ impl ResultsView {
         self.anim_controls(ui, results);
         let nf = r.harmonics.len();
         self.harm.freq = self.harm.freq.min(nf - 1);
+        // an export of one cycle steps the phase
+        if let Some(f) = self.export.cycle_pre(ui.ctx()) {
+            self.harm.phase = f * std::f64::consts::TAU;
+        }
         ui.horizontal_wrapped(|ui| {
             let h = &mut self.harm;
             ui.label("Frequency");
             let mut k = h.freq;
             ui.spacing_mut().slider_width = (ui.available_width() - 380.0).clamp(120.0, 600.0);
             let fr: Vec<f64> = r.harmonics.iter().map(|x| x.freq).collect();
-            ui.add(egui::Slider::new(&mut k, 0..=nf - 1).custom_formatter(|v, _| format!("{} Hz", omp::model::fmt_num(fr[(v as usize).min(nf - 1)]))));
+            ui.add(egui::Slider::new(&mut k, 0..=nf - 1).custom_formatter(|v, _| format!("{} Hz", viewkit::fmt2(fr[(v as usize).min(nf - 1)]))));
             h.freq = k;
             if ui.button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period: the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked() {
                 h.animate = !h.animate;
             }
-            ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s"));
+            ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s").max_decimals(2));
             let mut deg = h.phase.to_degrees();
-            if ui.add(egui::DragValue::new(&mut deg).range(0.0..=360.0).suffix("°").prefix("ωt ")).changed() {
+            if ui.add(egui::DragValue::new(&mut deg).range(0.0..=360.0).suffix("°").prefix("ωt ").max_decimals(2)).changed() {
                 h.phase = deg.to_radians();
                 h.animate = false;
             }
+            if let Some(f) = self.export.cycle_controls(ui, h.phase / std::f64::consts::TAU) {
+                h.phase = f * std::f64::consts::TAU;
+            }
         });
-        if self.harm.animate {
+        self.export.set_area(ui);
+        if self.harm.animate && !self.export.active() {
             let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
             self.harm.phase = (self.harm.phase + dt * std::f64::consts::TAU * self.harm.anim_speed as f64) % std::f64::consts::TAU;
             ui.ctx().request_repaint();
@@ -1450,9 +1592,9 @@ impl ResultsView {
             let amps = harmonic::arrow_amplitudes(hk);
             self.arrows(r, &snap, std::slice::from_ref(&amps))
         };
-        let mut overlay = format!("{} · {} Hz · ωt = {:.0}° · deformation ×{}", r.case_name, omp::model::fmt_num(hk.freq), h.phase.to_degrees(), omp::model::fmt_num(s));
+        let mut overlay = format!("{} · {} Hz · ωt = {} · deformation ×{}", r.case_name, viewkit::fmt2(hk.freq), viewkit::fmt_deg(h.phase.to_degrees()), viewkit::fmt2(s));
         if dmax > 0.0 {
-            overlay.push_str(&format!("\nmax displacement amplitude {} m", omp::model::fmt_num(dmax)));
+            overlay.push_str(&format!("\nmax displacement amplitude {} m", viewkit::fmt2(dmax)));
         }
         if !vlegend.is_empty() {
             overlay = format!("{overlay}\n{vlegend} (dynamic part)");
@@ -1488,8 +1630,8 @@ impl ResultsView {
                         self.anim_case = ci;
                         self.mode = i;
                     }
-                    ui.label(format!("{:.5}", m.freq));
-                    ui.label(format!("{:.4}", m.damping));
+                    ui.label(viewkit::fmt2(m.freq));
+                    ui.label(viewkit::fmt2(m.damping));
                     ui.end_row();
                 }
             });
@@ -1507,13 +1649,21 @@ impl ResultsView {
             return;
         }
         self.anim_controls(ui, results);
+        // an export of one cycle steps the phase
+        if let Some(f) = self.export.cycle_pre(ui.ctx()) {
+            self.mode_phase = f;
+        }
         ui.horizontal(|ui| {
             if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).clicked() {
                 self.playing = !self.playing;
             }
-            ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("speed"));
+            ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("speed").max_decimals(2));
+            if let Some(f) = self.export.cycle_controls(ui, self.mode_phase) {
+                self.mode_phase = f;
+            }
         });
-        if self.playing || self.mode_phase == 0.0 {
+        self.export.set_area(ui);
+        if (self.playing || self.mode_phase == 0.0) && !self.export.active() {
             let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
             self.mode_phase = (self.mode_phase + dt * self.speed as f64) % 1.0;
             ui.ctx().request_repaint();
@@ -1521,7 +1671,7 @@ impl ResultsView {
         let k = ((self.mode_phase * m.frames.len() as f64) as usize).min(m.frames.len().saturating_sub(1));
         let snap: &Snapshot = &m.frames[k];
         let reference = r.frames.first().unwrap_or(snap);
-        let overlay = format!("{} · mode {} · {:.4} Hz · ζ = {:.4}", r.case_name, self.mode + 1, m.freq, m.damping);
+        let overlay = format!("{} · mode {} · {} Hz · ζ = {}", r.case_name, self.mode + 1, viewkit::fmt2(m.freq), viewkit::fmt2(m.damping));
         let o = DrawOpts { reference: Some(reference), t_range: self.t_range(r), overlay, field_label: r.field_name.clone(), animating: self.playing, ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
     }
@@ -1686,7 +1836,7 @@ impl ResultsView {
                         ui.label(RichText::new(u).weak());
                         for (ci, r) in results.iter().enumerate() {
                             if self.case_on[ci] {
-                                let v = r.metrics.iter().find(|m| &m.0 == c && &m.1 == n).map(|m| omp::model::fmt_num(m.2)).unwrap_or("–".into());
+                                let v = r.metrics.iter().find(|m| &m.0 == c && &m.1 == n).map(|m| viewkit::fmt2(m.2)).unwrap_or("–".into());
                                 ui.label(v);
                             }
                         }
@@ -1725,7 +1875,7 @@ impl ResultsView {
                             continue;
                         }
                         let d = r.data.get(k).cloned().unwrap_or_default();
-                        let fm = |v: f64| omp::model::fmt_num(v);
+                        let fm = |v: f64| viewkit::fmt2(v);
                         if d.is_empty() {
                             ui.label("–");
                             ui.label("–");
@@ -1790,12 +1940,12 @@ impl ResultsView {
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for r in results {
-                ui.label(RichText::new(format!("{} — {:?}, {:.3} s wall time", r.case_name, r.kind, r.wall_time)).strong());
+                ui.label(RichText::new(format!("{} — {:?}, {} wall time", r.case_name, r.kind, viewkit::fmt_time(r.wall_time))).strong());
                 for l in &r.log {
                     log_label(ui, l);
                 }
                 if let Some(e) = &r.error {
-                    ui.colored_label(Color32::from_rgb(230, 90, 70), format!("error: {e}"));
+                    ui.colored_label(super::theme::error(ui.visuals().dark_mode), format!("error: {e}"));
                 }
                 ui.add_space(8.0);
             }
@@ -1853,6 +2003,70 @@ impl ResultsView {
     }
 }
 
+/// Quantity types of the channel tree, in display order ("Other" last).
+pub const QUANTITY_GROUPS: &[&str] = &[
+    "Position", "Angle", "Velocity", "Angular velocity", "Acceleration", "Force", "Torque", "Pressure", "Stress / strain", "Voltage", "Current", "Power", "Energy",
+    "Temperature", "Heat flow", "Flow rate", "Frequency", "Resistance / impedance", "Flux", "Ratio / efficiency", "Other",
+];
+
+/// Quantity type of a channel (one of [`QUANTITY_GROUPS`]), judged from its unit and, for dimensionless or
+/// ambiguous units, from its name.
+pub fn quantity_group(name: &str, unit: &str) -> &'static str {
+    let n = name.to_lowercase();
+    let has = |ks: &[&str]| ks.iter().any(|k| n.contains(k));
+    match unit.trim() {
+        "m" | "mm" | "cm" | "km" | "µm" | "um" | "in" | "ft" => return "Position",
+        "rad" | "deg" | "°" | "deg BTDC" | "deg ATDC" | "rev" => return "Angle",
+        "m/s" | "mm/s" | "km/h" | "mph" => return "Velocity",
+        "rad/s" | "rpm" | "deg/s" | "rev/s" => return "Angular velocity",
+        "m/s²" | "m/s2" | "mm/s²" | "g" | "rad/s²" => return "Acceleration",
+        "N" | "kN" | "mN" | "lbf" | "N/m" | "N·s/m" => return "Force",
+        "N·m" | "Nm" | "kN·m" | "mN·m" => return "Torque",
+        "Pa" | "kPa" | "MPa" | "GPa" | "bar" | "mbar" | "psi" | "atm" => return if has(&["stress", "strain", "von mises"]) { "Stress / strain" } else { "Pressure" },
+        "V" | "mV" | "kV" => return "Voltage",
+        "A" | "mA" | "kA" => return "Current",
+        "W" | "kW" | "MW" | "mW" | "hp" | "var" | "VA" => return if has(&["heat"]) { "Heat flow" } else { "Power" },
+        "W/m²" | "W/m2" => return "Heat flow",
+        "J" | "kJ" | "MJ" | "Wh" | "kWh" | "mJ" => return "Energy",
+        "K" | "°C" | "C" | "degC" | "°F" => return "Temperature",
+        "kg/s" | "g/s" | "m³/s" | "m3/s" | "L/min" | "L/s" | "mL/min" | "mg/s" | "kg/h" => return "Flow rate",
+        "Hz" | "kHz" | "MHz" => return "Frequency",
+        "Ω" | "kΩ" | "mΩ" | "Ohm" | "S" | "H" | "mH" | "F" | "µF" | "uF" | "mF" | "K/W" => return "Resistance / impedance",
+        "Wb" | "T" | "mT" | "Vs" => return "Flux",
+        "%" | "-" | "" | "1" => {}
+        _ => {}
+    }
+    if has(&["temperature"]) {
+        "Temperature"
+    } else if has(&["angle"]) {
+        "Angle"
+    } else if has(&["torque", "moment"]) {
+        "Torque"
+    } else if has(&["force", "thrust", "drag", "lift"]) {
+        "Force"
+    } else if has(&["speed", "velocity"]) {
+        "Velocity"
+    } else if has(&["acceleration"]) {
+        "Acceleration"
+    } else if has(&["voltage"]) {
+        "Voltage"
+    } else if has(&["current"]) {
+        "Current"
+    } else if has(&["pressure"]) {
+        "Pressure"
+    } else if has(&["power"]) {
+        "Power"
+    } else if has(&["energy", "work"]) {
+        "Energy"
+    } else if has(&["position", "displacement", "length", "stroke", "height"]) {
+        "Position"
+    } else if has(&["efficiency", "cop", "ratio", "fraction", "slip", "factor", "duty", "soc", "charge", "lambda", "mach", "humidity", "quality"]) {
+        "Ratio / efficiency"
+    } else {
+        "Other"
+    }
+}
+
 /// True when the case has 3D geometry and frames to show / animate (the Animation tab).
 pub fn has_animation(r: &CaseResult) -> bool {
     !r.visuals.is_empty() && !r.frames.is_empty()
@@ -1869,6 +2083,7 @@ pub fn tab_available(t: RTab, results: &[CaseResult]) -> bool {
         RTab::Modes => results.first().is_some_and(|r| r.kind == StudyKind::Modal),
         RTab::Spectra => any(&|r| !r.spectra.is_empty()),
         RTab::Curves => super::curves::has_curves(results),
+        RTab::Chemistry => super::chem_view::has_data(results),
         RTab::Fields => any(&|r| !r.fields.is_empty()),
         RTab::Flow => any(&|r| r.flow.is_some() && !r.flow_frames.is_empty()),
         RTab::Engine => any(&super::engine_view::has_data),
@@ -2014,4 +2229,596 @@ pub fn freq_groups(r: &CaseResult) -> Vec<FreqGroup> {
         out.push(FreqGroup { comp: key.0, base: key.1, unit, f, z, members });
     }
     out
+}
+
+/// Export of the animations as PNG frames, an animated GIF or an MP4 video (the latter through `ffmpeg`
+/// when it is installed). Every viewer with a playback bar gets it from [`ResultsView::playback`]: the
+/// export steps through the frames, asks the viewport for a screenshot of each one and crops it to the
+/// area below the playback bar (the viewer). PNG files are written while capturing, GIF and MP4 are
+/// encoded on a worker thread at the end from the frames kept in a temporary folder.
+pub(super) mod anim_export {
+    use eframe::egui::{self, ColorImage, Rect};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Fmt {
+        Png,
+        Gif,
+        Mp4,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        /// show the next frame
+        Set,
+        /// the frame has been drawn once: ask for the screenshot
+        Rendered,
+        /// waiting for the screenshot (passes waited)
+        Wait(u32),
+    }
+
+    /// What the playback bar does with the shown frame this pass.
+    pub enum Step {
+        Idle,
+        /// show this frame (and do not advance)
+        Frame(usize),
+        /// the export ended: back to this frame and play state
+        Done(usize, bool),
+    }
+
+    type Slot = Arc<Mutex<Option<Arc<ColorImage>>>>;
+
+    struct Job {
+        fmt: Fmt,
+        /// chosen folder (PNG), file (GIF, MP4)
+        dest: PathBuf,
+        /// folder of the frame files
+        dir: PathBuf,
+        frames: Vec<usize>,
+        pos: usize,
+        stage: Stage,
+        slot: Slot,
+        rect: Rect,
+        ppp: f32,
+        /// pixel size of the frames (the first capture decides; even for video)
+        size: Option<[usize; 2]>,
+        fps: f32,
+        restore: (usize, bool),
+        pending: Arc<AtomicUsize>,
+        written: usize,
+    }
+
+    #[derive(Default)]
+    pub struct Status {
+        pub busy: bool,
+        pub text: String,
+    }
+
+    pub struct State {
+        pub fmt: Fmt,
+        /// every n-th frame (0: chosen from the number of frames when the menu opens)
+        pub every: usize,
+        pub fps: f32,
+        job: Option<Job>,
+        /// the playback bar was drawn this pass (the export stops when no bar follows it)
+        pub touched: bool,
+        /// area below the playback bar of the last pass: what is captured
+        pub rect: Rect,
+        pub status: Arc<Mutex<Status>>,
+        ffmpeg: Option<Option<PathBuf>>,
+        /// the bar of the last pass belongs to a cyclic (phase) animation: one cycle is exported
+        pub cyclic: bool,
+        /// images per cycle of a cyclic animation
+        pub cycle_n: usize,
+        /// phase (fraction of a cycle) to go back to when a cyclic export ends
+        restore_phase: f64,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { fmt: Fmt::Gif, every: 0, fps: 20.0, job: None, touched: false, rect: Rect::NOTHING, status: Default::default(), ffmpeg: None, cyclic: false, cycle_n: 48, restore_phase: 0.0 }
+        }
+    }
+
+    /// `ffmpeg` on the PATH (or in the usual install folders).
+    fn find_ffmpeg() -> Option<PathBuf> {
+        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/snap/bin"] {
+            dirs.push(PathBuf::from(d));
+        }
+        dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+    }
+
+    fn say(status: &Arc<Mutex<Status>>, busy: bool, text: impl Into<String>) {
+        if let Ok(mut s) = status.lock() {
+            s.busy = busy;
+            s.text = text.into();
+        }
+    }
+
+    /// RGB bytes of the part of a screenshot covering `rect` (points); `size` fixes the pixel size
+    /// (None: the rectangle's, made even).
+    fn crop(img: &ColorImage, rect: Rect, ppp: f32, size: Option<[usize; 2]>) -> Option<([usize; 2], Vec<u8>)> {
+        let [iw, ih] = img.size;
+        let x0 = ((rect.min.x * ppp).round().max(0.0)) as usize;
+        let y0 = ((rect.min.y * ppp).round().max(0.0)) as usize;
+        let [w, h] = match size {
+            Some(s) => s,
+            None => [(((rect.width() * ppp).round().max(0.0)) as usize).min(iw.saturating_sub(x0)) & !1, (((rect.height() * ppp).round().max(0.0)) as usize).min(ih.saturating_sub(y0)) & !1],
+        };
+        if w < 2 || h < 2 || x0 + w > iw || y0 + h > ih {
+            return None;
+        }
+        let mut out = Vec::with_capacity(w * h * 3);
+        for y in y0..y0 + h {
+            for c in &img.pixels[y * iw + x0..y * iw + x0 + w] {
+                let [r, g, b, _] = c.to_array();
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        Some(([w, h], out))
+    }
+
+    impl State {
+        pub fn active(&self) -> bool {
+            self.job.is_some()
+        }
+
+        /// (frames done, frames in total) of the running export.
+        pub fn progress(&self) -> Option<(usize, usize)> {
+            self.job.as_ref().map(|j| (j.pos, j.frames.len()))
+        }
+
+        pub fn has_ffmpeg(&mut self) -> bool {
+            self.ffmpeg.get_or_insert_with(find_ffmpeg).is_some()
+        }
+
+        /// Stops a running export; returns the frame and play state to go back to.
+        pub fn cancel(&mut self) -> Option<(usize, bool)> {
+            let job = self.job.take()?;
+            say(&self.status, false, "export cancelled");
+            // the frame files of a video / GIF export are not wanted any more (PNG files stay)
+            if job.fmt != Fmt::Png {
+                let (dir, pending) = (job.dir.clone(), job.pending.clone());
+                std::thread::spawn(move || {
+                    while pending.load(Ordering::SeqCst) > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let _ = std::fs::remove_dir_all(dir);
+                });
+            }
+            Some(job.restore)
+        }
+
+        /// Asks for the destination and starts exporting every `every`-th of `n` frames; the shown frame
+        /// and play state are restored at the end.
+        fn start(&mut self, n: usize, frame: usize, playing: bool) {
+            let step = if self.cyclic { 1 } else { self.every.max(1) };
+            let frames: Vec<usize> = (0..n).step_by(step).collect();
+            let (dest, dir) = match self.fmt {
+                Fmt::Png => {
+                    let Some(d) = rfd::FileDialog::new().set_title("Folder for the PNG frames").pick_folder() else { return };
+                    (d.clone(), d)
+                }
+                f => {
+                    let (ext, name) = if f == Fmt::Gif { ("gif", "animation.gif") } else { ("mp4", "animation.mp4") };
+                    let Some(d) = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(name).save_file() else { return };
+                    let tmp = std::env::temp_dir().join(format!("omp_export_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis()).unwrap_or(0)));
+                    (d, tmp)
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                say(&self.status, false, format!("export: cannot create {}: {e}", dir.display()));
+                return;
+            }
+            say(&self.status, false, "");
+            self.job = Some(Job { fmt: self.fmt, dest, dir, frames, pos: 0, stage: Stage::Set, slot: Default::default(), rect: self.rect, ppp: 1.0, size: None, fps: self.fps, restore: (frame, playing), pending: Default::default(), written: 0 });
+        }
+
+        /// Called at the start of the playback bar: which frame to show while exporting.
+        pub fn pre(&mut self, ctx: &egui::Context) -> Step {
+            let Some(job) = self.job.as_mut() else { return Step::Idle };
+            ctx.request_repaint();
+            job.rect = self.rect;
+            let cur = job.frames[job.pos.min(job.frames.len() - 1)];
+            match job.stage {
+                Stage::Set => {
+                    job.stage = Stage::Rendered;
+                    Step::Frame(cur)
+                }
+                Stage::Rendered => {
+                    if let Ok(mut g) = job.slot.lock() {
+                        *g = None;
+                    }
+                    let slot = job.slot.clone();
+                    job.ppp = ctx.pixels_per_point();
+                    ctx.request_screenshot(move |img| {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(img);
+                        }
+                    });
+                    job.stage = Stage::Wait(0);
+                    Step::Frame(cur)
+                }
+                Stage::Wait(k) => {
+                    let got = job.slot.lock().ok().and_then(|mut g| g.take());
+                    let Some(img) = got else {
+                        if k > 300 {
+                            return self.abort("export: no screenshot received (does this window system support them?)");
+                        }
+                        job.stage = Stage::Wait(k + 1);
+                        return Step::Frame(cur);
+                    };
+                    let Some((size, rgb)) = crop(&img, job.rect, job.ppp, job.size) else {
+                        return self.abort("export: the viewer area changed size or left the window; export stopped");
+                    };
+                    job.size = Some(size);
+                    let path = job.dir.join(format!("frame_{:05}.png", job.written));
+                    job.written += 1;
+                    job.pending.fetch_add(1, Ordering::SeqCst);
+                    let pending = job.pending.clone();
+                    std::thread::spawn(move || {
+                        let _ = image::save_buffer(&path, &rgb, size[0] as u32, size[1] as u32, image::ExtendedColorType::Rgb8);
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                    });
+                    job.pos += 1;
+                    if job.pos < job.frames.len() {
+                        job.stage = Stage::Rendered;
+                        return Step::Frame(job.frames[job.pos]);
+                    }
+                    let job = self.job.take().unwrap();
+                    let restore = job.restore;
+                    self.finish(job);
+                    Step::Done(restore.0, restore.1)
+                }
+            }
+        }
+
+        fn abort(&mut self, msg: &str) -> Step {
+            let restore = self.cancel().unwrap_or((0, false));
+            say(&self.status, false, msg);
+            Step::Done(restore.0, restore.1)
+        }
+
+        /// Encoding of the captured frames on a worker thread.
+        fn finish(&mut self, job: Job) {
+            let status = self.status.clone();
+            let ffmpeg = if job.fmt == Fmt::Mp4 { self.ffmpeg.get_or_insert_with(find_ffmpeg).clone() } else { None };
+            say(&status, true, "encoding the export …");
+            std::thread::spawn(move || {
+                while job.pending.load(Ordering::SeqCst) > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let n = job.written;
+                let result = match job.fmt {
+                    Fmt::Png => Ok(format!("{n} PNG frame(s) written to {}", job.dest.display())),
+                    Fmt::Gif => write_gif(&job.dir, n, job.fps, &job.dest).map(|_| format!("saved {} ({n} frames)", job.dest.display())),
+                    Fmt::Mp4 => match ffmpeg {
+                        Some(f) => run_ffmpeg(&f, &job.dir, job.fps, &job.dest).map(|_| format!("saved {} ({n} frames)", job.dest.display())),
+                        None => Err("ffmpeg was not found on the PATH".to_string()),
+                    },
+                };
+                if job.fmt != Fmt::Png {
+                    // keep the frames of a failed video export: they can be encoded by hand
+                    if result.is_ok() || job.fmt == Fmt::Gif {
+                        let _ = std::fs::remove_dir_all(&job.dir);
+                    }
+                }
+                match result {
+                    Ok(m) => say(&status, false, m),
+                    Err(e) => say(&status, false, format!("export failed: {e}{}", if job.fmt == Fmt::Mp4 { format!(" (the PNG frames are in {})", job.dir.display()) } else { String::new() })),
+                }
+            });
+        }
+
+        /// Cyclic (phase) animations: call before the animation state is used. While an export runs, or
+        /// in the pass it ends, returns the phase (fraction of a cycle, 0..1) to show; the caller then
+        /// does not advance its own animation while [`active`](Self::active).
+        pub fn cycle_pre(&mut self, ctx: &egui::Context) -> Option<f64> {
+            self.touched = true;
+            self.cyclic = true;
+            self.cycle_n = self.cycle_n.clamp(4, 360);
+            let n = self.cycle_n as f64;
+            match self.pre(ctx) {
+                Step::Frame(k) => Some(k as f64 / n),
+                Step::Done(..) => Some(self.restore_phase),
+                Step::Idle => None,
+            }
+        }
+
+        /// Export menu or progress in the control row of a cyclic animation at phase `frac` (0..1).
+        /// Returns the phase to go back to when the export was cancelled.
+        pub fn cycle_controls(&mut self, ui: &mut egui::Ui, frac: f64) -> Option<f64> {
+            self.cyclic = true;
+            if !self.active() {
+                self.restore_phase = frac;
+            }
+            let n = self.cycle_n;
+            self.controls(ui, n, 0, false).map(|_| self.restore_phase)
+        }
+
+        /// Marks the area below the control row as the part to capture.
+        pub fn set_area(&mut self, ui: &egui::Ui) {
+            self.rect = Rect::from_min_size(ui.cursor().min, ui.available_size());
+        }
+
+        /// Export menu (idle) or progress and Cancel (running) in the playback bar. Returns the frame and
+        /// play state to go back to when the export was cancelled.
+        pub fn controls(&mut self, ui: &mut egui::Ui, n: usize, frame: usize, playing: bool) -> Option<(usize, bool)> {
+            let mut back = None;
+            if let Some((k, total)) = self.progress() {
+                ui.add(egui::ProgressBar::new(k as f32 / total.max(1) as f32).desired_width(110.0).text(format!("export {k}/{total}")));
+                if ui.button("Cancel").clicked() {
+                    back = self.cancel();
+                }
+                return back;
+            }
+            let ffmpeg = self.has_ffmpeg();
+            if !ffmpeg && self.fmt == Fmt::Mp4 {
+                self.fmt = Fmt::Gif;
+            }
+            ui.menu_button("Export…", |ui| {
+                ui.label(egui::RichText::new("Export the animation").strong());
+                ui.label(egui::RichText::new("the area below this bar is captured frame by frame").small().weak());
+                ui.radio_value(&mut self.fmt, Fmt::Png, "PNG frames (folder)");
+                ui.radio_value(&mut self.fmt, Fmt::Gif, "animated GIF");
+                ui.add_enabled_ui(ffmpeg, |ui| ui.radio_value(&mut self.fmt, Fmt::Mp4, "MP4 video")).response.on_hover_text(if ffmpeg { "Encoded with ffmpeg (H.264 when available)" } else { "Needs ffmpeg on the PATH" });
+                if self.cyclic {
+                    ui.horizontal(|ui| {
+                        ui.label("one cycle in");
+                        ui.add(egui::DragValue::new(&mut self.cycle_n).range(4..=360).speed(0.5).suffix(" images"));
+                    });
+                } else {
+                    if self.every == 0 {
+                        self.every = n.div_ceil(150).max(1);
+                    }
+                    self.every = self.every.clamp(1, n.max(1));
+                    ui.horizontal(|ui| {
+                        ui.label("every");
+                        ui.add(egui::DragValue::new(&mut self.every).range(1..=n.max(1)).speed(0.2));
+                        ui.label(format!("frame(s) → {} images", n.div_ceil(self.every)));
+                    });
+                }
+                if self.fmt != Fmt::Png {
+                    ui.horizontal(|ui| {
+                        ui.label("speed");
+                        ui.add(egui::DragValue::new(&mut self.fps).range(1.0..=60.0).suffix(" frames/s"));
+                    });
+                }
+                ui.label(egui::RichText::new("keep the window size and the animation tab unchanged while exporting").small().weak());
+                if ui.button("Start…").clicked() {
+                    ui.close();
+                    self.start(n, frame, playing);
+                }
+            });
+            if let Ok(mut s) = self.status.lock() {
+                if s.busy {
+                    ui.spinner();
+                    ui.label(egui::RichText::new(s.text.clone()).small().weak());
+                } else if !s.text.is_empty() {
+                    ui.label(egui::RichText::new(s.text.clone()).small().weak());
+                    if ui.small_button("✕").clicked() {
+                        s.text.clear();
+                    }
+                }
+            }
+            back
+        }
+    }
+
+    fn run_ffmpeg(ffmpeg: &Path, dir: &Path, fps: f32, dest: &Path) -> Result<(), String> {
+        let input = dir.join("frame_%05d.png");
+        let mut last = String::new();
+        // H.264 when the build has it, else the encoder ffmpeg picks for .mp4
+        for codec in [&["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"][..], &["-pix_fmt", "yuv420p"][..]] {
+            let mut c = std::process::Command::new(ffmpeg);
+            c.args(["-y", "-loglevel", "error", "-framerate", &format!("{fps}"), "-i"]).arg(&input).args(codec).arg(dest).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            match c.output() {
+                Ok(o) if o.status.success() => return Ok(()),
+                Ok(o) => last = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("ffmpeg failed").to_string(),
+                Err(e) => return Err(format!("ffmpeg: {e}")),
+            }
+        }
+        Err(last)
+    }
+
+    // ---------------------------------------------------------------------------------- GIF
+
+    /// Writes the frame files `frame_00000.png ...` of `dir` as an animated GIF (global palette by median
+    /// cut of the colors of all frames; frames wider than 960 px are scaled down).
+    fn write_gif(dir: &Path, n: usize, fps: f32, dest: &Path) -> Result<(), String> {
+        const MAX_W: u32 = 960;
+        let load = |i: usize| -> Result<image::RgbImage, String> {
+            let img = image::open(dir.join(format!("frame_{i:05}.png"))).map_err(|e| e.to_string())?.to_rgb8();
+            if img.width() > MAX_W {
+                let h = (img.height() as f32 * MAX_W as f32 / img.width() as f32).round().max(1.0) as u32;
+                Ok(image::imageops::resize(&img, MAX_W, h, image::imageops::FilterType::Triangle))
+            } else {
+                Ok(img)
+            }
+        };
+        let key = |p: &image::Rgb<u8>| ((p[0] as usize >> 3) << 10) | ((p[1] as usize >> 3) << 5) | (p[2] as usize >> 3);
+        let mut hist = vec![0u32; 32768];
+        let mut dims = (0u32, 0u32);
+        for i in 0..n {
+            let img = load(i)?;
+            dims = img.dimensions();
+            for p in img.pixels() {
+                hist[key(p)] += 1;
+            }
+        }
+        if n == 0 || dims.0 == 0 {
+            return Err("no frames".into());
+        }
+        let pal = median_cut(&hist);
+        // palette index of every 15-bit color that occurs
+        let mut lut = vec![0u8; 32768];
+        for (k, c) in hist.iter().enumerate() {
+            if *c == 0 {
+                continue;
+            }
+            let rgb = [expand5(k >> 10), expand5((k >> 5) & 31), expand5(k & 31)];
+            let d = |q: &[u8; 3]| (0..3).map(|j| (rgb[j] as i32 - q[j] as i32).pow(2)).sum::<i32>();
+            lut[k] = pal.iter().enumerate().min_by_key(|(_, q)| d(q)).map(|(i, _)| i as u8).unwrap_or(0);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&(dims.0 as u16).to_le_bytes());
+        out.extend_from_slice(&(dims.1 as u16).to_le_bytes());
+        out.extend_from_slice(&[0xF7, 0, 0]);
+        for i in 0..256 {
+            out.extend_from_slice(&pal.get(i).copied().unwrap_or([0, 0, 0]));
+        }
+        // endless loop
+        out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+        out.extend_from_slice(b"NETSCAPE2.0");
+        out.extend_from_slice(&[3, 1, 0, 0, 0]);
+        let delay = ((100.0 / fps.max(1.0)).round() as u16).max(2);
+        for i in 0..n {
+            let img = load(i)?;
+            if img.dimensions() != dims {
+                return Err("the frames differ in size".into());
+            }
+            let idx: Vec<u8> = img.pixels().map(|p| lut[key(p)]).collect();
+            out.extend_from_slice(&[0x21, 0xF9, 4, 0x00]);
+            out.extend_from_slice(&delay.to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.push(0x2C);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            out.extend_from_slice(&(dims.0 as u16).to_le_bytes());
+            out.extend_from_slice(&(dims.1 as u16).to_le_bytes());
+            out.push(0);
+            out.push(8);
+            for chunk in lzw(&idx).chunks(255) {
+                out.push(chunk.len() as u8);
+                out.extend_from_slice(chunk);
+            }
+            out.push(0);
+        }
+        out.push(0x3B);
+        std::fs::write(dest, out).map_err(|e| format!("{}: {e}", dest.display()))
+    }
+
+    fn expand5(v: usize) -> u8 {
+        ((v << 3) | (v >> 2)) as u8
+    }
+
+    /// Up to 256 colors representing a histogram of 15-bit colors (median cut).
+    fn median_cut(hist: &[u32]) -> Vec<[u8; 3]> {
+        let items: Vec<(u16, u32)> = hist.iter().enumerate().filter(|(_, c)| **c > 0).map(|(k, c)| (k as u16, *c)).collect();
+        if items.is_empty() {
+            return vec![[0, 0, 0]];
+        }
+        let chan = |k: u16, c: usize| ((k >> (10 - 5 * c)) & 31) as i32;
+        let pop = |b: &Vec<(u16, u32)>| b.iter().map(|x| x.1 as u64).sum::<u64>();
+        let mut boxes: Vec<Vec<(u16, u32)>> = vec![items];
+        while boxes.len() < 256 {
+            let Some(bi) = (0..boxes.len()).filter(|&i| boxes[i].len() > 1).max_by_key(|&i| pop(&boxes[i])) else { break };
+            let mut b = boxes.swap_remove(bi);
+            let (mut best, mut best_range) = (0, -1);
+            for c in 0..3 {
+                let (lo, hi) = b.iter().fold((31, 0), |a, x| (a.0.min(chan(x.0, c)), a.1.max(chan(x.0, c))));
+                if hi - lo > best_range {
+                    best_range = hi - lo;
+                    best = c;
+                }
+            }
+            b.sort_by_key(|x| chan(x.0, best));
+            let total = pop(&b);
+            let mut acc = 0u64;
+            let mut cut = 1;
+            for (i, x) in b.iter().enumerate() {
+                acc += x.1 as u64;
+                if acc * 2 >= total {
+                    cut = i + 1;
+                    break;
+                }
+            }
+            let cut = cut.clamp(1, b.len() - 1);
+            let hi = b.split_off(cut);
+            boxes.push(b);
+            boxes.push(hi);
+        }
+        boxes
+            .iter()
+            .map(|b| {
+                let total = pop(b).max(1) as f64;
+                let mut m = [0.0f64; 3];
+                for x in b {
+                    for (c, v) in m.iter_mut().enumerate() {
+                        *v += chan(x.0, c) as f64 * x.1 as f64;
+                    }
+                }
+                [expand5((m[0] / total).round() as usize), expand5((m[1] / total).round() as usize), expand5((m[2] / total).round() as usize)]
+            })
+            .collect()
+    }
+
+    /// GIF flavor of LZW (8-bit indices, LSB-first codes of 9 to 12 bits, clear code 256, end code 257).
+    fn lzw(data: &[u8]) -> Vec<u8> {
+        const CLEAR: u32 = 256;
+        const END: u32 = 257;
+        struct Bits {
+            out: Vec<u8>,
+            acc: u32,
+            n: u32,
+        }
+        impl Bits {
+            fn put(&mut self, code: u32, size: u32) {
+                self.acc |= code << self.n;
+                self.n += size;
+                while self.n >= 8 {
+                    self.out.push(self.acc as u8);
+                    self.acc >>= 8;
+                    self.n -= 8;
+                }
+            }
+        }
+        let mut w = Bits { out: Vec::with_capacity(data.len() / 3), acc: 0, n: 0 };
+        let mut size = 9u32;
+        let mut next = END + 1;
+        let mut dict: HashMap<u32, u32> = HashMap::new();
+        w.put(CLEAR, size);
+        let Some(&first) = data.first() else {
+            w.put(END, size);
+            return w.out;
+        };
+        let mut cur = first as u32;
+        for &b in &data[1..] {
+            let key = (cur << 8) | b as u32;
+            if let Some(&c) = dict.get(&key) {
+                cur = c;
+                continue;
+            }
+            w.put(cur, size);
+            if next < 4096 {
+                dict.insert(key, next);
+                next += 1;
+                if next == (1 << size) + 1 && size < 12 {
+                    size += 1;
+                }
+            } else {
+                w.put(CLEAR, size);
+                dict.clear();
+                size = 9;
+                next = END + 1;
+            }
+            cur = b as u32;
+        }
+        w.put(cur, size);
+        w.put(END, size);
+        if w.n > 0 {
+            w.out.push(w.acc as u8);
+        }
+        w.out
+    }
 }

@@ -120,6 +120,30 @@ struct TabInfo {
     tip: String,
 }
 
+/// Scroll arrow at the end of the tab strip (`left`: scrolls towards the first tab).
+/// Returns true when clicked; dimmed when there is nothing to scroll to.
+fn scroll_arrow(ui: &mut egui::Ui, rect: Rect, left: bool, enabled: bool) -> bool {
+    let resp = ui.interact(rect, egui::Id::unique(("tab_arrow", left)), if enabled { Sense::click() } else { Sense::hover() });
+    let v = ui.visuals();
+    let col = if !enabled {
+        v.weak_text_color().gamma_multiply(0.5)
+    } else if resp.hovered() {
+        v.strong_text_color()
+    } else {
+        v.text_color()
+    };
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(Rect::from_center_size(rect.center(), vec2(rect.width(), 26.0)), 5.0, v.widgets.hovered.bg_fill.gamma_multiply(0.9));
+    }
+    let (c, d) = (rect.center(), if left { -1.0 } else { 1.0 });
+    let s = Stroke::new(1.6, col);
+    ui.painter().line_segment([c + vec2(-2.5 * d, -5.0), c + vec2(2.5 * d, 0.0)], s);
+    ui.painter().line_segment([c + vec2(2.5 * d, 0.0), c + vec2(-2.5 * d, 5.0)], s);
+    let tip = if left { "Scroll the tabs left" } else { "Scroll the tabs right" };
+    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    resp.on_hover_text(tip).clicked()
+}
+
 /// One model tab. `rect` spans from the top margin of the bar to its bottom edge so the active
 /// tab merges with the view bar below.
 fn draw_tab(ui: &mut egui::Ui, rect: Rect, t: &TabInfo, active: bool) -> TabAct {
@@ -143,19 +167,21 @@ fn draw_tab(ui: &mut egui::Ui, rect: Rect, t: &TabInfo, active: bool) -> TabAct 
         egui::Spinner::new().size(13.0).color(v.selection.stroke.color).paint_at(ui, r);
         x += 19.0;
     }
+    // unsaved marker left of the name
+    if t.dirty {
+        ui.painter().circle_filled(pos2(x + 3.5, rect.center().y + 1.0), 3.2, super::theme::unsaved(v.dark_mode));
+        x += 12.0;
+    }
     let text_rect = Rect::from_min_max(pos2(x, rect.top()), pos2(close_rect.left() - 2.0, rect.bottom()));
     let galley = ui.painter().layout_no_wrap(t.title.clone(), egui::FontId::proportional(13.0), col);
     ui.painter().with_clip_rect(text_rect).galley(pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5 + 1.0), galley, col);
-    // close button / unsaved marker
-    let show_x = hov || (active && !t.dirty);
-    if show_x {
+    // close button (shown on the active tab and on hover)
+    if hov || active {
         if cresp.hovered() {
             ui.painter().circle_filled(close_rect.center(), 8.5, v.widgets.hovered.bg_fill);
         }
         let xcol = if cresp.hovered() { v.strong_text_color() } else { col };
         icons::paint(ui.painter(), Rect::from_center_size(close_rect.center(), Vec2::splat(13.0)), ic::CLOSE, xcol);
-    } else if t.dirty {
-        ui.painter().circle_filled(close_rect.center(), 3.2, super::theme::unsaved(v.dark_mode));
     }
     let _ = resp.clone().on_hover_text(&t.tip);
     if cresp.clicked() || resp.middle_clicked() {
@@ -175,7 +201,7 @@ impl OmpApp {
         egui::Panel::top("titlebar").exact_size(BAR_H).frame(egui::Frame::new().fill(fill)).show_separator_line(false).show(ui, |ui| {
             let bar = ui.max_rect();
             let width = ctx.content_rect().width();
-            let (compact, tiny) = (width < 1400.0, width < 1180.0);
+            let compact = width < 1400.0;
             // drag the window by the empty bar, double-click maximizes (registered first, so the
             // widgets added after it take precedence)
             let drag = ui.interact(bar, egui::Id::unique("titlebar_drag"), Sense::click_and_drag());
@@ -188,7 +214,7 @@ impl OmpApp {
             }
             let mut right = ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
             right.spacing_mut().item_spacing.x = 3.0;
-            self.title_right(&mut right, compact, tiny);
+            self.title_right(&mut right, compact);
             let rx = right.min_rect().left();
             let lr = Rect::from_min_max(bar.min, pos2((rx - 8.0).max(bar.left() + 240.0), bar.max.y));
             let mut left = ui.new_child(UiBuilder::new().max_rect(lr).layout(Layout::left_to_right(Align::Center)));
@@ -198,18 +224,14 @@ impl OmpApp {
         });
     }
 
-    fn title_left(&mut self, ui: &mut egui::Ui, compact: bool) {
+    fn title_left(&mut self, ui: &mut egui::Ui, _compact: bool) {
         ui.spacing_mut().item_spacing.x = 3.0;
         ui.add_space(if MAC { MAC_PAD } else { 10.0 });
-        // logo and name
+        // logo
         let (lr, lresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
         paint_logo(ui.painter(), lr);
-        if lresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if lresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("OpenMultiPhysics: home page").clicked() {
             self.home = true;
-        }
-        if !compact {
-            ui.add_space(3.0);
-            ui.label(RichText::new("OpenMultiPhysics").strong().size(14.0));
         }
         ui.add_space(6.0);
         if icon_button(ui, vec2(32.0, BAR_H), true, self.home, "Home: new / open / recent models and examples", ic::HOME).clicked() {
@@ -253,13 +275,36 @@ impl OmpApp {
         let bar = ui.max_rect();
         let avail = (bar.right() - x0 - 40.0).max(100.0);
         let tw = (avail / n as f32).clamp(96.0, 200.0);
-        let tabs_rect = Rect::from_min_max(pos2(x0, bar.top()), pos2(x0 + avail, bar.bottom()));
+        // more tabs than fit: arrows at both ends scroll the strip
+        let overflow = n as f32 * (tw + 1.0) > avail + 0.5;
+        let arrow_w = if overflow { 18.0 } else { 0.0 };
+        let off_id = egui::Id::unique("tab_scroll_state");
+        // (offset, maximum offset) of the strip, from the previous frame
+        let (off, max_off) = ui.ctx().data_mut(|d| d.get_temp::<(f32, f32)>(off_id)).unwrap_or((0.0, 0.0));
+        let mut new_off = None;
+        if overflow {
+            let step = tw * 2.0;
+            let lr = Rect::from_min_size(pos2(x0, bar.top()), vec2(arrow_w, BAR_H));
+            let rr = Rect::from_min_size(pos2(x0 + avail - arrow_w, bar.top()), vec2(arrow_w, BAR_H));
+            if scroll_arrow(ui, lr, true, off > 0.5) {
+                new_off = Some((off - step).max(0.0));
+            }
+            if scroll_arrow(ui, rr, false, off < max_off - 0.5) {
+                new_off = Some((off + step).min(max_off));
+            }
+        }
+        let tabs_rect = Rect::from_min_max(pos2(x0 + arrow_w, bar.top()), pos2(x0 + avail - arrow_w, bar.bottom()));
         let mut activate = None;
         let mut close = None;
         let scroll_to = std::mem::take(&mut self.scroll_tab);
         let active = self.active;
+        let mut state = (off, max_off);
         ui.scope_builder(UiBuilder::new().max_rect(tabs_rect).layout(Layout::left_to_right(Align::Min)), |ui| {
-            egui::ScrollArea::horizontal().id_salt("tab_scroll").auto_shrink([true, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            let mut area = egui::ScrollArea::horizontal().id_salt("tab_scroll").auto_shrink([true, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            if let Some(o) = new_off {
+                area = area.horizontal_scroll_offset(o);
+            }
+            let out = area.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 for (i, t) in tabs.iter().enumerate() {
                     let (slot, _) = ui.allocate_exact_size(vec2(tw, BAR_H), Sense::hover());
@@ -274,7 +319,13 @@ impl OmpApp {
                     }
                 }
             });
+            state = (out.state.clamped_offset().x, (out.content_size.x - out.inner_rect.width()).max(0.0));
         });
+        ui.ctx().data_mut(|d| d.insert_temp(off_id, state));
+        if new_off.is_some() {
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(arrow_w);
         if icon_button(ui, vec2(30.0, BAR_H), true, false, "New model in a new tab (⌘/Ctrl+T)", ic::PLUS).clicked() {
             self.new_tab();
         }
@@ -286,7 +337,7 @@ impl OmpApp {
         }
     }
 
-    fn title_right(&mut self, ui: &mut egui::Ui, compact: bool, tiny: bool) {
+    fn title_right(&mut self, ui: &mut egui::Ui, compact: bool) {
         // window controls (macOS keeps the native traffic lights at the left)
         let ctx = ui.ctx().clone();
         if MAC {
@@ -339,7 +390,7 @@ impl OmpApp {
         });
         // assistant, examples
         let b = egui::Button::new(icon_atoms(ic::ASSISTANT, "Assistant", compact)).selected(self.assistant.open).frame_when_inactive(false);
-        if ui.add(b).on_hover_text("Chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Cursor").clicked() {
+        if ui.add(b).on_hover_text("Chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Antigravity / Cursor").clicked() {
             self.assistant.open = !self.assistant.open;
         }
         let ex_shown = self.home && self.home_tab == super::home::HomeTab::Examples;
@@ -348,35 +399,6 @@ impl OmpApp {
                 self.home = false;
             } else {
                 self.show_home(super::home::HomeTab::Examples);
-            }
-        }
-        vsep(ui);
-        // model check badge
-        let (nerr, nwarn, running, stopping, frac) = {
-            let d = &self.docs[self.active];
-            let nerr = d.issues.iter().filter(|i| i.error).count();
-            (nerr, d.issues.len() - nerr, d.running(), d.cancel.load(std::sync::atomic::Ordering::Relaxed), d.progress.iter().map(|p| p.1).sum::<f32>() / d.progress.len().max(1) as f32)
-        };
-        let dark = ui.visuals().dark_mode;
-        let col = if nerr > 0 { super::theme::error(dark) } else if nwarn > 0 { super::theme::warn(dark) } else { ui.visuals().weak_text_color() };
-        if ui.add(egui::Button::new((icons::atom_colored(ic::ERROR, 15.0, col), RichText::new(format!("{nerr}   ")).color(col), icons::atom_colored(ic::WARNING, 15.0, col), RichText::new(nwarn.to_string()).color(col))).frame_when_inactive(false)).on_hover_text("Model check: errors and warnings (click for the list)").clicked() {
-            self.bottom = BottomTab::Checks;
-        }
-        // run controls (right-to-left: progress first, then the button to its left)
-        if running {
-            ui.add(egui::ProgressBar::new(frac).desired_width(if tiny { 70.0 } else { 120.0 }).desired_height(14.0).show_percentage());
-        }
-        if running {
-            if stopping {
-                ui.add_enabled(false, icons::button(ic::BUSY, "Stopping…")).on_disabled_hover_text("Waiting for the running solver step / factorization to return");
-            } else if ui.add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, Color32::WHITE), RichText::new("Stop").color(Color32::WHITE))).fill(Color32::from_rgb(170, 60, 55))).on_hover_text("Stop the running study").clicked() {
-                self.docs[self.active].cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        } else {
-            let (txt, fill) = if nerr == 0 { (Color32::WHITE, Color32::from_rgb(40, 130, 75)) } else { (Color32::from_rgb(250, 200, 190), Color32::from_rgb(110, 60, 55)) };
-            let tip = if nerr == 0 { "run all active cases (F5)".to_string() } else { format!("{nerr} error(s) must be fixed first") };
-            if ui.add(egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, txt), RichText::new("Run").color(txt).strong())).fill(fill)).on_hover_text(tip).clicked() {
-                self.run_clicked();
             }
         }
     }
@@ -435,6 +457,9 @@ impl OmpApp {
 
     /// Slim second bar: the four views of the active model and the 3D preview toggle.
     pub(super) fn view_bar(&mut self, ui: &mut egui::Ui) {
+        let tiny = ui.ctx().content_rect().width() < 1180.0;
+        let mut run = false;
+        let mut open_tab = None;
         egui::Panel::top("viewbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let d = &mut self.docs[self.active];
@@ -461,9 +486,55 @@ impl OmpApp {
                         d.canvas.show_info = !open;
                     }
                     ui.label(RichText::new(d.project.study.kind.name()).small().weak()).on_hover_text("Study type (change it in Run Setup)");
+                    // to the left of the study type: separator, then (right to left) the model check
+                    // badge, the messages button, the progress bar and the run / stop button
+                    vsep(ui);
+                    Self::run_controls(ui, d, tiny, &mut run, &mut open_tab);
                 });
             });
         });
+        if let Some(t) = open_tab {
+            // clicking the open tab again closes the panel
+            if self.msgs_open && self.bottom == t {
+                self.msgs_open = false;
+            } else {
+                self.open_msgs(t);
+            }
+        }
+        if run {
+            self.run_clicked();
+        }
+    }
+
+    /// Model check badge, messages button, run progress and Run / Stop (laid out right to left).
+    fn run_controls(ui: &mut egui::Ui, d: &mut super::doc::Doc, tiny: bool, run: &mut bool, open_tab: &mut Option<BottomTab>) {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let nerr = d.issues.iter().filter(|i| i.error).count();
+        let nwarn = d.issues.len() - nerr;
+        let (running, stopping) = (d.running(), d.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        let frac = d.progress.iter().map(|p| p.1).sum::<f32>() / d.progress.len().max(1) as f32;
+        let dark = ui.visuals().dark_mode;
+        let col = if nerr > 0 { super::theme::error(dark) } else if nwarn > 0 { super::theme::warn(dark) } else { ui.visuals().weak_text_color() };
+        if ui.add(egui::Button::new((icons::atom_colored(ic::ERROR, 15.0, col), RichText::new(format!("{nerr}   ")).color(col), icons::atom_colored(ic::WARNING, 15.0, col), RichText::new(nwarn.to_string()).color(col))).frame_when_inactive(false)).on_hover_text("Model check: errors and warnings (click to show the list in the side panel)").clicked() {
+            *open_tab = Some(BottomTab::Checks);
+        }
+        if ui.add(egui::Button::new(icons::atom(icons::views::LOG)).frame_when_inactive(false)).on_hover_text("Messages: run log and notices (click to show them in the side panel)").clicked() {
+            *open_tab = Some(BottomTab::Messages);
+        }
+        if running {
+            ui.add(egui::ProgressBar::new(frac).desired_width(if tiny { 70.0 } else { 120.0 }).desired_height(14.0).show_percentage());
+            if stopping {
+                ui.add_enabled(false, icons::button(ic::BUSY, "Stopping…")).on_disabled_hover_text("Waiting for the running solver step / factorization to return");
+            } else if ui.add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, Color32::WHITE), RichText::new("Stop").color(Color32::WHITE))).fill(Color32::from_rgb(170, 60, 55))).on_hover_text("Stop the running study").clicked() {
+                d.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            let (txt, fill) = if nerr == 0 { (Color32::WHITE, Color32::from_rgb(40, 130, 75)) } else { (Color32::from_rgb(250, 200, 190), Color32::from_rgb(110, 60, 55)) };
+            let tip = if nerr == 0 { "run all active cases (F5)".to_string() } else { format!("{nerr} error(s) must be fixed first") };
+            if ui.add(egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, txt), RichText::new("Run").color(txt).strong())).fill(fill)).on_hover_text(tip).clicked() {
+                *run = true;
+            }
+        }
     }
 
     /// Invisible resize handles along the window edges (the OS borders are gone without

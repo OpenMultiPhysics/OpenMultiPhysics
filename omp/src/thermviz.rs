@@ -1,7 +1,7 @@
 //! Visualization data of the heat transfer network and its coolant loops on the model map
-//! (Thermal view): every thermal component, and every circuit component whose heat port is wired,
-//! with its heat ports, the heat-port connections between them, the recorded channels that drive
-//! its glyph, the temperature of every thermal node (a group of wired heat ports) at every frame
+//! (Thermal view): every thermal component, and every circuit component whose heat interface is wired,
+//! with its heat interfaces, the heat-interface connections between them, the recorded channels that drive
+//! its glyph, the temperature of every thermal node (a group of wired heat interfaces) at every frame
 //! and the order of the coolant ring (Coolant Flow components chained from outlet to inlet).
 
 use crate::circuit::viz::route;
@@ -96,13 +96,13 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
     let nn = nets.members.len();
     let mut layout = ThermLayout::default();
     let mut index: HashMap<u32, usize> = HashMap::new();
-    let mut port_geo: HashMap<(u32, String), (usize, usize, [f32; 2], [f32; 2])> = HashMap::new();
+    let mut interface_geo: HashMap<(u32, String), (usize, usize, [f32; 2], [f32; 2])> = HashMap::new();
     let mut lo = [f32::INFINITY; 2];
     let mut hi = [f32::NEG_INFINITY; 2];
     let chan = |comp: &str, name: &str| res.channels.iter().position(|m| m.comp == comp && m.name == name);
     let mut src: Vec<Option<Src>> = (0..nn).map(|_| None).collect();
     for c in &project.components {
-        let heat: Vec<_> = library::port_points(c).into_iter().filter(|(p, _, _)| p.domain == Domain::Heat).collect();
+        let heat: Vec<_> = library::interface_points(c).into_iter().filter(|(p, _, _)| p.domain == Domain::Heat).collect();
         if heat.is_empty() {
             continue;
         }
@@ -143,7 +143,7 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
                         _ => None,
                     };
                 }
-            port_geo.insert((c.id, pd.name.clone()), (ci, pins.len(), pos, dir));
+            interface_geo.insert((c.id, pd.name.clone()), (ci, pins.len(), pos, dir));
             pins.push(ThermPin { name: pd.name.clone(), pos, dir, net });
         }
         lo[0] = lo[0].min(c.pos[0] - 0.5 * size[0]);
@@ -159,9 +159,9 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
         return None;
     }
     for con in &project.connections {
-        let ka = (con.a.comp, con.a.port.clone());
-        let kb = (con.b.comp, con.b.port.clone());
-        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (port_geo.get(&ka), port_geo.get(&kb)) else { continue };
+        let ka = (con.a.comp, con.a.interface.clone());
+        let kb = (con.b.comp, con.b.interface.clone());
+        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else { continue };
         let pts = if con.pts.is_empty() {
             route(pa, da, pb, db)
         } else {

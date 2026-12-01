@@ -5,8 +5,10 @@ use super::icons::{self, ui as ic};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Line, Plot};
 use omp::fe::{Area, BoolOp, FePart, Feature, PartDim, Selector, Shape};
+use omp::expr::{self, Check, Severity, Tok, Verdict};
 use omp::library::{self, ParamKind};
-use omp::model::{FnSpec, Integrator, Project, StudyKind, Value};
+use omp::model::{CaseSetup, FnSpec, Integrator, Project, StudyKind, Value};
+use std::collections::BTreeMap;
 
 /// Number editor: drag or type. Typed values may use scientific notation (`1e-6`, `2.5E-8`, `1x10^-6`);
 /// small and large values are shown the same way, so values like 1e-9 are not rounded to 0.
@@ -166,9 +168,291 @@ fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &[&str]) -> 
     changed
 }
 
+// ---------------------------------------------------------------------------------------------
+// Expression inputs: attributes given as math over case-setup parameters, with units
+// ---------------------------------------------------------------------------------------------
+
+/// What an expression input needs from the model: the case parameters and the case whose values the
+/// color coding and the tooltip evaluate (the first active case).
+pub struct ExprCtx<'a> {
+    pub cases: &'a CaseSetup,
+    pub case: usize,
+}
+
+impl<'a> ExprCtx<'a> {
+    pub fn new(cases: &'a CaseSetup) -> Self {
+        ExprCtx { cases, case: cases.cases.iter().position(|c| c.active).unwrap_or(0) }
+    }
+    fn known(&self, name: &str) -> bool {
+        self.cases.params.iter().any(|p| p.name == name)
+    }
+}
+
+/// Color of an expression verdict: green valid and dimension-consistent, blue-grey valid but not checkable,
+/// violet unknown parameter, orange unit problem, red syntax error or no finite result.
+pub fn verdict_color(dark: bool, v: Verdict) -> Color32 {
+    let (d, l) = match v {
+        Verdict::Ok => ((110, 205, 130), (30, 140, 60)),
+        Verdict::Unchecked => ((140, 170, 210), (80, 110, 160)),
+        Verdict::Unknown => ((205, 145, 240), (130, 60, 170)),
+        Verdict::Inconsistent | Verdict::Mismatch => ((245, 160, 60), (190, 100, 0)),
+        Verdict::Syntax | Verdict::Math => ((240, 90, 80), (190, 40, 30)),
+    };
+    let c = if dark { d } else { l };
+    Color32::from_rgb(c.0, c.1, c.2)
+}
+
+/// One-line meaning of a verdict (title of the tooltip).
+pub fn verdict_title(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Ok => "Valid, units consistent",
+        Verdict::Unchecked => "Valid, units not checked",
+        Verdict::Unknown => "Unknown parameter",
+        Verdict::Inconsistent => "Units inside the expression do not match",
+        Verdict::Mismatch => "Unit mismatch with the attribute",
+        Verdict::Math => "No finite result",
+        Verdict::Syntax => "Syntax error",
+    }
+}
+
+fn verdict_rank(v: Verdict) -> u8 {
+    match v {
+        Verdict::Ok => 0,
+        Verdict::Unchecked => 1,
+        Verdict::Mismatch | Verdict::Inconsistent => 3,
+        Verdict::Unknown => 4,
+        Verdict::Syntax | Verdict::Math => 5,
+    }
+}
+
+/// The most serious verdict of the parts of an expression.
+fn worst_verdict(checks: &[Check]) -> Verdict {
+    checks.iter().map(|c| c.verdict).max_by_key(|v| verdict_rank(*v)).unwrap_or(Verdict::Ok)
+}
+
+fn tok_color(dark: bool, t: Tok, base: Color32, weak: Color32) -> Color32 {
+    let pick = |d: (u8, u8, u8), l: (u8, u8, u8)| {
+        let c = if dark { d } else { l };
+        Color32::from_rgb(c.0, c.1, c.2)
+    };
+    match t {
+        Tok::Number => base,
+        Tok::Operator => weak,
+        Tok::Param => pick((120, 215, 150), (20, 130, 60)),
+        Tok::UnknownParam => pick((205, 145, 240), (130, 60, 170)),
+        Tok::Function => pick((120, 175, 245), (30, 90, 190)),
+        Tok::Constant => pick((120, 175, 245), (30, 90, 190)),
+        Tok::Unit => pick((90, 205, 205), (0, 130, 135)),
+        Tok::BadUnit | Tok::Error => pick((240, 90, 80), (190, 40, 30)),
+    }
+}
+
+/// Short syntax reminder shown in the expression tooltip.
+fn expr_help(unit: &str) -> String {
+    let base = if unit.trim().is_empty() || unit.trim() == "-" { String::new() } else { format!(" ({})", unit.trim()) };
+    format!(
+        "Case parameters by name, + - * / ^ ( ), pi and functions: {}. Write a unit in square brackets right after a number or a bracketed \
+         sub-expression: 2.5[N/m^2], L*0.5[m], (a+b)[mm]. Without any [unit] the numbers are in the attribute's unit{base} and parameters take \
+         the values typed in the Case Setup; with units everything is converted and the dimension of the result is checked against the attribute.",
+        expr::function_names().join(" ")
+    )
+}
+
+/// Input field for an attribute expression (`;` separates the components of a vector attribute). The text is
+/// colored by what it is (numbers, parameters, unknown names, functions, units), the outline and the tooltip
+/// by the verdict of the dimension check against `unit`, the attribute's unit. True when the text changed.
+fn expr_edit(ui: &mut egui::Ui, text: &mut String, ex: &ExprCtx, unit: &str, width: f32, hint: &str) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let checks = ex.cases.check_attr(text, ex.case, unit);
+    let worst = worst_verdict(&checks);
+    let base = ui.visuals().text_color();
+    let weak = ui.visuals().weak_text_color();
+    let red = verdict_color(dark, Verdict::Syntax);
+    let known = |n: &str| ex.known(n);
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+        use egui::text::{LayoutJob, TextFormat};
+        let t = buf.as_str();
+        let chars: Vec<(usize, char)> = t.char_indices().collect();
+        let mut fmt: Vec<(Color32, bool)> = vec![(base, false); chars.len()];
+        for (a, b, k) in expr::highlight(t, &known) {
+            let c = tok_color(dark, k, base, weak);
+            for (i, (bi, _)) in chars.iter().enumerate() {
+                if *bi >= a && *bi < b {
+                    fmt[i] = (c, matches!(k, Tok::UnknownParam | Tok::BadUnit | Tok::Error));
+                }
+            }
+        }
+        for c in ex.cases.check_attr(t, ex.case, unit) {
+            if let Some((a, b)) = c.span {
+                for (i, (bi, _)) in chars.iter().enumerate() {
+                    if *bi >= a && *bi < b {
+                        fmt[i] = (red, true);
+                    }
+                }
+            }
+        }
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = wrap;
+        let mut i = 0;
+        while i < chars.len() {
+            let mut j = i + 1;
+            while j < chars.len() && fmt[j] == fmt[i] {
+                j += 1;
+            }
+            let (st, en) = (chars[i].0, if j < chars.len() { chars[j].0 } else { t.len() });
+            let (color, under) = fmt[i];
+            let underline = if under { egui::Stroke::new(1.0, color) } else { egui::Stroke::NONE };
+            job.append(&t[st..en], 0.0, TextFormat { font_id: font.clone(), color, underline, ..Default::default() });
+            i = j;
+        }
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let resp = ui.add(egui::TextEdit::singleline(text).desired_width(width).hint_text(hint).layouter(&mut layouter));
+    let oc = verdict_color(dark, worst);
+    ui.painter().rect_stroke(resp.rect.expand(1.0), 3.0, egui::Stroke::new(if worst == Verdict::Unchecked { 1.0 } else { 1.5 }, oc), egui::StrokeKind::Outside);
+    let changed = resp.changed();
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(420.0);
+        for (i, c) in checks.iter().enumerate() {
+            let col = verdict_color(dark, c.verdict);
+            let who = if checks.len() == 3 { ["x: ", "y: ", "z: "][i] } else { "" };
+            ui.label(RichText::new(format!("{who}{}", verdict_title(c.verdict))).strong().color(col));
+            ui.label(&c.message);
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new(expr_help(unit)).small().weak());
+    });
+    changed
+}
+
+/// Number input that shows `unit` as a suffix (Case Setup values); true when the value changed.
+fn num_edit_unit(ui: &mut egui::Ui, v: &mut f64, unit: &str) -> bool {
+    let speed = (v.abs() * 0.01).max(1e-4);
+    let mut dv = egui::DragValue::new(v).speed(speed).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci);
+    if !unit.trim().is_empty() && unit.trim() != "-" {
+        dv = dv.suffix(format!(" {}", unit.trim()));
+    }
+    ui.add(dv).changed()
+}
+
+/// Unit text of a case parameter: a text field (red when the unit is not recognised) and a picker with the
+/// unit families. True when the unit changed.
+fn unit_edit(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, unit: &mut String) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let bad = !unit.trim().is_empty() && omp::units::parse_unit(unit).is_err();
+        let mut te = egui::TextEdit::singleline(unit).desired_width(58.0).hint_text("unit");
+        if bad {
+            te = te.text_color(verdict_color(ui.visuals().dark_mode, Verdict::Syntax));
+        }
+        let r = ui.add(te);
+        changed |= r.changed();
+        if bad {
+            r.on_hover_text("Unit not recognised: the values are used as typed and the unit is not checked. Examples: mm, N/m, N·m, kg/m^3, L/min, rpm, deg, degC, - (plain number).");
+        } else if unit.trim().is_empty() {
+            r.on_hover_text("Unit the values are given in (mm, N/m, rpm, - for a plain number). Leave empty when not known: dimensions are then not checked.");
+        }
+        egui::ComboBox::from_id_salt(id).selected_text("").width(12.0).show_ui(ui, |ui| {
+            ui.set_min_width(150.0);
+            if ui.selectable_label(unit.trim() == "-", "- (plain number)").clicked() {
+                *unit = "-".into();
+                changed = true;
+            }
+            for (fam, us) in omp::units::FAMILIES {
+                egui::CollapsingHeader::new(*fam).id_salt(*fam).show(ui, |ui| {
+                    for u in us.iter() {
+                        if ui.selectable_label(unit.trim() == u.name, u.name).clicked() {
+                            *unit = u.name.to_string();
+                            changed = true;
+                        }
+                    }
+                });
+            }
+        });
+    });
+    changed
+}
+
+/// Function fields given as expressions: the map of `Component::fn_exprs`, the key prefix of the attribute
+/// (`"<attribute>."`) and the parameter context.
+struct FnExprs<'a, 'b> {
+    map: &'a mut BTreeMap<String, String>,
+    prefix: String,
+    cx: &'a ExprCtx<'b>,
+}
+
+impl FnExprs<'_, '_> {
+    fn key(&self, f: &FnSpec, field: &str) -> String {
+        format!("{}{}.{field}", self.prefix, f.variant_key())
+    }
+}
+
+/// One numeric field of a function: a number input, or an expression field when the field is given as an
+/// expression of case parameters (`fx` switches between the two). `y` fields are shown in the display
+/// unit map `(ya, yb)`; `funit` is the unit the field's expression is checked against. True when changed.
+#[allow(clippy::too_many_arguments)]
+fn fn_field(ui: &mut egui::Ui, key: Option<String>, fx: &mut Option<FnExprs>, v: &mut f64, y: bool, (ya, yb): (f64, f64), funit: &str) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let on = match (&key, fx.as_ref()) {
+            (Some(k), Some(fx)) => fx.map.contains_key(k),
+            _ => false,
+        };
+        if on {
+            let (Some(k), Some(fx)) = (key.as_ref(), fx.as_mut()) else { return };
+            let mut text = fx.map.get(k).cloned().unwrap_or_default();
+            if expr_edit(ui, &mut text, fx.cx, funit, 130.0, "expression") {
+                fx.map.insert(k.clone(), text.clone());
+                changed = true;
+            }
+            // the stored number follows the expression (preview plot, fallback)
+            if let Ok(x) = fx.cx.cases.eval_attr(&text, fx.cx.case, funit) {
+                *v = x;
+            }
+            if !funit.is_empty() {
+                ui.label(RichText::new(funit).weak());
+            }
+            if ui.small_button("#").on_hover_text("Use a fixed number").clicked() {
+                fx.map.remove(k);
+                changed = true;
+            }
+        } else {
+            changed |= if y { num_edit_aff(ui, v, ya, yb).changed() } else { num_edit(ui, v) };
+            if let (Some(k), Some(fx)) = (key.as_ref(), fx.as_mut())
+                && ui.small_button("fx").on_hover_text("Give this value as an expression of case parameters, e.g. 2*L + 5[mm]").clicked() {
+                    fx.map.insert(k.clone(), omp::model::fmt_sci(*v));
+                    changed = true;
+                }
+        }
+    });
+    changed
+}
+
+/// Moves the expressions of the table rows after row `removed` of function `base` (`"<attribute>.table."`) up.
+fn shift_table_exprs(map: &mut BTreeMap<String, String>, base: &str, removed: usize) {
+    let old: Vec<(String, String)> = map.iter().filter(|(k, _)| k.starts_with(base)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    for (k, _) in &old {
+        map.remove(k);
+    }
+    for (k, v) in old {
+        let Some((i, axis)) = k[base.len()..].split_once('.') else { continue };
+        let Ok(i) = i.parse::<usize>() else { continue };
+        if i == removed {
+            continue;
+        }
+        map.insert(format!("{base}{}.{axis}", if i > removed { i - 1 } else { i }), v);
+    }
+}
+
 /// Editor for one attribute; returns true when changed.
 /// `disp` is the display unit chosen for this attribute (empty = the definition's unit).
-fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<String>, t_end: f64, key: &str, disp: &mut String) -> bool {
+/// A case parameter to create when an attribute is turned into one: (name, value, unit).
+type NewParam = (String, f64, String);
+
+#[allow(clippy::too_many_arguments)]
+fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<NewParam>, t_end: f64, key: &str, disp: &mut String, ex: &ExprCtx, fn_exprs: &mut BTreeMap<String, String>) -> bool {
     let mut changed = false;
     match kind {
         ParamKind::Num(unit) => {
@@ -176,9 +460,10 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                 match val {
                     Value::Param(name) => {
                         ui.label("[");
-                        changed |= ui.add(egui::TextEdit::singleline(name).desired_width(130.0).hint_text("name or expression")).changed();
+                        // an expression of case parameters; plain numbers and parameter names are the simple cases
+                        changed |= expr_edit(ui, name, ex, unit, 150.0, "name or expression");
                         ui.label("]");
-                        // case parameters hold values in the definition's unit
+                        // expressions without [unit] are in the definition's unit
                         ui.label(RichText::new(*unit).weak());
                         if ui.small_button("#").on_hover_text("Use a fixed number").clicked() {
                             *val = Value::Num(0.0);
@@ -196,8 +481,11 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                         }
                         if ui.small_button("[ ]").on_hover_text("Make this a case-setup parameter").clicked() {
                             let name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
-                            project_params.push(format!("{name}={v}"));
+                            project_params.push((name.clone(), *v, unit.to_string()));
                             *val = Value::Param(name);
+                            changed = true;
+                        } else if ui.small_button("fx").on_hover_text("Write an expression of case parameters, e.g. 2*L + 5[mm] (units go in square brackets)").clicked() {
+                            *val = Value::Param(omp::model::fmt_sci(*v));
                             changed = true;
                         }
                     }
@@ -225,7 +513,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                 let mut t = text.clone();
                 ui.horizontal(|ui| {
                     ui.label("[");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut t).desired_width(190.0).hint_text("x; y; z")).changed();
+                    changed |= expr_edit(ui, &mut t, ex, unit, 210.0, "x; y; z");
                     ui.label("]");
                     ui.label(RichText::new(*unit).weak());
                     if ui.small_button("#").on_hover_text("Use fixed numbers").clicked() {
@@ -299,15 +587,66 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
             }
         }
         ParamKind::Func(xl, yl) => {
-            let mut f = match val {
-                Value::Func(f) => f.clone(),
-                Value::Num(v) => FnSpec::Const { v: *v },
-                _ => FnSpec::Const { v: 0.0 },
+            if let Value::Param(name) = val {
+                // the whole function is one expression (a constant given by case parameters)
+                let mut to_fn = None;
+                ui.horizontal(|ui| {
+                    ui.label("[");
+                    changed |= expr_edit(ui, name, ex, yl, 150.0, "name or expression");
+                    ui.label("]");
+                    ui.label(RichText::new(*yl).weak());
+                    if ui.small_button("#").on_hover_text("Use a function editor").clicked() {
+                        to_fn = Some(ex.cases.eval_attr(name, ex.case, yl).unwrap_or(0.0));
+                    }
+                });
+                if let Some(v) = to_fn {
+                    *val = Value::Func(FnSpec::Const { v });
+                    changed = true;
+                }
+            } else {
+                let mut f = match val {
+                    Value::Func(f) => f.clone(),
+                    Value::Num(v) => FnSpec::Const { v: *v },
+                    _ => FnSpec::Const { v: 0.0 },
+                };
+                let fx = FnExprs { map: &mut *fn_exprs, prefix: format!("{key}."), cx: ex };
+                let before = fx.map.clone();
+                let mut fx = Some(fx);
+                let ch = fn_edit_x(ui, id, &mut f, xl, yl, t_end, Some(disp), &mut fx);
+                let exprs_changed = fx.map(|x| *x.map != before).unwrap_or(false);
+                if ch || exprs_changed {
+                    *val = Value::Func(f);
+                    changed = true;
+                }
+            }
+        }
+        ParamKind::Geom2D => {
+            // 2D geometry stored as JSON text; edited in the 2D geometry editor window, which stays open
+            // (state in egui memory) while the component's properties are shown
+            let text = match &*val {
+                Value::Text(s) => s.clone(),
+                _ => String::new(),
             };
-            if fn_edit_u(ui, id, &mut f, xl, yl, t_end, Some(disp)) {
-                *val = Value::Func(f);
+            let (mut g, bad) = match omp::geom2d::Geom2D::from_json(&text) {
+                Ok(g) => (g, None),
+                Err(e) => (omp::geom2d::Geom2D::default(), Some(e)),
+            };
+            let open_id = egui::Id::unique(("geom2d_editor_open", id));
+            let mut open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+            ui.horizontal(|ui| {
+                match &bad {
+                    Some(e) => ui.label(RichText::new("invalid geometry").color(super::theme::error(ui.visuals().dark_mode))).on_hover_text(e.as_str()),
+                    None => ui.label(format!("{} feature{}", g.features.len(), if g.features.len() == 1 { "" } else { "s" })),
+                };
+                if ui.button("Edit geometry…").on_hover_text("Open the 2D geometry editor").clicked() {
+                    open = true;
+                }
+            });
+            if open && super::geom2d_editor::geom2d_editor_window(ui.ctx(), &format!("2D geometry: {key}"), &mut g, &mut open) {
+                *val = Value::Text(g.to_json());
                 changed = true;
             }
+            ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
         }
     }
     changed
@@ -322,8 +661,17 @@ pub fn fn_edit(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, 
 /// [`fn_edit`] with a unit dropdown for the y quantity (constant value, table y column, step / pulse
 /// levels, sine amplitude and offset, ramp start value): `disp` is the display unit (empty = `yl`),
 /// the function itself stays in `yl`. Changing the unit alone does not report a change.
-pub fn fn_edit_u(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, t_end: f64, mut disp: Option<&mut String>) -> bool {
+pub fn fn_edit_u(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, t_end: f64, disp: Option<&mut String>) -> bool {
+    fn_edit_x(ui, id, f, xl, yl, t_end, disp, &mut None)
+}
+
+/// [`fn_edit_u`] where every numeric field can also be given as an expression of case parameters (`fx` button
+/// next to the field): the expressions live in `fx` (`Component::fn_exprs`), the numbers in `f` follow them for
+/// the preview. Changing the function type drops the expressions of this attribute.
+#[allow(clippy::too_many_arguments)]
+fn fn_edit_x(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, t_end: f64, mut disp: Option<&mut String>, fx: &mut Option<FnExprs>) -> bool {
     let mut changed = false;
+    let xu = omp::model::x_unit_of_label(xl);
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
             let k = f.kind_index();
@@ -331,6 +679,10 @@ pub fn fn_edit_u(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str
                 for (i, name) in FnSpec::KINDS.iter().enumerate() {
                     if ui.selectable_label(i == k, *name).clicked() && i != k {
                         *f = FnSpec::default_of_kind(i);
+                        if let Some(x) = fx.as_mut() {
+                            let pre = x.prefix.clone();
+                            x.map.retain(|k, _| !k.starts_with(&pre));
+                        }
                         changed = true;
                     }
                 }
@@ -352,41 +704,43 @@ pub fn fn_edit_u(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str
         let (ya, yb) = disp.as_deref().map(|d| display_affine(yl, d)).unwrap_or((1.0, 0.0));
         let ylab = disp.as_deref().map(|d| shown_unit(yl, d)).unwrap_or_else(|| yl.to_string());
         // `y`: the value is of the function's y quantity and is shown in the chosen display unit
-        let mut row = |ui: &mut egui::Ui, label: &str, v: &mut f64, y: bool| {
+        let ya_yb = (ya, yb);
+        // the function type decides the keys and units of the fields (not their values)
+        let proto = FnSpec::default_of_kind(f.kind_index());
+        let mut row = |ui: &mut egui::Ui, label: &str, field: &str, v: &mut f64, y: bool, fx: &mut Option<FnExprs>| {
             ui.horizontal(|ui| {
                 ui.label(label);
-                changed |= if y { num_edit_aff(ui, v, ya, yb).changed() } else { num_edit(ui, v) };
+                let key = fx.as_ref().map(|x| x.key(&proto, field));
+                let funit = proto.field_unit(field, &xu, yl);
+                changed |= fn_field(ui, key, fx, v, y, ya_yb, &funit);
             });
         };
         match f {
-            FnSpec::Const { v } => row(ui, "value", v, true),
+            FnSpec::Const { v } => row(ui, "value", "v", v, true, fx),
             FnSpec::Ramp { y0, slope } => {
-                row(ui, "y0", y0, true);
-                row(ui, "slope", slope, false);
+                row(ui, "y0", "y0", y0, true, fx);
+                row(ui, "slope", "slope", slope, false, fx);
             }
             FnSpec::Sine { amp, freq, phase, offset } => {
-                row(ui, "amplitude", amp, true);
-                row(ui, "frequency [Hz]", freq, false);
-                row(ui, "phase [rad]", phase, false);
-                row(ui, "offset", offset, true);
+                row(ui, "amplitude", "amp", amp, true, fx);
+                row(ui, "frequency [Hz]", "freq", freq, false, fx);
+                row(ui, "phase [rad]", "phase", phase, false, fx);
+                row(ui, "offset", "offset", offset, true, fx);
             }
             FnSpec::Step { t0, y0, t1, y1 } => {
-                row(ui, "x0", t0, false);
-                row(ui, "y0", y0, true);
-                row(ui, "x1", t1, false);
-                row(ui, "y1", y1, true);
+                row(ui, "x0", "t0", t0, false, fx);
+                row(ui, "y0", "y0", y0, true, fx);
+                row(ui, "x1", "t1", t1, false, fx);
+                row(ui, "y1", "y1", y1, true, fx);
             }
             FnSpec::Pulse { t_on, t_off, value } => {
-                row(ui, "on at", t_on, false);
-                row(ui, "off at", t_off, false);
-                row(ui, "value", value, true);
+                row(ui, "on at", "t_on", t_on, false, fx);
+                row(ui, "off at", "t_off", t_off, false, fx);
+                row(ui, "value", "value", value, true, fx);
             }
             FnSpec::Poly { c } => {
                 for (i, ci) in c.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("c{i}"));
-                        changed |= num_edit(ui, ci);
-                    });
+                    row(ui, &format!("c{i}"), &format!("c{i}"), ci, false, fx);
                 }
                 ui.horizontal(|ui| {
                     if ui.small_button("+ term").clicked() {
@@ -394,20 +748,27 @@ pub fn fn_edit_u(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str
                         changed = true;
                     }
                     if c.len() > 1 && ui.add(egui::Button::new((icons::atom_sized(ic::MINUS, 14.0), "term")).small()).clicked() {
+                        if let Some(x) = fx.as_mut() {
+                            let k = format!("{}poly.c{}", x.prefix, c.len() - 1);
+                            x.map.remove(&k);
+                        }
                         c.pop();
                         changed = true;
                     }
                 });
             }
             FnSpec::Table { pts } => {
+                let base = fx.as_ref().map(|x| format!("{}table.", x.prefix));
                 egui::Grid::new(format!("{id}_tab")).striped(true).show(ui, |ui| {
                     ui.label(RichText::new(xl).weak());
                     ui.label(RichText::new(&ylab).weak());
                     ui.end_row();
                     let mut remove = None;
                     for (i, p) in pts.iter_mut().enumerate() {
-                        changed |= num_edit(ui, &mut p[0]);
-                        changed |= num_edit_aff(ui, &mut p[1], ya, yb).changed();
+                        let kx = base.as_ref().map(|b| format!("{b}{i}.x"));
+                        let ky = base.as_ref().map(|b| format!("{b}{i}.y"));
+                        changed |= fn_field(ui, kx, fx, &mut p[0], false, (1.0, 0.0), &xu);
+                        changed |= fn_field(ui, ky, fx, &mut p[1], true, ya_yb, yl);
                         if ui.small_button("×").clicked() {
                             remove = Some(i);
                         }
@@ -416,6 +777,10 @@ pub fn fn_edit_u(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str
                     if let Some(i) = remove
                         && pts.len() > 1 {
                             pts.remove(i);
+                            if let Some(b) = &base
+                                && let Some(x) = fx.as_mut() {
+                                    shift_table_exprs(x.map, b, i);
+                                }
                             changed = true;
                         }
                 });
@@ -424,7 +789,12 @@ pub fn fn_edit_u(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str
                     pts.push([last[0] + 1.0, last[1]]);
                     changed = true;
                 }
-                if changed {
+                // rows with expressions keep their place: the table is sorted when it is resolved
+                let has_exprs = match (&base, fx.as_ref()) {
+                    (Some(b), Some(x)) => x.map.keys().any(|k| k.starts_with(b)),
+                    _ => false,
+                };
+                if changed && !has_exprs {
                     pts.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
                 }
             }
@@ -520,8 +890,6 @@ pub struct EditorCtx<'a> {
     pub issues: &'a [omp::validate::Issue],
     /// set when the user asks for the FE part editor window
     pub open_fe_editor: &'a mut Option<u32>,
-    /// set when the user asks for the component documentation
-    pub open_doc: &'a mut Option<&'static str>,
 }
 
 /// Label with an info icon showing `help` on hover.
@@ -549,7 +917,10 @@ pub fn info(ui: &mut egui::Ui, help: &str) {
 pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut EditorCtx) -> bool {
     let mut changed = false;
     let t_end = project.study.t_end;
-    let mut new_params: Vec<String> = vec![];
+    let mut new_params: Vec<NewParam> = vec![];
+    // the case parameters, for the expression inputs (colors, unit checks and tooltips)
+    let cases = project.cases.clone();
+    let ex = ExprCtx::new(&cases);
     let Some(comp) = project.comp(id).cloned() else { return false };
     let Some(def) = library::def(&comp.kind) else {
         ui.label("unknown component type");
@@ -560,13 +931,11 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
         let c = def.dim.color();
         super::icons::show(ui, super::icons::kind(def.kind), 26.0, Color32::from_rgb(c[0], c[1], c[2]));
         ui.vertical(|ui| {
-            ui.label(RichText::new(def.name).strong());
-            ui.label(RichText::new(format!("{} · {} · {}", def.dim.short(), def.cat.name(), def.physics_ref())).small().weak());
+            // the side panel title shows the component's name; the body only tells what kind it is
+            let kind_name = if comp.name == def.name { String::new() } else { format!("{} · ", def.name) };
+            ui.label(RichText::new(format!("{kind_name}{} · {} · {}", def.dim.short(), def.cat.name(), def.physics_ref())).small().weak());
         });
     });
-    if ui.add(icons::button(ic::BOOK, "Component documentation")).on_hover_text("Ports, attributes and modelling notes of this component").clicked() {
-        *ctx.open_doc = Some(def.kind);
-    }
     ui.horizontal(|ui| {
         ui.label("Name");
         changed |= ui.text_edit_singleline(&mut comp.name).changed();
@@ -580,10 +949,10 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
         });
     }
     ui.separator();
-    let ports = library::ports_of(&comp);
-    if !ports.is_empty() {
+    let interfaces = library::interfaces_of(&comp);
+    if !interfaces.is_empty() {
         ui.label(
-            RichText::new(format!("Ports: {}", ports.iter().map(|p| format!("{} ({}{})", p.name, p.domain.name(), if p.owner { ", owner" } else { "" })).collect::<Vec<_>>().join(", ")))
+            RichText::new(format!("Interfaces: {}", interfaces.iter().map(|p| format!("{} ({}{})", p.name, p.domain.name(), if p.owner { ", owner" } else { "" })).collect::<Vec<_>>().join(", ")))
                 .small()
                 .weak(),
         );
@@ -604,7 +973,7 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                     // display unit of this attribute (empty = the definition's unit), kept in the component
                     let mut disp = comp.units.get(p.key).cloned().unwrap_or_default();
                     let disp_before = disp.clone();
-                    if value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key, &mut disp) {
+                    if value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs) {
                         comp.params.insert(p.key.to_string(), val);
                         changed = true;
                     }
@@ -653,7 +1022,7 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                 changed = true;
             }
         });
-        ui.label(RichText::new("Drag the bottom-right corner of the box on the map to resize it; drag a port onto any side of its box to move it.").small().weak());
+        ui.label(RichText::new("Drag the bottom-right corner of the box on the map to resize it; drag an interface onto any side of its box to move it.").small().weak());
     });
     ui.add_space(6.0);
     ui.label("Notes");
@@ -666,8 +1035,8 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                     if a.name != b.name {
                         for c in project.connections.iter_mut() {
                             for r in [&mut c.a, &mut c.b] {
-                                if r.comp == id && r.port == a.name {
-                                    r.port = b.name.clone();
+                                if r.comp == id && r.interface == a.name {
+                                    r.interface = b.name.clone();
                                 }
                             }
                         }
@@ -675,14 +1044,19 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                 }
             }
         *project.comp_mut(id).unwrap() = comp;
-        // drop connections to ports that no longer exist
-        let ports: Vec<String> = project.ports(id).into_iter().map(|p| p.name).collect();
-        project.connections.retain(|c| !((c.a.comp == id && !ports.contains(&c.a.port)) || (c.b.comp == id && !ports.contains(&c.b.port))));
+        // drop connections to interfaces that no longer exist
+        let interfaces: Vec<String> = project.interfaces(id).into_iter().map(|p| p.name).collect();
+        project.connections.retain(|c| !((c.a.comp == id && !interfaces.contains(&c.a.interface)) || (c.b.comp == id && !interfaces.contains(&c.b.interface))));
     }
-    for np in new_params {
-        if let Some((n, v)) = np.split_once('=') {
-            project.cases.add_param(n, v.parse().unwrap_or(0.0));
-        }
+    for (n, v, unit) in new_params {
+        project.cases.add_param(&n, v);
+        // the new parameter takes the attribute's unit when that is a unit the unit check understands
+        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
+            && p.unit.is_empty()
+            && !unit.is_empty()
+            && omp::units::parse_unit(&unit).is_ok() {
+                p.unit = unit;
+            }
     }
     changed
 }
@@ -735,12 +1109,18 @@ fn shape_edit(ui: &mut egui::Ui, s: &mut Shape, id: &str) -> bool {
             };
             // re-borrow after the match on `s`
             let (path, scale, offset) = match s {
-                Shape::SurfaceMesh { path, scale, offset } | Shape::VolumeMesh { path, scale, offset } | Shape::ShellMesh { path, scale, offset } | Shape::PointsFile { path, scale, offset } => (path, scale, offset),
+                Shape::SurfaceMesh { path, scale, offset, .. } | Shape::VolumeMesh { path, scale, offset } | Shape::ShellMesh { path, scale, offset } | Shape::PointsFile { path, scale, offset } => (path, scale, offset),
                 _ => unreachable!(),
             };
             row(ui, "file", &mut |ui| file_pick(ui, path, "geometry", ext));
             row(ui, "scale", &mut |ui| num_edit(ui, scale));
             row(ui, "offset", &mut |ui| v3_edit(ui, offset));
+            // STL / OBJ surfaces are cut into patches at edges sharper than this; CAD files have their faces
+            if let Shape::SurfaceMesh { path, crease, .. } = s
+                && !omp::fe::io::is_cad(path)
+            {
+                row(ui, "patch crease°", &mut |ui| num_edit(ui, crease));
+            }
         }
         Shape::Rect { center, size, angle } => {
             row(ui, "center u,v", &mut |ui| num_edit(ui, &mut center[0]) | num_edit(ui, &mut center[1]));
@@ -887,6 +1267,34 @@ pub fn selector_edit(ui: &mut egui::Ui, s: &mut Selector) -> bool {
             });
         }
         Selector::All => {}
+        Selector::Tangent { seed, angle } => {
+            ui.horizontal(|ui| {
+                ui.label("seed");
+                c |= v3_edit(ui, seed);
+                ui.label("angle°");
+                c |= num_edit(ui, angle);
+            });
+        }
+        Selector::TangentEdge { seed, angle, crease } => {
+            ui.horizontal(|ui| {
+                ui.label("seed");
+                c |= v3_edit(ui, seed);
+            });
+            ui.horizontal(|ui| {
+                ui.label("angle°");
+                c |= num_edit(ui, angle);
+                ui.label("crease°");
+                c |= num_edit(ui, crease);
+            });
+        }
+        Selector::CadFace { feature, face } => {
+            ui.horizontal(|ui| {
+                ui.label("feature");
+                c |= ui.add(egui::DragValue::new(feature)).changed();
+                ui.label("patch");
+                c |= ui.add(egui::DragValue::new(face)).changed();
+            });
+        }
     }
     c
 }
@@ -955,7 +1363,7 @@ fn fe_geometry_editor(ui: &mut egui::Ui, comp: &mut omp::model::Component, ctx: 
         }
     });
     egui::CollapsingHeader::new(RichText::new("Connection areas").strong()).id_salt(format!("areas_{id}")).default_open(true).show(ui, |ui| {
-        ui.label(RichText::new("Each area is a port on the model map: wire supports, loads, joints, bodies or other parts to it.").small().weak());
+        ui.label(RichText::new("Each area is an interface on the model map: wire supports, loads, joints, bodies or other parts to it.").small().weak());
         let mut remove = None;
         for (k, a) in fe.areas.iter_mut().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -991,6 +1399,9 @@ fn fe_geometry_editor(ui: &mut egui::Ui, comp: &mut omp::model::Component, ctx: 
                         Selector::Sphere { center: [0.0; 3], r: 0.01 },
                         Selector::Nearest { point: [0.0; 3] },
                         Selector::All,
+                        Selector::Tangent { seed: [0.0; 3], angle: omp::fe::DEFAULT_TANGENT_ANGLE },
+                        Selector::TangentEdge { seed: [0.0; 3], angle: omp::fe::DEFAULT_TANGENT_ANGLE, crease: omp::fe::DEFAULT_CREASE_ANGLE },
+                        Selector::CadFace { feature: 0, face: 0 },
                     ];
                     for o in opts {
                         if ui.button(o.name()).clicked() {
@@ -1369,16 +1780,21 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                     }
                     label_info(ui, "Solver", omp::docs::study_help("solver"));
                     let cur = st.linear_solver();
-                    egui::ComboBox::from_id_salt("lin").selected_text(cur.name()).width(360.0).show_ui(ui, |ui| {
+                    // the dropdown lists only the solver names; what a solver is shows in the row below
+                    egui::ComboBox::from_id_salt("lin").selected_text(cur.label()).width(260.0).show_ui(ui, |ui| {
                         for k in omp::model::LinearSolver::ALL {
-                            let label = if k.available() { k.name().to_string() } else { format!("{} — not in this build", k.name()) };
-                            if ui.selectable_label(cur == k, label).clicked() {
+                            let label = if k.available() { k.label().to_string() } else { format!("{} (not in this build)", k.label()) };
+                            if ui.selectable_label(cur == k, label).on_hover_text(k.detail()).clicked() {
                                 st.solver = Some(k);
                                 st.solver_qr = k == omp::model::LinearSolver::SparseQR;
                                 changed = true;
                             }
                         }
                     });
+                    ui.end_row();
+                    ui.label("");
+                    let missing = if cur.available() { "" } else { " Not in this build: SparseLU is used instead." };
+                    ui.label(RichText::new(format!("{}{missing}", cur.detail())).small().weak());
                     ui.end_row();
                     if st.kind == StudyKind::Transient {
                         label_info(ui, "Multicore (Chrono::Multicore)", omp::docs::study_help("multicore"));
@@ -1496,76 +1912,144 @@ pub fn case_setup(ui: &mut egui::Ui, project: &mut Project, new_param: &mut Stri
     let mut changed = false;
     ui.heading("Case Setup");
     ui.label(RichText::new("Each column is a case. Attributes written as [name] on the model map take the value of that parameter for each case; all active cases run in parallel and are overlaid in the results.").weak());
+    ui.label(
+        RichText::new(
+            "Attributes can also be expressions of parameters: 2*L + 0.01, sqrt(k/m), sin(30[deg]). Give every parameter its unit; write units in square brackets after numbers (2.5[N/m^2], L*0.5[m]) \
+             and the dimension of the result is checked against the attribute.",
+        )
+        .small()
+        .weak(),
+    );
     ui.add_space(6.0);
-    let cs = &mut project.cases;
-    let ncase = cs.cases.len();
+    let ncase = project.cases.cases.len();
     let mut remove_case = None;
     let mut remove_param = None;
-    egui::ScrollArea::both().show(ui, |ui| {
-        egui::Grid::new("cases").striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label(RichText::new("Parameter").strong());
-            ui.label(RichText::new("Unit").strong());
-            ui.label(RichText::new("Description").strong());
-            for (i, c) in cs.cases.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut c.active, "").on_hover_text("Active").changed();
-                    changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(80.0)).changed();
-                    if ncase > 1 && ui.small_button("×").on_hover_text("Remove case").clicked() {
-                        remove_case = Some(i);
-                    }
-                });
-            }
-            ui.end_row();
-            for (pi, p) in cs.params.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui.small_button("×").clicked() {
-                        remove_param = Some(pi);
-                    }
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(80.0)).changed();
-                });
-                changed |= ui.add(egui::TextEdit::singleline(&mut p.unit).desired_width(50.0)).changed();
-                changed |= ui.add(egui::TextEdit::singleline(&mut p.description).desired_width(140.0)).changed();
-                p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
-                for v in p.values.iter_mut() {
-                    changed |= num_edit(ui, v);
+    {
+        let cs = &mut project.cases;
+        egui::ScrollArea::both().show(ui, |ui| {
+            egui::Grid::new("cases").striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(RichText::new("Parameter").strong());
+                ui.label(RichText::new("Unit").strong()).on_hover_text("The unit the values of the parameter are given in");
+                ui.label(RichText::new("Description").strong());
+                for (i, c) in cs.cases.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut c.active, "").on_hover_text("Active").changed();
+                        changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(80.0)).changed();
+                        if ncase > 1 && ui.small_button("×").on_hover_text("Remove case").clicked() {
+                            remove_case = Some(i);
+                        }
+                    });
                 }
                 ui.end_row();
-            }
+                for (pi, p) in cs.params.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("×").clicked() {
+                            remove_param = Some(pi);
+                        }
+                        changed |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(80.0)).changed();
+                    });
+                    changed |= unit_edit(ui, ("case_unit", pi), &mut p.unit);
+                    changed |= ui.add(egui::TextEdit::singleline(&mut p.description).desired_width(140.0)).changed();
+                    p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
+                    for v in p.values.iter_mut() {
+                        changed |= num_edit_unit(ui, v, &p.unit);
+                    }
+                    ui.end_row();
+                }
+            });
         });
-    });
+    }
     if let Some(i) = remove_case {
-        cs.remove_case(i);
+        project.cases.remove_case(i);
         changed = true;
     }
     if let Some(i) = remove_param {
-        cs.params.remove(i);
+        project.cases.params.remove(i);
         changed = true;
     }
     ui.add_space(8.0);
+    // unit of a new parameter, kept between frames
+    let unit_id = egui::Id::unique("case_new_param_unit");
+    let mut new_unit: String = ui.data_mut(|d| d.get_temp::<String>(unit_id)).unwrap_or_default();
     ui.horizontal(|ui| {
         if ui.button("+ Add case").clicked() {
-            cs.add_case();
+            project.cases.add_case();
             changed = true;
         }
         ui.separator();
         ui.add(egui::TextEdit::singleline(new_param).hint_text("parameter name").desired_width(120.0));
+        unit_edit(ui, "case_new_unit", &mut new_unit);
         if ui.button("+ Add parameter").clicked() && !new_param.trim().is_empty() {
-            cs.add_param(new_param.trim(), 0.0);
+            project.cases.add_param(new_param.trim(), 0.0);
+            if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == new_param.trim()) {
+                p.unit = new_unit.trim().to_string();
+            }
             new_param.clear();
             changed = true;
         }
     });
+    ui.data_mut(|d| d.insert_temp(unit_id, new_unit));
     let refs = project.referenced_params();
-    let missing: Vec<&String> = refs.iter().filter(|r| !project.cases.params.iter().any(|p| &p.name == *r)).collect();
+    let missing: Vec<String> = refs.iter().filter(|r| !project.cases.params.iter().any(|p| &p.name == *r)).cloned().collect();
     if !missing.is_empty() {
         ui.add_space(6.0);
-        ui.colored_label(Color32::from_rgb(230, 120, 60), format!("Referenced on the map but not defined: {}", missing.iter().map(|s| format!("[{s}]")).collect::<Vec<_>>().join(", ")));
+        let dark = ui.visuals().dark_mode;
+        ui.colored_label(verdict_color(dark, Verdict::Unknown), format!("Referenced on the map but not defined: {}", missing.iter().map(|s| format!("[{s}]")).collect::<Vec<_>>().join(", ")));
         if ui.button("Define them").clicked() {
-            for m in missing.into_iter().cloned().collect::<Vec<_>>() {
+            // a parameter used on its own takes the unit of the attribute that uses it
+            let sites = project.expr_sites();
+            for m in missing {
+                let unit = sites.iter().find(|s| s.text.trim() == m).map(|s| s.unit.clone()).filter(|u| !u.is_empty() && omp::units::parse_unit(u).is_ok()).unwrap_or_default();
                 project.cases.add_param(&m, 0.0);
+                if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == m) {
+                    p.unit = unit;
+                }
             }
             changed = true;
         }
     }
+    expression_overview(ui, project);
     changed
+}
+
+/// The expressions on the model map with their unit check, for the first active case: where each is used,
+/// what it evaluates to and what is wrong with it (the colors are those of the attribute inputs).
+fn expression_overview(ui: &mut egui::Ui, project: &Project) {
+    let sites = project.expr_sites();
+    if sites.is_empty() {
+        return;
+    }
+    let ex = ExprCtx::new(&project.cases);
+    let dark = ui.visuals().dark_mode;
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new(RichText::new(format!("Expressions on the model map ({})", sites.len())).strong()).id_salt("case_expr_overview").default_open(true).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for v in [Verdict::Ok, Verdict::Unchecked, Verdict::Unknown, Verdict::Mismatch, Verdict::Syntax] {
+                ui.label(RichText::new(match v {
+                    Verdict::Ok => "valid, units consistent",
+                    Verdict::Unchecked => "valid, units not checked",
+                    Verdict::Unknown => "unknown parameter",
+                    Verdict::Mismatch => "unit mismatch",
+                    _ => "syntax error",
+                }).small().color(verdict_color(dark, v)));
+            }
+        });
+        egui::Grid::new("case_expr_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+            for site in &sites {
+                let checks = ex.cases.check_attr(&site.text, ex.case, &site.unit);
+                let worst = worst_verdict(&checks);
+                let what = match &site.field {
+                    Some(f) => format!("{} / {} ({f})", site.comp_name, site.key),
+                    None => format!("{} / {}", site.comp_name, site.key),
+                };
+                ui.label(what);
+                ui.label(RichText::new(format!("[{}]", site.text.trim())).monospace().color(verdict_color(dark, worst)));
+                ui.label(RichText::new(&site.unit).weak());
+                let msg = checks.iter().filter(|c| c.severity() != Severity::None || c.verdict == Verdict::Ok).map(|c| c.message.clone()).collect::<Vec<_>>().join("  |  ");
+                let msg = if msg.is_empty() { checks.iter().map(|c| c.message.clone()).collect::<Vec<_>>().join("  |  ") } else { msg };
+                ui.label(RichText::new(msg).small().color(verdict_color(dark, worst)));
+                ui.end_row();
+            }
+        });
+    });
 }

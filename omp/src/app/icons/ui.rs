@@ -32,6 +32,7 @@ pub const UNDO: Icon = Icon("undo");
 pub const REDO: Icon = Icon("redo");
 pub const SEARCH: Icon = Icon("search");
 pub const CHEVRON_DOWN: Icon = Icon("chevron_down");
+pub const CHEVRON_LEFT: Icon = Icon("chevron_left");
 pub const CHEVRON_RIGHT: Icon = Icon("chevron_right");
 pub const POP_OUT: Icon = Icon("pop_out");
 pub const CUBE: Icon = Icon("cube");
@@ -63,7 +64,7 @@ pub const PHYS_THERMAL: Icon = Icon("phys_thermal");
 
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
-    HOME, SAVE, PLUS, CLOSE, WIN_MIN, WIN_MAX, WIN_RESTORE, PLAY, PAUSE, STOP, SETTINGS, WARNING, ERROR, CHECK, INFO, HELP, TRASH, FOLDER_OPEN, IMPORT, EXPORT, BOOK, CHART, COPY, RELOAD, UNDO, REDO, SEARCH, CHEVRON_DOWN, CHEVRON_RIGHT, POP_OUT,
+    HOME, SAVE, PLUS, CLOSE, WIN_MIN, WIN_MAX, WIN_RESTORE, PLAY, PAUSE, STOP, SETTINGS, WARNING, ERROR, CHECK, INFO, HELP, TRASH, FOLDER_OPEN, IMPORT, EXPORT, BOOK, CHART, COPY, RELOAD, UNDO, REDO, SEARCH, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, POP_OUT,
     CUBE, EDIT, LINK, BUSY, FIT, ASSISTANT, CHAT, LIBRARY, MAP, CASES, SEND, BRUSH, ARROW_UP, MINUS, MENU, DOT, VEHICLE, Icon("component"), PHYS_ACOUSTICS, PHYS_CHEMISTRY, PHYS_ELECTRIC, PHYS_CFD, PHYS_FLUIDS, PHYS_MECHANICS, PHYS_THERMAL,
 ];
 
@@ -196,6 +197,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([15.5, 15.5], [20.5, 20.5]);
         }
         "chevron_down" => p.poly(&[[6.0, 9.0], [12.0, 15.0], [18.0, 9.0]]),
+        "chevron_left" => p.poly(&[[15.0, 6.0], [9.0, 12.0], [15.0, 18.0]]),
         "chevron_right" => p.poly(&[[9.0, 6.0], [15.0, 12.0], [9.0, 18.0]]),
         "pop_out" => {
             p.poly(&[[10.5, 5.0], [6.0, 5.0], [5.0, 6.0], [5.0, 18.0], [6.0, 19.0], [18.0, 19.0], [19.0, 18.0], [19.0, 13.5]]);

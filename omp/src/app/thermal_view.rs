@@ -3,7 +3,7 @@
 //! run); coolant flows are pipes (or a pump with a spinning impeller) with dots moving along them at
 //! a speed that follows the flow rate and carrying the temperature of the fluid; conduction,
 //! convection and radiation paths carry orange arrows for the heat flow (width ∝ √|Q|); heat sources
-//! and electrical components with a heat port show their dissipation as a glow. Below: the
+//! and electrical components with a heat interface show their dissipation as a glow. Below: the
 //! temperature profile around the coolant ring at the shown frame (with the peak over the run) and
 //! the checked quantities. The tree lists every part as a collapsible node with its quantities
 //! (temperatures, heat flow, flow rate, power, node temperatures at its pins, ...) nested under it
@@ -16,7 +16,7 @@ use super::icons::{self, views};
 use super::viewkit::{self, along, arrow, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, QSel, Qty, StatRow, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use egui_plot::{Line, LineStyle, PlotPoints, Points};
-use omp::model::fmt_num;
+use super::viewkit::fmt2;
 use omp::run::CaseResult;
 use omp::thermviz::{ThermGeo, ThermViz};
 use std::f32::consts::TAU;
@@ -275,7 +275,7 @@ impl ThermView {
         let flow_q = |ci: usize| ch(r, &lay.comps[ci], "flow rate", k).unwrap_or(0.0).max(0.0);
         let mut tips: Vec<(f32, String)> = vec![];
 
-        // ------------------------------------------------------------ heat-port connections (colored by the node temperature)
+        // ------------------------------------------------------------ heat-interface connections (colored by the node temperature)
         for l in &lay.links {
             let pts: Vec<Pos2> = l.pts.iter().map(|p| to(*p)).collect();
             let t = net_c(tv, k, l.net);
@@ -295,9 +295,9 @@ impl ThermView {
             let d = poly_dist(pointer.unwrap_or(Pos2::new(-1e5, -1e5)), &pts);
             if d < 6.0 {
                 let nm = l.net.and_then(|n| lay.nets.get(n)).cloned().unwrap_or_default();
-                let mut s = format!("{}.{} – {}.{}\nnode {nm}: {} °C", lay.comps[l.a.0].name, lay.comps[l.a.0].pins[l.a.1].name, lay.comps[l.b.0].name, lay.comps[l.b.0].pins[l.b.1].name, t.map(|t| fmt_num((t * 10.0).round() as f64 / 10.0)).unwrap_or_default());
+                let mut s = format!("{}.{} – {}.{}\nnode {nm}: {} °C", lay.comps[l.a.0].name, lay.comps[l.a.0].pins[l.a.1].name, lay.comps[l.b.0].name, lay.comps[l.b.0].pins[l.b.1].name, t.map(|t| fmt2(t as f64)).unwrap_or_default());
                 if let Some((c, _, q)) = stream {
-                    s += &format!("\ncoolant flow {} L/min ({})", fmt_num((q * 100.0).round() as f64 / 100.0), lay.comps[c].name);
+                    s += &format!("\ncoolant flow {} L/min ({})", fmt2(q as f64), lay.comps[c].name);
                 }
                 tips.push((d + 4.0, s));
             }
@@ -340,7 +340,7 @@ impl ThermView {
             let mut s = format!("{}  ({})", g.name, g.kind);
             for pin in &g.pins {
                 if let Some(t) = pin_c(r, tv, g, &pin.name, k) {
-                    s += &format!("\n{} temperature: {} °C", pin.name, fmt_num((t * 10.0).round() as f64 / 10.0));
+                    s += &format!("\n{} temperature: {} °C", pin.name, fmt2(t as f64));
                 }
             }
             for (n, i) in g.ch.iter().take(14) {
@@ -348,7 +348,7 @@ impl ThermView {
                     continue;
                 }
                 if let Some(v) = r.data.get(*i).and_then(|d| d.get(k)) {
-                    s += &format!("\n{n}: {} {}", fmt_num(*v), r.channels[*i].unit);
+                    s += &format!("\n{n}: {} {}", fmt2(*v), r.channels[*i].unit);
                 }
             }
             tips.push((0.0, s));
@@ -396,7 +396,7 @@ impl ThermView {
                     let q = lay.ring.first().and_then(|c| ch(r, &lay.comps[*c], "flow rate", k)).unwrap_or(0.0);
                     let temps: Vec<f32> = ring_nets.iter().map(|n| net_c(tv, k, Some(*n)).unwrap_or(0.0)).collect();
                     let dtl = temps.iter().cloned().fold(f32::NEG_INFINITY, f32::max) - temps.iter().cloned().fold(f32::INFINITY, f32::min);
-                    ui.label(RichText::new(format!("Coolant loop: {} L/min, ΔT around the loop {} K", fmt_num((q * 100.0).round() as f64 / 100.0), fmt_num((dtl * 10.0).round() as f64 / 10.0))).small().strong());
+                    ui.label(RichText::new(format!("Coolant loop: {} L/min, ΔT around the loop {} K", fmt2(q as f64), fmt2(dtl as f64))).small().strong());
                     let names: Vec<String> = ring_nets.iter().map(|n| lay.nets.get(*n).cloned().unwrap_or_default()).collect();
                     // axis labels must not overlap: long names are cut (the tooltip has the full name)
                     let nm: Vec<String> = names.iter().map(|n| if n.chars().count() > 9 { format!("{}…", n.chars().take(8).collect::<String>()) } else { n.clone() }).collect();
@@ -413,7 +413,7 @@ impl ThermView {
                         .show(ui, |pu| {
                             pu.line(Line::new("start of the run", PlotPoints::from(t0)).color(Color32::from_gray(130)).style(LineStyle::dashed_dense()).allow_hover(false));
                             pu.line(Line::new("peak over the run", PlotPoints::from(peak.clone())).color(Color32::from_rgb(236, 128, 72)).style(LineStyle::dashed_loose()).allow_hover(false));
-                            pu.line(Line::new(format!("t = {} s", fmt_num(t[k])), PlotPoints::from(now.clone())).color(Color32::from_rgb(86, 156, 236)).width(2.2).allow_hover(false));
+                            pu.line(Line::new(format!("t = {}", viewkit::fmt_time(t[k])), PlotPoints::from(now.clone())).color(Color32::from_rgb(86, 156, 236)).width(2.2).allow_hover(false));
                             pu.points(Points::new("", PlotPoints::from(now.clone())).color(Color32::from_rgb(86, 156, 236)).radius(3.5).filled(true).allow_hover(false));
                             for (i, nme) in nm.iter().enumerate() {
                                 pu.text(egui_plot::Text::new("", egui_plot::PlotPoint::new(i as f64, now[i][1]), RichText::new(nme.clone()).small()).anchor(Align2::CENTER_BOTTOM).allow_hover(false));
@@ -429,7 +429,7 @@ impl ThermView {
                         let px = resp.transform.position_from_point_x(i as f64);
                         painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, Color32::from_white_alpha(80)));
                         let un = &ys.shown;
-                        let s = format!("{}\nnow {} {un}\npeak {} {un}\nstart {} {un}", names[i], fmt_num((now[i][1] * 10.0).round() / 10.0), fmt_num((peak[i][1] * 10.0).round() / 10.0), fmt_num((ys.v(tv.temp[0].get(ring_nets[i]).map(|t| (t - K0) as f64).unwrap_or(0.0)) * 10.0).round() / 10.0));
+                        let s = format!("{}\nnow {} {un}\npeak {} {un}\nstart {} {un}", names[i], fmt2(now[i][1]), fmt2(peak[i][1]), fmt2(ys.v(tv.temp[0].get(ring_nets[i]).map(|t| (t - K0) as f64).unwrap_or(0.0))));
                         tip(&painter, frame, p, &s, ui.visuals().dark_mode);
                     }
                     viewkit::axis_chips(ui, &resp.response, &resp.transform, None, Some(("", "°C")));
@@ -493,26 +493,26 @@ fn ring_nets(tv: &ThermViz) -> Vec<usize> {
 fn summary(r: &CaseResult, tv: &ThermViz, k: usize) -> String {
     let l = &tv.layout;
     let heat: f32 = l.comps.iter().map(|g| if g.role == "device" { ch(r, g, "power", k).unwrap_or(0.0) } else if g.role == "source" { ch(r, g, "heat flow", k).unwrap_or(0.0) } else { 0.0 }).sum();
-    let mut s = format!("heat generated {} W", fmt_num(heat.round() as f64));
+    let mut s = format!("heat generated {} W", fmt2(heat as f64));
     if let Some(q) = l.ring.first().and_then(|c| ch(r, &l.comps[*c], "flow rate", k)) {
-        s += &format!(" · coolant flow {} L/min", fmt_num((q * 100.0).round() as f64 / 100.0));
+        s += &format!(" · coolant flow {} L/min", fmt2(q as f64));
     }
     let hot = tv.temp[k].iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
     if let Some((n, t)) = hot {
-        s += &format!(" · hottest node {} {} °C", l.nets.get(n).cloned().unwrap_or_default(), fmt_num(((t - K0) * 10.0).round() as f64 / 10.0));
+        s += &format!(" · hottest node {} {} °C", l.nets.get(n).cloned().unwrap_or_default(), fmt2((t - K0) as f64));
     }
     s
 }
 
 /// Short value text under a part's name.
 fn value_text(r: &CaseResult, tv: &ThermViz, g: &ThermGeo, k: usize) -> String {
-    let f1 = |v: f32| fmt_num((v as f64 * 10.0).round() / 10.0);
+    let f1 = |v: f32| fmt2(v as f64);
     match g.role.as_str() {
-        "pump" | "pipe" => format!("\n{} L/min", ch(r, g, "flow rate", k).map(|q| fmt_num((q as f64 * 100.0).round() / 100.0)).unwrap_or_default()),
+        "pump" | "pipe" => format!("\n{} L/min", ch(r, g, "flow rate", k).map(|q| fmt2(q as f64)).unwrap_or_default()),
         "conduction" | "convection" | "radiation" => ch(r, g, "heat flow", k).map(|q| format!("\n{} W", f1(q))).unwrap_or_default(),
         "device" => {
             let t = g.pins.first().and_then(|p| net_c(tv, k, p.net));
-            format!("\n{} W · {} °C", ch(r, g, "power", k).map(|p| fmt_num((p as f64 * 10.0).round() / 10.0)).unwrap_or_default(), t.map(f1).unwrap_or_default())
+            format!("\n{} W · {} °C", ch(r, g, "power", k).map(|p| fmt2(p as f64)).unwrap_or_default(), t.map(f1).unwrap_or_default())
         }
         "source" => ch(r, g, "heat flow", k).map(|q| format!("\n{} W", f1(q))).unwrap_or_default(),
         "fixed" => g.pins.first().and_then(|p| net_c(tv, k, p.net)).map(|t| format!("\n{} °C", f1(t))).unwrap_or_default(),
@@ -567,7 +567,7 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             p.rect(rr, CornerRadius::same(7), col, stroke, StrokeKind::Inside);
             let tcol = ink(col);
             if let Some(t) = t {
-                p.text(c, Align2::CENTER_CENTER, format!("{} °C", fmt_num((t as f64 * 10.0).round() / 10.0)), ctx.font.clone(), tcol);
+                p.text(c, Align2::CENTER_CENTER, format!("{} °C", fmt2(t as f64)), ctx.font.clone(), tcol);
             }
             for pn in &g.pins {
                 p.circle_filled(to(pn.pos), 2.2 * zs, ctx.wall);
@@ -651,7 +651,7 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
                         let q = to(pn.pos) + Vec2::new(pn.dir[0], pn.dir[1]) * 12.0 * zs;
                         let col = col_of(Some(t));
                         let al = if pn.dir[0] > 0.5 { Align2::LEFT_CENTER } else if pn.dir[0] < -0.5 { Align2::RIGHT_CENTER } else { Align2::CENTER_CENTER };
-                        let tx = format!("{} {} °C", if g.role == "radiation" { "env" } else { "air" }, fmt_num((t as f64 * 10.0).round() / 10.0));
+                        let tx = format!("{} {} °C", if g.role == "radiation" { "env" } else { "air" }, fmt2(t as f64));
                         let gl = p.layout_no_wrap(tx, ctx.small.clone(), ink(col));
                         let rr = al.anchor_size(q, gl.size());
                         p.rect_filled(rr.expand(3.0), CornerRadius::same(4), col);
@@ -670,7 +670,7 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             p.text(c, Align2::CENTER_CENTER, "T", ctx.font.clone(), ink(col));
         }
         _ => {
-            // heat source or electrical component with a heat port: colored by its temperature, glow ∝ dissipation
+            // heat source or electrical component with a heat interface: colored by its temperature, glow ∝ dissipation
             let t = g.pins.first().and_then(|pn| net_c(tv, k, pn.net));
             let col = if g.role == "device" { col_of(t) } else { mix(fill, Color32::from_rgb(255, 150, 50), 0.4) };
             let pw = if g.role == "device" { ch(r, g, "power", k) } else { ch(r, g, "heat flow", k) }.unwrap_or(0.0);
@@ -696,7 +696,7 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
 fn state_title(r: &CaseResult, k: usize) -> String {
     match r.kind {
         omp::model::StudyKind::Static => format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "steady state" }),
-        omp::model::StudyKind::Transient => format!("{} · t = {} s", r.case_name, fmt_num(r.time.get(k).copied().unwrap_or(0.0))),
+        omp::model::StudyKind::Transient => format!("{} · t = {}", r.case_name, viewkit::fmt_time(r.time.get(k).copied().unwrap_or(0.0))),
         _ => format!("{} · base state", r.case_name),
     }
 }

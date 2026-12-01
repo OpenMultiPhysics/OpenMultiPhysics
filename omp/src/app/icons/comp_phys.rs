@@ -27,13 +27,13 @@ kinds! {
     "th_mass", "th_temperature", "th_heat_source", "th_reaction", "th_conduction", "th_convection", "th_radiation", "th_flow", "th_heat_pipe", "th_pump",
     // gas dynamics and engines
     "gas_setup", "gas_ambient", "gas_volume", "gas_combustor", "gas_cylinder", "gas_pipe", "gas_duct",
-    "gas_orifice", "gas_valve", "gas_nozzle", "gas_compressor", "gas_turbine", "gas_injector", "gas_source",
+    "gas_orifice", "gas_valve", "gas_nozzle", "gas_rocket_nozzle", "gas_compressor", "gas_turbine", "gas_injector", "gas_source",
     "gas_helmholtz", "gas_quarter_wave", "gas_muffler", "gas_throttle", "gas_fuel_injector", "gas_spark_plug",
     "gas_ecu", "gas_mic",
     // chemistry
     "chem_equilibrium", "chem_properties", "chem_transport", "chem_ignition", "chem_flame", "chem_reactor",
     // computational fluid dynamics
-    "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe",
+    "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe", "cfd_inlet",
     // refrigeration and heat pumps
     "ref_compressor", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
 }
@@ -447,6 +447,11 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.poly(&[[3.0, 4.5], [10.0, 9.5], [21.0, 3.5]]);
             p.poly(&[[3.0, 19.5], [10.0, 14.5], [21.0, 20.5]]);
         }
+        "gas_rocket_nozzle" => {
+            // chamber, throat and a curved bell
+            p.poly(&[[2.5, 5.0], [6.0, 5.0], [9.0, 9.5], [10.5, 10.0], [13.0, 8.5], [17.0, 5.5], [21.5, 3.0]]);
+            p.poly(&[[2.5, 19.0], [6.0, 19.0], [9.0, 14.5], [10.5, 14.0], [13.0, 15.5], [17.0, 18.5], [21.5, 21.0]]);
+        }
         "gas_compressor" => {
             p.closed(&[[5.0, 4.0], [19.0, 9.0], [19.0, 15.0], [5.0, 20.0]]);
             p.line([2.5, 12.0], [5.0, 12.0]);
@@ -585,6 +590,14 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([2.5, 12.0], [7.0, 12.0]);
             p.line([17.0, 12.0], [21.5, 12.0]);
             p.dot([12.0, 12.0], 1.4);
+        }
+        "cfd_inlet" => {
+            // wall with an opening, and the jet entering the box through it
+            p.line([8.0, 2.5], [8.0, 8.0]);
+            p.line([8.0, 16.0], [8.0, 21.5]);
+            p.arrow([2.5, 12.0], [14.5, 12.0], 3.2);
+            p.line([11.0, 8.5], [20.5, 5.5]);
+            p.line([11.0, 15.5], [20.5, 18.5]);
         }
 
         // ---------------------------------------------------------------- refrigeration (ISO 1219-style cycle symbols)

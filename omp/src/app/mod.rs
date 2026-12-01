@@ -6,6 +6,8 @@
 mod assistant;
 mod audio;
 mod canvas;
+mod chem_view;
+mod geom2d_editor;
 mod circuit_view;
 mod curves;
 mod detach;
@@ -53,7 +55,7 @@ enum View {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BottomTab {
+pub(crate) enum BottomTab {
     Messages,
     Checks,
 }
@@ -88,7 +90,7 @@ fn sketch_of(p: &Project) -> Sketch {
     }
     for c in &p.connections {
         if let (Some(a), Some(b)) = (p.comp(c.a.comp), p.comp(c.b.comp)) {
-            let dom = library::ports_of(a).iter().find(|x| x.name == c.a.port).map(|x| x.domain.color()).unwrap_or([120, 160, 230]);
+            let dom = library::interfaces_of(a).iter().find(|x| x.name == c.a.interface).map(|x| x.domain.color()).unwrap_or([120, 160, 230]);
             sk.lines.push((a.pos, b.pos, dom));
         }
     }
@@ -252,7 +254,12 @@ pub struct OmpApp {
     /// OMP_SCREENSHOT=<file.png>: save a screenshot once idle, then quit (scripted checks)
     shot: Option<(String, u32)>,
     show_preview: bool,
+    /// side panel with messages and model check: shown (instead of the properties) when open
+    msgs_open: bool,
     bottom: BottomTab,
+    /// tab and selection seen last frame (a new selection closes the messages), and the
+    /// number of error messages already announced
+    msgs_seen: (u64, usize, Option<Selection>),
     examples: ExampleBrowser,
     /// component documentation dialog
     doc_kind: Option<&'static str>,
@@ -314,7 +321,9 @@ impl OmpApp {
             autorun: std::env::var("OMP_AUTORUN").is_ok(),
             shot: std::env::var("OMP_SCREENSHOT").ok().map(|p| (p, 0)),
             show_preview: std::env::var("OMP_PREVIEW").is_ok(),
+            msgs_open: false,
             bottom: BottomTab::Messages,
+            msgs_seen: (0, 0, None),
             examples: ExampleBrowser { filter: String::new(), physics: None, topic: None, selected: di, descriptions: Default::default(), thumbs: Default::default(), sketches: Default::default(), thumb_rx: None },
             doc_kind: None,
             manual: None,
@@ -554,8 +563,14 @@ impl OmpApp {
             return;
         }
         if let Some(b) = d.start_run() {
-            self.bottom = b;
+            self.open_msgs(b);
         }
+    }
+
+    /// Shows the messages / model check tab in the side panel.
+    pub(super) fn open_msgs(&mut self, tab: BottomTab) {
+        self.bottom = tab;
+        self.msgs_open = true;
     }
 
     /// Shortcuts: new / close / open tab, next / previous tab, run, save, undo / redo.
@@ -705,7 +720,7 @@ impl OmpApp {
                         self.pending = None;
                         self.activate(i);
                         if let Some(b) = self.docs[i].start_run() {
-                            self.bottom = b;
+                            self.open_msgs(b);
                         }
                     }
                     Some(_) => self.pending = None,
@@ -812,17 +827,29 @@ impl OmpApp {
         let issues = d.issues.clone();
         let mut open_fe = None;
         let mut changed = false;
-        let title = match d.canvas.selected {
-            Some(Selection::Comp(_)) => "Component",
-            Some(Selection::Conn(_)) => "Connection",
-            Some(Selection::Note(_)) => "Note",
-            None => "Model info",
+        // a component's panel is titled with its name; its documentation button sits left of the close button
+        let (title, doc_of) = match d.canvas.selected {
+            Some(Selection::Comp(id)) => match d.project.comp(id) {
+                Some(c) => (if c.name.trim().is_empty() { "Component".to_string() } else { c.name.clone() }, library::def(&c.kind).map(|def| def.kind)),
+                None => ("Component".to_string(), None),
+            },
+            Some(Selection::Conn(_)) => ("Connection".to_string(), None),
+            Some(Selection::Note(_)) => ("Note".to_string(), None),
+            None => ("Model info".to_string(), None),
         };
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close = ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Close the panel").clicked();
+                if let Some(kind) = doc_of
+                    && ui.add(egui::Button::new(icons::atom(ic::BOOK)).frame_when_inactive(false)).on_hover_text("Component documentation: interfaces, attributes and modelling notes").clicked()
+                {
+                    *doc_kind = Some(kind);
+                }
+                // the title takes the space left of the buttons
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+                });
             });
         });
         ui.separator();
@@ -835,7 +862,7 @@ impl OmpApp {
         }
         egui::ScrollArea::vertical().id_salt("props").show(ui, |ui| match d.canvas.selected.clone() {
             Some(Selection::Comp(id)) => {
-                let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_fe_editor: &mut open_fe, open_doc: &mut *doc_kind };
+                let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_fe_editor: &mut open_fe };
                 changed |= props::component_editor(ui, &mut d.project, id, &mut ctx);
                 ui.add_space(8.0);
                 if ui.add(icons::button(ic::TRASH, "Delete component")).clicked() {
@@ -901,6 +928,7 @@ impl OmpApp {
             ui.checkbox(&mut d.preview_view.show_names, "labels");
             ui.checkbox(&mut d.preview_view.show_ground, "ground");
             ui.checkbox(&mut d.preview_view.show_axes, "joint axes").on_hover_text("Show each joint's axis direction");
+            ui.checkbox(&mut d.preview_view.show_glyphs, "joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts");
             if let Some(p) = &d.preview {
                 d.preview_view.follow_menu(ui, "preview_follow", &p.visuals);
             }
@@ -935,17 +963,30 @@ impl OmpApp {
         }
     }
 
-    fn messages_panel(ui: &mut egui::Ui, d: &mut Doc, bottom: &mut BottomTab) {
+    /// Messages and model check in the side panel (opened from the title bar's check badge and
+    /// messages button). Returns true when it should be closed.
+    fn messages_panel(ui: &mut egui::Ui, d: &mut Doc, bottom: &mut BottomTab) -> bool {
+        let mut close = false;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut *bottom, BottomTab::Messages, RichText::new("Messages").strong());
-            let nerr = d.issues.iter().filter(|i| i.error).count();
-            ui.selectable_value(&mut *bottom, BottomTab::Checks, RichText::new(format!("Model check ({nerr} errors, {} warnings)", d.issues.len() - nerr)).strong());
-            if *bottom == BottomTab::Messages && ui.small_button("clear").clicked() {
-                d.messages.clear();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Close the panel").clicked();
+                if *bottom == BottomTab::Messages && ui.small_button("clear").clicked() {
+                    d.messages.clear();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.selectable_value(&mut *bottom, BottomTab::Messages, RichText::new("Messages").strong());
+                    let nerr = d.issues.iter().filter(|i| i.error).count();
+                    ui.selectable_value(&mut *bottom, BottomTab::Checks, RichText::new(format!("Model check ({nerr} errors, {} warnings)", d.issues.len() - nerr)).strong());
+                });
+            });
         });
-        egui::ScrollArea::vertical().stick_to_bottom(*bottom == BottomTab::Messages).id_salt("msgs").show(ui, |ui| match *bottom {
+        ui.separator();
+        egui::ScrollArea::vertical().stick_to_bottom(*bottom == BottomTab::Messages).auto_shrink([false, false]).id_salt("msgs").show(ui, |ui| match *bottom {
             BottomTab::Messages => {
+                if d.messages.is_empty() {
+                    ui.label(RichText::new("no messages").weak());
+                }
                 for (err, m) in &d.messages {
                     if *err {
                         ui.colored_label(Color32::from_rgb(235, 100, 80), m);
@@ -971,11 +1012,13 @@ impl OmpApp {
                     }
                 }
                 if let Some(s) = sel {
+                    // selecting the culprit shows its properties in the side panel
                     d.canvas.selected = Some(s);
                     d.view = View::Map;
                 }
             }
         });
+        close
     }
 
     fn fe_editor_window(ctx: &egui::Context, d: &mut Doc) {
@@ -1014,8 +1057,13 @@ impl OmpApp {
                     ui.label(RichText::new(w).small().color(col));
                 });
             }
+            // selection by surface topology (tangent chain, edge chain, CAD face): picked by a click
+            let pick_id = egui::Id::unique("fe_pick_mode");
+            let (mut mode, mut angle, mut status) = ui.data(|dd| dd.get_temp::<(u8, f64, String)>(pick_id)).unwrap_or((0, omp::fe::DEFAULT_TANGENT_ANGLE, String::new()));
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.fe_editor.paint, (icons::atom(ic::BRUSH), "Paint"));
+                if ui.checkbox(&mut d.fe_editor.paint, (icons::atom(ic::BRUSH), "Paint")).changed() && d.fe_editor.paint {
+                    mode = 0;
+                }
                 if part.areas.is_empty() {
                     ui.label(RichText::new("add a connection area to paint").weak());
                 } else {
@@ -1032,6 +1080,83 @@ impl OmpApp {
                     d.fe_editor.view.fitted = false;
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Pick by click");
+                let modes = [
+                    (1u8, "Tangent chain", "all connected surface facets whose normals change by less than the angle across each shared edge (lines: the chain of elements)"),
+                    (2, "Edge chain", "the sharp edge or outline under the cursor, followed while it turns by less than the angle"),
+                    (3, "Surface patch", "the whole surface patch under the cursor of an imported part: a B-rep face (STEP / IGES / BREP), a group, or a smooth region (STL / OBJ, bounded by edges sharper than the patch crease angle of the shape)"),
+                ];
+                for (k, name, tip) in modes {
+                    if ui.selectable_label(mode == k, name).on_hover_text(tip).clicked() {
+                        mode = if mode == k { 0 } else { k };
+                        status.clear();
+                        if mode != 0 {
+                            d.fe_editor.paint = false;
+                        }
+                    }
+                }
+                if mode == 1 || mode == 2 {
+                    ui.label("angle");
+                    ui.add(egui::DragValue::new(&mut angle).speed(0.5).range(0.0..=180.0).suffix("°")).on_hover_text("largest change of direction between neighbouring facets / edges that still belongs to the chain");
+                }
+                if !status.is_empty() {
+                    ui.label(RichText::new(&status).small().weak());
+                }
+            });
+            // surface patches of imported parts (B-rep faces, groups, smooth regions of STL / OBJ)
+            let patches = omp::fe::select::import_patches(&part);
+            if !patches.is_empty() && !part.areas.is_empty() {
+                let ai = d.fe_editor.area.min(part.areas.len() - 1);
+                if ui.small_button("Paint → patches").on_hover_text("replace the painted strokes of the selected area that cover whole patches by those patches").clicked() {
+                    let mut np = part.clone();
+                    let mut out = vec![];
+                    let mut changed = false;
+                    for s in std::mem::take(&mut np.areas[ai].sel) {
+                        match mesh.paint_to_patches(&s, part.dim) {
+                            Some(v) => {
+                                changed = true;
+                                for p in v {
+                                    if !out.contains(&p) {
+                                        out.push(p);
+                                    }
+                                }
+                            }
+                            None => out.push(s),
+                        }
+                    }
+                    np.areas[ai].sel = out;
+                    if changed {
+                        new_part = Some(np);
+                        status = "painted strokes replaced by patches".into();
+                    } else {
+                        status = "no painted stroke covers whole patches".into();
+                    }
+                }
+                egui::CollapsingHeader::new(format!("Surface patches ({})", patches.len())).id_salt("fe_patches").show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        for (pid, p) in patches.iter().take(400) {
+                            let sel = omp::fe::Selector::CadFace { feature: pid.feature, face: pid.face };
+                            let have = part.areas[ai].sel.contains(&sel);
+                            ui.horizontal(|ui| {
+                                if ui.small_button(if have { "remove" } else { "add" }).on_hover_text(format!("{} the patch to the area '{}'", if have { "remove" } else { "add" }, part.areas[ai].name)).clicked() {
+                                    let mut np = part.clone();
+                                    if have {
+                                        np.areas[ai].sel.retain(|x| *x != sel);
+                                    } else {
+                                        np.areas[ai].sel.push(sel.clone());
+                                    }
+                                    new_part = Some(np);
+                                }
+                                ui.label(RichText::new(format!("{} · {} m² · {} triangles", p.name, omp::model::fmt_num(p.area), p.tris)).small());
+                            });
+                        }
+                        if patches.len() > 400 {
+                            ui.label(RichText::new(format!("… {} more", patches.len() - 400)).weak());
+                        }
+                    });
+                });
+            }
             // area membership colors
             let palette = [Color32::from_rgb(255, 120, 80), Color32::from_rgb(90, 220, 120), Color32::from_rgb(110, 160, 255), Color32::from_rgb(240, 210, 70), Color32::from_rgb(220, 110, 220), Color32::from_rgb(80, 220, 220)];
             let mut points = vec![];
@@ -1059,7 +1184,13 @@ impl OmpApp {
                 points,
                 overlay: legend,
                 paint_mode: d.fe_editor.paint,
-                hint: Some(if d.fe_editor.paint { "left-drag: paint the selected area · right-drag: orbit · scroll: zoom".into() } else { "drag: orbit · scroll: zoom · tick Paint to paint connection areas".into() }),
+                hint: Some(if d.fe_editor.paint {
+                    "left-drag: paint the selected area · right-drag: orbit · scroll: zoom".into()
+                } else if mode != 0 {
+                    "click: add the chain / face under the cursor to the selected area · drag: orbit · scroll: zoom".into()
+                } else {
+                    "drag: orbit · scroll: zoom · tick Paint or pick by click to select connection areas".into()
+                }),
                 ..Default::default()
             };
             let ev = d.fe_editor.view.show(ui, &vis, &snap, &o);
@@ -1084,6 +1215,40 @@ impl OmpApp {
             } else {
                 d.fe_editor.last = None;
             }
+            if mode != 0 && !part.areas.is_empty() && ev.clicked.is_some() {
+                if let Some(w) = ev.hover_point {
+                    use omp::fe::Selector as Sel;
+                    status.clear();
+                    let tangent = if part.dim == omp::fe::PartDim::Line { Sel::TangentEdge { seed: w, angle, crease: omp::fe::DEFAULT_CREASE_ANGLE } } else { Sel::Tangent { seed: w, angle } };
+                    let picked = match mode {
+                        1 => Some(tangent),
+                        2 if mesh.edge_distance(w, omp::fe::DEFAULT_CREASE_ANGLE) <= 2.0 * mesh.mean_edge() => Some(Sel::TangentEdge { seed: w, angle, crease: omp::fe::DEFAULT_CREASE_ANGLE }),
+                        2 => {
+                            status = "no sharp edge or outline near the click".into();
+                            None
+                        }
+                        _ => match mesh.cad_face_at(w) {
+                            Some(f) => Some(Sel::CadFace { feature: f.feature, face: f.face }),
+                            None => {
+                                status = "no surface patch here (the part has no imported surface): tangent chain used".into();
+                                Some(tangent)
+                            }
+                        },
+                    };
+                    if let Some(sel) = picked {
+                        let n = mesh.topology_select(&sel).map(|p| p.nodes.len()).unwrap_or(0);
+                        let note = if status.is_empty() { String::new() } else { format!(" ({status})") };
+                        status = format!("added {}: {n} nodes{note}", sel.name().to_lowercase());
+                        let mut np = part.clone();
+                        let ai = d.fe_editor.area.min(np.areas.len() - 1);
+                        if !np.areas[ai].sel.contains(&sel) {
+                            np.areas[ai].sel.push(sel);
+                            new_part = Some(np);
+                        }
+                    }
+                }
+            }
+            ui.data_mut(|dd| dd.insert_temp(pick_id, (mode, angle, status.clone())));
         });
         if let Some(np) = new_part {
             if let Some(c) = d.project.comp_mut(id) {
@@ -1113,10 +1278,10 @@ impl OmpApp {
             ui.label(RichText::new(&doc.notes).italics());
         }
         ui.add_space(8.0);
-        if !doc.ports.is_empty() {
-            ui.label(RichText::new("Ports").strong());
-            egui::Grid::new(("doc_ports", d.kind)).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                for (n, t) in &doc.ports {
+        if !doc.interfaces.is_empty() {
+            ui.label(RichText::new("Interfaces").strong());
+            egui::Grid::new(("doc_interfaces", d.kind)).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                for (n, t) in &doc.interfaces {
                     ui.label(RichText::new(n).monospace());
                     ui.label(t);
                     ui.end_row();
@@ -1313,13 +1478,17 @@ impl eframe::App for OmpApp {
         if self.autorun {
             self.autorun = false;
             if let Some(b) = self.docs[self.active].start_run() {
-                self.bottom = b;
+                self.open_msgs(b);
             }
         }
         // every tab polls its own run; only the shown one rebuilds its preview
         let active = self.active;
         for (i, d) in self.docs.iter_mut().enumerate() {
             d.poll(i == active);
+            // pause animations, frame export and audio of models not shown in the Results view
+            if self.home || i != active || d.view != View::Results {
+                d.rview.pause();
+            }
         }
         for job in self.assistant.take_jobs() {
             self.docs[self.active].run_job(job);
@@ -1354,9 +1523,29 @@ impl eframe::App for OmpApp {
             self.home_page(ui);
         } else {
             self.view_bar(ui);
-            let OmpApp { docs, active, lib_filter, lib_physics, bottom, doc_kind, new_param, .. } = self;
+            let OmpApp { docs, active, lib_filter, lib_physics, bottom, doc_kind, new_param, msgs_open, msgs_seen, .. } = self;
             let d = &mut docs[*active];
-            egui::Panel::bottom("msgs").default_size(110.0).resizable(true).show(ui, |ui| Self::messages_panel(ui, d, bottom));
+            // a newly selected component / connection takes the side panel back from the messages;
+            // a new error message (failed run, save error) opens them
+            let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
+            if msgs_seen.0 == d.id {
+                if d.canvas.selected.is_some() && d.canvas.selected != msgs_seen.2 {
+                    *msgs_open = false;
+                }
+                if nerr_msgs > msgs_seen.1 {
+                    *bottom = BottomTab::Messages;
+                    *msgs_open = true;
+                }
+            }
+            *msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
+            if *msgs_open {
+                let mut close = false;
+                egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| close = Self::messages_panel(ui, d, bottom));
+                if close {
+                    *msgs_open = false;
+                }
+            }
+            let msgs_shown = *msgs_open;
             match d.view {
                 View::Map => {
                     egui::Panel::left("library").default_size(270.0).resizable(true).show(ui, |ui| Self::library_panel(ui, d, lib_filter, lib_physics));
@@ -1364,14 +1553,14 @@ impl eframe::App for OmpApp {
                     if d.canvas.selected.is_some() {
                         d.canvas.show_info = false;
                     }
-                    if d.canvas.selected.is_some() || d.canvas.show_info {
+                    if !msgs_shown && (d.canvas.selected.is_some() || d.canvas.show_info) {
                         egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| Self::props_panel(ui, d, doc_kind));
                     }
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let r = ui.toggle_value(&mut d.canvas.edit_conn, (icons::atom(ic::LINK), "Edit connections")).on_hover_text(
-                                "Click a component, then another one, to connect them (the ports are chosen automatically, or in a popup when several fit). \
-                                 The line attaches to the facing sides of the two boxes. Click a line to edit its ports.",
+                                "Click a component, then another one, to connect them (the interfaces are chosen automatically, or in a popup when several fit). \
+                                 The line attaches to the facing sides of the two boxes. Click a line to edit its interfaces.",
                             );
                             if r.changed() {
                                 d.canvas.pick = None;
@@ -1432,7 +1621,7 @@ impl eframe::App for OmpApp {
     }
 }
 
-/// Attribute panel of a selected connection: the ports at both ends (only compatible ones are
+/// Attribute panel of a selected connection: the interfaces at both ends (only compatible ones are
 /// offered), where the line attaches to the boxes, bend points. Returns true if the model changed.
 fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas: &mut Canvas) -> bool {
     let mut changed = false;
@@ -1440,32 +1629,32 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
     let (name_a, name_b) = (project.comp(c.a.comp).map(|c| c.name.clone()).unwrap_or_default(), project.comp(c.b.comp).map(|c| c.name.clone()).unwrap_or_default());
     ui.label(RichText::new(format!("{name_a} ↔ {name_b}")).weak());
     ui.add_space(6.0);
-    // candidate ports for each end, with the other end fixed (excluding this connection)
+    // candidate interfaces for each end, with the other end fixed (excluding this connection)
     let mut others = project.clone();
     others.connections.remove(i);
-    let opts_a: Vec<String> = omp::validate::port_pairs(&others, c.a.comp, None, c.b.comp, Some(&c.b.port)).into_iter().map(|x| x.0).collect();
-    let opts_b: Vec<String> = omp::validate::port_pairs(&others, c.a.comp, Some(&c.a.port), c.b.comp, None).into_iter().map(|x| x.1).collect();
-    egui::Grid::new("conn_ports").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        for (end, cname, port, opts) in [(0, &name_a, c.a.port.clone(), opts_a), (1, &name_b, c.b.port.clone(), opts_b)] {
-            ui.label(format!("{cname} port"));
-            let mut sel = port.clone();
-            egui::ComboBox::from_id_salt(("conn_port", end)).selected_text(sel.clone()).show_ui(ui, |ui| {
+    let opts_a: Vec<String> = omp::validate::interface_pairs(&others, c.a.comp, None, c.b.comp, Some(&c.b.interface)).into_iter().map(|x| x.0).collect();
+    let opts_b: Vec<String> = omp::validate::interface_pairs(&others, c.a.comp, Some(&c.a.interface), c.b.comp, None).into_iter().map(|x| x.1).collect();
+    egui::Grid::new("conn_interfaces").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        for (end, cname, interface, opts) in [(0, &name_a, c.a.interface.clone(), opts_a), (1, &name_b, c.b.interface.clone(), opts_b)] {
+            ui.label(format!("{cname} interface"));
+            let mut sel = interface.clone();
+            egui::ComboBox::from_id_salt(("conn_interface", end)).selected_text(sel.clone()).show_ui(ui, |ui| {
                 let mut all = opts.clone();
-                if !all.contains(&port) {
-                    all.insert(0, port.clone());
+                if !all.contains(&interface) {
+                    all.insert(0, interface.clone());
                 }
                 for o in all {
                     ui.selectable_value(&mut sel, o.clone(), o);
                 }
             })
             .response
-            .on_hover_text("Only ports that can be wired to the other end are listed");
-            if sel != port {
+            .on_hover_text("Only interfaces that can be wired to the other end are listed");
+            if sel != interface {
                 let cn = &mut project.connections[i];
                 if end == 0 {
-                    cn.a.port = sel;
+                    cn.a.interface = sel;
                 } else {
-                    cn.b.port = sel;
+                    cn.b.interface = sel;
                 }
                 changed = true;
             }
@@ -1481,9 +1670,9 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
         changed = true;
     }
     if !cn.auto_sides {
-        let mut at_ports = cn.ends.is_none();
-        if ui.checkbox(&mut at_ports, "Attach at the ports").changed() {
-            cn.ends = if at_ports { None } else { Some([omp::model::PortPlace { side: Side::Right, order: 0.5 }, omp::model::PortPlace { side: Side::Left, order: 0.5 }]) };
+        let mut at_interfaces = cn.ends.is_none();
+        if ui.checkbox(&mut at_interfaces, "Attach at the interfaces").changed() {
+            cn.ends = if at_interfaces { None } else { Some([omp::model::InterfacePlace { side: Side::Right, order: 0.5 }, omp::model::InterfacePlace { side: Side::Left, order: 0.5 }]) };
             changed = true;
         }
         if let Some(ends) = cn.ends.as_mut() {

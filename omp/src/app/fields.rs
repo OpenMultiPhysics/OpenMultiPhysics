@@ -11,6 +11,7 @@
 
 use super::icons::{self, ui, views};
 use super::view3d::{DrawOpts, View3D};
+use super::viewkit::{fmt2, FieldVis};
 use eframe::egui::{self, Color32, RichText};
 use omp::run::{CaseResult, Snapshot};
 use omp::wbm_link::FieldResult;
@@ -190,7 +191,8 @@ pub struct FieldView {
     pub anim_speed: f32,
     pub phase: f64,
     pub planes: bool,
-    pub surfaces: bool,
+    /// primary field (colored boundary surfaces) and slice opacity
+    pub vis: FieldVis,
     pub outlines: bool,
     /// editable slices (fields with an evaluator)
     pub slices: Vec<Slice>,
@@ -222,7 +224,7 @@ impl Default for FieldView {
             anim_speed: 0.5,
             phase: 0.0,
             planes: true,
-            surfaces: true,
+            vis: FieldVis::default(),
             outlines: true,
             slices: vec![],
             slice_res: 180,
@@ -340,12 +342,12 @@ impl FieldView {
         ui.checkbox(&mut self.auto_range, "auto range").on_hover_text("Robust range (1st–99th percentile) of the shown values; fixed over the cycle while animating");
         if !self.auto_range {
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut self.range.0).speed(0.1).prefix("min "));
-                ui.add(egui::DragValue::new(&mut self.range.1).speed(0.1).prefix("max "));
+                ui.add(egui::DragValue::new(&mut self.range.0).speed(0.1).prefix("min ").custom_formatter(|v, _| fmt2(v)));
+                ui.add(egui::DragValue::new(&mut self.range.1).speed(0.1).prefix("max ").custom_formatter(|v, _| fmt2(v)));
             });
         }
         ui.checkbox(&mut self.planes, "slices / cut planes");
-        ui.checkbox(&mut self.surfaces, "boundary surfaces");
+        self.vis.controls(ui, "primary field (boundary surfaces)", self.planes);
         ui.checkbox(&mut self.outlines, "outlines");
         ui.separator();
         egui::CollapsingHeader::new(RichText::new(format!("Slices ({})", self.slices.iter().filter(|s| s.on).count())).strong()).id_salt("field_slices").default_open(true).show(ui, |ui| self.slice_editor(ui, f));
@@ -353,7 +355,7 @@ impl FieldView {
         egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", f.freqs.len())).strong()).id_salt("field_freqs").default_open(false).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("field_freq_list").max_height(220.0).show(ui, |ui| {
                 for (k, fr) in f.freqs.iter().enumerate() {
-                    ui.selectable_value(&mut self.freq, k, format!("{} Hz", omp::model::fmt_num(*fr)));
+                    ui.selectable_value(&mut self.freq, k, format!("{} Hz", fmt2(*fr)));
                 }
             });
         });
@@ -458,7 +460,7 @@ impl FieldView {
         true
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], case: usize) {
+    pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], case: usize, export: &mut super::results::anim_export::State) {
         let fields = case_fields(results, case);
         if fields.is_empty() {
             ui.label(RichText::new("No field results: the Acoustics (WBM) component stores pressure fields when 'Store pressure fields' is on.").weak());
@@ -472,28 +474,38 @@ impl FieldView {
         }
         self.prepare(ci, f);
         self.freq = self.freq.min(f.freqs.len() - 1);
-        // playback, scrubbing and camera only: everything else is in the tree on the left
+        // an export of one cycle steps the phase
+        if let Some(fr) = export.cycle_pre(ui.ctx()) {
+            self.phase = fr * std::f64::consts::TAU;
+        }
+        // playback, frequency selection and camera only: everything else is in the tree on the left
         ui.horizontal_wrapped(|ui| {
-            ui.label("Frequency");
-            let mut k = self.freq;
-            ui.spacing_mut().slider_width = (ui.available_width() - 420.0).clamp(120.0, 600.0);
-            ui.add(egui::Slider::new(&mut k, 0..=f.freqs.len() - 1).custom_formatter(|v, _| format!("{:.1} Hz", f.freqs[(v as usize).min(f.freqs.len() - 1)])));
-            self.freq = k;
             if ui.button(icons::atom(if self.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period: the complex amplitude rotates as p·e^{jωt}; magnitude and SPL show the instantaneous pressure").clicked() {
                 self.animate = !self.animate;
             }
-            ui.add(egui::Slider::new(&mut self.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s"));
+            ui.add(egui::Slider::new(&mut self.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s").max_decimals(2));
             let mut deg = self.phase.to_degrees();
-            if ui.add(egui::DragValue::new(&mut deg).range(0.0..=360.0).suffix("°").prefix("ωt ")).changed() {
+            if ui.add(egui::DragValue::new(&mut deg).range(0.0..=360.0).suffix("°").prefix("ωt ").max_decimals(2)).changed() {
                 self.phase = deg.to_radians();
                 self.animate = false;
             }
+            if let Some(fr) = export.cycle_controls(ui, self.phase / std::f64::consts::TAU) {
+                self.phase = fr * std::f64::consts::TAU;
+            }
+            ui.separator();
+            ui.label("Frequency");
+            egui::ComboBox::from_id_salt("field_freq_sel").width(110.0).selected_text(format!("{} Hz", fmt2(f.freqs[self.freq]))).show_ui(ui, |ui| {
+                for (k, fr) in f.freqs.iter().enumerate() {
+                    ui.selectable_value(&mut self.freq, k, format!("{} Hz", fmt2(*fr)));
+                }
+            });
             if ui.button("Fit").on_hover_text("Fit the camera to the field").clicked() {
                 self.view.fitted = false;
             }
         });
+        export.set_area(ui);
         // paused animations keep their phase
-        if self.animate {
+        if self.animate && !export.active() {
             let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
             self.phase = (self.phase + dt * std::f64::consts::TAU * self.anim_speed as f64) % std::f64::consts::TAU;
             ui.ctx().request_repaint();
@@ -511,7 +523,7 @@ impl FieldView {
                 if self.planes && live_shown.is_none() {
                     plane_t.push(*t);
                 }
-            } else if self.surfaces {
+            } else if self.vis.primary {
                 surf_t.push(*t);
             }
         }
@@ -574,6 +586,8 @@ impl FieldView {
             Color32::from_rgb(c[0], c[1], c[2])
         };
         let colors: Vec<Color32> = sv.iter().map(|x| col(*x)).collect();
+        // slices (cut planes) share the vertices of the surfaces; only they take the slice opacity
+        let slice_colors: Vec<Color32> = colors.iter().map(|c| self.vis.slice_color(*c)).collect();
         if !self.view.fitted {
             let (a, b) = self.bounds;
             self.view.fit_box(a, b);
@@ -588,9 +602,9 @@ impl FieldView {
         }
         let points = f.points.iter().map(|p| (p.map(|x| x as f64), Color32::from_rgb(255, 220, 40), 4.0)).collect();
         let mut overlay = if animate || self.phase != 0.0 {
-            format!("{}: {} · {:.1} Hz · ωt = {:.0}°", f.comp, f.name, f.freqs[self.freq], self.phase.to_degrees())
+            format!("{}: {} · {} Hz · ωt = {}", f.comp, f.name, fmt2(f.freqs[self.freq]), super::viewkit::fmt_deg(self.phase.to_degrees()))
         } else {
-            format!("{}: {} · {:.1} Hz", f.comp, f.name, f.freqs[self.freq])
+            format!("{}: {} · {} Hz", f.comp, f.name, fmt2(f.freqs[self.freq]))
         };
         if pending {
             overlay.push_str("\nevaluating slices …");
@@ -598,7 +612,7 @@ impl FieldView {
         let o = DrawOpts {
             overlay,
             legend: Some((q.label(&f.unit, animate), lo as f32, hi as f32)),
-            surfaces: vec![(verts.clone(), plane_t, colors.clone(), false), (verts, surf_t, colors, true)],
+            surfaces: vec![(verts.clone(), plane_t, slice_colors, false), (verts, surf_t, colors, true)],
             lines3d,
             points,
             hint: Some("drag: orbit · shift/right-drag: pan · scroll: zoom · yellow dots: probes and sources · slices: tree on the left".into()),

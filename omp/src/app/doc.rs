@@ -220,6 +220,9 @@ impl Doc {
         if self.fe_editor.comp.map(|id| self.project.comp(id).is_none()).unwrap_or(false) {
             self.fe_editor.comp = None;
         }
+        // drags, a bend point and a connection waiting for its interfaces refer to components and
+        // connections of the state that was just replaced
+        self.canvas.reset_transient();
     }
 
     /// Applies one edit that the assistant or an MCP client queued (it arrives from another
@@ -246,6 +249,11 @@ impl Doc {
             self.view = View::Map;
             self.changed_at = Some(Instant::now() - Duration::from_secs(10));
         }
+        if (results_changed || replaced) && self.running() {
+            // results or the whole model were replaced under a run in progress: its streamed samples
+            // would be appended to the new results, so the run is stopped and detached
+            self.detach_run();
+        }
         if results_changed {
             self.rview.reset(&self.results);
             // results of the tool run belong to the model as it is now
@@ -263,6 +271,19 @@ impl Doc {
         {
             self.canvas.selected = None;
         }
+    }
+
+    /// Stops the run in progress without waiting for it: its thread winds down on the cancel flag and
+    /// whatever it still sends is dropped with the channel.
+    fn detach_run(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.rx = None;
+        self.run_project = None;
+        self.results_project = None;
+        self.progress.clear();
+        self.rview.live.clear();
+        self.rview.live_progress.clear();
+        self.messages.push((true, "the run was stopped: the assistant replaced the model or the results while it was running".into()));
     }
 
     /// Starts the study (no confirmation: the GUI asks first when results are already there).
@@ -303,17 +324,29 @@ impl Doc {
     /// (hidden tabs do not rebuild their preview).
     pub fn poll(&mut self, active: bool) {
         // background preview
-        if let Some(rx) = &self.preview_rx
-            && let Ok(p) = rx.try_recv() {
-                if !self.preview_view.fitted || self.preview.as_ref().map(|q| q.visuals.is_empty()).unwrap_or(true) {
-                    self.preview_view.fitted = false;
+        if let Some(rx) = &self.preview_rx {
+            match rx.try_recv() {
+                Ok(p) => {
+                    if !self.preview_view.fitted || self.preview.as_ref().map(|q| q.visuals.is_empty()).unwrap_or(true) {
+                        self.preview_view.fitted = false;
+                    }
+                    self.preview = Some(p);
+                    self.preview_rx = None;
                 }
-                self.preview = Some(p);
-                self.preview_rx = None;
+                // the worker died (a panic while assembling an odd intermediate model): without this the
+                // channel would stay "busy" and the next edit would never rebuild the preview
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.preview_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+        }
         // the preview also resolves joint locations for the attribute editor, so it is rebuilt
         // on the model map even when its window is closed
-        if active && self.preview_rx.is_none() && self.view == View::Map
+        // (not while a run is in progress: the run works on its own snapshot of the model, and the
+        // preview of an edited / undone model would assemble a second Chrono system next to it;
+        // `changed_at` stays set, so the preview follows once the run is done)
+        if active && self.preview_rx.is_none() && self.rx.is_none() && self.view == View::Map
             && let Some(t) = self.changed_at
                 && t.elapsed() > Duration::from_millis(350) {
                     self.changed_at = None;
@@ -329,7 +362,20 @@ impl Doc {
                 }
         let Some(rx) = &self.rx else { return };
         let mut finished = false;
-        while let Ok(m) = rx.try_recv() {
+        loop {
+            let m = match rx.try_recv() {
+                Ok(m) => m,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // the run thread ended without its final message (a panic): end the run here, else
+                    // the tab would show a run in progress forever
+                    if !finished {
+                        self.messages.push((true, "the run ended unexpectedly (the worker thread stopped)".into()));
+                    }
+                    finished = true;
+                    break;
+                }
+            };
             match m {
                 RunMsg::Progress { case, frac } => {
                     if let Some(p) = self.progress.iter_mut().find(|p| p.0 == case) {

@@ -88,6 +88,20 @@ pub struct Spark {
     pub phi_charge: f64,
 }
 
+/// Time constant [s] of the speed filter whose derivative is the engine acceleration used by the idle
+/// control and the fuel cut-off (the cylinders' speed pulsates within a cycle).
+const RATE_TAU: f64 = 0.08;
+/// Lead time [s] of the idle proportional action (about the intake manifold filling time constant).
+const IDLE_LEAD: f64 = 0.3;
+/// Delay [s] from the return of the fuel to the first torque (injection, wall film, intake stroke,
+/// power stroke): the fuel cut ends this long before the speed reaches its re-entry level.
+const FUEL_LEAD: f64 = 0.3;
+/// Closed-loop λ trim after a fuel cut: always frozen for `CL_HOLD` s, then up to `CL_FLUSH` s more
+/// while the sensor still reads the air flushed through the exhaust (λ above `CL_LEAN`).
+const CL_HOLD: f64 = 0.4;
+const CL_FLUSH: f64 = 1.6;
+const CL_LEAN: f64 = 1.1;
+
 /// Engine control unit.
 #[derive(Clone, Debug)]
 pub struct Ecu {
@@ -100,7 +114,8 @@ pub struct Ecu {
     pub accel_enrich: f64,
     /// rate of the averaged MAP [Pa/s]
     pub map_rate: f64,
-    /// time left before the closed loop resumes after a fuel cut [s]
+    /// timer of the closed-loop hold: set to `CL_HOLD + CL_FLUSH` [s] during a fuel cut and counted down
+    /// after it; the loop resumes below `CL_FLUSH` once the sensor no longer reads the flushed air
     pub cl_hold: f64,
     pub map_slow: f64,
     pub idle_kp: f64,
@@ -132,6 +147,8 @@ pub struct Ecu {
     pub cyls: Vec<usize>,
     // state
     pub idle_i: f64,
+    /// speed filtered with `RATE_TAU` [rpm] (0: not started)
+    pub rpm_lp: f64,
     pub trim: f64,
     pub rev_cut: bool,
     pub decel_cut: bool,
@@ -180,15 +197,41 @@ impl Runtime {
             let pedal = e.pedal.eval(t).clamp(0.0, 100.0);
             let mut e = self.ecus[ei].clone();
             // ---- throttle: drive-by-wire with idle speed control
+            //
+            // Idle speed control: u = base + Kp·(err − T_l·ṅ) + I, İ = Ki·err, err = n_idle − n [rpm],
+            // u in % throttle, limited to [thr_min, 30 %]; the integrator stops while u sits on a
+            // limit and err pushes further into it (conditional integration), and it is held, not
+            // leaked, while the pedal is pressed or the fuel is cut (it keeps the throttle that balanced the load).
+            //
+            // Design. Speed: J·dω/dt = K·θ_m − (load), with θ_m the throttle through the manifold
+            // lag, θ_m = θ/(1 + τ s), τ = V_plenum / (η_v·V_d·n/120) ≈ 0.3 s at idle plus the actuator,
+            // and a delay T_d ≈ 0.15 s from the intake stroke to the power stroke. In rpm: the plant
+            // is k·e^(−T_d s)/(s·(1 + τ s)) with k = (30/π)·K/J. The torque gain K = dT/dθ is about
+            // dIMEP/dMAP · V_d/(4π) · dMAP/dθ = 15 bar/bar · 16 N·m/bar (2 L) · 0.055 bar/% ≈ 13 N·m/%
+            // for the 2 L four on a 0.2 kg·m² flywheel and about twice that (throttle area and engine
+            // size scale together) for the 5.7 L V8 on 0.35 kg·m², so k ≈ 600 rpm/s per % for both.
+            // The lead T_l = 0.3 s on the filtered acceleration cancels most of the manifold lag; with
+            // Kp = 0.003 %/rpm the crossover is ≈ 1.7 rad/s, Ti = Kp/Ki = 1.5 s costs 20° and the filter
+            // and the delay 20°: phase margin ≈ 40° (≈ 25° for twice the plant gain), gain margin
+            // above 5. The earlier Kp = 0.01, Ki = 0.05 had a crossover at 5 rad/s and no phase left
+            // (limit cycle). For other flywheels scale Kp and Ki with J / K so that k stays about 600.
             let idle = pedal < 1.0;
+            let lp0 = if e.rpm_lp > 0.0 { e.rpm_lp } else { rpm };
+            let accel = (rpm - lp0) / RATE_TAU;
+            e.rpm_lp = lp0 + (1.0 - (-dt / RATE_TAU).exp()) * (rpm - lp0);
             let err = e.idle_rpm - rpm;
-            if idle && err.abs() < 300.0 {
-                e.idle_i = (e.idle_i + e.idle_ki * err * dt).clamp(-0.5 * e.idle_base, 25.0);
+            let (lo, hi) = (e.thr_min.min(30.0), 30.0);
+            let idle_cmd = if idle {
+                let u = e.idle_base + e.idle_kp * (err - IDLE_LEAD * accel) + e.idle_i;
+                let saturated = (u >= hi && err > 0.0) || (u <= lo && err < 0.0);
+                // no integration while the fuel is cut: the throttle cannot change the speed then
+                if !saturated && !e.decel_cut && !e.rev_cut {
+                    e.idle_i = (e.idle_i + e.idle_ki * err * dt).clamp(-e.idle_base.max(0.0), hi - e.idle_base.min(hi));
+                }
+                (e.idle_base + e.idle_kp * (err - IDLE_LEAD * accel) + e.idle_i).clamp(lo, hi)
             } else {
-                e.idle_i *= (-dt / 0.5).exp();
-            }
-            // feed-forward (dashpot while coasting down) + bounded PI trim
-            let idle_cmd = if idle { (e.idle_base + (e.idle_kp * err).max(-0.3 * e.idle_base) + e.idle_i).clamp(0.0, 30.0) } else { 0.0 };
+                0.0
+            };
             e.throttle_cmd = (pedal + idle_cmd).clamp(e.thr_min, 100.0);
             // ---- fuel cuts
             if rpm > e.rev_limit {
@@ -196,21 +239,28 @@ impl Runtime {
             } else if rpm < e.rev_limit - 200.0 {
                 e.rev_cut = false;
             }
+            // deceleration fuel cut-off: fuel returns early enough, for the measured deceleration,
+            // that the first torque arrives as the speed reaches the idle speed
+            let decel = (-accel).max(0.0);
+            let resume = (e.idle_rpm + 200.0 + FUEL_LEAD * decel).min(e.idle_rpm + 1000.0);
             if e.dfco && idle && rpm > e.idle_rpm + 1200.0 {
                 e.decel_cut = true;
-            } else if !idle || rpm < e.idle_rpm + 500.0 {
+            } else if !idle || rpm < resume {
                 e.decel_cut = false;
             }
             // ---- speed-density fueling with closed-loop λ trim
             e.map_rate = if dt > 0.0 && e.map_slow > 0.0 { (map_slow - e.map_slow) / dt } else { 0.0 };
             e.map_slow = map_slow;
-            // closed loop held off during MAP transients and for 0.4 s after a fuel cut
+            // closed loop held off during MAP transients, after a fuel cut for CL_HOLD, and then while
+            // the sensor still reads the air flushed through the exhaust (at most CL_FLUSH more)
             if e.rev_cut || e.decel_cut {
-                e.cl_hold = 0.4;
+                e.cl_hold = CL_HOLD + CL_FLUSH;
             } else {
                 e.cl_hold = (e.cl_hold - dt).max(0.0);
             }
-            let steady = e.map_rate.abs() < 0.5e5 && e.cl_hold <= 0.0;
+            let burned = lambda_meas.is_none_or(|l| l < CL_LEAN);
+            let flush = e.cl_hold > CL_FLUSH || (e.cl_hold > 0.0 && !burned);
+            let steady = e.map_rate.abs() < 0.5e5 && !flush;
             if let (true, Some(lm)) = (e.closed_loop && t >= e.cl_start && !e.rev_cut && !e.decel_cut && steady, lambda_meas)
                 && lm.is_finite() {
                     let phi_meas = 1.0 / lm;

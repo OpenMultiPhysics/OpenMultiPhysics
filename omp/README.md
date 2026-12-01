@@ -5,7 +5,7 @@ with **all physics done by [Project Chrono](https://projectchrono.org)** (Chrono
 Chrono::FEA, Chrono::Modal, Chrono::Multicore, Chrono::Vehicle and Chrono::Peridynamics, bundled
 in `../chrono`) and steady-state acoustics by the wave based method (the WBM crate in `../wbm`).
 
-You place 0D, 1D, 2D and 3D components on a 2D **model map**, wire their ports together, set
+You place 0D, 1D, 2D and 3D components on a 2D **model map**, wire their interfaces together, set
 their attributes, and run a transient, static, modal or steady-state frequency-domain study.
 Electrical circuits, power converters, motor drives, lumped thermal networks, gas dynamics /
 combustion networks (engines, exhaust systems, gas turbines, detonation engines, with chemistry
@@ -22,7 +22,7 @@ Rust GUI (egui)  ──►  model map / live 3D preview / model check / case & r
 validate.rs: connection and model rules     fe/: geometry, meshing, connection areas
       │
       ▼
-assemble.rs: resolves the port network into Chrono objects
+assemble.rs: resolves the interface network into Chrono objects
       │  (C ABI)
       ▼
 bridge/omp_chrono.cpp, omp_vehicle.cpp  ──►  ChSystemSMC / NSC, ChSystemMulticoreSMC / NSC,
@@ -129,14 +129,14 @@ macOS builds the `.icns` at package time).
 | View | Purpose |
 |---|---|
 | **3D views** | Models, previews, thumbnails and results are rendered by a z-buffered software rasterizer (exact occlusion, smooth shading), with labels, arrows and legends drawn on top. Floors and vehicle terrains are drawn (SCM soil with its ruts: tiles around the vehicle are sampled every frame and kept, so the animation shows the whole deformed patch up to the shown frame); the "ground" checkbox hides them. |
-| **Model Map** | Component library (left; dimension → category tree, plus a separate **Vehicle** group), canvas and side panel (right). The panel shows the attribute editor of the selected item, or the model info (name, description, size), which is open by default and comes back with the **Model info** button right of the study type; close the panel with **✕** or by clicking an empty spot of the canvas. **Drag a library item onto the map** (or click it, then click the map). **Connecting:** drag from a port (generous pick radius) or from the border of a box and release anywhere on another box — the line attaches where you drew it, on any side of either box; drop on a port to choose that port. In **🔗 Edit connections** mode, click a component and then another one (or drag between them): the line attaches to the facing sides of the two boxes (shortest line, kept facing when the boxes move). The ports are chosen automatically when the pair is clear (e.g. the next free end of a joint), otherwise a popup asks for them. Click a line to edit it in the attribute panel: the port on each component (only compatible ports are offered), the sides it attaches to, bend points. **Tidy lines** attaches every line to facing sides. Drag a port onto a side of its own box to move it; drag a box's bottom-right corner to resize it; right-click → Set image… to show your own PNG / JPEG in the box. Drag a line to add a bend point, double-click a bend point to remove it. Right-click for duplicate / delete / straighten / reset ports / notes. **⌘/Ctrl+Z** undo, **⌘/Ctrl+Shift+Z** or **⌘/Ctrl+Y** redo. The **🧊 3D preview** button opens the assembled model in 3D. |
+| **Model Map** | Component library (left; dimension → category tree, plus a separate **Vehicle** group), canvas and side panel (right). The panel shows the attribute editor of the selected item, or the model info (name, description, size), which is open by default and comes back with the **Model info** button right of the study type; close the panel with **✕** or by clicking an empty spot of the canvas. **Drag a library item onto the map** (or click it, then click the map). **Connecting:** drag from an interface (generous pick radius) or from the border of a box and release anywhere on another box — the line attaches where you drew it, on any side of either box; drop on an interface to choose that interface. In **🔗 Edit connections** mode, click a component and then another one (or drag between them): the line attaches to the facing sides of the two boxes (shortest line, kept facing when the boxes move). The interfaces are chosen automatically when the pair is clear (e.g. the next free end of a joint), otherwise a popup asks for them. Click a line to edit it in the attribute panel: the interface on each component (only compatible interfaces are offered), the sides it attaches to, bend points. **Tidy lines** attaches every line to facing sides. Drag an interface onto a side of its own box to move it; drag a box's bottom-right corner to resize it; right-click → Set image… to show your own PNG / JPEG in the box. Drag a line to add a bend point, double-click a bend point to remove it. Right-click for duplicate / delete / straighten / reset interfaces / notes. **⌘/Ctrl+Z** undo, **⌘/Ctrl+Shift+Z** or **⌘/Ctrl+Y** redo. The **🧊 3D preview** button opens the assembled model in 3D. |
 | **Model check** | Validation rules run while you edit: issues are badges on the map and listed in the bottom panel; a connection that would create an error is refused with the reason. Runs are blocked while errors remain. |
-| **Example Library** | 208 examples, chosen in two tiers — physics group (Acoustics, CFD, Chemistry, Electrical, Fluids & combustion, Mechanics, Thermal; derived from the components, so a model belongs to every physics it simulates) then problem type (topic), picked from a menu (the ☰ button shows the current selection and lists *All* and the problem types of the chosen physics in alphabetical order with their example counts; the ✕ button next to it clears the filter) — with 3D thumbnails (model-map sketches for 0D models). By topic: 85 mechanics and finite element examples, mostly ports of Project Chrono demos (topics *Power-train*, *Mechanisms*, *Modal*, *FEA beams / shells / solids*, *Joints*, *Springs*, *Contact*, *Peridynamics*, *Vehicle*, *Frequency response*, *Thermo-elastic*, *Electrostatics*), 4 *Applications* (the *Nami scooter* port of `keonjoe/Nami-Simulator` — case parameters `rider_kg`, `speed_kph`, `bump_type`, `bump_h`, `bump_len` — plus a wind-turbine drivetrain, an elevator hoist and a washing-machine spin cycle), 27 *Electrical circuits* / *Electrical drives* (15 + 12), 8 *Heat transfer*, 1 battery thermal-runaway propagation example (circuit-level, topic *Reactive heat transfer*), 19 gas examples (*Gas dynamics* 4, *Combustion* 1, *Exhaust acoustics* 2, *Engines* 8, *Propulsion* 4), 6 *Refrigeration*, 14 *CFD* (*Flow past bodies*, *Fluid–structure interaction*, *Convective heat transfer*, *Reactive heat transfer*, *Propellers and rotors*), 7 *Chemistry (Cantera)* and 37 *Acoustics (WBM)*; searchable and grouped by topic. |
+| **Example Library** | 216 examples, chosen in two tiers — physics group (Acoustics, CFD, Chemistry, Electrical, Fluids & combustion, Mechanics, Thermal; derived from the components, so a model belongs to every physics it simulates) then problem type (topic), picked from a menu (the ☰ button shows the current selection and lists *All* and the problem types of the chosen physics in alphabetical order with their example counts; the ✕ button next to it clears the filter) — with 3D thumbnails (model-map sketches for 0D models). By topic: 86 mechanics and finite element examples, mostly interfaces of Project Chrono demos (topics *Power-train*, *Mechanisms*, *Modal*, *FEA beams / shells / solids*, *Joints*, *Springs*, *Contact*, *Peridynamics*, *Vehicle*, *Frequency response*, *Thermo-elastic*, *Electrostatics*), 4 *Applications* (the *Nami scooter* interface of `keonjoe/Nami-Simulator` — case parameters `rider_kg`, `speed_kph`, `bump_type`, `bump_h`, `bump_len` — plus a wind-turbine drivetrain, an elevator hoist and a washing-machine spin cycle), 5 *Robotics* (two-link arm with PD control and gravity compensation, SCARA, six-axis arm with PMSM joint drives and a delta robot, all pick and place, and a differential-drive robot with PMSM wheel drives), 27 *Electrical circuits* / *Electrical drives* (15 + 12), 8 *Heat transfer*, 1 battery thermal-runaway propagation example (circuit-level, topic *Reactive heat transfer*), 20 gas examples (*Gas dynamics* 4, *Combustion* 1, *Exhaust acoustics* 2, *Engines* 8, *Propulsion* 5), 6 *Refrigeration*, 14 *CFD* (*Flow past bodies*, *Fluid–structure interaction*, *Convective heat transfer*, *Reactive heat transfer*, *Propellers and rotors*), 8 *Chemistry (Cantera)* and 37 *Acoustics (WBM)*; searchable and grouped by topic. |
 | **AI Assistant** | The **🤖 Assistant** toolbar button opens a chat window with a language model of your choice that edits, runs and explains the open model; its **ⓘ Info** tab shows how to connect external MCP clients. See [AI assistant and MCP](#ai-assistant-and-mcp). |
 | **Help** | Every attribute and Run Setup field has an ⓘ info icon (meaning, formula, Chrono class / method). **📖 Component documentation** in the attribute editor opens the reference page of the component; Help → Documentation opens the manual with the full component reference. |
-| **Case Setup** | Parametric cases. Click `[ ]` next to any numeric attribute to turn it into a case parameter `[name]`; each column is a case. Active cases run in parallel: up to the smaller of the number of cases and the number of cores run at once, the others wait in line in column order (with a fixed *Threads* value in Run Setup, up to cores / threads cases run at once), and an automatic OpenMP thread count is shared among the running cases. Models with a CFD domain run their cases one after another, because the cases would share one OpenCL device. The environment variable `OMP_MAX_PARALLEL_CASES=N` sets the limit instead (1 = serial). A case that fails is reported as an error and the others continue; cases still waiting when a run is cancelled end as stopped. The wall time shown for each case includes the contention of the cases running beside it, and with an automatic thread count a case can differ from a serial run in the last digits (it gets fewer OpenMP threads). `omp-cli run` and `omp-cli audio` run their cases in parallel too and print the results in case order (the log lines appear while the cases run, tagged with the case name). A parameter field also accepts an expression of the parameters (`-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)`: `+ - * / ^`, `pi`, `sqrt abs sin cos tan atan atan2 exp ln min max pow eq lt gt if`), and a vector attribute three of them separated by `;`. |
+| **Case Setup** | Parametric cases. Click `[ ]` next to any numeric attribute to turn it into a case parameter `[name]`; each column is a case. Active cases run in parallel: up to the smaller of the number of cases and the number of cores run at once, the others wait in line in column order (with a fixed *Threads* value in Run Setup, up to cores / threads cases run at once), and an automatic OpenMP thread count is shared among the running cases. Models with a CFD domain run their cases one after another, because the cases would share one OpenCL device; with two or more GPUs (`omp-cli cfd-devices` lists them) the cases run at the same time instead, as many as the GPUs hold lattices (80 % of each GPU's memory over the largest lattice, at least one per GPU), and each case's domains that leave *OpenCL device* at -1 get the GPU with the smallest share of its memory taken when the case starts (a device named in a domain is never changed; the log of the first case says how the cases are spread). `OMP_CFD_DEVICES=0,1` lists the device ids to use (default: the GPUs with at least half the memory of the largest). The environment variable `OMP_MAX_PARALLEL_CASES=N` sets the limit instead (1 = serial). The application, `omp-cli` and the assistant use the same plan, and the log of the first case starts with it (cases at a time, OpenMP threads each, CFD devices). Frequency sweeps (steady-state studies, WBM acoustics) split their frequencies into chunks of the threads a case may use: all cores for a case that runs alone, its share of them when cases run at the same time. While the CFD helper of a case starts (OpenCL compilation, lattice allocation), the other cases can assemble their models. A case that fails is reported as an error and the others continue; cases still waiting when a run is cancelled end as stopped. The wall time shown for each case includes the contention of the cases running beside it, and with an automatic thread count a case can differ from a serial run in the last digits (it gets fewer OpenMP threads). `omp-cli run` and `omp-cli audio` run their cases in parallel too and print the results in case order (the log lines appear while the cases run, tagged with the case name). A parameter field also accepts an expression of the parameters (`-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)`: `+ - * / ^`, `pi`, `sqrt abs sin cos tan atan atan2 exp ln min max pow eq lt gt if`), and a vector attribute three of them separated by `;`. |
 | **Run Setup** | Three sections. **Study settings**: study type (transient / static / modal / steady state (frequency domain)) with its time range and step, number of modes, damped modes, frequency sweep (range, number of points, linear or logarithmic, structural loss factor), static pre-load. Numbers can be typed in scientific notation (`1e-6`, `2.5×10^3`); the time step and output interval must be at least 1e-8 s. **Integrator & solver settings**: Chrono integrator (Euler implicit linearized, Euler implicit, HHT, Newmark), solver (SparseQR, SparseLU, Pardiso MKL / Apple Accelerate, MUMPS, ADMM, Barzilai-Borwein, APGD, PSOR), Chrono::Multicore (Auto / On / Off, with the system the model will run on) and OpenMP threads. **Global physics settings**: gravity, contact method and SMC contact model, collision envelope and margin. |
-| **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in the tree that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); **flow view** of gas networks (Flow tab); **audio clips** of acoustic results (Audio tab); the left tree follows the open tab (channels for plots, spectra for the Spectra tab, field / quantity / frequency / slices for Fields, mode table, color quantity / component / frequency, colormap, range, deformation, display toggles and vectors for the animation; the 3D views themselves keep only play / pause, timeline / frequency / phase scrubbing and camera controls); summary with metrics; log; CSV export. |
+| **Results** | Channel tree per component; plots grouped by unit (time histories or FFT), cases overlaid; 3D animation colored by a quantity chosen in the tree that lists only what the result contains — displacement, von Mises stress, temperature, or the named scalar field (e.g. *electric potential [V]*) — (selectable colormap, smooth shading, follow camera for vehicles) with **force and moment vectors** at every joint and contact (auto-scaled, scale factor, full vector or x / y / z component); mode table and mode-shape animation; acoustic spectra; **3D field viewer** (Fields tab); **flow view** of gas networks (Flow tab); **audio clips** of acoustic results (Audio tab); the left tree follows the open tab (channels for plots, spectra for the Spectra tab, field / quantity / frequency / slices for Fields, mode table, color quantity / component / frequency, colormap, range, deformation, display toggles and vectors for the animation; the 3D views themselves keep only play / pause, timeline / frequency / phase scrubbing and camera controls); summary with metrics; log; CSV export. **Number format:** every number on screen (tooltips, read-outs, legends, tables, tick labels) has at most two decimals (1.23, 1234.57); values below 0.01 and from 1e5 use scientific notation with a two-digit fraction (3.4e-3, 1.23e5), so small values do not show as 0; times show in s, ms, µs or ns and lengths in m, mm, µm or nm, whichever keeps the number readable (12.5 ms). **Export…** (in the bar of every animated view) writes PNG frames, a GIF or an MP4 (needs ffmpeg); the harmonic-response, field-phase and mode-shape animations, which repeat one cycle, export **one cycle in N images** (4 to 360). The software 3D renderer smooths the edges of surfaces and spheres (where the component, depth or color jumps between neighboring pixels, the pixel is sampled again at 2 × 2 positions; picking and the lines are unaffected). |
 | **Files** | Models are JSON (`.omp.json`); **File → Save with results** writes the model and its results to one compressed `.ompr` file, which File → Open restores (model and results). Unsaved changes are confirmed before New / Open / example / quit. |
 
 ### Library organisation
@@ -163,51 +163,53 @@ face or connection area they act on. Every time history (functions of time) can 
 from a CSV / TXT / DAT file (column choice, scale, reload).
 
 ### Connection rules
-* Ports are **owners** (square: a body frame, shaft, beam end, plate edge or surface, FE
+* Interfaces are **owners** (square: a body frame, shaft, beam end, plate edge or surface, FE
   connection area, vehicle chassis) or **connectors** (circle: joints, springs, gears, motors,
   boundary conditions, probes).
-* Ports wired together form a node. Connectors act on the node's owner. Several owners in one
+* Interfaces wired together form a node. Connectors act on the node's owner. Several owners in one
   node are welded together: a fixed joint between bodies, node-to-body attachments, node welds,
   a unit-ratio gear for shafts; several node sets without a body are tied by a rigid spider
   frame at their centroid.
 * Joints wired to node sets (faces, areas) act through an automatic rigid spider frame.
-* An unconnected joint port is attached to ground; an unconnected boundary condition is an error.
-* Domains (a port connects only to ports of its own domain): **3D mechanical** (blue), **1D shaft**
+* An unconnected joint interface is attached to ground; an unconnected boundary condition is an error.
+* Domains (an interface connects only to interfaces of its own domain): **3D mechanical** (blue), **1D shaft**
   (orange), **vehicle system** (green), **acoustic model** (purple), **electrical pin** (red),
   **control signal** (grey), **heat** (orange-red), **gas flow** (cyan), **CFD flow domain** (blue) and
-  **refrigerant line** (teal). One exception: a heat port also wires to a painted connection area of a
+  **refrigerant line** (teal). One exception: a heat interface also wires to a painted connection area of a
   thermal FE part.
-* A component with ports in two domains is a **bridge** between physics (next section). The model check
+* A component with interfaces in two domains is a **bridge** between physics (next section). The model check
   refuses a connection between domains and says why; the assistant's `connect` also names the bridging
   components.
 
 ### Bridging physics: which component joins what
 
-| From → to | Use | Port(s) |
+| From → to | Use | Interface(s) |
 |---|---|---|
 | Shaft (power train) ↔ 3D body | *Shaft–Body Rotation* (`shaft_body`), *Shaft–Body Translation* (`shaft_body_trans`) | `shaft` + `body` |
 | Shaft gearbox ↔ 3D housing | *Gearbox on Housing* (`gearbox`) | `in`, `out` + `housing` |
 | Shaft line ↔ 3D revolute / prismatic joint | *Driveline motor* (`motor_driveline`, `motor_driveline_lin`) | `rotor` / `stator` (+ shafts) |
 | Circuit ↔ shaft | *PMSM*, *Induction Motor*, *DC Motor* (`el_pmsm`, `el_induction`, `el_dc_motor`) | `shaft` (a Shaft Inertia carries the rotor inertia) |
 | Controller ↔ converter ↔ machine | *FOC*, *V/Hz*, *DC drive* controllers | `cmd` → converter `cmd`, `meas` → machine `sense` (control signal) |
-| Circuit ↔ heat network / thermal FE surface | `heat` port of resistors, inductors, diodes, MOSFETs, IGBTs, motors, batteries, PV modules, voice coils | `heat` |
+| Circuit ↔ heat network / thermal FE surface | `heat` interface of resistors, inductors, diodes, MOSFETs, IGBTs, motors, batteries, PV modules, voice coils | `heat` |
 | Gas network ↔ shaft / piston body | *Engine Cylinder* (`crank`, `piston`), *Valve* (`crank`), *Turbo Compressor* / *Turbine* (`shaft`), *Nozzle* (`mount` body) | see the component |
 | Refrigerant ↔ shaft / heat | *Refrigerant Compressor* (`shaft`, `sensor`), *Condenser* / *Evaporator* (`heat`) | `shaft`, `heat` |
+| Gas network → CFD domain | *CFD Gas Inlet* (`cfd_inlet`): the gas network's outlet (orifice, valve, pipe end, combustor, reactor) feeds mass, enthalpy and species into the box | `gas` + `domain` |
 | CFD domain ↔ body / shaft / heat | *CFD Immersed Body* (`body`, `heat`), *CFD Rotor* (`shaft`, `mount`), *CFD Fluid Domain* (`follow`) | see the component |
-| Heat network ↔ thermal FE part | any heat port wired to a connection area of a multiphysics thermal part | `heat` ↔ area |
-| Machine, engine or compressor ↔ the body that carries it | the optional **`housing`** port (with `housing_axis`, the shaft axis in the housing body's frame) of `el_pmsm`, `el_induction`, `el_dc_motor`, `gas_compressor`, `gas_turbine`, `ref_compressor`; the `block` port of `gas_cylinder` (axis `housing_axis`); the `mount` body of `cfd_rotor`, which takes the yaw reaction of the aerodynamic torque (with a shaft wired, through the driving motor's `housing` port) | `housing` / `block` / `mount` — unwired, the reaction goes to ground |
-| Gas network ↔ thermal network | `heat` port of *Volume / Plenum* (`gas_volume`), *Pipe / Duct* (`gas_pipe`) and *Engine Cylinder* (`gas_cylinder`): the wall takes the temperature of the node and its heat flows into it | `heat` |
-| Thermal node → circuit switch | *Thermostat / Thermal Switch* (`el_thermostat`) senses the node on its `heat` port | `heat` |
+| Chemistry reactor ↔ thermal network | *Reactor Time History* (`chem_reactor`): the wall of the reactor takes the temperature of the node on its `heat` interface and the heat the gas loses flows into it (Transient study) | `heat` |
+| Heat network ↔ thermal FE part | any heat interface wired to a connection area of a multiphysics thermal part | `heat` ↔ area |
+| Machine, engine or compressor ↔ the body that carries it | the optional **`housing`** interface (with `housing_axis`, the shaft axis in the housing body's frame) of `el_pmsm`, `el_induction`, `el_dc_motor`, `gas_compressor`, `gas_turbine`, `ref_compressor`; the `housing` interface of `gas_cylinder` (axis `housing_axis`); the `mount` body of `cfd_rotor`, which takes the yaw reaction of the aerodynamic torque (with a shaft wired, through the driving motor's `housing` interface) | `housing` / `mount` — unwired, the reaction goes to ground |
+| Gas network ↔ thermal network | `heat` interface of *Volume / Plenum* (`gas_volume`), *Combustor* (`gas_combustor`), *Pipe / Duct* (`gas_pipe`) and *Engine Cylinder* (`gas_cylinder`): the wall takes the temperature of the node and its heat flows into it | `heat` |
+| Thermal node → circuit switch | *Thermostat / Thermal Switch* (`el_thermostat`) senses the node on its `heat` interface | `heat` |
 | Circuit ↔ two heat nodes | *Thermoelectric Module* (`el_peltier`): Peltier, Joule and conduction heat between its cold and hot sides | `cold`, `hot` |
 | Circuit ↔ moving mass | *Voice Coil / Moving-Coil Actuator* (`el_voice_coil`): wire `shaft` through a Shaft–Body Translation to a cone / slider body | `shaft` |
 | Shaft ↔ coolant stream | *Coolant Pump / Fan (shaft)* (`th_pump`): a motor, belt or turbine drives the pump through a Shaft; its flow follows the speed | `shaft` + `in`, `out` |
-| Any result channel → an input of the heat, circuit or refrigerant domain | *PID Controller* (`ctl_pid`): no ports, it names the measured channel and the driven input in its attributes (see *Control blocks*) | — |
+| Any result channel → an input of the heat, circuit or refrigerant domain | *PID Controller* (`ctl_pid`): no interfaces, it names the measured channel and the driven input in its attributes (see *Control blocks*) | — |
 
 `describe_component` (assistant / MCP) prints a *couples* line for these kinds, and the reference page of
-every component lists each port with its domain.
+every component lists each interface with its domain.
 
 **A motor that drives a body** takes: a source and ground, a converter (*Three-Phase Inverter* or
-*H-Bridge*) with its controller, the machine, a *Shaft Inertia* wired to the machine's `shaft` port
+*H-Bridge*) with its controller, the machine, a *Shaft Inertia* wired to the machine's `shaft` interface
 (the machine's own rotor inertia `j` is used only while no shaft is wired), an optional *Gear Pair*, a
 *Shaft–Body Rotation* wired to the body, and a joint to ground (examples *PMSM servo swinging a robot
 arm*, *DC motor lifting an arm*).
@@ -307,13 +309,21 @@ still collide with them.
   the elements are smoothed; quadratic mid nodes of boundary edges lie on the surface (on the
   edge curve along an edge of the solid). Shell meshes are fitted to the outline the same way in
   the plane (nodes on circles, ellipses, sides and fillets, corners kept, quad mid-side nodes on
-  the outline). Hexahedra are a boundary layer on a grid core: cells well inside form the core,
-  each core boundary node is pushed along the core normal onto the surface (onto the edge or
-  corner where the core faces at it look at different faces of the solid), one layer of
-  hexahedra joins the core to the surface, and smoothing / untangling raise the worst scaled
-  Jacobian; where the grid core steps along a curved edge a few elements may stay flat or
-  invalid, which is reported with the proposal to use tetrahedra, and a part too thin for a core
-  is refused with the reason. Single boxes / rectangles get exact structured meshes. Line meshes
+  the outline). Hexahedra (docs/design/hex_mesher.md) are
+  a uniform grid core with one layer of hexahedra between it and the surface: cells well inside form the core, each core
+  boundary face gets a hexahedron out to the surface, every surface patch (face of a primitive, edge, corner) is
+  recognised so that sharp edges and corners of the solid, convex and concave, straight and curved, become element
+  edges and nodes, boundary nodes lie on their patch, edge curve or corner, and a shape-quality relaxation
+  (Escobar et al. 2003, with a size term) untangles and smooths the elements. Where a patch would otherwise touch the
+  mesh with a single face at an edge or over a large angle at a corner, one **extra element layer** under that patch
+  adds a strip of faces along its boundary (about 10–50 % more elements on curved parts). Guarantees on the test set of the
+  design note (38 meshes of 14 solids; verified there with a standalone driver, not in this build): no inverted or flat
+  element, corner scaled Jacobian ≥ 0.15 (smallest 0.08, a concave round of 2.5 elements radius), boundary nodes on the surface, no face
+  across a sharp edge on every resolved case, identical meshes in every run; 584 k elements in a few seconds. **Limits:** geometry thinner than about two
+  element sizes has no core and is refused with the reason (use tetrahedra or a smaller size); features smaller than about two element sizes
+  (a thin ligament, a round of one or two elements) fall back to free surface nodes, which gives valid elements and a reported
+  jagged boundary; an imported surface (STEP / STL / OBJ) is one patch to the hexahedral mesher, so its sharp edges are not captured yet
+  (the surface patches of imported solids serve selections only); graded hexahedra are not offered (the size is uniform). Single boxes / rectangles get exact structured meshes. Line meshes
   put the nodes (and the mid nodes of 3-node elements) of arcs and helices exactly on the curve.
 * **Boundary quality**: tetrahedral meshes are checked for a **jagged boundary** — boundary faces
   far from the true surface (curvature too strong for the element size) and parts of the surface
@@ -335,7 +345,7 @@ still collide with them.
   twice); unsupported motions make it fall back to sparse QR on small models and stop with an error above
   6000 unknowns; both name the free motion in the run log.
 * **Connection areas**: painted in the FE part window (brush on the mesh), node lists, inside a
-  box / sphere, on a plane, nearest node to a point, or all nodes. Each area is a port. Loads and
+  box / sphere, on a plane, nearest node to a point, all nodes, or a **surface patch** of an imported solid (see below). Each area is an interface. Loads and
   surface couplings act on the boundary faces of the area. The mesher knows the surface patch of
   every boundary face (a face, side or cap of a CSG primitive; a side, arc or circle of a shell
   outline), so a brush or a box / sphere selects whole faces of the patches it covers: a face
@@ -345,6 +355,17 @@ still collide with them.
   next to it; the area nodes are the nodes of those faces. On shells this applies to selections
   along the outline (supports on an edge). A sphere about the centre of a hole must still reach
   the whole bore (its radius at least √(r² + (t/2)²)) to select all of it.
+* **Surface patches of imported solids** (`omp/src/fe/patch.rs`): an imported surface is split into patches that areas, loads and
+  boundary conditions refer to as a whole. STEP / IGES / BREP files give one patch per B-rep face (the face ids of the import);
+  an OBJ with groups (`g` / `o` lines) or an STL with several `solid` blocks gives one patch per group, in file order; an OBJ or
+  STL without groups is cut into smooth regions: neighbouring triangles belong together while the angle between their normals stays
+  below the **crease angle** (the shape's `crease` setting, *patch crease°* in the editor, default 30°; compared neighbour to
+  neighbour, so a tessellated cylinder or a fine fillet is one patch and a sharp edge separates two). Regions below 0.2 % of
+  the area (slivers, stray triangles) merge into the neighbour with the longest shared boundary; the patches are numbered by
+  decreasing area, so the numbering does not depend on the order of the file. Each gets a name such as `face 3 (cylinder)` and a
+  surface label (plane, cylinder, cone, sphere, other; only a label). In the FE part editor, the pick mode **Surface patch** (next to
+  *Tangent chain* and *Edge chain*) selects the whole patch under the cursor, the *Surface patches* list shows them, and
+  **Paint → patches** replaces the painted strokes of the selected area that cover whole patches by those patches.
 * **Contact**: per part, a contact surface of boundary faces (`ChContactSurfaceMesh`, mesh–mesh
   contact, also for multiphysics parts), a node cloud (`ChContactSurfaceNodeCloud`) or beam /
   cable segments (`ChContactSurfaceSegmentSet`), with SMC contact material; rigid mesh bodies
@@ -367,7 +388,7 @@ particles bonded within a horizon: bond-based (`ChMatterPeriBB`, implicit `ChMat
 state-based linear elastic (`ChMatterPeriLinearElastic`), spring (`ChMatterPeriSprings`, breakable)
 and liquid (`ChMatterPeriLiquid`) matter. Bonds break beyond a critical stretch (fracture; channels
 for bond counts, broken-bond fraction and particle speeds); surface particles collide with bodies,
-floors and FE parts. A Fixed Support wired to its region port clamps the particles in a box. The gravity of the Run
+floors and FE parts. A Fixed Support wired to its region interface clamps the particles in a box. The gravity of the Run
 Setup acts on the particles unless the component's **Gravity (self weight)** attribute is off.
 
 ## More Chrono classes
@@ -417,7 +438,7 @@ simulated by a pure-Rust circuit engine (`omp/src/circuit/`), co-simulated with 
   controlled sources, diode, ideal switch, MOSFET and IGBT, half bridge, H-bridge and three-phase
   inverter, DC motor, PMSM, induction motor, FOC / V/Hz / DC-drive controllers, voltmeter,
   ammeter, impedance probe, circuit setup, and four energy / transducer elements (below). Wiring: pins (red) → circuit nodes, the node of an
-  Electrical Ground is 0 V; signal ports (grey) join controllers, converters and machines.
+  Electrical Ground is 0 V; signal interfaces (grey) join controllers, converters and machines.
 * **Semiconductors** (`devices.rs`, after transistordatabase): `R_ds,on(Tj)` or `V_ce0(Tj) + r_ce·i`,
   body / free-wheeling diode `V_f + r_d·i`, switching energies `E_on`, `E_off`, `E_rr` scaled with
   current, blocking voltage and temperature, a Foster junction-to-case impedance plus a heat-sink
@@ -452,7 +473,7 @@ simulated by a pure-Rust circuit engine (`omp/src/circuit/`), co-simulated with 
     step restarts there (consistent derivatives), so the machines see an exact zero-order hold of the inverter
     voltage (formerly the trapezoidal stage integrated the change as a ramp: a volt-second error of ½·γ·h·Δv per
     sample, which left a 0.2 % current shortfall decaying with L/R).
-  * *Rotor inertia*: with the shaft port wired the machine turns with the Shaft line; its own mechanics attributes
+  * *Rotor inertia*: with the shaft interface wired the machine turns with the Shaft line; its own mechanics attributes
     (inertia, friction, load, initial speed) are not used (model check warning when changed), and a speed
     controller's `j_est` must be the shaft-line inertia (warning when it is 0).
 * **Grid converters and DC-DC** (`control.rs`): the *Active Front-End Controller* (voltage-oriented
@@ -467,14 +488,14 @@ simulated by a pure-Rust circuit engine (`omp/src/circuit/`), co-simulated with 
   DC operating point; *Steady State* — AC sweep (amplitude, phase and dB spectra of voltages and
   currents, impedance probes) of the sources' AC magnitude / phase. A model without Chrono parts is
   a pure circuit simulation.
-* **Coupling**: a motor's shaft port wired to a Chrono shaft creates an externally driven
+* **Coupling**: a motor's shaft interface wired to a Chrono shaft creates an externally driven
   `ChShaftsAppliedTorque` (bridge function `omp_shaft_torque_set`); the mean motor torque of the
   circuit sub-steps is applied each step and the shaft speed (with its acceleration for
   prediction) is read back — one Chrono step of lag.
 * **Thermostat, battery, thermoelectric module, voice coil** (`circuit/cells.rs`):
   * *Thermostat / Thermal Switch* (`el_thermostat`): a two-valued resistance (`r_on` / `r_off`) between
-    `p` and `n`, switched by the temperature of the node on its `heat` port (open port: the ambient of
-    the circuit setup) with a hysteresis band `t_lo` … `t_hi`; action *opens on rising temperature*
+    `p` and `n`, switched by the temperature of the node on its `heat` interface (open interface: the ambient of
+    the circuit setup) with a hysteresis band `T_lo` … `T_hi`; action *opens on rising temperature*
     (heating control, over-temperature cut-out; optional manual-reset `latch`) or *closes on rising
     temperature* (fan control). The node temperature is exchanged once per Run Setup step, so the
     band should exceed the temperature change of one step. Channels: contacts closed, switching
@@ -482,19 +503,19 @@ simulated by a pure-Rust circuit engine (`omp/src/circuit/`), co-simulated with 
   * *Battery (Cell / Pack)* (`el_battery`): Thevenin model with OCV(SOC) table (default generic NMC),
     series resistance `r0`, up to two RC pairs, `ns` cells in series and `np` in parallel, Coulomb-
     counted state of charge (`soc0` in %); heat I²·R0 + RC dissipation − I·T·dU/dT on its `heat`
-    port (the self-heating attributes act as for other devices).
+    interface (the self-heating attributes act as for other devices).
   * *Thermoelectric Module (Peltier)* (`el_peltier`): Seebeck voltage α·ΔT in series with R between
     `p` and `n`; Peltier, Joule and conduction heat Q_c / Q_h between the thermal nodes on `cold` and
     `hot` (Peltier cooler or generator); data as module parameters (α, R, K) or datasheet maxima
     (I_max, V_max, ΔT_max at a rated hot side temperature).
   * *Voice Coil / Moving-Coil Actuator* (`el_voice_coil`): Thiele–Small loudspeaker driver, shaker or
     linear actuator: R_e, L_e, force factor Bl (optionally Bl(x)), moving mass, R_ms, K_ms. Built-in
-    mechanics, or the `shaft` port on a Shaft used as a translational coordinate; the AC sweep gives
+    mechanics, or the `shaft` interface on a Shaft used as a translational coordinate; the AC sweep gives
     the motional impedance curve.
   * *Photovoltaic Module* (`el_pv`): single-diode model fitted to the datasheet (`isc`, `voc`,
     `ns`, ideality `n_id`, `rs`, `rsh`, temperature coefficients `a_isc`, `b_voc`); the photocurrent follows the
-    irradiance function `irr`; the cell temperature is `t_cell` or, with an absorbing `area` and the
-    `heat` port wired to a thermal node (heating by the irradiance, cooling by convection), that node's.
+    irradiance function `irr`; the cell temperature is `T_cell` or, with an absorbing `area` and the
+    `heat` interface wired to a thermal node (heating by the irradiance, cooling by convection), that node's.
   * *Voice coil*: the diaphragm area `sd` gives the channel *volume velocity* S_d·u [m³/s], the source
     strength of an Acoustic Point Source (*Study output channel*), see the loudspeaker radiation example.
   * *FOC controller* and *DC drive controller*: the `enable` function of time (1 running, 0 torque off: zero
@@ -503,7 +524,7 @@ simulated by a pure-Rust circuit engine (`omp/src/circuit/`), co-simulated with 
     braked by its back-EMF through the zero-voltage inverter).
   * Other circuit changes: the *Resistor* has an NTC law with the thermistor constant `ntc_b`
     (R(T) = R_ref·exp(B·(1/T − 1/T_ref)), 0 keeps the linear α); machines (`el_pmsm`,
-    `el_induction`, `el_dc_motor`) have the optional `housing` port and `housing_axis`.
+    `el_induction`, `el_dc_motor`) have the optional `housing` interface and `housing_axis`.
 * **Calculators** (`calc.rs`): Ohm's law, dividers, series / parallel, RC / RL / RLC time constants,
   resonance and the analytic RLC step response, reactance / impedance, first-order and Butterworth
   filters, power factor correction, LED resistor, buck / boost sizing, dB.
@@ -563,9 +584,9 @@ Components of kind `th_*` (library folder *Heat transfer*, `omp/src/thermal_net.
 dissipation without finite elements, and couple circuits to thermal FE parts.
 
 * **Components**: Thermal Mass (C, or m·c_p), Fixed Temperature T(t), Heat Flow Source P(t),
-  Conduction (R, G or k·A/L between ports a and b), Convection (h·A to the node on *fluid*, or to
-  T_f(t) when that port is open), Radiation (ε·F·σ·A·(T⁴ − T_env⁴) to the node on *env*, or to
-  T_env(t)). Heat ports (orange) wired together form a node; temperatures are in kelvin.
+  Conduction (R, G or k·A/L between interfaces a and b), Convection (h·A to the node on *fluid*, or to
+  T_f(t) when that interface is open), Radiation (ε·F·σ·A·(T⁴ − T_env⁴) to the node on *env*, or to
+  T_env(t)). Heat interfaces (orange) wired together form a node; temperatures are in kelvin.
   Coolant Flow (a directed stream *in* → *out* that carries ṁ·c_p·T of the upstream node into the
   downstream node, upwind; flow rate in L/min times a pump-speed function, fluid ρ and c_p, optional
   pump losses added to the fluid; sections of a series loop name the pump in *Same flow as* and
@@ -575,16 +596,16 @@ dissipation without finite elements, and couple circuits to thermal FE parts.
   heat flow Q_total·dX/dt (channels: conversion, reaction rate, heat released); on a cooled Thermal
   Mass it shows Semenov ignition / extinction and thermal runaway (catalyst pellets, reactive
   particles, decomposition reactions of battery cells). Several reactions may share a node.
-* **Heat pipe and shaft-driven pump**: *Heat Pipe / Vapor Chamber* (`th_heat_pipe`, ports `evap`,
-  `cond`): Q = G·ΔT with a high conductance G inside its operating range (`t_min` … `t_max`), limited to the capillary
+* **Heat pipe and shaft-driven pump**: *Heat Pipe / Vapor Chamber* (`th_heat_pipe`, interfaces `evap`,
+  `cond`): Q = G·ΔT with a high conductance G inside its operating range (`T_min` … `T_max`), limited to the capillary
   limit `q_max` (the evaporator end then heats up), and only the wall conductance `g_off` when frozen or dried out.
-  *Coolant Pump / Fan (shaft)* (`th_pump`, ports `in`, `out`, `shaft`): affinity laws, flow ∝ speed
+  *Coolant Pump / Fan (shaft)* (`th_pump`, interfaces `in`, `out`, `shaft`): affinity laws, flow ∝ speed
   (`q` at `n_rated`), shaft power ∝ speed³ (`p_rated`), loading its Chrono shaft with P/ω and heating the fluid with
   the fraction `heat_frac`; Coolant Flows can follow it (*Same flow as*).
-* **Electrical loads**: resistors, inductors, diodes, MOSFETs, IGBTs, motors, batteries, PV modules, thermoelectric modules and voice coils have a heat port (a *Thermostat* senses the node on its heat port; a *Peltier module* has a `cold` and a `hot` port).
+* **Electrical loads**: resistors, inductors, diodes, MOSFETs, IGBTs, motors, batteries, PV modules, thermoelectric modules and voice coils have a heat interface (a *Thermostat* senses the node on its heat interface; a *Peltier module* has a `cold` and a `hot` interface).
   Wired, their losses flow into the node and their temperature (for power devices the case
   temperature, the junction adds the junction → case Foster stages) comes back from it.
-* **FE coupling**: a heat port wired to a painted surface (connection area) of a multiphysics
+* **FE coupling**: a heat interface wired to a painted surface (connection area) of a multiphysics
   thermal / thermo-elastic FE Solid Part turns that surface into a node (area-weighted mean
   temperature). Conduction and convection to it become `ChLoaderHeatConvection` face loads
   (h = G/A, fluid temperature = the other end), radiation `ChLoaderHeatRadiation`, sources and
@@ -622,7 +643,7 @@ dissipation without finite elements, and couple circuits to thermal FE parts.
 ## Control blocks (`ctl_*`)
 
 `ctl_pid`, the **PID Controller** (`omp/src/control.rs`; library folder *Electrical*, also listed
-under 3D), is a sampled-data controller that crosses physics domains and has **no ports**: it names a
+under 3D), is a sampled-data controller that crosses physics domains and has **no interfaces**: it names a
 *measured channel* (`meas`, `'Component | channel'` exactly as listed in the Plots tab, e.g.
 `'Cabin | temperature'`; the channel name may be shortened while unique), a setpoint function of time
 (`sp`, in the unit of the channel) and a *driven input* (`target`, `'Component | attribute'`). Each
@@ -642,7 +663,7 @@ Whitelisted driven inputs:
 | Heat Flow Source (`th_heat_source`) | `P` | heat flow [W] |
 | Coolant Flow (`th_flow`) | `speed` | pump speed fraction [-] |
 | Fixed Temperature (`th_temperature`) | `T` | temperature [K] |
-| Convection (`th_convection`) | `h` | film coefficient [W/(m²·K)], e.g. fan speed (between lumped nodes; not on a painted FE surface, whose face load is fixed) |
+| Convection (heat network, `th_convection`) | `h` | heat transfer coefficient h [W/(m²·K)], e.g. fan speed (between lumped nodes; not on a painted FE surface, whose face load is fixed) |
 | Voltage Source (`el_vsource`) | `dc` | DC voltage [V] |
 | Current Source (`el_isource`) | `dc` | DC current [A] |
 | FOC Controller (`el_foc`) | `ref` | speed [rpm] or torque [N·m] reference, by its control mode |
@@ -694,7 +715,7 @@ Force control on a 3° slope; PI against P only, 3 kN force limit; cases `[ki]`)
 Components of kind `gas_*` (library folder *Gas dynamics, combustion & engines*, physics filter
 *Fluids & combustion*, `omp/src/gas/`) form a network of gas volumes, pipes and flow elements that
 runs inside the Transient study, co-simulated with Chrono, and is analysed as a plane-wave
-acoustic network in the Steady State study. Gas ports (cyan) carry pressure, temperature,
+acoustic network in the Steady State study. Gas interfaces (cyan) carry pressure, temperature,
 velocity and the full species composition of the mechanism.
 
 * **Thermodynamics, chemistry**: the *Gas Setup* selects a Cantera YAML mechanism (`gri30.yaml`
@@ -738,20 +759,20 @@ velocity and the full species composition of the mechanism.
   **Cantera detailed kinetics** (HCCI, knock, compression ignition with direct injection) or a
   global one-step rate, premixed charge or direct injection, Woschni / Hohenberg wall heat
   transfer. Cycle angle 0 = firing TDC, −360 … 360 for four-strokes (intake opens near 350,
-  closes near −140). Coupling: the *crank* port on a Chrono shaft (the indicated torque
-  (p − p_crankcase)·A·dx/dθ drives it, its angle times the cycle), or the *piston* port on a
-  Chrono body moving in the bore (the gas force pushes it, *block* takes the reaction: engine
+  closes near −140). Coupling: the *crank* interface on a Chrono shaft (the indicated torque
+  (p − p_crankcase)·A·dx/dθ drives it, its angle times the cycle), or the *piston* interface on a
+  Chrono body moving in the bore (the gas force pushes it, *housing* takes the reaction: engine
   mounts, 3D slider-cranks); unconnected, the crank turns at a given speed. Metrics of the last
   complete cycle: net IMEP, indicated work / power, **indicated efficiency** (per fuel energy
   supplied, with *fuel energy supplied per cycle*) and **indicated efficiency (per energy released)**,
   peak pressure and its angle, CA50; the channel *wall heat loss (step mean)* gives the heat to the
   walls.
-* **Heat ports and reaction on the block**: *Volume / Plenum*, *Pipe / Duct* and *Engine Cylinder*
-  have a `heat` port: wired to a thermal network node (liner, head, coolant jacket, a Thermal Mass),
+* **Heat interfaces and reaction on the housing**: *Volume / Plenum*, *Combustor*, *Pipe / Duct* and *Engine Cylinder*
+  have a `heat` interface: wired to a thermal network node (liner, head, coolant jacket, a Thermal Mass),
   the wall temperature is the node's and the wall heat flows into it (the Dittus–Boelter, Woschni /
-  Hohenberg and h·A models then use that temperature; without the port the *Wall temperature (heat
-  port open)* attribute applies). *Turbo Compressor* and *Turbine* have the optional `housing` port
-  and the *Engine Cylinder* the `block` port (attribute `housing_axis`, the shaft axis in the frame of
+  Hohenberg and h·A models then use that temperature; without the interface the *Wall temperature (heat
+  interface open)* attribute applies). *Turbo Compressor*, *Turbine* and *Engine Cylinder* have the optional `housing`
+  interface (attribute `housing_axis`, the shaft axis in the frame of
   the wired body): the reaction of the shaft torque acts on that body (engine roll torque on its
   mounts, compressor reaction on its casing); unwired, it goes to ground. *Helmholtz Resonator* has
   `end_corr` (neck end corrections L_eff = L + 0.85·r + 0.61·r).
@@ -759,7 +780,7 @@ velocity and the full species composition of the mechanism.
   positions are read from Chrono; the network sub-steps over the step (acoustic CFL, volume
   throughput and orifice stiffness limits) with the kinematics extrapolated inside the step; the
   mean torques, piston forces and thrusts of the step act on Chrono during its step. Compressor
-  and turbine shaft ports on one Chrono shaft form a spool (turbochargers, gas generators).
+  and turbine shaft interfaces on one Chrono shaft form a spool (turbochargers, gas generators).
 * **Frequency domain** (Steady State study): the network is linearized about its initial state
   into a plane-wave transfer-matrix / nodal-admittance network (`gas/acoustic.rs`): pipes as
   chains of uniform segments with Kirchhoff viscothermal losses, volumes as compliances, flow
@@ -773,7 +794,7 @@ velocity and the full species composition of the mechanism.
   noise, single-cylinder and inline-four SI engines with exhaust noise, a 3D slider-crank engine,
   HCCI with Cantera kinetics, a turbojet on a thrust stand, a rotating detonation engine and a
   pulse detonation tube, and two coupled industry examples: *Engine cooling system* (fired
-  single-cylinder SI engine at 3000 rpm, cylinder wall heat through the `heat` port into liner / head,
+  single-cylinder SI engine at 3000 rpm, cylinder wall heat through the `heat` interface into liner / head,
   coolant jacket, pump and radiator: IMEP 11.0 bar, indicated efficiency 0.39, coolant ≈ 91 °C,
   radiator ≈ 7.3 kW ≈ 21 % of the fuel energy) and *Micro gas-turbine genset* (≈ 35 kW class:
   compressor, combustor, radial turbine and a DC generator on one shaft, 128 000 rpm, pressure ratio
@@ -799,9 +820,9 @@ and phase change: **R-134a**, **R-744** (CO2, sub- and transcritical), **R-718**
 **R-50** (methane), and the cryogens **R-728** (nitrogen), **R-732** (oxygen) and **R-702**
 (hydrogen) for low-temperature cycles. The properties come from Cantera's pure-fluid equations of state
 (`liquidvapor.yaml`), tabulated once per fluid (the properties need a build with Cantera).
-Refrigerant ports (teal) carry the flow; the cycle runs in the Transient and the Static study.
+Refrigerant interfaces (teal) carry the flow; the cycle runs in the Transient and the Static study.
 
-* **A loop** is the ring of refrigerant ports from the *Refrigerant Compressor*'s discharge `out`
+* **A loop** is the ring of refrigerant interfaces from the *Refrigerant Compressor*'s discharge `out`
   through the high-side elements (*Condenser / Gas Cooler*, *Liquid Receiver*, the hot side of an
   *Internal Heat Exchanger*), exactly one *Expansion Valve*, and the low-side elements
   (*Evaporator*, *Suction Accumulator*, the cold side of the internal heat exchanger) back to the
@@ -810,13 +831,13 @@ Refrigerant ports (teal) carry the flow; the cycle runs in the Transient and the
   the low-pressure side is an error with the component named.
 * **Compressor**: ṁ = η_v·ρ_suction·V_d·n (constant or clearance volumetric efficiency), shaft power
   ṁ·(h₂ₛ − h₁)/η_is, part of it lost by the shell. Drive: a speed over time, a thermostat on a heat
-  node (`sensor` port, cut-in / cut-out temperatures in K) or a Chrono shaft wired to `shaft` (a
+  node (`sensor` interface, cut-in / cut-out temperatures in K) or a Chrono shaft wired to `shaft` (a
   motor or an engine belt), which it loads with its torque.
 * **Condenser / Gas Cooler and Evaporator**: marched in segments along the refrigerant path with
   ε-NTU per segment, so the desuperheating, two-phase and subcooled / superheated zones follow from the
   conductance UA. The secondary side is an air or water stream entering at the temperature of the
   thermal node wired to `heat`, or a wall at that temperature (cold plate, cascade exchanger); with the
-  port open a temperature function is used.
+  interface open a temperature function is used.
 * **Expansion Valve**: thermostatic (superheat at the evaporator outlet), fixed orifice / capillary
   tube (C_d·A) or high-pressure control (transcritical CO2).
 * **Closures of the steady cycle**: the low pressure follows from the valve or a suction accumulator;
@@ -845,7 +866,7 @@ Refrigerant ports (teal) carry the flow; the cycle runs in the Transient and the
   4.7 kWh against 8.2 kWh (COP 2.9) for the thermostat unit. A PID-commanded speed of 0 stops the
   compressor exactly like the thermostat (quasi-steady: the pressures equalize at once; dynamic: through the
   valve's bleed area; the start-up lag applies again at the restart). The compressor has the
-  optional `housing` port (reaction of the shaft torque on its casing body, axis `housing_axis`); the
+  optional `housing` interface (reaction of the shaft torque on its casing body, axis `housing_axis`); the
   channel *power input (shaft)* replaces *electrical power* when the compressor is shaft driven.
 
 ## CFD: lattice Boltzmann flow (FluidX3D)
@@ -859,10 +880,11 @@ runtime such as PoCL. `omp-cli cfd-devices` lists the devices and `omp-cli info`
 
 | Component | What it does |
 |---|---|
-| CFD Fluid Domain (`cfd_domain`) | Box of fluid: 2D (D2Q9, x–y plane, FP32) or 3D (D3Q19, FP16S storage, Smagorinsky–Lilly LES); cells along the longest side; air / water / custom fluid; free stream U∞(t) along a direction; far-field, periodic or no-slip faces per axis; optional temperature field with Boussinesq buoyancy (gravity of the Run Setup); output plane and resolution of the field frames. `follow` (a body) moves the box with that body, and the far field then sees its velocity. |
-| CFD Immersed Body (`cfd_body`) | Moving solid boundary: the shape of the wired rigid body (Chrono visualization; in 2D its x–y outline), a box, sphere / circle, cylinder, NACA 4-digit wing / airfoil, STL file or polygon. The fluid force and torque act on the wired body. The heat port couples it to the thermal network: forced-convection correlation (Ranz–Marshall, Churchill–Bernstein, flat plate, with natural convection — Churchill–Chu — as a floor) from the flow speed sampled next to the body, solved implicitly in the network; or *resolved*: the fluid cells at the wall are held at the node temperature and the conduction into them is the heat flow. |
-| CFD Rotor / Propeller (`cfd_rotor`) | Propeller or fan (blades, diameter, geometric pitch, hub, chord taper, thickness, sense of rotation). Default model: an **actuator disk** whose 12 annuli carry the thrust and swirl force of blade element theory (NACA 00xx polar with stall, Prandtl tip loss) computed from the axial and swirl velocity the lattice has at the disk; the opposite force acts on the fluid cells of the disk (FluidX3D force field), so the lattice resolves the slipstream and the induced inflow from ~10 cells across the diameter. Alternative: *resolved blades*, the generated propeller mesh re-voxelized as it turns (needs ≥ 100 cells across the diameter). It turns with the wired shaft and loads it with the aerodynamic torque; thrust, side forces and moments act on the mount body. Without a shaft its speed is rpm(t). Channels: thrust, torque, power, rpm, C_T, C_P, J, η, figure of merit, side force, Gutin tonal noise per blade-passing harmonic, tonal OASPL, sound pressure signal. |
-| CFD Flow Probe (`cfd_probe`) | Velocity, speed, gauge pressure, pressure fluctuation (sound pressure) and temperature at a point. |
+| CFD Fluid Domain (`cfd_domain`) | Box of fluid: 2D (D2Q9, x–y plane, FP32) or 3D (D3Q19, FP16S storage, Smagorinsky–Lilly LES); cells along the longest side; air / water / custom fluid; free stream U∞(t) along a direction; far-field, periodic or no-slip faces per axis; optional temperature field with Boussinesq buoyancy (gravity of the Run Setup) or a passive temperature field without buoyancy (`passive_t`); transported species (`species`); resolution of the field frames and volume output (the CFD result view chooses the plane it shows). `follow` (a body) moves the box with that body, and the far field then sees its velocity. |
+| CFD Immersed Body (`cfd_body`) | Moving solid boundary: the shape of the wired rigid body (Chrono visualization; in 2D its x–y outline), a box, sphere / circle, cylinder, NACA 4-digit wing / airfoil, STL file or polygon. The fluid force and torque act on the wired body. The heat interface couples it to the thermal network: forced-convection correlation (Ranz–Marshall, Churchill–Bernstein, flat plate, with natural convection — Churchill–Chu — as a floor) from the flow speed sampled next to the body, solved implicitly in the network; or *resolved*: the fluid cells at the wall are held at the node temperature and the conduction into them is the heat flow. |
+| CFD Rotor / Propeller (`cfd_rotor`) | Propeller or fan (blades, diameter, geometric pitch, hub, chord taper, thickness, sense of rotation). Default model: an **actuator disk** whose 12 annuli carry the thrust and swirl force of blade element theory (NACA 00xx polar with stall, Prandtl tip loss) computed from the axial and swirl velocity the lattice has at the disk; the opposite force acts on the fluid cells of the disk (FluidX3D force field), so the lattice resolves the slipstream and the induced inflow from ~10 cells across the diameter. Alternative: *resolved blades*, the generated propeller mesh re-voxelized as it turns (needs ≥ 100 cells across the diameter). It turns with the wired shaft and loads it with the aerodynamic torque; thrust, side forces and moments act on the mount body. Without a shaft its speed is rpm(t). Channels: thrust, torque, power, rpm, C_T, C_P, J, propulsive efficiency η (0 at static thrust), figure of merit, power loading T/P, side force, tonal noise per blade-passing harmonic (compact FW-H loading and thickness sources, optional floor reflection) with the Gutin far-field check, tonal OASPL, sound pressure signal. The `acoustic` interface (to the `boundaries` interface of an Acoustic Fluid Domain) makes the rotor the tonal source of a wave based model (see *Additional analyses and outputs*). |
+| CFD Gas Inlet (`cfd_inlet`) | An opening in a face of the box (rectangle or circle, `face`, `pos`, `depth` source layers) through which gas enters the flow: the gas network wired to its `gas` interface delivers mass flow, total enthalpy and composition (an orifice, valve or pipe end, a combustor or reactor), or, with `gas` open, a given `flow`, `T` and `x_in`. Conserves mass, sensible enthalpy and species (see *Species, temperature and gas inlets*). |
+| CFD Flow Probe (`cfd_probe`) | Velocity, speed, gauge pressure, pressure fluctuation (sound pressure), temperature and, with species, the mass and mole fractions `Y_<species>`, `X_<species>` and the mixture molar mass at a point. |
 
 **Units and time stepping.** The cell size is Δx = longest side / cells. The reference speed U_ref (given, or the
 largest of U∞, the rotor slipstream (actuator disk) or tip speed (resolved blades) at the top speed, and the buoyant velocity) maps to the lattice velocity u_lat
@@ -888,6 +910,41 @@ of the step go to the lattice. The mean force, torque and heat sum of the step c
 and shafts, and on the thermal network, during the step. CFD runs in the Transient study only. The 3D preview never
 starts a helper.
 
+**Species, temperature and gas inlets** (design note: `docs/design/cfd_species.md`). A domain can carry the mass
+fractions of up to 16 species of the Gas Setup's mechanism (`species`, names as in the mechanism, e.g. `CO2, H2O, O2`;
+`y_amb`: the mole fractions of the fluid that fills the box and enters through far-field faces, empty: the oxidizer of the
+Gas Setup; `sc`: the Schmidt number, D = ν/Sc, default 0.7). The rest of the mixture (for example N₂) is lumped. The
+composition is frozen: the gas of the inlets mixes with the fluid of the box and nothing reacts in the flow; all species share
+one diffusivity, so ΣY = 1 is kept. The scalars are transported by finite volumes along the links of the lattice with the
+lattice's own mass fluxes (a flux-limited, bounded scheme: the mass of every species is conserved to round-off, in the
+scratch-build checks of the helper to 4e-6 … 3e-5 of the injected mass; no subgrid diffusion, so at high Reynolds numbers the limiter's numerical diffusion is all the
+mixing the unresolved scales get). `passive_t` (domains without the temperature lattice) carries the temperature as such a
+passive scalar: bounded at any Péclet number, thermal diffusivity k/(ρ·c_p), adiabatic walls, no buoyancy; use it for forced
+convection at high Reynolds numbers, where the temperature lattice of *Heat transfer and buoyancy* needs a very fine lattice
+(its relaxation time tends to ½) and use that one when buoyancy or resolved wall heat transfer is needed. **The heat that a
+`cfd_body` with a correlation heat transfer takes from its thermal node now enters the fluid** next to the body (the temperature
+field of the domain, either kind; without one it goes to the free stream at the fluid temperature), one study step later, so bodies
+downstream see the warmed fluid; the body channel *heat into the fluid* reports it.
+
+*CFD Gas Inlet*: the lattice fluid keeps the constant density ρ of the domain (Boussinesq). In every Run Setup step the lattice
+receives exactly the mass ṁ·Δt the gas network delivers (spread over the source cells behind the opening), the sensible enthalpy
+ṁ·(h(T_in) − h(T₀)) as heat (carried as the equivalent lattice temperature T₀ + (h(T_in) − h(T₀))/c_p), the mass fractions of
+the species, and the jet momentum ṁ·u with u = ṁ/(ρ·A). **The constant-density limit:** a hot jet therefore enters with its mass
+flow, so its velocity is ṁ/(ρ·A) instead of ṁ/(ρ_gas·A) (about 6 times lower for 1700 K flue gas) and its enthalpy appears
+as a temperature that differs from the gas temperature when c_p of the gas differs from that of the fluid; mass and enthalpy are
+right for the mixed-out flow downstream, not for the jet core. The formation enthalpy of the composition stays with the species.
+To the gas network the inlet is a reservoir at the ambient pressure of the Gas Setup plus the lattice gauge pressure in front of
+the opening; backflow is not taken from the lattice. Put the opening on a no-slip face, and give the domain a temperature field
+(thermal or passive) to carry the enthalpy (otherwise the model check warns). Channels of the inlet: mass flow into the box, sensible
+heat flow into the box, gas temperature, equivalent temperature, jet velocity, opening area and `Y_<species> of the gas`; of the domain:
+`<species> mass flow out of the box`, `heat flow out of the box`, `heat into the fluid`.
+**Memory and cost:** every transported scalar (a species or the passive temperature) needs 8 bytes per cell of device memory plus 6
+bytes per cell in all, and about as much work per LBM step as a fifth of the lattice (scratch-build measurement in the design note, Apple M4 Max, 112 × 40 × 30
+D3Q19: the passive temperature costs +80 % of the run time, four species plus temperature a factor of 5.3); keep the list of species short.
+The species code is written but, as of this note, has not been run in the product build: its checks are the listed test
+`tests/cfd_species_inlet_balance.rs` (a duct with an inlet: the outflow of the inlet's species equals ṁ·Y and the heat outflow
+the sensible heat inflow within 2 %) and the examples.
+
 **Acoustics.** The rotor's *sound pressure* (Gutin tones at the microphone of the rotor) and the probes' *sound
 pressure* are ordinary `Pa` channels: they play in the Audio tab and are sources of acoustic models built on the map
 (Acoustic Point Source → *Study output channel (Fourier transform)*, see the propeller example). The lattice Boltzmann
@@ -895,7 +952,7 @@ method is weakly compressible with a lattice speed of sound, so probe fluctuatio
 pressures, not far-field sound.
 
 **Results.** The CFD tab shows the flow field of each domain at the shown frame, or its mean over the second half of
-the run: speed, the velocity components, gauge pressure, vorticity or temperature, with solids, velocity arrows or
+the run: speed, the velocity components, gauge pressure, vorticity, temperature or, group *Species*, the mass and mole fractions of the transported species and the mixture molar mass (the 3D animation offers the same quantities on slices, isosurfaces and point clouds), with solids, velocity arrows or
 streamlines, the probes with their values, a color bar and a read-out under the pointer. Below it, the quantities
 checked in the tree (any channel of the domain's bodies, rotors and probes; the main loads are checked first) over time,
 one plot per unit, with a cursor at the shown frame. The Animation tab draws the domains in 3D with the rest of the
@@ -951,8 +1008,9 @@ Components of kind `chem_*` (library folder *Chemistry (Cantera)*, physics filte
 `omp/src/chem/`) are stand-alone chemistry, mixture and transport studies in the spirit of
 Cantera's own examples. Each carries its own mixture (mechanism, fuel–air at an equivalence ratio,
 air, burned products or explicit fractions; temperature, pressure) and runs on its own: a model of
-`chem_*` components needs no Chrono system and ignores the study type. They cannot be combined
-with other physics in one model. Sweeps give x–y curves (new **📉 Curves** results tab: curves
+`chem_*` components needs no Chrono system and ignores the study type. They combine only with heat
+transfer components, through the `heat` interface of the Reactor Time History (see below); the other
+chemistry components have no interfaces (they have no volume that exchanges heat or mass). Sweeps give x–y curves (new **📉 Curves** results tab: curves
 grouped per quantity, log axes per plot, cases overlaid, CSV export, shown by the MCP summary);
 the reactor gives time histories (Plots tab).
 
@@ -969,18 +1027,33 @@ the reactor gives time histories (Plots tab).
   the apparent activation energy as a metric.
 * **Laminar Flame Speed**: freely propagating premixed 1D flame (Cantera, mixture-averaged
   transport) versus φ, unburned temperature or pressure, with the adiabatic flame temperature.
-* **Reactor Time History**: adiabatic constant-pressure or constant-volume reactor: T, p, ρ and
-  species mole fractions versus time; the ignition time is a metric.
+* **Reactor Time History**: constant-pressure or constant-volume reactor (adiabatic by default): T, p, ρ, the heat
+  release rate and the mole (`X_<species>`) and mass (`Y_<species>`) fractions of the chosen species versus time; the
+  ignition time (steepest temperature rise), final temperature and pressure are metrics. The wall exchanges heat
+  h·A·(T_wall − T) (attributes `wall`, `h_wall`, `a_wall`, `T_wall`; `v` is the volume at the start, which fixes the mass and so the
+  heat capacity the gas brings to the exchange). Without a wire, *Heat transfer* holds the wall at the fixed `T_wall`. With the **`heat` interface**
+  wired to a node of the lumped thermal network (a shell, a cooling jacket, a heat sink: a Thermal Mass, a Conduction to a heat sink),
+  the model runs as a **Transient study** with the study step and end time (`t_end` and `n_out` are not used then): the node's
+  temperature is the wall temperature, h·A applies even with *Adiabatic* chosen, and the heat the gas loses enters the node; the
+  energy balance closes exactly (the energy that the linearized exchange leaves over is carried to the next step), so the heat
+  lost by the gas is the heat gained by the node. Extra channels: `wall heat flow` [W] (heat into the gas, negative when it
+  cools) and `wall temperature` [K]. At most one reactor per model. The **Pathways** sub-tab of the *Chemistry* results tab draws
+  **reaction-path diagrams** per element (C, H, O, N, …, from Cantera's `ReactionPathDiagram`): the net flux of the element's atoms
+  between species, at the ignition, at the peak of the heat release and at the end of the run (edge width and color by flux, node size by
+  the flux through it, node color by mole fraction; the flux threshold is adjustable). The Histories tab also shows mass fractions
+  of the reactors of the gas network (`gas_volume` / `gas_cylinder` with kinetics: channels `Y <species>` next to `X <species>`).
 * **Examples** (topics *Equilibrium*, *Thermodynamic properties*, *Transport properties*,
   *Ignition*, *Flames*, *Reactors*): CH4–air flame temperature and equilibrium composition
   (HP and UV), dissociation of air up to 6000 K, thermodynamic properties of air (frozen and
   equilibrium), transport properties of air, ignition delay of H2 and CH4 (Arrhenius plot),
-  laminar flame speed of CH4–air and H2–air versus φ, and a constant-pressure H2–air reactor.
+  laminar flame speed of CH4–air and H2–air versus φ, a constant-pressure H2–air reactor, and the same reactor in a
+  heat-sink shell (`chem_reactor_cooled_shell`: ignition at ≈ 90 µs to ≈ 2700 K, then the gas gives its heat to a 100 J/K
+  Thermal Mass with the time constant m·c_p/(h·A) ≈ 0.03 s; the heat lost by the gas equals the heat gained by the shell).
   All but the equilibrium and frozen-property studies need Cantera (`scripts/build_cantera.sh`).
 * **Engine control** (`gas/engine.rs`): spark-ignition engines are built from
   * **Throttle Body** — butterfly valve, A = (π d²/4)(1 − cos θ / cos θ₀) + idle bypass, position
     from a time function or the ECU through a first-order actuator (drive-by-wire);
-  * **Fuel Injector** — timed by the cylinder wired to its `cyl` port: pulse width = fuel mass /
+  * **Fuel Injector** — timed by the cylinder wired to its `cyl` interface: pulse width = fuel mass /
     static flow ending at the end-of-injection angle; port injection into the runner with a wall
     film (x–τ: transient lean / rich excursions on tip-in / tip-out) or direct injection;
   * **Spark Plug** — with the cylinder combustion model *Spark ignition*: the spark fires at the
@@ -993,7 +1066,7 @@ the reactor gives time histories (Plots tab).
     drive-by-wire throttle from the pedal with idle-speed PI control; speed-density fueling
     (volumetric efficiency table × manifold density × displacement) at a target φ with
     closed-loop λ trim, rev limiter and deceleration fuel cut-off; spark advance constant or a
-    speed table with load correction plus an offset for timing studies. Channels: speed, pedal,
+    speed table with load correction plus an offset for timing studies. Channels: engine speed (rpm), pedal,
     throttle command, MAP, spark advance, fuel per cycle, pulse width, λ, trim, fuel cut.
 
   Examples: inline-four with ECU (idle → tip-in → rev → lift-off), cross-plane V8 with dual
@@ -1008,7 +1081,12 @@ the reactor gives time histories (Plots tab).
   cylinders as a cutaway with piston, rod, crank and poppet valves at their true lift. Valves and
   orifices show their opening, nozzles a thrust plume, compressors and turbines a rotor turning
   with their shaft, and microphones their level. Hover for cell / component values; click a pipe
-  for its profile along x (with the min / max envelope of the run) and its x–t wave diagram. Very
+  for its profile along x (with the min / max envelope of the run) and its x–t wave diagram. Components with a known
+  geometry (the wall contour of a nozzle such as the rocket nozzle, a duct with a varying cross-section) are drawn **to scale** inside their
+  box on the map, with the true contour and equal scaling in x and r, colored cell by cell; the *Shaped components* switch
+  returns to the **schematic** tubes (diameters in proportion, lengths not), and the **detail view** (button, or double-click the
+  component) shows the selected one alone at full size with labelled stations, a length scale bar and a read-out of x, r, A/A_t and
+  the shown quantity. Very
   short runs play in slow motion. The cylinders are drawn to scale, with one scale for all of them
   (the largest bore sets it, stroke and the other bores follow), and the gas of a cylinder is colored
   on its own range with a legend at the bottom right, so combustion pressures and temperatures do not
@@ -1052,6 +1130,11 @@ it lists the sources):
   picked at random among the last cycles); a signal that is not periodic (a decay, a single event)
   plays once instead of repeating its transient. Microphones give the radiated sound; the other
   pressures are inside ducts and volumes (not what a listener hears), which the source list says.
+* **Rotor tones.** A CFD rotor with a microphone gives its tonal noise as one synthesized track, named *sound pressure, tonal
+  noise (steady loading + thickness, no broadband)*: at the end of the run the tones of the blade passing harmonics (up to
+  20 kHz) are evaluated at the audio rate from the loads and shaft speed of every CFD exchange, so a speed ramp sweeps the
+  tones in frequency with continuous phase (the coarse *sound pressure* channel at the output interval is then not offered). It carries no
+  broadband, unsteady-load or turbulence noise; the *Realism* step does not add synthesized flow noise to it.
 * **Realism.** The simulation contains the deterministic pulsation and wave dynamics up to the
   frequency its grid resolves (about c / (10·Δx): ≈ 2 kHz for 2 cm cells, shown with each source;
   finer cells give more), but not turbulence, cycle-to-cycle variation or the surroundings. With
@@ -1076,7 +1159,7 @@ it lists the sources):
   impedance / velocity / absorbing conditions, point sources, an incident plane wave and
   microphones; the WBM examples built from them reproduce the WBM application's models
   (regression test).
-* **Acoustics (WBM)**: sound radiated by the part wired to its *body* port — a **rigid body** (the
+* **Acoustics (WBM)**: sound radiated by the part wired to its *body* interface — a **rigid body** (the
   body surface is split into patches with velocity v + ω × r) or a **flexible FE Solid Part** (any
   of its connection areas: the boundary surface of its mesh, outward oriented, split into patches
   with the area-averaged velocity of its nodes) — from a transient study (velocity histories
@@ -1093,6 +1176,24 @@ it lists the sources):
   a constant, the Fourier transform of a **time history**, or the Fourier transform of a **study
   output channel** (`Component | channel`, e.g. a body velocity or a load). Each analysis frequency
   then gets the complex amplitude (magnitude and phase) of the signal at that frequency.
+* **Rotor noise as a source of a wave based model.** Wire the `acoustic` interface of a *CFD Rotor / Propeller* to the
+  `boundaries` interface of a 3D Acoustic Fluid Domain (several rotors may share one domain) and use the Acoustics (WBM) mode
+  *Acoustic model built on the map* in a Transient study (design note: `docs/design/rotor_noise.md`). The rotor is the source,
+  there is no separate source component. At the end of the run each rotor's steady blade loads (annulus loads of the actuator
+  disk) and shaft speed, averaged over the second half of the run (for a rotor at constant speed), give one equivalent
+  point-source set per blade passing harmonic f_m = m·B·Ω/2π, m = 1 … `harmonics`, inside the lowest to highest frequency of the
+  analysis component (no sweep): ring sources for the thickness monopoles and loading dipoles of the compact
+  Ffowcs Williams–Hawkings model, with the speed of sound and density of the acoustic domain (set it to the values of the CFD
+  domain). The model is solved at the tones only. Results per tone (spectra with one point per tone): `SPL at (x, y, z), rotor
+  tones` per microphone, the `FW-H direct SPL ...` of the rotor alone with the baffle as a mirror plane for comparison (the effect of
+  scatterers is the difference), the harmonic number, and the pressure field of each tone in the Fields tab. The tones are
+  independent solves, so only the levels are meaningful, not the phases between tones. The rotor loads are quasi-steady and the
+  rotor model has no broadband or unsteady-load noise. **Memory guard:** before the first solve the unknowns and the memory (about four dense
+  complex n × n matrices, 64·n² bytes) are estimated per tone and the run stops with an error that names them when they exceed
+  `OMP_WBM_MAX_GB` (default 16 GB); keep obstacles compact and a few wavelengths across (k·a ≲ 10 at the highest tone). With
+  a box obstacle the center of the domain must lie inside it (the model check reports it; a sphere has no such rule). The tone-level checks are
+  expected values until `tests/cfd_rotor_wbm_tones.rs` has run: the WBM free field within 0.5 dB of the direct FW-H harmonics, the on-axis
+  level more than 40 dB below the level at 100°.
 * **Microphones**: one point, a typed list of points, a line array or a circular arc array per
   Microphone component (one SPL spectrum per point).
   Results: SPL at microphones, radiated power and sound power level, and complex pressure fields
@@ -1138,8 +1239,7 @@ sinkage under each wheel (channels of the terrain component).
 
 Notes on vehicle runs. **Initial speed:** a wheeled vehicle starts rolling (chassis, suspension and
 steering bodies move with `init_speed`, every wheel and axle shaft spins at speed / tire radius, so there
-is no slip at the start). Give the vehicle an initial height at which its tires touch the ground (a vehicle released above the ground lands, and the landing disturbs the speed); the engine, transmission and driveline shafts are initialized consistently with the wheel speed by Chrono. Tracked vehicles cannot start with an initial speed (Chrono
-initializes only the hull, the track would start at rest under it); the model check rejects it. Other
+is no slip at the start; the nodes of deformable tires move with their wheel). Give the vehicle an initial height at which its tires touch the ground (a vehicle released above the ground lands, and the landing disturbs the speed); the engine, transmission and driveline shafts are initialized consistently with the wheel speed by Chrono. A tracked vehicle starts with its track moving consistently with the hull (shoes on the ground at rest, shoes on the upper run at twice the hull speed, sprockets and road wheels spinning, engine and driveline at the matching speeds). Other
 bodies that ride on a moving vehicle (payload, sensors) must be given the same initial velocity, a
 joint or bushing between a body at rest and a moving one makes the first steps jump. **Brakes:** the
 vehicles have no ABS: a pedal level above about 0.5 locks the wheels of the 4000 N·m road-vehicle brakes
@@ -1185,6 +1285,38 @@ Besides the displacements, velocities, reactions and stresses of earlier version
   for the speed and thermostat drives).
 * **Control blocks**: setpoint, measurement, error, output and integral term of each PID Controller.
 
+### Model files and renamed inputs
+
+Models are saved with a `format` version (currently 1) and write the wiring as `interface` (connections) and
+`interface_places` (box sides moved on the model map). Older files load unchanged: they are migrated once on load
+(`omp/src/migrate.rs`), the load message lists what changed, and the next save writes the current names. The
+migration renames the following inputs and converts the values that changed unit.
+
+* **Temperatures** are `T_…` (a lower-case `t_…` is a time): `T_wall` (Volume / Plenum, Combustor, Engine Cylinder,
+  Pipe / Duct, Duct and the Chemistry reactor), `T_in` (Refrigerant Condenser and Evaporator), `T_cut_in` and `T_cut_out`
+  (Refrigerant Compressor thermostat), `T_min` and `T_max` (Heat Pipe), `T_hi` and `T_lo` (Thermostat), `T_rated`
+  (Peltier module), `T_cell` (PV module) and `T_ref` (the reference temperature of the resistance models of resistors,
+  inductors, batteries, voice coils and machines).
+* **Chemistry pressures** (`p0`, and `p_a`, `p_b` of the pressure sweeps) are in Pa; files from before the change stored bar,
+  and the values are multiplied by 1e5 on load.
+* **Voice Coil**: the moving mass is `mms` (was `j`; `j` is the inertia of the machines). **FE Solid Part**: the specific heat is `cp`
+  in J/(kg·K) (was `c`).
+* **Engine Cylinder**: the interface that takes the reaction on the engine block is `housing`, as on the other machines (was
+  `block`), and both combustion models use one Wiebe pair, `wiebe_a` and `wiebe_m` (the spark-ignition copies
+  `wiebe_a_si` and `wiebe_m_si` are folded into it).
+* **Single-ended gas components** (Ambient / Open End, Injector, Source, Helmholtz Resonator, Quarter-Wave Resonator, Fuel
+  Injector, Microphone) name their one interface `node` (was `port`).
+* **Choices**: the options of the valve and throttle control, the compressor drive and the heat-exchanger wall now say
+  "interface" where they said "port" (for example *ECU (cmd interface)*).
+* **Display names**: the FE surface components are *Convection (FE surface)* and *Radiation (FE surface)*, the lumped network ones
+  *Convection (heat network)* and *Radiation (heat network)*.
+* **Channels**: the Engine Control Unit's speed channel is *engine speed (rpm)* (a PID Controller measuring *ECU | engine speed* is
+  updated), and the beam stress monitor reports *max. beam stress (axial + bending)* in Pa (was MPa).
+
+The AI assistant's tools follow the same rename: `connect`, `disconnect` and `add_component` take `interface_a`,
+`interface_b`, `interface` and `connect_interface`, `update_case` and `remove_case` take `case`, and `run_study` takes
+`query` to filter channels. The old `port_*`, `index` and `channels` names are still accepted.
+
 ## Numerical notes and changes
 
 Behaviour that changed with the bundled Chrono and this application, and that results depend on:
@@ -1195,8 +1327,14 @@ Behaviour that changed with the bundled Chrono and this application, and that re
   fixed in the bundled Chrono: damped transient results now show the damping as specified (ζ = β·ω/2
   for stiffness-proportional β, c/(2·√(k·m)) for a bushing; the integrator's own numerical damping
   ω·h/2 is still present with this integrator, use HHT to avoid it).
-* **Integrator switch.** Models with NSC contact or joint limits run with the linearized Euler
-  integrator automatically; the model check says so.
+* **Integrator switch.** Models with NSC contact, joint limits or a tracked vehicle run with the linearized Euler
+  integrator automatically; the model check says so. Wheeled vehicles run with any integrator (the velocity
+  prediction of the Newton integrators carries the shaft speeds that Chrono::Vehicle sets before each step).
+* **Linearized Euler and fast rotation.** The linearized rule drops the centripetal part of a finite rotation
+  within a step, so a fast-rotating flexible part is strained and loses spin (a free steel ring at 20 rad/s:
+  25 % in 0.02 s at a 1 ms step, 0.1 % at 0.1 ms; more with stiffness-proportional damping). Use HHT-α for
+  rotors and spinning beams. Deformable vehicle tires are an open case: they need the linearized rule in
+  practice and lose wheel spin while they are off the ground.
 * **Default direct solver (SparseQR).** Eigen's rank-revealing `SparseQR` is a left-looking factorization
   without supernodes: on solid meshes it was two to three orders of magnitude slower than a sparse LU
   (tetrahedral solid, 10k unknowns: 160 s for the factorization; 38k: not done after 30 minutes). The default solver now equilibrates the system (symmetric
@@ -1242,6 +1380,19 @@ Behaviour that changed with the bundled Chrono and this application, and that re
   bounce against the rebound speed, so a contact closing within the step was settled first and the effective
   restitution was about e/(2 − e). Restitution help: a contact pair uses the smaller value of its two surfaces;
   with SMC the Hertz / Hooke damping is set to give the restitution.
+* **Rolling and spinning friction** (Contact group of rigid bodies, floors, particle clouds, granular beds and FE
+  contact surfaces: `rolling_friction` / `spinning_friction`, `contact_rolling_friction` / `contact_spinning_friction`
+  on FE parts). Both are lengths in m (0 = off, typical 1e-4 … 1e-3 m): the contact resists rolling (relative rotation
+  about an axis in the contact plane) or spinning (about the contact normal) with a torque of at most coefficient × normal
+  force (`ChContactMaterial::SetRollingFriction` / `SetSpinningFriction`, NSC and SMC). A solid sphere that rolls without
+  slipping on a plane then decelerates at a = 5·μ_r·g / (7·R). A contact pair uses the smaller coefficient of its two
+  surfaces, so both need a nonzero value. With SMC the torque acts on rigid partners; FE contact surfaces count as non-rotating
+  there (details: `docs/upstream_issues/chrono_smc_rolling_friction_issue.md`). With NSC, the PSOR and Jacobi solvers of an unpatched Chrono overestimate the resistance, the more so the more iterations they take (`docs/upstream_issues/chrono_psor_rolling_friction_issue.md`); the bundled Chrono contains the fix. Conveyor belts, peridynamic boundary particles and Chrono::Vehicle terrain and
+  tires keep their own materials without these coefficients.
+* **FE parts in contact.** Multiphysics solid parts (hyperelastic, thermo-elastic) with a contact surface use a lumped (row-sum)
+  mass automatically: the smooth contact forces are explicit, and the consistent mass diverges at the usual steps. They
+  honour `contact_restitution` like the other FE contact surfaces (default 0.2; a pair uses the smaller value of its two
+  surfaces, and the Hertz / Hooke damping is set to give it).
 * **Collision margin and envelope.** The *collision margin* rounds the edges of the Bullet GJK shapes (convex hulls,
   cylinders, rounded shapes; not box-box contact), so the supported footprint of a filleted shape is its half dimension
   minus the margin: with Chrono's 0.01 m a 5 cm hull cube keeps only 0.015 of its 0.025 m half width. With the setting at
@@ -1341,14 +1492,14 @@ assistant without any change.
   `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` (or `OMP_LLM_API_KEY`) are used; local servers need no key.
   The third provider, **Signed-in agent (ACP)**, needs no key at all: the app is an
   [Agent Client Protocol](https://agentclientprotocol.com) client and starts a coding agent
-  (**Claude Code**, **Codex**, **Gemini CLI**, or any ACP agent via a custom command) that uses
+  (**Claude Code**, **Codex**, **Antigravity**, or any ACP agent via a custom command) that uses
   the account you are already signed in with (sign in once in a terminal: `claude` / `codex login` /
-  `gemini`). The agent gets `omp-mcp` as its MCP server, so it edits the open model through the
+  `agy` or `agy acp --login`). The agent gets `omp-mcp` as its MCP server, so it edits the open model through the
   same tools (the MCP endpoint must be on; the chat offers to turn it on) and its tool calls show in
   the chat. One agent process serves a conversation (**🗑 Clear** ends it). The app answers the agent's
   permission requests itself: OpenMultiPhysics tools are allowed, anything else (shell, files) is
   refused. Defaults: `npx -y @zed-industries/claude-agent-acp`, `npx -y @zed-industries/codex-acp`,
-  `gemini --experimental-acp` (editable; Node.js is needed for `npx`). "Use the signed-in account"
+  `agy acp` (editable; Node.js is needed for `npx`). "Use the signed-in account"
   hides the agent's API-key environment variables so its login, not a key, pays for the requests.
   Settings (and a stored key, readable by your user only) live in the user config folder
   (`~/Library/Application Support/OpenMultiPhysics/assistant.json` on macOS,
@@ -1395,11 +1546,15 @@ configuration for your installation with copy buttons; `omp-mcp --print-config` 
 ```bash
 # Claude Code
 claude mcp add --scope user openmultiphysics -- /path/to/omp-mcp
+
+# Antigravity CLI (agy)
+agy mcp add openmultiphysics /path/to/omp-mcp
 ```
 
 ```jsonc
 // Claude Desktop: claude_desktop_config.json (Settings > Developer > Edit Config; restart afterwards)
 //   macOS: ~/Library/Application Support/Claude/   Windows: %APPDATA%\Claude\
+// Antigravity (App, IDE, CLI): ~/.gemini/config/mcp_config.json (or .agents/mcp_config.json)
 // Cursor: ~/.cursor/mcp.json (all projects) or .cursor/mcp.json (one project)
 {
   "mcpServers": {
@@ -1424,11 +1579,11 @@ is found; use `--connect`.
 
 | Tool | What it does |
 |---|---|
-| `list_components`, `describe_component` | search the component library (by dimension, category, physics, words); ports (domain, owner / connector), what a bridging kind couples, the result channels it produces, and attributes (type, unit, choices, default, full help) of a kind |
+| `list_components`, `describe_component` | search the component library (by dimension, category, physics, words); interfaces (domain, owner / connector), what a bridging kind couples, the result channels it produces, and attributes (type, unit, choices, default, full help) of a kind |
 | `model_summary`, `get_component`, `validate_model` | compact model overview (study, cases, components with non-default attributes, connections); one component in full; model-check issues |
 | `add_component`, `remove_component`, `rename_component` | place a component (with attributes and an optional connection in the same call), delete, rename |
 | `set_params`, `set_param` | set attributes: numbers, vectors, booleans, choices (case-insensitive), `"[param]"` case-parameter references, functions (`"sine(1, 5)"`, `{"type":"step",...}`, tables); values (and numbers with a unit, such as `"20 mm"`) are checked against the library before anything changes |
-| `connect`, `disconnect` | wire ports (chosen automatically when unambiguous; domains and model rules checked; a refusal names the rule, or the components that bridge two domains) |
+| `connect`, `disconnect` | wire interfaces (chosen automatically when unambiguous; domains and model rules checked; a refusal names the rule, or the components that bridge two domains) |
 | `set_study`, `set_model_info` | study kind, time range, integrator, solver, gravity, modal and frequency-sweep settings, contact settings |
 | `set_case_param`, `remove_case_param`, `add_case`, `update_case`, `remove_case` | parametric cases |
 | `arrange_layout` | tidy the model map; the result lists what remains: overlapping boxes, connection lines through boxes, line crossings and label collisions |
@@ -1480,7 +1635,7 @@ Finite element part geometry and meshing are edited in the app's FE part editor,
 | DC motor, PMSM FOC, induction V/Hz (+ Chrono shafts) | steady speed, hold torque, slip | k·V/R, m·g·L/2 / gear, synchronous speed minus slip |
 | Lumped heat network: source → C → R → fixed T | T(τ), steady state, heat flows; static study | T_a + P·R·(1 − e^(−t/RC)), T_a + P·R (≤ 1 %) |
 | Convection + radiation to open ends; two masses coupled by G | energy balance; common temperature | P = hA(T − T_f) + εσA(T⁴ − T_env⁴) (1e-6), mass-weighted mean |
-| Circuit losses into a heat port | resistor temperature, heat flow | 10 V on 10 Ω through 1 K/W → 310 K, 10 W |
+| Circuit losses into a heat interface | resistor temperature, heat flow | 10 V on 10 Ω through 1 K/W → 310 K, 10 W |
 | Resistor self-heating (with and without R(T)) | T(t), steady state | C·dT/dt = P − (T − T_amb)/R_th (≤ 0.05 K); ΔT·(1 + α·ΔT) = V²·R_th/R₀ |
 | Resistor heating an FE plate (lumped ↔ FE coupling) | pad heat flow, plate and face temperatures | pad carries the resistor losses (≤ 5 %), resistor > pad > top face |
 | Scientific-notation input, time-step limits | parsed values, rejected inputs | `1e-6`, `2.5×10^3`; step ≥ 1e-8 s, never negative |
@@ -1547,6 +1702,7 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `cube_tipping_force` | 5 cm cube on the floor (μ = 0.8), horizontal force at the top face, NSC and SMC | tips when F·h > m·g·b/2 (F_tip = m·g/2 for h = b); contact points on the true faces whatever the collision margin | stays at 0.95·F_tip, tips at 1.05·F_tip |
 | `sparse_solvers_agree` | every direct sparse solver (btest_FEA_sparse_solver) | same response | 1e-6 + 1e-5 relative |
 | `rolling_sphere` | sphere rolling down a slope | a = (5/7)·g·sin θ | 3 % |
+| `rolling_friction_sphere_decel` | sphere rolling on a floor with rolling friction μ_r = 5 mm (NSC with the PSOR solver, and SMC) | a = 5·μ_r·g/(7·R), s = 7·R·v0²/(10·μ_r·g) | 3 % |
 | `sliding_to_rolling` | sphere sliding then rolling (NSC) | t* = 2·v0/(7·μ·g), v = 5·v0/7 | 1 % |
 | `sliding_block_friction` | box on a slope, Coulomb friction (SMC) | a = g·(sin θ − μ·cos θ) | 3 % |
 | `incline_stick_slip` | stick / slip threshold (NSC) | tan θ < μ sticks | drift < 1e-4 m (stick); 2 % (slide) |
@@ -1615,7 +1771,7 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `modal_effective_mass_reduced` | effective modal mass of Craig-Bampton reduced parts | agrees with the unreduced part; sum ≤ beam mass | 2 % (frequency, effective mass); sum ≤ 1.0001 × mass |
 | `modal_requests` | modal studies of larger models | requested number of modes returned | 1e-3 Hz (rigid mode); 1e-4 (frequency); 1e-4 (damping ratio) |
 | `multiphysics_gravity` | self weight of the multiphysics solids | reaction m·g·(1 − 1/(2·nz)) | 1 % (Fz); 1e-3 of the weight (Fx, Fy) |
-| `multiphysics_block_drop` | soft block dropped 5 cm onto the floor (SMC): corotational tetrahedra (`corotational_block_drop`); the multiphysics solids (Neo-Hookean, thermo-elastic; tetrahedra and hexahedra) are an ignored test, a known defect | no energy gain (the block never rises above its start height), floor force at rest = m·g, finite results | 0.1 mm (rise), 3 % (rest force), 5 mm (drop) |
+| `multiphysics_block_drop` | soft block dropped 5 cm onto the floor (SMC): corotational tetrahedra (`corotational_block_drop`) and the multiphysics solids (Neo-Hookean, thermo-elastic; tetrahedra and hexahedra) | no energy gain (the block never rises above its start height), floor force at rest = m·g, finite results | 0.1 mm (rise), 3 % (rest force), 5 mm (drop) |
 | `thermal_expansion_magnitude` | free thermal expansion of a bar | ΔL = α·ΔT·L | 2 % (α·ΔT·L); 25 % (estimate) |
 | `thermal_stress_constrained_bar` | constrained thermo-elastic bar | |N| = E·α·ΔT·A | 3 % (|N| away from the ends) |
 | `conduction_1d_exact` | 1D heat conduction in FE parts | T(L) = T0 + q·L/k; convecting end | 0.5 % of the temperature rise |
@@ -1739,7 +1895,7 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `gas_tank_filling` | tank filling | m·e(T) = m0·e(T0) + (m − m0)·h_in | 0.3 % (temperature); 1e-6 (state equation); 1 % (final pressure) |
 | `gas_pipe_friction_flow` | friction flow in a pipe | Δp = (f·L/D + 1)·½ρu² | 3 % (mass flow); 0.5 % (end to end) |
 | `gas_volume_mixing` | mixing of two vessels | mass, species and energy conserved | 1e-6 (mass); 1e-4 (species, energy); 1e-3 (pressures) |
-| `gas_wall_heat_port` | gas vessel with a thermal mass on the heat port | m·e(T_g0) + C·T_w0 = m·e(T_f) + C·T_f | 1e-3 (heat exchanged); 1 % (final temperature); 0.5 K (settled) |
+| `gas_wall_heat_interface` | gas vessel with a thermal mass on the heat interface | m·e(T_g0) + C·T_w0 = m·e(T_f) + C·T_f | 1e-3 (heat exchanged); 1 % (final temperature); 0.5 K (settled) |
 | `gas_nozzle_thrust` | converging and con-di nozzle | isentropic relations | 2 % (mass flow, exit velocity); 3 % (thrust); 1 % (Mach 1) |
 | `gas_cv_ignition` | H2–air constant-volume ignition (Cantera) | UV equilibrium temperature | 2 % (final temperature); pressure ratio 2–3.2 |
 | `chem_cj_speed` | Chapman–Jouguet speed and flame temperature | 1968 m/s; ≈ 2330 K | CJ speed 2 %; flame temperature 1 % (complete combustion) and ±15 K (equilibrium) |
@@ -1784,7 +1940,7 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `legacy_models_migrate` | old files migrate | — | structural |
 | `base64_roundtrip` | base64 helper | — | exact |
 | `time_step_input` | scientific-notation input and time-step limits | step ≥ 1e-8 s | 1e-12 … 1e-8 (parsing); exact texts |
-| `connection_port_choice` | automatic port choice | clear pairs chosen, ambiguous pairs left to the user | structural (≥ 2 valid pairs) |
+| `connection_interface_choice` | automatic interface choice | clear pairs chosen, ambiguous pairs left to the user | structural (≥ 2 valid pairs) |
 | `validation_refuses_bad_connections` | connections refused by the model check | — | structural |
 | `validate_general` | general model-check messages | names and fix hints | structural (message texts) |
 | `mcp_tools` | assistant / MCP tool layer | channel, coupling and error texts | structural (texts present) |
@@ -1833,7 +1989,7 @@ zoom, hover and click handling as the Flow view; the data is recorded during the
   (one scale for the whole run); Coolant Flow components are pipes (a pump shows a spinning
   impeller) with dots moving along them at a speed that follows the flow rate; conduction,
   convection and radiation paths carry orange arrows (width ∝ √|Q|), heat sources and electrical
-  components with a heat port glow with their dissipation; open convection / radiation pins show
+  components with a heat interface glow with their dissipation; open convection / radiation pins show
   the air / environment temperature. Below: the temperature profile around the coolant ring (shown
   frame, start of the run and peak over the run) and the key quantities of the selected part
   (flow rate, inlet / outlet temperature, enthalpy flow, heat flow, power, resistance). The tab

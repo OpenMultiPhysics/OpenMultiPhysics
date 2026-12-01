@@ -52,9 +52,9 @@ pub fn build() -> Project {
     ];
     let eng = m.add("fe_solid", "Engine", 300.0, 200.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.04)), ("min_size", n(0.02)), ("E", n(7e10)), ("nu", n(0.33)), ("rho", n(2700.0)), ("gravity", b(false))]);
     m.set_fe(eng, FePart { dim: PartDim::Solid, features: engine_features(), plane: Plane::default(), areas });
-    for (port, y) in [("mount right", 380.0), ("mount left", 60.0)] {
-        let s = m.add("fixed_support", &format!("Mount {}", &port[6..]), 120.0, y, &[("cx", b(false)), ("cy", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
-        m.con(s, "to", eng, port);
+    for (interface, y) in [("mount right", 380.0), ("mount left", 60.0)] {
+        let s = m.add("fixed_support", &format!("Mount {}", &interface[6..]), 120.0, y, &[("cx", b(false)), ("cy", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
+        m.con(s, "to", eng, interface);
     }
     let f = m.add("force", "Inertia force", 120.0, 220.0, &[("dir", v3(0.0, 0.0, 800.0)), ("distribute", ch("Total (split equally)"))]);
     m.con(f, "to", eng, "crank axis");

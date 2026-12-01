@@ -1,6 +1,12 @@
-//! Original WBM application example 'Noise barrier with line source' (2D radiation), run as an additional analysis.
-use crate::model::Project;
+//! Original WBM application example 'Noise barrier with line source', built on the model map from acoustic components.
+#![allow(unused_imports)]
+use super::*;
+use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    super::wbm_demo("barrier")
+    // the thesis' sector partition of the fluid around the barrier: sectors of at most 30 degrees
+    let mut dom = super::ac_dom2(1.0);
+    dom.push(("partition", ch("Sectors around the obstacle (2D)")));
+    dom.push(("span", n(30.0)));
+    super::wbm_map("barrier", dom, vec![super::ac_box("Barrier", [0.0; 3], [0.1, 1.4, 0.0], "Rigid"), super::ac_monopole("Line source", [-0.5, 0.1, 0.0], 1.0)])
 }

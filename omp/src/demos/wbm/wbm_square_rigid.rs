@@ -4,5 +4,9 @@ use super::*;
 use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    super::wbm_map("square_rigid", super::ac_dom2(0.6), vec![super::ac_box("Square", [0.0; 3], [0.6, 0.6, 0.0], "Rigid"), super::ac_wave([30f64.to_radians().cos(), 30f64.to_radians().sin(), 0.0])])
+    // the thesis' sector partition (sectors of at most 45 degrees) between the square and the truncation circle (R = 0.6 m)
+    let mut dom = super::ac_dom2(0.6);
+    dom.push(("partition", ch("Sectors around the obstacle (2D)")));
+    dom.push(("span", n(45.0)));
+    super::wbm_map("square_rigid", dom, vec![super::ac_box("Square", [0.0; 3], [0.6, 0.6, 0.0], "Rigid"), super::ac_wave([30f64.to_radians().cos(), 30f64.to_radians().sin(), 0.0])])
 }

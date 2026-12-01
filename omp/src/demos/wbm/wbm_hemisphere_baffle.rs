@@ -1,6 +1,10 @@
-//! Original WBM application example 'Hemisphere on a baffle (exact, Bergen §5.2.2)' (Semi-unbounded), run as an additional analysis.
-use crate::model::Project;
+//! Original WBM application example 'Hemisphere on a baffle (exact, Bergen §5.2.2)', built on the model map from acoustic components.
+#![allow(unused_imports)]
+use super::*;
+use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    super::wbm_demo("hemisphere_baffle")
+    // rigid sphere (radius 0.5 m) centered on the rigid baffle z = 0: a hemisphere in the half space above it
+    let baffle = ("ac_baffle", "Rigid baffle".to_string(), vec![("offset", n(0.0))]);
+    super::wbm_map("hemisphere_baffle", super::ac_dom3(0.0), vec![baffle, super::ac_circle("Hemisphere", [0.0; 3], 0.5, "Rigid"), super::ac_wave([1.0, 0.3, -0.6])])
 }

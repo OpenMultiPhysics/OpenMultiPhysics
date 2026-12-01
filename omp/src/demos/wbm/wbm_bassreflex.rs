@@ -1,6 +1,30 @@
-//! Original WBM application example 'Bass-reflex loudspeaker (thesis §6.4)' (2D radiation), run as an additional analysis.
-use crate::model::Project;
+//! Original WBM application example 'Bass-reflex loudspeaker (thesis §6.4)', built on the model map from acoustic components.
+#![allow(unused_imports)]
+use super::*;
+use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    super::wbm_demo("bassreflex")
+    // closed cabinet (250 x 400 mm, 12 mm walls) with a membrane in the front panel and a reflex port along the floor
+    let v = 1e-3;
+    let (w, h, t) = (0.25, 0.4, 0.012);
+    let (m0, m1) = (0.225, 0.325); // membrane extent in y
+    let (ph, pl) = (0.025, 0.10); // interface height and length
+    let yp = t + ph;
+    // solid cabinet (walls + membrane + interface plate) as one polygon; edge k runs from vertex k to vertex k+1
+    let pts = [[0.0, 0.0], [w, 0.0], [w, t], [t, t], [t, h - t], [w - t, h - t], [w - t, m1], [w - t, m0], [w - t, yp + t], [w - pl, yp + t], [w - pl, yp], [w, yp], [w, m0], [w, m1], [w, h], [0.0, h]];
+    let vel = |a: f64| vec![("bc", ch("Normal velocity (vibrating)")), ("vn", n(a))];
+    let mut dom = super::ac_dom2(0.5);
+    dom.push(("center", v3(w / 2.0, h / 2.0, 0.0)));
+    dom.push(("segments", i(28)));
+    super::wbm_map_linked(
+        "bassreflex",
+        dom,
+        vec![
+            super::ac_polygon("Cabinet", &pts, "Rigid"),
+            // membrane back face (edge 7) moves away from the cabinet air, front face (edge 13) pushes the outside air
+            super::ac_edges("Membrane (inside)", 7, 0, vel(-v)),
+            super::ac_edges("Membrane (outside)", 13, 0, vel(v)),
+        ],
+        &[(1, 0), (2, 0)],
+    )
 }

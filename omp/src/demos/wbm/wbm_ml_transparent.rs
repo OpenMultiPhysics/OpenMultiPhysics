@@ -1,6 +1,14 @@
-//! Original WBM application example 'Cylinder + transparent level (exact, Bergen §6.3.1)' (Multi-level WBM), run as an additional analysis.
-use crate::model::Project;
+//! Original WBM application example 'Cylinder + transparent level (exact, Bergen §6.3.1)', built on the model map from acoustic components.
+#![allow(unused_imports)]
+use super::*;
+use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    super::wbm_demo("ml_transparent")
+    // rigid cylinder (level 1) and an acoustically transparent disc (radius 0.4 m at x = 1.5 m, level 2): the exact
+    // rigid-cylinder solution must not change
+    let mut dom = super::ac_dom2(0.0);
+    dom.push(("levels", ch("One level per obstacle (multi-level WBM)")));
+    let level = ("ac_level", "Transparent level".to_string(), vec![("center", v3(1.5, 0.0, 0.0)), ("radius", n(0.4))]);
+    let t = 30f64.to_radians();
+    super::wbm_map("ml_transparent", dom, vec![super::ac_circle("Cylinder", [0.0; 3], 0.5, "Rigid"), level, super::ac_wave([t.cos(), t.sin(), 0.0])])
 }

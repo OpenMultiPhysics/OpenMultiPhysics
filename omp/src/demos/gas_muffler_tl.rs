@@ -13,10 +13,10 @@ pub fn build() -> Project {
     let mu = b.add("gas_muffler", "Chamber", 460.0, 100.0, &[("length", n(0.3)), ("d", n(0.12)), ("dx", n(0.01))]);
     let outlet = b.add("gas_pipe", "Outlet", 640.0, 100.0, &[("length", n(0.5)), ("d_a", n(0.04)), ("d_b", n(0.04)), ("ncells", i(10)), ("losses", Value::Bool(true))]);
     let amb = b.add("gas_ambient", "Open end", 820.0, 100.0, &[("term", ch("Anechoic"))]);
-    b.con(src, "port", inlet, "a");
+    b.con(src, "node", inlet, "a");
     b.con(inlet, "b", mu, "in");
     b.con(mu, "out", outlet, "a");
-    b.con(outlet, "b", amb, "port");
+    b.con(outlet, "b", amb, "node");
     b.add("gas_setup", "GasSetup", 460.0, 260.0, &[]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Frequency;

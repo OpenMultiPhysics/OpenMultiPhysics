@@ -79,6 +79,10 @@ impl Species {
     pub fn h_rt(&self, t: f64) -> f64 {
         h_r(&self.range_at(t).a, t) / t
     }
+    /// Molar standard-state entropy s°/R at T.
+    pub fn s_r(&self, t: f64) -> f64 {
+        s_r(&self.range_at(t).a, t)
+    }
 }
 
 fn cp_r(a: &[f64; 9], t: f64) -> f64 {

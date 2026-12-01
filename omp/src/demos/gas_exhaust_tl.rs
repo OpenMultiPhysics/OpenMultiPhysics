@@ -15,7 +15,7 @@ pub fn build() -> Project {
     let ecu = ek::ecu(&mut b, 520.0, 80.0, thr, plen, FnSpec::Const { v: 15.0 }, &[("cl_start", n(0.1))]);
     let shaft = ek::flywheel(&mut b, 760.0, 560.0, 0.15, 3000.0, FnSpec::Const { v: -10.0 });
     let (_, prim) = ek::cylinder(&mut b, &eng, 1, 0.0, 560.0, 300.0, plen, ecu, Some(shaft));
-    let hot = |t: f64| -> Vec<(&str, Value)> { vec![("T0", n(t)), ("comp", ch("Burned fuel–air mixture")), ("fuel", ek::txt("CH4")), ("phi", n(1.0))] };
+    let hot = |t: f64| -> Vec<(&str, Value)> { vec![("T0", n(t)), ("comp", ch("Burned fuel–air mixture")), ("fuel", txt("CH4")), ("phi", n(1.0))] };
     let pipe = |b: &mut B, name: &str, x: f32, y: f32, len: f64, t: f64| -> u32 {
         let mut p: Vec<(&str, Value)> = vec![("length", n(len)), ("d_a", n(0.04)), ("d_b", n(0.04)), ("dx", n(0.02))];
         p.extend(hot(t));
@@ -35,11 +35,11 @@ pub fn build() -> Project {
     b.con(dp, "b", mu, "in");
     b.con(mu, "out", m1, "a");
     b.con(m1, "b", m2, "a");
-    b.con(hz, "port", m1, "b");
+    b.con(hz, "node", m1, "b");
     b.con(m2, "b", tail, "a");
-    b.con(qw, "port", m2, "b");
-    b.con(tail, "b", amb, "port");
-    b.con(mic, "port", amb, "port");
+    b.con(qw, "node", m2, "b");
+    b.con(tail, "b", amb, "node");
+    b.con(mic, "node", amb, "node");
     ek::finish(&mut b, 0.6, 1e-4);
     b.p
 }

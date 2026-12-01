@@ -10,8 +10,10 @@ pub mod cantera;
 pub mod chem;
 pub mod defs;
 pub mod engine;
+pub mod equil;
 pub mod link;
 pub mod net;
+pub mod nozzle;
 pub mod thermo;
 pub mod viz;
 

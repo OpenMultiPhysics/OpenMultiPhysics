@@ -23,7 +23,7 @@ pub struct FlowLayout {
     pub flows: Vec<FlowGeo>,
     pub cyls: Vec<CylGeo>,
     pub mics: Vec<MicGeo>,
-    /// connector lines between component ports and the node they meet at (canvas units)
+    /// connector lines between component interfaces and the node they meet at (canvas units)
     pub links: Vec<[[f32; 2]; 2]>,
     /// species reported as mole fractions in the frames
     pub species: Vec<String>,
@@ -58,6 +58,62 @@ pub struct PipeGeo {
     pub periodic: bool,
     /// end a / b is a closed wall
     pub closed: [bool; 2],
+    /// geometry to draw the component to scale (2D wall contour, or the area profile along the length)
+    #[serde(default)]
+    pub outline: Option<OutlineGeo>,
+}
+
+/// True geometry of a pipe-like component for the Flow view: the wall radius over the axial position.
+/// The viewer draws the contour mirrored about the axis with equal scaling in x and r, fills it per
+/// cell with the shown quantity and puts the marks at their true x.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OutlineGeo {
+    /// wall polyline (x, r) in component-local metres, x from the inlet end (0 … length), r > 0
+    pub wall: Vec<[f32; 2]>,
+    /// round cross section (the area goes with r²); a planar duct of constant width has area ∝ r
+    pub axisymmetric: bool,
+    /// axial position of the smallest section (throat), if the contour has one inside its length
+    pub throat: Option<f32>,
+    /// fixed stations drawn as lines: (label, x)
+    pub marks: Vec<(String, f32)>,
+    /// stations that move with the flow, read from a result channel of the frame
+    pub dyn_marks: Vec<DynMark>,
+    /// (component, channel) of the back pressure [Pa]: enables the flow-separation marker
+    /// (first supersonic cell whose pressure is below 0.4 of it, Summerfield criterion)
+    pub back_pressure: Option<(String, String)>,
+    /// the n + 1 cell faces along x [m]; empty: equally spaced over the length
+    pub stations: Vec<f32>,
+    /// place on the model map: box center and size (canvas units)
+    pub frame: [f32; 4],
+}
+
+/// A station read from a result channel: drawn at `offset + value` metres while the value is positive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DynMark {
+    pub label: String,
+    pub comp: String,
+    pub channel: String,
+    pub offset: f32,
+}
+
+/// Outline from the face areas of a pipe (equivalent diameters `d` at the n + 1 faces over `len`):
+/// `None` when the area is constant (a straight pipe keeps its schematic glyph). `frame`: box center
+/// and size on the map.
+pub fn outline_from_faces(len: f64, d: &[f32], frame: [f32; 4]) -> Option<OutlineGeo> {
+    let dmin = d.iter().copied().filter(|v| *v > 0.0).fold(f32::INFINITY, f32::min);
+    let dmax = d.iter().copied().fold(0.0f32, f32::max);
+    if d.len() < 3 || !dmin.is_finite() || dmax < 1.05 * dmin || len <= 0.0 {
+        return None;
+    }
+    let n = d.len() - 1;
+    let wall: Vec<[f32; 2]> = d.iter().enumerate().map(|(j, dj)| [(len * j as f64 / n as f64) as f32, 0.5 * dj]).collect();
+    let imin = d.iter().position(|v| *v <= dmin).unwrap_or(0);
+    let throat = (imin > 0 && imin < n).then(|| wall[imin][0]);
+    let mut marks = vec![];
+    if let Some(x) = throat {
+        marks.push(("narrowest section".to_string(), x));
+    }
+    Some(OutlineGeo { wall, axisymmetric: true, throat, marks, dyn_marks: vec![], back_pressure: None, stations: vec![], frame })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,10 +135,10 @@ pub struct FlowGeo {
     /// component kind; "cyl_valve" for cylinder valves (drawn by the cylinder)
     pub kind: String,
     pub pos: [f32; 2],
-    /// port positions of the two sides (b: none for injectors and sources)
+    /// interface positions of the two sides (b: none for injectors and sources)
     pub a: [f32; 2],
     pub b: Option<[f32; 2]>,
-    /// characteristic diameter [m] (port, throat, rotor)
+    /// characteristic diameter [m] (interface, throat, rotor)
     pub d: f64,
     /// nozzle exit / throat diameters [m]
     pub d2: f64,
@@ -102,7 +158,7 @@ pub struct CylGeo {
     pub clearance: f64,
     pub pos: [f32; 2],
     /// intake / exhaust port positions on the map
-    pub ports: [[f32; 2]; 2],
+    pub interfaces: [[f32; 2]; 2],
     /// valve head diameter and maximum lift [m] (intake, exhaust)
     pub valve_d: [f64; 2],
     pub valve_lift: [f64; 2],
@@ -235,7 +291,7 @@ fn along_from_end(path: &[[f32; 2]], end: usize, d: f32) -> ([f32; 2], [f32; 2])
     (pts[n - 1], if n >= 2 { unit(sub(pts[n - 1], pts[n - 2])) } else { [1.0, 0.0] })
 }
 
-/// Role of a wired gas port seen by the layout.
+/// Role of a wired gas interface seen by the layout.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Role {
     Vol,
@@ -245,25 +301,25 @@ pub(super) enum Role {
     Sensor,
 }
 
-/// Builds the map layout of the network. `nets` are the groups of wired gas ports, `role` the
-/// role of each port in the network, `vol_net` the node (net) of each node volume.
+/// Builds the map layout of the network. `nets` are the groups of wired gas interfaces, `role` the
+/// role of each interface in the network, `vol_net` the node (net) of each node volume.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>], net_of: &HashMap<(u32, String), usize>, role: &dyn Fn(&(u32, String)) -> Option<Role>, vol_net: &HashMap<usize, usize>, signals: &[Vec<(u32, String)>], p_amb: f64) -> FlowLayout {
-    let mut ports: HashMap<(u32, String), [f32; 2]> = HashMap::new();
+    let mut interfaces: HashMap<(u32, String), [f32; 2]> = HashMap::new();
     for c in project.components.iter().filter(|c| super::is_gas(&c.kind)) {
-        for (p, pt, _) in library::port_points(c) {
-            ports.insert((c.id, p.name), pt);
+        for (p, pt, _) in library::interface_points(c) {
+            interfaces.insert((c.id, p.name), pt);
         }
     }
     let comp = |name: &str| project.components.iter().find(|c| c.name == name && super::is_gas(&c.kind));
     let kind_of: HashMap<u32, &str> = project.components.iter().map(|c| (c.id, c.kind.as_str())).collect();
     let is_inj = |m: &(u32, String)| matches!(kind_of.get(&m.0).copied(), Some("gas_fuel_injector") | Some("gas_injector"));
-    // node hubs: a volume port, else the flow element ports (injectors excluded: they are drawn
-    // onto the pipe they spray into), else the pipe ends, else the injector ports
+    // node hubs: a volume interface, else the flow element interfaces (injectors excluded: they are drawn
+    // onto the pipe they spray into), else the pipe ends, else the injector interfaces
     let hubs: Vec<Option<[f32; 2]>> = nets
         .iter()
         .map(|mem| {
-            let of = |r: Role, inj: bool| -> Vec<[f32; 2]> { mem.iter().filter(|m| role(m) == Some(r) && is_inj(m) == inj).filter_map(|m| ports.get(m).copied()).collect() };
+            let of = |r: Role, inj: bool| -> Vec<[f32; 2]> { mem.iter().filter(|m| role(m) == Some(r) && is_inj(m) == inj).filter_map(|m| interfaces.get(m).copied()).collect() };
             if mem.len() < 2 {
                 return None;
             }
@@ -274,8 +330,8 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
             centroid(&of(Role::Flow, false)).or_else(|| centroid(&of(Role::End, false))).or_else(|| centroid(&of(Role::Flow, true)))
         })
         .collect();
-    let hub_of = |id: u32, port: &str| -> Option<[f32; 2]> { net_of.get(&(id, port.to_string())).and_then(|n| hubs[*n]) };
-    let port_of = |id: u32, port: &str| ports.get(&(id, port.to_string())).copied();
+    let hub_of = |id: u32, interface: &str| -> Option<[f32; 2]> { net_of.get(&(id, interface.to_string())).and_then(|n| hubs[*n]) };
+    let interface_of = |id: u32, interface: &str| interfaces.get(&(id, interface.to_string())).copied();
     let mut out = FlowLayout { species: rt.report_species.iter().map(|k| rt.mech.species[*k].name.clone()).collect(), p_amb, ..Default::default() };
     let mut extra_pts: Vec<[f32; 2]> = vec![];
 
@@ -295,30 +351,39 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         } else {
             match (c, kind.as_str()) {
                 (Some(c), "gas_helmholtz") | (Some(c), "gas_quarter_wave") => {
-                    let a = hub_of(c.id, "port").or_else(|| port_of(c.id, "port")).unwrap_or(pos);
+                    let a = hub_of(c.id, "node").or_else(|| interface_of(c.id, "node")).unwrap_or(pos);
                     let dir = unit(sub(pos, a));
                     let reach = if kind == "gas_helmholtz" { 0.1 } else { 0.45 } * library::MAP_BOX[0];
                     vec![a, [pos[0] + dir[0] * reach, pos[1] + dir[1] * reach]]
                 }
                 (Some(c), _) => {
-                    let (pa, pb) = if kind == "gas_muffler" { ("in", "out") } else { ("a", "b") };
-                    let a = hub_of(c.id, pa).or_else(|| port_of(c.id, pa)).unwrap_or(pos);
-                    let b = hub_of(c.id, pb).or_else(|| port_of(c.id, pb)).unwrap_or(pos);
+                    let (pa, pb) = if kind == "gas_muffler" || kind == super::nozzle::KIND { ("in", "out") } else { ("a", "b") };
+                    let a = hub_of(c.id, pa).or_else(|| interface_of(c.id, pa)).unwrap_or(pos);
+                    let b = hub_of(c.id, pb).or_else(|| interface_of(c.id, pb)).unwrap_or(pos);
                     curve(a, pos, b)
                 }
                 _ => vec![[pos[0] - 30.0, pos[1]], [pos[0] + 30.0, pos[1]]],
             }
         };
         if periodic && let Some(c) = c {
-            for port in ["feed", "exit"] {
-                if let (Some(h), Some(pp)) = (hub_of(c.id, port), port_of(c.id, port)) {
+            for interface in ["feed", "exit"] {
+                if let (Some(h), Some(pp)) = (hub_of(c.id, interface), interface_of(c.id, interface)) {
                     let dir = unit(sub(pp, pos));
                     let r = 0.42 * library::MAP_BOX[1];
                     out.links.push([[pos[0] + dir[0] * r, pos[1] + dir[1] * r], h]);
                 }
             }
         }
-        out.pipes.push(PipeGeo { comp: p.comp.clone(), kind, len: p.len, n: p.n, d, path, periodic, closed: [p.ends[0] == End::Wall, p.ends[1] == End::Wall] });
+        // pipes with a varying area are drawn to scale from their face areas (components with a finer
+        // contour of their own, like the rocket nozzle, replace this outline afterwards)
+        let outline = match c {
+            Some(c) if !periodic => {
+                let sz = library::map_size(c);
+                outline_from_faces(p.len, &d, [c.pos[0], c.pos[1], sz[0], sz[1]])
+            }
+            _ => None,
+        };
+        out.pipes.push(PipeGeo { comp: p.comp.clone(), kind, len: p.len, n: p.n, d, path, periodic, closed: [p.ends[0] == End::Wall, p.ends[1] == End::Wall], outline });
     }
 
     // ------------------------------------------------------------------ volumes
@@ -332,7 +397,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         } else if let Some(c) = c {
             let pos = if v.tag == "cavity" {
                 // Helmholtz cavity beyond the end of the neck
-                let a = hub_of(c.id, "port").or_else(|| port_of(c.id, "port")).unwrap_or(c.pos);
+                let a = hub_of(c.id, "node").or_else(|| interface_of(c.id, "node")).unwrap_or(c.pos);
                 let dir = unit(sub(c.pos, a));
                 [c.pos[0] + dir[0] * 0.3 * library::MAP_BOX[0], c.pos[1] + dir[1] * 0.3 * library::MAP_BOX[0]]
             } else {
@@ -350,10 +415,10 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         let c = comp(&cy.comp);
         let pos = c.map(|c| c.pos).unwrap_or([0.0, 0.0]);
         let id = c.map(|c| c.id).unwrap_or(u32::MAX);
-        let pi = port_of(id, "intake").unwrap_or([pos[0] - 38.0, pos[1]]);
-        let pe = port_of(id, "exhaust").unwrap_or([pos[0] + 38.0, pos[1]]);
-        for (port, p) in [("intake", pi), ("exhaust", pe)] {
-            if let Some(h) = hub_of(id, port)
+        let pi = interface_of(id, "intake").unwrap_or([pos[0] - 38.0, pos[1]]);
+        let pe = interface_of(id, "exhaust").unwrap_or([pos[0] + 38.0, pos[1]]);
+        for (interface, p) in [("intake", pi), ("exhaust", pe)] {
+            if let Some(h) = hub_of(id, interface)
                 && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5 {
                     out.links.push([p, h]);
                 }
@@ -368,7 +433,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
             rod: cy.rod,
             clearance: cy.vc / cy.area.max(1e-12),
             pos,
-            ports: [pi, pe],
+            interfaces: [pi, pe],
             valve_d: [cy.valves[0].d, cy.valves[1].d],
             valve_lift: [cy.valves[0].lift, cy.valves[1].lift],
             piston_body: matches!(cy.kin, Kin::Piston { .. }),
@@ -378,7 +443,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
 
     let mut moved: HashMap<u32, [f32; 2]> = HashMap::new();
     let cyl_pos: Vec<[f32; 2]> = out.cyls.iter().map(|c| c.pos).collect();
-    // the cylinder wired to the 'cyl' signal port of component `id`
+    // the cylinder wired to the 'cyl' signal interface of component `id`
     let inj_cyl = |id: u32| -> Option<usize> {
         signals
             .iter()
@@ -398,11 +463,11 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         let id = c.map(|c| c.id).unwrap_or(u32::MAX);
         let (pa, pb) = match kind.as_str() {
             "gas_nozzle" | "gas_compressor" | "gas_turbine" | "gas_combustor" => ("in", "out"),
-            "gas_injector" | "gas_fuel_injector" | "gas_source" => ("port", ""),
+            "gas_injector" | "gas_fuel_injector" | "gas_source" => ("node", ""),
             _ => ("a", "b"),
         };
-        let a = port_of(id, pa).unwrap_or([pos[0] - 20.0, pos[1]]);
-        let b = if pb.is_empty() { None } else { Some(port_of(id, pb).unwrap_or([pos[0] + 20.0, pos[1]])) };
+        let a = interface_of(id, pa).unwrap_or([pos[0] - 20.0, pos[1]]);
+        let b = if pb.is_empty() { None } else { Some(interface_of(id, pb).unwrap_or([pos[0] + 20.0, pos[1]])) };
         let (d, d2, shaft) = match &f.kind {
             FlowKind::Orifice { area, .. } | FlowKind::Valve { area, .. } => ((4.0 * area / PI).sqrt(), 0.0, None),
             FlowKind::Nozzle { at, ae, .. } => ((4.0 * at / PI).sqrt(), (4.0 * ae / PI).sqrt(), None),
@@ -417,7 +482,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         let mut snapped = false;
         if matches!(kind.as_str(), "gas_fuel_injector" | "gas_injector") && c.is_some() {
             let centre = centroid(&cyl_pos).unwrap_or([0.0, 0.0]);
-            let on_pipe = hub_of(id, "port").and_then(|h| {
+            let on_pipe = hub_of(id, "node").and_then(|h| {
                 out.pipes.iter().filter(|p| !p.periodic && p.path.len() >= 2).find_map(|p| {
                     let close = |q: [f32; 2]| (q[0] - h[0]).hypot(q[1] - h[1]) < 2.0;
                     let end = if close(p.path[0]) { 0 } else if close(p.path[p.path.len() - 1]) { 1 } else { return None };
@@ -442,10 +507,10 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
                 moved.insert(id, pos);
             }
         }
-        // ports of a flow element meet their nodes through connector lines
+        // interfaces of a flow element meet their nodes through connector lines
         if !snapped {
-            for (port, p) in [(pa, Some(a)), (pb, b)] {
-                if let (Some(p), Some(h)) = (p, if port.is_empty() { None } else { hub_of(id, port) })
+            for (interface, p) in [(pa, Some(a)), (pb, b)] {
+                if let (Some(p), Some(h)) = (p, if interface.is_empty() { None } else { hub_of(id, interface) })
                     && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5 {
                         out.links.push([p, h]);
                     }
@@ -453,11 +518,11 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         }
         out.flows.push(FlowGeo { comp: f.comp.clone(), kind, pos, a, b, d, d2, shaft, show });
     }
-    // volumes wired by a port other than their hub port (several ports of one volume)
+    // volumes wired by an interface other than their hub interface (several interfaces of one volume)
     for (ni, mem) in nets.iter().enumerate() {
         let Some(h) = hubs[ni] else { continue };
         for m in mem.iter().filter(|m| role(m) == Some(Role::Vol)) {
-            if let Some(p) = ports.get(m)
+            if let Some(p) = interfaces.get(m)
                 && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5 {
                     out.links.push([*p, h]);
                 }
@@ -468,7 +533,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
     for m in &rt.mics {
         let c = comp(&m.comp);
         let pos = c.map(|c| c.pos).unwrap_or([0.0, 0.0]);
-        let hub = c.and_then(|c| hub_of(c.id, "port"));
+        let hub = c.and_then(|c| hub_of(c.id, "node"));
         out.mics.push(MicGeo { comp: m.comp.clone(), pos, hub, r: m.r });
     }
 
@@ -490,7 +555,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         extra_pts.push(pos);
     }
     // control wires run from the ECU to each device it drives (nets without an ECU are internal)
-    let pos_of = |m: &(u32, String)| -> Option<[f32; 2]> { moved.get(&m.0).copied().or_else(|| ports.get(m).copied()) };
+    let pos_of = |m: &(u32, String)| -> Option<[f32; 2]> { moved.get(&m.0).copied().or_else(|| interfaces.get(m).copied()) };
     for mem in signals.iter().filter(|m| m.len() > 1) {
         let ecu = mem.iter().find(|m| kind_of.get(&m.0).copied() == Some("gas_ecu")).and_then(|m| project.comp(m.0)).map(|c| c.pos);
         if let Some(e) = ecu {
@@ -504,7 +569,7 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
     for (ni, mem) in nets.iter().enumerate() {
         let Some(h) = hubs[ni] else { continue };
         for m in mem.iter().filter(|m| role(m) == Some(Role::Sensor)) {
-            if let Some(p) = ports.get(m) {
+            if let Some(p) = interfaces.get(m) {
                 out.sensors.push([*p, h]);
             }
         }

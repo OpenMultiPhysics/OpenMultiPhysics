@@ -23,7 +23,7 @@ pub fn build() -> Project {
             ("phase", n(-360.0)),
             ("comb", ch("Detailed kinetics (Cantera)")),
             ("ht", ch("Woschni")),
-            ("t_wall", n(450.0)),
+            ("T_wall", n(450.0)),
             ("p0", n(1.0e5)),
             ("T0", n(600.0)),
             ("comp", ch("Fuel–air mixture")),
@@ -32,8 +32,8 @@ pub fn build() -> Project {
         ],
     );
     let exh = b.add("gas_ambient", "ExhaustOut", 500.0, 200.0, &[]);
-    b.con(air, "port", cyl, "intake");
-    b.con(cyl, "exhaust", exh, "port");
+    b.con(air, "node", cyl, "intake");
+    b.con(cyl, "exhaust", exh, "node");
     b.add("gas_setup", "GasSetup", 300.0, 380.0, &[("mech", ch("gri30.yaml (natural gas, propane, hydrogen: 53 species)")), ("chem_tmin", n(800.0)), ("species_out", Value::Text("C3H8, O2, CO2, H2O, CO".into()))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

@@ -112,7 +112,7 @@ pub struct Vol {
     pub chem_t0: f64,
     pub q_wall: f64,
     /// wall conductance h·A [W/K] of the last rate evaluation (wall and cylinder heat transfer), the step
-    /// integrals of it and of the wall heat, and their step means (heat port to the thermal network)
+    /// integrals of it and of the wall heat, and their step means (heat interface to the thermal network)
     pub ha_now: f64,
     q_int: f64,
     ha_int: f64,
@@ -180,7 +180,7 @@ pub struct Pipe {
     /// pressure of every cell at its last refill by the side injectors (fresh-layer model)
     pub fill: Vec<f64>,
     /// wall heat into the gas [W] and wall conductance [W/K] of the last rate evaluation, step integrals
-    /// and step means (heat port)
+    /// and step means (heat interface)
     pub q_now: f64,
     pub ha_now: f64,
     q_int: f64,
@@ -425,6 +425,23 @@ fn hllc(l: (f64, f64, f64, f64, f64), r: (f64, f64, f64, f64, f64)) -> [f64; 3] 
 /// u* = u + (p − p*)/(ρc) of the end cell with p* = pv for outflow (pressure release), or with the
 /// isentropic acceleration from the volume's stagnation state for inflow; sonic limits on both.
 fn open_end(q: &Prim, mix: &Mix, u_out: f64, pv: f64, tv: f64, hv: f64, vm: &Mix) -> (f64, f64, f64) {
+    // supersonic outflow: every characteristic leaves the pipe and the face carries the cell state, unless
+    // the volume pressure exceeds the pressure behind a normal shock standing at the face; then the end
+    // continues from the post-shock (subsonic) state, which pushes the shock into the pipe
+    let (mut q, mut u_out) = (*q, u_out);
+    if u_out >= q.c {
+        let g = q.gamma;
+        let m2 = (u_out / q.c).powi(2);
+        let p2 = q.p * (1.0 + 2.0 * g / (g + 1.0) * (m2 - 1.0));
+        if pv <= p2 {
+            let m = q.rho * u_out;
+            return (m, m * u_out + q.p, m * (q.h + 0.5 * u_out * u_out));
+        }
+        let r2 = q.rho * (g + 1.0) * m2 / ((g - 1.0) * m2 + 2.0);
+        u_out *= q.rho / r2;
+        let t2 = p2 / (r2 * mix.r);
+        q = Prim { rho: r2, u: u_out.copysign(q.u), p: p2, t: t2, c: (g * p2 / r2).sqrt(), gamma: g, h: mix.h(t2), cp: mix.cp(t2) };
+    }
     let z = q.rho * q.c;
     let u_star = u_out + (q.p - pv) / z;
     if u_star >= 0.0 {
@@ -1451,42 +1468,82 @@ impl Runtime {
         }
     }
 
+    /// Chemistry calls per study step. The flow (and wall heat) of a volume is integrated continuously while its
+    /// chemistry is operator-split, which is first order in dt / τ for a volume whose gas is renewed within a few
+    /// steps (τ = residence time): a stirred reactor then runs too hot and leaks unburned fuel. A reactive volume
+    /// with through-flow gets sub-steps of at most 2 % of its residence time (at most 20 per step). Models with
+    /// cylinders (crank-angle events inside the chemistry) or reactive ducts keep one call per step, as do closed
+    /// volumes.
+    fn chem_substeps(&self, dt: f64) -> usize {
+        if !self.cyls.is_empty() || self.pipes.iter().any(|p| p.chem != ChemKind::None) {
+            return 1;
+        }
+        let mut k = 1.0f64;
+        for v in &self.vols {
+            if v.fixed.is_none() && v.chem != ChemKind::None && v.thru > 0.0 && v.m.is_finite() && v.m > 0.0 {
+                // thru counts the mass flowing in plus the mass flowing out: m / thru is half the residence time
+                k = k.max(dt * v.thru / (0.04 * v.m));
+            }
+        }
+        (k.ceil() as usize).clamp(1, 20)
+    }
+
     /// Advances the network from `self.t` by `dt` (one study step).
     pub fn advance(&mut self, dt: f64) -> Result<(), String> {
         self.last_dt = dt;
         self.engine_control(self.t, dt);
         self.begin_step(dt);
         let t0 = self.t;
-        let mut tt = t0;
         let end = t0 + dt;
         let mut guard = 0usize;
-        while tt < end - 1e-15 * dt.max(1.0) {
-            guard += 1;
-            if guard > 5_000_000 {
-                return Err("gas dynamics: too many sub-steps".into());
+        // chemistry sub-steps: the flow is integrated continuously but the chemistry is operator-split, so a volume
+        // that renews its gas within a few steps (stirred reactor) gets the chemistry several times per study step
+        let n_sub = self.chem_substeps(dt);
+        let h_sub = dt / n_sub as f64;
+        let mut hrr_sum: Vec<f64> = if n_sub > 1 { vec![0.0; self.vols.len()] } else { vec![] };
+        for s in 0..n_sub {
+            let t_a = t0 + s as f64 * h_sub;
+            let end_s = if s + 1 == n_sub { end } else { t_a + h_sub };
+            let mut tt = t_a;
+            while tt < end_s - 1e-15 * dt.max(1.0) {
+                guard += 1;
+                if guard > 5_000_000 {
+                    return Err("gas dynamics: too many sub-steps".into());
+                }
+                self.pending_torque.clear();
+                self.rates(tt)?;
+                let h = self.max_step(end_s - tt).min(end_s - tt);
+                let x0 = self.x.clone();
+                let r0 = self.r.clone();
+                self.accumulate(0.5 * h);
+                for i in 0..self.x.len() {
+                    self.x[i] = x0[i] + h * r0[i];
+                }
+                self.pending_torque.clear();
+                self.rates(tt + h)?;
+                self.accumulate(0.5 * h);
+                for i in 0..self.x.len() {
+                    self.x[i] = 0.5 * (x0[i] + self.x[i] + h * self.r[i]);
+                }
+                tt += h;
+                self.substeps += 1;
             }
-            self.pending_torque.clear();
-            self.rates(tt)?;
-            let h = self.max_step(end - tt).min(end - tt);
-            let x0 = self.x.clone();
-            let r0 = self.r.clone();
-            self.accumulate(0.5 * h);
-            for i in 0..self.x.len() {
-                self.x[i] = x0[i] + h * r0[i];
+            self.t = end_s;
+            self.derive(end_s)?;
+            self.chemistry(t_a, end_s - t_a)?;
+            self.derive(end_s)?;
+            for (i, v) in self.vols.iter().enumerate() {
+                if n_sub > 1 {
+                    hrr_sum[i] += v.hrr * (end_s - t_a);
+                }
             }
-            self.pending_torque.clear();
-            self.rates(tt + h)?;
-            self.accumulate(0.5 * h);
-            for i in 0..self.x.len() {
-                self.x[i] = 0.5 * (x0[i] + self.x[i] + h * self.r[i]);
-            }
-            tt += h;
-            self.substeps += 1;
         }
-        self.t = end;
-        self.derive(end)?;
-        self.chemistry(t0, dt)?;
-        self.derive(end)?;
+        if n_sub > 1 {
+            // heat release rate reported as the mean over the study step
+            for (v, s) in self.vols.iter_mut().zip(&hrr_sum) {
+                v.hrr = s / dt;
+            }
+        }
         self.end_step(dt);
         self.outputs();
         Ok(())
@@ -1745,7 +1802,7 @@ impl Runtime {
             let mut y = v.y.clone();
             let kind = v.chem;
             let fe0 = self.mech.fuel_energy(&y);
-            self.chem.react(kind, t, rho, e, &mut y, dt)?;
+            self.chem.react_at((0, vi, 0), kind, t, rho, e, &mut y, dt)?;
             let fe1 = self.mech.fuel_energy(&y);
             let o = self.vols[vi].off;
             for k in 0..ns {
@@ -1795,7 +1852,7 @@ impl Runtime {
                         self.chem.one_step_off(q.t, t_rate - q.t, q.rho, e, &mut y, dt, scale, ea);
                     }
                     _ => {
-                        self.chem.react(kind, q.t, q.rho, e, &mut y, dt)?;
+                        self.chem.react_at((1, pi, i), kind, q.t, q.rho, e, &mut y, dt)?;
                     }
                 }
                 for k in 0..ns {
@@ -1826,6 +1883,7 @@ impl Runtime {
                 lab(&mut v, c, tg, "boundary temperature", "K");
                 lab(&mut v, c, tg, "mass flow into network", "kg/s");
                 lab(&mut v, c, tg, "enthalpy flow into network", "W");
+                lab(&mut v, c, tg, "outflow temperature", "K");
                 continue;
             }
             if !vol.report || vol.fixed.is_some() {
@@ -1845,6 +1903,13 @@ impl Runtime {
             }
             for s in &sp {
                 lab(&mut v, c, tg, &format!("X {s}"), "-");
+            }
+            // mass fractions of the same species for the reactors (kinetics or an engine cylinder): the chemistry view
+            // switches between the two bases
+            if vol.chem != ChemKind::None || vol.cyl.is_some() {
+                for s in &sp {
+                    lab(&mut v, c, tg, &format!("Y {s}"), "-");
+                }
             }
         }
         for p in &self.pipes {
@@ -1942,7 +2007,7 @@ impl Runtime {
         }
         for e in &self.ecus {
             for (n, u) in [
-                ("engine speed", "rpm"),
+                ("engine speed (rpm)", "rpm"),
                 ("pedal", "%"),
                 ("throttle command", "%"),
                 ("manifold pressure", "bar"),
@@ -1967,12 +2032,89 @@ impl Runtime {
         self.labels = v;
     }
 
+    /// Temperature [K] of the gas that leaves the network into the boundary reservoir `vi`: the stagnation
+    /// temperature of the node upstream of the flow element with the largest mean mass flow into the boundary
+    /// (not the reservoir's own, fixed temperature). The reservoir temperature when nothing flows into it.
+    fn outflow_t(&self, vi: usize) -> f64 {
+        let me = NodeRef::Vol(vi);
+        let mut best: Option<(f64, f64)> = None;
+        for f in &self.flows {
+            let Some(b) = f.b else { continue };
+            let (from, into) = if f.a == me {
+                (b, -f.mdot_mean)
+            } else if b == me {
+                (f.a, f.mdot_mean)
+            } else {
+                continue;
+            };
+            if into > best.map_or(0.0, |x| x.0) {
+                best = Some((into, self.up(from).t0));
+            }
+        }
+        // pipe ends opening into the volume: stagnation temperature of the end cell
+        for p in &self.pipes {
+            for e in 0..2 {
+                if !matches!(p.ends[e], End::Vol(v) if v == vi) {
+                    continue;
+                }
+                let s = if e == 0 { -1.0 } else { 1.0 };
+                let into = s * p.mdot_mean[e];
+                if into > best.map_or(0.0, |x| x.0) {
+                    let q = p.prim[if e == 0 { 0 } else { p.n - 1 }];
+                    best = Some((into, q.t + 0.5 * q.u * q.u / q.cp.max(1.0)));
+                }
+            }
+        }
+        best.map_or(self.vols[vi].t, |x| x.1)
+    }
+
+    /// Composition (mass fractions) of the gas that flowed into reservoir `vi` over the last study step: the
+    /// compositions of the nodes it came from (flow elements, pipe ends), weighted by their mean inflows; the
+    /// reservoir's own composition without inflow (a hot-gas inlet of a CFD domain).
+    pub fn inflow_y(&self, vi: usize) -> Vec<f64> {
+        let me = NodeRef::Vol(vi);
+        let mut acc = vec![0.0; self.ns];
+        let mut total = 0.0;
+        for f in &self.flows {
+            let Some(b) = f.b else { continue };
+            let (from, into) = if f.a == me {
+                (b, -f.mdot_mean)
+            } else if b == me {
+                (f.a, f.mdot_mean)
+            } else {
+                continue;
+            };
+            if into > 0.0 {
+                for (a, y) in acc.iter_mut().zip(self.y_of(from)) {
+                    *a += into * y;
+                }
+                total += into;
+            }
+        }
+        for (pi, p) in self.pipes.iter().enumerate() {
+            for e in 0..2 {
+                if !matches!(p.ends[e], End::Vol(v) if v == vi) {
+                    continue;
+                }
+                let s = if e == 0 { -1.0 } else { 1.0 };
+                let into = s * p.mdot_mean[e];
+                if into > 0.0 {
+                    for (a, y) in acc.iter_mut().zip(self.y_of(NodeRef::End(pi, e))) {
+                        *a += into * y;
+                    }
+                    total += into;
+                }
+            }
+        }
+        if total > 0.0 { acc.iter().map(|a| a / total).collect() } else { self.vols[vi].y.clone() }
+    }
+
     pub fn outputs(&mut self) {
         let mut o: Vec<f64> = Vec::with_capacity(self.labels.len());
         let ns = self.ns;
-        for vol in &self.vols {
+        for (vi, vol) in self.vols.iter().enumerate() {
             if vol.report && vol.fixed.is_some() {
-                o.extend([vol.p, vol.t, -vol.mdot_mean, -vol.hdot_mean]);
+                o.extend([vol.p, vol.t, -vol.mdot_mean, -vol.hdot_mean, self.outflow_t(vi)]);
                 continue;
             }
             if !vol.report || vol.fixed.is_some() {
@@ -1993,6 +2135,11 @@ impl Runtime {
             }
             for k in &self.report_species {
                 o.push(self.x_frac(&vol.y, *k));
+            }
+            if vol.chem != ChemKind::None || vol.cyl.is_some() {
+                for k in &self.report_species {
+                    o.push(vol.y[*k]);
+                }
             }
         }
         for p in &self.pipes {

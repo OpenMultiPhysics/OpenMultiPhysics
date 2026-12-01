@@ -33,12 +33,12 @@ pub fn build() -> Project {
     let pr = b.add("prismatic", "Rail", 760.0, 340.0, &[("axis", v3(1.0, 0.0, 0.0))]);
     let sp = b.add("tsda", "LoadCell", 760.0, 440.0, &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(-0.1, 0.0, 0.0)), ("k", n(2.0e4)), ("c", n(200.0)), ("l0", n(0.1))]);
     let gnd = b.add("ground", "Stand", 600.0, 340.0, &[]);
-    b.con(amb, "port", inlet, "a");
+    b.con(amb, "node", inlet, "a");
     b.con(inlet, "b", comp, "in");
     b.con(comp, "out", cmb, "in");
     b.con(cmb, "out", tur, "in");
     b.con(tur, "out", noz, "in");
-    b.con(noz, "out", out, "port");
+    b.con(noz, "out", out, "node");
     b.con(comp, "shaft", spool, "shaft");
     b.con(tur, "shaft", spool, "shaft");
     b.con(starter, "shaft", spool, "shaft");

@@ -19,18 +19,14 @@ pub struct Engine {
     pub burn_dur: f64,
 }
 
-pub fn txt(s: &str) -> Value {
-    Value::Text(s.into())
-}
-
 /// Air intake: ambient → filter pipe → throttle body → plenum (with the ECU MAP sensor). Returns
 /// (throttle, plenum).
 pub fn intake(b: &mut B, x: f32, y: f32, d_throttle: f64, plenum_v: f64) -> (u32, u32) {
     let air = b.add("gas_ambient", "AirIntake", x, y, &[]);
     let pipe = b.add("gas_pipe", "AirFilterPipe", x + 130.0, y, &[("length", n(0.3)), ("d_a", n(d_throttle * 1.1)), ("d_b", n(d_throttle * 1.1)), ("dx", n(0.03))]);
-    let thr = b.add("gas_throttle", "Throttle", x + 260.0, y, &[("d", n(d_throttle)), ("control", ch("ECU (cmd port)")), ("bypass", n(6e-6 * d_throttle / 0.05))]);
+    let thr = b.add("gas_throttle", "Throttle", x + 260.0, y, &[("d", n(d_throttle)), ("control", ch("ECU (cmd interface)")), ("bypass", n(6e-6 * d_throttle / 0.05))]);
     let plen = b.add("gas_volume", "Plenum", x + 390.0, y, &[("v", n(plenum_v)), ("p0", n(0.6e5))]);
-    b.con(air, "port", pipe, "a");
+    b.con(air, "node", pipe, "a");
     b.con(pipe, "b", thr, "a");
     b.con(thr, "b", plen, "a");
     (thr, plen)
@@ -64,7 +60,7 @@ pub fn cylinder(b: &mut B, eng: &Engine, k: usize, phase: f64, x: f32, y: f32, p
         ("octane", n(120.0)),
         ("friction", ch("Chen–Flynn (FMEP)")),
         ("ht", ch("Woschni")),
-        ("t_wall", n(450.0)),
+        ("T_wall", n(450.0)),
         ("p0", n(0.8e5)),
         ("T0", n(500.0)),
         ("iv_d", n(eng.valves[0].0)),
@@ -84,7 +80,7 @@ pub fn cylinder(b: &mut B, eng: &Engine, k: usize, phase: f64, x: f32, y: f32, p
     );
     b.con(plenum, "b", run, "a");
     b.con(run, "b", cyl, "intake");
-    b.con(inj, "port", run, "b");
+    b.con(inj, "node", run, "b");
     b.con(inj, "cyl", cyl, "inj");
     b.con(ecu, "injection", inj, "ecu");
     b.con(plug, "cyl", cyl, "spark");
@@ -126,8 +122,8 @@ pub fn exhaust(b: &mut B, tag: &str, x: f32, y: f32, primaries: &[u32], ecu: Opt
     let mic = b.add("gas_mic", &format!("Mic{tag}"), x + 450.0, y + 120.0, &[("r", n(0.5)), ("half_space", Value::Bool(true))]);
     b.con(down, "b", muf, "in");
     b.con(muf, "out", tail, "a");
-    b.con(tail, "b", amb, "port");
-    b.con(mic, "port", amb, "port");
+    b.con(tail, "b", amb, "node");
+    b.con(mic, "node", amb, "node");
     mic
 }
 

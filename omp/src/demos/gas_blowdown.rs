@@ -12,7 +12,7 @@ pub fn build() -> Project {
     let ori = b.add("gas_orifice", "Orifice", 400.0, 100.0, &[("d", n(0.005)), ("cd", n(0.8))]);
     let amb = b.add("gas_ambient", "Atmosphere", 600.0, 100.0, &[]);
     b.con(tank, "a", ori, "a");
-    b.con(ori, "b", amb, "port");
+    b.con(ori, "b", amb, "node");
     b.add("gas_setup", "GasSetup", 400.0, 260.0, &[("species_out", Value::Text(String::new()))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

@@ -17,7 +17,7 @@
 //!   `T = [[cos kL, j Zc sin kL], [j sin kL / Zc, cos kL]]` and
 //!   `Zc = rho c / A`. Segment matrices are multiplied from node `a` to node
 //!   `b` (area jumps are implicit: `p` and `Q` are continuous) and the total
-//!   `[A B; C D]` (determinant 1) is converted to the two-port admittance form
+//!   `[A B; C D]` (determinant 1) is converted to the two-interface admittance form
 //!   `Q_a = (D/B) p_a - (1/B) p_b`, `Q_b = -(1/B) p_a + (A/B) p_b`, with both
 //!   volume velocities positive into the duct.
 //! * **Viscothermal losses** use the Kirchhoff low-reduced-frequency

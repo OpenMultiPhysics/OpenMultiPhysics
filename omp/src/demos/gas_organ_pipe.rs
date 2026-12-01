@@ -25,7 +25,7 @@ pub fn build() -> Project {
     );
     let pipe = b.add("gas_pipe", "Pipe", 300.0, 100.0, &[("length", n(len)), ("d_a", n(0.05)), ("d_b", n(0.05)), ("ncells", i(100)), ("friction", ch("Frictionless")), ("p0", n(101325.0)), ("T0", n(t0)), ("probes", Value::Text("0.3, 0.5".into()))]);
     let src = b.add("gas_source", "Speaker", 100.0, 100.0, &[("q", f(FnSpec::Table { pts }))]);
-    b.con(src, "port", pipe, "a");
+    b.con(src, "node", pipe, "a");
     b.add("gas_setup", "GasSetup", 200.0, 260.0, &[("species_out", Value::Text(String::new()))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

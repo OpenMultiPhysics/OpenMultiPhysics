@@ -7,7 +7,9 @@
 //! to the global one-step model (with a log note).
 
 use super::cantera;
+use super::equil::{Equil, Warm};
 use super::thermo::{Mech, RU};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Chemistry model of a volume, cylinder or duct.
@@ -71,6 +73,10 @@ pub struct Chem {
     pub atol: f64,
     /// notes for the run log (fallbacks)
     pub notes: Vec<String>,
+    /// element-potential equilibrium solver (warm-started per volume / pipe cell), used before Cantera
+    fast: Option<Equil>,
+    /// previous equilibrium of every volume / pipe cell: (site 0 volume 1 pipe, index, cell)
+    warm: HashMap<(u8, usize, usize), Warm>,
 }
 
 impl Chem {
@@ -110,7 +116,8 @@ impl Chem {
             let (c, h, o) = (s.atoms("C"), s.atoms("H"), s.atoms("O"));
             fuels.push((k, c + h / 4.0 - o / 2.0, c, h / 2.0, wd_data(&s.name)));
         }
-        Ok(Chem { mech, gas, map, fuels, io2, ico2, ih2o, rtol: 1e-7, atol: 1e-14, notes })
+        let fast = Some(Equil::new(&mech)).filter(|e| e.ok && gas.is_some());
+        Ok(Chem { mech, gas, map, fuels, io2, ico2, ih2o, rtol: 1e-7, atol: 1e-14, notes, fast, warm: HashMap::new() })
     }
 
     pub fn has_cantera(&self) -> bool {
@@ -171,6 +178,24 @@ impl Chem {
                 Ok((te, yc))
             }
         }
+    }
+
+    /// [`Chem::react`] for the volume or pipe cell `key` (site: 0 volume, 1 pipe; index; cell). Equilibrium
+    /// is solved by the element-potential method warm-started from the previous solution of the same
+    /// volume or cell (the same Gibbs minimum as Cantera's, without its iterations near the polynomial
+    /// range limits); Cantera is the fallback.
+    pub fn react_at(&mut self, key: (u8, usize, usize), kind: ChemKind, t: f64, rho: f64, e: f64, y: &mut [f64], dt: f64) -> Result<f64, String> {
+        if kind == ChemKind::Equilibrium
+            && let Some(fast) = &self.fast
+        {
+            let w = self.warm.entry(key).or_default();
+            if let Some((te, ye)) = fast.uv(&self.mech, rho, e, y, t, w) {
+                y.copy_from_slice(&ye);
+                return Ok(te);
+            }
+            self.warm.remove(&key);
+        }
+        self.react(kind, t, rho, e, y, dt)
     }
 
     /// Advances the composition of a closed, adiabatic, constant-volume gas parcel over `dt`

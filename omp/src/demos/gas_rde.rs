@@ -17,7 +17,7 @@ pub fn build() -> Project {
         &[
             ("length", n(0.28)),
             ("area", n(3.5e-4)),
-            ("periodic", b_true()),
+            ("periodic", yes()),
             ("ncells", i(400)),
             ("inj_area", n(0.024)),
             ("inj_cd", n(0.7)),
@@ -27,7 +27,7 @@ pub fn build() -> Project {
             ("cal_T1", n(1200.0)),
             ("cal_T2", n(1500.0)),
             ("cal_p", n(1e6)),
-            ("ignite", b_true()),
+            ("ignite", yes()),
             ("ign_x0", n(0.05)),
             ("ign_x1", n(0.06)),
             ("ign_T", n(2800.0)),
@@ -44,8 +44,8 @@ pub fn build() -> Project {
         ],
     );
     let atm = b.add("gas_ambient", "Atmosphere", 560.0, 80.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    b.con(plenum, "port", rde, "feed");
-    b.con(atm, "port", rde, "exit");
+    b.con(plenum, "node", rde, "feed");
+    b.con(atm, "node", rde, "exit");
     b.add("gas_setup", "GasSetup", 320.0, 260.0, &[("mech", ch("gri30.yaml (natural gas, propane, hydrogen: 53 species)")), ("T_amb", n(300.0)), ("species_out", Value::Text(String::new()))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
@@ -56,6 +56,3 @@ pub fn build() -> Project {
     b.p
 }
 
-fn b_true() -> Value {
-    b(true)
-}

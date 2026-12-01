@@ -13,7 +13,7 @@ pub fn build() -> Project {
     let neck = b.add("gas_pipe", "Neck", 500.0, 100.0, &[("length", n(l)), ("d_a", n(d)), ("d_b", n(d)), ("ncells", i(25)), ("p0", n(101325.0)), ("T0", n(298.15)), ("probes", Value::Text("0.1".into()))]);
     let amb = b.add("gas_ambient", "Atmosphere", 700.0, 100.0, &[]);
     b.con(cav, "a", neck, "a");
-    b.con(neck, "b", amb, "port");
+    b.con(neck, "b", amb, "node");
     b.add("gas_setup", "GasSetup", 400.0, 260.0, &[("species_out", Value::Text(String::new()))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

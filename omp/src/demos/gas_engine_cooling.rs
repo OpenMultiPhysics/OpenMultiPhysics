@@ -2,12 +2,12 @@
 use super::*;
 use crate::model::{FnSpec, Project, StudyKind, Value};
 
-/// Engine cooling system: the wall heat of a fired cylinder (gas wall heat port) through the liner and head metal
+/// Engine cooling system: the wall heat of a fired cylinder (gas wall heat interface) through the liner and head metal
 /// into a water–glycol loop with a pump and a radiator.
 pub fn build() -> Project {
     let mut b = B::new(
         "Engine cooling system: cylinder wall heat, coolant loop and radiator",
-        "Automotive engine cooling: a fired single-cylinder SI engine (86 × 86 mm, 0.5 L, CR 10, methane, Wiebe combustion, held at 3000 rpm by a speed-controlled dyno) loses heat to its walls by Woschni convection (multiplier 1.4, calibrated to the coolant heat of production engines). The cylinder's heat port feeds the liner and head metal (Thermal Mass), which conducts 60 W/K into the coolant jacket; a pump circulates 40 L/min of 50 % water–glycol from the jacket to the radiator and back (Coolant Flows), and the radiator rejects heat to 30 °C air (h·A = 128 W/K). The heat capacities are scaled down so that the warm-up from 27 °C settles within the 2 s run (the heat flows and steady temperatures are those of the full-size parts; real warm-up takes minutes). Result: IMEP 11.0 bar, indicated efficiency 0.39; at steady state the coolant reaches ≈ 91 °C (radiator outlet ≈ 88 °C, liner/head metal ≈ 200 °C) and the radiator rejects ≈ 7.3 kW, the cylinder wall heat, ≈ 21 % of the 35.5 kW fuel energy. Watch the 'wall heat loss' of the cylinder (it pulses with every combustion), the metal, jacket and radiator temperatures and the heat flows of WallToCoolant and RadiatorAir.",
+        "Automotive engine cooling: a fired single-cylinder SI engine (86 × 86 mm, 0.5 L, CR 10, methane, Wiebe combustion, held at 3000 rpm by a speed-controlled dyno) loses heat to its walls by Woschni convection (multiplier 1.4, calibrated to the coolant heat of production engines). The cylinder's heat interface feeds the liner and head metal (Thermal Mass), which conducts 60 W/K into the coolant jacket; a pump circulates 40 L/min of 50 % water–glycol from the jacket to the radiator and back (Coolant Flows), and the radiator rejects heat to 30 °C air (h·A = 128 W/K). The heat capacities are scaled down so that the warm-up from 27 °C settles within the 2 s run (the heat flows and steady temperatures are those of the full-size parts; real warm-up takes minutes). Result: IMEP 11.0 bar, indicated efficiency 0.39; at steady state the coolant reaches ≈ 91 °C (radiator outlet ≈ 88 °C, liner/head metal ≈ 200 °C) and the radiator rejects ≈ 7.3 kW, the cylinder wall heat, ≈ 21 % of the 35.5 kW fuel energy. Watch the 'wall heat loss' of the cylinder (it pulses with every combustion), the metal, jacket and radiator temperatures and the heat flows of WallToCoolant and RadiatorAir.",
     );
     let fuel = |v: &mut Vec<(&'static str, Value)>| v.extend([("comp", ch("Fuel–air mixture")), ("fuel", Value::Text("CH4".into())), ("phi", n(1.0))]);
     // ---------------------------------------------------------------- gas path (row 1)
@@ -42,10 +42,10 @@ pub fn build() -> Project {
     );
     let exh = b.add("gas_pipe", "ExhaustPipe", 450.0, 0.0, &[("length", n(0.8)), ("d_a", n(0.032)), ("d_b", n(0.032)), ("dx", n(0.025)), ("p0", n(1.1e5)), ("T0", n(800.0)), ("comp", ch("Burned fuel–air mixture")), ("fuel", Value::Text("CH4".into())), ("phi", n(1.0))]);
     let out = b.add("gas_ambient", "Atmosphere", 600.0, 0.0, &[]);
-    b.con(air, "port", run, "a");
+    b.con(air, "node", run, "a");
     b.con(run, "b", cyl, "intake");
     b.con(cyl, "exhaust", exh, "a");
-    b.con(exh, "b", out, "port");
+    b.con(exh, "b", out, "node");
     b.add("gas_setup", "GasSetup", 0.0, 120.0, &[("species_out", Value::Text("O2, CO2".into()))]);
     // ---------------------------------------------------------------- metal and coolant loop (row 2)
     // heat capacities scaled down (time-compressed warm-up): the heat flows and the steady temperatures are those

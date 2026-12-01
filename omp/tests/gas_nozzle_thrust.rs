@@ -17,8 +17,8 @@ fn model(ae: f64) -> Project {
     let src = b.add("gas_ambient", "Supply", 80.0, 100.0, &[("p", f(FnSpec::Const { v: P0 })), ("T", f(FnSpec::Const { v: T0 }))]);
     let noz = b.add("gas_nozzle", "Nozzle", 260.0, 100.0, &[("a_t", n(AT)), ("a_e", n(ae)), ("cd", n(CD))]);
     let amb = b.add("gas_ambient", "Ambient", 440.0, 100.0, &[("p", f(FnSpec::Const { v: PB })), ("T", f(FnSpec::Const { v: T0 }))]);
-    b.con(src, "port", noz, "in");
-    b.con(noz, "out", amb, "port");
+    b.con(src, "node", noz, "in");
+    b.con(noz, "out", amb, "node");
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.gravity = [0.0; 3];

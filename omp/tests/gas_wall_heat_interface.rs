@@ -1,4 +1,4 @@
-//! Gas ↔ thermal network coupling through the heat port of a gas volume: a closed, otherwise adiabatic vessel of
+//! Gas ↔ thermal network coupling through the heat interface of a gas volume: a closed, otherwise adiabatic vessel of
 //! hot air (20 bar, 600 K, 10 L) exchanges heat h·A·(T_w − T) with a Thermal Mass C at 300 K. The isolated pair
 //! conserves energy, m·e(T_g0) + C·T_w0 = m·e(T_f) + C·T_f, so both settle at the common T_f; at every instant the
 //! heat the gas lost is the heat the node gained.
@@ -9,8 +9,8 @@ use common::*;
 #[test]
 fn gas_wall_heat_reaches_the_thermal_node() {
     let (v, p0, tg0, tw0, c, ha) = (0.01, 2.0e6, 600.0, 300.0, 100.0, 2.5);
-    let mut b = B::new("wall heat port", "");
-    let vol = b.add("gas_volume", "Vessel", 0.0, 0.0, &[("v", n(v)), ("p0", n(p0)), ("T0", n(tg0)), ("wall", ch("Heat transfer (h·A)")), ("h_wall", n(ha / 0.05)), ("a_wall", n(0.05)), ("t_wall", n(999.0))]);
+    let mut b = B::new("wall heat interface", "");
+    let vol = b.add("gas_volume", "Vessel", 0.0, 0.0, &[("v", n(v)), ("p0", n(p0)), ("T0", n(tg0)), ("wall", ch("Heat transfer (h·A)")), ("h_wall", n(ha / 0.05)), ("a_wall", n(0.05)), ("T_wall", n(999.0))]);
     let wall = b.add("th_mass", "Wall", 200.0, 0.0, &[("c", n(c)), ("T0", n(tw0))]);
     b.con(vol, "heat", wall, "node");
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("species_out", Value::Text(String::new()))]);

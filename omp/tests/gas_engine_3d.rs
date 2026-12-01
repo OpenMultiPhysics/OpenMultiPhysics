@@ -16,7 +16,7 @@ fn constant_speed(mut p: Project) -> Project {
     p
 }
 
-/// The same engine without the Chrono bodies: the piston / block ports are open, the cylinder follows the crank shaft.
+/// The same engine without the Chrono bodies: the piston / block interfaces are open, the cylinder follows the crank shaft.
 fn crank_only(mut p: Project) -> Project {
     let mech = ["ground", "body", "revolute", "spherical", "prismatic", "bushing", "shaft_body"];
     let gone: Vec<u32> = p.components.iter().filter(|c| mech.contains(&c.kind.as_str())).map(|c| c.id).collect();

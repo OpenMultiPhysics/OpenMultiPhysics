@@ -19,8 +19,8 @@ fn pid_orifice_opening_holds_the_tank_pressure_with_the_choked_flow_opening() {
     let amb = b.add("gas_ambient", "Atmosphere", 600.0, 100.0, &[]);
     let inj = b.add("gas_injector", "Supply", 200.0, 260.0, &[("species", Value::Text("O2:1, N2:3.76".into())), ("flow", f(FnSpec::Const { v: mdot })), ("T", n(300.0))]);
     b.con(tank, "a", ori, "a");
-    b.con(ori, "b", amb, "port");
-    b.con(inj, "port", tank, "a");
+    b.con(ori, "b", amb, "node");
+    b.con(inj, "node", tank, "a");
     b.add("gas_setup", "GasSetup", 400.0, 260.0, &[("species_out", Value::Text(String::new()))]);
     b.add(
         "ctl_pid",

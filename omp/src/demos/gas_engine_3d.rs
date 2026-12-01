@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Engine slider-crank in 3D: gas force on a Chrono piston",
-        "Single-cylinder four-stroke engine (86 × 86 mm, compression ratio 10, Wiebe combustion, premixed methane–air) whose slider-crank is built from Chrono bodies: crank (r = 43 mm), connecting rod (145 mm) and piston on a prismatic guide, all carried by an engine block (50 kg) on elastic mounts (bushing, 6 Hz bounce). The gas network of the cylinder reads the piston position from the Chrono body (volume, dV/dt), applies the gas force to the piston and its reaction to the block through the 'piston' and 'block' ports; the crank is coupled to a 0.15 kg·m² flywheel (Chrono shaft with a 46 N·m dynamometer load) whose angle times the gas exchange and combustion. Compare the cylinder pressure with the single-cylinder example (0D crank kinematics); the block rocks and bounces on its mounts under the gas force and the reciprocating inertia of the piston and rod (block displacement channels).",
+        "Single-cylinder four-stroke engine (86 × 86 mm, compression ratio 10, Wiebe combustion, premixed methane–air) whose slider-crank is built from Chrono bodies: crank (r = 43 mm), connecting rod (145 mm) and piston on a prismatic guide, all carried by an engine block (50 kg) on elastic mounts (bushing, 6 Hz bounce). The gas network of the cylinder reads the piston position from the Chrono body (volume, dV/dt), applies the gas force to the piston and its reaction to the block through the 'piston' and 'block' interfaces; the crank is coupled to a 0.15 kg·m² flywheel (Chrono shaft with a 46 N·m dynamometer load) whose angle times the gas exchange and combustion. Compare the cylinder pressure with the single-cylinder example (0D crank kinematics); the block rocks and bounces on its mounts under the gas force and the reciprocating inertia of the piston and rod (block displacement channels).",
     );
     let r = 0.043;
     let l = 0.145;
@@ -29,7 +29,7 @@ pub fn build() -> Project {
             ("soc", n(-22.0)),
             ("dur", n(50.0)),
             ("ht", ch("Woschni")),
-            ("t_wall", n(450.0)),
+            ("T_wall", n(450.0)),
             ("p0", n(1.3e5)),
             ("T0", n(900.0)),
             ("comp", ch("Burned fuel–air mixture")),
@@ -40,10 +40,10 @@ pub fn build() -> Project {
     let pri = b.add("gas_pipe", "ExhaustPipe", 520.0, 100.0, &[("length", n(0.8)), ("d_a", n(0.034)), ("d_b", n(0.034)), ("dx", n(0.02)), ("p0", n(1.2e5)), ("T0", n(900.0)), ("comp", ch("Burned fuel–air mixture")), ("fuel", Value::Text("CH4".into())), ("phi", n(1.0))]);
     let out = b.add("gas_ambient", "Atmosphere", 680.0, 100.0, &[]);
     b.add("gas_setup", "GasSetup", 520.0, 260.0, &[("species_out", Value::Text(String::new()))]);
-    b.con(air, "port", run, "a");
+    b.con(air, "node", run, "a");
     b.con(run, "b", cyl, "intake");
     b.con(cyl, "exhaust", pri, "a");
-    b.con(pri, "b", out, "port");
+    b.con(pri, "b", out, "node");
     // Chrono: crank on the block, flywheel on a shaft, dyno load
     let gnd = b.add("ground", "Foundation", 100.0, 640.0, &[]);
     let block = b.add("body", "Block", 360.0, 640.0, &[("shape", ch("Box")), ("size", v3(0.16, 0.10, 0.25)), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(50.0)), ("pos", v3(0.0, 0.0, 0.10))]);
@@ -84,7 +84,7 @@ pub fn build() -> Project {
     b.con(mount, "A", block, "frame");
     b.con(mount, "B", gnd, "frame");
     b.con(cyl, "piston", piston, "frame");
-    b.con(cyl, "block", block, "frame");
+    b.con(cyl, "housing", block, "frame");
     let fw = b.add("shaft", "Flywheel", 360.0, 380.0, &[("inertia", n(0.15)), ("angle0", n(-2.0 * std::f64::consts::PI)), ("speed0", n(w))]);
     let sb = b.add("shaft_body", "ShaftToCrank", 560.0, 460.0, &[("axis", v3(0.0, 1.0, 0.0))]);
     let load = b.add("applied_torque", "Dyno", 200.0, 380.0, &[("torque", f(FnSpec::Const { v: -46.0 }))]);

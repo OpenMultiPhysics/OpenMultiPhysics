@@ -29,12 +29,12 @@ pub fn build() -> Project {
     let tur = b.add("gas_turbine", "Turbine", 600.0, 0.0, &[("area", n(1.1e-3)), ("cd", n(1.0)), ("r_tip", n(0.045)), ("eta_max", n(0.82)), ("bsr_opt", n(0.65))]);
     let ex = b.add("gas_pipe", "ExhaustDuct", 750.0, 0.0, &[("length", n(0.3)), ("T0", n(288.15)), ("d_a", n(0.12)), ("d_b", n(0.12)), ("ncells", i(10)), ("friction", ch("Frictionless"))]);
     let out = b.add("gas_ambient", "Stack", 900.0, 0.0, &[("T", f(FnSpec::Const { v: 288.15 }))]);
-    b.con(amb, "port", inlet, "a");
+    b.con(amb, "node", inlet, "a");
     b.con(inlet, "b", comp, "in");
     b.con(comp, "out", cmb, "in");
     b.con(cmb, "out", tur, "in");
     b.con(tur, "out", ex, "a");
-    b.con(ex, "b", out, "port");
+    b.con(ex, "b", out, "node");
     b.add("gas_setup", "GasSetup", 0.0, 120.0, &[("T_amb", n(288.15)), ("species_out", Value::Text("O2, CO2".into()))]);
     // ---------------------------------------------------------------- shaft (row 2)
     let spool = b.add("shaft", "Spool", 450.0, 240.0, &[("inertia", n(4e-4))]);

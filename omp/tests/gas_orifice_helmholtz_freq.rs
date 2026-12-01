@@ -26,9 +26,9 @@ fn orifice_resonator_and_open_tube_resonances() {
     let cav = b.add("gas_volume", "Cavity", 200.0, 0.0, &[("v", n(v)), ("T0", n(300.0))]);
     let ori = b.add("gas_orifice", "Orifice", 400.0, 0.0, &[("d", n(d)), ("cd", n(1.0))]);
     let amb = b.add("gas_ambient", "Air", 600.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    b.con(src, "port", cav, "a");
+    b.con(src, "node", cav, "a");
     b.con(cav, "b", ori, "a");
-    b.con(ori, "b", amb, "port");
+    b.con(ori, "b", amb, "node");
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("T_amb", n(300.0))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Frequency;
@@ -47,8 +47,8 @@ fn orifice_resonator_and_open_tube_resonances() {
     let src = b.add("gas_source", "Source", 0.0, 0.0, &[("q_amp", n(1e-5))]);
     let pipe = b.add("gas_pipe", "Tube", 200.0, 0.0, &[("length", n(l)), ("d_a", n(dp)), ("d_b", n(dp)), ("ncells", i(50)), ("T0", n(300.0)), ("losses", Value::Bool(false))]);
     let amb = b.add("gas_ambient", "Air", 400.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 })), ("term", ch("Open end (unflanged)"))]);
-    b.con(src, "port", pipe, "a");
-    b.con(pipe, "b", amb, "port");
+    b.con(src, "node", pipe, "a");
+    b.con(pipe, "b", amb, "node");
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("T_amb", n(300.0))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Frequency;

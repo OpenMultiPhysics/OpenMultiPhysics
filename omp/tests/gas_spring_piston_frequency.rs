@@ -1,4 +1,4 @@
-//! Gas spring: a closed adiabatic engine cylinder (valves shut, no combustion) whose 'piston' port drives a free
+//! Gas spring: a closed adiabatic engine cylinder (valves shut, no combustion) whose 'piston' interface drives a free
 //! Chrono body of mass m on a prismatic joint. The trapped gas is an adiabatic spring of stiffness γ·p·A²/V, so the
 //! piston oscillates at ω = √(γ·p·A²/(m·V)) about the equilibrium where the gas pressure equals the crankcase
 //! pressure (gas → mechanics through the piston force, mechanics → gas through the volume).

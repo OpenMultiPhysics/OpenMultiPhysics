@@ -12,7 +12,7 @@ fn tank_filling_follows_the_first_law() {
     let sup = b.add("gas_ambient", "Supply", 0.0, 0.0, &[("p", f(FnSpec::Const { v: p_in })), ("T", f(FnSpec::Const { v: t_in }))]);
     let ori = b.add("gas_orifice", "Orifice", 200.0, 0.0, &[("d", n(0.002)), ("cd", n(0.8))]);
     let tank = b.add("gas_volume", "Tank", 400.0, 0.0, &[("v", n(v)), ("p0", n(p0)), ("T0", n(t0))]);
-    b.con(sup, "port", ori, "a");
+    b.con(sup, "node", ori, "a");
     b.con(ori, "b", tank, "a");
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("species_out", Value::Text(String::new()))]);
     let s = &mut b.p.study;

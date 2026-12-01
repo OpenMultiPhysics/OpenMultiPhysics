@@ -31,7 +31,7 @@ pub fn build() -> Project {
             ("soc", n(-22.0)),
             ("dur", n(50.0)),
             ("ht", ch("Woschni")),
-            ("t_wall", n(450.0)),
+            ("T_wall", n(450.0)),
             ("p0", n(1.3e5)),
             ("T0", n(900.0)),
             ("comp", ch("Burned fuel–air mixture")),
@@ -54,13 +54,13 @@ pub fn build() -> Project {
     // crank, flywheel, dyno
     let fw = b.add("shaft", "Flywheel", 400.0, 380.0, &[("inertia", n(0.12)), ("angle0", n(-2.0 * std::f64::consts::PI)), ("speed0", n(314.16))]);
     let load = b.add("applied_torque", "Dyno", 240.0, 380.0, &[("torque", f(FnSpec::Const { v: -46.0 }))]);
-    b.con(air_in, "port", run, "a");
+    b.con(air_in, "node", run, "a");
     b.con(run, "b", cyl, "intake");
     b.con(cyl, "exhaust", pri, "a");
     b.con(pri, "b", muf, "in");
     b.con(muf, "out", tail, "a");
-    b.con(tail, "b", out, "port");
-    b.con(mic, "port", out, "port");
+    b.con(tail, "b", out, "node");
+    b.con(mic, "node", out, "node");
     b.con(cyl, "crank", fw, "shaft");
     b.con(load, "shaft", fw, "shaft");
     let s = &mut b.p.study;

@@ -38,7 +38,7 @@ pub fn build() -> Project {
         ],
     );
     let atm = b.add("gas_ambient", "Atmosphere", 520.0, 120.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    b.con(tube, "b", atm, "port");
+    b.con(tube, "b", atm, "node");
     b.add("gas_setup", "GasSetup", 260.0, 280.0, &[("T_amb", n(300.0)), ("species_out", Value::Text(String::new()))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

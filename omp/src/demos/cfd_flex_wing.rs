@@ -40,8 +40,6 @@ pub fn build() -> Project {
             ("u_inf", f(FnSpec::Const { v: 15.0 })),
             ("dir", v3(1.0, 0.0, 0.0)),
             ("fsi", ch(crate::cfd::defs::FSI_MODES[0])),
-            ("slice", ch("z (x–y plane)")),
-            ("slice_pos", n(-0.05)),
             ("frame_px", i(320)),
         ],
     );

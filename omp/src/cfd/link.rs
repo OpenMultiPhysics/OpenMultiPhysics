@@ -1,6 +1,6 @@
 //! Glue between the model map and the FluidX3D helper: building the lattice of every CFD Fluid Domain
 //! from its wired objects, the staggered co-simulation with Chrono (bodies, rotor shafts, mount bodies)
-//! and the thermal network (heat ports of immersed bodies), probes, rotor noise, field frames and checks.
+//! and the thermal network (heat interfaces of immersed bodies), probes, rotor noise, field frames and checks.
 //!
 //! Units: the helper works in lattice units. A domain of cell size Δx whose reference speed U_ref maps to
 //! the lattice velocity u_lat has the LBM time step Δt = u_lat·Δx/U_ref; then
@@ -9,11 +9,11 @@
 //! deep: its loads are per unit depth times the z size of the box (the span of the 2D model).
 
 use super::acoustic;
-use super::defs::{detailed, fluid_props, is_cfd, BCS, COUPLINGS, DIMS, FSI_MODES, HEAT_MODES, ROTOR_MODELS, SHAPES, SLICES};
+use super::defs::{detailed, fluid_props, is_cfd, BCS, COUPLINGS, DIMS, FACES, FSI_MODES, HEAT_MODES, INLET, OPENINGS, ROTOR_MODELS, SHAPES};
 use super::fsi::{self, mass_props, Anchor, Flex, FlexKind, Markers};
 use super::geom::{self, add, cross, dot, norm, qaxis, qconj, qmul, qrot, scale, sub, unit, Tri, V3};
 use super::helper::{self, Helper, Reply};
-use super::viz::{CfdViz, DomainViz, FieldFrame, ObjKind, ObjViz, ProbeViz, QField, SurfFrame, SurfViz, VolFrame};
+use super::viz::{CfdViz, DomainViz, ExtraMeta, ExtraPlane, FieldFrame, ObjKind, ObjViz, ProbeViz, QField, SurfFrame, SurfViz, VolFrame};
 use crate::assemble::{euler_quat, Ctx, NodeSet, Probe, P};
 use crate::chrono::{FrameRef, Sim};
 use crate::model::{FnSpec, Project, StudyKind};
@@ -27,9 +27,20 @@ use std::time::Duration;
 const T_INIT: Duration = Duration::from_secs(900);
 const T_CMD: Duration = Duration::from_secs(120);
 const T_STEP: Duration = Duration::from_secs(4 * 3600);
+/// Speed of sound of the lattice (1/√3): the LBM is meaningless above it.
+const LATTICE_SOUND_SPEED: f64 = 0.577_350_269_189_625_8;
 
 thread_local! {
     static NO_HELPER: Cell<bool> = const { Cell::new(false) };
+    /// OpenCL device that domains leaving the choice to the program (attribute −1) get in the case running on this thread.
+    static CASE_DEVICE: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// Sets the OpenCL device (id as listed by `omp-cli cfd-devices`) that the CFD domains of the cases assembled on the
+/// calling thread get when they do not name one themselves (parallel cases spread over several devices, see
+/// `run::CasePlan`); None: the helper chooses (the fastest).
+pub fn set_case_device(device: Option<i32>) {
+    CASE_DEVICE.with(|c| c.set(device));
 }
 
 /// Runs `f` (an assembly for the 3D preview) without starting CFD helpers: CFD components are skipped.
@@ -104,11 +115,21 @@ struct Rotor {
     mic_theta: f64,
     harmonics: usize,
     c0: f64,
+    /// blade thickness ratio, displaced volume of one blade [m³] (compact source of the non-actuator models)
+    tc: f64,
+    blade_vol: f64,
+    /// rigid floor for the ground reflection of the rotor noise
+    floor: Option<acoustic::Mirror>,
     thrust: f64,
     torque: f64,
     side: f64,
+    /// RMS pressure [Pa] of the blade passing harmonics at the microphone (compact FW-H, near field and floor
+    /// included) and of the first harmonic by Gutin's far-field formula (free field, loads at 0.8 R)
     noise: Vec<f64>,
+    gutin1: f64,
     p_sig: f64,
+    /// tonal source of the last exchange and the loads averaged over the second half of the run (audio, wave based acoustics)
+    tonal: acoustic::TonalLog,
 }
 
 /// Immersed boundary markers of an object (detailed coupling); the helper's marker set has the object's id.
@@ -228,6 +249,9 @@ struct Obj {
     /// lift over the second half of the run (time, lift) and the sum of the far-field speed seen there (Strouhal number)
     lift_hist: Vec<(f64, f64)>,
     u_sum: f64,
+    /// correlation heat of the thermal node not yet given to the fluid [J], and the heat given to it in the last step [W]
+    heat_pending: f64,
+    q_fluid: f64,
 }
 
 impl Obj {
@@ -326,6 +350,120 @@ struct Dom {
     /// the box accelerates with a followed body: the fictitious force −a goes to the fluid (GFORCE), its last value
     gforce: bool,
     last_gf: V3,
+    /// passive temperature field (transported scalar of the helper, no buoyancy)
+    passive: bool,
+    /// transported species (None: none)
+    sp: Option<SpeciesSet>,
+    /// hot-gas inlets
+    inlets: Vec<Inlet>,
+    /// species mass fractions at the sample points (with species)
+    sampled_y: Vec<Vec<f64>>,
+    /// what left the box through the far-field faces in the last step: every species [kg/s], then the heat of the passive
+    /// temperature [W] (relative to T0)
+    sc_out: Vec<f64>,
+    /// substeps per LBM step of the scalar transport in the last step
+    sc_sub: f64,
+}
+
+/// The species a domain carries (mass fractions), with the mechanism of the Gas Setup for molar masses and enthalpies.
+struct SpeciesSet {
+    mech: Arc<crate::gas::thermo::Mech>,
+    /// transported species: names and mechanism indices; the lumped rest of the mixture: name and molar mass [kg/kmol]
+    names: Vec<String>,
+    idx: Vec<usize>,
+    rest: String,
+    w_rest: f64,
+    /// ambient composition (all species of the mechanism, mass fractions)
+    y_amb: Vec<f64>,
+}
+
+impl SpeciesSet {
+    /// The transported mass fractions of a full composition.
+    fn pick(&self, y: &[f64]) -> Vec<f64> {
+        self.idx.iter().map(|k| y.get(*k).copied().unwrap_or(0.0).clamp(0.0, 1.0)).collect()
+    }
+    fn w(&self, k: usize) -> f64 {
+        self.mech.species[self.idx[k]].w
+    }
+    /// Mole fractions of the transported species and of the rest, and the molar mass of the mixture [kg/kmol], of the
+    /// transported mass fractions `y`.
+    fn moles(&self, y: &[f32]) -> (Vec<f32>, f32, f32) {
+        let rest = (1.0 - y.iter().map(|v| v.clamp(0.0, 1.0)).sum::<f32>()).max(0.0);
+        let mut inv = rest as f64 / self.w_rest;
+        for (k, v) in y.iter().enumerate() {
+            inv += v.clamp(0.0, 1.0) as f64 / self.w(k);
+        }
+        let m = if inv > 0.0 { 1.0 / inv } else { self.w_rest };
+        let x = y.iter().enumerate().map(|(k, v)| (v.clamp(0.0, 1.0) as f64 * m / self.w(k)) as f32).collect();
+        (x, (rest as f64 * m / self.w_rest) as f32, m as f32)
+    }
+    /// Extra fields of the result views: Y of every species and of the rest, X of every species and of the rest, the
+    /// molar mass of the mixture.
+    fn metas(&self) -> Vec<ExtraMeta> {
+        let m = |name: String, unit: &str| ExtraMeta { name, unit: unit.into(), group: "Species".into(), signed: false };
+        let mut v: Vec<ExtraMeta> = self.names.iter().map(|n| m(format!("Y_{n}"), "-")).collect();
+        v.push(m(format!("Y rest ({})", self.rest), "-"));
+        v.extend(self.names.iter().map(|n| m(format!("X_{n}"), "-")));
+        v.push(m(format!("X rest ({})", self.rest), "-"));
+        v.push(m("mixture molar mass".into(), "kg/kmol"));
+        v
+    }
+    /// The extra planes / volumes of `metas` from the species planes (n values each).
+    fn extras(&self, planes: &[&[f32]], n: usize) -> Vec<Vec<f32>> {
+        let ns = self.names.len();
+        let mut out: Vec<Vec<f32>> = (0..2 * ns + 3).map(|_| Vec::with_capacity(n)).collect();
+        let mut y = vec![0.0f32; ns];
+        for i in 0..n {
+            for k in 0..ns {
+                y[k] = planes[k].get(i).copied().unwrap_or(0.0);
+            }
+            let (x, xr, mm) = self.moles(&y);
+            for k in 0..ns {
+                out[k].push(y[k]);
+                out[ns + 1 + k].push(x[k]);
+            }
+            out[ns].push((1.0 - y.iter().map(|v| v.clamp(0.0, 1.0)).sum::<f32>()).max(0.0));
+            out[2 * ns + 1].push(xr);
+            out[2 * ns + 2].push(mm);
+        }
+        out
+    }
+}
+
+/// A hot-gas inlet: source cells behind an opening of a face, fed by the gas network or its own attributes.
+struct Inlet {
+    comp: String,
+    /// SOURCE id of the helper (VFORCE id 1000 + it for the jet momentum)
+    src: u32,
+    /// source cell centers (lattice coordinates, x y z per cell), cells per layer, area of the opening [m²], inward normal
+    points: Vec<f32>,
+    per_layer: usize,
+    area: f64,
+    normal: V3,
+    momentum: bool,
+    /// the gas network feeds it (its reservoir: resolved at the first step)
+    gas: bool,
+    vi: Option<usize>,
+    flow: FnSpec,
+    t_fn: FnSpec,
+    /// composition of the own attributes (full, mass fractions)
+    y_own: Vec<f64>,
+    /// sample point of the fluid at the opening (lattice coordinates, in front of the source cells) and its index in the
+    /// domain's samples
+    probe: V3,
+    sample: usize,
+    /// ambient pressure of the Gas Setup [Pa] (the reservoir pressure is it plus the gauge pressure at the opening)
+    p_amb: f64,
+    /// mass [kg] and sensible enthalpy [J] not yet given to the lattice (a step without LBM steps)
+    pending: (f64, f64),
+    /// last step: mass flow [kg/s], sensible enthalpy flow [W], gas temperature, equivalent temperature [K], jet speed [m/s]
+    mdot: f64,
+    q_sens: f64,
+    t_gas: f64,
+    t_eq: f64,
+    u_jet: f64,
+    /// composition of the gas of the last step (full, mass fractions)
+    y_now: Vec<f64>,
 }
 
 /// The CFD domains of a model, co-simulated with Chrono and the thermal network.
@@ -345,9 +483,9 @@ fn connected_domain(project: &Project, comp: u32) -> Vec<u32> {
         .connections
         .iter()
         .filter_map(|c| {
-            if c.a.comp == comp && c.a.port == "domain" {
+            if c.a.comp == comp && c.a.interface == "domain" {
                 Some(c.b.comp)
-            } else if c.b.comp == comp && c.b.port == "domain" {
+            } else if c.b.comp == comp && c.b.interface == "domain" {
                 Some(c.a.comp)
             } else {
                 None
@@ -425,14 +563,43 @@ fn nusselt_natural(c: Corr, ra: f64, pr: f64) -> f64 {
     }
 }
 
+/// The species a domain carries: the transported ones of its 'species' list (names of the Gas Setup's mechanism), the
+/// ambient composition ('y_amb', else the oxidizer of the Gas Setup) and the lumped rest (the ambient species that are not
+/// transported; N2 when there are none).
+fn species_set(project: &Project, case: usize, dp: &P, names: &[String]) -> Result<SpeciesSet, String> {
+    let su = crate::gas::link::setup(project, case)?;
+    let mech = crate::gas::thermo::load(&su.file, &su.phase)?;
+    let amb = dp.text("y_amb");
+    let amb = if amb.trim().is_empty() { su.oxidizer.clone() } else { amb };
+    let y_amb = mech.y_of_x(&amb).map_err(|e| format!("ambient composition: {e}"))?;
+    let mut idx: Vec<usize> = vec![];
+    for n in names {
+        let k = mech.index(n).ok_or_else(|| format!("species '{n}' is not in the mechanism {} of the Gas Setup", mech.file))?;
+        if !idx.contains(&k) {
+            idx.push(k);
+        }
+    }
+    let names = idx.iter().map(|k| mech.species[*k].name.clone()).collect();
+    let (mut ys, mut inv, mut rn) = (0.0, 0.0, vec![]);
+    for (k, y) in y_amb.iter().enumerate() {
+        if *y > 1e-12 && !idx.contains(&k) {
+            ys += y;
+            inv += y / mech.species[k].w;
+            rn.push(mech.species[k].name.clone());
+        }
+    }
+    let (rest, w_rest) = if ys > 1e-12 && inv > 0.0 { (rn.join(", "), ys / inv) } else { ("N2".to_string(), 28.0134) };
+    Ok(SpeciesSet { mech, names, idx, rest, w_rest, y_amb })
+}
+
 /// Builds the CFD domains (Transient study); None without CFD components.
 pub(crate) fn build(
     cx: &mut Ctx,
     project: &Project,
     case: usize,
-    shaft_ports: &HashMap<(u32, String), i32>,
-    mech_ports: &HashMap<(u32, String), FrameRef>,
-    set_ports: &HashMap<(u32, String), Arc<NodeSet>>,
+    shaft_interfaces: &HashMap<(u32, String), i32>,
+    mech_interfaces: &HashMap<(u32, String), FrameRef>,
+    set_interfaces: &HashMap<(u32, String), Arc<NodeSet>>,
     thermal: &mut Option<crate::thermal_net::Runtime>,
 ) -> Result<Option<CfdRt>, String> {
     let doms: Vec<&crate::model::Component> = project.components.iter().filter(|c| c.kind == "cfd_domain").collect();
@@ -443,6 +610,10 @@ pub(crate) fn build(
         cx.log.push("CFD: the fluid domains take part in the Transient study only (ignored)".into());
         return Ok(None);
     }
+    // Starting a helper (process, OpenCL compilation, lattice allocation, voxelization) takes seconds and creates no Chrono
+    // collision shape: the other cases may assemble meanwhile. The rest of this function only reads and loads bodies, shafts and
+    // nodes of this case's own system.
+    let _assembly_open = crate::run::assembly_lock::release();
     let st = &project.study;
     let g = st.gravity;
     let gs = cx.ground_shaft_id();
@@ -469,8 +640,10 @@ pub(crate) fn build(
             return Err(ctx("density and viscosity must be positive".into()));
         }
         let thermal_on = dp.boolean("thermal");
+        // passive temperature (a transported scalar of the helper): lattice temperature 1 + (T − T0) / 1 K
+        let passive = !thermal_on && dp.boolean("passive_t");
         let t0 = dp.num("T0")?;
-        let t_span = if thermal_on { dp.num("t_span")?.abs().max(1e-3) } else { 50.0 };
+        let t_span = if thermal_on { dp.num("t_span")?.abs().max(1e-3) } else if passive { 1.0 } else { 50.0 };
         // gravity acting on this fluid
         let g_dom = if dp.boolean("gravity") { g } else { [0.0; 3] };
         let buoy = thermal_on && dp.boolean("buoyancy") && norm(g_dom) > 0.0;
@@ -497,7 +670,7 @@ pub(crate) fn build(
         let mut why = "given";
         if u_ref <= 0.0 {
             why = "automatic";
-            let ns = 200;
+            let ns = 2000;
             for i in 0..=ns {
                 u_ref = u_ref.max(u_inf.eval(st.t_end * i as f64 / ns as f64).abs());
             }
@@ -558,7 +731,7 @@ pub(crate) fn build(
                 fmt(alpha_lat)
             ));
         }
-        let follow = mech_ports.get(&(d.id, "follow".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
+        let follow = mech_interfaces.get(&(d.id, "follow".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
         let center_in = dp.vec3("center")?;
         let (center, follow) = match follow {
             Some(b) => {
@@ -572,7 +745,11 @@ pub(crate) fn build(
         let mut h = Helper::spawn(helper::variant(dim3, thermal_on)).map_err(ctx)?;
         let hello = h.call("HELLO", None, T_CMD).map_err(ctx)?;
         let ver = hello.first("HELLO").map(|f| f.join(" ")).unwrap_or_default();
-        let device = dp.int("device")?;
+        // a device named in the domain wins; otherwise the one assigned to this case (parallel cases), else the helper's choice
+        let device = match dp.int("device")? {
+            d if d >= 0 => d,
+            d => CASE_DEVICE.with(|c| c.get()).unwrap_or(d),
+        };
         let init = h
             .call(&format!("INIT {} {} {} {:e} {:e} {:e} {:e} {:e} {:e} {}", n[0], n[1], n[2], nu_lat, f_lat[0], f_lat[1], f_lat[2], alpha_fx, beta_lat, device), None, T_INIT)
             .map_err(ctx)?;
@@ -639,6 +816,38 @@ pub(crate) fn build(
         if dp.boolean("init_flow") {
             h.call(&format!("INITFLOW {:e} {:e} {:e} 1", ff0[0], ff0[1], ff0[2]), None, T_CMD).map_err(ctx)?;
         }
+        // ---- transported scalars: species mass fractions (mechanism of the Gas Setup) and the passive temperature
+        let sp_names: Vec<String> = dp.text("species").split([',', ';', ' ']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let has_inlets = members.iter().any(|c| c.kind == INLET);
+        let sp = if sp_names.is_empty() && !has_inlets { None } else { Some(species_set(project, case, &dp, &sp_names).map_err(ctx)?) };
+        let n_sp = sp.as_ref().map_or(0, |s| s.names.len());
+        if n_sp > 16 {
+            return Err(ctx(format!("at most 16 transported species ({n_sp} given)")));
+        }
+        if (n_sp > 0 || passive || has_inlets) && !ver.contains("species=1") {
+            return Err(ctx(format!("the FluidX3D helper ({}) has no transported species, passive temperature or gas inlets: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+        }
+        if n_sp > 0 || passive {
+            // diffusivities: the species ν/Sc, the temperature k/(ρ·c_p) (lattice units)
+            let d_y = nu_lat / dp.num("sc")?.max(1e-3);
+            let d_t = if passive { alpha * dt / (dx * dx) } else { 0.0 };
+            let r = h.call(&format!("SCALARS {n_sp} {} {:e} {:e}", passive as i32, d_y, d_t), None, T_CMD).map_err(ctx)?;
+            let bpc = r.first("SCALARS").and_then(|f| f.get(2).and_then(|x| x.parse::<f64>().ok())).unwrap_or(0.0);
+            if let Some(s) = sp.as_ref().filter(|s| !s.names.is_empty()) {
+                let y = s.pick(&s.y_amb);
+                h.call(&format!("SPINIT {}", y.iter().map(|v| format!("{v:e}")).collect::<Vec<_>>().join(" ")), None, T_CMD).map_err(ctx)?;
+            }
+            cx.log.push(format!(
+                "{name}: transported scalars on the lattice flow (bounded finite volumes, {} bytes per cell): {}{}{}",
+                fmt(bpc),
+                match sp.as_ref() {
+                    Some(s) if !s.names.is_empty() => format!("species {} (rest: {}), D = ν/Sc = {} m²/s", s.names.join(", "), s.rest, fmt(nu / dp.num("sc")?.max(1e-3))),
+                    _ => String::new(),
+                },
+                if n_sp > 0 && passive { "; " } else { "" },
+                if passive { format!("passive temperature, α = {} m²/s (no buoyancy)", fmt(alpha)) } else { String::new() }
+            ));
+        }
         let mut dom = Dom {
             comp: name.clone(),
             helper: h,
@@ -679,6 +888,12 @@ pub(crate) fn build(
             fast_warned: false,
             gforce: false,
             last_gf: [0.0; 3],
+            passive,
+            sp,
+            inlets: vec![],
+            sampled_y: vec![],
+            sc_out: vec![],
+            sc_sub: 0.0,
         };
         if follow.is_some() {
             if thermal_on {
@@ -699,6 +914,109 @@ pub(crate) fn build(
             let mname = m.name.clone();
             let mctx = |e: String| if e.starts_with(&mname) { e } else { format!("{mname}: {e}") };
             match m.kind.as_str() {
+                k if k == INLET => {
+                    // the opening: cells of the face inside the shape, `depth` layers of source cells behind it
+                    let face = mp.choice("face");
+                    let fi = FACES.iter().position(|f| *f == face).unwrap_or(2);
+                    let a = fi / 2;
+                    if !dim3 && a == 2 {
+                        return Err(mctx("a 2D domain has no z faces: put the inlet on an x or y face".into()));
+                    }
+                    let hi_side = fi % 2 == 1;
+                    let (b0, b1) = match a {
+                        0 => (1, 2),
+                        1 => (0, 2),
+                        _ => (0, 1),
+                    };
+                    let c = scale(sub(mp.vec3("pos")?, lo), 1.0 / dx);
+                    let depth = mp.int("depth")?.clamp(1, 4) as usize;
+                    if depth + 2 > n[a] {
+                        return Err(mctx("the box is too thin for the source layers behind the opening".into()));
+                    }
+                    let circle = mp.choice("shape") == OPENINGS[1];
+                    let (hw, hh, r) = (0.5 * mp.num("width")? / dx, 0.5 * mp.num("height")? / dx, 0.5 * mp.num("diameter")? / dx);
+                    let n1 = if dim3 { n[b1] } else { 1 };
+                    let mut cells_f: Vec<(usize, usize)> = vec![];
+                    for j1 in 0..n1 {
+                        for j0 in 0..n[b0] {
+                            let (x0, x1) = (j0 as f64 + 0.5, j1 as f64 + 0.5);
+                            let inside = if circle {
+                                if dim3 { (x0 - c[b0]).hypot(x1 - c[b1]) <= r } else { (x0 - c[b0]).abs() <= r }
+                            } else {
+                                (x0 - c[b0]).abs() <= hw && (!dim3 || (x1 - c[b1]).abs() <= hh)
+                            };
+                            if inside {
+                                cells_f.push((j0, j1));
+                            }
+                        }
+                    }
+                    if cells_f.is_empty() {
+                        let j0 = (c[b0].floor().max(0.0) as usize).min(n[b0] - 1);
+                        let j1 = if dim3 { (c[b1].floor().max(0.0) as usize).min(n[b1] - 1) } else { 0 };
+                        cells_f.push((j0, j1));
+                        cx.log.push(format!("{mname}: warning: the opening is smaller than a cell ({} m): one cell is used", fmt(dx)));
+                    }
+                    let at = |l: usize| if hi_side { (n[a] - 1 - l) as f64 + 0.5 } else { l as f64 + 0.5 };
+                    let mut points: Vec<f32> = Vec::with_capacity(3 * depth * cells_f.len());
+                    let mut mid = [0.0; 3];
+                    for l in 1..=depth {
+                        for (j0, j1) in &cells_f {
+                            let mut p = [0.0; 3];
+                            p[a] = at(l);
+                            p[b0] = *j0 as f64 + 0.5;
+                            p[b1] = if dim3 { *j1 as f64 + 0.5 } else { 0.5 };
+                            points.extend([p[0] as f32, p[1] as f32, p[2] as f32]);
+                            if l == depth {
+                                mid = add(mid, scale(p, 1.0 / cells_f.len() as f64));
+                            }
+                        }
+                    }
+                    let mut normal = [0.0; 3];
+                    normal[a] = if hi_side { -1.0 } else { 1.0 };
+                    let per_layer = cells_f.len();
+                    let area = per_layer as f64 * dx * dx * if dim3 { 1.0 } else { span / dx };
+                    let gas = super::defs::inlet_gas_wired(project, m.id);
+                    let y_own = match dom.sp.as_ref() {
+                        Some(s) => {
+                            let x = mp.text("x_in");
+                            if x.trim().is_empty() { s.y_amb.clone() } else { s.mech.y_of_x(&x).map_err(mctx)? }
+                        }
+                        None => vec![],
+                    };
+                    let src = dom.inlets.len() as u32;
+                    dom.inlets.push(Inlet {
+                        comp: mname.clone(),
+                        src,
+                        points,
+                        per_layer,
+                        area,
+                        normal,
+                        momentum: mp.boolean("momentum"),
+                        gas,
+                        vi: None,
+                        flow: mp.func("flow"),
+                        t_fn: mp.func("T"),
+                        y_own,
+                        probe: add(mid, scale(normal, 1.5)),
+                        sample: 0,
+                        p_amb: crate::gas::link::setup(project, case).map(|s| s.p_amb).unwrap_or(101325.0),
+                        pending: (0.0, 0.0),
+                        mdot: 0.0,
+                        q_sens: 0.0,
+                        t_gas: t0,
+                        t_eq: t0,
+                        u_jet: 0.0,
+                        y_now: vec![],
+                    });
+                    cx.log.push(format!(
+                        "{mname}: opening of {per_layer} cells ({} m²) in the {face}, {depth} layer(s) of source cells{}",
+                        fmt(area),
+                        if gas { ", fed by the gas network" } else { "" }
+                    ));
+                    if !thermal_on && !passive {
+                        cx.log.push(format!("{mname}: warning: {name} carries no temperature field ('Heat transfer and buoyancy' or 'Passive temperature field'): the enthalpy of the gas is not carried"));
+                    }
+                }
                 "cfd_probe" => {
                     let pos = mp.vec3("pos")?;
                     probes3.push(ProbeViz { comp: mname.clone(), id: m.id, rel: sub(pos, lo) });
@@ -711,8 +1029,8 @@ pub(crate) fn build(
                     let id = next_id;
                     next_id += 1;
                     let rotor_kind = m.kind == "cfd_rotor";
-                    let port = if rotor_kind { "mount" } else { "body" };
-                    let src = match mech_ports.get(&(m.id, port.to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0) {
+                    let interface = if rotor_kind { "mount" } else { "body" };
+                    let src = match mech_interfaces.get(&(m.id, interface.to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0) {
                         Some(b) => Src::Body(b),
                         None => Src::Fixed,
                     };
@@ -724,8 +1042,8 @@ pub(crate) fn build(
                         }
                         Src::Fixed => ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
                     };
-                    // an FE part's connection area wired to the body port: a flexible body
-                    let flex_set = if rotor_kind { None } else { set_ports.get(&(m.id, "body".to_string())).cloned() };
+                    // an FE part's connection area wired to the body interface: a flexible body
+                    let flex_set = if rotor_kind { None } else { set_interfaces.get(&(m.id, "body".to_string())).cloned() };
                     let mut obj = Obj {
                         comp: mname.clone(),
                         id,
@@ -773,6 +1091,8 @@ pub(crate) fn build(
                         lift: 0.0,
                         lift_hist: vec![],
                         u_sum: 0.0,
+                        heat_pending: 0.0,
+                        q_fluid: 0.0,
                     };
                     // geometry in object-local coordinates [m]
                     let mut mesh: Vec<Tri> = vec![];
@@ -841,7 +1161,7 @@ pub(crate) fn build(
                             }
                         }
                         obj.q_off = geom::q_from_z(mp.vec3("axis")?);
-                        let shaft = match shaft_ports.get(&(m.id, "shaft".to_string())) {
+                        let shaft = match shaft_interfaces.get(&(m.id, "shaft".to_string())) {
                             Some(&sid) if Some(sid) != gs => {
                                 let g0 = cx.ground_shaft()?;
                                 let item = cx.sim.shaft_couple_add(12, sid, g0, -1, &[], -1, -1)?;
@@ -864,11 +1184,20 @@ pub(crate) fn build(
                             mic_theta: mp.num("mic_angle")?.to_radians(),
                             harmonics: mp.int("harmonics")?.clamp(1, 20) as usize,
                             c0: mp.num("c0")?.max(1.0),
+                            tc,
+                            // NACA 00xx sections (area 0.685·t·c) with the linear chord taper from the hub to the tip
+                            blade_vol: {
+                                let span = (0.5 * dia - 0.5 * mp.num("hub")?).max(0.0);
+                                0.685 * tc * span * (c_root * c_root + c_root * c_tip + c_tip * c_tip) / 3.0
+                            },
+                            floor: if mp.boolean("floor") { Some(acoustic::Mirror { point: [0.0, 0.0, mp.num("floor_z")?], normal: [0.0, 0.0, 1.0], refl: 1.0 }) } else { None },
                             thrust: 0.0,
                             torque: 0.0,
                             side: 0.0,
                             noise: vec![0.0; mp.int("harmonics")?.clamp(1, 20) as usize],
+                            gutin1: 0.0,
                             p_sig: 0.0,
+                            tonal: Default::default(),
                         });
                     } else {
                         obj.q_off = euler_quat(mp.vec3("rot")?);
@@ -907,7 +1236,7 @@ pub(crate) fn build(
                                 obj.flex = Some(fx);
                             }
                             s if s == SHAPES[0] => {
-                                let Some(b) = wired_body else { return Err(mctx("'Shape of the wired body' needs a rigid body wired to the body port".into())) };
+                                let Some(b) = wired_body else { return Err(mctx("'Shape of the wired body' needs a rigid body wired to the body interface".into())) };
                                 let (v, t, _) = cx.sim.body_visual(b);
                                 if t.is_empty() {
                                     return Err(mctx("the wired body has no visualization shape to take the geometry from".into()));
@@ -1051,9 +1380,9 @@ pub(crate) fn build(
                             // mass of an FE part from its density and the coupled geometry (shells: thickness, lines: section)
                             let fe_mass = obj.flex.as_ref().and_then(|fx| {
                                 let fe = project.connections.iter().find_map(|x| {
-                                    if x.a.comp == m.id && x.a.port == "body" {
+                                    if x.a.comp == m.id && x.a.interface == "body" {
                                         Some(x.b.comp)
-                                    } else if x.b.comp == m.id && x.b.port == "body" {
+                                    } else if x.b.comp == m.id && x.b.interface == "body" {
                                         Some(x.a.comp)
                                     } else {
                                         None
@@ -1261,18 +1590,22 @@ pub(crate) fn build(
             dom.probes[i].reference = Some(j);
             dom.probes[i].dp_hydro = rho * dot(g_dom, sub(dom.probes[i].rel, dom.probes[j].rel));
         }
-        // ---- output plane
+        // ---- output plane: the full-resolution plane every result frame stores. It is chosen here, normal to the
+        // thinnest side of the box (a slab) and through its center (the middle y plane of a cube, as before); any
+        // other plane is cut from the volume output in the result views.
         let (normal, ha, va) = if dim3 {
-            match dp.choice("slice").as_str() {
-                s if s == SLICES[0] => (2, 0, 1),
-                s if s == SLICES[2] => (0, 1, 2),
-                _ => (1, 0, 2),
+            if n[1] <= n[0] && n[1] <= n[2] {
+                (1, 0, 2)
+            } else if n[2] <= n[0] {
+                (2, 0, 1)
+            } else {
+                (0, 1, 2)
             }
         } else {
             (2, 0, 1)
         };
         dom.plane = (normal, ha, va);
-        let index = if dim3 { (((dp.num("slice_pos")? + 0.5 * n[normal] as f64 * dx) / dx).floor().max(0.0) as usize).min(n[normal] - 1) } else { 0 };
+        let index = if dim3 { n[normal] / 2 } else { 0 };
         let px = dp.int("frame_px")?.clamp(16, 2048) as f64;
         let big = n[ha].max(n[va]) as f64;
         let fw = ((n[ha] as f64 * px / big).round() as usize).clamp(2, n[ha]);
@@ -1308,7 +1641,7 @@ pub(crate) fn build(
         dom.viz = DomainViz {
             comp: name.clone(),
             dim3,
-            thermal: thermal_on,
+            thermal: thermal_on || dom.passive,
             plane: plane_desc,
             axes: [ha, va, normal],
             extent: [n[ha] as f64 * dx, n[va] as f64 * dx],
@@ -1327,6 +1660,7 @@ pub(crate) fn build(
             probes3,
             shapes,
             surfs,
+            extras: dom.sp.as_ref().filter(|s| !s.names.is_empty()).map(|s| s.metas()).unwrap_or_default(),
         };
         rt.domains.push(dom);
     }
@@ -1415,6 +1749,13 @@ impl Dom {
                     w = sub(w, scale(axis, dot(w, axis)));
                 }
                 w = add(w, scale(axis, r.sense * r.omega));
+            }
+            if !c.iter().chain(&q).chain(&v).chain(&w).all(|x| x.is_finite()) {
+                return Err(format!(
+                    "{}: its pose or velocity is not finite at t = {} s (the body or structure diverged): use a smaller Run Setup step, a load relaxation below 1 or a lower flow speed",
+                    o.comp,
+                    fmt(t)
+                ));
             }
             o.c = c;
             o.q = q;
@@ -1524,6 +1865,13 @@ impl Dom {
                         nr[2] as f32,
                     ]);
                 }
+                if pay.iter().any(|x| !x.is_finite()) {
+                    return Err(format!(
+                        "{}: a marker of the immersed boundary has a non-finite position or velocity at t = {} s (the structure diverged; the payload is not sent to the lattice): use a smaller Run Setup step, a load relaxation below 1, a stiffer or heavier structure or a lower flow speed",
+                        o.comp,
+                        fmt(t)
+                    ));
+                }
                 ibm_cmds.push((format!("IBM {} {n} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {}", o.id, cl[0], cl[1], cl[2], vl[0], vl[1], vl[2], wl[0], wl[1], wl[2], ib.mode), pay));
             } else {
                 lines.push(format!(
@@ -1570,6 +1918,11 @@ impl Dom {
             p.idx = samples.len();
             samples.push(add(self.center, p.rel));
         }
+        // the fluid in front of every inlet opening (back-pressure and temperature for the gas network)
+        for i in self.inlets.iter_mut() {
+            i.sample = samples.len();
+            samples.push(add(self.lo, scale(i.probe, dx)));
+        }
         for l in lines {
             self.helper.call(&l, None, T_CMD)?;
         }
@@ -1590,8 +1943,141 @@ impl Dom {
         Ok(())
     }
 
+    /// Lattice units of mass [kg] and of heat (temperature × cell volume) [J] (a 2D lattice stands for the span of the box).
+    fn units(&self) -> (f64, f64) {
+        let depth = if self.dim3 { 1.0 } else { self.span / self.dx };
+        let m = self.rho * self.dx.powi(3) * depth;
+        (m, m * self.cp * self.t_span)
+    }
+
+    /// Whether the fluid carries a temperature (the thermal lattice or the passive temperature).
+    fn has_t(&self) -> bool {
+        self.thermal || self.passive
+    }
+
+    /// The sources of the coming `nsteps` LBM steps (sent before STEP): the gas of every inlet (what the gas network
+    /// delivered into its reservoir over this study step, or its own flow), and the correlation heat that left the thermal
+    /// node of every body in the last thermal step into the fluid cells next to it. Amounts of a step without LBM steps
+    /// wait for the next one, so the lattice gets exactly what the networks give.
+    fn sources(&mut self, thermal: Option<&crate::thermal_net::Runtime>, mut gas: Option<&mut crate::gas::link::GasRt>, t0: f64, dt: f64, nsteps: u64) -> Result<(), String> {
+        let (m_unit, e_unit) = self.units();
+        let (dx, t0d, cp) = (self.dx, self.t0, self.cp);
+        let carry_t = self.has_t();
+        let mut cmds: Vec<(String, Vec<f32>)> = vec![];
+        for inl in self.inlets.iter_mut() {
+            // what enters over this step: mass flow, total enthalpy per kg (absolute, with formation), composition
+            let (mdot, h0, y): (f64, f64, Vec<f64>) = match (inl.gas, gas.as_deref_mut(), self.sp.as_ref()) {
+                (true, Some(g), Some(sp)) => {
+                    let vi = match inl.vi {
+                        Some(v) => v,
+                        None => {
+                            let v = g.net.vols.iter().position(|v| v.comp == inl.comp && v.fixed.is_some()).ok_or_else(|| format!("{}: its reservoir is not in the gas network", inl.comp))?;
+                            inl.vi = Some(v);
+                            v
+                        }
+                    };
+                    let v = &g.net.vols[vi];
+                    let md = v.mdot_mean.max(0.0);
+                    let h = if v.mdot_mean > 1e-15 { v.hdot_mean / v.mdot_mean } else { sp.mech.mix(&inl.y_own).h(t0d) };
+                    let y = if md > 0.0 { g.net.inflow_y(vi) } else { inl.y_own.clone() };
+                    (md, h, y)
+                }
+                (_, _, Some(sp)) => {
+                    let t_in = inl.t_fn.eval(t0 + 0.5 * dt);
+                    (inl.flow.eval(t0 + 0.5 * dt).max(0.0), sp.mech.mix(&inl.y_own).h(t_in), inl.y_own.clone())
+                }
+                _ => (0.0, 0.0, vec![]),
+            };
+            let Some(sp) = self.sp.as_ref() else { continue };
+            // sensible enthalpy above the fluid temperature T0 at the gas's composition; the rest (formation) stays with the species
+            let mix = sp.mech.mix(&y);
+            let q = mdot * (h0 - mix.h(t0d));
+            inl.mdot = mdot;
+            inl.q_sens = if carry_t { q } else { 0.0 };
+            inl.t_gas = if mdot > 0.0 { mix.t_from_h(h0, inl.t_gas.max(200.0)) } else { t0d };
+            inl.t_eq = if mdot > 0.0 { t0d + q / (mdot * cp) } else { t0d };
+            inl.u_jet = mdot / (self.rho * inl.area.max(1e-30));
+            inl.y_now = y.clone();
+            inl.pending.0 += mdot * dt;
+            inl.pending.1 += q * dt;
+            if nsteps == 0 {
+                continue;
+            }
+            let (m_kg, e_j) = std::mem::take(&mut inl.pending);
+            let m_lat = m_kg / (nsteps as f64 * m_unit);
+            // lattice temperature of the mass: its sensible enthalpy per unit of lattice heat
+            let t_lat = if m_kg > 0.0 && carry_t { 1.0 + e_j / (m_kg * cp * self.t_span) } else { 1.0 };
+            let ys = sp.pick(&y);
+            let npts = inl.points.len() / 3;
+            let mut line = format!("SOURCE {} {npts} {:e} 0 {:e}", inl.src, m_lat, t_lat);
+            for v in &ys {
+                line += &format!(" {v:e}");
+            }
+            cmds.push((line, inl.points.clone()));
+            // the jet momentum m·u along the inward normal, u = m / (lattice density 1 × area in cells²)
+            let u_lat = m_lat / inl.per_layer.max(1) as f64;
+            let f = if inl.momentum { m_lat * u_lat / npts.max(1) as f64 } else { 0.0 };
+            let mut pay: Vec<f32> = Vec::with_capacity(6 * npts);
+            for p in inl.points.chunks_exact(3) {
+                pay.extend_from_slice(&[p[0], p[1], p[2], (f * inl.normal[0]) as f32, (f * inl.normal[1]) as f32, (f * inl.normal[2]) as f32]);
+            }
+            cmds.push((format!("VFORCE {} {npts}", 1000 + inl.src), pay));
+        }
+        // back-pressure and temperature of the fluid at the openings for the next gas step
+        if let Some(g) = gas.as_deref_mut() {
+            for inl in &self.inlets {
+                let (Some(vi), Some(s)) = (inl.vi, self.sampled.get(inl.sample)) else { continue };
+                let p_amb = inl.p_amb;
+                let tf = if carry_t { s[4] } else { t0d };
+                g.net.vols[vi].fixed = Some((FnSpec::Const { v: p_amb + s[0] }, FnSpec::Const { v: tf }));
+            }
+        }
+        // correlation heat into the fluid cells next to the bodies (needs a temperature field)
+        if carry_t {
+            for o in self.objs.iter_mut().filter(|o| o.heat == HeatMode::Corr) {
+                let q_node = match (o.heat_ext, thermal) {
+                    (Some(i), Some(th)) => th.ext_heat(i),
+                    _ => o.q_heat,
+                };
+                o.heat_pending += q_node * dt;
+                if nsteps == 0 {
+                    continue;
+                }
+                let e = std::mem::take(&mut o.heat_pending);
+                o.q_fluid = e / dt;
+                let h_lat = e / (nsteps as f64 * e_unit);
+                if o.ibm.is_some() {
+                    // no voxelized wall: the cells at the markers, one cell out along their normals
+                    let ib = o.ibm.as_ref().unwrap();
+                    let mut pts: Vec<f32> = Vec::with_capacity(3 * ib.m.len());
+                    for k in 0..ib.m.len() {
+                        let (x, nr) = match (ib.m.at[k], &o.flex) {
+                            (Anchor::Rigid(p), _) => (add(o.c, qrot(o.q, p)), qrot(o.q, ib.m.normal[k])),
+                            (a, Some(fx)) => (fx.marker_state(&a).0, fx.marker_normal(&a, ib.m.normal[k], self.dim3)),
+                            _ => (o.c, [0.0; 3]),
+                        };
+                        let l = scale(add(sub(x, self.lo), scale(nr, 1.5 * dx)), 1.0 / dx);
+                        pts.extend([l[0] as f32, l[1] as f32, if self.dim3 { l[2] as f32 } else { 0.5 }]);
+                    }
+                    let npts = pts.len() / 3;
+                    let mut line = format!("SOURCE {} {npts} 0 {:e} 1", 30000 + o.id as u32, h_lat);
+                    for _ in 0..self.sp.as_ref().map_or(0, |s| s.names.len()) {
+                        line += " 0";
+                    }
+                    cmds.push((line, pts));
+                } else {
+                    cmds.push((format!("QWALL {} {:e}", o.id, h_lat), vec![]));
+                }
+            }
+        }
+        for (l, pay) in cmds {
+            self.helper.call(&l, if pay.is_empty() && !l.starts_with("SOURCE") && !l.starts_with("VFORCE") { None } else { Some(&pay) }, T_CMD)?;
+        }
+        Ok(())
+    }
+
     /// One study step from `t0` over `dt`: poses at t0, the lattice over the step, loads and heat flows.
-    fn step(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64, field: bool, g: V3) -> Result<(), String> {
+    fn step(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, gas: Option<&mut crate::gas::link::GasRt>, t0: f64, dt: f64, field: bool, g: V3) -> Result<(), String> {
         let name = self.comp.clone();
         let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
         // rotor angles of prescribed-speed rotors: integrate over the previous step
@@ -1629,6 +2115,7 @@ impl Dom {
         }
         let target = ((t0 + dt) / self.dt).round().max(0.0) as u64;
         let nsteps = target.saturating_sub(self.steps);
+        self.sources(thermal.as_deref(), gas, t0, dt, nsteps).map_err(ctx)?;
         if nsteps == 0 && !field {
             // buoyancy acts from the start, also before the first lattice step
             let rho = self.rho;
@@ -1643,6 +2130,17 @@ impl Dom {
             let ul = f.get(1).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
             if !ul.is_finite() {
                 return Err(ctx(format!("the lattice diverged at t = {} s (non-finite flow velocity): use more cells, a smaller lattice velocity or a larger 'Reference speed' (the flow was faster than expected), or a smaller Run Setup step for moving bodies", fmt(t0 + dt))));
+            }
+            // beyond the lattice speed of sound the distribution functions are garbage and its loads would blow up the
+            // coupled structures a few steps later (non-finite poses): stop at the cause
+            if ul > LATTICE_SOUND_SPEED {
+                return Err(ctx(format!(
+                    "the lattice diverged at t = {} s (flow speed {} m/s = {} lattice units, above the lattice speed of sound 0.577): the flow is much faster than the 'Reference speed' of {} m/s (a time-varying free stream, a body that left the box or folded onto a solid), or the relaxation time is too close to 1/2: use more cells, a larger 'Reference speed', a smaller lattice velocity or a smaller Run Setup step",
+                    fmt(t0 + dt),
+                    fmt(ul * self.dx / self.dt),
+                    fmt(ul),
+                    fmt(self.viz.u_ref)
+                )));
             }
             if ul > 0.3 && !self.fast_warned {
                 self.fast_warned = true;
@@ -1675,14 +2173,29 @@ impl Dom {
         let ps = rho * us * us / 3.0;
         // samples
         let mut sampled = vec![[rho, 0.0, 0.0, 0.0, self.t0]; self.samples.len()];
+        let n_sp = self.sp.as_ref().map_or(0, |s| s.names.len());
+        let mut sampled_y = vec![vec![0.0; n_sp]; self.samples.len()];
         for f in r.all("P") {
             let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(f64::NAN)).collect();
             if v.len() >= 6 && (v[0] as usize) < sampled.len() {
                 let u = add(scale([v[2], v[3], v[4]], us), self.v_frame);
                 sampled[v[0] as usize] = [ps * (v[1] - 1.0), u[0], u[1], u[2], self.t0 + (v[5] - 1.0) * self.t_span];
+                // species mass fractions follow (with transported species)
+                if v.len() >= 6 + n_sp {
+                    sampled_y[v[0] as usize] = v[6..6 + n_sp].to_vec();
+                }
             }
         }
         self.sampled = sampled;
+        self.sampled_y = sampled_y;
+        // what the transported scalars gave through the far-field faces over the call: species [kg/s], heat [W]
+        if let Some(f) = r.first("SCAL") {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
+            let (m_unit, e_unit) = self.units();
+            let span_t = (nsteps as f64 * dtl).max(1e-30);
+            self.sc_sub = v.first().copied().unwrap_or(0.0);
+            self.sc_out = v.iter().skip(1).enumerate().map(|(k, x)| x * if k < n_sp { m_unit } else { e_unit } / span_t).collect();
+        }
         // forces
         let mut fmap: HashMap<u8, [f64; 7]> = HashMap::new();
         for f in r.all("F") {
@@ -1721,6 +2234,8 @@ impl Dom {
         // over the study step instead. (Steps shorter than an LBM step keep the held mean.)
         let k_mom = if dt >= dtl { nsteps as f64 * dtl / dt } else { 1.0 };
         let vf = self.v_frame;
+        // reference temperature and thermal flag, read before the objects are borrowed (`t0` stays the step start time)
+        let (has_t, temp_ref) = (self.has_t(), self.t0);
         for o in self.objs.iter_mut() {
             if let Some(r) = o.rotor.as_mut()
                 && let Some(a) = r.act.as_mut() {
@@ -1899,11 +2414,36 @@ impl Dom {
                         sim.function_set_const(fns[3 + k], tl[k]);
                     }
                 }
-                // tonal noise at the microphone
-                let p = acoustic::gutin(r.blades, r.omega, r.radius, r.thrust, r.torque, r.mic_dist, r.mic_theta, r.c0, r.harmonics);
-                let phase = r.angle;
-                r.p_sig = p.iter().enumerate().map(|(m, a)| 2f64.sqrt() * a * ((m + 1) as f64 * r.blades as f64 * phase).cos()).sum();
-                r.noise = p;
+                // tonal noise at the microphone: steady loading and thickness noise of compact rotating blade elements
+                // (FW-H, Farassat 1A) at the blade passing harmonics; the microphone lies in the plane of the thrust
+                // axis and the horizontal normal to it, at mic_dist from the hub and mic_theta from the axis
+                let rot_q = qmul(o.body_q, o.q_off);
+                let side = {
+                    let s = cross([0.0, 0.0, 1.0], axis);
+                    if norm(s) > 1e-6 { unit(s) } else { qrot(rot_q, [1.0, 0.0, 0.0]) }
+                };
+                let mic = add(o.c, add(scale(axis, r.mic_dist * r.mic_theta.cos()), scale(side, r.mic_dist * r.mic_theta.sin())));
+                let elems: Vec<acoustic::Element> = match &r.act {
+                    Some(a) => (0..a.r.len()).map(|i| acoustic::Element { r: a.r[i], thrust: a.thrust[i], ftan: a.ftan[i], volume: acoustic::blade_volume(a.chord[i], r.tc, a.dr[i]) }).collect(),
+                    None => vec![acoustic::Element { r: 0.8 * r.radius, thrust: r.thrust, ftan: -r.torque / (0.8 * r.radius), volume: r.blade_vol }],
+                };
+                let rsrc = acoustic::RotorSource {
+                    blades: r.blades,
+                    hub: o.c,
+                    axis,
+                    ref_dir: qrot(rot_q, [1.0, 0.0, 0.0]),
+                    phase: r.sense * r.angle,
+                    spin: if r.sense * r.omega < 0.0 { -1.0 } else { 1.0 },
+                    elems,
+                    c0: r.c0,
+                    rho0: self.rho,
+                };
+                let p = rsrc.harmonics(r.omega, mic, r.harmonics, r.floor.as_ref());
+                // t = 0 of the harmonics is the present blade position: the present pressure is the sum of their real parts
+                r.p_sig = acoustic::signal(&p, 0.0);
+                r.noise = acoustic::rms(&p);
+                r.gutin1 = acoustic::gutin(r.blades, r.omega, r.radius, r.thrust, r.torque, r.mic_dist, r.mic_theta, r.c0, 1)[0];
+                r.tonal.record(acoustic::ToneState { t: t0, src: rsrc, omega: r.omega, p });
             } else {
                 if o.loads.is_some() {
                     o.f_app = add(scale(o.f, o.relax), scale(o.f_app, 1.0 - o.relax));
@@ -1970,7 +2510,7 @@ impl Dom {
                             (pick.iter().map(|(_, s)| norm(rel_u(s))).sum::<f64>() / cnt, if pick.is_empty() { self.t0 } else { pick.iter().map(|(_, s)| s[4]).sum::<f64>() / cnt })
                         };
                         o.u_app = u_app;
-                        let t_f = if self.thermal { t_app } else { self.t0 };
+                        let t_f = if has_t { t_app } else { temp_ref };
                         let l = o.l_char.max(1e-6);
                         let re = o.u_app * l / self.nu;
                         let ra = norm(o.g) * self.beta * (tw - t_f).abs() * l.powi(3) / (self.nu * alpha);
@@ -2028,7 +2568,7 @@ impl Dom {
                     ub: plane(1).iter().map(|x| x * usf + vf[va] as f32).collect(),
                     un: if self.dim3 { plane(2).iter().map(|x| x * usf + vf[n_] as f32).collect() } else { vec![] },
                     p: plane(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect(),
-                    temp: if self.thermal { plane(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect() } else { vec![] },
+                    temp: if self.has_t() { plane(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect() } else { vec![] },
                     solid: plane(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
                     lo_n: self.lo[n_],
                     vol: self.vol.and_then(|vn| {
@@ -2048,10 +2588,25 @@ impl Dom {
                             uy: vel(1),
                             uz: vel(2),
                             p: QField::new(&ch(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect::<Vec<f32>>()),
-                            temp: if self.thermal { QField::new(&ch(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect::<Vec<f32>>()) } else { QField::default() },
+                            temp: if self.has_t() { QField::new(&ch(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect::<Vec<f32>>()) } else { QField::default() },
                             solid: ch(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
+                            // species planes follow the six flow volumes
+                            extra: match self.sp.as_ref().filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * nv) {
+                                Some(s) => {
+                                    let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| ch(6 + k)).collect();
+                                    s.extras(&ys, nv).iter().map(|e| QField::new(e)).collect()
+                                }
+                                None => vec![],
+                            },
                         }))
                     }),
+                    extra: match self.sp.as_ref().filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * np) {
+                        Some(s) => {
+                            let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| plane(6 + k)).collect();
+                            s.extras(&ys, np).into_iter().map(|v| ExtraPlane { v }).collect()
+                        }
+                        None => vec![],
+                    },
                     surf_p: self.objs.iter().filter_map(|o| o.ibm.as_ref().filter(|ib| ib.viz.is_some())).map(|ib| SurfFrame { p: ib.press.iter().map(|x| if x.is_finite() { *x as f32 } else { 0.0 }).collect() }).collect(),
                     poses: self
                         .objs
@@ -2080,13 +2635,45 @@ impl CfdRt {
             put(&d.comp, "max. lattice velocity", "-", d.umax * d.dt / d.dx);
             put(&d.comp, "LBM time steps", "-", d.steps as f64);
             put(&d.comp, "performance", "MLUPs", d.mlups);
+            // transported scalars: what leaves through the far-field faces (net, out of the box positive)
+            let n_sp = d.sp.as_ref().map_or(0, |s| s.names.len());
+            if let Some(sp) = d.sp.as_ref() {
+                for (k, nm) in sp.names.iter().enumerate() {
+                    put(&d.comp, &format!("{nm} mass flow out of the box"), "kg/s", d.sc_out.get(k).copied().unwrap_or(0.0));
+                }
+            }
+            if d.passive {
+                put(&d.comp, "heat flow out of the box", "W", d.sc_out.get(n_sp).copied().unwrap_or(0.0));
+            }
+            if n_sp > 0 || d.passive {
+                put(&d.comp, "scalar substeps per LBM step", "-", d.sc_sub);
+            }
+            if d.has_t() && (!d.inlets.is_empty() || d.objs.iter().any(|o| o.heat == HeatMode::Corr)) {
+                let q: f64 = d.inlets.iter().map(|i| i.q_sens).sum::<f64>() + d.objs.iter().filter(|o| o.heat == HeatMode::Corr).map(|o| o.q_fluid).sum::<f64>();
+                put(&d.comp, "heat into the fluid", "W", q);
+            }
+            for i in &d.inlets {
+                put(&i.comp, "mass flow into the box", "kg/s", i.mdot);
+                put(&i.comp, "sensible heat flow into the box", "W", i.q_sens);
+                put(&i.comp, "gas temperature", "K", i.t_gas);
+                put(&i.comp, "equivalent temperature", "K", i.t_eq);
+                put(&i.comp, "jet velocity", "m/s", i.u_jet);
+                put(&i.comp, "opening area", "m²", i.area);
+                if let Some(sp) = d.sp.as_ref() {
+                    for (k, nm) in sp.names.iter().enumerate() {
+                        put(&i.comp, &format!("Y_{nm} of the gas"), "-", i.y_now.get(sp.idx[k]).copied().unwrap_or(0.0));
+                    }
+                }
+            }
             for o in &d.objs {
                 if let Some(r) = &o.rotor {
                     let n = r.omega.abs() / (2.0 * PI);
                     let dia = 2.0 * r.radius;
                     let axis = qrot(qmul(o.body_q, o.q_off), [0.0, 0.0, 1.0]);
                     // axial flight speed: far field towards the rotor (opposite to the thrust axis)
-                    let v_ax = -dot(d.u_rel, axis);
+                    // axial flight speed: the rotor's velocity relative to the far field along the thrust axis
+                    // (a free stream towards the rotor, or the rotor moving through a box that does not follow it)
+                    let v_ax = dot(sub(sub(o.v, d.v_frame), d.u_rel), axis);
                     let power = r.torque * r.omega.abs();
                     let (ct, cpw, j) = if n > 1e-6 { (r.thrust / (d.rho * n * n * dia.powi(4)), power / (d.rho * n.powi(3) * dia.powi(5)), v_ax / (n * dia)) } else { (0.0, 0.0, 0.0) };
                     let eta = if power.abs() > 1e-9 { r.thrust * v_ax / power } else { 0.0 };
@@ -2098,8 +2685,11 @@ impl CfdRt {
                     put(&o.comp, "thrust coefficient C_T", "-", ct);
                     put(&o.comp, "power coefficient C_P", "-", cpw);
                     put(&o.comp, "advance ratio J", "-", j);
+                    // propulsive efficiency T·V/P is zero by definition at static thrust (V = 0); the static
+                    // measures are the figure of merit and the power loading T/P
                     put(&o.comp, "propulsive efficiency", "-", eta);
                     put(&o.comp, "figure of merit", "-", fm);
+                    put(&o.comp, "power loading", "N/W", if power > 1e-9 { r.thrust / power } else { 0.0 });
                     put(&o.comp, "side force", "N", r.side);
                     if let Some(a) = &r.act {
                         put(&o.comp, "disk inflow velocity", "m/s", a.v_in);
@@ -2109,6 +2699,7 @@ impl CfdRt {
                         v_push_spl(&mut put, &o.comp, m, *p);
                     }
                     put(&o.comp, "tonal OASPL", "dB", acoustic::oaspl(&r.noise));
+                    put(&o.comp, "SPL BPF1 Gutin (far field, free)", "dB", acoustic::spl(r.gutin1));
                 } else {
                     for (k, a) in ["x", "y", "z"].iter().enumerate() {
                         put(&o.comp, &format!("force {a}"), "N", o.f[k]);
@@ -2154,6 +2745,9 @@ impl CfdRt {
                         put(&o.comp, "wall temperature", "K", o.t_wall);
                         if o.heat == HeatMode::Corr {
                             put(&o.comp, "approach speed", "m/s", o.u_app);
+                            if d.has_t() {
+                                put(&o.comp, "heat into the fluid", "W", o.q_fluid);
+                            }
                         }
                     }
                 }
@@ -2165,12 +2759,26 @@ impl CfdRt {
                 put(&p.comp, "speed", "m/s", p.vals[3]);
                 put(&p.comp, "gauge pressure", "Pa", p.vals[4]);
                 put(&p.comp, "sound pressure", "Pa", p.vals[5]);
-                if d.thermal {
+                if d.has_t() {
                     put(&p.comp, "temperature", "K", p.vals[6]);
+                }
+                if let Some(sp) = d.sp.as_ref() {
+                    let y = d.sampled_y.get(p.idx).cloned().unwrap_or_default();
+                    for (k, nm) in sp.names.iter().enumerate() {
+                        put(&p.comp, &format!("Y_{nm}"), "-", y.get(k).copied().unwrap_or(0.0));
+                    }
+                    if !sp.names.is_empty() {
+                        let yf: Vec<f32> = (0..sp.names.len()).map(|k| y.get(k).copied().unwrap_or(0.0) as f32).collect();
+                        let (x, _, mm) = sp.moles(&yf);
+                        for (k, nm) in sp.names.iter().enumerate() {
+                            put(&p.comp, &format!("X_{nm}"), "-", x[k] as f64);
+                        }
+                        put(&p.comp, "mixture molar mass", "kg/kmol", mm as f64);
+                    }
                 }
                 if p.reference.is_some() {
                     put(&p.comp, "pressure difference", "Pa", p.diff[0]);
-                    if d.thermal {
+                    if d.has_t() {
                         put(&p.comp, "temperature difference", "K", p.diff[1]);
                     }
                 }
@@ -2180,10 +2788,10 @@ impl CfdRt {
     }
 
     /// One study step of every domain (before the Chrono step).
-    pub fn step(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64) -> Result<(), String> {
+    pub fn step(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, mut gas: Option<&mut crate::gas::link::GasRt>, t0: f64, dt: f64) -> Result<(), String> {
         let field = std::mem::take(&mut self.want_field);
         for d in self.domains.iter_mut() {
-            d.step(sim, thermal.as_deref_mut(), t0, dt, field, self.g)?;
+            d.step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field, self.g)?;
         }
         if t0 + dt >= 0.5 * self.t_end {
             for d in self.domains.iter_mut() {
@@ -2191,6 +2799,10 @@ impl CfdRt {
                 for o in d.objs.iter_mut().filter(|o| o.rotor.is_none()) {
                     o.lift_hist.push((t0 + dt, o.lift));
                     o.u_sum += u;
+                }
+                // rotor loads averaged over the second half of the run (tonal source of wave based acoustics)
+                for r in d.objs.iter_mut().filter_map(|o| o.rotor.as_mut()) {
+                    r.tonal.accumulate();
                 }
             }
         }
@@ -2205,6 +2817,25 @@ impl CfdRt {
             }
         }
         Ok(())
+    }
+
+    /// Tonal source records of the rotors (component name, record), for the audio recorder.
+    pub fn rotor_logs(&self) -> impl Iterator<Item = (&str, &acoustic::TonalLog)> {
+        self.domains.iter().flat_map(|d| d.objs.iter()).filter_map(|o| o.rotor.as_ref().map(|r| (o.comp.as_str(), &r.tonal)))
+    }
+
+    /// The rotors as sources of wave based acoustics: compact sources with the loads and the speed averaged over
+    /// the second half of the run (rotors that have not turned are left out).
+    pub fn rotor_tones(&self) -> Vec<acoustic::RotorTones> {
+        self.domains
+            .iter()
+            .flat_map(|d| d.objs.iter())
+            .filter_map(|o| {
+                let r = o.rotor.as_ref()?;
+                let (src, omega) = r.tonal.mean()?;
+                (omega.abs() > 1e-6).then(|| acoustic::RotorTones { comp: o.comp.clone(), src, omega, harmonics: r.harmonics })
+            })
+            .collect()
     }
 
     /// Field frames of the run (taken once, at the end).
@@ -2285,7 +2916,7 @@ impl crate::assemble::Built {
     /// Advances the CFD domains over a study step (after the gas network, before the Chrono step).
     pub(crate) fn cfd_step(&mut self, t0: f64, dt: f64) -> Result<(), String> {
         if let Some(c) = self.cfd.as_mut() {
-            c.step(&mut self.sim, self.thermal.as_mut(), t0, dt)?;
+            c.step(&mut self.sim, self.thermal.as_mut(), self.gas.as_mut(), t0, dt)?;
         }
         Ok(())
     }
@@ -2294,17 +2925,51 @@ impl crate::assemble::Built {
 // ----------------------------------------------------------------------------------- model checks
 
 /// OpenCL devices the FluidX3D helper finds (asked once per process; None: no helper or it failed).
-fn device_list() -> &'static Option<Vec<(i32, u64, bool, String)>> {
+pub(crate) fn device_list() -> &'static Option<Vec<(i32, u64, bool, String)>> {
     static DEVICES: std::sync::OnceLock<Option<Vec<(i32, u64, bool, String)>>> = std::sync::OnceLock::new();
     DEVICES.get_or_init(|| helper::devices().ok())
 }
 
-/// Whether the body port of component `id` is wired to a shell part.
+/// Device memory in bytes that the lattices of the CFD domains of case `case` need (the estimate of the model check):
+/// the total of the domains that leave the OpenCL device to the program (attribute −1), and (device id, bytes) of the
+/// domains that name their device. Used to spread parallel cases over several devices (`run::CasePlan`).
+pub(crate) fn lattice_demand(project: &Project, case: usize) -> (f64, Vec<(i32, f64)>) {
+    let mut auto = 0.0;
+    let mut explicit = vec![];
+    for c in project.components.iter().filter(|c| c.kind == "cfd_domain") {
+        let dp = P { comp: c, project, case };
+        let (Ok(size), Ok(cells)) = (dp.vec3("size"), dp.int("cells")) else { continue };
+        let dim3 = dp.choice("dim") == DIMS[1];
+        let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
+        let dx = longest / cells.max(8) as f64;
+        let n = |s: f64| (s / dx).round().max(4.0);
+        let count = n(size[0]) * n(size[1]) * if dim3 { n(size[2]) } else { 1.0 };
+        let bytes = count * (if dim3 { 67.0 } else { 65.0 } + if dp.boolean("thermal") { 32.0 } else { 0.0 } + scalar_bytes(&dp));
+        if !bytes.is_finite() {
+            continue;
+        }
+        match dp.int("device") {
+            Ok(d) if d >= 0 => explicit.push((d, bytes)),
+            _ => auto += bytes,
+        }
+    }
+    (auto, explicit)
+}
+
+/// Device bytes per cell of the transported scalars of a domain (species and the passive temperature, with the
+/// source map and the cell masses), 0 without them.
+fn scalar_bytes(dp: &P) -> f64 {
+    let ns = dp.text("species").split([',', ';', ' ']).filter(|s| !s.trim().is_empty()).count();
+    let nt = usize::from(!dp.boolean("thermal") && dp.boolean("passive_t"));
+    if ns + nt == 0 { 0.0 } else { (8 * (ns + nt) + 6) as f64 }
+}
+
+/// Whether the body interface of component `id` is wired to a shell part.
 fn peers_are_shell(p: &Project, id: u32) -> bool {
     p.connections.iter().any(|x| {
-        let other = if x.a.comp == id && x.a.port == "body" {
+        let other = if x.a.comp == id && x.a.interface == "body" {
             x.b.comp
-        } else if x.b.comp == id && x.b.port == "body" {
+        } else if x.b.comp == id && x.b.interface == "body" {
             x.a.comp
         } else {
             return false;
@@ -2320,7 +2985,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     if comps.is_empty() {
         return;
     }
-    let wired = |id: u32, port: &str| p.connections.iter().any(|c| (c.a.comp == id && c.a.port == port) || (c.b.comp == id && c.b.port == port));
+    let wired = |id: u32, interface: &str| p.connections.iter().any(|c| (c.a.comp == id && c.a.interface == interface) || (c.b.comp == id && c.b.interface == interface));
     let get = |c: &crate::model::Component, k: &str| -> String {
         match c.params.get(k) {
             Some(crate::model::Value::Choice(s)) | Some(crate::model::Value::Text(s)) => s.clone(),
@@ -2357,7 +3022,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                             let dx = longest / cells.max(8) as f64;
                             let n = |s: f64| (s / dx).round().max(4.0);
                             let count = n(size[0]) * n(size[1]) * if dim3 { n(size[2]) } else { 1.0 };
-                            let bytes = count * (if dim3 { 67.0 } else { 65.0 } + if thermal { 32.0 } else { 0.0 });
+                            let bytes = count * (if dim3 { 67.0 } else { 65.0 } + if thermal { 32.0 } else { 0.0 } + scalar_bytes(&dp));
                             let want = dp.int("device").unwrap_or(-1);
                             let dev = devs.iter().find(|d| d.0 == want as i32).or_else(|| devs.iter().max_by_key(|d| d.1));
                             if let Some(d) = dev
@@ -2379,15 +3044,69 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     }
                 }
             }
-            if !p.connections.iter().any(|x| (x.a.comp == c.id && x.a.port == "objects") || (x.b.comp == c.id && x.b.port == "objects")) {
-                warn(out, c.id, "no bodies, rotors or probes are wired to the objects port".into());
+            // the free stream against faces that do not let it through, and a free stream that reverses
+            let dp = P { comp: c, project: p, case: 0 };
+            if let Ok(dir) = dp.vec3("dir") {
+                let dir = if dim3 { unit(dir) } else { unit([dir[0], dir[1], 0.0]) };
+                let u_inf = dp.func("u_inf");
+                let ns = 400;
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for i in 0..=ns {
+                    let u = u_inf.eval(p.study.t_end * i as f64 / ns as f64);
+                    lo = lo.min(u);
+                    hi = hi.max(u);
+                }
+                if lo.abs().max(hi.abs()) > 1e-12 {
+                    for (k, key, axis) in [(0, "bc_x", "x"), (1, "bc_y", "y"), (2, "bc_z", "z")] {
+                        if (k == 2 && !dim3) || dir[k].abs() < 1e-6 {
+                            continue;
+                        }
+                        if get(c, key) == BCS[2] {
+                            warn(
+                                out,
+                                c.id,
+                                format!(
+                                    "the free-stream direction has a component along {axis} ({}) but the {axis} faces are no-slip walls: the flow cannot enter or leave through them and piles up against them. Use far-field faces along the flow, or a direction along the walls",
+                                    fmt(dir[k])
+                                ),
+                            );
+                        }
+                    }
+                    if lo < -1e-9 && hi > 1e-9 {
+                        warn(
+                            out,
+                            c.id,
+                            format!(
+                                "the free-stream speed U∞(t) reverses (from {} to {} m/s): inflow and outflow faces swap and the wakes of the bodies sweep back over them. Bodies, and flexible parts clamped behind them, that were laid out for one flow direction can buckle or fold onto solids, which ends the run with a diverged lattice. The lattice is also sized by the largest |U∞| (reference speed)",
+                                fmt(lo),
+                                fmt(hi)
+                            ),
+                        );
+                    }
+                }
+            }
+            let n_sp = get(c, "species").split([',', ';', ' ']).filter(|s| !s.trim().is_empty()).count();
+            if n_sp > 16 {
+                err(out, c.id, format!("at most 16 transported species ({n_sp} listed)"));
+            } else if n_sp > 0 {
+                let mech = crate::gas::link::setup(p, 0).and_then(|s| crate::gas::thermo::load(&s.file, &s.phase));
+                if let Ok(m) = mech {
+                    for nm in get(c, "species").split([',', ';', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+                        if m.index(nm).is_none() {
+                            err(out, c.id, format!("transported species '{nm}' is not in the mechanism {} of the Gas Setup", m.file));
+                        }
+                    }
+                }
+            }
+            if !p.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == "objects") || (x.b.comp == c.id && x.b.interface == "objects")) {
+                warn(out, c.id, "no bodies, rotors or probes are wired to the objects interface".into());
             }
             continue;
         }
         let doms = connected_domain(p, c.id);
         match doms.as_slice() {
             [] => {
-                err(out, c.id, "wire its domain port to the objects port of a CFD Fluid Domain".into());
+                err(out, c.id, "wire its domain interface to the objects interface of a CFD Fluid Domain".into());
                 continue;
             }
             [_] => {}
@@ -2396,6 +3115,18 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let Some(d) = p.comp(doms[0]) else { continue };
         let dim3 = get(d, "dim") == DIMS[1];
         match c.kind.as_str() {
+            k if k == INLET => {
+                let face = get(c, "face");
+                let fi = FACES.iter().position(|f| *f == face).unwrap_or(2);
+                if !dim3 && fi >= 4 {
+                    err(out, c.id, "a 2D CFD domain has no z faces: put the inlet on an x or y face".into());
+                } else if get(d, ["bc_x", "bc_y", "bc_z"][fi / 2]) != BCS[2] {
+                    warn(out, c.id, format!("the {face} of {} is not a no-slip wall: part of the gas leaves through it at once (set that face to '{}')", d.name, BCS[2]));
+                }
+                if get(d, "thermal") != "true" && get(d, "passive_t") != "true" {
+                    warn(out, c.id, format!("{} carries no temperature field: the enthalpy of the gas is not carried (switch on 'Heat transfer and buoyancy' or 'Passive temperature field')", d.name));
+                }
+            }
             "cfd_rotor" if !dim3 => err(out, c.id, "a rotor needs a 3D CFD domain".into()),
             "cfd_rotor" => {
                 // re-voxelized (staircase) blades: meaningless loads on coarse lattices (the propeller example with 30 cells
@@ -2429,7 +3160,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             "cfd_body" => {
                 if get(c, "shape") == SHAPES[0] && !wired(c.id, "body") {
-                    err(out, c.id, "'Shape of the wired body' needs a rigid body wired to the body port".into());
+                    err(out, c.id, "'Shape of the wired body' needs a rigid body wired to the body interface".into());
                 }
                 if get(c, "shape") == SHAPES[5] && get(c, "file").trim().is_empty() {
                     err(out, c.id, "choose an STL file".into());
@@ -2438,7 +3169,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, c.id, format!("resolved heat transfer needs 'Heat transfer and buoyancy' on in {}", d.name));
                 }
                 if get(c, "heat") == HEAT_MODES[0] && wired(c.id, "heat") {
-                    warn(out, c.id, "the heat port is wired but heat transfer is 'Adiabatic'".into());
+                    warn(out, c.id, "the heat interface is wired but heat transfer is 'Adiabatic'".into());
                 }
                 let det = detailed(&get(d, "fsi"), get(c, "coupling") == COUPLINGS[1]);
                 if det && get(c, "wall_model") == "true" && peers_are_shell(p, c.id) {
@@ -2447,14 +3178,14 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if det && get(c, "heat") == HEAT_MODES[2] {
                     err(out, c.id, "resolved heat transfer needs the simplified coupling (a voxelized wall): use the convection correlation with the detailed coupling".into());
                 }
-                // flexible FE parts wired to the body port
+                // flexible FE parts wired to the body interface
                 let peers: Vec<&crate::model::Component> = p
                     .connections
                     .iter()
                     .filter_map(|x| {
-                        if x.a.comp == c.id && x.a.port == "body" {
+                        if x.a.comp == c.id && x.a.interface == "body" {
                             Some(x.b.comp)
-                        } else if x.b.comp == c.id && x.b.port == "body" {
+                        } else if x.b.comp == c.id && x.b.interface == "body" {
                             Some(x.a.comp)
                         } else {
                             None

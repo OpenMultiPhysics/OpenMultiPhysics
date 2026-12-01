@@ -51,6 +51,31 @@ pub struct DomainViz {
     /// FE surfaces of the detailed coupling whose surface pressure the frames carry (`FieldFrame::surf_p`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surfs: Vec<SurfViz>,
+    /// scalar fields beyond the flow quantities (chemistry: species mass / mole fractions, heat release rate, mixture
+    /// temperature, ...): name and unit of every field, in the order of `FieldFrame::extra` / `VolFrame::extra`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<ExtraMeta>,
+}
+
+/// Name, unit and grouping of an extra scalar field of a domain (see [`DomainViz::extras`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExtraMeta {
+    /// shown name, e.g. "Y_CH4" or "heat release rate"
+    pub name: String,
+    pub unit: String,
+    /// heading of the field list in the viewers, e.g. "Chemistry"
+    #[serde(default)]
+    pub group: String,
+    /// takes both signs (diverging color map, symmetric range)
+    #[serde(default)]
+    pub signed: bool,
+}
+
+/// One extra scalar plane of a [`FieldFrame`] (`w × h`, like the flow planes).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExtraPlane {
+    #[serde(with = "packed")]
+    pub v: Vec<f32>,
 }
 
 /// An FE surface of the detailed fluid–structure coupling: the component and the global FE node ids of its nodes.
@@ -171,6 +196,9 @@ pub struct FieldFrame {
     /// the whole box at a coarser resolution (3D domains with a volume output)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vol: Option<Box<VolFrame>>,
+    /// extra scalar planes, one per entry of `DomainViz::extras` (empty without them)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<ExtraPlane>,
 }
 
 /// The fluid box of a frame box-filtered to `n` blocks (index (k·n[1] + j)·n[0] + i, block centers at
@@ -187,6 +215,9 @@ pub struct VolFrame {
     pub temp: QField,
     #[serde(with = "packed_u8")]
     pub solid: Vec<u8>,
+    /// extra scalar fields, one per entry of `DomainViz::extras` (empty without them)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<QField>,
 }
 
 /// Values quantized to 16 bits over [lo, hi], kept so in memory (a volume per frame stays small); serde form as
@@ -316,6 +347,125 @@ impl FieldFrame {
     }
 }
 
+/// Horizontal and vertical world axes of a plane with the normal axis `normal` (0 x, 1 y, 2 z): the convention of the
+/// helper's output plane (normal z: (x, y), normal y: (x, z), normal x: (y, z)).
+pub fn plane_axes(normal: usize) -> (usize, usize) {
+    match normal {
+        2 => (0, 1),
+        1 => (0, 2),
+        _ => (1, 2),
+    }
+}
+
+/// Trilinear value of a field on `n` blocks at the (fractional) block coordinates `g` (block centers at the integers),
+/// clamped at the border.
+fn trilinear(v: &[f32], n: [usize; 3], g: [f64; 3]) -> f32 {
+    let mut i0 = [0usize; 3];
+    let mut i1 = [0usize; 3];
+    let mut f = [0.0f32; 3];
+    for k in 0..3 {
+        let x = if g[k].is_finite() { g[k].clamp(0.0, (n[k] - 1) as f64) } else { 0.0 };
+        let i = x.floor() as usize;
+        i0[k] = i.min(n[k] - 1);
+        i1[k] = (i + 1).min(n[k] - 1);
+        f[k] = (x - i as f64) as f32;
+    }
+    let at = |i: usize, j: usize, k: usize| v[(k * n[1] + j) * n[0] + i];
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let x00 = lerp(at(i0[0], i0[1], i0[2]), at(i1[0], i0[1], i0[2]), f[0]);
+    let x10 = lerp(at(i0[0], i1[1], i0[2]), at(i1[0], i1[1], i0[2]), f[0]);
+    let x01 = lerp(at(i0[0], i0[1], i1[2]), at(i1[0], i0[1], i1[2]), f[0]);
+    let x11 = lerp(at(i0[0], i1[1], i1[2]), at(i1[0], i1[1], i1[2]), f[0]);
+    lerp(lerp(x00, x10, f[1]), lerp(x01, x11, f[1]), f[2])
+}
+
+impl DomainViz {
+    /// This domain as seen through the plane normal to the world axis `normal` at the fraction `pos` (0 … 1) of the
+    /// box along it: the geometry (axes, extent, description, probes) of a plane cut by [`FieldFrame::cut_plane`]; the
+    /// frames, shapes and surfaces are left out (the caller keeps them in the original).
+    pub fn plane_view(&self, normal: usize, pos: f64) -> DomainViz {
+        let (ha, va) = plane_axes(normal);
+        let ax = ["x", "y", "z"];
+        let at = pos.clamp(0.0, 1.0) * self.size[normal];
+        DomainViz {
+            comp: self.comp.clone(),
+            dim3: self.dim3,
+            thermal: self.thermal,
+            plane: format!("{}–{} plane at {} = {} m from the lower face", ax[ha], ax[va], ax[normal], crate::model::fmt_num(at)),
+            axes: [ha, va, normal],
+            extent: [self.size[ha], self.size[va]],
+            cells: self.cells,
+            dx: self.dx,
+            dt: self.dt,
+            u_ref: self.u_ref,
+            objects: self.objects.clone(),
+            probes: self.probes3.iter().map(|p| (p.comp.clone(), [p.rel[ha], p.rel[va]])).collect(),
+            frames: vec![],
+            size: self.size,
+            plane_at: at,
+            extras: self.extras.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+impl FieldFrame {
+    /// The plane normal to the world axis `normal` at the fraction `pos` (0 … 1) of the box, cut from the volume of
+    /// this frame by trilinear interpolation (None: the frame has no volume). `size` is the box size [m]. The plane
+    /// has about four pixels per block along its longer side (at most 320); `un` is the velocity normal to it.
+    pub fn cut_plane(&self, size: [f64; 3], axes: [usize; 3], normal: usize, pos: f64) -> Option<FieldFrame> {
+        let vol = self.vol.as_ref()?;
+        let n = vol.n;
+        let nb = n[0] * n[1] * n[2];
+        if nb == 0 || vol.ux.len() != nb || vol.uy.len() != nb || vol.uz.len() != nb || vol.p.len() != nb || vol.solid.len() != nb || size.iter().any(|s| !(*s > 0.0)) {
+            return None;
+        }
+        let (ha, va) = plane_axes(normal);
+        let lo = self.lo(axes);
+        let big = n[ha].max(n[va]);
+        let px = (4 * big).clamp(64, 320) as f64;
+        let longer = size[ha].max(size[va]);
+        let w = ((px * size[ha] / longer).round() as usize).max(2);
+        let h = ((px * size[va] / longer).round() as usize).max(2);
+        let at = pos.clamp(0.0, 1.0);
+        let gn = at * n[normal] as f64 - 0.5;
+        let fields: [Vec<f32>; 4] = [vol.ux.decode(), vol.uy.decode(), vol.uz.decode(), vol.p.decode()];
+        let temp = if vol.temp.len() == nb { vol.temp.decode() } else { vec![] };
+        let solid: Vec<f32> = vol.solid.iter().map(|s| *s as f32).collect();
+        let extra: Vec<Vec<f32>> = vol.extra.iter().map(|q| if q.len() == nb { q.decode() } else { vec![] }).collect();
+        let mut o = FieldFrame { t: self.t, w, h, origin: [lo[ha], lo[va]], lo_n: lo[normal], poses: self.poses.clone(), surf_p: self.surf_p.clone(), ..Default::default() };
+        for f in [&mut o.ua, &mut o.ub, &mut o.un, &mut o.p] {
+            f.reserve(w * h);
+        }
+        if !temp.is_empty() {
+            o.temp.reserve(w * h);
+        }
+        o.solid.reserve(w * h);
+        let mut ex: Vec<Vec<f32>> = extra.iter().map(|_| Vec::with_capacity(w * h)).collect();
+        for j in 0..h {
+            for i in 0..w {
+                let mut g = [0.0; 3];
+                g[ha] = (i as f64 + 0.5) / w as f64 * n[ha] as f64 - 0.5;
+                g[va] = (j as f64 + 0.5) / h as f64 * n[va] as f64 - 0.5;
+                g[normal] = gn;
+                o.ua.push(trilinear(&fields[ha], n, g));
+                o.ub.push(trilinear(&fields[va], n, g));
+                o.un.push(trilinear(&fields[normal], n, g));
+                o.p.push(trilinear(&fields[3], n, g));
+                if !temp.is_empty() {
+                    o.temp.push(trilinear(&temp, n, g));
+                }
+                o.solid.push(trilinear(&solid, n, g).round().clamp(0.0, 255.0) as u8);
+                for (e, v) in ex.iter_mut().zip(&extra) {
+                    e.push(if v.is_empty() { f32::NAN } else { trilinear(v, n, g) });
+                }
+            }
+        }
+        o.extra = ex.into_iter().map(|v| ExtraPlane { v }).collect();
+        Some(o)
+    }
+}
+
 /// Serde form of an `f32` plane: `{ "lo", "hi", "q" }` with `q` the base64 of the little-endian u16 values
 /// round((x − lo)/(hi − lo)·65535), each stored as the (wrapping) difference to its predecessor. Reads plain
 /// number arrays (`null` = NaN) as well.
@@ -419,7 +569,7 @@ mod tests {
     #[test]
     fn volume_roundtrip() {
         let v: Vec<f32> = (0..1000).map(|i| ((i as f32) * 0.11).cos() * 5.0).collect();
-        let vol = VolFrame { n: [10, 10, 10], ux: QField::new(&v), uy: QField::new(&[1.0; 1000]), uz: QField::default(), p: QField::new(&v), temp: QField::default(), solid: vec![7; 1000] };
+        let vol = VolFrame { n: [10, 10, 10], ux: QField::new(&v), uy: QField::new(&[1.0; 1000]), uz: QField::default(), p: QField::new(&v), temp: QField::default(), solid: vec![7; 1000], extra: vec![] };
         let js = serde_json::to_string(&vol).unwrap();
         let back: VolFrame = serde_json::from_str(&js).unwrap();
         assert_eq!(back.ux.q, vol.ux.q);
@@ -428,9 +578,32 @@ mod tests {
     }
 
     #[test]
+    fn cut_plane_interpolates_the_volume() {
+        let n = [4usize, 3, 2];
+        let nb = 24;
+        // u_x = x of the block center in a box of 4 × 3 × 2 m (unit blocks): linear, so trilinear interpolation is exact
+        let ux: Vec<f32> = (0..nb).map(|c| (c % 4) as f32 + 0.5).collect();
+        let vol = VolFrame { n, ux: QField::new(&ux), uy: QField::new(&vec![1.0; nb]), uz: QField::new(&vec![0.0; nb]), p: QField::new(&vec![0.0; nb]), temp: QField::default(), solid: vec![0; nb], extra: vec![] };
+        let fr = FieldFrame { vol: Some(Box::new(vol)), ..Default::default() };
+        let p = fr.cut_plane([4.0, 3.0, 2.0], [0, 1, 2], 2, 0.5).unwrap();
+        let (i, j) = (p.w / 2, p.h / 2);
+        let x = (i as f64 + 0.5) / p.w as f64 * 4.0;
+        assert!((p.ua[j * p.w + i] as f64 - x).abs() < 1e-3);
+        assert!((p.ub[j * p.w + i] - 1.0).abs() < 1e-3);
+        // the x–z plane: horizontal axis x, vertical z
+        let q = fr.cut_plane([4.0, 3.0, 2.0], [0, 1, 2], 1, 0.5).unwrap();
+        assert!(q.w > q.h, "4 m wide, 2 m high");
+        assert!((q.ua[(q.h / 2) * q.w + q.w / 2] as f64 - (((q.w / 2) as f64 + 0.5) / q.w as f64 * 4.0)).abs() < 1e-3);
+        let dv = DomainViz { size: [4.0, 3.0, 2.0], ..Default::default() }.plane_view(1, 0.5);
+        assert_eq!(dv.axes, [0, 2, 1]);
+        assert_eq!(dv.extent, [4.0, 2.0]);
+        assert!(FieldFrame::default().cut_plane([4.0, 3.0, 2.0], [0, 1, 2], 2, 0.5).is_none());
+    }
+
+    #[test]
     fn packed_planes_roundtrip() {
         let ua: Vec<f32> = (0..500).map(|i| ((i as f32) * 0.37).sin() * 3.0 - 1.0).collect();
-        let fr = FieldFrame { t: 1.5, w: 25, h: 20, origin: [0.1, -0.2], ua: ua.clone(), ub: vec![0.25; 500], un: vec![], p: ua.iter().map(|x| x * 100.0).collect(), temp: vec![], solid: (0..500).map(|i| (i % 256) as u8).collect(), lo_n: 0.0, poses: vec![], surf_p: vec![], vol: None };
+        let fr = FieldFrame { t: 1.5, w: 25, h: 20, origin: [0.1, -0.2], ua: ua.clone(), ub: vec![0.25; 500], un: vec![], p: ua.iter().map(|x| x * 100.0).collect(), temp: vec![], solid: (0..500).map(|i| (i % 256) as u8).collect(), lo_n: 0.0, poses: vec![], surf_p: vec![], vol: None, extra: vec![] };
         let js = serde_json::to_string(&fr).unwrap();
         let back: FieldFrame = serde_json::from_str(&js).unwrap();
         let span = 6.0;

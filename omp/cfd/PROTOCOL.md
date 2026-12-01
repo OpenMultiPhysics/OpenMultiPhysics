@@ -1,4 +1,4 @@
-# omp-fluidx3d helper protocol (version 1)
+# omp-fluidx3d helper protocol (version 2)
 
 OpenMultiPhysics runs [FluidX3D](https://github.com/ProjectPhysX/FluidX3D) (git submodule `fluidx3d/`, pinned at the
 v3.9 release) in a separate helper executable that it drives step by step over pipes. FluidX3D configures its
@@ -55,9 +55,13 @@ the helper access to a domain's DDFs and device for them. Output: `build/fluidx3
 
 ### `HELLO`
 ```
-@@OMP HELLO proto=1 fluidx3d=v3.9 dim=<2|3> thermal=<0|1> fp=<FP32|FP16S> volume=1 ibm=2 gforce=1
+@@OMP HELLO proto=2 fluidx3d=v3.9 dim=<2|3> thermal=<0|1> fp=<FP32|FP16S> volume=1 ibm=2 gforce=1 species=1
 @@OMP END
 ```
+
+Version 2 adds the transported scalars and sources (`SCALARS`, `SPINIT`, `SPFACE`, `SOURCE`, `QWALL`, the `SCAL` and
+`SCALBUDGET` replies, species values on `P` lines and species planes after the six of `FIELD` / `VOLUME`), advertised by
+`species=1`. Without `SCALARS`, sources or `QWALL` every reply is as in version 1.
 
 ### `DEVICES`
 Lists the OpenCL devices (without creating a context on them; no error when there are none).
@@ -112,6 +116,8 @@ counted as reflected), which streaming, collision, bounce-back and re-placements
 @@OMP END
 ```
 The thermal variants add the heat of the fluid cells (Σ T) and the heat pool of the lattice (temperature × cell volume).
+With transported scalars a second line `@@OMP SCALBUDGET <I_1> … <I_ns+nt>` gives their inventories Σ ρ·Y over the fluid
+cells (passive temperature: Σ ρ·θ).
 
 ### `OBJECT id kind marker`
 Declares object `id` (0 … 255): `kind` = `mesh` (3D: triangle mesh, payload follows) or `poly` (2D: polygon, payload
@@ -166,6 +172,49 @@ steps (see `STEP`). Sent before `START` for the initial placement.
 Resolved heat transfer of object `id`: after every voxelization the fluid cells next to the object (6-neighborhood)
 become `TYPE_T` cells at temperature `T` (the wall temperature), those of the previous placement are released
 (`T` left as is, flag cleared). `T` < 0 switches it off again (adiabatic object).
+
+### `SCALARS ns nt Dy Dt` (before `START`)
+Transported scalars: `ns` species mass fractions (0 … 16) and, with `nt = 1` (non-thermal variants only), a passive
+temperature θ = T − 1 (no buoyancy); `Dy`, `Dt`: their lattice diffusivities. They are advanced by conservative finite
+volumes on the links of the velocity set with the lattice's own mass fluxes (`J_i`: the DDF a cell sends along `c_i` minus
+the one it receives back; links to solids carry nothing), Lax-Wendroff van Leer limiter shared by all species and their
+rest, diffusion over the axis links, after every block of at most 8 LBM steps with substeps from the positivity limit
+(kernels `omp_sc_*` in `omp_ibm.cl`). Every species stays within 0 … 1 and Σ Y_k ≤ 1 (the rest is the lumped
+remainder); a uniform field stays uniform; species mass and heat are conserved up to the lattice's own density change
+(acoustic transients). Far-field cells hold their composition and temperature (inflow), a link out through them has no
+diffusion; walls and solids: no flux. Initial composition 0 (see `SPINIT`), initial θ from `INITFLOW`, far-field θ from
+`BOUNDARY … T`. Device memory: 8·(ns + nt) + 6 bytes per cell.
+```
+@@OMP SCALARS <ns> <nt> <device bytes per cell>
+@@OMP END
+```
+
+### `SPINIT Y1 … Yns` (before `START`)
+Species composition of the initial fluid and of far-field faces without `SPFACE` (each 0 … 1, together ≤ 1).
+
+### `SPFACE face Y1 … Yns`
+Species composition of the far-field cells of a face (the inflow there). After `START` the face cells are rewritten.
+
+### `SOURCE id n m h T Y1 … Yns` + payload
+`n × 3` float32: points (cell coordinates); the source acts on the fluid cells nearest to them (each once, non-fluid cells
+dropped). After every LBM step it adds the mass `m` (lattice, the whole set, split equally over its cells) at rest to the
+DDFs of its cells (`omp_add_mass`); in the thermal variants it adds the heat `m·T + h` (temperature × cell volume) to their
+temperature DDFs (`omp_add_heat`); the transported scalars get the mass with composition `Y` and temperature θ = T − 1
+plus the heat `h` (passive temperature) as source terms. `id` 0 … 65534; `n = 0` removes it. Sources make `STEP` run step
+by step. A source of the same points keeps its cells (new values only). Jet momentum: a `VFORCE` on the same points.
+```
+@@OMP SOURCE <id> <cells>
+@@OMP END
+```
+
+### `QWALL id h`
+Heat `h` per LBM step (temperature × cell volume) into the fluid cells next to object `id` (6-neighborhood of its own solid
+cells, not fixed-temperature or far-field cells; found again where the object moved): the thermal variants' temperature
+lattice, or the passive temperature (needs `SCALARS … 1 …`). `h = 0` removes it.
+```
+@@OMP QWALL <id> <cells>
+@@OMP END
+```
 
 ### `PROBES n` + payload
 `n × 3` float32: sample points (cell coordinates). Replaces the previous list. Sampled after every `STEP`
@@ -234,10 +283,11 @@ re-voxelization; a sample per block would be phase-biased) and of resting object
 every block. All are **averaged** over the evaluations of the call (the fresh-cell impulses of the moves included). `field` = 1 also returns the slice. Reply:
 ```
 @@OMP STEP <t (total LBM steps)> <max |u| of the fluid> <MLUPs of this call>
+@@OMP SCAL <substeps> <F_1> … <F_ns+nt>                 with SCALARS only
 @@OMP F <id> <fx> <fy> <fz> <tx> <ty> <tz> <q>          one per object
 @@OMP IBMT <id> <fx> <fy> <fz> <tx> <ty> <tz>          one per marker set
 @@OMP IBMF <id> <n> <bytes>                             one per marker set, then the payload
-@@OMP P <i> <rho> <ux> <uy> <uz> <T>                    one per probe
+@@OMP P <i> <rho> <ux> <uy> <uz> <T> [<Y_1> … <Y_ns>]   one per probe
 @@OMP FIELD <w> <h> <bytes>                             only when field = 1, then the payload
 @@OMP VOLUME <w> <h> <d> <bytes>                        only when field = 1 and a VOLUME is set, then its payload
 @@OMP END
@@ -255,11 +305,15 @@ every block. All are **averaged** over the evaluations of the call (the fresh-ce
 * `IBMF` payload: `n × 5` float32 per marker, means over the call: the force of the fluid on the marker in the frame of
   the upload (each step's force turned back by `R(−w·k)`: material directions of a spinning set), and the gauge
   density `ρ − 1` of the probe on the + side and on the − side (0 without probes / one-sided).
+* `SCAL`: the most substeps per LBM step of the scalar updates of the call, and for every scalar what left the box through
+  far-field links over the call (lattice: mass × Y, mass × θ; inflow negative).
+* `P`: with transported species their mass fractions follow; `T` is the passive temperature (1 + θ) when there is one.
 * `FIELD` payload: 6 planes of `w × h` float32, row-major (row = second plane axis): `u_a`, `u_b`, `u_n` (velocity
-  along the two plane axes and the normal), `rho`, `T` (1 in the non-thermal variants), `solid` (fraction of
-  solid cells of the box-filter block, 0 … 1).
+  along the two plane axes and the normal), `rho`, `T` (the passive temperature, else 1, in the non-thermal variants),
+  `solid` (fraction of solid cells of the box-filter block, 0 … 1), then one plane per transported species (`Y_k`, mean of
+  the fluid cells of the block).
 * `VOLUME` payload: 6 volumes of `w × h × d` float32 (x fastest, then y, then z): `u_x`, `u_y`, `u_z`, `rho`, `T`,
-  `solid`, box-filtered like the plane.
+  `solid`, then the species volumes, box-filtered like the plane.
 
 ### `QUIT`
 Exits (no reply). End of stdin also exits.

@@ -3,13 +3,15 @@
 //! components, pressure, vorticity, temperature) with the solids in grey, velocity arrows or
 //! streamlines, the probes with their values, a color bar and a read-out under the pointer. Below: the
 //! quantities checked in the tree (bodies, rotors, probes of the domain) over time, one plot per unit,
-//! with a cursor at the shown frame. The tree picks the domain, the field, the display and the plotted
-//! quantities.
+//! with a cursor at the shown frame. The tree picks the domain, the field, the plane (the stored output plane at full
+//! resolution, or any plane across the box cut from the volume output), the display and the plotted quantities. Extra
+//! scalar fields of a domain (`DomainViz::extras`: chemistry species, heat release, ...) are listed after the flow
+//! fields.
 
-use super::viewkit::{self, QSel, Qty, Trace};
+use super::viewkit::{self, fmt2, FieldVis, QSel, Qty, Trace};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::cfd::viz::{DomainViz, FieldFrame};
-use omp::model::fmt_num;
+use std::borrow::Cow;
 use omp::run::CaseResult;
 use wbm::render::Colormap;
 
@@ -22,6 +24,8 @@ pub enum CField {
     Pressure,
     Vorticity,
     Temperature,
+    /// extra scalar field `i` of the domain (`DomainViz::extras`)
+    Extra(usize),
 }
 
 impl CField {
@@ -36,23 +40,29 @@ impl CField {
             CField::Pressure => "gauge pressure".into(),
             CField::Vorticity => format!("vorticity ω_{}", ax[d.axes[2]]),
             CField::Temperature => "temperature".into(),
+            CField::Extra(i) => d.extras.get(i).map(|m| m.name.clone()).unwrap_or_default(),
         }
     }
-    pub fn unit(self) -> &'static str {
+    pub fn unit(self, d: &DomainViz) -> String {
         match self {
-            CField::Speed | CField::Ua | CField::Ub | CField::Un => "m/s",
-            CField::Pressure => "Pa",
-            CField::Vorticity => "1/s",
-            CField::Temperature => "K",
+            CField::Speed | CField::Ua | CField::Ub | CField::Un => "m/s".into(),
+            CField::Pressure => "Pa".into(),
+            CField::Vorticity => "1/s".into(),
+            CField::Temperature => "K".into(),
+            CField::Extra(i) => d.extras.get(i).map(|m| m.unit.clone()).unwrap_or_default(),
         }
     }
-    pub fn signed(self) -> bool {
-        !matches!(self, CField::Speed | CField::Temperature)
+    pub fn signed(self, d: &DomainViz) -> bool {
+        match self {
+            CField::Extra(i) => d.extras.get(i).is_some_and(|m| m.signed),
+            _ => !matches!(self, CField::Speed | CField::Temperature),
+        }
     }
     pub fn available(self, d: &DomainViz) -> bool {
         match self {
             CField::Un => d.dim3,
             CField::Temperature => d.thermal,
+            CField::Extra(i) => i < d.extras.len(),
             _ => true,
         }
     }
@@ -68,6 +78,9 @@ pub enum Overlay {
 /// Streamlines of one frame (or of the mean field) in pixel coordinates of the frame.
 pub type Lines = Vec<Vec<[f32; 2]>>;
 
+/// The plane shown: 0 for the stored output plane, else 1 + the cut axis, and the bits of the cut position.
+type PlaneKey = (usize, u64);
+
 pub struct CfdView {
     pub domain: usize,
     pub field: CField,
@@ -79,17 +92,23 @@ pub struct CfdView {
     pub overlay: Overlay,
     pub probes: bool,
     pub plot: bool,
+    /// plane normal to this world axis cut from the volume output at `plane_pos` (None: the stored output plane)
+    pub plane: Option<usize>,
+    /// position of the cut plane across the box (0: lower face, 1: upper face)
+    pub plane_pos: f64,
+    /// the field map can be hidden (streamlines, arrows, probes and solids stay)
+    pub vis: FieldVis,
     qs: QSel,
     sel: Option<usize>,
     /// (case, domain) the defaults were chosen for
     init: Option<(usize, usize)>,
-    tex: Option<((usize, usize, usize, CField, u8, bool, bool), egui::TextureHandle)>,
-    /// (case, domain, field, mean) → run-wide range
-    range: Option<((usize, usize, CField, bool), (f32, f32))>,
-    /// (case, domain) → mean frame over the second half of the run
-    avg: Option<((usize, usize), FieldFrame)>,
-    /// (case, domain, frame or usize::MAX for the mean) → streamlines
-    lines: Option<((usize, usize, usize), Lines)>,
+    tex: Option<((usize, usize, usize, CField, u8, bool, bool, bool, PlaneKey), egui::TextureHandle)>,
+    /// (case, domain, field, mean, plane) → run-wide range
+    range: Option<((usize, usize, CField, bool, PlaneKey), (f32, f32))>,
+    /// (case, domain, plane) → mean frame over the second half of the run
+    avg: Option<((usize, usize, PlaneKey), FieldFrame)>,
+    /// (case, domain, frame or usize::MAX for the mean, plane) → streamlines
+    lines: Option<((usize, usize, usize, PlaneKey), Lines)>,
 }
 
 impl Default for CfdView {
@@ -103,6 +122,9 @@ impl Default for CfdView {
             overlay: Overlay::Arrows,
             probes: true,
             plot: true,
+            plane: None,
+            plane_pos: 0.5,
+            vis: FieldVis::default(),
             qs: QSel::default(),
             sel: None,
             init: None,
@@ -131,6 +153,10 @@ pub fn values(f: CField, fr: &FieldFrame, d: &DomainViz) -> Vec<f32> {
         CField::Pressure => fr.p.clone(),
         CField::Vorticity => fr.vorticity(d.extent),
         CField::Temperature => if fr.temp.is_empty() { vec![0.0; fr.w * fr.h] } else { fr.temp.clone() },
+        CField::Extra(i) => match fr.extra.get(i) {
+            Some(e) if e.v.len() == fr.w * fr.h => e.v.clone(),
+            _ => vec![0.0; fr.w * fr.h],
+        },
     }
 }
 
@@ -170,47 +196,77 @@ pub fn frame_at(d: &DomainViz, t: f64) -> usize {
     }
 }
 
+/// Frame `fi` of the domain: the stored plane, or the plane `cut` = (axis, position across the box) cut from its volume
+/// (None: the frame has no volume).
+fn frame_view(d: &DomainViz, fi: usize, cut: Option<(usize, f64)>) -> Option<Cow<'_, FieldFrame>> {
+    match cut {
+        None => d.frames.get(fi).map(Cow::Borrowed),
+        Some((a, pos)) => d.frames.get(fi)?.cut_plane(d.size, d.axes, a, pos).map(Cow::Owned),
+    }
+}
+
 /// Mean of the frames of the second half of the run (frames of one size only; a followed box keeps the
-/// origin of the last frame).
-fn mean_frame(d: &DomainViz) -> Option<FieldFrame> {
-    let last = d.frames.last()?;
-    let t_half = 0.5 * (d.frames[0].t + last.t);
-    let fs: Vec<&FieldFrame> = d.frames.iter().filter(|f| f.t >= t_half && f.w == last.w && f.h == last.h).collect();
-    let n = fs.len().max(1) as f32;
+/// origin of the last frame). `cut`: the mean of the cut plane (see [`frame_view`]).
+fn mean_frame(d: &DomainViz, cut: Option<(usize, f64)>) -> Option<FieldFrame> {
+    let last_i = d.frames.len().checked_sub(1)?;
+    let t_half = 0.5 * (d.frames[0].t + d.frames[last_i].t);
+    let last = frame_view(d, last_i, cut)?;
     let np = last.w * last.h;
-    let avg = |get: &dyn Fn(&FieldFrame) -> &Vec<f32>| -> Vec<f32> {
-        if get(last).len() != np {
-            return vec![];
+    // running sums of the fields (left empty where the frames have none, e.g. the normal velocity of a 2D lattice)
+    let acc = |s: &mut Vec<f32>, v: &[f32]| {
+        if v.len() != np {
+            return;
         }
-        let mut s = vec![0.0f32; np];
-        for f in &fs {
-            for (a, b) in s.iter_mut().zip(get(f)) {
-                *a += *b;
-            }
+        if s.is_empty() {
+            s.resize(np, 0.0);
         }
-        s.iter().map(|x| x / n).collect()
+        for (a, b) in s.iter_mut().zip(v) {
+            *a += *b;
+        }
     };
+    let (mut ua, mut ub, mut un, mut p, mut temp) = (vec![], vec![], vec![], vec![], vec![]);
     let mut solid = vec![0.0f32; np];
-    for f in &fs {
+    let mut extra: Vec<Vec<f32>> = last.extra.iter().map(|_| vec![]).collect();
+    let mut count = 0usize;
+    for fi in 0..=last_i {
+        if d.frames[fi].t < t_half {
+            continue;
+        }
+        let Some(f) = frame_view(d, fi, cut) else { continue };
+        if f.w != last.w || f.h != last.h || f.solid.len() != np {
+            continue;
+        }
+        count += 1;
+        acc(&mut ua, &f.ua);
+        acc(&mut ub, &f.ub);
+        acc(&mut un, &f.un);
+        acc(&mut p, &f.p);
+        acc(&mut temp, &f.temp);
         for (a, b) in solid.iter_mut().zip(&f.solid) {
             *a += *b as f32;
         }
+        for (s, e) in extra.iter_mut().zip(&f.extra) {
+            acc(s, &e.v);
+        }
     }
+    let n = count.max(1) as f32;
+    let mean = |v: Vec<f32>| -> Vec<f32> { v.into_iter().map(|x| x / n).collect() };
     Some(FieldFrame {
         t: last.t,
         w: last.w,
         h: last.h,
         origin: last.origin,
-        ua: avg(&|f| &f.ua),
-        ub: avg(&|f| &f.ub),
-        un: avg(&|f| &f.un),
-        p: avg(&|f| &f.p),
-        temp: avg(&|f| &f.temp),
+        ua: mean(ua),
+        ub: mean(ub),
+        un: mean(un),
+        p: mean(p),
+        temp: mean(temp),
         solid: solid.iter().map(|x| (x / n).round().clamp(0.0, 255.0) as u8).collect(),
         lo_n: last.lo_n,
         poses: last.poses.clone(),
         surf_p: last.surf_p.clone(),
         vol: None,
+        extra: extra.into_iter().map(|v| omp::cfd::viz::ExtraPlane { v: mean(v) }).collect(),
     })
 }
 
@@ -342,18 +398,32 @@ impl CfdView {
         let Some(c) = &r.cfd else { return };
         ui.label(RichText::new("CFD domain").strong());
         for (i, d) in c.domains.iter().enumerate() {
-            if ui.radio(self.domain == i, &d.comp).on_hover_text(format!("{}×{}×{} cells, Δx = {} m, LBM Δt = {} s, reference speed {} m/s, {} frames", d.cells[0], d.cells[1], d.cells[2], fmt_num(d.dx), fmt_num(d.dt), fmt_num(d.u_ref), d.frames.len())).clicked() {
+            if ui.radio(self.domain == i, &d.comp).on_hover_text(format!("{}×{}×{} cells, Δx = {} m, LBM Δt = {}, reference speed {} m/s, {} frames", d.cells[0], d.cells[1], d.cells[2], fmt2(d.dx), viewkit::fmt_time(d.dt), fmt2(d.u_ref), d.frames.len())).clicked() {
                 self.domain = i;
                 self.tex = None;
             }
         }
         self.domain = self.domain.min(c.domains.len().saturating_sub(1));
         let Some(d) = c.domains.get(self.domain) else { return };
-        ui.label(RichText::new(format!("{} · {}×{}×{} cells, Δx = {} m", d.plane, d.cells[0], d.cells[1], d.cells[2], fmt_num(d.dx))).small().weak());
+        ui.label(RichText::new(format!("{} · {}×{}×{} cells, Δx = {} m", d.plane, d.cells[0], d.cells[1], d.cells[2], fmt2(d.dx))).small().weak());
         ui.separator();
         ui.label(RichText::new("Field").strong());
         for f in CField::ALL {
-            if f.available(d) && ui.radio(self.field == f, format!("{} [{}]", f.name(d), f.unit())).clicked() {
+            if f.available(d) && ui.radio(self.field == f, format!("{} [{}]", f.name(d), f.unit(d))).clicked() {
+                self.field = f;
+            }
+        }
+        // further scalar fields of the domain (chemistry: species fractions, heat release rate, ...), by group
+        let mut group = String::new();
+        for (i, m) in d.extras.iter().enumerate() {
+            if m.group != group {
+                group = m.group.clone();
+                if !group.is_empty() {
+                    ui.label(RichText::new(&group).small().strong());
+                }
+            }
+            let f = CField::Extra(i);
+            if ui.radio(self.field == f, format!("{} [{}]", m.name, m.unit)).clicked() {
                 self.field = f;
             }
         }
@@ -361,8 +431,25 @@ impl CfdView {
             self.field = CField::Speed;
         }
         ui.checkbox(&mut self.mean, "Mean over the second half of the run").on_hover_text("Time average of the stored frames (the developed flow: mean wake, mean temperature field)");
+        // the plane of a 3D domain: the stored one at full resolution, or any plane cut from the volume output
+        if d.dim3 && d.frames.iter().any(|f| f.vol.is_some()) {
+            ui.separator();
+            ui.label(RichText::new("Plane").strong());
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.plane, None, "stored").on_hover_text(format!("The output plane stored at full resolution: {}", d.plane));
+                for (a, name) in ["x", "y", "z"].iter().enumerate() {
+                    ui.selectable_value(&mut self.plane, Some(a), *name).on_hover_text(format!("Plane normal to {name} cut from the volume output (block resolution, interpolated)"));
+                }
+            });
+            if let Some(a) = self.plane {
+                let size = d.size[a];
+                ui.add(egui::Slider::new(&mut self.plane_pos, 0.0..=1.0).text("position").max_decimals(2)).on_hover_text("Position across the box (0: lower face, 1: upper face)");
+                ui.label(RichText::new(format!("{} = {} m from the lower face (box {} m)", ["x", "y", "z"][a], fmt2(self.plane_pos.clamp(0.0, 1.0) * size), fmt2(size))).small().weak());
+            }
+        }
         ui.separator();
         ui.label(RichText::new("Display").strong());
+        self.vis.controls(ui, "Field map", false);
         egui::ComboBox::from_label("Colormap").selected_text(self.cmap.map(|c| c.name()).unwrap_or("Automatic")).show_ui(ui, |ui| {
             ui.selectable_value(&mut self.cmap, None, "Automatic");
             for c in Colormap::ALL {
@@ -400,34 +487,60 @@ impl CfdView {
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         self.ensure_init(case, r);
         let Some(c) = &r.cfd else { return };
-        let Some(d) = c.domains.get(self.domain.min(c.domains.len().saturating_sub(1))) else { return };
-        if d.frames.is_empty() {
+        let Some(d0) = c.domains.get(self.domain.min(c.domains.len().saturating_sub(1))) else { return };
+        if d0.frames.is_empty() {
             ui.label(RichText::new("This domain has no field frames.").weak());
             return;
         }
         let t = r.time.get(k).copied().unwrap_or(0.0);
-        if self.mean && self.avg.as_ref().is_none_or(|(k2, _)| *k2 != (case, self.domain)) {
-            self.avg = mean_frame(d).map(|f| ((case, self.domain), f));
+        // the plane: the stored output plane, or a plane across the box cut from the volume output
+        let cut: Option<(usize, f64)> = self.plane.filter(|_| d0.dim3 && d0.frames.iter().any(|f| f.vol.is_some())).map(|a| (a, self.plane_pos.clamp(0.0, 1.0)));
+        let pkey: PlaneKey = match cut {
+            None => (0, 0),
+            Some((a, pos)) => (1 + a, pos.to_bits()),
+        };
+        let view_dom: Option<DomainViz> = cut.map(|(a, pos)| d0.plane_view(a, pos));
+        // geometry of the shown plane (its frames stay in `d0`)
+        let d: &DomainViz = view_dom.as_ref().unwrap_or(d0);
+        if self.mean && self.avg.as_ref().is_none_or(|(k2, _)| *k2 != (case, self.domain, pkey)) {
+            self.avg = mean_frame(d0, cut).map(|f| ((case, self.domain, pkey), f));
         }
         let mean = self.mean && self.avg.is_some();
-        let fi = if mean { usize::MAX } else { frame_at(d, t) };
+        let fi = if mean { usize::MAX } else { frame_at(d0, t) };
         let avg_frame = self.avg.as_ref().map(|(_, f)| f);
-        let fr: &FieldFrame = if mean { avg_frame.unwrap() } else { &d.frames[fi] };
+        let shown: Cow<FieldFrame> = match (mean, avg_frame) {
+            (true, Some(f)) => Cow::Borrowed(f),
+            _ => match frame_view(d0, fi, cut) {
+                Some(f) => f,
+                None => {
+                    ui.label(RichText::new("The frames of this domain have no volume output to cut planes from.").weak());
+                    return;
+                }
+            },
+        };
+        let fr: &FieldFrame = &shown;
         let field = if self.field.available(d) { self.field } else { CField::Speed };
-        let cmap = self.cmap.unwrap_or(if field.signed() { Colormap::Diverging } else { Colormap::Turbo });
+        let signed = field.signed(d);
+        let unit = field.unit(d);
+        let cmap = self.cmap.unwrap_or(if signed { Colormap::Diverging } else { Colormap::Turbo });
         let vals = values(field, fr, d);
         let (lo, hi) = if mean {
-            range_of(&vals, &fr.solid, field.signed())
+            range_of(&vals, &fr.solid, signed)
         } else if self.fixed {
-            let key = (case, self.domain, field, false);
+            let key = (case, self.domain, field, false, pkey);
             match &self.range {
                 Some((k2, rg)) if *k2 == key => *rg,
                 _ => {
                     let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
                     // skip the start-up frame (impulsive start) when there are enough frames
-                    let skip = if d.frames.len() > 4 { 1 } else { 0 };
-                    for f in d.frames.iter().skip(skip) {
-                        let (x, y) = range_of(&values(field, f, d), &f.solid, field.signed());
+                    let nf = d0.frames.len();
+                    let skip = if nf > 4 { 1 } else { 0 };
+                    // a cut plane takes at most a dozen frames of the run (a cut of every frame at each move of the
+                    // position slider would be slow)
+                    let step = if cut.is_some() { ((nf - skip) / 12).max(1) } else { 1 };
+                    for f2 in (skip..nf).step_by(step) {
+                        let Some(f) = frame_view(d0, f2, cut) else { continue };
+                        let (x, y) = range_of(&values(field, &f, d), &f.solid, signed);
                         a = a.min(x);
                         b = b.max(y);
                     }
@@ -437,19 +550,22 @@ impl CfdView {
                 }
             }
         } else {
-            range_of(&vals, &fr.solid, field.signed())
+            range_of(&vals, &fr.solid, signed)
         };
         let dark = ui.visuals().dark_mode;
+        let primary = self.vis.primary;
         // texture
-        let key = (case, self.domain, fi, field, cmap as u8, self.fixed, mean);
+        let key = (case, self.domain, fi, field, cmap as u8, self.fixed, mean, primary, pkey);
         if self.tex.as_ref().is_none_or(|(k2, _)| *k2 != key) {
             let solid_c = if dark { [70u8, 72, 78] } else { [150, 152, 158] };
+            // the field map hidden: a plain ground, the solids stay
+            let ground = if dark { [28u8, 30, 36] } else { [238, 239, 242] };
             let mut img = egui::ColorImage { size: [fr.w, fr.h], pixels: vec![Color32::BLACK; fr.w * fr.h], source_size: Vec2::new(fr.w as f32, fr.h as f32) };
             for j in 0..fr.h {
                 for i in 0..fr.w {
                     let n = j * fr.w + i;
                     let tv = ((vals[n] - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0);
-                    let c = cmap.eval(tv as f64);
+                    let c = if primary { cmap.eval(tv as f64) } else { ground };
                     let s = fr.solid[n] as f32 / 255.0;
                     let mixc = |a: u8, b: u8| (a as f32 * (1.0 - s) + b as f32 * s).round() as u8;
                     // image rows run top-down, the plane's vertical axis bottom-up
@@ -474,12 +590,12 @@ impl CfdView {
         let ax = ["x", "y", "z"];
         let to_screen = |p: [f64; 2]| Pos2::new(img_r.left() + (p[0] / d.extent[0]) as f32 * img_r.width(), img_r.bottom() - (p[1] / d.extent[1]) as f32 * img_r.height());
         let px = |p: [f32; 2]| Pos2::new(img_r.left() + (p[0] + 0.5) / fr.w as f32 * img_r.width(), img_r.bottom() - (p[1] + 0.5) / fr.h as f32 * img_r.height());
-        let when = if mean { format!("mean over t = {} … {} s", fmt_num(0.5 * (d.frames[0].t + fr.t)), fmt_num(fr.t)) } else { format!("t = {} s", fmt_num(fr.t)) };
-        painter.text(resp.rect.min + Vec2::new(56.0, 2.0), Align2::LEFT_TOP, format!("{} — {} [{}], {} ({})", d.comp, field.name(d), field.unit(), when, d.plane), FontId::proportional(12.5), tc);
-        painter.text(img_r.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("{} = {} m", ax[d.axes[0]], fmt_num(fr.origin[0])), FontId::proportional(11.0), tc);
-        painter.text(img_r.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt_num(fr.origin[0] + d.extent[0])), FontId::proportional(11.0), tc);
-        painter.text(img_r.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("{} = {} m", ax[d.axes[1]], fmt_num(fr.origin[1])), FontId::proportional(11.0), tc);
-        painter.text(img_r.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("{} m", fmt_num(fr.origin[1] + d.extent[1])), FontId::proportional(11.0), tc);
+        let when = if mean { format!("mean over t = {} … {}", viewkit::fmt_time(0.5 * (d0.frames[0].t + fr.t)), viewkit::fmt_time(fr.t)) } else { format!("t = {}", viewkit::fmt_time(fr.t)) };
+        painter.text(resp.rect.min + Vec2::new(56.0, 2.0), Align2::LEFT_TOP, format!("{} — {} [{}]{}, {} ({})", d.comp, field.name(d), unit, if primary { "" } else { " (field map hidden)" }, when, d.plane), FontId::proportional(12.5), tc);
+        painter.text(img_r.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("{} = {} m", ax[d.axes[0]], fmt2(fr.origin[0])), FontId::proportional(11.0), tc);
+        painter.text(img_r.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[0] + d.extent[0])), FontId::proportional(11.0), tc);
+        painter.text(img_r.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("{} = {} m", ax[d.axes[1]], fmt2(fr.origin[1])), FontId::proportional(11.0), tc);
+        painter.text(img_r.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[1] + d.extent[1])), FontId::proportional(11.0), tc);
         let line_c = if dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(150) };
         match self.overlay {
             Overlay::Arrows if fr.w > 4 && fr.h > 4 => {
@@ -505,7 +621,7 @@ impl CfdView {
                 }
             }
             Overlay::Streamlines => {
-                let lk = (case, self.domain, fi);
+                let lk = (case, self.domain, fi, pkey);
                 if self.lines.as_ref().is_none_or(|(k2, _)| *k2 != lk) {
                     self.lines = Some((lk, streamlines(fr)));
                 }
@@ -538,7 +654,7 @@ impl CfdView {
                     let i = ((p[0] / d.extent[0]) * fr.w as f64).floor().clamp(0.0, fr.w as f64 - 1.0) as usize;
                     let j = ((p[1] / d.extent[1]) * fr.h as f64).floor().clamp(0.0, fr.h as f64 - 1.0) as usize;
                     if let Some(v) = vals.get(j * fr.w + i) {
-                        label += &format!(": {} {}", fmt_num(*v as f64), field.unit());
+                        label += &format!(": {} {}", fmt2(*v as f64), unit);
                     }
                     painter.text(s + Vec2::new(6.0, -6.0), Align2::LEFT_BOTTOM, label, FontId::proportional(11.0), tc);
                 }
@@ -547,6 +663,7 @@ impl CfdView {
         // color bar
         let bar = Rect::from_min_max(Pos2::new(img_r.right() + 14.0, img_r.top()), Pos2::new(img_r.right() + 28.0, img_r.bottom()));
         let nseg = 64;
+        if primary {
         for s in 0..nseg {
             let t0 = s as f32 / nseg as f32;
             let c = cmap.eval(t0 as f64 + 0.5 / nseg as f64);
@@ -556,9 +673,10 @@ impl CfdView {
         }
         painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
         for (y, v) in [(bar.top(), hi), (bar.center().y, 0.5 * (lo + hi)), (bar.bottom(), lo)] {
-            painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, fmt_num(v as f64), FontId::proportional(10.5), tc);
+            painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, fmt2(v as f64), FontId::proportional(10.5), tc);
         }
-        painter.text(Pos2::new(bar.center().x, bar.bottom() + 4.0), Align2::CENTER_TOP, field.unit(), FontId::proportional(10.5), tc);
+        painter.text(Pos2::new(bar.center().x, bar.bottom() + 4.0), Align2::CENTER_TOP, &unit, FontId::proportional(10.5), tc);
+        }
         // read-out
         if let Some(p) = resp.hover_pos().filter(|p| img_r.contains(*p)) {
             let i = (((p.x - img_r.left()) / img_r.width()) * fr.w as f32).floor().clamp(0.0, fr.w as f32 - 1.0) as usize;
@@ -566,9 +684,9 @@ impl CfdView {
             let n = j * fr.w + i;
             let xa = fr.origin[0] + (i as f64 + 0.5) / fr.w as f64 * d.extent[0];
             let xb = fr.origin[1] + (j as f64 + 0.5) / fr.h as f64 * d.extent[1];
-            let mut text = format!("{} = {} m, {} = {} m\n{} = {} {}\nu = ({}, {}) m/s, p = {} Pa", ax[d.axes[0]], fmt_num(xa), ax[d.axes[1]], fmt_num(xb), field.name(d), fmt_num(vals[n] as f64), field.unit(), fmt_num(fr.ua[n] as f64), fmt_num(fr.ub[n] as f64), fmt_num(fr.p[n] as f64));
+            let mut text = format!("{} = {} m, {} = {} m\n{} = {} {}\nu = ({}, {}) m/s, p = {} Pa", ax[d.axes[0]], fmt2(xa), ax[d.axes[1]], fmt2(xb), field.name(d), fmt2(vals[n] as f64), unit, fmt2(fr.ua[n] as f64), fmt2(fr.ub[n] as f64), fmt2(fr.p[n] as f64));
             if !fr.temp.is_empty() {
-                text += &format!(", T = {} K", fmt_num(fr.temp[n] as f64));
+                text += &format!(", T = {} K", fmt2(fr.temp[n] as f64));
             }
             if fr.solid[n] > 127 {
                 text += "\n(solid)";

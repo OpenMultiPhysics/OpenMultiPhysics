@@ -28,7 +28,6 @@ pub fn build() -> Project {
             ("bc_x", ch("Periodic")),
             ("bc_y", ch("No-slip walls")),
             ("bc_z", ch("No-slip walls")),
-            ("slice", ch("z (x–y plane)")),
             ("T0", n(298.15)),
             ("frame_px", i(200)),
         ],

@@ -11,12 +11,19 @@
 //!
 //! Results are spectra: sound pressure level at the microphone points and radiated power.
 
-use crate::library::{Cat, CompDef, Dim, Domain, ParamKind, Side, choice, file, num, port, text, vec3};
+use crate::library::{Cat, CompDef, Dim, Domain, ParamKind, Side, choice, file, num, interface, text, vec3};
 use crate::model::{FnSpec, Project, Value};
 use num_complex::Complex64 as C64;
+use crate::cfd::acoustic::{Mirror, RotorSource};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use wbm::model::{Bc, Defaults, Dim as WDim, Exterior, Fluid, Model};
+use wbm::model::{Bc, Defaults, Dim as WDim, Exterior, Fluid, Model, Source, SourceKind};
+
+/// Builder of the wave based model from the acoustic components wired to an Acoustics (WBM) component.
+#[path = "map_model.rs"]
+mod map_model;
+pub use map_model::{build_model, build_model_with, build_model_with_sources};
+pub use crate::cfd::acoustic::RotorTones;
 
 pub fn is_wbm(kind: &str) -> bool {
     kind == "wbm_acoustics"
@@ -63,7 +70,8 @@ const NORMAL_VELOCITY: &[&str] = &["Normal velocity (vibrating)"];
 fn bc_params(group: &'static str) -> Vec<crate::library::ParamDef> {
     let mut v = vec![
         choice("bc", "Boundary condition", group, BCS, "Rigid").help("Rigid: zero normal velocity. Sound-soft: zero pressure. Impedance: p = Z·vn. Normal velocity: prescribed vibration amplitude (radiation). Absorbing: Z = ρc."),
-        num("z_rel", "Impedance (× ρc)", group, "-", 3.0).when("bc", &["Impedance"]),
+        num("z_rel", "Impedance, resistance (× ρc)", group, "-", 3.0).when("bc", &["Impedance"]),
+        num("z_im", "Impedance, reactance (× ρc)", group, "-", 0.0).when("bc", &["Impedance"]).help("imaginary part of Z = ρc·(resistance + j·reactance) in the e^{+jωt} convention of the WBM crate; 0 for a purely resistive wall"),
     ];
     v.extend(amp_params(group, "vn", "Normal velocity amplitude", "m/s", 1e-3, ("vn_src", "vn_fn", "vn_ch"), Some(("bc", NORMAL_VELOCITY)), FnSpec::Sine { amp: 1e-3, freq: 100.0, phase: 0.0, offset: 0.0 }));
     v
@@ -82,31 +90,77 @@ fn wbm_object(kind: &str) -> &'static str {
         "ac_source" => "WBM: point source (monopole wave function)",
         "ac_plane_wave" => "WBM: incident plane wave",
         "ac_mic" => "WBM: field point (pressure evaluation)",
+        "ac_block" => "WBM: bounded convex subdomain (box, hexahedron or polygon cell)",
+        "ac_baffle" => "WBM: rigid baffle plane (semi-unbounded subdomains, image sources)",
+        "ac_level" => "WBM: extra unbounded level (multi-level wave function expansion)",
+        "ac_cutout" => "WBM: box removed from the meshed obstacles of a hybrid FE–WB region",
         _ => "WBM: wave function model",
     }
 }
 
-fn ac(kind: &'static str, name: &'static str, icon: &'static str, desc: &'static str, ports: Vec<crate::library::PortDef>, params: Vec<crate::library::ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D3, cat: Cat::Analysis, also: &[Dim::D2], icon, chrono: wbm_object(kind), description: desc, ports, params }
+fn ac(kind: &'static str, name: &'static str, icon: &'static str, desc: &'static str, interfaces: Vec<crate::library::InterfaceDef>, params: Vec<crate::library::ParamDef>) -> CompDef {
+    CompDef { kind, name, dim: Dim::D3, cat: Cat::Analysis, also: &[Dim::D2], icon, chrono: wbm_object(kind), description: desc, interfaces, params }
 }
 
+/// Regions of an Acoustic Fluid Domain.
+pub const REGION_UNBOUNDED: &str = "Unbounded (radiation / scattering)";
+pub const REGION_CAVITY: &str = "Bounded (cavity)";
+pub const REGION_FE: &str = "Unbounded with FE near field (3D, hybrid FE–WB)";
+const REGIONS: &[&str] = &[REGION_UNBOUNDED, REGION_CAVITY, REGION_FE];
+/// Regions with a truncation circle / sphere.
+const UNBOUNDED: &[&str] = &[REGION_UNBOUNDED, REGION_FE];
+
+/// Partitioning of the fluid between a 2D obstacle and the truncation circle.
+pub const PARTITION_AUTO: &str = "Automatic (convex pieces)";
+pub const PARTITION_SECTORS: &str = "Sectors around the obstacle (2D)";
+
+/// Level structure of an unbounded domain with several obstacles.
+pub const LEVELS_AUTO: &str = "Automatic";
+pub const LEVELS_MULTI: &str = "One level per obstacle (multi-level WBM)";
+
+/// Obstacle shapes.
+pub const SHAPE_CIRCLE: &str = "Circle / sphere";
+pub const SHAPE_BOX: &str = "Rectangle / box";
+pub const SHAPE_NGON: &str = "Regular polygon (2D)";
+pub const SHAPE_POLY: &str = "Polygon (vertex list, 2D)";
+
+/// Block shapes.
+pub const BLOCK_BOX: &str = "Box";
+pub const BLOCK_HEX: &str = "Hexahedron (8 corners, 3D)";
+pub const BLOCK_POLY: &str = "Polygon outline (2D)";
+
+/// Parts of a boundary an Acoustic Wall acts on: the six faces of a box, the six faces of a hexahedron
+/// (by its corner numbers; corners 1–4 and 5–8 are the two quadrilateral loops), the edges of a polygon
+/// and a strip of a baffle.
+pub const WALL_FACES: &[&str] = &["x min", "x max", "y min", "y max", "z min", "z max", "hex 1-2-3-4", "hex 5-6-7-8", "hex 1-2-6-5", "hex 2-3-7-6", "hex 3-4-8-7", "hex 4-1-5-8", "Polygon edges (2D)", "Baffle strip (2D)"];
+pub const FACE_EDGES: &str = "Polygon edges (2D)";
+pub const FACE_STRIP: &str = "Baffle strip (2D)";
+
 fn acoustic_defs() -> Vec<CompDef> {
-    let dom = || vec![port("domain", Domain::Acoustic, false, Side::Top)];
+    let dom = || vec![interface("domain", Domain::Acoustic, false, Side::Top)];
+    // parts with a boundary that Acoustic Walls are wired to
+    let dom_walls = || vec![interface("domain", Domain::Acoustic, false, Side::Top), interface("walls", Domain::Acoustic, true, Side::Bottom)];
     vec![
         ac(
             "ac_domain",
             "Acoustic Fluid Domain",
             "≋",
-            "Fluid region of a wave based acoustic model: unbounded (radiation / scattering; truncated by a circle or sphere with outgoing waves outside) or bounded (a rectangular / box cavity). Obstacles, walls, sources, incident waves and microphones are wired to its boundaries port; the Acoustics (WBM) analysis is wired there too.",
-            vec![port("boundaries", Domain::Acoustic, true, Side::Bottom)],
+            "Fluid region of a wave based acoustic model: unbounded (radiation / scattering; truncated by a circle or sphere with outgoing waves outside, optionally with a finite element near field around meshed obstacles) or bounded (a rectangular / box cavity, or blocks / a polygon outline). Obstacles, walls, blocks, a baffle, sources, incident waves, CFD rotors (their 'acoustic' interface) and microphones are wired to its boundaries interface; the Acoustics (WBM) analysis is wired there too.",
+            vec![interface("boundaries", Domain::Acoustic, true, Side::Bottom)],
             vec![
                 choice("adim", "Dimension", "Main", &["2D", "3D"], "2D"),
-                choice("region", "Region", "Main", &["Unbounded (radiation / scattering)", "Bounded (cavity)"], "Unbounded (radiation / scattering)"),
-                vec3("center", "Center", "Main", "m", [0.0; 3]).when("region", &["Unbounded (radiation / scattering)"]),
-                num("radius", "Truncation radius (0: automatic)", "Main", "m", 0.0).when("region", &["Unbounded (radiation / scattering)"]).help("circle / sphere around the obstacles; outgoing wave functions outside"),
-                crate::library::int("segments", "Truncation circle segments (2D)", "Main", 24).when("region", &["Unbounded (radiation / scattering)"]).help("the fluid inside the truncation circle is partitioned into convex subdomains bounded by this many arcs"),
-                vec3("lo", "Cavity min. corner", "Main", "m", [0.0; 3]).when("region", &["Bounded (cavity)"]),
-                vec3("hi", "Cavity max. corner", "Main", "m", [1.0, 1.0, 1.0]).when("region", &["Bounded (cavity)"]),
+                choice("region", "Region", "Main", REGIONS, REGION_UNBOUNDED).help("Unbounded: free space around the obstacles. Unbounded with FE near field: 3D hybrid FE–WB model, the obstacles are meshed with finite elements inside a core box and coupled to the outgoing waves on the truncation sphere. Bounded: a cavity (box, blocks or polygon outline)."),
+                vec3("center", "Center", "Main", "m", [0.0; 3]).when("region", UNBOUNDED),
+                num("radius", "Truncation radius (0: automatic)", "Main", "m", 0.0).when("region", UNBOUNDED).help("circle / sphere around the obstacles; outgoing wave functions outside"),
+                crate::library::int("segments", "Truncation circle segments (2D)", "Main", 24).when("region", &[REGION_UNBOUNDED]).help("the fluid inside the truncation circle is partitioned into convex subdomains bounded by this many arcs"),
+                choice("partition", "Partition of the near field (2D)", "Main", &[PARTITION_AUTO, PARTITION_SECTORS], PARTITION_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: ear clipping and merging into convex subdomains. Sectors: the thesis' partition into one sector per obstacle edge (one convex obstacle containing the center)"),
+                num("span", "Largest sector angle", "Main", "deg", 30.0).when("partition", &[PARTITION_SECTORS]).help("sectors spanning more are subdivided; also used for the sectors around each obstacle of a multi-level model"),
+                choice("levels", "Levels", "Main", &[LEVELS_AUTO, LEVELS_MULTI], LEVELS_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: one truncation around all obstacles (3D spheres are always separate levels). One level per obstacle: every obstacle (and every Transparent Level) has its own truncation circle / sphere and outgoing expansion; the field between them is the superposition (multi-level WBM, no partitioning of the space in between)."),
+                vec3("lo", "Cavity min. corner", "Main", "m", [0.0; 3]).when("region", &[REGION_CAVITY]).help("used when no Acoustic Block is wired"),
+                vec3("hi", "Cavity max. corner", "Main", "m", [1.0, 1.0, 1.0]).when("region", &[REGION_CAVITY]),
+                vec3("fe_core", "FE core half extents", "FE near field", "m", [0.5, 0.5, 0.5]).when("region", &[REGION_FE]).help("half sizes of the voxel core box around the center that is meshed with finite elements"),
+                num("fe_h", "FE element size", "FE near field", "m", 0.05).when("region", &[REGION_FE]),
+                crate::library::int("fe_layers", "Element layers to the truncation sphere", "FE near field", 4).when("region", &[REGION_FE]),
                 num("c", "Speed of sound", "Fluid", "m/s", 340.0),
                 num("rho", "Density", "Fluid", "kg/m³", 1.225),
                 num("eta", "Loss factor", "Fluid", "-", 0.0),
@@ -116,16 +170,18 @@ fn acoustic_defs() -> Vec<CompDef> {
             "ac_obstacle",
             "Acoustic Obstacle",
             "●",
-            "A scatterer or radiator in the fluid: circle, rectangle or regular polygon (2D), sphere or box (3D), with a boundary condition on its surface.",
-            dom(),
+            "A scatterer or radiator in the fluid: circle, rectangle, regular polygon or polygon with a vertex list (2D), sphere or box (3D), with a boundary condition on its surface. Edges of a polygon can get their own condition from Acoustic Walls wired to its walls interface. In a hybrid FE–WB domain spheres and boxes are meshed with finite elements.",
+            dom_walls(),
             {
                 let mut p = vec![
-                    choice("shape", "Shape", "Geometry", &["Circle / sphere", "Rectangle / box", "Regular polygon (2D)"], "Circle / sphere"),
+                    choice("shape", "Shape", "Geometry", &[SHAPE_CIRCLE, SHAPE_BOX, SHAPE_NGON, SHAPE_POLY], SHAPE_CIRCLE),
                     vec3("center", "Center", "Geometry", "m", [0.0; 3]),
-                    num("radius", "Radius", "Geometry", "m", 0.5).when("shape", &["Circle / sphere", "Regular polygon (2D)"]),
-                    vec3("size", "Size", "Geometry", "m", [0.5, 0.5, 0.5]).when("shape", &["Rectangle / box"]),
-                    crate::library::int("sides", "Number of sides", "Geometry", 6).when("shape", &["Regular polygon (2D)"]),
-                    num("phase", "Rotation", "Geometry", "deg", 0.0).when("shape", &["Regular polygon (2D)"]),
+                    num("radius", "Radius", "Geometry", "m", 0.5).when("shape", &[SHAPE_CIRCLE, SHAPE_NGON]),
+                    vec3("size", "Size", "Geometry", "m", [0.5, 0.5, 0.5]).when("shape", &[SHAPE_BOX]),
+                    crate::library::int("sides", "Number of sides", "Geometry", 6).when("shape", &[SHAPE_NGON]),
+                    num("phase", "Rotation", "Geometry", "deg", 0.0).when("shape", &[SHAPE_NGON]),
+                    text("vertices", "Vertices (x y; x y; …)", "Geometry", "-0.25 -0.25; 0.25 -0.25; 0.25 0.25; -0.25 0.25").when("shape", &[SHAPE_POLY]).help("corners of the polygon relative to the center, in order around the boundary (edge i runs from vertex i to vertex i+1, the last edge closes the polygon); the polygon may be non-convex"),
+                    num("truncation", "Level truncation radius (0: automatic)", "Geometry", "m", 0.0).when("shape", &[SHAPE_BOX, SHAPE_NGON, SHAPE_POLY]).help("multi-level model: radius of this obstacle's own truncation circle around its center (the fluid between obstacle and circle is partitioned into sectors)"),
                 ];
                 p.extend(bc_params("Boundary"));
                 p
@@ -135,13 +191,60 @@ fn acoustic_defs() -> Vec<CompDef> {
             "ac_wall",
             "Acoustic Wall",
             "▕",
-            "Boundary condition on one wall of a bounded (cavity) acoustic domain; walls without one are rigid.",
+            "Boundary condition on a part of a boundary: a face of a cavity box or block, an edge of a polygon (cavity outline or obstacle), or a strip of a baffle (a piston or an absorbing panel). Wire it to the part it acts on; parts without one are rigid.",
             dom(),
             {
-                let mut p = vec![choice("face", "Wall", "Main", &["x min", "x max", "y min", "y max", "z min", "z max"], "x max")];
+                let mut p = vec![
+                    choice("face", "Wall", "Main", WALL_FACES, "x max").help("Box faces: x min … z max (box cavity, Acoustic Block, 3D). hex 1-2-3-4 … hex 4-1-5-8: faces of a hexahedron block by corner numbers. Polygon edges: edges of an obstacle polygon or of a polygon cavity outline. Baffle strip: a part of the baffle plane."),
+                    crate::library::int("edge", "First edge (polygon)", "Main", 1).when("face", &[FACE_EDGES]).help("edge i runs from vertex i to vertex i+1 (counting from 1)"),
+                    crate::library::int("edge_last", "Last edge (0: only the first)", "Main", 0).when("face", &[FACE_EDGES]),
+                    num("s0", "Strip start", "Main", "m", -0.5).when("face", &[FACE_STRIP]).help("x (2D) coordinate along the baffle where the strip begins"),
+                    num("s1", "Strip end", "Main", "m", 0.5).when("face", &[FACE_STRIP]),
+                ];
                 p.extend(bc_params("Main"));
                 p
             },
+        ),
+        ac(
+            "ac_block",
+            "Acoustic Block",
+            "▭",
+            "Bounded cell of a cavity model: a box or a convex hexahedron (3D) or the outline of a polygon cavity (2D, may be non-convex). Touching blocks are coupled through matching faces (box faces are split where they only partly touch). Acoustic Walls wired to its walls interface set the conditions on its faces or edges; the others are rigid.",
+            dom_walls(),
+            vec![
+                choice("shape", "Shape", "Geometry", &[BLOCK_BOX, BLOCK_HEX, BLOCK_POLY], BLOCK_BOX),
+                vec3("lo", "Min. corner", "Geometry", "m", [0.0; 3]).when("shape", &[BLOCK_BOX]),
+                vec3("hi", "Max. corner", "Geometry", "m", [1.0, 1.0, 1.0]).when("shape", &[BLOCK_BOX]),
+                text("corners", "Corners (x y z; … 8 points)", "Geometry", "0 0 0; 1 0 0; 1 0 1; 0 0 1; 0 1 0; 1 1 0; 1 1 1; 0 1 1").when("shape", &[BLOCK_HEX]).help("corners 1–4 form the first quadrilateral loop and 5–8 the second one, corner i+4 lying above corner i (as in a box with the loops at y = 0 and y = 1); faces coinciding with a face of another hexahedron become coupling interfaces"),
+                text("vertices", "Vertices (x y; x y; …)", "Geometry", "0 0; 1 0; 1 1; 0 1").when("shape", &[BLOCK_POLY]).help("corners of the cavity outline in order (edge i runs from vertex i to vertex i+1)"),
+            ],
+        ),
+        ac(
+            "ac_baffle",
+            "Acoustic Baffle",
+            "▬",
+            "Infinite rigid baffle plane (y = offset in 2D, z = offset in 3D) with the fluid above it: semi-unbounded domain, sources and incident waves are reflected (image method), obstacles stand on it, strips of it can vibrate (Acoustic Wall on a baffle strip). With a slit width the baffle has an opening and the fluid below it is part of the model (diffraction through a slit, 2D).",
+            dom_walls(),
+            vec![
+                num("offset", "Baffle position", "Main", "m", 0.0).help("y (2D) or z (3D) coordinate of the baffle plane; the center of the Acoustic Fluid Domain lies on it"),
+                num("opening", "Slit width (0: closed baffle, 2D)", "Main", "m", 0.0).help("a slit centered on the domain center connects the two sides; its width is the diameter of the truncation circle. The incident wave comes from the side it arrives from."),
+            ],
+        ),
+        ac(
+            "ac_level",
+            "Transparent Level",
+            "◌",
+            "Extra unbounded level of a multi-level model (2D): a disc of fluid with its own outgoing wave expansion that does not disturb the field. The field of the other levels must be unchanged by it (validation of the multi-level coupling).",
+            dom(),
+            vec![vec3("center", "Center", "Geometry", "m", [1.0, 0.0, 0.0]), num("radius", "Radius", "Geometry", "m", 0.4)],
+        ),
+        ac(
+            "ac_cutout",
+            "Mesh Cut-out",
+            "◰",
+            "Box removed from the finite element meshed obstacles of a hybrid FE–WB domain (a missing octant, a cavity in a solid): the fluid fills it and the meshed surface around it gets the obstacles' condition.",
+            dom(),
+            vec![vec3("center", "Center", "Geometry", "m", [0.3, 0.3, 0.3]), vec3("size", "Size", "Geometry", "m", [0.6, 0.6, 0.6])],
         ),
         ac(
             "ac_source",
@@ -190,211 +293,34 @@ fn acoustic_defs() -> Vec<CompDef> {
     ]
 }
 
-/// Builds the WBM model of the acoustic components wired to `comp`'s "model" port (constant
-/// excitation amplitudes); returns the model and the microphone positions.
-pub fn build_model(project: &Project, case: usize, comp: &crate::model::Component) -> Result<(Model, Vec<[f64; 3]>), String> {
-    build_model_with(project, case, comp, &|c, key| crate::assemble::P { comp: c, project, case }.num(key).map(|v| C64::new(v, 0.0)))
-}
-
-/// The acoustic components wired to `comp`'s "model" port (ids in creation order).
+/// The acoustic components wired to `comp`'s "model" interface, directly or through other acoustic
+/// components (a wall wired to an obstacle, a block or a baffle), in creation order.
 fn acoustic_comps<'a>(project: &'a Project, comp: &crate::model::Component) -> Vec<&'a crate::model::Component> {
-    use std::collections::HashSet;
-    let mut seen: HashSet<(u32, String)> = HashSet::new();
-    let mut stack = vec![(comp.id, "model".to_string())];
-    while let Some(e) = stack.pop() {
-        if !seen.insert(e.clone()) {
+    use std::collections::BTreeSet;
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<u32> = vec![];
+    for c in &project.connections {
+        if c.a.comp == comp.id && c.a.interface == "model" {
+            stack.push(c.b.comp);
+        }
+        if c.b.comp == comp.id && c.b.interface == "model" {
+            stack.push(c.a.comp);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if id == comp.id || !project.comp(id).is_some_and(|c| is_acoustic(&c.kind)) || !seen.insert(id) {
             continue;
         }
         for c in &project.connections {
-            if c.a.comp == e.0 && c.a.port == e.1 {
-                stack.push((c.b.comp, c.b.port.clone()));
+            if c.a.comp == id {
+                stack.push(c.b.comp);
             }
-            if c.b.comp == e.0 && c.b.port == e.1 {
-                stack.push((c.a.comp, c.a.port.clone()));
+            if c.b.comp == id {
+                stack.push(c.a.comp);
             }
         }
     }
-    let mut ids: Vec<u32> = seen.iter().map(|(id, _)| *id).filter(|id| *id != comp.id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids.iter().filter_map(|id| project.comp(*id)).filter(|c| is_acoustic(&c.kind)).collect()
-}
-
-/// [`build_model`] with the complex excitation amplitudes given by `ex(component, attribute)`
-/// ("vn" of vibrating obstacles / walls, "strength" of sources, "amp" of plane waves).
-pub fn build_model_with(project: &Project, case: usize, comp: &crate::model::Component, ex: &dyn Fn(&crate::model::Component, &str) -> Result<C64, String>) -> Result<(Model, Vec<[f64; 3]>), String> {
-    use wbm::build2d::{self, Poly2, Region2, rect, regular_polygon};
-    use wbm::build3d::{self, BoxSpec, ConvexObstacle};
-    use wbm::geom::FaceGeom;
-    use wbm::model::{Face, PlaneWave, Source, SourceKind, Subdomain};
-    // deterministic order (component ids, i.e. creation order)
-    let comps: Vec<&crate::model::Component> = acoustic_comps(project, comp);
-    let domains: Vec<&&crate::model::Component> = comps.iter().filter(|c| c.kind == "ac_domain").collect();
-    let d = match domains.as_slice() {
-        [d] => **d,
-        [] => return Err("wire an Acoustic Fluid Domain to the model port".into()),
-        _ => return Err("only one Acoustic Fluid Domain per model".into()),
-    };
-    fn mk<'a>(c: &'a crate::model::Component, project: &'a Project, case: usize) -> crate::assemble::P<'a> {
-        crate::assemble::P { comp: c, project, case }
-    }
-    let dp = mk(d, project, case);
-    let dim3 = dp.choice("adim") == "3D";
-    let fluid = Fluid { c: dp.num("c")?, rho: dp.num("rho")?, eta: dp.num("eta")? };
-    let zc = fluid.c * fluid.rho;
-    let bc_of = |c: &crate::model::Component| -> Result<Bc, String> {
-        let q = mk(c, project, case);
-        Ok(match q.choice("bc").as_str() {
-            "Sound-soft (p = 0)" => Bc::Pressure { p: C64::new(0.0, 0.0) },
-            "Impedance" => Bc::Impedance { z: C64::new(q.num("z_rel")? * zc, 0.0) },
-            "Normal velocity (vibrating)" => Bc::Velocity { vn: ex(c, "vn")? },
-            "Absorbing (ρc)" => Bc::Absorbing,
-            _ => Bc::Rigid,
-        })
-    };
-    let mut m = Model {
-        name: d.name.clone(),
-        description: String::new(),
-        dim: if dim3 { WDim::Three } else { WDim::Two },
-        fluid,
-        subdomains: vec![],
-        exterior: None,
-        exteriors: vec![],
-        baffle: None,
-        fe: None,
-        sources: vec![],
-        incident: None,
-        probes: vec![],
-        analytic: None,
-        defaults: Defaults::default(),
-    };
-    let obstacles: Vec<&crate::model::Component> = comps.iter().filter(|c| c.kind == "ac_obstacle").copied().collect();
-    if dp.choice("region").starts_with("Unbounded") {
-        let center = dp.vec3("center")?;
-        // automatic truncation radius: enclose every obstacle with some margin
-        let mut reach: f64 = 0.0;
-        for o in &obstacles {
-            let q = mk(o, project, case);
-            let c = q.vec3("center")?;
-            let ext = if q.choice("shape") == "Rectangle / box" {
-                let s = q.vec3("size")?;
-                0.5 * (s[0] * s[0] + s[1] * s[1] + if dim3 { s[2] * s[2] } else { 0.0 }).sqrt()
-            } else {
-                q.num("radius")?
-            };
-            let dist = ((c[0] - center[0]).powi(2) + (c[1] - center[1]).powi(2) + if dim3 { (c[2] - center[2]).powi(2) } else { 0.0 }).sqrt();
-            reach = reach.max(dist + ext);
-        }
-        let given = dp.num("radius")?;
-        let r = if given > 0.0 { given } else { (reach * 1.2).max(0.2) };
-        let circles: Vec<&crate::model::Component> = obstacles.iter().filter(|o| mk(o, project, case).choice("shape") == "Circle / sphere").copied().collect();
-        if dim3 {
-            if !obstacles.is_empty() && circles.len() == obstacles.len() {
-                // spheres: each its own unbounded subdomain (multi-level WBM), exact on the surface
-                let mut exts = vec![];
-                for o in &circles {
-                    let q = mk(o, project, case);
-                    let (c, a) = (q.vec3("center")?, q.num("radius")?);
-                    exts.push(Exterior::new(c, a).with_faces(vec![Face { geom: FaceGeom::Sphere { c, r: a }, bc: bc_of(o)? }]));
-                }
-                m.exterior = Some(exts.remove(0));
-                m.exteriors = exts;
-            } else if obstacles.len() == 1 && mk(obstacles[0], project, case).choice("shape") == "Rectangle / box" {
-                let q = mk(obstacles[0], project, case);
-                let (c, s) = (q.vec3("center")?, q.vec3("size")?);
-                let obs = ConvexObstacle::cuboid([c[0] - s[0] / 2.0, c[1] - s[1] / 2.0, c[2] - s[2] / 2.0], [c[0] + s[0] / 2.0, c[1] + s[1] / 2.0, c[2] + s[2] / 2.0], bc_of(obstacles[0])?, 1);
-                m.subdomains = build3d::sector_partition(&obs, center, r)?;
-                m.exterior = Some(Exterior::new(center, r));
-            } else {
-                return Err("3D unbounded acoustic models take spheres or one box as obstacles".into());
-            }
-            let v = 2.5 * r.max(reach);
-            m.defaults.view = vec![center[0] - v, center[1] - v, center[2] - v, center[0] + v, center[1] + v, center[2] + v];
-        } else {
-            if obstacles.len() == 1 && circles.len() == 1 && {
-                let c = mk(circles[0], project, case).vec3("center")?;
-                (c[0] - center[0]).abs() < 1e-12 && (c[1] - center[1]).abs() < 1e-12
-            } {
-                // a single centered circle: outgoing Hankel waves directly on its surface (exact)
-                let a = mk(circles[0], project, case).num("radius")?;
-                m.exterior = Some(Exterior::new(center, a).with_faces(vec![Face { geom: FaceGeom::Arc { c: [center[0], center[1]], r: a, t0: 0.0, t1: 2.0 * std::f64::consts::PI }, bc: bc_of(circles[0])? }]));
-            } else {
-                let mut holes = vec![];
-                for o in &obstacles {
-                    let q = mk(o, project, case);
-                    let c = q.vec3("center")?;
-                    let pts = match q.choice("shape").as_str() {
-                        "Rectangle / box" => {
-                            let s = q.vec3("size")?;
-                            rect(c[0] - s[0] / 2.0, c[1] - s[1] / 2.0, c[0] + s[0] / 2.0, c[1] + s[1] / 2.0)
-                        }
-                        "Regular polygon (2D)" => regular_polygon([c[0], c[1]], q.num("radius")?, (q.num("sides")? as usize).max(3), q.num("phase")?.to_radians()),
-                        _ => regular_polygon([c[0], c[1]], q.num("radius")?, 16, 0.0),
-                    };
-                    holes.push(Poly2::uniform(pts, bc_of(o)?));
-                }
-                let segs = (dp.num("segments").unwrap_or(24.0) as usize).max(8);
-                m.subdomains = build2d::auto_partition(&Region2 { outer: None, holes, circle: Some(([center[0], center[1]], r, segs)) })?;
-                m.exterior = Some(Exterior::new(center, r));
-            }
-            let v = 2.5 * r.max(reach);
-            m.defaults.view = vec![center[0] - v, center[1] - v * 0.8, center[0] + v, center[1] + v * 0.8];
-        }
-    } else {
-        let (lo, hi) = (dp.vec3("lo")?, dp.vec3("hi")?);
-        let mut bcs: Vec<Bc> = vec![Bc::Rigid; 6];
-        for w in comps.iter().filter(|c| c.kind == "ac_wall") {
-            let k = ["x min", "x max", "y min", "y max", "z min", "z max"].iter().position(|f| *f == mk(w, project, case).choice("face")).unwrap_or(1);
-            bcs[k] = bc_of(w)?;
-        }
-        if dim3 {
-            if !obstacles.is_empty() {
-                return Err("3D cavities do not take obstacles in the map builder".into());
-            }
-            m.subdomains = build3d::boxes(&[BoxSpec { min: lo, max: hi, bcs: std::array::from_fn(|i| bcs[i].clone()) }]);
-            m.defaults.view = vec![lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
-        } else {
-            // rect edges: bottom (y min), right (x max), top (y max), left (x min)
-            let outer = Poly2 { pts: rect(lo[0], lo[1], hi[0], hi[1]), bcs: vec![bcs[2].clone(), bcs[1].clone(), bcs[3].clone(), bcs[0].clone()] };
-            if obstacles.is_empty() {
-                m.subdomains = vec![build2d::convex_polygon(&outer)];
-            } else {
-                let mut holes = vec![];
-                for o in &obstacles {
-                    let q = mk(o, project, case);
-                    let c = q.vec3("center")?;
-                    let pts = if q.choice("shape") == "Rectangle / box" {
-                        let s = q.vec3("size")?;
-                        rect(c[0] - s[0] / 2.0, c[1] - s[1] / 2.0, c[0] + s[0] / 2.0, c[1] + s[1] / 2.0)
-                    } else {
-                        regular_polygon([c[0], c[1]], q.num("radius")?, (q.num("sides").unwrap_or(16.0) as usize).max(3), 0.0)
-                    };
-                    holes.push(Poly2::uniform(pts, bc_of(o)?));
-                }
-                m.subdomains = build2d::auto_partition(&Region2 { outer: Some(outer), holes, circle: None })?;
-            }
-            let pad = 0.05 * ((hi[0] - lo[0]).max(hi[1] - lo[1]));
-            m.defaults.view = vec![lo[0] - pad, lo[1] - pad, hi[0] + pad, hi[1] + pad];
-        }
-    }
-    let _: Vec<Subdomain> = vec![];
-    for c in comps.iter().filter(|c| c.kind == "ac_source") {
-        let q = mk(c, project, case);
-        let kind = if q.choice("skind").starts_with("Volume") { SourceKind::VolumeVelocity } else { SourceKind::Amplitude };
-        m.sources.push(Source { pos: q.vec3("pos")?, strength: ex(c, "strength")?, kind });
-    }
-    if let Some(c) = comps.iter().find(|c| c.kind == "ac_plane_wave") {
-        let q = mk(c, project, case);
-        let d = q.vec3("dir")?;
-        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
-        m.incident = Some(PlaneWave { dir: [d[0] / l, d[1] / l, d[2] / l], amp: ex(c, "amp")? });
-    }
-    let mut mics: Vec<[f64; 3]> = vec![];
-    for c in comps.iter().filter(|c| c.kind == "ac_mic") {
-        mics.extend(mic_points(&mk(c, project, case))?);
-    }
-    m.probes = mics.clone();
-    Ok((m, mics))
+    seen.iter().filter_map(|id| project.comp(*id)).collect()
 }
 
 pub fn defs() -> Vec<CompDef> {
@@ -412,8 +338,8 @@ fn defs_main() -> Vec<CompDef> {
         also: &[Dim::D2],
         icon: "♫",
         chrono: "WBM: wave function model (Trefftz wave functions, hybrid FE–WB exterior)",
-        description: "Steady-state acoustic analysis with the wave based method. Either computes the sound radiated by the connected rigid body from its simulated vibration (transient study), or runs a WBM acoustic model over a frequency sweep. Results: SPL at microphones and radiated power versus frequency.",
-        ports: vec![port("body", Domain::Mech, false, Side::Left), port("model", Domain::Acoustic, false, Side::Bottom)],
+        description: "Steady-state acoustic analysis with the wave based method. Either computes the sound radiated by the connected rigid body from its simulated vibration (transient study), or runs a WBM acoustic model over a frequency sweep. A model built on the map whose Acoustic Fluid Domain has a CFD rotor wired to its boundaries interface is solved at the blade passing harmonics of the rotor instead (transient study): the rotor loads of the CFD run become equivalent point sources of every harmonic and the obstacles and baffle scatter them. Results: SPL at microphones and radiated power versus frequency (rotor tones: SPL per tone, the Ffowcs Williams–Hawkings level of the rotor alone for comparison, pressure fields per tone).",
+        interfaces: vec![interface("body", Domain::Mech, false, Side::Left), interface("model", Domain::Acoustic, false, Side::Bottom)],
         params: vec![
             choice("mode", "Analysis", "Main", MODES, "Radiation of the connected body (rigid or FE solid)"),
             crate::library::ParamDef {
@@ -427,8 +353,8 @@ fn defs_main() -> Vec<CompDef> {
                 show2: None,
             },
             file("file", "WBM model file", "Main", "WBM model", &["json"]).when("mode", &["WBM model file (JSON)"]),
-            num("f_min", "Lowest frequency", "Frequencies", "Hz", 50.0).when("@study", TRANSIENT_STUDY).help("transient study: the acoustic frequencies are set here (the vibration and the acoustic excitations are Fourier transformed at them); other studies use the frequency sweep of the Run Setup"),
-            num("f_max", "Highest frequency", "Frequencies", "Hz", 500.0).when("@study", TRANSIENT_STUDY),
+            num("f_min", "Lowest frequency", "Frequencies", "Hz", 50.0).when("@study", TRANSIENT_STUDY).help("transient study: the acoustic frequencies are set here (the vibration and the acoustic excitations are Fourier transformed at them); other studies use the frequency sweep of the Run Setup. With a CFD rotor wired to the acoustic domain there is no sweep: the blade passing harmonics of the rotor inside the range from the lowest to the highest frequency are solved (one frequency each)."),
+            num("f_max", "Highest frequency", "Frequencies", "Hz", 500.0).when("@study", TRANSIENT_STUDY).help("transient study: highest frequency; with a CFD rotor wired to the acoustic domain the highest rotor tone that is solved (the harmonics above it are left out, which also bounds the size of the wave based model)"),
             crate::library::int("n_freq", "Number of frequencies", "Frequencies", 12).when("@study", TRANSIENT_STUDY),
             choice("spacing", "Spacing", "Frequencies", &["Linear", "Logarithmic"], "Linear").when("@study", TRANSIENT_STUDY),
             num("t_from", "Fourier transform from", "Frequencies", "s", 0.0).when("@study", TRANSIENT_STUDY).help("only the part of the transient run after this time is Fourier transformed (skip start-up transients); the window then spans to the end of the run"),
@@ -598,8 +524,11 @@ fn field_geometry(prep: &wbm::model::Prepared, n: usize) -> FieldGeo {
     for p in &prep.model.probes {
         g.points.push([p[0] as f32, p[1] as f32, p[2] as f32]);
     }
-    for s in &prep.model.sources {
-        g.points.push([s.pos[0] as f32, s.pos[1] as f32, s.pos[2] as f32]);
+    // the hundreds of equivalent sources of a CFD rotor would hide the field: only a handful of sources are marked
+    if prep.model.sources.len() <= 64 {
+        for s in &prep.model.sources {
+            g.points.push([s.pos[0] as f32, s.pos[1] as f32, s.pos[2] as f32]);
+        }
     }
     g
 }
@@ -673,6 +602,12 @@ fn param(c: &crate::model::Component, project: &Project, case: usize, key: &str)
 /// always runs at exactly the frequencies of the structural response).
 pub fn analysis_freqs(project: &Project, case: usize, comp: u32) -> Vec<f64> {
     project.comp(comp).map(|c| freqs(c, project, case)).unwrap_or_default()
+}
+
+/// Whether the Acoustics (WBM) analysis `comp` solves the tones of CFD rotors wired to its acoustic domain (at the
+/// harmonics of the blade passing frequency inside its frequency range, once the speed is known) instead of a sweep.
+pub fn solves_rotor_tones(project: &Project, comp: u32) -> bool {
+    project.comp(comp).is_some_and(|c| c.kind == "wbm_acoustics" && matches!(c.params.get("mode"), Some(Value::Choice(m)) if m == "Acoustic model built on the map") && !rotor_comps(project, c).is_empty())
 }
 
 fn freqs(c: &crate::model::Component, project: &Project, case: usize) -> Vec<f64> {
@@ -803,7 +738,8 @@ fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGe
     };
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let chunk = rayon::current_num_threads().max(1);
+    // (a case that runs alone uses all threads; with cases running at the same time, the share it was given)
+    let chunk = crate::run::thread_budget().min(rayon::current_num_threads()).max(1);
     // the frequencies of a chunk are factorized at the same time: share the cores of the native sparse solver
     let _share = wbm::sparse::parallel_solves(chunk.min(fs.len()));
     let mut out = SweepOut { spl: vec![vec![]; mics.len()], power: vec![], fields: vec![], sols: vec![] };
@@ -940,6 +876,8 @@ pub struct TransientSignals<'a> {
     pub data: &'a [Vec<f64>],
     /// end time of the study (time functions are sampled up to it)
     pub t_end: f64,
+    /// the CFD rotors of the run as tonal sources (loads averaged over the second half of the run)
+    pub rotors: &'a [RotorTones],
 }
 
 impl TransientSignals<'_> {
@@ -979,6 +917,156 @@ fn excitation(q: &crate::assemble::P, keys: (&str, &str, &str, &str), fs: &[f64]
             Ok(fs.iter().map(|fr| four.amp(tr.time, d, *fr)).collect())
         }
         _ => Ok(vec![C64::new(q.num(amp)?, 0.0); fs.len()]),
+    }
+}
+
+// ------------------------------------------------------------------------------------ CFD rotor tones
+
+/// The CFD rotors wired through their 'acoustic' interface to the Acoustic Fluid Domain of the model of `comp`, in
+/// creation order.
+fn rotor_comps<'a>(project: &'a Project, comp: &crate::model::Component) -> Vec<&'a crate::model::Component> {
+    let doms: Vec<u32> = acoustic_comps(project, comp).iter().filter(|c| c.kind == "ac_domain").map(|c| c.id).collect();
+    let mut out: Vec<&crate::model::Component> = vec![];
+    for x in &project.connections {
+        for (r, o) in [(&x.a, &x.b), (&x.b, &x.a)] {
+            if r.interface == "acoustic" && o.interface == "boundaries" && doms.contains(&o.comp) {
+                if let Some(c) = project.comp(r.comp).filter(|c| c.kind == "cfd_rotor") {
+                    if !out.iter().any(|k| k.id == c.id) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|c| c.id);
+    out
+}
+
+/// Speed of sound [m/s], density [kg/m³] and whether the model is 3D, from the Acoustic Fluid Domain of the model of `comp`.
+fn domain_fluid(project: &Project, case: usize, comp: &crate::model::Component) -> Result<(f64, f64, bool), String> {
+    let d = acoustic_comps(project, comp).into_iter().find(|a| a.kind == "ac_domain").ok_or("wire an Acoustic Fluid Domain to the model interface")?;
+    let q = crate::assemble::P { comp: d, project, case };
+    Ok((q.num("c")?, q.num("rho")?, q.choice("adim") == "3D"))
+}
+
+/// Limit [GB] of the dense wave based system a rotor model may need before the analysis stops with an error
+/// (environment variable `OMP_WBM_MAX_GB`, default 16).
+fn memory_limit_gb() -> f64 {
+    std::env::var("OMP_WBM_MAX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(16.0)
+}
+
+/// Unknowns of the dense wave based system of `model` at frequency `f` and the memory its assembly and
+/// factorization need [GB]: about four dense complex n × n matrices (the system, its scaled copy, the factors and
+/// the face blocks). The unknowns follow the truncation rule: Cartesian waves of a bounded subdomain grow as
+/// (N·k·L/π)² per axis pair, spherical waves of an unbounded one as (N·k·R)², so a model of many wavelengths or a
+/// long thin subdomain gets large quickly (a 0.02 × 0.6 × 0.6 m plate needed 84 GB at 800 Hz). Hybrid FE–WB models
+/// are not estimated.
+pub fn size_estimate(model: &Model, f: f64, n_trunc: f64) -> Result<(usize, f64), String> {
+    if model.fe.is_some() {
+        return Ok((0, 0.0));
+    }
+    let prep = model.prepare()?;
+    let set = wbm::solver::Settings::new(f, n_trunc);
+    let k = C64::new(2.0 * std::f64::consts::PI * f, 0.0) / model.fluid.c_complex();
+    let sets = wbm::solver::build_sets(&prep, k, &set)?;
+    let n: usize = sets.iter().map(|w| w.len()).sum();
+    Ok((n, 4.0 * 16.0 * (n as f64).powi(2) / 1e9))
+}
+
+/// Widens the plot window of a 3D model (its cut planes) to contain the points `pts` with a margin; a baffle stays
+/// the lower limit.
+fn widen_view(m: &mut Model, pts: &[[f64; 3]], margin: f64) {
+    if m.defaults.view.len() != 6 {
+        return;
+    }
+    let floor = m.baffle.as_ref().map(|b| b.offset);
+    let v = &mut m.defaults.view;
+    for p in pts {
+        for k in 0..3 {
+            v[k] = v[k].min(p[k] - margin);
+            v[3 + k] = v[3 + k].max(p[k] + margin);
+        }
+    }
+    if let Some(z) = floor {
+        v[2] = z;
+    }
+}
+
+/// The tones of the CFD rotors wired to a wave based model: one analysis frequency per blade passing harmonic of
+/// every rotor inside the analysis band, solved by its own model with the equivalent point sources of that
+/// harmonic. Time convention of the WBM crate and of the rotor harmonics: p(t) = Re(P e^{+iωt}), outgoing waves
+/// e^{−ikr}/r, so the amplitudes of [`RotorTones::src`] go in as they are.
+struct RotorChain<'t> {
+    rotors: Vec<&'t RotorTones>,
+    /// (index into `rotors`, harmonic m, frequency [Hz]) of every tone, by frequency
+    tones: Vec<(usize, usize, f64)>,
+    /// speed of sound and density of the acoustic fluid: the wavelength of the sources
+    c: f64,
+    rho: f64,
+}
+
+impl<'t> RotorChain<'t> {
+    fn new(project: &Project, case: usize, comp: &crate::model::Component, wired: &[&crate::model::Component], all: Option<&'t [RotorTones]>, band: (f64, f64)) -> Result<RotorChain<'t>, String> {
+        let all = all.ok_or("a CFD rotor is the source of the acoustic model in the Transient study only: its loads come from the CFD run")?;
+        let (c, rho, dim3) = domain_fluid(project, case, comp)?;
+        if !dim3 {
+            return Err("a CFD rotor radiates in three dimensions: set the dimension of the Acoustic Fluid Domain to 3D".into());
+        }
+        let mut rotors = vec![];
+        for w in wired {
+            let r = all.iter().find(|r| r.comp == w.name).ok_or_else(|| format!("{}: the rotor has no tonal source (it did not turn in the CFD run; is it wired to a CFD domain?)", w.name))?;
+            rotors.push(r);
+        }
+        let mut tones = vec![];
+        for (ri, r) in rotors.iter().enumerate() {
+            for m in 1..=r.harmonics {
+                let f = r.freq(m);
+                if f >= band.0 && f <= band.1 {
+                    tones.push((ri, m, f));
+                }
+            }
+        }
+        if tones.is_empty() {
+            let bpf: Vec<String> = rotors.iter().map(|r| crate::model::fmt_num(r.freq(1))).collect();
+            return Err(format!(
+                "no rotor tone lies between {} and {} Hz (blade passing frequency {} Hz): set the lowest and highest frequency of the Acoustics (WBM) analysis around the tones",
+                crate::model::fmt_num(band.0),
+                crate::model::fmt_num(band.1),
+                bpf.join(", ")
+            ));
+        }
+        tones.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(RotorChain { rotors, tones, c, rho })
+    }
+
+    fn freqs(&self) -> Vec<f64> {
+        self.tones.iter().map(|t| t.2).collect()
+    }
+
+    /// The rotor of tone `i` in the acoustic fluid (the wavelength and density of the model, blade 0 at azimuth 0 at t = 0).
+    fn tuned(&self, i: usize) -> (RotorSource, f64, usize) {
+        let (ri, m, _) = self.tones[i];
+        let r = self.rotors[ri];
+        let mut s = r.src.clone();
+        s.c0 = self.c;
+        s.rho0 = self.rho;
+        s.phase = 0.0;
+        (s, r.omega, m)
+    }
+
+    /// Equivalent point sources of tone `i` (amplitudes A of p = A e^{−ikr}/r).
+    fn sources(&self, i: usize) -> Vec<Source> {
+        let (s, w, m) = self.tuned(i);
+        s.equivalent_sources(w, m).into_iter().map(|(pos, a)| Source { pos, strength: a, kind: SourceKind::Amplitude }).collect()
+    }
+
+    /// Level [dB] of tone `i` at `x` straight from the Ffowcs Williams–Hawkings model: the rotor alone in the
+    /// fluid, with a rigid plane z = `floor` where the model has a baffle (the reference of the wave based result).
+    fn direct_spl(&self, i: usize, x: [f64; 3], floor: Option<f64>) -> f64 {
+        let (s, w, m) = self.tuned(i);
+        let mirror = floor.map(|z| Mirror { point: [0.0, 0.0, z], normal: [0.0, 0.0, 1.0], refl: 1.0 });
+        let p = s.harmonics(w, x, m, mirror.as_ref());
+        crate::cfd::acoustic::spl(p[m - 1].norm() / 2f64.sqrt())
     }
 }
 
@@ -1187,7 +1275,7 @@ fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
     0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
 }
 
-/// Runs the Acoustics (WBM) analysis `comp_id`. `rad` is what its 'body' port is connected to,
+/// Runs the Acoustics (WBM) analysis `comp_id`. `rad` is what its 'body' interface is connected to,
 /// with the vibration computed by the study.
 pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Option<&TransientSignals>, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(Vec<Spectrum>, Option<FieldResult>), String> {
     let c = project.comp(comp_id).ok_or("component not found")?;
@@ -1207,6 +1295,13 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Opti
     let mut mic = mics(&p.text("mics"));
     match mode.as_str() {
         "Acoustic model built on the map" => {
+            // CFD rotors wired to the domain: one analysis frequency per blade passing harmonic inside the band
+            let wired = rotor_comps(project, c);
+            let rotor = if wired.is_empty() { None } else { Some(RotorChain::new(project, case, c, &wired, tr.map(|t| t.rotors), (p.num("f_min")?, p.num("f_max")?))?) };
+            let fs = match &rotor {
+                Some(r) => r.freqs(),
+                None => fs,
+            };
             // excitation spectra (constant, or Fourier transforms of transient signals)
             let mut amps: std::collections::HashMap<(u32, &str), Vec<C64>> = std::collections::HashMap::new();
             let mut driven = false;
@@ -1226,16 +1321,51 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Opti
             }
             let amps = &amps;
             let at = |i: usize| move |a: &crate::model::Component, key: &str| -> Result<C64, String> { amps.get(&(a.id, key)).map(|v| v[i]).ok_or_else(|| format!("{}: no amplitude '{key}'", a.name)) };
-            let n_models = if driven { fs.len() } else { 1 };
+            let n_models = if driven || rotor.is_some() { fs.len() } else { 1 };
             let mut models = Vec::with_capacity(n_models);
             for i in 0..n_models {
-                let (model, m) = build_model_with(project, case, c, &at(i))?;
+                let extra = rotor.as_ref().map(|r| r.sources(i)).unwrap_or_default();
+                let (model, m) = build_model_with_sources(project, case, c, &at(i), &extra)?;
                 if i == 0 && !m.is_empty() {
                     mic = m;
                 }
                 models.push(model);
             }
-            let s = sweep(&models, &fs, n_trunc, &mic, &c.name, store, res, &mut field, cancel, progress)?;
+            if let Some(rc) = &rotor {
+                // the wave count (memory) of every tone is checked before the first solve: a model of many wavelengths or a
+                // long thin obstacle needs far more memory than a compact one
+                let limit = memory_limit_gb();
+                for (model, f) in models.iter().zip(&fs) {
+                    let (n, gb) = size_estimate(model, *f, n_trunc)?;
+                    if gb > limit {
+                        return Err(format!(
+                            "the wave based model needs about {} GB at {} Hz ({n} unknowns, limit {} GB): use compact obstacles (a few wavelengths across), lower the highest tone, or raise the limit with OMP_WBM_MAX_GB",
+                            crate::model::fmt_num(gb),
+                            crate::model::fmt_num(*f),
+                            crate::model::fmt_num(limit)
+                        ));
+                    }
+                }
+                let pts: Vec<[f64; 3]> = rc.rotors.iter().map(|r| r.src.hub).chain(mic.iter().copied()).collect();
+                for model in models.iter_mut() {
+                    widen_view(model, &pts, 0.6);
+                }
+            }
+            let mut s = sweep(&models, &fs, n_trunc, &mic, &c.name, store, res, &mut field, cancel, progress)?;
+            if let Some(rc) = &rotor {
+                // the sources are inside the model: the radiated power through the truncation sphere is not the rotor's.
+                // Every tone gets the level of the rotor alone (FW-H, with the baffle as a rigid plane) for comparison.
+                s.retain(|x| x.name != "radiated power" && x.name != "sound power level");
+                for x in s.iter_mut().filter(|x| x.name.starts_with("SPL at (")) {
+                    x.name.push_str(", rotor tones");
+                }
+                let floor = models[0].baffle.as_ref().map(|b| b.offset);
+                for m in &mic {
+                    let data: Vec<f64> = (0..fs.len()).map(|i| rc.direct_spl(i, *m, floor)).collect();
+                    s.push(spec(&c.name, format!("FW-H direct SPL at ({}, {}, {}), rotor tones", m[0], m[1], m[2]), "dB", fs.clone(), data));
+                }
+                s.push(spec(&c.name, "rotor tone harmonic number, rotor tones".into(), "-", fs.clone(), rc.tones.iter().map(|t| t.1 as f64).collect()));
+            }
             Ok((s, field))
         }
         "WBM example model" | "WBM model file (JSON)" => {
@@ -1261,7 +1391,7 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Opti
             // radiating surface: OBJ with one object per patch, per-frequency patch normal
             // velocities, center and half extent, frequencies, surface velocity spectrum
             let (obj, names, center, ext, fs, vns, vel, label) = match rad {
-                Radiator::None => return Err("connect the 'body' port to a rigid body or an FE Solid Part".into()),
+                Radiator::None => return Err("connect the 'body' interface to a rigid body or an FE Solid Part".into()),
                 Radiator::Rigid { shape, dims, pos, quat, hist, harmonic } => {
                     // complex velocity amplitudes [V; Ω] per frequency
                     let (fs, amps): (Vec<f64>, Vec<[C64; 6]>) = match (harmonic, hist) {

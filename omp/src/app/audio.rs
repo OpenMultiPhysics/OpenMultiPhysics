@@ -9,7 +9,6 @@ use super::icons::{self, ui};
 use super::viewkit;
 use egui_plot::{Line, Plot};
 use omp::audio::{self, Clip, Excitation, Settings, Source};
-use omp::model::fmt_num;
 use omp::run::CaseResult;
 
 #[derive(Default)]
@@ -205,13 +204,16 @@ impl AudioView {
                     ui.radio_value(&mut s.normalize, true, "normalized (−1 dBFS)");
                     ui.radio_value(&mut s.normalize, false, "calibrated");
                     if !s.normalize {
-                        ui.add(egui::DragValue::new(&mut s.full_scale).speed(0.5).range(1e-3..=1e7).prefix("full scale ").suffix(" Pa")).on_hover_text(format!("This pressure plays at full scale ({} dB SPL peak): different signals keep their true relative loudness", fmt_num((20.0 * (s.full_scale / 2e-5).log10()).round())));
+                        ui.add(egui::DragValue::new(&mut s.full_scale).speed(0.5).range(1e-3..=1e7).prefix("full scale ").suffix(" Pa")).on_hover_text(format!("This pressure plays at full scale ({} dB SPL peak): different signals keep their true relative loudness", viewkit::fmt2(20.0 * (s.full_scale / 2e-5).log10())));
                     }
                 });
                 ui.end_row();
             }
             ui.label("High-pass");
             ui.add(egui::DragValue::new(&mut s.highpass).speed(1.0).range(0.0..=2000.0).suffix(" Hz")).on_hover_text("Removes the mean pressure and slow drift of the clip");
+            ui.end_row();
+            ui.label("Low-pass");
+            ui.add(egui::DragValue::new(&mut s.lowpass).speed(50.0).range(1000.0..=audio::MAX_AUDIO_HZ).suffix(" Hz")).on_hover_text("The preview is limited to the audible band: content above this corner (at most 20 kHz) is removed");
             ui.end_row();
             ui.label("Realism");
             ui.checkbox(&mut s.realism, "additional postprocessing").on_hover_text(
@@ -243,7 +245,7 @@ impl AudioView {
             }
         });
         if let Some(r) = src.resolved {
-            ui.label(RichText::new(format!("The gas grid resolves sound up to ≈ {} kHz (ten cells per wavelength); finer pipe cells give more high-frequency content.", fmt_num((r * 1e-2).round() / 10.0))).small().weak());
+            ui.label(RichText::new(format!("The gas grid resolves sound up to ≈ {} kHz (ten cells per wavelength); finer pipe cells give more high-frequency content.", viewkit::fmt2(r * 1e-3))).small().weak());
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -316,11 +318,11 @@ impl AudioView {
         ui.separator();
         let stale = *set != self.set;
         ui.label(RichText::new(format!(
-            "{}: {} s at {} Hz{}{}",
+            "{}: {} at {} Hz{}{}",
             clip.note,
-            fmt_num((clip.seconds() * 100.0).round() / 100.0),
+            viewkit::fmt_time(clip.seconds()),
             clip.rate,
-            if !set.normalize && !src.is_spectrum() { format!(", peak {} Pa", fmt_num(clip.peak)) } else { String::new() },
+            if !set.normalize && !src.is_spectrum() { format!(", peak {} Pa", viewkit::fmt2(clip.peak)) } else { String::new() },
             if stale { " — settings changed, press Render" } else { "" }
         )).small());
         if clip.clipped {

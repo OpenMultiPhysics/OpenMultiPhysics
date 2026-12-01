@@ -16,12 +16,13 @@
 
 use super::cfd_view::{self, Lines, Overlay};
 use super::view3d::NodeValues;
+use super::viewkit::{fmt2, FieldVis};
 use eframe::egui::{self, Color32, RichText};
 use omp::assemble::{Anchor, TriSurf, Visual};
-use omp::cfd::viz::{DomainViz, FieldFrame, ObjKind, VolFrame};
-use omp::model::fmt_num;
+use omp::cfd::viz::{DomainViz, ExtraMeta, FieldFrame, ObjKind, VolFrame};
 use omp::run::{CaseResult, Snapshot};
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,36 +39,79 @@ pub enum VField {
     Pressure,
     Vorticity,
     Temperature,
+    /// extra scalar field `i` of the shown result (chemistry: species mass / mole fractions, mixture molar mass), by its
+    /// place in the catalogue of the extra fields of all its domains (see [`set_extras`])
+    Extra(u16),
+}
+
+thread_local! {
+    /// The extra scalar fields of the result shown (union over its domains, by name, in the order of appearance).
+    static EXTRAS: RefCell<Vec<ExtraMeta>> = const { RefCell::new(vec![]) };
+}
+
+/// Sets the catalogue of extra fields of the domains shown (the meaning of [`VField::Extra`]).
+fn set_extras(ds: &[DomainViz]) {
+    EXTRAS.with(|e| {
+        let mut v: Vec<ExtraMeta> = vec![];
+        for m in ds.iter().flat_map(|d| d.extras.iter()) {
+            if !v.iter().any(|x| x.name == m.name) {
+                v.push(m.clone());
+            }
+        }
+        *e.borrow_mut() = v;
+    });
+}
+
+fn extra_meta(i: u16) -> Option<ExtraMeta> {
+    EXTRAS.with(|e| e.borrow().get(i as usize).cloned())
+}
+
+/// Index of the extra field `f` in a domain's own list (None: not a extra field, or not in this domain).
+fn extra_index(f: VField, d: &DomainViz) -> Option<usize> {
+    let VField::Extra(i) = f else { return None };
+    let m = extra_meta(i)?;
+    d.extras.iter().position(|x| x.name == m.name)
 }
 
 impl VField {
     pub const ALL: [VField; 7] = [VField::Speed, VField::Ux, VField::Uy, VField::Uz, VField::Pressure, VField::Vorticity, VField::Temperature];
-    pub fn name(self) -> &'static str {
+    /// The flow quantities and the extra fields of the shown result.
+    fn fields() -> Vec<VField> {
+        let n = EXTRAS.with(|e| e.borrow().len());
+        VField::ALL.iter().copied().chain((0..n.min(u16::MAX as usize)).map(|i| VField::Extra(i as u16))).collect()
+    }
+    pub fn name(self) -> String {
         match self {
-            VField::Speed => "speed |u|",
-            VField::Ux => "velocity u_x",
-            VField::Uy => "velocity u_y",
-            VField::Uz => "velocity u_z",
-            VField::Pressure => "gauge pressure",
-            VField::Vorticity => "vorticity |ω|",
-            VField::Temperature => "temperature",
+            VField::Speed => "speed |u|".into(),
+            VField::Ux => "velocity u_x".into(),
+            VField::Uy => "velocity u_y".into(),
+            VField::Uz => "velocity u_z".into(),
+            VField::Pressure => "gauge pressure".into(),
+            VField::Vorticity => "vorticity |ω|".into(),
+            VField::Temperature => "temperature".into(),
+            VField::Extra(i) => extra_meta(i).map(|m| m.name).unwrap_or_else(|| "(not in this result)".into()),
         }
     }
-    pub fn unit(self) -> &'static str {
+    pub fn unit(self) -> String {
         match self {
-            VField::Speed | VField::Ux | VField::Uy | VField::Uz => "m/s",
-            VField::Pressure => "Pa",
-            VField::Vorticity => "1/s",
-            VField::Temperature => "K",
+            VField::Speed | VField::Ux | VField::Uy | VField::Uz => "m/s".into(),
+            VField::Pressure => "Pa".into(),
+            VField::Vorticity => "1/s".into(),
+            VField::Temperature => "K".into(),
+            VField::Extra(i) => extra_meta(i).map(|m| m.unit).unwrap_or_default(),
         }
     }
     pub fn signed(self) -> bool {
-        matches!(self, VField::Ux | VField::Uy | VField::Uz | VField::Pressure)
+        match self {
+            VField::Extra(i) => extra_meta(i).is_some_and(|m| m.signed),
+            _ => matches!(self, VField::Ux | VField::Uy | VField::Uz | VField::Pressure),
+        }
     }
     pub fn available(self, d: &DomainViz) -> bool {
         match self {
             VField::Uz => d.dim3,
             VField::Temperature => d.thermal,
+            VField::Extra(_) => extra_index(self, d).is_some(),
             _ => true,
         }
     }
@@ -166,6 +210,9 @@ pub struct Cfg {
     pub part_seed: Seed,
     /// color of streamlines, arrows and particles (None: plain)
     pub flow_color: Option<VField>,
+    /// the primary field visuals (volume isosurface / point cloud, pressure on the flexible parts) can be hidden to
+    /// see the slices, flow lines and particles; opacity of the slices
+    pub vis: FieldVis,
 }
 
 impl Default for Cfg {
@@ -195,6 +242,7 @@ impl Default for Cfg {
             part_size: 3.0,
             part_seed: Seed::Upstream,
             flow_color: Some(VField::Speed),
+            vis: FieldVis::default(),
         }
     }
 }
@@ -218,6 +266,8 @@ struct Grid {
     zeros: OnceLock<Vec<f32>>,
     /// values with the solid blocks filled from the fluid next to them, by quantity
     filled: Mutex<HashMap<VField, Arc<Vec<f32>>>>,
+    /// extra scalar fields of the domain (its own order of `DomainViz::extras`), by name
+    extra: Vec<(String, Vec<f32>)>,
 }
 
 /// Position in a grid: base node and fractions along the axes.
@@ -230,13 +280,15 @@ struct Loc {
 impl Grid {
     fn new(n: [usize; 3], lo: [f64; 3], size: [f64; 3], u: [Vec<f32>; 3], p: Vec<f32>, t: Vec<f32>, solid: Vec<f32>) -> Grid {
         let h = [0, 1, 2].map(|k| size[k] / n[k].max(1) as f64);
-        Grid { n, lo, h, u, p, t, solid, speed: OnceLock::new(), vort: OnceLock::new(), zeros: OnceLock::new(), filled: Default::default() }
+        Grid { n, lo, h, u, p, t, solid, speed: OnceLock::new(), vort: OnceLock::new(), zeros: OnceLock::new(), filled: Default::default(), extra: vec![] }
     }
 
-    fn from_vol(v: &VolFrame, lo: [f64; 3], size: [f64; 3]) -> Grid {
+    fn from_vol(v: &VolFrame, lo: [f64; 3], size: [f64; 3], extras: &[ExtraMeta]) -> Grid {
         // the quantities decoded side by side
         let ((ux, uy), (uz, (p, t))) = rayon::join(|| rayon::join(|| v.ux.decode(), || v.uy.decode()), || rayon::join(|| v.uz.decode(), || rayon::join(|| v.p.decode(), || v.temp.decode())));
-        Grid::new(v.n, lo, size, [ux, uy, uz], p, t, v.solid.iter().map(|s| *s as f32 / 255.0).collect())
+        let mut g = Grid::new(v.n, lo, size, [ux, uy, uz], p, t, v.solid.iter().map(|s| *s as f32 / 255.0).collect());
+        g.extra = extras.iter().zip(&v.extra).map(|(m, q)| (m.name.clone(), q.decode())).collect();
+        g
     }
 
     /// The flow only (velocities and solids; no pressure or temperature): what tracing needs.
@@ -256,7 +308,9 @@ impl Grid {
         let lo = fr.lo(d.axes);
         let size = [d.extent[0], d.extent[1], d.size[2].max(1e-9)];
         let temp = if fr.temp.len() == np { fr.temp.clone() } else { vec![] };
-        Grid::new([fr.w, fr.h, 1], lo, size, [fr.ua.clone(), fr.ub.clone(), vec![0.0; np]], fr.p.clone(), temp, fr.solid.iter().map(|s| *s as f32 / 255.0).collect())
+        let mut g = Grid::new([fr.w, fr.h, 1], lo, size, [fr.ua.clone(), fr.ub.clone(), vec![0.0; np]], fr.p.clone(), temp, fr.solid.iter().map(|s| *s as f32 / 255.0).collect());
+        g.extra = d.extras.iter().zip(&fr.extra).map(|(m, e)| (m.name.clone(), e.v.clone())).collect();
+        g
     }
 
     fn len(&self) -> usize {
@@ -323,6 +377,13 @@ impl Grid {
             VField::Temperature => self.zeros.get_or_init(|| vec![0.0; self.len()]),
             VField::Speed => self.speed.get_or_init(|| (0..self.len()).map(|i| (self.u[0][i].powi(2) + self.u[1][i].powi(2) + self.u[2][i].powi(2)).sqrt()).collect()),
             VField::Vorticity => self.vort.get_or_init(|| self.vorticity()),
+            VField::Extra(i) => {
+                let name = extra_meta(i).map(|m| m.name).unwrap_or_default();
+                match self.extra.iter().find(|(n, v)| *n == name && v.len() == self.len()) {
+                    Some((_, v)) => v,
+                    None => self.zeros.get_or_init(|| vec![0.0; self.len()]),
+                }
+            }
         }
     }
 
@@ -402,6 +463,10 @@ fn plane_values(f: VField, fr: &FieldFrame, d: &DomainViz) -> Vec<f32> {
         // the plane has the in-plane derivatives only: its normal component
         VField::Vorticity => fr.vorticity(d.extent).into_iter().map(f32::abs).collect(),
         VField::Temperature => if fr.temp.is_empty() { vec![0.0; fr.w * fr.h] } else { fr.temp.clone() },
+        VField::Extra(_) => match extra_index(f, d).and_then(|k| fr.extra.get(k)) {
+            Some(e) if e.v.len() == fr.w * fr.h => e.v.clone(),
+            _ => vec![0.0; fr.w * fr.h],
+        },
     }
 }
 
@@ -807,8 +872,17 @@ fn norm_in(v: f32, rg: (f32, f32)) -> f32 {
 
 fn combo_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut VField, ds: &[DomainViz]) {
     egui::ComboBox::from_id_salt(id).selected_text(v.name()).width(130.0).show_ui(ui, |ui| {
-        for f in VField::ALL {
+        let mut group = String::new();
+        for f in VField::fields() {
             if ds.iter().any(|d| f.available(d)) {
+                // extra fields under the heading of their group (e.g. "Species")
+                if let VField::Extra(i) = f
+                    && let Some(m) = extra_meta(i)
+                    && m.group != group
+                {
+                    group = m.group.clone();
+                    ui.label(RichText::new(&group).small().strong());
+                }
                 ui.selectable_value(v, f, f.label());
             }
         }
@@ -816,9 +890,9 @@ fn combo_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v:
 }
 
 fn combo_opt_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut Option<VField>, ds: &[DomainViz], none: &str) {
-    egui::ComboBox::from_id_salt(id).selected_text(v.map(|f| f.name()).unwrap_or(none)).width(130.0).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).selected_text(v.map(|f| f.name()).unwrap_or_else(|| none.to_string())).width(130.0).show_ui(ui, |ui| {
         ui.selectable_value(v, None, none);
-        for f in VField::ALL {
+        for f in VField::fields() {
             if ds.iter().any(|d| f.available(d)) {
                 ui.selectable_value(v, Some(f), f.label());
             }
@@ -833,12 +907,14 @@ impl Cfd3d {
             return;
         }
         let ds = domains(r);
+        set_extras(ds);
         let any_vol = ds.iter().any(has_volume);
         let any3 = ds.iter().any(|d| d.dim3);
         let c = &mut self.cfg;
         ui.separator();
         ui.label(RichText::new("CFD domains").strong());
         ui.checkbox(&mut c.show, "boxes, bodies, rotors and probes").on_hover_text("Outline of every fluid domain with its immersed bodies, rotors and probes");
+        c.vis.controls(ui, "volume field and surface pressure", true);
         if ds.iter().any(|d| !d.surfs.is_empty()) {
             ui.checkbox(&mut c.surf_p, "Surface pressure on flexible parts").on_hover_text("Color the flexible FE parts coupled to the fluid by the fluid pressure on their surface (shells: the pressure difference across them)");
         }
@@ -862,7 +938,7 @@ impl Cfd3d {
                     }
                 });
                 if s.axis != SliceAxis::Plane {
-                    ui.add(egui::Slider::new(&mut s.pos, 0.0..=1.0).text("position").fixed_decimals(3)).on_hover_text("Position across the box (0: lower face, 1: upper face)");
+                    ui.add(egui::Slider::new(&mut s.pos, 0.0..=1.0).text("position").max_decimals(2)).on_hover_text("Position across the box (0: lower face, 1: upper face)");
                 }
             }
             if let Some(i) = remove {
@@ -926,14 +1002,14 @@ impl Cfd3d {
             }
             match c.vol_mode {
                 VolMode::Iso => {
-                    ui.add(egui::Slider::new(&mut c.iso_level, 0.0..=1.0).text("level (of the range)").fixed_decimals(3));
+                    ui.add(egui::Slider::new(&mut c.iso_level, 0.0..=1.0).text("level (of the range)").max_decimals(2));
                     ui.horizontal(|ui| {
                         ui.label("Color by");
                         combo_opt_field(ui, "cfd3d_ic", &mut c.iso_color, ds, "its level");
                     });
                 }
                 VolMode::Cloud => {
-                    ui.add(egui::Slider::new(&mut c.cloud_min, 0.0..=0.99).text("from (of the range)").fixed_decimals(2)).on_hover_text("Points where the quantity (its magnitude for signed quantities) exceeds this fraction of its range; more opaque with larger values");
+                    ui.add(egui::Slider::new(&mut c.cloud_min, 0.0..=0.99).text("from (of the range)").max_decimals(2)).on_hover_text("Points where the quantity (its magnitude for signed quantities) exceeds this fraction of its range; more opaque with larger values");
                     ui.add(egui::Slider::new(&mut c.cloud_size, 1.0..=12.0).text("point size"));
                     ui.add(egui::Slider::new(&mut c.cloud_alpha, 0.05..=1.0).text("opacity"));
                 }
@@ -986,6 +1062,7 @@ impl Cfd3d {
             return;
         }
         let ds = domains(r);
+        set_extras(ds);
         if new_case && ds.iter().any(|d| d.thermal) {
             for s in self.cfg.slices.iter_mut().filter(|s| s.field == VField::Speed) {
                 s.field = VField::Temperature;
@@ -1031,7 +1108,7 @@ impl Cfd3d {
             return Some(g.clone());
         }
         let fr = &d.frames[fi];
-        let g = Rc::new(if d.dim3 { Grid::from_vol(fr.vol.as_ref()?, fr.lo(d.axes), d.size) } else { Grid::from_plane(fr, d) });
+        let g = Rc::new(if d.dim3 { Grid::from_vol(fr.vol.as_ref()?, fr.lo(d.axes), d.size, &d.extras) } else { Grid::from_plane(fr, d) });
         self.cache.grids.push(((di, fi), g.clone()));
         if self.cache.grids.len() > 6 {
             self.cache.grids.remove(0);
@@ -1057,7 +1134,7 @@ impl Cfd3d {
                 let skip = if d.frames.len() > 4 { 1 } else { 0 };
                 for fr in d.frames.iter().skip(skip) {
                     match (&fr.vol, d.dim3) {
-                        (Some(v), true) => merge(of_grid(&Grid::from_vol(v, fr.lo(d.axes), d.size))),
+                        (Some(v), true) => merge(of_grid(&Grid::from_vol(v, fr.lo(d.axes), d.size, &d.extras))),
                         _ => merge(cfd_view::range_of(&plane_values(f, fr, d), &fr.solid, f.signed())),
                     }
                 }
@@ -1125,6 +1202,7 @@ impl Cfd3d {
             return out;
         }
         let ds = domains(r);
+        set_extras(ds);
         let t = snap.t;
         let shown: Vec<(usize, usize)> = ds.iter().enumerate().filter(|(_, d)| d.size[0] > 0.0 && !d.frames.is_empty()).map(|(i, d)| (i, cfd_view::frame_at(d, t))).collect();
         // extent of all boxes over the run (camera fit, ground grid)
@@ -1158,8 +1236,10 @@ impl Cfd3d {
             use_f(s.field);
         }
         let any_vol = shown.iter().any(|(di, _)| has_volume(&ds[*di]));
+        // a hidden primary field needs no range or legend
+        let vmode = if self.cfg.vis.primary { self.cfg.vol_mode } else { VolMode::None };
         if any_vol {
-            match self.cfg.vol_mode {
+            match vmode {
                 VolMode::Iso => {
                     use_f(self.cfg.vol_field);
                     if let Some(f) = self.cfg.iso_color {
@@ -1186,6 +1266,7 @@ impl Cfd3d {
             Color32::from_rgb(mix(c.r(), solid_c[0]), mix(c.g(), solid_c[1]), mix(c.b(), solid_c[2]))
         };
         let res = self.cfg.res.max(8);
+        let vis = self.cfg.vis;
         for (di, fi) in shown.clone() {
             let d = &ds[di];
             let fr = &d.frames[fi];
@@ -1213,7 +1294,7 @@ impl Cfd3d {
                             let v = bilinear(&fluid, w, h, x, y);
                             let sf = bilinear(&solid, w, h, x, y);
                             verts.push(world(x, y));
-                            cols.push(shade(cm(norm_in(v, rg)), sf));
+                            cols.push(vis.slice_color(shade(cm(norm_in(v, rg)), sf)));
                         }
                     }
                     out.surfaces.push((verts, grid_tris(nx, ny), cols, false));
@@ -1242,7 +1323,7 @@ impl Cfd3d {
                             p[b0] = g.lo[b0] + i as f64 / (nx - 1) as f64 * e0;
                             p[b1] = g.lo[b1] + j as f64 / (ny - 1) as f64 * e1;
                             let col = match g.locate(p) {
-                                Some(l) => shade(cm(norm_in(g.at(&fluid, l), rg)), g.at(&g.solid, l)),
+                                Some(l) => vis.slice_color(shade(cm(norm_in(g.at(&fluid, l), rg)), g.at(&g.solid, l))),
                                 None => Color32::TRANSPARENT,
                             };
                             verts.push(p);
@@ -1256,7 +1337,7 @@ impl Cfd3d {
             let Some(g) = grid else { continue };
             // ---- the volume
             let vf = self.cfg.vol_field;
-            if vf.available(d) {
+            if vf.available(d) && vis.primary {
                 match self.cfg.vol_mode {
                     VolMode::Iso => {
                         let rg = ranges[&vf];
@@ -1406,7 +1487,7 @@ impl Cfd3d {
         }
         // legends
         let mut legends: Vec<(String, f32, f32)> = used.iter().filter(|f| ranges.contains_key(f)).map(|f| (f.label(), ranges[f].0, ranges[f].1)).collect();
-        if self.cfg.surf_p && let Some(nv) = self.surface_pressure(ds, &shown) {
+        if self.cfg.surf_p && vis.primary && let Some(nv) = self.surface_pressure(ds, &shown) {
             legends.push(("surface pressure [Pa]".to_string(), nv.range.0, nv.range.1));
             out.values = Some(nv);
         }
@@ -1520,7 +1601,7 @@ impl Cfd3d {
             let fr = &d.frames[s.fi];
             let lo = fr.lo(d.axes);
             let tol = 1e-4 * d.size.iter().cloned().fold(0.0, f64::max).max(1e-9);
-            let pos = format!("{} · x = {} m, y = {} m, z = {} m", d.comp, fmt_num(p[0]), fmt_num(p[1]), fmt_num(p[2]));
+            let pos = format!("{} · x = {} m, y = {} m, z = {} m", d.comp, fmt2(p[0]), fmt2(p[1]), fmt2(p[2]));
             match s.at {
                 None => {
                     if (p[d.axes[2]] - lo[d.axes[2]] - d.plane_at).abs() > tol && d.dim3 {
@@ -1536,16 +1617,16 @@ impl Cfd3d {
                     let mut text = format!(
                         "{pos}\n{} = {} {}\nu_{} = {}, u_{} = {} m/s, p = {} Pa",
                         s.field.name(),
-                        fmt_num(b(&v)),
+                        fmt2(b(&v)),
                         s.field.unit(),
                         ax[d.axes[0]],
-                        fmt_num(b(&fr.ua)),
+                        fmt2(b(&fr.ua)),
                         ax[d.axes[1]],
-                        fmt_num(b(&fr.ub)),
-                        fmt_num(b(&fr.p))
+                        fmt2(b(&fr.ub)),
+                        fmt2(b(&fr.p))
                     );
                     if !fr.temp.is_empty() {
-                        text += &format!(", T = {} K", fmt_num(b(&fr.temp)));
+                        text += &format!(", T = {} K", fmt2(b(&fr.temp)));
                     }
                     let (i, j) = ((x.round().max(0.0) as usize).min(fr.w - 1), (y.round().max(0.0) as usize).min(fr.h - 1));
                     if fr.solid[j * fr.w + i] > 127 {
@@ -1563,15 +1644,15 @@ impl Cfd3d {
                     let mut text = format!(
                         "{pos}\n{} = {} {}\nu = ({}, {}, {}) m/s, p = {} Pa",
                         s.field.name(),
-                        fmt_num(g.at(g.values(s.field), l) as f64),
+                        fmt2(g.at(g.values(s.field), l) as f64),
                         s.field.unit(),
-                        fmt_num(u[0] as f64),
-                        fmt_num(u[1] as f64),
-                        fmt_num(u[2] as f64),
-                        fmt_num(g.at(&g.p, l) as f64)
+                        fmt2(u[0] as f64),
+                        fmt2(u[1] as f64),
+                        fmt2(u[2] as f64),
+                        fmt2(g.at(&g.p, l) as f64)
                     );
                     if g.t.len() == g.len() {
-                        text += &format!(", T = {} K", fmt_num(g.at(&g.t, l) as f64));
+                        text += &format!(", T = {} K", fmt2(g.at(&g.t, l) as f64));
                     }
                     if g.at(&g.solid, l) > 0.5 {
                         text += "\n(solid)";

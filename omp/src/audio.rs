@@ -34,6 +34,36 @@ pub struct Recorder {
     idx: Vec<(usize, usize)>,
     every: usize,
     tracks: Vec<Track>,
+    /// tonal sources of the CFD rotors (synthesized at the audio rate when the run ends)
+    tones: Vec<ToneRec>,
+    tone_every: usize,
+}
+
+/// Name of the synthesized rotor sound track.
+pub const TONAL_SOUND: &str = "sound pressure, tonal noise (steady loading + thickness, no broadband)";
+
+/// Sample rate [Hz] of the synthesized rotor tones.
+const TONE_RATE: f64 = 48_000.0;
+
+/// The knots of one CFD rotor's tonal source over the run.
+struct ToneRec {
+    comp: String,
+    blades: usize,
+    knots: Vec<crate::cfd::acoustic::ToneKnot>,
+}
+
+impl ToneRec {
+    /// The tonal sound pressure at the rotor's microphone at the audio rate (silent rotors give none).
+    fn track(&self) -> Option<Track> {
+        if self.knots.len() < 8 {
+            return None;
+        }
+        let data = crate::cfd::acoustic::synthesize_tones(&self.knots, self.blades, TONE_RATE, MAX_AUDIO_HZ);
+        if data.iter().all(|v| v.abs() < 1e-12) {
+            return None;
+        }
+        Some(Track { comp: self.comp.clone(), name: TONAL_SOUND.into(), unit: "Pa".into(), t0: self.knots[0].t, dt: 1.0 / TONE_RATE, offset: 0.0, data })
+    }
 }
 
 /// Samples kept in all tracks of a run together.
@@ -54,6 +84,8 @@ impl Recorder {
         }
         let total = idx.len() * (nsteps + 1);
         let every = total.div_ceil(MAX_SAMPLES).max(1);
+        let tones: Vec<ToneRec> = b.cfd.as_ref().map(|c| c.rotor_logs().map(|(n, _)| ToneRec { comp: n.to_string(), blades: 0, knots: vec![] }).collect()).unwrap_or_default();
+        let tone_every = nsteps.div_ceil(200_000).max(1);
         let tracks = idx
             .iter()
             .map(|(i, _)| {
@@ -61,11 +93,14 @@ impl Recorder {
                 Track { comp: ch.comp.clone(), name: ch.name.clone(), unit: ch.unit.clone(), t0: 0.0, dt: dt * every as f64, offset: f64::NAN, data: Vec::with_capacity(nsteps / every + 1) }
             })
             .collect();
-        Recorder { idx, every, tracks }
+        Recorder { idx, every, tracks, tones, tone_every }
     }
 
     /// Records the state after study step `k` (0 = initial state).
     pub fn sample(&mut self, b: &crate::assemble::Built, k: usize) {
+        if k > 0 && !self.tones.is_empty() && k.is_multiple_of(self.tone_every) {
+            self.sample_tones(b);
+        }
         if self.idx.is_empty() || !k.is_multiple_of(self.every) {
             return;
         }
@@ -79,8 +114,25 @@ impl Recorder {
         }
     }
 
+    /// Records the tonal source of every CFD rotor at its last exchange (one knot per new exchange).
+    fn sample_tones(&mut self, b: &crate::assemble::Built) {
+        let Some(c) = &b.cfd else { return };
+        for (name, log) in c.rotor_logs() {
+            let (Some(st), Some(r)) = (&log.last, self.tones.iter_mut().find(|r| r.comp == name)) else { continue };
+            if r.knots.last().is_some_and(|l| st.t <= l.t) {
+                continue;
+            }
+            r.blades = st.src.blades;
+            r.knots.push(crate::cfd::acoustic::ToneKnot::from_state(st));
+        }
+    }
+
+    /// The recorded tracks: step-rate signals of the gas network and the tonal sound of the CFD rotors, synthesized
+    /// at the audio rate from the harmonic amplitudes and the integrated blade angle of the rotor model.
     pub fn finish(self) -> Vec<Track> {
-        self.tracks.into_iter().filter(|t| t.data.len() > 16).collect()
+        let mut out: Vec<Track> = self.tracks.into_iter().filter(|t| t.data.len() > 16).collect();
+        out.extend(self.tones.iter().filter_map(|r| r.track()));
+        out
     }
 }
 
@@ -128,6 +180,13 @@ impl Source {
     pub fn detail(&self) -> String {
         let f = crate::model::fmt_num;
         let res = self.resolved.map(|r| format!("; the gas grid resolves up to ≈ {} kHz", f((r * 1e-2).round() / 10.0))).unwrap_or_default();
+        if self.name == TONAL_SOUND {
+            return format!(
+                "tonal rotor noise at the rotor's microphone, synthesized at {} kHz from the harmonic amplitudes and phases of the Ffowcs Williams–Hawkings model (tones at m × blade passing frequency, the phase integrated over the run); steady loading and thickness noise only: no broadband, unsteady-load or turbulence noise; {} s",
+                f(self.rate * 1e-3),
+                f(self.duration)
+            );
+        }
         let kind = if self.radiated() { "radiated sound" } else { "pressure inside the system (not what a listener hears: a Microphone gives the radiated sound)" };
         match self.kind {
             SourceKind::Track(_) => format!("{kind}; recorded every study step: {} kHz, {} s{res}", f(self.rate * 1e-3), f(self.duration)),
@@ -140,7 +199,8 @@ impl Source {
 /// Whether a spectrum is an acoustic quantity that can be listened to.
 fn acoustic_spectrum(s: &crate::wbm_link::Spectrum) -> bool {
     let n = s.name.to_lowercase();
-    if n.ends_with(" phase") || n.contains("impedance") {
+    // a handful of rotor tones does not define a filter: their audio is the tonal track
+    if n.ends_with(" phase") || n.contains("impedance") || n.contains("rotor tones") {
         return false;
     }
     match s.unit.as_str() {
@@ -162,7 +222,9 @@ pub fn sources(r: &CaseResult) -> Vec<Source> {
         // a component of the gas network
         let gas_comp = |c: &str| r.flow.as_ref().is_some_and(|l| l.pipes.iter().any(|p| p.comp == c) || l.vols.iter().any(|x| x.comp == c) || l.mics.iter().any(|m| m.comp == c));
         for (i, ch) in r.channels.iter().enumerate() {
-            if ch.unit != "Pa" || ch.name.contains("peak") || r.audio.iter().any(|t| t.comp == ch.comp && t.name == ch.name) {
+            // the rotor's sound pressure channel (output interval) is replaced by its tonal track at the audio rate
+            let tonal = ch.name == "sound pressure" && r.audio.iter().any(|t| t.comp == ch.comp && t.name == TONAL_SOUND);
+            if ch.unit != "Pa" || ch.name.contains("peak") || tonal || r.audio.iter().any(|t| t.comp == ch.comp && t.name == ch.name) {
                 continue;
             }
             let rate = (r.time.len() - 1) as f64 / span.max(1e-300);
@@ -248,6 +310,8 @@ pub struct Settings {
     pub full_scale: f64,
     /// high-pass corner [Hz] of the output (removes the mean pressure and drift)
     pub highpass: f64,
+    /// low-pass corner [Hz] of the output; never above [`MAX_AUDIO_HZ`] (the audible band)
+    pub lowpass: f64,
     pub excitation: Excitation,
     /// fundamental of the harmonic tone [Hz]
     pub f0: f64,
@@ -262,9 +326,12 @@ pub struct Settings {
     pub room: f64,
 }
 
+/// Upper limit of the audio preview band [Hz].
+pub const MAX_AUDIO_HZ: f64 = 20_000.0;
+
 impl Default for Settings {
     fn default() -> Self {
-        Settings { rate: 48_000, speed: 1.0, seconds: 3.0, t_from: 0.0, looped: true, normalize: true, full_scale: 20.0, highpass: 20.0, excitation: Excitation::WhiteNoise, f0: 100.0, realism: true, variation: 0.03, noise_db: -12.0, room: 0.2 }
+        Settings { rate: 48_000, speed: 1.0, seconds: 3.0, t_from: 0.0, looped: true, normalize: true, full_scale: 20.0, highpass: 20.0, lowpass: MAX_AUDIO_HZ, excitation: Excitation::WhiteNoise, f0: 100.0, realism: true, variation: 0.03, noise_db: -12.0, room: 0.2 }
     }
 }
 
@@ -299,7 +366,15 @@ pub fn render(r: &CaseResult, src: &Source, s: &Settings) -> Result<Clip, String
             // the volume velocity leaving the ends radiated to a microphone
             let q: Option<Vec<f64>> = r.audio.iter().find(|q| q.comp == t.comp && q.name == "volume velocity").map(|q| q.data.iter().map(|v| *v as f64 + q.offset).collect());
             let qt = r.audio.iter().find(|q| q.comp == t.comp && q.name == "volume velocity").map(|q| (q.t0, q.dt));
-            time_clip(t.t0, t.dt, &x, fs, speed, s, qt.zip(q.as_deref()).map(|((a, b), c)| (a, b, c)))?
+            if t.name == TONAL_SOUND {
+                // the tones of the model only: no synthesized flow noise (the other realism steps stay as set)
+                let tonal = Settings { noise_db: -90.0, ..s.clone() };
+                let mut c = time_clip(t.t0, t.dt, &x, fs, speed, &tonal, None)?;
+                c.note.push_str("; tonal rotor noise only (steady loading and thickness at the blade passing harmonics, no broadband)");
+                c
+            } else {
+                time_clip(t.t0, t.dt, &x, fs, speed, s, qt.zip(q.as_deref()).map(|((a, b), c)| (a, b, c)))?
+            }
         }
         SourceKind::Channel(i) => {
             let (t0, dt, x) = uniform(&r.time, r.data.get(i).ok_or("no such channel")?)?;
@@ -311,7 +386,43 @@ pub fn render(r: &CaseResult, src: &Source, s: &Settings) -> Result<Clip, String
         }
     };
     clip.rate = fs as u32;
+    band_limit(&mut clip, s.lowpass);
     Ok(clip)
+}
+
+/// Limits the clip to the audible band: a fourth-order Butterworth low-pass (two cascaded
+/// biquads) at `fc`, never above [`MAX_AUDIO_HZ`]. Skipped when the corner is near the Nyquist
+/// frequency of the clip anyway.
+fn band_limit(clip: &mut Clip, fc: f64) {
+    let fs = clip.rate as f64;
+    let fc = fc.clamp(20.0, MAX_AUDIO_HZ);
+    if fs <= 0.0 || fc >= 0.45 * fs || clip.samples.is_empty() {
+        return;
+    }
+    let w0 = 2.0 * PI * fc / fs;
+    let (sw, cw) = w0.sin_cos();
+    let mut y: Vec<f64> = clip.samples.iter().map(|v| *v as f64).collect();
+    for q in [0.5412, 1.3066] {
+        let alpha = sw / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        let b1 = (1.0 - cw) / a0;
+        let b0 = 0.5 * b1;
+        let a1 = -2.0 * cw / a0;
+        let a2 = (1.0 - alpha) / a0;
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+        for v in y.iter_mut() {
+            let x0 = *v;
+            let o = b0 * x0 + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = o;
+            *v = o;
+        }
+    }
+    for (d, v) in clip.samples.iter_mut().zip(y) {
+        *d = v.clamp(-1.0, 1.0) as f32;
+    }
 }
 
 /// A (nearly) uniformly sampled copy of a signal given at times `t`.

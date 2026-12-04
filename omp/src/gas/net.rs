@@ -379,6 +379,50 @@ fn orifice_psi(pr: f64, g: f64) -> (f64, f64) {
     (psi, slope)
 }
 
+/// Flow function of a converging–diverging nozzle referred to the throat area, ψ(pr) with
+/// ṁ = A_t · p0 / sqrt(R·T0) · ψ, for an exit-to-throat area ratio `ar`. The flow is isentropic and subsonic
+/// down to the first critical back pressure p_sub (the exit-plane flow function ar·ψ_open of the static
+/// pressure ratio, linearized near pr = 1 like [`orifice_psi`]); below it the throat is choked and the flow
+/// does not depend on the back pressure (supersonic flow, or a normal shock in the diverging section).
+/// Returns (ψ, conductance slope referred to the throat area).
+fn nozzle_psi(pr: f64, g: f64, ar: f64) -> (f64, f64) {
+    let f = |r: f64| (2.0 * g / (g - 1.0) * (r.powf(2.0 / g) - r.powf((g + 1.0) / g))).max(0.0).sqrt();
+    let crit = (2.0 / (g + 1.0)).powf(g / (g - 1.0));
+    const LIN: f64 = 0.98;
+    let slope = f(LIN) / (1.0 - LIN);
+    let ar = ar.max(1.0);
+    let pr = pr.clamp(crit, 1.0);
+    let open = if pr > LIN { slope * (1.0 - pr) } else { f(pr) };
+    ((ar * open).min(f(crit)), ar * slope)
+}
+
+/// Area–Mach relation A/A* of isentropic flow.
+fn area_ratio(m: f64, g: f64) -> f64 {
+    (1.0 / m) * ((2.0 / (g + 1.0)) * (1.0 + 0.5 * (g - 1.0) * m * m)).powf((g + 1.0) / (2.0 * (g - 1.0)))
+}
+
+/// Subsonic and supersonic Mach numbers of the isentropic flow at the area ratio `ar` ≥ 1 (bisection on
+/// the two monotonic branches of the area–Mach relation).
+fn nozzle_mach(ar: f64, g: f64) -> (f64, f64) {
+    let ar = ar.max(1.0);
+    let (mut lo, mut hi) = (1e-6, 1.0);
+    for _ in 0..60 {
+        let m = 0.5 * (lo + hi);
+        if area_ratio(m, g) > ar { lo = m } else { hi = m }
+    }
+    let msub = 0.5 * (lo + hi);
+    let (mut lo, mut hi) = (1.0, 2.0);
+    while area_ratio(hi, g) < ar && hi < 1e3 {
+        lo = hi;
+        hi *= 2.0;
+    }
+    for _ in 0..60 {
+        let m = 0.5 * (lo + hi);
+        if area_ratio(m, g) < ar { lo = m } else { hi = m }
+    }
+    (msub, 0.5 * (lo + hi))
+}
+
 /// Upstream state of a node: stagnation pressure / temperature, total enthalpy, γ, R.
 #[derive(Clone, Copy, Debug)]
 pub struct Up {
@@ -1125,6 +1169,29 @@ impl Runtime {
         self.transfer(from, Some(to), md, up.h0, up.h0);
     }
 
+    /// Mass flow of a nozzle (throat flow area `cda`, exit-to-throat area ratio `ar`) between its two nodes:
+    /// like [`Self::orifice`] but with the flow function of [`nozzle_psi`], so the throat stays choked while
+    /// the back pressure is below the first critical pressure. No reverse flow.
+    fn nozzle_flow(&mut self, fi: usize, cda: f64, ar: f64) {
+        let (a, b) = (self.flows[fi].a, self.flows[fi].b);
+        let Some(b) = b else { return };
+        self.flows[fi].mdot = 0.0;
+        self.flows[fi].g = 0.0;
+        if cda <= 0.0 {
+            return;
+        }
+        let (ua, ub) = (self.up(a), self.up(b));
+        if ua.p0 < ub.p0 {
+            return;
+        }
+        let (psi, slope) = nozzle_psi(ub.p / ua.p0, ua.gamma, ar);
+        let k = cda * ua.p0 / (ua.r * ua.t0).sqrt();
+        let md = k * psi;
+        self.flows[fi].mdot = md;
+        self.flows[fi].g = k * slope / ua.p0;
+        self.transfer(a, Some(b), md, ua.h0, ua.h0);
+    }
+
     fn flow_rate(&mut self, fi: usize, t: f64) -> Result<(), String> {
         let tau = t - self.t;
         let cd = self.flows[fi].cd;
@@ -1155,36 +1222,45 @@ impl Runtime {
             }
             FlowKind::Nozzle { at, ae, .. } => {
                 let (at, ae) = (*at, *ae);
-                self.orifice(fi, cd * at, true);
+                // exit area of the diverging section (a nozzle without one ends at its throat)
+                let diverging = ae > at * 1.0001;
+                let ar = if diverging { ae / at } else { 1.0 };
+                self.nozzle_flow(fi, cd * at, ar);
                 let f = &self.flows[fi];
                 let (up, pb) = (self.up(f.a), f.b.map(|b| self.up(b).p).unwrap_or(101325.0));
                 let md = f.mdot.max(0.0);
                 let g = up.gamma;
+                let a_h = 0.5 * (g - 1.0);
                 let pr = pb / up.p0;
                 let crit = (2.0 / (g + 1.0)).powf(g / (g - 1.0));
-                let me = if pr < crit {
-                    if ae > at * 1.0001 {
-                        // supersonic branch of the area–Mach relation
-                        let ar = ae / at;
-                        let mut m: f64 = 2.0;
-                        for _ in 0..60 {
-                            let f = (1.0 / m) * ((2.0 / (g + 1.0)) * (1.0 + 0.5 * (g - 1.0) * m * m)).powf((g + 1.0) / (2.0 * (g - 1.0))) - ar;
-                            let h = 1e-6 * m;
-                            let f2 = (1.0 / (m + h)) * ((2.0 / (g + 1.0)) * (1.0 + 0.5 * (g - 1.0) * (m + h).powi(2))).powf((g + 1.0) / (2.0 * (g - 1.0))) - ar;
-                            m = (m - f * h / (f2 - f)).max(1.0001);
-                        }
-                        m
-                    } else {
-                        1.0
-                    }
+                let p_of = |m: f64| up.p0 * (1.0 + a_h * m * m).powf(-g / (g - 1.0));
+                // exit Mach number and static pressure of the regimes of the back pressure pb:
+                //  pb >= p_sub (first critical): subsonic isentropic flow, exit pressure = pb
+                //  p_s2e < pb < p_sub: choked throat, normal shock in the diverging section, subsonic exit at pb
+                //  pb <= p_s2e (shock at the exit plane): supersonic exit at the isentropic pressure p_s
+                let (me, pe, a_exit) = if !diverging {
+                    if pr < crit { (1.0, p_of(1.0), ae) } else { (((2.0 / (g - 1.0)) * (pr.powf(-(g - 1.0) / g) - 1.0)).max(0.0).sqrt(), pb, ae.max(at)) }
                 } else {
-                    ((2.0 / (g - 1.0)) * (pr.powf(-(g - 1.0) / g) - 1.0)).max(0.0).sqrt()
+                    let (m_sub, m_sup) = nozzle_mach(ar, g);
+                    let p_sub = p_of(m_sub);
+                    let p_s = p_of(m_sup);
+                    let p_s2e = p_s * (1.0 + 2.0 * g / (g + 1.0) * (m_sup * m_sup - 1.0));
+                    if pb >= p_sub {
+                        (((2.0 / (g - 1.0)) * (pr.powf(-(g - 1.0) / g) - 1.0)).max(0.0).sqrt(), pb, ae)
+                    } else if pb > p_s2e {
+                        // adiabatic flow behind the shock keeps T0; mass conservation at the exit plane,
+                        // ṁ sqrt(R T0) / (A_e pb sqrt γ) = M (1 + (γ−1)/2 M²)^½, is a quadratic in M²
+                        let psi_c = (2.0 * g / (g - 1.0) * (crit.powf(2.0 / g) - crit.powf((g + 1.0) / g))).max(0.0).sqrt();
+                        let phi = at * psi_c * up.p0 / (ae * pb * g.sqrt());
+                        let m2 = ((1.0 + 4.0 * a_h * phi * phi).sqrt() - 1.0) / (2.0 * a_h);
+                        (m2.max(0.0).sqrt(), pb, ae)
+                    } else {
+                        (m_sup, p_s, ae)
+                    }
                 };
-                let te = up.t0 / (1.0 + 0.5 * (g - 1.0) * me * me);
-                let pe = if pr < crit { up.p0 * (1.0 + 0.5 * (g - 1.0) * me * me).powf(-g / (g - 1.0)) } else { pb };
+                let te = up.t0 / (1.0 + a_h * me * me);
                 let ue = me * (g * up.r * te).sqrt();
-                let a_e = if pr < crit { ae } else { ae.max(at) };
-                let thrust = md * ue + (pe - pb).max(-pb) * a_e * if md > 0.0 { 1.0 } else { 0.0 };
+                let thrust = md * ue + (pe - pb).max(-pb) * a_exit * if md > 0.0 { 1.0 } else { 0.0 };
                 if let FlowKind::Nozzle { thrust: th, ue: u, me: mm, .. } = &mut self.flows[fi].kind {
                     *th = thrust;
                     *u = ue;

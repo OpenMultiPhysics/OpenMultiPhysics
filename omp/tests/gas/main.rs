@@ -17,6 +17,7 @@ mod gas_helmholtz;
 mod gas_muffler_tl;
 mod gas_nozzle_converging_choked_thrust;
 mod gas_nozzle_converging_diverging_design;
+mod gas_nozzle_lumped_back_pressure_regimes;
 mod gas_organ_pipe;
 mod gas_orifice_helmholtz_freq;
 mod gas_pipe_friction_flow;

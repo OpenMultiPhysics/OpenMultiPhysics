@@ -59,6 +59,7 @@ pub enum RTab {
     Flow,
     Engine,
     Cfd,
+    Nozzle,
     Circuit,
     Motor,
     Mechanics,
@@ -101,6 +102,8 @@ pub struct ResultsView {
     pub cfd: super::cfd_view::CfdView,
     /// CFD domains, their objects and flow planes in the Animation tab
     pub cfd3: super::cfd3d::Cfd3d,
+    /// 2D / 3D rocket nozzle fields: the Nozzle tab and the nozzle in the Animation
+    pub nozzle: super::nozzle_view::NozzleView,
     /// electrical schematic, electric machines and mechanical power-flow views
     pub circuit: super::circuit_view::CircuitView,
     pub motor: super::motor_view::MotorView,
@@ -255,6 +258,7 @@ impl Default for ResultsView {
             engine: Default::default(),
             cfd: Default::default(),
             cfd3: Default::default(),
+            nozzle: Default::default(),
             circuit: Default::default(),
             motor: Default::default(),
             mechanics: Default::default(),
@@ -422,7 +426,9 @@ impl ResultsView {
                 } else if super::motor_view::has_data(r) {
                     RTab::Motor
                 } else if r.visuals.is_empty() {
-                    if super::engine_view::has_data(r) {
+                    if super::nozzle_view::has_data(r) {
+                        RTab::Nozzle
+                    } else if super::engine_view::has_data(r) {
                         RTab::Engine
                     } else if r.flow.is_some() && !r.flow_frames.is_empty() {
                         RTab::Flow
@@ -532,6 +538,7 @@ impl ResultsView {
                 (RTab::Flow, views::FLOW, "Flow"),
                 (RTab::Engine, views::ENGINE, "Engine"),
                 (RTab::Cfd, views::FIELD, "CFD"),
+                (RTab::Nozzle, views::FIELD, "Nozzle"),
                 (RTab::Circuit, views::BOLT, "Circuit"),
                 (RTab::Motor, views::MOTOR, "Motor"),
                 (RTab::Mechanics, views::MECHANICS, "Mechanics"),
@@ -594,6 +601,7 @@ impl ResultsView {
             RTab::Flow => self.flow_tab(ui, results),
             RTab::Engine => self.engine_tab(ui, results),
             RTab::Cfd => self.cfd_tab(ui, results),
+            RTab::Nozzle => self.nozzle_tab(ui, results),
             RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal => self.schematic_tab(ui, results),
             RTab::Vehicle => self.vehicle_tab(ui, results),
             RTab::Audio => {
@@ -607,7 +615,7 @@ impl ResultsView {
 
     fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         ui.label(RichText::new("Cases").strong());
-        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Engine | RTab::Cfd | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle | RTab::Audio);
+        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Engine | RTab::Cfd | RTab::Nozzle | RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle | RTab::Audio);
         for (i, r) in results.iter().enumerate() {
             ui.horizontal(|ui| {
                 if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("Case shown in the 3D view").clicked() {
@@ -654,6 +662,10 @@ impl ResultsView {
             RTab::Cfd => {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("cfd_tree").show(ui, |ui| self.cfd.tree(ui, &results[c]));
+            }
+            RTab::Nozzle => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("nozzle_tree").show(ui, |ui| self.nozzle.tree(ui, &results[c]));
             }
             RTab::Circuit => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -920,6 +932,7 @@ impl ResultsView {
         ui.checkbox(&mut self.view.show_glyphs, "joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts that turn and slide with the bodies");
         if !self.harmonic_mode(r) {
             self.cfd3.tree(ui, r);
+            self.nozzle.anim_tree(ui, r);
             if super::cfd3d::has_data(r) {
                 // slices, particles and outlines of the flow domains over the colored model: hide the model's field or fade the slices
                 ui.separator();
@@ -1206,7 +1219,7 @@ impl ResultsView {
     fn animation(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
-        if r.frames.is_empty() || (r.visuals.is_empty() && !super::cfd3d::has_data(r)) {
+        if r.frames.is_empty() || (r.visuals.is_empty() && !super::cfd3d::has_data(r) && !super::nozzle_view::has_data(r)) {
             ui.label(RichText::new("This model has no 3D geometry (0D power-train models are shown as plots).").weak());
             return;
         }
@@ -1244,6 +1257,8 @@ impl ResultsView {
         let dark = ui.visuals().dark_mode;
         let hide_primary = !self.vis.primary && super::cfd3d::has_data(r);
         let mut cfd = self.cfd3.frame(r, snap, &cm, dark);
+        let noz = self.nozzle.frame3(self.anim_case, r, snap, &cm);
+        let cfd_legend = cfd.legend.is_some();
         let snap = cfd.snap.as_ref().unwrap_or(snap);
         if self.vis.slice_alpha < 0.999 {
             for sf in cfd.surfaces.iter_mut() {
@@ -1267,14 +1282,14 @@ impl ResultsView {
             overlay,
             arrows,
             field_label: r.field_name.clone(),
-            surfaces: std::mem::take(&mut cfd.surfaces),
-            lines3d: std::mem::take(&mut cfd.lines),
-            legend: cfd.legend.take(),
-            legends: std::mem::take(&mut cfd.legends),
+            surfaces: std::mem::take(&mut cfd.surfaces).into_iter().chain(noz.surfaces).collect(),
+            lines3d: std::mem::take(&mut cfd.lines).into_iter().chain(noz.lines).collect(),
+            legend: cfd.legend.take().or(noz.legend.clone()),
+            legends: std::mem::take(&mut cfd.legends).into_iter().chain(if cfd_legend { noz.legend.clone() } else { None }).chain(noz.legend_plane).collect(),
             meshes: std::mem::take(&mut cfd.meshes),
             dots: std::mem::take(&mut cfd.dots),
             values: if hide_primary { None } else { cfd.values.as_ref() },
-            bounds: cfd.bounds,
+            bounds: cfd.bounds.or(noz.bounds),
             ..Default::default()
         };
         let view_rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
@@ -1432,6 +1447,21 @@ impl ResultsView {
         self.cfd.show(ui, self.anim_case, r, k);
     }
 
+    fn nozzle_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        if !super::nozzle_view::has_data(r) {
+            ui.label(RichText::new("This case has no nozzle field frames to show.").weak());
+            return;
+        }
+        let times = super::nozzle_view::times(r);
+        if times.len() > 1 {
+            self.playback(ui, &times, true);
+        }
+        let k = self.frame.min(times.len().saturating_sub(1));
+        self.nozzle.show(ui, self.anim_case, r, times[k]);
+    }
+
     /// Circuit, Motor, Mechanics and Thermal views (schematics on the model-map layout) with playback.
     fn schematic_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
@@ -1509,6 +1539,7 @@ impl ResultsView {
             "thermal" | "coolant" | "heat" => RTab::Thermal,
             "vehicle" | "vehicles" => RTab::Vehicle,
             "audio" => RTab::Audio,
+            "nozzle" => RTab::Nozzle,
             "table" | "summary" => RTab::Table,
             "log" => RTab::Log,
             _ => self.tab,
@@ -2067,9 +2098,8 @@ pub fn quantity_group(name: &str, unit: &str) -> &'static str {
     }
 }
 
-/// True when the case has 3D geometry and frames to show / animate (the Animation tab).
 pub fn has_animation(r: &CaseResult) -> bool {
-    !r.visuals.is_empty() && !r.frames.is_empty()
+    !r.frames.is_empty() && (!r.visuals.is_empty() || super::cfd3d::has_data(r) || super::nozzle_view::has_data(r))
 }
 
 /// Whether tab `t` has anything to show for `results` (tabs without are hidden): Animation needs a
@@ -2088,6 +2118,7 @@ pub fn tab_available(t: RTab, results: &[CaseResult]) -> bool {
         RTab::Flow => any(&|r| r.flow.is_some() && !r.flow_frames.is_empty()),
         RTab::Engine => any(&super::engine_view::has_data),
         RTab::Cfd => any(&super::cfd_view::has_data),
+        RTab::Nozzle => any(&super::nozzle_view::has_data),
         RTab::Circuit => any(&super::circuit_view::has_data),
         RTab::Motor => any(&super::motor_view::has_data),
         RTab::Mechanics => any(&super::mech_view::has_data),

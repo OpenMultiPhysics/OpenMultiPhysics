@@ -137,6 +137,13 @@ impl Mix {
     pub fn cv(&self, t: f64) -> f64 {
         self.cp(t) - self.r
     }
+    /// Specific internal energy and specific heat at constant pressure in one pass (one interval lookup);
+    /// the values are those of [`Mix::e`] and [`Mix::cp`]. Then c_v = c_p − r and γ = c_p / (c_p − r).
+    #[inline]
+    pub fn e_cp(&self, t: f64) -> (f64, f64) {
+        let a = self.at(t);
+        (RU * h_r(a, t) - self.r * t, RU * cp_r(a, t))
+    }
     pub fn gamma(&self, t: f64) -> f64 {
         let cp = self.cp(t);
         cp / (cp - self.r)
@@ -235,6 +242,45 @@ impl Mech {
         }
         m.r = RU * sum_w;
         m
+    }
+    /// Thermodynamic state of the mixture of mass fractions `y` at density `rho` and pressure `p` without building
+    /// the whole [`Mix`]: (R, T, e(T), γ(T)) with T = p / (ρ R). Only the polynomial of the temperature interval
+    /// that contains T is summed over the species; the values are those of `mix(y)` with `e` and `gamma`.
+    pub fn rp_state(&self, y: &[f64], rho: f64, p: f64) -> (f64, f64, f64, f64) {
+        let mut sum_w = 0.0;
+        for (k, yk) in y.iter().enumerate() {
+            if *yk == 0.0 {
+                continue;
+            }
+            sum_w += yk * self.inv_w[k];
+        }
+        let r = RU * sum_w;
+        let t = p / (rho * r);
+        let n = self.coef.len();
+        let mut i = 0;
+        while i + 1 < n && t > self.breaks[i] {
+            i += 1;
+        }
+        let mut c = [0.0; 9];
+        for (k, yk) in y.iter().enumerate() {
+            if *yk == 0.0 {
+                continue;
+            }
+            let a = &self.coef[i][k];
+            for j in 0..9 {
+                c[j] += yk * a[j];
+            }
+        }
+        let cp = RU * cp_r(&c, t);
+        (r, t, RU * h_r(&c, t) - r * t, cp / (cp - r))
+    }
+    /// The mixture tables as [`Mech::mix`] uses them (for exporting the thermodynamics to another solver): the
+    /// interior break points of the temperature intervals (ascending; interval i holds T ≤ breaks[i], the last
+    /// one everything above), the species coefficients per interval divided by the molar mass, coef[interval]
+    /// [species] = a / W in the 9-coefficient form (c_p/R_u = a0/T² + a1/T + a2 + a3 T + a4 T² + a5 T³ + a6 T⁴,
+    /// a7 enthalpy and a8 entropy constants), and 1/W of every species [kmol/kg].
+    pub fn tables(&self) -> (&[f64], &[Vec<[f64; 9]>], &[f64]) {
+        (&self.breaks, &self.coef, &self.inv_w)
     }
     /// Mean molar mass [kg/kmol].
     pub fn mean_w(&self, y: &[f64]) -> f64 {

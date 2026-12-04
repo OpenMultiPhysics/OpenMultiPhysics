@@ -58,6 +58,25 @@ pub const CHEM_FROZEN: &str = "Frozen (chamber composition)";
 pub const CHEM_EQ: &str = "Shifting equilibrium (Cantera)";
 pub const CHEM_KIN: &str = "Finite-rate kinetics (Cantera)";
 pub const CHEM_NOZ: &[&str] = &[CHEM_FROZEN, CHEM_EQ, CHEM_KIN];
+const ONLY_KIN: &[&str] = &[CHEM_KIN];
+pub const MODEL_Q1D: &str = "Quasi-1D (pipe of the gas network)";
+pub const MODEL_2D: &str = "2D axisymmetric (finite volume)";
+pub const MODEL_3D: &str = "3D (finite volume)";
+pub const MODELS: &[&str] = &[MODEL_Q1D, MODEL_2D, MODEL_3D];
+const ONLY_Q1D: &[&str] = &[MODEL_Q1D];
+const MULTI_D: &[&str] = &[MODEL_2D, MODEL_3D];
+const ONLY_3D: &[&str] = &[MODEL_3D];
+pub const INIT_REST: &str = "At rest (initial state)";
+pub const INIT_STEADY: &str = "Steady quasi-1D flow of the chamber's initial state";
+pub const INITS: &[&str] = &[INIT_REST, INIT_STEADY];
+pub const CONTACT_CONS: &str = "Conservative";
+pub const CONTACT_DF: &str = "Double flux (pressure-preserving, energy not conserved)";
+pub const CONTACTS: &[&str] = &[CONTACT_CONS, CONTACT_DF];
+pub const DOMAIN_EXIT: &str = "Exit plane at the back pressure";
+pub const DOMAIN_EXT: &str = "External region (plume, ambient flow)";
+pub const DOMAINS: &[&str] = &[DOMAIN_EXIT, DOMAIN_EXT];
+const ONLY_EXIT: &[&str] = &[DOMAIN_EXIT];
+const ONLY_EXT: &[&str] = &[DOMAIN_EXT];
 
 // ------------------------------------------------------------------------------------- library
 
@@ -77,9 +96,27 @@ pub fn def() -> CompDef {
         num("theta_n", "Bell initial angle θn", g, "deg", 33.0).when("geom_src", ONLY_BUILTIN).when("shape", ONLY_BELL).help("Wall angle at the end of the 0.382 r_t throat arc. Rao's charts (Sutton & Biblarz, Rocket Propulsion Elements, fig. 3-14) give θn and θe for the expansion ratio and length fraction; about 30–36° and 7–11° for an 80 % bell with ε = 20–80."),
         num("theta_e", "Bell exit angle θe", g, "deg", 9.0).when("geom_src", ONLY_BUILTIN).when("shape", ONLY_BELL),
         num("half", "Cone half-angle", g, "deg", 15.0).when("geom_src", ONLY_BUILTIN).when("shape", ONLY_CONE),
-        choice("chem", "Chemistry in the nozzle", "Flow", CHEM_NOZ, CHEM_EQ).help("Transient model. Frozen: the chamber composition is carried through. Shifting equilibrium: every cell is held at chemical equilibrium (Cantera, per study step). Finite-rate: the reactions of the mechanism in every cell (Cantera reactor per study step; slower). The chemistry is operator-split once per study step: keep the step small (≈ 1e-5 s) so the gas moves only a few cells between updates."),
-        int("ncells", "Cells", "Flow", 150),
-        vec3("dir", "Thrust direction (body frame)", "Flow", "-", [1.0, 0.0, 0.0]).help("Direction of the thrust on the body wired to 'mount' (opposite to the exhaust)."),
+        choice("model", "Flow model", "Flow", MODELS, MODEL_Q1D).help("Quasi-1D: a finite-volume pipe of the gas network along the contour (area-averaged flow; fast). 2D axisymmetric: the compressible multi-species Euler equations on a body-fitted grid of the meridional plane (finite volumes, HLLC / HLLE fluxes, second-order least-squares reconstruction with a Venkatakrishnan limiter, SSP-RK2): the flow turning at the throat, the divergence loss of the exit flow, oblique shocks and the shape of an internal shock. 3D: the same on a full 3D grid (a core cell on the axis and rings of cells around it): an asymmetric internal shock (from an ambient cross flow in the external region, or a back pressure that varies around the circumference at the exit plane) gives a side force and moment, applied with the thrust to the body wired to 'mount'. Contacts between different gases (initial fill, ambient air, products) are conservative by default, optionally double flux. 'Downstream of the exit' chooses between a boundary at the exit plane and an external region with the plume and an ambient (cross) flow. Both multi-dimensional models are inviscid: no boundary layer, no flow separation (whose asymmetry causes most real side loads), no turbulence."),
+        choice("chem", "Chemistry in the nozzle", "Flow", CHEM_NOZ, CHEM_EQ).help("Frozen: the chamber composition is carried through. Shifting equilibrium: every cell is held at chemical equilibrium (quasi-1D: Cantera per study step; 2D / 3D: a table of the equilibrium composition over temperature and density built once per run for the chamber's elements, applied after every flow step). Finite-rate: the reactions of the mechanism in every cell (quasi-1D: Cantera reactor per study step; 2D / 3D: native kinetics of the mechanism, L-stable Rosenbrock per cell every few flow steps; checked against Cantera in the log). Quasi-1D: the chemistry is operator-split once per study step: keep the step small (≈ 1e-5 s) so the gas moves only a few cells between updates."),
+        int("ncells", "Cells", "Flow", 150).when("model", ONLY_Q1D),
+        int("n_ax", "Axial cells", "Flow", 120).when("model", MULTI_D).help("Cells along the axis, clustered towards the throat (spacing ∝ √r). About 120–200 for 2D, 60–100 for 3D."),
+        int("n_rad", "Radial cells", "Flow", 30).when("model", MULTI_D).help("Cells from the axis to the wall. About 30–50 for 2D, 10–14 for 3D. The time step is set by the smallest cell (the throat: r_t / radial cells) and the Courant number."),
+        int("n_theta", "Cells around the axis", "Flow", 24).when("model", ONLY_3D).help("Cells around the circumference in the outer rings (a multiple of 4; 16–32). Rings near the axis have half or a quarter as many, and the axis itself is one polygonal core cell, so no cell near the axis limits the time step."),
+        num("cfl", "Courant number", "Flow", "-", 0.45).when("model", MULTI_D).help("Explicit time step Δt = CFL · min 2V/Σ(|u·A| + c|A|) over the cells; the flow sub-steps within every study step. 0.3–0.6."),
+        int("n_chem", "Finite-rate chemistry every (flow steps)", "Flow", 4).when("model", MULTI_D).when("chem", ONLY_KIN).help("The cell reactors are integrated over the time of this many flow sub-steps at once (operator splitting); the gas moves about CFL × this many cells meanwhile."),
+        vec3("dir", "Thrust direction (body frame)", "Flow", "-", [1.0, 0.0, 0.0]).help("Direction of the thrust on the body wired to 'mount' (opposite to the exhaust). 2D / 3D: the nozzle axis on the body is −dir."),
+        vec3("pos", "Throat center (body frame)", "Flow", "m", [0.0, 0.0, 0.0]).when("model", MULTI_D).help("Position of the throat center on the body wired to 'mount', in its frame: the point the nozzle forces act about. The moments on the body are taken about its reference point (a gimbal joint at the throat sees only the side moment of the flow)."),
+        vec3("side", "Reference transverse direction (body frame)", "Flow", "-", [0.0, 0.0, 1.0]).when("model", ONLY_3D).help("Direction (made perpendicular to the axis) from which the azimuth of the grid, the back-pressure asymmetry and the side-force components are measured."),
+        choice("contact", "Contacts between gases", "Flow", CONTACTS, CONTACT_CONS).when("model", MULTI_D).help("Conservative: mass, momentum, species and energy are conserved exactly; where different gases meet (cold initial fill or ambient air against hot products) pressure and velocity oscillate at a sharp contact (≈ 1–2 % for N2 at 300 K against H2O at 1000 K), and in a start-up from a cold fill some near-vacuum cells reach the temperature floor (counted in the log). Double flux (Abgrall & Karni 2001): the cells next to a contact use a frozen equation of state for the step, which keeps pressure and velocity uniform across it (≈ 4e-6 on the same contact) and removes those floor events, but the energy of the numerically mixed gas is not conserved (1.25 % of the sensible inflow energy in a 2 ms start-up at 1.2 kPa) and the run is about 2–3 times slower (many steps are repeated at first order). Integral results (thrust, Isp) agree within 0.01 % in that start-up."),
+        choice("domain", "Downstream of the exit", "Flow", DOMAINS, DOMAIN_EXIT).when("model", MULTI_D).help("Exit plane: the grid ends at the exit, a boundary at the back pressure of the node at 'out' (as in the quasi-1D model: the shocks of an over-expanded plume are assumed outside). External region: the grid continues downstream of the exit into a cylinder of ambient gas (the plume with its lip shocks, Mach disk and mixing layer, the base annulus around the exit as a wall, far field at the ambient state with its flow velocity): over-expansion, a shock that enters the nozzle and a side load from an ambient cross flow come out of the flow itself. Costs about 50–70 % more cells (2D 120×30: +47 %; 3D 80×12×24: +67 %)."),
+        num("ext_len", "External region length (exit radii)", "Flow", "-", 10.0).when("model", MULTI_D).when("domain", ONLY_EXT),
+        num("ext_rad", "External region radius (exit radii)", "Flow", "-", 3.0).when("model", MULTI_D).when("domain", ONLY_EXT).help("Radius of the far-field cylinder. An under-expanded plume (high altitude) spreads wider than this; the far field then lets it out supersonically."),
+        int("ext_nx", "External axial cells", "Flow", 40).when("model", MULTI_D).when("domain", ONLY_EXT).help("Cells from the exit to the end of the external region (spacing growing from that of the last nozzle cell)."),
+        int("ext_nr", "External radial cells (beyond the exit radius)", "Flow", 12).when("model", MULTI_D).when("domain", ONLY_EXT).help("Rings between the exit radius and the far-field radius (inside the exit radius the nozzle rings continue)."),
+        vec3("v_amb", "Ambient flow velocity (body frame)", "Flow", "m/s", [0.0, 0.0, 0.0]).when("model", MULTI_D).when("domain", ONLY_EXT).help("Velocity of the ambient gas relative to the nozzle: flight speed along the axis and cross flow (wind, angle of attack). The far field and the initial external gas move with it. 2D axisymmetric: only the component along the axis is used. A cross flow makes the plume and, with a shock or backflow inside the nozzle, the wall pressure asymmetric: a side force and moment on the mount body."),
+        num("pb_asym", "Back-pressure asymmetry δ", "Flow", "-", 0.0).when("model", ONLY_3D).when("domain", ONLY_EXIT).help("The back pressure at the exit plane varies around the circumference as p_b (1 + δ cos φ), φ the azimuth from the reference transverse direction: it tilts a shock that stands inside the nozzle (over-expanded start-up or a high back pressure) and so produces a side force. A fully supersonic exit flow does not feel it. A model of an asymmetric ambient or exhaust diffuser, not of viscous flow separation. Only in the exit-plane mode; with the external region the asymmetry comes from the ambient flow velocity."),
+        choice("init", "Initial flow", "Initial state", INITS, INIT_REST).when("model", MULTI_D).help("At rest: the nozzle is filled with the initial state below (start-up from rest, the starting shock passes the bell). Steady quasi-1D: the frozen steady flow of the chamber's initial state along the contour, mapped onto the grid (a short start-up to steady operation, for a chamber that starts at its operating state)."),
+        int("field_every", "Field output every (result frames)", "Flow", 1).when("model", MULTI_D).help("The cell fields (p, T, ρ, velocity, Mach number, reported species) are stored every this many result frames, for the field view."),
         num("p0", "Initial pressure", "Initial state", "Pa", 101325.0),
         num("T0", "Initial temperature", "Initial state", "K", 300.0),
     ];
@@ -98,8 +135,8 @@ pub fn def() -> CompDef {
         cat: Cat::Gas,
         also: &[Dim::D0],
         icon: "⊲",
-        chrono: "Gas network: quasi-1D finite-volume rocket nozzle on an axisymmetric wall contour (HLLC; Cantera equilibrium and kinetics), steady frozen / shifting-equilibrium / finite-rate analysis",
-        description: "Converging–diverging rocket nozzle with an axisymmetric wall contour r(x): a built-in Rao bell or cone, or the profile 'wall' of a 2D geometry (lines, arcs, curves). Wire 'in' to the combustion chamber (Combustor or Volume: its gas is the stagnation state) and 'out' to an Ambient (back pressure). Transient quasi-1D compressible flow with frozen, shifting-equilibrium or finite-rate chemistry: start-up, the starting shock in the divergent section, choked throat, thrust ṁ·u_e + (p_e − p_b)·A_e, Isp, c*, C_F, exit Mach number; axial profiles in the Flow view. With 'mount' wired to a body the thrust pushes it along the thrust direction. At the end of the run a steady analysis compares frozen, shifting-equilibrium and finite-rate flow, locates a normal shock (Rankine–Hugoniot) and checks the ideal-rocket equations.",
+        chrono: "Gas network: rocket nozzle on an axisymmetric wall contour: quasi-1D finite-volume pipe (HLLC; Cantera equilibrium and kinetics) or 2D axisymmetric / 3D finite-volume reacting Euler solver (HLLC / HLLE, least-squares reconstruction, SSP-RK2; equilibrium table, native kinetics), steady frozen / shifting-equilibrium / finite-rate analysis",
+        description: "Converging–diverging rocket nozzle with an axisymmetric wall contour r(x): a built-in Rao bell or cone, or the profile 'wall' of a 2D geometry (lines, arcs, curves). Wire 'in' to the combustion chamber (Combustor or Volume: its gas is the stagnation state) and 'out' to an Ambient (back pressure). Transient compressible flow with frozen, shifting-equilibrium or finite-rate chemistry, quasi-1D (axial profiles in the Flow view) or 2D axisymmetric / 3D finite volumes (cell fields of p, T, ρ, velocity, Mach number and species per frame; divergence loss, oblique and internal shocks; in 3D a side load from a circumferentially varying back pressure): start-up, the starting shock in the divergent section, choked throat, thrust ṁ·u_e + (p_e − p_b)·A_e, Isp, c*, C_F, exit Mach number. With 'mount' wired to a body the thrust pushes it along the thrust direction; the 2D / 3D models apply force and moment in the body frame (they follow a gimballed body). The multi-dimensional models are inviscid: no boundary layer, separation or turbulence. At the end of the run a steady analysis compares frozen, shifting-equilibrium and finite-rate flow, locates a normal shock (Rankine–Hugoniot) and checks the ideal-rocket equations.",
         interfaces: vec![interface("in", Domain::Gas, false, Side::Left), interface("out", Domain::Gas, false, Side::Right), interface("mount", Domain::Mech, false, Side::Top)],
         params,
     }
@@ -1550,6 +1587,61 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         }
         if p.study.kind != crate::model::StudyKind::Transient {
             warn("the rocket nozzle runs in the Transient study only".into());
+        }
+        let model = match c.params.get("model") {
+            Some(Value::Choice(s)) => s.clone(),
+            _ => MODEL_Q1D.to_string(),
+        };
+        if model == MODEL_Q1D {
+            continue;
+        }
+        let mut err = |m: String| out.push(Issue { error: true, comp: id, conn: None, msg: m });
+        if wired(c.id, "in") && !peers(c.id, "in").iter().any(|x| matches!(x.kind.as_str(), "gas_combustor" | "gas_volume")) {
+            err(format!("the {model} model needs a Combustor or Volume at 'in': its gas is the stagnation state of the inflow"));
+        }
+        if wired(c.id, "out") && !peers(c.id, "out").iter().any(|x| matches!(x.kind.as_str(), "gas_ambient" | "gas_volume" | "gas_combustor")) {
+            err(format!("the {model} model needs an Ambient or Volume at 'out' (the back pressure)"));
+        }
+        let (nx, nr, nt) = (pp.int("n_ax").unwrap_or(120), pp.int("n_rad").unwrap_or(30), pp.int("n_theta").unwrap_or(24));
+        if nx < 20 || nr < 4 {
+            err("at least 20 axial and 4 radial cells".into());
+        }
+        let dim3 = model == MODEL_3D;
+        if dim3 && (nt < 8 || nt % 4 != 0) {
+            err("'Cells around the axis' must be a multiple of 4 and at least 8".into());
+        }
+        let asym = pp.num("pb_asym").unwrap_or(0.0);
+        if dim3 && asym.abs() >= 1.0 {
+            err("the back-pressure asymmetry δ must be within −1 … 1".into());
+        }
+        let mut warn = |m: String| out.push(Issue { error: false, comp: id, conn: None, msg: m });
+        let cfl = pp.num("cfl").unwrap_or(0.45);
+        if !(0.05..=0.9).contains(&cfl) {
+            warn("the Courant number is clamped to 0.05 … 0.9 (0.3–0.6 recommended)".into());
+        }
+        let ext = match c.params.get("domain") {
+            Some(Value::Choice(d)) if d == DOMAIN_EXT => Some((pp.int("ext_nx").unwrap_or(40).max(2) as usize, pp.int("ext_nr").unwrap_or(12).max(1) as usize)),
+            _ => None,
+        };
+        if ext.is_some() {
+            if pp.num("ext_len").unwrap_or(10.0) < 1.0 || pp.num("ext_rad").unwrap_or(3.0) < 1.2 {
+                warn("the external region should reach at least 1 exit radius downstream and 1.2 exit radii outwards".into());
+            }
+            if !dim3
+                && let Ok(v) = pp.vec3("v_amb")
+                && let Ok(d) = pp.vec3("dir")
+            {
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+                let along = (v[0] * d[0] + v[1] * d[1] + v[2] * d[2]) / l;
+                let cross = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] - along * along).max(0.0).sqrt();
+                if cross > 1e-6 {
+                    warn(format!("the 2D axisymmetric model uses only the axial component of the ambient flow velocity: the cross flow of {} m/s is ignored (use 3D)", crate::model::fmt_num(cross)));
+                }
+            }
+        }
+        let cells = super::nozzle_fv::grid::n_cells(nx.max(8) as usize, nr.max(3) as usize, nt.max(8) as usize, !dim3, ext);
+        if cells > 250_000 {
+            warn(format!("{cells} cells: expect a long run (the explicit time step is set by the smallest cell)"));
         }
     }
 }

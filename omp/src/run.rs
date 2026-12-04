@@ -336,6 +336,9 @@ pub struct CaseResult {
     /// flow-field frames of the CFD domains (CFD view)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cfd: Option<crate::cfd::viz::CfdViz>,
+    /// cell fields of the 2D axisymmetric / 3D rocket nozzles at the result frames
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nozzle_fields: Vec<crate::gas::nozzle_fv::FieldViz>,
 }
 
 /// What a running case has computed since the last live message (appended to its partial result by
@@ -767,6 +770,7 @@ fn empty_result(project: &Project, case: usize) -> CaseResult {
         therm: None,
         vehicles: vec![],
         cfd: None,
+        nozzle_fields: vec![],
     }
 }
 
@@ -1017,8 +1021,9 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
                 res.flow_frames.clear();
-                if let Some(g) = &b.gas {
+                if let Some(g) = b.gas.as_mut() {
                     res.flow_frames.push(g.net.flow_frame());
+                    g.record_fields(0.0);
                 }
                 // circuit schematic states and mechanical energies (Circuit, Motor, Mechanics views)
                 let mut crec = b.circuit.as_ref().map(|rt| crate::circuit::viz::Recorder::new(project, rt, case));
@@ -1068,8 +1073,9 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
                         res.time.push(t);
                         record(&mut b, &mut res.data);
                         res.frames.push(snapshot(&mut b, t));
-                        if let Some(g) = &b.gas {
+                        if let Some(g) = b.gas.as_mut() {
                             res.flow_frames.push(g.net.flow_frame());
+                            g.record_fields(t);
                         }
                         if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
                             rec.sample(rt);
@@ -1417,6 +1423,13 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
             // steady analysis of the rocket nozzles from the final chamber state (curves and metrics)
             for nz in g.nozzles.iter_mut() {
                 nz.finish(&g.net, &mut res.metrics, &mut res.curves, &mut |s| lg.say(s));
+            }
+            for f in g.fv.iter_mut() {
+                for m in f.take_msgs() {
+                    lg.say(m);
+                }
+                f.finish(&g.net, &mut res.metrics, &mut res.curves, &mut |s| lg.say(s));
+                res.nozzle_fields.push(std::mem::take(&mut f.viz));
             }
         }
         if let Some(c) = &b.cfd {

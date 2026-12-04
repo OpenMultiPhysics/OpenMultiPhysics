@@ -205,6 +205,8 @@ demos! {
     gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2–air)", "";
     gas_pulse_detonation: "1D", "Propulsion", "Pulse detonation tube", "";
     rocket_nozzle: "1D", "Propulsion", "Rocket nozzle: H2/O2 bell, start-up, chemistry and shock position (cases)", "";
+    rocket_nozzle_2d: "0D+2D", "Propulsion", "Rocket nozzle 2D axisymmetric: H2/O2 bell start-up with shifting-equilibrium chemistry", "";
+    rocket_nozzle_gimbal_3d: "0D+3D", "Propulsion", "Gimballed rocket nozzle in 3D: side load from a cross flow", "";
     ref_fridge_r134a: "0D", "Refrigeration", "Household refrigerator (R-134a): capillary tube, thermostat cycling", "";
     ref_co2_heat_pump: "0D", "Refrigeration", "Transcritical CO2 heat pump water heater: optimum gas cooler pressure (cases)", "";
     ref_cascade_freezer: "0D", "Refrigeration", "CO2 / R-134a cascade freezer: cold store pull-down", "";

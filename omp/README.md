@@ -749,7 +749,8 @@ velocity and the full species composition of the mechanism.
 * **Flow elements**: *Orifice / Throttle* (isentropic compressible orifice flow, choked, opening
   f(t)), *Valve* (time function or cam profile over the crank angle of a shaft, check valve),
   *Nozzle* (converging / con-di, exit Mach from the area ratio, thrust ṁ·u_e + (p_e − p_b)·A_e on a
-  Chrono body), *Turbo Compressor* (Moore–Greitzer characteristic scaled with the tip speed, duct
+  Chrono body; the *Rocket Nozzle (contour)* also has 2D axisymmetric and 3D finite-volume models, see
+  below), *Turbo Compressor* (Moore–Greitzer characteristic scaled with the tip speed, duct
   inertia: surge; efficiency island; absorbs shaft power), *Turbine* (equivalent-nozzle swallowing
   capacity, efficiency over the blade-speed ratio; drives the shaft), *Injector / Mass Source*,
   *Acoustic Source* (volume velocity), *Microphone* (monopole far field of the volume velocity
@@ -800,6 +801,147 @@ velocity and the full species composition of the mechanism.
   radiator ≈ 7.3 kW ≈ 21 % of the fuel energy) and *Micro gas-turbine genset* (≈ 35 kW class:
   compressor, combustor, radial turbine and a DC generator on one shaft, 128 000 rpm, pressure ratio
   3.56, turbine ≈ 124 kW = compressor ≈ 89 kW + generator ≈ 36 kW, 12 % electrical efficiency).
+
+### Rocket nozzle: 2D axisymmetric and 3D finite-volume models
+
+The *Rocket Nozzle (contour)* component (`gas_rocket_nozzle`) has a **Flow model** choice. *Quasi-1D*
+(the default) is the pipe of the gas network along the wall contour described above. *2D axisymmetric*
+and *3D* solve the compressible, multi-species, reacting **Euler equations** (no viscosity, no
+turbulence) by finite volumes on a body-fitted grid generated from the same wall contour (the built-in
+Rao bell or cone, or the 2D geometry profile `wall`). They show what the area-averaged model cannot:
+the flow turning at the throat, the divergence loss of a bell, oblique shocks, the shape of an internal
+shock, and in 3D a side force and moment. They need a Transient study.
+
+* **Numerics**: HLLC fluxes, switched to HLLE next to strong pressure jumps (no carbuncle at
+  grid-aligned shocks; Toro 2009, Einfeldt 1988, Quirk 1994); second-order least-squares
+  reconstruction with the Venkatakrishnan limiter; explicit SSP-RK2 at the Courant limit
+  (`cfl`, default 0.45), sub-stepping inside every study step. Slip walls. One face-based code serves
+  both models: the 2D model is the 3D code on a thin wedge (so the axisymmetric source term is exact),
+  and the 3D grid has one polygonal core cell on the axis and rings whose cell count doubles outwards
+  up to `n_theta`, so no sliver cell at the axis limits the time step. Cells with a non-physical state
+  fall back to first order, and floor / cap events are counted in the run log.
+* **Chemistry** (`chem`): *frozen* (the chamber composition is carried through), *shifting
+  equilibrium* (every cell at chemical equilibrium: a table of the equilibrium composition over
+  temperature and the partial density of the reactive part, built once per run for the chamber's
+  element composition with an element-potential solver on the mechanism's NASA polynomials, applied
+  after every flow step; Gordon & McBride 1994, NASA RP-1311) or *finite-rate* (native kinetics of the
+  Cantera mechanism: elementary, three-body and Lindemann / Troe falloff reactions, an L-stable
+  Rosenbrock integrator per cell, operator-split every `n_chem` flow steps; checked against a Cantera
+  constant-volume reactor at the first hot step, and reported in the log). Cells whose reactive part
+  has a different element composition than the chamber's (the mixing layer between an initial fill
+  or ambient air and the products) stay frozen in the equilibrium model; finite-rate kinetics apply
+  to every cell above 600 K, so H2 in the plume burns with entrained air.
+* **Grid** (`n_ax`, `n_rad`, `n_theta`): axial cells are clustered towards the throat. Start with 120
+  × 30 cells for 2D (up to 200 × 50 for grid studies) and 80 × 12 × 24 or coarser for 3D;
+  `n_theta` is a multiple of 4. The step is set by the smallest cell (the throat: r_t / `n_rad`).
+* **Coupling**: the volume wired to `in` (Combustor or Volume) is the stagnation state of the inflow
+  (inlet: static pressure from the interior, T on the isentrope from the chamber state; the chamber
+  gas at rest when the nozzle pressure reaches it). The mass flow it draws leaves that volume at its
+  enthalpy during the study step, and the exit flow enters the node at `out` (Ambient or Volume) with
+  its mean total enthalpy and composition, so a chamber pressurizes and empties through the nozzle in
+  a network. The interface `mount` wires a Chrono body: the force and the moment of the flow on the
+  engine (wall pressure plus the head-end force of the chamber, with the ambient pressure on the rest
+  of the outer surface) act on it as six load functions **in the body frame**, so they follow a
+  gimballed body. `dir` is the thrust direction (the nozzle axis points the other way), `pos` the
+  throat center in the body frame (the point the moment is taken about: a gimbal joint at the throat
+  sees only the side moment) and, in 3D, `side` the reference transverse direction from which the
+  azimuth and the side-force components are measured. The flow is computed in the nozzle frame; the
+  inertial terms of the rotation of a gimbal (a few rad/s) are neglected against the pressure gradients.
+* **Initial flow** (`init`): *At rest* fills the nozzle with the initial state (a start-up from rest,
+  the starting shock runs through the bell; fill it with a gas close to the products if you can,
+  see the limitations); *Steady quasi-1D flow* maps the frozen quasi-1D solution of the chamber's
+  initial state onto the grid, for a chamber that starts at its operating state and a short run to
+  steady operation.
+* **Back pressure and the external region** (`domain`): *Exit plane at the back pressure* ends the
+  grid at the exit, as the quasi-1D model: if the back pressure is below the normal-shock pressure of
+  the mean exit state the nozzle is started and the shocks of an over-expanded plume are assumed
+  outside; above it the exit flow is subsonic at the back pressure, with backflow from the ambient at
+  rest, which pushes or keeps a shock in the nozzle. In 3D `pb_asym` δ varies the back pressure
+  around the circumference as p_b (1 + δ cos φ) (a model of an asymmetric ambient or diffuser). With
+  *External region* the grid continues downstream of the exit into a cylinder of ambient gas of
+  `ext_len` exit radii (default 10) and radius `ext_rad` exit radii (default 3), with `ext_nx` axial and
+  `ext_nr` radial cells (40 and 12). The nozzle rings carry on at the exit radius, the annulus
+  around the exit is the engine base (slip wall), and the outer cylinder and downstream end are a far
+  field against the ambient state of the node at `out`, moving with `v_amb` (flight speed along the
+  axis, cross flow; in 2D only the axial component). Plume (lip shocks, Mach disk, mixing layer),
+  over-expansion and a shock that enters the nozzle now follow from the flow without the exit-plane
+  shock test, and the base pressure acts on the engine. Keep the far field a few exit radii away
+  (it reflects somewhat) and wider than an under-expanded plume. The external region adds about
+  50–70 % more cells.
+* **Side load in an inviscid model**: a viscous nozzle separates from the wall in an asymmetric way,
+  which causes most real side loads; this model has no separation. A side force appears only where
+  the flow inside the nozzle is subsonic and can be asymmetric: behind an internal shock (over-expanded
+  start-up, high back pressure), in backflow, or at shut-down. The asymmetry comes from `pb_asym` (exit
+  plane mode) or from a cross flow `v_amb` (external region). A fully started nozzle with a supersonic
+  exit stays symmetric inside and produces no side force, whatever the cross flow does to the plume.
+* **Contacts between gases** (`contact`): *Conservative* (default) conserves mass, momentum, species
+  and energy exactly, but at a sharp contact between different gases (cold initial fill or ambient air
+  against hot products: γ 1.4 against 1.2, a temperature ratio near 10) pressure and velocity
+  oscillate (Karni 1994, Abgrall 1996). In the start-up from a cold fill that shows as floored
+  near-vacuum cells, and in the mixing layer of an external region as counted floor events and
+  first-order retries; mass is still conserved to round-off. *Double flux* (Abgrall & Karni 2001,
+  Ma, Lv & Ihme 2017) evaluates the energy flux of the cells within two cells of a composition jump
+  with a frozen equation of state, which keeps pressure and velocity uniform across the contact (in a
+  prototype H2O at 1000 K against N2 at 300 K: error 1e-2 → 1e-6) and removes the floor events. The
+  price: the energy of the numerically mixed gas is not conserved (1.25 % of the sensible inflow energy in
+  a 2 ms start-up from rest at 1.2 kPa, reported as the metric *double-flux energy re-synchronization*),
+  and the run is about 2.4 times slower (69 s against 29 s on 120 × 30 cells, idle machine). The thrust and Isp
+  of that start-up agree within 0.01 %. Use it for short runs with a sharp contact and
+  a result that depends on the pressure there; it is not needed for a nozzle that starts
+  at its steady flow, and a single-gas flow is computed identically in both settings. In a
+  start-up from a cold fill that crosses the whole nozzle the accumulated energy error is large
+  (it cooled the gas and kept the chamber from pressurizing in a first version), so keep the
+  default there.
+* **Results**: the channels of the quasi-1D model, plus *mass flow (inlet)*, *thrust (exit
+  momentum)* (the exit-plane momentum thrust ṁ·u_e + (p_e − p_b)·A_e, equal to the hardware thrust
+  at steady state), *mass in nozzle*, *side force* (magnitude), *side force (reference direction)* and
+  *(normal direction)*, *side moment (throat)*, and *mount force x / y / z* and *mount moment x / y /
+  z* (body frame). The mass balance of the domain, the energy re-synchronization of double flux and
+  the counts of floor / cap events are metrics and log entries. The cell fields (pressure,
+  temperature, density, velocity components in the nozzle frame, frozen Mach number and the reported
+  species) are stored with the result frames, every `field_every`-th one (default 1; raise it for long
+  runs on large grids to keep the result small). The **Nozzle** result tab shows them in the
+  meridional plane (the upper half at azimuth 0, the lower half at 180° in 3D, mirrored in 2D), with
+  the wall contour, the throat, the engine base and the external region, a robust color range (0.5–99.5 %
+  of the cell values; full min–max optional) and the values of every field under the pointer; the 3D
+  Animation draws the nozzle as a surface of revolution colored by the wall pressure, at the pose of the
+  body wired to `mount`, with the field plane inside, and the 3D model preview shows its wall (and the
+  external region's outline) before a run.
+
+**Verification** (H2 / O2 at O/F 6, 7 MPa chamber, the 80 % Rao bell of the *Rocket nozzle* example
+with ε = 40, mechanism h2o2.yaml, against the steady quasi-1D analysis at the final chamber state;
+details in `docs/design/rocket_nozzle_fv.md`):
+
+| Check | Result |
+|---|---|
+| Thrust coefficient against quasi-1D, vacuum, frozen, 960 / 3600 / 10 000 cells | ratio 0.9871 / 0.9886 / 0.9882: the 1.1–1.3 % divergence loss of a bell (exit angle alone ½(1 + cos θ_e) = 0.9935; Rao bells 0.985–0.992, Sutton & Biblarz 2017) |
+| At 1 atm, from rest | ratio 0.983 (the pressure term (p_e − p_b)·A_e is negative, so the divergence loss acts on the momentum term only) |
+| 3D without asymmetry against 2D (80 × 12) | C_F within 0.02–0.03 %; side force 1e-11 N |
+| Mass balance | 1e-15 … 1e-8 of the inflow (conservative scheme, round-off) |
+| Hardware against exit-plane thrust, start-up from rest | within 0.3–0.4 % |
+| c* against quasi-1D | 0.6 % above (the two-dimensional sonic line passes less mass, C_d ≈ 0.994) |
+| Chemistry ordering (Isp, vacuum) | frozen 435.8 s < finite rate 461.9 s < shifting equilibrium 463.4 s |
+| Native kinetics against Cantera (constant-volume reactor, 20 µs) | final T 3111.9 K in both, mass fractions within 6e-7 |
+| Supersonic conical source flow (15° cone), grid refinement | second order (L1 error of ρ) |
+
+**Limitations and run-time guidance**
+
+* Inviscid: no boundary layer, no wall heat transfer, no flow separation, no turbulence, no
+  condensed phase or real-gas effect. An over-expanded nozzle at a high back pressure (a 5 bar
+  test cell) forms a Mach-reflection structure in the bell, with backflow along the wall, and the thrust
+  oscillates; a real nozzle would separate upstream of the shock (Summerfield criterion), which the model
+  cannot represent, and the quasi-1D normal-shock thrust is not a valid reference for it.
+* Multi-gas contacts (cold fill or ambient air against hot products) and the mixing layer of the
+  external region give floor / cap events and first-order retries with the conservative scheme (the
+  run log counts them). Filling the nozzle and the ambient with a gas close to the products, or
+  starting from the steady flow (`init`), avoids most of them.
+* Cost: about 0.5–1 µs per cell and flow step for frozen flow, 1.2 µs with the equilibrium
+  table, 2.5 µs with finite-rate kinetics (every 4 steps), on all cores. The step is about 1e-7 s on
+  120 × 30 cells. A 2D start-up of a few ms takes about a minute, the same with the external region 2–4
+  minutes, and a 3D run with the external region (about 30 000 cells) about 4 minutes. Plan the
+  total time as cells × flow steps: shorten the run to the transient you need (a steady
+  start for steady performance), coarsen the 3D grid first (10–14 radial cells), and check
+  convergence on the 2D model.
 
 ## Gravity on fluids
 

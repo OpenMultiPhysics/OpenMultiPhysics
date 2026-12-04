@@ -557,3 +557,56 @@ pub fn validation_texts(p: &Project) -> Vec<String> {
     omp::validate::validate(p).iter().map(|i| format!("{}{}", if i.error { "ERROR " } else { "warning " }, i.text(p))).collect()
 }
 
+// ---- 2D axisymmetric / 3D finite-volume rocket nozzle helpers ----
+
+/// Chamber gas of the H2/O2 rocket at O/F = 6 and 7 MPa (equilibrium composition, mole fractions) of the steady starts.
+pub const NOZZLE_CHAMBER_X: &str = "H2O:0.5375, OH:0.0557, H:0.0489, O:0.0071, H2:0.2221, O2:0.0066";
+
+/// The `rocket_nozzle` example (H2/O2, 80 % Rao bell, ε = 40, r_t = 25 mm, ṁ = 5.824 kg/s) set up for the
+/// multi-dimensional finite-volume model: flow `model` and nozzle `chem` (the `omp::gas::nozzle` choice strings),
+/// back pressure `pb` [Pa], run time `t_end` [s] (study step 10 µs, output every `out_dt`), grid `(axial, radial,
+/// around the axis)`. A steady start fills the chamber with its 7 MPa, 3595 K operating state and starts the flow
+/// from the quasi-1D frozen solution; otherwise chamber and nozzle start from 1 atm N2 at 300 K and the propellant is
+/// ramped up over 0.5 ms. The back pressure is case 1 ("Altitude 30 km"); run it with `run(&p, 1)`. The finite-rate
+/// steady profile of the quasi-1D analysis is switched off (it is not what these tests check).
+pub fn nozzle_fv(model: &str, chem: &str, steady_start: bool, pb: f64, t_end: f64, out_dt: f64, grid: (i64, i64, i64)) -> Project {
+    use omp::gas::nozzle::{INIT_REST, INIT_STEADY};
+    let mut p = demo_id("rocket_nozzle");
+    for c in p.components.iter_mut() {
+        if c.kind == "gas_combustor" {
+            if steady_start {
+                c.params.insert("p0".into(), Value::Num(7.0e6));
+                c.params.insert("T0".into(), Value::Num(3595.0));
+                c.params.insert("x".into(), Value::Text(NOZZLE_CHAMBER_X.into()));
+                c.params.insert("fuel_flow".into(), Value::Func(FnSpec::Const { v: 5.824 }));
+            } else {
+                c.params.insert("fuel_flow".into(), Value::Func(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 5e-4, y1: 5.824 }));
+            }
+        }
+        if c.kind == "gas_rocket_nozzle" {
+            c.params.insert("model".into(), Value::Choice(model.into()));
+            c.params.insert("chem".into(), Value::Choice(chem.into()));
+            c.params.insert("init".into(), Value::Choice((if steady_start { INIT_STEADY } else { INIT_REST }).into()));
+            c.params.insert("n_ax".into(), Value::Int(grid.0));
+            c.params.insert("n_rad".into(), Value::Int(grid.1));
+            c.params.insert("n_theta".into(), Value::Int(grid.2));
+            c.params.insert("kinetic".into(), Value::Bool(false));
+        }
+    }
+    p.cases.params[0].values[1] = pb;
+    p.study.t_end = t_end;
+    p.study.dt = 1e-5;
+    p.study.out_dt = out_dt;
+    p
+}
+
+/// Sets attribute `key` of the first component of kind `kind` (for example the `gas_rocket_nozzle` of [`nozzle_fv`]).
+pub fn set_attr(p: &mut Project, kind: &str, key: &str, v: Value) {
+    let c = p.components.iter_mut().find(|c| c.kind == kind).unwrap_or_else(|| panic!("no component of kind {kind}"));
+    c.params.insert(key.into(), v);
+}
+
+/// Scalar metric `comp` / `name` of a run.
+pub fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
+    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).map(|m| m.2).unwrap_or_else(|| panic!("metric {comp} / {name} missing"))
+}

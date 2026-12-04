@@ -14,6 +14,7 @@ pub mod equil;
 pub mod link;
 pub mod net;
 pub mod nozzle;
+pub mod nozzle_fv;
 pub mod thermo;
 pub mod viz;
 

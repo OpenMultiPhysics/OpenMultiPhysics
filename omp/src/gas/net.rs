@@ -224,6 +224,8 @@ pub struct Flow {
     pub mdot_int: f64,
     pub mdot_mean: f64,
     pub report: bool,
+    /// signed mass flow a → b imposed on a `Source`, kg/s; replaces ρ·q
+    pub mdot_set: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -723,7 +725,7 @@ impl Runtime {
             }
             k => k,
         };
-        self.flows.push(Flow { comp: comp.into(), a, b, cd, kind, mdot: 0.0, g: 0.0, mdot_int: 0.0, mdot_mean: 0.0, report: true });
+        self.flows.push(Flow { comp: comp.into(), a, b, cd, kind, mdot: 0.0, g: 0.0, mdot_int: 0.0, mdot_mean: 0.0, report: true, mdot_set: None });
         self.flows.len() - 1
     }
 
@@ -1418,7 +1420,7 @@ impl Runtime {
                 let qq = q.eval(t);
                 let a = self.flows[fi].a;
                 let up = self.up(a);
-                let md = up.rho * qq;
+                let md = self.flows[fi].mdot_set.unwrap_or(up.rho * qq);
                 let y = self.y_of(a).to_vec();
                 let ns = self.ns;
                 Self::add_to(&mut self.r, &mut self.vols, &self.pipes, ns, a, md, up.h0, &y);

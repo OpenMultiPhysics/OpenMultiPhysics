@@ -200,6 +200,8 @@ pub struct GasRt {
     heat: Vec<HeatLink>,
     /// rocket nozzles: pipes of the network with thrust, performance channels and the steady analysis
     pub nozzles: Vec<super::nozzle::NozzleRt>,
+    /// rocket nozzles with the 2D axisymmetric or 3D finite-volume model
+    pub fv: Vec<super::nozzle_fv::FvRt>,
 }
 
 /// Builds the gas network; None without gas components.
@@ -238,6 +240,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     let fixed = |v: f64| FnSpec::Const { v };
 
     let mut nozzles: Vec<super::nozzle::NozzleRt> = vec![];
+    let mut fvs: Vec<super::nozzle_fv::FvRt> = vec![];
     // ---------------------------------------------------------------- pass 1: volumes and pipes
     for c in &comps {
         let p = P { comp: c, project, case };
@@ -368,6 +371,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         ));
                     }
                 }
+            }
+            super::nozzle::KIND if p.choice("model") != super::nozzle::MODEL_Q1D => {
+                // 2D / 3D finite-volume model: flows of the chamber and back-pressure nodes (pass 2)
+                member.insert((c.id, "in".into()), Member::Flow);
+                member.insert((c.id, "out".into()), Member::Flow);
             }
             super::nozzle::KIND => {
                 let mut notes = vec![];
@@ -597,6 +605,71 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     (p.func("f"), None)
                 };
                 rt.add_flow(&name, a, Some(b), p.num("cd")?, FlowKind::Valve { area: 0.25 * PI * d * d, f, cam, check: p.boolean("check") });
+            }
+            super::nozzle::KIND if p.choice("model") != super::nozzle::MODEL_Q1D => {
+                let a = node(&mut rt, c.id, "in", &mut amb);
+                let b = node(&mut rt, c.id, "out", &mut amb);
+                let (NodeRef::Vol(va), NodeRef::Vol(vb)) = (a, b) else {
+                    return Err(ctx("wire 'in' to the chamber (Combustor or Volume) and 'out' to an Ambient or Volume (the back pressure)".into()));
+                };
+                let wall = super::nozzle::contour_of(&p)?;
+                let y0 = composition(&p, &mech, &ox)?;
+                let sp = super::nozzle_fv::Spec {
+                    dim3: p.choice("model") == super::nozzle::MODEL_3D,
+                    n_ax: p.int("n_ax")?.max(20) as usize,
+                    n_rad: p.int("n_rad")?.max(4) as usize,
+                    n_theta: p.int("n_theta")?.max(8) as usize,
+                    cfl: p.num("cfl")?,
+                    chem: p.choice("chem"),
+                    n_chem: p.int("n_chem")?.max(1) as usize,
+                    init_steady: p.choice("init") == super::nozzle::INIT_STEADY,
+                    dir: p.vec3("dir")?,
+                    pos: p.vec3("pos")?,
+                    side: p.vec3("side")?,
+                    asym: p.num("pb_asym")?,
+                    p0: p.num("p0")?,
+                    t0: p.num("T0")?,
+                    y0: y0.clone(),
+                    field_every: p.int("field_every")?.max(1) as usize,
+                    steady: p.boolean("steady"),
+                    kinetic: p.boolean("kinetic"),
+                    opts: super::nozzle::Opts { n: p.int("n_steady").unwrap_or(200).max(10) as usize, n_kin: p.int("n_kin").unwrap_or(200).max(4) as usize, m_freeze: p.num("m_freeze").unwrap_or(1.1).max(1.0) },
+                    ext: if p.choice("domain") == super::nozzle::DOMAIN_EXT {
+                        let re = wall.r[wall.r.len() - 1];
+                        Some(super::nozzle_fv::grid::Ext { nx: p.int("ext_nx")?.max(2) as usize, nr: p.int("ext_nr")?.max(1) as usize, len: p.num("ext_len")?.max(0.5) * re, rad: p.num("ext_rad")?.max(1.1) * re })
+                    } else {
+                        None
+                    },
+                    v_amb: p.vec3("v_amb")?,
+                    double_flux: p.choice("contact") == super::nozzle::CONTACT_DF,
+                };
+                if sp.chem != super::nozzle::CHEM_FROZEN && sp.chem != super::nozzle::CHEM_EQ && !super::cantera::available() {
+                    cx.log.push(format!("{name}: the finite-rate kinetics are native; Cantera is not linked, so they are not checked against it"));
+                }
+                let ch = super::nozzle::Chamber { p0: rt.vols[va].p, t0: rt.vols[va].t, y0: rt.vols[va].y.clone() };
+                let amb0 = super::nozzle_fv::AmbientState { p: rt.vols[vb].p, t: rt.vols[vb].t, y: rt.vols[vb].y.clone() };
+                let mut fv = super::nozzle_fv::FvRt::new(&name, wall, &sp, rt.mech.clone(), rt.report_species.clone(), &ch, &amb0, &mut cx.log)?;
+                fv.dump_case = case;
+                fv.vol_in = va;
+                fv.vol_out = vb;
+                fv.flow_in = rt.add_flow(&name, a, None, 1.0, FlowKind::Source { q: FnSpec::Const { v: 0.0 } });
+                fv.flow_out = rt.add_flow(&name, b, None, 1.0, FlowKind::Injector { flow: FnSpec::Const { v: 0.0 }, y: y0, h: 0.0, total: 0.0 });
+                rt.flows[fv.flow_in].report = false;
+                rt.flows[fv.flow_out].report = false;
+                // force and moment on the body wired to 'mount', in its frame (they turn with the body)
+                if let Some(bid) = mech_interfaces.get(&(c.id, "mount".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0) {
+                    let mut fid = [0i32; 6];
+                    for (k, slot) in fid.iter_mut().enumerate() {
+                        let f = cx.sim.function(0, &[0.0])?;
+                        let mut e = [0.0; 3];
+                        e[k % 3] = 1.0;
+                        cx.sim.body_load(bid, k >= 3, [0.0; 3], e, true, f)?;
+                        *slot = f;
+                    }
+                    fv.body = Some((bid, fid));
+                    fv.viz.body = Some(bid);
+                }
+                fvs.push(fv);
             }
             "gas_nozzle" => {
                 let a = node(&mut rt, c.id, "in", &mut amb);
@@ -1017,9 +1090,16 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         nz.update(&rt);
         nz.labels(&rt.mech, &mut rt.labels);
     }
+    for f in fvs.iter_mut() {
+        f.update(&rt);
+        f.labels(&rt.mech, &mut rt.labels);
+    }
     rt.outputs();
     for nz in &nozzles {
         nz.outputs(&mut rt.out);
+    }
+    for f in &fvs {
+        f.outputs(&mut rt.out);
     }
     for (i, (c, n, u)) in rt.labels.clone().into_iter().enumerate() {
         cx.ch(&c, &n, &u, Probe::Gas(i));
@@ -1045,7 +1125,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     for nz in &nozzles {
         nz.annotate(&mut layout);
     }
-    let mut g = GasRt { net: rt, terms, sources, mic_defs, mic_vol, pure, layout, heat, nozzles };
+    // the network flows of the finite-volume nozzles are not drawn as flow elements
+    for f in &fvs {
+        for fi in [f.flow_in, f.flow_out] {
+            if let Some(fg) = layout.flows.get_mut(fi) {
+                fg.show = false;
+            }
+        }
+    }
+    let mut g = GasRt { net: rt, terms, sources, mic_defs, mic_vol, pure, layout, heat, nozzles, fv: fvs };
     if let Some(th) = thermal.as_ref() {
         g.wall_temps(th);
     }
@@ -1209,6 +1297,11 @@ impl GasRt {
                 *a0 = dot(acc, ax);
             }
         }
+        // finite-volume nozzles: the flow over the step from the chamber state of its start; their chamber
+        // outflow and exit inflow are network flows of the step
+        for f in self.fv.iter_mut() {
+            f.advance(rt, dt)?;
+        }
         rt.advance(dt)?;
         // rocket nozzles: thrust and performance of the step, thrust on the mount body
         for nz in self.nozzles.iter_mut() {
@@ -1216,6 +1309,16 @@ impl GasRt {
             nz.outputs(&mut rt.out);
             if let Some((_, fid)) = nz.body {
                 sim.function_set_const(fid, nz.thrust);
+            }
+        }
+        for f in self.fv.iter_mut() {
+            f.update(rt);
+            f.outputs(&mut rt.out);
+            if let Some((_, fid)) = f.body {
+                let l = f.mount_loads();
+                for k in 0..6 {
+                    sim.function_set_const(fid[k], l[k]);
+                }
             }
         }
         for s in &rt.shafts {
@@ -1241,6 +1344,15 @@ impl GasRt {
                 self.wall_heat(th, dt);
             }
         Ok(())
+    }
+}
+
+impl GasRt {
+    /// Stores the cell fields of the finite-volume nozzles at a result frame.
+    pub fn record_fields(&mut self, t: f64) {
+        for f in self.fv.iter_mut() {
+            f.record(t);
+        }
     }
 }
 

@@ -202,6 +202,19 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("Air", 1520.0, -420.0).at("Airframe flow", 1520.0, -255.0);
             h.at("Height", 1740.0, 600.0).at("Guide rail", 1520.0, 1120.0).at("Ground", 1520.0, 1270.0).at("Launch pad", 1740.0, 900.0);
         }
+        "rocket_nozzle_gimbal_3d" => {
+            // mechanics on top: ground on the left, the gimbal and its two actuators in a column (B to ground on the left, A to the
+            // engine on the right), the engine above the nozzle ('mount' on the nozzle's top); the gas chain in the row below
+            h.at("Ground", 0.0, 170.0).size("Ground", 64.0, 48.0);
+            h.at("TVCyaw", 250.0, 50.0).size("TVCyaw", 84.0, 52.0);
+            h.at("Gimbal", 250.0, 170.0).size("Gimbal", 96.0, 60.0);
+            h.at("TVCpitch", 250.0, 290.0).size("TVCpitch", 84.0, 52.0);
+            h.at("Engine", 620.0, 170.0).size("Engine", 150.0, 76.0);
+            h.at("Chamber", 250.0, 470.0).size("Chamber", 110.0, 72.0);
+            h.at("Nozzle", 620.0, 470.0).size("Nozzle", 200.0, 100.0);
+            h.at("BackPressure", 950.0, 470.0).size("BackPressure", 96.0, 64.0);
+            h.at("GasSetup", 0.0, 470.0).size("GasSetup", 60.0, 48.0);
+        }
         "cfd_chem_reactor_wall_3d" => {
             // gas row (feed → reactor → outlet → exhaust), the shell below the reactor, the tube and its duct in the row below
             h.at("Premix feed", 0.0, 0.0).size("Premix feed", 92.0, 60.0);

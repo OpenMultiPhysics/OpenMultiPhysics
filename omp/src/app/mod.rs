@@ -15,6 +15,7 @@ mod doc;
 mod engine_view;
 mod fields;
 mod cfd_view;
+mod nozzle_view;
 mod cfd3d;
 mod flow;
 mod harmonic;

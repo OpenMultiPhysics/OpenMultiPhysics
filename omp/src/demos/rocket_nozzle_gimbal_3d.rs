@@ -1,0 +1,108 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::gas::nozzle::{bell_geom, BellSpec, CHEM_FROZEN, DOMAIN_EXT, INIT_STEADY, MODEL_3D, SRC_GEOM};
+use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
+
+/// The H2/O2 bell of `rocket_nozzle` (7 MPa, O/F 6, ε 40, r_t 25 mm) on the 3D finite-volume model with an
+/// external region, in a 150 m/s cross flow at a 5 bar ambient, on an engine body gimballed at the throat and
+/// held by two thrust-vector-control actuators (rotational spring-dampers). The cross flow makes the shock in
+/// the bell and the plume asymmetric: a side force and moment act on the engine. Without the cross flow the
+/// problem is symmetric and the side force is round-off (≈ 1e-9 N).
+pub fn build() -> Project {
+    let mut b = B::new(
+        "Gimballed rocket nozzle in 3D: side load from a cross flow",
+        "A gimballed H2/O2 engine (80 kg, drawn as a 0.1 m diameter, 0.225 m long chamber cylinder upstream of the throat, with the inertia of a 0.5 × 0.25 × 0.25 m box: 0.83, 2.08, 2.08 kg·m²; the 25 mm throat radius, 80 % Rao bell and expansion ratio 40 of the 'Rocket nozzle' example) fires at its operating point: chamber 7 MPa, 3595 K, equilibrium products (mole fractions H2O 0.640, H2 0.251, OH 0.054, H 0.044, O 0.006, O2 0.005), constant feed 5.82 kg/s. The Nozzle uses the 3D finite-volume model (frozen chemistry, 64 × 10 cells along and across the bell, 16 around the axis, plus an external region of 24 slabs × 6 rings: 14 360 cells) and starts from the steady quasi-1D flow of that state; it runs 2 ms against a 5 bar, 300 K air ambient. A back pressure that high pushes a shock into the bell (the flow is over-expanded; a real nozzle would separate): behind the shock the flow is subsonic and feels the plume and the base pressure outside, and the exhaust jet collapses and becomes unsteady within the run. In the second case a cross flow of 150 m/s (≈ M 0.43) blows along the reference direction z: it makes the shock, the backflow along the wall and the base pressure asymmetric, so the engine feels a side force and a pitching moment (about y). \
+Chrono side: the Nozzle's 'mount' is wired to the Engine body, which hangs on a universal joint (the gimbal) at the throat, the point the flow forces act about. Two rotational spring-dampers (10⁷ N·m/rad, 8·10³ N·m·s/rad; TVCpitch about y, TVCyaw about z) are the thrust-vector-control actuators that hold the gimbal angles at zero; gravity is off. Measured at 2 ms: with the cross flow the side force (Nozzle 'side force') peaks at 4.5 kN and is 2.5 kN at the end, the side moment about the throat ('side moment (throat)') is 2.9 kN·m, the pitch actuator carries 2.5 kN·m (TVCpitch 'torque', 85 % of the moment: the rest accelerates the body, 4.9 kg·m² about the gimbal) with a deflection of 9.7·10⁻⁵ rad (0.006°, TVCpitch 'angle'), the transverse reaction of the gimbal (Gimbal 'reaction Fz') is −3.9 kN (it adds the inertia force of the body about the pivot to the side force) and the body turns at −0.19 rad/s (Engine 'angular velocity y'); yaw and roll stay at round-off. Symmetry check (case 'No cross flow'): the flow stays symmetric about the axis to round-off: side force ≲ 2e-7 N (5.8e-9 N at the end) and side moment ≲ 5e-8 N·m against 11–34 kN of thrust, gimbal angles ≈ 1e-17 rad, body rate ≈ 1e-13 rad/s, mass balance of the flow domain 2e-12 (metric 'mass balance error'). The axial thrust is not the steady value: the shock entering the bell makes it vary between 11 and 37 kN within the run, and the transient flow is sensitive to the grid (80 × 12 × 24 cells plus 30 × 8 external: side force 1.9 kN at the end, peak 3.2 kN, moment 3.1 kN·m, pitch deflection 1.4·10⁻⁴ rad, 220 s). \
+Model limits: the column of cells with extreme Mach values at the shock in the bell is a numerical artifact of the conservative scheme at the strong shock (the double-flux contact option or a finer grid reduce it). The multi-dimensional flow is inviscid (no boundary layer, no wall flow separation, whose asymmetry causes most real side loads). The 5 bar ambient is chosen because it gives the largest inviscid side load of the cases tried; at 1 atm the exhaust stays supersonic and only the base pressure is asymmetric (side force 1.3 kN at most, moment 3.1 kN·m). Run time 80 s (idle machine) to 190 s (loaded machine) for both cases in parallel.",
+    );
+    let wall = bell_geom(&BellSpec::default()).map(|g| g.to_json()).unwrap_or_default();
+    b.add(
+        "gas_setup",
+        "GasSetup",
+        120.0,
+        360.0,
+        &[("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")), ("species_out", Value::Text("H2O, OH, H, O, H2, O2".into()))],
+    );
+    let cmb = b.add(
+        "gas_combustor",
+        "Chamber",
+        120.0,
+        180.0,
+        &[
+            ("v", n(2.0e-3)),
+            ("fuel_in", Value::Text("H2:2.646, O2:1".into())),
+            ("fuel_flow", f(FnSpec::Const { v: 5.824 })),
+            ("fuel_T", n(300.0)),
+            ("chem", ch("Equilibrium (fast chemistry)")),
+            ("ignite", n(0.0)),
+            ("p0", n(7.0e6)),
+            ("T0", n(3595.0)),
+            ("comp", ch("Mole fractions")),
+            ("x", Value::Text("H2O:0.6401, H2:0.2508, OH:0.0542, H:0.044, O:0.0055, O2:0.0054".into())),
+        ],
+    );
+    let noz = b.add(
+        "gas_rocket_nozzle",
+        "Nozzle",
+        420.0,
+        180.0,
+        &[
+            ("geom_src", ch(SRC_GEOM)),
+            ("geom", Value::Text(wall)),
+            ("model", ch(MODEL_3D)),
+            ("chem", ch(CHEM_FROZEN)),
+            ("n_ax", i(64)),
+            ("n_rad", i(10)),
+            ("n_theta", i(16)),
+            ("init", ch(INIT_STEADY)),
+            ("domain", ch(DOMAIN_EXT)),
+            ("ext_len", n(8.0)),
+            ("ext_rad", n(2.5)),
+            ("ext_nx", i(24)),
+            ("ext_nr", i(6)),
+            ("v_amb", Value::Param("0; 0; vcross".into())),
+            ("dir", v3(1.0, 0.0, 0.0)),
+            ("side", v3(0.0, 0.0, 1.0)),
+            ("pos", v3(-0.186, 0.0, 0.0)),
+            ("p0", n(101325.0)),
+            ("T0", n(300.0)),
+            ("steady", Value::Bool(false)),
+        ],
+    );
+    let amb = b.add("gas_ambient", "BackPressure", 720.0, 180.0, &[("p", n(5.0e5)), ("T", f(FnSpec::Const { v: 300.0 }))]);
+    let eng = b.add("body", "Engine", 420.0, 20.0, &[
+            ("shape", ch("Cylinder")),
+            ("radius", n(0.05)),
+            ("length", n(0.225)),
+            ("cyl_axis", ch("X")),
+            ("mass_mode", ch("Given mass and inertia")),
+            ("mass", n(80.0)),
+            ("inertia", v3(0.8333, 2.0833, 2.0833)),
+            ("pos", v3(0.186, 0.0, 0.0)),
+        ]);
+    let gnd = b.add("ground", "Ground", 120.0, 20.0, &[]);
+    let gim = b.add("universal", "Gimbal", 270.0, 20.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
+    let tp = b.add("rsda", "TVCpitch", 270.0, -90.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0)), ("k", n(1.0e7)), ("c", n(8.0e3))]);
+    let ty = b.add("rsda", "TVCyaw", 270.0, 110.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("k", n(1.0e7)), ("c", n(8.0e3))]);
+    b.con(cmb, "out", noz, "in");
+    b.con(noz, "out", amb, "node");
+    b.con(noz, "mount", eng, "frame");
+    for j in [gim, tp, ty] {
+        b.con(j, "A", eng, "frame");
+        b.con(j, "B", gnd, "frame");
+    }
+    b.note(
+        520.0,
+        330.0,
+        "Cross flow [vcross] along the reference direction z (0 and 150 m/s). The cell fields of the flow (pressure, temperature, Mach number, species) are in the Nozzle result tab, the nozzle and the gimballed engine in the 3D Animation. Channels: Nozzle 'side force', 'side moment (throat)', 'thrust'; Gimbal 'reaction Fz'; TVCpitch 'angle' / 'torque'; Engine 'angular velocity y'.",
+    );
+    b.p.cases.cases = ["No cross flow (symmetry)", "Cross flow 150 m/s"].iter().map(|s| Case { name: s.to_string(), active: true }).collect();
+    b.p.cases.params = vec![CaseParam { name: "vcross".into(), unit: "m/s".into(), description: "cross-flow speed along the reference direction".into(), values: vec![0.0, 150.0] }];
+    let s = &mut b.p.study;
+    s.kind = StudyKind::Transient;
+    s.gravity = [0.0; 3];
+    s.t_end = 0.002;
+    s.dt = 1e-5;
+    s.out_dt = 1e-4;
+    b.p
+}

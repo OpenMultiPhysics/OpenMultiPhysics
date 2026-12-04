@@ -46,6 +46,7 @@ compile_commands.json
 todo_*.md
 *planning*.md
 /SESSION_SUMMARY*.md
+TEST_OUTPUT/*
 
 ### Release packages ###
 /dist

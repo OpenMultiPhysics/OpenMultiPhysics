@@ -118,6 +118,19 @@ impl OmpApp {
 
     fn home_sidebar(&mut self, ui: &mut egui::Ui, go: &mut Option<Go>) {
         let m = if super::titlebar::MAC { "⌘" } else { "Ctrl+" };
+        // name and versions at the bottom, in a panel of their own: the space is reserved before the nav items
+        // are laid out, so a long version list never runs under "Documentation" or "Assistant"
+        egui::Panel::bottom("home_versions").resizable(false).show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                paint_logo(ui.painter(), r);
+                ui.label(RichText::new("OpenMultiPhysics").strong());
+            });
+            ui.add_space(4.0);
+            for l in &self.version_lines {
+                ui.label(RichText::new(l).small().weak());
+            }
+        });
         ui.spacing_mut().item_spacing.y = 2.0;
         // back to the model shown before
         let title = self.docs[self.active].title();
@@ -146,7 +159,7 @@ impl OmpApp {
             }
         }
         nav_sep(ui);
-        if nav_item(ui, ic::PLUS, "New model", Some(&format!("{m}T")), false).on_hover_text("An empty model in a new tab").clicked() {
+        if nav_item(ui, ic::PLUS, "New model", Some(&format!("{m}N")), false).on_hover_text("An empty model in a new tab").clicked() {
             *go = Some(Go::New);
         }
         if nav_item(ui, ic::FOLDER_OPEN, "Open…", Some(&format!("{m}O")), false).on_hover_text("Open a .json model or an .ompr model with results").clicked() {
@@ -165,16 +178,6 @@ impl OmpApp {
         if nav_item(ui, ic::ASSISTANT, "Assistant", None, false).on_hover_text("Chat with an AI assistant that builds and runs models").clicked() {
             *go = Some(Go::Assistant);
         }
-        // name and versions at the bottom
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.label(RichText::new(format!("v{} · Project Chrono {}", env!("CARGO_PKG_VERSION"), self.chrono_version)).small().weak());
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                paint_logo(ui.painter(), r);
-                ui.label(RichText::new("OpenMultiPhysics").strong());
-            });
-        });
     }
 
     // ---- Start -------------------------------------------------------------------------------

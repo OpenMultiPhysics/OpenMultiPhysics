@@ -326,7 +326,7 @@ impl OmpApp {
             ui.ctx().request_repaint();
         }
         ui.add_space(arrow_w);
-        if icon_button(ui, vec2(30.0, BAR_H), true, false, "New model in a new tab (⌘/Ctrl+T)", ic::PLUS).clicked() {
+        if icon_button(ui, vec2(30.0, BAR_H), true, false, "New model in a new tab (⌘/Ctrl+N)", ic::PLUS).clicked() {
             self.new_tab();
         }
         if let Some(i) = activate {
@@ -372,8 +372,10 @@ impl OmpApp {
                 ui.close();
             }
             ui.separator();
-            ui.label(RichText::new(format!("{m}T new tab · {m}W close tab · Ctrl+Tab next tab")).small().weak());
-            ui.label(RichText::new(format!("OpenMultiPhysics {} · Project Chrono {}", env!("CARGO_PKG_VERSION"), self.chrono_version)).small().weak());
+            ui.label(RichText::new(format!("{m}N new model · {m}W close tab · Ctrl+Tab next tab")).small().weak());
+            for l in &self.version_lines {
+                ui.label(RichText::new(l).small().weak());
+            }
         });
         // settings
         bar_menu(ui, 30.0, icons::atom_sized(ic::SETTINGS, 18.0), |ui| {
@@ -406,7 +408,7 @@ impl OmpApp {
     /// Contents of the File menu.
     fn file_menu(&mut self, ui: &mut egui::Ui) {
         let m = if MAC { "⌘" } else { "Ctrl+" };
-        if ui.add(egui::Button::new("New model").shortcut_text(format!("{m}T"))).clicked() {
+        if ui.add(egui::Button::new("New model").shortcut_text(format!("{m}N"))).clicked() {
             ui.close();
             self.new_tab();
         }

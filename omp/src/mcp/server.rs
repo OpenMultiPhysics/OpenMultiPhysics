@@ -62,7 +62,7 @@ fn tool_result(r: Result<String, String>) -> Json {
 }
 
 pub fn server_info() -> Json {
-    json!({"name": "openmultiphysics", "title": "OpenMultiPhysics", "version": env!("CARGO_PKG_VERSION")})
+    json!({"name": "openmultiphysics", "title": "OpenMultiPhysics", "version": crate::VERSION})
 }
 
 fn initialize(params: &Json, backend: &dyn Backend) -> Json {

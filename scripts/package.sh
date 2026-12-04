@@ -41,7 +41,7 @@
 # Run after `scripts/fetch_chrono.sh` (or build_chrono.sh) and `cargo build --release -p omp --bins` (same environment
 # variables as the build, because the build output of the right omp build is looked up with scripts/bridge_dir.sh).
 # Optional environment:
-#   OMP_VERSION          version string (default: version of the omp crate + short commit)
+#   OMP_VERSION          version string (default: as the app shows it, see omp/build.rs; rolling builds add the short commit)
 #   OMP_EXTRA_LIB_DIRS   ':'-separated extra directories searched for DLLs / shared libraries
 #                        (Windows: oneMKL and OpenCASCADE bin dirs; Linux: oneMKL lib dir)
 #   OMP_CANTERA_DIR      Cantera prefix (default build/cantera). The prebuilt conda-forge flavour
@@ -77,7 +77,19 @@ ARCH="$(uname -m)"
 case "$ARCH" in x86_64|AMD64) ARCH=x86_64 ;; arm64|aarch64) ARCH=$([ "$OS" = macos ] && echo arm64 || echo aarch64) ;; esac
 
 CRATE_VER="$(sed -n 's/^version *= *"\(.*\)"/\1/p' omp/Cargo.toml | head -1)"
-VERSION="${OMP_VERSION:-$CRATE_VER-$(git rev-parse --short HEAD 2>/dev/null || echo local)}"
+# the version the app shows (omp/build.rs): the newest vX.Y.Z tag, plain on that tag, otherwise X.Y.Z-rolling
+if [ -z "${OMP_VERSION:-}" ]; then
+  LATEST="$(git tag --list 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -1)"
+  AT_HEAD="$(git tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -1)"
+  if [ -n "$AT_HEAD" ] && [ -z "$(git tag --points-at HEAD --list rolling)" ]; then OMP_VERSION="${AT_HEAD#v}"
+  elif [ -n "$LATEST" ]; then OMP_VERSION="${LATEST#v}-rolling"
+  else OMP_VERSION="$CRATE_VER"; fi
+fi
+OMP_VERSION="${OMP_VERSION#v}"
+# numeric part for the bundle and the archive names of the rolling builds, which also carry the commit
+BASE_VER="${OMP_VERSION%-rolling}"
+VERSION="$OMP_VERSION"
+case "$VERSION" in *-rolling) VERSION="$VERSION-$(git rev-parse --short HEAD 2>/dev/null || echo local)" ;; esac
 NAME="OpenMultiPhysics-$VERSION-$OS-$ARCH"
 PKG="$ROOT/dist/$NAME"
 LIBDIR="$PKG/lib"
@@ -407,8 +419,8 @@ bundle_macos() {
   <key>CFBundleIconFile</key><string>OpenMultiPhysics</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleShortVersionString</key><string>$CRATE_VER</string>
-  <key>CFBundleVersion</key><string>$CRATE_VER</string>
+  <key>CFBundleShortVersionString</key><string>$BASE_VER</string>
+  <key>CFBundleVersion</key><string>$BASE_VER</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>

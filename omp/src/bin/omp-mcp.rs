@@ -17,7 +17,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--version") {
-        println!("omp-mcp {}", env!("CARGO_PKG_VERSION"));
+        println!("omp-mcp {}", omp::VERSION);
         return;
     }
     if args.iter().any(|a| a == "--print-config") {
@@ -48,7 +48,7 @@ fn main() {
             }
         });
     }
-    eprintln!("omp-mcp {}: serving MCP on stdio ({})", env!("CARGO_PKG_VERSION"), if headless { "headless" } else { "the running app when available" });
+    eprintln!("omp-mcp {}: serving MCP on stdio ({})", omp::VERSION, if headless { "headless" } else { "the running app when available" });
     let stdin = std::io::stdin();
     if let Err(e) = server::serve(backend, stdin.lock(), std::io::stdout()) {
         eprintln!("omp-mcp: {e}");

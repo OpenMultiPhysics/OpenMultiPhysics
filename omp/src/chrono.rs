@@ -196,8 +196,17 @@ unsafe extern "C" {
     fn omp_vehicle_parts(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max: c_int) -> c_int;
 }
 
-/// Version string of the linked Chrono library.
+/// Chrono version shown in the app and the CLI: the branch of the Chrono source the library is built from (`develop`,
+/// set by `build.rs`), or the library's own version when that is unknown.
 pub fn chrono_version() -> String {
+    match option_env!("OMP_CHRONO_REF") {
+        Some(r) if !r.is_empty() => r.to_string(),
+        _ => chrono_library_version(),
+    }
+}
+
+/// Version number of the linked Chrono library (`CHRONO_VERSION` of its headers).
+pub fn chrono_library_version() -> String {
     unsafe { CStr::from_ptr(omp_chrono_version()).to_string_lossy().into_owned() }
 }
 

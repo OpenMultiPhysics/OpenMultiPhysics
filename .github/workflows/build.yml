@@ -57,6 +57,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0     # full history and all tags: the app version comes from the newest vX.Y.Z tag (omp/build.rs)
+          fetch-tags: true
           submodules: true   # chrono (keonjoe/chrono, develop); fluidx3d (FluidX3D sources of the CFD helpers); the cantera submodule is only a fallback for the mechanism files (Cantera itself is downloaded prebuilt)
 
       # ---- system dependencies ----------------------------------------------------------------

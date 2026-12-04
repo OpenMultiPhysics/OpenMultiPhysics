@@ -65,12 +65,12 @@ fn mkl_rt_dll() -> Option<String> {
 
 /// Windows: embeds `assets/omp.ico` (taskbar, Explorer, Alt-Tab) and version information into `omp.exe`.
 #[cfg(windows)]
-fn embed_icon(manifest: &Path, out_dir: &Path) {
+fn embed_icon(manifest: &Path, out_dir: &Path, version: &str) {
     let ico = manifest.join("assets/omp.ico");
     println!("cargo:rerun-if-changed=assets/omp.ico");
     // the icon path is absolute: rc.exe does not resolve it against the script's folder
     let ico = ico.display().to_string().replace('\\', "/");
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let ver = version;
     let mut nums: Vec<String> = ver.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
     nums.resize(4, "0".to_string());
     let v = nums[..4].join(",");
@@ -89,7 +89,7 @@ fn embed_icon(manifest: &Path, out_dir: &Path) {
 }
 
 #[cfg(not(windows))]
-fn embed_icon(_manifest: &Path, _out_dir: &Path) {}
+fn embed_icon(_manifest: &Path, _out_dir: &Path, _version: &str) {}
 
 fn find_config(dir: &Path) -> Option<PathBuf> {
     ["cmake", "lib/cmake/Chrono", "lib/cmake/chrono", "share/chrono/cmake"]
@@ -98,9 +98,119 @@ fn find_config(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.join("ChronoConfig.cmake").exists())
 }
 
+/// Value of a `#define NAME value` line of a header (`None` when the file or the line is missing).
+fn header_define(file: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        if it.next() != Some("#define") || it.next() != Some(name) {
+            return None;
+        }
+        it.next().map(str::to_string)
+    })
+}
+
+/// Version of FluidX3D (the CFD helpers are built from `fluidx3d/`), from the banner in its `info.cpp`.
+fn fluidx3d_version(root: &Path) -> Option<String> {
+    let path = root.join("fluidx3d/src/info.cpp");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = std::fs::read_to_string(path).ok()?;
+    let key = "FluidX3D Version ";
+    let i = text.find(key)? + key.len();
+    let v: String = text[i..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    (!v.is_empty()).then_some(v)
+}
+
+/// Intel oneMKL version from `$MKLROOT/include/mkl_version.h`, when the build links MKL (same conditions as `mkl_rt_dll`).
+fn mkl_version() -> Option<String> {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") || env::var("WBM_NO_MKL").is_ok() {
+        return None;
+    }
+    let h = PathBuf::from(env::var("MKLROOT").ok()?).join("include/mkl_version.h");
+    Some(format!(
+        "{}.{}.{}",
+        header_define(&h, "__INTEL_MKL__")?,
+        header_define(&h, "__INTEL_MKL_MINOR__")?,
+        header_define(&h, "__INTEL_MKL_UPDATE__")?
+    ))
+}
+
+/// OpenCASCADE version from the `Standard_Version.hxx` of the install that `OMP_OCC_DIR` (`<occt>/lib/cmake/opencascade`) points to.
+fn occt_version() -> Option<String> {
+    let dir = PathBuf::from(env::var("OMP_OCC_DIR").ok()?);
+    let h = dir.join("../../../include/opencascade/Standard_Version.hxx");
+    Some(format!(
+        "{}.{}.{}",
+        header_define(&h, "OCC_VERSION_MAJOR")?,
+        header_define(&h, "OCC_VERSION_MINOR")?,
+        header_define(&h, "OCC_VERSION_MAINTENANCE")?
+    ))
+}
+
+/// Label of the Chrono source the library is built from: the branch of the `chrono/` submodule (`develop`), or the tag
+/// or short commit of a detached checkout. `None` without git. Only the name is kept (no commit), so a new Chrono
+/// commit on the same branch does not rebuild the omp crate.
+fn chrono_ref(root: &Path) -> Option<String> {
+    let dir = root.join("chrono");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").arg("-C").arg(&dir).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    };
+    if let Some(p) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={}", dir.join(p).display());
+    }
+    match git(&["rev-parse", "--abbrev-ref", "HEAD"])?.as_str() {
+        "HEAD" => git(&["describe", "--tags", "--exact-match"]).or_else(|| git(&["rev-parse", "--short", "HEAD"])),
+        branch => Some(branch.to_string()),
+    }
+}
+
+/// Version of the application, shown in the app and the CLI and used for the packages. It follows the git tags:
+/// the newest `vX.Y.Z` tag, written `X.Y.Z-rolling` on the `rolling` tag and on every commit that has no version tag
+/// of its own (the rolling build), and plain `X.Y.Z` on a version tag. `OMP_VERSION` overrides it; without git the
+/// crate version is used. Keep in sync with the version lines of `scripts/package.sh`.
+fn omp_version(manifest: &Path) -> String {
+    println!("cargo:rerun-if-env-changed=OMP_VERSION");
+    if let Some(v) = env::var("OMP_VERSION").ok().map(|v| v.trim().trim_start_matches('v').to_string()).filter(|v| !v.is_empty()) {
+        return v;
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").arg("-C").arg(manifest).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    // rebuild when HEAD or the tags move (the file paths differ in a worktree, so ask git)
+    for p in ["HEAD", "packed-refs", "refs/tags"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", p]) {
+            println!("cargo:rerun-if-changed={}", manifest.join(path).display());
+        }
+    }
+    let tags_at_head = |pattern: &str| -> Vec<String> {
+        git(&["tag", "--points-at", "HEAD", "--list", pattern, "--sort=-v:refname"]).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
+    };
+    let latest = git(&["tag", "--list", "v[0-9]*", "--sort=-v:refname"]).and_then(|s| s.lines().next().map(|t| t.trim_start_matches('v').to_string()));
+    // a commit on the rolling tag is a rolling build even when it also carries a version tag
+    let release_here = if tags_at_head("rolling").is_empty() {
+        tags_at_head("v[0-9]*").first().map(|t| t.trim_start_matches('v').to_string())
+    } else {
+        None
+    };
+    match (release_here, latest) {
+        (Some(v), _) => v,
+        (None, Some(latest)) => format!("{latest}-rolling"),
+        (None, None) => env::var("CARGO_PKG_VERSION").unwrap_or_default(),
+    }
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.parent().unwrap().to_path_buf();
+    let version = omp_version(&manifest);
+    println!("cargo:rustc-env=OMP_VERSION={version}");
+    println!("cargo:rustc-env=OMP_CHRONO_REF={}", chrono_ref(&root).unwrap_or_default());
+    // versions of the other bundled libraries (empty when the build does not use them), see omp::versions
+    for (name, v) in [("OMP_FLUIDX3D_VERSION", fluidx3d_version(&root)), ("OMP_MKL_VERSION", mkl_version()), ("OMP_OCCT_VERSION", occt_version())] {
+        println!("cargo:rustc-env={name}={}", v.unwrap_or_default());
+    }
     println!("cargo:rerun-if-env-changed=OMP_CHRONO_DIR");
     println!("cargo:rerun-if-env-changed=OMP_OCC_DIR");
     println!("cargo:rerun-if-env-changed=OMP_CANTERA_DIR");
@@ -280,6 +390,6 @@ fn main() {
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
         println!("cargo:rustc-env=OMP_DELAYLOAD_DLLS={}", dlls.join(";"));
-        embed_icon(&manifest, &out_dir);
+        embed_icon(&manifest, &out_dir, &version);
     }
 }

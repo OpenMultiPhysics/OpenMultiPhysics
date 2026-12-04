@@ -122,13 +122,12 @@ fn main() {
         // smoke test (scripts/package.sh) uses --require-cantera to make sure Cantera is really linked in
         Some("info") => {
             let ct = omp::gas::cantera::available();
-            println!("OpenMultiPhysics {}", env!("CARGO_PKG_VERSION"));
-            println!("Chrono {}", omp::chrono::chrono_version());
+            for l in omp::versions::lines() {
+                println!("{l}");
+            }
             println!("Chrono data: {}", omp::chrono::data_dir());
             if ct {
-                println!("Cantera {} (mechanisms: {})", omp::gas::cantera::version(), omp::gas::cantera::data_dir());
-            } else {
-                println!("Cantera: not available (the bridge was built without it)");
+                println!("Cantera mechanisms: {}", omp::gas::cantera::data_dir());
             }
             let cfd = omp::cfd::helper::available();
             if cfd.is_empty() {

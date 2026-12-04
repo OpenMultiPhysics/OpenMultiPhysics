@@ -2456,31 +2456,9 @@ pub(super) mod anim_export {
         }
     }
 
-    /// `ffmpeg`: the copy bundled with the package (`lib/ffmpeg/`, found from the executable up to the folder
-    /// that holds the macOS .app), else the PATH, else the usual install folders (a program started from the
-    /// Finder or a desktop launcher has a short PATH without Homebrew).
+    /// `ffmpeg` of the package or the system (see [`omp::versions::find_ffmpeg`]).
     fn find_ffmpeg() -> Option<PathBuf> {
-        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(mut d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
-            // a package keeps it in lib/ffmpeg; a build from the source tree (target/release) finds the one of
-            // scripts/fetch_ffmpeg.sh in build/ffmpeg of the repository
-            for _ in 0..4 {
-                dirs.push(d.join("lib").join("ffmpeg"));
-                dirs.push(d.join("build").join("ffmpeg"));
-                dirs.push(d.clone());
-                if !d.pop() {
-                    break;
-                }
-            }
-        }
-        if let Some(p) = std::env::var_os("PATH") {
-            dirs.extend(std::env::split_paths(&p));
-        }
-        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/snap/bin", "/home/linuxbrew/.linuxbrew/bin"] {
-            dirs.push(PathBuf::from(d));
-        }
-        dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+        omp::versions::find_ffmpeg()
     }
 
     const NO_FFMPEG: &str = "ffmpeg was not found. Install it (macOS: brew install ffmpeg, Linux: your package manager, Windows: winget install ffmpeg; or, in a build from source, run scripts/fetch_ffmpeg.sh) and restart the program";

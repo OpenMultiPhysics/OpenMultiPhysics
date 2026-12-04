@@ -258,7 +258,8 @@ pub struct OmpApp {
     /// physics types shown in the component library (empty: all)
     lib_physics: std::collections::BTreeSet<omp::library::Physics>,
     new_param: String,
-    chrono_version: String,
+    /// version lines of the application and the bundled libraries (`omp::versions::lines`), shown stacked
+    version_lines: Vec<String>,
     autorun: bool,
     /// OMP_SCREENSHOT=<file.png>: save a screenshot once idle, then quit (scripted checks)
     shot: Option<(String, u32)>,
@@ -326,7 +327,7 @@ impl OmpApp {
             lib_filter: String::new(),
             lib_physics: Default::default(),
             new_param: String::new(),
-            chrono_version: omp::chrono::chrono_version(),
+            version_lines: omp::versions::lines(),
             autorun: std::env::var("OMP_AUTORUN").is_ok(),
             shot: std::env::var("OMP_SCREENSHOT").ok().map(|p| (p, 0)),
             show_preview: std::env::var("OMP_PREVIEW").is_ok(),
@@ -590,7 +591,7 @@ impl OmpApp {
         }
         let (new, close, open, next, prev, run, save) = ctx.input_mut(|i| {
             (
-                i.consume_shortcut(&K::new(M::COMMAND, Key::T)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::W)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::O)),
                 i.consume_key(M::CTRL, Key::Tab),

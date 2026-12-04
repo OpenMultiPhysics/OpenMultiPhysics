@@ -24,6 +24,10 @@
 //! * [`subassembly`] — named groups of components with exposed ports and parameters, instanced and flattened before a run
 //! * [`expr`] — expressions of case parameters with units and dimension checks (attribute values)
 
+/// Version of the application and the packages: the release tag (`0.3.1`), or `0.3.1-rolling` between releases.
+/// Set by `build.rs` from the git tags, see [`omp_version`](build) there.
+pub const VERSION: &str = env!("OMP_VERSION");
+
 pub mod assemble;
 pub mod audio;
 pub mod cfd;
@@ -53,6 +57,7 @@ pub mod units;
 pub mod validate;
 pub mod valvetrain;
 pub mod vehicle;
+pub mod versions;
 /// WBM acoustics as an additional analysis (`wbm/link.rs`).
 #[path = "wbm/link.rs"]
 pub mod wbm_link;

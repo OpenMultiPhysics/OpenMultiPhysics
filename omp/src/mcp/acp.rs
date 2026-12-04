@@ -601,7 +601,7 @@ impl Conn {
     fn open(cfg: &AcpCfg, key: String, run: &mut Run, cancel: &AtomicBool) -> Result<Conn, String> {
         run.status("starting the agent…");
         let mut c = Conn::start(cfg, key)?;
-        let init = json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "openmultiphysics", "title": "OpenMultiPhysics", "version": env!("CARGO_PKG_VERSION")}});
+        let init = json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "openmultiphysics", "title": "OpenMultiPhysics", "version": crate::VERSION}});
         let r = c.call("initialize", init, run, cancel, Some(Duration::from_secs(120)));
         let r = c.finish(r, cfg)?;
         c.image_ok = r["agentCapabilities"]["promptCapabilities"]["image"].as_bool().unwrap_or(false);

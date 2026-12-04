@@ -3,10 +3,12 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod ancf_hexa_3843_rotated_mesh;
 mod ancf_pinned_beam;
 mod axial_bar_modes;
 mod beam_large_deflection_elastica;
 mod beam_rect_section_orientation;
+mod beam_section_axis_parallel_to_default_up;
 mod beam_simply_supported_modes;
 mod beam_static_tip_load;
 mod block_drop_corotational;
@@ -33,6 +35,7 @@ mod hanging_cable_catenary;
 mod hex_mesh_thick_cylinder_lame;
 mod modal_effective_mass;
 mod modal_effective_mass_reduced;
+mod modal_reduction_unsupported_and_iga;
 mod modal_requests;
 mod multiphysics_gravity;
 mod plate_uniform_pressure;

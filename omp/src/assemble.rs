@@ -1783,6 +1783,10 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         }
     }
     let reduce = p.boolean("reduce") && mp_mode.is_none() && !scalar;
+    // ChModalAssembly assumes 6 velocity coordinates per node (ChNodeFEAxyzrot): Euler / IGA / Timoshenko beams, Reissner shell
+    if reduce && !matches!(code, 0..=3 | 20) {
+        return Err(format!("{name}: modal reduction needs elements with 6-DOF nodes (Euler, IGA or Timoshenko beams, Reissner shell), not '{label}'"));
+    }
     let gravity = p.boolean("gravity");
     let mut boundary = vec![0i32; mesh.nodes.len()];
     for n in area_nodes.iter().flatten() {

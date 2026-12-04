@@ -260,6 +260,37 @@ fn static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
             _ => {}
         }
     }
+    // parts wired directly to each other (a body on an FE connection area, FE area to FE area) or to the ground: no
+    // connection component in between. Such a wire ties the parts (and holds them to ground when it ends there).
+    for g in &n.members {
+        if g.len() < 2 {
+            continue;
+        }
+        let mut parts: Vec<u32> = vec![];
+        let mut to_ground = false;
+        for (cid, pn) in g {
+            let Some(cc) = p.comp(*cid) else { continue };
+            if !library::interfaces_of(cc).iter().any(|pd| pd.name == *pn && pd.domain == Domain::Mech) {
+                continue;
+            }
+            if cc.kind == "floor" || matches!(owner_of(cc, pn), Some(Owner::Ground)) {
+                to_ground = true;
+            } else if is_part(cc) && owner_of(cc, pn).is_some() && !parts.contains(cid) {
+                parts.push(*cid);
+            }
+        }
+        if to_ground {
+            for &q in &parts {
+                seeds.push((q, [true; 3]));
+            }
+        }
+        for w in parts.windows(2) {
+            let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+            if a != b {
+                parent.insert(a, b);
+            }
+        }
+    }
     let mut held: HashMap<u32, [bool; 3]> = HashMap::new();
     for (q, m) in seeds {
         let r = root(&mut parent, q);
@@ -323,6 +354,87 @@ fn initial_speed(p: &Project, c: &crate::model::Component) -> Option<f64> {
         return Some(q.vec3("vel").map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).unwrap_or(0.0));
     }
     Some(0.0)
+}
+
+
+/// Unit tangents along the curve features of a 1D part (lines, polyline segments; arcs and helices sampled every few
+/// degrees). Imported point files are not read (no tangents).
+fn curve_tangents(features: &[crate::fe::Feature]) -> Vec<[f64; 3]> {
+    use crate::fe::geom::{add, cross, dot, scale, sub, unit};
+    use crate::fe::Shape;
+    let mut t: Vec<[f64; 3]> = vec![];
+    for f in features {
+        match &f.shape {
+            Shape::Line { a, b } => t.push(unit(sub(*b, *a))),
+            Shape::Polyline { pts } => t.extend(pts.windows(2).map(|w| unit(sub(w[1], w[0])))),
+            Shape::Arc { start, center, axis, angle } => {
+                let (ax, r0) = (unit(*axis), sub(*start, *center));
+                let t0 = cross(ax, r0);
+                let n = ((angle.abs() / 3.0).ceil() as usize).max(1);
+                for i in 0..=n {
+                    // Rodrigues rotation of the tangent at the start about the axis
+                    let (sn, c) = (angle.to_radians() * i as f64 / n as f64).sin_cos();
+                    t.push(unit(add(add(scale(t0, c), scale(cross(ax, t0), sn)), scale(ax, dot(ax, t0) * (1.0 - c)))));
+                }
+            }
+            Shape::Helix { axis, radius, pitch, turns, .. } => {
+                let fr = crate::fe::geom::frame_z(*axis);
+                let n = ((turns.abs() * 72.0).ceil() as usize).max(8);
+                for i in 0..=n {
+                    let th = std::f64::consts::TAU * turns * i as f64 / n as f64;
+                    let local = [-radius * th.sin(), radius * th.cos(), pitch / std::f64::consts::TAU];
+                    t.push(unit(crate::fe::geom::mat_t_vec(fr, local)));
+                }
+            }
+            _ => {}
+        }
+    }
+    t.retain(|v| v.iter().all(|x| x.is_finite()));
+    t
+}
+
+/// Beams with a section direction `ydir`: the section frame is built from `ydir` and the tangent, so it is ill-defined
+/// where they are (nearly) parallel and the stiffness is silently wrong (an IGA rod with ydir ∥ tangent at the clamp:
+/// 1.66 mm against 1.78 mm of Castigliano). Warns when the angle between them falls below 3° (sin < 0.05) anywhere
+/// along the curve, and suggests the axis most perpendicular to the beam.
+fn ydir_checks(p: &Project, out: &mut Vec<Issue>) {
+    const ELEMENTS: [&str; 6] = ["Euler beam", "IGA beam (Cosserat rod)", "Tapered Timoshenko beam", "Tapered Timoshenko beam (FPM)", "ANCF beam 3243", "ANCF beam 3333"];
+    for c in &p.components {
+        let tangents = match c.kind.as_str() {
+            "beam" => {
+                let q = crate::assemble::P { comp: c, project: p, case: 0 };
+                let (Ok(a), Ok(b)) = (q.vec3("a"), q.vec3("b")) else { continue };
+                vec![crate::fe::geom::unit(crate::fe::geom::sub(b, a))]
+            }
+            "fe_line" if ELEMENTS.contains(&choice(c, "element").as_str()) => match &c.fe {
+                Some(part) => curve_tangents(&part.features),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let Ok(y) = (crate::assemble::P { comp: c, project: p, case: 0 }).vec3("ydir") else { continue };
+        let ny = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
+        if tangents.is_empty() || !(ny > 0.0) {
+            continue;
+        }
+        // smallest sine of the angle between direction d and the tangents
+        let min_sin = |d: [f64; 3]| {
+            let nd = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            tangents.iter().map(|t| crate::fe::geom::dot(d, *t).abs() / nd).map(|cs| (1.0 - cs * cs).max(0.0).sqrt()).fold(f64::INFINITY, f64::min)
+        };
+        let s = min_sin(y);
+        if !(s < 0.05) {
+            continue;
+        }
+        let best = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].into_iter().map(|d| (min_sin(d), d)).max_by(|a, b| a.0.total_cmp(&b.0));
+        let hint = match best {
+            Some((bs, d)) if bs > 0.5 => format!("e.g. ({}, {}, {}), which is at least {:.0}° from the beam everywhere (the section width Y lies along 'Section Y direction': swap Width Y and Width Z to keep the section orientation)", d[0], d[1], d[2], bs.asin().to_degrees()),
+            _ => "a direction perpendicular to the beam (no coordinate axis is, along this whole curve: use the normal of its plane)".to_string(),
+        };
+        out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: format!(
+            "the section Y direction ({}, {}, {}) is parallel to the beam (within {:.1}°) at some point along it: the section frame is ill-defined there and the stiffness comes out wrong. Choose a 'Section Y direction' that is not parallel to the beam tangent anywhere, {hint}",
+            crate::model::fmt_num(y[0]), crate::model::fmt_num(y[1]), crate::model::fmt_num(y[2]), s.asin().to_degrees()) });
+    }
 }
 
 /// The attribute of `def` whose key is closest to the unknown `key` (a typo of at most two edits, or a
@@ -742,6 +854,12 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                         if num(c, "n_modes").is_some() && matches!(c.params.get("reduce"), Some(Value::Bool(true))) && fe.areas.is_empty() {
                             err(&mut out, id, "modal reduction needs connection areas (boundary nodes)".into());
                         }
+                        // ChModalAssembly works on nodes with 6 velocity coordinates (ChNodeFEAxyzrot): Euler / IGA / Timoshenko beams and Reissner shells
+                        let ph = choice(c, "physics");
+                        let field_part = ph.starts_with("Scalar") || ph.ends_with("(multiphysics)");
+                        if matches!(c.params.get("reduce"), Some(Value::Bool(true))) && !field_part && crate::fe::elem_info(&el).map(|e| !matches!(e.code, 0..=3 | 20)).unwrap_or(false) {
+                            err(&mut out, id, format!("modal reduction needs elements with 6-DOF nodes (Euler, IGA or Timoshenko beams, Reissner shell): '{el}' is not supported"));
+                        }
                     }
                 }
                 if !interfaces.iter().any(|x| n.connected(c.id, &x.name)) && p.study.kind == StudyKind::Static {
@@ -956,6 +1074,7 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     crate::gas::nozzle::validate(p, &mut out);
     crate::cfd::link::validate(p, &mut out);
     housing_checks(p, &mut out);
+    ydir_checks(p, &mut out);
     crate::refrig::validate(p, &mut out);
     crate::chem::check(p, &mut out);
     for r in p.referenced_params() {

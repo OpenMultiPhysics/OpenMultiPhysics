@@ -7,6 +7,7 @@
 #include "omp_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <complex>
 #include <cstring>
@@ -2105,6 +2106,19 @@ static std::shared_ptr<ChMaterialShellReissner> ReissnerMat(const double* m) {
     return mat;
 }
 
+// Section 'up' direction of a beam with axis `tangent`: the requested one, or a global axis when it is
+// (nearly) parallel to the beam axis, which would leave the section frame undefined. Nodes and elements
+// must use the same rule.
+static ChVector3d BeamYDir(const ChVector3d& tangent, const ChVector3d& ydir) {
+    ChVector3d t = tangent.GetNormalized();
+    for (const ChVector3d& c : {ydir, ChVector3d(0, 0, 1), ChVector3d(0, 1, 0), ChVector3d(1, 0, 0)}) {
+        double n = c.Length();
+        if (n > 0 && std::abs(t.Dot(c) / n) <= 0.999)
+            return c;
+    }
+    return ChVector3d(0, 0, 1);
+}
+
 int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes, const double* dirs,
                     const int* boundary, const int* conn, int nelem, int npe, const double* mat, int nmat,
                     int* first_node, int* part_id) {
@@ -2181,7 +2195,23 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
             order = std::max(1, std::min(order, nnodes - 1));
             ChLineBSpline spline(order, pts);
             ChBuilderBeamIGA builder;
-            builder.BuildBeam(m, sec, spline, ydir);
+            // modally reduced part: build apart, then put the control points of the connection areas
+            // into the boundary mesh (one control point per input point) and the rest, with the
+            // elements, into the internal mesh
+            auto target = mi >= 0 ? chrono_types::make_shared<ChMesh>() : m;
+            builder.BuildBeam(target, sec, spline, ydir);
+            if (mi >= 0) {
+                int i = 0;
+                for (auto& n : builder.GetLastBeamNodes()) {
+                    if (boundary && i < nnodes && boundary[i])
+                        bmesh->AddNode(n);
+                    else
+                        m->AddNode(n);
+                    i++;
+                }
+                for (auto& e : builder.GetLastBeamElements())
+                    m->AddElement(e);
+            }
             for (auto& n : builder.GetLastBeamNodes())
                 s->nodes.push_back(n);
             for (auto& e : builder.GetLastBeamElements())
@@ -2198,19 +2228,19 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                 case 2:
                 case 3: {
                     ChMatrix33<> R;
-                    R.SetFromAxisX(t, std::abs(t.GetNormalized().Dot(ydir.GetNormalized())) > 0.999 ? ChVector3d(0, 0, 1) : ydir);
+                    R.SetFromAxisX(t, BeamYDir(t, ydir));
                     nd[i] = chrono_types::make_shared<ChNodeFEAxyzrot>(ChFrame<>(P(i), R));
                     break;
                 }
                 case 4: {
                     ChMatrix33<> R;
-                    R.SetFromAxisX(t, std::abs(t.GetNormalized().Dot(ydir.GetNormalized())) > 0.999 ? ChVector3d(0, 0, 1) : ydir);
+                    R.SetFromAxisX(t, BeamYDir(t, ydir));
                     nd[i] = chrono_types::make_shared<ChNodeFEAxyzDDD>(P(i), R.GetAxisX(), R.GetAxisY(), R.GetAxisZ());
                     break;
                 }
                 case 5: {
                     ChMatrix33<> R;
-                    R.SetFromAxisX(t, std::abs(t.GetNormalized().Dot(ydir.GetNormalized())) > 0.999 ? ChVector3d(0, 0, 1) : ydir);
+                    R.SetFromAxisX(t, BeamYDir(t, ydir));
                     nd[i] = chrono_types::make_shared<ChNodeFEAxyzDD>(P(i), R.GetAxisY(), R.GetAxisZ());
                     break;
                 }
@@ -2295,7 +2325,8 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                 case 0: {
                     auto na = std::static_pointer_cast<ChNodeFEAxyzrot>(a), nb = std::static_pointer_cast<ChNodeFEAxyzrot>(b);
                     ChMatrix33<> mrot;
-                    mrot.SetFromAxisX(nb->Frame().GetPos() - na->Frame().GetPos(), ydir);
+                    ChVector3d ax = nb->Frame().GetPos() - na->Frame().GetPos();
+                    mrot.SetFromAxisX(ax, BeamYDir(ax, ydir));
                     ChQuaterniond er = mrot.GetQuaternion();
                     auto x = chrono_types::make_shared<ChElementBeamEuler>();
                     x->SetNodes(na, nb);
@@ -2310,7 +2341,8 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                 case 3: {
                     auto na = std::static_pointer_cast<ChNodeFEAxyzrot>(a), nb = std::static_pointer_cast<ChNodeFEAxyzrot>(b);
                     ChMatrix33<> mrot;
-                    mrot.SetFromAxisX(nb->Frame().GetPos() - na->Frame().GetPos(), ydir);
+                    ChVector3d ax = nb->Frame().GetPos() - na->Frame().GetPos();
+                    mrot.SetFromAxisX(ax, BeamYDir(ax, ydir));
                     ChQuaterniond er = mrot.GetQuaternion();
                     if (code == 2) {
                         auto x = chrono_types::make_shared<ChElementBeamTaperedTimoshenko>();
@@ -2496,10 +2528,59 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
         }
     } else if (code >= 40 && code <= 47) {
         // ---------------------------------------------------------------- solids
+        // ANCF 3843: the nodal gradients are the position gradients dr/dX, dr/dY, dr/dZ with respect to the
+        // element's own reference axes (X from node 0 to 1, Y from 0 to 3, Z from 0 to 4; the shape functions
+        // scale them by the element lengths). They define the reference configuration, so for a brick that is
+        // not aligned with the global axes they are its edge directions: at a corner of a trilinear hexahedron
+        // dr/dxi is exactly the edge vector to the neighbour corner, hence dr/dX = (P_hi - P_lo) / length.
+        // A node shared by several elements gets the mean over them (exact for a conforming brick mesh).
+        std::vector<std::array<ChVector3d, 3>> slope;
+        if (code == 46) {
+            // edges (low, high corner) along X, Y, Z; every corner lies on one edge per axis
+            static const int edge[3][4][2] = {{{0, 1}, {3, 2}, {4, 5}, {7, 6}}, {{0, 3}, {1, 2}, {4, 7}, {5, 6}}, {{0, 4}, {1, 5}, {2, 6}, {3, 7}}};
+            static const int corner_edge[3][8] = {{0, 0, 1, 1, 2, 2, 3, 3}, {0, 1, 1, 0, 2, 3, 3, 2}, {0, 1, 2, 3, 0, 1, 2, 3}};
+            std::vector<int> cnt(nnodes, 0);
+            slope.assign(nnodes, std::array<ChVector3d, 3>{VNULL, VNULL, VNULL});
+            for (int e = 0; e < nelem; e++) {
+                ChVector3d g[3][4];
+                for (int a = 0; a < 3; a++) {
+                    double len = 0;
+                    for (int k = 0; k < 4; k++) {
+                        g[a][k] = P(C(e, edge[a][k][1])) - P(C(e, edge[a][k][0]));
+                        len += g[a][k].Length() / 4;
+                    }
+                    if (len <= 0)
+                        throw std::runtime_error("ANCF 3843 hexahedron with a zero-length edge in element " + std::to_string(e));
+                    for (int k = 0; k < 4; k++) {
+                        g[a][k] /= len;
+                        slope[C(e, edge[a][k][0])][a] += g[a][k];
+                        slope[C(e, edge[a][k][1])][a] += g[a][k];
+                    }
+                }
+                for (int k = 0; k < 8; k++) {
+                    cnt[C(e, k)]++;
+                    // det(J0) > 0 at every corner: right-handed node order and a non-degenerate brick
+                    if (Vdot(g[0][corner_edge[0][k]], Vcross(g[1][corner_edge[1][k]], g[2][corner_edge[2][k]])) <= 1e-6)
+                        throw std::runtime_error("ANCF 3843 hexahedron " + std::to_string(e) + " has det(J0) <= 0 at corner " + std::to_string(k) +
+                                                 ": the node order must be right-handed (0-1-2-3 counter-clockwise seen from the face 4-5-6-7)");
+                }
+            }
+            for (int i = 0; i < nnodes; i++) {
+                if (cnt[i] == 0) {
+                    // node of no element: global axes
+                    slope[i] = {ChVector3d(1, 0, 0), ChVector3d(0, 1, 0), ChVector3d(0, 0, 1)};
+                    continue;
+                }
+                for (int a = 0; a < 3; a++)
+                    slope[i][a] /= cnt[i];
+                if (Vdot(slope[i][0], Vcross(slope[i][1], slope[i][2])) <= 1e-6)
+                    throw std::runtime_error("ANCF 3843: the elements sharing node " + std::to_string(i) + " have inconsistent edge directions (det(J0) <= 0)");
+            }
+        }
         std::vector<std::shared_ptr<ChNodeFEAbase>> nd(nnodes);
         for (int i = 0; i < nnodes; i++) {
             if (code == 46)
-                nd[i] = chrono_types::make_shared<ChNodeFEAxyzDDD>(P(i), ChVector3d(1, 0, 0), ChVector3d(0, 1, 0), ChVector3d(0, 0, 1));
+                nd[i] = chrono_types::make_shared<ChNodeFEAxyzDDD>(P(i), slope[i][0], slope[i][1], slope[i][2]);
             else if (code == 47) {
                 auto np = chrono_types::make_shared<ChNodeFEAxyzP>(P(i));
                 np->SetFieldVal(M(5, 0));
@@ -2615,7 +2696,11 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                     auto x = chrono_types::make_shared<ChElementHexaANCF_3843>();
                     auto g = [&](int k) { return std::static_pointer_cast<ChNodeFEAxyzDDD>(nd[C(e, k)]); };
                     x->SetNodes(g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
-                    x->SetDimensions((P(C(e, 1)) - P(C(e, 0))).Length(), (P(C(e, 3)) - P(C(e, 0))).Length(), (P(C(e, 4)) - P(C(e, 0))).Length());
+                    // mean length of the four parallel edges along each element axis
+                    auto len = [&](int a, int b, int c, int d, int f, int g2, int h, int i2) {
+                        return 0.25 * ((P(C(e, b)) - P(C(e, a))).Length() + (P(C(e, d)) - P(C(e, c))).Length() + (P(C(e, g2)) - P(C(e, f))).Length() + (P(C(e, i2)) - P(C(e, h))).Length());
+                    };
+                    x->SetDimensions(len(0, 1, 3, 2, 4, 5, 7, 6), len(0, 3, 1, 2, 4, 7, 5, 6), len(0, 4, 1, 5, 2, 6, 3, 7));
                     x->SetMaterial(hmat);
                     x->SetAlphaDamp(M(3));
                     el = x;

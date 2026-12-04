@@ -8,5 +8,7 @@ mod m113_acceleration;
 mod marder_acceleration;
 mod vehicle_aero_drag;
 mod vehicle_extra_channels;
+mod vehicle_probe_keeps_collision_envelope;
+mod vehicle_roll_pitch_on_slope;
 mod vehicle_scm_sinkage;
 mod vehicle_track_tension;

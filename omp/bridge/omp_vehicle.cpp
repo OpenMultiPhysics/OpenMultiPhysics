@@ -198,18 +198,21 @@ static void ConfigureWheeled(M& m, ChSystem* sys, const std::function<double(int
         m.SetSteeringType(pick(kSteer, O(5, 0)));
 }
 
-// Effective rolling radius of every wheel (index 2 * axle + side, left = 0) of a payload-free vehicle `pv` standing on
+// Effective rolling radius of every wheel position (index 2 * axle + side, left = 0, the layout of the initial wheel
+// angular velocities) of a payload-free vehicle `pv` standing on
 // flat rigid ground in the temporary system `tmp`, with zero driver inputs. The tire models compute their longitudinal
 // slip with R_eff = R - delta / 3 (Rill; Pac89: R - delta), delta being the static deflection, and report it from
 // GetRadius() only after the first in-contact Synchronize: the vehicle is let settle for 0.8 s (400 steps of 2 ms, the
 // ground touching the tires at the start). Rigid and deformable tires keep their unloaded radius (no settling run).
-// Empty when a tire is missing.
+// Dual wheels (inner and outer wheel of an axle side) share one spindle and one angular velocity: their radii are
+// averaged into the one entry of that axle side. Empty when a tire is missing.
 static std::vector<double> SettledTireRadii(ChSystem& tmp,
                                             ChWheeledVehicle& pv,
                                             const std::function<void(double, const DriverInputs&, const ChTerrain&)>& sync,
                                             const std::function<void(double)>& advance) {
     const auto& axles = pv.GetAxles();
     std::vector<double> radius(2 * axles.size(), 0.0);
+    std::vector<int> count(2 * axles.size(), 0);
     std::vector<double> unloaded;
     double h = 1e30;
     for (size_t a = 0; a < axles.size(); a++)
@@ -218,9 +221,14 @@ static std::vector<double> SettledTireRadii(ChSystem& tmp,
             if (!tire)
                 return {};
             double r = tire->GetRadius();
-            radius[2 * a + (wheel->GetSide() == VehicleSide::LEFT ? 0 : 1)] = r;
+            size_t k = 2 * a + (wheel->GetSide() == VehicleSide::LEFT ? 0 : 1);
+            radius[k] += r;
+            count[k]++;
             h = std::min(h, wheel->GetSpindle()->GetPos().z() - r);
         }
+    for (size_t k = 0; k < radius.size(); k++)
+        if (count[k] > 1)
+            radius[k] /= count[k];
     unloaded = radius;
     // rigid tires (collision shapes) roll on their geometric radius; deformable tires on their unloaded radius (a
     // settling run of the FEA tires would be expensive, the slip of the first steps is small)
@@ -246,15 +254,29 @@ static std::vector<double> SettledTireRadii(ChSystem& tmp,
         tmp.DoStepDynamics(step);
         t += step;
     }
+    std::vector<double> settled(radius.size(), 0.0);
     for (size_t a = 0; a < axles.size(); a++)
-        for (auto& wheel : axles[a]->GetWheels()) {
-            size_t k = 2 * a + (wheel->GetSide() == VehicleSide::LEFT ? 0 : 1);
-            double r = wheel->GetTire()->GetRadius();
-            // keep the unloaded radius when the settled one is not plausible (a vehicle that did not settle)
-            radius[k] = (r > 0.8 * unloaded[k] && r <= unloaded[k] * 1.001) ? r : unloaded[k];
-        }
+        for (auto& wheel : axles[a]->GetWheels())
+            settled[2 * a + (wheel->GetSide() == VehicleSide::LEFT ? 0 : 1)] += wheel->GetTire()->GetRadius();
+    for (size_t k = 0; k < radius.size(); k++) {
+        double r = count[k] > 0 ? settled[k] / count[k] : 0.0;
+        // keep the unloaded radius when the settled one is not plausible (a vehicle that did not settle)
+        radius[k] = (r > 0.8 * unloaded[k] && r <= unloaded[k] * 1.001) ? r : unloaded[k];
+    }
     return radius;
 }
+
+// Saves the default collision envelope and margin (static state of ChCollisionModel, which the ChSystemSMC constructor
+// resets) and restores them when it goes out of scope. Declare it before MakeProbeSystem, so that the temporary system
+// does not change the collision settings of the model that is being built.
+struct CollisionDefaultsGuard {
+    double envelope = ChCollisionModel::GetDefaultSuggestedEnvelope();
+    double margin = ChCollisionModel::GetDefaultSuggestedMargin();
+    ~CollisionDefaultsGuard() {
+        ChCollisionModel::SetDefaultSuggestedEnvelope(envelope);
+        ChCollisionModel::SetDefaultSuggestedMargin(margin);
+    }
+};
 
 // The temporary system of a probe vehicle: SMC contact, linearized implicit Euler and SparseQR (as OMP uses for wheeled
 // vehicles), with the gravity of the model.
@@ -270,6 +292,7 @@ static std::unique_ptr<ChSystem> MakeProbeSystem(ChSystem* sys) {
 // vehicle of the same model and options that settles on flat ground (deformable tires: unloaded radius).
 template <class M>
 static std::vector<double> ProbeWheelSpeeds(ChSystem* sys, const std::function<double(int, double)>& O, double v0) {
+    CollisionDefaultsGuard collision_defaults;
     auto tmp = MakeProbeSystem(sys);
     std::vector<double> omega;
     {
@@ -595,6 +618,7 @@ int omp_vehicle_add(OmpSys* s, int model, const char* json, const char* engine_j
             bool fixed = no > 6 && o[6] > 0.5;
             // wheels rolling at v / R_eff: from a probe vehicle built from the same files, settled on flat ground
             if (init[4] != 0 && !fixed && tire_json && *tire_json) {
+                CollisionDefaultsGuard collision_defaults;
                 auto tmp = MakeProbeSystem(sys);
                 std::vector<double> omega;
                 {
@@ -857,7 +881,7 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
                 tc[2] = at->GetTorqueConverterOutputTorque();
                 tc[3] = at->GetTorqueConverterOutputSpeed();
             }
-        v = {p.x(), p.y(), p.z(), vel.x(), vel.y(), vel.z(), veh.GetSpeed(), e.z(), e.x(), e.y(), es, et, gear,
+        v = {p.x(), p.y(), p.z(), vel.x(), vel.y(), vel.z(), veh.GetSpeed(), e.z(), e.y(), e.x(), es, et, gear,
              vb.inputs.m_throttle, vb.inputs.m_steering, vb.inputs.m_braking, dt, tq, spr[0], spr[1], sprq[0], sprq[1],
              tension[0], tension[1], drag, roll_rate, pitch_rate, tc[0], tc[1], tc[2], tc[3]};
         auto scm = std::dynamic_pointer_cast<SCMTerrain>(vb.terrain);

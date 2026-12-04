@@ -59,6 +59,7 @@ pub const VEHICLE_CHANNELS: &[(&str, &str, &str)] = &[
     ("Chassis", "velocity z", "m/s"),
     ("Chassis", "speed", "m/s"),
     ("Chassis", "yaw", "rad"),
+    // Cardan ZYX angles of the chassis (X forward, Y left, Z up): roll about the forward axis, pitch about the left axis
     ("Chassis", "roll", "rad"),
     ("Chassis", "pitch", "rad"),
     ("Engine", "engine speed", "rad/s"),

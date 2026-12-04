@@ -4,10 +4,12 @@
 mod common;
 
 mod chem_cj_speed;
+mod chem_flame_speed_methane_air;
 mod chem_global_ammonia_conserves_mass_and_elements;
 mod chem_reactor_heat_interface;
 mod gas_acoustic_duct_kirchhoff_dispersion;
 mod gas_blowdown;
+mod gas_cantera_ignition_delay_respects_t_max;
 mod gas_cantera_parallel_cases_with_chemistry;
 mod gas_combustor_wall_heat_interface;
 mod gas_cv_ignition;

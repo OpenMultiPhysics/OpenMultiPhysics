@@ -332,13 +332,18 @@ int omp_ct_ignition_delay_mode(int h, int mode, double T, double p, const double
     double t_prev = 0.0, T_prev = T, best = 0.0, t_best = -1.0;
     bool ignited = false;
     double t_ign_seen = 0.0;
+    double rate = 0.0;
     for (long it = 0; it < 400000; ++it) {
       double t = net->step();
+      // the integrator step can end beyond t_max (and an ignition that happens only in that step must not be counted):
+      // the first step past t_max is discarded
+      if (t > t_max) break;
       double Tn = reactor->temperature();
+      rate = 0.0;
       if (t > t_prev) {
-        double r = (Tn - T_prev) / (t - t_prev);
-        if (r > best) {
-          best = r;
+        rate = (Tn - T_prev) / (t - t_prev);
+        if (rate > best) {
+          best = rate;
           t_best = 0.5 * (t + t_prev);
         }
       }
@@ -349,8 +354,10 @@ int omp_ct_ignition_delay_mode(int h, int mode, double T, double p, const double
         t_ign_seen = t;
       }
       if (t >= t_max) break;
-      // past the temperature rise: the steepest point is behind us once the time doubled
-      if (ignited && t > 2.0 * t_ign_seen) break;
+      // past the temperature rise and the time doubled: stop once the heat release has died down (rate below 0.1 %
+      // of the steepest rise seen), so that a cool flame followed by the main ignition (two-stage ignition) is
+      // followed to its steepest point instead of cut off at twice the time of the first rise
+      if (ignited && t > 2.0 * t_ign_seen && rate < 1e-3 * best) break;
     }
     *tau = (ignited && t_best >= 0.0) ? t_best : -1.0;
     return 0;
@@ -581,7 +588,28 @@ int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport
     flow->setRefineCriteria(ratio > 0 ? ratio : 10.0, slope > 0 ? slope : 0.08, curve > 0 ? curve : 0.1);
     flame.setFixedTemperature(0.5 * (T + Tad));
     flow->setEnergyEnabled(true);
-    flame.solve(0, true);
+    // The initial 3 cm domain can be narrower than the flame (slow lean / rich / high-pressure flames, or low
+    // preheat): the temperature gradient at either end is then not small compared with the mean gradient and the
+    // computed speed depends on the domain. As in Cantera's FreeFlame.solve(auto=True), the solution is accepted only
+    // when both end gradients are below 2 % of the mean gradient; otherwise the domain width is doubled (the profiles
+    // stretch with the grid points) and the flame solved again, up to 7 doublings (3 cm -> 3.84 m).
+    for (int attempt = 0;; ++attempt) {
+      flame.solve(0, true);
+      const auto& xg = flow->grid();
+      auto Tg = flow->values("T");
+      const size_t np = xg.size();
+      bool narrow = false;
+      if (np >= 4 && Tg.size() >= np) {
+        double mRef = (Tg[np - 1] - Tg[0]) / (xg[np - 1] - xg[0]);
+        double mLeft = (Tg[1] - Tg[0]) / (xg[1] - xg[0]) / mRef;
+        double mRight = (Tg[np - 3] - Tg[np - 1]) / (xg[np - 3] - xg[np - 1]) / mRef;
+        narrow = mLeft > 0.02 || mRight > 0.02;
+      }
+      if (!narrow || attempt >= 7) break;
+      vector<double> wide(xg);
+      for (auto& v : wide) v *= 2.0;
+      flow->setupGrid(wide.size(), wide.data());
+    }
     if (sl) *sl = flow->values("velocity")[0];
     return 0;
   });

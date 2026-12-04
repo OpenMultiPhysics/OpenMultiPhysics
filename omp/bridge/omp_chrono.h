@@ -316,6 +316,11 @@ int omp_initialize(OmpSys* s);
 // Returns the cumulative number of Newton solves accepted without convergence (implicit integrators; 0
 // otherwise), or -1 on error
 int omp_step(OmpSys* s, double h);
+/// Saves the state of the system for omp_state_restore (sub-iterations of a strongly coupled step). 0, or -1 when it
+/// cannot be saved (contacts, vehicles, peridynamics, particle clouds; see the error text).
+int omp_state_save(OmpSys* s);
+/// Returns the system to the state of the last omp_state_save. 0, or -1.
+int omp_state_restore(OmpSys* s);
 int omp_static(OmpSys* s, int nonlinear);
 double omp_time(OmpSys* s);
 int omp_num_coords(OmpSys* s, int* npos, int* nvel, int* ncon);

@@ -170,6 +170,8 @@ unsafe extern "C" {
     fn omp_solver_note(s: *const OmpSys) -> *const c_char;
     fn omp_initialize(s: *mut OmpSys) -> c_int;
     fn omp_step(s: *mut OmpSys, h: c_double) -> c_int;
+    fn omp_state_save(s: *mut OmpSys) -> c_int;
+    fn omp_state_restore(s: *mut OmpSys) -> c_int;
     fn omp_static(s: *mut OmpSys, nonlinear: c_int) -> c_int;
     fn omp_time(s: *mut OmpSys) -> c_double;
     fn omp_num_coords(s: *mut OmpSys, npos: *mut c_int, nvel: *mut c_int, ncon: *mut c_int) -> c_int;
@@ -1051,6 +1053,20 @@ impl Sim {
         self.terminated = self.check(r)?;
         Ok(())
     }
+
+    /// Saves the state of the system (positions, velocities, accelerations, multipliers, internal state of the items
+    /// and of the time stepper) for `state_restore` (sub-iterations of a strongly coupled step).
+    pub fn state_save(&mut self) -> R<i32> {
+        let r = unsafe { omp_state_save(self.p) };
+        self.check(r)
+    }
+
+    /// Returns the system to the state of the last `state_save`.
+    pub fn state_restore(&mut self) -> R<i32> {
+        let r = unsafe { omp_state_restore(self.p) };
+        self.check(r)
+    }
+
     /// Number of Newton solves of the implicit integrator (Euler implicit, HHT, Newmark) that hit the
     /// iteration limit without converging and were accepted as they were, since the start. A run with
     /// such steps is not a converged solution: raise the iterations, or lower the step or the tolerance.

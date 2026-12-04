@@ -167,6 +167,8 @@ struct OmpSys {
     std::vector<chrono::ChConstraint*> limits;
     std::set<chrono::ChConstraint*> engaged_limits;
     std::vector<std::shared_ptr<omp::VehicleBase>> vehicles;
+    std::string state;         // in-memory checkpoint of omp_state_save (ChCheckpointASCII stream)
+    bool state_saved = false;
     std::vector<std::shared_ptr<chrono::ChParticleCloud>> clouds;
     struct Peri {
         std::shared_ptr<chrono::peridynamics::ChPeridynamics> peri;

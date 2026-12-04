@@ -12,6 +12,7 @@
 #include <complex>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <list>
 #include <map>
 
@@ -65,6 +66,7 @@
 #include "chrono/functions/ChFunctionPositionXYZFunctions.h"
 #include "chrono/functions/ChFunctionRotationAxis.h"
 #include "chrono/geometry/ChLineBSpline.h"
+#include "chrono/input_output/ChCheckpointASCII.h"
 #ifdef OMP_HAVE_PARDISOMKL
 #include "chrono_pardisomkl/ChSolverPardisoMKL.h"
 #endif
@@ -5276,6 +5278,36 @@ int omp_initialize(OmpSys* s) {
     ReduceModal(s);
     s->sys.Setup();
     s->sys.Update(UpdateFlags::UPDATE_ALL);
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_state_save(OmpSys* s) {
+    OMP_TRY
+    if (!s->vehicles.empty() || !s->peris.empty() || !s->clouds.empty())
+        throw std::runtime_error("vehicles, peridynamics and particle clouds cannot be saved and restored");
+    if (s->sys.GetContactContainer()->GetNumContacts() > 0)
+        throw std::runtime_error("the model has contacts, which the strong coupling does not save yet");
+    // in-memory checkpoint: the strong coupling rolls the system back several times per step
+    ChCheckpointASCII cp(ChCheckpoint::Type::SYSTEM);
+    cp.Save(&s->sys);
+    std::ostringstream os;
+    cp.WriteStream(os);
+    s->state = os.str();
+    s->state_saved = true;
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_state_restore(OmpSys* s) {
+    OMP_TRY
+    if (!s->state_saved)
+        throw std::runtime_error("no saved state");
+    ChCheckpointASCII cp(ChCheckpoint::Type::SYSTEM);
+    std::istringstream is(s->state);
+    cp.ReadStream(is);
+    cp.Load(&s->sys);
+    s->lin.on = false;
     return 0;
     OMP_CATCH(-1)
 }

@@ -215,6 +215,29 @@ every component lists each interface with its domain.
 *Shaft–Body Rotation* wired to the body, and a joint to ground (examples *PMSM servo swinging a robot
 arm*, *DC motor lifting an arm*).
 
+### Subassemblies
+A **subassembly** groups components and their connections into one block on the model map, so that a large
+model stays readable and a repeated unit (a cylinder, a wheel corner, a motor + inverter + controller drive) is
+defined once and used several times.
+* **Create:** select several components (Shift-click or a rubber band) and choose *Create subassembly*. Every
+  connection that leaves the group becomes a **port** of the block (any domain: mechanical, shaft, electrical,
+  heat, gas, refrigerant, control, CFD), named after the inner interface; ports can be renamed, moved to another
+  side or removed in the properties panel.
+* **Edit inside:** double-click the block. A breadcrumb shows the open levels (Back, or click a level to return).
+  Inside, right-click an interface and choose *Expose as port*, or use the expose button of an attribute to make
+  it an **exposed parameter** of the block (default, label, one or several target attributes). Edits inside a
+  definition apply to every instance of it.
+* **Instances:** each instance has its own values of the exposed parameters, which may refer to case
+  parameters (`[name]`). Definitions can contain instances of other definitions (nesting; cycles are refused).
+* **Explode** puts the inner components back on the current level. *Insert subassembly* lists the definitions of
+  the model, the user library and files; an instance can be saved to the user library or to a `.ompsub.json`
+  file (with its nested definitions and the case parameters it uses).
+* **Running:** the model is flattened before the model check and the run, so the solvers see the same flat
+  model as one built by hand. Inner components are named by their path (`Pair A/Branch 2/C`) in result channels
+  and messages; a model-check issue inside a block is shown on the block of the open level.
+* Model files with subassemblies have format 2 (`subs`: the definitions); older files load unchanged. Example:
+  *Subassemblies: bank of three RC branches*.
+
 ### Joint locations
 Joints, motors, rotational springs, bushings and screws have a **Location** mode:
 * **Auto (between parts)** — at the FEA node if a beam / shell node is connected, otherwise at

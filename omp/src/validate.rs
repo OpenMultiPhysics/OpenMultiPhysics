@@ -507,6 +507,9 @@ fn closest_key(def: &library::CompDef, key: &str) -> Option<&'static str> {
 
 /// All issues of the project (fast checks; meshing is not attempted).
 pub fn validate(p: &Project) -> Vec<Issue> {
+    if crate::subassembly::needs_flatten(p) {
+        return crate::subassembly::validate(p);
+    }
     let mut out = vec![];
     let err = |out: &mut Vec<Issue>, c: Option<u32>, m: String| out.push(Issue { error: true, comp: c, conn: None, msg: m });
     let warn = |out: &mut Vec<Issue>, c: Option<u32>, m: String| out.push(Issue { error: false, comp: c, conn: None, msg: m });

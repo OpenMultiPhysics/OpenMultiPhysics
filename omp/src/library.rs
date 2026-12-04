@@ -1899,6 +1899,9 @@ pub fn def(kind: &str) -> Option<&'static CompDef> {
 /// All interfaces of a placed component: the library interfaces plus one owner interface per connection
 /// area of a finite element part.
 pub fn interfaces_of(c: &Component) -> Vec<InterfaceDef> {
+    if c.sub.is_some() {
+        return crate::subassembly::interfaces(c);
+    }
     let mut v = def(&c.kind).map(|d| d.interfaces.clone()).unwrap_or_default();
     if let Some(fe) = &c.fe {
         let sides = [Side::Left, Side::Right, Side::Bottom, Side::Top];

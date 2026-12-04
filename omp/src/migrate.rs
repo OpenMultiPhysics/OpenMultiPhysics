@@ -6,6 +6,8 @@
 //! * elastic and thermo-elastic bricks → FE Solid Parts with face connection areas
 //! * format 0 → 1 (`renames_v1`): attributes, interfaces and choice values renamed for consistency between the
 //!   physics domains (tables in `renames_v1`), chemistry pressures from bar to Pa
+//! * format 1 → 2: subassemblies were added (`Project::subs`, instance components). Nothing in older files changes; the
+//!   interface caches of instance blocks are rebuilt, and later upgrades of components also run on the definitions.
 
 use crate::fe::{Area, BoolOp, FePart, Feature, PartDim, Plane, Selector, Shape};
 use crate::model::{Component, FnSpec, Project, Value};
@@ -208,8 +210,38 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
     if p.format < 1 {
         renames_v1(p, &mut log);
     }
+    if p.format < crate::model::FORMAT && !p.subs.is_empty() {
+        migrate_defs(p, &mut log);
+    }
     p.format = crate::model::FORMAT;
+    crate::subassembly::sync_instances(p);
     log
+}
+
+/// Runs the upgrades on the contents of the subassembly definitions (each one as a model of its own).
+fn migrate_defs(p: &mut Project, log: &mut Vec<String>) {
+    for i in 0..p.subs.len() {
+        let d = &p.subs[i];
+        let mut q = Project {
+            name: d.name.clone(),
+            components: d.components.clone(),
+            connections: d.connections.clone(),
+            notes: d.notes.clone(),
+            next_id: d.next_id,
+            cases: p.cases.clone(),
+            study: p.study.clone(),
+            format: p.format,
+            ..Project::default()
+        };
+        let notes = migrate(&mut q);
+        let d = &mut p.subs[i];
+        let name = d.name.clone();
+        d.components = q.components;
+        d.connections = q.connections;
+        d.notes = q.notes;
+        d.next_id = q.next_id;
+        log.extend(notes.into_iter().map(|n| format!("subassembly {name}: {n}")));
+    }
 }
 
 /// Renames attribute `old` of the components of kind `kind` to `new` and multiplies its value by `scale` (a change

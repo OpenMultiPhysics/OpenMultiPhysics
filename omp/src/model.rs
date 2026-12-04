@@ -425,6 +425,10 @@ pub struct Component {
     /// [`Value::Param`]. The number stored in the function is the fallback shown while the expression is on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fn_exprs: BTreeMap<String, String>,
+    /// Set for an instance of a subassembly (kind `subassembly`): the definition it refers to (`Project::subs`) and
+    /// the interfaces of its block. `params` then hold the values of the exposed parameters of the definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub: Option<crate::subassembly::SubRef>,
 }
 
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1115,10 +1119,19 @@ pub struct Project {
     /// older models (renamed attributes, interfaces and choices) and sets it.
     #[serde(default)]
     pub format: u32,
+    /// Definitions of the subassemblies of the model (format 2; see [`crate::subassembly`]). Instances in `components`
+    /// (or inside other definitions) refer to them by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subs: Vec<crate::subassembly::SubDef>,
+    /// Levels of the model map that are not shown while a subassembly is open: while this is not empty, `components`,
+    /// `connections`, `notes` and `next_id` are those of the open definition. Not stored: files always hold the whole model
+    /// (`crate::subassembly::rooted`).
+    #[serde(skip)]
+    pub nav: Vec<crate::subassembly::Frame>,
 }
 
-/// Current version of the model format (see [`Project::format`] and `migrate`).
-pub const FORMAT: u32 = 1;
+/// Current version of the model format (see [`Project::format`] and `migrate`). 2: subassemblies.
+pub const FORMAT: u32 = 2;
 
 impl Default for Project {
     fn default() -> Self {
@@ -1132,6 +1145,8 @@ impl Default for Project {
             cases: CaseSetup::default(),
             next_id: 1,
             format: FORMAT,
+            subs: vec![],
+            nav: vec![],
         }
     }
 }
@@ -1160,13 +1175,22 @@ impl Project {
         };
         let params = def.map(|d| d.params.iter().map(|p| (p.key.to_string(), p.default.clone())).collect()).unwrap_or_default();
         let fe = crate::fe::FePart::default_for(kind);
-        self.components.push(Component { id, kind: kind.into(), name, pos, params, note: String::new(), fe, interface_places: BTreeMap::new(), size: None, image: None, units: BTreeMap::new(), fn_exprs: BTreeMap::new() });
+        self.components.push(Component { id, kind: kind.into(), name, pos, params, note: String::new(), fe, interface_places: BTreeMap::new(), size: None, image: None, units: BTreeMap::new(), fn_exprs: BTreeMap::new(), sub: None });
         id
     }
 
     pub fn remove(&mut self, id: u32) {
         self.components.retain(|c| c.id != id);
         self.connections.retain(|c| c.a.comp != id && c.b.comp != id);
+        // ports and exposed parameters of the open subassembly that referred to the component
+        if !self.nav.is_empty() {
+            crate::subassembly::scrub_component(self, id);
+        }
+    }
+
+    /// The whole model with every open subassembly written back (borrowed when none is open): what is saved and run.
+    pub fn rooted(&self) -> std::borrow::Cow<'_, Project> {
+        crate::subassembly::rooted(self)
     }
 
     /// Adds a connection (ignored if it already exists); returns true if it was added.
@@ -1221,7 +1245,9 @@ impl Project {
                 v.extend(expr_params(text));
             }
         };
-        for c in &self.components {
+        // the open level, the definitions of subassemblies (their attributes and the defaults of their exposed parameters)
+        let inner = self.subs.iter().flat_map(|d| d.components.iter()).chain(self.nav.iter().flat_map(|f| f.components.iter()));
+        for c in self.components.iter().chain(inner) {
             for p in c.params.values() {
                 if let Value::Param(n) = p {
                     add(n);
@@ -1229,6 +1255,11 @@ impl Project {
             }
             for t in c.fn_exprs.values() {
                 add(t);
+            }
+        }
+        for sp in self.subs.iter().flat_map(|d| d.params.iter()) {
+            if let Value::Param(n) = &sp.default {
+                add(n);
             }
         }
         v.sort();
@@ -1267,7 +1298,12 @@ impl Project {
         for c in &self.components {
             for (key, v) in &c.params {
                 if let Value::Param(text) = v {
-                    out.push(ExprSite { comp: c.id, comp_name: c.name.clone(), key: key.clone(), field: None, text: text.clone(), unit: attr_unit(&c.kind, key) });
+                    // the exposed parameter of a subassembly instance has the unit of the attribute it is tied to
+                    let unit = match &c.sub {
+                        Some(r) => crate::subassembly::param_kind(self, &r.def, key).map(crate::subassembly::kind_unit).unwrap_or_default(),
+                        None => attr_unit(&c.kind, key),
+                    };
+                    out.push(ExprSite { comp: c.id, comp_name: c.name.clone(), key: key.clone(), field: None, text: text.clone(), unit });
                 }
             }
             for (k, text) in &c.fn_exprs {

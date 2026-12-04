@@ -146,6 +146,7 @@ demos! {
     app_elevator_hoist: "0D+3D", "Applications", "Elevator hoist: PMSM drive lifting a car one floor", "";
     app_washing_machine: "0D+3D", "Applications", "Washing machine spin cycle: unbalanced drum on a suspended tub", "";
     el_rc_step: "0D", "Electrical circuits", "RC step response (analytic check)", "";
+    subassembly_rc_bank: "0D", "Electrical circuits", "Subassemblies: bank of three RC branches (analytic check)", "";
     el_rlc_step: "0D", "Electrical circuits", "RLC step response (underdamped)", "";
     el_rlc_ac: "0D", "Electrical circuits", "RLC filter: AC sweep (Bode, impedance)", "";
     el_buck: "0D", "Electrical circuits", "Buck converter with MOSFET / diode losses", "";

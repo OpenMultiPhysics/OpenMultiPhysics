@@ -21,6 +21,7 @@
 //! * [`chrono`] — safe wrapper over the `omp_chrono` C bridge
 //! * [`units`] — unit families and display conversions (attribute inputs, plot axes), dimensions and compound unit text
 //! * [`valvetrain`] — cam and valvetrain dynamics (`vt_*` components: cams, followers, pushrods, rockers, desmodromic and hydraulic actuation, springs, valves)
+//! * [`subassembly`] — named groups of components with exposed ports and parameters, instanced and flattened before a run
 //! * [`expr`] — expressions of case parameters with units and dimension checks (attribute values)
 
 pub mod assemble;
@@ -45,6 +46,7 @@ pub mod platform;
 pub mod refrig;
 pub mod run;
 pub mod scope;
+pub mod subassembly;
 pub mod thermal_net;
 pub mod thermviz;
 pub mod units;

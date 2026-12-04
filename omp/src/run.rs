@@ -782,6 +782,16 @@ fn empty_result(project: &Project, case: usize) -> CaseResult {
 /// [`run_case_logged`] that also hands the partial results of a transient run (the samples so far) and of
 /// a frequency response (the frequencies so far) to `sink` while the case runs.
 pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), live: &mut dyn FnMut(&str), mut sink: Option<&mut dyn FnMut(LiveMsg)>) -> CaseResult {
+    // subassemblies: the run works on the flat model (components inside instances are named by their path)
+    match crate::subassembly::flatten_for_run(project) {
+        Ok(Some(flat)) => return run_case_live(&flat, case, cancel, progress, live, sink),
+        Ok(None) => {}
+        Err(e) => {
+            let mut res = empty_result(project, case);
+            res.error = Some(format!("the model is not valid:\n  • subassembly: {e}"));
+            return res;
+        }
+    }
     let live_on = sink.is_some();
     let mut emit = |m: LiveMsg| {
         if let Some(s) = sink.as_mut() {
@@ -1846,6 +1856,23 @@ pub fn run_cases(project: &Project, cases: &[usize], cancel: &AtomicBool, tx: &s
     if cases.is_empty() {
         return;
     }
+    // subassemblies: the plan and the runs work on the flat model
+    let flat;
+    let project = match crate::subassembly::flatten_for_run(project) {
+        Ok(Some(f)) => {
+            flat = f;
+            &flat
+        }
+        Ok(None) => project,
+        Err(e) => {
+            for &case in cases {
+                let mut r = empty_result(project, case);
+                r.error = Some(format!("the model is not valid:\n  • subassembly: {e}"));
+                let _ = tx.send(RunMsg::Done(Box::new(r)));
+            }
+            return;
+        }
+    };
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let limit = max_parallel_cases();
     let devices = if cases.len() > 1 { cfd_devices(project) } else { vec![] };
@@ -1945,6 +1972,15 @@ pub struct Preview {
 }
 
 pub fn preview(project: &Project) -> Preview {
+    let flat;
+    let project = match crate::subassembly::flatten_for_run(project) {
+        Ok(Some(f)) => {
+            flat = f;
+            &flat
+        }
+        Ok(None) => project,
+        Err(e) => return Preview { visuals: vec![], snap: Snapshot::default(), resolved: vec![], error: Some(format!("subassembly: {e}")), log: vec![], size: 1.0, cfd: Default::default() },
+    };
     match crate::cfd::link::without_helper(|| assemble::assemble(project, 0)) {
         Ok(mut b) => {
             let mut snap = snapshot(&mut b, 0.0);
@@ -1987,6 +2023,9 @@ pub const RESULTS_FORMAT: &str = "omp-model-with-results-1";
 /// JSON of the model.
 pub fn save_file(path: &std::path::Path, project: &Project, results: Option<&[CaseResult]>) -> Result<(), String> {
     use std::io::Write;
+    // an open subassembly is written back first: files hold the whole model
+    let project = project.rooted();
+    let project: &Project = &project;
     match results {
         None => {
             let s = serde_json::to_string_pretty(project).map_err(|e| e.to_string())?;
@@ -2016,8 +2055,12 @@ pub fn load_file(path: &std::path::Path) -> Result<(Project, Vec<CaseResult>), S
     let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if v.get("project").is_some() && v.get("format").is_some() {
         let m: SavedModel = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        Ok((m.project, m.results))
+        let mut p = m.project;
+        crate::subassembly::sync_instances(&mut p);
+        Ok((p, m.results))
     } else {
-        Ok((serde_json::from_value(v).map_err(|e| e.to_string())?, vec![]))
+        let mut p: Project = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        crate::subassembly::sync_instances(&mut p);
+        Ok((p, vec![]))
     }
 }

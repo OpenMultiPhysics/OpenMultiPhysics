@@ -6,6 +6,7 @@ mod common;
 mod chem_cj_speed;
 mod chem_global_ammonia_conserves_mass_and_elements;
 mod chem_reactor_heat_interface;
+mod gas_acoustic_duct_kirchhoff_dispersion;
 mod gas_blowdown;
 mod gas_combustor_wall_heat_interface;
 mod gas_cv_ignition;

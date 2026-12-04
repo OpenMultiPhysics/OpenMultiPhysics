@@ -212,7 +212,9 @@ fn duct_abcd(segs: &[(f64, f64)], m: &Medium, losses: bool, w: f64) -> [C; 4] {
             let alpha = (1.0 / (r * m.c))
                 * (m.nu * w / 2.0).sqrt()
                 * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
-            C::new(w / m.c, -alpha)
+            // Kirchhoff viscothermal boundary layer (e^{jωt}, wave e^{−jkx}): k = ω/c + α(1 − j), the attenuation α
+            // and the same dispersion (phase speed below c) of the Zwikker–Kosten wide-tube limit
+            C::new(w / m.c + alpha, -alpha)
         } else {
             C::new(w / m.c, 0.0)
         };

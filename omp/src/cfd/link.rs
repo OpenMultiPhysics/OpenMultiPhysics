@@ -401,6 +401,7 @@ struct Dom {
     heat_fluid: Option<f64>,
     /// warnings given once: a lattice temperature near the FP16 limit, the backflow of an inlet clipped
     t_warned: bool,
+    backflow_warned: bool,
 /// Reactions of the transported species in a lattice and what they did in the last step.
 struct Reacting {
     tab: react::Table,
@@ -513,6 +514,9 @@ struct Inlet {
     u_jet: f64,
     /// composition of the gas of the last step (full, mass fractions)
     y_now: Vec<f64>,
+    /// mass the gas network drew out of the box through the opening since the start [kg]: the lattice keeps it (an inlet
+    /// only adds gas), so the two domains' mass balances differ by it
+    backflow: f64,
 }
 
 /// The CFD domains of a model, co-simulated with Chrono and the thermal network.
@@ -867,12 +871,34 @@ pub(crate) fn build(
             for m in members.iter().filter(|c| c.kind == "cfd_body") {
                 u_ref = u_ref.max(P { comp: m, project, case }.num("u_max")?.abs());
             }
+            // the jets of inlets with their own mass flow, ṁ/(ρ·A) at the opening (inlets fed by the gas network: their flow
+            // is not known before the run)
+            for m in members.iter().filter(|c| c.kind == INLET && !super::defs::inlet_gas_wired(project, c.id)) {
+                let mp = P { comp: m, project, case };
+                let area = if mp.choice("shape") == OPENINGS[0] {
+                    mp.num("width")?.abs() * if dim3 { mp.num("height")?.abs() } else { span }
+                } else {
+                    let dia = mp.num("diameter")?.abs();
+                    if dim3 { 0.25 * PI * dia * dia } else { dia * span }
+                };
+                // the opening has at least one cell
+                let area = area.max(dx * dx * if dim3 { 1.0 } else { span / dx });
+                let f = mp.func("flow");
+                let mut md: f64 = 0.0;
+                for i in 0..=ns {
+                    md = md.max(f.eval(st.t_end * i as f64 / ns as f64).abs());
+                }
+                u_ref = u_ref.max(md / (rho * area));
+            }
+            if let Some(m) = members.iter().find(|c| c.kind == INLET && super::defs::inlet_gas_wired(project, c.id)) {
+                cx.log.push(format!("{name}: the jet speed of {} (fed by the gas network) is not known before the run and is not in the automatic reference speed: set 'Reference speed' to the fastest jet you expect (the run warns when the lattice velocity exceeds 0.3)", m.name));
+            }
             if buoy {
                 u_ref = u_ref.max((norm(g_dom) * beta * dt_buoy * longest).sqrt());
             }
             if u_ref <= 0.0 {
                 u_ref = 1.0;
-                cx.log.push(format!("{name}: no free stream, rotor or buoyancy sets the flow speed: reference speed 1 m/s (set 'Reference speed' for the flow you expect)"));
+                cx.log.push(format!("{name}: no free stream, rotor, inlet or buoyancy sets the flow speed: reference speed 1 m/s (set 'Reference speed' for the flow you expect)"));
             }
         }
         let u_lat = dp.num("u_lat")?.clamp(1e-4, 0.3);
@@ -1140,6 +1166,7 @@ pub(crate) fn build(
             step_dt: 0.0,
             heat_fluid: None,
             t_warned: false,
+            backflow_warned: false,
         };
         if follow.is_some() {
             if thermal_on {
@@ -1253,6 +1280,7 @@ pub(crate) fn build(
                         t_eq: t0,
                         u_jet: 0.0,
                         y_now: vec![],
+                        backflow: 0.0,
                     });
                     cx.log.push(format!(
                         "{mname}: opening of {per_layer} cells ({} m²) in the {face}, {depth} layer(s) of source cells{}",
@@ -2343,6 +2371,20 @@ impl Dom {
                         }
                     };
                     let v = &g.net.vols[vi];
+                    // the network may draw gas out of the box through the opening (backflow): the source cells only add gas
+                    if v.mdot_mean < 0.0 {
+                        inl.backflow += -v.mdot_mean * dt;
+                    }
+                    if v.mdot_mean < -1e-12 && !self.backflow_warned {
+                        self.backflow_warned = true;
+                        self.warnings.push(format!(
+                            "{}: Warning: at t = {} s the gas network draws {} kg/s out of the box through {} (backflow): an inlet only adds gas, so the reverse flow is set to zero (the network's mass and enthalpy of it are not taken from the fluid; the channel 'backflow not taken from the box' of the inlet sums the mass); the pressure behind the inlet must stay above the pressure in the box",
+                            self.comp,
+                            fmt(t0),
+                            fmt(-v.mdot_mean),
+                            inl.comp
+                        ));
+                    }
                     let md = v.mdot_mean.max(0.0);
                     let h = if v.mdot_mean > 1e-15 { v.hdot_mean / v.mdot_mean } else { sp.mech.mix(&inl.y_own).h(t0d) };
                     let y = if md > 0.0 { g.net.inflow_y(vi) } else { inl.y_own.clone() };
@@ -2369,7 +2411,15 @@ impl Dom {
             if nsteps == 0 {
                 continue;
             }
-            let (m_kg, e_j) = std::mem::take(&mut inl.pending);
+            // the amount of the lattice time of this call (nsteps LBM steps, e.g. 8 or 9 for a study step of 8.5): injected
+            // at the steady rate, the difference to what the network delivered carried over (half of it per call). Spreading
+            // the whole study step's amount over 8 or 9 steps would inject ±6 % from call to call, which the lattice-time
+            // rates of the box (fluxes out of the box, reactions) then show as a bias of the sampled values
+            let want = mdot * nsteps as f64 * self.dt;
+            let frac = if inl.pending.0 > 0.0 { ((want + 0.5 * (inl.pending.0 - want)) / inl.pending.0).clamp(0.0, 1.0) } else { 1.0 };
+            let (m_kg, e_j) = (inl.pending.0 * frac, inl.pending.1 * frac);
+            inl.pending.0 -= m_kg;
+            inl.pending.1 -= e_j;
             let m_lat = m_kg / (nsteps as f64 * m_unit);
             // lattice temperature of the mass: its sensible enthalpy per unit of lattice heat
             let t_lat = if m_kg > 0.0 && carry_t { 1.0 + e_j / (m_kg * cp * self.t_span) } else { 1.0 };
@@ -3209,6 +3259,9 @@ impl CfdRt {
                 put(&i.comp, "gas temperature", "K", i.t_gas);
                 put(&i.comp, "equivalent temperature", "K", i.t_eq);
                 put(&i.comp, "jet velocity", "m/s", i.u_jet);
+                if i.gas {
+                    put(&i.comp, "backflow not taken from the box", "kg", i.backflow);
+                }
                 put(&i.comp, "opening area", "m²", i.area);
                 if let Some(sp) = d.sp.as_ref() {
                     for (k, nm) in sp.names.iter().enumerate() {

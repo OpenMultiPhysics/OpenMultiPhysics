@@ -5,7 +5,9 @@
 //!
 //! Sampled-data control, one exchange per Run Setup step: at the start of a step the controller samples
 //! the measured channel (the state at the end of the previous step), computes its output and imposes it on
-//! the target, which holds it over the step (and up to the next sampling instant).
+//! the target, which holds it over the step (and up to the next sampling instant). The controllers are sampled
+//! in dependency order: one that measures a channel of another controller (a cascade, e.g. 'Outer | output') comes
+//! after it and sees its output of the same instant. A first sample is taken at t = 0 before the initial result frame.
 //!
 //! Control law at a sample k (time t_k, h = t_k − t_(k−1), the actual time between samples), with
 //! e = s·(r − y), s = +1 (direct) or −1 (reverse):
@@ -325,7 +327,65 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
     if pids.is_empty() {
         return Ok(None);
     }
+    // a sampling time that is not a multiple of the step is realized on the step grid: the first step at or after
+    // every multiple of ts
+    let dt = project.study.dt;
+    if project.study.kind == crate::model::StudyKind::Transient && dt > 0.0 {
+        for c in pids.iter().filter(|c| c.ts > 0.0) {
+            let ratio = c.ts / dt;
+            if (ratio - ratio.round()).abs() > 1e-6 * ratio.max(1.0) || ratio < 1.0 - 1e-9 {
+                cx.log.push(format!(
+                    "warning: {}: the sampling time {} s is not a multiple of the Run Setup step {} s: the controller samples at the first step at or after each multiple of the sampling time, so its sampling interval varies{}",
+                    c.comp,
+                    crate::model::fmt_num(c.ts),
+                    crate::model::fmt_num(dt),
+                    if ratio < 1.0 { " (and is never shorter than the step)" } else { "" }
+                ));
+            }
+        }
+    }
+    // cascaded controllers: a controller that measures a channel of another one is sampled after it, so that it
+    // sees the output of the same instant instead of the previous sample
+    let cyclic = sort_cascade(&mut pids);
+    if !cyclic.is_empty() {
+        cx.log.push(format!("warning: the controllers {} measure each other's channels in a loop: they cannot be ordered, so one of them sees the previous sample of the other (one step of delay)", cyclic.join(", ")));
+    }
     Ok(Some(CtlRt { pids }))
+}
+
+/// Orders the controllers so that every controller comes after the ones whose channels it measures (stable:
+/// the order of the model otherwise). Returns the names of the controllers on a measurement loop, which stay in
+/// the order of the model after the ordered ones.
+fn sort_cascade(pids: &mut Vec<Pid>) -> Vec<String> {
+    let n = pids.len();
+    // dep[i]: the controllers that i measures
+    let dep: Vec<Vec<usize>> = pids
+        .iter()
+        .enumerate()
+        .map(|(i, c)| match split(&c.meas) {
+            Some((comp, _)) => (0..n).filter(|j| *j != i && pids[*j].comp == comp).collect(),
+            None => vec![],
+        })
+        .collect();
+    let mut order: Vec<usize> = vec![];
+    let mut done = vec![false; n];
+    loop {
+        // the first controller (in model order) whose measured controllers are all placed
+        match (0..n).find(|i| !done[*i] && dep[*i].iter().all(|j| done[*j])) {
+            Some(i) => {
+                done[i] = true;
+                order.push(i);
+            }
+            None => break,
+        }
+    }
+    let cyclic: Vec<String> = (0..n).filter(|i| !done[*i]).map(|i| pids[i].comp.clone()).collect();
+    order.extend((0..n).filter(|i| !done[*i]));
+    if order.iter().enumerate().any(|(k, i)| k != *i) {
+        let mut old: Vec<Option<Pid>> = std::mem::take(pids).into_iter().map(Some).collect();
+        *pids = order.iter().filter_map(|i| old[*i].take()).collect();
+    }
+    cyclic
 }
 
 /// Index of the channel 'Component | name' (name exact, else the unique channel of the component containing it).
@@ -377,6 +437,19 @@ pub fn label_units(b: &mut Built, project: &Project) {
             }
         }
     }
+}
+
+/// Samples the controllers of the model due at `t` (see [`CtlRt::step`]); the study calls it with `t` = 0 before
+/// the initial result frame is recorded, so that frame already shows the controller outputs and the driven inputs
+/// hold them from the start (the first step samples at t = 0 again: with no time elapsed this repeats the same
+/// output and changes no controller state).
+pub fn sample(b: &mut Built, t: f64) -> Result<(), String> {
+    if let Some(mut ctl) = b.control.take() {
+        let r = ctl.step(b, t);
+        b.control = Some(ctl);
+        return r;
+    }
+    Ok(())
 }
 
 impl CtlRt {

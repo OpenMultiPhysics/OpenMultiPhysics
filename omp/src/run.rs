@@ -1012,6 +1012,8 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
                     nsteps / every + 1
                 ));
                 res.time.push(0.0);
+                // controller outputs at t = 0 in the initial frame
+                crate::control::sample(&mut b, 0.0)?;
                 record(&mut b, &mut res.data);
                 res.frames.push(snapshot(&mut b, 0.0));
                 res.flow_frames.clear();
@@ -1488,6 +1490,10 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
                 Err(e) => lg.say(format!("{name}: WBM analysis failed: {e}")),
             }
         }
+    }
+    // messages logged while stepping (assembly messages were printed above)
+    for l in std::mem::take(&mut b.log) {
+        lg.say(l);
     }
     // outputs
     if res.error.is_none() && !res.channels.is_empty() && res.time.len() > 1 {

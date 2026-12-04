@@ -3,6 +3,9 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod control_cascade_order_independent;
+mod control_log_reaches_run_log;
+mod control_output_sampled_at_t0;
 mod control_pid_convection_at_maximum;
 mod control_pid_convection_film_coefficient;
 mod control_pid_cruise_control_slope;
@@ -21,3 +24,4 @@ mod control_pid_rotary_motor_servo;
 mod control_pid_speed_integral_antiwindup;
 mod control_pid_speed_p_steady_state_error;
 mod control_pid_thermal;
+mod control_sampling_time_warning;

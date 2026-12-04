@@ -1858,6 +1858,7 @@ is found; use `--connect`.
 | `arrange_layout` | tidy the model map; the result lists what remains: overlapping boxes, connection lines through boxes, line crossings and label collisions |
 | `run_study`, `get_results` | run the active cases (cancellable); compact results: channel final / min / max (taken in turns from every component), modes, spectrum peaks, metrics, the model-check warnings, errors and log tail; time series on request |
 | `list_examples`, `load_example`, `new_model`, `open_model`, `save_model` | example models and model files |
+| `list_subassemblies`, `create_subassembly`, `add_subassembly_instance`, `enter_subassembly`, `exit_subassembly`, `expose_port`, `expose_param`, `unexpose`, `explode_subassembly`, `save_subassembly`, `load_subassembly`, `delete_subassembly` | subassemblies: group components into a block with ports and exposed parameters, add instances, open a level, ungroup, save to / load from the user library |
 
 Results are kept short on purpose (constant channels are counted, not listed; long output is clipped).
 Finite element part geometry and meshing are edited in the app's FE part editor, not through the tools.

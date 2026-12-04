@@ -149,25 +149,25 @@ impl WithProps for Json {
     }
 }
 
-fn st(d: &str) -> Json {
+pub(super) fn st(d: &str) -> Json {
     json!({"type": "string", "description": d})
 }
-fn nu(d: &str) -> Json {
+pub(super) fn nu(d: &str) -> Json {
     json!({"type": "number", "description": d})
 }
-fn int(d: &str) -> Json {
+pub(super) fn int(d: &str) -> Json {
     json!({"type": "integer", "description": d})
 }
-fn bo(d: &str) -> Json {
+pub(super) fn bo(d: &str) -> Json {
     json!({"type": "boolean", "description": d})
 }
-fn any(d: &str) -> Json {
+pub(super) fn any(d: &str) -> Json {
     json!({"description": d})
 }
-fn obj(props: Json, required: &[&str]) -> Json {
+pub(super) fn obj(props: Json, required: &[&str]) -> Json {
     json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
 }
-fn comp_ref(d: &str) -> Json {
+pub(super) fn comp_ref(d: &str) -> Json {
     json!({"type": ["string", "integer"], "description": d})
 }
 
@@ -184,7 +184,7 @@ pub fn tool_def(name: &str) -> Option<&'static ToolDef> {
 fn build_defs() -> Vec<ToolDef> {
     use Effect::*;
     let t = |name, effect, description, schema| ToolDef { name, effect, description, schema };
-    vec![
+    let mut v = vec![
         t("list_components", ReadOnly, "Search the component library. Without arguments lists every kind grouped by dimension and category (kind ids only); with a query or filter lists matching kinds with a one-line description. Use describe_component for interfaces, attributes, the physics a component couples and its result channels.",
             obj(json!({"query": st("words that must all occur in the kind id, name, description or physics object such as a Chrono class or Cantera reactor (e.g. 'revolute joint', 'beam', 'torque', 'IdealGasReactor')"), "dim": st("0D, 1D, 2D or 3D"), "category": st(&format!("a word of the category name: {}", category_words())), "physics": st(&format!("physics type: {}", physics_words())), "limit": int("most results (default 40)")}), &[])),
         t("describe_component", ReadOnly, "Everything needed to use a library component kind: interface names with domain (only interfaces of the same domain connect) and owner / connector role, a 'couples' line for kinds that bridge two physics (shaft<->3D body, motor<->circuit, heat<->electric ...), the result channels it produces (names and units, for the default attributes), and every attribute key with type, unit, choices, default and the full help.",
@@ -241,7 +241,10 @@ fn build_defs() -> Vec<ToolDef> {
         t("new_model", Replaces, "Start an empty model.", obj(json!({"name": st("model name")}), &[])),
         t("open_model", Files, "Open a model file (.json or .ompr, with results if it has any); replaces the open model.", obj(json!({"path": st("file path")}), &["path"])),
         t("save_model", Files, "Save the model to a .json file, or to a .ompr file together with the last results (with_results).", obj(json!({"path": st("file path (default: the file the model came from)"), "with_results": bo("store the results too (.ompr)")}), &[])),
-    ]
+    ];
+    // subassemblies (groups of components with exposed ports and parameters)
+    v.extend(super::sub::defs());
+    v
 }
 
 /// Checks `args` against a tool's schema: object, required keys, no unknown keys, types, enums.
@@ -334,13 +337,13 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
 // argument helpers
 // ---------------------------------------------------------------------------------------------
 
-fn arg<'a>(a: &'a Json, k: &str) -> Option<&'a Json> {
+pub(super) fn arg<'a>(a: &'a Json, k: &str) -> Option<&'a Json> {
     a.get(k).filter(|v| !v.is_null())
 }
-fn s_arg<'a>(a: &'a Json, k: &str) -> Option<&'a str> {
+pub(super) fn s_arg<'a>(a: &'a Json, k: &str) -> Option<&'a str> {
     arg(a, k).and_then(|v| v.as_str())
 }
-fn f_arg(a: &Json, k: &str) -> Result<Option<f64>, String> {
+pub(super) fn f_arg(a: &Json, k: &str) -> Result<Option<f64>, String> {
     match arg(a, k) {
         None => Ok(None),
         Some(v) => num_of(v).map(Some).ok_or_else(|| format!("'{k}' must be a number")),
@@ -360,13 +363,13 @@ fn step_arg(a: &Json, k: &str) -> Result<Option<f64>, String> {
         o => Ok(o),
     }
 }
-fn b_arg(a: &Json, k: &str) -> Result<Option<bool>, String> {
+pub(super) fn b_arg(a: &Json, k: &str) -> Result<Option<bool>, String> {
     match arg(a, k) {
         None => Ok(None),
         Some(v) => params::bool_of(v).map(Some).ok_or_else(|| format!("'{k}' must be true or false")),
     }
 }
-fn u_arg(a: &Json, k: &str) -> Result<Option<usize>, String> {
+pub(super) fn u_arg(a: &Json, k: &str) -> Result<Option<usize>, String> {
     match f_arg(a, k)? {
         None => Ok(None),
         Some(x) if x >= 0.0 && x.fract() == 0.0 => Ok(Some(x as usize)),
@@ -379,7 +382,7 @@ fn norm(s: &str) -> String {
 }
 
 /// The component a name / id refers to.
-fn find(p: &Project, v: &Json) -> Result<u32, String> {
+pub(super) fn find(p: &Project, v: &Json) -> Result<u32, String> {
     let miss = |what: String| {
         let names: Vec<String> = p.components.iter().take(14).map(|c| format!("{} (#{})", c.name, c.id)).collect();
         format!("no component {what}; components: {}{}", if names.is_empty() { "(none)".into() } else { names.join(", ") }, if p.components.len() > 14 { ", …" } else { "" })
@@ -413,11 +416,11 @@ fn find(p: &Project, v: &Json) -> Result<u32, String> {
     }
 }
 
-fn find_arg(p: &Project, a: &Json, k: &str) -> Result<u32, String> {
+pub(super) fn find_arg(p: &Project, a: &Json, k: &str) -> Result<u32, String> {
     find(p, arg(a, k).ok_or_else(|| format!("missing '{k}'"))?)
 }
 
-fn name_of(p: &Project, id: u32) -> String {
+pub(super) fn name_of(p: &Project, id: u32) -> String {
     p.comp(id).map(|c| c.name.clone()).unwrap_or_else(|| format!("#{id}"))
 }
 
@@ -432,7 +435,7 @@ fn dom(d: library::Domain) -> &'static str {
     }
 }
 
-fn interfaces_str(interfaces: &[library::InterfaceDef]) -> String {
+pub(super) fn interfaces_str(interfaces: &[library::InterfaceDef]) -> String {
     interfaces.iter().map(|x| format!("{} ({}, {})", x.name, dom(x.domain), if x.owner { "owner" } else { "connector" })).collect::<Vec<_>>().join("; ")
 }
 
@@ -603,7 +606,10 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         }
         "open_model" => open_model(c, a),
         "save_model" => save_model(c, a),
-        other => Err(format!("tool '{other}' is not implemented")),
+        other => match super::sub::call(c, other, a) {
+            Some(r) => r,
+            None => Err(format!("tool '{other}' is not implemented")),
+        },
     }?;
     if effect != Effect::ReadOnly {
         c.touched = true;
@@ -754,11 +760,17 @@ fn study_str(s: &Study) -> String {
 
 fn model_summary(c: &Ctx) -> String {
     let p = &*c.project;
-    let issues = validate::validate(p);
+    let issues = crate::subassembly::validate(p);
     let ne = issues.iter().filter(|i| i.error).count();
     let mut s = format!("model '{}'{}: {} components, {} connections", p.name, if p.description.is_empty() { String::new() } else { format!(" ({})", clip(&p.description, 120)) }, p.components.len(), p.connections.len());
     if let Some(f) = c.path.as_ref() {
         s += &format!("; file {}", f.display());
+    }
+    if !p.nav.is_empty() {
+        s += &format!("\nopen level: inside the subassembly {} (the components and connections listed are those inside; exit_subassembly goes back)", crate::subassembly::breadcrumb(p).join(" > "));
+    }
+    if !p.subs.is_empty() {
+        s += &format!("\nsubassemblies: {} (list_subassemblies for ports and parameters)", p.subs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "));
     }
     s += &format!("\n{}\n", study_str(&p.study));
     s += &format!("cases: {}\n", p.cases.cases.iter().enumerate().map(|(i, c)| format!("[{i}] {}{}", c.name, if c.active { "" } else { " (inactive)" })).collect::<Vec<_>>().join(", "));
@@ -803,6 +815,9 @@ fn get_component(c: &Ctx, a: &Json) -> Result<String, String> {
     let comp = p.comp(id).ok_or("no such component")?;
     let def = library::def(&comp.kind);
     let mut s = format!("#{} {} [{}] at ({:.0}, {:.0})\n", comp.id, comp.name, comp.kind, comp.pos[0], comp.pos[1]);
+    if let Some(r) = &comp.sub {
+        s += &format!("instance of the subassembly '{}' (enter_subassembly opens its inside); the attributes are its exposed parameters\n", r.def);
+    }
     if !comp.note.is_empty() {
         s += &format!("note: {}\n", clip(&comp.note, 200));
     }
@@ -830,7 +845,7 @@ fn get_component(c: &Ctx, a: &Json) -> Result<String, String> {
     Ok(s)
 }
 
-fn free_slot(p: &Project) -> [f32; 2] {
+pub(super) fn free_slot(p: &Project) -> [f32; 2] {
     let mut n = p.components.len();
     loop {
         let pos = [(n % 6) as f32 * 150.0, (n / 6) as f32 * 120.0];
@@ -907,6 +922,10 @@ fn add_component(c: &mut Ctx, a: &Json) -> Result<String, String> {
 fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String, String> {
     if m.is_empty() {
         return Err("'params' is empty".into());
+    }
+    // an instance of a subassembly: its exposed parameters
+    if p.comp(id).is_some_and(|c| c.sub.is_some()) {
+        return super::sub::set_instance_params(p, id, m);
     }
     let def = def_of(p, id)?;
     let mut vals = vec![];
@@ -1360,8 +1379,8 @@ fn set_case_param(p: &mut Project, a: &Json) -> Result<String, String> {
     Ok(format!("case param {name} = [{}] over {n} case(s)", cp.values.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(", ")))
 }
 
-fn validate_text(p: &Project) -> String {
-    let mut issues = validate::validate(p);
+pub(super) fn validate_text(p: &Project) -> String {
+    let mut issues = crate::subassembly::validate(p);
     issues.sort_by_key(|i| !i.error);
     if issues.is_empty() {
         return "model check: no issues; ready to run".into();
@@ -1524,9 +1543,9 @@ fn get_results(c: &Ctx, a: &Json) -> Result<String, String> {
 /// Runs the active cases (or `cases`) on a copy of the model on worker threads; the results go
 /// back into the live session. `cancel` stops the solvers.
 fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
-    let snap = acc.edit("run_study", Box::new(|c| serde_json::to_value(&*c.project).map_err(|e| e.to_string())))?;
+    let snap = acc.edit("run_study", Box::new(|c| serde_json::to_value(&*crate::subassembly::rooted(c.project)).map_err(|e| e.to_string())))?;
     let mut project: Project = serde_json::from_value(snap).map_err(|e| e.to_string())?;
-    let issues = validate::validate(&project);
+    let issues = crate::subassembly::validate(&project);
     let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&project)).collect();
     if !errors.is_empty() {
         return Err(format!("cannot run: {} model error(s):\n{}", errors.len(), errors.iter().take(15).map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")));

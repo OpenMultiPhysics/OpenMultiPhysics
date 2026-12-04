@@ -45,6 +45,17 @@ parameters and a hand-calculated check value in the model description (set_model
     };
 }
 
+/// Subassemblies: shared by both prompts.
+macro_rules! subassembly_text {
+    () => {
+        "Subassemblies: a group of components (and the connections between them) shown as one block with exposed ports and parameters, for repeated units and for keeping a large map readable. \
+create_subassembly groups components of the open level (connections that leave the group become ports); enter_subassembly opens the inside (components, ids and names are then those inside) and \
+exit_subassembly goes back; expose_port promotes an interface of an inner component to a port, any domain; expose_param makes an attribute a per-instance parameter (set it with set_params on the instance, \
+or \"[case_param]\"); add_subassembly_instance places more instances; explode_subassembly ungroups; save_subassembly / load_subassembly share one between models. \
+Edits inside a subassembly change every instance. At run time the instances are flattened into the normal model, with names such as 'engine/cyl1/piston' in the results. list_subassemblies shows what exists.\n"
+    };
+}
+
 pub const SERVER_INSTRUCTIONS: &str = concat!(
     "\
 OpenMultiPhysics builds multibody / multiphysics models (physics by Project Chrono: rigid bodies, joints, \
@@ -71,6 +82,8 @@ get_results gives more detail or time series. If a run fails, read the error and
     domains_text!(),
     "\n",
     layout_text!(),
+    "\n",
+    subassembly_text!(),
     "\n\
 Units are SI (m, kg, s, N, Pa, rad unless an attribute says otherwise, e.g. degrees for angles of orientation; a text with a unit such as \"20 mm\" is converted). \
 Functions of time can be numbers, \"sine(amp, freq_hz)\", objects like {\"type\":\"step\",\"t0\":0,\"y0\":0,\"t1\":1,\"y1\":5}, {\"type\":\"pulse\",\"t_on\":0,\"t_off\":0.1,\"value\":1}, {\"type\":\"ramp\",\"y0\":0,\"slope\":1} or tables [[t, y], …]. \
@@ -98,6 +111,8 @@ Finite element part geometry and meshing are edited by the user in the FE part e
     domains_text!(),
     "\n",
     layout_text!(),
+    "\n",
+    subassembly_text!(),
     "\n\
 The user can attach images (a pasted screenshot of a model map or a result plot, a sketch, a datasheet or a drawing with dimensions) and files (PDF, text, CSV and other \
 data, source code) to a message. Text files arrive inline as <file name=\"...\"> blocks (cut at 200 kB with a note). Say what you read from an attachment, take dimensions and \

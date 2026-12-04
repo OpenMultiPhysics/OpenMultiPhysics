@@ -20,5 +20,6 @@ mod params;
 pub mod prompt;
 pub mod server;
 pub mod setup;
+mod sub;
 mod summary;
 pub mod tools;

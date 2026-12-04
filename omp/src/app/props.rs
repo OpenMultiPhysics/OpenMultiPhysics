@@ -1774,7 +1774,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         label_info(ui, "Max. Newton iterations", omp::docs::study_help("max_iters"));
                         changed |= ui.add(egui::DragValue::new(&mut st.max_iters).range(1..=200)).changed();
                         ui.end_row();
-                        label_info(ui, "Abs. tolerance (0 = Chrono default)", omp::docs::study_help("tol"));
+                        label_info(ui, "Abs. tolerance (0 = default)", omp::docs::study_help("tol"));
                         changed |= num_edit(ui, &mut st.tol);
                         ui.end_row();
                     }

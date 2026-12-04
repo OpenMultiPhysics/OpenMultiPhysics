@@ -871,7 +871,7 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
     if integrator != st.integrator && st.kind == StudyKind::Transient {
         lg.say(format!("{}: integrating with {} instead of {}", one_sided.unwrap_or_default(), integrator.name(), st.integrator.name()));
     }
-    b.sim.set_integrator(integrator.code(), st.max_iters, st.tol);
+    b.sim.set_integrator(integrator.code(), st.max_iters, integrator.newton_abs_tol(st.tol));
     b.sim.set_contact(st.stiff_contact, st.contact_model.code());
     // `cancel` outlives `b` (dropped at the end of this function)
     b.sim.set_cancel(Some(cancel));
@@ -1106,6 +1106,12 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
                 }
                 if let Some(w) = violation_warning(b.sim.max_violation(), b.size) {
                     lg.say(w);
+                }
+                let n_term = b.sim.newton_terminated();
+                if n_term > 0 {
+                    lg.say(format!(
+                        "warning: {n_term} Newton solve(s) reached the iteration limit without converging and were accepted: raise the iterations, lower the step or loosen the tolerance"
+                    ));
                 }
             }
             StudyKind::Static => {

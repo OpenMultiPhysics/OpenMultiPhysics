@@ -579,7 +579,20 @@ impl Integrator {
             Integrator::Newmark => 3,
         }
     }
+    /// Absolute Newton tolerance handed to Chrono; `tol` > 0 is used as given. For 0, HHT and Newmark get
+    /// [`DEFAULT_NEWTON_ABS_TOL`]: Chrono's own default (1e-10) is never met by FE models, so every step
+    /// would run the maximum number of iterations.
+    pub fn newton_abs_tol(self, tol: f64) -> f64 {
+        match self {
+            _ if tol > 0.0 => tol,
+            Integrator::Hht | Integrator::Newmark => DEFAULT_NEWTON_ABS_TOL,
+            _ => 0.0,
+        }
+    }
 }
+
+/// Default absolute tolerance of the HHT / Newmark Newton iterations (study tolerance 0).
+pub const DEFAULT_NEWTON_ABS_TOL: f64 = 1e-3;
 
 /// Linear / VI solver of the Chrono system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

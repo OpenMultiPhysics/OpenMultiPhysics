@@ -454,7 +454,7 @@ pub fn study_help(key: &str) -> &'static str {
         "out_dt" => "Output interval: channels and animation frames are recorded every out_dt (at least 1e-8 s).",
         "integrator" => "• Euler implicit, linearized: one Newton iteration, fast, first order, Chrono's default\n• Euler implicit (Newton): Newton iterations\n• HHT-α: second order with numerical damping α = −0.2, recommended for FEA\n• Newmark\n• Fast-rotating flexible parts (rotor blades, spinning rings, deformable tires): the linearized Euler rule drops the centripetal part of a finite rotation within a step, which strains the mesh and takes spin out of it (a loss of about ½·(h·ω_n)²·(h·ω)² per step, more with stiffness-proportional damping); use HHT-α for them (a smaller step only reduces the loss: a steel ring at 20 rad/s still loses 6 % per second at h = 0.1 ms)",
         "max_iters" => "Maximum Newton iterations per step (Euler implicit / HHT / Newmark).",
-        "tol" => "Absolute tolerance of the Newton iterations (0 = Chrono default).",
+        "tol" => "Absolute tolerance of the Newton iterations (weighted RMS of the state update). 0 = default: 1e-3 for HHT and Newmark (Chrono's own 1e-10 is never met by many finite element models, so every step would run the maximum number of iterations), Chrono's default for Euler implicit (Newton). The tolerance applies to a weighted state update, so models with very small motions need a smaller value: at 1e-2 the residual vibration of a slewing beam stops early.",
         "gravity" => "Gravitational acceleration vector.",
         "n_modes" => "Number of modes computed by the modal analysis.",
         "damped_modal" => "Computes complex (damped) modes: frequencies and damping ratios ζ.",

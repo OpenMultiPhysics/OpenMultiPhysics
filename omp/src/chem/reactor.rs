@@ -256,7 +256,7 @@ impl Reactor {
         };
         crate::control::label_units(&mut b, project);
         b.sim.set_solver(st.effective_solver().code());
-        b.sim.set_integrator(st.integrator.code(), st.max_iters, st.tol);
+        b.sim.set_integrator(st.integrator.code(), st.max_iters, st.integrator.newton_abs_tol(st.tol));
         b.sim.set_contact(st.stiff_contact, st.contact_model.code());
         // cx.cancel outlives the system (dropped at the end of this function)
         b.sim.set_cancel(Some(cx.cancel));

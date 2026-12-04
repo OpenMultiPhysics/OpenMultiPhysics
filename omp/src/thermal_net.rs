@@ -15,11 +15,14 @@
 //!   (ChLoaderHeatConvection with h = G/A, ChLoaderHeatRadiation) whose fluid / environment
 //!   temperature is the other end, heat sources and circuit losses become a heat flux P/A
 //!   (ChLoaderHeatFlux), and a Fixed Temperature fixes the surface nodes.
-//! * Time stepping (staggered co-simulation, one exchange per Run Setup step): the FE loads take the
-//!   network temperatures at the start of the step, Chrono advances the FE parts, then the network is
+//! * Time stepping (staggered co-simulation, one exchange per Run Setup step): the FE face loads take the
+//!   network temperatures at the start of the step as the fluid / environment temperature of their
+//!   Robin conditions (integrated implicitly by Chrono), Chrono advances the FE parts, then the network is
 //!   advanced with backward Euler over the step using the new FE surface temperatures and the circuit
-//!   losses of the step (radiation linearized, Newton iterations), and the circuit components get
-//!   their new temperatures. Static study: steady state of the network (without FE coupling).
+//!   losses of the step (radiation, reactions and the heat pipe limit by damped Newton iteration), and the
+//!   circuit components get their new temperatures. The energy the FE surface gained beyond what the network
+//!   gave up in a step is settled by the node in the next step (energy debt), so the exchange conserves energy.
+//!   Static study: steady state of the network (without FE coupling).
 //!
 //! Temperatures of the network are in kelvin (like the FE parts); circuit components keep °C.
 
@@ -38,6 +41,28 @@ pub const SIGMA: f64 = 5.670_374_419e-8;
 pub const K0: f64 = 273.15;
 /// Heat capacity given to every node [J/K]: keeps nodes without a thermal mass solvable.
 const C_MIN: f64 = 1e-9;
+/// Iteration limit of the Newton iteration of a step, and the range [K] the iterates must stay in.
+const NEWTON_MAX: usize = 50;
+const T_FLOOR: f64 = 1.0;
+const T_CEIL: f64 = 1.0e5;
+
+/// 2-norm of the residual A·t − rhs of an assembled step.
+fn residual(a: &Mat, rhs: &[f64], t: &[f64]) -> f64 {
+    a.mul_vec(t).iter().zip(rhs).map(|(x, b)| (x - b) * (x - b)).sum::<f64>().sqrt()
+}
+
+/// Data of one network step shared by the assemblies of its Newton iteration.
+struct Step<'a> {
+    t1: f64,
+    /// step length (None: steady state)
+    dt: Option<f64>,
+    /// node temperatures at the start of the step
+    old: &'a [f64],
+    /// heat input per node that does not depend on the temperatures of the step [W]
+    q_in: &'a [f64],
+    /// rate constants of the reactions at the start of the step (per source)
+    k0: &'a [f64],
+}
 
 pub const COND_MODES: &[&str] = &["Thermal resistance", "Geometry (k·A / L)", "Thermal conductance"];
 pub const MASS_MODES: &[&str] = &["Heat capacity", "Mass × specific heat"];
@@ -285,6 +310,10 @@ struct Link {
     heat: f64,
     /// coolant stream: the pump (Coolant Flow) whose flow this section follows ('Same flow as'), else empty
     leader: String,
+    /// FE face loads on end a / b: fluid / environment temperature [K] given to the load for the step, and the
+    /// energy [J] the FE surface received beyond what the network gave up (settled by the node in the next step)
+    env: [f64; 2],
+    debt: [f64; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -299,7 +328,13 @@ struct Source {
     rx: Option<Rx>,
 }
 
-/// Exothermic reaction of a source: dX/dt = a·exp(−ea/(R·T))·(1 − X)ⁿ, heat q_total·dX/dt.
+/// Exothermic reaction of a source: dX/dt = k(T)·(1 − X)ⁿ with k = a·exp(−ea/(R·T)), heat q_total·dX/dt.
+///
+/// Time integration over a step of length h: with Y = 1 − X the equation dY/dt = −k·Yⁿ has the closed form
+/// Y^m(h) = Y^m(0) − m·k̄·h (m = 1 − n, exponential for m = 0) for a constant rate constant, so the conversion is
+/// advanced exactly (and stays in [0, 1] for any step) with the trapezoidal mean k̄ = ½·(k(T_start) + k(T_end)).
+/// The end temperature is an unknown of the network Newton iteration (lumped nodes, implicit) or an
+/// extrapolation of the FE surface temperature (FE surfaces).
 #[derive(Clone, Debug)]
 struct Rx {
     q_total: f64,
@@ -310,28 +345,76 @@ struct Rx {
     x: f64,
     /// rate of the last step [1/s]
     rate: f64,
+    /// temperature [K] and length [s] of the previous step (extrapolation on FE surfaces; NaN: none)
+    t_prev: f64,
+    dt_prev: f64,
 }
 
 impl Rx {
-    fn rate_at(&self, t: f64) -> f64 {
-        if t <= 0.0 || self.x >= 1.0 {
-            return 0.0;
-        }
-        self.a * (-self.ta / t).exp() * (1.0 - self.x).max(0.0).powf(self.order)
+    /// Rate constant k(T) [1/s].
+    fn k_at(&self, t: f64) -> f64 {
+        if t > 0.0 { self.a * (-self.ta / t).exp() } else { 0.0 }
     }
 
-    /// Advances the conversion over `dt` at the temperature `t` (exact for first order, the rate held over the
-    /// step otherwise) and returns the mean heat flow of the step.
-    fn advance(&mut self, t: f64, dt: f64) -> f64 {
-        let k = if t > 0.0 { self.a * (-self.ta / t).exp() } else { 0.0 };
-        let x0 = self.x;
-        self.x = if (self.order - 1.0).abs() < 1e-9 {
-            1.0 - (1.0 - x0) * (-k * dt).exp()
+    fn rate_at(&self, t: f64) -> f64 {
+        if self.x >= 1.0 {
+            return 0.0;
+        }
+        self.k_at(t) * (1.0 - self.x).max(0.0).powf(self.order)
+    }
+
+    /// Conversion after `dt` at the constant rate constant `kbar` (exact).
+    fn x_after(&self, kbar: f64, dt: f64) -> f64 {
+        let y0 = (1.0 - self.x).clamp(0.0, 1.0);
+        if y0 <= 0.0 || kbar <= 0.0 {
+            return self.x;
+        }
+        let m = 1.0 - self.order;
+        let y1 = if m.abs() < 1e-9 {
+            y0 * (-kbar * dt).exp()
         } else {
-            (x0 + k * (1.0 - x0).max(0.0).powf(self.order) * dt).min(1.0)
+            let z1 = y0.powf(m) - m * kbar * dt;
+            if z1 <= 0.0 { 0.0 } else { z1.powf(1.0 / m) }
+        };
+        (1.0 - y1).clamp(self.x, 1.0)
+    }
+
+    /// Mean heat flow of the step [W] when the step ends at the temperature `t`, and its derivative with respect
+    /// to `t`; `k0` is the rate constant at the start of the step. Static (`dt` None): the heat flow at the
+    /// present conversion.
+    fn heat_slope(&self, t: f64, k0: f64, dt: Option<f64>) -> (f64, f64) {
+        if self.x >= 1.0 {
+            return (0.0, 0.0);
+        }
+        let t = t.max(1.0);
+        let k = self.k_at(t);
+        let dk = k * self.ta / (t * t);
+        match dt {
+            Some(h) => {
+                let x1 = self.x_after(0.5 * (k0 + k), h);
+                let y1 = (1.0 - x1).max(0.0);
+                (self.q_total * (x1 - self.x) / h.max(1e-300), self.q_total * y1.powf(self.order) * 0.5 * dk)
+            }
+            None => {
+                let y = (1.0 - self.x).max(0.0).powf(self.order);
+                (self.q_total * k * y, self.q_total * y * dk)
+            }
+        }
+    }
+
+    /// Advances the conversion over a step ending at the temperature `t` (static: nothing) and returns the mean
+    /// heat flow of the step [W].
+    fn commit(&mut self, t: f64, k0: f64, dt: Option<f64>) -> f64 {
+        let q = match dt {
+            Some(h) => {
+                let x0 = self.x;
+                self.x = self.x_after(0.5 * (k0 + self.k_at(t)), h);
+                self.q_total * (self.x - x0) / h.max(1e-300)
+            }
+            None => self.q_total * self.rate_at(t),
         };
         self.rate = self.rate_at(t);
-        self.q_total * (self.x - x0) / dt.max(1e-300)
+        q
     }
 }
 
@@ -367,6 +450,8 @@ pub struct Runtime {
     pub out: Vec<f64>,
     pub t: f64,
     iterations: usize,
+    /// steps whose Newton iteration stopped at the iteration limit with a small remaining change
+    nonconv: usize,
     /// no Chrono parts (circuit and heat transfer components only)
     pub pure: bool,
     /// node / surface of every heat interface of the model (external couplings attach through it)
@@ -399,6 +484,12 @@ struct Pump {
 
 /// A heat pipe: conductance `g` while the mean temperature lies in [t_min, t_max] (else `g_off`, the
 /// wall), the transported heat limited to `q_max` (capillary / wick limit).
+///
+/// The heat flow is q(ΔT) = sign(ΔT)·max(min(g_op·|ΔT|, q_max), g_off·|ΔT|), `g_op` the conductance of the
+/// operating state; inside the Newton iteration of a step it enters as the secant conductance q(ΔT)/ΔT of the
+/// iterate, so |q| ≤ q_max holds at the converged solution (the wall conduction g_off·ΔT is not limited). The
+/// operating state (inside the temperature range or not) is taken from the temperatures at the start of the
+/// step (Static: iterated to a fixed point).
 #[derive(Clone, Debug)]
 struct HeatPipe {
     link: usize,
@@ -408,6 +499,26 @@ struct HeatPipe {
     t_min: f64,
     t_max: f64,
     limited: bool,
+    /// conductance of the operating state of the present step
+    g_op: f64,
+}
+
+impl HeatPipe {
+    /// Conductance of the operating state at the end temperatures `ta`, `tb`.
+    fn state(&self, ta: f64, tb: f64) -> f64 {
+        let tm = 0.5 * (ta + tb);
+        if tm >= self.t_min && tm <= self.t_max { self.g } else { self.g_off }
+    }
+
+    /// Secant conductance q(ΔT)/ΔT and whether the capillary limit acts.
+    fn g_eff(&self, ta: f64, tb: f64) -> (f64, bool) {
+        let d = (ta - tb).abs();
+        if self.g_op * d > self.q_max && self.g_op > self.g_off {
+            ((self.q_max / d.max(1e-12)).max(self.g_off), true)
+        } else {
+            (self.g_op, false)
+        }
+    }
 }
 
 /// Heat exchange of a node with an external solver (a CFD body): the heat flow leaving the node
@@ -565,7 +676,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
             ends.insert(k.clone(), end(k.0, &k.1));
         }
     }
-    let mut rt = Runtime { nodes, surfs, links: vec![], sources: vec![], fixed: vec![], attach: vec![], masses: vec![], out: vec![], t: 0.0, iterations: 0, pure: project.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind)), ends, ext: vec![], hp: vec![], pumps: vec![], conv: vec![] };
+    let mut rt = Runtime { nodes, surfs, links: vec![], sources: vec![], fixed: vec![], attach: vec![], masses: vec![], out: vec![], t: 0.0, iterations: 0, nonconv: 0, pure: project.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind)), ends, ext: vec![], hp: vec![], pumps: vec![], conv: vec![] };
     for s in rt.surfs.iter_mut() {
         s.refresh(&mut cx.sim);
     }
@@ -647,7 +758,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                     fn_q = settable(cx, 0.0)?;
                     face_load(cx, si, 2, 0.0, fn_q)?;
                 }
-                let rx = Rx { q_total: p.num("q_total")?.max(0.0), a: p.num("a")?.max(0.0), ta: p.num("ea")? * 1000.0 / 8.314462618, order: p.num("order")?.max(0.0), x: p.num("x0")?.clamp(0.0, 1.0), rate: 0.0 };
+                let rx = Rx { q_total: p.num("q_total")?.max(0.0), a: p.num("a")?.max(0.0), ta: p.num("ea")? * 1000.0 / 8.314462618, order: p.num("order")?.max(0.0), x: p.num("x0")?.clamp(0.0, 1.0), rate: 0.0, t_prev: f64::NAN, dt_prev: 0.0 };
                 rt.sources.push(Source { comp: name.clone(), at, p: FnSpec::Const { v: 0.0 }, fn_q, q: 0.0, rx: Some(rx) });
             }
             "th_conduction" | "th_convection" | "th_radiation" => {
@@ -707,7 +818,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                     "th_convection" => "th_convection",
                     _ => "th_radiation",
                 };
-                rt.links.push(Link { comp: name.clone(), kind, path, a, b, free, fn_a: fns[0], fn_b: fns[1], q: 0.0, e: 0.0, rad, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new() });
+                rt.links.push(Link { comp: name.clone(), kind, path, a, b, free, fn_a: fns[0], fn_b: fns[1], q: 0.0, e: 0.0, rad, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new(), env: [0.0; 2], debt: [0.0; 2] });
             }
             "th_heat_pipe" => {
                 let (a, b) = (end(c.id, "evap"), end(c.id, "cond"));
@@ -719,8 +830,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 if g <= 0.0 || g_off < 0.0 || q_max <= 0.0 || t_max <= t_min {
                     return Err(ctx("the conductance and the maximum heat flow must be positive, the wall conductance not negative and the operating range not empty".into()));
                 }
-                rt.hp.push(HeatPipe { link: rt.links.len(), g, g_off, q_max, t_min, t_max, limited: false });
-                rt.links.push(Link { comp: name.clone(), kind: "th_heat_pipe", path: Path::Lin(g), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new() });
+                rt.hp.push(HeatPipe { link: rt.links.len(), g, g_off, q_max, t_min, t_max, limited: false, g_op: g });
+                rt.links.push(Link { comp: name.clone(), kind: "th_heat_pipe", path: Path::Lin(g), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new(), env: [0.0; 2], debt: [0.0; 2] });
             }
             "th_pump" => {
                 let (a, b) = (end(c.id, "in"), end(c.id, "out"));
@@ -738,7 +849,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 let g = cx.ground_shaft()?;
                 let item = cx.sim.shaft_couple_add(12, sid, g, -1, &[], -1, -1)?;
                 rt.pumps.push(Pump { link: rt.links.len(), comp: name.clone(), shaft: sid, item, w_r: n_r * std::f64::consts::PI / 30.0, p_r, frac: p.num("heat_frac").map_err(ctx)?.clamp(0.0, 1.0), omega: 0.0, power: 0.0, torque: 0.0 });
-                rt.links.push(Link { comp: name.clone(), kind: "th_pump", path: Path::Adv(k.max(0.0)), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 0.0 }, lpm, heat: 0.0, leader: String::new() });
+                rt.links.push(Link { comp: name.clone(), kind: "th_pump", path: Path::Adv(k.max(0.0)), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 0.0 }, lpm, heat: 0.0, leader: String::new(), env: [0.0; 2], debt: [0.0; 2] });
             }
             "th_flow" => {
                 let (a, b) = (end(c.id, "in"), end(c.id, "out"));
@@ -758,7 +869,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 let speed = src.func("speed");
                 let k = lpm / 60000.0 * src.num("rho").map_err(ctx)? * src.num("cp").map_err(ctx)?;
                 let heat = p.num("p_heat").map_err(ctx)?.max(0.0);
-                rt.links.push(Link { comp: name.clone(), kind: "th_flow", path: Path::Adv(k.max(0.0)), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed, lpm, heat, leader: leader.trim().to_string() });
+                rt.links.push(Link { comp: name.clone(), kind: "th_flow", path: Path::Adv(k.max(0.0)), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed, lpm, heat, leader: leader.trim().to_string(), env: [0.0; 2], debt: [0.0; 2] });
             }
             _ => {}
         }
@@ -980,6 +1091,15 @@ impl Runtime {
     }
 
     /// Before the Chrono step from `t`: circuit losses of the step just computed, FE face loads.
+    ///
+    /// Coupling with the FE parts (staggered, one exchange per step): the Chrono face loads on a painted surface
+    /// are Robin conditions q = h·(T_surf − T_env) with h = G/A (ChLoaderHeatConvection; ChLoaderHeatRadiation
+    /// for a radiation path), integrated implicitly with the FE temperature (the loads provide their Jacobian),
+    /// so the FE step is stable for any step length. The fluid / environment temperature T_env is that of the
+    /// other end of the path at the start of the step; the energy the FE surface then gains beyond what the
+    /// network gives up (the network end moves during the step) is a debt that the node settles in the next
+    /// step (see [`Runtime::after`]). Heat sources and circuit losses are prescribed fluxes P/A over the step;
+    /// an exothermic reaction on a surface is advanced here, over this step, not in the network step.
     pub fn before(&mut self, sim: &mut crate::chrono::Sim, circuit: Option<&mut Circuit>, t: f64, dt: f64) {
         // shaft-driven pumps: flow from the shaft speed, load torque on the shaft (held over the step)
         for k in 0..self.pumps.len() {
@@ -1011,24 +1131,45 @@ impl Runtime {
                 sim.function_set_const(a.fn_q, a.p / self.surfs[s].area);
             }
         }
-        for s in &self.sources {
-            if let End::Surf(si) = s.at {
-                let q = if s.rx.is_some() { s.q } else { s.p.eval(t + dt) };
-                sim.function_set_const(s.fn_q, q / self.surfs[si].area);
-            }
+        for si in 0..self.sources.len() {
+            let End::Surf(k) = self.sources[si].at else { continue };
+            let q = if let Some(rx) = self.sources[si].rx.as_mut() {
+                // temperature of the surface at the end of the step: linear extrapolation of the last two steps
+                let t0 = self.surfs[k].t;
+                let tp = if rx.t_prev.is_finite() && rx.dt_prev > 0.0 { (t0 + (t0 - rx.t_prev) * dt / rx.dt_prev).clamp(0.5 * t0, 2.0 * t0) } else { t0 };
+                let k0 = rx.k_at(t0);
+                let q = rx.commit(tp, k0, Some(dt));
+                rx.t_prev = t0;
+                rx.dt_prev = dt;
+                q
+            } else {
+                self.sources[si].p.eval(t + dt)
+            };
+            self.sources[si].q = q;
+            sim.function_set_const(self.sources[si].fn_q, q / self.surfs[k].area);
         }
-        for l in &self.links {
-            for (fid, other) in [(l.fn_a, l.b), (l.fn_b, l.a)] {
+        for li in 0..self.links.len() {
+            for k in 0..2 {
+                let (fid, other) = if k == 0 { (self.links[li].fn_a, self.links[li].b) } else { (self.links[li].fn_b, self.links[li].a) };
                 if fid < 0 {
                     continue;
                 }
+                let l = &self.links[li];
                 let v = if l.rad { self.end_t4(l, other, t).max(0.0).powf(0.25) } else { self.end_temp(l, other, t) };
                 sim.function_set_const(fid, v);
+                self.links[li].env[k] = v;
             }
         }
     }
 
     /// After the Chrono step to `t1`: FE surface temperatures, network step, circuit temperatures.
+    ///
+    /// The network is advanced with the FE surface temperatures at the end of the step (implicit). The energy
+    /// the FE surface gained through its Robin load, h·A·(T_env − T_surf(t1)), differs from what the path
+    /// carries out of the node, G·(T_node(t1) − T_surf(t1)), by G·(T_env − T_node(t1)): that difference is
+    /// kept as a debt per path end and taken from the node (as an extra heat flow) in the next step, so the
+    /// energy of the network and the FE parts is conserved up to the debt still open (one step's worth, which
+    /// does not accumulate).
     pub fn after(&mut self, sim: &mut crate::chrono::Sim, circuit: Option<&mut Circuit>, t1: f64, dt: f64) -> Result<(), String> {
         let mut cache: HashMap<i32, Vec<f64>> = HashMap::new();
         for s in self.surfs.iter_mut() {
@@ -1037,14 +1178,24 @@ impl Runtime {
         }
         self.solve(t1, Some(dt))?;
         self.t = t1;
-        if let Some(c) = circuit {
-            for a in &self.attach {
-                let t = self.temp(a.at, t1);
-                match a.side {
-                    0 => eng::set_heat_temp(&mut c.elems[a.elem].kind, t - K0),
-                    s => eng::set_side_temp(&mut c.elems[a.elem].kind, s == 1, t),
+        for l in self.links.iter_mut() {
+            for k in 0..2 {
+                let (fid, e) = if k == 0 { (l.fn_a, l.a) } else { (l.fn_b, l.b) };
+                let End::Surf(si) = e else { continue };
+                if fid < 0 {
+                    continue;
                 }
+                let gain = match l.path {
+                    Path::Lin(g) => g * (l.env[k] - self.surfs[si].t),
+                    Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].t4),
+                    Path::Adv(_) => 0.0,
+                };
+                let into = if k == 0 { -l.q } else { l.q };
+                l.debt[k] = (gain - into) * dt;
             }
+        }
+        if let Some(c) = circuit {
+            self.push_temps(c);
         }
         for l in self.links.iter_mut() {
             l.e += l.q * dt;
@@ -1054,6 +1205,18 @@ impl Runtime {
     }
 
     /// Steady state of the network (Static study; circuit losses are not included).
+    /// Gives the circuit components on the network the temperatures of their nodes (°C for devices with a case /
+    /// node temperature, K for the sides of a thermoelectric module). Idempotent.
+    fn push_temps(&self, c: &mut Circuit) {
+        for a in &self.attach {
+            let t = self.temp(a.at, self.t);
+            match a.side {
+                0 => eng::set_heat_temp(&mut c.elems[a.elem].kind, t - K0),
+                s => eng::set_side_temp(&mut c.elems[a.elem].kind, s == 1, t),
+            }
+        }
+    }
+
     pub fn steady(&mut self) -> Result<(), String> {
         self.solve(0.0, None)?;
         // heat pipes: the operating state follows the solution (fixed point)
@@ -1064,7 +1227,119 @@ impl Runtime {
         Ok(())
     }
 
-    /// Backward Euler step of length `dt` to `t1` (None: steady state), radiation by Newton iteration.
+    /// Assembles the linear system of the step linearized at the node temperatures `tt` (backward Euler, or the
+    /// steady balance): A·x = rhs, with A·tt − rhs the residual of the nonlinear balance at `tt` (radiation
+    /// T⁴ and reactions are linearized at `tt`, heat pipes enter with their secant conductance at `tt`).
+    fn assemble(&self, st: &Step, tt: &[f64]) -> (Mat, Vec<f64>) {
+        let n = self.nodes.len();
+        let t1 = st.t1;
+        let unknown = |i: usize| self.nodes[i].fixed.is_none();
+        let mut a = Mat::zeros(n);
+        let mut rhs = vec![0.0; n];
+        for i in 0..n {
+            if !unknown(i) {
+                a.add(i, i, 1.0);
+                rhs[i] = self.nodes[i].t;
+                continue;
+            }
+            let c = self.nodes[i].c + C_MIN;
+            match st.dt {
+                Some(h) => {
+                    a.add(i, i, c / h);
+                    rhs[i] += c / h * st.old[i];
+                }
+                None => {
+                    a.add(i, i, 1e-9);
+                    rhs[i] += 1e-9 * st.old[i];
+                }
+            }
+            rhs[i] += st.q_in[i];
+        }
+        // reactions on lumped nodes: heat of the step at the iterate, linearized
+        for (k, s) in self.sources.iter().enumerate() {
+            if let (Some(rx), End::Node(i)) = (&s.rx, s.at)
+                && unknown(i) {
+                    let (q, dq) = rx.heat_slope(tt[i], st.k0[k], st.dt);
+                    a.add(i, i, -dq);
+                    rhs[i] += q - dq * tt[i];
+                }
+        }
+        for e in &self.ext {
+            if let End::Node(i) = e.at
+                && unknown(i) {
+                    a.add(i, i, e.g);
+                    rhs[i] += e.g * e.t_f - e.q;
+                }
+        }
+        let tv = |e: End| -> f64 {
+            match e {
+                End::Node(i) => tt[i],
+                End::Surf(s) => self.surfs[s].t,
+                End::Free => 293.15,
+            }
+        };
+        for (li, l) in self.links.iter().enumerate() {
+            if let Path::Adv(k) = l.path {
+                // upwind stream a → b: node a loses g·T_a, node b gains it
+                let g = k * l.speed.eval(t1).max(0.0);
+                if let (End::Node(ia), End::Node(ib)) = (l.a, l.b) {
+                    if unknown(ia) {
+                        a.add(ia, ia, g);
+                        if unknown(ib) {
+                            a.add(ib, ia, -g);
+                        }
+                    } else if unknown(ib) {
+                        rhs[ib] += g * self.nodes[ia].t;
+                    }
+                }
+                continue;
+            }
+            // heat flow a → b = G·(φa − φb), φ = α·T + β (T unknown) or the known value
+            let path = match self.hp.iter().find(|h| h.link == li) {
+                Some(h) => Path::Lin(h.g_eff(tv(l.a), tv(l.b)).0),
+                None => l.path,
+            };
+            let (g, lin) = match path {
+                Path::Lin(g) => (g, true),
+                Path::Rad(k) => (k, false),
+                Path::Adv(_) => continue,
+            };
+            let phi = |e: End| -> (Option<usize>, f64, f64) {
+                match e {
+                    End::Node(i) if unknown(i) => {
+                        if lin {
+                            (Some(i), 1.0, 0.0)
+                        } else {
+                            let t0 = tt[i].max(1.0);
+                            (Some(i), 4.0 * t0.powi(3), -3.0 * t0.powi(4))
+                        }
+                    }
+                    _ => (None, 0.0, if lin { self.end_temp(l, e, t1) } else { self.end_t4(l, e, t1) }),
+                }
+            };
+            let (ia, aa, ba) = phi(l.a);
+            let (ib, ab, bb) = phi(l.b);
+            if let Some(i) = ia {
+                a.add(i, i, g * aa);
+                if let Some(j) = ib {
+                    a.add(i, j, -g * ab);
+                }
+                rhs[i] -= g * (ba - bb);
+            }
+            if let Some(j) = ib {
+                a.add(j, j, g * ab);
+                if let Some(i) = ia {
+                    a.add(j, i, -g * aa);
+                }
+                rhs[j] -= g * (bb - ba);
+            }
+        }
+        (a, rhs)
+    }
+
+    /// Backward Euler step of length `dt` to `t1` (None: steady state). The nonlinear terms (radiation T⁴,
+    /// reactions, the capillary limit of heat pipes) are solved by Newton iteration with backtracking line
+    /// search on the residual of the heat balance; a step that does not converge is an error.
     fn solve(&mut self, t1: f64, dt: Option<f64>) -> Result<(), String> {
         let n = self.nodes.len();
         for nd in self.nodes.iter_mut() {
@@ -1072,40 +1347,24 @@ impl Runtime {
                 nd.t = f.eval(t1);
             }
         }
-        // heat pipes: conductance of the operating state at the present end temperatures (capillary limit)
+        // heat pipes: operating state at the present temperatures
         for k in 0..self.hp.len() {
             let li = self.hp[k].link;
             let (ta, tb) = (self.temp(self.links[li].a, t1), self.temp(self.links[li].b, t1));
-            let h = &mut self.hp[k];
-            let tm = 0.5 * (ta + tb);
-            let mut g = if tm >= h.t_min && tm <= h.t_max { h.g } else { h.g_off };
-            h.limited = false;
-            let dt = (ta - tb).abs();
-            if g * dt > h.q_max && g > h.g_off {
-                g = (h.q_max / dt.max(1e-12)).max(h.g_off);
-                h.limited = true;
-            }
-            self.links[li].path = Path::Lin(g);
+            self.hp[k].g_op = self.hp[k].state(ta, tb);
         }
-        // heat input of sources and circuit components per node
+        // heat input of sources and circuit components per node (reactions on lumped nodes follow in the iteration;
+        // those on FE surfaces were advanced in `before`)
         let mut q_in = vec![0.0; n];
-        let t_now: Vec<f64> = self.sources.iter().map(|s| self.temp(s.at, t1)).collect();
-        for (s, tn) in self.sources.iter_mut().zip(t_now) {
-            s.q = match s.rx.as_mut() {
-                // the reaction runs at the temperature of the start of the step (explicit; steady state: the rate at X)
-                Some(rx) => match dt {
-                    Some(h) => rx.advance(tn, h),
-                    None => {
-                        rx.rate = rx.rate_at(tn);
-                        rx.q_total * rx.rate
-                    }
-                },
-                None => s.p.eval(t1),
-            };
-            if let End::Node(i) = s.at {
-                q_in[i] += s.q;
+        for s in self.sources.iter_mut() {
+            if s.rx.is_none() {
+                s.q = s.p.eval(t1);
+                if let End::Node(i) = s.at {
+                    q_in[i] += s.q;
+                }
             }
         }
+        let k0: Vec<f64> = self.sources.iter().map(|s| s.rx.as_ref().map_or(0.0, |rx| rx.k_at(self.temp(s.at, t1)))).collect();
         for a in &self.attach {
             if let End::Node(i) = a.at {
                 q_in[i] += a.p;
@@ -1117,102 +1376,96 @@ impl Runtime {
                 q_in[i] += l.heat;
             }
         }
-        let old: Vec<f64> = self.nodes.iter().map(|x| x.t).collect();
-        let unknown = |i: usize, nodes: &[Node]| nodes[i].fixed.is_none();
-        let has_rad = self.links.iter().any(|l| l.rad);
-        let mut it_t: Vec<f64> = old.clone();
-        for it in 0..30 {
-            self.iterations += 1;
-            let mut a = Mat::zeros(n);
-            let mut rhs = vec![0.0; n];
-            for i in 0..n {
-                if !unknown(i, &self.nodes) {
-                    a.add(i, i, 1.0);
-                    rhs[i] = self.nodes[i].t;
-                    continue;
+        // energy debts of the FE surfaces of the last step: the node gives up what the surface gained beyond it
+        if let Some(h) = dt {
+            for l in self.links.iter_mut() {
+                for k in 0..2 {
+                    let other = if k == 0 { l.b } else { l.a };
+                    if let End::Node(j) = other {
+                        q_in[j] -= l.debt[k] / h;
+                    }
+                    l.debt[k] = 0.0;
                 }
-                let c = self.nodes[i].c + C_MIN;
-                match dt {
-                    Some(h) => {
-                        a.add(i, i, c / h);
-                        rhs[i] += c / h * old[i];
-                    }
-                    None => {
-                        a.add(i, i, 1e-9);
-                        rhs[i] += 1e-9 * old[i];
-                    }
-                }
-                rhs[i] += q_in[i];
-            }
-            for e in &self.ext {
-                if let End::Node(i) = e.at
-                    && self.nodes[i].fixed.is_none() {
-                        a.add(i, i, e.g);
-                        rhs[i] += e.g * e.t_f - e.q;
-                    }
-            }
-            for l in &self.links {
-                if let Path::Adv(k) = l.path {
-                    // upwind stream a → b: node a loses g·T_a, node b gains it
-                    let g = k * l.speed.eval(t1).max(0.0);
-                    if let (End::Node(ia), End::Node(ib)) = (l.a, l.b) {
-                        if self.nodes[ia].fixed.is_none() {
-                            a.add(ia, ia, g);
-                            if self.nodes[ib].fixed.is_none() {
-                                a.add(ib, ia, -g);
-                            }
-                        } else if self.nodes[ib].fixed.is_none() {
-                            rhs[ib] += g * self.nodes[ia].t;
-                        }
-                    }
-                    continue;
-                }
-                // heat flow a → b = G·(φa − φb), φ = α·T + β (T unknown) or the known value
-                let (g, lin) = match l.path {
-                    Path::Lin(g) => (g, true),
-                    Path::Rad(k) => (k, false),
-                    Path::Adv(_) => continue,
-                };
-                let phi = |e: End| -> (Option<usize>, f64, f64) {
-                    match e {
-                        End::Node(i) if self.nodes[i].fixed.is_none() => {
-                            if lin {
-                                (Some(i), 1.0, 0.0)
-                            } else {
-                                let t0 = it_t[i].max(1.0);
-                                (Some(i), 4.0 * t0.powi(3), -3.0 * t0.powi(4))
-                            }
-                        }
-                        _ => (None, 0.0, if lin { self.end_temp(l, e, t1) } else { self.end_t4(l, e, t1) }),
-                    }
-                };
-                let (ia, aa, ba) = phi(l.a);
-                let (ib, ab, bb) = phi(l.b);
-                if let Some(i) = ia {
-                    a.add(i, i, g * aa);
-                    if let Some(j) = ib {
-                        a.add(i, j, -g * ab);
-                    }
-                    rhs[i] -= g * (ba - bb);
-                }
-                if let Some(j) = ib {
-                    a.add(j, j, g * ab);
-                    if let Some(i) = ia {
-                        a.add(j, i, -g * aa);
-                    }
-                    rhs[j] -= g * (bb - ba);
-                }
-            }
-            let Some(lu) = Lu::factor(&a) else { return Err("the thermal network equations are singular".into()) };
-            let x = lu.solve(&rhs);
-            let dev = x.iter().zip(&it_t).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
-            it_t = x.iter().map(|v| v.clamp(1.0, 5000.0)).collect();
-            if !has_rad || dev < 1e-7 || it > 28 {
-                break;
             }
         }
-        for (nd, t) in self.nodes.iter_mut().zip(&it_t) {
+        let old: Vec<f64> = self.nodes.iter().map(|x| x.t).collect();
+        let nonlinear = self.links.iter().any(|l| l.rad) || !self.hp.is_empty() || self.sources.iter().any(|s| s.rx.is_some() && matches!(s.at, End::Node(_)));
+        let st = Step { t1, dt, old: &old, q_in: &q_in, k0: &k0 };
+        let mut tt = old.clone();
+        let (mut a, mut rhs) = self.assemble(&st, &tt);
+        let mut dev = 0.0;
+        let mut converged = false;
+        for _ in 0..NEWTON_MAX {
+            self.iterations += 1;
+            let Some(lu) = Lu::factor(&a) else { return Err("the thermal network equations are singular".into()) };
+            let x = lu.solve(&rhs);
+            if x.iter().any(|v| !v.is_finite()) {
+                return Err("the thermal network solution is not finite (check the heat inputs and conductances)".into());
+            }
+            if !nonlinear {
+                tt = x;
+                converged = true;
+                break;
+            }
+            let delta: Vec<f64> = x.iter().zip(&tt).map(|(p, q)| p - q).collect();
+            dev = delta.iter().fold(0.0, |m: f64, d| m.max(d.abs()));
+            if dev < 1e-7 {
+                tt = x;
+                converged = true;
+                break;
+            }
+            // backtracking line search on the residual of the balance
+            let r0 = residual(&a, &rhs, &tt);
+            let mut lam = 1.0;
+            let mut next = None;
+            for _ in 0..12 {
+                let trial: Vec<f64> = tt.iter().zip(&delta).map(|(t, d)| t + lam * d).collect();
+                if trial.iter().all(|v| *v >= T_FLOOR && *v <= T_CEIL) {
+                    let (a2, rhs2) = self.assemble(&st, &trial);
+                    let r = residual(&a2, &rhs2, &trial);
+                    if r.is_finite() && r <= (1.0 - 1e-4 * lam) * r0 {
+                        next = Some((trial, a2, rhs2));
+                        break;
+                    }
+                }
+                lam *= 0.5;
+            }
+            // no decrease found: take the full Newton step (within the range) and let the iteration continue
+            let (trial, a2, rhs2) = next.unwrap_or_else(|| {
+                let trial: Vec<f64> = tt.iter().zip(&delta).map(|(t, d)| (t + d).clamp(T_FLOOR, T_CEIL)).collect();
+                let (a2, rhs2) = self.assemble(&st, &trial);
+                (trial, a2, rhs2)
+            });
+            tt = trial;
+            a = a2;
+            rhs = rhs2;
+        }
+        if !converged {
+            if dev > 1e-3 {
+                return Err(format!("the thermal network iteration did not converge in {NEWTON_MAX} iterations at t = {t1:.4} s (last temperature change {dev:.3e} K): use a shorter step or check the radiation, reaction and heat pipe data"));
+            }
+            self.nonconv += 1;
+        }
+        if let Some(i) = tt.iter().position(|v| !v.is_finite() || *v > T_CEIL) {
+            return Err(format!("a thermal node reaches {:.3e} K at t = {t1:.4} s (node {i}): the heat input has no way out (add a heat sink or a heat capacity)", tt[i]));
+        }
+        for (nd, t) in self.nodes.iter_mut().zip(&tt) {
             nd.t = *t;
+        }
+        // reactions on lumped nodes: conversion advanced to the end of the step
+        for (k, s) in self.sources.iter_mut().enumerate() {
+            if let (Some(rx), End::Node(i)) = (s.rx.as_mut(), s.at) {
+                s.q = rx.commit(tt[i], k0[k], dt);
+                q_in[i] += s.q;
+            }
+        }
+        // heat pipes: state of the converged solution
+        for k in 0..self.hp.len() {
+            let li = self.hp[k].link;
+            let (ta, tb) = (self.temp(self.links[li].a, t1), self.temp(self.links[li].b, t1));
+            let (g, limited) = self.hp[k].g_eff(ta, tb);
+            self.hp[k].limited = limited;
+            self.links[li].path = Path::Lin(g);
         }
         let ext_out: Vec<f64> = self.ext.iter().map(|e| e.g * (self.temp(e.at, t1) - e.t_f) + e.q).collect();
         for (e, q) in self.ext.iter_mut().zip(ext_out) {
@@ -1363,7 +1616,11 @@ impl Runtime {
     }
 
     pub fn summary(&self) -> String {
-        format!("thermal network: {} node(s), {} FE surface(s), {} heat path(s), {} solver iterations", self.nodes.len(), self.surfs.len(), self.links.len(), self.iterations)
+        let nc = if self.nonconv > 0 { format!(", {} step(s) stopped at the iteration limit with a small remaining change", self.nonconv) } else { String::new() };
+        format!("thermal network: {} node(s), {} FE surface(s), {} heat path(s), {} solver iterations{nc}", self.nodes.len(), self.surfs.len(), self.links.len(), self.iterations)
+    }
+}
+
     }
 }
 
@@ -1541,6 +1798,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             "th_mass" | "th_temperature" | "th_heat_source" | "th_reaction" => {
                 if c.kind == "th_reaction" && (neg("q_total") || neg("a") || neg("order")) {
                     err(out, id, "the heat of reaction, the pre-exponential factor and the order must not be negative".into());
+                }
+                if c.kind == "th_reaction" && p.study.kind == StudyKind::Static {
+                    warn(out, id, "Static study: the reaction is not advanced (it releases heat at the rate of its initial conversion, without consuming reactant); use a Transient study for reaction kinetics".into());
                 }
                 if !nets.wired(c.id, "node") {
                     warn(out, id, "the interface is not connected: it acts on a node of its own".into());

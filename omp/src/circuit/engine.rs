@@ -376,6 +376,16 @@ pub fn set_side_temp(kind: &mut Kind, hot: bool, t: f64) {
     }
 }
 
+/// Power [W] a component dissipates at the DC operating point of the last [`Circuit::dc_op`] (what a thermal
+/// network wired to its heat interface receives in a static analysis): conduction loss of a power device, v²/R of a
+/// resistor, winding and cell losses, the heat of a photovoltaic module.
+pub fn dc_heat(kind: &Kind) -> f64 {
+    match kind {
+        Kind::Sw(s) => s.p_cond,
+        k => heat_of(k).map(|h| h.p).unwrap_or(0.0),
+    }
+}
+
 /// The thermal node of a component, if it has one.
 pub fn heat_of(kind: &Kind) -> Option<&Heat> {
     match kind {
@@ -2294,6 +2304,29 @@ impl Circuit {
                     m.pw = Self::volt(&x, m.p) * m.val;
                 }
                 _ => {}
+            }
+        }
+        // dissipated power of the operating point in the thermal nodes (see `dc_heat`); rotors stand still, so the
+        // three-phase machines carry no current
+        for e in self.elems.iter_mut() {
+            let br = e.br;
+            let p = match &e.kind {
+                Kind::R { a, b, r, heat: Some(_), .. } => {
+                    let v = Self::volt(&x, *a) - Self::volt(&x, *b);
+                    v * v / r.max(R_MIN)
+                }
+                Kind::Ind(l) if l.heat.is_some() => l.r[0] * x[nn - 1 + br] * x[nn - 1 + br],
+                Kind::Dcm(m) if m.heat.is_some() => m.ra * m.i * m.i,
+                // steady current: the polarization voltages are R_k·i, so the heat is (R0 + ΣR_k)·i², minus the reversible n_s·i·T·dU/dT
+                Kind::Batt(b) if b.heat.is_some() => {
+                    let t = b.heat.as_ref().map(|h| h.t).unwrap_or(self.opts.t_amb) + 273.15;
+                    (b.r0 + b.rc.iter().map(|k| k.r).sum::<f64>()) * b.i * b.i - b.ns * b.i * t * b.dudt
+                }
+                Kind::Pv(c) if c.heat.is_some() => c.absorb * c.g * c.area - c.v * c.i,
+                _ => continue,
+            };
+            if let Some(h) = heat_mut(&mut e.kind) {
+                h.p = p;
             }
         }
         self.collect();

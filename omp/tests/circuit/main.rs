@@ -49,6 +49,7 @@ mod circuit_sallen_key_ac;
 mod circuit_self_heating_exponential;
 mod circuit_self_heating_fixed_point;
 mod circuit_shockley_diode_newton_steps;
+mod circuit_static_electrothermal_fixed_point;
 mod circuit_switch_rating_notes;
 mod circuit_thermal_examples_ntc_motor;
 mod circuit_thermal_node_temperature_no_lag;

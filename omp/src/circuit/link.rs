@@ -5,7 +5,7 @@
 use super::control::{Afe, Controller, CtrlKind, Dab, DcDrive, Foc, Leg, Modulation, Vhz};
 use super::defs::SQUARE_WAVE;
 use super::devices::{self, DiodeSpec, LossSpec, SwitchKind, SwitchSpec, ThermalSpec};
-use super::engine::{heat_of, Circuit, Elem, Gate, Ind, Kind, Meter, Options, Src, Sw};
+use super::engine::{self as eng, heat_of, Circuit, Elem, Gate, Ind, Kind, Meter, Options, Src, Sw};
 use super::machines::{Dcm, Im, Mech, Pmsm};
 use super::thermal::Heat;
 use super::waveform::{Carrier, Waveform};
@@ -219,27 +219,16 @@ impl Built {
         Ok(())
     }
 
-    /// Static study: DC operating point of the circuit, then the static equilibrium of the Chrono system.
+    /// Static study: DC operating point of the circuit coupled to the heat network (fixed point: Joule and Peltier
+    /// heat of the operating point → steady temperatures → temperature-dependent resistances → operating point),
+    /// then the static equilibrium of the Chrono system.
     pub fn do_static(&mut self, nonlinear: bool) -> Result<(), String> {
-        if let Some(r) = self.refrig.as_mut() {
-            // refrigerant loops and the thermal network together (fixed-point iteration)
-            r.steady(&mut self.sim, self.thermal.as_mut())?;
-        } else if let Some(th) = self.thermal.as_mut() {
-            th.steady()?;
+        self.static_fields()?;
         }
-        if let Some(rt) = self.circuit.as_mut() {
-            // static equilibrium: the coupled rotors stand still (no back-EMF), the DC torque acts on the shafts
-            for l in &rt.links {
-                if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
-                    m.omega = 0.0;
-                    m.ext_w0 = 0.0;
-                    m.ext_acc = 0.0;
-                }
-            }
-            rt.circuit.dc_op()?;
-            if rt.pure {
-                return Ok(());
-            }
+        if self.circuit.as_ref().is_some_and(|rt| rt.pure) {
+            return Ok(());
+        }
+        if let Some(rt) = self.circuit.as_ref() {
             for l in &rt.links {
                 let te = match &rt.circuit.elems[l.elem].kind {
                     Kind::Dcm(m) => m.k * m.i,
@@ -255,6 +244,170 @@ impl Built {
         }
         self.sim.do_static(nonlinear)
     }
+
+    /// Operating point of the circuit, heat network and refrigerant loops of a Static study.
+    ///
+    /// Without a circuit: the steady states of the refrigerant loops and the heat network. With one, the coupling
+    /// through the dissipated heat and the temperature-dependent resistances is a fixed point, iterated until the
+    /// largest change of a temperature [K] and of the node voltages are below the tolerance: DC operating point
+    /// → heat of every dissipating element (Joule, Peltier, battery heat, conduction loss) → steady state of the
+    /// network (lumped self-heating nodes: T_amb + P·R_th) → temperatures pushed back. The temperature update is
+    /// under-relaxed (factor halved while the change grows) so that a positive feedback that has a stable
+    /// fixed point (NTC heater, battery with falling resistance) converges, and a thermal runaway (no fixed point)
+    /// is reported instead of returning an arbitrary state.
+    ///
+    /// Controllers (control blocks) are sampled once at t = 0 before the iteration: a block samples only when its
+    /// sample time is due, and no time passes here, so integral action is not iterated (proportional action only).
+    fn static_fields(&mut self) -> Result<(), String> {
+        const MAX_IT: usize = 100;
+        const TOL_T: f64 = 1e-6;
+        const TOL_V: f64 = 1e-8;
+        if let Some(rt) = self.circuit.as_mut() {
+            // static equilibrium: the coupled rotors stand still (no back-EMF), the DC torque acts on the shafts
+            for l in &rt.links {
+                if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
+                    m.omega = 0.0;
+                    m.ext_w0 = 0.0;
+                    m.ext_acc = 0.0;
+                }
+            }
+        }
+        crate::control::sample(self, 0.0)?;
+        let coupled = self.circuit.as_ref().is_some_and(|rt| self.thermal.is_some() || self.refrig.is_some() || rt.circuit.elems.iter().any(|e| heat_of(&e.kind).is_some()));
+        if self.circuit.is_none() || !coupled {
+            if let Some(rt) = self.circuit.as_mut() {
+                rt.circuit.dc_op()?;
+            }
+            if let Some(r) = self.refrig.as_mut() {
+                r.steady(&mut self.sim, self.thermal.as_mut())?;
+            } else if let Some(th) = self.thermal.as_mut() {
+                th.steady()?;
+            }
+            return Ok(());
+        }
+        let mut relax = 1.0f64;
+        let mut last_dt = f64::INFINITY;
+        let mut x_prev: Vec<f64> = vec![];
+        let mut converged = false;
+        let mut worst = 0.0;
+        // thermostats that flip at every iteration (no fixed point) are held; the iteration counts their switchings
+        // (a contact counts operations once the run is live), which a static study does not report
+        let mut guard = crate::thermal_net::HystGuard::default();
+        let mut was_held = false;
+        let mut live_before: Vec<(usize, bool)> = vec![];
+        if let Some(rt) = self.circuit.as_mut() {
+            for (i, e) in rt.circuit.elems.iter_mut().enumerate() {
+                if let Some(y) = eng::heat_mut(&mut e.kind).and_then(|h| h.hyst.as_mut()) {
+                    live_before.push((i, y.live));
+                    y.live = true;
+                }
+            }
+        }
+        for _ in 0..MAX_IT {
+            let Some(rt) = self.circuit.as_mut() else { break };
+            let before: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
+            rt.circuit.dc_op()?;
+            let dv = if x_prev.len() == rt.circuit.x.len() {
+                let scale = 1.0 + rt.circuit.x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                rt.circuit.x.iter().zip(&x_prev).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale
+            } else {
+                f64::INFINITY
+            };
+            x_prev = rt.circuit.x.clone();
+            static_self_heat(&mut rt.circuit);
+            if let Some(th) = self.thermal.as_mut() {
+                // heat of the operating point into the network, steady temperatures back into the elements; with
+                // refrigerant loops the loops are solved with the network in between
+                th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
+                if let Some(r) = self.refrig.as_mut() {
+                    r.steady(&mut self.sim, Some(&mut *th))?;
+                    th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
+                }
+            } else if let Some(r) = self.refrig.as_mut() {
+                r.steady(&mut self.sim, None)?;
+            }
+            // change of the temperatures and under-relaxed update
+            let mut d_t = 0.0f64;
+            let after: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
+            for (e, (b, a)) in rt.circuit.elems.iter_mut().zip(before.iter().zip(&after)) {
+                if let (Some(b), Some(a)) = (b, a) {
+                    d_t = d_t.max((a[0] - b[0]).abs()).max((a[1] - b[1]).abs());
+                    if relax < 1.0 {
+                        set_temps(&mut e.kind, [b[0] + relax * (a[0] - b[0]), b[1] + relax * (a[1] - b[1])]);
+                    }
+                }
+            }
+            worst = d_t;
+            // `observe` stays true once the contacts are held: only the iteration that froze them is skipped (its
+            // change included a switching), convergence is judged on the following ones
+            let held = guard.observe(&mut rt.circuit);
+            if held && !was_held {
+                was_held = true;
+                last_dt = f64::INFINITY;
+                continue;
+            }
+            if d_t < TOL_T && dv < TOL_V {
+                converged = true;
+                break;
+            }
+            if d_t > last_dt {
+                relax = (0.5 * relax).max(0.05);
+            }
+            last_dt = d_t;
+        }
+        if let Some(rt) = self.circuit.as_mut() {
+            if let Some(m) = guard.finish(&mut rt.circuit) {
+                self.log.push(m);
+            }
+            // the counting flag goes back to what it was (a run that follows must not count the start-up state)
+            for (i, live) in live_before {
+                if let Some(y) = eng::heat_mut(&mut rt.circuit.elems[i].kind).and_then(|h| h.hyst.as_mut()) {
+                    y.ops = 0;
+                    y.live = live;
+                }
+            }
+        }
+        if !converged {
+            self.log.push(format!(
+                "static electro-thermal iteration: no convergence in {MAX_IT} iterations (last temperature change {worst:.3e} K, relaxation {relax:.2}): a thermal runaway (the heat grows faster with the temperature than the cooling) has no steady state; the operating point shown is the last iterate"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Temperatures [°C; a thermoelectric module: hot and cold side in K] a thermal network sets on an element.
+fn temps_of(kind: &Kind) -> Option<[f64; 2]> {
+    match kind {
+        Kind::Sw(s) if s.ext_case => Some([s.t_case, 0.0]),
+        Kind::Tec(m) => Some([m.t_h, m.t_c]),
+        k => heat_of(k).map(|h| [h.t, 0.0]),
+    }
+}
+
+fn set_temps(kind: &mut Kind, t: [f64; 2]) {
+    if let Kind::Tec(_) = kind {
+        eng::set_side_temp(kind, true, t[0]);
+        eng::set_side_temp(kind, false, t[1]);
+    } else {
+        eng::set_heat_temp(kind, t[0]);
+    }
+}
+
+/// Lumped self-heating nodes (no heat interface wired) at the DC operating point: T = T_amb + P·R_th with the power
+/// `Heat::p` of [`Circuit::dc_op`]; the resistances follow.
+fn static_self_heat(c: &mut Circuit) {
+    let t_amb = c.opts.t_amb;
+    for e in c.elems.iter_mut() {
+        let Some(h) = eng::heat_mut(&mut e.kind) else { continue };
+        if h.ext {
+            continue;
+        }
+        let t = (t_amb + h.p * h.rth.max(1e-9)).min(super::thermal::T_CEIL);
+        eng::set_heat_temp(&mut e.kind, t);
+    }
+}
+
 }
 
 // ----------------------------------------------------------------------------------- connectivity

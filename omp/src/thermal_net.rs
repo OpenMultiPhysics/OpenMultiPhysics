@@ -1234,7 +1234,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Steady state of the network (Static study; circuit losses are not included).
     /// Gives the circuit components on the network the temperatures of their nodes (°C for devices with a case /
     /// node temperature, K for the sides of a thermoelectric module). Idempotent.
     fn push_temps(&self, c: &mut Circuit) {
@@ -1247,14 +1246,49 @@ impl Runtime {
         }
     }
 
+    /// Steady state of the network (Static study).
+    ///
+    /// Contract (the method may be called any number of times, e.g. in a fixed-point iteration with a circuit
+    /// or refrigerant solver): it solves the heat balance of all nodes with the heat inputs held at the time of
+    /// the call, namely the heat flow sources at t = 0, the circuit losses last given (the last `before` step,
+    /// or [`Runtime::steady_coupled`]), the external exchanges last given by `ext_set` and the conversion of the
+    /// reactions as it is (not advanced); the node temperatures of the previous call are the starting point
+    /// (warm start) and the result does not depend on how often the call is repeated. Circuit
+    /// temperatures are not touched (see `steady_coupled`).
     pub fn steady(&mut self) -> Result<(), String> {
-        self.solve(0.0, None)?;
         // heat pipes: the operating state follows the solution (fixed point)
-        for _ in 0..if self.hp.is_empty() { 0 } else { 30 } {
+        for _ in 0..if self.hp.is_empty() { 1 } else { 30 } {
             self.solve(0.0, None)?;
+            let settled = (0..self.hp.len()).all(|k| {
+                let (ta, tb) = (self.temp(self.links[self.hp[k].link].a, 0.0), self.temp(self.links[self.hp[k].link].b, 0.0));
+                self.hp[k].state(ta, tb) == self.hp[k].g_op
+            });
+            if settled {
+                break;
+            }
         }
         self.outputs();
         Ok(())
+    }
+
+    /// Steady state with the losses of the circuit at its present DC operating point: `dc_heat` returns the
+    /// dissipated power [W] of a circuit element that has a heat interface (the thermoelectric modules are
+    /// handled here: Peltier and Joule heat of the sides from their current and temperatures). The solved
+    /// temperatures are given back to the circuit elements. Returns the largest change of a node
+    /// temperature [K] against the state before the call, for the convergence test of the circuit <-> network
+    /// fixed-point iteration (dc_op, steady_coupled, dc_op, …).
+    pub fn steady_coupled(&mut self, circuit: &mut Circuit, dc_heat: &dyn Fn(&eng::Kind) -> f64) -> Result<f64, String> {
+        for a in self.attach.iter_mut() {
+            a.p = match (&circuit.elems[a.elem].kind, a.side) {
+                (eng::Kind::Tec(m), 1) => m.alpha * m.i * m.t_h + 0.5 * m.i * m.i * m.r,
+                (eng::Kind::Tec(m), 2) => -(m.alpha * m.i * m.t_c - 0.5 * m.i * m.i * m.r),
+                (k, _) => dc_heat(k),
+            };
+        }
+        let before: Vec<f64> = self.nodes.iter().map(|n| n.t).collect();
+        self.steady()?;
+        self.push_temps(circuit);
+        Ok(self.nodes.iter().zip(&before).map(|(n, b)| (n.t - b).abs()).fold(0.0, f64::max))
     }
 
     /// Assembles the linear system of the step linearized at the node temperatures `tt` (backward Euler, or the
@@ -1651,6 +1685,63 @@ impl Runtime {
     }
 }
 
+/// Guard of the static fixed-point iteration (DC operating point ↔ thermal steady state) against thermostats.
+///
+/// An element with hysteresis (a bimetal switch) that sits between its switching temperatures has two consistent
+/// states, and one that sits outside them in the wrong state flips back and forth in the iteration: the
+/// iteration then cycles between two states and has no fixed point, which is not a thermal runaway. The guard
+/// counts the iterations in which a hysteresis flipped; after [`HystGuard::MAX_FLIP_ITERS`] in a row it holds
+/// every contact in its present state (the switching temperatures are moved out of reach, so the iteration
+/// continues with the contacts frozen and can converge). [`HystGuard::finish`] restores the thresholds and
+/// returns the message for the log.
+#[derive(Default)]
+pub struct HystGuard {
+    /// total number of switching operations at the last observation
+    ops: Option<u64>,
+    /// iterations in a row in which a contact switched
+    flips: usize,
+    /// (element, t_lo, t_hi) of the frozen contacts
+    frozen: Vec<(usize, f64, f64)>,
+}
+
+impl HystGuard {
+    pub const MAX_FLIP_ITERS: usize = 4;
+
+    /// Call once per iteration after the temperatures were set; true once the contacts are held.
+    pub fn observe(&mut self, circuit: &mut Circuit) -> bool {
+        let total: u64 = circuit.elems.iter_mut().filter_map(|e| eng::heat_mut(&mut e.kind)).filter_map(|h| h.hyst.as_ref().map(|y| y.ops)).sum();
+        let flipped = self.ops.is_some_and(|o| total > o);
+        self.ops = Some(total);
+        self.flips = if flipped { self.flips + 1 } else { 0 };
+        if self.frozen.is_empty() && self.flips >= Self::MAX_FLIP_ITERS {
+            for (i, e) in circuit.elems.iter_mut().enumerate() {
+                if let Some(y) = eng::heat_mut(&mut e.kind).and_then(|h| h.hyst.as_mut()) {
+                    self.frozen.push((i, y.t_lo, y.t_hi));
+                    y.t_lo = -1e300;
+                    y.t_hi = 1e300;
+                }
+            }
+        }
+        !self.frozen.is_empty()
+    }
+
+    /// Restores the switching temperatures; the message for the log when the contacts had to be held.
+    pub fn finish(&mut self, circuit: &mut Circuit) -> Option<String> {
+        if self.frozen.is_empty() {
+            return None;
+        }
+        let mut names = vec![];
+        for (i, lo, hi) in self.frozen.drain(..) {
+            if let Some(y) = eng::heat_mut(&mut circuit.elems[i].kind).and_then(|h| h.hyst.as_mut()) {
+                y.t_lo = lo;
+                y.t_hi = hi;
+            }
+            let n = circuit.elems[i].comp.clone();
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        Some(format!("static electro-thermal iteration: a thermostat cycles between its two states ({}): a Static study has no steady state for it, the contacts are held in the state of the last iterate (use a Transient study to see the switching)", names.join(", ")))
     }
 }
 

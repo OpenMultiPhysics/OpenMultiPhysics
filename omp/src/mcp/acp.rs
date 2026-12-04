@@ -89,10 +89,91 @@ fn kill_tree(child: &mut Child) {
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(config::CREATE_NO_WINDOW).status();
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = child;
+        // the agent runs in its own process group (see `Conn::start`): npx → node → agent → omp-mcp
+        let pg = child.id() as libc::pid_t;
+        unsafe { libc::killpg(pg, libc::SIGTERM) };
+        for _ in 0..20 {
+            if matches!(child.try_wait(), Ok(Some(_))) && unsafe { libc::killpg(pg, 0) } != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unsafe { libc::killpg(pg, libc::SIGKILL) };
+        forget_group(child.id());
     }
+}
+
+/// File of the agent process groups started by running apps: lines "app-pid group-id".
+#[cfg(unix)]
+fn groups_file() -> std::path::PathBuf {
+    config::config_dir().join("acp").join("agents.pids")
+}
+
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    // 0: exists; EPERM: exists but owned by another user
+    let ok = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    ok || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn edit_groups(f: impl FnOnce(&mut Vec<(u32, u32)>)) {
+    let path = groups_file();
+    let mut v: Vec<(u32, u32)> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().map(|s| s.parse::<u32>().ok());
+            Some((it.next()??, it.next()??))
+        })
+        .collect();
+    f(&mut v);
+    let _ = std::fs::write(&path, v.iter().map(|(a, g)| format!("{a} {g}\n")).collect::<String>());
+}
+
+#[cfg(unix)]
+fn remember_group(pg: u32) {
+    edit_groups(|v| v.push((std::process::id(), pg)));
+}
+
+#[cfg(unix)]
+fn forget_group(pg: u32) {
+    edit_groups(|v| v.retain(|(_, g)| *g != pg));
+}
+
+/// Ends every agent process group this app started, also those held by a turn still running on a worker
+/// thread (they would outlive the app: its exit does not drop them). Called when the app quits.
+pub fn end_all() {
+    #[cfg(unix)]
+    {
+        let me = std::process::id();
+        edit_groups(|v| {
+            v.retain(|(app, pg)| {
+                if *app != me {
+                    return true;
+                }
+                unsafe { libc::killpg(*pg as libc::pid_t, libc::SIGTERM) };
+                false
+            })
+        });
+    }
+}
+
+/// Ends the agent process groups left behind by an app that is no longer running (a crash or a
+/// forced quit skips the clean shutdown). Called when the app starts.
+pub fn reap_orphans() {
+    #[cfg(unix)]
+    edit_groups(|v| {
+        v.retain(|(app, pg)| {
+            if alive(*app) {
+                return true;
+            }
+            unsafe { libc::killpg(*pg as libc::pid_t, libc::SIGKILL) };
+            false
+        })
+    });
 }
 
 /// The message for an agent program that cannot be found. Node.js tools (npx, node, npm) point
@@ -398,12 +479,20 @@ impl Conn {
             cmd.env("MAX_THINKING_TOKENS", t.to_string());
         }
         cmd.current_dir(&dir).env("PATH", config::child_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // own process group, so that closing the agent ends everything it started (node, the agent, omp-mcp)
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         if cfg.account_only {
             for v in cfg.agent.key_env_vars() {
                 cmd.env_remove(v);
             }
         }
         let mut child = cmd.spawn().map_err(|e| format!("cannot start `{}` ({}): {e}", cfg.command_line(), exe.display()))?;
+        #[cfg(unix)]
+        remember_group(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             let _ = child.kill();
             return Err("cannot connect to the agent's input and output".into());
@@ -520,7 +609,8 @@ impl Conn {
         c.auth_methods = r["authMethods"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
         let params = json!({
             "cwd": config::config_dir().join("acp").display().to_string(),
-            "mcpServers": [{"name": MCP_NAME, "command": setup::mcp_exe(), "args": [], "env": [{"name": "OMP_CONFIG_DIR", "value": config::config_dir().display().to_string()}]}],
+            // OMP_APP_PID: omp-mcp ends itself when this app is gone, even if the agent outlives it
+            "mcpServers": [{"name": MCP_NAME, "command": setup::mcp_exe(), "args": [], "env": [{"name": "OMP_CONFIG_DIR", "value": config::config_dir().display().to_string()}, {"name": "OMP_APP_PID", "value": std::process::id().to_string()}]}],
         });
         let mut r = c.call("session/new", params.clone(), run, cancel, Some(Duration::from_secs(60)));
         // not signed in yet: let the agent use an account login it already has

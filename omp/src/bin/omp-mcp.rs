@@ -34,6 +34,20 @@ fn main() {
         (port, None)
     });
     let backend = Arc::new(Auto::new(headless, explicit));
+    // started for the app's built-in assistant: end with the app, even when the agent between them outlives it
+    #[cfg(unix)]
+    if let Some(app) = std::env::var("OMP_APP_PID").ok().and_then(|v| v.parse::<libc::pid_t>().ok()).filter(|p| *p > 1) {
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let gone = unsafe { libc::kill(app, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if gone {
+                    eprintln!("omp-mcp: the app (pid {app}) has ended; exiting");
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
     eprintln!("omp-mcp {}: serving MCP on stdio ({})", env!("CARGO_PKG_VERSION"), if headless { "headless" } else { "the running app when available" });
     let stdin = std::io::stdin();
     if let Err(e) = server::serve(backend, stdin.lock(), std::io::stdout()) {

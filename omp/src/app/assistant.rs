@@ -219,6 +219,7 @@ pub struct Assistant {
 
 impl Assistant {
     pub fn new(ctx: &egui::Context) -> Self {
+        omp::mcp::acp::reap_orphans();
         let c = ctx.clone();
         let (access, jobs) = ui_channel(move || c.request_repaint());
         let settings = Settings::load();
@@ -313,6 +314,7 @@ impl Assistant {
         for c in &mut self.chats {
             c.shutdown();
         }
+        omp::mcp::acp::end_all();
         self.bridge = None;
     }
 

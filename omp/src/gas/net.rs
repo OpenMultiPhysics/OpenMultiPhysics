@@ -980,7 +980,9 @@ impl Runtime {
                     Friction::None => 0.0,
                     Friction::Darcy(f) => f,
                     Friction::Blasius => {
-                        if re < 1.0 { 0.0 } else if re < 2300.0 { 64.0 / re } else { 0.316 * re.powf(-0.25) }
+                        // laminar 64/Re below Re = 2300, Blasius above 4000, linear blend in between (transition)
+                        let w = ((re - 2300.0) / 1700.0).clamp(0.0, 1.0);
+                        if re < 1.0 { 0.0 } else { (1.0 - w) * 64.0 / re + w * 0.316 * re.powf(-0.25) }
                     }
                 };
                 let kk = fd / d + p.k_len;
@@ -989,7 +991,9 @@ impl Runtime {
                 }
                 if let Some(tw) = p.t_wall {
                     let pr_n: f64 = 0.7;
-                    let nu = if re > 2300.0 { 0.023 * re.powf(0.8) * pr_n.powf(0.4) } else { 3.66 };
+                    // fully developed laminar Nu = 3.66 below Re = 2300, Dittus–Boelter above 4000, linear blend in between
+                    let w = ((re - 2300.0) / 1700.0).clamp(0.0, 1.0);
+                    let nu = (1.0 - w) * 3.66 + w * 0.023 * re.max(1.0).powf(0.8) * pr_n.powf(0.4);
                     let k = mu * q.cp / pr_n;
                     // h·(perimeter/area) per unit volume
                     let hv = nu * k / d * 4.0 / d;
@@ -1505,7 +1509,7 @@ impl Runtime {
                 }
             }
         }
-        h.max(left * 1e-6).max(1e-10)
+        h
     }
 
     fn accumulate(&mut self, w: f64) {
@@ -1588,7 +1592,13 @@ impl Runtime {
                 }
                 self.pending_torque.clear();
                 self.rates(tt)?;
-                let h = self.max_step(end_s - tt).min(end_s - tt);
+                let left = end_s - tt;
+                let h = self.max_step(left).min(left);
+                // no floor on the step: the acoustic CFL and the stability limits of the flows are binding. A step
+                // that collapses (a stiff or unstable state) stops the run instead of crawling for ever
+                if h < 1e-12 && h < left {
+                    return Err(format!("gas dynamics: the stable time step collapsed to {h:.2e} s at t = {tt:.6} s (stiff or unstable state)"));
+                }
                 let x0 = self.x.clone();
                 let r0 = self.r.clone();
                 self.accumulate(0.5 * h);

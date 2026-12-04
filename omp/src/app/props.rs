@@ -890,6 +890,18 @@ pub struct EditorCtx<'a> {
     pub issues: &'a [omp::validate::Issue],
     /// set when the user asks for the FE part editor window
     pub open_fe_editor: &'a mut Option<u32>,
+    /// set when the user asks for something that changes the level shown (enter / explode a subassembly instance) or
+    /// stores it: done by the app after the panel
+    pub sub_action: &'a mut Option<(u32, SubAct)>,
+}
+
+/// What the panel of a subassembly instance asks the app to do with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubAct {
+    Enter,
+    Explode,
+    SaveLibrary,
+    SaveFile,
 }
 
 /// Label with an info icon showing `help` on hover.
@@ -922,6 +934,9 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     let cases = project.cases.clone();
     let ex = ExprCtx::new(&cases);
     let Some(comp) = project.comp(id).cloned() else { return false };
+    if comp.sub.is_some() {
+        return instance_editor(ui, project, id, ctx);
+    }
     let Some(def) = library::def(&comp.kind) else {
         ui.label("unknown component type");
         return false;
@@ -1001,6 +1016,10 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     }
     if comp.fe.is_some() {
         changed |= fe_geometry_editor(ui, &mut comp, ctx);
+    }
+    if !project.nav.is_empty() {
+        // inside a subassembly: interfaces and attributes can be exposed on its block
+        changed |= exposure_section(ui, project, id);
     }
     ui.add_space(6.0);
     egui::CollapsingHeader::new(RichText::new("Map appearance").strong()).id_salt(format!("look_{id}")).default_open(false).show(ui, |ui| {
@@ -2061,4 +2080,363 @@ fn expression_overview(ui: &mut egui::Ui, project: &Project) {
             }
         });
     });
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// subassemblies
+// ---------------------------------------------------------------------------------------------
+
+const SUB_COLOR: Color32 = Color32::from_rgb(150, 110, 215);
+
+/// Text field whose edit is applied when it loses focus (the text is kept between frames under `key`). Returns the new text.
+fn commit_text(ui: &mut egui::Ui, key: impl std::hash::Hash + std::fmt::Debug, current: &str, width: f32) -> Option<String> {
+    let id = egui::Id::unique(("commit_text", key));
+    let mut buf: String = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| current.to_string());
+    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(width));
+    if r.lost_focus() {
+        ui.data_mut(|d| d.remove::<String>(id));
+        return (buf != current).then_some(buf);
+    }
+    ui.data_mut(|d| d.insert_temp(id, buf));
+    None
+}
+
+/// Panel of a subassembly instance: name, ports, exposed parameter values, enter / explode / save.
+fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut EditorCtx) -> bool {
+    let mut changed = false;
+    let t_end = project.study.t_end;
+    let cases = project.cases.clone();
+    let ex = ExprCtx::new(&cases);
+    let Some(mut comp) = project.comp(id).cloned() else { return false };
+    let Some(def_name) = comp.sub.as_ref().map(|s| s.def.clone()) else { return false };
+    let Some((description, n_comp, n_conn, ports, params)) = omp::subassembly::def(project, &def_name).map(|d| {
+        let params: Vec<(omp::subassembly::SubParam, Option<&'static ParamKind>)> = d.params.iter().map(|sp| (sp.clone(), omp::subassembly::param_kind(project, &def_name, &sp.name))).collect();
+        (d.description.clone(), d.components.len(), d.connections.len(), d.ports.clone(), params)
+    }) else {
+        ui.colored_label(Color32::from_rgb(235, 90, 80), format!("the subassembly '{def_name}' does not exist in this model"));
+        return false;
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Subassembly").strong().color(SUB_COLOR));
+        ui.label(RichText::new(format!("· instance of '{def_name}' · {n_comp} components, {n_conn} connections inside")).small().weak());
+    });
+    ui.horizontal(|ui| {
+        ui.label("Name");
+        let before = comp.name.clone();
+        if ui.text_edit_singleline(&mut comp.name).changed() && comp.name != before {
+            changed = true;
+        }
+    });
+    if !description.is_empty() {
+        ui.label(RichText::new(description).small());
+    }
+    for i in ctx.issues.iter().filter(|i| i.comp == Some(id)) {
+        let col = if i.error { Color32::from_rgb(235, 90, 80) } else { Color32::from_rgb(230, 160, 60) };
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, if i.error { ic::ERROR } else { ic::WARNING }, 14.0, col);
+            ui.colored_label(col, &i.msg);
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Edit inside").on_hover_text("Open the subassembly on the model map (double-click the block). Changes apply to every instance.").clicked() {
+            *ctx.sub_action = Some((id, SubAct::Enter));
+        }
+        if ui.button("Explode").on_hover_text("Replace the block by its components (parameter values applied)").clicked() {
+            *ctx.sub_action = Some((id, SubAct::Explode));
+        }
+        if ui.button("Save to library").on_hover_text("Store the subassembly in your library to insert it into other models").clicked() {
+            *ctx.sub_action = Some((id, SubAct::SaveLibrary));
+        }
+        if ui.button("Save to file…").clicked() {
+            *ctx.sub_action = Some((id, SubAct::SaveFile));
+        }
+    });
+    ui.separator();
+    let mut new_params: Vec<NewParam> = vec![];
+    if params.is_empty() {
+        ui.label(RichText::new("No exposed parameters: open the subassembly and expose attributes of its components in their panels.").small().weak());
+    } else {
+        egui::CollapsingHeader::new(RichText::new("Parameters").strong()).id_salt(format!("subp_{id}")).default_open(true).show(ui, |ui| {
+            egui::Grid::new(format!("subg_{id}")).num_columns(2).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
+                for (sp, kind) in &params {
+                    label_info(ui, if sp.label.is_empty() { &sp.name } else { &sp.label }, &sp.help);
+                    match kind {
+                        Some(kind) => {
+                            let mut val = comp.params.get(&sp.name).cloned().unwrap_or_else(|| sp.default.clone());
+                            let mut disp = comp.units.get(&sp.name).cloned().unwrap_or_default();
+                            let disp_before = disp.clone();
+                            if value_edit(ui, &format!("{id}_{}", sp.name), kind, &mut val, &mut new_params, t_end, &sp.name, &mut disp, &ex, &mut comp.fn_exprs) {
+                                comp.params.insert(sp.name.clone(), val);
+                                changed = true;
+                            }
+                            if disp != disp_before {
+                                if disp.is_empty() {
+                                    comp.units.remove(&sp.name);
+                                } else {
+                                    comp.units.insert(sp.name.clone(), disp);
+                                }
+                                changed = true;
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("(no attribute is tied to it)").weak());
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+    if !ports.is_empty() {
+        egui::CollapsingHeader::new(RichText::new(format!("Ports ({})", ports.len())).strong()).id_salt(format!("subpt_{id}")).default_open(false).show(ui, |ui| {
+            let interfaces = omp::subassembly::interfaces(&comp);
+            for pt in &ports {
+                let to: Vec<String> = project
+                    .connections
+                    .iter()
+                    .filter_map(|c| {
+                        let (me, other) = if c.a.comp == id && c.a.interface == pt.name { (true, &c.b) } else if c.b.comp == id && c.b.interface == pt.name { (true, &c.a) } else { (false, &c.a) };
+                        me.then(|| format!("{}.{}", project.comp(other.comp).map(|x| x.name.clone()).unwrap_or_default(), other.interface))
+                    })
+                    .collect();
+                let dom = interfaces.iter().find(|x| x.name == pt.name).map(|x| x.domain.name()).unwrap_or("?");
+                ui.label(RichText::new(format!("{} — {}{}", pt.name, dom, if to.is_empty() { " (not connected)".to_string() } else { format!(" → {}", to.join(", ")) })).small());
+            }
+        });
+    }
+    if changed {
+        if let Some(c) = project.comp_mut(id) {
+            *c = comp;
+        }
+    }
+    for (n, v, unit) in new_params {
+        project.cases.add_param(&n, v);
+        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
+            && p.unit.is_empty()
+            && !unit.is_empty()
+            && omp::units::parse_unit(&unit).is_ok()
+        {
+            p.unit = unit;
+        }
+    }
+    changed
+}
+
+/// Section of a component's panel inside a subassembly: expose interfaces as ports of the block and attributes as
+/// parameters of the subassembly.
+fn exposure_section(ui: &mut egui::Ui, project: &mut Project, id: u32) -> bool {
+    let mut changed = false;
+    let Some(def) = omp::subassembly::current_def(project).map(str::to_string) else { return false };
+    let Some(comp) = project.comp(id).cloned() else { return false };
+    let (ports, params) = project.subs.iter().find(|d| d.name == def).map(|d| (d.ports.clone(), d.params.clone())).unwrap_or_default();
+    // (key, label) of the attributes that can be exposed
+    let attrs: Vec<(String, String)> = match &comp.sub {
+        Some(r) => omp::subassembly::def(project, &r.def).map(|d| d.params.iter().map(|sp| (sp.name.clone(), if sp.label.is_empty() { sp.name.clone() } else { sp.label.clone() })).collect()).unwrap_or_default(),
+        None => library::def(&comp.kind).map(|d| d.params.iter().map(|p| (p.key.to_string(), p.label.to_string())).collect()).unwrap_or_default(),
+    };
+    let interfaces = omp::subassembly::comp_interfaces(project, id);
+    let n_exposed = ports.iter().filter(|pt| pt.comp == id).count() + params.iter().flat_map(|sp| sp.targets.iter()).filter(|t| t.comp == id).count();
+    let title = if n_exposed > 0 { format!("Subassembly '{def}': ports and parameters ({n_exposed} exposed here)") } else { format!("Subassembly '{def}': ports and parameters") };
+    egui::CollapsingHeader::new(RichText::new(title).strong().color(SUB_COLOR)).id_salt(format!("expose_{id}")).default_open(n_exposed > 0).show(ui, |ui| {
+        ui.label(RichText::new("A port is an interface of this component that the block of the subassembly offers for connections from outside. An exposed parameter is an attribute whose value each instance sets.").small().weak());
+        ui.label(RichText::new("Ports").strong());
+        for it in &interfaces {
+            let existing = ports.iter().find(|pt| pt.comp == id && pt.interface == it.name);
+            ui.horizontal(|ui| {
+                let mut on = existing.is_some();
+                if ui.checkbox(&mut on, "").on_hover_text("Offer this interface as a port of the subassembly").changed() {
+                    let r = match existing {
+                        Some(pt) => omp::subassembly::remove_port(project, &def, &pt.name),
+                        None => omp::subassembly::expose_port(project, id, &it.name, None).map(|_| ()),
+                    };
+                    if let Err(e) = r {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sub_error"), e));
+                    }
+                    changed = true;
+                }
+                ui.label(format!("{} ({})", it.name, it.domain.name()));
+                if let Some(pt) = existing
+                    && let Some(new) = commit_text(ui, ("port", &def, &pt.name), &pt.name, 120.0)
+                {
+                    match omp::subassembly::rename_port(project, &def, &pt.name, &new) {
+                        Ok(()) => changed = true,
+                        Err(e) => ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::unique("sub_error"), e);
+                        }),
+                    }
+                }
+            });
+        }
+        if interfaces.is_empty() {
+            ui.label(RichText::new("(no interfaces)").weak());
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Parameters").strong());
+        egui::ScrollArea::vertical().id_salt(format!("expose_attrs_{id}")).max_height(220.0).show(ui, |ui| {
+            for (key, label) in &attrs {
+                let existing = params.iter().find(|sp| sp.targets.iter().any(|t| t.comp == id && &t.key == key));
+                ui.horizontal(|ui| {
+                    let mut on = existing.is_some();
+                    if ui.checkbox(&mut on, "").on_hover_text("Expose this attribute as a parameter of the subassembly").changed() {
+                        let r = match existing {
+                            Some(_) => omp::subassembly::unexpose_param(project, id, key),
+                            None => omp::subassembly::expose_param(project, id, key, None, Some(label.as_str())).map(|_| ()),
+                        };
+                        if let Err(e) = r {
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sub_error"), e));
+                        }
+                        changed = true;
+                    }
+                    ui.label(label);
+                    if let Some(sp) = existing
+                        && let Some(new) = commit_text(ui, ("param", &def, &sp.name), &sp.name, 100.0)
+                    {
+                        if let Err(e) = omp::subassembly::rename_param(project, &def, &sp.name, &new) {
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sub_error"), e));
+                        } else {
+                            changed = true;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique("sub_error"))) {
+            ui.colored_label(Color32::from_rgb(235, 90, 80), e);
+        }
+    });
+    changed
+}
+
+/// Editor of the subassembly that is open on the model map (shown in the side panel while nothing is selected): description,
+/// ports and exposed parameters.
+pub fn definition_editor(ui: &mut egui::Ui, project: &mut Project) -> bool {
+    let mut changed = false;
+    let Some(def) = omp::subassembly::current_def(project).map(str::to_string) else { return false };
+    let Some(di) = project.subs.iter().position(|d| d.name == def) else { return false };
+    let t_end = project.study.t_end;
+    let cases = project.cases.clone();
+    let ex = ExprCtx::new(&cases);
+    ui.label(RichText::new(format!("Subassembly '{def}'")).strong().color(SUB_COLOR));
+    ui.label(RichText::new(omp::subassembly::breadcrumb(project).join("  ▸  ")).small().weak());
+    ui.label("Description");
+    changed |= ui.add(egui::TextEdit::multiline(&mut project.subs[di].description).desired_rows(2).desired_width(f32::INFINITY)).changed();
+    ui.add_space(6.0);
+    // ports
+    let ports = project.subs[di].ports.clone();
+    ui.label(RichText::new(format!("Ports ({})", ports.len())).strong());
+    if ports.is_empty() {
+        ui.label(RichText::new("None yet: select a component, open 'Subassembly … ports and parameters' in its panel and tick the interfaces to offer.").small().weak());
+    }
+    let mut remove_port = None;
+    for pt in &ports {
+        let inner = project.comp(pt.comp).map(|c| format!("{}.{}", c.name, pt.interface)).unwrap_or_else(|| "(missing)".into());
+        ui.horizontal(|ui| {
+            if let Some(new) = commit_text(ui, ("defport", &def, &pt.name), &pt.name, 110.0) {
+                match omp::subassembly::rename_port(project, &def, &pt.name, &new) {
+                    Ok(()) => changed = true,
+                    Err(e) => ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::unique("sub_error"), e);
+                        }),
+                }
+            }
+            ui.label(RichText::new(format!("← {inner}")).small().weak());
+            let mut side = pt.side;
+            let label = |s: Option<omp::library::Side>| match s {
+                None => "auto",
+                Some(omp::library::Side::Left) => "left",
+                Some(omp::library::Side::Right) => "right",
+                Some(omp::library::Side::Top) => "top",
+                Some(omp::library::Side::Bottom) => "bottom",
+            };
+            egui::ComboBox::from_id_salt(("defport_side", &def, &pt.name)).selected_text(label(side)).width(60.0).show_ui(ui, |ui| {
+                for s in [None, Some(omp::library::Side::Left), Some(omp::library::Side::Right), Some(omp::library::Side::Top), Some(omp::library::Side::Bottom)] {
+                    ui.selectable_value(&mut side, s, label(s));
+                }
+            });
+            if side != pt.side {
+                let _ = omp::subassembly::set_port_side(project, &def, &pt.name, side);
+                changed = true;
+            }
+            if ui.small_button("✕").on_hover_text("Remove the port (connections to it are deleted)").clicked() {
+                remove_port = Some(pt.name.clone());
+            }
+        });
+    }
+    if let Some(n) = remove_port {
+        let _ = omp::subassembly::remove_port(project, &def, &n);
+        changed = true;
+    }
+    ui.add_space(6.0);
+    // parameters
+    let params = project.subs[di].params.clone();
+    ui.label(RichText::new(format!("Parameters ({})", params.len())).strong());
+    let mut remove_param = None;
+    let mut new_params: Vec<NewParam> = vec![];
+    for sp in &params {
+        let kind = omp::subassembly::param_kind(project, &def, &sp.name);
+        let targets: Vec<String> = sp.targets.iter().map(|t| format!("{}.{}", project.comp(t.comp).map(|c| c.name.clone()).unwrap_or_else(|| "?".into()), t.key)).collect();
+        egui::CollapsingHeader::new(RichText::new(&sp.name).strong()).id_salt(format!("defparam_{def}_{}", sp.name)).default_open(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("name");
+                if let Some(new) = commit_text(ui, ("defparam", &def, &sp.name), &sp.name, 120.0) {
+                    match omp::subassembly::rename_param(project, &def, &sp.name, &new) {
+                        Ok(()) => changed = true,
+                        Err(e) => ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::unique("sub_error"), e);
+                        }),
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("label");
+                if let Some(d) = project.subs[di].params.iter_mut().find(|x| x.name == sp.name) {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut d.label).desired_width(160.0)).changed();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("help");
+                if let Some(d) = project.subs[di].params.iter_mut().find(|x| x.name == sp.name) {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut d.help).desired_width(200.0)).changed();
+                }
+            });
+            if let Some(kind) = kind {
+                ui.horizontal(|ui| {
+                    ui.label("default");
+                    let mut val = sp.default.clone();
+                    let mut disp = String::new();
+                    let mut fx = BTreeMap::new();
+                    if value_edit(ui, &format!("def_{}", sp.name), kind, &mut val, &mut new_params, t_end, &sp.name, &mut disp, &ex, &mut fx) {
+                        let _ = omp::subassembly::set_param_default(project, &def, &sp.name, val);
+                        changed = true;
+                    }
+                });
+            }
+            ui.label(RichText::new(format!("sets: {}", targets.join(", "))).small().weak());
+            if ui.small_button("Remove parameter").clicked() {
+                remove_param = Some(sp.name.clone());
+            }
+        });
+    }
+    if let Some(n) = remove_param {
+        let _ = omp::subassembly::remove_param(project, &def, &n);
+        changed = true;
+    }
+    for (n, v, unit) in new_params {
+        project.cases.add_param(&n, v);
+        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
+            && p.unit.is_empty()
+            && !unit.is_empty()
+            && omp::units::parse_unit(&unit).is_ok()
+        {
+            p.unit = unit;
+        }
+    }
+    if let Some(e) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique("sub_error"))) {
+        ui.colored_label(Color32::from_rgb(235, 90, 80), e);
+        if ui.small_button("dismiss").clicked() {
+            ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::unique("sub_error")));
+        }
+    }
+    changed
 }

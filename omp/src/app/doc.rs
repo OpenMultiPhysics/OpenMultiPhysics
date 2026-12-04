@@ -64,7 +64,7 @@ impl Doc {
     pub fn new(project: Project, path: Option<PathBuf>) -> Doc {
         Doc {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            issues: omp::validate::validate(&project),
+            issues: omp::subassembly::validate(&project),
             saved: project.clone(),
             base: project.clone(),
             dirty_flag: false,
@@ -116,7 +116,8 @@ impl Doc {
     }
 
     pub fn dirty(&self) -> bool {
-        self.project != self.saved
+        // an open subassembly is part of the model: opening or closing one is not a change
+        !omp::subassembly::same_model(&self.project, &self.saved)
     }
 
     /// Nothing was done in this tab: a model nobody edited, no results, no run.
@@ -126,7 +127,7 @@ impl Doc {
 
     /// Results exist for exactly this model (so running it again would only repeat them).
     pub fn results_current(&self) -> bool {
-        !self.results.is_empty() && self.results_project.as_ref() == Some(&self.project)
+        !self.results.is_empty() && self.results_project.as_ref().is_some_and(|r| omp::subassembly::same_model(r, &self.project))
     }
 
     /// There are finished results of this model that a save can store.
@@ -153,7 +154,7 @@ impl Doc {
     pub fn touch(&mut self) {
         self.changed_at = Some(Instant::now());
         self.edit_at = Instant::now();
-        self.issues = omp::validate::validate(&self.project);
+        self.issues = omp::subassembly::validate(&self.project);
     }
 
     /// Records finished edits in the undo history. An edit is finished when no mouse button
@@ -191,22 +192,37 @@ impl Doc {
     pub fn undo(&mut self) {
         self.commit();
         if let Some(p) = self.undo.pop() {
+            let depth = self.project.nav.len();
             self.redo.push(std::mem::replace(&mut self.project, p));
-            self.after_history();
+            self.after_history(depth);
         }
     }
 
     pub fn redo(&mut self) {
         self.commit();
         if let Some(p) = self.redo.pop() {
+            let depth = self.project.nav.len();
             self.undo.push(std::mem::replace(&mut self.project, p));
-            self.after_history();
+            self.after_history(depth);
         }
     }
 
-    fn after_history(&mut self) {
+    /// Fits the model map to the level that is shown now (after entering or leaving a subassembly); selections of the
+    /// other level are dropped.
+    pub fn level_changed(&mut self) {
+        self.canvas.selected = None;
+        self.canvas.multi.clear();
+        self.canvas.fit_request = true;
+        self.canvas.reset_transient();
+        self.fe_editor.comp = None;
+    }
+
+    fn after_history(&mut self, depth_before: usize) {
         self.base = self.project.clone();
         self.touch();
+        if self.project.nav.len() != depth_before {
+            self.level_changed();
+        }
         // drop selections that no longer exist
         let keep = match &self.canvas.selected {
             Some(Selection::Comp(id)) => self.project.comp(*id).is_some(),
@@ -229,13 +245,19 @@ impl Doc {
     /// thread and runs here, so it goes through the normal change / undo path).
     pub fn run_job(&mut self, job: UiJob) {
         let mut c = omp::mcp::tools::Ctx::new(&mut self.project, &mut self.path, &mut self.results, &mut self.results_name);
+        let depth_before = c.project.nav.len();
         let r = (job.f)(&mut c);
+        let depth_after = c.project.nav.len();
         let (touched, replaced, results_changed, saved_now) = (c.touched, c.replaced, c.results_changed, c.saved_now);
         let _ = job.reply.send(r);
         if touched {
             self.messages.push((false, format!("assistant: {}", job.label)));
             self.touch();
             self.fresh = false;
+        }
+        if depth_after != depth_before && !replaced {
+            // the assistant entered or left a subassembly
+            self.level_changed();
         }
         if replaced {
             self.fresh = false;
@@ -292,7 +314,7 @@ impl Doc {
         if self.running() {
             return None;
         }
-        self.issues = omp::validate::validate(&self.project);
+        self.issues = omp::subassembly::validate(&self.project);
         let errors: Vec<String> = self.issues.iter().filter(|i| i.error).map(|i| i.text(&self.project)).collect();
         if !errors.is_empty() {
             self.messages.push((true, format!("cannot run: {} error(s) in the model — see Model check", errors.len())));

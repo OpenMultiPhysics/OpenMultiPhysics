@@ -35,6 +35,23 @@ enum Drag {
     Resize(u32),
     /// drawing a connection from a component (its interface is chosen on release)
     WireComp(u32, Pos2),
+    /// selection rectangle (shift + drag on the background), from this screen point
+    Band(Pos2),
+}
+
+/// Work that changes the level shown or the component lists under the geometry computed for the frame: done after
+/// drawing, like deletions.
+enum Action {
+    /// group the components into a new subassembly
+    Group(Vec<u32>),
+    /// open the inside of an instance
+    Enter(u32),
+    /// replace an instance by its contents
+    Explode(u32),
+    /// store an instance's subassembly in the user library
+    SaveLibrary(u32),
+    /// store an instance's subassembly in a file
+    SaveFile(u32),
 }
 
 /// A connection waiting for the user to choose its interfaces (several valid interface pairs).
@@ -70,6 +87,12 @@ pub struct Canvas {
     pub pick: Option<u32>,
     /// connection waiting for the interface choice (popup)
     pub pending: Option<PendingConn>,
+    /// several components selected (shift + click, or shift + drag a rectangle): 2 or more, else empty
+    pub multi: Vec<u32>,
+    /// subassembly whose instance is placed by the next click on the map
+    pub placing_sub: Option<String>,
+    /// note shown in the hint line (what the last action did)
+    pub info: Option<String>,
 }
 
 impl Default for Canvas {
@@ -88,6 +111,9 @@ impl Default for Canvas {
             edit_conn: false,
             pick: None,
             pending: None,
+            multi: vec![],
+            placing_sub: None,
+            info: None,
         }
     }
 }
@@ -100,6 +126,104 @@ impl Canvas {
         self.bend = None;
         self.pick = None;
         self.pending = None;
+        self.multi.clear();
+    }
+
+    /// The level shown changed (a subassembly was entered or left): nothing selected, view fitted.
+    pub fn after_level_change(&mut self) {
+        self.selected = None;
+        self.multi.clear();
+        self.fit_request = true;
+        self.reset_transient();
+        self.show_info = true;
+    }
+
+    /// Opens the inside of the instance `id`. Do not call while the map of the frame is being drawn (use the context
+    /// menu / double click of the canvas, which defer it).
+    pub fn enter_instance(&mut self, project: &mut Project, id: u32) -> bool {
+        match omp::subassembly::enter(project, id) {
+            Ok(_) => {
+                self.after_level_change();
+                true
+            }
+            Err(e) => {
+                self.message = Some(e);
+                false
+            }
+        }
+    }
+
+    /// Closes open subassemblies until `depth` levels are open.
+    pub fn leave_to(&mut self, project: &mut Project, depth: usize) -> bool {
+        if project.nav.len() <= depth {
+            return false;
+        }
+        omp::subassembly::exit_to(project, depth);
+        self.after_level_change();
+        true
+    }
+
+    /// Groups the components `ids` into a subassembly. Returns true when the model changed.
+    pub fn group(&mut self, project: &mut Project, ids: &[u32]) -> bool {
+        match omp::subassembly::group(project, ids, None) {
+            Ok(g) => {
+                self.multi.clear();
+                self.selected = Some(Selection::Comp(g.instance));
+                self.message = None;
+                self.info = Some(format!(
+                    "created subassembly '{}' with {} port(s) from {} components; double-click it to edit the inside{}",
+                    g.def,
+                    g.ports.len(),
+                    ids.len(),
+                    g.notes.iter().map(|n| format!(" · {n}")).collect::<String>()
+                ));
+                true
+            }
+            Err(e) => {
+                self.message = Some(e);
+                false
+            }
+        }
+    }
+
+    fn apply_action(&mut self, project: &mut Project, a: Action) -> bool {
+        match a {
+            Action::Group(ids) => self.group(project, &ids),
+            Action::Enter(id) => self.enter_instance(project, id),
+            Action::Explode(id) => match omp::subassembly::explode(project, id) {
+                Ok(ids) => {
+                    self.multi = if ids.len() >= 2 { ids.clone() } else { vec![] };
+                    self.selected = if ids.len() == 1 { Some(Selection::Comp(ids[0])) } else { None };
+                    self.info = Some(format!("ungrouped into {} components", ids.len()));
+                    true
+                }
+                Err(e) => {
+                    self.message = Some(e);
+                    false
+                }
+            },
+            Action::SaveLibrary(id) => {
+                let def = project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
+                match def.map(|d| omp::subassembly::save_to_user_library(project, &d)) {
+                    Some(Ok(path)) => self.info = Some(format!("saved to the subassembly library: {}", path.display())),
+                    Some(Err(e)) => self.message = Some(e),
+                    None => {}
+                }
+                false
+            }
+            Action::SaveFile(id) => {
+                let def = project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
+                if let Some(d) = def
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).set_file_name(format!("{}.{}", d.replace(' ', "_"), omp::subassembly::FILE_EXT)).save_file()
+                {
+                    match omp::subassembly::save_def(project, &d, &path) {
+                        Ok(()) => self.info = Some(format!("saved {}", path.display())),
+                        Err(e) => self.message = Some(e),
+                    }
+                }
+                false
+            }
+        }
     }
 }
 
@@ -457,6 +581,8 @@ impl Canvas {
         }
 
         let pointer = resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()));
+        let shift = ui.input(|i| i.modifiers.shift);
+        let mut action: Option<Action> = None;
 
         // interface screen positions
         let mut interfaces: Vec<(InterfaceRef, Pos2, Domain, bool, Vec2)> = vec![];
@@ -546,6 +672,9 @@ impl Canvas {
                     self.drag = Drag::Ctrl(ci, k);
                 } else if let Some(id) = hit_comp(p) {
                     self.selected = Some(Selection::Comp(id));
+                    if !self.multi.contains(&id) {
+                        self.multi.clear();
+                    }
                     self.drag = Drag::Move(id);
                 } else if let Some((ci, seg, _)) = hit_conn(p) {
                     // grabbing a line inserts a control point there
@@ -558,6 +687,8 @@ impl Canvas {
                 } else if let Some(i) = hit_note(p) {
                     self.selected = Some(Selection::Note(i));
                     self.drag = Drag::MoveNote(i);
+                } else if shift {
+                    self.drag = Drag::Band(p);
                 } else {
                     self.drag = Drag::Pan;
                 }
@@ -570,10 +701,14 @@ impl Canvas {
             match &self.drag {
                 Drag::Pan => self.pan += d,
                 Drag::Move(id) => {
-                    if let Some(c) = project.comp_mut(*id) {
-                        c.pos[0] += d.x / self.zoom;
-                        c.pos[1] += d.y / self.zoom;
-                        changed = true;
+                    // a component of the multiple selection takes the others along
+                    let ids: Vec<u32> = if self.multi.contains(id) { self.multi.clone() } else { vec![*id] };
+                    for i in ids {
+                        if let Some(c) = project.comp_mut(i) {
+                            c.pos[0] += d.x / self.zoom;
+                            c.pos[1] += d.y / self.zoom;
+                            changed = true;
+                        }
                     }
                 }
                 Drag::Resize(id) => {
@@ -654,14 +789,38 @@ impl Canvas {
                         changed |= self.request_connection(project, from_comp, from_interface.as_deref(), b, None, ends, self.edit_conn);
                     }
                 }
+                Drag::Band(s0) => {
+                    if let Some(p) = pointer {
+                        let band = Rect::from_two_pos(*s0, p);
+                        let ids: Vec<u32> = comp_rects.iter().filter(|(_, r)| band.intersects(*r)).map(|(id, _)| *id).collect();
+                        match ids.len() {
+                            0 => {
+                                self.multi.clear();
+                                self.selected = None;
+                            }
+                            1 => {
+                                self.multi.clear();
+                                self.selected = Some(Selection::Comp(ids[0]));
+                            }
+                            _ => {
+                                self.multi = ids;
+                                self.selected = None;
+                                self.show_info = true;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             self.drag = start_drag;
             match self.drag {
                 Drag::Move(id) => {
-                    if let Some(c) = project.comp_mut(id) {
-                        c.pos[0] = (c.pos[0] / 10.0).round() * 10.0;
-                        c.pos[1] = (c.pos[1] / 10.0).round() * 10.0;
+                    let ids: Vec<u32> = if self.multi.contains(&id) { self.multi.clone() } else { vec![id] };
+                    for i in ids {
+                        if let Some(c) = project.comp_mut(i) {
+                            c.pos[0] = (c.pos[0] / 10.0).round() * 10.0;
+                            c.pos[1] = (c.pos[1] / 10.0).round() * 10.0;
+                        }
                     }
                 }
                 Drag::Resize(id) => {
@@ -684,11 +843,15 @@ impl Canvas {
             self.drag = Drag::None;
         }
         if resp.double_clicked()
-            && let Some(p) = resp.interact_pointer_pos()
-                && let Some((ci, k)) = hit_ctrl(p) {
+            && let Some(p) = resp.interact_pointer_pos() {
+                if let Some((ci, k)) = hit_ctrl(p) {
                     project.connections[ci].pts.remove(k);
                     changed = true;
+                } else if let Some(id) = hit_comp(p).filter(|id| project.comp(*id).is_some_and(|c| c.sub.is_some())) {
+                    // double-click on a subassembly block: open its inside
+                    action = Some(Action::Enter(id));
                 }
+            }
         // components dragged from the library
         if let Some(kind) = resp.dnd_release_payload::<&'static str>()
             && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
@@ -702,7 +865,21 @@ impl Canvas {
         if (resp.clicked() || resp.secondary_clicked())
             && let Some(p) = resp.interact_pointer_pos() {
                 self.bend = None;
-                if let Some(kind) = self.placing.take().filter(|_| resp.clicked()) {
+                if resp.clicked() {
+                    self.info = None;
+                }
+                if let Some(def) = self.placing_sub.take().filter(|_| resp.clicked()) {
+                    // an instance of a subassembly
+                    let cp = self.to_canvas(origin, p);
+                    match omp::subassembly::add_instance(project, &def, [(cp.x / 10.0).round() * 10.0, (cp.y / 10.0).round() * 10.0], None) {
+                        Ok(id) => {
+                            self.selected = Some(Selection::Comp(id));
+                            self.message = None;
+                            changed = true;
+                        }
+                        Err(e) => self.message = Some(e),
+                    }
+                } else if let Some(kind) = self.placing.take().filter(|_| resp.clicked()) {
                     let cp = self.to_canvas(origin, p);
                     let id = project.add(kind, [(cp.x / 10.0).round() * 10.0, (cp.y / 10.0).round() * 10.0]);
                     self.selected = Some(Selection::Comp(id));
@@ -722,7 +899,36 @@ impl Canvas {
                         }
                     }
                 } else if let Some(id) = hit_comp(p) {
-                    self.selected = Some(Selection::Comp(id));
+                    if shift && resp.clicked() {
+                        // shift + click: add the component to (or take it from) the multiple selection
+                        if self.multi.is_empty()
+                            && let Some(Selection::Comp(first)) = self.selected {
+                                self.multi.push(first);
+                            }
+                        match self.multi.iter().position(|x| *x == id) {
+                            Some(k) => {
+                                self.multi.remove(k);
+                            }
+                            None => self.multi.push(id),
+                        }
+                        match self.multi.len() {
+                            0 => self.selected = None,
+                            1 => {
+                                self.selected = Some(Selection::Comp(self.multi[0]));
+                                self.multi.clear();
+                            }
+                            _ => {
+                                self.selected = None;
+                                self.show_info = true;
+                            }
+                        }
+                    } else {
+                        // right-click inside a multiple selection keeps it (its menu groups the components)
+                        if !(resp.secondary_clicked() && self.multi.contains(&id)) {
+                            self.multi.clear();
+                        }
+                        self.selected = Some(Selection::Comp(id));
+                    }
                 } else if let Some(i) = hit_note(p) {
                     self.selected = Some(Selection::Note(i));
                 } else if let Some((ci, k)) = hit_ctrl(p) {
@@ -733,6 +939,7 @@ impl Canvas {
                     self.selected = Some(Selection::Conn(i));
                 } else if resp.clicked() {
                     self.selected = None;
+                    self.multi.clear();
                     self.show_info = false;
                     self.pick = None;
                 }
@@ -757,7 +964,9 @@ impl Canvas {
                     self.edit_conn = false;
                 } else {
                     self.placing = None;
+                    self.placing_sub = None;
                     self.selected = None;
+                    self.multi.clear();
                 }
             }
         }
@@ -772,12 +981,42 @@ impl Canvas {
         }
         resp.context_menu(|ui| match self.selected.clone() {
             Some(Selection::Comp(id)) => {
+                if self.multi.len() >= 2 && self.multi.contains(&id) {
+                    if ui.button(format!("Create subassembly from the {} selected components", self.multi.len())).on_hover_text("Group them into one block; the connections that leave the group become its ports").clicked() {
+                        action = Some(Action::Group(self.multi.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                if project.comp(id).is_some_and(|c| c.sub.is_some()) {
+                    if ui.button("Enter subassembly").on_hover_text("Edit the inside (double-click the block)").clicked() {
+                        action = Some(Action::Enter(id));
+                        ui.close();
+                    }
+                    if ui.button("Explode (ungroup)").on_hover_text("Replace the block by its components").clicked() {
+                        action = Some(Action::Explode(id));
+                        ui.close();
+                    }
+                    if ui.button("Save to the library").on_hover_text("Store this subassembly in your library to insert it into other models").clicked() {
+                        action = Some(Action::SaveLibrary(id));
+                        ui.close();
+                    }
+                    if ui.button("Save to a file…").clicked() {
+                        action = Some(Action::SaveFile(id));
+                        ui.close();
+                    }
+                    ui.separator();
+                }
                 if ui.button("Duplicate").clicked() {
                     if let Some(c) = project.comp(id).cloned() {
                         let nid = project.add(&c.kind, [c.pos[0] + 30.0, c.pos[1] + 30.0]);
                         if let Some(n) = project.comp_mut(nid) {
                             n.params = c.params.clone();
                             n.fe = c.fe.clone();
+                            if c.sub.is_some() {
+                                n.sub = c.sub.clone();
+                                n.size = c.size;
+                            }
                         }
                         self.selected = Some(Selection::Comp(nid));
                         changed = true;
@@ -854,6 +1093,10 @@ impl Canvas {
                 }
             }
             None => {
+                if self.multi.len() >= 2 && ui.button(format!("Create subassembly from the {} selected components", self.multi.len())).clicked() {
+                    action = Some(Action::Group(self.multi.clone()));
+                    ui.close();
+                }
                 if ui.button("Add text note").clicked() {
                     let p = ui.ctx().input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
                     let cp = self.to_canvas(origin, p);
@@ -950,16 +1193,28 @@ impl Canvas {
         let fs = (12.0 * self.zoom).clamp(7.0, 18.0);
         let mut issue_tip: Option<(Rect, Vec<(bool, String)>, bool)> = None;
         for c in &project.components {
-            let Some(def) = library::def(&c.kind) else { continue };
+            let def = library::def(&c.kind);
+            // a subassembly block has its own colour and band text
+            let (dc, tag) = match (&c.sub, def) {
+                (Some(_), _) => (Color32::from_rgb(150, 110, 215), "SUBASSEMBLY"),
+                (None, Some(d)) => (rgb(d.dim.color()), d.dim.short()),
+                (None, None) => continue,
+            };
             let r = Rect::from_center_size(self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])), comp_size(c) * self.zoom);
-            let sel = self.selected == Some(Selection::Comp(c.id));
-            let dc = rgb(def.dim.color());
+            let sel = self.selected == Some(Selection::Comp(c.id)) || self.multi.contains(&c.id);
             let fill = if dark { Color32::from_rgb(44, 47, 56) } else { Color32::WHITE };
+            if c.sub.is_some() {
+                // stacked sheets behind the block
+                for k in [2.0_f32, 1.0] {
+                    painter.rect_filled(r.translate(Vec2::new(4.0 * k, 4.0 * k)), CornerRadius::same(8), fill);
+                    painter.rect_stroke(r.translate(Vec2::new(4.0 * k, 4.0 * k)), CornerRadius::same(8), Stroke::new(1.0, dc.gamma_multiply(0.6)), StrokeKind::Outside);
+                }
+            }
             painter.rect_filled(r.translate(Vec2::new(2.0, 3.0)), CornerRadius::same(8), Color32::from_black_alpha(40));
             painter.rect_filled(r, CornerRadius::same(8), fill);
             let band = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + 13.0 * self.zoom));
             painter.rect_filled(band, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, dc);
-            painter.text(band.center(), Align2::CENTER_CENTER, def.dim.short(), FontId::proportional(9.0 * self.zoom.max(0.8)), Color32::WHITE);
+            painter.text(band.center(), Align2::CENTER_CENTER, tag, FontId::proportional(9.0 * self.zoom.max(0.8)), Color32::WHITE);
             let body = Rect::from_min_max(Pos2::new(r.left() + 3.0, band.bottom() + 2.0), Pos2::new(r.right() - 3.0, r.bottom() - 3.0));
             match self.texture(ui.ctx(), c) {
                 Some(tex) => {
@@ -970,8 +1225,15 @@ impl Canvas {
                     painter.image(tex.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 }
                 None => {
-                    let fs_icon = (22.0 * self.zoom * (body.height() / (BOX_H - 15.0) / self.zoom.max(1e-3)).min(body.width() / (BOX_W - 6.0) / self.zoom.max(1e-3)).clamp(0.6, 4.0)).max(6.0);
-                    super::icons::paint(&painter, Rect::from_center_size(body.center(), Vec2::splat(1.25 * fs_icon)), super::icons::kind(def.kind), dc);
+                    if let Some(s) = &c.sub {
+                        // definition name and size of the block; the ports are labelled at the sides
+                        painter.text(body.center() + Vec2::new(0.0, -5.0 * self.zoom), Align2::CENTER_CENTER, s.def.clone(), FontId::proportional((12.5 * self.zoom).clamp(8.0, 20.0)), dc);
+                        let sub = format!("{} port(s){}", s.ports.len(), if c.params.is_empty() { String::new() } else { format!(" · {} parameter(s)", c.params.len()) });
+                        painter.text(body.center() + Vec2::new(0.0, 9.0 * self.zoom), Align2::CENTER_CENTER, sub, FontId::proportional((9.5 * self.zoom).clamp(7.0, 13.0)), text_col.gamma_multiply(0.6));
+                    } else if let Some(def) = def {
+                        let fs_icon = (22.0 * self.zoom * (body.height() / (BOX_H - 15.0) / self.zoom.max(1e-3)).min(body.width() / (BOX_W - 6.0) / self.zoom.max(1e-3)).clamp(0.6, 4.0)).max(6.0);
+                        super::icons::paint(&painter, Rect::from_center_size(body.center(), Vec2::splat(1.25 * fs_icon)), super::icons::kind(def.kind), dc);
+                    }
                 }
             }
             painter.rect_stroke(r, CornerRadius::same(8), Stroke::new(if sel { 2.5 } else { 1.0 }, if sel { Color32::from_rgb(255, 210, 60) } else { dc.gamma_multiply(0.8) }), StrokeKind::Outside);
@@ -1006,6 +1268,11 @@ impl Canvas {
                 }
             }
         }
+        if let (Drag::Band(s0), Some(p)) = (&self.drag, pointer) {
+            let band = Rect::from_two_pos(*s0, p);
+            painter.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(120, 170, 255, 30));
+            painter.rect_stroke(band, 0.0, Stroke::new(1.0, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
+        }
         // line ends on top of the boxes
         for (at, dir, center, col, label) in &end_marks {
             let r = (3.2 * self.zoom.sqrt()).max(2.6);
@@ -1024,9 +1291,23 @@ impl Canvas {
         // interfaces
         let connected: std::collections::HashSet<&InterfaceRef> = project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
         let mut hovered_interface: Option<String> = None;
-        for (pr, p, dom, owner, _) in &interfaces {
+        let block_ids: std::collections::HashSet<u32> = project.components.iter().filter(|c| c.sub.is_some()).map(|c| c.id).collect();
+        for (pr, p, dom, owner, dir) in &interfaces {
             let col = rgb(dom.color());
             let is_con = connected.contains(pr);
+            if block_ids.contains(&pr.comp) && self.zoom > 0.55 {
+                // port name inside the block, next to the port
+                let (anchor, off) = if dir.x < -0.5 {
+                    (Align2::LEFT_CENTER, Vec2::new(interface_r + 3.0, 0.0))
+                } else if dir.x > 0.5 {
+                    (Align2::RIGHT_CENTER, Vec2::new(-interface_r - 3.0, 0.0))
+                } else if dir.y < -0.5 {
+                    (Align2::CENTER_TOP, Vec2::new(0.0, interface_r + 3.0))
+                } else {
+                    (Align2::CENTER_BOTTOM, Vec2::new(0.0, -interface_r - 3.0))
+                };
+                painter.text(*p + off, anchor, &pr.interface, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), text_col.gamma_multiply(0.8));
+            }
             if *owner {
                 let r = Rect::from_center_size(*p, Vec2::splat(interface_r * 1.8));
                 painter.rect_filled(r, 1.0, if is_con { col } else { bg });
@@ -1108,12 +1389,18 @@ impl Canvas {
             }
         } else if let Some(k) = self.placing {
             format!("Click on the map to place a {} (Esc to cancel)", library::def(k).map(|d| d.name).unwrap_or(k))
+        } else if let Some(k) = &self.placing_sub {
+            format!("Click on the map to place an instance of the subassembly '{k}' (Esc to cancel)")
         } else if let Some(m) = &self.message {
             m.clone()
+        } else if let Some(m) = &self.info {
+            m.clone()
+        } else if self.multi.len() >= 2 {
+            format!("{} components selected: drag to move them together · right-click: create a subassembly · Del: delete · click the background to deselect", self.multi.len())
         } else if project.components.is_empty() {
             "Drag a component from the library on the left onto the map (or click it, then click here). Drag from an interface to another interface to connect.".into()
         } else {
-            "drag: move / pan · drag from an interface or a box border onto another box: connect · drag an interface onto a side of its box: move it · drag a box corner: resize · drag a line: add a bend point · click a bend point + Del (or double-click it): remove it · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
+            "drag: move / pan · shift+click or shift+drag: select several (right-click: create a subassembly) · double-click a subassembly block: edit its inside · drag from an interface or a box border onto another box: connect · drag an interface onto a side of its box: move it · drag a box corner: resize · drag a line: add a bend point · click a bend point + Del (or double-click it): remove it · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
         };
         changed |= self.pending_window(ui.ctx(), project);
         let hc = if self.message.is_some() && self.placing.is_none() { Color32::from_rgb(235, 110, 90) } else { Color32::GRAY };
@@ -1126,12 +1413,20 @@ impl Canvas {
             painter.rect_stroke(hr, 4.0, Stroke::new(1.0, hc), StrokeKind::Inside);
         }
         painter.galley(hr.min + Vec2::splat(4.0), hg, hc);
-        if self.placing.is_some()
+        if (self.placing.is_some() || self.placing_sub.is_some())
             && let Some(p) = pointer
                 && rect.contains(p) {
                     painter.rect_stroke(Rect::from_center_size(p, Vec2::new(BOX_W, BOX_H) * self.zoom), 8.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
+        if let Some(a) = action {
+            // the geometry above refers to the components and connections of this level
+            self.drag = Drag::None;
+            self.bend = None;
+            changed |= self.apply_action(project, a);
+            ui.ctx().request_repaint();
+            return changed;
+        }
         if delete || delete_bend.is_some() || disconnect.is_some() {
             // a drag in progress holds indices into the lists that change here
             self.drag = Drag::None;
@@ -1181,6 +1476,13 @@ impl Canvas {
     }
 
     pub fn delete_selected(&mut self, project: &mut Project) -> bool {
+        if self.multi.len() >= 2 {
+            for id in std::mem::take(&mut self.multi) {
+                project.remove(id);
+            }
+            self.selected = None;
+            return true;
+        }
         match self.selected.take() {
             Some(Selection::Comp(id)) => {
                 project.remove(id);

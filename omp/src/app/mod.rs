@@ -26,6 +26,7 @@ mod motor_view;
 mod thermal_view;
 mod vehicle_view;
 mod props;
+mod subasm;
 mod results;
 mod theme;
 mod titlebar;
@@ -153,7 +154,7 @@ fn spawn_thumbs(dark: bool, ctx: egui::Context) -> Receiver<(usize, Option<egui:
                 serde_json::to_string(&p).unwrap_or_default().hash(&mut h);
                 dark.hash(&mut h);
                 // bump when the renderer or the visuals change
-                "thumbs-v3".hash(&mut h);
+                "thumbs-v4".hash(&mut h);
                 let file = dir.join(format!("{}-{:016x}.png", d.id, h.finish()));
                 let none = dir.join(format!("{}-{:016x}.none", d.id, h.finish()));
                 let img = if none.exists() {
@@ -781,6 +782,7 @@ impl OmpApp {
         };
         let filtering = !f.is_empty() || !phys.is_empty();
         egui::ScrollArea::vertical().id_salt("lib").show(ui, |ui| {
+            subasm::library_section(ui, doc);
             for dim in Dim::ALL {
                 let items: Vec<&'static omp::library::CompDef> = library::library().iter().filter(|d| d.in_dim(dim) && d.cat != Cat::Vehicle && matches(d)).collect();
                 if items.is_empty() {
@@ -834,6 +836,7 @@ impl OmpApp {
         let resolved = d.preview.as_ref().map(|p| p.resolved.clone()).unwrap_or_default();
         let issues = d.issues.clone();
         let mut open_fe = None;
+        let mut sub_action: Option<(u32, props::SubAct)> = None;
         let mut changed = false;
         // a component's panel is titled with its name; its documentation button sits left of the close button
         let (title, doc_of) = match d.canvas.selected {
@@ -870,7 +873,7 @@ impl OmpApp {
         }
         egui::ScrollArea::vertical().id_salt("props").show(ui, |ui| match d.canvas.selected.clone() {
             Some(Selection::Comp(id)) => {
-                let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_fe_editor: &mut open_fe };
+                let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_fe_editor: &mut open_fe, sub_action: &mut sub_action };
                 changed |= props::component_editor(ui, &mut d.project, id, &mut ctx);
                 ui.add_space(8.0);
                 if ui.add(icons::button(ic::TRASH, "Delete component")).clicked() {
@@ -887,6 +890,12 @@ impl OmpApp {
                 }
             }
             None => {
+                // several components selected: group them; inside a subassembly: its description, ports and parameters
+                changed |= subasm::multi_panel(ui, d);
+                if !d.project.nav.is_empty() {
+                    changed |= props::definition_editor(ui, &mut d.project);
+                    ui.separator();
+                }
                 ui.horizontal(|ui| {
                     ui.label("Name");
                     changed |= ui.text_edit_singleline(&mut d.project.name).changed();
@@ -907,6 +916,9 @@ impl OmpApp {
                 ui.label(RichText::new("Supports, imposed motions, loads, temperatures and heat loads are boundary-condition components wired to the parts they act on. Wiring several owners (bodies, beam ends, faces, connection areas) to one node welds them together.").small().weak());
             }
         });
+        if let Some((id, act)) = sub_action {
+            changed |= subasm::apply_panel_action(d, id, act);
+        }
         if changed {
             d.touch();
         }
@@ -1679,7 +1691,14 @@ impl eframe::App for OmpApp {
                                 }
                                 d.touch();
                             }
+                            // subassemblies: group the selection, edit / ungroup a block, insert one
+                            if subasm::buttons(ui, d) {
+                                d.touch();
+                            }
                         });
+                        if subasm::breadcrumb(ui, d) {
+                            d.touch();
+                        }
                         let issues = d.issues.clone();
                         if d.canvas.show(ui, &mut d.project, &issues) {
                             d.touch();

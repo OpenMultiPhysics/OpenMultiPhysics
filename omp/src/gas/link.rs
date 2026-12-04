@@ -694,19 +694,24 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         let (x0, _) = tmp.kinematics(th0);
                         // body-frame directions of the loads (force on the piston away from the head)
                         let inv = |q: [f64; 4]| [q[0], -q[1], -q[2], -q[3]];
+                        // `axis` is absolute at the start; it turns with the block afterwards (the step rotates the
+                        // stored axis by the block's current orientation), so the block-frame axis is kept
+                        let axis_blk = quat_rot(inv(gq), axis);
                         let dp = quat_rot(inv(bq), [-axis[0], -axis[1], -axis[2]]);
                         let fp = cx.sim.function(0, &[0.0])?;
                         cx.sim.body_load(body, false, [0.0; 3], dp, true, fp)?;
                         let fb = match block {
                             Some(bk) => {
                                 let f = cx.sim.function(0, &[0.0])?;
-                                cx.sim.body_load(bk, false, [0.0; 3], quat_rot(inv(gq), axis), true, f)?;
+                                // the reaction is collinear with the piston force: it acts on the line of the bore (through the
+                                // piston body, along the axis), whose point in the block frame gives the moment about the block
+                                let bore_pt = quat_rot(inv(gq), [bpos[0] - gpos[0], bpos[1] - gpos[1], bpos[2] - gpos[2]]);
+                                cx.sim.body_load(bk, false, bore_pt, axis_blk, true, f)?;
                                 f
                             }
                             None => -1,
                         };
-                        let _ = gq;
-                        Kin::Piston { body, block, axis, s_tdc: s0 + x0, s0, v0: 0.0, a0: 0.0, f_int: 0.0, fns: (fp, fb), shaft, th_prev: th0, w_est: 0.0 }
+                        Kin::Piston { body, block, axis: axis_blk, s_tdc: s0 + x0, s0, v0: 0.0, a0: 0.0, f_int: 0.0, fns: (fp, fb), shaft, th_prev: th0, w_est: 0.0 }
                     }
                 };
                 let valve = |pre: &str| -> Result<CylValveDef, String> {
@@ -1152,9 +1157,9 @@ impl GasRt {
             h.q_gas = q;
             h.dt = dt;
             let tw = th.ext_temp(h.ext);
-            // the energy the node still owes the gas is settled in this step
+            // the energy the node still owes the gas is settled in this step; the debt is a running total: what
+            // the node pays here is part of its exchange of this step, so the next update books it against the debt
             let extra = h.debt / dt;
-            h.debt = 0.0;
             if ha > 1e-12 {
                 th.ext_set(h.ext, ha, tw - q / ha, extra);
             } else {

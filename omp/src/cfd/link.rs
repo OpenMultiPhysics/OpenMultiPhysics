@@ -384,6 +384,8 @@ struct Dom {
     sc_out: Vec<f64>,
     /// substeps per LBM step of the scalar transport in the last step
     sc_sub: f64,
+    /// what entered the box through the far-field faces in the last step (gross inflow, same units as `sc_out`)
+    sc_in: Vec<f64>,
     /// the objects were checked for a force once the fluid moved
     zero_checked: bool,
     /// objects that had a force from the fluid so far, and the LBM step at which the fluid first moved (the check above
@@ -1039,6 +1041,7 @@ pub(crate) fn build(
             sampled_y: vec![],
             sc_out: vec![],
             sc_sub: 0.0,
+            sc_in: vec![],
             zero_checked: false,
             zero_seen: vec![],
             zero_from: None,
@@ -2512,6 +2515,11 @@ impl Dom {
             let span_t = (nsteps as f64 * dtl).max(1e-30);
             self.sc_sub = v.first().copied().unwrap_or(0.0);
             self.sc_out = v.iter().skip(1).enumerate().map(|(k, x)| x * if k < n_sp { m_unit } else { e_unit } / span_t).collect();
+        }
+        if let Some(f) = r.first("SCALIN") {
+            let (m_unit, e_unit) = self.units();
+            let span_t = (nsteps as f64 * dtl).max(1e-30);
+            self.sc_in = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).enumerate().map(|(k, x)| x * if k < n_sp { m_unit } else { e_unit } / span_t).collect();
         }
         // forces
         let mut fmap: HashMap<u8, [f64; 7]> = HashMap::new();

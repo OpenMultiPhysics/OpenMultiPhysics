@@ -205,8 +205,9 @@ the one it receives back; links to solids carry nothing), Lax-Wendroff van Leer 
 rest, diffusion over the axis links, after every block of at most 8 LBM steps with substeps from the positivity limit
 (kernels `omp_sc_*` in `omp_ibm.cl`). Every species stays within 0 … 1 and Σ Y_k ≤ 1 (the rest is the lumped
 remainder); a uniform field stays uniform; species mass and heat are conserved up to the lattice's own density change
-(acoustic transients). Far-field cells hold their composition and temperature (inflow), a link out through them has no
-diffusion; walls and solids: no flux. Initial composition 0 (see `SPINIT`), initial θ from `INITFLOW`, far-field θ from
+(acoustic transients). Far-field cells hold their composition and temperature (inflow), and the links to them carry
+the convective flux only (Danckwerts conditions: an inflow face supplies exactly `J·Y_far`, an outflow face takes `J·Y`
+with zero gradient, no diffusive exchange through the far field); walls and solids: no flux. Initial composition 0 (see `SPINIT`), initial θ from `INITFLOW`, far-field θ from
 `BOUNDARY … T`. Device memory: 8·(ns + nt) + 6 bytes per cell.
 ```
 @@OMP SCALARS <ns> <nt> <device bytes per cell>
@@ -313,6 +314,7 @@ the block); the heat of thermal shells after every step. With objects, sources, 
 @@OMP STEP <t (total LBM steps)> <max |u| of the fluid> <MLUPs of this call>
 @@OMP HEAT <Σ (T − 1) over the fluid cells>                thermal variants, field = 1 only
 @@OMP SCAL <substeps> <F_1> … <F_ns+nt>                 with SCALARS only
+@@OMP SCALIN <G_1> … <G_ns+nt>                          with SCALARS only
 @@OMP F <id> <fx> <fy> <fz> <tx> <ty> <tz> <q>          one per object
 @@OMP IBMT <id> <fx> <fy> <fz> <tx> <ty> <tz>          one per marker set
 @@OMP IBMF <id> <n> <bytes>                             one per marker set, then the payload
@@ -335,6 +337,8 @@ the block); the heat of thermal shells after every step. With objects, sources, 
 * `IBMF` payload: `n × 5` float32 per marker, means over the call: the force of the fluid on the marker in the frame of
   the upload (each step's force turned back by `R(−w·k)`: material directions of a spinning set), and the gauge
   density `ρ − 1` of the probe on the + side and on the − side (0 without probes / one-sided).
+* `SCALIN`: for every scalar what entered the box through far-field links over the call (the links whose flux of that scalar
+  pointed into the box, positive; convective only, see `SCALARS`); `SCAL` is the net flux (out − in).
 * `SCAL`: the most substeps per LBM step of the scalar updates of the call, and for every scalar what left the box through
   far-field links over the call (lattice: mass × Y, mass × θ; inflow negative).
 * `P`: with transported species their mass fractions follow; `T` is the passive temperature (1 + θ) when there is one.

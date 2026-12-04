@@ -182,11 +182,9 @@ pub fn build() -> Project {
         b.con(pm, "shaft", rotor, "shaft");
         b.con(gear, "in", rotor, "shaft");
         b.con(gear, "out", out, "shaft");
-        if i > 0 {
-            // the reaction of the drive acts on the parent link (the base is ground)
-            b.con(pm, "housing", parent, "frame");
-            b.con(gear, "housing", parent, "frame");
-        }
+        // the reaction of the drive acts on the parent link (J1: the base, i.e. the ground)
+        b.con(pm, "housing", parent, "frame");
+        b.con(gear, "housing", parent, "frame");
         b.con(drive, "shaft", out, "shaft");
         b.con(drive, "body", link[i], "frame");
         b.con(joint, "A", link[i], "frame");

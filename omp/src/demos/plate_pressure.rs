@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Plate under pressure", "A steel plate clamped on all four edges is hit by a 5 ms pressure pulse of 2 kPa (Pressure Load component on the plate surface) and rings down.");
+    let mut b = B::new("Plate under pressure", "A steel plate clamped on all four edges is hit by a 5 ms pressure pulse of 200 Pa (Pressure Load component on the plate surface) and rings down. Check: the 0.5 m square plate (t = 2 mm, E = 210 GPa, D = E t^3 / (12 (1 - nu^2)) = 154 N m) has the clamped fundamental frequency 35.99 / (2 pi a^2) sqrt(D / (rho t)) = 71.95 Hz (Leissa) and a static centre deflection 0.00126 p a^4 / D = 0.102 mm at 200 Pa. Run: ring-down at 72.2 Hz (half period 6.7 ms; 10 x 10 mesh, modal 72.3 Hz) with a first peak of 0.184 mm (the 5 ms pulse is a third of the 13.9 ms period). The pulse is kept at 200 Pa so that the plate stays linear (deflection below a tenth of the thickness): at 2 kPa the membrane stiffening of the larger deflection (w / t about 0.8) raises the frequency to 75 to 78 Hz.");
     let pl = b.add(
         "plate",
         "Panel",
@@ -16,7 +16,7 @@ pub fn build() -> Project {
     b.fix(pl, "edge x1", 480.0, 200.0);
     b.fix(pl, "edge y0", 300.0, 360.0);
     b.fix(pl, "edge y1", 300.0, 60.0);
-    let pr = b.add("pressure", "Blast", 480.0, 340.0, &[("p", n(2000.0)), ("flip", Value::Bool(true)), ("fn", f(FnSpec::Pulse { t_on: 0.0, t_off: 0.005, value: 1.0 }))]);
+    let pr = b.add("pressure", "Blast", 480.0, 340.0, &[("p", n(200.0)), ("flip", Value::Bool(true)), ("fn", f(FnSpec::Pulse { t_on: 0.0, t_off: 0.005, value: 1.0 }))]);
     b.con(pr, "surface", pl, "surface");
     let s = &mut b.p.study;
     s.t_end = 0.1;

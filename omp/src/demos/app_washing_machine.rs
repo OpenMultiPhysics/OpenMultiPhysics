@@ -95,8 +95,7 @@ pub fn build() -> Project {
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 15.5;
-    // 0.2 ms: the motor ↔ shaft exchange must resolve the 60 Hz electrical frequency at 1200 rpm
-    // (at 0.5 ms the FOC loses the rotor angle above ~1100 rpm)
+    // 0.2 ms: one motor ↔ shaft exchange per step, 83 steps per period of the 60 Hz electrical frequency at 1200 rpm
     s.dt = 2e-4;
     s.out_dt = 2e-3;
     b.p

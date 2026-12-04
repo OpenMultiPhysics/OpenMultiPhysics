@@ -3528,6 +3528,135 @@ int omp_node_scalar_bc(OmpSys* s, int node, int fixed, double v, int fn) {
     OMP_CATCH(-1)
 }
 
+// ---------------------------------------------------------------------------- electrostatics / electro-quasistatics
+
+// Backward difference of a time function between the last two distinct times it was sampled at. The loads and
+// presteps run once per step at the end time of the step (ApplyTimeLoads(t + h)), and again at an unchanged time
+// (static analysis, initialization). At a repeated time the value is read again, since the function may have been
+// changed in between (a constant set from outside), and the rate is taken over the same interval as before.
+struct OmpRateSampler {
+    std::shared_ptr<ChFunction> fun;
+    double scale = 1;
+    bool init = false;
+    double tp = 0, gp = 0, tc = 0, gc = 0;
+    // value at t; rate (dvalue/dt over the last interval) in *rate
+    double Sample(double t, double* rate) {
+        if (!init) {
+            init = true;
+            tc = tp = t;
+            gc = gp = scale * fun->GetVal(t);
+        } else if (t != tc) {
+            tp = tc;
+            gp = gc;
+            tc = t;
+            gc = scale * fun->GetVal(t);
+        } else {
+            gc = scale * fun->GetVal(t);
+            if (tc == tp)
+                gp = gc;
+        }
+        *rate = tc > tp ? (gc - gp) / (tc - tp) : 0.0;
+        return gc;
+    }
+};
+
+int omp_scalar_part_materials(OmpSys* s, int part, const double* eps, const double* sigma, int nelem, int mode) {
+    OMP_TRY
+    if (part < 0 || part >= (int)s->parts.size())
+        throw std::runtime_error("invalid part id");
+    auto& elems = s->parts[part].elems;
+    if (nelem != (int)elems.size())
+        throw std::runtime_error("material list does not match the elements of the part");
+    // one material per distinct (eps, sigma) pair
+    std::map<std::pair<double, double>, std::shared_ptr<ChContinuumPoisson3D>> mats;
+    for (int e = 0; e < nelem; e++) {
+        auto el = std::dynamic_pointer_cast<ChElementTetraCorot_4_P>(elems[e]);
+        if (!el)
+            throw std::runtime_error("materials per element need a scalar-field part (Tetra 4_P)");
+        double sg = mode == 1 ? sigma[e] : 0.0;
+        auto key = std::make_pair(eps[e], sg);
+        auto it = mats.find(key);
+        if (it == mats.end()) {
+            std::shared_ptr<ChContinuumPoisson3D> m;
+            if (mode == 1) {
+                auto cd = chrono_types::make_shared<ChContinuumConductiveDielectric>();
+                cd->SetPermittivity(eps[e]);
+                cd->SetConductivity(sg);
+                m = cd;
+            } else {
+                auto em = chrono_types::make_shared<ChContinuumElectrostatics>();
+                em->SetPermittivity(eps[e]);
+                m = em;
+            }
+            it = mats.emplace(key, m).first;
+        }
+        el->SetMaterial(it->second);
+    }
+    return (int)mats.size();
+    OMP_CATCH(-1)
+}
+
+int omp_nodes_set_field(OmpSys* s, int first, int count, const double* v) {
+    OMP_TRY
+    int n_set = 0;
+    for (int i = 0; i < count; i++) {
+        int n = first + i;
+        if (n < 0 || n >= (int)s->nodes.size())
+            throw std::runtime_error("invalid node id");
+        if (auto np = std::dynamic_pointer_cast<ChNodeFEAxyzP>(s->nodes[n])) {
+            np->SetFieldVal(v[i]);
+            np->SetFieldValDt(0);
+            n_set++;
+        }
+    }
+    return n_set;
+    OMP_CATCH(-1)
+}
+
+int omp_node_potential_bc(OmpSys* s, int node, double v, int fn) {
+    OMP_TRY
+    if (node < 0 || node >= (int)s->nodes.size())
+        throw std::runtime_error("invalid node id");
+    auto np = std::dynamic_pointer_cast<ChNodeFEAxyzP>(s->nodes[node]);
+    if (!np)
+        throw std::runtime_error("an electric potential needs a scalar-field part (Tetra 4_P)");
+    auto smp = std::make_shared<OmpRateSampler>();
+    smp->fun = s->Fn(fn);
+    smp->scale = v;
+    np->SetFixed(true);
+    np->SetFieldVal(v * smp->fun->GetVal(0));
+    np->SetFieldValDt(0);
+    // the rate term of a conductive dielectric couples the free nodes to the rate of the fixed ones: a backward
+    // difference keeps the charge moved by a step of the potential
+    s->prestep.push_back([np, smp](double t) {
+        double rate;
+        np->SetFieldVal(smp->Sample(t, &rate));
+        np->SetFieldValDt(rate);
+    });
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_node_scalar_rate_load(OmpSys* s, int node, double q, int fn) {
+    OMP_TRY
+    if (node < 0 || node >= (int)s->nodes.size())
+        throw std::runtime_error("invalid node id");
+    auto np = std::dynamic_pointer_cast<ChNodeFEAxyzP>(s->nodes[node]);
+    if (!np)
+        throw std::runtime_error("a charge injection needs a scalar-field part (Tetra 4_P)");
+    auto smp = std::make_shared<OmpRateSampler>();
+    smp->fun = s->Fn(fn);
+    smp->scale = q;
+    s->loads_fn.push_back([np, smp](double t) {
+        double rate;
+        smp->Sample(t, &rate);
+        np->SetLoad(np->GetLoad() + rate);
+    });
+    s->loaded_nodes.insert(node);
+    return 0;
+    OMP_CATCH(-1)
+}
+
 // ---------------------------------------------------------------------------- multiphysics FEA
 
 int omp_mp_part_add(OmpSys* s, int mode, int etype, const double* xyz, int nnodes, const int* conn, int nelem,

@@ -411,7 +411,7 @@ fn is_ground(k: &str) -> bool {
 fn is_satellite_kind(k: &str) -> bool {
     matches!(
         k,
-        "fixed_support" | "force" | "applied_torque" | "torque_source" | "pressure" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "voltage_bc" | "th_temperature" | "th_heat_source" | "point_probe" | "energy_probe" | "beam_stress" | "el_voltmeter" | "el_ammeter" | "el_zprobe" | "gas_mic" | "ac_mic" | "cfd_probe" | "ac_plane_wave" | "ac_source" | "gas_source" | "gas_setup" | "vehicle_driver" | "vehicle_terrain" | "vehicle_metrics" | "motor_speed" | "motor_angle" | "prescribed_motion" | "gas_fuel_injector" | "gas_spark_plug"
+        "fixed_support" | "force" | "applied_torque" | "torque_source" | "pressure" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" | "th_temperature" | "th_heat_source" | "point_probe" | "energy_probe" | "beam_stress" | "el_voltmeter" | "el_ammeter" | "el_zprobe" | "gas_mic" | "ac_mic" | "cfd_probe" | "ac_plane_wave" | "ac_source" | "gas_source" | "gas_setup" | "vehicle_driver" | "vehicle_terrain" | "vehicle_metrics" | "motor_speed" | "motor_angle" | "prescribed_motion" | "gas_fuel_injector" | "gas_spark_plug"
     )
 }
 
@@ -419,7 +419,7 @@ fn is_satellite_kind(k: &str) -> bool {
 pub fn role_size(c: &Component) -> [f32; 2] {
     let k = c.kind.as_str();
     let s: [f32; 2] = match k {
-        "ground" | "el_ground" | "shaft_ground" | "el_voltmeter" | "el_ammeter" | "el_zprobe" | "energy_probe" | "point_probe" | "beam_stress" | "gas_mic" | "ac_mic" | "cfd_probe" | "fixed_support" | "voltage_bc" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "pressure" | "gas_setup" | "vehicle_metrics" => [60.0, 48.0],
+        "ground" | "el_ground" | "shaft_ground" | "el_voltmeter" | "el_ammeter" | "el_zprobe" | "energy_probe" | "point_probe" | "beam_stress" | "gas_mic" | "ac_mic" | "cfd_probe" | "fixed_support" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "pressure" | "gas_setup" | "vehicle_metrics" => [60.0, 48.0],
         "vehicle_wheeled" | "vehicle_tracked" | "vehicle_json" | "vehicle_custom" | "veh_chassis" => [144.0, 100.0],
         "fe_line" | "fe_shell" | "fe_solid" | "peri_solid" | "granular" | "particle_cloud" => [112.0, 72.0],
         "cfd_domain" | "wbm_acoustics" | "ac_domain" => [140.0, 96.0],

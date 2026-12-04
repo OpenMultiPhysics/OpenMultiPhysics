@@ -639,7 +639,7 @@ pub fn validate(p: &Project) -> Vec<Issue> {
                             err(&mut out, id, "convection and radiation need a multiphysics thermal part (not Tetra 4_P)".into());
                         }
                     }
-                    "voltage_bc" => {
+                    "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
                         if !has(&|o| matches!(o, Owner::Set { electro: true, .. })) {
                             err(&mut out, id, "needs an electrostatics part (Scalar field: electrostatics)".into());
                         }
@@ -962,6 +962,18 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         && let Some(why) = crate::assemble::needs_linearized_euler(p) {
             out.push(Issue { error: false, comp: None, conn: None, msg: format!("{why} need(s) the linearized Euler integrator: it is used instead of {}", st.integrator.name()) });
         }
+    // electrostatics parts: every part needs an electrode (the potential is otherwise undetermined), and only the
+    // Static and Transient studies solve the field
+    for c in p.components.iter().filter(|c| c.kind == "fe_solid" && choice(c, "physics").contains("electro")) {
+        let groups: Vec<usize> = library::interfaces_of(c).iter().filter_map(|x| n.group_of.get(&(c.id, x.name.clone())).copied()).collect();
+        let has_electrode = p.components.iter().any(|v| v.kind == "voltage_bc" && n.group_of.get(&(v.id, "surface".to_string())).is_some_and(|g| groups.contains(g)));
+        if !has_electrode {
+            err(&mut out, Some(c.id), "an electrostatics part needs at least one Electrode (Electric Potential) on a connection area: the potential is otherwise undetermined".into());
+        }
+        if matches!(st.kind, StudyKind::Modal | StudyKind::Frequency) {
+            warn(&mut out, Some(c.id), format!("the {} study does not solve the electrostatic field: use a Static or Transient study", st.kind.name()));
+        }
+    }
     // frequency-domain study: harmonic inputs and what the linearization leaves out
     if st.kind == StudyKind::Frequency {
         let loads = p.components.iter().any(|c| library::HARMONIC_LOADS.iter().any(|(k, _, _)| *k == c.kind));

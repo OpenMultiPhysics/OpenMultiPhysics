@@ -10,6 +10,7 @@
 //! * [`cache`] — per-key lazily computed caches
 
 pub mod cache;
+pub mod electro;
 pub mod geom;
 pub mod io;
 pub mod mesh1d;

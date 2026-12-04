@@ -863,7 +863,7 @@ fn fe_parts() -> Vec<CompDef> {
     p.extend(vec![
         num("E", "Young's modulus", "Material", "Pa", 2.1e11).when("physics", PH_HAS_E),
         num("nu", "Poisson ratio", "Material", "-", 0.3).when("physics", PH_HAS_E),
-        num("rho", "Density", "Material", "kg/m³", 7800.0),
+        num("rho", "Density", "Material", "kg/m³", 7800.0).when("physics", &["Elastic (corotational / ANCF)", "Thermal (multiphysics)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)", "Scalar field: heat conduction (Tetra 4_P)"]),
         num("beta", "Rayleigh β (stiffness)", "Material", "s", 1e-4).when("physics", PH_ELASTIC),
         num("ray_alpha", "Rayleigh α (mass)", "Material", "1/s", 0.0).when("physics", PH_ELASTIC).help("mass-proportional Rayleigh damping"),
         choice("plasticity", "Plasticity", "Plasticity", &["None", "J2 (von Mises)", "Drucker-Prager", "Drucker-Prager cap"], "None")
@@ -877,6 +877,7 @@ fn fe_parts() -> Vec<CompDef> {
         num("cp", "Specific heat", "Material", "J/(kg·K)", 460.0).when("physics", PH_THERMAL),
         num("alpha", "Thermal expansion", "Material", "1/K", 1.2e-5).when("physics", &["Thermo-elastic (multiphysics)"]),
         num("eps", "Permittivity", "Material", "F/m", 8.854e-12).when("physics", &["Scalar field: electrostatics (Tetra 4_P)"]),
+        num("sigma", "Conductivity", "Material", "S/m", 0.0).when("physics", &["Scalar field: electrostatics (Tetra 4_P)"]).help("electrical conductivity of a leaky dielectric: free charge relaxes with τ = ε/σ (0: perfect insulator); regions with another ε or σ: Dielectric Region"),
         num("T0", "Initial temperature", "Initial state", "K", 293.0).when("physics", PH_THERMAL),
         boolean("gravity", "Self weight (automatic gravity)", "Material", true).when("physics", &["Elastic (corotational / ANCF)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)"]),
     ]);
@@ -1767,15 +1768,51 @@ fn build_library() -> Vec<CompDef> {
         },
         CompDef {
             kind: "voltage_bc",
-            name: "Electric Potential",
+            name: "Electrode (Electric Potential)",
             dim: Dim::D3,
             cat: Cat::Boundary,
             also: &[],
             icon: "V",
-            chrono: "fixed ChNodeFEAxyzP (ChContinuumElectrostatics)",
-            description: "Imposed electric potential on a connection area of an electrostatics part.",
+            chrono: "fixed ChNodeFEAxyzP (ChContinuumElectrostatics / ChContinuumConductiveDielectric)",
+            description: "Electrode on a connection area of an electrostatics part: imposed potential V(t), or the voltage of a circuit node when its 'pin' is wired (the part then acts in the circuit as the capacitance and leakage network between its electrodes; potential reference = circuit ground). Outputs charge, current and capacitances.",
+            interfaces: vec![interface("surface", Mech, false, Right), interface("pin", Electric, false, Left)],
+            params: vec![func("V", "Potential", "Main", fx, "V", FnSpec::Const { v: 100.0 }).help("ignored when the pin is wired to a circuit")],
+        },
+        CompDef {
+            kind: "space_charge",
+            name: "Space Charge",
+            dim: Dim::D3,
+            cat: Cat::Boundary,
+            also: &[],
+            icon: "ρ",
+            chrono: "nodal sources of ChNodeFEAxyzP (Poisson equation −∇·(ε∇V) = ρ)",
+            description: "Free charge density ρ(t) in a region of an electrostatics part (C/m³). Read as the injected charge: in a conducting region (σ > 0) it relaxes with τ = ε/σ.",
+            interfaces: mech1("region"),
+            params: vec![func("rho", "Charge density", "Main", fx, "C/m³", FnSpec::Const { v: 1e-6 })],
+        },
+        CompDef {
+            kind: "surface_charge",
+            name: "Surface Charge",
+            dim: Dim::D3,
+            cat: Cat::Boundary,
+            also: &[],
+            icon: "σ",
+            chrono: "nodal sources of ChNodeFEAxyzP (D·n = σ_s)",
+            description: "Free surface charge density σ_s(t) on a boundary area of an electrostatics part (C/m²).",
             interfaces: mech1("surface"),
-            params: vec![num("V", "Potential", "Main", "V", 100.0)],
+            params: vec![func("sigma_s", "Surface charge density", "Main", fx, "C/m²", FnSpec::Const { v: 1e-6 })],
+        },
+        CompDef {
+            kind: "dielectric_region",
+            name: "Dielectric Region",
+            dim: Dim::D3,
+            cat: Cat::Boundary,
+            also: &[],
+            icon: "ε",
+            chrono: "ChElementTetraCorot_4_P::SetMaterial (ChContinuumElectrostatics / ChContinuumConductiveDielectric)",
+            description: "Other permittivity and conductivity for the elements of a region of an electrostatics part (layered insulation, inserts, dielectric in air). Different ε/σ between regions give interfacial charge (Maxwell–Wagner relaxation).",
+            interfaces: mech1("region"),
+            params: vec![num("eps", "Permittivity", "Main", "F/m", 8.854e-12), num("sigma", "Conductivity", "Main", "S/m", 0.0)],
         },
         // ================================================================== additional analysis
         CompDef {
@@ -2077,7 +2114,7 @@ impl CompDef {
             v.sort();
             return v;
         }
-        if k == "voltage_bc" {
+        if matches!(k, "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region") {
             return vec![Physics::Electric];
         }
         if k == "fe_solid" {

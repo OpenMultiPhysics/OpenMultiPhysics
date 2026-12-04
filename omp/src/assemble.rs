@@ -56,6 +56,8 @@ pub enum Probe {
     NodeKin(i32, usize),
     /// peak beam stress [Pa] over IGA beam parts (part, c, A, I) once t >= t_skip
     BeamStress(Arc<Vec<(i32, f64, f64, f64)>>, f64),
+    /// quantity of an electrostatics part (`fe::electro::Post`)
+    Electro(Arc<crate::fe::electro::Post>, crate::fe::electro::Quantity),
     /// a ChFunction value times a scale
     Func(i32, f64),
     /// whole model: 0 KE bodies, 1 KE shafts, 2 PE gravity, 3 contacts, 4 total mechanical energy
@@ -174,6 +176,8 @@ pub enum Visual {
         /// index into `Built::stress_parts`
         stress: Option<usize>,
         scalar: bool,
+        /// index into `Built::electro` / `Snapshot::efield` (|E| per element of an electrostatics part)
+        efield: Option<usize>,
     },
     Link { a: Anchor, b: Anchor, style: LinkStyle, comp: u32 },
     Joint { at: Anchor, axis: [f64; 3], comp: u32, name: String },
@@ -226,6 +230,8 @@ pub struct Built {
     /// (part id, element count) of parts with stress output
     pub stress_parts: Vec<(i32, usize)>,
     pub has_field: bool,
+    /// electrostatics parts (result evaluation, circuit ports, |E| per element)
+    pub electro: Vec<Arc<crate::fe::electro::Post>>,
     pub log: Vec<String>,
     /// characteristic model size [m]
     pub size: f64,
@@ -490,6 +496,9 @@ pub struct Ctx {
     /// IGA beam parts with their stress-recovery section data (part, c, A, I)
     beam_parts: Vec<(i32, f64, f64, f64)>,
     has_field: bool,
+    /// electrostatics parts collected during assembly, and their evaluators once finished
+    pub(crate) electro: Vec<crate::fe::electro::Builder>,
+    pub(crate) electro_posts: Vec<Arc<crate::fe::electro::Post>>,
     pts: Vec<[f64; 3]>,
     body_half: HashMap<i32, [f64; 3]>,
     body_shape: HashMap<i32, (u8, [f64; 3])>,
@@ -870,6 +879,12 @@ pub fn needs_linearized_euler(project: &Project) -> Option<&'static str> {
     if project.study.integrator != crate::model::Integrator::Hht && project.components.iter().any(|c| c.kind == "vehicle_tracked") {
         return Some("a tracked vehicle (Euler implicit and Newmark diverge on the track contacts; HHT works)");
     }
+    // Electrostatics parts with conduction are first-order in time (C_r dV/dt + C V = I): the second-order
+    // integrators HHT and Newmark do not apply to them
+    if matches!(project.study.integrator, crate::model::Integrator::Hht | crate::model::Integrator::Newmark)
+        && project.components.iter().any(|c| c.kind == "fe_solid" && matches!(c.params.get("physics"), Some(crate::model::Value::Choice(s)) if s.contains("electro"))) {
+        return Some("electrostatics parts (first-order field equation)");
+    }
     // Implicit bond-based peridynamics: its compliant bond constraints assume one solve per step for the
     // total impulses with c = 1/h (Chrono ChMatterPeriBBimplicit); the Newton integrators make the bonds rigid
     if project.components.iter().any(|c| c.kind == "peri_solid" && matches!(c.params.get("material"), Some(crate::model::Value::Choice(s)) if s == PERI_MATERIALS[1])) {
@@ -1010,6 +1025,8 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         stress_parts: vec![],
         beam_parts: vec![],
         has_field: false,
+        electro: vec![],
+        electro_posts: vec![],
         pts: vec![],
         body_half: HashMap::new(),
         body_shape: HashMap::new(),
@@ -1323,6 +1340,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                     name: name.into(),
                     stress: None,
                     scalar: false,
+                    efield: None,
                 });
                 cx.node_disp_channels(name, "end B", first + n - 1);
                 cx.node_disp_channels(name, "mid-span", first + n / 2);
@@ -1388,6 +1406,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                     name: name.into(),
                     stress: Some(plate_stress),
                     scalar: false,
+                    efield: None,
                 });
                 cx.node_disp_channels(name, "center", id(nx / 2, ny / 2));
                 cx.node_disp_channels(name, "corner (x1,y1)", id(nx, ny));
@@ -1584,6 +1603,15 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         r?;
     }
     crate::vehicle::finish(&mut cx, &vehicles_with_terrain)?;
+    // electrostatics parts: materials, electrodes, charges, initial field and result channels, once all their components are known
+    for eb in std::mem::take(&mut cx.electro) {
+        let fin = eb.finish(&mut cx.sim, &project.study)?;
+        cx.log.extend(fin.log);
+        for c in fin.channels {
+            cx.ch(&c.comp, &c.name, c.unit, Probe::Electro(fin.post.clone(), c.q));
+        }
+        cx.electro_posts.push(fin.post);
+    }
     // electrical circuit (el_* components), coupled to the shafts of the power-train
     let shaft_interfaces: HashMap<(u32, String), i32> = refs.iter().filter_map(|(k, r)| if let Ref::Shaft(s) = r { Some((k.clone(), *s)) } else { None }).collect();
     cx.frame_interfaces = refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
@@ -1634,6 +1662,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         mp_solids: cx.mp_solids,
         stress_parts: cx.stress_parts,
         has_field: cx.has_field,
+        electro: cx.electro_posts,
         log: cx.log,
         size: if size > 0.0 { size } else { 1.0 },
         resolved: cx.resolved,
@@ -1873,7 +1902,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
     // create the Chrono objects; `gid` maps mesh nodes to bridge node ids
     let mut section_part: Option<i32> = None;
     let section_code = code;
-    let (gid, mp, stress): (Vec<i32>, Option<i32>, Option<usize>) = if let Some(mode) = mp_mode {
+    let (gid, mp, stress, efield_idx): (Vec<i32>, Option<i32>, Option<usize>, Option<usize>) = if let Some(mode) = mp_mode {
         let etype = if shape == ElemShape::Tet4 { 0 } else { 1 };
         let m8 = [p.num("rho")?, p.num("E")?, p.num("nu")?, p.num("k")?, p.num("cp")?, p.num("alpha")?, p.num("T0")?, gravity as i32 as f64];
         let solid = cx.sim.mp_part_add(mode, etype, &xyz, &conn, m8)?;
@@ -1888,7 +1917,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
             cx.stress_parts.push((-solid - 1, mesh.elems.len()));
             cx.stress_parts.len() - 1
         });
-        ((0..mesh.nodes.len() as i32).collect(), Some(solid), stress)
+        ((0..mesh.nodes.len() as i32).collect(), Some(solid), stress, None)
     } else {
         let mesh_id = if reduce {
             let method = if p.choice("reduction") == "Herting" { 1 } else { 0 };
@@ -1934,8 +1963,14 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         } else {
             None
         };
+        let mut efield_idx = None;
         if scalar {
             cx.has_field = true;
+            if physics.contains("electro") {
+                efield_idx = Some(cx.electro.len());
+                let eb = crate::fe::electro::Builder::new(name, pid, first, &mesh, p.num("eps")?, p.num("sigma")?)?;
+                cx.electro.push(eb);
+            }
         }
         if matches!(code, 0..=8) {
             section_part = Some(pid);
@@ -1951,7 +1986,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
             let pick = |k: &str, d: f64| p.num(k).map(|v| if v > 0.0 { v } else { d });
             cx.beam_parts.push((pid, pick("stress_c", c0)?, pick("stress_area", a0)?, pick("stress_inertia", i0)?));
         }
-        (gid, None, stress)
+        (gid, None, stress, efield_idx)
     };
     let rot = matches!(code, 0..=3 | 20);
     let thermal = mp_mode.map(|m| m <= 1).unwrap_or(false) || (scalar && !physics.contains("electro"));
@@ -2069,6 +2104,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         name: name.into(),
         stress,
         scalar,
+        efield: efield_idx,
     });
     // channels
     let whole = node_set(format!("{name}:all"), gid.clone(), mesh.nodes.clone(), mp, rot, scalar, thermal);
@@ -2745,7 +2781,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             }
         }
         // ---------------------------------------------------------------- boundary conditions
-        "fixed_support" | "prescribed_motion" | "force" | "pressure" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "voltage_bc" => {
+        "fixed_support" | "prescribed_motion" | "force" | "pressure" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
             let interface = &def.interfaces[0].name;
             // supports of peridynamic regions are applied when the matter is created
             let on_peri = p.project.connections.iter().any(|c| {
@@ -3114,17 +3150,28 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             }
             cx.ch(name, "resultant force |F|", "N", Probe::Func(fid, norm(total)));
         }
-        "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "voltage_bc" => {
+        "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
             let Ref::Set(s) = r else { return Err(thermal_only("this boundary condition")) };
-            if kind == "voltage_bc" {
+            if matches!(kind, "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region") {
+                // electrostatics: collected on the part's builder, set up in Chrono once the part is complete
                 if !s.scalar || s.thermal {
-                    return Err("an electric potential needs an electrostatics part (Scalar field: electrostatics)".into());
+                    return Err("needs an electrostatics part (Scalar field: electrostatics)".into());
                 }
-                for n in &s.nodes {
-                    cx.sim.node_scalar_bc(*n, true, p.num("V")?, -1)?;
+                let Some(eb) = cx.electro.iter_mut().find(|e| s.nodes.first().map(|n| e.owns(*n)).unwrap_or(false)) else {
+                    return Err("is not on an electrostatics part".into());
+                };
+                match kind {
+                    "voltage_bc" => {
+                        let wired = p.project.connections.iter().any(|c| (c.a.comp == comp.id && c.a.interface == "pin") || (c.b.comp == comp.id && c.b.interface == "pin"));
+                        eb.add_electrode(comp.id, name, &s.nodes, p.func("V"), wired)?;
+                    }
+                    "space_charge" => eb.add_volume_charge(name, &s.elems, p.func("rho"))?,
+                    "surface_charge" => eb.add_surface_charge(name, &s.facets, p.func("sigma_s"))?,
+                    _ => {
+                        let vol = eb.set_region(name, &s.elems, p.num("eps")?, p.num("sigma")?)?;
+                        cx.ch(name, "region volume", "m³", Probe::Value(vol));
+                    }
                 }
-                cx.ch(name, "imposed potential", "V", Probe::Value(p.num("V")?));
-                cx.ch(name, "surface potential (mean)", "V", Probe::Field(Arc::new(s.nodes.clone()), 2));
                 return Ok(());
             }
             if !s.thermal {
@@ -3518,6 +3565,7 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
                 _ => t.iter().sum::<f64>() / t.len().max(1) as f64,
             }
         }
+        Probe::Electro(post, q) => post.eval(sim, *q),
         Probe::Field(nodes, k) => {
             let vals: Vec<f64> = nodes.iter().map(|n| sim.nodes_field(*n, 1)[0]).collect();
             match k {

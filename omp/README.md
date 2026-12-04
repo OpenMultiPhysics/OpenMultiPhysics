@@ -379,6 +379,49 @@ still collide with them.
   ANCF node, a full one clamps it), IGA beam sleeves (`ChLinkBeamIGAFrame`).
   `ChContinuumPlasticVonMises` / `ChContinuumDruckerPrager` are not offered on their own: no
   Chrono element uses them (plasticity lives in the elements and sections above).
+* **Electrostatics and electro-quasistatics** (FE Solid, physics *Scalar field: electrostatics (Tetra 4_P)*; design note
+  `docs/design/electrostatics.md`; numerical core `omp/src/fe/electro.rs`). The part solves −∇·(ε∇V) = ρ for the potential V
+  (E = −∇V) with the permittivity `eps` (ε = ε_r·ε0, ε0 = 8.854e-12 F/m) and the conductivity `sigma` (S/m, 0 = perfect
+  insulator) of the part; the part needs at least one electrode. Boundary conditions and materials are components wired to
+  connection areas of the part:
+
+  | Component | What it does |
+  |---|---|
+  | Electrode (Electric Potential) (`voltage_bc`) | Imposes the potential V(t) (V) on the area. With its `pin` interface wired to a circuit node, V is ignored: the electrode takes the voltage of that node (reference: the circuit's ground) and the part acts on the circuit (see below). Channels: potential (mean), charge Q, current into the part, conduction current (conducting parts), self and mutual capacitances. |
+  | Space Charge (`space_charge`) | Injected volume charge density ρ(t) (C/m³) in a volume area (a region of the part, not only its surface). Channels: applied and effective density, total charge. |
+  | Surface Charge (`surface_charge`) | Injected surface charge density σ_s(t) (C/m²) on the faces of an area (D·n = σ_s). Same channels. |
+  | Dielectric Region (`dielectric_region`) | Permittivity and conductivity of the elements of a volume area, replacing the part's values: layered insulation, inserts, a dielectric in air. |
+
+  The solve mode follows from the element materials and is written to the log. **Electrostatic**: σ = 0 everywhere, the field
+  follows the electrodes and the charges instantly (Poisson). **Uniform τ**: σ/ε is the same in every element, so the injected
+  charge relaxes everywhere with the single time τ = ε/σ (leaky dielectric; ρ is read as injected charge, h(t) of the design
+  note, and the electrodes carry a conduction current G·V besides the displacement current). **Conductive**: σ/ε differs
+  between regions (`ChContinuumConductiveDielectric`), so charge also builds up at the interfaces (Maxwell–Wagner
+  relaxation); a Static study then gives the DC conduction field. Static studies of a conducting part show the relaxed state
+  (the space charge has decayed); a transient run starts from the consistent electrostatic field. The finite elements are
+  linear tetrahedra (P1), whose discrete energy and capacitance are an upper bound of the exact ones; the electrode charge
+  is the residual of the electrode rows, so the charges balance the injected charge to round-off. Channels of the part:
+  stored energy W, electric field |E| max and mean (per element |E| is also stored with every result frame and shown as the field *electric field |E|* in the 3D view), the total free
+  charge, and for conducting parts the Joule power and, with two electrodes, the capacitance C and conductance G
+  (mode *Uniform τ*: also τ).
+
+  *Circuit coupling.* An Electrode with its `pin` wired reduces the part to a port: between each pair of electrodes the
+  capacitance −C_jk in parallel with a leakage conductance (C ∥ G; exact for *Electrostatic* and *Uniform τ* parts, an
+  approximation for *Conductive* ones, which have more internal time constants), plus a current source for a time-varying
+  space charge. Electrodes without a pin keep V(t) as an ideal source to ground. The circuit advances first in each step
+  and the field is then solved with the new node voltages, so there is no lag and nothing is iterated; the AC analysis
+  uses the same branches.
+
+  *Caveats.* (1) Only the meshed volume carries field: the outside of the part behaves as ε = 0, so without the surrounding
+  air in the mesh there is no fringing field and the capacitance is that of the meshed dielectric alone (mesh the air as a
+  part of the solid, with the conductors as cut-outs, when fringing matters). (2) |E| max does not converge with mesh
+  refinement at sharp electrode edges and re-entrant corners, where the exact field is singular; use |E| mean, the charge or the
+  capacitance, which do converge. (3) The field equation is first order in time, so when a model has an electrostatics part
+  a Transient study set to HHT or Newmark uses the linearized Euler integrator instead (the log says so); Modal and Frequency
+  studies do not solve the field (the model check warns). Example *Electrostatics (Tetra 4_P)* (topic *Electrostatics*,
+  after the Chrono demo `demo_FEA_electrostatics`): electrodes on a dielectric block with a hole, in three cases (Laplace, space
+  charge, two materials with Maxwell–Wagner relaxation τ = 0.25 s); validation: `tests/electrostatics_parallel_plate.rs`, `electrostatics_plate_capacitance.rs`,
+  `electrostatics_coax_capacitance.rs`, `electrostatics_two_material_relaxation.rs`, `electrostatics_rc_circuit.rs`.
 * **Model reduction**: optional Craig-Bampton / Herting reduction with Chrono::Modal
   (`ChModalAssembly`), keeping the connection-area nodes as boundary nodes.
 

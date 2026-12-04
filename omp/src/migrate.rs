@@ -201,6 +201,10 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
     wbm_frequencies(p, &mut log);
     circuit_setup(p, &mut log);
     circuit_method(p, &mut log);
+    let ne = electrode_potentials(p);
+    if ne > 0 {
+        log.push(format!("{ne} electrode potential(s) stored as a constant function of time"));
+    }
     if p.format < 1 {
         renames_v1(p, &mut log);
     }
@@ -406,6 +410,19 @@ fn ecu_speed_measurements(p: &mut Project) -> usize {
                 *t = r;
                 n += 1;
             }
+        }
+    }
+    n
+}
+
+/// The potential of an electrode (`voltage_bc`, 'V') is a function of time: a stored number becomes a constant function
+/// of the same value (case parameters stay, they are read as constants).
+fn electrode_potentials(p: &mut Project) -> usize {
+    let mut n = 0;
+    for c in p.components.iter_mut().filter(|c| c.kind == "voltage_bc") {
+        if let Some(Value::Num(v)) = c.params.get("V").cloned() {
+            c.params.insert("V".into(), Value::Func(FnSpec::Const { v }));
+            n += 1;
         }
     }
     n

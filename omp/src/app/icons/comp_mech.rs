@@ -22,7 +22,7 @@ pub const ALL: &[Icon] = &[
     Icon("point_spline"), Icon("trajectory"), Icon("driveline_motor"), Icon("driveline_linear_motor"), Icon("node_tie"),
     // boundary conditions and loads
     Icon("ground"), Icon("floor"), Icon("conveyor"), Icon("fixed_support"), Icon("prescribed_motion"), Icon("force"), Icon("thermometer_bc"),
-    Icon("heat_flux"), Icon("convection_wall"), Icon("radiation_sun"), Icon("flame"), Icon("voltage_bolt"), Icon("feeder"), Icon("weight"), Icon("added_mass"),
+    Icon("heat_flux"), Icon("convection_wall"), Icon("radiation_sun"), Icon("flame"), Icon("voltage_bolt"), Icon("space_charge"), Icon("surface_charge"), Icon("dielectric_region"), Icon("feeder"), Icon("weight"), Icon("added_mass"),
     // analysis and acoustics
     Icon("point_probe"), Icon("relative_probe"), Icon("energy_probe"), Icon("speaker_waves"), Icon("ac_domain"), Icon("ac_obstacle"), Icon("ac_wall"),
     Icon("ac_source"), Icon("plane_wave"), Icon("microphone"),
@@ -114,6 +114,9 @@ pub const BY_KIND: &[(&str, Icon)] = &[
     ("radiation_bc", Icon("radiation_sun")),
     ("heat_source", Icon("flame")),
     ("voltage_bc", Icon("voltage_bolt")),
+    ("space_charge", Icon("space_charge")),
+    ("surface_charge", Icon("surface_charge")),
+    ("dielectric_region", Icon("dielectric_region")),
     ("feeder", Icon("feeder")),
     ("added_inertia", Icon("weight")),
     ("hydro_added_mass", Icon("added_mass")),
@@ -776,6 +779,35 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "voltage_bolt" => {
             p.closed(&[[13.5, 2.5], [5.5, 13.5], [11.0, 13.5], [10.0, 21.5], [18.5, 10.0], [12.5, 10.0]]);
+        }
+        "space_charge" => {
+            // charge cloud: dashed region with plus signs
+            p.rect(3.5, 4.5, 20.5, 19.5, 3.0);
+            p.line([8.0, 9.0], [8.0, 15.0]);
+            p.line([5.0, 12.0], [11.0, 12.0]);
+            p.line([16.0, 9.0], [16.0, 15.0]);
+            p.line([13.0, 12.0], [19.0, 12.0]);
+        }
+        "surface_charge" => {
+            // charged boundary: a surface line with plus signs above it
+            p.line([3.0, 17.5], [21.0, 17.5]);
+            p.line([4.0, 12.0], [4.0, 17.5]);
+            p.line([8.0, 12.0], [8.0, 17.5]);
+            p.line([12.0, 12.0], [12.0, 17.5]);
+            p.line([16.0, 12.0], [16.0, 17.5]);
+            p.line([20.0, 12.0], [20.0, 17.5]);
+            p.line([4.0, 6.5], [4.0, 10.5]);
+            p.line([2.0, 8.5], [6.0, 8.5]);
+            p.line([14.0, 6.5], [14.0, 10.5]);
+            p.line([12.0, 8.5], [16.0, 8.5]);
+        }
+        "dielectric_region" => {
+            // capacitor plates with a dielectric slab between them
+            p.line([3.0, 5.0], [21.0, 5.0]);
+            p.line([3.0, 19.0], [21.0, 19.0]);
+            p.rect(6.0, 8.5, 18.0, 15.5, 1.0);
+            p.line([10.0, 8.5], [10.0, 15.5]);
+            p.line([14.0, 8.5], [14.0, 15.5]);
         }
         "feeder" => {
             p.circle([12.0, 5.5], 2.2);

@@ -1273,6 +1273,7 @@ impl OmpApp {
                 name: comp.name.clone(),
                 stress: None,
                 scalar: false,
+                efield: None,
             }];
             let legend = part.areas.iter().map(|a| format!("• {}", a.name)).collect::<Vec<_>>().join("   ");
             let o = DrawOpts {

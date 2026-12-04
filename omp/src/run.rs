@@ -37,6 +37,9 @@ pub struct Snapshot {
     /// frame k is the latest version of every tile over the frames 0..=k, see [`soil_at`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub soil: Vec<Vec<TerrainTile>>,
+    /// |E| per element [V/m] of each electrostatics part (index into `Built::electro`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efield: Vec<Vec<f32>>,
 }
 
 /// Number of grid cells along a side of a deformable terrain tile.
@@ -505,7 +508,9 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
         soil.push(changed);
     }
     let contacts = b.sim.contacts(MAX_CONTACT_VECTORS);
-    Snapshot { t, bodies, nodes, mp, field, stress, arrows, contacts, particles, soil }
+    let posts = b.electro.clone();
+    let efield = posts.iter().map(|p| p.elem_field(&mut b.sim)).collect();
+    Snapshot { t, bodies, nodes, mp, field, stress, arrows, contacts, particles, soil, efield }
 }
 
 fn record(b: &mut Built, data: &mut [Vec<f64>]) {

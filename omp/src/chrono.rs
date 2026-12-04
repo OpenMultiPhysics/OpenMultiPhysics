@@ -158,6 +158,10 @@ unsafe extern "C" {
     fn omp_nodes_ext_force(s: *mut OmpSys, nodes: *const c_int, n: c_int, f: *const c_double) -> c_int;
     fn omp_nodes_ext_torque(s: *mut OmpSys, nodes: *const c_int, n: c_int, t: *const c_double) -> c_int;
     fn omp_node_scalar_bc(s: *mut OmpSys, node: c_int, fixed: c_int, v: c_double, fun: c_int) -> c_int;
+    fn omp_scalar_part_materials(s: *mut OmpSys, part: c_int, eps: *const c_double, sigma: *const c_double, nelem: c_int, mode: c_int) -> c_int;
+    fn omp_nodes_set_field(s: *mut OmpSys, first: c_int, count: c_int, v: *const c_double) -> c_int;
+    fn omp_node_potential_bc(s: *mut OmpSys, node: c_int, v: c_double, fun: c_int) -> c_int;
+    fn omp_node_scalar_rate_load(s: *mut OmpSys, node: c_int, q: c_double, fun: c_int) -> c_int;
     fn omp_mp_part_add(s: *mut OmpSys, mode: c_int, etype: c_int, xyz: D, nn: c_int, conn: *const c_int, ne: c_int, mat: D) -> c_int;
     fn omp_mp_nodes_bc(s: *mut OmpSys, solid: c_int, nodes: *const c_int, n: c_int, ty: c_int, v: c_double, fun: c_int) -> c_int;
     fn omp_mp_node_load(s: *mut OmpSys, solid: c_int, node: c_int, f: D, fun: c_int) -> c_int;
@@ -988,6 +992,34 @@ impl Sim {
 
     pub fn node_scalar_bc(&mut self, node: i32, fixed: bool, v: f64, fun: i32) -> R<()> {
         let r = unsafe { omp_node_scalar_bc(self.p, node, fixed as c_int, v, fun) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Electrostatics: materials per element of a Tetra 4_P part (mode 0: permittivity `eps`; mode 1: conductive
+    /// dielectric with conductivity `sigma` and permittivity `eps` in the rate term).
+    pub fn scalar_part_materials(&mut self, part: i32, eps: &[f64], sigma: &[f64], mode: i32) -> R<i32> {
+        if sigma.len() != eps.len() {
+            return Err("material lists of different lengths".into());
+        }
+        let r = unsafe { omp_scalar_part_materials(self.p, part, eps.as_ptr(), sigma.as_ptr(), eps.len() as c_int, mode) };
+        self.check(r)
+    }
+
+    /// Sets the scalar field of the scalar-field nodes first.. (rate 0).
+    pub fn nodes_set_field(&mut self, first: i32, v: &[f64]) -> R<i32> {
+        let r = unsafe { omp_nodes_set_field(self.p, first, v.len() as c_int, v.as_ptr()) };
+        self.check(r)
+    }
+
+    /// Electrode node: fixed potential v·fn(t), with the field rate by backward difference over the step.
+    pub fn node_potential_bc(&mut self, node: i32, v: f64, fun: i32) -> R<()> {
+        let r = unsafe { omp_node_potential_bc(self.p, node, v, fun) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Nodal source equal to the rate of q·fn(t) (injected current of a charge q·fn(t)).
+    pub fn node_scalar_rate_load(&mut self, node: i32, q: f64, fun: i32) -> R<()> {
+        let r = unsafe { omp_node_scalar_rate_load(self.p, node, q, fun) };
         self.check(r).map(|_| ())
     }
 

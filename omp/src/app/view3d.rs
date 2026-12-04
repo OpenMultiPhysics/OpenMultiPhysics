@@ -22,6 +22,8 @@ pub enum Field {
     Temperature,
     Stress,
     Scalar,
+    /// |E| of electrostatics parts, per element
+    EField,
 }
 
 /// Component id of pixels without any surface (picking).
@@ -793,7 +795,7 @@ impl KeyHasher {
                 self.f64(*height);
                 self.f64(*size);
             }
-            Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, color, name, stress, scalar } => {
+            Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, color, name, stress, scalar, efield } => {
                 self.u64(3);
                 self.u64(*comp as u64);
                 self.u64(match src {
@@ -808,6 +810,7 @@ impl KeyHasher {
                 self.str(name);
                 self.u64(stress.map(|s| s as u64).unwrap_or(u64::MAX));
                 self.u64(*scalar as u64);
+                self.u64(efield.map(|s| s as u64).unwrap_or(u64::MAX));
             }
             Visual::Link { a, b, style, comp } => {
                 self.u64(4);
@@ -876,6 +879,10 @@ impl KeyHasher {
         for m in &s.stress {
             self.pod(m);
         }
+        self.u64(s.efield.len() as u64);
+        for m in &s.efield {
+            self.pod(m);
+        }
         self.u64(s.particles.len() as u64);
         for m in &s.particles {
             self.pod(m);
@@ -908,6 +915,8 @@ struct Ctx<'a> {
     ext: f64,
     dmax: f32,
     smax: f32,
+    /// largest |E| of the electrostatics parts
+    emax: f32,
     flo: f32,
     fhi: f32,
     /// some multiphysics node has a temperature
@@ -1199,10 +1208,10 @@ impl<'a> Ctx<'a> {
                 let c = if self.dark { Color32::from_rgb(60, 64, 72) } else { Color32::from_rgb(190, 194, 200) };
                 sc.quad([-s, -s, *height], [s, -s, *height], [s, s, *height], [-s, s, *height], c);
             }
-            Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, color, name, stress, scalar } => {
+            Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, color, name, stress, scalar, efield } => {
                 sc.comp = *comp;
                 let field = view.field;
-                let (dmax, smax, flo, fhi) = (self.dmax, self.smax, self.flo, self.fhi);
+                let (dmax, smax, emax, flo, fhi) = (self.dmax, self.smax, self.emax, self.flo, self.fhi);
                 let fc = self.fixed.get(comp).copied();
                 let base = if self.hl(*comp) { HL_COL } else { fc.unwrap_or(Color32::from_rgb(color[0], color[1], color[2])) };
                 if !nodes.is_empty()
@@ -1254,22 +1263,27 @@ impl<'a> Ctx<'a> {
                 let cn = corner_normals_with(&pos, tris, &view.adjacency(tris, pos.len()));
                 // element stresses averaged to the nodes for smooth contours
                 let ext_elem = o.values.and_then(|nv| stress.and_then(|si| nv.elem.get(si)));
-                let node_stress: Option<Vec<f32>> = match (field, stress) {
-                    _ if o.values.is_some() && ext_elem.is_none() => None,
-                    (_, Some(si)) if fc.is_none() && (field == Field::Stress || ext_elem.is_some()) => ext_elem.or(snap.stress.get(*si)).map(|es| {
-                        let mut acc = vec![(0.0f32, 0u32); nodes.len()];
-                        for (ti, t) in tris.iter().enumerate() {
-                            let e = tri_elem.get(ti).copied().unwrap_or(0) as usize;
-                            let v = es.get(e).copied().unwrap_or(0.0);
-                            for k in t {
-                                if let Some(a) = acc.get_mut(*k as usize) {
-                                    a.0 += v;
-                                    a.1 += 1;
-                                }
+                let avg = |es: &[f32]| -> Vec<f32> {
+                    let mut acc = vec![(0.0f32, 0u32); nodes.len()];
+                    for (ti, t) in tris.iter().enumerate() {
+                        let e = tri_elem.get(ti).copied().unwrap_or(0) as usize;
+                        let v = es.get(e).copied().unwrap_or(0.0);
+                        for k in t {
+                            if let Some(a) = acc.get_mut(*k as usize) {
+                                a.0 += v;
+                                a.1 += 1;
                             }
                         }
-                        acc.iter().map(|(s, n)| if *n > 0 { s / *n as f32 } else { 0.0 }).collect()
-                    }),
+                    }
+                    acc.iter().map(|(s, n)| if *n > 0 { s / *n as f32 } else { 0.0 }).collect()
+                };
+                // |E| of an electrostatics part (per element), scaled by the largest |E| of the model
+                let efield_vals = if field == Field::EField && fc.is_none() && o.values.is_none() { efield.and_then(|ei| snap.efield.get(ei)) } else { None };
+                let node_scale = if efield_vals.is_some() { emax } else { smax };
+                let node_stress: Option<Vec<f32>> = match (field, stress) {
+                    _ if o.values.is_some() && ext_elem.is_none() => None,
+                    _ if efield_vals.is_some() => efield_vals.map(|es| avg(es)),
+                    (_, Some(si)) if fc.is_none() && (field == Field::Stress || ext_elem.is_some()) => ext_elem.or(snap.stress.get(*si)).map(|es| avg(es)),
                     _ => None,
                 };
                 par_build(sc, tris.len(), 4096, |sc, ti| {
@@ -1277,7 +1291,7 @@ impl<'a> Ctx<'a> {
                     let vw = t.map(|k| pos[k as usize]);
                     let cols = match &node_stress {
                         Some(ns) if ext_elem.is_some() => t.map(|k| ns.get(k as usize).copied().filter(|v| v.is_finite()).map(|v| self.cm(ext_t(v))).unwrap_or(base)),
-                        Some(ns) => t.map(|k| self.cm(ns.get(k as usize).copied().unwrap_or(0.0) / smax)),
+                        Some(ns) => t.map(|k| self.cm(ns.get(k as usize).copied().unwrap_or(0.0) / node_scale)),
                         None => t.map(vcol),
                     };
                     sc.tri_smooth(vw, cn[ti], cols);
@@ -1540,6 +1554,7 @@ impl View3D {
             }
         }
         let smax = snap.stress.iter().flatten().cloned().fold(1e-12f32, f32::max);
+        let emax = snap.efield.iter().flatten().cloned().filter(|v| v.is_finite()).fold(1e-30f32, f32::max);
         let (flo, fhi) = snap.field.iter().cloned().fold((f32::INFINITY, f32::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)));
         let has_t = snap.mp.iter().flatten().any(|p| p[3] != 0.0);
         let field = self.field;
@@ -1548,7 +1563,7 @@ impl View3D {
         let mut legend: Option<(&'static str, f32, f32)> = None;
         if o.values.is_none() {
             for v in visuals {
-                if let Visual::Mesh { src, stress, scalar, .. } = v {
+                if let Visual::Mesh { src, stress, scalar, efield, .. } = v {
                     let has_t = matches!(src, NodeSrc::Mp(_)) && has_t;
                     match field {
                         Field::Displacement => {
@@ -1556,6 +1571,7 @@ impl View3D {
                         }
                         Field::Stress if stress.is_some() => legend = Some(("σ_vM [Pa]", 0.0, smax)),
                         Field::Temperature if has_t => legend = Some(("T [K]", o.t_range.0, o.t_range.1)),
+                        Field::EField if efield.is_some() => legend = Some(("|E| [V/m]", 0.0, emax)),
                         Field::Scalar if *scalar && fhi > flo => legend = Some(("\u{1}field", flo, fhi)),
                         _ => {}
                     }
@@ -1591,6 +1607,7 @@ impl View3D {
             ext,
             dmax,
             smax,
+            emax,
             flo,
             fhi,
             has_t,

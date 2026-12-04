@@ -267,6 +267,19 @@ int omp_nodes_ext_torque(OmpSys* s, const int* nodes, int n, const double* t);
 int omp_nodes_ext_force(OmpSys* s, const int* nodes, int n, const double* f);
 // Scalar-field node: fixed value v * fn(t) (fixed = 1) or nodal source v * fn(t) (fixed = 0).
 int omp_node_scalar_bc(OmpSys* s, int node, int fixed, double v, int fn);
+// Electrostatics: materials per element of a Tetra 4_P part (nelem = element count of the part). mode 0:
+// ChContinuumElectrostatics with permittivity eps[e] (sigma ignored, may be null); mode 1:
+// ChContinuumConductiveDielectric (conductivity sigma[e], rate term eps[e]). Returns the number of materials made.
+int omp_scalar_part_materials(OmpSys* s, int part, const double* eps, const double* sigma, int nelem, int mode);
+// Sets the scalar field of ChNodeFEAxyzP nodes first..first+count-1 (rate 0; other node types are skipped).
+// Returns the number of nodes set.
+int omp_nodes_set_field(OmpSys* s, int first, int count, const double* v);
+// Electrode node: fixed potential v * fn(t), with the field rate set to the backward difference over the last
+// step (needed by the rate term of conductive dielectrics).
+int omp_node_potential_bc(OmpSys* s, int node, double v, int fn);
+// Nodal source equal to the rate of q * fn(t) (backward difference over the last step): injected current [A]
+// of a charge q * fn(t) [C] into a conductive dielectric.
+int omp_node_scalar_rate_load(OmpSys* s, int node, double q, int fn);
 
 // ---- FEA multiphysics (ChFEModelThermal / ChFEModelThermoDeformation / ChFEModelDeformation)
 // mode 0 thermal, 1 thermo-elastic, 2 elastic (St.Venant-Kirchhoff), 3 hyperelastic Neo-Hookean

@@ -386,7 +386,7 @@ impl ResultsView {
             self.view.track = None;
         }
         let avail: Vec<Field> = r_fields(r).into_iter().map(|x| x.0).collect();
-        self.view.field = [Field::Scalar, Field::Temperature, Field::Displacement].into_iter().find(|f| avail.contains(f)).unwrap_or(Field::None);
+        self.view.field = [Field::Scalar, Field::EField, Field::Temperature, Field::Displacement].into_iter().find(|f| avail.contains(f)).unwrap_or(Field::None);
         self.playing = r.kind == StudyKind::Modal;
         // schematic views of results without 3D geometry, in the order of preference
         let schematic = |r: &CaseResult| -> Option<RTab> {
@@ -2194,6 +2194,9 @@ fn r_fields(r: &CaseResult) -> Vec<(Field, String)> {
     }
     if f0.map(|f| !f.field.is_empty()).unwrap_or(false) {
         v.push((Field::Scalar, if r.field_name.is_empty() { "scalar field".to_string() } else { r.field_name.clone() }));
+    }
+    if f0.map(|f| f.efield.iter().any(|e| !e.is_empty())).unwrap_or(false) {
+        v.push((Field::EField, "electric field |E|".to_string()));
     }
     v
 }

@@ -356,6 +356,55 @@ fn initial_speed(p: &Project, c: &crate::model::Component) -> Option<f64> {
     Some(0.0)
 }
 
+/// Contact stiffness [N/m], contact mass [kg] and stability constant L of an FE part with SMC contact: k is the Hertz
+/// tangent stiffness at a penetration of the sphere-swept thickness (effective radius 0.1 m, the value of flat contact
+/// faces), m the mass a contact carries (a face triangle of a solid: 3 nodes of h³/8 each; one shell node; half a line
+/// element), L = 2 for solids and lines and 1 for shells (measured limits of ω·h in the explicit rule).
+fn fe_contact_estimate(c: &crate::model::Component) -> Option<(f64, f64, f64)> {
+    let rho = num(c, "rho").or_else(|| num(c, "density"));
+    let (Some(e_c), Some(r_s), Some(el), Some(rho)) = (num(c, "contact_young"), num(c, "contact_radius"), num(c, "size"), rho) else { return None };
+    if !(e_c > 0.0 && r_s > 0.0 && el > 0.0 && rho > 0.0) {
+        return None;
+    }
+    let k = e_c * (0.1 * r_s).sqrt();
+    let (m, limit) = match c.kind.as_str() {
+        "fe_solid" => (3.0 * rho * el.powi(3) / 8.0, 2.0),
+        "fe_shell" => (rho * num(c, "t").unwrap_or(0.005) * el * el / 4.0, 1.0),
+        _ => (rho * std::f64::consts::PI * num(c, "d").unwrap_or(0.01).powi(2) / 4.0 * el / 2.0, 2.0),
+    };
+    Some((k, m, limit))
+}
+
+/// Damping ratio ζ of a linear spring-dashpot contact (m·x'' + c·x' + k·x = 0, c = 2·ζ·√(m·k)) that gives the
+/// coefficient of restitution `cr` when the contact force may not become attractive (Schwager and Pöschel 2007):
+/// −ln(cr) = 2·θ·cot(θ), ζ = cos(θ) for cr ≥ e⁻², −ln(cr) = 2·τ·coth(τ), ζ = cosh(τ) below; the same relation as
+/// Chrono's SMC contact (ChContactSMC, restitution limited to ≥ 0.01). Solved by Newton iteration on q = θ².
+fn smc_damping_ratio(cr: f64) -> f64 {
+    if cr >= 1.0 {
+        return 0.0;
+    }
+    let target = -cr.max(0.01).ln();
+    let mut q = (std::f64::consts::PI / target).atan().powi(2);
+    for _ in 0..50 {
+        let (g, dg) = if q > 1e-6 {
+            let x = q.sqrt();
+            let cot = 1.0 / x.tan();
+            (2.0 * x * cot, (cot - x * (1.0 + cot * cot)) / x)
+        } else if q < -1e-6 {
+            let x = (-q).sqrt();
+            let coth = 1.0 / x.tanh();
+            (2.0 * x * coth, -(coth - x * (coth * coth - 1.0)) / x)
+        } else {
+            (2.0 - 2.0 * q / 3.0, -2.0 / 3.0 - 4.0 * q / 45.0)
+        };
+        let dq = (g - target) / dg;
+        q -= dq;
+        if dq.abs() < 1e-12 * (1.0 + q.abs()) {
+            break;
+        }
+    }
+    if q >= 0.0 { q.sqrt().cos() } else { (-q).sqrt().cosh() }
+}
 
 /// Unit tangents along the curve features of a 1D part (lines, polyline segments; arcs and helices sampled every few
 /// degrees). Imported point files are not read (no tangents).
@@ -1038,32 +1087,133 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         for c in p.components.iter().filter(|c| c.kind == "feeder") {
             err(&mut out, Some(c.id), "ChFeeder works with NSC contact only: select NSC in the Run Setup".into());
         }
-        // SMC contact of FE surfaces is integrated explicitly: the step must resolve the contact spring against the
-        // light surface nodes. Hertz stiffness at a penetration of the sphere-swept thickness (effective radius
-        // 0.1 m, the value of flat contact faces) against the mass a contact carries: ω·dt = √(k/m)·dt. Measured
-        // limits: a solid block gains energy from ω·dt ≈ 2 (stable at 1.9, unstable at 3.8), a shell from ≈ 1
-        // (stable at 0.7, unstable at 1.7).
-        if st.kind == StudyKind::Transient && !st.stiff_contact && st.dt > 0.0 {
+        // SMC contact of FE surfaces is integrated explicitly (the force of the start of the step acts over the whole
+        // step), so the step must resolve the contact spring and dashpot against the light surface nodes. For a
+        // node of mass m with a contact spring k and dashpot c the explicit (central difference) scheme is stable
+        // while  h²·k + 2·h·c ≤ 4·m  (c = 0: ω·h ≤ 2). k is the Hertz tangent stiffness at a penetration of the
+        // sphere-swept thickness (effective radius 0.1 m, the value of flat contact faces): E_c·√(0.1·r_s); c the
+        // Hertz damping 2·√(5/6)·ζ·√(k·m) of the restitution, which Chrono caps at m/(4·h) for explicit contact.
+        // m is the mass a contact carries (below). Measured limits: a solid block gains energy from ω·h ≈ 2 (stable
+        // at 1.9, unstable at 3.8), a cable (fea_contacts, node cloud: the same motion at ω·h = 0.24 to 0.96, energy
+        // +0.4 % at the peak at 1.9; unstable at 3.8: energy 18 → 89 J, at 7.7 it diverges) as the solid, a shell
+        // from ≈ 1 (stable at 0.7, unstable at 1.7), so the right-hand side is L²·m with L = 2 for solids and lines and
+        // L = 1 for shells.
+        // Only the linearized Euler rule (also the one used when joint limits, NSC contact or tracked vehicles force it)
+        // takes the contact force as an explicit load; the Newton integrators are checked below.
+        let linearized = st.integrator == crate::model::Integrator::EulerImplicitLinearized || crate::assemble::needs_linearized_euler(p).is_some();
+        if st.kind == StudyKind::Transient && !st.stiff_contact && st.dt > 0.0 && linearized {
             for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "fe_solid" | "fe_shell" | "fe_line") && choice(c, "contact") != "None") {
-                let rho = num(c, "rho").or_else(|| num(c, "density"));
-                let (Some(e_c), Some(r_s), Some(h), Some(rho)) = (num(c, "contact_young"), num(c, "contact_radius"), num(c, "size"), rho) else { continue };
-                if !(e_c > 0.0 && r_s > 0.0 && h > 0.0 && rho > 0.0) {
-                    continue;
-                }
-                let k = e_c * (0.1 * r_s).sqrt();
-                // contact mass: a face triangle of a solid (3 nodes of h³/8 each), one shell node, half a line element
-                let (m, limit) = match c.kind.as_str() {
-                    "fe_solid" => (3.0 * rho * h.powi(3) / 8.0, 2.0),
-                    "fe_shell" => (rho * num(c, "t").unwrap_or(0.005) * h * h / 4.0, 1.0),
-                    _ => (rho * std::f64::consts::PI * num(c, "d").unwrap_or(0.01).powi(2) / 4.0 * h / 2.0, 1.0),
-                };
-                let w_dt = (k / m).sqrt() * st.dt;
-                if w_dt > limit {
+                let Some((k, m, limit)) = fe_contact_estimate(c) else { continue };
+                let h = st.dt;
+                let zeta = smc_damping_ratio(num(c, "contact_restitution").unwrap_or(0.2));
+                let damp = (2.0 * (5.0f64 / 6.0).sqrt() * zeta * (k * m).sqrt()).min(m / (4.0 * h));
+                let lhs = h * h * k + 2.0 * h * damp;
+                let rhs = limit * limit * m;
+                if lhs > rhs {
+                    // largest step with h²·k + 2·h·c ≤ L²·m (c at its undamped-limit value): positive root
+                    let h_ok = (-damp + (damp * damp + k * rhs).sqrt()) / k;
                     warn(&mut out, Some(c.id), format!(
-                        "SMC contact of this FE part is not resolved by the time step: contact stiffness ≈ {k:.2e} N/m against a contact mass ≈ {m:.2e} kg gives ω·dt ≈ {w_dt:.2} (the contact force is explicit and creates energy above ≈ {limit}). Use a smaller step (dt ≲ {} s), a softer contact Young's modulus, or stiff contact with a direct solver (Run Setup)",
-                        crate::model::fmt_num(st.dt * limit / w_dt)
+                        "SMC contact of this FE part is not resolved by the time step: h²·k + 2·h·c = {lhs:.2e} kg exceeds the explicit stability limit {} ≈ {rhs:.2e} kg (step h = {} s, contact stiffness k ≈ {k:.2e} N/m, contact damping c ≈ {damp:.2e} N·s/m, node mass m ≈ {m:.2e} kg): the contact force is explicit and creates energy above it. Use a smaller step (dt ≲ {} s), a softer contact Young's modulus, a heavier mesh (larger elements or density), or stiff contact with a direct solver (Run Setup)",
+                        if limit == 2.0 { "4·m" } else { "m" },
+                        crate::model::fmt_num(h),
+                        crate::model::fmt_num(h_ok)
                     ));
                 }
+            }
+        }
+        // Newton integrators (Euler implicit, HHT-α, Newmark) with the contact force evaluated at every Newton iterate but
+        // without the contact Jacobian (stiff contact off): the iteration on the contact force is a fixed-point
+        // iteration x ← x_pred + β·h²·(1 + α)·M⁻¹·F(x), which converges only when (1 + α)·β·h²·k/m < 1 (k: tangent
+        // stiffness of the contact, m: mass it acts on). Euler implicit: β = 1, α = 0 → h²·k/m < 1 (ω·h < 1); HHT-α
+        // with the α = −0.2 of the Run Setup, β = (1 − α)²/4 = 0.36 → h²·k/m < 1/(0.8·0.36) ≈ 3.5; Newmark with the
+        // Chrono defaults (γ = 0.6, β = 0.3) → h²·k/m < 1/0.3 ≈ 3.3. Contact damping adds to the iteration factor and
+        // is not included. With stiff contact the Jacobian makes the Newton iteration converge at any step.
+        let newton_limit = match st.integrator {
+            _ if linearized => None,
+            crate::model::Integrator::EulerImplicit => Some(1.0),
+            crate::model::Integrator::Hht => Some(1.0 / (0.8 * 0.36)),
+            crate::model::Integrator::Newmark => Some(1.0 / 0.3),
+            crate::model::Integrator::EulerImplicitLinearized => None,
+        };
+        if let (Some(limit), true, true) = (newton_limit, st.kind == StudyKind::Transient && !st.stiff_contact, st.dt > 0.0) {
+            let h2 = st.dt * st.dt;
+            let g = (st.gravity[0].powi(2) + st.gravity[1].powi(2) + st.gravity[2].powi(2)).sqrt();
+            // (part, stiffness [N/m], mass [kg]) of every contacting FE part and rigid body
+            let mut items: Vec<(&crate::model::Component, f64, f64, &str)> = vec![];
+            for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "fe_solid" | "fe_shell" | "fe_line") && choice(c, "contact") != "None") {
+                if let Some((k, m, _)) = fe_contact_estimate(c) {
+                    items.push((c, k, m, "contact mass of a surface element"));
+                }
+            }
+            // rigid bodies: Hertz tangent stiffness 2·E_eff·√(R·δ) at the penetration δ that carries the weight m·g
+            // ((4/3)·E_eff·√R·δ^1.5 = m·g; a faster impact penetrates deeper, so this is a lower bound), against a partner
+            // of the same material (the floor's if there is one) and of infinite mass; R is the sphere radius, else the
+            // 0.1 m of flat contact faces as for FE parts. ν = 0.3 (Chrono's default).
+            let floor_e = p.components.iter().filter(|c| c.kind == "floor").filter_map(|c| num(c, "young")).fold(None, |a: Option<f64>, e| Some(a.map_or(e, |x| x.max(e))));
+            for c in p.components.iter().filter(|c| c.kind == "body" && flag(c, "collide") && !flag(c, "fixed")) {
+                let Some(e_b) = num(c, "young").filter(|e| *e > 0.0) else { continue };
+                let q = crate::assemble::P { comp: c, project: p, case: 0 };
+                let vol = match choice(c, "shape").as_str() {
+                    "Box" => q.vec3("size").ok().map(|v| v[0] * v[1] * v[2]),
+                    "Sphere" => num(c, "radius").map(|r| 4.0 / 3.0 * std::f64::consts::PI * r.powi(3)),
+                    "Cylinder" => num(c, "radius").zip(num(c, "length")).map(|(r, l)| std::f64::consts::PI * r * r * l),
+                    "Ellipsoid" => q.vec3("semi").ok().map(|v| 4.0 / 3.0 * std::f64::consts::PI * v[0] * v[1] * v[2]),
+                    _ => None,
+                };
+                let m = if choice(c, "mass_mode") == "From density" { num(c, "density").zip(vol).map(|(d, v)| d * v) } else { num(c, "mass") };
+                let Some(m) = m.filter(|m| *m > 0.0) else { continue };
+                if g <= 0.0 {
+                    continue; // no weight, no penetration scale to estimate the stiffness at
+                }
+                let r = if choice(c, "shape") == "Sphere" { num(c, "radius").unwrap_or(0.1) } else { 0.1 };
+                let e_p = floor_e.unwrap_or(e_b);
+                let e_eff = 1.0 / ((1.0 - 0.09) * (1.0 / e_b + 1.0 / e_p));
+                let delta = (3.0 * m * g / (4.0 * e_eff * r.sqrt())).powf(2.0 / 3.0);
+                items.push((c, 2.0 * e_eff * (r * delta).sqrt(), m, "body mass"));
+            }
+            for (c, k, m, what) in items {
+                let ratio = h2 * k / m;
+                if ratio > limit {
+                    warn(&mut out, Some(c.id), format!(
+                        "SMC contact without contact Jacobian under {}: the Newton iteration on the contact force converges only while h²·k/m < {limit:.1}, here h²·k/m ≈ {ratio:.1} (step h = {} s, contact stiffness k ≈ {k:.2e} N/m, {what} m ≈ {m:.2e} kg), so the iterations stall or diverge. Switch on stiff contact in the Run Setup (the contact Jacobian makes the Newton iteration converge at any step; direct solver), or use the linearized Euler integrator, or a step below h_max = {} s",
+                        st.integrator.name(),
+                        crate::model::fmt_num(st.dt),
+                        crate::model::fmt_num((limit * m / k).sqrt())
+                    ));
+                }
+            }
+        }
+    }
+    // HHT-α and Newmark (trapezoidal family) are A-stable but not L-stable: for a first-order field (temperature)
+    // they do not damp the modes that are fast against the step. A mesh mode of a diffusion problem decays with the
+    // rate λ ≈ 4/τ, τ = ρ·c_p·h²/k (the largest eigenvalue of linear elements of size h), so the amplification
+    // factor of the trapezoidal rule, (1 − λ·dt/2)/(1 + λ·dt/2), is −0.9 at dt = 10·τ (λ·dt = 40): the fastest modes
+    // ring with alternating sign for tens of steps instead of decaying, and it tends to −1 for larger steps. Euler
+    // implicit is L-stable (factor → 0). 10·τ is where the damping per step of those modes drops below 10 %.
+    // Lumped heat networks use backward Euler whatever the integrator and are not affected.
+    if st.kind == StudyKind::Transient && st.dt > 0.0 && matches!(st.integrator, crate::model::Integrator::Hht | crate::model::Integrator::Newmark) && crate::assemble::needs_linearized_euler(p).is_none() {
+        for c in p.components.iter().filter(|c| c.kind == "fe_solid") {
+            let ph = choice(c, "physics");
+            if !(ph == "Thermal (multiphysics)" || ph == "Thermo-elastic (multiphysics)" || ph.starts_with("Scalar field: heat")) {
+                continue;
+            }
+            let (Some(rho), Some(cp), Some(k), Some(size)) = (num(c, "rho"), num(c, "cp"), num(c, "k"), num(c, "size")) else { continue };
+            // the smallest elements (graded meshes) have the shortest time constant
+            let h = num(c, "min_size").filter(|m| *m > 0.0).map_or(size, |m| m.min(size));
+            if !(rho > 0.0 && cp > 0.0 && k > 0.0 && h > 0.0) {
+                continue;
+            }
+            let tau = rho * cp * h * h / k;
+            if st.dt > 10.0 * tau {
+                warn(&mut out, Some(c.id), format!(
+                    "{} is not L-stable for the temperature field of this thermal FE part: the step {} s is {:.0}× its smallest thermal time constant ρ·c_p·h²/k ≈ {} s (h = {} m), so the fastest temperature modes are not damped but ring with amplification factors near −1 (oscillating temperatures, overshoot at sharp heating). Choose Euler implicit (Newton) in the Run Setup (L-stable), or a step ≲ {} s (10 time constants)",
+                    st.integrator.name(),
+                    crate::model::fmt_num(st.dt),
+                    st.dt / tau,
+                    crate::model::fmt_num(tau),
+                    crate::model::fmt_num(h),
+                    crate::model::fmt_num(10.0 * tau)
+                ));
             }
         }
     }

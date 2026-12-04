@@ -545,6 +545,9 @@ impl St<'_> {
 pub struct Circuit {
     pub elems: Vec<Elem>,
     pub n_nodes: usize,
+    /// shunt conductance of each node to ground [S] (index = node; GMIN unless a coupled part with very small
+    /// admittances lowers it at its nodes)
+    pub gmin: Vec<f64>,
     pub legs: Vec<Leg>,
     pub ctrls: Vec<Controller>,
     pub opts: Options,
@@ -927,7 +930,7 @@ impl Circuit {
         self.z.iter_mut().for_each(|v| *v = 0.0);
         let mut st = St { a: &mut self.a, z: &mut self.z };
         for k in 1..nn {
-            st.a.add(k - 1, k - 1, GMIN);
+            st.a.add(k - 1, k - 1, self.gmin[k]);
         }
         for e in &self.elems {
             stamp_elem(e, &mut st, mode, t, nn);
@@ -2379,7 +2382,7 @@ impl Circuit {
         let cm = |re: f64, im: f64| Complex64::new(re, im);
         let zero_src = inject.is_some();
         for k in 1..nn {
-            a[(k - 1) * n + k - 1] += cm(GMIN, 0.0);
+            a[(k - 1) * n + k - 1] += cm(self.gmin[k], 0.0);
         }
         let admit = |p: Node, q: Node, y: Complex64, a: &mut Vec<Complex64>, add: &mut dyn FnMut(Option<usize>, Option<usize>, Complex64, &mut Vec<Complex64>)| {
             let (rp, rq) = (rw(p), rw(q));

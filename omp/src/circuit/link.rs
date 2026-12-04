@@ -41,6 +41,9 @@ pub struct Runtime {
     pub zprobes: Vec<(String, usize, usize)>,
     /// no Chrono components besides the circuit (a dummy shaft keeps the Chrono clock running)
     pub pure: bool,
+    /// electrodes of electrostatics parts wired to the circuit: (Chrono function of the electrode potential,
+    /// circuit node), set to the node voltage after every circuit step
+    pub electrodes: Vec<(i32, usize)>,
 }
 
 impl Runtime {
@@ -224,6 +227,7 @@ impl Built {
             }
             let r = rt.circuit.advance(dt);
             if r.is_ok() {
+                push_electrodes(&mut self.sim, &rt);
                 for (l, wb) in rt.links.iter().zip(w_bar) {
                     if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
                         self.sim.shaft_torque_set(l.item, m.t_int / dt + l.damp * wb);
@@ -256,6 +260,8 @@ impl Built {
     /// then the static equilibrium of the Chrono system.
     pub fn do_static(&mut self, nonlinear: bool) -> Result<(), String> {
         self.static_fields()?;
+        if let Some(rt) = self.circuit.as_ref() {
+            push_electrodes(&mut self.sim, rt);
         }
         if self.circuit.as_ref().is_some_and(|rt| rt.pure) {
             return Ok(());
@@ -440,6 +446,12 @@ fn static_self_heat(c: &mut Circuit) {
     }
 }
 
+/// Potentials of the electrodes wired to the circuit: the node voltages of the latest circuit state.
+fn push_electrodes(sim: &mut crate::chrono::Sim, rt: &Runtime) {
+    for (fid, node) in &rt.electrodes {
+        let v = if *node == 0 { 0.0 } else { rt.circuit.x[*node - 1] };
+        sim.function_set_const(*fid, v);
+    }
 }
 
 // ----------------------------------------------------------------------------------- connectivity
@@ -473,7 +485,8 @@ fn find(p: &mut [usize], i: usize) -> usize {
 impl Nets {
     pub fn new(project: &Project) -> Nets {
         let mut keys: Vec<(u32, String, Domain)> = vec![];
-        for c in project.components.iter().filter(|c| super::is_circuit(&c.kind)) {
+        // electrodes (voltage_bc) have a 'pin' that wires them to a circuit node
+        for c in project.components.iter().filter(|c| super::is_circuit(&c.kind) || c.kind == "voltage_bc") {
             for pt in library::interfaces_of(c) {
                 if matches!(pt.domain, Domain::Electric | Domain::Signal) {
                     keys.push((c.id, pt.name.clone(), pt.domain));
@@ -1199,13 +1212,163 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         links.push(MotorLink { elem: ei, shaft: sid, item, housing, theta0, damp });
     }
 
+    // electrostatics parts wired to the circuit: their electrodes form a multi-port seen from the circuit. Between
+    // electrodes k and j a capacitor −C_kj and a resistor 1/(−G_kj), from electrode k to ground Σ_j C_kj and Σ_j G_kj
+    // (Maxwell matrices of the part: the branch currents sum to I = C dV/dt + G V). Electrodes that are not wired
+    // keep their imposed potential through a voltage source on a node of their own; time-varying space charge draws
+    // the induced current Q_ρ·dg/dt from the electrode node.
+    let mut extra_nodes = 0usize;
+    let mut el_links: Vec<(i32, usize)> = vec![];
+    // parts with a port and the circuit node of each of their electrodes, to start them at the circuit's state of t = 0
+    let mut el_starts: Vec<(std::sync::Arc<crate::fe::electro::Post>, Vec<usize>)> = vec![];
+    // nodes of the ports and the largest shunt conductance each port tolerates (the circuit's GMIN is lowered there)
+    let mut port_gmin: Vec<(usize, f64)> = vec![];
+    for post in &cx.electro_posts {
+        let Some(port) = post.port() else { continue };
+        let first_extra = nets.n_nodes + extra_nodes;
+        let mut node = Vec::with_capacity(port.electrodes.len());
+        for e in &port.electrodes {
+            if e.wired {
+                node.push(nets.n(e.comp, "pin"));
+            } else {
+                let k = nets.n_nodes + extra_nodes;
+                extra_nodes += 1;
+                let wave = Waveform::Func(e.v.clone());
+                let src = Src { p: k, n: 0, last: wave.eval(0.0), wave, ac_mag: 0.0, ac_phase: 0.0 };
+                elems.push(Elem { emit: false, ..Elem::new(&post.name, &e.name, Kind::V(src)) });
+                node.push(k);
+            }
+        }
+        let n = node.len();
+        let cmax = port.c.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+        let gmax = port.g.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+        // negative branches (a discrete Maxwell matrix need not be an M-matrix: obtuse tetrahedra, electrodes that
+        // screen each other) cannot be stamped: the circuit engine takes capacitors and resistors as positive. They
+        // are left out and reported with their size relative to the largest matrix entry.
+        let (mut neg_c, mut neg_g) = (0.0f64, 0.0f64);
+        for k in 0..n {
+            for j in k..n {
+                let (a, b, c, g) = if j == k {
+                    (node[k], 0, port.c[k].iter().sum::<f64>(), port.g[k].iter().sum::<f64>())
+                } else {
+                    (node[k], node[j], -port.c[k][j], -port.g[k][j])
+                };
+                if a == b {
+                    continue;
+                }
+                if c < -1e-12 * cmax {
+                    neg_c = neg_c.max(-c);
+                }
+                if g < -1e-12 * gmax {
+                    neg_g = neg_g.max(-g);
+                }
+                if c > 1e-12 * cmax {
+                    elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::C { a, b, c, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }) });
+                }
+                if g > 1e-12 * gmax && g > 0.0 {
+                    let r = 1.0 / g;
+                    elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::R { a, b, r, r0: r, heat: None }) });
+                }
+            }
+        }
+        // relaxation modes of a conductive part (Maxwell–Wagner): admittance (f fᵀ/λ) s/(s + λ) each, a series R-C
+        // of C = |f|²/λ², R C = 1/λ driven by the weighted electrode voltage fᵀu/|f| and feeding back the currents
+        // f_k i/|f|. Two electrodes (f = (c, −c)): the branch lies between them. More: ideal transformers of ratio
+        // f_k/|f| from each electrode (referred to the last one) in series sum the weighted voltage. Modes faster
+        // than a tenth of the time step are stamped as the capacitance alone.
+        for m in &port.modes {
+            let fs = m.f.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if !(fs > 0.0) || !(m.lambda > 0.0) {
+                continue;
+            }
+            let last = n - 1;
+            let (top, bottom, scale) = if n == 2 {
+                if node[0] == node[1] {
+                    continue;
+                }
+                let c = 0.5 * (m.f[0] - m.f[1]);
+                (node[0], node[1], c * c)
+            } else {
+                let mut x_prev = node[last];
+                for (k, fk) in m.f.iter().enumerate().take(last) {
+                    if fk.abs() <= 1e-12 * fs || node[k] == node[last] {
+                        continue;
+                    }
+                    let x = nets.n_nodes + extra_nodes;
+                    extra_nodes += 1;
+                    elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::Xfmr { p1: x, n1: x_prev, p2: node[k], n2: node[last], ratio: fk / fs }) });
+                    x_prev = x;
+                }
+                if x_prev == node[last] {
+                    continue;
+                }
+                (x_prev, node[last], fs * fs)
+            };
+            let c = scale / (m.lambda * m.lambda);
+            if m.lumped {
+                elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::C { a: top, b: bottom, c, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }) });
+            } else {
+                let y = nets.n_nodes + extra_nodes;
+                extra_nodes += 1;
+                let r = m.lambda / scale;
+                elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::R { a: top, b: y, r, r0: r, heat: None }) });
+                elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::C { a: y, b: bottom, c, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }) });
+            }
+        }
+        for (k, f) in port.induced.iter().enumerate() {
+            if let Some(f) = f
+                && node[k] != 0 {
+                    let wave = Waveform::Func(f.clone());
+                    let src = Src { p: 0, n: node[k], last: wave.eval(0.0), wave, ac_mag: 0.0, ac_phase: 0.0 };
+                    elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::I(src)) });
+                }
+        }
+        if neg_c > 0.0 || neg_g > 0.0 {
+            cx.log.push(format!(
+                "{}: circuit port: negative branches left out (largest capacitance {:.3e} F = {:.2e} of the largest matrix entry, conductance {:.3e} S = {:.2e}); refine the mesh between the electrodes if this is not small",
+                post.name,
+                neg_c,
+                if cmax > 0.0 { neg_c / cmax } else { 0.0 },
+                neg_g,
+                if gmax > 0.0 { neg_g / gmax } else { 0.0 }
+            ));
+        }
+        for e in &port.electrodes {
+            if e.wired {
+                el_links.push((e.fid, nets.n(e.comp, "pin")));
+            }
+        }
+        if port.gmin > 0.0 {
+            for k in node.iter().copied().chain(first_extra..nets.n_nodes + extra_nodes) {
+                port_gmin.push((k, port.gmin));
+            }
+        }
+        el_starts.push((post.clone(), node));
+        if !port.exact {
+            cx.log.push(format!("{}: the elements have several relaxation times ε/σ; the circuit sees the part as C ∥ G without its relaxation modes", post.name));
+        }
+    }
+    let mut circuit = Circuit::new(nets.n_nodes + extra_nodes, elems, legs, ctrls, opts)?;
+    for (k, g) in port_gmin {
+        if k > 0 && k < circuit.gmin.len() {
+            circuit.gmin[k] = circuit.gmin[k].min(g);
+        }
+    }
     circuit.init()?;
+    // wired electrodes start at the node voltages of the circuit's initial state (the DC operating point, or the
+    // state of the initial conditions with the sources at t = 0), and their parts' initial fields follow
+    for (post, node) in &el_starts {
+        let v: Vec<f64> = node.iter().map(|n| if *n == 0 { 0.0 } else { circuit.x[*n - 1] }).collect();
+        post.start_wired(&mut cx.sim, &v)?;
+    }
     let nl = circuit.labels.len();
     for i in 0..nl {
         let (c, n, u) = circuit.labels[i].clone();
         cx.ch(&c, &n, &u, Probe::Circuit(i));
     }
     cx.log.push(format!("circuit: {} nodes, {} elements, {} output channels, {} motor(s) coupled to Chrono shafts", circuit.n_nodes, circuit.elems.len(), nl, links.len()));
+    Ok(Some(Runtime { circuit, links, zprobes, pure, electrodes: el_links }))
+}
 
 /// Electromagnetic damping c = −dT/dω [N·m·s] of a voltage-fed machine on a shaft, from the back-EMF at constant
 /// terminal voltage: k²/R_a of a DC motor, (Bl)²/R_e of a voice coil (the largest Bl of a table), 1.5·p²·ψ²/R_r of

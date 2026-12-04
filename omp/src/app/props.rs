@@ -969,11 +969,20 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
             egui::Grid::new(format!("g_{id}_{group}")).num_columns(2).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
                 for p in visible {
                     label_info(ui, p.label, &omp::docs::param_help(def.kind, p.key));
+                    // the potential of an electrode is ignored while its circuit pin is wired
+                    let pin_wired = comp.kind == "voltage_bc"
+                        && p.key == "V"
+                        && project.connections.iter().any(|c| (c.a.comp == id && c.a.interface == "pin") || (c.b.comp == id && c.b.interface == "pin"));
                     let mut val = comp.params.get(p.key).cloned().unwrap_or_else(|| p.default.clone());
                     // display unit of this attribute (empty = the definition's unit), kept in the component
                     let mut disp = comp.units.get(p.key).cloned().unwrap_or_default();
                     let disp_before = disp.clone();
-                    if value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs) {
+                    let res = ui.add_enabled_ui(!pin_wired, |ui| value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs));
+                    let edited = res.inner;
+                    if pin_wired {
+                        res.response.on_hover_text("Ignored: the 'pin' interface is wired, the potential is the voltage of the circuit node.");
+                    }
+                    if edited {
                         comp.params.insert(p.key.to_string(), val);
                         changed = true;
                     }

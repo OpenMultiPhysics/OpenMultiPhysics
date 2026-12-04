@@ -242,15 +242,13 @@ jobs:
       # build.rs only apply to the executables (rustc-link-arg-bins), so the test executables import the bridge and
       # oneMKL DLLs at load time: every library folder is put on PATH (Windows) / LD_LIBRARY_PATH (Linux; the build
       # tree RUNPATHs do not cover oneMKL or the conda libraries of Cantera). macOS finds everything through the
-      # absolute rpaths of build.rs. Cost: compiling and (thin-LTO) linking four test executables, then running them.
+      # absolute rpaths of build.rs. Cost: compiling and (thin-LTO) linking one test executable (`solver`), then running the four tests.
       - name: Direct solver tests
         timeout-minutes: 45   # a regressed solver (rank-revealing QR on the 55k-unknown models) would otherwise run for hours
         run: |
-          TESTS="--test static_solver_large_model --test parallel_static_solves --test sparse_solvers_agree --test frequency_redundant_constraints"
-          # shellcheck disable=SC2086
-          cargo test --release -p omp --locked $TESTS --no-run
-          # the bridge directory of the build that produced these test executables (see "Build omp (release)" above)
-          BRIDGE="$(OMP_BRIDGE_CARGO_ARGS="test --release -p omp --locked $TESTS --no-run" scripts/bridge_dir.sh)"
+          cargo test --release -p omp --locked --test solver --no-run
+          # the bridge directory of the build that produced this test executable (see "Build omp (release)" above)
+          BRIDGE="$(OMP_BRIDGE_CARGO_ARGS="test --release -p omp --locked --test solver --no-run" scripts/bridge_dir.sh)"
           CHRONO="${OMP_CHRONO_DIR:-$PWD/build/chrono}"
           CANTERA="${OMP_CANTERA_DIR:-$PWD/build/cantera}"
           if command -v cygpath >/dev/null; then CHRONO="$(cygpath -u "$CHRONO")"; CANTERA="$(cygpath -u "$CANTERA")"; fi
@@ -270,8 +268,7 @@ jobs:
             Windows) export PATH="$LIBS:$PATH" ;;
             Linux)   export LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
           esac
-          # shellcheck disable=SC2086
-          cargo test --release -p omp --locked $TESTS
+          cargo test --release -p omp --locked --test solver -- static_solver_large_model parallel_static_solves sparse_solvers_agree frequency_redundant_constraints
 
       - name: Verify Cantera is linked into the bridge
         run: |

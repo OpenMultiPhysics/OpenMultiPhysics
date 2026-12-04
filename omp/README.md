@@ -702,7 +702,7 @@ integral is not reset at a restart (v is continuous). The anti-windup clamp is a
 the error calls for more output, so the demand climbs back through the restart level; inside the band it integrates in both
 directions, so over a cycle the error integrates to zero and the controlled quantity oscillates around the set-point
 (a clamp at `u_min` itself would freeze the integral at its highest value and leave the room below the set-point). It works with every
-target and with both actions. Example: *Room air conditioner* (`ref_heat_pump_pid`); test `control_pid_cutoff`.
+target and with both actions. Example: *Room air conditioner* (`ref_heat_pump_pid`); tests `control_pid_cutoff_*`.
 
 Channels of the block: setpoint, measurement, error, output, integral and enabled (examples: the battery cooling,
 thermoelectric fridge and room examples above, the *room air conditioner* of the Refrigeration section, the
@@ -1654,9 +1654,9 @@ Finite element part geometry and meshing are edited in the app's FE part editor,
 | Springs in static / modal studies; modal studies of larger models | sag m·g/k and √(k/m)/2π; requested number of modes | closed form; chain of shafts and torsion springs |
 | Exothermic reaction on a thermal mass (Semenov) | runaway above, bounded below the critical cooling conductance | G_c = e·Q·k(T₀)·T_a/T₀² |
 | CFD: cylinder at Re = 100, spring-mounted cylinder, natural convection, actuator-disk rotor (skipped without the FluidX3D helper and an OpenCL device) | Strouhal number and C_d, added-mass frequency, Nusselt number, induced velocity | St ≈ 0.165 and C_d ≈ 1.35, f_n·√(m/(m + m_a)), Churchill–Chu, momentum theory v_i = √(T/2ρA) |
-| Tool layer (assistant / MCP) and model-check messages | channel and coupling descriptions, error texts, warnings in run results | `mcp_tools`, `validate_general`, `demo_registry` tests |
+| Tool layer (assistant / MCP) and model-check messages | channel and coupling descriptions, error texts, warnings in run results | `mcp_tools`, `model_check_*`, `demo_registry_*` tests |
 
-### Test index (`omp/tests/`, one file per test)
+### Test index (`omp/tests/<module>/`, grouped by physics module)
 
 Every integration test, grouped by domain, with the numeric tolerance(s) its assertions use (the main ones where a test has several; "structural" tests assert that something exists or has a given text, not a number). CFD tests are skipped without the FluidX3D helper and an OpenCL device. This index does not report results: rows marked *not yet verified by a run* have not been confirmed by a test run yet.
 
@@ -1684,6 +1684,7 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `linear_motor_axis` | linear motors along their set axis | x(t) = f(t); F·t²/(2m) | 1e-3 (position motor); 1 % (force motor) |
 | `prescribed_motion_world_axes` | Prescribed Motion in world axes, rotated body | reaction amplitude m·A·ω² | 1e-6 m; 1 % (reaction) |
 | `support_reaction_sign` | support reactions on bodies and FE parts | Fz = +m·g (force on the part) | 1e-3 |
+| `support_reaction_sign_roller` | roller (partial support) on the translational nodes of an FE part: Warren truss (`truss`), pin at one end, roller at the other, 10 kN at mid-span | both supports exert Fz = +F/2 = 5 kN on the truss (force on the part); Σ Fz = F | 1e-3 of the load |
 | `mesh_body_local_force` | mesh body with COM offset, body-fixed force | a_COM = F/m, α = J⁻¹·((p_ref − p_COM) × F) | 1e-3 of the acceleration magnitude |
 | `brake_stopping_time` | shaft brake and 3D joint brake | constant deceleration T/J | 1 % (shaft brake), 2 % (joint brake) |
 | `freewheel_one_way` | freewheel driven by an oscillating input | output never turns backward | no backward speed beyond 1e-3 of the peak; torque < 1e-2 N·m while overrunning |
@@ -1702,7 +1703,8 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `cube_tipping_force` | 5 cm cube on the floor (μ = 0.8), horizontal force at the top face, NSC and SMC | tips when F·h > m·g·b/2 (F_tip = m·g/2 for h = b); contact points on the true faces whatever the collision margin | stays at 0.95·F_tip, tips at 1.05·F_tip |
 | `sparse_solvers_agree` | every direct sparse solver (btest_FEA_sparse_solver) | same response | 1e-6 + 1e-5 relative |
 | `rolling_sphere` | sphere rolling down a slope | a = (5/7)·g·sin θ | 3 % |
-| `rolling_friction_sphere_decel` | sphere rolling on a floor with rolling friction μ_r = 5 mm (NSC with the PSOR solver, and SMC) | a = 5·μ_r·g/(7·R), s = 7·R·v0²/(10·μ_r·g) | 3 % |
+| `rolling_friction_sphere_decel_nsc` | sphere rolling on a floor with rolling friction μ_r = 5 mm (NSC rolling friction cone with the PSOR solver) | a = 5·μ_r·g/(7·R), s = 7·R·v0²/(10·μ_r·g) | 3 % |
+| `rolling_friction_sphere_decel_smc` | the same sphere with smooth contact (SMC rolling / spinning resistance torque) | a = 5·μ_r·g/(7·R), s = 7·R·v0²/(10·μ_r·g) | 3 % |
 | `sliding_to_rolling` | sphere sliding then rolling (NSC) | t* = 2·v0/(7·μ·g), v = 5·v0/7 | 1 % |
 | `sliding_block_friction` | box on a slope, Coulomb friction (SMC) | a = g·(sin θ − μ·cos θ) | 3 % |
 | `incline_stick_slip` | stick / slip threshold (NSC) | tan θ < μ sticks | drift < 1e-4 m (stick); 2 % (slide) |
@@ -1712,6 +1714,8 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `ellipsoid_pair_contact` | ellipsoid pairs (3 cm and 30 cm, SMC and NSC): flat stack, yawed stack, mirrored tilted pairs under load, tips along x; flat ellipsoid on a fixed sphere and across a fixed cylinder | rest center distance d = c_A + c_B (stack, tips) or 2·\|S·Rᵀ·e\| (mirrored pair), R + c (sphere, cylinder), less the Hertz penetration (R_eff from the radii of curvature at the contact); force on B = m·g + load = −force on A | 15 % of δ_Hertz + 5e-4·d (SMC), 5e-4·d (NSC); 0.5 % (SMC force), 5 % (NSC); 1e-3 (action = reaction) |
 | `collision_restitution` | central collision of two spheres (NSC) | momentum; elastic formulas for e = 1 | momentum 1e-3; velocities 2 % of the approach speed; rebound height 2 % |
 | `collision_envelope_applied` | assembly of bodies of different size on a floor, NSC and SMC, with and without study values; a 10 m cylinder | the collision envelope / margin the bridge reports per body: study values as given, 0 = automatic (margin min(0.01, 2 % of the smallest half dimension), NSC envelope min(0.03, 50 %)); long cylinders are split into segments | exact |
+| `collision_margin_automatic` | automatic collision margin and envelope per body; long cylinders and slender boxes stay one collision shape | margin min(0.01 m, max(2 % of the smallest half dimension, 1e-4 m)); NSC envelope min(0.03 m, max(50 % of it, 1 mm)); values read from the bridge | exact |
+| `collision_segment_seams` | sphere rolling along the top of a fixed 10 m cylinder and a 10 m box (SMC): long shapes are not split into segments | constant height and speed (no friction work in pure rolling, v = 1 m/s) | 1e-6 m (height); 1e-4 m/s (speed) |
 | `smc_restitution_hooke_hertz` | sphere hitting a floor at 4.2 m/s with gravity off, SMC Hooke and Hertz, e = 0.1 / 0.2 / 0.5 / 0.8 | rebound speed e·v (definition of the coefficient of restitution) | 1 % |
 | `bouncing_balls_rebound_peaks` | the `bouncing_balls` example: three spheres (e = 0.8 / 0.2 / 0.6) rebounding from a floor (SMC Hertz) | first rebound peak of the centre r + e²·h₀, less the weight during the 12 ms soft impact: 0.673 / 0.129 / 0.418 m | ±5 mm |
 | `friction_sliding_to_rolling_smc` | the `friction` example: spheres sliding on a floor, μ = 0.05 / 0.2 / 0.6 (SMC Hertz) | t* = 2·v0/(7·μ·g), v = 5·v0/7, no lift-off | 2 % (t*); 0.1 % (v); 1 mm (lift-off) |
@@ -1719,6 +1723,7 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `mixer_nsc` | paddle stirring bodies in a bin with overlapping welded walls (after btest_CH_mixerNSC; paddle short enough that no object can jam against a wall), projected SOR, APGD and Barzilai-Borwein | no object escapes, motor holds speed | paddle speed rms over t > 0.5 s and final value: 1e-6 rad/s for each solver; bodies stay inside the bin (2 cm) and on the floor (3 cm) |
 | `multicore_settling` | spheres settling on Chrono::Multicore (btest_MCORE_settling) | settled bed, height agrees with the standard system | bed height within 10 % of the standard system; mean speed < 0.01 m/s |
 | `fea_contact_settles` | soft FE blocks falling on a floor (btest_FEA_contact) | bottom faces end at the floor height | floor height ±5 mm; motion < 5e-4 m |
+| `fea_contact_no_energy_gain` | soft tetrahedral block (E = 2 MPa, SMC surface contact, e = 0.2) dropped 0.25 m onto a floor | a contact creates no energy: the block never rises above its release height (rigid rebound e²·h = 10 mm), then rests on the floor | 50 mm (rebound bound: elastic vibration) |
 | `hmmwv_double_lane_change` | HMMWV double lane change (btest_VEH_hmmwvDLC) | holds speed, lane offset reached and left | excursion ±25 % of the lane offset; final lane ±0.5 m; speed ±1 m/s |
 | `vehicle_aero_drag` | HMMWV coast-down from 20 m/s in three runs: no drag, Cd = 1.2, no drag plus a 600 N force at the center of mass | drag channel = ½·ρ·Cd·A·v_x² (center-of-mass velocity along the chassis x axis); (a_free − a_drag)·m_eff = ½·ρ·Cd·A·v² at 13, 15, 17 m/s with m_eff = F₀/(a_free − a_pull) (static mass + rotating wheels < m_eff < 1.25·m); drag ∝ v² | 1e-3 (channel); 1 % (decelerations over ±1 m/s windows); 1 % (m_eff vs speed); 2 % (v² ratio) |
 | `vehicle_extra_channels` | HMMWV roll / pitch rate, tire camber and deflection, torque converter | camber < 0.1 rad; Fz / deflection in 0.1–3 MN/m; slippage = 1 − output / engine speed | 0.05 (slippage) |
@@ -1754,12 +1759,18 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `shell_circular_plate_convergence` | circular plate (R/10, R/20, R/40, boundary nodes on the circle): Reissner quads and BST triangles, clamped and simply supported | clamped w0 = q·R⁴/(64·D); simply supported (Reissner soft support, and BST) (5 + ν)/(1 + ν)·w0 | 1 % (clamped, error at R/40 < 1/6 of R/10: second order); 2 % (simply supported, both elements) |
 | `hanging_cable_catenary` | slack ANCF cable between two pins | L = 2a·sinh(S/2a), sag = a·(cosh(S/2a) − 1) | 2 % (sag) — not yet verified by a run |
 | `bst_plate_bending_stress` | simply supported square BST plate under pressure (element size a/25): centre deflection and surface stress | w = 0.00406·q·a⁴/D; 6·M/h², M = 0.0479·q·a² (Timoshenko, Table 8) | 2 % |
-| `bst_plate_supports` | BST supports: reaction of a simply supported plate (one support on all edges); clamped square plate (a/25); clamped circular plate (R/40, boundary nodes on the circle); cantilever strip | reaction = applied load; w = 0.00126·q·a⁴/D; w = q·R⁴/(64·D); δ = P·L³/(3·D·b) | 1e-6 (reaction); 3 %; 1.5 %; 3 % |
+| `bst_plate_support_reaction_balances_load` | BST simply supported square plate (one support on all edges) under a uniform pressure | support reaction = applied load | 1e-6 |
+| `bst_plate_clamped_square` | BST square plate clamped on its four edges (a/25) | w = 0.00126·q·a⁴/D; reaction = q·a² | 3 %; 1e-6 (reaction) |
+| `bst_plate_clamped_circular` | BST circular plate clamped along its edge (R/40, boundary nodes on the circle) | w = q·R⁴/(64·D) | 1.5 % |
+| `bst_plate_cantilever_strip` | BST cantilever strip with a tip load | δ = P·L³/(3·D·b) | 3 % |
 | `reissner_plate_bending_stress` | Reissner plate surface stress | 6·M/h², M = 0.0479·q·a² | 5 % |
 | `solid_cantilever_tip_load` | brick cantilever (btest_FEA_ANCFhexa_3843) | Timoshenko beam deflection | 3 % (ANCF brick), 10 % (Hexa 20), 6 % (Hexa 8), 5 % (Tetra 10) |
 | `solid_patch_test` | patch test of the solid elements under pressure | uniform uniaxial stress, exact with consistent nodal loads | 1e-3 |
 | `static_solver_large_model` | default direct solver: steel tetrahedral bar on symmetry rollers in tension: a roller applied twice (redundant rows left out), badly scaled (E = 1e18 Pa), only the x = 0 roller (free motions: sparse QR), and ~55k unknowns with the rollers once and twice | uniaxial stress: ux = σ·L/E, lateral −ν·σ·W/E, roller reaction σ·W² (shared by duplicated rollers) | 1e-6 (1e-4 at E = 1e18: position round-off); x = 0 face stays at ux = 0; each large run < 120 s; log names the fast factorization, the left-out redundant rows or the QR fallback |
 | `parallel_static_solves` | default direct solver used by 8 threads at once: BST plate (sparse LU) and tetrahedral bar on rollers (LDLᵀ), 3 solves each | the same model solved alone | 1e-9 relative; no crash |
+| `parallel_cases_match_serial_cases` | transient cases run at the same time (`run_cases`) against the same cases run one after the other (spring–mass example, 3 cases); plan line logged once | every channel equal | 1e-9 of the channel range |
+| `case_plan_follows_cores_threads_and_limit` | `CasePlan` of a model without CFD: workers and threads per case from the cores, the study thread count and the user limit | 8 cores: 3 cases → 3 workers × 2 threads, 20 cases → 8 × 1, limit 1 → 1 worker, 4 fixed threads → 2 workers | exact (integers) |
+| `case_plan_spreads_cfd_cases_over_devices` | `CasePlan::with_devices` of a model with CFD domains: cases over the OpenCL devices | none / one device: serial; two big devices: all cases at once; two tiny devices: 2 at a time; user limit and named device keep one worker | exact (integers) |
 | `frequency_redundant_constraints` | steel tetrahedral bar on symmetry rollers, with and without the x = 0 and y = 0 rollers applied twice: frequency response of the end displacement, and the first 6 modes (dense and Krylov-Schur solutions) | the same model without the duplicates; response peak near c/(4L) | 1e-8 (response), 1e-6 (modes); peak within 6 % of c/(4L) |
 | `static_tet_beam_deflection` | tetrahedral cantilever, static | within 50–105 % of FL³/3EI | 0.5–1.05 of PL³/3EI |
 | `elastic_block_keeps_degenerate_bending_pairs` | elastic block modes | degenerate pairs kept | pair split < 1e-6; first mode 22–27 Hz |
@@ -1771,7 +1782,9 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `modal_effective_mass_reduced` | effective modal mass of Craig-Bampton reduced parts | agrees with the unreduced part; sum ≤ beam mass | 2 % (frequency, effective mass); sum ≤ 1.0001 × mass |
 | `modal_requests` | modal studies of larger models | requested number of modes returned | 1e-3 Hz (rigid mode); 1e-4 (frequency); 1e-4 (damping ratio) |
 | `multiphysics_gravity` | self weight of the multiphysics solids | reaction m·g·(1 − 1/(2·nz)) | 1 % (Fz); 1e-3 of the weight (Fx, Fy) |
-| `multiphysics_block_drop` | soft block dropped 5 cm onto the floor (SMC): corotational tetrahedra (`corotational_block_drop`) and the multiphysics solids (Neo-Hookean, thermo-elastic; tetrahedra and hexahedra) | no energy gain (the block never rises above its start height), floor force at rest = m·g, finite results | 0.1 mm (rise), 3 % (rest force), 5 mm (drop) |
+| `block_drop_corotational` | soft block dropped 5 cm onto the floor (SMC): corotational tetrahedra | no energy gain (the block never rises above its start height), floor force at rest = m·g, finite results | 0.1 mm (rise), 3 % (rest force), 5 mm (drop) |
+| `block_drop_neo_hookean_multiphysics` | the same block as multiphysics Neo-Hookean solid, tetrahedra and hexahedra | no energy gain, floor force at rest = m·g, finite results | 0.1 mm (rise), 3 % (rest force), 5 mm (drop) |
+| `block_drop_thermo_elastic_multiphysics` | the same block as multiphysics thermo-elastic solid, tetrahedra and hexahedra | no energy gain, floor force at rest = m·g, finite results | 0.1 mm (rise), 3 % (rest force), 5 mm (drop) |
 | `thermal_expansion_magnitude` | free thermal expansion of a bar | ΔL = α·ΔT·L | 2 % (α·ΔT·L); 25 % (estimate) |
 | `thermal_stress_constrained_bar` | constrained thermo-elastic bar | |N| = E·α·ΔT·A | 3 % (|N| away from the ends) |
 | `conduction_1d_exact` | 1D heat conduction in FE parts | T(L) = T0 + q·L/k; convecting end | 0.5 % of the temperature rise |
@@ -1800,6 +1813,7 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `pulsating_sphere_power` | sound power of a pulsating sphere | W = ½ρc·4πa²·v²·(ka)²/(1 + (ka)²) | 2 % (W); 0.1 dB |
 | `flexible_radiation_matches_rigid` | stiff FE box vs rigid box radiation | same SPL | 1.5 dB |
 | `map_built_wbm_models_match_the_originals` | WBM models built on the map | same results as the originals | 1e-3 (exact references), 2 dB otherwise |
+| `wbm_examples_are_built_from_components` | the WBM examples (`wbm_*`) | each is a model map of ≥ 4 physics components (domain, obstacles, walls, sources, microphones wired), none runs a hardcoded model; ≥ 36 examples | structural |
 
 **Electrical circuits and drives**
 
@@ -1845,7 +1859,9 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `circuit_peltier_module` | thermoelectric module | ΔT_max = Z·T_c²/2; matched-load (α·ΔT)²/(4R) | 1 % (ΔT, T_c, Q_c); 1e-4 (Q_h, V); 1e-6 (generator) |
 | `circuit_thermostat_cycling` | thermostat holding a heated mass | duty = G·(T̄ − T_a)/P | limits −0.2…+0.5 K; duty 3 %; ≥ 4 cycles |
 | `circuit_voice_coil` | loudspeaker driver, Thiele–Small | f_s, |Z|max = R_e + Bl²/R_ms, Q_ms, Q_es, Q_ts | 1 % (f_s, Z_max, Q_ms, Q_ts); 1e-6 (force); 0.5 % (displacement) |
-| `circuit_self_heating` | electro-thermal self-heating | C·dT/dt = P − (T − T_amb)/R_th | ±0.05 K (no feedback); 0.5 % (with R(T)); ±0.5 K |
+| `circuit_self_heating_exponential` | electro-thermal self-heating of a resistor without temperature feedback | C·dT/dt = P − (T − T_amb)/R_th: T = T_amb + P·R_th·(1 − e^(−t/τ)) | ±0.05 K |
+| `circuit_self_heating_fixed_point` | self-heating with R(T) = R0·(1 + α·ΔT), two thermal resistances | steady state ΔT·(1 + α·ΔT) = V²·R_th/R0 | 0.5 % (resistance); ±0.5 K |
+| `circuit_thermal_examples_ntc_motor` | NTC inrush limiter and DC motor duty cycle with a thermal winding model; model check of the heater example | resistance falls below 70 % of the cold value; switch-on current ≈ 325 V / 10 Ω; hot load current 325 V / (330 Ω + R_NTC); winding heats, cools, heats again | 0.2 % (load current); limits |
 | `motor_copper_loss_heats_mass` | motor copper loss into a thermal mass | ΔT(t) = ΔT∞·(1 − e^(−t/τ)) | 1 % of ΔT∞; 0.01 K (winding); 1e-9 (resistance) |
 | `thermal_device_loss_energy_audit` | heat of a switching device equals its reported loss | energy conservation | 1e-4 |
 | `energy_audit_motor_flywheel` | motor, flywheel and winding heat | ∫V·i dt = ½Jω² + … (0.5 %) | 0.5 % (balance, heat); 1 % (friction) |
@@ -1856,7 +1872,13 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 
 | Test file | What | Reference | Tolerance |
 |---|---|---|---|
-| `thermal_network` | lumped thermal network | analytic steady states, energy conservation, FE coupling | 1 % of P·R (time constant); 1e-3 … 1e-6 (balances); 0.05 K (mixing) |
+| `thermal_rc_network_time_constant` | lumped thermal network: source → node C → resistance R → fixed temperature | T = T_a + P·R·(1 − e^(−t/τ)), τ = R·C; heat flow = P at steady state; Static study | 1 % of P·R (time constant); 0.01 K; 1e-3 (flows) |
+| `thermal_radiation_convection_steady_state` | node cooled by convection and radiation | P = h·A·(T − T_f) + ε·σ·A·(T⁴ − T_env⁴) | 1e-6 |
+| `thermal_isolated_masses_energy` | two isolated thermal masses joined by a conduction | both settle at (C1·T1 + C2·T2)/(C1 + C2) (energy conservation) | 0.05 K |
+| `thermal_circuit_loss_into_network` | circuit losses on a heat interface flowing into a heat network | T = 300 K + P·R_th = 310 K | 0.05 K; 0.2 % (heat flow) |
+| `thermal_heat_examples_connection_rules` | heat examples (`th_resistor_heatsink`, `th_fe_heatsink_plate`) and the connection rules of heat interfaces | model check passes; sink 48.7 °C, resistor 59.3 °C; heat flows carry the resistor power; rules name "multiphysics thermal" | ±1.5 K; 2 % |
+| `thermal_fe_plate_resistor_heating` | FE plate heated by a resistor through a thermal pad (`th_fe_heatsink_plate`) | pad heat flow = resistor power; temperature drops monotonically along the path | 5 % (energy balance) |
+| `thermal_coolant_flow_downstream` | coolant flow carrying heat downstream of a heated mass | T_ss = T_in + P/(ṁ·c_p), τ = C/(ṁ·c_p) | 1 % of P/G; 0.01 K; 1e-6 K (static) |
 | `thermal_fin_tanh` | pin fin as a lumped chain | q = √(h·P·k·A)·θ_b·tanh(m·L) | 2e-3 |
 | `thermal_heat_pipe_limit` | heat pipe between fixed temperatures (Static) | Q = min(G·ΔT, Q_max); G_off outside the range | 1e-9 |
 | `thermal_pump_motor` | shaft-driven coolant pump on a DC motor | k·(V − k·ω)/R_a = P_rated·ω²/ω_rated³; flow ∝ speed | 1 % (speed, flow); 3 % (shaft power) |
@@ -1864,14 +1886,25 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `thermal_reaction_semenov` | Semenov thermal explosion | G_c = e·Q·k(T0)·T_a/T0² | runaway: peak > T0 + 300 K, conversion > 0.99, heat 1e-6; stable: end ±5 K |
 | `thermal_flow_mass_balance_rule` | coolant mass balance and sink rules | model-check messages | structural (messages present) |
 | `control_pid_thermal` | PI control of a thermal plant | analytic second-order response, no steady-state error | 2 % of the step (deviation); steady error < 1e-3 K |
-| `control_pid_chrono_motors` | PID on a torque source, rotary motor (speed mode) and linear actuator (force mode); model check | P-only speed loop: ω → K_p·r/(b + K_p), error r/(1 + K_p/b), time constant J/(b + K_p); PI: zero error, T → b·r; output limit: clamp, integral 0; servo θ = r·(1 − e^(−K_p·t)) | 2 % of the final value (responses); 1e-3 (steady state); 0.01 rad (servo); limit exact |
+| `control_pid_speed_p_steady_state_error` | P-only PID on a torque source driving an inertia with viscous drag | ω → K_p·r/(b + K_p), error r/(1 + K_p/b), time constant J/(b + K_p) | 2 % of the final value; 1e-3 (steady state) |
+| `control_pid_speed_integral_antiwindup` | PI speed loop; output limit below b·r | PI: zero error, T → b·r; limit: clamp exact, speed lim/b, integral 0 | 0.1 % (speed); 0.5 % (torque); limit exact |
+| `control_pid_rotary_motor_servo` | P-only position servo on a Rotary Motor in speed mode | θ = r·(1 − e^(−K_p·t)) | 0.01 rad |
+| `control_pid_linear_actuator_cruise` | cruise control through a Linear Actuator in force mode | v → K_p·r/(c + K_p), F = c·v_ss | 2 % of the final value |
+| `control_pid_motor_target_check` | model check of the PID targets (angle-controlled Rotary Motor, non-drivable target) | refusals name the trajectory / the valid targets | exact texts |
 | `control_pid_drive_reference` | PID on the FOC torque reference (`ctl_pid` → `el_foc` ref, set-point 5 rad/s: a 10 N·m step) driving a flywheel with viscous drag | sampled-data loop J·ω' = T − b·ω, τ_c·T' = T_ref − T (τ_c = 1/(2π·α_c)); final ω = K_p·r/(b + K_p), T = b·ω | 1 % of the final value (vs the loop model; 4 % vs the ideal first-order form); 1 % (speed); 2 % (torque) |
-| `control_pid_convection` | PID fan cooling (`th_convection` h) of a heated thermal mass | steady balance h = Q/(A·(T_sp − T_a)); at h_max: T = T_a + Q/(A·h_max) | ±0.01 K (setpoint); 0.5 % (h, heat flow); ±0.05 K (clamped) |
-| `control_pid_cutoff` | PID *Switch off* below the minimum output: fan cooling (reverse) and heater (direct) of a thermal mass, minimum on / off times, K_i > 0 | relay with hysteresis on a first-order plant: t_on = τ·ln((T_on − T_∞)/(T_off − T_∞)) = 115.2 s, t_off = C·ΔT/Q = 300 s (heater: 101.9 s / 378.3 s), 19 (25) switchings; Hold minimum: T = T_f + Q/(h_min·A); timers: fixed-point cycle; K_i > 0: zero mean error over a cycle, bounded integral | ±1 s (durations); ±0.02 K (thresholds); 0.005 (duty); 2 % (mean heat flow = load); ±1 switching; 0.02 K (mean T) |
+| `control_pid_convection_film_coefficient` | PID fan cooling (`th_convection` h) of a heated thermal mass | steady balance h = Q/(A·(T_sp − T_a)) | ±0.01 K (setpoint); 0.5 % (h, heat flow) |
+| `control_pid_convection_at_maximum` | the same fan at its maximum h | T = T_a + Q/(A·h_max) | ±0.05 K (clamped) |
+| `control_pid_cutoff_hold_minimum` | PID *Hold minimum* below the minimum output: fan cooling (reverse) of a thermal mass | T settles at T_f + Q/(h_min·A), integral frozen by the anti-windup, `enabled` stays 1 | 0.01 K |
+| `control_pid_cutoff_relay_period` | PID *Switch off* below the minimum output: fan cooling (reverse) of a thermal mass | relay with hysteresis on a first-order plant: t_on = τ·ln((T_on − T_∞)/(T_off − T_∞)) = 115.2 s, t_off = C·ΔT/Q = 300 s, 19 switchings | ±1 s (durations); ±0.02 K (thresholds); 0.005 (duty); 2 % (mean heat flow = load) |
+| `control_pid_cutoff_min_on_off_times` | minimum on / off times of the switched-off fan | fixed-point cycle of the timers: T_s − T_inf = Q·t_off/(C·(1 − e^(−t_on/τ))), 302.27 K at a restart, 297.77 K at a stop | one step (durations); ±0.05 K |
+| `control_pid_cutoff_integral_centres_cycle` | PID with K_i > 0 and *Switch off* | zero mean error over a cycle, bounded integral, no run shorter than 100 s | 0.02 K (extremes, mean T) |
+| `control_pid_cutoff_direct_action_heater` | direct-action heater (Heat Flow Source) with *Switch off* | t_on = 101.9 s, t_off = 378.3 s, switchings as counted analytically, heater power 0 when off | ±1 s (durations); ±1 switching |
 | `control_pid_ref_valve_superheat` | PID on the expansion valve opening (dynamic R-134a loop) | superheat settles on the setpoint with zero error; valve opening = command | ±0.1 K (superheat); 0.01 (opening) |
 | `control_pid_gas_orifice` | PID on a gas orifice opening holding a tank pressure | ṁ_out = ṁ_in; opening = ṁ / choked flow at the setpoint | 0.5 % (pressure); 1 % (flow); 2 % (opening) |
-| `control_pid_examples` | the examples `ctl_pump_flow_cooling` (PID → Speed Motor → pump shaft) and `ctl_cruise_control` (PID → Linear Actuator, force mode, slope and drag, cases PI / P only) | ring energy balance T_plate = T_amb + (Q + P_pump)/UA + (Q + P_pump)/(ṁ·c_p) + Q/G gives the pump speed at 2 kW and the idle temperature at 0.6 kW; F = m·g·sin θ + c·v; P-only v = (K_p·r − F_grade)/(K_p + c); speed dip after the grade step from the poles of m·s² + (c + K_p)·s + K_i | 0.5 % (pump speed, flow, forces); 0.02 K (plate set-point); 0.05 K (idle plate); 1e-3 (P-only speed); 0.03 m/s (dip); limits and held integrator exact |
-| `circuit_drive_enable` | `enable` input of the DC drive and V/Hz controllers | zero current / voltage and frequency, motor at rest before the enable instant; reference reached afterwards | exact zero (references); 0.5 rpm (speed); 2 % (3000 rpm plateau) |
+| `control_pid_pump_speed_cooling` | the example `ctl_pump_flow_cooling` (PID → Speed Motor → pump shaft) | ring energy balance T_plate = T_amb + (Q + P_pump)/UA + (Q + P_pump)/(ṁ·c_p) + Q/G gives the pump speed at 2 kW and the idle temperature at 0.6 kW | 0.5 % (pump speed, flow); 0.02 K (plate set-point); 0.05 K (idle plate) |
+| `control_pid_cruise_control_slope` | the example `ctl_cruise_control` (PID → Linear Actuator, force mode, slope and drag, cases PI / P only) | F = m·g·sin θ + c·v; P-only v = (K_p·r − F_grade)/(K_p + c); speed dip after the grade step from the poles of m·s² + (c + K_p)·s + K_i | 0.5 % (forces); 1e-3 (P-only speed); 0.03 m/s (dip); limits and held integrator exact |
+| `circuit_dc_drive_enable` | `enable` input of the DC drive controller | zero current and motor at rest before the enable instant; reference reached afterwards | exact zero (references); 0.5 rpm (speed); 2 % (3000 rpm plateau) |
+| `circuit_vhz_drive_enable` | `enable` input of the V/Hz controller | zero voltage and frequency before the enable instant; the 50 Hz ramp restarts from zero | exact zero; 0.5 rpm; 0.5 Hz |
 | `refrig_saturation_properties` | refrigerant tables | NIST saturation data | 1.5 % (psat); ±0.5 K (boiling point); 0.5 % (h_v); 1 % (critical pressure) |
 | `refrig_ideal_cycle_cengel` | ideal R-134a cycle (Çengel Example 11-1) | h1 = 239.16, h2 = 275.39, h3 = 95.47 kJ/kg | 1.5 % (q_L); 3 % (work); 2 % (COP); ±1.5 K (T2) |
 | `refrig_pid_room_balance` | PID-controlled variable-speed air conditioner | Q_evap = UA·(T_out − T_room) + Q_load | setpoint ±0.05 K; 2 % (cooling capacity) |
@@ -1896,9 +1929,20 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `gas_pipe_friction_flow` | friction flow in a pipe | Δp = (f·L/D + 1)·½ρu² | 3 % (mass flow); 0.5 % (end to end) |
 | `gas_volume_mixing` | mixing of two vessels | mass, species and energy conserved | 1e-6 (mass); 1e-4 (species, energy); 1e-3 (pressures) |
 | `gas_wall_heat_interface` | gas vessel with a thermal mass on the heat interface | m·e(T_g0) + C·T_w0 = m·e(T_f) + C·T_f | 1e-3 (heat exchanged); 1 % (final temperature); 0.5 K (settled) |
-| `gas_nozzle_thrust` | converging and con-di nozzle | isentropic relations | 2 % (mass flow, exit velocity); 3 % (thrust); 1 % (Mach 1) |
+| `gas_combustor_wall_heat_interface` | closed unfuelled combustor (20 bar, 600 K, 10 L, frozen) with a thermal mass on the heat interface | m·e(T_g0) + C·T_w0 = m·e(T_f) + C·T_f; gas heat lost = node heat gained at every output | 1e-3 (energy bookkeeping); 1 % (final temperature); 0.5 K (settled) |
+| `gas_nozzle_converging_choked_thrust` | converging nozzle choked by the pressure ratio | isentropic relations: choked ṁ, sonic exit velocity, F = ṁ·u* + (p* − p_b)·A_t, Mach 1 | 2 % (mass flow, exit velocity); 3 % (thrust); 1 % (Mach 1) |
+| `gas_nozzle_converging_diverging_design` | converging-diverging nozzle at its design area ratio | isentropic relations: M_e, A_e/A_t, ṁ, thrust | 2 % (mass flow, exit velocity); 3 % (thrust); 1 % (Mach) |
+| `rocket_nozzle_ideal` | rocket nozzle example (H2/O2, O/F = 6, ε = 40) at 30 km altitude | throat and exit mass flow = injected 5.824 kg/s; c* and C_F of the transient run against the steady shifting-equilibrium values and ideal-rocket equations (Sutton & Biblarz: c* ≈ 2316 m/s frozen, ≈ 2360 m/s equilibrium; C_F ≈ 1.93); supersonic exit | 1 % (mass flows); 1.5 % (c*); 2 % (chamber pressure); 3 % (C_F) |
+| `rocket_nozzle_2d_divergence_loss` | 2D axisymmetric finite-volume nozzle (H2/O2, 80 % Rao bell, ε = 40, 7 MPa, 1.2 kPa, frozen, steady start, 80×12 cells) | divergence factor ½(1 + cos θ_e) = 0.9935 of the 9.24° exit wall angle (Sutton & Biblarz §3.4); ideal-rocket C_F = 1.8795 (γ = 1.198); thrust over the hardware = thrust over the exit plane; quasi-1D steady c* and exit Mach number | C_F ratio to quasi-1D between λ − 1 % and 1 (0.9871 measured); 0.2 % (exit momentum efficiency); 0.3 % (hardware vs exit-plane thrust); 4 % (C_F vs constant-γ ideal rocket); 1.5 % (c*); 2 % (exit Mach number) |
+| `rocket_nozzle_3d_matches_2d` | 3D finite-volume nozzle without asymmetry against the 2D axisymmetric one (48×8×12 and 48×8 cells, 1 ms) | axisymmetric exact solution: zero side force and moment | 0.5 % (C_F, Isp, c*, chamber pressure); 0.2 % (exit momentum efficiency); side force and moment < 1e-6 of thrust (round-off: 1e-11 N measured) |
+| `rocket_nozzle_fv_mass_balance` | 2D finite-volume nozzle start-up from rest (N2 fill leaves, propellant ramped over 0.5 ms, 3 ms) | injected mass ṁ(t − t_ramp/2) = Δ chamber + Δ nozzle + ∫ exit flow; solver mass balance metric | 1e-6 (solver balance, 1e-15 measured); 0.1 % (nozzle inlet − exit − held mass); 1 % (whole network) |
+| `rocket_nozzle_fv_chemistry_ordering` | 2D finite-volume nozzle with frozen, finite-rate and shifting-equilibrium chemistry (60×10 cells) | Isp frozen < finite rate < equilibrium (Sutton & Biblarz ch. 5); quasi-1D steady Isp 439.95 / 467.36 s | ordering strict; finite-rate gain ≥ half of the equilibrium gain; 1.5 % (Isp vs quasi-1D, below it); 0.5 % (equilibrium / frozen Isp gain vs quasi-1D) |
+| `rocket_nozzle_fv_kinetics_vs_cantera` | native finite-rate kinetics of the 2D / 3D nozzle solver (h2o2.yaml, 29 reactions) from the chamber gas quenched to 2517 K, 1 kg/m³, 20 µs | Cantera constant-volume reactor (final T 3111.9 K) | 1 K (temperature); 1e-5 (mass fractions, 5.6e-7 measured); skipped without Cantera |
+| `rocket_nozzle_external_cross_flow_side_load` | 3D finite-volume nozzle with external region at 5 bar, steady start, without and with a 150 m/s cross flow (40×6×12 + 12×4 cells, 1.2 ms) | symmetry (no side force without cross flow; no force normal to the cross-flow plane); scale q A_e = 5.1 kN of the cross flow on the exit area; mass conservation | side force < 1e-6 of thrust without cross flow; ≥ 10× that and 0.01 q A_e … p_b A_e with it; normal component < 1e-6; mass balance 1e-6 |
 | `gas_cv_ignition` | H2–air constant-volume ignition (Cantera) | UV equilibrium temperature | 2 % (final temperature); pressure ratio 2–3.2 |
 | `chem_cj_speed` | Chapman–Jouguet speed and flame temperature | 1968 m/s; ≈ 2330 K | CJ speed 2 %; flame temperature 1 % (complete combustion) and ±15 K (equilibrium) |
+| `chem_reactor_heat_interface` | Reactor Time History (closed constant-volume air reactor, 800 K, 5 bar, 1 L, frozen composition) on the heat interface of a thermal mass | m·u(T_g0) + C·T_w0 = m·u(T_f) + C·T_f; gas heat lost = node heat gained; Y_O2 = 32 / (32 + 3.76·28.014) = 0.2330; start heat flow h·A·(T_w − T_g) | 2e-3 (energy bookkeeping); 1 % (final temperature); 10 % (start heat flow); 2e-3 (mass fraction); skipped without Cantera |
+| `stirred_reactor_energy_balance` | hydrogen–air perfectly stirred reactor (Cantera GRI-Mech, gas part of `cfd_chem_reactor_wall_3d`) with a wall at fixed temperature | ṁ·(h_burned(T) − h_feed) + h·A·(T − T_w) = 0; enthalpy flow out = −wall heat flow; heat release rate = ṁ·y_H2·LHV | 1.5 % (reactor temperature); 5 % (wall heat); 0.95 … 1.02 (heat release rate / ṁ·y_H2·LHV); 3 % (enthalpy flow); 1 % (outflow temperature); skipped without Cantera |
 | `gas_cylinder_motoring` | motored cylinder | CR^γ, zero net work | 5 % (pressure ratio); IMEP < 0.05 bar; 1 % (end pressure) |
 | `gas_fuel_air_otto` | fuel–air Otto cycle | W = m·[e_u(T1) − e_u(T2) + e_b(T3) − e_b(T4)] | 2 % (work, peak temperature) |
 | `gas_spring_piston_frequency` | gas spring on a Chrono piston | ω = √(γ·p·A²/(m·V)) | 2 % |
@@ -1925,8 +1969,15 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 | `cfd_motor_drives_rotor` | DC motor spinning an actuator-disk propeller | k·i = Q(ω); V·i = Q·ω + R·i² | 3 % |
 | `cfd_moving_vs_fixed_cylinder` | Galilean invariance at Re = 40 | same mean drag | fixed C_d 1.4–1.9; moving within 3 % (measured −1.6 %); followed within 2 % |
 | `cfd_viv_lock_in` | vortex-induced vibration of the spring-mounted cylinder example (Re = 100, m* = 10, ζ = 0.01, U* = 6) | lock-in f/f_n ≈ 1, A/D about 0.5–0.6 at the peak (2D laminar computations: Prasanth & Mittal 2008, Placzek, Sigrist & Hamdouni 2009) | A/D 0.40–0.62 (measured 0.464); f/f_n 5 % (measured 0.998); mean C_d > 1.8 (measured 2.2) |
-| `cfd_moving_body_mass_conservation` | re-voxelized cylinder moving through a closed periodic box (helper protocol; revox 1 and 4, crossing a periodic face), along a no-slip wall, adiabatic through warm fluid (thermal lattice), and five moving bodies two of which share a marker and a velocity with overlapping bounding boxes | pool (fluid + DDFs inside solid cells) and fluid-cell mass, momentum and heat balance; wall intact | pool mass < 0.02 (measured ≤ 0.002), pool momentum vs force impulse 0.1 % (measured 0.002 %); fluid cells < 0.01 per cell travelled and 1 % (measured ≤ 0.002 and ≤ 0.7 %); solid cells unchanged within 10 % of the body (measured 818 → 818, before 818 → 698); heat pool < 0.05 (measured +0.003), fluid heat 2 % (measured 0.4 %), T within 0.95 … 1.5 (measured 0.98 … 1.11); five bodies: solid cells within 2 of the staircase of the five circles at their current positions (measured 0 off, 1002 … 1040 cells; before 24 missing at the start), pool momentum 0.1 % (measured 0.0014 %, before +61 %) |
+| `cfd_moving_body_mass_conservation` | re-voxelized cylinder moving through a closed periodic box (helper protocol; revox 1 and 4, crossing a periodic face) | pool (fluid + DDFs inside solid cells) and fluid-cell mass and momentum balance | pool mass < 0.02 (measured ≤ 0.002), pool momentum vs force impulse 0.1 % (measured 0.002 %); fluid cells < 0.01 per cell travelled and 1 % (measured ≤ 0.002 and ≤ 0.7 %) |
+| `cfd_moving_body_wall_intact` | the cylinder moving along a no-slip wall | wall cells intact | solid cells unchanged within 10 % of the body (measured 818 → 818, before 818 → 698) |
+| `cfd_moving_body_adiabatic_heat_pool` | adiabatic cylinder moving through warm fluid (thermal lattice) | heat pool and fluid heat balance, temperature bounds | heat pool < 0.05 (measured +0.003), fluid heat 2 % (measured 0.4 %), T within 0.95 … 1.5 (measured 0.98 … 1.11) |
+| `cfd_moving_bodies_shared_marker_cells` | five moving bodies, two of which share a marker and a velocity with overlapping bounding boxes | solid cells = staircase of the five circles at their current positions; pool momentum balance | within 2 cells (measured 0 off, 1002 … 1040 cells; before 24 missing at the start), pool momentum 0.1 % (measured 0.0014 %, before +61 %) |
 | `cfd_rotor_yaw_reaction` | yaw reaction of a propeller on its mount | I_zz·dω_z/dt = −Q | 5 % |
+| `cfd_rotor_noise_gutin` | tonal rotor noise of the propeller example (10 × 4.5 in, 2 blades, 6000 rpm, actuator disk) | rotor Gutin channel = Gutin formula with the reported thrust and torque; blade-element FW-H level near Gutin; efficiency 0 at J = 0; power loading T/P | 0.05 dB (Gutin channel); 3 dB (FW-H against Gutin); > 12 dB fall to BPF2; 1e-6 (power loading); skipped without FluidX3D |
+| `cfd_rotor_wbm_tones` | rotor tones as the source of a wave based acoustic model (rigid sphere, free field and rigid floor); rotor tones given directly, no CFD run | wave based level = direct FW-H level at the four blade passing harmonics; axis > 40 dB below 100°; BPF1 at 1 m, 100° = Gutin 57.6 dB; a thin plate model is refused with a memory estimate | 0.5 dB; 40 dB; 2 dB |
+| `cfd_species_inlet_balance` | CFD Gas Inlet (0.2 g/s CO2 / H2O / O2 / N2, 600 K) in a 3D duct cross-flow with transported species and a passive temperature | species mass flows out of the box = ṁ·Y_k; heat flow out = ṁ·(h(600 K) − h(T0)) = 66.5 W | 2 % (balances); skipped without FluidX3D |
+| `cfd_reaction_plug_flow` | global one-step hydrogen reaction in the lattice (plug flow, Da = 1.05) | isothermal conversion 1 − e^(−Da) = 0.650; adiabatic conversion 0.806 (plug-flow ODE); heat release = heat out = 10.27 W; H2 burned = −H2 out, H2O = 8.936 × H2 burned | 0.01 (conversion); 2 % (balances); skipped without FluidX3D |
 
 **Application, model files and tooling**
 
@@ -1934,15 +1985,22 @@ Every integration test, grouped by domain, with the numeric tolerance(s) its ass
 |---|---|---|---|
 | `all_demos_are_valid` | every example | no errors; only the listed warnings | errors: none; warnings: only the listed whitelist |
 | `all_demos_run` | every example runs | finite results (CFD examples with OMP_RUN_CFD=1) | ≥ 2 samples (or a curve), every value finite |
-| `demo_registry` | example registry | unique ids / titles, topics, dims, registered files | structural (unique ids, topics, dims) |
+| `demo_registry_entries_are_unique` | example registry | unique ids / titles, topics, dims, physics groups | structural (unique ids, topics, dims) |
+| `demo_registry_descriptions` | example descriptions | every example has a description, a physics group and components | structural |
+| `demo_registry_files_are_registered` | example source files | every file in `src/demos` is registered | structural |
 | `json_roundtrip` | model save / load | — | exact (model equality) |
 | `save_and_open_with_results` | `.ompr` files with results | — | exact (equality of channels, frames, model) |
 | `legacy_models_migrate` | old files migrate | — | structural |
+| `migrate_renamed_inputs` | format-0 models with the old attribute, interface and choice names | renamed keys (`t_…` → `T_…`, `port` → `node`, `block` → `housing`, `j` → `mms`, `c` → `cp`), chemistry bar → Pa, Wiebe parameters, ECU speed channel; migrating twice changes nothing | exact |
 | `base64_roundtrip` | base64 helper | — | exact |
-| `time_step_input` | scientific-notation input and time-step limits | step ≥ 1e-8 s | 1e-12 … 1e-8 (parsing); exact texts |
+| `scientific_notation_input` | scientific-notation input of numbers | parse / print round trip | 1e-12 (parsing); exact texts |
+| `time_step_limits` | time-step limits of the model check | step ≥ 1e-8 s, output interval and circuit step | exact |
 | `connection_interface_choice` | automatic interface choice | clear pairs chosen, ambiguous pairs left to the user | structural (≥ 2 valid pairs) |
 | `validation_refuses_bad_connections` | connections refused by the model check | — | structural |
-| `validate_general` | general model-check messages | names and fix hints | structural (message texts) |
+| `model_check_unknown_attribute_suggestion` | general model-check messages: unknown attributes | warning names the component and suggests the nearest key | structural (message texts) |
+| `model_check_connection_issues_name_both_ends` | general model-check messages: bad connections | both ends and the bridging kind named | structural (message texts) |
+| `model_check_hints_say_how_to_fix` | general model-check messages: empty model, open probe | names and fix hints | structural (message texts) |
+| `model_check_circuit_keeps_harmonic_load_warning` | general model-check messages: frequency study without a harmonic load | warning stays with a circuit next to the mechanics | structural (message texts) |
 | `mcp_tools` | assistant / MCP tool layer | channel, coupling and error texts | structural (texts present) |
 | `stop_run` | Stop button | transient keeps computed steps | structural (2–19 samples after a stop) |
 

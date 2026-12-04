@@ -1,0 +1,33 @@
+//! Gas dynamics, Cantera chemistry, combustion and rocket nozzles integration tests.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod chem_cj_speed;
+mod chem_reactor_heat_interface;
+mod gas_blowdown;
+mod gas_combustor_wall_heat_interface;
+mod gas_cv_ignition;
+mod gas_cylinder_motoring;
+mod gas_engine_3d;
+mod gas_engine_single;
+mod gas_fuel_air_otto;
+mod gas_hcci;
+mod gas_helmholtz;
+mod gas_muffler_tl;
+mod gas_nozzle_converging_choked_thrust;
+mod gas_nozzle_converging_diverging_design;
+mod gas_organ_pipe;
+mod gas_orifice_helmholtz_freq;
+mod gas_pipe_friction_flow;
+mod gas_rde;
+mod gas_reflected_shock;
+mod gas_shock_tube;
+mod gas_spring_piston_frequency;
+mod gas_tank_filling;
+mod gas_turbojet;
+mod gas_turbojet_power_balance;
+mod gas_volume_mixing;
+mod gas_wall_heat_interface;
+mod rocket_nozzle_ideal;
+mod stirred_reactor_energy_balance;

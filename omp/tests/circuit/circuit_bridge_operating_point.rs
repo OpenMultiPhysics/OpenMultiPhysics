@@ -1,0 +1,19 @@
+//! DC operating point: Wheatstone bridge voltage 10·(1.1/2.1 − 1/2) and a Shockley diode branch
+//! (470 Ω, I_s = 1 pA, n = 1) solved by Newton: I = (10 − V_d)/470 with V_d = V_T·ln(1 + I/I_s).
+
+use crate::common::*;
+
+#[test]
+fn bridge_and_diode_operating_point() {
+    let p = demo_id("el_bridge_dc");
+    let r = run(&p, 0);
+    assert!(r.error.is_none(), "{:?}", r.error);
+    let vb = last(&r, "Bridge", "voltage");
+    assert!(rel(vb, 10.0 * (1.1 / 2.1 - 0.5)) < 1e-6, "bridge voltage {vb}");
+    let (vd, id) = (last(&r, "Vdiode", "voltage"), last(&r, "Rd", "current"));
+    assert!(rel(id, (10.0 - vd) / 470.0) < 1e-6, "KVL in the diode branch: {id} A, {vd} V");
+    // thermal voltage of the circuit engine (300 K)
+    let vt = 0.025852;
+    let vd_exact = vt * (1.0 + id / 1e-12).ln();
+    assert!((vd - vd_exact).abs() < 1e-4, "diode law: {vd} vs {vd_exact}");
+}

@@ -1,0 +1,26 @@
+//! Rigid-body contact, collision, friction and Chrono::Multicore integration tests.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod bouncing_balls_rebound_peaks;
+mod collision_envelope_applied;
+mod collision_margin_automatic;
+mod collision_restitution;
+mod collision_segment_seams;
+mod contact_statistics;
+mod cube_tipping_force;
+mod ellipsoid_floor_contact;
+mod ellipsoid_multicore_contact;
+mod ellipsoid_pair_contact;
+mod friction_sliding_to_rolling_smc;
+mod hertz_static_indentation;
+mod incline_stick_slip;
+mod mixer_nsc;
+mod multicore_settling;
+mod rolling_friction_sphere_decel_nsc;
+mod rolling_friction_sphere_decel_smc;
+mod rolling_sphere;
+mod sliding_block_friction;
+mod sliding_to_rolling;
+mod smc_restitution_hooke_hertz;

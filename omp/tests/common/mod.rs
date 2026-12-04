@@ -1,4 +1,4 @@
-//! Helpers shared by the OpenMultiPhysics integration tests (one test per file in `tests/`).
+//! Helpers shared by the OpenMultiPhysics integration tests (grouped by physics module under `tests/<module>/`).
 #![allow(dead_code, unused_imports)]
 
 pub use omp::demos::demos;
@@ -135,3 +135,425 @@ pub fn beam_tip(p: &Project) -> (f64, f64) {
     let r = run(p, 0);
     (last(&r, "Beam", "end B displacement x"), last(&r, "Beam", "end B displacement z"))
 }
+
+// ---- BST plate support helpers ----
+
+/// Thickness [m] of the BST plates of the support tests.
+pub const BST_H: f64 = 0.002;
+/// Young's modulus [Pa] of the BST plates of the support tests.
+pub const BST_E: f64 = 2.1e11;
+
+/// Plate bending stiffness D = E·h³/(12(1 − ν²)) of the BST support tests (h = `BST_H`, E = `BST_E`).
+pub fn bst_plate_stiffness(nu: f64) -> f64 {
+    BST_E * BST_H.powi(3) / (12.0 * (1.0 - nu * nu))
+}
+
+/// Adds a BST thin shell part "Plate" (h = `BST_H`, E = `BST_E`, no gravity) of element size `size`.
+pub fn bst_shell(bld: &mut B, nu: f64, size: f64) -> u32 {
+    bld.add("fe_shell", "Plate", 300.0, 100.0, &[("element", ch("BST thin shell (triangle)")), ("size", n(size)), ("min_size", n(size)), ("t", n(BST_H)), ("E", n(BST_E)), ("nu", n(nu)), ("rho", n(7800.0)), ("gravity", b(false))])
+}
+
+/// Square BST plate a × a (element size 0.02 m, ν = 0.3) under the pressure q, one fixed support on all four edges
+/// ("Support", rotations fixed when `clamped`) and the pressure "Load"; linear static solve.
+pub fn bst_square_plate(a: f64, q: f64, clamped: bool) -> CaseResult {
+    let mut bld = B::new("plate", "");
+    let sh = bst_shell(&mut bld, 0.3, 0.02);
+    let edges = fe::Area {
+        name: "edges".into(),
+        sel: vec![
+            fe::Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-6 },
+            fe::Selector::Plane { point: [a, 0.0, 0.0], normal: [1.0, 0.0, 0.0], tol: 1e-6 },
+            fe::Selector::Plane { point: [0.0; 3], normal: [0.0, 1.0, 0.0], tol: 1e-6 },
+            fe::Selector::Plane { point: [0.0, a, 0.0], normal: [0.0, 1.0, 0.0], tol: 1e-6 },
+        ],
+        surface_only: true,
+    };
+    bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * a, 0.5 * a], size: [a, a], angle: 0.0 })], vec![edges, all_area("surface")]));
+    let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(clamped || !c.starts_with("cr")))).collect();
+    let s = bld.add("fixed_support", "Support", 100.0, 100.0, &prm);
+    bld.con(s, "to", sh, "edges");
+    let pr = bld.add("pressure", "Load", 500.0, 100.0, &[("p", n(q)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    bld.con(pr, "surface", sh, "surface");
+    let mut p = bld.p;
+    static_study(&mut p);
+    p.study.static_nonlinear = false;
+    run(&p, 0)
+}
+
+// ---- CFD moving body (FluidX3D helper protocol) helpers ----
+
+/// BUDGET reply of a running FluidX3D helper: fluid mass and momentum, the lattice pool's mass and momentum, and (thermal
+/// helper) the heat; fails when the helper is too old to report the pool.
+pub fn cfd_budget(h: &mut omp::cfd::helper::Helper) -> Vec<f64> {
+    let r = h.call("BUDGET", None, std::time::Duration::from_secs(60)).unwrap();
+    let b = r.first("BUDGET").expect("BUDGET reply");
+    assert!(b.len() >= 6, "BUDGET without the pool (rebuild the helpers): {b:?}");
+    b.iter().map(|x| x.parse().unwrap()).collect()
+}
+
+// ---- circuit drive enable helpers ----
+
+/// Sets the `enable` input of drive controller `comp` to a step 0 → 1 at `t_on` (rise time 0.1 ms).
+pub fn set_drive_enable(p: &mut Project, comp: &str, t_on: f64) {
+    let id = p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("component {comp}")).id;
+    p.set(id, "enable", f(FnSpec::Step { t0: t_on, y0: 0.0, t1: t_on + 1e-4, y1: 1.0 }));
+}
+
+// ---- circuit self-heating helpers ----
+
+/// 24 V source on a 4.8 Ω resistor "H1" with a thermal node (C = 60 J/K, `r_th`, temperature coefficient `alpha`);
+/// transient 300 s at dt = 0.05 s.
+pub fn self_heating_heater(alpha: f64, r_th: f64) -> Project {
+    let mut b = B::new("heater", "");
+    let v = b.add("el_vsource", "V1", 0.0, 0.0, &[("dc", n(24.0))]);
+    let h = b.add("el_resistor", "H1", 200.0, 0.0, &[("r", n(4.8)), ("thermal", Value::Bool(true)), ("c_th", n(60.0)), ("r_th", n(r_th)), ("alpha_r", n(alpha))]);
+    let g = b.add("el_ground", "GND", 100.0, 100.0, &[]);
+    b.con(v, "p", h, "p");
+    b.con(h, "n", g, "p");
+    b.con(v, "n", g, "p");
+    let mut p = b.p;
+    p.study.t_end = 300.0;
+    p.study.dt = 0.05;
+    p.study.out_dt = 0.5;
+    p
+}
+
+// ---- PID controller on Chrono motors helpers ----
+
+/// Text attribute value.
+pub fn pid_text(s: &str) -> Value {
+    Value::Text(s.into())
+}
+
+/// Inertia `j` with viscous drag `b_drag` (torsion spring without stiffness to the ground) and a torque source,
+/// driven by a PID measuring the shaft speed.
+pub fn pid_shaft_plant(j: f64, b_drag: f64, sp: f64, kp: f64, ki: f64, lim: f64) -> Project {
+    let mut b = B::new("PID shaft speed", "");
+    let sh = b.add("shaft", "Wheel", 300.0, 0.0, &[("inertia", n(j))]);
+    let drag = b.add("torsion_spring", "Drag", 300.0, 150.0, &[("k", n(0.0)), ("c", n(b_drag))]);
+    let tq = b.add("torque_source", "Drive", 100.0, 0.0, &[("torque", f(FnSpec::Const { v: 0.0 }))]);
+    b.add(
+        "ctl_pid",
+        "Cruise",
+        100.0,
+        -150.0,
+        &[("meas", pid_text("Wheel | speed")), ("sp", f(FnSpec::Const { v: sp })), ("target", pid_text("Drive | torque")), ("kp", n(kp)), ("ki", n(ki)), ("u_min", n(-lim)), ("u_max", n(lim))],
+    );
+    b.con(tq, "out", sh, "shaft");
+    b.con(drag, "A", sh, "shaft");
+    let mut p = b.p;
+    p.study.kind = StudyKind::Transient;
+    p.study.gravity = [0.0; 3];
+    p.study.t_end = 3.0;
+    p.study.dt = 1e-3;
+    p.study.out_dt = 0.01;
+    p
+}
+
+// ---- PID controller on a convection film coefficient helpers ----
+
+/// Thermal mass (500 J/K) heated by `q` W and cooled by a Convection "Fan" (A = 1 m², ambient 293.15 K) whose film
+/// coefficient h is driven by the reverse-acting PI "FanPID" (set-point 313.15 K, h in [1, `h_max`]); transient 600 s.
+pub fn pid_fan_plant(q: f64, h_max: f64) -> Project {
+    let (ta, sp) = (293.15, 313.15);
+    let mut b = B::new("PID fan cooling", "");
+    let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(500.0)), ("T0", n(ta))]);
+    let cv = b.add("th_convection", "Fan", 150.0, 0.0, &[("h", n(10.0)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))]);
+    let src = b.add("th_heat_source", "Load", -150.0, 0.0, &[("P", f(FnSpec::Const { v: q }))]);
+    b.add(
+        "ctl_pid",
+        "FanPID",
+        -150.0,
+        -120.0,
+        &[
+            ("meas", Value::Text("Mass | temperature".into())),
+            ("sp", f(FnSpec::Const { v: sp })),
+            ("target", Value::Text("Fan | h".into())),
+            ("action", ch("Reverse (more output lowers the measurement)")),
+            ("kp", n(20.0)),
+            ("ki", n(2.0)),
+            ("u_min", n(1.0)),
+            ("u_max", n(h_max)),
+        ],
+    );
+    b.con(cv, "surface", m, "node");
+    b.con(src, "node", m, "node");
+    let mut p = b.p;
+    p.study.kind = StudyKind::Transient;
+    p.study.t_end = 600.0;
+    p.study.dt = 0.5;
+    p.study.out_dt = 5.0;
+    p
+}
+
+// ---- PID controller output cut-off (switch off below the minimum) helpers ----
+
+/// Constants, plant A and run analysis of the PID "Below the output minimum = Switch off" tests: a thermal mass
+/// C = 2000 J/K with a constant load Q = 20 W cooled through a fan Convection driven by the P(I) controller.
+pub mod pid_cutoff {
+    use super::*;
+
+    pub const C: f64 = 2000.0;
+    pub const Q: f64 = 20.0;
+    pub const TF: f64 = 293.15;
+    pub const TSP: f64 = 300.0;
+    pub const KP: f64 = 5.0;
+    pub const U_MIN: f64 = 10.0;
+    pub const DT: f64 = 0.25;
+    pub const T_INF: f64 = TF + Q / U_MIN; // 295.15 K
+    pub const TAU: f64 = C / U_MIN; // 200 s
+
+    pub struct Cfg {
+        pub ki: f64,
+        pub cut: bool,
+        pub m_off: f64,
+        pub min_off: f64,
+        pub min_on: f64,
+        pub t0: f64,
+        pub t_end: f64,
+    }
+
+    /// Plant A: cooled thermal mass with a constant load, fan film coefficient driven by the PID (reverse action).
+    pub fn plant_a(c: &Cfg) -> Project {
+        let mut b = B::new("PID cut-off: fan cooling", "");
+        let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(C)), ("T0", n(c.t0))]);
+        let cv = b.add("th_convection", "Fan", 150.0, 0.0, &[("h", n(U_MIN)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: TF }))]);
+        let src = b.add("th_heat_source", "Load", -150.0, 0.0, &[("P", f(FnSpec::Const { v: Q }))]);
+        let mut pa: Vec<(&str, Value)> = vec![
+            ("meas", Value::Text("Mass | temperature".into())),
+            ("sp", f(FnSpec::Const { v: TSP })),
+            ("target", Value::Text("Fan | h".into())),
+            ("action", ch("Reverse (more output lowers the measurement)")),
+            ("kp", n(KP)),
+            ("ki", n(c.ki)),
+            ("u_min", n(U_MIN)),
+            ("u_max", n(100.0)),
+        ];
+        if c.cut {
+            pa.extend([("below_min", ch("Switch off")), ("off_margin", n(c.m_off)), ("on_margin", n(0.0)), ("min_off", n(c.min_off)), ("min_on", n(c.min_on))]);
+        }
+        b.add("ctl_pid", "FanPID", -150.0, -120.0, &pa);
+        b.con(cv, "surface", m, "node");
+        b.con(src, "node", m, "node");
+        let mut p = b.p;
+        p.study.kind = StudyKind::Transient;
+        p.study.t_end = c.t_end;
+        p.study.dt = DT;
+        p.study.out_dt = DT;
+        p
+    }
+
+    /// Runs of the 0/1 channel `en`: (state, first sample, number of samples).
+    pub fn runs(en: &[f64]) -> Vec<(bool, usize, usize)> {
+        let mut v: Vec<(bool, usize, usize)> = vec![];
+        for (i, x) in en.iter().enumerate() {
+            let s = *x > 0.5;
+            match v.last_mut() {
+                Some(r) if r.0 == s => r.2 += 1,
+                _ => v.push((s, i, 1)),
+            }
+        }
+        v
+    }
+
+    /// Durations [s] of the complete runs in state `s` (the first and the last run are cut by the record).
+    pub fn durations(en: &[f64], s: bool) -> Vec<f64> {
+        let r = runs(en);
+        r[1..r.len() - 1].iter().filter(|x| x.0 == s).map(|x| x.2 as f64 * DT).collect()
+    }
+}
+
+// ---- PID example (pump flow, cruise control) helpers ----
+
+/// Index of the first sample of `t` at or after `t0`.
+pub fn index_at_time(t: &[f64], t0: f64) -> usize {
+    t.iter().position(|x| *x >= t0).unwrap()
+}
+
+// ---- propulsion nozzle helpers ----
+
+/// Constants, model and air properties of the nozzle thrust tests: air supply (P0, T0) → nozzle → ambient PB.
+pub mod gas_nozzle {
+    use super::*;
+
+    pub const P0: f64 = 5e5;
+    pub const PB: f64 = 1e5;
+    pub const T0: f64 = 300.0;
+    pub const AT: f64 = 1e-3;
+    pub const CD: f64 = 0.98;
+
+    /// Air supply (P0, T0) → nozzle (throat AT, exit `ae`) → ambient PB.
+    pub fn model(ae: f64) -> Project {
+        let mut b = B::new("nozzle", "");
+        let src = b.add("gas_ambient", "Supply", 80.0, 100.0, &[("p", f(FnSpec::Const { v: P0 })), ("T", f(FnSpec::Const { v: T0 }))]);
+        let noz = b.add("gas_nozzle", "Nozzle", 260.0, 100.0, &[("a_t", n(AT)), ("a_e", n(ae)), ("cd", n(CD))]);
+        let amb = b.add("gas_ambient", "Ambient", 440.0, 100.0, &[("p", f(FnSpec::Const { v: PB })), ("T", f(FnSpec::Const { v: T0 }))]);
+        b.con(src, "node", noz, "in");
+        b.con(noz, "out", amb, "node");
+        let s = &mut b.p.study;
+        s.kind = StudyKind::Transient;
+        s.gravity = [0.0; 3];
+        s.t_end = 0.02;
+        s.dt = 1e-3;
+        s.out_dt = 1e-3;
+        b.p
+    }
+
+    /// (γ, R) of the air of the Gas Setup at T0.
+    pub fn air() -> (f64, f64) {
+        let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
+        let y = mech.y_of_x("O2:1, N2:3.76").unwrap();
+        let m = mech.mix(&y);
+        (m.gamma(T0), m.r)
+    }
+}
+
+// ---- thermal network helpers ----
+
+/// Model check errors of `p` as text.
+pub fn validation_errors(p: &Project) -> Vec<String> {
+    omp::validate::validate(p).into_iter().filter(|i| i.error).map(|i| i.text(p)).collect()
+}
+
+// ---- rolling friction sphere helpers ----
+
+/// Rolling sphere that meets a rolling resistance torque (see `rolling_friction_sphere_decel_nsc`).
+pub mod rolling_sphere {
+    use super::*;
+    use omp::model::{ContactMethod, LinearSolver};
+
+    pub const R: f64 = 0.1;
+    pub const MU_R: f64 = 0.005;
+    pub const V0: f64 = 1.0;
+    pub const G: f64 = 9.81;
+
+    pub fn model(method: ContactMethod) -> Project {
+        let mut bld = B::new("rolling_resistance", "");
+        bld.add("floor", "Floor", 0.0, 0.0, &[("size", n(20.0)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(MU_R))]);
+        bld.add(
+            "body",
+            "Ball",
+            200.0,
+            0.0,
+            &[
+                ("shape", ch("Sphere")),
+                ("radius", n(R)),
+                ("density", n(1000.0)),
+                ("pos", v3(0.0, 0.0, R)),
+                // rolling forward along +x: ω_y = v / R
+                ("vel", v3(V0, 0.0, 0.0)),
+                ("angvel", v3(0.0, V0 / R, 0.0)),
+                ("collide", b(true)),
+                ("friction", n(0.5)),
+                ("restitution", n(0.0)),
+                ("young", n(1e8)),
+                ("rolling_friction", n(MU_R)),
+            ],
+        );
+        let mut p = bld.p;
+        p.study.gravity = [0.0, 0.0, -G];
+        p.study.contact_method = method;
+        if method == ContactMethod::Nsc {
+            p.study.solver = Some(LinearSolver::Psor);
+        }
+        p.study.t_end = 4.0;
+        p.study.dt = 1e-3;
+        p.study.out_dt = 0.01;
+        p
+    }
+
+    pub fn check(method: ContactMethod) {
+        let r = run(&model(method), 0);
+        let vx = channel(&r, "Ball", "velocity x");
+        let x = channel(&r, "Ball", "position x");
+        let at = |t: f64| r.time.iter().position(|v| *v >= t - 1e-9).unwrap();
+        let a_exact = 5.0 / 7.0 * MU_R * G / R;
+        let s_exact = V0 * V0 / (2.0 * a_exact);
+        let (i0, i1) = (at(0.3), at(2.5));
+        let a = (vx[i0] - vx[i1]) / (r.time[i1] - r.time[i0]);
+        assert!(rel(a, a_exact) < 0.03, "{method:?}: deceleration {a} m/s² vs 5/7·μ_r·g/R = {a_exact}");
+        let s = *x.last().unwrap() - x[0];
+        assert!(rel(s, s_exact) < 0.03, "{method:?}: stopping distance {s} m vs 7·R·v0²/(10·μ_r·g) = {s_exact}");
+        let v_end = vx.last().unwrap().abs();
+        assert!(v_end < 0.01, "{method:?}: the sphere still moves at {v_end} m/s after {} s (stops at {:.2} s)", r.time.last().unwrap(), V0 / a_exact);
+    }
+}
+
+// ---- flexible block drop helpers ----
+
+/// Drops the block of `block_drop_corotational` once per (material physics, element) pair and checks each
+/// against the energy and statics criteria listed there.
+pub mod block_drop {
+    use super::*;
+
+    pub fn drop_blocks(cases: &[(&str, &str)]) {
+        let (rho, g) = (1000.0f64, 9.81f64);
+        let weight = rho * 0.3 * 0.08 * 0.08 * g;
+        let mut fails = vec![];
+        for &(physics, element) in cases {
+            let mut bld = B::new("block drop", "");
+            bld.add("floor", "Floor", 0.0, 0.0, &[]);
+            let blk = bld.add(
+                "fe_solid",
+                "Block",
+                300.0,
+                0.0,
+                &[
+                    ("physics", ch(physics)),
+                    ("element", ch(element)),
+                    ("size", n(0.03)),
+                    ("min_size", n(0.03)),
+                    ("E", n(2e6)),
+                    ("nu", n(0.3)),
+                    ("rho", n(rho)),
+                    ("beta", n(0.002)),
+                    ("gravity", b(true)),
+                    ("contact", ch("Surface mesh (faces)")),
+                    ("contact_radius", n(0.002)),
+                    ("contact_young", n(1e7)),
+                    ("contact_friction", n(0.3)),
+                    ("contact_restitution", n(0.2)),
+                ],
+            );
+            bld.set_fe(blk, solid_box([-0.15, -0.04, 0.05], [0.15, 0.04, 0.13], vec![all_area("all")]));
+            let mut p = bld.p;
+            p.study.kind = StudyKind::Transient;
+            p.study.t_end = 0.8;
+            p.study.dt = 4e-4;
+            p.study.out_dt = 1e-2;
+            let r = run(&p, 0);
+            let what = format!("{physics}, {element}");
+            let (uz, umax, fz) = (channel(&r, "Block", "part mean displacement z"), channel(&r, "Block", "part max displacement |u|"), channel(&r, "Floor", "contact force z"));
+            if uz.iter().chain(&umax).chain(&fz).any(|v| !v.is_finite()) {
+                fails.push(format!("{what}: results are not finite"));
+                continue;
+            }
+            let (rise, reach) = (uz.iter().cloned().fold(f64::MIN, f64::max), umax.iter().cloned().fold(0.0, f64::max));
+            let from = r.time.iter().position(|t| *t >= 0.6).expect("time");
+            let rest = -fz[from..].iter().sum::<f64>() / (fz.len() - from) as f64;
+            let down = -uz[uz.len() - 1];
+            println!("{what}: highest mean displacement {rise:.2e} m, largest nodal displacement {reach:.4} m, rest force {rest:.3} N (weight {weight:.3} N), came down {down:.4} m");
+            if rise > 1e-4 {
+                fails.push(format!("{what}: the block rises {rise:.4} m above its start height (energy gain)"));
+            }
+            if reach > 0.07 {
+                fails.push(format!("{what}: largest nodal displacement {reach:.4} m"));
+            }
+            if rel(rest, weight) > 0.03 {
+                fails.push(format!("{what}: floor force at rest {rest:.3} N vs the weight {weight:.3} N"));
+            }
+            if (down - 0.05).abs() > 5e-3 {
+                fails.push(format!("{what}: came down {down:.4} m, the drop is 0.05 m"));
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    }
+}
+
+// ---- model check helpers ----
+
+/// All model check issues of `p` as text, prefixed with "ERROR " or "warning ".
+pub fn validation_texts(p: &Project) -> Vec<String> {
+    omp::validate::validate(p).iter().map(|i| format!("{}{}", if i.error { "ERROR " } else { "warning " }, i.text(p))).collect()
+}
+

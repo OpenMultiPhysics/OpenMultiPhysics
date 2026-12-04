@@ -1,0 +1,12 @@
+//! Wheeled and tracked vehicles, tires and SCM terrain integration tests.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod hmmwv_double_lane_change;
+mod m113_acceleration;
+mod marder_acceleration;
+mod vehicle_aero_drag;
+mod vehicle_extra_channels;
+mod vehicle_scm_sinkage;
+mod vehicle_track_tension;

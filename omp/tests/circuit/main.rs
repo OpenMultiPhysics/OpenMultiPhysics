@@ -1,0 +1,53 @@
+//! Electrical circuits, power electronics, drives and electro-mechanical integration tests.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod circuit_afe_voltage_limit_step;
+mod circuit_battery_ecm;
+mod circuit_boost_converter;
+mod circuit_bridge_operating_point;
+mod circuit_bridge_rectifier_average;
+mod circuit_buck_converter;
+mod circuit_calculators;
+mod circuit_dc_drive_current_step;
+mod circuit_dc_drive_enable;
+mod circuit_dc_generator_braking;
+mod circuit_dc_motor_arm_holds;
+mod circuit_dc_motor_steady_state;
+mod circuit_dc_motor_step_response;
+mod circuit_drive_limit_channels;
+mod circuit_foc_decoupling;
+mod circuit_foc_field_weakening;
+mod circuit_foc_locked_rotor_torque_steps;
+mod circuit_foc_speed_antiwindup;
+mod circuit_induction_torque_slip;
+mod circuit_induction_vhz_startup;
+mod circuit_inverter_rl_fundamental;
+mod circuit_inverting_amp_finite_gain;
+mod circuit_lc_energy;
+mod circuit_model_checks;
+mod circuit_mosfet_conduction_loss;
+mod circuit_peltier_module;
+mod circuit_pmsm_back_emf;
+mod circuit_pmsm_foc_speed;
+mod circuit_pmsm_load_step;
+mod circuit_pmsm_torque_mode;
+mod circuit_pv_iv_curve;
+mod circuit_rc_step_response;
+mod circuit_rlc_ac_sweep;
+mod circuit_rlc_step_response;
+mod circuit_sallen_key_ac;
+mod circuit_self_heating_exponential;
+mod circuit_self_heating_fixed_point;
+mod circuit_thermal_examples_ntc_motor;
+mod circuit_thermostat_cycling;
+mod circuit_three_phase_rectifier;
+mod circuit_transformer;
+mod circuit_validation_rules;
+mod circuit_vhz_drive_enable;
+mod circuit_voice_coil;
+mod coupled_dc_motor_gearbox_time_constant;
+mod energy_audit_motor_flywheel;
+mod motor_copper_loss_heats_mass;
+mod static_motor_holds_load;

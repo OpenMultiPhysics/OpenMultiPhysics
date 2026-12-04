@@ -1,0 +1,20 @@
+//! CFD (FluidX3D) and fluid-structure interaction integration tests.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod cfd_actuator_disk_momentum;
+mod cfd_buoyancy_still_water;
+mod cfd_conduction_shape_factor;
+mod cfd_cylinder_strouhal;
+mod cfd_free_decay_added_mass;
+mod cfd_motor_drives_rotor;
+mod cfd_moving_body_mass_conservation;
+mod cfd_moving_vs_fixed_cylinder;
+mod cfd_natural_convection;
+mod cfd_rotor_noise_gutin;
+mod cfd_rotor_wbm_tones;
+mod cfd_rotor_yaw_reaction;
+mod cfd_species_inlet_balance;
+mod cfd_sphere_stokes_drag;
+mod cfd_viv_lock_in;

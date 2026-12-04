@@ -1,0 +1,50 @@
+//! Finite elements (beams, shells, solids, modal, FEA contact and peridynamics) integration tests.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod ancf_pinned_beam;
+mod axial_bar_modes;
+mod beam_large_deflection_elastica;
+mod beam_rect_section_orientation;
+mod beam_simply_supported_modes;
+mod beam_static_tip_load;
+mod block_drop_corotational;
+mod block_drop_neo_hookean_multiphysics;
+mod block_drop_thermo_elastic_multiphysics;
+mod bst_plate_bending_stress;
+mod bst_plate_cantilever_strip;
+mod bst_plate_clamped_circular;
+mod bst_plate_clamped_square;
+mod bst_plate_support_reaction_balances_load;
+mod cantilever_beam_first_modes;
+mod clamped_circular_plate_mode;
+mod clamped_plate_first_mode;
+mod clamped_support_reaction_moment;
+mod elastic_block_keeps_degenerate_bending_pairs;
+mod elastica_reference;
+mod fe_node_kinematics;
+mod fe_principal_stress;
+mod fe_section_forces;
+mod fea_contact_no_energy_gain;
+mod fea_contact_settles;
+mod frequency_response_cantilever;
+mod hanging_cable_catenary;
+mod hex_mesh_thick_cylinder_lame;
+mod modal_effective_mass;
+mod modal_effective_mass_reduced;
+mod modal_requests;
+mod multiphysics_gravity;
+mod plate_uniform_pressure;
+mod prestressed_beam_modes;
+mod rayleigh_damping_decay;
+mod reissner_plate_bending_stress;
+mod shaft_torsion_twist;
+mod shell_cantilever_tip_load;
+mod shell_circular_plate_convergence;
+mod solid_cantilever_tip_load;
+mod solid_patch_test;
+mod static_tet_beam_deflection;
+mod support_reaction_sign;
+mod thick_cylinder_lame;
+mod timoshenko_deep_beam;

@@ -95,13 +95,17 @@ Claude Desktop, Claude Code, Antigravity or Cursor to `omp-mcp`.
 ## Tests
 
 ```bash
-cargo test --release -p omp -p wbm          # all tests
-OMP_SKIP_SLOW=1 cargo test --release -p omp # skip the vehicle / acoustic example runs
-cargo test --release -p omp --test frequency_response_sdof   # one test
+cargo test --release -p omp --test thermal                                 # one physics module
+cargo test --release -p omp --test mechanics -- frequency_response_sdof    # one test in a module
+cargo test --release -p omp -p wbm                                         # all tests
+OMP_SKIP_SLOW=1 cargo test --release -p omp                                # skip the vehicle / acoustic example runs
 ```
 
-Each integration test is its own file in `omp/tests/` and `wbm/tests/` (shared helpers in
-`tests/common/`). They compare OpenMultiPhysics results with closed-form solutions — free
+Integration tests in `omp/tests/` are grouped into per-physics-module binaries (`omp/tests/<module>/main.rs`:
+`acoustics`, `cfd`, `circuit`, `contact`, `control`, `core`, `demos`, `electrostatics`, `fea`, `gas`,
+`mechanics`, `mesh`, `refrig`, `solver`, `thermal`, `valvetrain`, `vehicle`; shared helpers in
+`omp/tests/common/`), so individual domains compile and run without building the entire suite.
+`wbm/tests/` uses one file per test. They compare OpenMultiPhysics results with closed-form solutions — free
 fall, compound pendulum, damped oscillator, sliding and rolling on a slope, cantilever
 deflection for every beam / shell / solid element, the large-deflection elastica, simply
 supported beam modes, single-DOF and beam frequency responses, the exact radiation of an

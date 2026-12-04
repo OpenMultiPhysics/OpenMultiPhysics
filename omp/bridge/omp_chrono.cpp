@@ -177,11 +177,11 @@
 #include "chrono/fea/multiphysics/ChLoaderHeatVolumetricSource.h"
 #include "chrono/fea/multiphysics/ChLinkFieldNode.h"
 
-#include "chrono_modal/ChModalSolverUndamped.h"
-#include "chrono_modal/ChModalSolverDamped.h"
-#include "chrono_modal/ChModalDamping.h"
-#include "chrono_modal/ChSymGenEigenvalueSolver.h"
-#include "chrono_modal/ChUnsymGenEigenvalueSolver.h"
+#include "chrono/physics/ChModalAnalysisUndamped.h"
+#include "chrono/physics/ChModalAnalysisDamped.h"
+#include "chrono_modal/ChCmsDamping.h"
+#include "chrono/solver/ChGeneralizedEigenSolverSym.h"
+#include "chrono/solver/ChGeneralizedEigenSolver.h"
 #include "chrono/core/ChSparsityPatternLearner.h"
 #include "chrono/solver/ChSystemDescriptor.h"
 
@@ -1974,9 +1974,9 @@ int omp_mesh_add(OmpSys* s, int auto_gravity) {
 int omp_mesh_add_modal(OmpSys* s, int auto_gravity, int nmodes, int method, double alpha, double beta) {
     OMP_TRY
     ModalMesh mm;
-    mm.assembly = chrono_types::make_shared<ChModalAssembly>();
+    mm.assembly = chrono_types::make_shared<ChCmsAssembly>();
     s->sys.Add(mm.assembly);  // must belong to the system before meshes are attached
-    mm.assembly->SetReductionType(method == 1 ? ChModalAssembly::ReductionType::HERTING : ChModalAssembly::ReductionType::CRAIG_BAMPTON);
+    mm.assembly->SetReductionType(method == 1 ? ChCmsAssembly::ReductionType::HERTING : ChCmsAssembly::ReductionType::CRAIG_BAMPTON);
     mm.assembly->SetInternalNodesUpdate(true);
     mm.assembly->SetUseLinearInertialTerm(true);
     mm.assembly->SetModalAutomaticGravity(auto_gravity != 0);
@@ -5299,9 +5299,9 @@ static void ReduceModal(OmpSys* s) {
     for (auto& mm : s->modal) {
         if (mm.reduced)
             continue;
-        auto eig = chrono_types::make_shared<ChUnsymGenEigenvalueSolverKrylovSchur>();
-        ChModalSolverUndamped<ChUnsymGenEigenvalueSolverKrylovSchur> solver(mm.nmodes, 1e-5, true, false, eig);
-        ChModalDampingRayleigh damping(mm.alpha, mm.beta);
+        auto eig = chrono_types::make_shared<ChGeneralizedEigenSolverKrylovSchur>();
+        ChModalAnalysisUndamped<ChGeneralizedEigenSolverKrylovSchur> solver(mm.nmodes, 1e-5, true, false, eig);
+        ChCmsDampingRayleigh damping(mm.alpha, mm.beta);
         // the static modes solve [K_II Cq_IIᵀ; Cq_II 0]: Chrono's default, an unscaled ChSolverSparseQR, drops
         // the constraint columns of stiff parts and is slow on large ones
         mm.assembly->SetModalSolver(chrono_types::make_shared<OmpSolverSparseQR>());
@@ -5818,16 +5818,16 @@ static void IterativeDampedModes(ChAssembly& assembly, int nmodes, int free, boo
     }
 
     auto factorization = chrono_types::make_shared<ChSolverSparseComplexLU>();
-    auto solver = chrono_types::make_shared<ChUnsymGenEigenvalueSolverKrylovSchur>(factorization);
-    solver->max_iterations = 5000;
-    solver->verbose = verbose;
+    auto solver = chrono_types::make_shared<ChGeneralizedEigenSolverKrylovSchur>(factorization);
+    solver->SetMaxIterations(5000);
+    solver->SetVerbose(verbose);
     // two roots per oscillating mode, within the 2·free finite eigenvalues
     const int roots = std::max(1, std::min(2 * nmodes + 2, 2 * free));
     const std::complex<double> shift(-std::max(1e-5 * CH_2PI, 1e-5 * scale), 0.0);
     std::list<std::pair<int, std::complex<double>>> request{{roots, shift}};
     ChMatrixDynamic<std::complex<double>> ev;
     ChVectorDynamic<std::complex<double>> ew;
-    int found = modal::Solve<>(*solver, A, B, ev, ew, request, false, n);
+    int found = SolveEigenProblem(*solver, A, B, ev, ew, request, false, n);
     found = std::min<int>(found, (int)ew.size());
     std::vector<ModeShape> modes;
     for (int i = 0; i < found; i++) {
@@ -5916,15 +5916,15 @@ static void UndampedSolve(ChAssembly& assembly, int nmodes, bool verbose, ChMatr
             B = WithoutRowsCols(B, red, red);
         }
     }
-    auto solver = chrono_types::make_shared<ChSymGenEigenvalueSolverKrylovSchur>();
-    solver->max_iterations = 5000;
-    solver->verbose = verbose;
+    auto solver = chrono_types::make_shared<ChGeneralizedEigenSolverLanczos>();
+    solver->SetMaxIterations(5000);
+    solver->SetVerbose(verbose);
     int nm = std::max(1, std::min(nmodes, n_vars - 1));
-    const double shift = std::min(ChSymGenEigenvalueSolver::GetOptimalShift(1e-5), -std::pow(1e-5 * scale, 2));
+    const double shift = std::min(-std::pow(CH_2PI * 1e-5, 2), -std::pow(1e-5 * scale, 2));
     std::list<std::pair<int, double>> req{{nm, shift}};
     ChMatrixDynamic<double> ev;
     ChVectorDynamic<double> ew;
-    int found = modal::Solve<>(*solver, A, B, ev, ew, req, false, n_vars);
+    int found = SolveEigenProblem(*solver, A, B, ev, ew, req, false, n_vars);
     found = std::min<int>(found, (int)ew.size());
     std::vector<int> idx(found);
     for (int i = 0; i < found; i++)
@@ -5986,7 +5986,7 @@ int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* dam
         UndampedSolve(assembly, std::max(1, std::min(nmodes, free)), verbose, ev, eigvals);
         f.resize(eigvals.size());
         for (int i = 0; i < eigvals.size(); i++)
-            f(i) = ChSymGenEigenvalueSolver::GetNaturalFrequency(eigvals(i));
+            f(i) = ChGeneralizedEigenSolverSym::GetNaturalFrequency(eigvals(i));
         s->eigvects = ev.cast<std::complex<double>>();
         zeta.setZero(f.size());
     }

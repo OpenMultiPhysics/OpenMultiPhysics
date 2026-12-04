@@ -27,7 +27,7 @@
 #include "chrono/fea/multiphysics/ChFEModel.h"
 #include "chrono/fea/multiphysics/ChFieldElement.h"
 #include "chrono/fea/multiphysics/ChNodeFEAfieldXYZ.h"
-#include "chrono_modal/ChModalAssembly.h"
+#include "chrono_modal/ChCmsAssembly.h"
 #include "chrono/physics/ChParticleCloud.h"
 
 namespace chrono {
@@ -84,7 +84,7 @@ struct FePart {
 };
 
 struct ModalMesh {
-    std::shared_ptr<chrono::modal::ChModalAssembly> assembly;
+    std::shared_ptr<chrono::modal::ChCmsAssembly> assembly;
     std::shared_ptr<ChMesh> internal, boundary;
     int nmodes = 8;
     int method = 0;

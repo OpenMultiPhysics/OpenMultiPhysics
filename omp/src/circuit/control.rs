@@ -779,7 +779,8 @@ pub struct Afe {
     /// current limit (amplitude)
     pub i_max: f64,
     pub vdc_ref: FnSpec,
-    /// reactive current reference (q axis, positive: lagging current drawn from the grid)
+    /// reactive current reference (q axis with d on the grid voltage; Q = 1.5·(e_q·i_d − e_d·i_q) = −1.5·e_d·i_q, so positive:
+    /// leading (capacitive) current drawn from the grid, reactive power delivered to it)
     pub iq_set: f64,
     pub f_grid: f64,
     pub pll_bw: f64,

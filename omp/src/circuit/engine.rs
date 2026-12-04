@@ -1420,6 +1420,31 @@ impl Circuit {
                     }
                 }
                 Kind::Dcm(m) => out.push((m.i, m.vl / m.la.max(1e-30))),
+                // PMSM: dq flux linkages, dψd/dt = −(R/Ld)(ψd − ψf) + ωe ψq + vd, dψq/dt = −(R/Lq) ψq − ωe ψd + vq (see `Pmsm::prepare`)
+                Kind::Pmsm(m) => {
+                    let we = m.pp * m.mech.omega;
+                    let (rd, rq) = (m.rs / m.ld.max(1e-30), m.rs / m.lq.max(1e-30));
+                    let [pd, pq] = m.psi;
+                    out.push((pd, -rd * pd + we * pq + m.vdq[0] + rd * m.psif));
+                    out.push((pq, -we * pd - rq * pq + m.vdq[1]));
+                }
+                // induction machine: stator and rotor flux linkages (alpha, beta), see `Im::prepare`
+                Kind::Im(m) => {
+                    let we = m.pp * m.mech.omega;
+                    let (a, b, c) = (m.rs / m.lsgm.max(1e-30), m.rr / m.lsgm.max(1e-30), m.rr / m.lm.max(1e-30));
+                    let x = m.x;
+                    let d = [x[0] - x[2], x[1] - x[3]];
+                    out.push((x[0], m.vab[0] - a * d[0]));
+                    out.push((x[1], m.vab[1] - a * d[1]));
+                    out.push((x[2], b * d[0] - c * x[2] - we * x[3]));
+                    out.push((x[3], b * d[1] - c * x[3] + we * x[2]));
+                }
+                // battery polarization voltages: dv/dt = (R·i − v)/(R·C)
+                Kind::Batt(b) => {
+                    for k in &b.rc {
+                        out.push((k.v, (k.r * b.i - k.v) / (k.r * k.c).max(1e-30)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -2204,15 +2229,16 @@ impl Circuit {
         self.h_last = 0.0;
         self.prev_valid = false;
         self.h_try = 0.0;
-        self.collect();
         if !self.opts.dc_init {
             // node voltages of the initial state (sources at t = 0, dynamic states held), so that the controllers sample
             // the real DC link and grid voltages at t = 0, before the first step is solved (otherwise they see 0 V and fall
-            // back to a nominal value); the outputs at t = 0 stay those of the initial state collected above
+            // back to a nominal value); the outputs at t = 0 are collected from this state too, so that pre-charged
+            // capacitors and inductors (initial conditions) show their voltages and currents at the first output point
             if self.refresh_derivs(0.0, 1e-6).is_err() {
                 self.x.iter_mut().for_each(|v| *v = 0.0);
             }
         }
+        self.collect();
         Ok(())
     }
 

@@ -815,7 +815,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     } else {
                         (p.num("l1")?, p.num("l2")?, p.num("k")?)
                     };
-                    let m = k * (l1 * l2).sqrt();
+                    // a negative turns ratio reverses the polarity of the secondary: the mutual inductance changes sign
+                    let pol = if c.kind == "el_transformer" && p.num("ratio")? < 0.0 { -1.0 } else { 1.0 };
+                    let m = pol * k * (l1 * l2).sqrt();
                     push!(c, "", Kind::Ind(Ind { p: [n("p1"), n("p2")], n: [n("n1"), n("n2")], nw: 2, l: [[l1, m], [m, l2]], r: [p.num("r1")?, p.num("r2")?], ic: [0.0; 2], i0: [0.0; 2], im: [0.0; 2], vl0: [0.0; 2], r0: [p.num("r1")?, p.num("r2")?], heat: None }));
                 }
                 "el_ideal_transformer" => {

@@ -20,6 +20,7 @@ pub fn lines() -> Vec<String> {
         format!("FluidX3D {} (CFD helpers)", option_env!("OMP_FLUIDX3D_VERSION").filter(|v| !v.is_empty()).unwrap_or("?"))
     });
     out.push(line("Intel oneMKL", option_env!("OMP_MKL_VERSION").filter(|v| !v.is_empty()).map(str::to_string), "not in this build"));
+    out.push(line("Apple Accelerate", accelerate_version(), "not in this build"));
     out.push(line("OpenCASCADE", option_env!("OMP_OCCT_VERSION").filter(|v| !v.is_empty()).map(str::to_string), "not in this build"));
     out.push(line("ffmpeg", ffmpeg_version().map(|v| format!("{v} (MP4 export)")), "not found (MP4 export needs it)"));
     out
@@ -30,6 +31,20 @@ fn line(name: &str, version: Option<String>, missing: &str) -> String {
         Some(v) => format!("{name} {v}"),
         None => format!("{name}: {missing}"),
     }
+}
+
+/// Apple Accelerate, linked by the bridge on every macOS build (sparse solvers in place of oneMKL). Its version is
+/// the `CFBundleShortVersionString` of the system framework's Info.plist.
+fn accelerate_version() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let plist = std::fs::read_to_string("/System/Library/Frameworks/Accelerate.framework/Resources/Info.plist").ok()?;
+    let key = plist.find("<key>CFBundleShortVersionString</key>")?;
+    let rest = &plist[key..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = start + rest[start..].find("</string>")?;
+    Some(rest[start..end].trim().to_string()).filter(|v| !v.is_empty())
 }
 
 /// `ffmpeg`: the copy bundled with the package (`lib/ffmpeg/`, found from the executable up to the folder

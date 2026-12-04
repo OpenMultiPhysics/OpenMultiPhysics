@@ -1115,6 +1115,7 @@ impl Cyl {
             last: None,
             cycles: 0,
             lift: [0.0; 2],
+            ext: [None, None],
             spark: None,
             friction: None,
             t_fric: 0.0,
@@ -1244,8 +1245,12 @@ impl GasRt {
 }
 
 impl Built {
-    /// Advances the gas network over a study step (before the thermal network and the Chrono step).
+    /// Advances the valvetrain (its valve lifts drive the cylinder valves) and the gas network over a study step (before
+    /// the thermal network and the Chrono step).
     pub(crate) fn gas_step(&mut self, dt: f64) -> Result<(), String> {
+        if let Some(v) = self.valvetrain.as_mut() {
+            v.step(&mut self.sim, dt, self.gas.as_mut())?;
+        }
         if let Some(g) = self.gas.as_mut() {
             g.step(&mut self.sim, self.thermal.as_mut(), dt)?;
         }

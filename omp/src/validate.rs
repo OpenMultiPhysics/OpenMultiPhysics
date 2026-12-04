@@ -71,7 +71,7 @@ fn owner_of(c: &crate::model::Component, interface: &str) -> Option<Owner> {
         }
         _ => match pdef.domain {
             Domain::Shaft => Owner::Shaft,
-            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant => Owner::Vehicle,
+            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant | Domain::Valvetrain => Owner::Vehicle,
             Domain::Mech => Owner::Body,
         },
     })
@@ -1233,6 +1233,7 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         }
     }
     crate::refrig::validate(p, &mut out);
+    crate::valvetrain::validate(p, &mut out);
     crate::chem::check(p, &mut out);
     for r in p.referenced_params() {
         if !p.cases.params.iter().any(|x| x.name == r) {

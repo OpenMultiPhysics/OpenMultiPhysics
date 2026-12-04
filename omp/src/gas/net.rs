@@ -302,11 +302,35 @@ pub struct Cyl {
     pub last: Option<CycleStats>,
     pub cycles: usize,
     pub lift: [f64; 2],
+    /// lift track of an external valve model (index into `Runtime::lifts`) per valve: intake, exhaust
+    pub ext: [Option<usize>; 2],
     /// spark plug (spark-ignition combustion)
     pub spark: Option<super::engine::Spark>,
     /// Chen–Flynn friction multiplier (None: no friction) and the friction torque
     pub friction: Option<f64>,
     pub t_fric: f64,
+}
+
+/// Valve lift over a study step handed in by another solver (valvetrain dynamics): the lift at the step start and at
+/// equally spaced instants after it.
+#[derive(Clone, Debug)]
+pub struct LiftTrack {
+    pub t0: f64,
+    pub dt: f64,
+    /// lift [m] at t0 + k/(n − 1)·dt, k = 0 … n − 1
+    pub x: Vec<f64>,
+}
+
+impl LiftTrack {
+    pub fn at(&self, t: f64) -> f64 {
+        let n = self.x.len();
+        if n < 2 || self.dt <= 0.0 {
+            return self.x.first().copied().unwrap_or(0.0);
+        }
+        let u = ((t - self.t0) / self.dt).clamp(0.0, 1.0) * (n - 1) as f64;
+        let i = (u.floor() as usize).min(n - 2);
+        self.x[i] + (self.x[i + 1] - self.x[i]) * (u - i as f64)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -350,6 +374,8 @@ pub struct Runtime {
     pub pipes: Vec<Pipe>,
     pub flows: Vec<Flow>,
     pub cyls: Vec<Cyl>,
+    /// valve lifts of an external valve model, see [`Cyl::ext`]
+    pub lifts: Vec<LiftTrack>,
     pub shafts: Vec<Shaft>,
     pub mics: Vec<MicRt>,
     pub ecus: Vec<super::engine::Ecu>,
@@ -568,7 +594,7 @@ impl Cyl {
 impl Runtime {
     pub fn new(mech: Arc<Mech>, chem: Chem) -> Runtime {
         let ns = mech.n();
-        Runtime { mech, chem, ns, cfl: 0.8, chem_tmin: 700.0, fuel_y: None, vols: vec![], pipes: vec![], flows: vec![], cyls: vec![], shafts: vec![], mics: vec![], ecus: vec![], x: vec![], r: vec![], t: 0.0, substeps: 0, out: vec![], labels: vec![], report_species: vec![], pure: false, log: vec![], pending_torque: vec![], last_dt: 1.0 }
+        Runtime { mech, chem, ns, cfl: 0.8, chem_tmin: 700.0, fuel_y: None, vols: vec![], pipes: vec![], flows: vec![], cyls: vec![], lifts: vec![], shafts: vec![], mics: vec![], ecus: vec![], x: vec![], r: vec![], t: 0.0, substeps: 0, out: vec![], labels: vec![], report_species: vec![], pure: false, log: vec![], pending_torque: vec![], last_dt: 1.0 }
     }
 
     /// Sets the opening of flow element `comp` from outside (control blocks): the fraction `open` of an orifice, the
@@ -1221,7 +1247,10 @@ impl Runtime {
                 let (cyl, which) = (*cyl, *which);
                 let c = &self.cyls[cyl];
                 let vd = &c.valves[which];
-                let lift = lift_of(c.cycle_deg(c.theta), vd, c.period);
+                let lift = match c.ext[which] {
+                    Some(k) => self.lifts[k].at(t),
+                    None => lift_of(c.cycle_deg(c.theta), vd, c.period),
+                };
                 let area = (PI * vd.d * lift).min(0.25 * PI * vd.d * vd.d) * vd.n;
                 self.cyls[cyl].lift[which] = lift;
                 self.orifice(fi, cd * area, false);
@@ -1429,7 +1458,7 @@ impl Runtime {
         let (model, tw, mult) = c.ht;
         let sp = c.stroke * c.omega.abs() / PI;
         let phi = c.cycle_deg(c.theta);
-        let open = lift_of(phi, &c.valves[0], c.period) > 0.0 || lift_of(phi, &c.valves[1], c.period) > 0.0;
+        let open = (0..2).any(|w| if c.ext[w].is_some() { c.lift[w] > 1e-5 } else { lift_of(phi, &c.valves[w], c.period) > 0.0 });
         let h = match model {
             1 => {
                 let mut w = if open { 6.18 } else { 2.28 } * sp;

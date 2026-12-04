@@ -189,6 +189,10 @@ demos! {
     gas_muffler_tl: "1D", "Exhaust acoustics", "Expansion chamber muffler: transmission loss", "";
     gas_exhaust_tl: "1D", "Exhaust acoustics", "Exhaust system: muffler, resonator, tail pipe noise", "";
     gas_engine_single: "0D+1D", "Engines", "Single-cylinder SI engine: gas exchange, combustion, exhaust noise", "";
+    vt_ohv_pushrod: "0D", "Engines", "OHV pushrod valvetrain: valve float on a speed ramp", "";
+    vt_desmodromic: "0D", "Engines", "Desmodromic valve versus spring valve: float on a speed ramp", "";
+    vt_hydraulic_vva: "0D", "Engines", "Hydraulic lost-motion valve actuation: full lift and early closing", "";
+    vt_engine_cylinder: "0D+1D", "Engines", "Single-cylinder SI engine with simulated valvetrain (cam-driven valve lift)", "";
     gas_engine_i4: "0D+1D", "Engines", "Inline-four engine: 4-into-1 exhaust manifold and muffler noise", "";
     gas_engine_i4_ecu: "0D+1D", "Engines", "Inline-four with ECU: throttle, port injection, spark plugs (tip-in and rev)", "";
     gas_engine_v8_ecu: "0D+1D", "Engines", "Cross-plane V8 with ECU: dual exhaust burble and throttle blip", "";

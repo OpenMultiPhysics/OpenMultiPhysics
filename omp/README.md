@@ -192,6 +192,7 @@ from a CSV / TXT / DAT file (column choice, scale, reload).
 | Controller ↔ converter ↔ machine | *FOC*, *V/Hz*, *DC drive* controllers | `cmd` → converter `cmd`, `meas` → machine `sense` (control signal) |
 | Circuit ↔ heat network / thermal FE surface | `heat` interface of resistors, inductors, diodes, MOSFETs, IGBTs, motors, batteries, PV modules, voice coils | `heat` |
 | Gas network ↔ shaft / piston body | *Engine Cylinder* (`crank`, `piston`), *Valve* (`crank`), *Turbo Compressor* / *Turbine* (`shaft`), *Nozzle* (`mount` body) | see the component |
+| Valvetrain ↔ camshaft / engine cylinder | *Cam* (`vt_cam`) `shaft` to a camshaft Shaft (cam torque back into the shaft); *Valve* (`vt_valve`) `lift` to the `intake_valve` / `exhaust_valve` interface of an *Engine Cylinder* (the simulated lift replaces the cylinder's lift profile) | `shaft`, `lift` |
 | Refrigerant ↔ shaft / heat | *Refrigerant Compressor* (`shaft`, `sensor`), *Condenser* / *Evaporator* (`heat`) | `shaft`, `heat` |
 | Gas network → CFD domain | *CFD Gas Inlet* (`cfd_inlet`): the gas network's outlet (orifice, valve, pipe end, combustor, reactor) feeds mass, enthalpy and species into the box | `gas` + `domain` |
 | CFD domain ↔ body / shaft / heat | *CFD Immersed Body* (`body`, `heat`), *CFD Rotor* (`shaft`, `mount`), *CFD Fluid Domain* (`follow`) | see the component |

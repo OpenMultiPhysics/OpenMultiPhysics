@@ -1427,6 +1427,11 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
             r.curves(&mut res);
             lg.say(r.summary());
         }
+        if let Some(v) = &b.valvetrain {
+            v.metrics(&mut res.metrics);
+            v.curves(&mut res.curves);
+            lg.say(v.summary());
+        }
         for (c, n, v, u) in &res.metrics[n0..] {
             lg.say(format!("metric {c} / {n}: {} {u}", crate::model::fmt_num(*v)));
         }

@@ -20,6 +20,7 @@
 //! * [`mcp`] — AI assistant: tool layer, MCP server (`omp-mcp`), LLM client
 //! * [`chrono`] — safe wrapper over the `omp_chrono` C bridge
 //! * [`units`] — unit families and display conversions (attribute inputs, plot axes), dimensions and compound unit text
+//! * [`valvetrain`] — cam and valvetrain dynamics (`vt_*` components: cams, followers, pushrods, rockers, desmodromic and hydraulic actuation, springs, valves)
 //! * [`expr`] — expressions of case parameters with units and dimension checks (attribute values)
 
 pub mod assemble;
@@ -48,6 +49,7 @@ pub mod thermal_net;
 pub mod thermviz;
 pub mod units;
 pub mod validate;
+pub mod valvetrain;
 pub mod vehicle;
 /// WBM acoustics as an additional analysis (`wbm/link.rs`).
 #[path = "wbm/link.rs"]

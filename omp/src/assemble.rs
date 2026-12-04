@@ -85,6 +85,8 @@ pub enum Probe {
     Cfd(usize),
     /// output of the refrigerant loops (index into their output vector)
     Refrig(usize),
+    /// output of the valvetrain dynamics: shared output buffer of the valvetrain and the index into it
+    Vt(Arc<std::sync::Mutex<Vec<f64>>>, usize),
     /// a constant (parameter of a boundary condition)
     Value(f64),
     /// another probe times a factor
@@ -250,6 +252,8 @@ pub struct Built {
     pub cfd: Option<crate::cfd::link::CfdRt>,
     /// refrigerant loops (`ref_*` components), coupled to the thermal network and Chrono shafts
     pub refrig: Option<crate::refrig::link::RefRt>,
+    /// valvetrains (`vt_*` components): cams, followers, springs and valves, coupled to Chrono shafts and the gas network
+    pub valvetrain: Option<crate::valvetrain::link::VtRt>,
     /// control blocks (`ctl_*` components) sampling channels and driving inputs of the other solvers
     pub control: Option<crate::control::CtlRt>,
 }
@@ -1456,7 +1460,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         let label = |i: usize| plabel(&all_interfaces[i]);
         match dom {
             // acoustic models are not Chrono items: they are read by the WBM analysis
-            Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant => {}
+            Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant | Domain::Valvetrain => {}
             Domain::Mech => {
                 let primary = owners
                     .iter()
@@ -1588,7 +1592,12 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
     let mut thermal = crate::thermal_net::build(&mut cx, project, case, &targets, &mut circuit, &shaft_interfaces)?;
     // gas dynamics network, coupled to the shafts and the bodies of its mechanical interfaces
     let mech_interfaces: HashMap<(u32, String), FrameRef> = refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
-    let gas = crate::gas::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &mut thermal)?;
+    let mut gas = crate::gas::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &mut thermal)?;
+    // valvetrains (cams, followers, springs, valves), coupled to the camshaft shafts and the valves of the engine cylinders
+    let mut valvetrain = crate::valvetrain::link::build(&mut cx, project, case, &shaft_interfaces)?;
+    if let (Some(v), Some(g)) = (valvetrain.as_mut(), gas.as_mut()) {
+        v.link_gas(g, project)?;
+    }
     // CFD domains (FluidX3D), coupled to the bodies and shafts of their interfaces and to the thermal network
     let set_interfaces: HashMap<(u32, String), Arc<NodeSet>> = refs.iter().filter_map(|(k, r)| if let Ref::Set(s) = r { Some((k.clone(), s.clone())) } else { None }).collect();
     let cfd = crate::cfd::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &set_interfaces, &mut thermal)?;
@@ -1596,7 +1605,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
     let refrig = crate::refrig::link::build(&mut cx, project, case, &shaft_interfaces, &mut thermal)?;
     // control blocks (PID) across the solvers
     let control = crate::control::build(&mut cx, project, case)?;
-    if (cfd.is_some() || refrig.is_some()) && cx.max_body < 0 {
+    if (cfd.is_some() || refrig.is_some() || valvetrain.is_some()) && cx.max_body < 0 {
         // keeps the Chrono clock running for a model without bodies
         cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
     }
@@ -1639,6 +1648,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         gas,
         cfd,
         refrig,
+        valvetrain,
         control,
     })
 }
@@ -3396,6 +3406,7 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
         Probe::Gas(i) => cache.gas.get(*i).copied().unwrap_or(0.0),
         Probe::Cfd(i) => cache.cfd.get(*i).copied().unwrap_or(0.0),
         Probe::Refrig(i) => cache.refrig.get(*i).copied().unwrap_or(0.0),
+        Probe::Vt(buf, i) => buf.lock().map(|b| b.get(*i).copied().unwrap_or(0.0)).unwrap_or(0.0),
         Probe::Body(id, k) => {
             let s = sim.body_get(*id);
             match *k {

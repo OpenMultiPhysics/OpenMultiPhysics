@@ -399,6 +399,7 @@ fn lane_of(c: &Component) -> Lane {
         Domain::Gas => Lane::Gas,
         Domain::Fluid => Lane::Cfd,
         Domain::Refrigerant => Lane::Refrig,
+        Domain::Valvetrain => Lane::Mech,
     }
 }
 

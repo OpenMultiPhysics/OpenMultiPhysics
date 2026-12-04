@@ -36,6 +36,8 @@ kinds! {
     "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe", "cfd_inlet",
     // refrigeration and heat pumps
     "ref_compressor", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
+    // valvetrains
+    "vt_cam", "vt_tappet", "vt_pushrod", "vt_rocker", "vt_desmo", "vt_hydraulic", "vt_valve", "vt_spring", "vt_actuator",
 }
 
 /// Small box with a diagonal blade: one power switch of a converter leg.
@@ -639,6 +641,62 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.rect(3.0, 6.0, 21.0, 18.0, 1.5);
             p.arrow([5.0, 10.0], [19.0, 10.0], 2.2);
             p.arrow([19.0, 14.0], [5.0, 14.0], 2.2);
+        }
+
+        // ---------------------------------------------------------------- valvetrains
+        "vt_cam" => {
+            // egg-shaped lobe on its shaft
+            p.closed(&[[12.0, 3.0], [17.5, 7.5], [19.0, 13.5], [15.5, 19.5], [9.0, 20.5], [5.0, 15.5], [6.0, 8.5]]);
+            p.dot([12.0, 14.0], 1.3);
+        }
+        "vt_tappet" => {
+            // bucket tappet with its stem
+            p.poly(&[[5.0, 4.0], [5.0, 14.0], [19.0, 14.0], [19.0, 4.0]]);
+            p.line([12.0, 14.0], [12.0, 21.0]);
+            p.line([5.0, 4.0], [19.0, 4.0]);
+        }
+        "vt_pushrod" => {
+            p.line([12.0, 6.0], [12.0, 18.0]);
+            p.circle([12.0, 4.5], 1.8);
+            p.circle([12.0, 19.5], 1.8);
+        }
+        "vt_rocker" => {
+            // arm on its pivot, the two ends moving
+            p.line([3.0, 15.0], [21.0, 9.0]);
+            p.circle([10.0, 12.5], 2.0);
+            p.arrow([3.0, 6.0], [3.0, 13.0], 2.2);
+            p.arrow([21.0, 18.0], [21.0, 11.0], 2.2);
+        }
+        "vt_desmo" => {
+            // closing arm: the cam pushes one end down, the other end pulls the valve down
+            p.line([4.0, 12.0], [20.0, 12.0]);
+            p.circle([12.0, 12.0], 2.0);
+            p.arrow([5.0, 3.5], [5.0, 10.5], 2.2);
+            p.arrow([19.0, 3.5], [19.0, 10.5], 2.2);
+            p.line([19.0, 12.0], [19.0, 20.0]);
+        }
+        "vt_hydraulic" => {
+            p.rect(6.0, 8.0, 18.0, 21.0, 2.0);
+            p.line([9.0, 8.0], [15.0, 8.0]);
+            p.line([12.0, 8.0], [12.0, 2.5]);
+            p.thin(|p| p.wave(7.0, 17.0, 16.0, 0.8, 1.5));
+        }
+        "vt_valve" => {
+            // poppet valve: stem, head and seat
+            p.line([12.0, 2.5], [12.0, 14.0]);
+            p.closed(&[[5.0, 14.0], [19.0, 14.0], [16.0, 18.5], [8.0, 18.5]]);
+            p.line([3.0, 21.0], [8.0, 21.0]);
+            p.line([16.0, 21.0], [21.0, 21.0]);
+        }
+        "vt_spring" => {
+            p.zigzag([12.0, 3.0], [12.0, 21.0], 6, 3.5);
+        }
+        "vt_actuator" => {
+            // double-acting piston with its rod
+            p.rect(6.0, 3.0, 18.0, 15.0, 1.5);
+            p.line([6.0, 9.0], [18.0, 9.0]);
+            p.line([12.0, 15.0], [12.0, 21.0]);
+            p.line([8.0, 21.0], [16.0, 21.0]);
         }
         _ => return false,
     }

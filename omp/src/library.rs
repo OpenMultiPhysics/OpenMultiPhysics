@@ -67,10 +67,12 @@ pub enum Cat {
     Cfd,
     /// refrigeration and heat pump cycles with real refrigerants (`ref_*`, Cantera pure fluids)
     Refrigeration,
+    /// valvetrains: cams, followers, pushrods, rockers, springs, hydraulic lost motion and camless actuators (`vt_*`)
+    Valvetrain,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 12] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Thermal, Cat::Gas, Cat::Refrigeration, Cat::Chemistry, Cat::Cfd];
+    pub const ALL: [Cat; 13] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Thermal, Cat::Gas, Cat::Valvetrain, Cat::Refrigeration, Cat::Chemistry, Cat::Cfd];
     pub fn name(self) -> &'static str {
         match self {
             Cat::Rigid => "Rigid bodies",
@@ -85,6 +87,7 @@ impl Cat {
             Cat::Chemistry => "Chemistry (Cantera)",
             Cat::Cfd => "CFD (Lattice Boltzmann, FluidX3D)",
             Cat::Refrigeration => "Refrigeration & heat pumps (real refrigerants, Cantera)",
+            Cat::Valvetrain => "Valvetrain (cams, followers, springs, hydraulic and camless actuation)",
         }
     }
 }
@@ -112,6 +115,8 @@ pub enum Domain {
     Fluid,
     /// refrigerant line of a vapor-compression loop (compressor, heat exchangers, valves)
     Refrigerant,
+    /// motion chain of a valvetrain (cam, follower, pushrod, rocker, valve, springs, valve lift to an engine cylinder)
+    Valvetrain,
 }
 
 impl Domain {
@@ -127,6 +132,7 @@ impl Domain {
             Domain::Gas => "gas flow",
             Domain::Fluid => "CFD flow domain",
             Domain::Refrigerant => "refrigerant line",
+            Domain::Valvetrain => "valvetrain (motion chain)",
         }
     }
     pub fn color(self) -> [u8; 3] {
@@ -141,6 +147,7 @@ impl Domain {
             Domain::Gas => [80, 200, 220],
             Domain::Fluid => [70, 140, 235],
             Domain::Refrigerant => [40, 190, 160],
+            Domain::Valvetrain => [190, 150, 90],
         }
     }
 }
@@ -1828,6 +1835,7 @@ fn build_library() -> Vec<CompDef> {
     v.extend(crate::control::defs());
     v.extend(crate::gas::defs());
     v.extend(crate::refrig::defs());
+    v.extend(crate::valvetrain::defs());
     v.extend(crate::chem::defs());
     v.extend(crate::cfd::defs());
     v.extend(crate::vehicle::defs());
@@ -1964,7 +1972,7 @@ const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_b
 /// Physics libraries other than Chrono that compute components. The `chrono` text of such a
 /// component starts with "<library>: " followed by the primary object of that library
 /// (e.g. "Cantera: IdealGasReactor"); a text without such a prefix names a Chrono object.
-pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "FluidX3D", "Gas network", "Refrigerant cycle", "Thermal network", "WBM"];
+pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "FluidX3D", "Gas network", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
 
 /// Splits a `chrono` text into (library, object).
 pub fn split_physics_ref(text: &'static str) -> (&'static str, &'static str) {
@@ -2034,6 +2042,14 @@ impl CompDef {
             }
             v.sort();
             v.dedup();
+            return v;
+        }
+        if crate::valvetrain::is_vt(k) {
+            let mut v = vec![Physics::Mechanics];
+            if matches!(k, "vt_hydraulic" | "vt_actuator") {
+                v.push(Physics::Fluids);
+            }
+            v.sort();
             return v;
         }
         if crate::refrig::is_refrig(k) {

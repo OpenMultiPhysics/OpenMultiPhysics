@@ -60,6 +60,15 @@ struct Settle {
     debt: f64,
 }
 
+/// Speeds [rpm] between which a quasi-steady shaft-driven compressor spins up: it does not pump below
+/// the lower one, and its flow, heat flows and power are those of the cycle solved at the upper one
+/// times a smooth ramp in between.
+const SPIN_LO: f64 = 150.0;
+const SPIN_HI: f64 = 300.0;
+
+fn smoothstep(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// Refrigerant loops of a model.
@@ -542,8 +551,9 @@ impl RefRt {
             };
             l.lp.comp.n = l.n_eff;
             let live = l.dynamic.is_some();
-            // quasi-steady: a shaft-driven compressor below its minimum speed (spin-up) does not pump yet
-            let run = l.n_eff > if l.drive == Drive::Shaft && !live { 300.0 } else { 1.0 };
+            // quasi-steady: a shaft-driven compressor spinning up between SPIN_LO and SPIN_HI pumps with a smooth ramp
+            let ramp = if l.drive == Drive::Shaft && !live { smoothstep((l.n_eff - SPIN_LO) / (SPIN_HI - SPIN_LO)) } else { f64::from(l.n_eff > 1.0) };
+            let run = ramp > 0.0;
             if let Some(d) = l.dynamic.as_mut() {
                 match dt {
                     Some(h) => d.advance(&mut l.lp, h)?,
@@ -553,6 +563,8 @@ impl RefRt {
                     l.make_diagram();
                 }
             } else if run {
+                // below SPIN_HI the cycle is solved at SPIN_HI and scaled
+                l.lp.comp.n = if ramp < 1.0 { SPIN_HI } else { l.n_eff };
                 let r = l.lp.solve();
                 self.solves += 1;
                 if r > 5e-3 {
@@ -560,6 +572,19 @@ impl RefRt {
                     if self.warnings.len() < 5 {
                         self.warnings.push(format!("{}: the cycle did not converge at t = {t:.3} s (residual {r:.2e}, {} iterations)", l.lp.comp.comp, l.lp.iterations));
                     }
+                }
+                if ramp < 1.0 {
+                    l.lp.comp.mdot *= ramp;
+                    l.lp.comp.p_shaft *= ramp;
+                    for hx in l.lp.hxs.iter_mut() {
+                        // the conductance dQ/dT_sec scales with the duty: the linearization q + g·(T − T_sec) stays consistent
+                        hx.q *= ramp;
+                        hx.g *= ramp;
+                    }
+                    for ix in l.lp.ihx.iter_mut() {
+                        ix.q *= ramp;
+                    }
+                    l.lp.comp.n = l.n_eff;
                 }
                 let w = (l.lp.comp.n * 2.0 * PI / 60.0).max(1e-9);
                 l.lp.comp.torque = l.lp.comp.p_shaft / w;

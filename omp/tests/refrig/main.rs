@@ -12,4 +12,5 @@ mod refrig_ihx_dynamic_converges;
 mod refrig_pid_room_balance;
 mod refrig_saturation_properties;
 mod refrig_shaft_power;
+mod refrig_spin_up_ramp_is_continuous;
 mod refrigerator_pulldown_balance;

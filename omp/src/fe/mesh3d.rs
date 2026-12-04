@@ -43,8 +43,10 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         }
         return convert(m, p.shape);
     }
-    let solid = Solid::new(&part.features)?;
     let hex = p.shape.linear() == ElemShape::Hex8;
+    // hexahedra follow the surface patches of an import (B-rep faces, groups, smooth regions), so
+    // that its sharp edges and corners are kept like those of a box
+    let solid = if hex { Solid::with_import_patches(&part.features, p.size)? } else { Solid::new(&part.features)? };
     let build = |p: &MeshParams| -> Result<Mesh, String> {
         let mut m = if hex { hex_mesh(&solid, p)? } else { tet_mesh(&solid, p)? };
         m.to_quadratic(p.shape, &|_| None);
@@ -3562,6 +3564,30 @@ mod tests {
                 assert!(!m.face_patch.contains(&u32::MAX), "{name}: boundary faces across a sharp edge");
             }
             assert!(!m.warnings.iter().any(|w| w.starts_with("invalid hexahedra") || w.starts_with("flat hexahedron")), "{name}: {:?}", m.warnings);
+        }
+    }
+
+    /// An imported surface is meshed with its surface patches (B-rep faces, groups, smooth
+    /// regions): the sharp edges and corners of a cube and the rims of a cylinder are mesh edges,
+    /// like those of the primitives, so no boundary face cuts across an edge and nothing is
+    /// reported.
+    #[test]
+    fn hex_keeps_the_edges_of_an_imported_surface() {
+        use super::super::patch::fixtures::{circle, cube, prism, stl_solid, tmp_file};
+        let shapes = [("cube", cube(), 0.1), ("cylinder", prism(&circle(48, 0.5), 1.0), 0.07)];
+        for (name, (v, t), h) in shapes {
+            let path = tmp_file(&format!("hex_{name}"), "stl", stl_solid(name, &v, &t).as_bytes());
+            let f = vec![u(Shape::SurfaceMesh { path, scale: 1.0, offset: [0.0; 3], crease: 30.0 })];
+            let solid = Solid::new(&f).unwrap();
+            let m = mesh(&part(f), &params(ElemShape::Hex8, h)).unwrap();
+            assert!(!m.face_patch.is_empty() && !m.face_patch.contains(&u32::MAX), "{name}: boundary faces across a sharp edge");
+            assert!(m.warnings.is_empty(), "{name}: {:?}", m.warnings);
+            let off = m.nodes.iter().zip(&m.boundary).filter(|(_, b)| **b).map(|(x, _)| solid.sdf(*x).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-6 * h, "{name}: boundary node {off:e} off the surface");
+            for e in &m.elems {
+                let x: Vec<V3> = e.iter().map(|k| m.nodes[*k as usize]).collect();
+                assert!(hex_quality(&x) > 0.0, "{name}: element invalid or with a flat corner");
+            }
         }
     }
 

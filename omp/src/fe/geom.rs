@@ -5,7 +5,6 @@
 use super::cache::KeyedOnce;
 use super::patch::PatchInfo;
 use super::{BoolOp, Feature, Shape};
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub type V3 = [f64; 3];
@@ -100,8 +99,8 @@ impl Aabb {
 
 // ------------------------------------------------------------------ triangle surface meshes
 
-/// Closed triangle surface mesh with a uniform-grid acceleration structure for distance
-/// queries and ray-parity inside tests.
+/// Closed triangle surface mesh with a bounding volume hierarchy for distance queries and
+/// ray-parity inside tests.
 #[derive(Debug)]
 pub struct TriSurface {
     pub verts: Vec<V3>,
@@ -112,9 +111,196 @@ pub struct TriSurface {
     pub face_of: Vec<u32>,
     /// description of every patch, indexed by patch number
     pub patches: Vec<PatchInfo>,
-    cell: f64,
-    dims: [usize; 3],
-    grid: HashMap<[usize; 3], Vec<u32>>,
+    /// implicit description of every patch for the hexahedral mesher, built when first needed
+    fit: std::sync::OnceLock<Vec<PatchFit>>,
+    /// unit normal of each triangle (zero for a degenerate one)
+    tri_n: Vec<V3>,
+    bvh: Bvh,
+}
+
+/// Bounding volume hierarchy of a set of triangles: a binary tree in depth-first order, split at
+/// the median of the triangle centres along the longest axis of their bounds.
+#[derive(Debug, Default)]
+struct Bvh {
+    nodes: Vec<BvhNode>,
+    /// triangle numbers; the triangles of a leaf are a range of it
+    order: Vec<u32>,
+    /// padding of the boxes for ray tests (round-off at the borders of flat boxes)
+    pad: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BvhNode {
+    lo: V3,
+    hi: V3,
+    /// inner node: index of the right child (the left one follows the node); leaf: first position
+    /// in `order`
+    a: u32,
+    /// number of triangles of a leaf, 0 for an inner node
+    n: u32,
+}
+
+/// Triangles per leaf of the hierarchy.
+const BVH_LEAF: usize = 4;
+
+/// Squared distance of `p` from the box `[lo, hi]`.
+fn box_dist2(lo: V3, hi: V3, p: V3) -> f64 {
+    let mut d2 = 0.0;
+    for k in 0..3 {
+        let e = (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0);
+        d2 += e * e;
+    }
+    d2
+}
+
+impl Bvh {
+    /// Hierarchy of the triangles `ids` (at least one) of a surface.
+    fn build(verts: &[V3], tris: &[[u32; 3]], ids: Vec<u32>, diag: f64) -> Bvh {
+        // box and centre of each of the triangles, by position in `ids`
+        let boxes: Vec<(V3, V3, V3)> = ids
+            .iter()
+            .map(|t| {
+                let mut b = Aabb::empty();
+                for k in tris[*t as usize] {
+                    b.add(verts[k as usize]);
+                }
+                (b.lo, b.hi, scale(add(b.lo, b.hi), 0.5))
+            })
+            .collect();
+        let mut at: Vec<u32> = (0..ids.len() as u32).collect();
+        let mut nodes = Vec::with_capacity(ids.len() / 2 + 1);
+        Bvh::split(&mut nodes, &boxes, &mut at, 0);
+        Bvh { nodes, order: at.iter().map(|i| ids[*i as usize]).collect(), pad: 1e-9 * diag }
+    }
+
+    fn split(nodes: &mut Vec<BvhNode>, boxes: &[(V3, V3, V3)], order: &mut [u32], offset: usize) -> usize {
+        let id = nodes.len();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let (mut clo, mut chi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for t in order.iter() {
+            let b = &boxes[*t as usize];
+            for k in 0..3 {
+                lo[k] = lo[k].min(b.0[k]);
+                hi[k] = hi[k].max(b.1[k]);
+                clo[k] = clo[k].min(b.2[k]);
+                chi[k] = chi[k].max(b.2[k]);
+            }
+        }
+        nodes.push(BvhNode { lo, hi, a: offset as u32, n: order.len() as u32 });
+        if order.len() <= BVH_LEAF {
+            return id;
+        }
+        let axis = (0..3).max_by(|a, b| (chi[*a] - clo[*a]).partial_cmp(&(chi[*b] - clo[*b])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+        let mid = order.len() / 2;
+        order.select_nth_unstable_by(mid, |x, y| boxes[*x as usize].2[axis].partial_cmp(&boxes[*y as usize].2[axis]).unwrap_or(std::cmp::Ordering::Equal).then(x.cmp(y)));
+        let (l, r) = order.split_at_mut(mid);
+        Bvh::split(nodes, boxes, l, offset);
+        let right = Bvh::split(nodes, boxes, r, offset + mid);
+        nodes[id].a = right as u32;
+        nodes[id].n = 0;
+        id
+    }
+
+    /// Nearest triangle to `p`: the closest point, its distance and the triangle (`usize::MAX` if
+    /// there is none).
+    fn closest(&self, verts: &[V3], tris: &[[u32; 3]], p: V3) -> (V3, f64, usize) {
+        let mut best = (p, f64::INFINITY, usize::MAX);
+        let mut best2 = f64::INFINITY;
+        let mut stack = [0u32; 128];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let id = stack[sp] as usize;
+            let nd = &self.nodes[id];
+            if box_dist2(nd.lo, nd.hi, p) >= best2 {
+                continue;
+            }
+            if nd.n > 0 {
+                for k in 0..nd.n {
+                    let ti = self.order[(nd.a + k) as usize];
+                    let t = tris[ti as usize];
+                    let q = closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
+                    let d2 = dot(sub(p, q), sub(p, q));
+                    if d2 < best2 {
+                        best2 = d2;
+                        best = (q, d2.sqrt(), ti as usize);
+                    }
+                }
+            } else {
+                // the nearer child is visited first
+                let (l, r) = (id + 1, nd.a as usize);
+                let (dl, dr) = (box_dist2(self.nodes[l].lo, self.nodes[l].hi, p), box_dist2(self.nodes[r].lo, self.nodes[r].hi, p));
+                let (first, second) = if dl <= dr { (l, r) } else { (r, l) };
+                stack[sp] = second as u32;
+                stack[sp + 1] = first as u32;
+                sp += 2;
+            }
+        }
+        best
+    }
+
+    /// Calls `f` with the number of every triangle whose closest point to `p` is within `tol`.
+    fn near(&self, verts: &[V3], tris: &[[u32; 3]], p: V3, tol: f64, f: &mut impl FnMut(usize)) {
+        let mut stack = [0u32; 128];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let id = stack[sp] as usize;
+            let nd = &self.nodes[id];
+            if box_dist2(nd.lo, nd.hi, p) > tol * tol {
+                continue;
+            }
+            if nd.n > 0 {
+                for k in 0..nd.n {
+                    let ti = self.order[(nd.a + k) as usize];
+                    let t = tris[ti as usize];
+                    if dist(closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]), p) <= tol {
+                        f(ti as usize);
+                    }
+                }
+            } else {
+                stack[sp] = id as u32 + 1;
+                stack[sp + 1] = nd.a;
+                sp += 2;
+            }
+        }
+    }
+
+    /// Number of triangles the ray `o + t·d`, `t > 0` crosses.
+    fn crossings(&self, verts: &[V3], tris: &[[u32; 3]], o: V3, d: V3) -> usize {
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let mut n = 0;
+        let mut stack = [0u32; 128];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let id = stack[sp] as usize;
+            let nd = &self.nodes[id];
+            // slab test of the ray against the box
+            let (mut t0, mut t1) = (0.0f64, f64::INFINITY);
+            for k in 0..3 {
+                let (a, b) = ((nd.lo[k] - self.pad - o[k]) * inv[k], (nd.hi[k] + self.pad - o[k]) * inv[k]);
+                t0 = t0.max(a.min(b));
+                t1 = t1.min(a.max(b));
+            }
+            if t0 > t1 {
+                continue;
+            }
+            if nd.n > 0 {
+                for k in 0..nd.n {
+                    let t = tris[self.order[(nd.a + k) as usize] as usize];
+                    if ray_tri(o, d, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]) {
+                        n += 1;
+                    }
+                }
+            } else {
+                stack[sp] = id as u32 + 1;
+                stack[sp + 1] = nd.a;
+                sp += 2;
+            }
+        }
+        n
+    }
 }
 
 impl TriSurface {
@@ -126,36 +312,16 @@ impl TriSurface {
         for v in &verts {
             bbox.add(*v);
         }
-        let mean_edge = tris.iter().take(2000).map(|t| dist(verts[t[0] as usize], verts[t[1] as usize])).sum::<f64>() / tris.len().min(2000) as f64;
-        let ext = sub(bbox.hi, bbox.lo);
-        let maxdim = ext[0].max(ext[1]).max(ext[2]).max(1e-9);
-        let cell = (mean_edge * 2.0).max(maxdim / 128.0).max(1e-9);
-        let dims = [((ext[0] / cell).ceil() as usize).max(1), ((ext[1] / cell).ceil() as usize).max(1), ((ext[2] / cell).ceil() as usize).max(1)];
-        let mut s = TriSurface { verts, tris, bbox, face_of: vec![], patches: vec![], cell, dims, grid: HashMap::new() };
-        for (i, t) in s.tris.clone().iter().enumerate() {
-            let mut b = Aabb::empty();
-            for k in t {
-                b.add(s.verts[*k as usize]);
-            }
-            let lo = s.cell_of(b.lo);
-            let hi = s.cell_of(b.hi);
-            for x in lo[0]..=hi[0] {
-                for y in lo[1]..=hi[1] {
-                    for z in lo[2]..=hi[2] {
-                        s.grid.entry([x, y, z]).or_default().push(i as u32);
-                    }
-                }
-            }
-        }
-        Ok(s)
-    }
-
-    fn cell_of(&self, p: V3) -> [usize; 3] {
-        let mut c = [0usize; 3];
-        for k in 0..3 {
-            c[k] = (((p[k] - self.bbox.lo[k]) / self.cell).floor().max(0.0) as usize).min(self.dims[k] - 1);
-        }
-        c
+        let tri_n = tris
+            .iter()
+            .map(|t| {
+                let c = cross(sub(verts[t[1] as usize], verts[t[0] as usize]), sub(verts[t[2] as usize], verts[t[0] as usize]));
+                let l = norm(c);
+                if l > 1e-300 { scale(c, 1.0 / l) } else { [0.0; 3] }
+            })
+            .collect();
+        let bvh = Bvh::build(&verts, &tris, (0..tris.len() as u32).collect(), bbox.diag());
+        Ok(TriSurface { verts, tris, bbox, face_of: vec![], patches: vec![], fit: std::sync::OnceLock::new(), tri_n, bvh })
     }
 
     /// Closest point on the surface and its distance.
@@ -167,46 +333,7 @@ impl TriSurface {
     /// Closest point on the surface, its distance and the triangle it lies on (`usize::MAX` if
     /// the surface is empty).
     pub fn closest_tri(&self, p: V3) -> (V3, f64, usize) {
-        let c = self.cell_of(p);
-        let mut best = (p, f64::INFINITY, usize::MAX);
-        // distance from p to the grid box (cells outside the grid are clamped, so the search
-        // radius must cover the outside distance)
-        let mut out = 0.0f64;
-        for k in 0..3 {
-            out = out.max(self.bbox.lo[k] - p[k]).max(p[k] - self.bbox.hi[k]);
-        }
-        let maxr = self.dims[0].max(self.dims[1]).max(self.dims[2]);
-        for r in 0..=maxr {
-            // ring r
-            let lo = [c[0] as i64 - r as i64, c[1] as i64 - r as i64, c[2] as i64 - r as i64];
-            let hi = [c[0] as i64 + r as i64, c[1] as i64 + r as i64, c[2] as i64 + r as i64];
-            for x in lo[0].max(0)..=hi[0].min(self.dims[0] as i64 - 1) {
-                for y in lo[1].max(0)..=hi[1].min(self.dims[1] as i64 - 1) {
-                    for z in lo[2].max(0)..=hi[2].min(self.dims[2] as i64 - 1) {
-                        let on_ring = x == lo[0] || x == hi[0] || y == lo[1] || y == hi[1] || z == lo[2] || z == hi[2];
-                        if !on_ring {
-                            continue;
-                        }
-                        if let Some(list) = self.grid.get(&[x as usize, y as usize, z as usize]) {
-                            for &ti in list {
-                                let t = self.tris[ti as usize];
-                                let q = closest_on_tri(p, self.verts[t[0] as usize], self.verts[t[1] as usize], self.verts[t[2] as usize]);
-                                let d = dist(p, q);
-                                if d < best.1 {
-                                    best = (q, d, ti as usize);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // everything within distance r*cell (beyond the outside offset) has been seen
-            // unseen triangles are in rings > r: at least max(r·cell, out) away
-            if best.1.is_finite() && best.1 <= (r as f64 * self.cell).max(out) {
-                break;
-            }
-        }
-        best
+        self.bvh.closest(&self.verts, &self.tris, p)
     }
 
     /// Ray-parity inside test (majority of three rays).
@@ -216,42 +343,15 @@ impl TriSurface {
                 return false;
             }
         }
-        // near-axis rays: only the grid cells of one row (± one cell) need to be visited
-        let c = self.cell_of(p);
+        // near-axis rays: slightly tilted, so that they do not run along an edge of a mesh aligned
+        // with the axes
         let mut votes = 0;
         for axis in 0..3 {
             let mut d = [0.0; 3];
             d[axis] = 1.0;
             d[(axis + 1) % 3] = 1.37e-4;
             d[(axis + 2) % 3] = 0.91e-4;
-            let (a1, a2) = ((axis + 1) % 3, (axis + 2) % 3);
-            let mut seen = std::collections::HashSet::new();
-            let mut n = 0;
-            for s in c[axis]..self.dims[axis] {
-                for o1 in -1i64..=1 {
-                    for o2 in -1i64..=1 {
-                        let (i1, i2) = (c[a1] as i64 + o1, c[a2] as i64 + o2);
-                        if i1 < 0 || i2 < 0 || i1 >= self.dims[a1] as i64 || i2 >= self.dims[a2] as i64 {
-                            continue;
-                        }
-                        let mut key = [0usize; 3];
-                        key[axis] = s;
-                        key[a1] = i1 as usize;
-                        key[a2] = i2 as usize;
-                        if let Some(list) = self.grid.get(&key) {
-                            for &ti in list {
-                                if seen.insert(ti) {
-                                    let t = self.tris[ti as usize];
-                                    if ray_tri(p, d, self.verts[t[0] as usize], self.verts[t[1] as usize], self.verts[t[2] as usize]) {
-                                        n += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if n % 2 == 1 {
+            if self.bvh.crossings(&self.verts, &self.tris, p, d) % 2 == 1 {
                 votes += 1;
             }
         }
@@ -262,6 +362,210 @@ impl TriSurface {
         let (_, d) = self.closest(p);
         if self.contains(p) { -d } else { d }
     }
+
+    /// Attaches the surface patches of an import (the patch of each triangle and the description
+    /// of every patch). The implicit functions `patch_value` evaluates are fitted when first needed.
+    pub fn set_patches(&mut self, face_of: Vec<u32>, patches: Vec<PatchInfo>) {
+        self.face_of = face_of;
+        self.patches = patches;
+        self.fit = std::sync::OnceLock::new();
+    }
+
+    /// Number of surface patches (patch numbers without triangles included).
+    pub fn n_patches(&self) -> usize {
+        self.patches.len()
+    }
+
+    fn fit(&self) -> &[PatchFit] {
+        self.fit.get_or_init(|| self.fit_patches())
+    }
+
+    /// Implicit function of surface patch `k`, positive outside the solid and zero on the patch and
+    /// on its smooth extension beyond its edges: the signed distance to the plane of a planar patch,
+    /// otherwise the distance to the tangent plane of the nearest triangle of the patch (exact on
+    /// the patch, and continuing the boundary triangles of the patch past its edges, so that the
+    /// patch meets its neighbours at the sharp edges of the part). Infinite for an empty patch.
+    pub fn patch_value(&self, k: usize, p: V3) -> f64 {
+        let Some(f) = self.fit().get(k) else { return self.sdf(p) };
+        if let Some((n, d)) = f.plane {
+            return dot(n, p) - d;
+        }
+        let Some(b) = &f.bvh else { return f64::INFINITY };
+        let (q, _, ti) = b.closest(&self.verts, &self.tris, p);
+        if ti == usize::MAX {
+            return f64::INFINITY;
+        }
+        f.sign * dot(sub(p, q), self.tri_n[ti])
+    }
+
+    /// `patch_value` of a merged patch made of the patches `members`: the distance to the tangent
+    /// plane of the nearest triangle of any of them.
+    fn group_value(&self, members: &[u32], p: V3) -> f64 {
+        if let [k] = members {
+            return self.patch_value(*k as usize, p);
+        }
+        let mut best = (f64::INFINITY, f64::INFINITY);
+        for k in members {
+            let Some(f) = self.fit().get(*k as usize) else { continue };
+            let Some(b) = &f.bvh else { continue };
+            let (q, d, ti) = b.closest(&self.verts, &self.tris, p);
+            if ti != usize::MAX && d < best.0 {
+                best = (d, f.sign * dot(sub(p, q), self.tri_n[ti]));
+            }
+        }
+        best.1
+    }
+
+    /// Joins every patch with an area below `min_area` to the neighbouring patch it shares the
+    /// longest boundary with (counted in shared vertex positions), smallest first; the merged patch
+    /// counts its members' areas. Patches without a neighbour stay.
+    fn merge_small_patches(&self, min_area: f64) -> PatchGroups {
+        let np = self.patches.len();
+        let q = 1e-7 * self.bbox.diag().max(1e-300);
+        let mut at: std::collections::HashMap<[i64; 3], Vec<u32>> = std::collections::HashMap::new();
+        for (i, t) in self.tris.iter().enumerate() {
+            let Some(k) = self.face_of.get(i) else { continue };
+            for v in t {
+                let e = at.entry(self.verts[*v as usize].map(|c| (c / q).round() as i64)).or_default();
+                if !e.contains(k) {
+                    e.push(*k);
+                }
+            }
+        }
+        // shared vertex positions of every pair of patches
+        let mut adj: Vec<std::collections::BTreeMap<u32, u32>> = vec![Default::default(); np];
+        for v in at.values() {
+            for a in v {
+                for b in v {
+                    if a != b {
+                        *adj[*a as usize].entry(*b).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut area: Vec<f64> = (0..np).map(|k| self.patches.get(k).map_or(0.0, |p| p.area)).collect();
+        let mut rep: Vec<u32> = (0..np as u32).collect();
+        loop {
+            // the smallest patch below the limit that still has a neighbour
+            let Some(a) = (0..np).filter(|k| rep[*k] == *k as u32 && area[*k] < min_area && !adj[*k].is_empty()).min_by(|x, y| area[*x].partial_cmp(&area[*y]).unwrap_or(std::cmp::Ordering::Equal).then(x.cmp(y))) else { break };
+            let nb = std::mem::take(&mut adj[a]);
+            let best = nb.iter().max_by(|x, y| x.1.cmp(y.1).then(area[*x.0 as usize].partial_cmp(&area[*y.0 as usize]).unwrap_or(std::cmp::Ordering::Equal)).then(y.0.cmp(x.0))).map(|(b, _)| *b as usize).unwrap_or(a);
+            area[best] += area[a];
+            rep[a] = best as u32;
+            adj[best].remove(&(a as u32));
+            for (c, n) in nb {
+                if c as usize == best {
+                    continue;
+                }
+                adj[c as usize].remove(&(a as u32));
+                *adj[c as usize].entry(best as u32).or_insert(0) += n;
+                *adj[best].entry(c).or_insert(0) += n;
+            }
+        }
+        let root = |mut k: u32| {
+            while rep[k as usize] != k {
+                k = rep[k as usize];
+            }
+            k
+        };
+        let mut id = vec![u32::MAX; np];
+        let mut members: Vec<Vec<u32>> = vec![];
+        for k in 0..np as u32 {
+            if root(k) == k {
+                id[k as usize] = members.len() as u32;
+                members.push(vec![]);
+            }
+        }
+        let mut of = vec![0u32; np];
+        for k in 0..np as u32 {
+            let g = id[root(k) as usize];
+            of[k as usize] = g;
+            members[g as usize].push(k);
+        }
+        PatchGroups { members, of }
+    }
+
+    /// Patches with a triangle within `tol` of `p`, ascending.
+    pub fn patches_near(&self, p: V3, tol: f64) -> Vec<u32> {
+        let mut out: Vec<u32> = vec![];
+        self.bvh.near(&self.verts, &self.tris, p, tol, &mut |ti| {
+            let k = self.face_of[ti];
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        });
+        out.sort_unstable();
+        out
+    }
+
+    /// Planes of the planar patches and the orientation of every patch (see `PatchFit`).
+    fn fit_patches(&self) -> Vec<PatchFit> {
+        let np = self.patches.len();
+        let mut members: Vec<Vec<u32>> = vec![vec![]; np];
+        for (i, k) in self.face_of.iter().enumerate().take(self.tris.len()) {
+            if (*k as usize) < np {
+                members[*k as usize].push(i as u32);
+            }
+        }
+        let diag = self.bbox.diag().max(1e-300);
+        let area = |i: u32| {
+            let t = self.tris[i as usize];
+            0.5 * norm(cross(sub(self.verts[t[1] as usize], self.verts[t[0] as usize]), sub(self.verts[t[2] as usize], self.verts[t[0] as usize])))
+        };
+        let mut fit = Vec::with_capacity(np);
+        for idx in &members {
+            let live: Vec<u32> = idx.iter().copied().filter(|i| self.tri_n[*i as usize] != [0.0; 3]).collect();
+            if live.is_empty() {
+                fit.push(PatchFit { plane: None, sign: 1.0, bvh: None });
+                continue;
+            }
+            // outward or inward: the side of the surface the normal of the largest triangles points to
+            let mut big = live.clone();
+            big.sort_by(|a, b| area(*b).partial_cmp(&area(*a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b)));
+            let mut vote = 0i32;
+            for i in big.iter().take(5) {
+                let t = self.tris[*i as usize];
+                let c = scale(add(add(self.verts[t[0] as usize], self.verts[t[1] as usize]), self.verts[t[2] as usize]), 1.0 / 3.0);
+                vote += if self.contains(add(c, scale(self.tri_n[*i as usize], 1e-4 * diag))) { -1 } else { 1 };
+            }
+            let sign = if vote >= 0 { 1.0 } else { -1.0 };
+            // planar patch: all triangle normals equal and all vertices on one plane
+            let (mut nsum, mut csum, mut atot) = ([0.0; 3], [0.0; 3], 0.0);
+            for i in &live {
+                let a = area(*i);
+                let t = self.tris[*i as usize];
+                nsum = add(nsum, scale(self.tri_n[*i as usize], a));
+                csum = add(csum, scale(scale(add(add(self.verts[t[0] as usize], self.verts[t[1] as usize]), self.verts[t[2] as usize]), 1.0 / 3.0), a));
+                atot += a;
+            }
+            let mut plane = None;
+            if atot > 0.0 && norm(nsum) > 0.0 {
+                let n = scale(nsum, 1.0 / norm(nsum));
+                let c = scale(csum, 1.0 / atot);
+                let tol = 1e-10 * diag;
+                if live.iter().all(|i| {
+                    let t = self.tris[*i as usize];
+                    dot(self.tri_n[*i as usize], n) >= 1.0 - 1e-12 && t.iter().all(|k| dot(n, sub(self.verts[*k as usize], c)).abs() <= tol)
+                }) {
+                    let n = scale(n, sign);
+                    plane = Some((n, dot(n, c)));
+                }
+            }
+            fit.push(PatchFit { plane, sign, bvh: Some(Bvh::build(&self.verts, &self.tris, live, diag)) });
+        }
+        fit
+    }
+}
+
+/// Implicit description of one surface patch of an import (`TriSurface::patch_value`).
+#[derive(Debug)]
+struct PatchFit {
+    /// unit normal pointing out of the solid and offset `d` with `n·x = d` on a planar patch
+    plane: Option<(V3, f64)>,
+    /// +1 if the triangle normals of the patch point out of the solid, −1 if into it
+    sign: f64,
+    /// hierarchy of the (non-degenerate) triangles of the patch; none for an empty patch
+    bvh: Option<Bvh>,
 }
 
 fn ray_tri(o: V3, d: V3, a: V3, b: V3, c: V3) -> bool {
@@ -336,8 +640,7 @@ pub fn load_surface(path: &str, sc: f64, offset: V3, crease: f64) -> Result<Arc<
         let v: Vec<V3> = r.verts.into_iter().map(|p| add(scale(p, sc), offset)).collect();
         let patches = super::patch::describe(&v, &r.tris, &r.patch_of, &r.origin);
         let mut s = TriSurface::new(v, r.tris)?;
-        s.face_of = r.patch_of;
-        s.patches = patches;
+        s.set_patches(r.patch_of, patches);
         Ok(Arc::new(s))
     })
 }
@@ -356,7 +659,23 @@ enum Prim3 {
     Cone { a: V3, b: V3, ra: f64, rb: f64 },
     Torus { c: V3, r: [[f64; 3]; 3], big: f64, small: f64 },
     Ellipsoid { c: V3, s: V3 },
-    Mesh(Arc<TriSurface>),
+    /// triangle surface; with patch groups its surface patches are the patches of the solid
+    /// (hexahedral mesher), otherwise it is one patch
+    Mesh(Arc<TriSurface>, Option<Arc<PatchGroups>>),
+}
+
+/// Most surface patches of an imported surface that are handed to the mesher (a part with more
+/// faces is meshed as one patch).
+pub const MAX_IMPORT_PATCHES: usize = 5000;
+
+/// Patches of an imported surface merged to those the mesher works with: patches much smaller than
+/// the elements are joined to their neighbours (see `TriSurface::merge_small_patches`).
+#[derive(Debug)]
+pub struct PatchGroups {
+    /// patches of the import in each group, ascending
+    members: Vec<Vec<u32>>,
+    /// group of each patch of the import
+    of: Vec<u32>,
 }
 
 /// Frame whose Z axis is `z`.
@@ -418,16 +737,18 @@ impl Prim3 {
                 let k1 = norm([q[0] / (s[0] * s[0]), q[1] / (s[1] * s[1]), q[2] / (s[2] * s[2])]);
                 if k1 < 1e-300 { -s[0].min(s[1]).min(s[2]) } else { k0 * (k0 - 1.0) / k1 }
             }
-            Prim3::Mesh(m) => m.sdf(p),
+            Prim3::Mesh(m, _) => m.sdf(p),
         }
     }
 
-    /// Number of smooth surface patches: faces of a box, side and caps of a cylinder or cone,
-    /// the whole surface of the other primitives.
+    /// Number of smooth surface patches: faces of a box, side and caps of a cylinder or cone, the
+    /// patches of an imported surface when they are used (see `Solid::with_import_patches`), the
+    /// whole surface of the other primitives.
     fn n_patches(&self) -> usize {
         match self {
             Prim3::Box { .. } => 6,
             Prim3::Cyl { .. } | Prim3::Cone { .. } => 3,
+            Prim3::Mesh(_, Some(g)) => g.members.len(),
             _ => 1,
         }
     }
@@ -466,6 +787,7 @@ impl Prim3 {
                     _ => t - l,
                 }
             }
+            Prim3::Mesh(m, Some(g)) => m.group_value(&g.members[k], p),
             _ => self.sdf(p),
         }
     }
@@ -508,7 +830,7 @@ impl Prim3 {
                 b.add(sub(*c, *s));
                 b.add(add(*c, *s));
             }
-            Prim3::Mesh(m) => b = m.bbox,
+            Prim3::Mesh(m, _) => b = m.bbox,
         }
         b
     }
@@ -516,6 +838,19 @@ impl Prim3 {
 
 impl Solid {
     pub fn new(features: &[Feature]) -> Result<Solid, String> {
+        Solid::build(features, None)
+    }
+
+    /// `new`, with the surface patches of imported surfaces (B-rep faces, groups, smooth regions,
+    /// see [`patch`](super::patch)) as the surface patches of the solid, like the faces of a box: the
+    /// hexahedral mesher keeps the edges and corners between them. Patches whose area is below
+    /// (0.75·`h`)² (`h` the element size) are merged into their neighbours: faces that small have no
+    /// element of their own.
+    pub fn with_import_patches(features: &[Feature], h: f64) -> Result<Solid, String> {
+        Solid::build(features, Some(h))
+    }
+
+    fn build(features: &[Feature], import_patches: Option<f64>) -> Result<Solid, String> {
         let mut items = vec![];
         for f in features {
             let p = match &f.shape {
@@ -525,7 +860,15 @@ impl Solid {
                 Shape::Cone { a, b, ra, rb } => Prim3::Cone { a: *a, b: *b, ra: *ra, rb: *rb },
                 Shape::Torus { center, axis, major, minor } => Prim3::Torus { c: *center, r: frame_z(*axis), big: *major, small: *minor },
                 Shape::Ellipsoid { center, semi } => Prim3::Ellipsoid { c: *center, s: *semi },
-                Shape::SurfaceMesh { path, scale: sc, offset, crease } => Prim3::Mesh(load_surface(path, *sc, *offset, *crease)?),
+                Shape::SurfaceMesh { path, scale: sc, offset, crease } => {
+                    let m = load_surface(path, *sc, *offset, *crease)?;
+                    let groups = import_patches
+                        .filter(|_| m.n_patches() > 1 && m.n_patches() <= MAX_IMPORT_PATCHES)
+                        .map(|h| m.merge_small_patches(0.5625 * h * h))
+                        .filter(|g| g.members.len() > 1)
+                        .map(Arc::new);
+                    Prim3::Mesh(m, groups)
+                }
                 _ => continue,
             };
             items.push((f.op, p));
@@ -644,7 +987,12 @@ impl Solid {
         let mut base = 0;
         for (_, prim) in &self.items {
             let n = prim.n_patches();
-            if prim.sdf(p).abs() <= tol {
+            if let Prim3::Mesh(m, Some(g)) = prim {
+                let mut near: Vec<u32> = m.patches_near(p, tol).into_iter().map(|k| g.of[k as usize]).collect();
+                near.sort_unstable();
+                near.dedup();
+                out.extend(near.into_iter().map(|j| (base + j as usize) as u16));
+            } else if prim.sdf(p).abs() <= tol {
                 for j in 0..n {
                     if n == 1 || prim.patch(j, p).abs() <= tol {
                         out.push((base + j) as u16);
@@ -1025,5 +1373,130 @@ impl Region {
             Prim2::Rect { c, h, cs } if cs.0.abs() < 1e-12 => Some(([c[0] - h[0], c[1] - h[1]], [c[0] + h[0], c[1] + h[1]])),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::patch::fixtures::{circle, cube, prism, stl_solid, tmp_file};
+    use super::super::patch::{MIN_PATCH_AREA_FRACTION, PatchOrigin, describe, segment_triangles};
+    use super::*;
+
+    /// Deterministic points in a box.
+    fn points(n: usize, lo: V3, hi: V3) -> Vec<V3> {
+        let mut s = 12345u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        (0..n).map(|_| [lo[0] + (hi[0] - lo[0]) * next(), lo[1] + (hi[1] - lo[1]) * next(), lo[2] + (hi[2] - lo[2]) * next()]).collect()
+    }
+
+    /// Surface with its smooth regions as patches.
+    fn surface((v, t): (Vec<V3>, Vec<[u32; 3]>)) -> TriSurface {
+        let p = segment_triangles(&v, &t, 30.0, MIN_PATCH_AREA_FRACTION);
+        let info = describe(&v, &t, &p, &PatchOrigin::Segmented);
+        let mut s = TriSurface::new(v, t).unwrap();
+        s.set_patches(p, info);
+        s
+    }
+
+    /// The hierarchy gives the same nearest distance and inside test as a loop over all triangles.
+    #[test]
+    fn hierarchy_agrees_with_brute_force() {
+        for s in [surface(cube()), surface(prism(&circle(24, 0.5), 1.0))] {
+            for p in points(400, [-1.0; 3], [2.0; 3]) {
+                let (q, d, _) = s.closest_tri(p);
+                let dmin = s.tris.iter().map(|t| dist(p, closest_on_tri(p, s.verts[t[0] as usize], s.verts[t[1] as usize], s.verts[t[2] as usize]))).fold(f64::INFINITY, f64::min);
+                assert!((d - dmin).abs() < 1e-12 && (dist(p, q) - d).abs() < 1e-12, "{p:?}: {d} against {dmin}");
+                if (0..3).all(|k| p[k] >= s.bbox.lo[k] && p[k] <= s.bbox.hi[k]) {
+                    let mut votes = 0;
+                    for axis in 0..3 {
+                        let mut dir = [0.0; 3];
+                        dir[axis] = 1.0;
+                        dir[(axis + 1) % 3] = 1.37e-4;
+                        dir[(axis + 2) % 3] = 0.91e-4;
+                        let n = s.tris.iter().filter(|t| ray_tri(p, dir, s.verts[t[0] as usize], s.verts[t[1] as usize], s.verts[t[2] as usize])).count();
+                        votes += n % 2;
+                    }
+                    assert_eq!(s.contains(p), votes >= 2, "{p:?}");
+                } else {
+                    assert!(!s.contains(p));
+                }
+            }
+        }
+    }
+
+    /// The faces of a cube are planar patches: the value is the signed distance to the plane of
+    /// the face (positive outside), also beyond the edges of the face; points of an edge or a
+    /// corner belong to two or three patches.
+    #[test]
+    fn cube_patches_are_planes() {
+        let s = surface(cube());
+        assert_eq!(s.n_patches(), 6);
+        for k in 0..6 {
+            assert!(s.fit()[k].plane.is_some());
+            let c = s.patches[k].centroid;
+            assert!(s.patch_value(k, c).abs() < 1e-12);
+            // 0.1 away from the cube along the face normal
+            let n = sub(c, [0.5; 3]);
+            assert!((s.patch_value(k, add(c, scale(n, 0.2))) - 0.1).abs() < 1e-12);
+            assert!((s.patch_value(k, sub(c, scale(n, 0.2))) + 0.1).abs() < 1e-12);
+            // the plane goes on past the edges of the face
+            let mut t = n;
+            t.rotate_left(1);
+            assert!(s.patch_value(k, add(c, scale(t, 6.0))).abs() < 1e-12);
+        }
+        assert_eq!(s.patches_near([0.5, 0.5, 0.0], 1e-9).len(), 1);
+        assert_eq!(s.patches_near([0.5, 0.0, 0.0], 1e-9).len(), 2);
+        assert_eq!(s.patches_near([0.0, 0.0, 0.0], 1e-9).len(), 3);
+        assert!(s.patches_near([0.5, 0.5, 0.2], 1e-9).is_empty());
+    }
+
+    /// A curved patch is described by the tangent plane of its nearest triangle, whichever way
+    /// its triangles are oriented.
+    #[test]
+    fn curved_patch_value_is_the_distance_along_the_normal() {
+        let (v, t0) = prism(&circle(24, 0.5), 1.0);
+        for flip in [false, true] {
+            let mut t = t0.clone();
+            if flip {
+                for tr in t.iter_mut() {
+                    tr.swap(1, 2);
+                }
+            }
+            let s = surface((v.clone(), t));
+            // the largest patch is the side wall
+            let side = (0..s.n_patches()).max_by(|a, b| s.patches[*a].area.partial_cmp(&s.patches[*b].area).unwrap()).unwrap();
+            assert!(s.fit()[side].plane.is_none());
+            // centre of a wall triangle and the outward normal there
+            let (_, _, ti) = s.closest_tri([0.5, 0.0, 0.5]);
+            let tr = s.tris[ti];
+            let c = scale(add(add(s.verts[tr[0] as usize], s.verts[tr[1] as usize]), s.verts[tr[2] as usize]), 1.0 / 3.0);
+            let n = scale(s.tri_n[ti], if flip { -1.0 } else { 1.0 });
+            assert!(dot(n, [c[0], c[1], 0.0]) > 0.0);
+            assert!(s.patch_value(side, c).abs() < 1e-12);
+            assert!((s.patch_value(side, add(c, scale(n, 0.1))) - 0.1).abs() < 1e-9, "flipped {flip}");
+            assert!((s.patch_value(side, sub(c, scale(n, 0.1))) + 0.1).abs() < 1e-9, "flipped {flip}");
+        }
+    }
+
+    /// Small patches are joined to the neighbour they share the longest boundary with, and a solid
+    /// made of an imported surface has the patches of the import.
+    #[test]
+    fn small_patches_merge_into_neighbours() {
+        let s = surface(cube());
+        assert_eq!(s.merge_small_patches(0.0).members.len(), 6);
+        // each face has an area of 1
+        assert_eq!(s.merge_small_patches(0.5).members.len(), 6);
+        let all = s.merge_small_patches(10.0);
+        assert_eq!(all.members.len(), 1);
+        assert_eq!(all.members[0], (0..6).collect::<Vec<u32>>());
+        assert!(all.of.iter().all(|g| *g == 0));
+        let (v, t) = cube();
+        let path = tmp_file("geom_cube", "stl", stl_solid("cube", &v, &t).as_bytes());
+        let f = vec![Feature { op: BoolOp::Union, shape: Shape::SurfaceMesh { path, scale: 1.0, offset: [0.0; 3], crease: 30.0 } }];
+        assert_eq!(Solid::with_import_patches(&f, 0.1).unwrap().n_patches(), 6);
+        assert_eq!(Solid::new(&f).unwrap().n_patches(), 1);
     }
 }

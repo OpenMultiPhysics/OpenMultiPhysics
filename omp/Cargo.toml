@@ -20,6 +20,9 @@ wbm = { path = "../wbm" }
 ureq = { version = "3", features = ["json"] }
 serde_yaml = "0.9"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Windows: embeds omp/assets/omp.ico (generated resource script) into omp.exe for the taskbar / Explorer icon
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

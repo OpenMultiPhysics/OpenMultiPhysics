@@ -2927,6 +2927,7 @@ dependencies = [
  "embed-resource",
  "flate2",
  "image",
+ "libc",
  "num-complex",
  "rayon",
  "rfd",

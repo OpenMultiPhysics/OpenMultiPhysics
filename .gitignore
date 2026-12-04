@@ -3,6 +3,9 @@
 **/*.rs.bk
 *.pdb
 
+### Python ###
+__pycache__/
+
 ### C/C++ ###
 # Build output
 build/
@@ -40,6 +43,7 @@ compile_commands.json
 ### References and working docs ###
 /_references
 *todo.md
+todo_*.md
 *planning*.md
 /SESSION_SUMMARY*.md
 

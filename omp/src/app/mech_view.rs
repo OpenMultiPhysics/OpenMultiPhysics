@@ -68,7 +68,8 @@ impl Default for MechView {
 }
 
 pub fn has_data(r: &CaseResult) -> bool {
-    r.mech.as_ref().is_some_and(|m| !m.layout.comps.is_empty() && !m.energy.is_empty())
+    // CFD objects alone (a domain with immersed bodies, no Chrono part) make no mechanical schematic
+    r.mech.as_ref().is_some_and(|m| m.layout.comps.iter().any(|g| !g.kind.starts_with("cfd_")) && !m.energy.is_empty())
 }
 
 /// Frame times of the schematic states; of a frequency response the swept frequencies.

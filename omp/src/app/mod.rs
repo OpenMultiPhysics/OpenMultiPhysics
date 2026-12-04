@@ -964,7 +964,13 @@ impl OmpApp {
                 }
             }
         }
-        let o = DrawOpts { highlight: hl, overlay: String::new(), hint: Some("click a part to select it · drag: orbit · scroll: zoom".into()), ..Default::default() };
+        // CFD domains: box outlines and flow arrows, inlet openings and actuator disks, shaded wall faces
+        let c4 = |c: [u8; 4]| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+        let box_c = c4(omp::cfd::scene::box_rgba(ui.visuals().dark_mode));
+        let mut lines3d: Vec<([f64; 3], [f64; 3], Color32)> = p.cfd.edges.iter().map(|(a, b)| (*a, *b, box_c)).collect();
+        lines3d.extend(p.cfd.lines.iter().map(|(a, b, c)| (*a, *b, c4(*c))));
+        let surfaces = p.cfd.faces.iter().map(|(v, t, c)| (v.clone(), t.clone(), c.iter().map(|x| c4(*x)).collect())).map(|(v, t, c): (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>)| (v, t, c, false)).collect();
+        let o = DrawOpts { highlight: hl, overlay: String::new(), hint: Some("click a part to select it · drag: orbit · scroll: zoom".into()), lines3d, surfaces, bounds: p.cfd.bounds, ..Default::default() };
         let ev = d.preview_view.show(ui, &p.visuals, &p.snap, &o);
         if let Some(c) = ev.clicked {
             d.canvas.selected = Some(Selection::Comp(c));

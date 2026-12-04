@@ -15,10 +15,11 @@
 //! (shaded, labeled and pickable like the Chrono bodies): their poses are appended to the snapshot.
 
 use super::cfd_view::{self, Lines, Overlay};
-use super::view3d::NodeValues;
+use super::view3d::{BodyPaint, NodeValues};
 use super::viewkit::{fmt2, FieldVis};
 use eframe::egui::{self, Color32, RichText};
-use omp::assemble::{Anchor, TriSurf, Visual};
+use omp::assemble::{Anchor, Visual};
+use omp::cfd::scene::{box_edges, box_rgba, disk_lines, disk_rgba, hub_surf, obj_rgb};
 use omp::cfd::viz::{DomainViz, ExtraMeta, FieldFrame, ObjKind, VolFrame};
 use omp::run::{CaseResult, Snapshot};
 use rayon::prelude::*;
@@ -185,8 +186,9 @@ pub struct Cfg {
     pub fixed: bool,
     /// in-plane arrows or streamlines on the output plane
     pub overlay: Overlay,
-    /// flexible FE parts coupled to the fluid colored by the fluid surface pressure
-    pub surf_p: bool,
+    /// immersed bodies, rotors and coupled flexible FE parts colored by this quantity of the fluid on their surface
+    /// (None: their own colors)
+    pub surf_field: Option<VField>,
     pub vol_mode: VolMode,
     pub vol_field: VField,
     /// isosurface level as a fraction of the quantity's range
@@ -223,7 +225,7 @@ impl Default for Cfg {
             res: 200,
             fixed: true,
             overlay: Overlay::None,
-            surf_p: true,
+            surf_field: Some(VField::Pressure),
             vol_mode: VolMode::None,
             vol_field: VField::Vorticity,
             iso_level: 0.3,
@@ -336,31 +338,13 @@ impl Grid {
 
     /// Location of a point (None outside the box; a one-layer axis is not checked).
     fn locate(&self, p: [f64; 3]) -> Option<Loc> {
-        let mut l = Loc { i: [0; 3], f: [0.0; 3] };
-        for k in 0..3 {
-            let c = (p[k] - self.lo[k]) / self.h[k];
-            if self.n[k] > 1 && (c < 0.0 || c > self.n[k] as f64) {
-                return None;
-            }
-            let c = (c - 0.5).clamp(0.0, (self.n[k] - 1) as f64);
-            let i = (c.floor() as usize).min(self.n[k].saturating_sub(2));
-            l.i[k] = i;
-            l.f[k] = if self.n[k] > 1 { (c - i as f64) as f32 } else { 0.0 };
-        }
-        Some(l)
+        locate(self.n, self.lo, self.h, p)
     }
 
     /// Trilinear interpolation of node values.
     #[inline]
     fn at(&self, v: &[f32], l: Loc) -> f32 {
-        let di = if self.n[0] > 1 { 1 } else { 0 };
-        let dj = if self.n[1] > 1 { self.n[0] } else { 0 };
-        let dk = if self.n[2] > 1 { self.n[0] * self.n[1] } else { 0 };
-        let b = self.id(l.i[0], l.i[1], l.i[2]);
-        let [fx, fy, fz] = l.f;
-        let lx = |o: usize| v[o] * (1.0 - fx) + v[o + di] * fx;
-        let ly = |o: usize| lx(o) * (1.0 - fy) + lx(o + dj) * fy;
-        ly(b) * (1.0 - fz) + ly(b + dk) * fz
+        interp(self.n, v, l)
     }
 
     fn vel(&self, l: Loc) -> [f32; 3] {
@@ -431,6 +415,34 @@ impl Grid {
         o
     }
 
+    /// Fluid blocks next to a solid one (the flow at the walls of the bodies).
+    fn near_wall(&self) -> Vec<usize> {
+        let n = self.n;
+        let solid = |i: usize, j: usize, k: usize| self.solid[self.id(i, j, k)] >= 0.5;
+        let mut out = vec![];
+        for k in 0..n[2] {
+            for j in 0..n[1] {
+                for i in 0..n[0] {
+                    if solid(i, j, k) {
+                        continue;
+                    }
+                    let q = [i, j, k];
+                    let touches = (0..3).any(|a| {
+                        let mut lo = q;
+                        let mut hi = q;
+                        lo[a] = q[a].wrapping_sub(1);
+                        hi[a] = q[a] + 1;
+                        (q[a] > 0 && solid(lo[0], lo[1], lo[2])) || (hi[a] < n[a] && solid(hi[0], hi[1], hi[2]))
+                    });
+                    if touches {
+                        out.push(self.id(i, j, k));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Mean velocity of the fluid.
     fn mean_u(&self) -> [f64; 3] {
         let mut s = [0.0; 3];
@@ -448,6 +460,69 @@ impl Grid {
 
     fn umax(&self) -> f32 {
         self.values(VField::Speed).iter().zip(&self.solid).filter(|(_, s)| **s < 0.5).map(|(v, _)| *v).fold(1e-12, f32::max)
+    }
+}
+
+/// Location of a point in a grid of `n` blocks of size `h` from `lo` (None outside; a one-layer axis is not checked).
+fn locate(n: [usize; 3], lo: [f64; 3], h: [f64; 3], p: [f64; 3]) -> Option<Loc> {
+    let mut l = Loc { i: [0; 3], f: [0.0; 3] };
+    for k in 0..3 {
+        let c = (p[k] - lo[k]) / h[k];
+        if n[k] > 1 && (c < 0.0 || c > n[k] as f64) {
+            return None;
+        }
+        let c = (c - 0.5).clamp(0.0, (n[k] - 1) as f64);
+        let i = (c.floor() as usize).min(n[k].saturating_sub(2));
+        l.i[k] = i;
+        l.f[k] = if n[k] > 1 { (c - i as f64) as f32 } else { 0.0 };
+    }
+    Some(l)
+}
+
+/// Trilinear interpolation of the node values `v` of a grid of `n` blocks.
+#[inline]
+fn interp(n: [usize; 3], v: &[f32], l: Loc) -> f32 {
+    let di = if n[0] > 1 { 1 } else { 0 };
+    let dj = if n[1] > 1 { n[0] } else { 0 };
+    let dk = if n[2] > 1 { n[0] * n[1] } else { 0 };
+    let b = (l.i[2] * n[1] + l.i[1]) * n[0] + l.i[0];
+    let [fx, fy, fz] = l.f;
+    let lx = |o: usize| v[o] * (1.0 - fx) + v[o + di] * fx;
+    let ly = |o: usize| lx(o) * (1.0 - fy) + lx(o + dj) * fy;
+    ly(b) * (1.0 - fz) + ly(b + dk) * fz
+}
+
+/// A quantity of one domain frame at the walls of the bodies in it: the values with the solid blocks filled from the
+/// fluid next to them, sampled on the fluid side of a surface point (shared with the render workers).
+struct WallField {
+    n: [usize; 3],
+    lo: [f64; 3],
+    h: [f64; 3],
+    v: Arc<Vec<f32>>,
+    solid: Arc<Vec<f32>>,
+}
+
+impl WallField {
+    fn new(g: &Grid, f: VField) -> WallField {
+        WallField { n: g.n, lo: g.lo, h: g.h, v: g.fluid(f), solid: Arc::new(g.solid.clone()) }
+    }
+
+    /// The value at a surface point with normal `nrm` (either side): half a block off the surface on the side with
+    /// less solid. None outside the box.
+    fn at(&self, p: [f64; 3], nrm: [f64; 3]) -> Option<f32> {
+        let off = 0.5 * (0..3).filter(|k| self.n[*k] > 1).map(|k| self.h[k]).fold(f64::INFINITY, f64::min);
+        let off = if off.is_finite() { off } else { 0.0 };
+        let at = |s: f64| locate(self.n, self.lo, self.h, [0, 1, 2].map(|k| p[k] + s * off * nrm[k]));
+        let l = match (at(1.0), at(-1.0)) {
+            (Some(a), Some(b)) => if interp(self.n, &self.solid, a) <= interp(self.n, &self.solid, b) { a } else { b },
+            (a, b) => a.or(b).or_else(|| at(0.0))?,
+        };
+        Some(interp(self.n, &self.v, l))
+    }
+
+    /// Solid fraction at a point (None outside the box).
+    fn solid_at(&self, p: [f64; 3]) -> Option<f32> {
+        locate(self.n, self.lo, self.h, p).map(|l| interp(self.n, &self.solid, l))
     }
 }
 
@@ -560,6 +635,50 @@ fn streamline(g: &Grid, seed: [f64; 3], umax: f32) -> (Vec<[f64; 3]>, Vec<f32>) 
 // ---- isosurface (marching tetrahedra) -----------------------------------------------------------------------------
 
 type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<[f64; 3]>);
+
+/// Values with the blocks within two blocks of a solid or of a box face replaced by `fill` (below the level of an isosurface).
+fn away_from_walls(g: &Grid, v: &[f32], fill: f32) -> Vec<f32> {
+    let n = g.n;
+    const M: usize = 2;
+    let mut near = vec![false; v.len()];
+    // box faces
+    for k in 0..n[2] {
+        for j in 0..n[1] {
+            for i in 0..n[0] {
+                let c = [i, j, k];
+                if (0..3).any(|a| n[a] > 2 * M && (c[a] < M || c[a] + M >= n[a])) {
+                    near[g.id(i, j, k)] = true;
+                }
+            }
+        }
+    }
+    // dilation of the solid by M blocks (one axis at a time, M times: a cube neighbourhood)
+    let mut mark: Vec<bool> = g.solid.iter().map(|s| *s > 0.0).collect();
+    for _ in 0..M {
+        let prev = mark.clone();
+        for k in 0..n[2] {
+            for j in 0..n[1] {
+                for i in 0..n[0] {
+                    if prev[g.id(i, j, k)] {
+                        continue;
+                    }
+                    'nb: for dk in -1i64..=1 {
+                        for dj in -1i64..=1 {
+                            for di in -1i64..=1 {
+                                let (a, b, c) = (i as i64 + di, j as i64 + dj, k as i64 + dk);
+                                if a >= 0 && b >= 0 && c >= 0 && (a as usize) < n[0] && (b as usize) < n[1] && (c as usize) < n[2] && prev[g.id(a as usize, b as usize, c as usize)] {
+                                    mark[g.id(i, j, k)] = true;
+                                    break 'nb;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.iter().enumerate().map(|(i, x)| if near[i] || mark[i] { fill } else { *x }).collect()
+}
 
 /// Isosurface `v = level` of node values over the fluid blocks: vertices, triangles and normals (gradient).
 fn isosurface(g: &Grid, v: &[f32], level: f32) -> Mesh {
@@ -782,6 +901,10 @@ struct Cache {
     ranges: HashMap<VField, (f32, f32)>,
     /// run-wide range of the surface pressure of the coupled FE surfaces
     surf_range: Option<(f32, f32)>,
+    /// run-wide ranges of the quantities in the fluid at the walls of the bodies (None: no walls)
+    wall_ranges: HashMap<VField, Option<(f32, f32)>>,
+    /// the quantity of the body surface coloring at the walls of the shown frames: ((quantity, (domain, frame)…), fields)
+    walls: Option<((VField, Vec<(usize, usize)>), Arc<Vec<WallField>>)>,
     /// in-plane streamlines of the output plane by (domain, frame)
     plane_lines: HashMap<(usize, usize), Lines>,
     /// 3D streamlines by (domain, frame, count, seeding)
@@ -817,8 +940,12 @@ pub struct Frame {
     /// first legend, further legends
     pub legend: Option<(String, f32, f32)>,
     pub legends: Vec<(String, f32, f32)>,
-    /// coloring of the flexible FE meshes by the fluid surface pressure (None: off or no coupled surface)
+    /// coloring of the flexible FE meshes by the fluid on their surface (None: off or no coupled surface)
     pub values: Option<NodeValues>,
+    /// coloring of the immersed rigid bodies and rotors by the fluid on their surface (None: off or nothing to color)
+    pub paint: Option<BodyPaint>,
+    /// the fields the surfaces are colored by (read-out)
+    walls: Option<(VField, Arc<Vec<WallField>>)>,
     pub bounds: Option<([f64; 3], [f64; 3])>,
     drawn: Vec<DrawnSlice>,
     /// tracer particles still being traced: (frames traced, frames) of the slowest domain
@@ -860,9 +987,37 @@ fn unit(a: [f64; 3]) -> [f64; 3] {
     a.map(|x| x / l)
 }
 
-/// Closed cylinder about z (hub of an actuator disk).
-fn hub_surf(r: f64, l: f64) -> TriSurf {
-    omp::cfd::viz::weld(&omp::cfd::geom::cylinder_mesh(r, l, 32))
+/// A slice across the volume through the immersed bodies of the first 3D domain with volume output, when the stored
+/// output plane misses them: the axis (y, else x or z) and the position as a fraction of the box. None: keep the plane.
+pub(super) fn body_slice(ds: &[DomainViz]) -> Option<(SliceAxis, f64)> {
+    let d = ds.iter().find(|d| d.dim3 && d.size[0] > 0.0 && has_volume(d))?;
+    let fr = d.frames.first()?;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for (sh, p) in d.shapes.iter().zip(&fr.poses) {
+        let Some(surf) = sh.surf.as_ref().filter(|_| sh.kind != ObjKind::Disk) else { continue };
+        let (c, q) = pose(p);
+        for v in &surf.verts {
+            let w = add(c, qrot(q, [v[0] as f64, v[1] as f64, v[2] as f64]));
+            for k in 0..3 {
+                lo[k] = lo[k].min(w[k]);
+                hi[k] = hi[k].max(w[k]);
+            }
+        }
+    }
+    if !lo[0].is_finite() {
+        return None;
+    }
+    let n = d.axes[2];
+    let plane = fr.lo(d.axes)[n] + d.plane_at;
+    if plane >= lo[n] && plane <= hi[n] {
+        return None;
+    }
+    let a = [1usize, 0, 2].into_iter().find(|a| *a != n)?;
+    let org = fr.lo(d.axes);
+    let pos = (0.5 * (lo[a] + hi[a]) - org[a]) / d.size[a];
+    let axis = [SliceAxis::X, SliceAxis::Y, SliceAxis::Z][a];
+    Some((axis, pos.clamp(0.0, 1.0)))
 }
 
 /// Normalized position of a value in a range (0 … 1).
@@ -914,9 +1069,22 @@ impl Cfd3d {
         ui.separator();
         ui.label(RichText::new("CFD domains").strong());
         ui.checkbox(&mut c.show, "boxes, bodies, rotors and probes").on_hover_text("Outline of every fluid domain with its immersed bodies, rotors and probes");
-        c.vis.controls(ui, "volume field and surface pressure", true);
-        if ds.iter().any(|d| !d.surfs.is_empty()) {
-            ui.checkbox(&mut c.surf_p, "Surface pressure on flexible parts").on_hover_text("Color the flexible FE parts coupled to the fluid by the fluid pressure on their surface (shells: the pressure difference across them)");
+        c.vis.controls(ui, "volume field and body surfaces", true);
+        if ds.iter().any(|d| d.shapes.iter().any(|s| s.kind != ObjKind::Disk)) {
+            ui.horizontal(|ui| {
+                ui.label("Body surfaces");
+                combo_opt_field(ui, "cfd3d_surf", &mut c.surf_field, ds, "own colors");
+            })
+            .response
+            .on_hover_text(
+                "Color the immersed bodies, resolved rotors and coupled flexible FE parts by a quantity of the fluid on their \
+                 surface: the flow half a volume-output block off the wall (velocities: the flow next to the wall). Needs the \
+                 volume output of 3D domains ('vol_cells'); the pressure on flexible parts of the detailed coupling is the \
+                 pressure the fluid exerts on them (shells: the difference across them).",
+            );
+            if c.surf_field.is_some() && ds.iter().any(|d| d.dim3 && !has_volume(d)) {
+                ui.label(RichText::new("Bodies in 3D domains without volume output ('vol_cells') keep their colors").small().weak());
+            }
         }
         // slices
         egui::CollapsingHeader::new(RichText::new(format!("Slices ({})", c.slices.iter().filter(|s| s.on).count())).strong()).id_salt("cfd3d_slices").default_open(true).show(ui, |ui| {
@@ -1068,6 +1236,14 @@ impl Cfd3d {
                 s.field = VField::Temperature;
             }
         }
+        // the default slice is the stored output plane: when it misses the immersed bodies (a body on the ground in a
+        // box taller than it), cut across the volume through the bodies instead
+        if new_case && self.cfg.slices.len() == 1 && self.cfg.slices[0].axis == SliceAxis::Plane {
+            if let Some((axis, pos)) = body_slice(ds) {
+                self.cfg.slices[0].axis = axis;
+                self.cfg.slices[0].pos = pos;
+            }
+        }
         let mut vis = r.visuals.clone();
         let mut slots = vec![];
         let base = r.frames.first().map(|f| f.bodies.len()).unwrap_or(0);
@@ -1076,11 +1252,11 @@ impl Cfd3d {
                 continue;
             }
             for (si, s) in d.shapes.iter().enumerate() {
-                let (surf, color) = match s.kind {
-                    ObjKind::Disk => (Some(hub_surf(s.hub, 0.5 * s.hub)), [70u8, 74, 82]),
-                    ObjKind::Rotor => (s.surf.clone(), [205, 170, 95]),
-                    ObjKind::Body => (s.surf.clone(), [150, 156, 168]),
+                let surf = match s.kind {
+                    ObjKind::Disk => Some(hub_surf(s.hub, 0.5 * s.hub)),
+                    _ => s.surf.clone(),
                 };
+                let color = obj_rgb(s.kind);
                 let Some(surf) = surf else { continue };
                 let reach = surf.verts.iter().map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt()).fold(s.radius, f64::max);
                 vis.push(Visual::Body { id: (base + slots.len()) as i32, comp: s.id, shape: 4, dims: [reach; 3], offset: [0.0; 3], color, name: s.comp.clone(), surf: Some(Arc::new(surf)) });
@@ -1172,26 +1348,181 @@ impl Cfd3d {
         rg
     }
 
-    /// Surface pressure of the coupled FE surfaces of the shown frames as mesh coloring (by global FE node id).
-    fn surface_pressure(&mut self, ds: &[DomainViz], shown: &[(usize, usize)]) -> Option<NodeValues> {
-        let max_id = shown.iter().flat_map(|(di, _)| ds[*di].surfs.iter().flat_map(|s| s.nodes.iter().copied())).max()?;
-        if max_id < 0 {
-            return None;
-        }
-        let mut global = vec![f32::NAN; max_id as usize + 1];
-        let mut any = false;
-        for (di, fi) in shown {
-            let d = &ds[*di];
-            for (s, f) in d.surfs.iter().zip(&d.frames[*fi].surf_p) {
-                for (n, p) in s.nodes.iter().zip(&f.p) {
-                    if *n >= 0 {
-                        global[*n as usize] = *p;
-                        any = true;
+    /// Range of a quantity in the fluid at the walls of the bodies: over the whole run (one color scale for the run) or
+    /// the shown frames. None without solid blocks in the volume output.
+    fn wall_range(&mut self, r: &CaseResult, f: VField, now: &[(usize, usize)]) -> Option<(f32, f32)> {
+        let ds = domains(r);
+        let mut acc = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut merge = |g: &Grid| {
+            let v = g.values(f);
+            for i in g.near_wall() {
+                if v[i].is_finite() {
+                    acc = (acc.0.min(v[i]), acc.1.max(v[i]));
+                }
+            }
+        };
+        if self.cfg.fixed {
+            if let Some(rg) = self.cache.wall_ranges.get(&f) {
+                return *rg;
+            }
+            for d in ds.iter().filter(|d| f.available(d) && d.size[0] > 0.0) {
+                // skip the start-up (the pressure pulse of an impulsive start hits the walls in the first frames)
+                let skip = if d.frames.len() > 4 { (d.frames.len() / 10).max(1) } else { 0 };
+                for fr in d.frames.iter().skip(skip) {
+                    match (&fr.vol, d.dim3) {
+                        (Some(v), true) => merge(&Grid::from_vol(v, fr.lo(d.axes), d.size, &d.extras)),
+                        (_, false) => merge(&Grid::from_plane(fr, d)),
+                        _ => {}
                     }
                 }
             }
+        } else {
+            for (di, fi) in now {
+                let d = &ds[*di];
+                if f.available(d)
+                    && let Some(g) = self.grid(d, *di, *fi)
+                {
+                    merge(&g);
+                }
+            }
         }
-        any.then(|| NodeValues { global, range: self.surf_range(ds), ..Default::default() })
+        let rg = acc.0.is_finite().then(|| {
+            if f.signed() {
+                let m = acc.0.abs().max(acc.1.abs()).max(1e-12);
+                (-m, m)
+            } else if acc.1 - acc.0 < 1e-12 {
+                (acc.0, acc.0 + 1.0)
+            } else {
+                acc
+            }
+        });
+        if self.cfg.fixed {
+            self.cache.wall_ranges.insert(f, rg);
+        }
+        rg
+    }
+
+    /// The fields of quantity `f` at the walls of the shown frames (domains without the quantity or without volume
+    /// output have none).
+    fn walls(&mut self, ds: &[DomainViz], f: VField, shown: &[(usize, usize)]) -> Arc<Vec<WallField>> {
+        let key = (f, shown.to_vec());
+        if let Some((k, w)) = &self.cache.walls
+            && *k == key
+        {
+            return w.clone();
+        }
+        let mut ws = vec![];
+        for (di, fi) in shown {
+            let d = &ds[*di];
+            if f.available(d)
+                && let Some(g) = self.grid(d, *di, *fi)
+            {
+                ws.push(WallField::new(&g, f));
+            }
+        }
+        let ws = Arc::new(ws);
+        self.cache.walls = Some((key, ws.clone()));
+        ws
+    }
+
+    /// Coloring of the bodies, rotors and flexible FE parts immersed in the shown frames by quantity `f` of the fluid on
+    /// their surface: the rigid bodies point by point while they are drawn, the FE parts by node (the pressure on the
+    /// FE surfaces of the detailed coupling as the fluid exerts it). Adds the legend.
+    #[allow(clippy::too_many_arguments)]
+    fn surface_colors(&mut self, r: &CaseResult, f: VField, shown: &[(usize, usize)], snap: &Snapshot, cm: &dyn Fn(f32) -> Color32, legends: &mut Vec<(String, f32, f32)>, out: &mut Frame) {
+        let ds = domains(r);
+        let walls = self.walls(ds, f, shown);
+        let ibm_p = f == VField::Pressure && shown.iter().any(|(di, _)| !ds[*di].surfs.is_empty());
+        if walls.is_empty() && !ibm_p {
+            return;
+        }
+        // the color scale of the flow at the walls (the whole fluid when no body is voxelized), with the pressure the
+        // fluid exerts on the FE surfaces of the detailed coupling
+        let mut rg = match (self.wall_range(r, f, shown), ibm_p) {
+            (Some(w), true) => {
+                let s = self.surf_range(ds);
+                (w.0.min(s.0), w.1.max(s.1))
+            }
+            (None, true) => self.surf_range(ds),
+            (Some(w), false) => w,
+            (None, false) => self.range(r, f, shown),
+        };
+        if f.signed() {
+            let m = rg.0.abs().max(rg.1.abs());
+            rg = (-m, m);
+        }
+        // flexible FE parts: the fluid at their nodes, the pressure of the detailed coupling where there is
+        let max_id = shown.iter().flat_map(|(di, _)| ds[*di].shapes.iter().flat_map(|s| s.nodes.iter()).chain(ds[*di].surfs.iter().flat_map(|s| s.nodes.iter()))).copied().max().unwrap_or(-1);
+        if max_id >= 0 {
+            let mut global = vec![f32::NAN; max_id as usize + 1];
+            let mut any = false;
+            for (di, fi) in shown {
+                let d = &ds[*di];
+                for n in d.shapes.iter().flat_map(|s| s.nodes.iter()).filter(|n| **n >= 0) {
+                    let Some(x) = snap.nodes.get(*n as usize) else { continue };
+                    let x = x.map(|c| c as f64);
+                    if let Some(v) = walls.iter().find_map(|w| w.at(x, [0.0; 3])) {
+                        global[*n as usize] = v;
+                        any = true;
+                    }
+                }
+                if f == VField::Pressure {
+                    for (s, fp) in d.surfs.iter().zip(&d.frames[*fi].surf_p) {
+                        for (n, p) in s.nodes.iter().zip(&fp.p) {
+                            if *n >= 0 {
+                                global[*n as usize] = *p;
+                                any = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if any {
+                out.values = Some(NodeValues { global, range: rg, ..Default::default() });
+            }
+        }
+        // rigid bodies: the CFD objects drawn as extra bodies (after the snapshot's own) and the wired bodies
+        let mut bodies = std::collections::HashSet::new();
+        if !walls.is_empty() {
+            let base = snap.bodies.len() as i32;
+            if let Some((_, slots)) = &self.cache.scene {
+                for (k, slot) in slots.iter().enumerate() {
+                    if let Slot::Shape(di, si) = *slot
+                        && shown.iter().any(|x| x.0 == di)
+                        && ds[di].shapes[si].kind != ObjKind::Disk
+                    {
+                        bodies.insert(base + k as i32);
+                    }
+                }
+            }
+            for (di, _) in shown {
+                bodies.extend(ds[*di].shapes.iter().filter_map(|s| s.body));
+            }
+        }
+        if !bodies.is_empty() {
+            use std::hash::{Hash, Hasher};
+            let step = walls.iter().flat_map(|w| (0..3).filter(|k| w.n[*k] > 1).map(|k| w.h[k])).fold(f64::INFINITY, f64::min);
+            let lut: Vec<Color32> = (0..256).map(|i| cm(i as f32 / 255.0)).collect();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (f, shown, rg.0.to_bits(), rg.1.to_bits(), step.to_bits()).hash(&mut h);
+            let mut ids: Vec<i32> = bodies.iter().copied().collect();
+            ids.sort_unstable();
+            ids.hash(&mut h);
+            for c in [0, 128, 255] {
+                lut[c].to_array().hash(&mut h);
+            }
+            let ws = walls.clone();
+            out.paint = Some(BodyPaint {
+                bodies,
+                step: if step.is_finite() { step } else { 1.0 },
+                color: Box::new(move |p, n| ws.iter().find_map(|w| w.at(p, n)).filter(|v| v.is_finite()).map(|v| lut[(norm_in(v, rg) * 255.0).round() as usize])),
+                key: h.finish(),
+            });
+        }
+        if out.values.is_some() || out.paint.is_some() {
+            legends.push((format!("surface {} [{}]", f.name(), f.unit()), rg.0, rg.1));
+            out.walls = Some((f, walls));
+        }
     }
 
     /// The CFD part of the frame at the snapshot's time: object poses, domain outlines, slices, the volume, flow
@@ -1323,6 +1654,8 @@ impl Cfd3d {
                             p[b0] = g.lo[b0] + i as f64 / (nx - 1) as f64 * e0;
                             p[b1] = g.lo[b1] + j as f64 / (ny - 1) as f64 * e1;
                             let col = match g.locate(p) {
+                                // inside a body: left open, the body's own surface shows instead of a gray cut
+                                Some(l) if g.at(&g.solid, l) > 0.5 => Color32::TRANSPARENT,
                                 Some(l) => vis.slice_color(shade(cm(norm_in(g.at(&fluid, l), rg)), g.at(&g.solid, l))),
                                 None => Color32::TRANSPARENT,
                             };
@@ -1343,7 +1676,12 @@ impl Cfd3d {
                         let rg = ranges[&vf];
                         let level = rg.0 + self.cfg.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0);
                         let key = (di, fi, vf, level.to_bits());
-                        let mesh = self.cache.iso.entry(key).or_insert_with(|| Rc::new(isosurface(&g, g.values(vf), level))).clone();
+                        let mesh = self.cache.iso.entry(key).or_insert_with(|| {
+                            // no surface in the layers next to the bodies and the box faces: there the boundary layers
+                            // (the highest vorticity) would hide the wake as shells and sheets
+                            let v = away_from_walls(&g, g.values(vf), if vf.signed() { 0.0 } else { rg.0 });
+                            Rc::new(isosurface(&g, &v, level))
+                        }).clone();
                         if self.cache.iso.len() > 8 {
                             self.cache.iso.retain(|k, _| k.1 == fi);
                         }
@@ -1487,9 +1825,8 @@ impl Cfd3d {
         }
         // legends
         let mut legends: Vec<(String, f32, f32)> = used.iter().filter(|f| ranges.contains_key(f)).map(|f| (f.label(), ranges[f].0, ranges[f].1)).collect();
-        if self.cfg.surf_p && vis.primary && let Some(nv) = self.surface_pressure(ds, &shown) {
-            legends.push(("surface pressure [Pa]".to_string(), nv.range.0, nv.range.1));
-            out.values = Some(nv);
+        if let Some(f) = self.cfg.surf_field.filter(|_| vis.primary) {
+            self.surface_colors(r, f, &shown, snap, cm, &mut legends, &mut out);
         }
         if !legends.is_empty() {
             out.legend = Some(legends.remove(0));
@@ -1519,30 +1856,20 @@ impl Cfd3d {
             }
             out.snap = Some(s);
         }
-        let box_c = if dark { Color32::from_rgba_unmultiplied(140, 200, 255, 150) } else { Color32::from_rgba_unmultiplied(30, 90, 170, 150) };
+        let c4 = |c: [u8; 4]| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+        let box_c = c4(box_rgba(dark));
         for (di, fi) in shown {
             let d = &ds[*di];
             let fr = &d.frames[*fi];
-            let a = fr.lo(d.axes);
-            let s = d.size;
-            let c = |i: usize| [a[0] + if i & 1 != 0 { s[0] } else { 0.0 }, a[1] + if i & 2 != 0 { s[1] } else { 0.0 }, a[2] + if i & 4 != 0 { s[2] } else { 0.0 }];
-            for (i, j) in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)] {
-                out.lines.push((c(i), c(j), box_c));
+            for (a, b) in box_edges(fr.lo(d.axes), d.size) {
+                out.lines.push((a, b, box_c));
             }
             // actuator disks: rim and blade lines at the rotor angle
             for (si, sh) in d.shapes.iter().enumerate().filter(|(_, s)| s.kind == ObjKind::Disk) {
                 let Some(p) = fr.poses.get(si) else { continue };
                 let (c0, q) = pose(p);
-                let rim = |th: f64, r: f64| add(c0, qrot(q, [r * th.cos(), r * th.sin(), 0.0]));
-                let disk_c = Color32::from_rgba_unmultiplied(205, 170, 95, 200);
-                let n = 48;
-                for k in 0..n {
-                    let (a0, a1) = (std::f64::consts::TAU * k as f64 / n as f64, std::f64::consts::TAU * (k + 1) as f64 / n as f64);
-                    out.lines.push((rim(a0, sh.radius), rim(a1, sh.radius), disk_c));
-                }
-                for b in 0..sh.blades.max(1) {
-                    let th = std::f64::consts::TAU * b as f64 / sh.blades.max(1) as f64;
-                    out.lines.push((rim(th, sh.hub), rim(th, sh.radius), Color32::from_rgb(205, 170, 95)));
+                for (a, b, blade) in disk_lines(c0, q, sh.radius, sh.hub, sh.blades) {
+                    out.lines.push((a, b, c4(disk_rgba(blade))));
                 }
             }
         }
@@ -1661,7 +1988,11 @@ impl Cfd3d {
                 }
             }
         }
-        None
+        // a point on the surface of a colored body: the quantity of the fluid there
+        let (f, ws) = fr3.walls.as_ref()?;
+        let w = ws.iter().find(|w| w.solid_at(p).is_some_and(|s| s > 0.05))?;
+        let v = w.at(p, [0.0; 3])?;
+        Some(format!("x = {} m, y = {} m, z = {} m\n{} on the surface = {} {}", fmt2(p[0]), fmt2(p[1]), fmt2(p[2]), f.name(), fmt2(v as f64), f.unit()))
     }
 }
 

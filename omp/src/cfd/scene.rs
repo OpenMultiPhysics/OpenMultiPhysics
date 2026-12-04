@@ -1,0 +1,451 @@
+//! Geometry of the CFD components for the 3D views, built from the model alone (no helper process): the 3D model
+//! preview while editing draws it at the initial poses, the 3D animation of the results (`app/cfd3d.rs`) uses the same
+//! colors and line sets for the box outline and the actuator disks, so that preview and animation look alike.
+
+use super::defs::{BCS, FACES, OPENINGS, ROTOR_MODELS, SHAPES};
+use super::geom::{self, add, cross, norm, qaxis, qmul, qrot, scale, sub, unit, Tri, V3};
+use super::viz::{weld, ObjKind};
+use crate::assemble::{euler_quat, TriSurf, P};
+use crate::model::Project;
+use std::sync::Arc;
+
+/// Meshes above this triangle count are drawn as their bounding box.
+pub const MAX_DRAWN_TRIS: usize = 40_000;
+
+type Rgba = [u8; 4];
+
+/// Outline color of a domain box.
+pub fn box_rgba(dark: bool) -> Rgba {
+    if dark { [140, 200, 255, 150] } else { [30, 90, 170, 150] }
+}
+
+/// Fill color of the shape of an object kind.
+pub fn obj_rgb(kind: ObjKind) -> [u8; 3] {
+    match kind {
+        ObjKind::Disk => [70, 74, 82],
+        ObjKind::Rotor => [205, 170, 95],
+        ObjKind::Body => [150, 156, 168],
+    }
+}
+
+/// Color of the rim (`blade` false) and of the blade lines of an actuator disk.
+pub fn disk_rgba(blade: bool) -> Rgba {
+    if blade { [205, 170, 95, 255] } else { [205, 170, 95, 200] }
+}
+
+/// Closed cylinder about z (hub of an actuator disk).
+pub fn hub_surf(r: f64, l: f64) -> TriSurf {
+    weld(&geom::cylinder_mesh(r, l, 32))
+}
+
+/// The 12 edges of the box with lower corner `lo` and size `s`.
+pub fn box_edges(lo: V3, s: V3) -> [(V3, V3); 12] {
+    let c = |i: usize| [lo[0] + if i & 1 != 0 { s[0] } else { 0.0 }, lo[1] + if i & 2 != 0 { s[1] } else { 0.0 }, lo[2] + if i & 4 != 0 { s[2] } else { 0.0 }];
+    [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)].map(|(i, j)| (c(i), c(j)))
+}
+
+/// Rim segments (`false`) and blade lines (`true`) of an actuator disk of tip radius `radius`, hub radius `hub` and
+/// `blades` blades at center `c` and orientation `q` (the disk lies in the local x–y plane).
+pub fn disk_lines(c: V3, q: [f64; 4], radius: f64, hub: f64, blades: usize) -> Vec<(V3, V3, bool)> {
+    let rim = |th: f64, r: f64| add(c, qrot(q, [r * th.cos(), r * th.sin(), 0.0]));
+    let n = 48;
+    let mut out = vec![];
+    for k in 0..n {
+        let (a0, a1) = (std::f64::consts::TAU * k as f64 / n as f64, std::f64::consts::TAU * (k + 1) as f64 / n as f64);
+        out.push((rim(a0, radius), rim(a1, radius), false));
+    }
+    let nb = blades.max(1);
+    for b in 0..nb {
+        let th = std::f64::consts::TAU * b as f64 / nb as f64;
+        out.push((rim(th, hub), rim(th, radius), true));
+    }
+    out
+}
+
+/// A body, rotor or probe of a domain at its pose.
+pub struct SceneBody {
+    pub comp: u32,
+    pub name: String,
+    pub kind: ObjKind,
+    /// surface in object-local coordinates (None for a probe)
+    pub surf: Option<Arc<TriSurf>>,
+    /// distance of the farthest vertex from the local origin [m]
+    pub reach: f64,
+    /// position and orientation (w, x, y, z)
+    pub pose: [f64; 7],
+    pub probe: bool,
+}
+
+/// Everything the preview draws for the CFD components.
+#[derive(Default)]
+pub struct Scene {
+    pub bodies: Vec<SceneBody>,
+    /// box outlines and flow arrows, drawn in [`box_rgba`] (world coordinates)
+    pub edges: Vec<(V3, V3)>,
+    /// inlet openings and actuator disks with their colors
+    pub lines: Vec<(V3, V3, Rgba)>,
+    /// lightly shaded wall faces: vertices, triangles, per-vertex colors
+    pub faces: Vec<(Vec<V3>, Vec<[u32; 3]>, Vec<Rgba>)>,
+    /// extent of all boxes
+    pub bounds: Option<(V3, V3)>,
+}
+
+fn connected(project: &Project, comp: u32, interface: &str) -> Vec<u32> {
+    project
+        .connections
+        .iter()
+        .filter_map(|c| {
+            if c.a.comp == comp && c.a.interface == interface {
+                Some(c.b.comp)
+            } else if c.b.comp == comp && c.b.interface == interface {
+                Some(c.a.comp)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn yaw(q: [f64; 4]) -> f64 {
+    (2.0 * (q[0] * q[3] + q[1] * q[2])).atan2(1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]))
+}
+
+fn reach_of(s: &TriSurf) -> f64 {
+    s.verts.iter().map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt()).fold(0.0, f64::max)
+}
+
+/// Mesh drawn for `m`: the bounding box when it has too many triangles.
+fn drawn(m: Vec<Tri>) -> Vec<Tri> {
+    if m.len() <= MAX_DRAWN_TRIS {
+        return m;
+    }
+    let (a, b) = geom::bounds(&m);
+    let c = scale(add(a, b), 0.5);
+    geom::box_mesh(sub(b, a)).into_iter().map(|t| t.map(|p| add(p, c))).collect()
+}
+
+/// Builds the scene of the CFD domains of `project` (case `case`) at their initial poses. `body_pose` gives the pose
+/// (position, orientation) of the rigid Chrono body drawn for a component id, None for a component that is not one
+/// (an FE part: its own surface is drawn, so a CFD body wired to it is not drawn again).
+pub fn scene(project: &Project, case: usize, body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>) -> Scene {
+    let mut out = Scene::default();
+    for d in project.components.iter().filter(|c| c.kind == "cfd_domain") {
+        let _ = domain(project, case, d, body_pose, &mut out);
+    }
+    for c in project.components.iter().filter(|c| c.kind == "gas_rocket_nozzle") {
+        let _ = nozzle(project, case, c, body_pose, &mut out);
+    }
+    out
+}
+
+/// A 2D axisymmetric or 3D finite-volume rocket nozzle at its initial placement: the wall as a translucent surface of
+/// revolution with its meridional outline, and the outline of the external region when the domain has one. The nozzle
+/// axis on the mount body is −`dir`, the azimuth is measured from `side`, the throat center sits at `pos` (body frame);
+/// without a mount body the model frame is used. Quasi-1D nozzles have no placement and are not drawn.
+fn nozzle(project: &Project, case: usize, c: &crate::model::Component, body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>, out: &mut Scene) -> Result<(), String> {
+    use crate::gas::nozzle::{contour_of, DOMAIN_EXT, MODEL_Q1D};
+    let p = P { comp: c, project, case };
+    if p.choice("model") == MODEL_Q1D {
+        return Ok(());
+    }
+    let wall = contour_of(&p)?;
+    let (dir, pos, side) = (p.vec3("dir")?, p.vec3("pos")?, p.vec3("side")?);
+    let e1 = scale(unit(dir), -1.0);
+    let mut e2 = sub(side, scale(e1, super::geom::dot(side, e1)));
+    if norm(e2) < 1e-9 {
+        e2 = if e1[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        e2 = sub(e2, scale(e1, super::geom::dot(e2, e1)));
+    }
+    let e2 = unit(e2);
+    let e3 = cross(e1, e2);
+    let (bp, bq) = connected(project, c.id, "mount").into_iter().find_map(|b| body_pose(b)).unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
+    let (xt, _) = wall.throat();
+    // contour point (x, r) at azimuth th → world
+    let place = |x: f64, r: f64, th: f64| -> V3 {
+        let b = add(pos, add(scale(e1, x - xt), add(scale(e2, r * th.cos()), scale(e3, r * th.sin()))));
+        add(bp, qrot(bq, b))
+    };
+    // stations: at most ~120 along the contour
+    let n = wall.x.len();
+    let step = n.div_ceil(120).max(1);
+    let mut idx: Vec<usize> = (0..n).step_by(step).collect();
+    if *idx.last().unwrap() != n - 1 {
+        idx.push(n - 1);
+    }
+    let naz = 48usize;
+    let (mut v, mut t, mut col) = (vec![], vec![], vec![]);
+    for &i in &idx {
+        for a in 0..naz {
+            v.push(place(wall.x[i], wall.r[i], std::f64::consts::TAU * a as f64 / naz as f64));
+            col.push([170, 175, 185, 60]);
+        }
+    }
+    for k in 0..idx.len() - 1 {
+        for a in 0..naz {
+            let (a0, a1) = (a as u32, ((a + 1) % naz) as u32);
+            let (r0, r1) = ((k * naz) as u32, ((k + 1) * naz) as u32);
+            t.push([r0 + a0, r1 + a0, r1 + a1]);
+            t.push([r0 + a0, r1 + a1, r0 + a1]);
+        }
+    }
+    let mut pts = v.clone();
+    out.faces.push((v, t, col));
+    // meridional outline (azimuth 0 and π) and rings at the inlet, throat and exit
+    let line = [215, 220, 230, 255];
+    for th in [0.0, std::f64::consts::PI] {
+        for w in idx.windows(2) {
+            out.lines.push((place(wall.x[w[0]], wall.r[w[0]], th), place(wall.x[w[1]], wall.r[w[1]], th), line));
+        }
+    }
+    let ring = |x: f64, r: f64, out: &mut Scene| {
+        for a in 0..48 {
+            let (t0, t1) = (std::f64::consts::TAU * a as f64 / 48.0, std::f64::consts::TAU * (a + 1) as f64 / 48.0);
+            out.lines.push((place(x, r, t0), place(x, r, t1), line));
+        }
+    };
+    let (xe, re) = (wall.x[n - 1], wall.r[n - 1]);
+    ring(wall.x[0], wall.r[0], out);
+    ring(xt, wall.throat().1, out);
+    ring(xe, re, out);
+    if p.choice("domain") == DOMAIN_EXT {
+        let (len, rad) = (p.num("ext_len")?.max(0.5) * re, p.num("ext_rad")?.max(1.1) * re);
+        let ext = [120, 170, 230, 170];
+        for th in [0.0, std::f64::consts::PI] {
+            let corners = [(xe, rad), (xe + len, rad), (xe + len, 0.0)];
+            let mut prev = (xe, re);
+            for (x, r) in corners {
+                out.lines.push((place(prev.0, prev.1, th), place(x, r, th), ext));
+                prev = (x, r);
+            }
+        }
+        for x in [xe, xe + len] {
+            for a in 0..48 {
+                let (t0, t1) = (std::f64::consts::TAU * a as f64 / 48.0, std::f64::consts::TAU * (a + 1) as f64 / 48.0);
+                out.lines.push((place(x, rad, t0), place(x, rad, t1), ext));
+            }
+        }
+        pts.push(place(xe + len, rad, 0.0));
+        pts.push(place(xe + len, rad, std::f64::consts::PI));
+        pts.push(place(xe + len, 0.0, 0.0));
+    }
+    let (blo, bhi) = out.bounds.unwrap_or(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
+    let (mut lo, mut hi) = (blo, bhi);
+    for q in &pts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(q[k]);
+            hi[k] = hi[k].max(q[k]);
+        }
+    }
+    out.bounds = Some((lo, hi));
+    Ok(())
+}
+
+fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>, out: &mut Scene) -> Result<(), String> {
+    let dp = P { comp: d, project, case };
+    let dim3 = dp.choice("dim") == super::defs::DIMS[1];
+    let size = dp.vec3("size")?;
+    if size[0] <= 0.0 || size[1] <= 0.0 || (dim3 && size[2] <= 0.0) {
+        return Ok(());
+    }
+    let cells = dp.int("cells")?.max(8) as f64;
+    let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
+    let dx = longest / cells;
+    let n = [(size[0] / dx).round().max(4.0), (size[1] / dx).round().max(4.0), if dim3 { (size[2] / dx).round().max(4.0) } else { 1.0 }];
+    let bsize = [n[0] * dx, n[1] * dx, n[2] * dx];
+    let mut center = dp.vec3("center")?;
+    if let Some((p, _)) = connected(project, d.id, "follow").into_iter().find_map(|c| body_pose(c)) {
+        center = add(p, center);
+    }
+    let lo = sub(center, scale(bsize, 0.5));
+    let hi = add(lo, bsize);
+    // outline and bounds
+    let (blo, bhi) = out.bounds.unwrap_or(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
+    out.bounds = Some((std::array::from_fn(|k| blo[k].min(lo[k])), std::array::from_fn(|k| bhi[k].max(hi[k]))));
+    for (a, b) in box_edges(lo, bsize) {
+        out.edges.push((a, b));
+    }
+    // wall faces, lightly shaded
+    let bcs = [dp.choice("bc_x"), dp.choice("bc_y"), if dim3 { dp.choice("bc_z") } else { String::new() }];
+    for k in 0..(if dim3 { 3 } else { 2 }) {
+        if bcs[k] != BCS[2] {
+            continue;
+        }
+        let (b0, b1) = ((k + 1) % 3, (k + 2) % 3);
+        for at in [lo[k], hi[k]] {
+            let mut v = vec![];
+            for (i, j) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                let mut p = [0.0; 3];
+                p[k] = at;
+                p[b0] = lo[b0] + i * bsize[b0];
+                p[b1] = lo[b1] + j * bsize[b1];
+                v.push(p);
+            }
+            out.faces.push((v, vec![[0, 1, 2], [0, 2, 3]], vec![[120, 130, 145, 38]; 4]));
+        }
+    }
+    // flow direction: an arrow at the upstream side of the box
+    let mut dir = dp.vec3("dir")?;
+    if !dim3 {
+        dir[2] = 0.0;
+    }
+    if norm(dir) > 1e-9 {
+        let dir = unit(dir);
+        let ext = (0..3).map(|k| dir[k].abs() * bsize[k]).sum::<f64>();
+        let len = 0.18 * ext;
+        let tail = sub(center, scale(dir, 0.45 * ext));
+        let head = add(tail, scale(dir, len));
+        let helper = if dir[2].abs() < 0.9 && dim3 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
+        let side = unit(cross(dir, helper));
+        out.edges.push((tail, head));
+        for s in [-1.0, 1.0] {
+            out.edges.push((head, add(sub(head, scale(dir, 0.3 * len)), scale(side, s * 0.15 * len))));
+        }
+    }
+    // objects
+    let members: Vec<&crate::model::Component> = project.components.iter().filter(|c| super::is_cfd(&c.kind) && c.kind != "cfd_domain" && connected(project, c.id, "domain").contains(&d.id)).collect();
+    for m in members {
+        let mp = P { comp: m, project, case };
+        match m.kind.as_str() {
+            "cfd_probe" => {
+                if let Ok(pos) = mp.vec3("pos") {
+                    out.bodies.push(SceneBody { comp: m.id, name: m.name.clone(), kind: ObjKind::Body, surf: None, reach: 0.0, pose: [pos[0], pos[1], pos[2], 1.0, 0.0, 0.0, 0.0], probe: true });
+                }
+            }
+            super::defs::INLET => {
+                let fi = FACES.iter().position(|f| *f == mp.choice("face")).unwrap_or(2);
+                let a = fi / 2;
+                if !dim3 && a == 2 {
+                    continue;
+                }
+                let (Ok(pos), Ok(w), Ok(h), Ok(dia)) = (mp.vec3("pos"), mp.num("width"), mp.num("height"), mp.num("diameter")) else { continue };
+                let (b0, b1) = match a {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    _ => (0, 1),
+                };
+                let mut c = pos;
+                c[a] = if fi % 2 == 1 { hi[a] } else { lo[a] };
+                if !dim3 {
+                    c[2] = center[2];
+                }
+                let col = [235, 140, 60, 230];
+                let at = |u: f64, v: f64| {
+                    let mut p = c;
+                    p[b0] += u;
+                    p[b1] += v;
+                    p
+                };
+                if mp.choice("shape") == OPENINGS[1] {
+                    let r = 0.5 * dia;
+                    if dim3 {
+                        for k in 0..32 {
+                            let (t0, t1) = (std::f64::consts::TAU * k as f64 / 32.0, std::f64::consts::TAU * (k + 1) as f64 / 32.0);
+                            out.lines.push((at(r * t0.cos(), r * t0.sin()), at(r * t1.cos(), r * t1.sin()), col));
+                        }
+                    } else {
+                        out.lines.push((at(-r, 0.0), at(r, 0.0), col));
+                    }
+                } else if dim3 {
+                    let (hw, hh) = (0.5 * w, 0.5 * h);
+                    let q = [at(-hw, -hh), at(hw, -hh), at(hw, hh), at(-hw, hh)];
+                    for k in 0..4 {
+                        out.lines.push((q[k], q[(k + 1) % 4], col));
+                    }
+                } else {
+                    out.lines.push((at(-0.5 * w, 0.0), at(0.5 * w, 0.0), col));
+                }
+            }
+            "cfd_body" | "cfd_rotor" => {
+                let rotor = m.kind == "cfd_rotor";
+                let wired = connected(project, m.id, if rotor { "mount" } else { "body" });
+                let body = wired.iter().find_map(|c| body_pose(*c));
+                // an FE part (or any other wired part that is not a rigid body): its own surface is drawn
+                let flex = body.is_none() && !wired.is_empty();
+                let (bp, bq) = body.unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
+                let Ok(off) = mp.vec3("pos") else { continue };
+                let (surf, kind, q_off, reach_r) = if rotor {
+                    if !dim3 {
+                        continue;
+                    }
+                    let (Ok(dia), Ok(hubd), Ok(blades), Ok(axis)) = (mp.num("diameter"), mp.num("hub"), mp.int("blades"), mp.vec3("axis")) else { continue };
+                    if dia <= 0.0 {
+                        continue;
+                    }
+                    let blades = blades.clamp(1, 12) as usize;
+                    let model = mp.choice("model");
+                    let q_off = geom::q_from_z(axis);
+                    let hub = (0.5 * hubd).clamp(0.02 * 0.5 * dia, 0.6 * 0.5 * dia);
+                    if model == ROTOR_MODELS[0] {
+                        let s = hub_surf(hub, 0.5 * hub);
+                        (Some(s), ObjKind::Disk, q_off, (0.5 * dia, hub, blades))
+                    } else {
+                        let (Ok(cr), Ok(ct), Ok(pitch), Ok(tc)) = (mp.num("chord_root"), mp.num("chord_tip"), mp.num("pitch"), mp.num("tc")) else { continue };
+                        let ccw = mp.choice("sense") == super::defs::SENSES[0];
+                        let t_min = if model == ROTOR_MODELS[2] { 0.0 } else { 1.6 * dx };
+                        let m3 = geom::propeller(blades, dia, hubd, cr, ct, pitch, tc.clamp(0.04, 0.3), ccw, t_min);
+                        (Some(weld(&drawn(m3))), ObjKind::Rotor, q_off, (0.5 * dia, hub, blades))
+                    }
+                } else {
+                    let shape = mp.choice("shape");
+                    if shape == SHAPES[0] || flex {
+                        continue;
+                    }
+                    let q_off = euler_quat(mp.vec3("rot").unwrap_or([0.0; 3]));
+                    let m3: Result<Vec<Tri>, String> = (|| {
+                        Ok(match shape.as_str() {
+                            s if s == SHAPES[1] => {
+                                let sz = mp.vec3("size")?;
+                                if dim3 { geom::box_mesh(sz) } else { geom::extrude(&geom::rect(sz[0], sz[1]), 0.08 * size[0].min(size[1])) }
+                            }
+                            s if s == SHAPES[2] => {
+                                let r = mp.num("radius")?;
+                                if dim3 { geom::sphere_mesh(r, 24) } else { geom::extrude(&geom::circle(r, 96), 0.08 * size[0].min(size[1])) }
+                            }
+                            s if s == SHAPES[3] => {
+                                let r = mp.num("radius")?;
+                                if dim3 { geom::cylinder_mesh(r, mp.num("length")?, 48) } else { geom::extrude(&geom::circle(r, 96), 0.08 * size[0].min(size[1])) }
+                            }
+                            s if s == SHAPES[4] => {
+                                let p = geom::naca4(&mp.text("naca"), mp.num("chord")?, 60)?;
+                                geom::extrude(&p, if dim3 { mp.num("span")? } else { 0.08 * size[0].min(size[1]) })
+                            }
+                            s if s == SHAPES[5] => {
+                                let path = mp.text("file");
+                                let m3 = geom::read_stl(&path, mp.num("scale")?)?;
+                                if dim3 {
+                                    m3
+                                } else {
+                                    let hull = geom::convex_hull(m3.iter().flat_map(|t| t.iter().map(|p| [p[0], p[1]])).collect());
+                                    geom::extrude(&hull, 0.08 * size[0].min(size[1]))
+                                }
+                            }
+                            _ => {
+                                let p = geom::parse_poly(&mp.text("points"))?;
+                                geom::extrude(&p, if dim3 { size[2] + 4.0 * dx } else { 0.08 * size[0].min(size[1]) })
+                            }
+                        })
+                    })();
+                    let Ok(m3) = m3 else { continue };
+                    if m3.is_empty() {
+                        continue;
+                    }
+                    (Some(weld(&drawn(m3))), ObjKind::Body, q_off, (0.0, 0.0, 0))
+                };
+                let c = add(bp, qrot(bq, off));
+                let q = qmul(bq, q_off);
+                // a 2D lattice sees the object in the plane, turned about z only
+                let (c, q) = if dim3 { (c, q) } else { ([c[0], c[1], lo[2] + 0.5 * dx], qaxis([0.0, 0.0, 1.0], yaw(q))) };
+                let surf = surf.map(Arc::new);
+                let reach = surf.as_ref().map(|s| reach_of(s)).unwrap_or(0.0).max(reach_r.0);
+                out.bodies.push(SceneBody { comp: m.id, name: m.name.clone(), kind, surf, reach, pose: [c[0], c[1], c[2], q[0], q[1], q[2], q[3]], probe: false });
+                if kind == ObjKind::Disk {
+                    for (a, b, blade) in disk_lines(c, q, reach_r.0, reach_r.1, reach_r.2) {
+                        out.lines.push((a, b, disk_rgba(blade)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

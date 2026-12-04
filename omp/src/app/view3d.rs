@@ -641,6 +641,156 @@ pub struct DrawOpts<'a> {
     pub legends: Vec<(String, f32, f32)>,
     /// an animation is playing (the software renderer then trades resolution for frame rate)
     pub animating: bool,
+    /// rigid bodies colored by a field around them (e.g. the flow on the surface of immersed bodies)
+    pub paint: Option<&'a BodyPaint>,
+}
+
+/// Rigid-body surfaces colored by a field around them, point by point (e.g. the pressure of the fluid on the bodies
+/// immersed in a CFD domain). Large faces are subdivided so the colors follow the field.
+pub struct BodyPaint {
+    /// bodies (snapshot index) to color
+    pub bodies: HashSet<i32>,
+    /// longest edge of the colored triangles [m] (the resolution of the field)
+    pub step: f64,
+    /// color at a world point of a surface with its unit normal (either side; None: the body's own color there)
+    pub color: Box<dyn Fn([f64; 3], [f64; 3]) -> Option<Color32> + Send + Sync>,
+    /// changes with everything the colors depend on (image cache)
+    pub key: u64,
+}
+
+/// Triangles (world corners and normals) of a body visual for [`BodyPaint`]: the primitives tessellated, faces cut
+/// into pieces no longer than `step` where that matters (flat box faces, cylinder sides).
+#[allow(clippy::too_many_arguments)]
+fn body_tris(shape: u8, dims: [f64; 3], surf: Option<&TriSurf>, info: Option<&SurfInfo>, q: [f64; 4], w: &dyn Fn([f64; 3]) -> [f64; 3], px: f64, step: f64) -> Vec<([[f64; 3]; 3], [[f64; 3]; 3])> {
+    let mut out = vec![];
+    let cuts = |len: f64| ((len / step.max(1e-12)).ceil() as usize).clamp(1, 24);
+    let mut quad = |v: [[f64; 3]; 4], n: [[f64; 3]; 4]| {
+        out.push(([v[0], v[1], v[2]], [n[0], n[1], n[2]]));
+        out.push(([v[0], v[2], v[3]], [n[0], n[2], n[3]]));
+    };
+    match shape {
+        0 => {
+            let h = dims.map(|d| 0.5 * d);
+            // each face: axis a fixed at ±h, cut along the two others
+            for a in 0..3 {
+                let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+                let (nb, nc) = (cuts(dims[b]), cuts(dims[c]));
+                for sg in [-1.0, 1.0] {
+                    let mut nl = [0.0; 3];
+                    nl[a] = sg;
+                    let n = qrot(q, nl);
+                    let at = |i: usize, j: usize| {
+                        let mut l = [0.0; 3];
+                        l[a] = sg * h[a];
+                        l[b] = -h[b] + dims[b] * i as f64 / nb as f64;
+                        l[c] = -h[c] + dims[c] * j as f64 / nc as f64;
+                        w(l)
+                    };
+                    for i in 0..nb {
+                        for j in 0..nc {
+                            quad([at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)], [n; 4]);
+                        }
+                    }
+                }
+            }
+        }
+        1 | 3 | 5 => {
+            let s = if shape == 3 { dims } else { [dims[0].max(1e-9); 3] };
+            let nu = facets(px, 4, 12, 40).max(cuts(std::f64::consts::TAU * s[0].max(s[1])).next_multiple_of(4)).min(64);
+            let nv = nu / 2;
+            let loc = |i: usize, j: usize| {
+                let th = std::f64::consts::TAU * i as f64 / nu as f64;
+                let ph = std::f64::consts::PI * j as f64 / nv as f64;
+                [ph.sin() * th.cos(), ph.sin() * th.sin(), ph.cos()]
+            };
+            let pt = |i: usize, j: usize| {
+                let u = loc(i, j);
+                w([s[0] * u[0], s[1] * u[1], s[2] * u[2]])
+            };
+            let nrm = |i: usize, j: usize| {
+                let u = loc(i, j);
+                norm(qrot(q, [u[0] / s[0], u[1] / s[1], u[2] / s[2]]))
+            };
+            for i in 0..nu {
+                for j in 0..nv {
+                    quad([pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)], [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)]);
+                }
+            }
+        }
+        2 => {
+            let (rr, len, ax) = (dims[0], dims[1], dims[2] as usize);
+            let map = |v: [f64; 3]| -> [f64; 3] {
+                match ax {
+                    0 => [v[2], v[0], v[1]],
+                    1 => [v[1], v[2], v[0]],
+                    _ => v,
+                }
+            };
+            let ns = facets(px, 8, 16, 48).max(cuts(std::f64::consts::TAU * rr).next_multiple_of(8)).min(64);
+            let (nh, nr) = (cuts(len), cuts(rr));
+            let th = |i: usize| std::f64::consts::TAU * i as f64 / ns as f64;
+            let pt = |i: usize, r: f64, z: f64| w(map([r * th(i).cos(), r * th(i).sin(), z]));
+            let nrm = |i: usize| qrot(q, map([th(i).cos(), th(i).sin(), 0.0]));
+            for i in 0..ns {
+                for k in 0..nh {
+                    let (z0, z1) = (-0.5 * len + len * k as f64 / nh as f64, -0.5 * len + len * (k + 1) as f64 / nh as f64);
+                    quad([pt(i, rr, z0), pt(i + 1, rr, z0), pt(i + 1, rr, z1), pt(i, rr, z1)], [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)]);
+                }
+                // end caps in rings
+                for sg in [-1.0, 1.0] {
+                    let n = qrot(q, map([0.0, 0.0, sg]));
+                    let z = sg * 0.5 * len;
+                    for k in 0..nr {
+                        let (r0, r1) = (rr * k as f64 / nr as f64, rr * (k + 1) as f64 / nr as f64);
+                        quad([pt(i, r0, z), pt(i, r1, z), pt(i + 1, r1, z), pt(i + 1, r0, z)], [n; 4]);
+                    }
+                }
+            }
+        }
+        _ => {
+            if let (Some(s), Some(info)) = (surf, info) {
+                let pos: Vec<[f64; 3]> = s.verts.iter().map(|p| w([p[0] as f64, p[1] as f64, p[2] as f64])).collect();
+                for (t, n) in s.tris.iter().zip(&info.normals) {
+                    out.push((t.map(|k| pos[k as usize]), n.map(|n| norm(qrot(q, n)))));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Draws triangles colored by a [`BodyPaint`] (`col` where it gives no color), cut into pieces no longer than its step.
+fn paint_tris(sc: &mut Scene<'_>, tris: &[([[f64; 3]; 3], [[f64; 3]; 3])], paint: &BodyPaint, col: Color32) {
+    par_build(sc, tris.len(), 512, |sc, ti| {
+        let (v, n) = tris[ti];
+        let edge = (0..3).map(|k| dot(sub(v[(k + 1) % 3], v[k]), sub(v[(k + 1) % 3], v[k])).sqrt()).fold(0.0, f64::max);
+        let m = ((edge / paint.step.max(1e-12)).ceil() as usize).clamp(1, 16);
+        // corners of the sub-triangles: (i, j) with i + j <= m, barycentric (1 - a - b, a, b)
+        let idx = |i: usize, j: usize| i * (m + 1) - i * i.saturating_sub(1) / 2 + j;
+        let mut pts: Vec<([f64; 3], [f64; 3], Color32)> = Vec::with_capacity((m + 1) * (m + 2) / 2);
+        for i in 0..=m {
+            for j in 0..=m - i {
+                let (a, b) = (i as f64 / m as f64, j as f64 / m as f64);
+                let c = 1.0 - a - b;
+                let p = [0, 1, 2].map(|k| c * v[0][k] + a * v[1][k] + b * v[2][k]);
+                let nn = norm([0, 1, 2].map(|k| c * n[0][k] + a * n[1][k] + b * n[2][k]));
+                pts.push((p, nn, (paint.color)(p, nn).unwrap_or(col)));
+            }
+        }
+        debug_assert_eq!(idx(m, 0), pts.len() - 1);
+        let tri = |sc: &mut Scene<'_>, a: usize, b: usize, c: usize| {
+            let (pa, pb, pc) = (pts[a], pts[b], pts[c]);
+            sc.tri_smooth([pa.0, pb.0, pc.0], [pa.1, pb.1, pc.1], [pa.2, pb.2, pc.2]);
+        };
+        for i in 0..m {
+            for j in 0..m - i {
+                tri(sc, idx(i, j), idx(i + 1, j), idx(i, j + 1));
+                if j + 1 < m - i {
+                    tri(sc, idx(i + 1, j), idx(i + 1, j + 1), idx(i, j + 1));
+                }
+            }
+        }
+    });
 }
 
 /// Bounding box of the visuals and the extra extent of the draw options.
@@ -1027,6 +1177,11 @@ impl<'a> Ctx<'a> {
                 }
                 let zc = cam.depth(center);
                 let px = if zc > rad { rad / zc * cam.focal } else { f64::INFINITY };
+                if let Some(pt) = o.paint.filter(|pt| pt.bodies.contains(id) && !self.hl(*comp)) {
+                    let tris = body_tris(*shape, *dims, surf.as_deref(), info.as_deref(), q, &w, px, pt.step);
+                    paint_tris(sc, &tris, pt, col);
+                    return;
+                }
                 match shape {
                     0 => {
                         let h = [dims[0] * 0.5, dims[1] * 0.5, dims[2] * 0.5];
@@ -1732,6 +1887,7 @@ impl View3D {
             k.pod(c);
             k.pod(n);
         }
+        k.u64(o.paint.map_or(0, |p| p.key ^ 0x9E37_79B9_7F4A_7C15));
         k.u64(o.dots.len() as u64);
         for (p, c, d) in &o.dots {
             k.pod(p);
@@ -2003,7 +2159,10 @@ fn draw_legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f3
     let f = |v: f32| super::viewkit::fmt2(v as f64);
     painter.text(bar.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(hi), FontId::proportional(11.0), tc);
     painter.text(bar.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(11.0), tc);
-    painter.text(bar.center_top() + Vec2::new(0.0, -6.0), Align2::CENTER_BOTTOM, label, FontId::proportional(11.0), tc);
+    // the label over the bar, wrapped to the width of a legend column and kept inside the view
+    let g = painter.layout(label.to_string(), FontId::proportional(11.0), tc, 78.0);
+    let x = (bar.center().x - 0.5 * g.size().x).min(rect.right() - 4.0 - g.size().x);
+    painter.galley(Pos2::new(x, bar.top() - 4.0 - g.size().y), g, tc);
 }
 
 /// Renders `visuals` at `snap` into an image (software rasterizer; used for thumbnails).

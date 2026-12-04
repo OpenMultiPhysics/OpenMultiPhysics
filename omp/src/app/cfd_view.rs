@@ -385,6 +385,20 @@ impl CfdView {
         if d.thermal {
             self.field = CField::Temperature;
         }
+        // the stored plane misses the bodies (e.g. a horizontal plane above a body standing on the floor): open on a
+        // plane cut from the volume output through them
+        if let Some((axis, pos)) = super::cfd3d::body_slice(std::slice::from_ref(d)) {
+            let a = match axis {
+                super::cfd3d::SliceAxis::X => Some(0),
+                super::cfd3d::SliceAxis::Y => Some(1),
+                super::cfd3d::SliceAxis::Z => Some(2),
+                super::cfd3d::SliceAxis::Plane => None,
+            };
+            if a.is_some() {
+                self.plane = a;
+                self.plane_pos = pos;
+            }
+        }
         for (i, o) in d.objects.iter().enumerate() {
             let q = qtys(r, o);
             // bodies and rotors: their main loads; probes only on request

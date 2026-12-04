@@ -1195,6 +1195,11 @@ one plot per unit, with a cursor at the shown frame. The Animation tab draws the
 model: box outlines, the bodies, rotors and probes at their poses, any number of slices (the output plane at full
 resolution or x / y / z planes anywhere, each with its own quantity, smooth-shaded, with a read-out under the pointer),
 an isosurface or point cloud of a quantity, and streamlines, velocity arrows and tracer particles throughout the volume.
+*Body surfaces* colors the immersed bodies (their own shapes or the wired rigid bodies), resolved rotors and coupled
+flexible FE parts by a quantity of the fluid on their surface (gauge pressure by default; any slice quantity), sampled
+half a volume block off the wall, with its own legend scaled to the flow at the walls over the run (start-up excluded)
+and a read-out under the pointer; flexible parts of the detailed coupling show the pressure the fluid exerts on them.
+Thin parts (blades, plates thinner than a volume block) show the same value on both sides.
 The volume comes from the domain's *Volume output* (3D: the box box-filtered to about `vol_cells` blocks per result
 frame, 16-bit in memory and in the file; a 2D lattice is its own volume). Saved results store the field planes compactly (16-bit quantized,
 delta-coded, base64). Metrics: means over the second half of the run (thrust, torque, power,

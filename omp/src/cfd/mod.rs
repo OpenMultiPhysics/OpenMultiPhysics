@@ -15,6 +15,7 @@ pub mod geom;
 pub mod helper;
 pub mod link;
 pub mod react;
+pub mod scene;
 pub mod viz;
 
 pub use defs::{defs, is_cfd, notes};

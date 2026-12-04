@@ -1991,6 +1991,7 @@ pub(crate) fn build(
                             radius: r.radius,
                             hub: (0.5 * mp.num("hub")?).clamp(0.02 * r.radius, 0.6 * r.radius),
                             blades: r.blades,
+                            ..Default::default()
                         },
                         None => {
                             let wired_shape = mp.choice("shape") == SHAPES[0] || obj.flex.is_some();
@@ -2007,7 +2008,12 @@ pub(crate) fn build(
                             } else {
                                 geom::extrude(&poly, 0.08 * size[0].min(size[1]))
                             };
-                            ObjViz { comp: mname.clone(), id: m.id, kind: ObjKind::Body, surf: if m3.is_empty() { None } else { Some(super::viz::weld(&m3)) }, ..Default::default() }
+                            // the shape of the wired rigid body: its own visual is colored by the flow on it
+                            let body = match src {
+                                Src::Body(b) if m3.is_empty() && obj.flex.is_none() => Some(b),
+                                _ => None,
+                            };
+                            ObjViz { comp: mname.clone(), id: m.id, kind: ObjKind::Body, surf: if m3.is_empty() { None } else { Some(super::viz::weld(&m3)) }, body, nodes: obj.flex.as_ref().map(|fx| fx.nodes.clone()).unwrap_or_default(), ..Default::default() }
                         }
                     };
                     shapes.push(shape_v);

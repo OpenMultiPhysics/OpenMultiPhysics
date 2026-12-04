@@ -1,7 +1,7 @@
 //! Runs a study (transient, static, modal) for every active case and collects results,
 //! followed by additional analyses (WBM acoustics).
 
-use crate::assemble::{self, Built, EvalCache, Visual};
+use crate::assemble::{self, Anchor, Built, EvalCache, Visual};
 use crate::model::{Project, StudyKind};
 use crate::wbm_link::{BodyHistory, Spectrum};
 use std::collections::HashMap;
@@ -1937,15 +1937,35 @@ pub struct Preview {
     pub error: Option<String>,
     pub log: Vec<String>,
     pub size: f64,
+    /// CFD domains: box outlines and flow arrows (themed), other lines, shaded wall faces and the extent of the boxes
+    pub cfd: crate::cfd::scene::Scene,
 }
 
 pub fn preview(project: &Project) -> Preview {
     match crate::cfd::link::without_helper(|| assemble::assemble(project, 0)) {
         Ok(mut b) => {
-            let snap = snapshot(&mut b, 0.0);
-            Preview { visuals: b.visuals.clone(), snap, resolved: b.resolved.clone(), error: None, log: b.log.clone(), size: b.size }
+            let mut snap = snapshot(&mut b, 0.0);
+            let mut visuals = b.visuals.clone();
+            let mut cfd = crate::cfd::scene::scene(project, 0, &|comp| {
+                // the rigid body drawn for a component: its pose in the initial snapshot
+                visuals.iter().find_map(|v| match v {
+                    Visual::Body { id, comp: c, .. } if *c == comp => snap.bodies.get(*id as usize).map(|p| ([p[0], p[1], p[2]], [p[3], p[4], p[5], p[6]])),
+                    _ => None,
+                })
+            });
+            // the immersed objects and probes join the scene as extra bodies at their poses
+            for sb in std::mem::take(&mut cfd.bodies) {
+                let id = snap.bodies.len() as i32;
+                snap.bodies.push(sb.pose);
+                visuals.push(if sb.probe {
+                    Visual::Marker { at: Anchor { body: id, local: [0.0; 3] }, comp: sb.comp, name: sb.name, kind: '⌖' }
+                } else {
+                    Visual::Body { id, comp: sb.comp, shape: 4, dims: [sb.reach; 3], offset: [0.0; 3], color: crate::cfd::scene::obj_rgb(sb.kind), name: sb.name, surf: sb.surf }
+                });
+            }
+            Preview { visuals, snap, resolved: b.resolved.clone(), error: None, log: b.log.clone(), size: b.size, cfd }
         }
-        Err(e) => Preview { visuals: vec![], snap: Snapshot::default(), resolved: vec![], error: Some(e), log: vec![], size: 1.0 },
+        Err(e) => Preview { visuals: vec![], snap: Snapshot::default(), resolved: vec![], error: Some(e), log: vec![], size: 1.0, cfd: Default::default() },
     }
 }
 

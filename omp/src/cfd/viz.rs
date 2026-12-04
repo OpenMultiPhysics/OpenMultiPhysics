@@ -128,6 +128,12 @@ pub struct ObjViz {
     pub hub: f64,
     #[serde(default)]
     pub blades: usize,
+    /// rigid body (snapshot index) whose own visual is the object's surface (`surf` is then None)
+    #[serde(default)]
+    pub body: Option<i32>,
+    /// FE nodes (global ids) of a coupled flexible part, whose mesh is the object's surface
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<i32>,
 }
 
 /// Indexed surface of a triangle soup: corners closer than 1e-6 of the mesh size share a vertex

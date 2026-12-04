@@ -1289,6 +1289,7 @@ impl ResultsView {
             meshes: std::mem::take(&mut cfd.meshes),
             dots: std::mem::take(&mut cfd.dots),
             values: if hide_primary { None } else { cfd.values.as_ref() },
+            paint: if hide_primary { None } else { cfd.paint.as_ref() },
             bounds: cfd.bounds.or(noz.bounds),
             ..Default::default()
         };
@@ -2098,6 +2099,8 @@ pub fn quantity_group(name: &str, unit: &str) -> &'static str {
     }
 }
 
+/// True when the case has 3D geometry and frames to show / animate (the Animation tab): Chrono visuals,
+/// or CFD domains alone (their boxes, immersed bodies and flow are drawn by the animation).
 pub fn has_animation(r: &CaseResult) -> bool {
     !r.frames.is_empty() && (!r.visuals.is_empty() || super::cfd3d::has_data(r) || super::nozzle_view::has_data(r))
 }

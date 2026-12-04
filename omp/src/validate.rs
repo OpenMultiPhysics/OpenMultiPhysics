@@ -1359,7 +1359,8 @@ pub fn obvious_pair(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&s
     None
 }
 
-/// Housing (stator) interfaces of shaft drives: the body that takes the reaction torque.
+/// Housing (stator) interfaces of shaft drives: the body that takes the reaction torque. Wired to a fixed body or the
+/// ground it is accepted silently (it states that the reaction goes to ground); wired to an FE part it is an error.
 fn housing_checks(p: &Project, out: &mut Vec<Issue>) {
     for x in &p.connections {
         for (me, other) in [(&x.a, &x.b), (&x.b, &x.a)] {
@@ -1371,10 +1372,9 @@ fn housing_checks(p: &Project, out: &mut Vec<Issue>) {
                 continue;
             }
             let Some(o) = p.comp(other.comp) else { continue };
-            let fixed = o.kind == "body" && matches!(o.params.get("fixed"), Some(Value::Bool(true)));
-            if o.kind == "ground" || fixed {
-                out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: format!("the housing interface is wired to {} (fixed): the reaction torque goes to the ground as with the interface open", o.name) });
-            } else if o.kind.starts_with("fe_") || matches!(o.kind.as_str(), "beam" | "cable" | "plate") {
+            // wiring the housing to the ground or a fixed body is the explicit way to state that the reaction acts on the
+            // ground (no warning; an open housing interface is the one that may hint at a forgotten wire)
+            if o.kind.starts_with("fe_") || matches!(o.kind.as_str(), "beam" | "cable" | "plate") {
                 out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("the housing interface must be wired to a rigid body, not to the FE part {}", o.name) });
             }
         }

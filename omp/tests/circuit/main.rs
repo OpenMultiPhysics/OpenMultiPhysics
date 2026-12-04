@@ -58,6 +58,7 @@ mod circuit_thermal_node_temperature_no_lag;
 mod circuit_thermostat_cycling;
 mod circuit_thermostat_no_initial_toggle;
 mod circuit_three_phase_rectifier;
+mod circuit_topology_voltage_loop_checks;
 mod circuit_transformer;
 mod circuit_validation_rules;
 mod circuit_vhz_drive_enable;

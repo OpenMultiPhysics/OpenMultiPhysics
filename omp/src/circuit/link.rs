@@ -647,6 +647,12 @@ fn mech_of_params(p: &P, inertia: &str) -> Result<Mech, String> {
     Ok(Mech::new(p.num(inertia)?, p.num("b")?, p.func("load"), p.num("load_quad")?, p.num("w0")?, 0.0))
 }
 
+/// No Chrono components besides the circuit, the heat network, refrigerant loops and control blocks (one definition for
+/// the model check and the build, so that both agree on what a pure circuit model is).
+fn is_pure(project: &Project) -> bool {
+    project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind))
+}
+
 struct ConvInfo {
     legs: Vec<usize>,
     dcp: usize,
@@ -666,7 +672,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         return Ok(None);
     }
     let nets = Nets::new(project);
-    let pure = project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind));
+    let pure = is_pure(project);
     let cs = &project.study.circuit;
     let opts = Options {
         method: cs.method,
@@ -1366,7 +1372,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             err(out, None, "Run Setup: the circuit tolerances must be positive".into());
         }
     }
-    let pure = p.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind));
+    let pure = is_pure(p);
     use crate::model::StudyKind;
     if pure && p.study.kind == StudyKind::Modal {
         err(out, None, "a modal analysis does not apply to a pure circuit: use Transient (time domain), Static (DC operating point) or Steady State (AC sweep)".into());
@@ -1378,6 +1384,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         warn(out, None, "Static study: the circuit gives its DC operating point; three-phase machines carry no current there and apply no torque to their shafts (only DC motors do)".into());
     }
     machine_checks(p, &comps, &nets, out);
+    source_loop_checks(p, &comps, &nets, out);
+    param_checks(p, &comps, out);
+    thermal_checks(p, &comps, out);
     cutset_checks(p, &comps, &nets, out);
     if p.study.kind == StudyKind::Frequency && pure {
         let ac = comps.iter().any(|c| match c.kind.as_str() {
@@ -1390,7 +1399,6 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         }
     }
     let connected = |c: u32, interface: &str| p.connections.iter().any(|x| (x.a.comp == c && x.a.interface == interface) || (x.b.comp == c && x.b.interface == interface));
-    let mut vparent: Vec<usize> = (0..nets.n_nodes + 1).collect();
     for c in &comps {
         let id = Some(c.id);
         let def = match library::def(&c.kind) {
@@ -1405,22 +1413,6 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 } else if !matches!(c.kind.as_str(), "el_voltmeter") && !(c.kind == "el_zprobe") && !(c.kind == "el_afe_ctrl" && pt.name == "n") {
                     warn(out, id, format!("pin '{}' is not connected (open): wire it to another pin, or to an Electrical Ground if it should be at 0 V", pt.name));
                 }
-            }
-        }
-        // voltage-defined elements: no shorts, no loops
-        let vpair = match c.kind.as_str() {
-            "el_vsource" | "el_pwm" | "el_vcvs" | "el_ccvs" | "el_ammeter" => Some(("p", "n")),
-            _ => None,
-        };
-        if let Some((a, b)) = vpair {
-            let (na, nb) = (nets.n(c.id, a), nets.n(c.id, b));
-            let (ra, rb) = (find(&mut vparent, na), find(&mut vparent, nb));
-            if na == nb {
-                err(out, id, "both pins are on the same node: the source is short-circuited".into());
-            } else if ra == rb {
-                err(out, id, "closes a loop of voltage sources / ammeters (the circuit equations would be singular)".into());
-            } else {
-                vparent[ra] = rb;
             }
         }
         // controller sampling time: 0 (automatic) or within [1e-8 s, ∞)
@@ -1508,10 +1500,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     // isolated parts: groups of nodes without a path to ground through any component
     let mut cparent: Vec<usize> = (0..nets.n_nodes + 1).collect();
     for c in &comps {
-        let Some(def) = library::def(&c.kind) else { continue };
-        let ns: Vec<usize> = def.interfaces.iter().filter(|x| x.domain == Domain::Electric).map(|x| nets.n(c.id, &x.name)).collect();
-        for w in ns.windows(2) {
-            let (a, b) = (find(&mut cparent, w[0]), find(&mut cparent, w[1]));
+        for (a, b, _) in branches(c, &nets).unwrap_or_default() {
+            let (a, b) = (find(&mut cparent, a), find(&mut cparent, b));
             cparent[a] = b;
         }
     }
@@ -1520,12 +1510,260 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let mut reported = std::collections::HashSet::new();
         for c in &comps {
             let Some(def) = library::def(&c.kind) else { continue };
+            // meters, probes and controllers only sense: their (possibly open) pins are not circuit parts of their own
+            if branches(c, &nets).is_none() {
+                continue;
+            }
             for pt in def.interfaces.iter().filter(|x| x.domain == Domain::Electric) {
                 let n = nets.n(c.id, &pt.name);
                 let r = find(&mut cparent, n);
                 if r != g && reported.insert(r) {
                     warn(out, Some(c.id), "part of the circuit has no connection to ground (its potential is arbitrary): wire one of its nodes to an Electrical Ground (an isolated transformer secondary needs its own ground too)".into());
                 }
+            }
+        }
+    }
+}
+
+/// How a branch between two pins ties the node voltages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tie {
+    /// current-defined (current source, sense branch of a dependent source): joins the parts, fixes no voltage difference
+    Current,
+    /// conductive or voltage-defined only in the transient analysis (capacitor, machine windings)
+    Tran,
+    /// conductive or voltage-defined at DC too
+    Dc,
+}
+
+/// Explicit port pairs of a component: the branches between its pins. The windings of a transformer, the gate of a
+/// transistor and the control inputs of a dependent source are ports of their own and tie nothing to the main
+/// branch. None: no electrical branch (ground, meters and probes, controllers: sense inputs only).
+fn branches(c: &crate::model::Component, nets: &Nets) -> Option<Vec<(usize, usize, Tie)>> {
+    let n = |pin: &str| nets.n(c.id, pin);
+    Some(match c.kind.as_str() {
+        "el_ground" | "el_voltmeter" | "el_zprobe" | "el_afe_ctrl" | "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_dab_ctrl" => return None,
+        "el_isource" | "el_vccs" => vec![(n("p"), n("n"), Tie::Current)],
+        "el_cccs" => vec![(n("p"), n("n"), Tie::Current), (n("cp"), n("cn"), Tie::Dc)],
+        "el_vcvs" => vec![(n("p"), n("n"), Tie::Dc)],
+        "el_ccvs" => vec![(n("p"), n("n"), Tie::Dc), (n("cp"), n("cn"), Tie::Dc)],
+        "el_capacitor" => vec![(n("p"), n("n"), Tie::Tran)],
+        "el_pmsm" | "el_induction" => vec![(n("a"), n("b"), Tie::Tran), (n("b"), n("c"), Tie::Tran)],
+        "el_coupled_inductors" | "el_transformer" | "el_ideal_transformer" => vec![(n("p1"), n("n1"), Tie::Dc), (n("p2"), n("n2"), Tie::Dc)],
+        "el_switch" | "el_mosfet" => vec![(n("d"), n("s"), Tie::Dc)],
+        "el_igbt" => vec![(n("c"), n("e"), Tie::Dc)],
+        // converter legs: every output between the DC rails
+        "el_half_bridge" => vec![(n("dcp"), n("out"), Tie::Dc), (n("out"), n("dcn"), Tie::Dc)],
+        "el_hbridge" | "el_inverter3" => {
+            let outs: &[&str] = if c.kind == "el_hbridge" { &["a", "b"] } else { &["a", "b", "c"] };
+            outs.iter().flat_map(|o| [(n("dcp"), n(o), Tie::Dc), (n(o), n("dcn"), Tie::Dc)]).collect()
+        }
+        _ => {
+            let has = |pin: &str| library::def(&c.kind).is_some_and(|d| d.interfaces.iter().any(|x| x.name == pin));
+            if has("p") && has("n") { vec![(n("p"), n("n"), Tie::Dc)] } else { vec![] }
+        }
+    })
+}
+
+/// Voltage-defined elements: no short circuits and no loops (an over-determined set of voltage constraints makes the
+/// circuit equations singular). Every voltage-defined branch is a linear constraint on the node voltages (ground
+/// excluded): sources, ammeters and the sense branch of a current-controlled source v_p − v_n; a voltage-controlled
+/// source v_p − v_n − μ·(v_cp − v_cn); an ideal transformer (v_p1 − v_n1) − n·(v_p2 − v_n2); an averaged converter leg
+/// v_out − d·v_dcp − (1 − d)·v_dcn; a battery without any series resistance (R0 = 0 and no RC pair) an ideal source.
+/// A constraint that is a linear combination of the earlier ones closes a loop (elimination of sparse rows).
+fn source_loop_checks(_p: &Project, comps: &[&crate::model::Component], nets: &Nets, out: &mut Vec<Issue>) {
+    use std::collections::BTreeMap;
+    let mut basis: HashMap<usize, BTreeMap<usize, f64>> = HashMap::new();
+    for c in comps {
+        let n = |pin: &str| nets.n(c.id, pin);
+        let num = |k: &str, d: f64| attr_num(c, k).unwrap_or(d);
+        // (rows of the constraint matrix as (node, coefficient), whether the row is a plain branch p - n)
+        let mut rows: Vec<(Vec<(usize, f64)>, bool)> = vec![];
+        match c.kind.as_str() {
+            "el_vsource" | "el_pwm" | "el_ammeter" => rows.push((vec![(n("p"), 1.0), (n("n"), -1.0)], true)),
+            "el_vcvs" => {
+                let mu = num("mu", 0.37);
+                rows.push((vec![(n("p"), 1.0), (n("n"), -1.0), (n("cp"), -mu), (n("cn"), mu)], false));
+            }
+            "el_ccvs" => {
+                rows.push((vec![(n("p"), 1.0), (n("n"), -1.0)], true));
+                rows.push((vec![(n("cp"), 1.0), (n("cn"), -1.0)], true));
+            }
+            "el_cccs" => rows.push((vec![(n("cp"), 1.0), (n("cn"), -1.0)], true)),
+            "el_ideal_transformer" => {
+                let r = num("ratio", 1.7);
+                rows.push((vec![(n("p1"), 1.0), (n("n1"), -1.0), (n("p2"), -r), (n("n2"), r)], false));
+            }
+            "el_battery" if attr_num(c, "r0") == Some(0.0) && attr_choice(c, "n_rc").starts_with('0') => rows.push((vec![(n("p"), 1.0), (n("n"), -1.0)], true)),
+            "el_half_bridge" | "el_hbridge" | "el_inverter3" if attr_choice(c, "model").starts_with("Averaged") => {
+                let outs: &[&str] = match c.kind.as_str() {
+                    "el_half_bridge" => &["out"],
+                    "el_hbridge" => &["a", "b"],
+                    _ => &["a", "b", "c"],
+                };
+                for o in outs {
+                    rows.push((vec![(n(o), 1.0), (n("dcp"), -0.37), (n("dcn"), -0.63)], false));
+                }
+            }
+            _ => continue,
+        }
+        for (terms, plain) in rows {
+            let mut row: BTreeMap<usize, f64> = BTreeMap::new();
+            for (node, coef) in terms {
+                if node != 0 {
+                    *row.entry(node).or_insert(0.0) += coef;
+                }
+            }
+            row.retain(|_, v| v.abs() > 1e-12);
+            let issue = |m: &str| Issue { error: true, comp: Some(c.id), conn: None, msg: m.into() };
+            // reduce against the earlier constraints (pivot: the lowest node index of a row)
+            let mut independent = false;
+            while let Some((&k, &v)) = row.iter().next() {
+                match basis.get(&k) {
+                    Some(b) => {
+                        let f = v / b[&k];
+                        for (j, bv) in b {
+                            *row.entry(*j).or_insert(0.0) -= f * bv;
+                        }
+                        row.remove(&k);
+                        row.retain(|_, x| x.abs() > 1e-9);
+                    }
+                    None => {
+                        basis.insert(k, row.clone());
+                        independent = true;
+                        break;
+                    }
+                }
+            }
+            if !independent {
+                let ends_equal = plain && {
+                    let nodes: Vec<usize> = match c.kind.as_str() {
+                        "el_ccvs" | "el_cccs" => vec![n("cp"), n("cn"), n("p"), n("n")],
+                        _ => vec![n("p"), n("n")],
+                    };
+                    nodes.chunks(2).any(|w| w[0] == w[1])
+                };
+                out.push(issue(if ends_equal { "both pins are on the same node: the source is short-circuited" } else { "closes a loop of voltage sources (or other voltage-defined elements: ammeters, ideal transformers, controlled voltage sources, ideal batteries, averaged legs): the circuit equations would be singular" }));
+            }
+        }
+    }
+}
+
+/// Range checks of the attributes (the errors the circuit build would raise at the start of a run, found by the model check).
+/// Attributes that are case parameters are skipped.
+fn param_checks(p: &Project, comps: &[&crate::model::Component], out: &mut Vec<Issue>) {
+    for c in comps {
+        let num = |k: &str| attr_num(c, k);
+        let mut msgs: Vec<String> = vec![];
+        let nonpos = |k: &str| num(k).is_some_and(|v| !(v > 0.0));
+        match c.kind.as_str() {
+            "el_battery" => {
+                if nonpos("capacity") || num("r0").is_some_and(|v| v < 0.0) {
+                    msgs.push("the capacity must be positive and the series resistance not negative".into());
+                }
+                let n_rc = match attr_choice(c, "n_rc") {
+                    s if s.starts_with('0') => 0,
+                    s if s.starts_with('1') => 1,
+                    _ => 2,
+                };
+                for k in 0..n_rc {
+                    if nonpos(["r1", "r2"][k]) || nonpos(["c1", "c2"][k]) {
+                        msgs.push(format!("RC pair {}: R and C must be positive", k + 1));
+                    }
+                }
+            }
+            "el_peltier" => {
+                if attr_choice(c, "spec") == super::defs::TEC_SPECS[1] {
+                    let (th, im, vm, dm) = (num("T_rated"), num("i_max"), num("v_max"), num("dt_max"));
+                    if let (Some(th), Some(im), Some(vm), Some(dm)) = (th, im, vm, dm)
+                        && (th <= dm || im <= 0.0 || vm <= 0.0 || dm <= 0.0) {
+                            msgs.push("datasheet maxima: I_max, V_max and ΔT_max must be positive and ΔT_max below the rated hot side temperature".into());
+                        }
+                } else if nonpos("r") || num("k").is_some_and(|v| v < 0.0) {
+                    msgs.push("the electrical resistance must be positive and the thermal conductance not negative".into());
+                }
+            }
+            "el_pv" => {
+                if ["isc", "voc", "rsh", "n_id"].iter().any(|k| nonpos(k)) {
+                    msgs.push("I_sc, V_oc, the shunt resistance and the ideality factor must be positive".into());
+                }
+            }
+            "el_thermostat" => {
+                if let (Some(on), Some(off)) = (num("r_on"), num("r_off"))
+                    && off <= on.max(1e-9) {
+                        msgs.push("the open resistance must exceed the closed one".into());
+                    }
+                if let (Some(lo), Some(hi)) = (num("T_lo"), num("T_hi"))
+                    && hi <= lo {
+                        msgs.push("the upper switching temperature must exceed the lower one".into());
+                    }
+            }
+            "el_transformer" | "el_ideal_transformer" => {
+                if num("ratio") == Some(0.0) {
+                    msgs.push("the turns ratio must not be zero".into());
+                }
+            }
+            "el_half_bridge" | "el_hbridge" | "el_inverter3" => {
+                if nonpos("fsw") {
+                    msgs.push("the switching frequency must be positive".into());
+                }
+            }
+            "el_voice_coil" => {
+                if nonpos("re") {
+                    msgs.push("the coil resistance must be positive".into());
+                }
+            }
+            "el_dab_ctrl" => {
+                if nonpos("lk") || nonpos("ratio") {
+                    msgs.push("the series inductance and the turns ratio must be positive".into());
+                }
+            }
+            _ => {}
+        }
+        // self-heating model of resistors, windings, cells (without the heat interface wired: R_th is used)
+        if library::def(&c.kind).is_some_and(|d| d.param("c_th").is_some()) && matches!(c.params.get("thermal"), Some(Value::Bool(true))) && !heat_wired(p, c.id)
+            && (num("c_th").is_some_and(|v| v < 0.0) || nonpos("r_th")) {
+                msgs.push("the heat capacity must not be negative and the thermal resistance must be positive".into());
+            }
+        for m in msgs {
+            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: m });
+        }
+    }
+}
+
+/// Whether a Thermal Mass sits on the thermal node (heat interfaces wired together) of the heat interface of `comp`.
+fn heat_node_has_mass(p: &Project, comp: u32) -> bool {
+    let mut seen: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
+    let mut stack = vec![(comp, "heat".to_string())];
+    seen.insert(stack[0].clone());
+    while let Some((id, ifc)) = stack.pop() {
+        for x in &p.connections {
+            let other = if x.a.comp == id && x.a.interface == ifc { &x.b } else if x.b.comp == id && x.b.interface == ifc { &x.a } else { continue };
+            if seen.insert((other.comp, other.interface.clone())) {
+                stack.push((other.comp, other.interface.clone()));
+            }
+        }
+    }
+    seen.iter().any(|(id, _)| p.comp(*id).is_some_and(|c| c.kind == "th_mass"))
+}
+
+/// Coupling of circuit components to heat networks: capacity counted twice, FE temperatures in a static study.
+fn thermal_checks(p: &Project, comps: &[&crate::model::Component], out: &mut Vec<Issue>) {
+    for c in comps {
+        if !heat_wired(p, c.id) {
+            continue;
+        }
+        let has_heat_model = library::def(&c.kind).is_some_and(|d| d.param("c_th").is_some());
+        if has_heat_model && matches!(c.params.get("thermal"), Some(Value::Bool(true))) && attr_num(c, "c_th").is_some_and(|v| v > 0.0) && heat_node_has_mass(p, c.id) {
+            out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: "the heat interface is wired to a node with a Thermal Mass and the self-heating model is on: the heat capacity of this component is added to the node on top of that mass (switch the model off when the Thermal Mass already carries it; α, T_ref and the NTC constant apply either way, R_th is not used)".into() });
+        }
+        if p.study.kind == crate::model::StudyKind::Static {
+            let fe = p.connections.iter().any(|x| {
+                let other = if x.a.comp == c.id && x.a.interface == "heat" { Some(x.b.comp) } else if x.b.comp == c.id && x.b.interface == "heat" { Some(x.a.comp) } else { None };
+                other.and_then(|o| p.comp(o)).is_some_and(|o| !crate::thermal_net::is_thermal(&o.kind) && !super::is_circuit(&o.kind))
+            });
+            if fe {
+                out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: "Static study with the heat interface on a painted surface of a thermal FE part: a static analysis cannot solve the temperatures of multiphysics thermal parts (impose the temperature on every node, or wire the interface to a lumped heat node)".into() });
             }
         }
     }
@@ -1732,28 +1970,19 @@ fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, o
     for c in comps {
         let Some(def) = library::def(&c.kind) else { continue };
         let pins: Vec<usize> = def.interfaces.iter().filter(|x| x.domain == Domain::Electric).map(|x| nets.n(c.id, &x.name)).collect();
-        for w in pins.windows(2) {
-            join(&mut all, w[0], w[1]);
-        }
-        let n = |pin: &str| nets.n(c.id, pin);
-        // pin pairs an element ties together (a conductance or a voltage-defined branch); current sources and
-        // sense inputs tie nothing
-        let (pairs, dc_ok): (Vec<(usize, usize)>, bool) = match c.kind.as_str() {
-            "el_ground" | "el_voltmeter" | "el_zprobe" | "el_afe_ctrl" | "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_dab_ctrl" => continue,
-            "el_isource" | "el_vccs" => (vec![], true),
-            "el_cccs" => (vec![(n("cp"), n("cn"))], true),
-            "el_vcvs" => (vec![(n("p"), n("n"))], true),
-            "el_ccvs" => (vec![(n("p"), n("n")), (n("cp"), n("cn"))], true),
-            "el_capacitor" => (vec![(n("p"), n("n"))], false),
-            "el_pmsm" | "el_induction" => (vec![(n("a"), n("b")), (n("b"), n("c"))], false),
-            _ => (pins.windows(2).map(|w| (w[0], w[1])).collect(), true),
-        };
+        // explicit pin pairs an element joins: conductances and voltage-defined branches tie the node voltages (in the DC
+        // analysis too, unless capacitor or machine winding); current sources join the parts but fix no voltage; sense
+        // inputs and gates tie nothing; the windings of a transformer and the gate of a switch are separate ports
+        let Some(brs) = branches(c, nets) else { continue };
         for pin in &pins {
             stamped.push((*pin, c.id));
         }
-        for (a, b) in pairs {
-            join(&mut tran, a, b);
-            if dc_ok {
+        for (a, b, tie) in brs {
+            join(&mut all, a, b);
+            if tie != Tie::Current {
+                join(&mut tran, a, b);
+            }
+            if tie == Tie::Dc {
                 join(&mut dc, a, b);
             }
         }

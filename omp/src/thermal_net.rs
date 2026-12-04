@@ -1091,6 +1091,16 @@ impl Runtime {
         self.ext.get(i).map(|e| self.temp(e.at, self.t)).unwrap_or(293.15)
     }
 
+    /// Heat capacity [J/K] of the node of an external coupling (infinite for a node at a fixed temperature, 0 without a
+    /// node).
+    pub fn ext_capacity(&self, i: usize) -> f64 {
+        match self.ext.get(i).map(|e| e.at) {
+            Some(End::Node(n)) if self.nodes[n].fixed.is_none() => self.nodes[n].c + C_MIN,
+            Some(End::Node(_)) => f64::INFINITY,
+            _ => 0.0,
+        }
+    }
+
     /// Heat flow [W] that left the node of an external coupling in the last step.
     pub fn ext_heat(&self, i: usize) -> f64 {
         self.ext.get(i).map(|e| e.out).unwrap_or(0.0)

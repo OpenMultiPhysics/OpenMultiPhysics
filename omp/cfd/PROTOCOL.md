@@ -26,9 +26,11 @@ copies (marked as such): `update_force_field()` does the Galilean-invariant mome
 cells to fluid cells, with the moving-wall term (Wen et al. 2014; the original sums all DDFs of a solid cell, which
 is wrong on moving solids), and the thermal variants apply the Boussinesq buoyancy alone, `−f·β·(T−1)`, instead of
 `f·(1 − β·(T−1))` (the constant part would make the fluid fall through open far-field faces), and add a moving-wall term
-`T_w·(c_i·u_w)` (D3Q7, `T_w = 1` like the wall density of the DDFs) to the temperature DDFs that a cell next to a moving
+`T_w·(c_i·u_w)` (D3Q7; `T_w` the temperature of the receiving fluid cell as of the last `update_fields()`, which the
+helper calls before every re-voxelization block of moving objects) to the temperature DDFs that a cell next to a moving
 solid loads from it (without it a moving body does not push the heat of the volume it sweeps: heat piles up ahead of it,
-and the temperature field of a body moving at `u_lat` = 0.1 through fluid at a uniform temperature grew without bound). `main.cpp` and
+and the temperature field of a body moving at `u_lat` = 0.1 through fluid at a uniform temperature grew without bound; with
+a fixed `T_w = 1` it made a heat sink of `(T − 1)·u_w` ahead of a body in warm fluid and a source behind it). `main.cpp` and
 `setup.cpp` of FluidX3D are replaced by `omp/cfd/omp_fluidx3d.cpp`. The immersed boundary kernels of the `IBM` command
 (`omp/cfd/omp_ibm.cl`) are spliced into the OpenCL C code of the altered `kernel.cpp`, and an altered `lbm.hpp` gives
 the helper access to a domain's DDFs and device for them. Output: `build/fluidx3d/bin/`; packages: `lib/fluidx3d/`.
@@ -58,6 +60,10 @@ the helper access to a domain's DDFs and device for them. Output: `build/fluidx3
 @@OMP HELLO proto=2 fluidx3d=v3.9 dim=<2|3> thermal=<0|1> fp=<FP32|FP16S> volume=1 ibm=2 gforce=1 species=1
 @@OMP END
 ```
+
+`heat=2`: the heat of thermal shells is summed over every LBM step (not sampled once per re-voxelization block), `TWALL`
+takes a ramp and replies with the shell size, `STEP … 1` adds the `HEAT` line (thermal variants), `QWALL` cells follow
+objects that move within a call, and the moving-wall term of the temperature DDFs uses the local fluid temperature.
 
 Version 2 adds the transported scalars and sources (`SCALARS`, `SPINIT`, `SPFACE`, `SOURCE`, `QWALL`, the `SCAL` and
 `SCALBUDGET` replies, species values on `P` lines and species planes after the six of `FIELD` / `VOLUME`), advertised by
@@ -159,9 +165,12 @@ Face cells (far field, walls, the fixed-temperature layer of a temperature wall)
 get their face back (the voxelizer would leave plain fluid there: holes in walls, lost far-field cells). Where a wall cell keeps being solid but
 gets a new velocity (an accelerating or turning object), the DDFs already on their way through it keep the moving-wall
 term of its old velocity, with which the momentum exchange has booked their reflection. In the thermal variants the temperature DDFs are treated the same way
-(their pool: the temperature the fluid cells load, moving-wall term included, plus the temperature DDFs on their way
-through solid cells; a covered cell takes the heat of one cell at the reference temperature 1, a cell left gives it, the
-rest goes to or comes from the fluid cells around it), so an adiabatic body moving through a closed box keeps its heat. A closed box therefore keeps its
+(their pool: the temperature the fluid cells load, moving-wall term at the reference temperature 1 included, plus the
+temperature DDFs on their way through solid cells; a covered cell takes its own heat and a cell left gives its refill heat,
+the heat the moving-wall term added in the block beyond the reference temperature 1 is taken back and the remainder of
+those targets is shared by the events, so that the block and the move change the heat exactly as with the reference
+temperature (a covered cell 1, a cell left 1); the rest goes to or comes from the fluid cells around them), so an
+adiabatic body moving through a closed box keeps its heat. A closed box therefore keeps its
 mass up to the change of the object's cell count. A resting object is removed first (a voxelization of an empty mesh over its bounding
 box) and placed again. Objects with `v = w = 0` are voxelized once and kept static until the next `POSE`; a `POSE` of a resting object at its
 current pose (OpenMultiPhysics poses every object at every exchange) leaves it as it is.
@@ -173,10 +182,20 @@ the opposite face (FluidX3D's neighbors are periodic), so their momentum exchang
 Between two `POSE` commands a moving object is advanced by the helper itself (constant `v`, `w`) every `revox` time
 steps (see `STEP`). Sent before `START` for the initial placement.
 
-### `TWALL id T` (thermal variants)
+### `TWALL id T [T1]`, `TWALL id off` (thermal variants)
 Resolved heat transfer of object `id`: after every voxelization the fluid cells next to the object (6-neighborhood)
-become `TYPE_T` cells at temperature `T` (the wall temperature), those of the previous placement are released
-(`T` left as is, flag cleared). `T` < 0 switches it off again (adiabatic object).
+become `TYPE_T` cells (its thermal shell), those of the previous placement are released (`T` left as is, flag cleared).
+Before every LBM step of the next `STEP n …` call the shell cells get the wall temperature
+`T + (T1 − T)·(s + ½)/n` (step `s` = 0 … n−1; without `T1` constant `T`; after the call `T1` holds) and the heat they give
+the fluid in that step is added to per-cell sums on the device (kernel `omp_shell_step`, Kahan-compensated, read once per
+call and before every rebuild of the shell). A new value does not rebuild the shell. `TWALL id off`, or a single temperature below 0 (`TWALL id -1`, as in version 1),
+switches it off again (adiabatic object). With a ramp (`T1` given) every finite lattice temperature is a wall
+temperature, also below 0 (a wall colder than T0 by more than the temperature scale): OpenMultiPhysics always sends
+the ramp form. Reply when the object is placed (after `START`):
+```
+@@OMP TWALL <id> <shell cells>
+@@OMP END
+```
 
 ### `SCALARS ns nt Dy Dt` (before `START`)
 Transported scalars: `ns` species mass fractions (0 … 16) and, with `nt = 1` (non-thermal variants only), a passive
@@ -214,8 +233,9 @@ by step. A source of the same points keeps its cells (new values only). Jet mome
 
 ### `QWALL id h`
 Heat `h` per LBM step (temperature × cell volume) into the fluid cells next to object `id` (6-neighborhood of its own solid
-cells, not fixed-temperature or far-field cells; found again where the object moved): the thermal variants' temperature
-lattice, or the passive temperature (needs `SCALARS … 1 …`). `h = 0` removes it.
+cells, not fixed-temperature or far-field cells; found again where the object moved, also after every re-voxelization
+inside a `STEP` call): the thermal variants' temperature lattice (cells that are not fluid any more are skipped), or the
+passive temperature (needs `SCALARS … 1 …`). `h = 0` removes it.
 ```
 @@OMP QWALL <id> <cells>
 @@OMP END
@@ -291,6 +311,7 @@ would alias the lattice's high-frequency force oscillations: the mean of a call 
 the block); the heat of thermal shells after every step. With objects, sources, marker sets or thermal shells the call runs step by step. All are **averaged** over the evaluations of the call (the fresh-cell impulses of the moves included). `field` = 1 also returns the slice. Reply:
 ```
 @@OMP STEP <t (total LBM steps)> <max |u| of the fluid> <MLUPs of this call>
+@@OMP HEAT <Σ (T − 1) over the fluid cells>                thermal variants, field = 1 only
 @@OMP SCAL <substeps> <F_1> … <F_ns+nt>                 with SCALARS only
 @@OMP F <id> <fx> <fy> <fz> <tx> <ty> <tz> <q>          one per object
 @@OMP IBMT <id> <fx> <fy> <fz> <tx> <ty> <tz>          one per marker set
@@ -305,7 +326,8 @@ the block); the heat of thermal shells after every step. With objects, sources, 
   lattice diverged.
 * `F`: force of the fluid on the object (sum of FluidX3D's `F` over the object's solid cells, `update_force_field()`),
   torque about the object's current reference point `c`, and the heat `q = Σ (T_wall − T_in)` that the TYPE_T cells
-  of the object's thermal shell add to the fluid per time step (`T_in`: the temperature the thermal DDFs streaming
+  of the object's thermal shell add to the fluid per time step, summed over every LBM step of the call and divided by `n`
+  (so `q·n` is exactly the heat the lattice got in the call) (`T_in`: the temperature the thermal DDFs streaming
   into a shell cell carry before the cell is reset to `T_wall`; exact energy balance of the lattice, conduction and
   advection; 0 without `TWALL`). OpenMultiPhysics turns it into a heat flow `Q = ρ·c_p·T_scale·Δx³·q/Δt`.
 * `IBMT`: force of the fluid on marker set `id` (−Σ f·a) and its torque about the moving reference point `c + v·k`,

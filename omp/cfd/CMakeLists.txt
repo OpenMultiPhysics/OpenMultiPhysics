@@ -151,14 +151,16 @@ string(REPLACE "${FX_FF_KERNEL_LINE}" "kernel_update_force_field = Kernel(device
 # FluidX3D bounces the temperature DDFs back on solid cells without a wall-velocity term, so a moving solid does not push
 # the heat of the volume it sweeps: heat piles up ahead of it and is missing behind (the temperature field of a body moving
 # at u_lat = 0.1 through fluid at a uniform temperature grew without bound). The altered kernels add the moving-wall term
-# 2·w_i·T_w·(c_i·u_w)/c_s² = T_w·(c_i·u_w) (D3Q7: w_i = 1/8, c_s² = 1/4) with T_w = 1, as rho_wall = 1 for the DDFs, to the
-# temperature DDFs a cell next to a moving solid loads from it (stream_collide() and update_fields()).
+# 2·w_i·T_w·(c_i·u_w)/c_s² = T_w·(c_i·u_w) (D3Q7: w_i = 1/8, c_s² = 1/4) to the temperature DDFs a cell next to a moving
+# solid loads from it (stream_collide() and update_fields()), with T_w the temperature of that fluid cell as of the last
+# update_fields() (the fluid at an adiabatic wall moves with it: uniform fluid stays uniform; a fixed reference T_w = 1
+# made a sink of (T − 1)·u_w ahead of a body and a source behind it). The helper books the heat this adds beyond T_w = 1.
 set(FX_G_LOAD "load_g(n, ghn, gi, j7, t); // perform streaming (part 2)")
 string(FIND "${FX_KERNEL_ALT}" "${FX_G_LOAD}" _gl)
 if(_gl LESS 0)
   message(FATAL_ERROR "'${FX_G_LOAD}' was not found in ${FX_SRC}/kernel.cpp: check omp/cfd/CMakeLists.txt against the new FluidX3D release")
 endif()
-string(REPLACE "${FX_G_LOAD}" "${FX_G_LOAD}\n\t\tif(flagsn_bo==TYPE_MS) omp_moving_g(ghn, j7, u, flags); // ALTERED by OpenMultiPhysics: moving-wall term" FX_KERNEL_ALT "${FX_KERNEL_ALT}")
+string(REPLACE "${FX_G_LOAD}" "${FX_G_LOAD}\n\t\tif(flagsn_bo==TYPE_MS) omp_moving_g(ghn, j7, u, flags, T[n]); // ALTERED by OpenMultiPhysics: moving-wall term" FX_KERNEL_ALT "${FX_KERNEL_ALT}")
 set(FX_SC_ANCHOR ")+R(kernel void stream_collide)+\"(\"+R(")
 string(FIND "${FX_KERNEL_ALT}" "${FX_SC_ANCHOR}" _sc)
 if(_sc LESS 0)
@@ -166,12 +168,12 @@ if(_sc LESS 0)
 endif()
 string(CONCAT FX_MOVING_G
   ")+\"#ifdef TEMPERATURE\"+R(\n"
-  ")+R(void omp_moving_g(float* ghn, const uxx* j7, const global float* u, const global uchar* flags) { // ALTERED by OpenMultiPhysics: moving-wall term of the temperature DDFs from moving solid neighbors (T_wall = 1)\n"
+  ")+R(void omp_moving_g(float* ghn, const uxx* j7, const global float* u, const global uchar* flags, const float Tw) { // ALTERED by OpenMultiPhysics: moving-wall term of the temperature DDFs from moving solid neighbors (wall temperature Tw: that of the receiving fluid cell)\n"
   "\tfor(uint i=1u; i<7u; i++) {\n"
   "\t\tconst uxx s = j7[(i&1u) ? i+1u : i-1u]; // the cell the DDF comes from\n"
   "\t\tif((flags[s]&TYPE_BO)!=TYPE_S) continue;\n"
   "\t\tconst float us = i<3u ? u[s] : i<5u ? u[def_N+(ulong)s] : u[2ul*def_N+(ulong)s];\n"
-  "\t\tghn[i] += (i&1u) ? us : -us; // c_i·u_w\n"
+  "\t\tghn[i] += (i&1u) ? Tw*us : -Tw*us; // T_w·(c_i·u_w)\n"
   "\t}\n"
   "}\n"
   ")+\"#endif\"+R( // TEMPERATURE\n")

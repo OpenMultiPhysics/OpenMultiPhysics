@@ -10,6 +10,7 @@ mod cfd_cylinder_strouhal;
 mod cfd_free_decay_added_mass;
 mod cfd_motor_drives_rotor;
 mod cfd_moving_bodies_shared_marker_cells;
+mod cfd_moving_body_adiabatic_heat_pool;
 mod cfd_moving_body_mass_conservation;
 mod cfd_moving_body_wall_intact;
 mod cfd_moving_vs_fixed_cylinder;

@@ -249,9 +249,27 @@ struct Obj {
     /// lift over the second half of the run (time, lift) and the sum of the far-field speed seen there (Strouhal number)
     lift_hist: Vec<(f64, f64)>,
     u_sum: f64,
-    /// correlation heat of the thermal node not yet given to the fluid [J], and the heat given to it in the last step [W]
+    /// heat coupling with the thermal node (docs/design/cfd_heat_coupling.md): energy in transit [J] (Correlation: what
+    /// the node gave minus what the fluid got; Resolved: what the fluid got minus what the node gave, paid with the next
+    /// step), and the heat given to the fluid in the last step [W] (Correlation)
     heat_pending: f64,
     q_fluid: f64,
+    /// what the node got for the last step: Robin conductance g [W/K], fluid temperature t_f [K], lattice heat Q [W]
+    /// (Resolved) and the study step [s] it was for
+    cpl_g: f64,
+    cpl_tf: f64,
+    cpl_q: f64,
+    cpl_dt: f64,
+    /// approach temperature of the fluid [K] (sampled upstream as the approach speed)
+    t_app: f64,
+    /// Resolved: wall temperature at the previous placement [K] (NaN: none yet), the ramp of the lattice wall over the
+    /// coming call [K], cells of the thermal shell (helper reply), heat capacity of the node [J/K] (infinite: fixed
+    /// temperature; 0: no node), the warning of a stiff node was given
+    t_prev: f64,
+    tw_ramp: (f64, f64),
+    shell_cells: usize,
+    cap: f64,
+    stiff_warned: bool,
     /// the pose (lattice units) last sent while the object was at rest: sent again unchanged while it stays there, so the
     /// lattice keeps it voxelized once (a body wired to a fixed or held body moves by the solver's round-off only)
     rest: Option<(V3, [f64; 4])>,
@@ -372,6 +390,12 @@ struct Dom {
     /// waits until the motion could have reached every object)
     zero_seen: Vec<u8>,
     zero_from: Option<u64>,
+    /// study step of the coming call [s] (set before the placement: the ramp of resolved wall temperatures)
+    step_dt: f64,
+    /// heat content of the fluid relative to T0 [J] (thermal lattice, at field frames)
+    heat_fluid: Option<f64>,
+    /// warnings given once: a lattice temperature near the FP16 limit, the backflow of an inlet clipped
+    t_warned: bool,
 }
 
 /// The species a domain carries (mass fractions), with the mechanism of the Gas Setup for molar masses and enthalpies.
@@ -603,6 +627,69 @@ fn species_set(project: &Project, case: usize, dp: &P, names: &[String]) -> Resu
     Ok(SpeciesSet { mech, names, idx, rest, w_rest, y_amb })
 }
 
+/// The largest difference to the fluid temperature T0 [K] the thermal lattice of a domain will see, as far as it is known
+/// before the run: the wall temperatures of heated bodies (their function over the run, or the temperature of the thermal
+/// node wired to them at the start), the temperatures of inlets with their own flow, the adiabatic temperature rise of
+/// the reactions of the ambient mixture. Also what sets it, and whether temperatures not known before the run take part
+/// (thermal nodes, gas networks). Heat interfaces of bodies are attached to the thermal network here (`pre_ext`).
+#[allow(clippy::too_many_arguments)]
+fn temperature_range(
+    project: &Project,
+    case: usize,
+    dp: &P,
+    members: &[&crate::model::Component],
+    thermal: &mut Option<crate::thermal_net::Runtime>,
+    pre_ext: &mut HashMap<u32, Option<usize>>,
+    t0: f64,
+    cp: f64,
+    t_end: f64,
+) -> Result<(f64, String, bool), String> {
+    let (mut dt_max, mut from, mut unknown) = (0.0f64, "the temperatures known before the run".to_string(), false);
+    let mut bump = |v: f64, what: &dyn Fn() -> String| {
+        if v.is_finite() && v > dt_max {
+            dt_max = v;
+            from = what();
+        }
+    };
+    let ns = 400;
+    let at = |i: usize| t_end * i as f64 / ns as f64;
+    for m in members {
+        let mp = P { comp: m, project, case };
+        if m.kind == "cfd_body" && mp.choice("heat") != HEAT_MODES[0] {
+            let node = match thermal.as_mut() {
+                Some(th) => {
+                    let e = th.ext_attach(m.id, "heat").map_err(|e| format!("{}: {e}", m.name))?;
+                    pre_ext.insert(m.id, e);
+                    e.map(|i| th.ext_temp(i))
+                }
+                None => None,
+            };
+            match node {
+                Some(tn) => {
+                    unknown = true;
+                    bump((tn - t0).abs(), &|| format!("the thermal node of {}", m.name));
+                }
+                None => {
+                    let f = mp.func("T_wall");
+                    for i in 0..=ns {
+                        bump((f.eval(at(i)) - t0).abs(), &|| format!("the wall temperature of {}", m.name));
+                    }
+                }
+            }
+        } else if m.kind == INLET {
+            if super::defs::inlet_gas_wired(project, m.id) {
+                unknown = true;
+            } else {
+                let f = mp.func("T");
+                for i in 0..=ns {
+                    bump((f.eval(at(i)) - t0).abs(), &|| format!("the gas of {}", m.name));
+                }
+            }
+        }
+    }
+    Ok((dt_max, from, unknown))
+}
+
 /// Builds the CFD domains (Transient study); None without CFD components.
 pub(crate) fn build(
     cx: &mut Ctx,
@@ -654,7 +741,6 @@ pub(crate) fn build(
         // passive temperature (a transported scalar of the helper): lattice temperature 1 + (T − T0) / 1 K
         let passive = !thermal_on && dp.boolean("passive_t");
         let t0 = dp.num("T0")?;
-        let t_span = if thermal_on { dp.num("t_span")?.abs().max(1e-3) } else if passive { 1.0 } else { 50.0 };
         // gravity acting on this fluid
         let g_dom = if dp.boolean("gravity") { g } else { [0.0; 3] };
         let buoy = thermal_on && dp.boolean("buoyancy") && norm(g_dom) > 0.0;
@@ -663,6 +749,49 @@ pub(crate) fn build(
         let dir = if dim3 { dir } else { unit([dir[0], dir[1], 0.0]) };
         // objects wired to this domain
         let members: Vec<&crate::model::Component> = project.components.iter().filter(|c| is_cfd(&c.kind) && c.kind != "cfd_domain" && connected_domain(project, c.id).contains(&d.id)).collect();
+        // temperature scale of the thermal lattice (lattice temperature θ = 1 + (T − T0)/t_span): the 3D lattice stores
+        // its temperature DDFs in FP16, whose rest population overflows at |θ − 1| = 8; the largest difference to T0
+        // known before the run sizes it (heat interfaces wired to the network are re-attached below)
+        let mut pre_ext: HashMap<u32, Option<usize>> = HashMap::new();
+        let (t_span, dt_buoy) = if thermal_on {
+            let given = dp.num("t_span")?;
+            let (dt_max, from, unknown) = temperature_range(project, case, &dp, &members, thermal, &mut pre_ext, t0, cp, st.t_end).map_err(ctx)?;
+            let floor = if unknown { 50.0 } else { 0.0 };
+            if given > 0.0 {
+                let ts = given.max(1e-3);
+                if dim3 && dt_max > 4.0 * ts {
+                    let raised = dt_max / 4.0;
+                    cx.log.push(format!(
+                        "{name}: temperature scale raised from {} K to {} K: {from} reaches {} K from T0 and the FP16 temperature of the 3D lattice holds at most 8 × the scale (4 × for a margin)",
+                        fmt(ts),
+                        fmt(raised),
+                        fmt(dt_max)
+                    ));
+                    (raised, ts)
+                } else {
+                    (ts, ts)
+                }
+            } else {
+                // automatic: the largest known difference (3D: a third of it, within the FP16 range with a margin)
+                let known = dt_max > 0.0 || unknown;
+                let ts = if known { (if dim3 { dt_max / 3.0 } else { dt_max }).max(floor) } else { 50.0 };
+                cx.log.push(if known {
+                    format!(
+                        "{name}: temperature scale {} K (automatic: {from} reaches {} K from T0{})",
+                        fmt(ts),
+                        fmt(dt_max),
+                        if unknown { "; at least 50 K, the temperatures of thermal nodes and gas networks are known at the start only" } else { "" }
+                    )
+                } else {
+                    format!("{name}: temperature scale 50 K (automatic: no heated body, inlet or reaction sets a temperature before the run; set 'Temperature scale' to the largest temperature difference expected)")
+                });
+                (ts.max(1e-3), if dt_max > 0.0 { dt_max } else { 50.0 })
+            }
+        } else if passive {
+            (1.0, 1.0)
+        } else {
+            (50.0, 50.0)
+        };
         // fluid–structure coupling: the domain's choice for all objects, or each object's own
         let fsi_mode = dp.choice("fsi");
         let rotor_model = |mp: &P| -> String {
@@ -705,7 +834,7 @@ pub(crate) fn build(
                 u_ref = u_ref.max(P { comp: m, project, case }.num("u_max")?.abs());
             }
             if buoy {
-                u_ref = u_ref.max((norm(g_dom) * beta * t_span * longest).sqrt());
+                u_ref = u_ref.max((norm(g_dom) * beta * dt_buoy * longest).sqrt());
             }
             if u_ref <= 0.0 {
                 u_ref = 1.0;
@@ -775,6 +904,11 @@ pub(crate) fn build(
         });
         if any_ibm && !ver.contains("ibm=2") {
             return Err(ctx(format!("the FluidX3D helper ({}) has no (or an older) immersed boundary method for the detailed coupling: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+        }
+        // resolved heat transfer: the heat of the thermal shells summed over every LBM step, the ramp of the wall temperature
+        let any_resolved = members.iter().any(|m| m.kind == "cfd_body" && P { comp: m, project, case }.choice("heat") == HEAT_MODES[2]);
+        if any_resolved && thermal_on && !ver.contains("heat=2") {
+            return Err(ctx(format!("the FluidX3D helper ({}) has an older resolved heat transfer (the heat of the walls sampled once per re-voxelization): rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
         }
         if any_ibm {
             let iters = dp.int("ibm_iters")?.clamp(1, 8);
@@ -908,6 +1042,9 @@ pub(crate) fn build(
             zero_checked: false,
             zero_seen: vec![],
             zero_from: None,
+            step_dt: 0.0,
+            heat_fluid: None,
+            t_warned: false,
         };
         if follow.is_some() {
             if thermal_on {
@@ -1107,6 +1244,16 @@ pub(crate) fn build(
                         u_sum: 0.0,
                         heat_pending: 0.0,
                         q_fluid: 0.0,
+                        cpl_g: 0.0,
+                        cpl_tf: t0,
+                        cpl_q: 0.0,
+                        cpl_dt: 0.0,
+                        t_app: t0,
+                        t_prev: f64::NAN,
+                        tw_ramp: (t0, t0),
+                        shell_cells: 0,
+                        cap: 0.0,
+                        stiff_warned: false,
                         rest: None,
                     };
                     // geometry in object-local coordinates [m]
@@ -1500,7 +1647,13 @@ pub(crate) fn build(
                                 obj.area = ah;
                             }
                             if let Some(th) = thermal.as_mut() {
-                                obj.heat_ext = th.ext_attach(m.id, "heat").map_err(mctx)?;
+                                obj.heat_ext = match pre_ext.get(&m.id) {
+                                    Some(e) => *e,
+                                    None => th.ext_attach(m.id, "heat").map_err(mctx)?,
+                                };
+                                if let Some(i) = obj.heat_ext {
+                                    obj.cap = th.ext_capacity(i);
+                                }
                             }
                         }
                         if mp.boolean("loads")
@@ -1742,6 +1895,8 @@ impl Dom {
         self.lo = sub(self.center, half);
         let (dx, dt) = (self.dx, self.dt);
         let mut lines = vec![];
+        // wall temperatures sent (highest, lowest of the ramp, object) for the range check of the lattice temperature
+        let mut t_sent: Vec<(f64, f64, String)> = vec![];
         let mut vforces: Vec<(u8, usize, Vec<f32>)> = vec![];
         let mut samples: Vec<V3> = vec![];
         let fs = self.rho * dx.powi(4) / (dt * dt);
@@ -1938,14 +2093,27 @@ impl Dom {
                 ));
             }
             if o.heat == HeatMode::Resolved && o.ibm.is_none() {
-                let tw = match (o.heat_ext, thermal) {
-                    (Some(i), Some(th)) => th.ext_temp(i),
-                    _ => o.t_wall_fn.eval(t),
+                // the lattice wall ramps over the coming call from the present temperature to the one predicted for its end
+                // (design note cfd_heat_coupling, eq. 12): the function of an unwired body, else the last change of the node
+                // damped by 1/(1 + g·Δt/C), so that a node that relaxes within a step against the fluid is not
+                // over-extrapolated
+                let (tw0, tw1) = match (o.heat_ext, thermal) {
+                    (Some(i), Some(th)) => {
+                        let tw = th.ext_temp(i);
+                        let a = if o.cap > 0.0 { o.cpl_g * self.step_dt / o.cap } else { 0.0 };
+                        let tp = if o.t_prev.is_finite() && self.step_dt > 0.0 && o.cpl_dt > 0.0 { tw + (tw - o.t_prev) * (self.step_dt / o.cpl_dt) / (1.0 + a) } else { tw };
+                        (tw, tp)
+                    }
+                    _ => (o.t_wall_fn.eval(t), o.t_wall_fn.eval(t + self.step_dt)),
                 };
-                o.t_wall = tw;
-                lines.push(format!("TWALL {} {:e}", o.id, 1.0 + (tw - self.t0) / self.t_span));
+                o.t_prev = tw0;
+                o.t_wall = tw0;
+                o.tw_ramp = (tw0, tw1);
+                t_sent.push((tw0.max(tw1), tw0.min(tw1), o.comp.clone()));
+                lines.push(format!("TWALL {} {:e} {:e}", o.id, 1.0 + (tw0 - self.t0) / self.t_span, 1.0 + (tw1 - self.t0) / self.t_span));
             }
-            if o.heat == HeatMode::Corr {
+            // approach-flow samples (the correlation, and the coupling conductance of resolved walls)
+            if o.heat != HeatMode::None {
                 // approach-flow samples: a ring around the object (local flow direction), then two points upstream
                 // along the flow direction of the last step, one characteristic length and two cells off the object
                 let r = o.reach + 2.0 * dx;
@@ -1982,7 +2150,19 @@ impl Dom {
             samples.push(add(self.lo, scale(i.probe, dx)));
         }
         for l in lines {
-            self.helper.call(&l, None, T_CMD)?;
+            let r = self.helper.call(&l, None, T_CMD)?;
+            // the size of a thermal shell (the coupling conductance of its wall layer)
+            if let Some(f) = r.first("TWALL") {
+                let id = f.first().and_then(|x| x.parse::<u8>().ok());
+                let nc = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                if let Some(o) = self.objs.iter_mut().find(|o| Some(o.id) == id) {
+                    o.shell_cells = nc;
+                }
+            }
+        }
+        for (hi, lo, what) in t_sent {
+            self.t_guard(hi, &format!("the wall temperature of {what}"))?;
+            self.t_guard(lo, &format!("the wall temperature of {what}"))?;
         }
         for (l, pay) in ibm_cmds {
             self.helper.call(&l, Some(&pay), T_CMD)?;
@@ -2008,6 +2188,37 @@ impl Dom {
         (m, m * self.cp * self.t_span)
     }
 
+    /// Range check of a temperature [K] the host gives the 3D thermal lattice or reads from it: its FP16 temperature DDFs
+    /// overflow at |T − T0| = 8 × the temperature scale. Above 4 × a warning (once), above 6 × the run stops.
+    fn t_guard(&mut self, t: f64, what: &str) -> Result<(), String> {
+        if !(self.thermal && self.dim3) || !t.is_finite() {
+            return Ok(());
+        }
+        let r = (t - self.t0).abs() / self.t_span;
+        if r > 6.0 {
+            return Err(format!(
+                "{what} is {} K, {} × the temperature scale ({} K) from T0: the FP16 temperature of the 3D lattice overflows at 8 ×; set 'Temperature scale' of {} to at least {} K",
+                fmt(t),
+                fmt(r),
+                fmt(self.t_span),
+                self.comp,
+                fmt((t - self.t0).abs() / 4.0)
+            ));
+        }
+        if r > 4.0 && !self.t_warned {
+            self.t_warned = true;
+            self.warnings.push(format!(
+                "{}: Warning: {what} is {} K, {} × the temperature scale ({} K) from T0 (the FP16 temperature of the 3D lattice overflows at 8 ×): raise 'Temperature scale' to at least {} K",
+                self.comp,
+                fmt(t),
+                fmt(r),
+                fmt(self.t_span),
+                fmt((t - self.t0).abs() / 4.0)
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the fluid carries a temperature (the thermal lattice or the passive temperature).
     fn has_t(&self) -> bool {
         self.thermal || self.passive
@@ -2022,6 +2233,8 @@ impl Dom {
         let (dx, t0d, cp) = (self.dx, self.t0, self.cp);
         let carry_t = self.has_t();
         let mut cmds: Vec<(String, Vec<f32>)> = vec![];
+        // equivalent temperatures of the inlet gas [K] (range check of the lattice temperature)
+        let mut t_in: Vec<(f64, String)> = vec![];
         for inl in self.inlets.iter_mut() {
             // what enters over this step: mass flow, total enthalpy per kg (absolute, with formation), composition
             let (mdot, h0, y): (f64, f64, Vec<f64>) = match (inl.gas, gas.as_deref_mut(), self.sp.as_ref()) {
@@ -2065,6 +2278,9 @@ impl Dom {
             let m_lat = m_kg / (nsteps as f64 * m_unit);
             // lattice temperature of the mass: its sensible enthalpy per unit of lattice heat
             let t_lat = if m_kg > 0.0 && carry_t { 1.0 + e_j / (m_kg * cp * self.t_span) } else { 1.0 };
+            if m_kg > 0.0 && carry_t {
+                t_in.push((t0d + e_j / (m_kg * cp), inl.comp.clone()));
+            }
             let ys = sp.pick(&y);
             let npts = inl.points.len() / 3;
             let mut line = format!("SOURCE {} {npts} {:e} 0 {:e}", inl.src, m_lat, t_lat);
@@ -2090,19 +2306,29 @@ impl Dom {
                 g.net.vols[vi].fixed = Some((FnSpec::Const { v: p_amb + s[0] }, FnSpec::Const { v: tf }));
             }
         }
-        // correlation heat into the fluid cells next to the bodies (needs a temperature field)
+        for (t, what) in t_in {
+            self.t_guard(t, &format!("the gas of {what}"))?;
+        }
+        // correlation heat into the fluid cells next to the bodies (needs a temperature field), design note
+        // cfd_heat_coupling eq. (6)-(7): the node's heat over this step predicted with the conductance and fluid temperature
+        // of the last step and the node temperature now, plus what the node gave beyond the earlier predictions
+        // (`heat_pending`, booked at the start of the step); unwired bodies: their wall temperature at mid-step
         if carry_t {
             for o in self.objs.iter_mut().filter(|o| o.heat == HeatMode::Corr) {
-                let q_node = match (o.heat_ext, thermal) {
-                    (Some(i), Some(th)) => th.ext_heat(i),
-                    _ => o.q_heat,
-                };
-                o.heat_pending += q_node * dt;
+                o.q_fluid = 0.0;
                 if nsteps == 0 {
+                    // nothing given: what the node gives waits in `heat_pending`
                     continue;
                 }
-                let e = std::mem::take(&mut o.heat_pending);
-                o.q_fluid = e / dt;
+                let e = match (o.heat_ext, thermal) {
+                    (Some(i), Some(th)) => {
+                        let e = o.cpl_g * (th.ext_temp(i) - o.cpl_tf) * dt + o.heat_pending;
+                        o.heat_pending -= e;
+                        e
+                    }
+                    _ => o.cpl_g * (o.t_wall_fn.eval(t0 + 0.5 * dt) - o.cpl_tf) * dt,
+                };
+                o.q_fluid = e / dt.max(1e-300);
                 let h_lat = e / (nsteps as f64 * e_unit);
                 if o.ibm.is_some() {
                     // no voxelized wall: the cells at the markers, one cell out along their normals
@@ -2146,6 +2372,21 @@ impl Dom {
                     r.angle += 0.5 * (r.omega + om1) * dt;
                 }
         }
+        // heat coupling, what the thermal node gave in the last step (design note cfd_heat_coupling, eq. 4 and 7): Resolved
+        // walls keep the running total of the lattice heat the node has not paid yet, correlation bodies what the node gave
+        // and the fluid has not got yet
+        if let Some(th) = thermal.as_deref() {
+            let carry_t = self.has_t();
+            for o in self.objs.iter_mut() {
+                let Some(i) = o.heat_ext else { continue };
+                match o.heat {
+                    HeatMode::Resolved => o.heat_pending += (o.cpl_q - th.ext_heat(i)) * o.cpl_dt,
+                    HeatMode::Corr if carry_t => o.heat_pending += th.ext_heat(i) * o.cpl_dt,
+                    _ => {}
+                }
+            }
+        }
+        self.step_dt = dt;
         self.place(sim, thermal.as_deref(), t0).map_err(ctx)?;
         // a box that follows an accelerating body is not an inertial frame: the fluid gets the fictitious force −ρ·a
         if self.gforce
@@ -2179,6 +2420,17 @@ impl Dom {
             let rho = self.rho;
             for o in self.objs.iter_mut().filter(|o| o.rotor.is_none() && norm(o.g) > 0.0) {
                 o.apply_loads(sim, rho).map_err(ctx)?;
+            }
+            // no lattice heat in this step: a resolved wall's node pays only its debt, a correlation body keeps its
+            // coupling (what it gives waits for the next call)
+            for o in self.objs.iter_mut().filter(|o| o.heat != HeatMode::None) {
+                if o.heat == HeatMode::Resolved {
+                    if let (Some(i), Some(th)) = (o.heat_ext, thermal.as_deref_mut()) {
+                        th.ext_set(i, 0.0, o.t_wall, o.heat_pending / dt);
+                    }
+                    o.cpl_q = 0.0;
+                }
+                o.cpl_dt = dt;
             }
             return Ok(());
         }
@@ -2225,8 +2477,15 @@ impl Dom {
         let depth = if self.dim3 { 1.0 } else { self.span / dx };
         let fs = rho * dx.powi(4) / (dtl * dtl) * depth;
         let ts = rho * dx.powi(5) / (dtl * dtl) * depth;
-        // heat: the energy the fixed-temperature cells give the fluid per LBM step (temperature × cell volume)
-        let qs = self.rho * self.cp * self.t_span * dx.powi(3) / dtl * depth;
+        // heat: the energy the fixed-temperature cells give the fluid per LBM step (temperature × cell volume; the helper's
+        // mean over every LBM step of the call), as a power over the lattice time of the call. The thermal node gets the
+        // energy of the call over the study step instead (× nsteps·Δt_LBM/Δt, the heat block below): the lattice time of a
+        // call differs from the study step by the rounding of the step count, and the energy is what must match
+        let qs = self.units().1 / dtl;
+        // heat content of the fluid relative to T0 (thermal lattice, field frames)
+        if let Some(v) = r.first("HEAT").and_then(|f| f.first().and_then(|x| x.parse::<f64>().ok())) {
+            self.heat_fluid = Some(v * self.units().1);
+        }
         let us = dx / dtl;
         let ps = rho * us * us / 3.0;
         // samples
@@ -2321,6 +2580,17 @@ impl Dom {
         let vf = self.v_frame;
         // reference temperature and thermal flag, read before the objects are borrowed (`t0` stays the step start time)
         let (has_t, temp_ref) = (self.has_t(), self.t0);
+        // the temperatures the fluid can reach: between T0, the walls of the heated objects and the inlet gas. The approach
+        // temperature of a body is clamped to them: the one-cell layer that takes the correlation heat of a body on a coarse
+        // lattice can be hotter than its wall (and a cooling body's layer colder than the fluid), which a body downstream
+        // must not take as its approach flow
+        let (t_lo, t_hi) = self
+            .objs
+            .iter()
+            .filter(|o| o.heat != HeatMode::None)
+            .map(|o| o.t_wall)
+            .chain(self.inlets.iter().filter(|i| i.mdot > 0.0).map(|i| i.t_eq))
+            .fold((self.t0, self.t0), |(lo, hi), t| (lo.min(t), hi.max(t)));
         for o in self.objs.iter_mut() {
             if let Some(r) = o.rotor.as_mut()
                 && let Some(a) = r.act.as_mut() {
@@ -2540,83 +2810,121 @@ impl Dom {
                 }
                 o.apply_loads(sim, self.rho).map_err(ctx)?;
             }
-            // heat
+            // heat (design note cfd_heat_coupling)
             if o.heat != HeatMode::None {
                 let th = thermal.as_deref_mut();
                 let tw = match (o.heat_ext, th.as_deref()) {
                     (Some(i), Some(t)) => t.ext_temp(i),
                     _ => o.t_wall_fn.eval(t0 + dt),
                 };
-                o.t_wall = tw;
+                // the approach flow (correlation, and the coupling conductance of resolved walls)
+                // samples in the fluid: inside the box (a cell from its faces) and two cells off the other objects (outside
+                // their staircase walls and the cell layer their correlation heat goes into)
+                let (a, n) = o.samples;
+                let hi = add(self.lo, [self.n[0] as f64 * self.dx, self.n[1] as f64 * self.dx, self.n[2] as f64 * self.dx]);
+                let id = o.id;
+                let ok = |p: V3| -> bool {
+                    let dims = if self.dim3 { 3 } else { 2 };
+                    (0..dims).all(|k| p[k] > self.lo[k] + self.dx && p[k] < hi[k] - self.dx) && others.iter().all(|(oid, oc, orr)| {
+                            let mut d = sub(p, *oc);
+                            if !self.dim3 {
+                                d[2] = 0.0;
+                            }
+                            *oid == id || norm(d) > *orr + if *orr > 0.0 { 2.0 * self.dx } else { 0.0 }
+                        })
+                };
+                let pick: Vec<(V3, [f64; 5])> =
+                    (a..(a + n).min(self.sampled.len()).min(self.samples.len())).filter(|k| ok(self.samples[*k])).map(|k| (self.samples[k], self.sampled[k])).collect();
+                let ring = ring_dirs(self.dim3).len().min(n);
+                let far = n.saturating_sub(ring + 1);
+                let rel_u = |s: &[f64; 5]| sub([s[1], s[2], s[3]], o.v);
+                // local flow direction: vector mean of the ring (next step's upstream points)
+                let mut um = [0.0; 3];
+                for k in a..(a + ring).min(self.sampled.len()) {
+                    if ok(self.samples[k]) {
+                        um = add(um, rel_u(&self.sampled[k]));
+                    }
+                }
+                if !self.dim3 {
+                    um[2] = 0.0;
+                }
+                if norm(um) > 1e-9 {
+                    o.flow_dir = unit(um);
+                }
+                // approach flow: the mean over the far upstream points (one characteristic length off), else the
+                // upstream point two cells off, else the mean of the ring
+                let valid = |k: usize| k < self.sampled.len() && k < self.samples.len() && ok(self.samples[k]);
+                let far_pts: Vec<[f64; 5]> = (a + ring..a + ring + far).filter(|k| valid(*k)).map(|k| self.sampled[k]).collect();
+                let near = a + ring + far;
+                let cnt = pick.len().max(1) as f64;
+                let (u_app, t_app) = if !far_pts.is_empty() {
+                    let nf = far_pts.len() as f64;
+                    // the component along the flow (a fan jet's swirl does not reach the surface)
+                    (far_pts.iter().map(|s| dot(rel_u(s), o.flow_dir).max(0.0)).sum::<f64>() / nf, far_pts.iter().map(|s| s[4]).sum::<f64>() / nf)
+                } else if valid(near) {
+                    let s = self.sampled[near];
+                    (norm(rel_u(&s)), s[4])
+                } else {
+                    (pick.iter().map(|(_, s)| norm(rel_u(s))).sum::<f64>() / cnt, if pick.is_empty() { self.t0 } else { pick.iter().map(|(_, s)| s[4]).sum::<f64>() / cnt })
+                };
+                o.u_app = u_app;
+                o.t_app = if has_t { t_app.max(t_lo.min(tw)).min(t_hi.max(tw)) } else { temp_ref };
+                let t_f = o.t_app;
+                let l = o.l_char.max(1e-6);
+                let re = o.u_app * l / self.nu;
+                let ra = norm(o.g) * self.beta * (tw - t_f).abs() * l.powi(3) / (self.nu * alpha);
+                let h_corr = self.k / l * nusselt(o.corr, re, pr).max(nusselt_natural(o.corr, ra, pr));
                 match o.heat {
                     HeatMode::Corr => {
-                        // samples in the fluid: inside the box (a cell from its faces) and outside the other objects
-                        let (a, n) = o.samples;
-                        let hi = add(self.lo, [self.n[0] as f64 * self.dx, self.n[1] as f64 * self.dx, self.n[2] as f64 * self.dx]);
-                        let id = o.id;
-                        let ok = |p: V3| -> bool {
-                            let dims = if self.dim3 { 3 } else { 2 };
-                            (0..dims).all(|k| p[k] > self.lo[k] + self.dx && p[k] < hi[k] - self.dx) && others.iter().all(|(oid, oc, orr)| {
-                                    let mut d = sub(p, *oc);
-                                    if !self.dim3 {
-                                        d[2] = 0.0;
-                                    }
-                                    *oid == id || norm(d) > *orr
-                                })
-                        };
-                        let pick: Vec<(V3, [f64; 5])> =
-                            (a..(a + n).min(self.sampled.len()).min(self.samples.len())).filter(|k| ok(self.samples[*k])).map(|k| (self.samples[k], self.sampled[k])).collect();
-                        let ring = ring_dirs(self.dim3).len().min(n);
-                        let far = n.saturating_sub(ring + 1);
-                        let rel_u = |s: &[f64; 5]| sub([s[1], s[2], s[3]], o.v);
-                        // local flow direction: vector mean of the ring (next step's upstream points)
-                        let mut um = [0.0; 3];
-                        for k in a..(a + ring).min(self.sampled.len()) {
-                            if ok(self.samples[k]) {
-                                um = add(um, rel_u(&self.sampled[k]));
-                            }
-                        }
-                        if !self.dim3 {
-                            um[2] = 0.0;
-                        }
-                        if norm(um) > 1e-9 {
-                            o.flow_dir = unit(um);
-                        }
-                        // approach flow: the mean over the far upstream points (one characteristic length off), else the
-                        // upstream point two cells off, else the mean of the ring
-                        let valid = |k: usize| k < self.sampled.len() && k < self.samples.len() && ok(self.samples[k]);
-                        let far_pts: Vec<[f64; 5]> = (a + ring..a + ring + far).filter(|k| valid(*k)).map(|k| self.sampled[k]).collect();
-                        let near = a + ring + far;
-                        let cnt = pick.len().max(1) as f64;
-                        let (u_app, t_app) = if !far_pts.is_empty() {
-                            let nf = far_pts.len() as f64;
-                            // the component along the flow (a fan jet's swirl does not reach the surface)
-                            (far_pts.iter().map(|s| dot(rel_u(s), o.flow_dir).max(0.0)).sum::<f64>() / nf, far_pts.iter().map(|s| s[4]).sum::<f64>() / nf)
-                        } else if valid(near) {
-                            let s = self.sampled[near];
-                            (norm(rel_u(&s)), s[4])
-                        } else {
-                            (pick.iter().map(|(_, s)| norm(rel_u(s))).sum::<f64>() / cnt, if pick.is_empty() { self.t0 } else { pick.iter().map(|(_, s)| s[4]).sum::<f64>() / cnt })
-                        };
-                        o.u_app = u_app;
-                        let t_f = if has_t { t_app } else { temp_ref };
-                        let l = o.l_char.max(1e-6);
-                        let re = o.u_app * l / self.nu;
-                        let ra = norm(o.g) * self.beta * (tw - t_f).abs() * l.powi(3) / (self.nu * alpha);
-                        let nu_nat = nusselt_natural(o.corr, ra, pr);
-                        let nu_f = nusselt(o.corr, re, pr);
-                        o.h = self.k / l * nu_f.max(nu_nat);
+                        o.t_wall = tw;
+                        o.h = h_corr;
                         let g_ha = o.h * o.area;
                         o.q_heat = g_ha * (tw - t_f);
                         if let (Some(i), Some(t)) = (o.heat_ext, th) {
                             t.ext_set(i, g_ha, t_f, 0.0);
                         }
+                        (o.cpl_g, o.cpl_tf, o.cpl_q, o.cpl_dt) = (g_ha, t_f, 0.0, dt);
                     }
                     HeatMode::Resolved => {
-                        o.h = if (tw - self.t0).abs() > 1e-9 && o.area > 0.0 { o.q_heat / (o.area * (tw - self.t0)) } else { 0.0 };
+                        // the lattice saw the wall ramp; its heat over the call goes to the node over the study step
+                        let twm = 0.5 * (o.tw_ramp.0 + o.tw_ramp.1);
+                        o.t_wall = twm;
+                        let q = o.q_heat * nsteps as f64 * dtl / dt;
+                        o.h = if (twm - t_f).abs() > 1e-9 && o.area > 0.0 { o.q_heat / (o.area * (twm - t_f)) } else { 0.0 };
+                        // coupling conductance (eq. 11): the step-mean conductance of the wall layer and of the transient
+                        // conduction into the fluid (eq. 10), at least the correlation's, and the observed heat per
+                        // temperature difference (at most 4 × the others)
+                        let dxs = if o.shell_cells > 0 && o.area > 0.0 { o.shell_cells as f64 * dx.powi(3) * depth / o.area } else { dx };
+                        let g_eff = rho * self.cp * o.area * (dxs + 2.0 * (alpha * dt / PI).sqrt()) / dt.max(1e-300);
+                        let base = (h_corr * o.area).max(g_eff);
+                        let g_obs = q.abs() / (twm - t_f).abs().max(1e-3 * self.t_span);
+                        let g_c = if nsteps > 0 { base.max(g_obs.min(4.0 * base)) } else { 0.0 };
+                        // Robin with the running debt (eq. 2): heat leaving the node = Q + g·(T − T̄w) + debt/Δt
                         if let (Some(i), Some(t)) = (o.heat_ext, th) {
-                            t.ext_set(i, 0.0, tw, o.q_heat);
+                            if g_c > 0.0 {
+                                t.ext_set(i, g_c, twm - q / g_c, o.heat_pending / dt);
+                            } else {
+                                t.ext_set(i, 0.0, twm, o.heat_pending / dt);
+                            }
+                            let a = g_c * dt / o.cap.max(1e-300);
+                            if a > 1.0 && o.cap.is_finite() && !o.stiff_warned {
+                                o.stiff_warned = true;
+                                self.warnings.push(format!(
+                                    "{}: Warning: the thermal node of {} relaxes within one study step against the fluid (coupling conductance {} W/K, heat capacity {} J/K, g·Δt/C = {}): the run stays stable and conserves the heat, but the node lags the fluid; a study step of at most {} s follows it",
+                                    self.comp,
+                                    o.comp,
+                                    fmt(g_c),
+                                    fmt(o.cap),
+                                    fmt(a),
+                                    fmt(o.cap / g_c)
+                                ));
+                            }
                         }
+                        if g_c > 0.0 {
+                            o.cpl_g = g_c;
+                        }
+                        (o.cpl_tf, o.cpl_q, o.cpl_dt) = (twm, q, dt);
+                        // the channel: the heat flow over the lattice time of the call
                     }
                     HeatMode::None => {}
                 }
@@ -2630,6 +2938,11 @@ impl Dom {
             *mean += a * (s[0] - *mean);
             let sp = (s[1] * s[1] + s[2] * s[2] + s[3] * s[3]).sqrt();
             p.vals = [s[1], s[2], s[3], sp, s[0], s[0] - *mean, s[4]];
+        }
+        // the temperature the 3D thermal lattice holds at the probes, against its FP16 range
+        let t_probe: Vec<(f64, String)> = if self.thermal && self.dim3 { self.probes.iter().map(|p| (p.vals[6], p.comp.clone())).collect() } else { vec![] };
+        for (t, c) in t_probe {
+            self.t_guard(t, &format!("the fluid temperature at {c}")).map_err(ctx)?;
         }
         for i in 0..self.probes.len() {
             if let Some(j) = self.probes[i].reference {
@@ -2737,6 +3050,10 @@ impl CfdRt {
             if n_sp > 0 || d.passive {
                 put(&d.comp, "scalar substeps per LBM step", "-", d.sc_sub);
             }
+            // heat content of the thermal lattice relative to T0 (updated at the result frames)
+            if d.thermal {
+                put(&d.comp, "heat content of the fluid", "J", d.heat_fluid.unwrap_or(0.0));
+            }
             if d.has_t() && (!d.inlets.is_empty() || d.objs.iter().any(|o| o.heat == HeatMode::Corr)) {
                 let q: f64 = d.inlets.iter().map(|i| i.q_sens).sum::<f64>() + d.objs.iter().filter(|o| o.heat == HeatMode::Corr).map(|o| o.q_fluid).sum::<f64>();
                 put(&d.comp, "heat into the fluid", "W", q);
@@ -2835,6 +3152,12 @@ impl CfdRt {
                         put(&o.comp, "film coefficient h", "W/(m²·K)", o.h);
                         put(&o.comp, "Nusselt number h·L/k", "-", o.h * o.l_char / d.k);
                         put(&o.comp, "wall temperature", "K", o.t_wall);
+                        put(&o.comp, "approach temperature", "K", o.t_app);
+                        // heat in transit between the thermal node and the fluid (Correlation: given by the node, not yet
+                        // by the fluid; Resolved: taken by the fluid, not yet paid by the node)
+                        if o.heat_ext.is_some() {
+                            put(&o.comp, "coupling energy pending", "J", o.heat_pending);
+                        }
                         if o.heat == HeatMode::Corr {
                             put(&o.comp, "approach speed", "m/s", o.u_app);
                             if d.has_t() {
@@ -3292,6 +3615,16 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 if get(c, "heat") == HEAT_MODES[0] && wired(c.id, "heat") {
                     warn(out, c.id, "the heat interface is wired but heat transfer is 'Adiabatic'".into());
+                }
+                if get(c, "heat") == HEAT_MODES[1] && get(d, "thermal") != "true" && get(d, "passive_t") != "true" {
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "the heat of {} leaves with the free stream at the fluid temperature T0 of {}: its fluid has no temperature field, so the fluid stays at T0 and bodies downstream see no warming; switch on 'Heat transfer and buoyancy' or 'Passive temperature field' there",
+                            c.name, d.name
+                        ),
+                    );
                 }
                 // a box, sphere or cylinder at a fixed place (body unwired, box not following a body) that reaches out of
                 // the box (bodies on a wired body: the run log checks their initial pose)

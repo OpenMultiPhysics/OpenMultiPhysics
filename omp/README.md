@@ -1112,6 +1112,28 @@ convection at high Reynolds numbers, where the temperature lattice of *Heat tran
 field of the domain, either kind; without one it goes to the free stream at the fluid temperature), one study step later, so bodies
 downstream see the warmed fluid; the body channel *heat into the fluid* reports it.
 
+**Temperature scale and heat coupling** (design note `docs/design/cfd_heat_coupling.md`, helper protocol `heat=2`). The lattice
+temperature is θ = 1 + (T − T0)/`t_span`. `t_span` (*Temperature scale*, K) defaults to 0 = **automatic**: the largest temperature
+difference to the fluid that is known before the run (wall temperatures of heated bodies, thermal nodes wired to them at their
+start values, inlet gases, the burnt ambient mixture of a `reaction`), in 2D that difference itself, in 3D a third of it, at least
+50 K when thermal nodes or gas networks take part (only their start values are known) and 50 K when nothing is known. The log
+gives the chosen scale and where it comes from (`temperature scale … K (automatic: … reaches … K from T0)`). The 3D lattice stores
+its temperature in 16-bit floats, which overflow at 8 × the scale from T0: a given scale is raised to a quarter of the largest
+known difference (logged), and during the run a temperature beyond 4 × the scale (an end of a wall temperature ramp, an
+inlet's equivalent temperature, a probe) gives a warning once and beyond 6 × stops the run with the scale needed. A smaller
+scale resolves small differences better; set it by hand when the temperatures only appear during the run. The same scale gives
+the automatic reference speed its buoyancy estimate, and the jet speed of inlets with their own flow counts in it.
+*Energy bookkeeping*: a wired body hands its node to the lattice as a Robin condition (a coupling conductance from the wall
+layer and the transient conduction into the fluid) over each Run Setup step and pays what the implicit estimate got wrong in the
+next step (a running debt, channel *coupling energy pending*), so every joule that leaves the node enters the lattice, and the
+node stays stable for any node capacity and step (Δt·G/C up to 2000 in the design note's prototype). Backflow that a gas network
+draws through an inlet is clipped as before, now with a one-time warning and the channel *backflow not taken from the box* (kg).
+New result channels: bodies, *approach temperature* (K, sampled upstream with the approach speed; the film coefficient of
+*Resolved* bodies is relative to it) and, for bodies wired to a thermal node, *coupling energy pending* (J); domain, *heat
+content of the fluid* (J, thermal lattice, refreshed at the result frames); inlets, *backflow not taken from the box*. The
+body channel *heat flow* is the power over the lattice time of the call, which does not jump with the number of LBM steps
+a Run Setup step needs. `TWALL id off` of the protocol switches a heated shell off; any finite temperature is valid.
+
 *CFD Gas Inlet*: the lattice fluid keeps the constant density ρ of the domain (Boussinesq). In every Run Setup step the lattice
 receives exactly the mass ṁ·Δt the gas network delivers (spread over the source cells behind the opening), the sensible enthalpy
 ṁ·(h(T_in) − h(T₀)) as heat (carried as the equivalent lattice temperature T₀ + (h(T_in) − h(T₀))/c_p), the mass fractions of

@@ -363,6 +363,12 @@ struct Dom {
     sc_out: Vec<f64>,
     /// substeps per LBM step of the scalar transport in the last step
     sc_sub: f64,
+    /// the objects were checked for a force once the fluid moved
+    zero_checked: bool,
+    /// objects that had a force from the fluid so far, and the LBM step at which the fluid first moved (the check above
+    /// waits until the motion could have reached every object)
+    zero_seen: Vec<u8>,
+    zero_from: Option<u64>,
 }
 
 /// The species a domain carries (mass fractions), with the mechanism of the Gas Setup for molar masses and enthalpies.
@@ -619,7 +625,7 @@ pub(crate) fn build(
     let st = &project.study;
     let g = st.gravity;
     let gs = cx.ground_shaft_id();
-    let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![], comb: Default::default() };
+    let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![], comb: Default::default(), strong: None };
     for d in doms {
         let dp = P { comp: d, project, case };
         let name = d.name.clone();
@@ -896,6 +902,9 @@ pub(crate) fn build(
             sampled_y: vec![],
             sc_out: vec![],
             sc_sub: 0.0,
+            zero_checked: false,
+            zero_seen: vec![],
+            zero_from: None,
         };
         if follow.is_some() {
             if thermal_on {
@@ -1571,6 +1580,30 @@ pub(crate) fn build(
                         dom.helper.call(&format!("POLY {}", poly.len()), Some(&flat), T_CMD).map_err(mctx)?;
                         cx.log.push(format!("{mname}: outline of {} points, reach {} m ({} cells)", poly.len(), fmt(obj.reach), fmt(obj.reach / dx)));
                     }
+                    // a shape that reaches out of the box at its initial pose: cut off at the faces (a far-field face keeps
+                    // the body's cells solid, a wall stays a wall; the cells in the face layers do not count in its force)
+                    if obj.flex.is_none() {
+                        let (c0, q0) = (add(body_pos, qrot(body_q, obj.off)), qmul(body_q, obj.q_off));
+                        let hi = add(dom.lo, [dom.n[0] as f64 * dx, dom.n[1] as f64 * dx, dom.n[2] as f64 * dx]);
+                        let pts: Vec<V3> = if dim3 { mesh.iter().flat_map(|t| t.iter().copied()).collect() } else { poly.iter().map(|q| [q[0], q[1], 0.0]).collect() };
+                        let mut over = [0.0f64; 3];
+                        let nd = if dim3 { 3 } else { 2 };
+                        for q in pts {
+                            let w = add(c0, qrot(q0, q));
+                            for k in 0..nd {
+                                over[k] = over[k].max(dom.lo[k] - w[k]).max(w[k] - hi[k]);
+                            }
+                        }
+                        let worst = over[0].max(over[1]).max(over[2]);
+                        if worst > 0.5 * dx {
+                            let axes: Vec<&str> = ["x", "y", "z"].iter().enumerate().filter(|(k, _)| over[*k] > 0.5 * dx).map(|(_, a)| *a).collect();
+                            cx.log.push(format!(
+                                "{mname}: warning: the shape reaches {} m out of the box (along {}): the part outside is cut off; on a far-field face the body stays solid up to the face, a wall stays a wall, and the force counts the cells inside the box only (not those in the face layers)",
+                                fmt(worst),
+                                axes.join(", ")
+                            ));
+                        }
+                    }
                     if obj.reach / dx < 3.0 {
                         cx.log.push(format!("{mname}: warning: the object spans only {} cells: refine the lattice", fmt(2.0 * obj.reach / dx)));
                     }
@@ -2204,6 +2237,33 @@ impl Dom {
             let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
             if v.len() >= 8 {
                 fmap.insert(v[0] as u8, [v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
+            }
+        }
+        // a voxelized object without a cell of its own inside the box (a slab in a wall layer, or thinner than a cell) has
+        // exactly no force. An object in fluid that is still at rest around it has none either (no flow, uniform
+        // temperature: e.g. a body heated by the correlation, whose heat reaches the fluid one step later, while the plume
+        // of another body already moves the fluid): the check waits until the fluid has moved for as many LBM steps as a
+        // disturbance at the lattice velocity takes to cross the box, and warns about the objects that never had a force
+        if nsteps > 0 && !self.zero_checked {
+            for (id, v) in fmap.iter() {
+                if v[..6].iter().any(|x| *x != 0.0) && !self.zero_seen.contains(id) {
+                    self.zero_seen.push(*id);
+                }
+            }
+            if self.zero_from.is_none() && self.umax > 0.01 * self.viz.u_ref {
+                self.zero_from = Some(self.steps);
+            }
+        }
+        let n_cross = (self.n[0].max(self.n[1]).max(self.n[2]) as f64 / (self.viz.u_ref * self.dt / self.dx).max(1e-3)) as u64;
+        if nsteps > 0 && !self.zero_checked && self.zero_from.is_some_and(|s0| self.steps >= s0 + n_cross) {
+            self.zero_checked = true;
+            for o in self.objs.iter().filter(|o| o.ibm.is_none() && o.rotor.as_ref().is_none_or(|r| r.act.is_none())) {
+                if fmap.contains_key(&o.id) && !self.zero_seen.contains(&o.id) {
+                    self.warnings.push(format!(
+                        "{}: Warning: {} has no lattice cell of its own inside the box (it lies within a face layer of the box, or is thinner than a cell): the fluid exerts no force on it; move it into the box or refine the lattice",
+                        self.comp, o.comp
+                    ));
+                }
             }
         }
         // immersed boundary marker sets: totals (force, torque about the moving reference point) and marker forces
@@ -3209,6 +3269,50 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 if get(c, "heat") == HEAT_MODES[0] && wired(c.id, "heat") {
                     warn(out, c.id, "the heat interface is wired but heat transfer is 'Adiabatic'".into());
+                }
+                // a box, sphere or cylinder at a fixed place (body unwired, box not following a body) that reaches out of
+                // the box (bodies on a wired body: the run log checks their initial pose)
+                if !wired(c.id, "body") && !wired(d.id, "follow") {
+                    let (cp, dp) = (P { comp: c, project: p, case: 0 }, P { comp: d, project: p, case: 0 });
+                    let shape = get(c, "shape");
+                    if let (Ok(pos), Ok(rot), Ok(center), Ok(size)) = (cp.vec3("pos"), cp.vec3("rot"), dp.vec3("center"), dp.vec3("size")) {
+                        let q = euler_quat(rot);
+                        let col = |j: usize| qrot(q, [(j == 0) as i32 as f64, (j == 1) as i32 as f64, (j == 2) as i32 as f64]);
+                        // half extent along every world axis
+                        let ext: Option<V3> = if shape == SHAPES[1] {
+                            cp.vec3("size").ok().map(|s| {
+                                let (a, b, e) = (col(0), col(1), col(2));
+                                [0, 1, 2].map(|k| 0.5 * (a[k].abs() * s[0] + b[k].abs() * s[1] + e[k].abs() * s[2]))
+                            })
+                        } else if shape == SHAPES[2] {
+                            cp.num("radius").ok().map(|r| [r; 3])
+                        } else if shape == SHAPES[3] {
+                            match (cp.num("radius"), cp.num("length")) {
+                                (Ok(r), Ok(l)) => {
+                                    let ax = col(2);
+                                    Some([0, 1, 2].map(|k| 0.5 * l * ax[k].abs() + r * (1.0 - ax[k] * ax[k]).max(0.0).sqrt()))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(e) = ext {
+                            let nd = if dim3 { 3 } else { 2 };
+                            let over = (0..nd).map(|k| ((pos[k] + e[k]) - (center[k] + 0.5 * size[k])).max((center[k] - 0.5 * size[k]) - (pos[k] - e[k]))).fold(0.0f64, f64::max);
+                            if over > 1e-9 {
+                                warn(
+                                    out,
+                                    c.id,
+                                    format!(
+                                        "the shape reaches {} m out of the box of {}: the part outside is cut off; on a far-field face the body stays solid up to the face, a wall stays a wall, and the force counts only the cells inside the box (not those in the face layers)",
+                                        fmt(over),
+                                        d.name
+                                    ),
+                                );
+                            }
+                        }
+                    }
                 }
                 let det = detailed(&get(d, "fsi"), get(c, "coupling") == COUPLINGS[1]);
                 if det && get(c, "wall_model") == "true" && peers_are_shell(p, c.id) {

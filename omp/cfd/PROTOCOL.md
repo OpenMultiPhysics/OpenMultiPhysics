@@ -165,6 +165,11 @@ rest goes to or comes from the fluid cells around it), so an adiabatic body movi
 mass up to the change of the object's cell count. A resting object is removed first (a voxelization of an empty mesh over its bounding
 box) and placed again. Objects with `v = w = 0` are voxelized once and kept static until the next `POSE`; a `POSE` of a resting object at its
 current pose (OpenMultiPhysics poses every object at every exchange) leaves it as it is.
+Objects and face layers: a wall face takes the cells of an object in its layer (they are wall cells, owned by no object);
+an object keeps its solid cells in a far-field layer (a body that reaches out of the box, e.g. a ground slab, stays solid up
+to the face at any resolution; the far field comes back with its values when the object leaves the cells). The cells of the
+layers of non-periodic faces are left out of every object's force and torque: their lattice links across the face wrap to
+the opposite face (FluidX3D's neighbors are periodic), so their momentum exchange would count links that do not exist.
 Between two `POSE` commands a moving object is advanced by the helper itself (constant `v`, `w`) every `revox` time
 steps (see `STEP`). Sent before `START` for the initial placement.
 

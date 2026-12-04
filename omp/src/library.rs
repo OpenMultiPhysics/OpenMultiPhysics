@@ -1532,7 +1532,7 @@ fn build_library() -> Vec<CompDef> {
                 int("teeth_a", "Teeth A", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"),
                 int("teeth_b", "Teeth B", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"),
                 boolean("epicyclic", "Internal (epicyclic) gear", "Main", false),
-                vec3("axis", "Shaft axis (body frames)", "Main", "-", [0.0, 0.0, 1.0]),
+                vec3("axis", "Shaft axis (body A frame)", "Main", "-", [0.0, 0.0, 1.0]).help("direction of both parallel shafts, in the frame of body A at the start; body B takes the same direction in space"),
                 num("alpha", "Pressure angle", "Main", "deg", 20.0),
                 num("beta", "Helix angle", "Main", "deg", 0.0),
             ],
@@ -1547,7 +1547,7 @@ fn build_library() -> Vec<CompDef> {
             chrono: "ChLinkLockPulley",
             description: "Inextensible belt between two pulleys on two rotating bodies (axes through the body origins).",
             interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
-            params: vec![num("ra", "Pulley radius A", "Main", "m", 0.1), num("rb", "Pulley radius B", "Main", "m", 0.2), int("teeth_a", "Teeth A (toothed belt)", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"), int("teeth_b", "Teeth B (toothed belt)", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"), vec3("axis", "Shaft axis (body frames)", "Main", "-", [0.0, 0.0, 1.0])],
+            params: vec![num("ra", "Pulley radius A", "Main", "m", 0.1), num("rb", "Pulley radius B", "Main", "m", 0.2), int("teeth_a", "Teeth A (toothed belt)", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"), int("teeth_b", "Teeth B (toothed belt)", "Main", 0).help("number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry"), vec3("axis", "Shaft axis (body A frame)", "Main", "-", [0.0, 0.0, 1.0]).help("direction of both parallel shafts, in the frame of body A at the start; body B takes the same direction in space")],
         },
         CompDef {
             kind: "screw",

@@ -771,7 +771,8 @@ pub mod glyph {
         #[test]
         fn belt_length_matches_the_open_belt_formula() {
             let (ra, rb, d) = (0.2, 0.15, 0.6);
-            let f = frame([0.0, 0.0, 1.0]);
+            // the frame the glyph uses: u along the line of centers (a bare `frame` picks an arbitrary in-plane direction)
+            let f = plane([0.0, 0.0, 1.0], [0.0; 3], [d, 0.0, 0.0]);
             let (pts, len) = belt_path([[0.0; 3], [d, 0.0, 0.0]], &f, [ra, rb]);
             let al = ((ra - rb) / d).asin();
             // L = 2 sqrt(d² − (ra − rb)²) + ra (π + 2α) + rb (π − 2α); the polyline is slightly shorter

@@ -1351,12 +1351,14 @@ int omp_coupling3d_add(OmpSys* s, int type, int ia, int ib, const double pos[3],
     auto bb = s->Body(ib);
     std::shared_ptr<ChPhysicsItem> obj;
     ChQuaterniond qz = QuatZ(V(axis));
+    // shaft axis given in body A's frame; the same physical direction in body B's frame (gears and pulleys)
+    ChQuaterniond qzB = bb->GetRot().GetConjugate() * (ba->GetRot() * qz);
     switch (type) {
         case 0: {
             auto l = chrono_types::make_shared<ChLinkLockGear>();
             l->Initialize(ba, bb, ChFrame<>());
             l->SetFrameShaft1(ChFrame<>(VNULL, qz));
-            l->SetFrameShaft2(ChFrame<>(VNULL, qz));
+            l->SetFrameShaft2(ChFrame<>(VNULL, qzB));
             l->SetTransmissionRatio(P(0, 1) / std::max(P(1, 1), 1e-12));
             l->SetEpicyclic(P(2) > 0.5);
             l->SetEnforcePhase(true);
@@ -1370,10 +1372,11 @@ int omp_coupling3d_add(OmpSys* s, int type, int ia, int ib, const double pos[3],
             auto l = chrono_types::make_shared<ChLinkLockPulley>();
             l->Initialize(ba, bb, ChFrame<>());
             l->SetFrameShaft1(ChFrame<>(VNULL, qz));
-            l->SetFrameShaft2(ChFrame<>(VNULL, qz));
+            l->SetFrameShaft2(ChFrame<>(VNULL, qzB));
             l->SetRadius1(P(0, 0.1));
             l->SetRadius2(P(1, 0.1));
             l->SetEnforcePhase(true);
+            l->SetPhaseAutomatically();
             obj = l;
             break;
         }

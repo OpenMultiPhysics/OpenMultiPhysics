@@ -18,6 +18,7 @@ mod free_fall_kinematics;
 mod freewheel_one_way;
 mod frequency_response_sdof;
 mod gear_pair_kinematics;
+mod gear_pulley_rotated_body_b;
 mod geared_two_inertia_modes;
 mod heavy_top_precession;
 mod housing_reaction_angular_momentum;

@@ -636,8 +636,26 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
     run_case_logged(project, case, cancel, progress, &mut |_| {})
 }
 
+/// Wall-clock part of a log time stamp: "HH:MM:SS.mmm" in local time (UTC on Windows, where std has no
+/// local time zone).
+pub fn wall_clock() -> String {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    #[cfg(unix)]
+    {
+        let t = d.as_secs() as libc::time_t;
+        // SAFETY: `localtime_r` writes only into `tm`, which is zero-initialized and owned here
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return format!("{:02}:{:02}:{:02}.{:03}", tm.tm_hour, tm.tm_min, tm.tm_sec, d.subsec_millis());
+        }
+    }
+    let s = d.as_secs() % 86400;
+    format!("{:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, d.subsec_millis())
+}
+
 /// Time-stamped run log: every line is kept for `CaseResult::log` and also handed to `live`
-/// right away, so the GUI can show the progress of a running case.
+/// right away, so the GUI can show the progress of a running case. A stamp reads
+/// "[HH:MM:SS.mmm +   12.34 s] ": local wall clock (see [`wall_clock`]), then seconds since the case started.
 struct Logger<'a> {
     t0: Instant,
     live: &'a mut dyn FnMut(&str),
@@ -646,7 +664,7 @@ struct Logger<'a> {
 
 impl Logger<'_> {
     fn say(&mut self, s: String) {
-        let l = format!("[{:8.2} s] {s}", self.t0.elapsed().as_secs_f64());
+        let l = format!("[{} +{:8.2} s] {s}", wall_clock(), self.t0.elapsed().as_secs_f64());
         (self.live)(&l);
         self.lines.push(l);
     }
@@ -1878,7 +1896,7 @@ pub fn run_cases(project: &Project, cases: &[usize], cancel: &AtomicBool, tx: &s
     let devices = if cases.len() > 1 { cfd_devices(project) } else { vec![] };
     let plan = CasePlan::with_devices(project, cases.len(), cores, limit, &devices);
     if cases.len() > 1 {
-        let _ = tx.send(RunMsg::Log { case: cases[0], line: plan.describe(cases.len(), limit) });
+        let _ = tx.send(RunMsg::Log { case: cases[0], line: format!("[{}] {}", wall_clock(), plan.describe(cases.len(), limit)) });
     }
     let scaled;
     let project = match plan.threads {
@@ -1919,7 +1937,7 @@ fn case_worker(project: &Project, cases: &[usize], next: &std::sync::atomic::Ato
         let res = if cancel.load(Ordering::Relaxed) {
             let mut r = empty_result(project, ci);
             r.error = Some(STOPPED.to_string());
-            r.log = vec![format!("run {STOPPED} before the case started")];
+            r.log = vec![format!("[{}] run {STOPPED} before the case started", wall_clock())];
             r
         } else {
             let tx2 = tx.clone();

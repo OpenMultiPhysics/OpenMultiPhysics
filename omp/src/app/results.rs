@@ -137,6 +137,9 @@ pub struct ResultsView {
     pub chem: super::chem_view::ChemView,
     /// live log of the run in progress: (case name, time-stamped line)
     pub live: Vec<(String, String)>,
+    /// case tab selected in the log (None: all cases) and the cached (line count, (warnings, errors) per case)
+    log_tab: Option<String>,
+    log_counts: (usize, Vec<(u32, u32)>),
     /// progress of the run in progress: (case name, fraction done)
     pub live_progress: Vec<(String, f32)>,
     /// a run is in progress: the results shown are partial (previews of the running cases)
@@ -166,6 +169,23 @@ pub fn log_kind(l: &str) -> u8 {
         5
     } else {
         0
+    }
+}
+
+/// Wall-clock part of a line's stamp ("HH:MM:SS.mmm"; empty without one), the sort key that interleaves
+/// the logs of parallel cases.
+fn wall_stamp(l: &str) -> &str {
+    match l.strip_prefix('[').and_then(|r| r.split_once([' ', ']'])) {
+        Some((w, _)) if w.len() == 12 => w,
+        _ => "",
+    }
+}
+
+/// `l` with the case name after its time stamp: "[stamp] case: text".
+fn tag_case(l: &str, case: &str) -> String {
+    match l.split_once("] ") {
+        Some((a, b)) if a.starts_with('[') => format!("{a}] {case}: {b}"),
+        _ => format!("{case}: {l}"),
     }
 }
 
@@ -277,6 +297,8 @@ impl Default for ResultsView {
             curves: Default::default(),
             chem: Default::default(),
             live: vec![],
+            log_tab: None,
+            log_counts: (0, vec![]),
             live_progress: vec![],
             running: false,
             vis: Default::default(),
@@ -1944,44 +1966,118 @@ impl ResultsView {
             });
         }
         ui.separator();
-        let multi = self.live_progress.len() > 1;
-        egui::ScrollArea::vertical().id_salt("live_log").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            for (case, l) in &self.live {
-                if multi {
-                    log_label(ui, &format!("{case}: {l}"));
-                } else {
-                    log_label(ui, l);
-                }
-            }
-        });
+        self.log_panel(ui, &[]);
     }
 
     fn log(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
-        if self.running {
-            let multi = self.live_progress.len() > 1;
-            egui::ScrollArea::vertical().id_salt("live_log").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                for (case, l) in &self.live {
-                    if multi {
-                        log_label(ui, &format!("{case}: {l}"));
-                    } else {
+        self.log_panel(ui, results);
+    }
+
+    /// The run log: plain with one case, else tabs "All" and one per case, each with its warning / error
+    /// counts. A running study shows the streamed lines (`live`), a finished one the logs of `results`.
+    fn log_panel(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let running = self.running;
+        // (case name, its lines, error of the case)
+        let groups: Vec<(&str, Vec<&str>, Option<&str>)> = if running {
+            self.live_progress.iter().map(|(n, _)| (n.as_str(), self.live.iter().filter(|(c, _)| c == n).map(|(_, l)| l.as_str()).collect(), None)).collect()
+        } else {
+            results.iter().map(|r| (r.case_name.as_str(), r.log.iter().map(|l| l.as_str()).collect(), r.error.as_deref())).collect()
+        };
+        let dark = ui.visuals().dark_mode;
+        if groups.len() <= 1 {
+            egui::ScrollArea::vertical().id_salt("log_plain").auto_shrink([false, false]).stick_to_bottom(running).show(ui, |ui| {
+                if running {
+                    for (_, l) in &self.live {
                         log_label(ui, l);
+                    }
+                }
+                for (name, lines, err) in &groups {
+                    if !running {
+                        let r = &results[0];
+                        ui.label(RichText::new(format!("{name} — {:?}, {} wall time", r.kind, viewkit::fmt_time(r.wall_time))).strong());
+                        for l in lines {
+                            log_label(ui, l);
+                        }
+                    }
+                    if let Some(e) = err {
+                        ui.colored_label(super::theme::error(dark), format!("error: {e}"));
                     }
                 }
             });
             return;
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for r in results {
-                ui.label(RichText::new(format!("{} — {:?}, {} wall time", r.case_name, r.kind, viewkit::fmt_time(r.wall_time))).strong());
-                for l in &r.log {
-                    log_label(ui, l);
-                }
-                if let Some(e) = &r.error {
-                    ui.colored_label(super::theme::error(ui.visuals().dark_mode), format!("error: {e}"));
-                }
-                ui.add_space(8.0);
+        // warning / error counts, recounted only when the number of lines changes
+        let total: usize = groups.iter().map(|g| g.1.len()).sum::<usize>() + groups.len();
+        if self.log_counts.0 != total || self.log_counts.1.len() != groups.len() {
+            let per: Vec<(u32, u32)> = groups
+                .iter()
+                .map(|(_, ls, err)| {
+                    let (mut w, mut e) = (0, u32::from(err.is_some()));
+                    for l in ls {
+                        match log_kind(l) {
+                            1 => w += 1,
+                            2 => e += 1,
+                            _ => {}
+                        }
+                    }
+                    (w, e)
+                })
+                .collect();
+            self.log_counts = (total, per);
+        }
+        if let Some(sel) = &self.log_tab
+            && !groups.iter().any(|g| g.0 == sel.as_str())
+        {
+            self.log_tab = None;
+        }
+        let counts = self.log_counts.1.clone();
+        let (aw, ae) = counts.iter().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+        let mut pick = self.log_tab.clone();
+        let tab = |ui: &mut egui::Ui, pick: &mut Option<String>, name: Option<&str>, w: u32, e: u32| {
+            if ui.selectable_label(pick.as_deref() == name, name.unwrap_or("All")).clicked() {
+                *pick = name.map(str::to_string);
+            }
+            if e > 0 {
+                ui.label(RichText::new(format!("{e} err")).small().color(super::theme::error(dark)));
+            }
+            if w > 0 {
+                ui.label(RichText::new(format!("{w} warn")).small().color(super::theme::warn(dark)));
+            }
+            ui.add_space(6.0);
+        };
+        ui.horizontal_wrapped(|ui| {
+            tab(ui, &mut pick, None, aw, ae);
+            for (g, c) in groups.iter().zip(&counts) {
+                tab(ui, &mut pick, Some(g.0), c.0, c.1);
             }
         });
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt(("log_tabs", running)).auto_shrink([false, false]).stick_to_bottom(running).show(ui, |ui| match &pick {
+            Some(name) => {
+                if let Some((_, lines, err)) = groups.iter().find(|g| g.0 == name.as_str()) {
+                    for l in lines {
+                        log_label(ui, l);
+                    }
+                    if let Some(e) = err {
+                        ui.colored_label(super::theme::error(dark), format!("error: {e}"));
+                    }
+                }
+            }
+            None => {
+                // every case's lines in the order they happened (the wall-clock stamps), tagged with the case
+                let mut all: Vec<(&str, &str)> = groups.iter().flat_map(|g| g.1.iter().map(move |l| (g.0, *l))).collect();
+                all.sort_by(|a, b| wall_stamp(a.1).cmp(wall_stamp(b.1)));
+                for (name, l) in all {
+                    log_label(ui, &tag_case(l, name));
+                }
+                for (name, _, err) in &groups {
+                    if let Some(e) = err {
+                        ui.colored_label(super::theme::error(dark), format!("{name}: error: {e}"));
+                    }
+                }
+            }
+        });
+        self.log_tab = pick;
     }
 
     /// Writes the selected channels, curves and spectra of the shown cases; values are in the units

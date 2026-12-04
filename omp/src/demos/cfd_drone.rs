@@ -8,7 +8,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Electric quadcopter take-off: battery, ESCs, PMSMs, propellers, airframe, motor cooling (electric + mechanics + thermal + 3D CFD)",
-        "A 0.8 kg quadcopter on a vertical guide rail takes off. Electric: a 4S battery (14.8 V, 30 mΩ) feeds four three-phase ESCs (averaged inverters) whose field-oriented controllers ramp the motors to 6500 rpm in 0.12 s; the 920 KV outrunner PMSMs (7 pole pairs) draw the battery current. Mechanics: each motor drives its rotor shaft (propeller + bell inertia); the airframe is a Chrono body on a vertical prismatic guide, resting on a launch pad (contact) and loaded by gravity and by the propeller thrust. CFD: the four 10 × 4.5 in propellers (two clockwise, two counter-clockwise) are actuator disks (blade element theory with the inflow of the lattice) in a FluidX3D D3Q19 lattice (≈ 1.3 M cells, 32 cells per diameter) that moves with the airframe, so the far field sees the climb speed and the rotor wakes interact with the frame; their aerodynamic torque loads the motor shafts and their thrust lifts the frame; the frame and the motor housings are immersed bodies too. Thermal: the motor copper losses heat the motor housings (self-heating model on the heat interface), which are cooled by convection in the local propeller wash (correlation with the flow speed sampled by the CFD). Thrust ≈ 4 × 3.2 N > weight 7.8 N, so the drone climbs: see the frame height and speed, thrust, torque, electrical power, battery current and voltage sag, motor temperatures and the rotor tones (Gutin) at 1.5 m. The motor stators are wired to the airframe ('housing' interface), so the airframe takes the reaction torques of the motors: here the guide rail holds the yaw (balanced by the two pairs of opposite rotors anyway); on a free airframe a speed difference between the pairs yaws the drone. Housing temperatures rise slowly (thermal time constants of minutes): extend the end time to see them settle.",
+        "A 0.8 kg quadcopter on a vertical guide rail takes off. Electric: a 4S battery (14.8 V, 30 mΩ) feeds four three-phase ESCs (averaged inverters) whose field-oriented controllers ramp the motors to 6500 rpm in 0.12 s; the 920 KV outrunner PMSMs (7 pole pairs) draw the battery current. Mechanics: each motor drives its rotor shaft (propeller + bell inertia); the airframe is a Chrono body on a vertical prismatic guide, resting on a launch pad (contact) and loaded by gravity and by the propeller thrust. CFD: the four 10 × 4.5 in propellers (two clockwise, two counter-clockwise) are actuator disks (blade element theory with the inflow of the lattice) in a FluidX3D D3Q19 lattice (≈ 1.3 M cells, 32 cells per diameter) that moves with the airframe, so the far field sees the climb speed and the rotor wakes interact with the frame; their aerodynamic torque loads the motor shafts and their thrust lifts the frame; the frame and the motor housings are immersed bodies too. Thermal: the motor copper losses heat the motor housings (self-heating model on the heat interface), which are cooled by convection in the local propeller wash (correlation with the flow speed sampled by the CFD). Thrust ≈ 4 × 3.2 N > weight 7.8 N, so the drone climbs: see the frame height and speed, thrust, torque, electrical power, battery current (ammeter positive on discharge, from the battery through the ESCs) and voltage sag, motor temperatures and the rotor tones (Gutin) at 1.5 m. The motor stators are wired to the airframe ('housing' interface), so the airframe takes the reaction torques of the motors: here the guide rail holds the yaw (balanced by the two pairs of opposite rotors anyway); on a free airframe a speed difference between the pairs yaws the drone. Housing temperatures rise slowly (thermal time constants of minutes): extend the end time to see them settle.",
     );
     let gnd = b.add("ground", "Ground", 60.0, 720.0, &[]);
     let frame = b.add("body", "Airframe", 520.0, 600.0, &[("size", v3(0.14, 0.14, 0.04)), ("mass", n(0.8)), ("pos", v3(0.0, 0.0, 0.0)), ("collide", Value::Bool(true))]);
@@ -25,7 +25,7 @@ pub fn build() -> Project {
     let am = b.add("el_ammeter", "Battery current", 60.0, 60.0, &[]);
     let eg = b.add("el_ground", "GND", 60.0, 420.0, &[]);
     b.con(bat, "p", ri, "n");
-    b.con(ri, "p", am, "n");
+    b.con(ri, "p", am, "p");
     b.con(bat, "n", eg, "p");
     // the lattice moves with the airframe
     let dom = b.add(
@@ -104,7 +104,7 @@ pub fn build() -> Project {
             100.0 + row,
             &[("shape", ch("Cylinder")), ("radius", n(0.014)), ("length", n(0.02)), ("pos", v3(x, y, 0.035)), ("heat", ch("Forced convection correlation (local flow speed)"))],
         );
-        b.con(am, "p", esc, "dcp");
+        b.con(am, "n", esc, "dcp");
         b.con(esc, "dcn", eg, "p");
         for ph in ["a", "b", "c"] {
             b.con(esc, ph, mot, ph);

@@ -89,7 +89,7 @@ impl Doc {
             preview: None,
             preview_rx: None,
             preview_view: View3D { field: view3d::Field::None, ..Default::default() },
-            fe_editor: FeEditor { comp: None, view: View3D { field: view3d::Field::None, ..Default::default() }, area: 0, paint: false, radius: 0.02, last: None },
+            fe_editor: FeEditor { comp: None, view: View3D { field: view3d::Field::None, ..Default::default() }, area: 0, paint: false, radius: 0.02, last: None, job: None, want: None, failed: None },
             fresh: false,
         }
     }

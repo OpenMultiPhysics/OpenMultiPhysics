@@ -52,6 +52,13 @@ impl<V: Clone> KeyedOnce<V> {
         r
     }
 
+    /// The value of `key` if it has been computed, without computing it or waiting for a thread
+    /// that does.
+    pub fn peek(&self, key: &str) -> Option<V> {
+        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(key)?.get()?.as_ref().ok().cloned()
+    }
+
     /// [`try_get`](Self::try_get) for a computation that cannot fail.
     pub fn get(&self, key: &str, f: impl FnOnce() -> V) -> V {
         match self.try_get(key, || Ok(f())) {

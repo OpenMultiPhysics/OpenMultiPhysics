@@ -59,6 +59,9 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     let mut pp = *p;
     let mut m = build(&pp)?;
     let mut q = jaggedness(&m, &solid);
+    // each refinement multiplies the elements, and the time, by about 8: another pass is tried
+    // only if it can be expected to stay below about 200 000 elements (minutes of meshing)
+    let mut last = m.elems.len();
     let first_min = p.min_size.min(p.size);
     let mut tries = 0;
     let mut trial = pp;
@@ -66,11 +69,15 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     // (a few faces across a sharp edge alone are worth refining only on small meshes: refining
     // rarely removes them, and each pass multiplies the elements)
     let refine = |q: &Jaggedness, m: &Mesh| q.frac > JAGGED_FRACTION || q.missed > 0 || (q.spanning > 0 && m.elems.len() < 20_000);
-    while !hex && refine(&q, &m) && tries < 3 && m.elems.len() < 150_000 {
+    while !hex && refine(&q, &m) && tries < 3 && m.elems.len() < 150_000 && last <= 25_000 {
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         trial.min_size = trial.min_size.min(trial.size) * 0.5;
         // too many elements: keep the best mesh so far (reported below if still jagged)
         let Ok(m2) = build(&trial) else { break };
         let q2 = jaggedness(&m2, &solid);
+        last = m2.elems.len();
         if std::env::var("OMP_MESH_VERBOSE").is_ok() {
             eprintln!("mesh refinement: min size {} → jagged {:.4} ({} of {} outside, {} missed, {} elements)", trial.min_size, q2.frac, q2.outside, q2.jagged, q2.missed, m2.elems.len());
         }
@@ -269,7 +276,14 @@ pub fn jaggedness(m: &Mesh, solid: &Solid) -> Jaggedness {
             let l = size(c);
             if sd.abs() < l {
                 let p = solid.project(x, l);
-                if solid.sdf(p).abs() < 1e-6 * l && !near(p, 0.25 * l) {
+                // a point of the surface that bounds the solid (outside on one side, inside on the
+                // other), not of a face buried in it: two primitives that meet face to face, like a
+                // boss on a flange, have a zero of the distance on their common face
+                let bounds = || {
+                    let n = unit(solid.grad(p, 1e-3 * l));
+                    (solid.sdf(add(p, scale(n, 0.05 * l))) > 0.0) != (solid.sdf(sub(p, scale(n, 0.05 * l))) > 0.0)
+                };
+                if solid.sdf(p).abs() < 1e-6 * l && !near(p, 0.25 * l) && bounds() {
                     q.missed += 1;
                     if q.max_dev < 1.0 {
                         q.max_dev = 1.0;
@@ -583,6 +597,9 @@ fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
     if hmin < h * 0.99 {
         let target = |_x: V3, sd: f64| -> f64 { (hmin + (g - 1.0) * sd.abs()).min(h) };
         for _pass in 0..12 {
+            if super::cancelled() {
+                return Err(super::CANCELLED.into());
+            }
             let mut todo = vec![];
             for id in 0..tm.t.len() as u32 {
                 if !tm.alive[id as usize] {
@@ -2996,6 +3013,9 @@ fn hex_pillow(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
     let mut removed = vec![false; ncell];
     let mut out: Option<(HexBuild, Vec<bool>, (usize, usize, f64))> = None;
     for attempt in 0..3 {
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         let free = attempt == 2;
         let mut core: Vec<bool> = (0..ncell).map(|c| deep[c] && !(attempt == 1 && removed[c])).collect();
         manifold_core(&g, &mut core, &csdf);

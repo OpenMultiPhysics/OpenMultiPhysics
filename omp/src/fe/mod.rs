@@ -966,15 +966,59 @@ pub fn mesh_warnings(part: &FePart) -> Vec<String> {
     last_warnings().lock().unwrap().get(&geometry_key(part)).cloned().unwrap_or_default()
 }
 
+fn mesh_cache() -> &'static cache::KeyedOnce<Arc<Mesh>> {
+    static CACHE: OnceLock<cache::KeyedOnce<Arc<Mesh>>> = OnceLock::new();
+    CACHE.get_or_init(|| cache::KeyedOnce::new(64))
+}
+
+/// Key of the mesh cache: geometry and settings.
+pub fn mesh_key(part: &FePart, p: &MeshParams) -> String {
+    format!("{}|{:?}", serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(), p)
+}
+
+/// The mesh of a part if [`mesh`] has computed it already, without meshing or waiting (for a
+/// window that meshes on a worker thread).
+pub fn mesh_ready(part: &FePart, p: &MeshParams) -> Option<Arc<Mesh>> {
+    mesh_cache().peek(&mesh_key(part, p))
+}
+
+thread_local! {
+    /// Cancel flag of the meshing running on this thread (see [`mesh_cancellable`]).
+    static CANCEL: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Has the meshing running on this thread been cancelled? The meshers ask between their passes.
+pub(crate) fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// The error of a cancelled meshing (never kept by the mesh cache).
+pub const CANCELLED: &str = "meshing cancelled";
+
+/// [`mesh`] that stops with the error [`CANCELLED`] soon after `cancel` is set (the meshers check it
+/// between passes and attempts; results are unchanged when it is not set).
+pub fn mesh_cancellable(part: &FePart, p: &MeshParams, cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<Arc<Mesh>, String> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CANCEL.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    CANCEL.with(|c| *c.borrow_mut() = Some(cancel.clone()));
+    let _reset = Reset;
+    mesh(part, p)
+}
+
 /// Meshes a part (cached by geometry and settings). The cache has one slot per key
 /// ([`cache::KeyedOnce`]) and is locked only to find the slot, so cases that mesh different parts
 /// run in parallel and cases that need the same mesh wait for one meshing and share it.
 pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Arc<Mesh>, String> {
-    static CACHE: OnceLock<cache::KeyedOnce<Arc<Mesh>>> = OnceLock::new();
-    let key = format!("{}|{:?}", serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(), p);
-    CACHE.get_or_init(|| cache::KeyedOnce::new(64)).try_get(&key, || {
+    mesh_cache().try_get(&mesh_key(part, p), || {
         if !(p.size > 0.0) {
             return Err("element size must be positive".into());
+        }
+        if cancelled() {
+            return Err(CANCELLED.into());
         }
         let mut m = match part.dim {
             PartDim::Line => mesh1d::mesh(part, p)?,

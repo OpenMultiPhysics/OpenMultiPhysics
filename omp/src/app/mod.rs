@@ -214,6 +214,13 @@ struct FeEditor {
     paint: bool,
     radius: f64,
     last: Option<[f64; 3]>,
+    /// meshing on a worker thread: the cache key of the geometry and settings it works on, when it
+    /// started, the receiver of its result and its cancel flag
+    job: Option<(String, Instant, Receiver<Result<Arc<omp::fe::Mesh>, String>>, Arc<std::sync::atomic::AtomicBool>)>,
+    /// the settings the window waits to settle before meshing them, and since when
+    want: Option<(String, Instant)>,
+    /// the error of the last meshing, with its cache key (a failure is not kept by the cache)
+    failed: Option<(String, String)>,
 }
 
 /// Where the list of recently used model files is kept.
@@ -1036,14 +1043,101 @@ impl OmpApp {
         let shape = omp::fe::elem_info(&label).map(|e| e.shape).unwrap_or(omp::fe::ElemShape::Tet4);
         let shape = if p.choice("physics").contains("multiphysics") || p.choice("physics").starts_with("Scalar") { shape.linear() } else { shape };
         let params = omp::fe::MeshParams { shape, size: p.num("size").unwrap_or(0.05), min_size: p.num("min_size").unwrap_or(0.05), growth: p.num("growth").unwrap_or(1.3) };
-        let mesh = omp::fe::mesh(&part, &params);
+        // Meshing of a large or intricate part can take minutes: it runs on a worker thread (the
+        // result lands in the mesh cache) and the window shows its progress meanwhile
+        let key = omp::fe::mesh_key(&part, &params);
+        // One job at a time: a change of the geometry or settings cancels the running job (the
+        // mesher stops at its next pass) and the next one starts when the edits have settled for
+        // 300 ms and the old thread is gone
+        let mesh: Option<Result<Arc<omp::fe::Mesh>, String>> = if let Some(m) = omp::fe::mesh_ready(&part, &params) {
+            d.fe_editor.want = None;
+            if let Some(j) = &d.fe_editor.job {
+                j.3.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(Ok(m))
+        } else if let Some((_, e)) = d.fe_editor.failed.as_ref().filter(|(k, _)| *k == key) {
+            Some(Err(e.clone()))
+        } else {
+            let mut done = None;
+            // the running job: its result, or its cancellation when it works on something else
+            let mut finished = false;
+            if let Some((k, _, rx, cancel)) = &d.fe_editor.job {
+                if *k != key {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                match rx.try_recv() {
+                    Ok(r) => {
+                        finished = true;
+                        // (a job cancelled by an edit that was undone meshes again)
+                        if *k == key && r.as_ref().err().is_none_or(|e| e != omp::fe::CANCELLED) {
+                            done = Some(r);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        if *k == key {
+                            done = Some(Err("the meshing stopped unexpectedly".into()));
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if finished {
+                d.fe_editor.job = None;
+            }
+            if done.is_none() && d.fe_editor.job.is_none() {
+                if d.fe_editor.want.as_ref().is_none_or(|(k, _)| *k != key) {
+                    d.fe_editor.want = Some((key.clone(), Instant::now()));
+                }
+                let waited = d.fe_editor.want.as_ref().map_or(0.0, |w| w.1.elapsed().as_secs_f64());
+                if waited >= 0.3 {
+                    d.fe_editor.want = None;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (part, ctx, label, flag) = (part.clone(), ctx.clone(), key.clone(), cancel.clone());
+                    d.fe_editor.job = std::thread::Builder::new()
+                        .stack_size(64 << 20)
+                        .spawn(move || {
+                            let _ = tx.send(omp::fe::mesh_cancellable(&part, &params, &flag));
+                            ctx.request_repaint();
+                        })
+                        .ok()
+                        .map(|_| (label, Instant::now(), rx, cancel));
+                    if d.fe_editor.job.is_none() {
+                        done = Some(Err("cannot start the meshing thread".into()));
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+            match done {
+                Some(Ok(m)) => Some(Ok(m)),
+                Some(Err(e)) => {
+                    d.fe_editor.failed = Some((key.clone(), e.clone()));
+                    Some(Err(e))
+                }
+                None => None,
+            }
+        };
         let mut open = true;
         let mut new_part: Option<omp::fe::FePart> = None;
+        let started = d.fe_editor.job.as_ref().map(|j| j.1);
         detach::native_window(ctx, "fe_editor", &format!("FE part: {}", comp.name), [820.0, 640.0], &mut open, |ui| {
             let mesh = match &mesh {
-                Ok(m) => m.clone(),
-                Err(e) => {
+                Some(Ok(m)) => m.clone(),
+                Some(Err(e)) => {
                     ui.colored_label(Color32::from_rgb(235, 100, 80), format!("meshing failed: {e}"));
+                    if ui.button("Retry").on_hover_text("mesh again (e.g. after the geometry file was fixed)").clicked() {
+                        d.fe_editor.failed = None;
+                    }
+                    return;
+                }
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("meshing … {:.0} s (the window stays usable; large or intricate parts take a while)", started.map_or(0.0, |t| t.elapsed().as_secs_f64())));
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
                     return;
                 }
             };
@@ -1258,6 +1352,7 @@ impl OmpApp {
         }
         if !open {
             d.fe_editor.comp = None;
+            d.fe_editor.failed = None;
         }
     }
 

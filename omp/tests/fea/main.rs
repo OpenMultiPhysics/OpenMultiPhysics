@@ -46,5 +46,6 @@ mod solid_cantilever_tip_load;
 mod solid_patch_test;
 mod static_tet_beam_deflection;
 mod support_reaction_sign;
+mod support_reaction_sign_roller;
 mod thick_cylinder_lame;
 mod timoshenko_deep_beam;

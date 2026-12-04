@@ -328,7 +328,7 @@ fn notes(kind: &str) -> &'static str {
         "tsda" => "Translational spring-damper-actuator between two points. Channels: length, length rate, force.",
         "rsda" => "Rotational spring-damper-actuator about the joint axis. Channels: angle, rate, torque.",
         "bushing" => "Compliant connection. It contributes stiffness matrices, so it needs a direct solver or ADMM (not BB / APGD / PSOR).",
-        "fixed_support" => "Removes the selected degrees of freedom of the owner it is wired to. Bodies are constrained to ground; FE node sets have their node coordinates fixed.",
+        "fixed_support" => "Removes the selected degrees of freedom of the owner it is wired to. Bodies are constrained to ground; FE node sets have their node coordinates fixed. Reaction channels (forces and moments) are what the support exerts on the part, whatever the kind of part or the fixed DOFs: a support that holds up a weight reports a force along +up equal to the weight (Fz = +m·g with gravity along −z).",
         "prescribed_motion" => "Imposes a time-dependent position / rotation on a body relative to ground.",
         "force" => "A force or moment versus time on a body, or distributed over an FE node set.",
         "pressure" => "Pressure on the faces of an FE connection area (shells and solids).",

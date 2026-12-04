@@ -6,6 +6,7 @@ mod common;
 mod belt_pulley_ratio;
 mod brake_stopping_time;
 mod bushing_damping_decay;
+mod bushing_mate_twist_torque;
 mod bushing_static_deflection;
 mod cardan_joint_speed;
 mod clearance_joint_concentric_start;

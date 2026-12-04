@@ -780,14 +780,21 @@ int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, 
 void omp_body_collision(OmpSys* s, int body, double out[4]) {
     for (int k = 0; k < 4; k++)
         out[k] = 0;
-    auto b = s->Body(body);
-    auto cm = b->GetCollisionModel();
-    if (!cm)
-        return;
-    out[0] = cm->GetEnvelope();
-    out[1] = cm->GetSafeMargin();
-    out[2] = cm->GetNumShapes();
-    out[3] = b->IsCollisionEnabled() ? 1.0 : 0.0;
+    // (an invalid id throws: no exception may cross the C interface; the outputs stay 0)
+    try {
+        auto b = s->Body(body);
+        auto cm = b->GetCollisionModel();
+        if (!cm)
+            return;
+        out[0] = cm->GetEnvelope();
+        out[1] = cm->GetSafeMargin();
+        out[2] = cm->GetNumShapes();
+        out[3] = b->IsCollisionEnabled() ? 1.0 : 0.0;
+    } catch (const std::exception& e) {
+        s->err = e.what();
+    } catch (...) {
+        s->err = "unknown Chrono error";
+    }
 }
 
 void omp_set_collision_split(OmpSys* s, int boxes) {
@@ -795,7 +802,14 @@ void omp_set_collision_split(OmpSys* s, int boxes) {
 }
 
 void omp_body_get(OmpSys* s, int body, double out[16]) {
-    auto b = s->Body(body);
+    std::fill(out, out + 16, 0.0);
+    std::shared_ptr<ChBody> b;
+    try {
+        b = s->Body(body);
+    } catch (const std::exception& e) {
+        s->err = e.what();  // no exception may cross the C interface; the outputs stay 0
+        return;
+    }
     ChVector3d p;
     ChQuaterniond q;
     if (auto ar = std::dynamic_pointer_cast<ChBodyAuxRef>(b)) {
@@ -859,7 +873,14 @@ static bool MulticoreContactsReady(OmpSys* s, ChBody* b) {
 #endif
 
 void omp_body_get_ext(OmpSys* s, int body, double out[12]) {
-    auto b = s->Body(body);
+    std::fill(out, out + 12, 0.0);
+    std::shared_ptr<ChBody> b;
+    try {
+        b = s->Body(body);
+    } catch (const std::exception& e) {
+        s->err = e.what();  // no exception may cross the C interface; the outputs stay 0
+        return;
+    }
     auto al = b->GetAngAccParent();
     ChVector3d cf(0), ct(0);
     bool contacts_ready = true;
@@ -1539,7 +1560,14 @@ int omp_shaft_add(OmpSys* s, double inertia, double pos0, double speed0, int fix
 }
 
 void omp_shaft_get(OmpSys* s, int shaft, double out[3]) {
-    auto sh = s->Shaft(shaft);
+    std::fill(out, out + 3, 0.0);
+    std::shared_ptr<ChShaft> sh;
+    try {
+        sh = s->Shaft(shaft);
+    } catch (const std::exception& e) {
+        s->err = e.what();  // no exception may cross the C interface; the outputs stay 0
+        return;
+    }
     out[0] = sh->GetPos();
     out[1] = sh->GetPosDt();
     out[2] = sh->GetPosDt2();
@@ -1758,8 +1786,9 @@ int omp_item_get(OmpSys* s, int item, double* out, int max) {
                     auto F = l->GetFrame2Abs();
                     auto f = F.TransformDirectionLocalToParent(w.force);
                     auto t = F.TransformDirectionLocalToParent(w.torque);
-                    if (it.subtype == 30) {
-                        // supports: the wrench on the supported part (body 1)
+                    if (it.subtype == 30 || (it.kind == ItemKind::NodeLink && it.subtype == 2)) {
+                        // supports (frames and partial supports of FE nodes): the wrench on the supported part
+                        // (body / node, link frame 1)
                         auto w1 = l->GetReaction1();
                         auto F1 = l->GetFrame1Abs();
                         f = F1.TransformDirectionLocalToParent(w1.force);
@@ -1794,13 +1823,8 @@ int omp_item_get(OmpSys* s, int item, double* out, int max) {
                 auto b = std::dynamic_pointer_cast<ChLoadBodyBody>(it.load);
                 if (b) {
                     // force / torque on B, in the bushing frame on B
-                    ChVector3d f(0), t(0);
-                    if (auto g = std::dynamic_pointer_cast<ChLoadBodyBodyBushingGeneric>(b)) {
-                        f = g->GetForce();
-                        t = g->GetTorque();
-                    } else if (auto sp = std::dynamic_pointer_cast<ChLoadBodyBodyBushingSpherical>(b)) {
-                        f = sp->GetForce();
-                    }
+                    // (last wrench of the base class: spherical and plastic bushings leave the torque at zero)
+                    ChVector3d f = b->GetForce(), t = b->GetTorque();
                     v = {f.x(), f.y(), f.z(), t.x(), t.y(), t.z()};
                 }
                 break;

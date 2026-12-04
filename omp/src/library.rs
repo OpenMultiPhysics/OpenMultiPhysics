@@ -1628,7 +1628,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[Dim::D1, Dim::D2],
             icon: "⊓",
             chrono: "ChLinkMateGeneric / ChLinkNodeFrameGeneric / fixed nodes",
-            description: "Clamps whatever it is connected to (body, beam end, edge, face or connection area). Release individual degrees of freedom to make symmetry, roller and pinned supports. On FE nodes the reaction channels sum the element forces on the supported nodes: loads acting directly on those nodes (their own share of the self weight, forces or pressure on them) go straight into the support and are not included.",
+            description: "Clamps whatever it is connected to (body, beam end, edge, face or connection area). Release individual degrees of freedom to make symmetry, roller and pinned supports. On FE nodes the reaction channels sum the element forces on the supported nodes: loads acting directly on those nodes (their own share of the self weight, forces or pressure on them) go straight into the support and are not included. Reaction channels are the force and moment the support exerts on the part (a support holding up a weight reports +weight along the up axis).",
             interfaces: mech1("to"),
             params: vec![
                 boolean("cx", "Fix X", "DOFs", true),

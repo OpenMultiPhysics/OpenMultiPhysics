@@ -206,10 +206,15 @@ fn init() {
     });
 }
 
-/// One Cantera phase (a gas mixture with its kinetics and transport). Not `Sync`: use it from one thread at a time.
+/// One Cantera phase (a gas mixture with its kinetics and transport). The handle names a C++ object whose
+/// thermodynamic state every call (also the `&self` ones: equilibrium, properties, ignition delay ...) sets and
+/// reads, so concurrent calls on one phase would race: `Gas` is `Send` (a case moves with its thread) but
+/// not `Sync`, a shared reference cannot cross threads. Threads load their own phase.
 pub struct Gas {
     h: i32,
     n: usize,
+    /// opts out of the automatic `Sync` (`Cell` is `Send` but not `Sync`)
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
 }
 
 unsafe impl Send for Gas {}
@@ -225,7 +230,7 @@ impl Gas {
             if h >= 0 { 0 } else { -1 }
         })?;
         let n = unsafe { omp_ct_nsp(h) }.max(0) as usize;
-        Ok(Gas { h, n })
+        Ok(Gas { h, n, _not_sync: std::marker::PhantomData })
     }
 
     pub fn n_species(&self) -> usize {

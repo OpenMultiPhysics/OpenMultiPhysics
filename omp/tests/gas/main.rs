@@ -8,6 +8,7 @@ mod chem_global_ammonia_conserves_mass_and_elements;
 mod chem_reactor_heat_interface;
 mod gas_acoustic_duct_kirchhoff_dispersion;
 mod gas_blowdown;
+mod gas_cantera_parallel_cases_with_chemistry;
 mod gas_combustor_wall_heat_interface;
 mod gas_cv_ignition;
 mod gas_cylinder_motoring;

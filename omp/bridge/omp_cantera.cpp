@@ -3,6 +3,11 @@
 //
 // Handles index a table of gas objects. Each handle is used by one thread at a time (cases run on separate
 // threads with their own handles); the table and object creation / destruction are serialized by a mutex.
+//
+// Cantera's factories register themselves in an unprotected static list on first use and the deprecation warning
+// bookkeeping is an unprotected shared set. Therefore every factory is created once (ensure_cantera_init, before the
+// first object exists), deprecation warnings are switched off (no shared bookkeeping is touched afterwards) and every
+// creation of Cantera objects (solutions, reactors, reservoirs, walls, flame domains) holds g_mu.
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -23,6 +28,16 @@
 #include "cantera/onedim.h"
 #include "cantera/oneD/DomainFactory.h"
 #include "cantera/kinetics/ReactionPath.h"
+#include "cantera/base/ExtensionManagerFactory.h"
+#include "cantera/kinetics/KineticsFactory.h"
+#include "cantera/kinetics/ReactionRateFactory.h"
+#include "cantera/numerics/Func1Factory.h"
+#include "cantera/numerics/SystemJacobianFactory.h"
+#include "cantera/thermo/PDSSFactory.h"
+#include "cantera/thermo/ThermoFactory.h"
+#include "cantera/transport/TransportFactory.h"
+#include "cantera/zeroD/ConnectorFactory.h"
+#include "cantera/zeroD/ReactorFactory.h"
 #endif
 
 namespace {
@@ -62,6 +77,32 @@ struct CtGas {
 std::mutex g_mu;
 std::vector<std::unique_ptr<CtGas>> g_gases;
 
+// Creates every Cantera factory singleton once, in one thread, before any parallel use, and silences the deprecation
+// warnings (Application::warn_deprecated inserts into a shared std::set without a lock; with the flag set it returns
+// before touching it). Called at the start of every entry point that can create Cantera objects.
+void ensure_cantera_init() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    try {
+      suppress_deprecation_warnings();
+      ThermoFactory::factory();
+      KineticsFactory::factory();
+      TransportFactory::factory();
+      ReactionRateFactory::factory();
+      PDSSFactory::factory();
+      ReactorFactory::factory();
+      ConnectorFactory::factory();
+      DomainFactory::factory();
+      SystemJacobianFactory::factory();
+      Func1Factory::factory();
+      Math1FactoryA::factory();
+      Math1FactoryB::factory();
+      ExtensionManagerFactory::factory();
+    } catch (...) {
+    }
+  });
+}
+
 CtGas* get(int h) {
   std::lock_guard<std::mutex> lk(g_mu);
   if (h < 0 || (size_t)h >= g_gases.size()) return nullptr;
@@ -69,6 +110,8 @@ CtGas* get(int h) {
 }
 
 void ensure_reactor(CtGas& g) {
+  ensure_cantera_init();
+  std::lock_guard<std::mutex> lk(g_mu);
   if (g.reactor) return;
   g.reactor = newReactor4("IdealGasReactor", g.sol, true);
   g.reactor->setInitialVolume(1.0);
@@ -76,6 +119,8 @@ void ensure_reactor(CtGas& g) {
 }
 
 void ensure_reactor_p(CtGas& g) {
+  ensure_cantera_init();
+  std::lock_guard<std::mutex> lk(g_mu);
   if (g.reactor_p) return;
   g.reactor_p = newReactor4("IdealGasConstPressureReactor", g.sol, true);
   g.reactor_p->setInitialVolume(1.0);
@@ -84,6 +129,8 @@ void ensure_reactor_p(CtGas& g) {
 
 // Creates (or keeps, when the mode is the same) the wall reactor: mode 0 constant volume, 1 constant pressure.
 void ensure_wall_reactor(CtGas& g, int mode) {
+  ensure_cantera_init();
+  std::lock_guard<std::mutex> lk(g_mu);
   if (g.rw.reactor && g.rw.mode == mode) return;
   g.rw = CtWall();
   auto reactor = newReactor4(mode == 1 ? "IdealGasConstPressureReactor" : "IdealGasReactor", g.sol, true);
@@ -148,6 +195,7 @@ void omp_ct_add_data_dir(const char* dir) {
 
 int omp_ct_gas_new(const char* file, const char* phase, char* err, int errlen) {
   return guarded(err, errlen, [&]() -> int {
+    ensure_cantera_init();
     std::lock_guard<std::mutex> lk(g_mu);
     std::string f = file ? file : "", p = phase ? phase : "";
     auto g = std::make_unique<CtGas>();
@@ -483,6 +531,7 @@ int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport
   if (!g) return bad_handle(err, errlen);
   return guarded(err, errlen, [&]() -> int {
     // private Solution so the shared one keeps its state
+    ensure_cantera_init();
     shared_ptr<Solution> sol;
     {
       std::lock_guard<std::mutex> lk(g_mu);
@@ -500,6 +549,8 @@ int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport
     double rho_out = gas->density();
     double Tad = gas->temperature();
 
+    // domain creation can create Cantera factories and registers in shared static state: serialized
+    std::unique_lock<std::mutex> create_lock(g_mu);
     auto flow = newDomain<Flow1D>("gas-flow", sol, "flow");
     flow->setFreeFlow();
     const int nz = 6;
@@ -518,6 +569,7 @@ int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport
 
     vector<shared_ptr<Domain1D>> domains{inlet, flow, outlet};
     Sim1D flame(domains);
+    create_lock.unlock();
 
     vector<double> locs{0.0, 0.3, 0.7, 1.0};
     double uout = mdot / rho_out;

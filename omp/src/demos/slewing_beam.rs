@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Slewing beam", "After demo_MOD_slewing_beam: a flexible beam (Craig-Bampton reduced Euler beam) is welded to a hub driven by an angle motor through a smooth slewing manoeuvre; the tip vibrates.");
+    let mut b = B::new("Slewing beam", "After demo_MOD_slewing_beam: a flexible beam (Craig-Bampton reduced Euler beam) is welded to a hub driven by an angle motor through a smooth slewing manoeuvre; the tip vibrates. Checks: the hub reaches 1.5 rad = 85.94 deg at 2 s (run: 85.944 deg); the 1.5 m arm (E = 70 GPa, I = 5.2e-10 m^4, rho A = 0.675 kg/m) then rings at the clamped-free first bending frequency 0.5596 / L^2 sqrt(EI / (rho A)) = 1.83 Hz (run: period 0.549 s = 1.82 Hz).");
     let gnd = b.add("ground", "Ground", 80.0, 320.0, &[]);
     let hub = b.add("body", "Hub", 260.0, 160.0, &[("shape", ch("Cylinder")), ("radius", n(0.1)), ("length", n(0.1)), ("density", n(1000.0))]);
     let mot = b.add("motor_rot", "SlewMotor", 260.0, 320.0, &[("mode", ch("Angle")), ("fn", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 2.0, y1: 1.5 })), ("axis", v3(0.0, 0.0, 1.0))]);

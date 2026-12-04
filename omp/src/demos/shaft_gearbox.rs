@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Gearbox on a housing", "After demo_CH_powertrain: a motor drives an input shaft; a ChShaftsGearbox transmits the motion to an output shaft and its reaction torque to a 3D housing body suspended on a rotational spring, which therefore rocks.");
+    let mut b = B::new("Gearbox on a housing", "After demo_CH_powertrain: a motor drives an input shaft; a ChShaftsGearbox transmits the motion to an output shaft and its reaction torque to a 3D housing body suspended on a rotational spring, which therefore rocks. Checks: the output shaft turns at ratio * 50 rad/s = -12.5 rad/s (run: -12.500 rad/s); to hold the -5 N m load the gearbox applies +5 N m to the output (run: 4.98) and 1.25 N m to the input, so the housing takes 6.25 N m and its spring (500 N m/rad) settles at 6.25 / 500 = 0.0125 rad = 0.716 deg (run: 6.22 N m, 0.01244 rad, still settling).");
     let gs = b.add("shaft_ground", "Stator", 60.0, 340.0, &[]);
     let m = b.add("motor_speed", "Motor", 160.0, 200.0, &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.5, y1: 50.0 }))]);
     let sin = b.add("shaft", "InputShaft", 300.0, 100.0, &[("inertia", n(0.01))]);

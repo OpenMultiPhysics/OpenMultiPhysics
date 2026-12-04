@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Gear train and pulley", "After demo_MBS_gears: a motor drives gear A, which meshes with gear B (ChLinkLockGear); a belt pulley (ChLinkLockPulley) couples gear B to wheel C. The gears and pulleys carry tooth counts (20 : 40 gear pair, 40 : 30 toothed belt) that are consistent with the pitch radii. Shafts are revolute joints at each body origin.");
+    let mut b = B::new("Gear train and pulley", "After demo_MBS_gears: a motor drives gear A, which meshes with gear B (ChLinkLockGear); a belt pulley (ChLinkLockPulley) couples gear B to wheel C. The gears and pulleys carry tooth counts (20 : 40 gear pair, 40 : 30 toothed belt) that are consistent with the pitch radii. Shafts are revolute joints at each body origin. Check: the speed ratios follow the tooth counts, omega_B = -omega_A * 20 / 40 = -3 rad/s and omega_C = omega_B * 40 / 30 = -4 rad/s for the 6 rad/s motor (wheel C at -4 rad/s from the first sample).");
     let gnd = b.add("ground", "Truss", 80.0, 360.0, &[]);
     let ga = b.add("body", "GearA", 280.0, 80.0, &[("shape", ch("Cylinder")), ("radius", n(0.1)), ("length", n(0.05)), ("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.0))]);
     let gb = b.add("body", "GearB", 520.0, 80.0, &[("shape", ch("Cylinder")), ("radius", n(0.2)), ("length", n(0.05)), ("density", n(1000.0)), ("pos", v3(0.3, 0.0, 0.0))]);

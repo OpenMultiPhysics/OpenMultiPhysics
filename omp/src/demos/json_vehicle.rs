@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Vehicle from JSON files", "After demo_VEH_WheeledJSON: a wheeled vehicle assembled from Chrono::Vehicle JSON specifications (vehicle, engine, transmission, tire). Empty file attributes use the HMMWV specification files shipped with Chrono; point them to any other vehicle in the Chrono data directory.");
+    let mut b = B::new("Vehicle from JSON files", "After demo_VEH_WheeledJSON: a wheeled vehicle assembled from Chrono::Vehicle JSON specifications (vehicle, engine, transmission, tire). Empty file attributes use the HMMWV specification files shipped with Chrono; point them to any other vehicle in the Chrono data directory. Checks: at rest on its tires (t = 1 s) the four wheel loads add up to 24.4 kN, a vehicle mass of 2.49 t (HMMWV chassis 2.09 t plus suspension, wheels and driveline); in the steady turn after the 0.3 steering input (wheel steer angle 0.123 rad, 12.4 m/s, wheelbase 3.38 m) the kinematic yaw rate v tan(delta) / L = 0.45 rad/s is not reached because the tires slip (run: 0.37 rad/s, 0.46 g lateral acceleration).");
     let v = b.add("vehicle_json", "JSONVehicle", 360.0, 200.0, &[("init_pos", v3(0.0, 0.0, 0.6))]);
     let t = b.add("vehicle_terrain", "Ground", 200.0, 380.0, &[]);
     let d = b.add("vehicle_driver", "Driver", 520.0, 380.0, &[("steering", f(FnSpec::Step { t0: 3.0, y0: 0.0, t1: 4.0, y1: 0.3 }))]);

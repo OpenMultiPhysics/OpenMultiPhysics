@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Slider-crank",
-        "A rotary motor spins the crank at 1 rev/s; the connecting rod (spherical joints at both ends) drives a piston on a prismatic guide. All joint locations are 'Auto': they are found from the overlap of the connected parts.",
+        "A rotary motor spins the crank at 1 rev/s; the connecting rod (spherical joints at both ends) drives a piston on a prismatic guide. All joint locations are 'Auto': they are found from the overlap of the connected parts. Check: with crank radius r = 0.2 m and rod length l = 0.5 m the piston is at x = r cos(theta) + sqrt(l^2 - r^2 sin^2(theta)), running from 0.7 m (crank at 0) to 0.3 m (at t = 0.5 s), a stroke of 2 r = 0.4 m (run: 0.3000 to 0.7000 m), with a peak speed of 1.355 m/s (run: 1.355 m/s).",
     );
     let gnd = b.add("ground", "Ground", 80.0, 360.0, &[]);
     let crank = b.add("body", "Crank", 300.0, 80.0, &[("size", v3(0.2, 0.04, 0.02)), ("density", n(7800.0)), ("pos", v3(0.1, 0.0, 0.0))]);

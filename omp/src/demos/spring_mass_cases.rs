@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Spring-mass oscillator",
-        "A 10 kg mass on a vertical prismatic guide hangs on a spring-damper. The spring stiffness is the case parameter [k]; run all three cases and overlay the results.",
+        "A 10 kg mass on a vertical prismatic guide hangs on a spring-damper. The spring stiffness is the case parameter [k]; run all three cases and overlay the results. Checks (m = 10 kg, c = 20 N s/m, released at the spring's free length): the mass settles about the static drop m g / k = 49.1 / 19.6 / 6.5 mm and rings with period 2 pi / (sqrt(k / m) sqrt(1 - zeta^2)) = 0.445 / 0.281 / 0.162 s for k = 2000 / 5000 / 15000 N/m (run: 0.445 / 0.280 / 0.160 s).",
     );
     let gnd = b.add("ground", "Ground", 80.0, 300.0, &[]);
     let m = b.add("body", "Mass", 420.0, 120.0, &[("size", v3(0.2, 0.2, 0.2)), ("mass", n(10.0)), ("pos", v3(0.0, 0.0, -0.5))]);

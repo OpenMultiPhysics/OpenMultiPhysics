@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Spring-dampers", "After demo_MBS_spring: two masses hang on spring-dampers on vertical guides, one with a linear law and one with a nonlinear force table F(deflection).");
+    let mut b = B::new("Spring-dampers", "After demo_MBS_spring: two masses hang on spring-dampers on vertical guides, one with a linear law and one with a nonlinear force table F(deflection). Checks: the linear mass (1 kg, k = 50 N/m, c = 0.5 N s/m) oscillates with period 2 pi sqrt(m / k) = 0.889 s (run: 0.889 s) about the static stretch m g / k = 0.196 m, i.e. z = -1.196 m. The table spring balances the weight where F(deflection) = 9.81 N, between the points (0.1 m, 3 N) and (0.5 m, 40 N): a stretch of 0.1 + (9.81 - 3) / 92.5 = 0.174 m, so the nonlinear mass oscillates about z = -1.174 m (run: first extremes -1.314 and -1.033 m, centred on -1.174 m).");
     let gnd = b.add("ground", "Ground", 80.0, 360.0, &[]);
     let m1 = b.add("body", "LinearMass", 340.0, 80.0, &[("shape", ch("Sphere")), ("radius", n(0.05)), ("mass", n(1.0)), ("pos", v3(-0.5, 0.0, -1.0))]);
     let m2 = b.add("body", "NonlinearMass", 640.0, 80.0, &[("shape", ch("Sphere")), ("radius", n(0.05)), ("mass", n(1.0)), ("pos", v3(0.5, 0.0, -1.0))]);

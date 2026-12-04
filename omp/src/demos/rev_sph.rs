@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Revolute-spherical joint", "After demo_MBS_rev_sph: a crank on a revolute joint is linked to a pendulum by a ChLinkRevoluteSpherical (massless rod with a revolute end on the crank and a spherical end on the pendulum).");
+    let mut b = B::new("Revolute-spherical joint", "After demo_MBS_rev_sph: a crank on a revolute joint is linked to a pendulum by a ChLinkRevoluteSpherical (massless rod with a revolute end on the crank and a spherical end on the pendulum). Checks: the link keeps its length, so the pendulum centre stays 0.600 m from the crank tip (run: error below 6e-5 m) and in the x-z plane (|y| < 1e-15 m); the total mechanical energy, -11.77 J at the start, stays within 0.04 J over the 4 s.");
     let gnd = b.add("ground", "Ground", 80.0, 360.0, &[]);
     let crank = b.add("body", "Crank", 300.0, 80.0, &[("size", v3(0.4, 0.04, 0.04)), ("density", n(1000.0)), ("pos", v3(0.2, 0.0, 0.0))]);
     let pend = b.add("body", "Pendulum", 600.0, 80.0, &[("shape", ch("Sphere")), ("radius", n(0.08)), ("mass", n(2.0)), ("pos", v3(0.4, 0.0, -0.6))]);

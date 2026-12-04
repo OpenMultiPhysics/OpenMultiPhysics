@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("CSG bracket", "A bracket made with boolean operations (box ∪ box ∖ two bolt holes ∖ cylinder) and meshed with a graded tetrahedral mesh (8 mm near the surface, growing to 20 mm). The bolt holes are connection areas: one is clamped, the other carries a bolt load (2 kN down, 0.5 kN along x) spread over the hole surface in proportion to the face areas (total force, uniform traction).");
+    let mut b = B::new("CSG bracket", "A bracket made with boolean operations (box ∪ box ∖ two bolt holes ∖ cylinder) and meshed with a graded tetrahedral mesh (8 mm near the surface, growing to 20 mm). The bolt holes are connection areas: one is clamped, the other carries a bolt load (2 kN down, 0.5 kN along x) spread over the hole surface in proportion to the face areas (total force, uniform traction). Check: equilibrium. The clamp must carry the bolt load: reaction (-500, 0, +2000) N against the applied (500, 0, -2000) N (run: -500.000, -0.000, 2000.000 N, resultant 2061.55 N = sqrt(2000^2 + 500^2)).");
     let br = b.add("fe_solid", "Bracket", 360.0, 200.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.02)), ("min_size", n(0.008)), ("growth", n(1.4)), ("E", n(7e10)), ("nu", n(0.33)), ("rho", n(2700.0)), ("gravity", Value::Bool(false))]);
     let part = crate::fe::FePart {
         dim: crate::fe::PartDim::Solid,

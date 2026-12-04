@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Vehicle launch",
-        "0D power-train (after demo_CH_powertrain): an engine with a full-load torque curve drives the vehicle through a clutch that engages between 0.5 s and 1.5 s, a gearbox, a compliant drive shaft and a final drive. Rolling resistance is a 150 N·m Coulomb brake at the wheels (it opposes the motion, so the car does not roll back before the clutch bites); at 4 s the car does 14.5 m/s (48.4 rad/s × 0.3 m) in first gear, the engine near its 700 rad/s cut-off.",
+        "0D power-train (after demo_CH_powertrain): an engine with a full-load torque curve drives the vehicle through a clutch that engages between 0.5 s and 1.5 s, a gearbox, a compliant drive shaft and a final drive. Rolling resistance is a 150 N·m Coulomb brake at the wheels (it opposes the motion, so the car does not roll back before the clutch bites); at 4 s the car does 14.5 m/s (48.4 rad/s × 0.3 m) in first gear, the engine near its 700 rad/s cut-off. Checks: the overall ratio wheel / engine = 0.2857 * 0.2439 = 0.0697, so at the 700 rad/s cut-off of the torque curve the wheels would turn at 48.8 rad/s = 14.6 m/s. The terminal speed is where the engine torque equals the road load seen at the crankshaft, 150 N m * 0.0697 = 10.5 N m: on the curve segment from (600 rad/s, 250 N m) to (700 rad/s, 0) that is 695.8 rad/s, i.e. wheels 48.5 rad/s = 14.55 m/s (run: engine 695.0 rad/s, wheels 48.43 rad/s).",
     );
     let eng = b.add("engine", "Engine", 80.0, 200.0, &[("throttle", f(FnSpec::Step { t0: 0.3, y0: 0.2, t1: 0.8, y1: 1.0 }))]);
     let crank = b.add("shaft", "Crankshaft", 220.0, 120.0, &[("inertia", n(0.25)), ("speed0", n(100.0))]);

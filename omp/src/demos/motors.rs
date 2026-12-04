@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Motors", "After demo_MBS_motors: a rotary motor in angle mode swings an arm through a smooth step, a linear actuator in force mode pushes a 2 kg slider against a 200 N/m return spring along X (50 N for 0.5 s: up to 0.42 m), and a linear position motor follows a sine.");
+    let mut b = B::new("Motors", "After demo_MBS_motors: a rotary motor in angle mode swings an arm through a smooth step, a linear actuator in force mode pushes a 2 kg slider against a 200 N/m return spring along X (50 N for 0.5 s: up to 0.42 m), and a linear position motor follows a sine. Checks: the angle motor ends at 1.57 rad = 89.95 deg (run: 89.954 deg); the actuator (m = 2 kg, k = 200 N/m, c = 5 N s/m, zeta = 0.125, omega = 10 rad/s) peaks at (F / k) (1 + exp(-pi zeta / sqrt(1 - zeta^2))) = 0.25 * 1.673 = 0.418 m at t_on + pi / omega_d = 0.82 s (run: 0.418 m at 0.816 s); the position motor follows 0.2 sin(pi t) (0.2 m at 0.5 s, run 0.200 m).");
     let gnd = b.add("ground", "Ground", 80.0, 400.0, &[]);
     let arm = b.add("body", "Arm", 300.0, 80.0, &[("size", v3(0.4, 0.04, 0.04)), ("density", n(2700.0)), ("pos", v3(0.2, 0.0, 0.0))]);
     let m1 = b.add("motor_rot", "AngleMotor", 300.0, 240.0, &[("mode", ch("Angle")), ("loc_mode", ch("Relative to A")), ("offset", v3(-0.2, 0.0, 0.0)), ("fn", f(FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.5, y1: 1.57 }))]);

@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Rotating blade", "After demo_FEA_beams_rotor: a hub driven by a speed motor spins a blade of tapered Timoshenko (FPM) elements; centrifugal stiffening raises the blade frequencies.");
+    let mut b = B::new("Rotating blade", "After demo_FEA_beams_rotor: a hub driven by a speed motor spins a blade of tapered Timoshenko (FPM) elements; centrifugal stiffening raises the blade frequencies. Checks: the hub reaches 20 rad/s at 2 s, so the 3 m blade tip (r = 3.2 m) moves at 64 m/s (run: 63.8 m/s); the centrifugal tension at the root is rho A Omega^2 (r_tip^2 - r_root^2) / 2 = 16.2 kg/m * 400 / s^2 * (10.24 - 0.04) m^2 / 2 = 33.0 kN (run: peak 33.1 kN, 32.7 kN at the end).");
     let gnd = b.add("ground", "Ground", 80.0, 320.0, &[]);
     let hub = b.add("body", "Hub", 260.0, 160.0, &[("shape", ch("Cylinder")), ("radius", n(0.2)), ("length", n(0.1)), ("density", n(7800.0))]);
     let mot = b.add("motor_rot", "Drive", 260.0, 320.0, &[("mode", ch("Speed")), ("fn", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 2.0, y1: 20.0 })), ("axis", v3(0.0, 0.0, 1.0))]);

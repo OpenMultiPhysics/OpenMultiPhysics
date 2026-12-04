@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Shaft line to 3D flywheel",
-        "Coupled 0D/3D model: a speed-controlled motor (ChShaftsMotorSpeed) drives a 1D shaft line with a compliant coupling; ChShaftBodyRotation transmits the shaft rotation to a 3D flywheel turning on a revolute hinge, with an unbalance mass.",
+        "Coupled 0D/3D model: a speed-controlled motor (ChShaftsMotorSpeed) drives a 1D shaft line with a compliant coupling; ChShaftBodyRotation transmits the shaft rotation to a 3D flywheel turning on a revolute hinge, with an unbalance mass. Checks: the 110 kg, 0.3 m flywheel (J = 5.02 kg m^2 with the unbalance mass) hangs on the 200 N m/rad coupling, whose damping (0.5 N m s/rad) is far below critical, so its speed rings about the motor speed 30 rad/s (run: between 16 and 44 rad/s, mean 30.2) with period 2 pi sqrt(J / k) = 0.997 s (run: 0.997 s). The 1 kg unbalance at 0.25 m loads the bearing with m e omega^2, up to 0.49 kN at the 44 rad/s peaks (run: 0.49 kN).",
     );
     let g = b.add("shaft_ground", "MotorHousing", 60.0, 340.0, &[]);
     let m = b.add("motor_speed", "Motor", 120.0, 160.0, &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 1.0, y1: 30.0 }))]);

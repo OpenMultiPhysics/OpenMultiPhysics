@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "FEA contacts (SMC)",
-        "After demo_FEA_contacts_SMC: a soft tetrahedral block (ChContactSurfaceMesh on its boundary faces) drops onto a rigid cube and the floor, and an ANCF cable (ChContactSurfaceNodeCloud) drapes over a fixed sphere. Smooth penalty contact (ChSystemSMC, Bullet collision).",
+        "After demo_FEA_contacts_SMC: a soft tetrahedral block (ChContactSurfaceMesh on its boundary faces) drops onto a rigid cube and the floor, and an ANCF cable (ChContactSurfaceNodeCloud) drapes over a fixed sphere. Smooth penalty contact (ChSystemSMC, Bullet collision). Check: the block (0.3 x 0.08 x 0.08 m, bottom at 0.25 m) falls 0.15 m onto the 0.1 m cube, hitting at sqrt(2 h / g) = 0.175 s with 1.72 m/s, and ends resting on it with its centre at z = 0.14 m, a mean displacement of -0.15 m (run: -0.148 m); the cube stays on the floor at z = 0.050 m (run: 0.0497 m).",
     );
     b.add("floor", "Floor", 300.0, 420.0, &[("height", n(0.0)), ("size", n(1.0)), ("young", n(1e7)), ("friction", n(0.3))]);
     let block = b.add(

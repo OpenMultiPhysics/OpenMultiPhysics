@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("ANCF brick cantilever", "After demo_FEA_hexaANCF_3813: a soft cantilever of ANCF 3813 bricks (enhanced assumed strain) bends under its own weight.");
+    let mut b = B::new("ANCF brick cantilever", "After demo_FEA_hexaANCF_3813: a soft cantilever of ANCF 3813 bricks (enhanced assumed strain) bends under its own weight. Check: the self weight w = rho A g = 12.26 N/m on the 0.5 m cantilever with EI = 5.21 N m^2 gives the static tip deflection w L^4 / (8 EI) = 18.4 mm; released from rest without damping the tip swings to twice that, 36.8 mm (run: 37.2 mm at 0.109 s), with period 0.219 s = 1 / 4.57 Hz, the first bending frequency 0.5596 / L^2 sqrt(EI / (rho A)) (run: 0.219 s).");
     let bar = b.add("fe_solid", "Bar", 320.0, 200.0, &[("element", ch("Hexa ANCF 3813")), ("size", n(0.05)), ("min_size", n(0.05)), ("E", n(1e7)), ("nu", n(0.3)), ("rho", n(500.0)), ("beta", n(0.0))]);
     b.set_fe(bar, solid_box([0.0; 3], [0.5, 0.05, 0.05], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0])]));
     b.fix(bar, "root", 120.0, 200.0);

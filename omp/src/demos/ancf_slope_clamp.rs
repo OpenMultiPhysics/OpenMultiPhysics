@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "ANCF cables: clamped versus pinned",
-        "After demo_FEA_cables / demo_FEA_beams_constr: two ANCF cables hang under gravity. One end of the first is clamped (Fixed Support + Slope Clamp, ChLinkNodeSlopeFrame keeps its slope horizontal); the second is only pinned and swings down.",
+        "After demo_FEA_cables / demo_FEA_beams_constr: two ANCF cables hang under gravity. One end of the first is clamped (Fixed Support + Slope Clamp, ChLinkNodeSlopeFrame keeps its slope horizontal); the second is only pinned and swings down. Checks: the clamped cable (d = 20 mm, E = 200 MPa, EI = 1.57 N m^2, rho A = 0.314 kg/m) sags statically by w L^4 / (8 EI) = 0.245 m under its weight, so it swings to about twice that, with first period 2 pi / (3.516 / L^2 sqrt(EI / (rho A))) = 0.80 s (run: tip -0.451 m at 0.39 s, period 0.78 s; large deflections stiffen it slightly and shorten the reach); the pinned cable whips past the rigid-rod tip speed sqrt(3 g L) = 5.42 m/s (run: 5.66 m/s).",
     );
     let mk = |b: &mut B, name: &str, x: f32, y: f64| {
         let c = b.add(

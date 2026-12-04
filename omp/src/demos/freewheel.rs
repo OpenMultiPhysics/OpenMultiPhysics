@@ -4,7 +4,7 @@ use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
-    let mut b = B::new("Freewheel", "A sinusoidal angle motor drives a ratcheting freewheel (ChShaftsFreewheel): the output only turns forward. Uses the iterative ChSolverBB, which enforces the freewheel's one-sided limits.");
+    let mut b = B::new("Freewheel", "A sinusoidal angle motor drives a ratcheting freewheel (ChShaftsFreewheel): the output only turns forward. Uses the iterative ChSolverBB, which enforces the freewheel's one-sided limits. Checks: the output never turns backwards (speed minimum 0); the first forward stroke of the driver (peak speed 2 pi rad/s) carries it to 6.28 rad/s, and afterwards it coasts down against the brake at tmax / J = 0.05 / 0.2 = 0.25 rad/s^2, so at 4 s its speed is 2 pi - 0.25 * 4 = 5.283 rad/s (run: 5.283 rad/s). The driver (+-1 rad) never catches up with the output again, so the pawl engages only during that first stroke.");
     let g = b.add("shaft_ground", "Ground", 60.0, 340.0, &[]);
     let m = b.add("motor_angle", "Oscillator", 160.0, 200.0, &[("angle", f(FnSpec::Sine { amp: 1.0, freq: 1.0, phase: 0.0, offset: 0.0 }))]);
     let s1 = b.add("shaft", "Driver", 300.0, 100.0, &[("inertia", n(0.01))]);

@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Torsional vibration",
-        "Three inertias connected by torsion springs, the first one grounded through a flexible coupling. Chrono::Modal computes the torsional natural frequencies; switch the study to Transient to see the response to a torque step.",
+        "Three inertias connected by torsion springs, the first one grounded through a flexible coupling. Chrono::Modal computes the torsional natural frequencies; switch the study to Transient to see the response to a torque step. Check: the eigenvalues of J^-1 K for J = diag(1.2, 0.4, 0.8) kg m^2 and the stiffness matrix [[70, -20, 0], [-20, 30, -10], [0, -10, 10]] * 1e3 N m/rad are 12.865, 31.923 and 50.094 Hz (run: 12.8648, 31.9231, 50.0940 Hz).",
     );
     let g = b.add("shaft_ground", "Ground", 60.0, 300.0, &[]);
     let k0 = b.add("torsion_spring", "Coupling", 180.0, 200.0, &[("k", n(5.0e4)), ("c", n(2.0))]);

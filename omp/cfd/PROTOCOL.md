@@ -283,9 +283,12 @@ Applies boundaries, initial flow, objects, then `lbm.run(0)` (initialization: da
 
 ### `STEP n revox field`
 Runs `n` LBM time steps, re-voxelizing moving objects every `revox` steps (≥ 1) with their poses advanced by
-`v·k`, `w·k`. Forces and torques of moving objects are evaluated after **every** LBM step (their force jumps at each
-re-voxelization; a sample per block would be phase-biased) and of resting objects after every block; heat sums after
-every block. All are **averaged** over the evaluations of the call (the fresh-cell impulses of the moves included). `field` = 1 also returns the slice. Reply:
+`v·k`, `w·k`. Forces and torques of all objects are evaluated after **every** LBM step: moving objects on the host
+(their force jumps at each re-voxelization; a sample per block would be phase-biased), resting objects on the device
+(kernel `omp_force_rest` adds the momentum exchange of their own cells, one list for all resting objects, to per-cell
+sums after every step; a sample per block
+would alias the lattice's high-frequency force oscillations: the mean of a call would depend on where its steps fall in
+the block); the heat of thermal shells after every step. With objects, sources, marker sets or thermal shells the call runs step by step. All are **averaged** over the evaluations of the call (the fresh-cell impulses of the moves included). `field` = 1 also returns the slice. Reply:
 ```
 @@OMP STEP <t (total LBM steps)> <max |u| of the fluid> <MLUPs of this call>
 @@OMP SCAL <substeps> <F_1> … <F_ns+nt>                 with SCALARS only

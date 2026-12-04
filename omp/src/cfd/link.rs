@@ -252,6 +252,9 @@ struct Obj {
     /// correlation heat of the thermal node not yet given to the fluid [J], and the heat given to it in the last step [W]
     heat_pending: f64,
     q_fluid: f64,
+    /// the pose (lattice units) last sent while the object was at rest: sent again unchanged while it stays there, so the
+    /// lattice keeps it voxelized once (a body wired to a fixed or held body moves by the solver's round-off only)
+    rest: Option<(V3, [f64; 4])>,
 }
 
 impl Obj {
@@ -1104,6 +1107,7 @@ pub(crate) fn build(
                         u_sum: 0.0,
                         heat_pending: 0.0,
                         q_fluid: 0.0,
+                        rest: None,
                     };
                     // geometry in object-local coordinates [m]
                     let mut mesh: Vec<Tri> = vec![];
@@ -1856,6 +1860,25 @@ impl Dom {
                 vl[2] = 0.0;
                 wl = [0.0, 0.0, wl[2]];
                 ql = qaxis([0.0, 0.0, 1.0], yaw(q));
+            }
+            // at rest (fixed, or wired to a body that holds still up to the solver's round-off: below 10⁻⁷ cells per LBM
+            // step): zero velocities and the same pose as before while it stays within 0.05 cells, so the lattice
+            // voxelizes it once and sums its force over every step (a moving pose is re-voxelized every 'revox' steps)
+            if o.ibm.is_none() && o.rotor.is_none() {
+                let reach_l = (o.reach / dx).max(1.0);
+                if norm(vl) < 1e-7 && norm(wl) * reach_l < 1e-7 {
+                    vl = [0.0; 3];
+                    wl = [0.0; 3];
+                    match o.rest {
+                        Some((c_r, q_r)) if norm(sub(cl, c_r)) < 0.05 && 2.0 * (q_r[0] * ql[0] + q_r[1] * ql[1] + q_r[2] * ql[2] + q_r[3] * ql[3]).abs().min(1.0).acos() * reach_l < 0.05 => {
+                            cl = c_r;
+                            ql = q_r;
+                        }
+                        _ => o.rest = Some((cl, ql)),
+                    }
+                } else {
+                    o.rest = None;
+                }
             }
             if o.ibm.is_none() && lag_steps != 0.0 {
                 // the pose at the lattice's time: the helper advances a moving object from its last pose by whole LBM

@@ -214,6 +214,7 @@ demos! {
     ref_ecompressor_ac: "0D", "Refrigeration", "Electric A/C compressor: DC motor, shaft and R-134a cycle cooling a cabin", "";
     ref_heat_pump_pid: "0D", "Refrigeration", "Room air conditioner: PID variable speed versus on/off thermostat", "";
     cfd_cylinder_2d: "2D", "Flow past bodies", "Kármán vortex street behind a cylinder (Re = 100)", "";
+    cfd_cow: "3D", "Flow past bodies", "Aerodynamics of a cow: wind loads on a Holstein standing on the ground", "";
     cfd_viv_2d: "2D+3D", "Fluid–structure interaction", "Vortex-induced vibration of a spring-mounted cylinder", "";
     cfd_flag_2d: "1D+2D", "Fluid–structure interaction", "Flexible flag behind a cylinder (2D, detailed FSI)", "";
     cfd_flex_wing: "2D+3D", "Fluid–structure interaction", "Flexible wing (detailed FSI)", "";

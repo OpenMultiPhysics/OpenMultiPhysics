@@ -101,7 +101,7 @@ pub fn defs() -> Vec<CompDef> {
             num("p_amb", "Ambient pressure", "Ambient", "Pa", 101325.0).help("State of gas interfaces left unconnected (they open to the ambient)."),
             num("T_amb", "Ambient temperature", "Ambient", "K", 300.0),
             num("cfl", "CFL number", "Solver", "-", 0.8).help("Acoustic Courant number of the pipe cells (≤ 1); the network sub-steps inside every study step."),
-            num("chem_tmin", "Chemistry frozen below", "Solver", "K", 700.0).help("Kinetics are skipped in gas colder than this to save time. No reactions proceed there on engine time scales."),
+            num("chem_tmin", "Chemistry frozen below", "Solver", "K", 700.0).help("Kinetics are skipped in gas colder than this to save time. No reactions proceed there on engine time scales. Chemistry = Equilibrium is not frozen: cold premixed fuel in an equilibrium volume or pipe burns at once."),
             num("rtol", "Kinetics relative tolerance", "Solver", "-", 1e-7),
             num("atol", "Kinetics absolute tolerance", "Solver", "-", 1e-14),
             text("species_out", "Species reported (mole fractions)", "Output", "O2, CO2, H2O, CO, NO"),

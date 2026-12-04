@@ -207,6 +207,17 @@ impl Chem {
                 return Ok(te);
             }
             self.warm.remove(&key);
+            // a fresh mixture (fuel just mixed into cold air: C and H only in a trace of fuel) gives a poor first
+            // guess of the element potentials; retry from its complete-combustion products, which hold every
+            // element in a major species, before falling back to Cantera
+            if let Ok(yc) = self.mech.complete_combustion(y) {
+                let mut w = Warm::default();
+                if let Some((te, ye)) = fast.uv(&self.mech, rho, e, &yc, t, &mut w) {
+                    y.copy_from_slice(&ye);
+                    self.warm.insert(key, w);
+                    return Ok(te);
+                }
+            }
         }
         self.react(kind, t, rho, e, y, dt)
     }

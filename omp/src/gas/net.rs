@@ -1552,13 +1552,20 @@ impl Runtime {
     /// chemistry is operator-split, which is first order in dt / τ for a volume whose gas is renewed within a few
     /// steps (τ = residence time): a stirred reactor then runs too hot and leaks unburned fuel. A reactive volume
     /// with through-flow gets sub-steps of at most 2 % of its residence time (at most 20 per step). Models with
-    /// cylinders (crank-angle events inside the chemistry) or reactive ducts keep one call per step, as do closed
-    /// volumes.
+    /// cylinders (crank-angle events inside the chemistry) keep one call per step, as do closed volumes. A
+    /// reactive pipe gets a chemistry call at least once per transit time of a cell at its fastest flow speed
+    /// (at most 20 per step), so that the gas does not cross many cells between two calls.
     fn chem_substeps(&self, dt: f64) -> usize {
-        if !self.cyls.is_empty() || self.pipes.iter().any(|p| p.chem != ChemKind::None) {
+        if !self.cyls.is_empty() {
             return 1;
         }
         let mut k = 1.0f64;
+        for p in self.pipes.iter().filter(|p| p.chem != ChemKind::None) {
+            let u = p.prim.iter().map(|q| q.u.abs()).fold(0.0, f64::max);
+            if u.is_finite() && p.dx > 0.0 {
+                k = k.max(dt * u / p.dx);
+            }
+        }
         for v in &self.vols {
             if v.fixed.is_none() && v.chem != ChemKind::None && v.thru > 0.0 && v.m.is_finite() && v.m > 0.0 {
                 // thru counts the mass flowing in plus the mass flowing out: m / thru is half the residence time
@@ -1927,7 +1934,8 @@ impl Runtime {
                     }
                     _ => q.t,
                 };
-                if t_rate < tmin {
+                // equilibrium chemistry has no kinetic freeze: cold fuel–air must be able to burn to its equilibrium
+                if t_rate < tmin && kind != ChemKind::Equilibrium {
                     continue;
                 }
                 let mut y: Vec<f64> = p.y[i * ns..(i + 1) * ns].to_vec();

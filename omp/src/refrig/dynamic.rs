@@ -26,18 +26,19 @@
 //!
 //! Time integration is backward Euler with adaptive sub-steps. Unknowns per volume: ln p, h and the
 //! temperature of the secondary stream entering the cell. The Newton matrix of the ring is banded when
-//! the volumes are numbered from both ends alternately. Valve controllers act between sub-steps.
+//! the volumes are numbered from both ends alternately; the counter-flow coupling of the two sides of
+//! an internal heat exchanger widens the band to the distance between the partner cells (the matrix
+//! is then nearly full, which is cheap for the few tens of volumes of a loop). Valve controllers act
+//! between sub-steps.
 
 use super::cycle::{Arr, Elem, Hx, Loop, Sec, VMode, HS};
-use super::fluid::{root, Fluid, State};
+use super::fluid::{root, Fluid, State, NEAR_CRIT};
 use std::sync::Arc;
 
 /// Scale of the secondary temperature unknown [K].
 const TS: f64 = 100.0;
 /// Unknowns per volume.
 const NU: usize = 3;
-/// Half bandwidth of the Newton matrix (neighbors in the ring are at most two positions apart).
-const KB: usize = 2 * NU + NU - 1;
 /// Smallest pressure difference below which a link turns from the square-root to a linear law [Pa].
 const DP_LIN: f64 = 20.0;
 /// Finite-difference steps of the unknowns.
@@ -202,26 +203,27 @@ pub struct Dynamic {
 /// Banded matrix with room for the fill-in of row pivoting.
 struct Band {
     n: usize,
+    /// half bandwidth
+    kb: usize,
     a: Vec<f64>,
 }
 
 impl Band {
-    const W: usize = 3 * KB + 1;
-
-    fn new(n: usize) -> Band {
-        Band { n, a: vec![0.0; n * Self::W] }
+    fn new(n: usize, kb: usize) -> Band {
+        Band { n, kb, a: vec![0.0; n * (3 * kb + 1)] }
     }
 
     fn at(&mut self, i: usize, j: usize) -> &mut f64 {
-        &mut self.a[i * Self::W + j + KB - i]
+        let w = 3 * self.kb + 1;
+        &mut self.a[i * w + j + self.kb - i]
     }
 
     /// Gaussian elimination with partial pivoting; None when singular.
     fn solve(mut self, mut b: Vec<f64>) -> Option<Vec<f64>> {
-        let n = self.n;
+        let (n, kb) = (self.n, self.kb);
         for k in 0..n {
-            let last_row = (k + KB).min(n - 1);
-            let last_col = (k + 2 * KB).min(n - 1);
+            let last_row = (k + kb).min(n - 1);
+            let last_col = (k + 2 * kb).min(n - 1);
             let mut piv = k;
             let mut best = self.at(k, k).abs();
             for r in k + 1..=last_row {
@@ -256,7 +258,7 @@ impl Band {
         }
         for i in (0..n).rev() {
             let mut s = b[i];
-            for (j, bj) in b.iter().enumerate().take((i + 2 * KB).min(n - 1) + 1).skip(i + 1) {
+            for (j, bj) in b.iter().enumerate().take((i + 2 * kb).min(n - 1) + 1).skip(i + 1) {
                 s -= *self.at(i, j) * bj;
             }
             b[i] = s / *self.at(i, i);
@@ -651,7 +653,7 @@ impl Dynamic {
     /// would cross one stops just beyond it, so the next matrix sees the other side.
     fn stop_at_saturation(f: &Fluid, old: &[f64; NU], new: &mut [f64; NU]) {
         let (p0, p1) = (old[0].exp(), new[0].exp());
-        if p0 >= 0.999 * f.pc || p1 >= 0.999 * f.pc {
+        if p0 >= NEAR_CRIT * f.pc || p1 >= NEAR_CRIT * f.pc {
             return;
         }
         let (a, b) = (f.sat(p0), f.sat(p1));
@@ -685,15 +687,29 @@ impl Dynamic {
         let (mut pr, mut fl, mut r, mut nr) = self.eval(lp, &y, &old, inp, h);
         // position of a volume in the matrix: both ends of the ring alternately
         let pos = |i: usize| if i <= (n - 1) / 2 { 2 * i } else { 2 * (n - 1 - i) + 1 };
+        // half bandwidth: the ring neighbors of a volume, and the counter-flow partner cell of an
+        // internal heat exchanger (its heat flow depends on the partner's temperature), which can be
+        // far away in the numbering
+        let kb = {
+            let mut span = 2;
+            for (i, nd) in self.nodes.iter().enumerate() {
+                for j in [(i + n - 1) % n, (i + 1) % n].into_iter().chain(nd.pair) {
+                    span = span.max(pos(i).abs_diff(pos(j)));
+                }
+            }
+            NU * span + NU - 1
+        };
         let merit = |r: &[[f64; NU]]| r.iter().flatten().map(|v| v * v).sum::<f64>();
         for it in 0..18 {
             if nr < 1e-7 {
                 return Some((y, it));
             }
-            let mut jac = Band::new(NU * n);
+            let mut jac = Band::new(NU * n, kb);
             for j in 0..n {
                 let (jm, jp) = ((j + n - 1) % n, (j + 1) % n);
                 let mut rows = vec![jm, j, jp];
+                // the heat flow of the partner cell of an internal heat exchanger depends on this volume
+                rows.extend(self.nodes[j].pair);
                 rows.sort_unstable();
                 rows.dedup();
                 for c in 0..NU {
@@ -911,11 +927,19 @@ impl Dynamic {
         for ix in lp.ihx.iter_mut() {
             ix.q = 0.0;
         }
+        // fraction of a temperature change of the secondary at the inlet that reaches its outlet (stream
+        // through the cells in series: each cell passes 1 − k/C of it)
+        let mut pass = vec![1.0; lp.hxs.len()];
         for (i, node) in self.nodes.iter().enumerate() {
             let p = &pr[i];
             match node.kind {
                 Kind::Hx(j, k) => {
                     let hx = &mut lp.hxs[j];
+                    if let Sec::Stream { c, .. } = hx.sec
+                        && c * hx.fan_now > 1e-9
+                    {
+                        pass[j] *= (1.0 - p.k / (c * hx.fan_now)).clamp(0.0, 1.0);
+                    }
                     if k == 0 {
                         let up = fl[(i + n - 1) % n];
                         hx.h_in = up.h_to;
@@ -937,12 +961,21 @@ impl Dynamic {
                 Kind::IhxHot(..) => {}
             }
         }
-        for hx in lp.hxs.iter_mut() {
-            // conductance and outlet temperature of the secondary side as a whole
+        for (hx, pass) in lp.hxs.iter_mut().zip(pass) {
+            // dQ/dT of the secondary at the inlet and outlet temperature of the secondary side as a whole. The
+            // conductances of the cells already are effectiveness-based (k = C·(1 − e^(−UA/C))): across a
+            // stream in series the inlet change decays by the product of the cells' (1 − k/C), with the
+            // stream split between the cells (cross flow) every cell sees it in full and the conductances add.
             match hx.sec {
-                Sec::Stream { c, .. } => {
+                Sec::Stream { c, arr } => {
                     let c = c * hx.fan_now;
-                    hx.g = if c > 1e-9 { c * (1.0 - (-hx.g / c).exp()) } else { 0.0 };
+                    hx.g = if c <= 1e-9 {
+                        0.0
+                    } else if arr == Arr::Cross {
+                        hx.g
+                    } else {
+                        c * (1.0 - pass)
+                    };
                     hx.t_sec_out = if c > 1e-9 { hx.t_sec - hx.q / c } else { hx.t_sec };
                 }
                 Sec::Wall => hx.t_sec_out = hx.t_sec,

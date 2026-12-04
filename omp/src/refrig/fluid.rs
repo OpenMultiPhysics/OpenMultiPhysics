@@ -54,6 +54,12 @@ pub const FLUIDS: &[&str] = &["R-134a (HFC-134a)", "R-744 (carbon dioxide)", "R-
 /// Cantera mechanism file with the pure fluids.
 pub const FILE: &str = "liquidvapor.yaml";
 
+/// Fraction of the critical pressure above which a table row is built as supercritical (no dome: the
+/// liquid and vapor states of the row coincide at the critical state). Cantera's saturation setters
+/// (and the fallback bisection on T_sat) lose accuracy or fail within about 0.1 % of the critical
+/// pressure, where the dome is also negligibly narrow; the dome of the interpolated rows closes
+/// continuously at the first such row.
+pub const NEAR_CRIT: f64 = 0.999;
 const NROWS: usize = 120;
 const NL: usize = 32;
 const NV: usize = 48;
@@ -283,7 +289,7 @@ impl Fluid {
         let mut rows = Vec::with_capacity(NROWS);
         for i in 0..NROWS {
             let p = (lp0 + dlp * i as f64).exp();
-            let sub = p < 0.999 * pc;
+            let sub = p < NEAR_CRIT * pc;
             // saturated state at p: Cantera's Psat setter, else (it may not converge close to the critical
             // point) bisection on the saturation temperature with the Tsat setter
             let sat_px = |x: f64| -> Result<crate::gas::cantera::PureState, String> {
@@ -513,7 +519,7 @@ impl Fluid {
 
     /// Saturation dome for diagrams: (h_l, h_v, s_l, s_v, T_sat, p) from p_min up to the critical point.
     pub fn dome(&self, n: usize) -> Vec<(f64, f64, f64, f64, f64, f64)> {
-        let lp1 = (0.999 * self.pc).ln();
+        let lp1 = (NEAR_CRIT * self.pc).ln();
         let mut v: Vec<(f64, f64, f64, f64, f64, f64)> = (0..n)
             .map(|i| {
                 let p = (self.lp0 + (lp1 - self.lp0) * i as f64 / (n - 1) as f64).exp();

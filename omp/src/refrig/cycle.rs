@@ -281,7 +281,12 @@ impl Hx {
     }
 
     /// One pass along the segments with the secondary at `ts0` at the refrigerant inlet:
-    /// (outlet enthalpy, duty, mass, secondary temperature at the refrigerant outlet, Σ ε·C).
+    /// (outlet enthalpy, duty, mass, secondary temperature at the refrigerant outlet, conductance dQ/dT_sec).
+    ///
+    /// The conductance of the segments already is effectiveness based (k = ε·C_min ≤ C_sec). Cross flow and a
+    /// wall secondary: every segment sees the inlet temperature, the conductances add. A stream through the
+    /// segments in series (counter / parallel flow): a change of its inlet temperature reaches the outlet
+    /// decayed by Π(1 − k/C_sec), so dQ/dT_sec = C_sec·(1 − Π(1 − k/C_sec)).
     #[allow(clippy::too_many_arguments)]
     fn pass(&self, f: &Fluid, p: f64, h_in: f64, mdot: f64, ts0: f64, c_sec: f64, mut path: Option<&mut Vec<(f64, f64)>>) -> (f64, f64, f64, f64, f64) {
         let arr = match self.sec {
@@ -289,6 +294,7 @@ impl Hx {
             Sec::Wall => None,
         };
         let (mut h, mut ts, mut m, mut q, mut g) = (h_in, ts0, 0.0, 0.0, 0.0);
+        let mut surv = 1.0;
         for _ in 0..self.nseg {
             let local = if matches!(arr, Some(Arr::Counter | Arr::Parallel)) { ts } else { ts0 };
             let (dq, hn, dm, k) = self.segment(f, p, h, mdot, local, c_sec);
@@ -296,6 +302,9 @@ impl Hx {
             m += dm;
             q += dq;
             g += k;
+            if matches!(arr, Some(Arr::Counter | Arr::Parallel)) && c_sec > 1e-9 {
+                surv *= (1.0 - k / c_sec).clamp(0.0, 1.0);
+            }
             match arr {
                 // counter flow: marching against the secondary, which lost dq on its way through the segment
                 Some(Arr::Counter) => ts += dq / c_sec,
@@ -305,6 +314,9 @@ impl Hx {
             if let Some(pp) = path.as_deref_mut() {
                 pp.push((p, h));
             }
+        }
+        if matches!(arr, Some(Arr::Counter | Arr::Parallel)) {
+            g = if c_sec > 1e-9 { c_sec * (1.0 - surv) } else { 0.0 };
         }
         (h, q, m, ts, g)
     }
@@ -328,12 +340,11 @@ impl Hx {
                 let (lo, hi) = (ts_in.min(t_r) - 1.0, ts_in.max(t_r) + 1.0);
                 let tso = super::fluid::root(&|tso: f64| self.pass(f, p, h_in, mdot, tso, c_sec, None).3 - ts_in, lo, hi, 1e-5);
                 let r = self.pass(f, p, h_in, mdot, tso, c_sec, if rec { Some(&mut path) } else { None });
-                (r.0, r.1, r.2, tso, c_sec * (1.0 - (-(r.4 / c_sec)).exp()))
+                (r.0, r.1, r.2, tso, r.4)
             }
             Some(Arr::Counter | Arr::Parallel) => {
                 let r = self.pass(f, p, h_in, mdot, ts_in, c_sec, if rec { Some(&mut path) } else { None });
-                let g = if c_sec > 1e-9 { c_sec * (1.0 - (-(r.4 / c_sec)).exp()) } else { 0.0 };
-                (r.0, r.1, r.2, if arr == Some(Arr::Parallel) { r.3 } else { ts_in }, g)
+                (r.0, r.1, r.2, if arr == Some(Arr::Parallel) { r.3 } else { ts_in }, r.4)
             }
             Some(Arr::Cross) => {
                 let r = self.pass(f, p, h_in, mdot, ts_in, c_sec, if rec { Some(&mut path) } else { None });

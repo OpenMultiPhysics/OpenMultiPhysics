@@ -1,0 +1,28 @@
+//! Implicit bond-based peridynamics (ChMatterPeriBBimplicit) runs on the linearized Euler integrator whatever the study
+//! asks for. Its compliant bond constraints assume one linear solve per step with c = 1/h (the formulas of a compliant
+//! NSC contact); the Newton integrators (Euler implicit, HHT, Newmark) iterate on multiplier increments and leave the
+//! bonds rigid at convergence, which gave a wrong response (HHT: off by about 7.7e6).
+//!
+//! `needs_linearized_euler` is the rule the run and the model check apply: it must name the bond-based implicit
+//! material for the `peri_implicit` example with HHT selected, and stay silent for the explicit bond-based example
+//! (`peri_elastic`), which has no such constraint. The example itself, with its own integrator, runs.
+
+use crate::common::*;
+use omp::assemble::needs_linearized_euler;
+
+#[test]
+fn peri_implicit_bonds_force_linearized_euler() {
+    for integrator in [Integrator::Hht, Integrator::Newmark, Integrator::EulerImplicit] {
+        let mut p = demo_id("peri_implicit");
+        p.study.integrator = integrator;
+        let why = needs_linearized_euler(&p);
+        assert!(why.map(|w| w.contains("peridynamic")).unwrap_or(false), "peri_implicit with {integrator:?}: {why:?}");
+        let mut q = demo_id("peri_elastic");
+        q.study.integrator = integrator;
+        assert!(needs_linearized_euler(&q).is_none(), "peri_elastic with {integrator:?}: {:?}", needs_linearized_euler(&q));
+    }
+    let mut p = demo_id("peri_implicit");
+    p.study.t_end = p.study.t_end.min(0.02);
+    let r = run(&p, 0);
+    assert!(r.data.iter().flatten().all(|v| v.is_finite()), "the implicit peridynamic example gives non-finite results");
+}

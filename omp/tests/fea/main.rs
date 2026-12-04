@@ -38,6 +38,8 @@ mod modal_effective_mass_reduced;
 mod modal_reduction_unsupported_and_iga;
 mod modal_requests;
 mod multiphysics_gravity;
+mod peri_implicit_bonds_force_linearized_euler;
+mod peri_liquid_pressure_stiffness_default;
 mod plate_uniform_pressure;
 mod prestressed_beam_modes;
 mod rayleigh_damping_decay;

@@ -866,6 +866,11 @@ pub fn needs_linearized_euler(project: &Project) -> Option<&'static str> {
     if project.study.integrator != crate::model::Integrator::Hht && project.components.iter().any(|c| c.kind == "vehicle_tracked") {
         return Some("a tracked vehicle (Euler implicit and Newmark diverge on the track contacts; HHT works)");
     }
+    // Implicit bond-based peridynamics: its compliant bond constraints assume one solve per step for the
+    // total impulses with c = 1/h (Chrono ChMatterPeriBBimplicit); the Newton integrators make the bonds rigid
+    if project.components.iter().any(|c| c.kind == "peri_solid" && matches!(c.params.get("material"), Some(crate::model::Value::Choice(s)) if s == PERI_MATERIALS[1])) {
+        return Some("implicit bond-based peridynamics (its compliant bonds assume one linearized solve per step)");
+    }
     None
 }
 

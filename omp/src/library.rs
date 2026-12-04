@@ -604,7 +604,7 @@ fn more_chrono() -> Vec<CompDef> {
                 let peri_mats: &'static [&'static str] = crate::assemble::PERI_MATERIALS;
                 let elastic: &'static [&'static str] = &["Bond-based (ChMatterPeriBB)", "Bond-based implicit (ChMatterPeriBBimplicit)", "Linear elastic state-based (ChMatterPeriLinearElastic)"];
                 let springs: &'static [&'static str] = &["Springs (ChMatterPeriSprings)", "Breakable springs (ChMatterPeriSpringsBreakable)"];
-                let breakable: &'static [&'static str] = &["Bond-based (ChMatterPeriBB)", "Bond-based implicit (ChMatterPeriBBimplicit)", "Linear elastic state-based (ChMatterPeriLinearElastic)", "Breakable springs (ChMatterPeriSpringsBreakable)"];
+                let breakable: &'static [&'static str] = &["Bond-based (ChMatterPeriBB)", "Bond-based implicit (ChMatterPeriBBimplicit)", "Breakable springs (ChMatterPeriSpringsBreakable)"];
                 vec![
                     choice("material", "Material model", "Material", peri_mats, "Bond-based (ChMatterPeriBB)"),
                     num("E", "Young's modulus", "Material", "Pa", 45e6).when("material", elastic),
@@ -614,7 +614,7 @@ fn more_chrono() -> Vec<CompDef> {
                     num("k", "Bond stiffness", "Material", "N/m", 100.0).when("material", springs),
                     num("r", "Bond damping", "Material", "N·s/m", 10.0).when("material", springs),
                     num("viscosity", "Viscosity", "Material", "Pa·s", 0.01).when("material", &["Liquid (ChMatterPeriLiquid)"]),
-                    num("pstiff", "Pressure stiffness", "Material", "-", 100.0).when("material", &["Liquid (ChMatterPeriLiquid)"]),
+                    num("pstiff", "Pressure stiffness", "Material", "m²/s²", 2500.0).when("material", &["Liquid (ChMatterPeriLiquid)"]),
                     num("density", "Density", "Material", "kg/m³", 1000.0),
                     boolean("gravity", "Gravity (self weight)", "Material", true).help("The gravity of the Run Setup acts on the particles. Off: this solid or liquid is weightless."),
                     choice("shape", "Shape", "Geometry", &["Box", "Sphere"], "Box"),

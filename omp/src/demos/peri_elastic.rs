@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     peri_impact(
         "Peridynamic elastic slab",
-        "After demo_PERI_elastic: a bond-based peridynamic slab (ChMatterPeriBB), clamped along one edge, is hit by a heavy sphere and vibrates elastically. Particles at the surface collide with the sphere (smooth contact).",
+        "After demo_PERI_elastic: a bond-based peridynamic slab (ChMatterPeriBB), clamped along one edge, is hit by a heavy sphere and vibrates elastically. Particles at the surface collide with the sphere (smooth contact). Checks: before contact the sphere falls freely, v = -5.5 - 9.81 t (run: -6.48 m/s at 0.1 s, as expected); it hits the slab at about 0.12 s with 0.2 MJ of kinetic energy and rebounds with +3.0 m/s at 0.2 s while the slab rings (no bond can break, max stretch 0). The explicit step must stay below the lattice crossing time of the P wave: spacing / c = 0.267 m / sqrt((lambda + 2 mu) / rho) = 0.267 / 232 m/s = 1.15 ms for E = 45 MPa, nu = 1/4 (the example uses 0.5 ms).",
         "Bond-based (ChMatterPeriBB)",
         45e6,
         0.0,

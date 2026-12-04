@@ -1225,6 +1225,13 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     crate::cfd::link::validate(p, &mut out);
     housing_checks(p, &mut out);
     ydir_checks(p, &mut out);
+    // ChMatterPeriLinearElastic does not use its critical stretch (its bond-breaking is marked "not ready to use" in
+    // Chrono): the bonds of that material never break whatever 'max_stretch' says
+    for c in p.components.iter().filter(|c| c.kind == "peri_solid" && choice(c, "material").starts_with("Linear elastic state-based")) {
+        if num(c, "max_stretch").is_some_and(|v| v > 0.0) {
+            warn(&mut out, Some(c.id), "the linear elastic state-based material (ChMatterPeriLinearElastic) ignores the critical bond stretch: its bonds never break, so there is no cracking or fragmentation. Use the bond-based material (ChMatterPeriBB or the implicit one) or the breakable springs for fracture, or set the critical stretch to 0".into());
+        }
+    }
     crate::refrig::validate(p, &mut out);
     crate::chem::check(p, &mut out);
     for r in p.referenced_params() {

@@ -123,7 +123,7 @@ demos! {
     csg_bracket: "3D", "FEA solids", "Bracket from boolean primitives, graded tet mesh", "";
     hexa_ancf: "3D", "FEA solids", "ANCF 3813 brick cantilever", "demo_FEA_hexaANCF_3813";
     hexa20: "3D", "FEA solids", "Hexa 20 cantilever modes", "";
-    hexa_ancf_plastic: "3D", "FEA solids", "Elastoplastic ANCF brick cantilever (J2)", "demo_FEA_hexaANCF_3813_9";
+    hexa_ancf_plastic: "3D", "FEA solids", "Elastoplastic ANCF brick bar (J2, uniaxial pull)", "demo_FEA_hexaANCF_3813_9";
     tied_blocks: "3D", "FEA solids", "Tied non-matching meshes (node-to-face)", "";
     fea_contacts: "3D", "FEA solids", "FEA contacts: soft block and cable (SMC)", "demo_FEA_contacts_SMC";
     fea_contacts_nsc: "3D", "FEA solids", "FEA contacts with NSC and ADMM", "demo_FEA_contacts_NSC";
@@ -133,7 +133,7 @@ demos! {
     hyperelastic: "3D", "FEA solids", "Hyperelastic Neo-Hookean block", "";
     peri_elastic: "3D", "Peridynamics", "Peridynamic elastic slab hit by a sphere", "demo_PERI_elastic";
     peri_fracture: "3D", "Peridynamics", "Peridynamic fracture of a brittle slab", "demo_PERI_fracture";
-    peri_implicit: "3D", "Peridynamics", "State-based peridynamic slab with breakable bonds", "demo_PERI_elastic";
+    peri_implicit: "3D", "Peridynamics", "Bond-based implicit peridynamic slab with fracture", "demo_PERI_implicit";
     hmmwv: "3D", "Vehicle", "HMMWV acceleration on rigid terrain", "demo_VEH_HMMWV";
     sedan_lane_change: "3D", "Vehicle", "Sedan double lane change (path follower)", "demo_VEH_paths";
     scm_vehicle: "3D", "Vehicle", "HMMWV on SCM deformable soil", "demo_VEH_SCMTerrain_WheeledVehicle";

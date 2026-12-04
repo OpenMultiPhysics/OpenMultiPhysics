@@ -178,7 +178,7 @@ list_libs() {
 # lib_folders: the folders below lib/ that exist and hold libraries (not lib/fluidx3d, which holds executables)
 lib_folders() {
   local d
-  for d in "$LIBDIR"/*/; do if [ -d "$d" ] && [ "$(basename "$d")" != fluidx3d ]; then basename "$d"; fi; done
+  for d in "$LIBDIR"/*/; do if [ -d "$d" ] && [ "$(basename "$d")" != fluidx3d ] && [ "$(basename "$d")" != ffmpeg ]; then basename "$d"; fi; done
 }
 is_elf() { [ "$(head -c4 "$1" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; }
 
@@ -587,6 +587,22 @@ if [ -n "$DATA_SRC" ]; then
   cp -R "$DATA_SRC/vehicle" "$PKG/data/vehicle"
   rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
   [ -d "$DATA_SRC/colormaps" ] && cp -R "$DATA_SRC/colormaps" "$PKG/data/colormaps"
+fi
+# ffmpeg for the MP4 export of the animations: an LGPL build of the stand-alone program (see
+# scripts/fetch_ffmpeg.sh), run as a separate process and found by the app in lib/ffmpeg. It has no shared libraries.
+# Without it the GUI asks the user to install ffmpeg.
+FF_DIR="${OMP_FFMPEG_DIR:-$ROOT/build/ffmpeg}"
+if [ -f "$FF_DIR/ffmpeg$EXE" ]; then
+  mkdir -p "$LIBDIR/ffmpeg"
+  cp "$FF_DIR/ffmpeg$EXE" "$LIBDIR/ffmpeg/"
+  chmod u+w,a+x "$LIBDIR/ffmpeg/ffmpeg$EXE"
+  printf '%s\t%s\n' "$LIBDIR/ffmpeg/ffmpeg$EXE" "$FF_DIR/ffmpeg$EXE" >> "$MANIFEST"
+  for n in SOURCE.txt LICENSE-BtbN.txt; do [ -f "$FF_DIR/$n" ] && cp "$FF_DIR/$n" "$LIBDIR/ffmpeg/$n"; done
+  echo "== ffmpeg: $FF_DIR/ffmpeg$EXE"
+elif [ -n "${OMP_REQUIRE_FFMPEG:-}" ] && [ "${OMP_REQUIRE_FFMPEG}" != 0 ]; then
+  die "no ffmpeg in $FF_DIR (scripts/fetch_ffmpeg.sh), but OMP_REQUIRE_FFMPEG is set"
+else
+  echo "warning: no ffmpeg in $FF_DIR: MP4 export needs ffmpeg installed on the user's machine" >&2
 fi
 # Cantera mechanism files (top-level *.yaml only), found by the app as <exe dir>/data/cantera
 CT_DATA=""

@@ -72,6 +72,9 @@ Libraries that OpenCASCADE depends on (present as far as the platform's OpenCASC
 * FFmpeg — This software uses libraries from the FFmpeg project (https://ffmpeg.org) under the
   LGPL version 2.1 or later (licenses/ffmpeg/). Windows packages ship the FFmpeg libraries of the
   official OCCT third-party archive, unmodified and replaceable; source: https://ffmpeg.org/releases/
+  All packages also carry the stand-alone `ffmpeg` program in lib/ffmpeg (MP4 export), an LGPL build
+  without GPL or nonfree components that the application starts as a separate process; its build and
+  source are named in lib/ffmpeg/SOURCE.txt.
 * oneTBB (Apache License 2.0, licenses/onetbb/), jemalloc (BSD 2-Clause, licenses/jemalloc/), OpenVR
   (BSD 3-Clause, licenses/openvr/), libpng (libpng license, licenses/libpng/), Brotli (MIT,
   licenses/brotli/)

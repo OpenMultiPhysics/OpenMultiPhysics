@@ -30,6 +30,7 @@ STATIC = os.path.join(ROOT, "licenses")
 KNOWN = [
     (r"(lib)?omp_(chrono|cantera)\.", []),  # OpenMultiPhysics itself
     (r"omp-fluidx3d-", ["fluidx3d", "lodepng", "opencl-headers"]),
+    (r"ffmpeg(\.exe)?$", ["ffmpeg"]),  # stand-alone LGPL ffmpeg of lib/ffmpeg (MP4 export)
     (r"(lib)?chrono", ["chrono", "chrono-third-party", "eigen", "spectra", "thrust", "yaml-cpp"]),
     (r"(lib)?yaml-cpp", ["yaml-cpp"]),
     (r"(lib)?cantera", ["cantera", "eigen", "highfive", "fmt", "sundials", "yaml-cpp"]),
@@ -192,11 +193,13 @@ def collect_libraries(pkg, manifest, os_name):
             if os.path.islink(path):
                 continue
             low = name.lower()
+            if low.endswith((".txt", ".md")):
+                continue  # notes next to a program (lib/ffmpeg/SOURCE.txt), not a library
             if re.match(FORBIDDEN, low):
                 forbidden.append(f"{name}: GPL library ({sources.get(name, 'unknown source')})")
-            if re.match(r"(lib)?(av|sw|postproc)", low):
+            if re.match(r"(lib)?(av|sw|postproc)|ffmpeg(\.exe)?$", low):
                 with open(path, "rb") as fh:
-                    bad = re.search(rb"lib\w+ license: (GPL[^\0]*|nonfree[^\0]*)", fh.read())
+                    bad = re.search(rb"lib\w+ license: (GPL[^\0]*|nonfree[^\0]*)|--enable-(gpl|nonfree)", fh.read())
                 if bad:
                     forbidden.append(f"{name}: {bad.group(0).decode(errors='replace')}")
             folders = next((c for pattern, c in KNOWN if re.match(pattern, low)), None)

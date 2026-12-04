@@ -2456,15 +2456,34 @@ pub(super) mod anim_export {
         }
     }
 
-    /// `ffmpeg` on the PATH (or in the usual install folders).
+    /// `ffmpeg`: the copy bundled with the package (`lib/ffmpeg/`, found from the executable up to the folder
+    /// that holds the macOS .app), else the PATH, else the usual install folders (a program started from the
+    /// Finder or a desktop launcher has a short PATH without Homebrew).
     fn find_ffmpeg() -> Option<PathBuf> {
         let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/snap/bin"] {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(mut d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+            // a package keeps it in lib/ffmpeg; a build from the source tree (target/release) finds the one of
+            // scripts/fetch_ffmpeg.sh in build/ffmpeg of the repository
+            for _ in 0..4 {
+                dirs.push(d.join("lib").join("ffmpeg"));
+                dirs.push(d.join("build").join("ffmpeg"));
+                dirs.push(d.clone());
+                if !d.pop() {
+                    break;
+                }
+            }
+        }
+        if let Some(p) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&p));
+        }
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/snap/bin", "/home/linuxbrew/.linuxbrew/bin"] {
             dirs.push(PathBuf::from(d));
         }
         dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
     }
+
+    const NO_FFMPEG: &str = "ffmpeg was not found. Install it (macOS: brew install ffmpeg, Linux: your package manager, Windows: winget install ffmpeg; or, in a build from source, run scripts/fetch_ffmpeg.sh) and restart the program";
 
     fn say(status: &Arc<Mutex<Status>>, busy: bool, text: impl Into<String>) {
         if let Ok(mut s) = status.lock() {
@@ -2632,7 +2651,7 @@ pub(super) mod anim_export {
                     Fmt::Gif => write_gif(&job.dir, n, job.fps, &job.dest).map(|_| format!("saved {} ({n} frames)", job.dest.display())),
                     Fmt::Mp4 => match ffmpeg {
                         Some(f) => run_ffmpeg(&f, &job.dir, job.fps, &job.dest).map(|_| format!("saved {} ({n} frames)", job.dest.display())),
-                        None => Err("ffmpeg was not found on the PATH".to_string()),
+                        None => Err(NO_FFMPEG.to_string()),
                     },
                 };
                 if job.fmt != Fmt::Png {
@@ -2699,7 +2718,10 @@ pub(super) mod anim_export {
                 ui.label(egui::RichText::new("the area below this bar is captured frame by frame").small().weak());
                 ui.radio_value(&mut self.fmt, Fmt::Png, "PNG frames (folder)");
                 ui.radio_value(&mut self.fmt, Fmt::Gif, "animated GIF");
-                ui.add_enabled_ui(ffmpeg, |ui| ui.radio_value(&mut self.fmt, Fmt::Mp4, "MP4 video")).response.on_hover_text(if ffmpeg { "Encoded with ffmpeg (H.264 when available)" } else { "Needs ffmpeg on the PATH" });
+                ui.add_enabled_ui(ffmpeg, |ui| ui.radio_value(&mut self.fmt, Fmt::Mp4, "MP4 video")).response.on_hover_text(if ffmpeg { "Encoded with ffmpeg (H.264 when available)" } else { NO_FFMPEG });
+                if !ffmpeg {
+                    ui.label(egui::RichText::new("MP4 needs ffmpeg: macOS brew install ffmpeg,\nLinux apt / dnf install ffmpeg, Windows winget install ffmpeg\n(then restart); release packages bundle it").small().weak());
+                }
                 if self.cyclic {
                     ui.horizontal(|ui| {
                         ui.label("one cycle in");
@@ -2746,8 +2768,16 @@ pub(super) mod anim_export {
     fn run_ffmpeg(ffmpeg: &Path, dir: &Path, fps: f32, dest: &Path) -> Result<(), String> {
         let input = dir.join("frame_%05d.png");
         let mut last = String::new();
-        // H.264 when the build has it, else the encoder ffmpeg picks for .mp4
-        for codec in [&["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"][..], &["-pix_fmt", "yuv420p"][..]] {
+        // H.264 from libx264 or, without it, the hardware / OS encoder of the platform (VideoToolbox, Media
+        // Foundation), OpenH264, and last the encoder ffmpeg picks for .mp4 (MPEG-4 part 2, built into every build)
+        const CODECS: [&[&str]; 5] = [
+            &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"],
+            &["-c:v", "h264_videotoolbox", "-pix_fmt", "yuv420p", "-q:v", "70"],
+            &["-c:v", "h264_mf", "-pix_fmt", "yuv420p", "-b:v", "8M"],
+            &["-c:v", "libopenh264", "-pix_fmt", "yuv420p", "-b:v", "8M"],
+            &["-pix_fmt", "yuv420p", "-q:v", "3"],
+        ];
+        for codec in CODECS {
             let mut c = std::process::Command::new(ffmpeg);
             c.args(["-y", "-loglevel", "error", "-framerate", &format!("{fps}"), "-i"]).arg(&input).args(codec).arg(dest).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
             #[cfg(windows)]
@@ -2758,10 +2788,10 @@ pub(super) mod anim_export {
             match c.output() {
                 Ok(o) if o.status.success() => return Ok(()),
                 Ok(o) => last = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("ffmpeg failed").to_string(),
-                Err(e) => return Err(format!("ffmpeg: {e}")),
+                Err(e) => return Err(format!("could not start {}: {e}", ffmpeg.display())),
             }
         }
-        Err(last)
+        Err(format!("ffmpeg failed: {last}"))
     }
 
     // ---------------------------------------------------------------------------------- GIF

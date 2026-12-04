@@ -33,6 +33,8 @@ env:
   OMP_REQUIRE_CANTERA: "1"
   # the FluidX3D helpers (lib/fluidx3d) must be in every package (scripts/package.sh)
   OMP_REQUIRE_FLUIDX3D: "1"
+  # the MP4 export needs lib/ffmpeg in every package (scripts/fetch_ffmpeg.sh, scripts/package.sh)
+  OMP_REQUIRE_FFMPEG: "1"
   # every bundled library must come with its license text (scripts/collect_licenses.py, run by package.sh)
   OMP_REQUIRE_LICENSES: "1"
 
@@ -288,6 +290,12 @@ jobs:
       # them into lib/fluidx3d
       - name: Build FluidX3D helpers
         run: scripts/build_fluidx3d.sh
+
+      # ---- ffmpeg for the MP4 export of the animations -----------------------------------------------
+      # LGPL build of the stand-alone program (Linux / Windows: BtbN static build; macOS: built from source, VideoToolbox
+      # H.264), bundled into lib/ffmpeg by package.sh; scripts/fetch_ffmpeg.sh refuses GPL / nonfree builds
+      - name: Fetch ffmpeg (MP4 export)
+        run: scripts/fetch_ffmpeg.sh
 
       # informational only: a FluidX3D release newer than the pinned submodule (fluidx3d/, version from its banner)
       - name: Check for a newer FluidX3D release

@@ -144,6 +144,7 @@ The libraries it builds on keep their own licenses: see
 | Rust crates (egui and others), yaml-cpp, fmt | mostly MIT / Apache 2.0 |
 | Eigen, Spectra | MPL 2.0 (file-level copyleft: applies to their files only) |
 | Open CASCADE (CAD import), FFmpeg in its Windows build | LGPL 2.1, linked as replaceable shared libraries |
+| `ffmpeg` program (MP4 export, `lib/ffmpeg`) | LGPL 2.1 / 3 build without GPL or nonfree parts, run as a separate, replaceable program (source: `lib/ffmpeg/SOURCE.txt`) |
 | Intel oneMKL (Linux / Windows packages) | Intel Simplified Software License (binary redistribution) |
 | **FluidX3D** (CFD helper programs) | **own license: no commercial or military use**, no AI training on its source |
 

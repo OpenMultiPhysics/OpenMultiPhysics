@@ -41,7 +41,7 @@ use num_complex::Complex64;
 
 pub type Node = usize;
 
-const GMIN: f64 = 1e-12;
+pub const GMIN: f64 = 1e-12;
 const R_MIN: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -210,6 +210,21 @@ impl Sw {
 
     fn has_tr(&self) -> bool {
         !matches!(self.spec.kind, SwitchKind::Diode)
+    }
+
+    /// Small-signal drain-source conductance in the present switch state (channel plus anti-parallel diode) [S].
+    pub fn ac_conductance(&self) -> f64 {
+        let mut g = 0.0;
+        if self.has_tr() {
+            g += match self.spec.kind {
+                SwitchKind::Igbt => if self.tr_on { 1.0 / self.r_ce } else { self.spec.g_off },
+                _ => if self.gate_on { 1.0 / self.r_on } else { self.spec.g_off },
+            };
+        }
+        if self.spec.diode.is_some() {
+            g += if self.d_on { 1.0 / self.rd } else { self.spec.g_off };
+        }
+        g
     }
 }
 
@@ -2258,6 +2273,13 @@ impl Circuit {
                     m.i = x[nn - 1 + br];
                     m.v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
                 }
+                // photovoltaic cell: terminal voltage and current of the operating point (the energy starts at zero)
+                Kind::Pv(c) => {
+                    let v = Self::volt(&x, c.p) - Self::volt(&x, c.n);
+                    let (i, _) = c.current(v, c.i_op);
+                    c.v = v;
+                    c.i = i;
+                }
                 Kind::Voltmeter(m) => m.val = Self::volt(&x, m.p) - Self::volt(&x, m.n),
                 Kind::Ammeter(m) => {
                     m.val = x[nn - 1 + br];
@@ -2389,17 +2411,7 @@ impl Circuit {
                     let g = is / nvt * (vd / nvt).min(80.0).exp();
                     admit(*p, *q, cm(g + GMIN, 0.0), &mut a, &mut add);
                 }
-                Kind::Sw(s) => {
-                    if s.has_tr() {
-                        match s.spec.kind {
-                            SwitchKind::Igbt => admit(s.d, s.s, cm(if s.tr_on { 1.0 / s.r_ce } else { s.spec.g_off }, 0.0), &mut a, &mut add),
-                            _ => admit(s.d, s.s, cm(if s.gate_on { 1.0 / s.r_on } else { s.spec.g_off }, 0.0), &mut a, &mut add),
-                        }
-                    }
-                    if s.spec.diode.is_some() {
-                        admit(s.d, s.s, cm(if s.d_on { 1.0 / s.rd } else { s.spec.g_off }, 0.0), &mut a, &mut add);
-                    }
-                }
+                Kind::Sw(s) => admit(s.d, s.s, cm(s.ac_conductance(), 0.0), &mut a, &mut add),
                 Kind::AvgLeg { dcp, dcn, out, duty, .. } => {
                     add(rw(*dcp), Some(b), cm(-duty, 0.0), &mut a);
                     add(rw(*dcn), Some(b), cm(-(1.0 - duty), 0.0), &mut a);
@@ -2496,7 +2508,57 @@ impl Circuit {
             }
             Kind::Voltmeter(m) => out("voltage", "V", v(m.p) - v(m.n)),
             Kind::Ammeter(_) => out("current", "A", xs[br]),
-            Kind::Sw(s) => out("voltage Vds", "V", v(s.d) - v(s.s)),
+            Kind::Vcvs { p, n, .. } => {
+                out("voltage", "V", v(*p) - v(*n));
+                out("current", "A", -xs[br]);
+            }
+            Kind::Ccvs { p, n, .. } => {
+                out("voltage", "V", v(*p) - v(*n));
+                out("current", "A", -xs[br + 1]);
+            }
+            Kind::Vccs { p, n, cp, cn, gm } => {
+                out("voltage", "V", v(*p) - v(*n));
+                out("current", "A", (v(*cp) - v(*cn)) * *gm);
+            }
+            Kind::Cccs { p, n, beta, .. } => {
+                out("voltage", "V", v(*p) - v(*n));
+                out("current", "A", xs[br] * *beta);
+            }
+            Kind::Xfmr { p1, n1, p2, n2, .. } => {
+                out("primary voltage", "V", v(*p1) - v(*n1));
+                out("secondary voltage", "V", v(*p2) - v(*n2));
+                out("primary current", "A", xs[br]);
+            }
+            // Shockley diode: small-signal conductance at the operating point
+            Kind::Diode { a, k, is, nvt, vd, .. } => {
+                let vv = v(*a) - v(*k);
+                out("voltage", "V", vv);
+                out("current", "A", vv * (is / nvt * (vd / nvt).min(80.0).exp() + GMIN));
+            }
+            Kind::Sw(s) => {
+                let vds = v(s.d) - v(s.s);
+                let i_ds = vds * s.ac_conductance();
+                if s.spec.kind == SwitchKind::Diode {
+                    // d = cathode, s = anode: anode -> cathode like the Shockley diode
+                    out("voltage", "V", -vds);
+                    out("current", "A", -i_ds);
+                } else {
+                    out("voltage Vds", "V", vds);
+                    out("current", "A", i_ds);
+                }
+            }
+            Kind::AvgLeg { dcp, dcn, out: o, duty, .. } => {
+                out("duty", "-", Complex64::new(*duty, 0.0));
+                out("output voltage", "V", v(*o) - v(*dcn));
+                out("output current", "A", -xs[br]);
+                out("DC link voltage", "V", v(*dcp) - v(*dcn));
+            }
+            Kind::Pv(c) => {
+                // current out of the + terminal: I = −g·V for the small-signal conductance g = −dI/dV
+                let vv = v(c.p) - v(c.n);
+                out("voltage", "V", vv);
+                out("current", "A", -vv * (-c.g_op).max(0.0));
+            }
             Kind::Dcm(m) => {
                 out("current", "A", xs[br]);
                 out("voltage", "V", v(m.p) - v(m.n));
@@ -2842,8 +2904,14 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             f("current", "A", *id);
         }
         Kind::Sw(s) => {
-            f("voltage Vds", "V", s.v_ds);
-            f("current", "A", s.i_tr - s.i_d);
+            if s.spec.kind == SwitchKind::Diode {
+                // a diode is wired with d = cathode, s = anode: report anode -> cathode like the Shockley diode
+                f("voltage", "V", -s.v_ds);
+                f("current", "A", s.i_d - s.i_tr);
+            } else {
+                f("voltage Vds", "V", s.v_ds);
+                f("current", "A", s.i_tr - s.i_d);
+            }
             if s.spec.kind != SwitchKind::Ideal {
                 f("junction temperature", "°C", s.tj);
                 let tt = t.max(1e-12);

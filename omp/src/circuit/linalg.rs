@@ -164,9 +164,11 @@ impl Lu {
     }
 }
 
-/// Complex dense matrix solve A x = b (Gaussian elimination with partial pivoting).
+/// Complex dense matrix solve A x = b (Gaussian elimination with partial pivoting). Like `Lu::factor_tol`, a pivot is
+/// compared with the largest entry of its own column of the original matrix, so unknowns of very different magnitude
+/// (a 1e9 S short next to a 1e-12 S leakage conductance) are not mistaken for a singular system.
 pub fn solve_complex(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Option<Vec<Complex64>> {
-    let scale = a.iter().fold(0.0f64, |m, v| m.max(v.norm())).max(1e-300);
+    let scale: Vec<f64> = (0..n).map(|j| (0..n).fold(0.0f64, |m, i| m.max(a[i * n + j].norm()))).collect();
     for k in 0..n {
         let mut p = k;
         let mut best = a[k * n + k].norm();
@@ -177,7 +179,7 @@ pub fn solve_complex(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Opti
                 p = i;
             }
         }
-        if best <= 1e-18 * scale {
+        if best <= 1e-18 * scale[k] {
             return None;
         }
         if p != k {
@@ -229,6 +231,20 @@ mod tests {
         for (a, b) in x.iter().zip([1.0, 5.0, 3.0]) {
             assert!((a - b).abs() < 1e-12 * b, "{a} vs {b}");
         }
+    }
+
+    /// Complex solve: a 1e9 S conductance next to a 1e-12 S leakage conductance is a regular system (the pivot test is
+    /// relative to the column of the unknown, like in the real factorization).
+    #[test]
+    fn complex_solve_badly_scaled_matrix() {
+        let c = |re: f64, im: f64| Complex64::new(re, im);
+        let mut a = vec![c(1e9, 0.0), c(0.0, 0.0), c(0.0, 0.0), c(1e-12, 1e-13)];
+        let mut b = vec![c(1e9, 0.0), c(1e-12, 1e-13)];
+        let x = solve_complex(2, &mut a, &mut b).expect("regular matrix");
+        assert!((x[0] - c(1.0, 0.0)).norm() < 1e-12 && (x[1] - c(1.0, 0.0)).norm() < 1e-12, "{x:?}");
+        let mut a = vec![c(1.0, 0.0), c(0.0, 0.0), c(3.0, 0.0), c(0.0, 0.0)];
+        let mut b = vec![c(1.0, 0.0), c(1.0, 0.0)];
+        assert!(solve_complex(2, &mut a, &mut b).is_none(), "zero column");
     }
 
     /// A column of zeros (an unknown without any equation) and a dependent row are still detected.

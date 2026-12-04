@@ -28,5 +28,6 @@ fn mosfet_conduction_loss() {
     let r = run(&p, 0);
     assert!(rel(last(&r, "Q1", "voltage Vds"), 0.5) < 1e-3);
     assert!(rel(last(&r, "Q1", "conduction loss"), 5.0) < 1e-3);
-    assert!(rel(last(&r, "D1", "voltage Vds").abs(), 0.8 + 0.01 * 10.0) < 1e-3);
+    assert!(rel(last(&r, "D1", "voltage"), 0.8 + 0.01 * 10.0) < 1e-3);
+    assert!(rel(last(&r, "D1", "current"), 10.0) < 1e-3);
 }

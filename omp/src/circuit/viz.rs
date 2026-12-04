@@ -8,7 +8,7 @@
 //! wires show how the charge flows through the schematic.
 
 use super::control::CtrlKind;
-use super::engine::{Circuit, Elem, Gate, Kind};
+use super::engine::{Circuit, Elem, Gate, Kind, GMIN};
 use super::link::{Nets, Runtime};
 use crate::assemble::P;
 use crate::library::{self, Domain};
@@ -376,6 +376,26 @@ fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64) -> Vec<(usize, C
         Kind::I(s) => {
             let i = Complex64::from_polar(s.ac_mag, s.ac_phase.to_radians());
             vec![(s.p, -i), (s.n, i)]
+        }
+        Kind::Vccs { p, n, cp, cn, gm } => {
+            let i = (v(*cp) - v(*cn)) * *gm;
+            vec![(*p, -i), (*n, i)]
+        }
+        Kind::Ccvs { p, n, sp, sn, .. } => vec![(*sp, xs[br]), (*sn, -xs[br]), (*p, xs[br + 1]), (*n, -xs[br + 1])],
+        Kind::Cccs { p, n, sp, sn, beta } => vec![(*sp, xs[br]), (*sn, -xs[br]), (*p, -xs[br] * *beta), (*n, xs[br] * *beta)],
+        // small-signal conductance of the operating point (Shockley diode, switch states, solar cell)
+        Kind::Diode { a, k, is, nvt, vd, .. } => {
+            let i = (v(*a) - v(*k)) * (is / nvt * (vd / nvt).min(80.0).exp() + GMIN);
+            vec![(*a, i), (*k, -i)]
+        }
+        Kind::Sw(s) => {
+            let i = (v(s.d) - v(s.s)) * s.ac_conductance();
+            vec![(s.d, i), (s.s, -i)]
+        }
+        Kind::AvgLeg { dcp, dcn, out, duty, .. } => vec![(*dcp, -xs[br] * *duty), (*out, xs[br]), (*dcn, -xs[br] * (1.0 - *duty))],
+        Kind::Pv(c) => {
+            let i = (v(c.p) - v(c.n)) * (-c.g_op).max(0.0);
+            vec![(c.p, i), (c.n, -i)]
         }
         _ => vec![(0, z)],
     }

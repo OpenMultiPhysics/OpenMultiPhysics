@@ -22,8 +22,19 @@
 //!   with scatterers.
 //!
 //! Conventions: complex amplitudes P with p(t) = Re(P e^{+iωt}) (the time convention of the WBM crate),
-//! loads of all blades together, the thrust along the thrust axis, the tangential force on the blades
-//! positive along the direction of rotation (a drag torque Q gives ftan = −Q/r).
+//! loads of all blades together, the thrust along the thrust axis (a force on the blades, so it is
+//! negative when the rotor turns the wrong way for its blades), the tangential force on the blades
+//! positive along the direction of rotation (a drag torque Q gives ftan = −Q/r; a rotor turning against
+//! the sense of its blades, `spin` = −1, has its tangential force counted along that reversed motion).
+//!
+//! Several rotors: [`combine_tones`] evaluates every rotor at one microphone (the centroid of their own
+//! microphones) and adds the complex harmonic amplitudes of rotors whose line frequencies agree, so
+//! rotors at the same speed interfere and rotors at different speeds do not (their lines add in power
+//! and beat in the time signal, which is the sum of the rotors' pressures).
+//!
+//! Audio: the blade angle φ (about the thrust axis, signed) is the phase variable of the synthesis, p(t) =
+//! Σ_m Re(Q̃_m e^{i m B φ(t)}). A rotor that reverses turns φ back, its tones pass through zero frequency
+//! (and through zero amplitude, the loads being proportional to the speed squared) without a jump.
 
 use num_complex::Complex64 as C64;
 use std::f64::consts::PI;
@@ -56,7 +67,9 @@ pub fn bessel_j(n: u32, x: f64) -> f64 {
     }
 }
 
-/// Tonal noise of a rotor: RMS pressure [Pa] of the first `harmonics` blade passing harmonics.
+/// Tonal noise of a rotor: RMS pressure [Pa] of the first `harmonics` blade passing harmonics. `torque`
+/// is the drag torque in the sense in which the rotor turns (positive when the shaft drives it, the
+/// aerodynamic torque opposing the motion), `thrust` the force on the rotor along the thrust axis.
 #[allow(clippy::too_many_arguments)]
 pub fn gutin(blades: usize, omega: f64, radius: f64, thrust: f64, torque: f64, dist: f64, theta: f64, c0: f64, harmonics: usize) -> Vec<f64> {
     let w = omega.abs();
@@ -67,7 +80,7 @@ pub fn gutin(blades: usize, omega: f64, radius: f64, thrust: f64, torque: f64, d
     (1..=harmonics)
         .map(|m| {
             let mb = (m * blades) as f64;
-            let load = (-thrust * theta.cos() + torque.abs() * c0 / (w * re * re)).abs();
+            let load = (-thrust * theta.cos() + torque * c0 / (w * re * re)).abs();
             mb * w / (2.0 * 2f64.sqrt() * PI * c0 * dist) * load * bessel_j(mb as u32, mb * w * re * theta.sin() / c0).abs()
         })
         .collect()
@@ -386,6 +399,11 @@ pub struct ToneState {
     /// complex harmonic amplitudes P_m [Pa] at the rotor's microphone (floor included), t = 0 at the blade
     /// position `src.phase`
     pub p: Vec<C64>,
+    /// the rotor's microphone [m] and its rigid floor
+    pub mic: [f64; 3],
+    pub floor: Option<Mirror>,
+    /// the same harmonics at the combined microphone of all rotors ([`combine_tones`]; empty with one rotor)
+    pub p_common: Vec<C64>,
 }
 
 /// What a CFD rotor keeps of its tonal source: the last exchange (audio synthesis) and the loads averaged
@@ -408,7 +426,9 @@ impl TonalLog {
     pub fn accumulate(&mut self) {
         let Some(l) = &self.last else { return };
         let n = l.src.elems.len();
-        if self.sum_thrust.len() != n {
+        // a new window when the elements change or the rotor reverses (the loads of the two senses of rotation
+        // are not averaged: the harmonics follow the last one)
+        if self.sum_thrust.len() != n || (self.count > 0 && self.sum_omega * l.omega < 0.0) {
             self.sum_thrust = vec![0.0; n];
             self.sum_ftan = vec![0.0; n];
             self.sum_omega = 0.0;
@@ -442,37 +462,55 @@ impl TonalLog {
 // ------------------------------------------------------------------------------------ audio synthesis
 
 /// One knot of the tonal audio synthesis: the harmonic amplitudes of a rotor at the microphone for the blade
-/// position ψ = 0, the angle ψ of the blades [rad, unwrapped, increasing with time] and the shaft speed at
-/// time `t`.
+/// angle φ = 0, the angle φ of the blades [rad, unwrapped, signed: the azimuth of blade 0 about the thrust
+/// axis, right-handed] and its rate at time `t`.
 #[derive(Clone, Debug)]
 pub struct ToneKnot {
     pub t: f64,
-    /// angle the blades have turned through, in the sense of rotation [rad]
+    /// signed azimuth of blade 0 [rad], continuous through a reversal of the rotation
     pub psi: f64,
-    /// shaft speed |Ω| [rad/s], the rate of ψ
+    /// dφ/dt [rad/s]: positive when the blades turn right-handed about the thrust axis, so ±|Ω|
     pub w: f64,
-    /// Q_m [Pa]: pressure of harmonic m is Re(Q_m e^{i m B ψ})
+    /// Q̃_m [Pa]: pressure of harmonic m is Re(Q̃_m e^{i m B φ})
     pub q: Vec<C64>,
 }
 
 impl ToneKnot {
-    /// The knot of an exchange. The harmonics P_m of the exchange refer to the blade position `src.phase` = φ₀
-    /// (blade 0 at azimuth φ₀ when t = 0); turning the rotor by φ₀ is a time shift of φ₀/(s·Ω) of the periodic
-    /// signal, so P_m = Q_m e^{i m B s φ₀}, with s = ±1 the turning sense about the thrust axis.
+    /// The knot of an exchange (the harmonics at the rotor's own microphone).
     pub fn from_state(st: &ToneState) -> ToneKnot {
+        ToneKnot::from_pressure(st, &st.p)
+    }
+
+    /// The knot of an exchange for the harmonics `p` of the rotor at some microphone. The harmonics P_m refer to
+    /// the blade position `src.phase` = φ₀ (blade 0 at azimuth φ₀ when t = 0) and the signal is p(t) = Re Σ P_m
+    /// e^{i m B |Ω| t}. For the rotor turning right-handed (s = +1) the azimuth is φ = φ₀ + |Ω|t, so
+    /// e^{i m B |Ω| t} = e^{i m B (φ − φ₀)}. Turning the other way (s = −1, φ = φ₀ − |Ω|t) the signal is
+    /// Re Σ conj(P_m) e^{−i m B φ₀} e^{i m B φ}, a real signal being the real part of its conjugate. So
+    /// Q̃_m = P_m^(s) e^{−i m B φ₀} with P^(+) = P and P^(−) = conj(P): φ is the phase variable of both senses
+    /// and does not jump when the rotor reverses, while the sign of its rate gives the sign of the frequency of
+    /// every tone.
+    pub fn from_pressure(st: &ToneState, p: &[C64]) -> ToneKnot {
         let b = st.src.blades.max(1) as f64;
         let s = if st.src.spin < 0.0 { -1.0 } else { 1.0 };
-        let psi = s * st.src.phase;
-        let q = st.p.iter().enumerate().map(|(i, p)| p * C64::from_polar(1.0, -((i + 1) as f64) * b * psi)).collect();
-        ToneKnot { t: st.t, psi, w: st.omega.abs(), q }
+        let phi = st.src.phase;
+        let q = p
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let a = if s < 0.0 { p.conj() } else { *p };
+                a * C64::from_polar(1.0, -((i + 1) as f64) * b * phi)
+            })
+            .collect();
+        ToneKnot { t: st.t, psi: phi, w: s * st.omega.abs(), q }
     }
 }
 
 /// Sound pressure [Pa] at the audio sample rate `fs` from the first to the last knot (sample j at
-/// t₀ + j/fs): p(t) = Σ_m Re(Q_m(t) e^{i m B Ψ(t)}), the blade angle Ψ interpolated between the knots by the
-/// cubic Hermite polynomial through the angles and the shaft speeds (the integral of the speed, so a rotor
-/// that speeds up sweeps its tones in frequency) and the amplitudes Q_m linearly (quasi-steady loads).
-/// Harmonics above `f_max` [Hz] (the audible band, at most 0.45 fs) are left out.
+/// t₀ + j/fs): p(t) = Σ_m Re(Q̃_m(t) e^{i m B φ(t)}), the blade angle φ interpolated between the knots by the
+/// cubic Hermite polynomial through the angles and their rates (the integral of the signed speed, so a rotor
+/// that speeds up sweeps its tones in frequency, and one that reverses turns φ back: the phase stays
+/// continuous, the tones go down to zero frequency and come up again) and the amplitudes Q̃_m linearly
+/// (quasi-steady loads). Harmonics above `f_max` [Hz] (the audible band, at most 0.45 fs) are left out.
 pub fn synthesize_tones(knots: &[ToneKnot], blades: usize, fs: f64, f_max: f64) -> Vec<f32> {
     if knots.len() < 2 || fs <= 0.0 {
         return vec![];
@@ -494,7 +532,7 @@ pub fn synthesize_tones(knots: &[ToneKnot], blades: usize, fs: f64, f_max: f64) 
         let u = ((t - a.t) / h).clamp(0.0, 1.0);
         let (u2, u3) = (u * u, u * u * u);
         let psi = (2.0 * u3 - 3.0 * u2 + 1.0) * a.psi + (u3 - 2.0 * u2 + u) * h * a.w + (-2.0 * u3 + 3.0 * u2) * c.psi + (u3 - u2) * h * c.w;
-        let w = a.w + (c.w - a.w) * u;
+        let w = (a.w + (c.w - a.w) * u).abs();
         let mut p = 0.0;
         for m in 1..=nh {
             if m as f64 * b * w / (2.0 * PI) > f_max {
@@ -507,6 +545,85 @@ pub fn synthesize_tones(knots: &[ToneKnot], blades: usize, fs: f64, f_max: f64) 
         out.push(p as f32);
     }
     out
+}
+
+// ------------------------------------------------------------------------------------ several rotors
+
+/// Relative difference of two line frequencies below which the lines of two rotors are one coherent line:
+/// rotors at (nearly) the same speed interfere, and their relative phase (the angle each has turned through)
+/// decides whether the tone doubles or cancels; further apart the lines are separate tones that beat.
+const COHERENT_TOL: f64 = 0.02;
+
+/// The sound of all rotors at the combined microphone at one exchange.
+#[derive(Clone, Debug, Default)]
+pub struct Combined {
+    /// the combined microphone [m]: the centroid of the rotors' own microphones
+    pub mic: [f64; 3],
+    pub rotors: usize,
+    /// sound pressure [Pa] now: the sum over the rotors of the sums of their harmonics
+    pub p_sig: f64,
+    /// RMS pressure [Pa] of blade passing harmonic m (index m − 1) of all rotors
+    pub rms: Vec<f64>,
+}
+
+impl Combined {
+    pub fn new(harmonics: usize) -> Combined {
+        Combined { rms: vec![0.0; harmonics], ..Default::default() }
+    }
+}
+
+/// Adds the harmonics of several rotors at one microphone. Every rotor is evaluated by its own compact source
+/// (its position and axis, its blade angle, the retarded time to the microphone, its floor) at the centroid of
+/// the rotors' own microphones (the common microphone when they coincide) and stores the result in
+/// `ToneState::p_common` (for the audio of the combined signal). The rotors must share the exchange time;
+/// without it (or with a single rotor) nothing is combined and `None` comes back.
+///
+/// Per harmonic index m the lines of rotors whose frequencies agree within [`COHERENT_TOL`] are added as complex
+/// amplitudes (each already carries the angle its rotor has turned through, its geometry and its retarded
+/// time), lines further apart add in power: two identical rotors in phase at the same speed give +6.02 dB,
+/// in antiphase (half a blade passing period) the odd harmonics cancel and the even ones give +6.02 dB.
+pub fn combine_tones(logs: &mut [&mut TonalLog], harmonics: usize) -> Option<Combined> {
+    let states: Vec<&ToneState> = logs.iter().filter_map(|l| l.last.as_ref()).collect();
+    let t = states.first().map(|s| s.t);
+    let aligned = t.is_some_and(|t| states.len() >= 2 && states.len() == logs.len() && states.iter().all(|s| (s.t - t).abs() <= 1e-9 * (1.0 + t.abs())));
+    if !aligned {
+        for l in logs.iter_mut() {
+            if let Some(s) = l.last.as_mut() {
+                s.p_common.clear();
+            }
+        }
+        return None;
+    }
+    let n = states.len();
+    let mic = scale(states.iter().fold([0.0; 3], |a, s| add(a, s.mic)), 1.0 / n as f64);
+    let mut out = Combined { mic, rotors: n, p_sig: 0.0, rms: vec![0.0; harmonics] };
+    for l in logs.iter_mut() {
+        let Some(s) = l.last.as_mut() else { continue };
+        s.p_common = s.src.harmonics(s.omega, mic, s.p.len(), s.floor.as_ref());
+        out.p_sig += signal(&s.p_common, 0.0);
+    }
+    for (m, rms) in out.rms.iter_mut().enumerate() {
+        // lines (frequency, amplitude) of harmonic m of the rotors that turn
+        let mut lines: Vec<(f64, C64)> = logs
+            .iter()
+            .filter_map(|l| l.last.as_ref())
+            .filter(|s| s.omega.abs() > 1e-6 && s.p_common.len() > m)
+            .map(|s| ((m + 1) as f64 * s.src.blades.max(1) as f64 * s.omega.abs() / (2.0 * PI), s.p_common[m]))
+            .collect();
+        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut power, mut i) = (0.0, 0);
+        while i < lines.len() {
+            let (f0, mut sum) = lines[i];
+            i += 1;
+            while i < lines.len() && lines[i].0 <= f0 * (1.0 + COHERENT_TOL) {
+                sum += lines[i].1;
+                i += 1;
+            }
+            power += sum.norm_sqr() / 2.0;
+        }
+        *rms = power.sqrt();
+    }
+    Some(out)
 }
 
 fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -672,7 +789,7 @@ mod tests {
                 let t = k as f64 * 2.5e-4;
                 let mut s = rs.clone();
                 s.phase = w * t;
-                let st = ToneState { t, src: s.clone(), omega: w, p: s.harmonics(w, x, 3, None) };
+                let st = ToneState { t, src: s.clone(), omega: w, p: s.harmonics(w, x, 3, None), mic: x, floor: None, p_common: vec![] };
                 ToneKnot::from_state(&st)
             })
             .collect();
@@ -687,6 +804,139 @@ mod tests {
             let t = j as f64 / fs;
             let want = signal(&p0, rs.blades as f64 * w * t);
             assert!((y[j] as f64 - want).abs() < 2e-4 * p0[0].norm() + 1e-9, "t {t}: {} vs {want}", y[j]);
+        }
+    }
+
+    #[test]
+    fn tone_synthesis_of_a_rotor_turning_the_other_way() {
+        // spin −1: the blades turn left-handed, azimuth φ = φ₀ − Ω t; the harmonics of the exchange at t = 0 still give
+        // p(t) = Re Σ P_m e^{i m B Ω t}
+        let (mut rs, w) = example_rotor();
+        rs.spin = -1.0;
+        let x = obs(1.0, 100.0);
+        let phi0 = 0.7;
+        let knots: Vec<ToneKnot> = (0..40)
+            .map(|k| {
+                let t = k as f64 * 2.5e-4;
+                let mut s = rs.clone();
+                s.phase = phi0 - w * t;
+                let st = ToneState { t, src: s.clone(), omega: -w, p: s.harmonics(w, x, 3, None), mic: x, floor: None, p_common: vec![] };
+                ToneKnot::from_state(&st)
+            })
+            .collect();
+        assert!(knots.iter().all(|k| k.w < 0.0));
+        let fs = 48_000.0;
+        let y = synthesize_tones(&knots, rs.blades, fs, 20_000.0);
+        let mut r0 = rs.clone();
+        r0.phase = phi0;
+        let p0 = r0.harmonics(w, x, 3, None);
+        for j in (0..y.len()).step_by(29) {
+            let t = j as f64 / fs;
+            let want = signal(&p0, rs.blades as f64 * w * t);
+            assert!((y[j] as f64 - want).abs() < 2e-4 * p0[0].norm() + 1e-9, "t {t}: {} vs {want}", y[j]);
+        }
+    }
+
+    #[test]
+    fn tone_synthesis_through_a_reversal_keeps_the_phase() {
+        // speed ramp Ω(t) = Ω₀ (1 − 2t/T) through zero: φ(t) = φ₀ + Ω₀ (t − t²/T) is a quadratic, which the cubic
+        // Hermite interpolation of the knots reproduces; p = Re Σ Q̃_m e^{i m B φ} has no jump and no frequency fold
+        let (b, w0, t_end) = (2usize, 400.0, 0.1);
+        let q = [C64::new(1.0, 0.0), C64::new(0.0, 0.4)];
+        let phi = |t: f64| 0.3 + w0 * (t - t * t / t_end);
+        let knots: Vec<ToneKnot> = (0..=40)
+            .map(|k| {
+                let t = k as f64 * t_end / 40.0;
+                ToneKnot { t, psi: phi(t), w: w0 * (1.0 - 2.0 * t / t_end), q: q.to_vec() }
+            })
+            .collect();
+        let fs = 48_000.0;
+        let y = synthesize_tones(&knots, b, fs, 20_000.0);
+        let mut worst = 0.0f64;
+        let mut step = 0.0f64;
+        for (j, v) in y.iter().enumerate() {
+            let t = j as f64 / fs;
+            let want: f64 = q.iter().enumerate().map(|(m, a)| (a * C64::from_polar(1.0, (m + 1) as f64 * b as f64 * phi(t))).re).sum();
+            worst = worst.max((*v as f64 - want).abs());
+            if j > 0 {
+                step = step.max((*v as f64 - y[j - 1] as f64).abs());
+            }
+        }
+        assert!(worst < 1e-5, "{worst}");
+        // no sample-to-sample jump beyond what the fastest tone allows: Σ|Q_m|·m·B·Ω₀/fs
+        assert!(step < 1.1 * (1.0 * 2.0 * w0 + 0.4 * 4.0 * w0) / fs, "{step}");
+        // the speed passes through zero at T/2: the signal there is that of a standstill (no tone at the fold)
+        let j = (0.5 * t_end * fs) as usize;
+        assert!((y[j] as f64 - y[j + 1] as f64).abs() < 1e-3 * (1.0 + y[j].abs() as f64));
+    }
+
+    /// A mirror pair about the plane y = 0 (counter-rotating: spin +1 and −1, blade azimuth φ and −φ from the
+    /// mirrored reference direction), microphone in the plane of symmetry; `shift` turns the second rotor by that angle.
+    fn mirror_pair(shift: f64) -> (Vec<TonalLog>, f64) {
+        let (mut a, w) = example_rotor();
+        a.hub = [0.0, 0.3, 0.0];
+        a.phase = 0.4;
+        let mut b = a.clone();
+        b.hub = [0.0, -0.3, 0.0];
+        b.ref_dir = [0.0, -1.0, 0.0];
+        b.spin = -1.0;
+        b.phase = -0.4 + shift;
+        let mic = [1.5, 0.0, 0.5];
+        let logs = [(a, w), (b, -w)]
+            .into_iter()
+            .map(|(s, om)| {
+                let mut l = TonalLog::default();
+                let p = s.harmonics(om, mic, 4, None);
+                l.record(ToneState { t: 0.0, src: s, omega: om, p, mic, floor: None, p_common: vec![] });
+                l
+            })
+            .collect();
+        (logs, w)
+    }
+
+    #[test]
+    fn two_identical_rotors_add_coherently() {
+        // in phase: +6.02 dB on every harmonic; half a blade passing period apart (shift π/B): the odd harmonics cancel,
+        // the even ones are +6.02 dB again
+        let (mut logs, _) = mirror_pair(0.0);
+        let one: Vec<f64> = rms(&logs[0].last.as_ref().unwrap().p);
+        let mut refs: Vec<&mut TonalLog> = logs.iter_mut().collect();
+        let c = combine_tones(&mut refs, 4).unwrap();
+        assert_eq!(c.rotors, 2);
+        for m in 0..4 {
+            assert!((spl(c.rms[m]) - spl(one[m]) - 6.0206).abs() < 1e-3, "harmonic {}: {} vs {}", m + 1, spl(c.rms[m]), spl(one[m]));
+        }
+        let (mut logs, _) = mirror_pair(PI / 2.0);
+        let one: Vec<f64> = rms(&logs[0].last.as_ref().unwrap().p);
+        let mut refs: Vec<&mut TonalLog> = logs.iter_mut().collect();
+        let c = combine_tones(&mut refs, 4).unwrap();
+        for m in 0..4 {
+            if m % 2 == 0 {
+                assert!(c.rms[m] < 1e-6 * one[m], "odd harmonic {}: {}", m + 1, c.rms[m] / one[m]);
+            } else {
+                assert!((spl(c.rms[m]) - spl(one[m]) - 6.0206).abs() < 1e-3, "even harmonic {}", m + 1);
+            }
+        }
+        // the combined time signal is the sum of the rotors' signals
+        let l = &logs[1].last.as_ref().unwrap();
+        assert!((c.p_sig - signal(&logs[0].last.as_ref().unwrap().p_common, 0.0) - signal(&l.p_common, 0.0)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn rotors_at_different_speeds_add_in_power() {
+        let (mut logs, w) = mirror_pair(0.0);
+        // the second rotor 30 % faster: its lines are 30 % away, no interference
+        let mic = [1.5, 0.0, 0.5];
+        {
+            let st = logs[1].last.as_mut().unwrap();
+            st.omega = -1.3 * w;
+            st.p = st.src.harmonics(1.3 * w, mic, 4, None);
+        }
+        let (own_a, own_b) = (rms(&logs[0].last.as_ref().unwrap().p), rms(&logs[1].last.as_ref().unwrap().p));
+        let mut refs: Vec<&mut TonalLog> = logs.iter_mut().collect();
+        let c = combine_tones(&mut refs, 4).unwrap();
+        for m in 0..4 {
+            assert!((c.rms[m] - own_a[m].hypot(own_b[m])).abs() < 1e-12 * c.rms[m].max(1e-300), "harmonic {}", m + 1);
         }
     }
 

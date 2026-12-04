@@ -37,10 +37,15 @@ pub struct Recorder {
     /// tonal sources of the CFD rotors (synthesized at the audio rate when the run ends)
     tones: Vec<ToneRec>,
     tone_every: usize,
+    /// component that carries the combined track of several rotors
+    combined: Option<String>,
 }
 
 /// Name of the synthesized rotor sound track.
 pub const TONAL_SOUND: &str = "sound pressure, tonal noise (steady loading + thickness, no broadband)";
+
+/// Name of the synthesized sound track of all rotors of a model at their combined microphone.
+pub const TONAL_SOUND_ALL: &str = "sound pressure, tonal noise of all rotors at the combined microphone (steady loading + thickness, no broadband)";
 
 /// Sample rate [Hz] of the synthesized rotor tones.
 const TONE_RATE: f64 = 48_000.0;
@@ -50,6 +55,8 @@ struct ToneRec {
     comp: String,
     blades: usize,
     knots: Vec<crate::cfd::acoustic::ToneKnot>,
+    /// the same rotor's knots for its harmonics at the combined microphone (with two rotors or more)
+    common: Vec<crate::cfd::acoustic::ToneKnot>,
 }
 
 impl ToneRec {
@@ -64,6 +71,31 @@ impl ToneRec {
         }
         Some(Track { comp: self.comp.clone(), name: TONAL_SOUND.into(), unit: "Pa".into(), t0: self.knots[0].t, dt: 1.0 / TONE_RATE, offset: 0.0, data })
     }
+
+    /// The tonal sound pressure of this rotor at the combined microphone (empty without one).
+    fn common_signal(&self) -> Vec<f32> {
+        if self.common.len() < 8 {
+            return vec![];
+        }
+        crate::cfd::acoustic::synthesize_tones(&self.common, self.blades, TONE_RATE, MAX_AUDIO_HZ)
+    }
+}
+
+/// The sound of all rotors at the combined microphone: the sum of the rotors' pressures there (each rotor's tones
+/// with its own blade angle, integrated over the run, so rotors at the same speed interfere and rotors at different
+/// speeds beat).
+fn combined_track(comp: &str, tones: &[ToneRec]) -> Option<Track> {
+    let parts: Vec<Vec<f32>> = tones.iter().map(|r| r.common_signal()).filter(|v| !v.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let n = parts.iter().map(|v| v.len()).min()?;
+    let data: Vec<f32> = (0..n).map(|j| parts.iter().map(|v| v[j]).sum()).collect();
+    if data.iter().all(|v| v.abs() < 1e-12) {
+        return None;
+    }
+    let t0 = tones.iter().find(|r| r.common.len() >= 8)?.common[0].t;
+    Some(Track { comp: comp.to_string(), name: TONAL_SOUND_ALL.into(), unit: "Pa".into(), t0, dt: 1.0 / TONE_RATE, offset: 0.0, data })
 }
 
 /// Samples kept in all tracks of a run together.
@@ -84,7 +116,8 @@ impl Recorder {
         }
         let total = idx.len() * (nsteps + 1);
         let every = total.div_ceil(MAX_SAMPLES).max(1);
-        let tones: Vec<ToneRec> = b.cfd.as_ref().map(|c| c.rotor_logs().map(|(n, _)| ToneRec { comp: n.to_string(), blades: 0, knots: vec![] }).collect()).unwrap_or_default();
+        let tones: Vec<ToneRec> = b.cfd.as_ref().map(|c| c.rotor_logs().map(|(n, _)| ToneRec { comp: n.to_string(), blades: 0, knots: vec![], common: vec![] }).collect()).unwrap_or_default();
+        let combined = b.cfd.as_ref().and_then(|c| c.combined_info()).map(|(comp, _)| comp.to_string());
         let tone_every = nsteps.div_ceil(200_000).max(1);
         let tracks = idx
             .iter()
@@ -93,7 +126,7 @@ impl Recorder {
                 Track { comp: ch.comp.clone(), name: ch.name.clone(), unit: ch.unit.clone(), t0: 0.0, dt: dt * every as f64, offset: f64::NAN, data: Vec::with_capacity(nsteps / every + 1) }
             })
             .collect();
-        Recorder { idx, every, tracks, tones, tone_every }
+        Recorder { idx, every, tracks, tones, tone_every, combined }
     }
 
     /// Records the state after study step `k` (0 = initial state).
@@ -124,14 +157,21 @@ impl Recorder {
             }
             r.blades = st.src.blades;
             r.knots.push(crate::cfd::acoustic::ToneKnot::from_state(st));
+            if !st.p_common.is_empty() {
+                r.common.push(crate::cfd::acoustic::ToneKnot::from_pressure(st, &st.p_common));
+            }
         }
     }
 
-    /// The recorded tracks: step-rate signals of the gas network and the tonal sound of the CFD rotors, synthesized
-    /// at the audio rate from the harmonic amplitudes and the integrated blade angle of the rotor model.
+    /// The recorded tracks: step-rate signals of the gas network and the tonal sound of the CFD rotors (each at its
+    /// own microphone, and with two rotors or more their sum at the combined microphone), synthesized at the audio
+    /// rate from the harmonic amplitudes and the integrated (signed) blade angles of the rotor model.
     pub fn finish(self) -> Vec<Track> {
         let mut out: Vec<Track> = self.tracks.into_iter().filter(|t| t.data.len() > 16).collect();
         out.extend(self.tones.iter().filter_map(|r| r.track()));
+        if let Some(c) = &self.combined {
+            out.extend(combined_track(c, &self.tones));
+        }
         out
     }
 }
@@ -180,6 +220,13 @@ impl Source {
     pub fn detail(&self) -> String {
         let f = crate::model::fmt_num;
         let res = self.resolved.map(|r| format!("; the gas grid resolves up to ≈ {} kHz", f((r * 1e-2).round() / 10.0))).unwrap_or_default();
+        if self.name == TONAL_SOUND_ALL {
+            return format!(
+                "tonal noise of all rotors of the model at their combined microphone (the centroid of the rotors' microphones), synthesized at {} kHz: the sum of the rotors' tones, each with the blade angle it has turned through (rotors at the same speed interfere, at different speeds they beat), its geometry and its retarded time to the microphone; steady loading and thickness noise only: no broadband, unsteady-load or turbulence noise; {} s",
+                f(self.rate * 1e-3),
+                f(self.duration)
+            );
+        }
         if self.name == TONAL_SOUND {
             return format!(
                 "tonal rotor noise at the rotor's microphone, synthesized at {} kHz from the harmonic amplitudes and phases of the Ffowcs Williams–Hawkings model (tones at m × blade passing frequency, the phase integrated over the run); steady loading and thickness noise only: no broadband, unsteady-load or turbulence noise; {} s",
@@ -223,7 +270,8 @@ pub fn sources(r: &CaseResult) -> Vec<Source> {
         let gas_comp = |c: &str| r.flow.as_ref().is_some_and(|l| l.pipes.iter().any(|p| p.comp == c) || l.vols.iter().any(|x| x.comp == c) || l.mics.iter().any(|m| m.comp == c));
         for (i, ch) in r.channels.iter().enumerate() {
             // the rotor's sound pressure channel (output interval) is replaced by its tonal track at the audio rate
-            let tonal = ch.name == "sound pressure" && r.audio.iter().any(|t| t.comp == ch.comp && t.name == TONAL_SOUND);
+            let tonal = (ch.name == "sound pressure" && r.audio.iter().any(|t| t.comp == ch.comp && t.name == TONAL_SOUND))
+                || (ch.name == "sound pressure (all rotors)" && r.audio.iter().any(|t| t.comp == ch.comp && t.name == TONAL_SOUND_ALL));
             if ch.unit != "Pa" || ch.name.contains("peak") || tonal || r.audio.iter().any(|t| t.comp == ch.comp && t.name == ch.name) {
                 continue;
             }
@@ -366,7 +414,7 @@ pub fn render(r: &CaseResult, src: &Source, s: &Settings) -> Result<Clip, String
             // the volume velocity leaving the ends radiated to a microphone
             let q: Option<Vec<f64>> = r.audio.iter().find(|q| q.comp == t.comp && q.name == "volume velocity").map(|q| q.data.iter().map(|v| *v as f64 + q.offset).collect());
             let qt = r.audio.iter().find(|q| q.comp == t.comp && q.name == "volume velocity").map(|q| (q.t0, q.dt));
-            if t.name == TONAL_SOUND {
+            if t.name == TONAL_SOUND || t.name == TONAL_SOUND_ALL {
                 // the tones of the model only: no synthesized flow noise (the other realism steps stay as set)
                 let tonal = Settings { noise_db: -90.0, ..s.clone() };
                 let mut c = time_clip(t.t0, t.dt, &x, fs, speed, &tonal, None)?;

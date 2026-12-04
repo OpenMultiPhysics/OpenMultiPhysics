@@ -476,6 +476,8 @@ pub struct CfdRt {
     t_end: f64,
     /// running means over the second half of the run: (component, name, unit, sum, count)
     means: Vec<(String, String, String, f64, f64)>,
+    /// the sound of all rotors together at their combined microphone (two rotors or more)
+    comb: acoustic::Combined,
 }
 
 fn connected_domain(project: &Project, comp: u32) -> Vec<u32> {
@@ -617,7 +619,7 @@ pub(crate) fn build(
     let st = &project.study;
     let g = st.gravity;
     let gs = cx.ground_shaft_id();
-    let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![] };
+    let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![], comb: Default::default() };
     for d in doms {
         let dp = P { comp: d, project, case };
         let name = d.name.clone();
@@ -2423,9 +2425,13 @@ impl Dom {
                     if norm(s) > 1e-6 { unit(s) } else { qrot(rot_q, [1.0, 0.0, 0.0]) }
                 };
                 let mic = add(o.c, add(scale(axis, r.mic_dist * r.mic_theta.cos()), scale(side, r.mic_dist * r.mic_theta.sin())));
+                // the loads are forces on the blades with the tangential one along the positive shaft direction (the
+                // blades' sense); the compact source counts it along the actual motion, which a reversed rotor turns
+                // against: its drag torque is then −r.torque (the thrust stays a force along the axis)
+                let dir = if r.omega < 0.0 { -1.0 } else { 1.0 };
                 let elems: Vec<acoustic::Element> = match &r.act {
-                    Some(a) => (0..a.r.len()).map(|i| acoustic::Element { r: a.r[i], thrust: a.thrust[i], ftan: a.ftan[i], volume: acoustic::blade_volume(a.chord[i], r.tc, a.dr[i]) }).collect(),
-                    None => vec![acoustic::Element { r: 0.8 * r.radius, thrust: r.thrust, ftan: -r.torque / (0.8 * r.radius), volume: r.blade_vol }],
+                    Some(a) => (0..a.r.len()).map(|i| acoustic::Element { r: a.r[i], thrust: a.thrust[i], ftan: dir * a.ftan[i], volume: acoustic::blade_volume(a.chord[i], r.tc, a.dr[i]) }).collect(),
+                    None => vec![acoustic::Element { r: 0.8 * r.radius, thrust: r.thrust, ftan: -dir * r.torque / (0.8 * r.radius), volume: r.blade_vol }],
                 };
                 let rsrc = acoustic::RotorSource {
                     blades: r.blades,
@@ -2442,8 +2448,8 @@ impl Dom {
                 // t = 0 of the harmonics is the present blade position: the present pressure is the sum of their real parts
                 r.p_sig = acoustic::signal(&p, 0.0);
                 r.noise = acoustic::rms(&p);
-                r.gutin1 = acoustic::gutin(r.blades, r.omega, r.radius, r.thrust, r.torque, r.mic_dist, r.mic_theta, r.c0, 1)[0];
-                r.tonal.record(acoustic::ToneState { t: t0, src: rsrc, omega: r.omega, p });
+                r.gutin1 = acoustic::gutin(r.blades, r.omega, r.radius, r.thrust, dir * r.torque, r.mic_dist, r.mic_theta, r.c0, 1)[0];
+                r.tonal.record(acoustic::ToneState { t: t0, src: rsrc, omega: r.omega, p, mic, floor: r.floor, p_common: vec![] });
             } else {
                 if o.loads.is_some() {
                     o.f_app = add(scale(o.f, o.relax), scale(o.f_app, 1.0 - o.relax));
@@ -2674,7 +2680,10 @@ impl CfdRt {
                     // axial flight speed: the rotor's velocity relative to the far field along the thrust axis
                     // (a free stream towards the rotor, or the rotor moving through a box that does not follow it)
                     let v_ax = dot(sub(sub(o.v, d.v_frame), d.u_rel), axis);
-                    let power = r.torque * r.omega.abs();
+                    // aerodynamic power taken from the drive: the drive torque about the spin axis of the rotor's sense
+                    // (`torque`) times the signed speed about the same axis (positive when the drive turns the rotor,
+                    // also when it runs backwards; negative when the flow drives it: windmilling)
+                    let power = r.torque * r.omega;
                     let (ct, cpw, j) = if n > 1e-6 { (r.thrust / (d.rho * n * n * dia.powi(4)), power / (d.rho * n.powi(3) * dia.powi(5)), v_ax / (n * dia)) } else { (0.0, 0.0, 0.0) };
                     let eta = if power.abs() > 1e-9 { r.thrust * v_ax / power } else { 0.0 };
                     let fm = if power > 1e-9 && r.thrust > 0.0 { r.thrust.powf(1.5) / (power * (2.0 * d.rho * PI * r.radius * r.radius).sqrt()) } else { 0.0 };
@@ -2784,6 +2793,15 @@ impl CfdRt {
                 }
             }
         }
+        // all rotors together at the combined microphone (centroid of their microphones): the sum of the rotors'
+        // pressures, per harmonic the lines at the same frequency added as complex amplitudes
+        if let Some((comp, nh)) = self.combined_info() {
+            put(comp, "sound pressure (all rotors)", "Pa", self.comb.p_sig);
+            for m in 0..nh {
+                put(comp, &format!("SPL BPF{} (all rotors)", m + 1), "dB", acoustic::spl(self.comb.rms.get(m).copied().unwrap_or(0.0)));
+            }
+            put(comp, "tonal OASPL (all rotors)", "dB", acoustic::oaspl(&self.comb.rms));
+        }
         v
     }
 
@@ -2792,6 +2810,17 @@ impl CfdRt {
         let field = std::mem::take(&mut self.want_field);
         for d in self.domains.iter_mut() {
             d.step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field, self.g)?;
+        }
+        self.finish_step(t0, dt);
+        Ok(())
+    }
+    /// Bookkeeping after the domains took a study step: combined rotor tones, second-half histories and means, channels.
+    fn finish_step(&mut self, t0: f64, dt: f64) {
+        // several rotors: their tones add at one microphone, with the phase each rotor has now
+        let nh = self.combined_info().map(|(_, nh)| nh);
+        if let Some(nh) = nh {
+            let mut logs: Vec<&mut acoustic::TonalLog> = self.domains.iter_mut().flat_map(|d| d.objs.iter_mut()).filter_map(|o| o.rotor.as_mut().map(|r| &mut r.tonal)).collect();
+            self.comb = acoustic::combine_tones(&mut logs, nh).unwrap_or_else(|| acoustic::Combined::new(nh));
         }
         if t0 + dt >= 0.5 * self.t_end {
             for d in self.domains.iter_mut() {
@@ -2816,7 +2845,17 @@ impl CfdRt {
                 }
             }
         }
-        Ok(())
+    }
+
+    /// The component that carries the combined rotor channels (the first domain with a rotor) and the largest
+    /// number of blade passing harmonics of the rotors, when the model has two rotors or more.
+    pub fn combined_info(&self) -> Option<(&str, usize)> {
+        let rotors = || self.domains.iter().flat_map(|d| d.objs.iter()).filter_map(|o| o.rotor.as_ref());
+        if rotors().count() < 2 {
+            return None;
+        }
+        let dom = self.domains.iter().find(|d| d.objs.iter().any(|o| o.rotor.is_some()))?;
+        Some((dom.comp.as_str(), rotors().map(|r| r.harmonics).max().unwrap_or(1)))
     }
 
     /// Tonal source records of the rotors (component name, record), for the audio recorder.

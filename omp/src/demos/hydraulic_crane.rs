@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub fn build() -> Project {
     let mut b = B::new(
         "Hydraulic crane",
-        "Interface of Chrono's demo_MBS_hydraulic_crane: a 500 kg boom hinged to the ground is lifted by a hydraulic cylinder (pump, tank, directional valve, hoses — ChHydraulicActuator2) and carries a 100 kg pendulum.",
+        "Interface of Chrono's demo_MBS_hydraulic_crane: a 500 kg boom hinged to the ground is lifted by a hydraulic cylinder (pump, tank, directional valve, hoses — ChHydraulicActuator2) and carries a 100 kg pendulum. Checks: at the initial pose the weight of the boom (500 kg at 0.433 m) and the pendulum (100 kg at 0.866 m), 2970 N m about the hinge, is carried by the preloaded cylinder: f0 = 2970 N m / 0.433 m = 6860 N (run: actuator force 6860.0 N, boom unmoved at pitch -30.00 deg and x = 0.433013 m until the valve opens at 0.5 s; chamber pressures 4.163 / 3.461 MPa give p1 A1 - p2 A2 = 6858 N). At 10 s the boom is at x = 0.350876 m, pitch -45.43 deg.",
     );
     let a = std::f64::consts::PI / 6.0;
     let cp = [0.5 * a.cos(), 0.0, 0.5 * a.sin()];

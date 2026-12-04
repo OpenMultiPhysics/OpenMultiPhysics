@@ -4229,8 +4229,12 @@ int omp_solver_available(int kind) {
 // free, but Eigen's SparseQR is a left-looking, non-supernodal factorization: on solid meshes it is two to
 // three orders of magnitude slower than a sparse LU / LDLᵀ (10k unknowns: 160 s against 0.04–1 s; 38k:
 // not done after 30 min). OmpDirectCore therefore solves [H Cqᵀ; Cq −E] as follows:
-// 1. Equilibration: rows and columns are scaled symmetrically (Ruiz) until the largest entry of each is
-//    close to 1. On the raw matrix Eigen's SparseQR pivot threshold (20·(m+n)·ε·largest column norm) is
+// 1. Equilibration: rows and columns are scaled (Ruiz, each with its own factor) until the largest entry of
+//    each is close to 1; a symmetric matrix gets equal row and column factors and stays symmetric. Separate
+//    factors matter for unsymmetric matrices: with internal states in other units (e.g. the spool position
+//    and chamber pressures [Pa] of a hydraulic actuator, dṗ/dU ~ 1e8 against 1 on the diagonal) symmetric
+//    scaling cannot balance the large one-sided entries and leaves a condition ~1e10 (reported singular)
+//    for a well-posed block-triangular matrix; two-sided scaling brings it to ~10. On the raw matrix Eigen's SparseQR pivot threshold (20·(m+n)·ε·largest column norm) is
 //    relative to the stiffest column: with stiff elements (e.g. a 0.2 m steel Euler beam, H ~ 1e12) the
 //    unit constraint columns fall below it and supports and joints are silently dropped. One pass of
 //    1/√(row max) still leaves the constraint rows at ~1/√H (condition ~1e11 for a steel solid); the
@@ -4454,7 +4458,7 @@ class OmpDirectCore {
         // no factorization (it failed or was refused): there is nothing to solve with
         if (m_path == Path::None)
             return false;
-        ChVectorDynamic<double> b = m_scale.cwiseProduct(rhs);
+        ChVectorDynamic<double> b = m_rscale.cwiseProduct(rhs);
         if (m_path == Path::Fast) {
             const bool red = !m_drop.empty();
             ChVectorDynamic<double> y, dy, r, best;
@@ -4485,7 +4489,7 @@ class OmpDirectCore {
             }
             m_last_eta = eta;
             if (eta <= kBackwardError) {
-                sol = m_scale.cwiseProduct(best);
+                sol = m_cscale.cwiseProduct(best);
                 return true;
             }
             // left-out rows from an earlier factorization that are no longer redundant: look again
@@ -4517,7 +4521,7 @@ class OmpDirectCore {
         ChVectorDynamic<double> y = m_qr.solve(b);
         if (m_qr.info() != Eigen::Success)
             return false;
-        sol = m_scale.cwiseProduct(y);
+        sol = m_cscale.cwiseProduct(y);
         return true;
     }
 
@@ -4528,9 +4532,9 @@ class OmpDirectCore {
     bool Refused() const { return m_refused; }
     // one such motion in the unknowns of the system (empty when the factorization gave none)
     ChVectorDynamic<double> FreeMotionVector() const {
-        if (m_null.size() != m_scale.size())
+        if (m_null.size() != m_cscale.size())
             return ChVectorDynamic<double>();
-        return m_scale.cwiseProduct(m_null);
+        return m_cscale.cwiseProduct(m_null);
     }
 
   private:
@@ -4548,7 +4552,7 @@ class OmpDirectCore {
     std::vector<int> m_engine_drop;  // the rows left out at the last analysis of the reduced engines
     int m_nvar = -1;
     OmpSparseFactor* m_fast = nullptr;
-    ChVectorDynamic<double> m_scale;
+    ChVectorDynamic<double> m_rscale, m_cscale;  // row and column equilibration factors
     ChSparseMatrix m_scaled, m_reduced;
     double m_norm = 0, m_cond = 0, m_last_eta = 0;
     bool m_symmetric = false, m_qr_only = false, m_qr_analyzed = false, m_changed = true;
@@ -4563,29 +4567,41 @@ class OmpDirectCore {
     long m_n_fast = 0, m_n_reduced = 0, m_n_qr = 0, m_max_drop = 0;
     double m_max_cond = 0;
 
-    // Ruiz equilibration: m_scaled = S·A·S with the row maxima of m_scaled within [0.5, 1]
+    // Ruiz equilibration: m_scaled = R·A·C with the row and column maxima of m_scaled within [0.5, 1]
+    // (R = C for a symmetric A: its row and column maxima are the same numbers)
     void Equilibrate(const ChSparseMatrix& A) {
         const int n = (int)A.rows();
-        m_scale.setOnes(n);
+        m_rscale.setOnes(n);
+        m_cscale.setOnes(n);
         m_scaled = A;
         m_scaled.makeCompressed();
-        ChVectorDynamic<double> f(n);
+        ChVectorDynamic<double> fr(n), fc(n), cmax(n);
         for (int pass = 0; pass < 30; pass++) {
             double worst = 0;
+            cmax.setZero();
             for (int i = 0; i < n; i++) {
                 double r = 0;
-                for (ChSparseMatrix::InnerIterator it(m_scaled, i); it; ++it)
-                    r = std::max(r, std::abs(it.value()));
-                f(i) = r > 0 ? 1.0 / std::sqrt(r) : 1.0;
+                for (ChSparseMatrix::InnerIterator it(m_scaled, i); it; ++it) {
+                    const double a = std::abs(it.value());
+                    r = std::max(r, a);
+                    cmax(it.col()) = std::max(cmax(it.col()), a);
+                }
+                fr(i) = r > 0 ? 1.0 / std::sqrt(r) : 1.0;
                 if (r > 0)
                     worst = std::max(worst, std::abs(std::log(r)));
+            }
+            for (int j = 0; j < n; j++) {
+                fc(j) = cmax(j) > 0 ? 1.0 / std::sqrt(cmax(j)) : 1.0;
+                if (cmax(j) > 0)
+                    worst = std::max(worst, std::abs(std::log(cmax(j))));
             }
             if (pass > 0 && worst < std::log(2.0))
                 break;
             for (int i = 0; i < n; i++)
                 for (ChSparseMatrix::InnerIterator it(m_scaled, i); it; ++it)
-                    it.valueRef() *= f(i) * f(it.col());
-            m_scale.array() *= f.array();
+                    it.valueRef() *= fr(i) * fc(it.col());
+            m_rscale.array() *= fr.array();
+            m_cscale.array() *= fc.array();
         }
         m_norm = Norm(m_scaled);
     }

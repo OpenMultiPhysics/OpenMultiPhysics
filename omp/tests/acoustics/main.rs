@@ -9,3 +9,5 @@ mod map_built_wbm_models_match_the_originals;
 mod oscillating_sphere_radiation;
 mod pulsating_sphere_power;
 mod wbm_examples_are_built_from_components;
+mod wbm_output_interval_aliasing_warning;
+mod wbm_rotated_body_core_box;

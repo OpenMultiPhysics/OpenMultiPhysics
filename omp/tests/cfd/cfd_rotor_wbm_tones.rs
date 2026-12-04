@@ -16,8 +16,9 @@
 //!   scattering of the small sphere only.
 //! * With a rigid floor (an Acoustic Baffle, the sphere becomes a hemisphere on it) the baffle's image sources give
 //!   the same level as the FW-H model with a rigid mirror plane within 0.5 dB.
-//! * A wave based model of a thin plate needs far more memory than the machine has (0.02 × 0.6 × 0.6 m, 84 GB at
-//!   800 Hz): the analysis must stop with an error naming the memory, not be killed.
+//! * A wave based model that needs more memory than the limit (`OMP_WBM_MAX_GB`; here a thin plate of 0.02 × 0.6 × 0.6 m,
+//!   estimated at 4 to 8 GB at 800 Hz, against a limit of 2 GB): the analysis must stop with an error naming the memory
+//!   before the first solve, not be killed.
 
 use crate::common::*;
 use omp::cfd::acoustic::{Element, Mirror, RotorSource, RotorTones, blade_volume, spl};
@@ -137,8 +138,12 @@ fn rotor_tones_in_wave_based_acoustics() {
         }
     }
 
-    // ---- a thin plate would need far more memory than any machine has: an error before the first solve, not a killed
-    // process (the cancel flag is raised in case the check lets the model through)
+    // ---- a model larger than the memory limit is refused with an error before the first solve, not a killed process
+    // (the cancel flag is raised in case the check lets the model through). With the domain center inside the plate
+    // the sectors cover the fluid and the estimate for this plate is between 4 and 8 GB at 800 Hz (not the 84 GB of
+    // the earlier model with the center outside it), under the default limit of 16 GB, so the limit is lowered to
+    // 2 GB for this check. The test binary has this one test, so no other thread reads the environment.
+    unsafe { std::env::set_var("OMP_WBM_MAX_GB", "2") };
     let mut bld = B::new("plate", "");
     let rot = bld.add("cfd_rotor", "Prop", 100.0, 100.0, &[]);
     let dom = bld.add("ac_domain", "Air", 300.0, 100.0, &[("adim", ch("3D")), ("c", n(343.0)), ("rho", n(1.204)), ("center", v3(0.8, 0.0, 0.0))]);

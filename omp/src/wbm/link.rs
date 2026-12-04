@@ -604,6 +604,33 @@ pub fn analysis_freqs(project: &Project, case: usize, comp: u32) -> Vec<f64> {
     project.comp(comp).map(|c| freqs(c, project, case)).unwrap_or_default()
 }
 
+/// Warning when the output samples `time` of a transient run (the window of the Fourier transform: from
+/// `t_from`) are too far apart for the highest analysis frequency of the Acoustics (WBM) analysis `comp`:
+/// the Fourier coefficients of the sampled vibration and excitation signals alias when the output
+/// interval is longer than 1/(2·f_max). None when the sampling is sufficient (or the analysis does not
+/// transform the output, as with CFD rotor tones).
+pub fn sampling_warning(project: &Project, case: usize, comp: u32, time: &[f64]) -> Option<String> {
+    let c = project.comp(comp)?;
+    if project.study.kind != crate::model::StudyKind::Transient || solves_rotor_tones(project, comp) {
+        return None;
+    }
+    let f_max = freqs(c, project, case).into_iter().fold(0.0, f64::max);
+    let t_from = Fourier::of(project, case, comp).t_from;
+    let w: Vec<f64> = time.iter().copied().filter(|t| *t >= t_from - 1e-12).collect();
+    let dt = w.windows(2).map(|p| p[1] - p[0]).fold(0.0, f64::max);
+    (f_max > 0.0 && dt > 0.5 / f_max * (1.0 + 1e-9)).then(|| {
+        format!(
+            "{}: the output interval of {:.4} s samples at {:.1} Hz, below the Nyquist rate 2·f_max = {:.1} Hz of the highest acoustic frequency ({:.1} Hz): the Fourier transformed vibration and excitations alias; set the output interval to at most {:.4} s (or lower the highest frequency)",
+            c.name,
+            dt,
+            1.0 / dt,
+            2.0 * f_max,
+            f_max,
+            0.5 / f_max
+        )
+    })
+}
+
 /// Whether the Acoustics (WBM) analysis `comp` solves the tones of CFD rotors wired to its acoustic domain (at the
 /// harmonics of the blade passing frequency inside its frequency range, once the speed is known) instead of a sweep.
 pub fn solves_rotor_tones(project: &Project, comp: u32) -> bool {
@@ -959,7 +986,7 @@ fn memory_limit_gb() -> f64 {
 /// factorization need [GB]: about four dense complex n × n matrices (the system, its scaled copy, the factors and
 /// the face blocks). The unknowns follow the truncation rule: Cartesian waves of a bounded subdomain grow as
 /// (N·k·L/π)² per axis pair, spherical waves of an unbounded one as (N·k·R)², so a model of many wavelengths or a
-/// long thin subdomain gets large quickly (a 0.02 × 0.6 × 0.6 m plate needed 84 GB at 800 Hz). Hybrid FE–WB models
+/// long thin subdomain gets large quickly (a 0.02 × 0.6 × 0.6 m plate needed 84 GB at 800 Hz with the domain center outside it, 4–8 GB with the center inside). Hybrid FE–WB models
 /// are not estimated.
 pub fn size_estimate(model: &Model, f: f64, n_trunc: f64) -> Result<(usize, f64), String> {
     if model.fe.is_some() {
@@ -1255,6 +1282,20 @@ impl FlexSurface {
     }
 }
 
+/// Half extents of the axis-aligned box about `center` that holds all vertices (`v` lines) of an OBJ text.
+fn obj_half_extent(obj: &str, center: [f64; 3]) -> [f64; 3] {
+    let mut ext = [1e-9_f64; 3];
+    for l in obj.lines().filter(|l| l.starts_with("v ")) {
+        let x: Vec<f64> = l[2..].split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        if x.len() == 3 {
+            for i in 0..3 {
+                ext[i] = ext[i].max((x[i] - center[i]).abs());
+            }
+        }
+    }
+    ext
+}
+
 /// Axis-aligned bounding box of points.
 fn bbox(v: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
     v.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(l, h), p| ([l[0].min(p[0]), l[1].min(p[1]), l[2].min(p[2])], [h[0].max(p[0]), h[1].max(p[1]), h[2].max(p[2])]))
@@ -1414,12 +1455,8 @@ pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Opti
                     };
                     let (obj, cents, normals) = body_surface(shape, dims, pos, quat, k);
                     let names: Vec<String> = obj.lines().filter(|l| l.starts_with("g ")).map(|l| l[2..].to_string()).collect();
-                    let ext = match shape {
-                        0 => [dims[0] / 2.0, dims[1] / 2.0, dims[2] / 2.0],
-                        3 => dims,
-                        2 => [dims[0].max(dims[1] / 2.0); 3],
-                        _ => [dims[0]; 3],
-                    };
+                    // half extents of the world-space bounding box about the body center (orientation included)
+                    let ext = obj_half_extent(&obj, pos);
                     let mut vns: Vec<Vec<(C64, [C64; 3])>> = vec![];
                     let mut vel = vec![];
                     for a in &amps {

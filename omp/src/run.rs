@@ -1473,6 +1473,9 @@ pub fn run_case_live(project: &Project, case: usize, cancel: &AtomicBool, progre
                 fs.len(),
                 if st.kind == StudyKind::Transient { "(its own range; vibration and excitations Fourier transformed from the transient run)" } else { "(the study's frequency sweep)" }
             ));
+            if let Some(w) = crate::wbm_link::sampling_warning(project, case, a.comp, &res.time) {
+                lg.say(format!("warning: {w}"));
+            }
             let t_a = Instant::now();
             let mut atick = Tick::new(5.0);
             let mut prog = |f: f32| {

@@ -121,6 +121,13 @@ pub struct Sw {
     pub e_off: f64,
     pub e_rr: f64,
     pub e_cond: f64,
+    /// largest blocking voltage (drain-source for a transistor, reverse voltage for a diode) and largest device
+    /// current of the run, checked against `spec.v_max` / `spec.i_nom` after the run
+    pub v_peak: f64,
+    pub i_peak: f64,
+    /// committed stages solved with iterated (not frozen) switch states that ended with a state of this device
+    /// still inconsistent with the solution (no convergence of the states): see [`Circuit::unchecked_notes`]
+    pub n_unsettled: u64,
 }
 
 impl Sw {
@@ -157,6 +164,9 @@ impl Sw {
             e_off: 0.0,
             e_rr: 0.0,
             e_cond: 0.0,
+            v_peak: 0.0,
+            i_peak: 0.0,
+            n_unsettled: 0,
         };
         sw.refresh_params();
         sw
@@ -550,8 +560,16 @@ pub struct Circuit {
     /// already violated at the start of the step): the rest of this step is taken with the switch states iterated to
     /// consistency (not frozen) instead of accepting a solution computed with a wrong state
     unfrozen: bool,
+    /// per element: the switches that share a series junction node with it (a node touched by exactly two switch
+    /// terminals, e.g. the middle of a half bridge): their voltages add up to the voltage across the pair, so a wrong
+    /// state of one puts a wrong voltage across the other
+    partners: Vec<Vec<usize>>,
     /// per element: steps that fell back to `unfrozen` because of a crossing / violated state of this switch
     fallbacks: Vec<u64>,
+    /// the stage being committed was solved with frozen switch states
+    stage_frozen: bool,
+    /// scratch of `commit`: switches with a violated margin
+    sw_bad: Vec<bool>,
     /// a stage of a step that did not start with a restart changed a switch state (unlocated event): repeat the step with backward Euler
     be_retry: bool,
     /// relative pivot tolerance of the LU factorization (relaxed in the stiff initialization after events)
@@ -693,9 +711,27 @@ impl Circuit {
                 edge_legs.push(k);
             }
         }
+        // switches on a series junction node (exactly two switch terminals, ground excluded)
+        let mut touch: std::collections::HashMap<Node, Vec<usize>> = std::collections::HashMap::new();
+        for (i, e) in elems.iter().enumerate() {
+            if let Kind::Sw(s) = &e.kind {
+                for nd in [s.d, s.s] {
+                    if nd != 0 {
+                        touch.entry(nd).or_default().push(i);
+                    }
+                }
+            }
+        }
+        let mut partners = vec![vec![]; elems.len()];
+        for v in touch.values().filter(|v| v.len() == 2 && v[0] != v[1]) {
+            partners[v[0]].push(v[1]);
+            partners[v[1]].push(v[0]);
+        }
+        let fallbacks = vec![0; elems.len()];
         let mut c = Circuit {
             elems,
             n_nodes,
+            gmin: vec![GMIN; n_nodes],
             legs,
             ctrls,
             opts,
@@ -726,7 +762,10 @@ impl Circuit {
             snap: Snap::default(),
             ev_tries: 0,
             unfrozen: false,
+            partners,
             fallbacks,
+            stage_frozen: true,
+            sw_bad: vec![],
             be_retry: false,
             lu_tol: 1e-18,
             t_step_end: 0.0,
@@ -1253,6 +1292,7 @@ impl Circuit {
         self.t = t0;
         self.prepare_stage(t0, h, t_src, cf);
         let flipped = self.solve_step(Mode::Tran { h, cf }, t0 + h, frozen)?;
+        self.stage_frozen = frozen;
         self.commit(h, cf);
         self.h_last = h;
         if flipped {
@@ -1732,7 +1772,22 @@ impl Circuit {
         let x = self.x.clone();
         let t1 = self.t + h;
         let t_amb = self.opts.t_amb;
-        for e in self.elems.iter_mut() {
+        // Peak values only from solutions in which the states of the device and of the switches on its series junction
+        // are consistent. A solution with a wrong state (a diode left off while forward biased) puts a wrong voltage
+        // across the partner too (up to the link voltage on top of the physical one), while the other devices of the
+        // circuit are not affected: a device that never settles does not disable the check of the rest.
+        let mut bad = std::mem::take(&mut self.sw_bad);
+        bad.clear();
+        bad.resize(self.elems.len(), false);
+        for (i, e) in self.elems.iter().enumerate() {
+            if let Kind::Sw(s) = &e.kind {
+                let (m, n) = Self::sw_margins(&x, s);
+                bad[i] = m[..n].iter().any(|v| !(*v >= 0.0));
+            }
+        }
+        let partners = &self.partners;
+        let stage_frozen = self.stage_frozen;
+        for (ei, e) in self.elems.iter_mut().enumerate() {
             let br = e.br;
             match &mut e.kind {
                 Kind::C { a, b, c, v0, vm, i0, i, .. } => {
@@ -1794,6 +1849,15 @@ impl Circuit {
                     s.v_ds_prev = v;
                     s.i_tr_prev = i_tr;
                     s.i_d_prev = i_d;
+                    // a violated margin after a stage with iterated states is a state that did not settle (an event at the end
+                    // of a frozen stage is the normal way a crossing is passed)
+                    if bad[ei] && !stage_frozen {
+                        s.n_unsettled += 1;
+                    }
+                    if !bad[ei] && !partners[ei].iter().any(|p| bad[*p]) {
+                        s.v_peak = s.v_peak.max(v);
+                        s.i_peak = s.i_peak.max(i_tr.abs()).max(i_d.abs());
+                    }
                     s.v_ds = v;
                     s.i_tr = i_tr;
                     s.i_d = i_d;
@@ -1891,6 +1955,7 @@ impl Circuit {
                 _ => {}
             }
         }
+        self.sw_bad = bad;
         self.t = t1;
     }
 
@@ -1945,8 +2010,33 @@ impl Circuit {
         }
     }
 
+    /// Run-log notes on power devices whose blocking voltage or current exceeded the rating (`v_max`, `i_nom`) of the
+    /// device: one line per device with the peak values reached in the run.
+    pub fn rating_notes(&self) -> Vec<String> {
+        let mut v = vec![];
+        for e in &self.elems {
+            if let Kind::Sw(s) = &e.kind {
+                let (over_v, over_i) = (s.v_peak > s.spec.v_max, s.i_peak > s.spec.i_nom);
+                if !over_v && !over_i {
+                    continue;
+                }
+                let name = if e.tag.is_empty() { e.comp.clone() } else { format!("{} {}", e.comp, e.tag) };
+                let mut what = vec![];
+                if over_v {
+                    what.push(format!("blocking voltage {:.4} V exceeds the rating {:.4} V", s.v_peak, s.spec.v_max));
+                }
+                if over_i {
+                    what.push(format!("current {:.4} A exceeds the rated current {:.4} A", s.i_peak, s.spec.i_nom));
+                }
+                v.push(format!("{name}: {} (peak values of the run; the device model does not fail, check the selection of the device)", what.join(", ")));
+            }
+        }
+        v
+    }
+
     /// Run-log notes on drives that were limited for a noticeable share of the run (more than 1 % of the time):
-    /// the share limited by the voltage and by the current, and the largest unlimited voltage per limit.
+    /// the share limited by the voltage and by the current, and the largest unlimited voltage per limit; followed
+    /// by the notes on exceeded device ratings.
     pub fn limit_notes(&self) -> Vec<String> {
         let mut v = vec![];
         for c in &self.ctrls {
@@ -1969,6 +2059,43 @@ impl Circuit {
                 l.peak_v,
                 100.0 * si
             ));
+        }
+        v.extend(self.unchecked_notes());
+        v.extend(self.rating_notes());
+        v
+    }
+
+    /// Run-log notes on the cases where the switching logic left the standard path (not rating notes): steps that
+    /// had to be repeated with the switch states iterated to consistency (first-order backward Euler instead of
+    /// TR-BDF2) because a crossing of a switching margin could not be located, with the devices that caused them,
+    /// and devices whose state did not settle in more than 1 % of the steps, whose peak values (and those of the
+    /// switch in series with them) are not checked against the ratings while the state is inconsistent.
+    pub fn unchecked_notes(&self) -> Vec<String> {
+        let mut v = vec![];
+        let name = |e: &Elem| if e.tag.is_empty() { e.comp.clone() } else { format!("{} {}", e.comp, e.tag) };
+        let steps = self.stats.steps.max(1);
+        if self.stats.fallbacks > 0 {
+            let by: Vec<String> = self.elems.iter().zip(&self.fallbacks).filter(|(_, n)| **n > 0).map(|(e, n)| format!("{} ({n})", name(e))).collect();
+            v.push(format!(
+                "circuit: {} of {} steps ({:.3} %) were repeated with the switch states iterated to consistency (a first-order backward Euler step if a state changed) because a switching instant could not be located: {}",
+                self.stats.fallbacks,
+                steps,
+                100.0 * self.stats.fallbacks as f64 / steps as f64,
+                if by.is_empty() { "-".to_string() } else { by.join(", ") }
+            ));
+        }
+        for e in &self.elems {
+            if let Kind::Sw(s) = &e.kind
+                && s.n_unsettled >= 5
+                && s.n_unsettled as f64 > 0.01 * steps as f64
+            {
+                v.push(format!(
+                    "{}: the switch state did not settle in {} stages of {} steps; its peak values and those of the switch in series with it are not checked against the ratings while it is inconsistent",
+                    name(e),
+                    s.n_unsettled,
+                    steps
+                ));
+            }
         }
         v
     }
@@ -2902,6 +3029,44 @@ mod tests {
             err = err.max((c.x[1] - 5.0 * (1.0 - (-t / 1e-3).exp())).abs());
         }
         (err, c)
+    }
+
+    /// Two diodes in series (junction node 2, 100 V across them, R to ground at the junction) and a third, independent
+    /// diode on node 3 (50 V): the peak voltages are taken only from solutions in which the device and its series
+    /// partner are consistent, and a wrong state of one device does not stop the others.
+    #[test]
+    fn peak_values_per_device_exclude_the_series_partner_of_a_wrong_state() {
+        let vs = |p: usize, v: f64| Kind::V(Src { p, n: 0, wave: Waveform::Dc(v), ac_mag: 0.0, ac_phase: 0.0, last: v });
+        let dio = |d: usize, s: usize| Kind::Sw(Sw::new(d, s, Gate::Off, SwitchSpec::diode(0.7, 0.01), 25.0));
+        let elems = vec![
+            Elem::new("V1", "", vs(1, 100.0)),
+            Elem::new("V2", "", vs(3, 50.0)),
+            Elem::new("D1", "", dio(1, 2)),
+            Elem::new("D2", "", dio(2, 0)),
+            Elem::new("D3", "", dio(3, 0)),
+            Elem::new("R", "", Kind::R { a: 2, b: 0, r: 1e3, r0: 1e3, heat: None }),
+        ];
+        let mut c = Circuit::new(4, elems, vec![], vec![], opts(CircuitMethod::TrBdf2, 1e-4)).unwrap();
+        assert_eq!(c.partners[2], vec![3], "D1 and D2 share the junction node");
+        assert_eq!(c.partners[3], vec![2]);
+        assert!(c.partners[4].is_empty(), "D3 touches no other switch");
+        c.init().unwrap();
+        c.advance(1e-4).unwrap();
+        let pk = |c: &Circuit, i: usize| if let Kind::Sw(s) = &c.elems[i].kind { s.v_peak } else { f64::NAN };
+        assert!(pk(&c, 4) > 49.0 && pk(&c, 2) > 0.0, "peaks recorded in the consistent state: {} {}", pk(&c, 4), pk(&c, 2));
+        for i in [2, 3, 4] {
+            if let Kind::Sw(s) = &mut c.elems[i].kind {
+                s.v_peak = 0.0;
+            }
+        }
+        // D2 conducts in the state but its current is zero: the state is wrong for the solution
+        if let Kind::Sw(s) = &mut c.elems[3].kind {
+            s.d_on = true;
+        }
+        c.commit(1e-4, Coef::be(1e-4));
+        assert_eq!(pk(&c, 3), 0.0, "the device with the wrong state records no peak");
+        assert_eq!(pk(&c, 2), 0.0, "its series partner records no peak");
+        assert!(pk(&c, 4) > 49.0, "an unrelated device still records its peak: {}", pk(&c, 4));
     }
 
     fn opts(method: CircuitMethod, h: f64) -> Options {

@@ -124,8 +124,8 @@ impl SwitchSpec {
     }
 }
 
-pub const MOSFET_PRESETS: &[&str] = &["Custom", "Generic 100 V / 40 A Si MOSFET", "Generic 650 V / 30 A Si MOSFET", "Generic 1200 V / 30 A SiC MOSFET"];
-pub const IGBT_PRESETS: &[&str] = &["Custom", "Generic 600 V / 50 A IGBT", "Generic 1200 V / 75 A IGBT"];
+pub const MOSFET_PRESETS: &[&str] = &["Custom", "Generic 100 V / 40 A Si MOSFET", "Generic 650 V / 30 A Si MOSFET", "Generic 1200 V / 30 A SiC MOSFET", "Generic 1200 V / 120 A SiC MOSFET module (4 × 30 A)", "Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)"];
+pub const IGBT_PRESETS: &[&str] = &["Custom", "Generic 600 V / 50 A IGBT", "Generic 1200 V / 75 A IGBT", "Generic 1200 V / 150 A IGBT module (2 × 75 A)"];
 pub const DIODE_PRESETS: &[&str] = &["Custom", "Ideal (0.7 V)", "Generic 40 V / 10 A Schottky", "Generic 600 V / 15 A fast recovery", "Generic 1200 V / 30 A SiC Schottky"];
 
 /// Built-in generic device data.
@@ -162,6 +162,11 @@ pub fn preset(name: &str) -> Option<SwitchSpec> {
         "Generic 1200 V / 30 A SiC MOSFET" => mos(1200.0, 30.0, 0.08, 0.004, 3.2, 0.06, 450e-6, 150e-6, 20e-6, 20.0, 800.0, 0.7),
         "Generic 600 V / 50 A IGBT" => igbt(600.0, 50.0, 0.9, 0.018, 1.0, 0.012, 1.2e-3, 1.5e-3, 0.6e-3, 300.0, 0.6),
         "Generic 1200 V / 75 A IGBT" => igbt(1200.0, 75.0, 1.0, 0.014, 1.1, 0.010, 5.5e-3, 6.0e-3, 3.0e-3, 600.0, 0.35),
+        // n devices of the single-device data in parallel, sharing the current equally: n·i_nom, r/n, n·E at n·i_ref
+        // (E = n·E_ref·((i/n)/i_ref)^ke), R_th,jc/n (every die at the same junction temperature)
+        "Generic 1200 V / 120 A SiC MOSFET module (4 × 30 A)" => mos(1200.0, 120.0, 0.02, 0.004, 3.2, 0.015, 1.8e-3, 0.6e-3, 80e-6, 80.0, 800.0, 0.175),
+        "Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)" => mos(1200.0, 360.0, 0.08 / 12.0, 0.004, 3.2, 0.06 / 12.0, 5.4e-3, 1.8e-3, 240e-6, 240.0, 800.0, 0.7 / 12.0),
+        "Generic 1200 V / 150 A IGBT module (2 × 75 A)" => igbt(1200.0, 150.0, 1.0, 0.007, 1.1, 0.005, 11.0e-3, 12.0e-3, 6.0e-3, 600.0, 0.175),
         _ => return None,
     })
 }

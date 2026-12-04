@@ -1100,7 +1100,7 @@ starts a helper.
 fractions of up to 16 species of the Gas Setup's mechanism (`species`, names as in the mechanism, e.g. `CO2, H2O, O2`;
 `y_amb`: the mole fractions of the fluid that fills the box and enters through far-field faces, empty: the oxidizer of the
 Gas Setup; `sc`: the Schmidt number, D = ν/Sc, default 0.7). The rest of the mixture (for example N₂) is lumped. The
-composition is frozen: the gas of the inlets mixes with the fluid of the box and nothing reacts in the flow; all species share
+composition is frozen unless `reaction` burns the fuels in every cell (global one-step per fuel, Westbrook–Dryer or Cantera-calibrated rates, heat into the fluid temperature; constant-density lattice, so for low heat release; design note `docs/design/cfd_reactions.md`). Reactions that compete for a limited reactant (O₂ of several fuels) share it in proportion to their demand within each substep, so a cell never runs out of it and the result does not depend on the order of the reactions in the list; all species share
 one diffusivity, so ΣY = 1 is kept. The scalars are transported by finite volumes along the links of the lattice with the
 lattice's own mass fluxes (a flux-limited, bounded scheme: the mass of every species is conserved to round-off, in the
 scratch-build checks of the helper to 4e-6 … 3e-5 of the injected mass; no subgrid diffusion, so at high Reynolds numbers the limiter's numerical diffusion is all the

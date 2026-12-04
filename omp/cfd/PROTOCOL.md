@@ -67,7 +67,9 @@ objects that move within a call, and the moving-wall term of the temperature DDF
 
 Version 2 adds the transported scalars and sources (`SCALARS`, `SPINIT`, `SPFACE`, `SOURCE`, `QWALL`, the `SCAL` and
 `SCALBUDGET` replies, species values on `P` lines and species planes after the six of `FIELD` / `VOLUME`), advertised by
-`species=1`. Without `SCALARS`, sources or `QWALL` every reply is as in version 1.
+`species=1`. Without `SCALARS`, sources or `QWALL` every reply is as in version 1. Reactions of the transported species
+(`REACT`, the `CHEM` reply) and the far-field inflow of the scalars (`SCALIN`) are advertised by `react=1`; they add lines,
+so clients that do not know them can ignore them.
 
 ### `DEVICES`
 Lists the OpenCL devices (without creating a context on them; no error when there are none).
@@ -242,6 +244,32 @@ passive temperature (needs `SCALARS … 1 …`). `h = 0` removes it.
 @@OMP END
 ```
 
+### `REACT nr p dt cap th_lo th_hi winv_rest smax` + payload (after `SCALARS`; `react=1`)
+Reactions of the transported species: `nr` global one-step reactions (0 … 4; `0` removes them, no payload), each burning a
+fuel species with O2, advanced in every fluid cell after each update of the scalars over the same LBM steps (operator
+splitting; kernel `omp_ch_react` in `omp_ibm.cl`). Payload: `64 + ns + nr·(10 + ns)` float32:
+
+* the temperature [K] at 64 lattice temperatures θ evenly from `th_lo` to `th_hi` (θ = the passive temperature, or
+  `T − 1` of the temperature lattice; the temperature of the rates is interpolated, clamped at the ends);
+* `1/W_k` [kmol/kg] of the `ns` species (`winv_rest`: of the lumped rest);
+* per reaction: `ln A` (rate ω = A·exp(−Ta/T)·c_F^m·c_O^n in kmol/(m³·s), concentrations c = ρ_g·Y/W in kmol/m³ of the
+  ideal gas ρ_g = p/(R_u·T·Σ Y/W) at the pressure `p` [Pa]), `Ta` [K], `m`, `n`, the species indices of the fuel and of
+  O2 (0 … ns−1, as float), `W_F`, `W_O` [kg/kmol], `s_O` (O2 mass per fuel mass), `dθ` (lattice temperature rise per unit
+  fuel mass fraction burned; 0: the temperature is left alone) and the mass change of every species per unit fuel mass
+  burned (`ns` values: −1 for the fuel, −`s_O` for O2, the products positive).
+
+`dt`: seconds per LBM step; `cap`: the largest rise of θ by one reaction in a chemistry substep; `smax`: substeps per cell
+and update at most (1 … 4096; the last one takes the rest of the time). Per substep h the fuel equivalent of the limiting
+reactant Z = min(Y_F, Y_O/s_O) decays as Z·exp(−λ·h), λ = ω·W_F/(ρ_g·Z), with λ at the midpoint state of the substep
+(second order; never more burns than is there, every Y stays ≥ 0), and h is short enough that no reaction raises θ by
+more than `cap`. The heat goes into the passive temperature (`SCALARS … 1 …`) or, thermal variants, into the temperature
+DDFs of the cell (cell mass × Δθ, temperature × cell volume; fixed-temperature cells do not react); without either the
+kinetics run at θ = 0. Far-field and solid cells do not react. Allowed before and after `START` (sent again after a
+`SCALARS`, which clears the reactions).
+```
+@@OMP END
+```
+
 ### `PROBES n` + payload
 `n × 3` float32: sample points (cell coordinates). Replaces the previous list. Sampled after every `STEP`
 (nearest cell; 2D: z ignored).
@@ -315,6 +343,7 @@ the block); the heat of thermal shells after every step. With objects, sources, 
 @@OMP HEAT <Σ (T − 1) over the fluid cells>                thermal variants, field = 1 only
 @@OMP SCAL <substeps> <F_1> … <F_ns+nt>                 with SCALARS only
 @@OMP SCALIN <G_1> … <G_ns+nt>                          with SCALARS only
+@@OMP CHEM <substeps> <B_1> … <B_nr>                    with REACT only
 @@OMP F <id> <fx> <fy> <fz> <tx> <ty> <tz> <q>          one per object
 @@OMP IBMT <id> <fx> <fy> <fz> <tx> <ty> <tz>          one per marker set
 @@OMP IBMF <id> <n> <bytes>                             one per marker set, then the payload
@@ -339,6 +368,9 @@ the block); the heat of thermal shells after every step. With objects, sources, 
   density `ρ − 1` of the probe on the + side and on the − side (0 without probes / one-sided).
 * `SCALIN`: for every scalar what entered the box through far-field links over the call (the links whose flux of that scalar
   pointed into the box, positive; convective only, see `SCALARS`); `SCAL` is the net flux (out − in).
+* `CHEM`: the most chemistry substeps of a cell in an update of the call, and for every reaction the fuel it burned over the
+  call (lattice mass × Y: Σ over the cells of the cell mass times the burned mass fraction); its heat is `B·q_F` with the
+  heat of reaction per fuel mass the client used for `dθ`.
 * `SCAL`: the most substeps per LBM step of the scalar updates of the call, and for every scalar what left the box through
   far-field links over the call (lattice: mass × Y, mass × θ; inflow negative).
 * `P`: with transported species their mass fractions follow; `T` is the passive temperature (1 + θ) when there is one.

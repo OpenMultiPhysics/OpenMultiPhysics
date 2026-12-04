@@ -7,7 +7,8 @@
 //! time of about 60 ms: without them the gas ran about 100 K too hot, the wall heat was 9 % low and 7 % of the fuel
 //! left unburned. Also checks the energy balance of the gas network (enthalpy flow out = −wall heat flow, the
 //! feed being at the reference enthalpy), the heat release rate against ṁ·y_H2·LHV and the 'outflow temperature'
-//! channel of the exhaust boundary. Skipped without Cantera.
+//! channel of the exhaust boundary (an Ambient / Open End at 300 K on the outlet orifice: the example's CFD Gas Inlet is
+//! dropped with the CFD components). Skipped without Cantera.
 
 use crate::common::*;
 
@@ -22,6 +23,12 @@ fn stirred_reactor_temperature_follows_the_energy_balance() {
     let drop: Vec<u32> = p.components.iter().filter(|c| c.kind.starts_with("cfd_")).map(|c| c.id).collect();
     p.components.retain(|c| !drop.contains(&c.id));
     p.connections.retain(|x| !drop.contains(&x.a.comp) && !drop.contains(&x.b.comp));
+    // the CFD Gas Inlet that vented the exhaust into the duct is gone with them: an open end at the atmosphere of the
+    // Gas Setup (101 325 Pa, 300 K) takes its place at the outlet orifice (the exhaust reservoir of the energy balance)
+    let outlet = p.components.iter().find(|c| c.name == "Outlet").unwrap().id;
+    let exhaust = p.add("gas_ambient", [600.0, 0.0]);
+    p.rename(exhaust, "Exhaust");
+    p.connect((outlet, "b"), (exhaust, "node"));
     p.cases.cases.truncate(1);
     p.cases.params.clear();
     let shell = p.components.iter().find(|c| c.name == "Shell").unwrap().id;

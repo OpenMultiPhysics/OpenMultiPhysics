@@ -13,6 +13,7 @@ use super::defs::{detailed, fluid_props, is_cfd, BCS, COUPLINGS, DIMS, FACES, FS
 use super::fsi::{self, mass_props, Anchor, Flex, FlexKind, Markers};
 use super::geom::{self, add, cross, dot, norm, qaxis, qconj, qmul, qrot, scale, sub, unit, Tri, V3};
 use super::helper::{self, Helper, Reply};
+use super::react::{self, REACTIONS};
 use super::viz::{CfdViz, DomainViz, ExtraMeta, ExtraPlane, FieldFrame, ObjKind, ObjViz, ProbeViz, QField, SurfFrame, SurfViz, VolFrame};
 use crate::assemble::{euler_quat, Ctx, NodeSet, Probe, P};
 use crate::chrono::{FrameRef, Sim};
@@ -386,6 +387,8 @@ struct Dom {
     sc_sub: f64,
     /// what entered the box through the far-field faces in the last step (gross inflow, same units as `sc_out`)
     sc_in: Vec<f64>,
+    /// reactions of the transported species in the lattice
+    react: Option<Reacting>,
     /// the objects were checked for a force once the fluid moved
     zero_checked: bool,
     /// objects that had a force from the fluid so far, and the LBM step at which the fluid first moved (the check above
@@ -398,6 +401,17 @@ struct Dom {
     heat_fluid: Option<f64>,
     /// warnings given once: a lattice temperature near the FP16 limit, the backflow of an inlet clipped
     t_warned: bool,
+/// Reactions of the transported species in a lattice and what they did in the last step.
+struct Reacting {
+    tab: react::Table,
+    /// per reaction: fuel burned and fuel fed through the far-field faces and the inlets [kg/s]
+    burned: Vec<f64>,
+    fed: Vec<f64>,
+    /// heat release rate [W], most chemistry substeps of a cell per scalar update
+    q: f64,
+    sub: f64,
+    /// an inlet's gas releases enough heat to make the constant-density lattice questionable (warned once)
+    warned: bool,
 }
 
 /// The species a domain carries (mass fractions), with the mechanism of the Gas Setup for molar masses and enthalpies.
@@ -689,6 +703,24 @@ fn temperature_range(
             }
         }
     }
+    // the ambient mixture burnt completely (a provisional table: its heat release does not depend on the scale)
+    if REACTIONS[1..].contains(&dp.choice("reaction").as_str()) {
+        let dta = (|| -> Result<f64, String> {
+            let mut names: Vec<String> = dp.text("species").split([',', ';', ' ']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let s0 = species_set(project, case, dp, &names)?;
+            let fuels = react::fuels(&s0.mech, &dp.text("r_fuels"), &s0.idx)?;
+            let added: Vec<String> = react::species_needed(&s0.mech, &fuels)?.into_iter().filter(|n| !s0.names.contains(n)).collect();
+            names.extend(added);
+            let s = species_set(project, case, dp, &names)?;
+            let su = crate::gas::link::setup(project, case)?;
+            let tab = react::Table::build(&s.mech, &s.idx, &fuels, &s.y_amb, s.w_rest, react::Rate { mult: 1.0, ea: None }, t0, cp, 1.0, true, su.p_amb, 1.0, 1.0)?;
+            Ok(tab.dt_ad(&s.pick(&s.y_amb)))
+        })();
+        // errors are reported where the reactions are set up
+        if let Ok(v) = dta {
+            bump(v, &|| "the burning ambient mixture".to_string());
+        }
+    }
     Ok((dt_max, from, unknown))
 }
 
@@ -964,8 +996,23 @@ pub(crate) fn build(
             h.call(&format!("INITFLOW {:e} {:e} {:e} 1", ff0[0], ff0[1], ff0[2]), None, T_CMD).map_err(ctx)?;
         }
         // ---- transported scalars: species mass fractions (mechanism of the Gas Setup) and the passive temperature
-        let sp_names: Vec<String> = dp.text("species").split([',', ';', ' ']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let mut sp_names: Vec<String> = dp.text("species").split([',', ';', ' ']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let has_inlets = members.iter().any(|c| c.kind == INLET);
+        // reactions in the flow: their fuels, O2 and products are transported too
+        let reaction = dp.choice("reaction");
+        let react_on = REACTIONS[1..].contains(&reaction.as_str());
+        let react_fuels: Vec<usize> = if react_on {
+            let s0 = species_set(project, case, &dp, &sp_names).map_err(ctx)?;
+            let fuels = react::fuels(&s0.mech, &dp.text("r_fuels"), &s0.idx).map_err(ctx)?;
+            let added: Vec<String> = react::species_needed(&s0.mech, &fuels).map_err(ctx)?.into_iter().filter(|n| !s0.names.contains(n)).collect();
+            if !added.is_empty() {
+                cx.log.push(format!("{name}: the reactions in the flow transport {} as well", added.join(", ")));
+                sp_names.extend(added);
+            }
+            fuels
+        } else {
+            vec![]
+        };
         let sp = if sp_names.is_empty() && !has_inlets { None } else { Some(species_set(project, case, &dp, &sp_names).map_err(ctx)?) };
         let n_sp = sp.as_ref().map_or(0, |s| s.names.len());
         if n_sp > 16 {
@@ -994,6 +1041,50 @@ pub(crate) fn build(
                 if n_sp > 0 && passive { "; " } else { "" },
                 if passive { format!("passive temperature, α = {} m²/s (no buoyancy)", fmt(alpha)) } else { String::new() }
             ));
+        }
+        // ---- reactions of the transported species (global one-step per fuel, per cell after every transport update)
+        let mut reacting: Option<Reacting> = None;
+        if react_on {
+            if !ver.contains("react=1") {
+                return Err(ctx(format!("the FluidX3D helper ({}) has no reactions of the transported species: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+            }
+            let s = sp.as_ref().ok_or_else(|| ctx("reactions in the flow need transported species".into()))?;
+            let su = crate::gas::link::setup(project, case).map_err(ctx)?;
+            let mut rate = react::Rate { mult: dp.num("r_scale")?.max(0.0), ea: Some(dp.num("r_ea")? * 1e3).filter(|e| *e > 0.0) };
+            let mut how = format!("Westbrook–Dryer rates{}", if rate.mult != 1.0 || rate.ea.is_some() { format!(" (× {}{})", fmt(rate.mult), rate.ea.map(|e| format!(", Ea = {} kJ/mol", fmt(e / 1e6))).unwrap_or_default()) } else { String::new() });
+            if reaction == REACTIONS[2] {
+                // the multiplier and activation energy that give Cantera's constant-volume ignition delays of the fuels at
+                // the calibration equivalence ratio in the oxidizer of the Gas Setup
+                let fuel_spec = react_fuels.iter().map(|k| format!("{}:1", s.mech.species[*k].name)).collect::<Vec<_>>().join(", ");
+                let (t1, t2, pc, phi) = (dp.num("cal_T1")?, dp.num("cal_T2")?, dp.num("cal_p")?, dp.num("cal_phi")?);
+                let cal = s.mech.fuel_air(&fuel_spec, &su.oxidizer, phi.max(1e-3)).and_then(|y| crate::gas::chem::Chem::new(s.mech.clone(), true).and_then(|mut c| c.calibrate(&y, pc, t1, t2)));
+                match cal {
+                    Ok((mult, ea, tau1, tau2)) => {
+                        rate = react::Rate { mult, ea: Some(ea) };
+                        how = format!("one-step rates calibrated to Cantera ignition delays {} s at {t1} K and {} s at {t2} K ({} Pa, φ = {}): rate × {}, Ea = {} kJ/mol", fmt(tau1), fmt(tau2), fmt(pc), fmt(phi), fmt(mult), fmt(ea / 1e6));
+                    }
+                    Err(e) => cx.log.push(format!("{name}: warning: calibration of the reactions not possible ({e}): Westbrook–Dryer rates used")),
+                }
+            }
+            let heat = thermal_on || passive;
+            let tab = react::Table::build(&s.mech, &s.idx, &react_fuels, &s.y_amb, s.w_rest, rate, t0, cp, t_span, heat, su.p_amb, dt, dp.num("r_dtmax")?.max(0.1)).map_err(ctx)?;
+            let (line, pay) = tab.command();
+            h.call(&line, Some(&pay), T_CMD).map_err(ctx)?;
+            let y_amb = s.pick(&s.y_amb);
+            let rates: Vec<String> = tab.steps.iter().enumerate().map(|(q, st)| format!("{} (q = {} MJ/kg, k(T0) = {} 1/s)", st.fuel, fmt(st.q / 1e6), fmt(tab.rate_constant(q, &y_amb, t0)))).collect();
+            cx.log.push(format!(
+                "{name}: reactions in the flow: {} + O2 → products (CO2, H2O, N2), {how}, at {} Pa; {}",
+                rates.join(", "),
+                fmt(su.p_amb),
+                if heat { "the heat of reaction goes into the fluid temperature".to_string() } else { "no temperature field: isothermal kinetics at the fluid temperature (the heat release is reported only)".to_string() }
+            ));
+            // the lattice has a constant density: the burning gas does not expand
+            let dta = tab.dt_ad(&y_amb);
+            if dta > 0.3 * t0 {
+                cx.log.push(format!("{name}: warning: the ambient mixture releases heat for a temperature rise of {} K ({} % of T0): the constant-density lattice does not expand the burning gas (velocities too low by up to the density ratio {}); the model is meant for low heat release (dilute fuel) or volumetric reaction zones", fmt(dta), fmt((100.0 * dta / t0).round()), fmt(1.0 + dta / t0)));
+            }
+            let nr = tab.steps.len();
+            reacting = Some(Reacting { tab, burned: vec![0.0; nr], fed: vec![0.0; nr], q: 0.0, sub: 0.0, warned: dta > 0.3 * t0 });
         }
         let mut dom = Dom {
             comp: name.clone(),
@@ -1042,6 +1133,7 @@ pub(crate) fn build(
             sc_out: vec![],
             sc_sub: 0.0,
             sc_in: vec![],
+            react: reacting,
             zero_checked: false,
             zero_seen: vec![],
             zero_from: None,
@@ -2300,6 +2392,25 @@ impl Dom {
             }
             cmds.push((format!("VFORCE {} {npts}", 1000 + inl.src), pay));
         }
+        // a fuel-rich inlet gas that burns in the lattice: the constant-density lattice does not expand it
+        if let (Some(rc), Some(sp)) = (self.react.as_mut(), self.sp.as_ref())
+            && !rc.warned
+        {
+            for inl in self.inlets.iter().filter(|i| i.mdot > 0.0) {
+                let dta = rc.tab.dt_ad(&sp.pick(&inl.y_now));
+                if dta > 0.3 * inl.t_eq.max(t0d) {
+                    rc.warned = true;
+                    self.warnings.push(format!(
+                        "{}: Warning: the gas of {} can release heat for a temperature rise of {} K in the lattice (from {} K): the constant-density lattice does not expand the burning gas (velocities too low by up to the density ratio {}); the reactions are meant for low heat release (dilute fuel, afterburning) or volumetric reaction zones",
+                        self.comp,
+                        inl.comp,
+                        fmt(dta),
+                        fmt(inl.t_eq.max(t0d)),
+                        fmt(1.0 + dta / inl.t_eq.max(t0d))
+                    ));
+                }
+            }
+        }
         // back-pressure and temperature of the fluid at the openings for the next gas step
         if let Some(g) = gas.as_deref_mut() {
             for inl in &self.inlets {
@@ -2520,6 +2631,22 @@ impl Dom {
             let (m_unit, e_unit) = self.units();
             let span_t = (nsteps as f64 * dtl).max(1e-30);
             self.sc_in = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).enumerate().map(|(k, x)| x * if k < n_sp { m_unit } else { e_unit } / span_t).collect();
+        }
+        // what the reactions burned over the call: fuel [kg/s] and the heat of reaction [W]; the fuel fed through the
+        // far-field faces and the inlets
+        if let (Some(rc), Some(f)) = (self.react.as_mut(), r.first("CHEM")) {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
+            let m_unit = self.rho * dx.powi(3) * depth;
+            let span_t = (nsteps as f64 * dtl).max(1e-30);
+            rc.sub = v.first().copied().unwrap_or(0.0);
+            rc.q = 0.0;
+            for (q, st) in rc.tab.steps.iter().enumerate() {
+                let b = v.get(1 + q).copied().unwrap_or(0.0) * m_unit / span_t;
+                rc.burned[q] = b;
+                rc.q += st.q * b;
+                let inlets: f64 = self.inlets.iter().map(|i| i.mdot * self.sp.as_ref().and_then(|s| i.y_now.get(s.idx[st.i_f]).copied()).unwrap_or(0.0)).sum();
+                rc.fed[q] = self.sc_in.get(st.i_f).copied().unwrap_or(0.0) + inlets;
+            }
         }
         // forces
         let mut fmap: HashMap<u8, [f64; 7]> = HashMap::new();
@@ -3058,6 +3185,16 @@ impl CfdRt {
             if n_sp > 0 || d.passive {
                 put(&d.comp, "scalar substeps per LBM step", "-", d.sc_sub);
             }
+            // reactions in the flow: heat release, fuel burned and its conversion (burned / fed through the far-field
+            // faces and the inlets; steady state: 1 − what leaves / what enters)
+            if let Some(rc) = &d.react {
+                put(&d.comp, "heat release rate", "W", rc.q);
+                for (q, st) in rc.tab.steps.iter().enumerate() {
+                    put(&d.comp, &format!("{} burned", st.fuel), "kg/s", rc.burned[q]);
+                    put(&d.comp, &format!("{} conversion", st.fuel), "-", if rc.fed[q] > 1e-30 { rc.burned[q] / rc.fed[q] } else { 0.0 });
+                }
+                put(&d.comp, "chemistry substeps", "-", rc.sub);
+            }
             // heat content of the thermal lattice relative to T0 (updated at the result frames)
             if d.thermal {
                 put(&d.comp, "heat content of the fluid", "J", d.heat_fluid.unwrap_or(0.0));
@@ -3412,7 +3549,15 @@ pub(crate) fn lattice_demand(project: &Project, case: usize) -> (f64, Vec<(i32, 
 /// Device bytes per cell of the transported scalars of a domain (species and the passive temperature, with the
 /// source map and the cell masses), 0 without them.
 fn scalar_bytes(dp: &P) -> f64 {
-    let ns = dp.text("species").split([',', ';', ' ']).filter(|s| !s.trim().is_empty()).count();
+    let mut names: Vec<String> = dp.text("species").split([',', ';', ' ']).map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect();
+    if REACTIONS[1..].contains(&dp.choice("reaction").as_str()) {
+        // the reactions transport their fuels, O2 and (at most) CO2 and H2O too
+        names.extend(dp.text("r_fuels").split([',', ';', ' ']).map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()));
+        names.extend(["O2", "CO2", "H2O"].map(String::from));
+        names.sort();
+        names.dedup();
+    }
+    let ns = names.len();
     let nt = usize::from(!dp.boolean("thermal") && dp.boolean("passive_t"));
     if ns + nt == 0 { 0.0 } else { (8 * (ns + nt) + 6) as f64 }
 }
@@ -3550,6 +3695,27 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         }
                     }
                 }
+            }
+            // reactions in the flow: a fuel, O2 and the products in the mechanism, at most 16 species in all
+            if REACTIONS[1..].contains(&get(c, "reaction").as_str()) {
+                match crate::gas::link::setup(p, 0).and_then(|s| crate::gas::thermo::load(&s.file, &s.phase)) {
+                    Ok(m) => {
+                        let mut idx: Vec<usize> = get(c, "species").split([',', ';', ' ']).filter_map(|n| m.index(n.trim())).collect();
+                        match react::fuels(&m, &get(c, "r_fuels"), &idx).and_then(|f| react::species_needed(&m, &f)) {
+                            Ok(need) => {
+                                idx.extend(need.iter().filter_map(|n| m.index(n)));
+                                idx.sort_unstable();
+                                idx.dedup();
+                                if idx.len() > 16 {
+                                    err(out, c.id, format!("the transported species and those of the reactions are {} species, at most 16 can be transported", idx.len()));
+                                }
+                            }
+                            Err(e) => err(out, c.id, e),
+                        }
+                    }
+                    Err(e) => err(out, c.id, format!("reactions in the flow need the mechanism of the Gas Setup: {e}")),
+                }
+                // without a temperature field the kinetics run at T0 (isothermal; the run log says so): a valid choice
             }
             if !p.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == "objects") || (x.b.comp == c.id && x.b.interface == "objects")) {
                 warn(out, c.id, "no bodies, rotors or probes are wired to the objects interface".into());

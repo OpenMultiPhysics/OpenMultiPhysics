@@ -225,6 +225,7 @@ demos! {
     cfd_chem_reactor_wall_3d: "0D+3D", "Reactive heat transfer", "Hydrogen–air stirred reactor with a flow-cooled shell (Cantera kinetics)", "";
     cfd_chem_combustor_hx_3d: "0D+3D", "Reactive heat transfer", "Methane combustor with a finned-tube flue-gas heat exchanger in a duct (Cantera)", "";
     cfd_chem_thermal_explosion_3d: "0D+3D", "Reactive heat transfer", "Thermal explosion of hydrogen–air in a heated vessel: the cooling flow decides ignition", "";
+    cfd_chem_plug_flow_2d: "2D", "Reactive heat transfer", "Hydrogen oxidation in a hot-air channel: conversion vs. Damköhler number (reactions in the lattice)", "";
     cfd_propeller: "0D+3D", "Propellers and rotors", "Propeller thrust stand: thrust, torque, figure of merit, rotor noise (FW-H and wave based)", "";
     cfd_drone: "0D+3D", "Propellers and rotors", "Electric quadcopter take-off: battery, ESCs, PMSMs, propellers, motor cooling", "";
     chem_flame_temperature: "0D", "Equilibrium", "Adiabatic flame temperature and equilibrium composition (CH4–air)", "";

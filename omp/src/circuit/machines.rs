@@ -70,6 +70,20 @@ impl Mech {
         self.te = te_mean;
     }
 
+    /// Re-synchronizes a machine driven by an external shaft with the shaft state `s` = (angle, speed, acceleration)
+    /// at time `t` (relative to the machine's housing and, for rotors, to the initial angle). The angle the machine
+    /// integrates over a step is only a prediction from the speed; without this reset it drifts from the Chrono
+    /// shaft whenever the shaft does not follow the extrapolation (brakes, contacts, coarse steps).
+    pub fn sync(&mut self, s: [f64; 3], t: f64) {
+        self.theta = s[0];
+        self.omega = s[1];
+        self.alpha = s[2];
+        self.ext_w0 = s[1];
+        self.ext_acc = s[2];
+        self.ext_t0 = t;
+        self.t_int = 0.0;
+    }
+
     /// Load torque at the present state (for reports).
     pub fn load_torque(&self, t: f64) -> f64 {
         self.load.eval(t) + self.load_quad * self.omega * self.omega.abs() + self.k_s * self.theta
@@ -232,6 +246,12 @@ impl Pmsm {
         self.ieq = rot(self.th1, i0);
     }
 
+    /// Re-synchronizes the rotor with the shaft state (see [`Mech::sync`]): the electrical angle follows the mechanical one.
+    pub fn sync(&mut self, s: [f64; 3], t: f64) {
+        self.mech.sync(s, t);
+        self.th_e = self.pp * self.mech.theta + self.th_e0;
+    }
+
     /// Completes the step with the terminal voltages found by the circuit solver.
     pub fn commit(&mut self, t1: f64, h: f64, v: [f64; 3]) {
         let vab = clarke(v);
@@ -366,6 +386,12 @@ impl Im {
         self.vab = clarke(v);
     }
 
+    /// Re-synchronizes the rotor with the shaft state (see [`Mech::sync`]).
+    pub fn sync(&mut self, s: [f64; 3], t: f64) {
+        self.mech.sync(s, t);
+        self.th_e = self.pp * self.mech.theta;
+    }
+
     pub fn commit(&mut self, t1: f64, h: f64, v: [f64; 3]) {
         let vab = clarke(v);
         let sv = self.s_h2.mul_vec(&[vab[0], vab[1], 0.0, 0.0]);
@@ -421,6 +447,15 @@ pub struct Dcm {
 impl Dcm {
     pub fn new(p: usize, n: usize, ra: f64, la: f64, k: f64, mech: Mech) -> Dcm {
         Dcm { p, n, ra, ra0: ra, heat: None, la, k, mech, i: 0.0, i_m: 0.0, vl: 0.0, te: 0.0, v: 0.0, p_el: 0.0, p_cu: 0.0, linear: false, bl_fn: None, sd: 0.0 }
+    }
+
+    /// Re-synchronizes the rotor (or the coil) with the shaft state (see [`Mech::sync`]); the force factor Bl(x) of a
+    /// moving coil is evaluated at the position of the shaft.
+    pub fn sync(&mut self, s: [f64; 3], t: f64) {
+        self.mech.sync(s, t);
+        if let Some(f) = &self.bl_fn {
+            self.k = f.eval(self.mech.theta);
+        }
     }
 
     pub fn commit(&mut self, t1: f64, h: f64, v: f64, i1: f64, vl: f64) {

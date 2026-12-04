@@ -4,6 +4,7 @@
 //! (DC motor on a voltage source: Δt < J·R_a/k²).
 
 use crate::common::*;
+use omp::model::LinearSolver;
 use omp::validate::validate;
 
 fn issues(p: &Project, error: bool) -> Vec<String> {
@@ -51,8 +52,10 @@ fn circuit_validation_rules() {
     let m = p.components.iter().find(|c| c.name == "Generator").unwrap().id;
     p.set(m, "la", n(0.0));
     assert!(issues(&p, true).iter().any(|e| e.contains("machine data")), "{:?}", issues(&p, true));
-    // explicit coupling: 2 g·m² flywheel, k²/R_a = 0.01 N·m·s → τ = 0.2 s; fine at 1 ms, warned at 0.2 s
+    // explicit coupling: 2 g·m² flywheel, k²/R_a = 0.01 N·m·s → τ = 0.2 s; fine at 1 ms, warned at 0.2 s. With the direct
+    // solvers the damping is also held implicitly (damper on the shaft) and the step is not limited, so use a rigid-body VI solver
     let mut p = demo_id("el_dc_generator_brake");
+    p.study.solver = Some(LinearSolver::BarzilaiBorwein);
     assert!(!issues(&p, false).iter().any(|e| e.contains("coupling is explicit")));
     p.study.dt = 0.2;
     assert!(issues(&p, false).iter().any(|e| e.contains("coupling is explicit")), "{:?}", issues(&p, false));

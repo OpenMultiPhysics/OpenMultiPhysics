@@ -25,6 +25,12 @@ pub struct MotorLink {
     pub item: i32,
     /// reaction shaft turning with the body wired to the housing interface (the machine sees the speed relative to it)
     pub housing: Option<i32>,
+    /// angle of the shaft relative to the housing at the start [rad]: the machine's rotor angle is counted from there
+    /// (0 for a translational coil, whose position is the shaft coordinate itself)
+    pub theta0: f64,
+    /// linearized electromagnetic damping dT/dω of the machine [N·m·s]: implicit part of the torque, held by a damper
+    /// between the shaft and its reaction shaft (0: none, the whole torque is applied explicitly)
+    pub damp: f64,
 }
 
 /// The circuit of a model with its Chrono coupling.
@@ -166,9 +172,41 @@ fn mech_of(kind: &mut Kind) -> Option<&mut Mech> {
     }
 }
 
+/// Re-synchronizes the machine of a link with the shaft state `s` = (angle, speed, acceleration) relative to the housing.
+fn sync_machine(kind: &mut Kind, s: [f64; 3], t: f64) {
+    match kind {
+        Kind::Pmsm(m) => m.sync(s, t),
+        Kind::Im(m) => m.sync(s, t),
+        Kind::Dcm(m) => m.sync(s, t),
+        _ => {}
+    }
+}
+
 impl Built {
-    /// One step of all physics: the circuit over the step (with the shaft speeds of the motors
-    /// read back from Chrono), the resulting motor torques applied to the shafts, then Chrono.
+    /// State (angle counted from the start, speed, acceleration) of the shaft of a link relative to its housing.
+    fn link_state(&mut self, l: &MotorLink) -> [f64; 3] {
+        let mut s = self.sim.shaft_get(l.shaft);
+        // a machine on a moving housing turns relative to its stator
+        if let Some(h) = l.housing {
+            let sh = self.sim.shaft_get(h);
+            for k in 0..3 {
+                s[k] -= sh[k];
+            }
+        }
+        s[0] -= l.theta0;
+        s
+    }
+
+    /// One step of all physics: the circuit over the step (with the shaft state of the motors read back from
+    /// Chrono: the machines are re-synchronized with the shaft angle and speed at the start of every step), the
+    /// resulting motor torques applied to the shafts, then Chrono.
+    ///
+    /// The motor torque over the step is T_em(ω̂) with the extrapolated speed ω̂ of the circuit. For a machine
+    /// with the electromagnetic damping c = −dT/dω (back-EMF: k²/R_a of a DC motor) the explicit exchange is
+    /// stable only for Δt < J/c. The damping is therefore also held implicitly by a damper c between the shaft
+    /// and its reaction shaft (made in [`build`]), and the torque applied from here is T_em(ω̂) + c·ω̄, with ω̄ the
+    /// mean of the extrapolated speed over the step: the damper then removes c·ω(t), and the net torque is
+    /// T_em(ω̂) + c·(ω̄ − ω(t)), which equals T_em at ω̄ = ω for any c, while the part −c·ω(t) is integrated implicitly by Chrono.
     pub fn step(&mut self, dt: f64) -> Result<(), String> {
         let t0 = self.sim.time();
         if let Some(mut ctl) = self.control.take() {
@@ -176,30 +214,24 @@ impl Built {
             self.control = Some(ctl);
             r?;
         }
-        if let Some(rt) = self.circuit.as_mut() {
+        if let Some(mut rt) = self.circuit.take() {
             let t0 = rt.circuit.t;
+            let mut w_bar = Vec::with_capacity(rt.links.len());
             for l in &rt.links {
-                let mut s = self.sim.shaft_get(l.shaft);
-                // a machine on a moving housing turns relative to its stator
-                if let Some(h) = l.housing {
-                    let sh = self.sim.shaft_get(h);
-                    for k in 0..3 {
-                        s[k] -= sh[k];
+                let s = self.link_state(l);
+                sync_machine(&mut rt.circuit.elems[l.elem].kind, s, t0);
+                w_bar.push(s[1] + 0.5 * dt * s[2]);
+            }
+            let r = rt.circuit.advance(dt);
+            if r.is_ok() {
+                for (l, wb) in rt.links.iter().zip(w_bar) {
+                    if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
+                        self.sim.shaft_torque_set(l.item, m.t_int / dt + l.damp * wb);
                     }
                 }
-                if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
-                    m.ext_w0 = s[1];
-                    m.ext_acc = s[2];
-                    m.ext_t0 = t0;
-                    m.t_int = 0.0;
-                }
             }
-            rt.circuit.advance(dt)?;
-            for l in &rt.links {
-                if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
-                    self.sim.shaft_torque_set(l.item, m.t_int / dt);
-                }
-            }
+            self.circuit = Some(rt);
+            r?;
         }
         self.gas_step(dt)?;
         self.cfd_step(t0, dt)?;
@@ -1120,6 +1152,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
     }
     let gs = if links_wanted.is_empty() { 0 } else { cx.ground_shaft()? };
+    // the electromagnetic damping is also given to Chrono implicitly (a damper on the shaft) in a transient run with a
+    // solver that takes damper Jacobians; the iterative rigid-system solvers apply spring-damper torques explicitly
+    let implicit = project.study.kind == crate::model::StudyKind::Transient && !(2..=4).contains(&project.study.effective_solver().code());
     for (ei, cid) in links_wanted {
         let Some(&sid) = shaft_interfaces.get(&(cid, "shaft".to_string())) else { continue };
         if sid == gs {
@@ -1131,21 +1166,31 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let rs = cx.reaction_shaft(cid, "housing", axis).map_err(|e| format!("{}: {e}", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")))?;
         let housing = (rs != gs).then_some(rs);
         let item = cx.sim.shaft_couple_add(12, sid, rs, -1, &[], -1, -1)?;
-        let s = cx.sim.shaft_get(sid);
+        // shaft state relative to the housing; a rotor counts its angle from the start, a coil's position is the shaft coordinate
+        let mut s = cx.sim.shaft_get(sid);
+        if let Some(h) = housing {
+            let sh = cx.sim.shaft_get(h);
+            for k in 0..3 {
+                s[k] -= sh[k];
+            }
+        }
+        let linear = matches!(&elems[ei].kind, Kind::Dcm(d) if d.linear);
+        let theta0 = if linear { 0.0 } else { s[0] };
+        s[0] -= theta0;
+        sync_machine(&mut elems[ei].kind, s, 0.0);
         if let Some(m) = mech_of(&mut elems[ei].kind) {
             m.ext = true;
-            m.ext_w0 = s[1];
-            m.omega = s[1];
-            m.theta = s[0];
         }
-        // pole-pair angle consistency of synchronous machines
-        if let Kind::Pmsm(m) = &mut elems[ei].kind {
-            m.th_e = m.pp * m.mech.theta + m.th_e0;
+        let damp = match project.comp(cid) {
+            Some(comp) if implicit && !ctrls.iter().any(|k| k.machine == Some(ei)) => em_damping(project, &comps, &nets, case, comp, &elems[ei].kind),
+            _ => 0.0,
+        };
+        if damp > 0.0 {
+            cx.sim.shaft_couple_add(0, sid, rs, -1, &[0.0, damp, 0.0], -1, -1)?;
         }
-        links.push(MotorLink { elem: ei, shaft: sid, item, housing });
+        links.push(MotorLink { elem: ei, shaft: sid, item, housing, theta0, damp });
     }
 
-    let mut circuit = Circuit::new(nets.n_nodes, elems, legs, ctrls, opts)?;
     circuit.init()?;
     let nl = circuit.labels.len();
     for i in 0..nl {
@@ -1153,7 +1198,65 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         cx.ch(&c, &n, &u, Probe::Circuit(i));
     }
     cx.log.push(format!("circuit: {} nodes, {} elements, {} output channels, {} motor(s) coupled to Chrono shafts", circuit.n_nodes, circuit.elems.len(), nl, links.len()));
-    Ok(Some(Runtime { circuit, links, zprobes, pure }))
+
+/// Electromagnetic damping c = −dT/dω [N·m·s] of a voltage-fed machine on a shaft, from the back-EMF at constant
+/// terminal voltage: k²/R_a of a DC motor, (Bl)²/R_e of a voice coil (the largest Bl of a table), 1.5·p²·ψ²/R_r of
+/// an induction machine on a V/Hz drive or on sine sources (stator flux ψ from the supply).
+///
+/// Stability of the exchange (implicit-Euler Chrono, speed extrapolated with the last acceleration, damper c_e,
+/// true damping c, J the inertia, a = c_e·Δt/J, b = (c − c_e)·Δt/J): (1 + a)·z² − (1 − 1.5·b)·z − 0.5·b = 0. By the
+/// Jury criterion the roots are inside the unit circle when c·Δt/J > 0 and 2 + (3·c_e − 2·c)·Δt/J > 0: for c_e ≥ 2c/3
+/// at any step, below that for c·Δt/J < 2/(2 − 3·c_e/c) (c_e = 0: Δt < J/c). An estimate above the true damping is
+/// stable but adds a spurious inertia of about ½·(c_e − c)·Δt (the correction c_e·(ω̄ − ω) is a lagged acceleration
+/// term), so the estimate is 0 where the machine does not damp:
+/// * drive-controlled machines (the current loop removes the back-EMF damping; excluded by the caller), PMSMs;
+/// * a machine with a current source, voltage-controlled current source or current-controlled current source on one of
+///   its terminals (current-fed armature: the torque does not depend on the speed).
+/// Not detected: an impedance in series with the supply (source resistance, a series inductor), which lowers the true
+/// damping below the estimate; the spurious inertia is then bounded by ½·c_est·Δt.
+fn em_damping(project: &Project, comps: &[&crate::model::Component], nets: &Nets, case: usize, c: &crate::model::Component, kind: &Kind) -> f64 {
+    // current-fed terminals: a current source on one of the machine's (non-ground) nodes
+    let terminals: Vec<usize> = match kind {
+        Kind::Dcm(_) => vec![nets.n(c.id, "p"), nets.n(c.id, "n")],
+        _ => vec![nets.n(c.id, "a"), nets.n(c.id, "b"), nets.n(c.id, "c")],
+    };
+    let current_fed = comps.iter().any(|x| {
+        matches!(x.kind.as_str(), "el_isource" | "el_vccs" | "el_cccs") && [nets.n(x.id, "p"), nets.n(x.id, "n")].iter().any(|nd| *nd != 0 && terminals.contains(nd))
+    });
+    if current_fed {
+        return 0.0;
+    }
+    match kind {
+        Kind::Dcm(m) => {
+            let k = match (&m.bl_fn, m.linear) {
+                (Some(f), true) => table_points(f).iter().fold(m.k.abs(), |a, p| a.max(p[1].abs())),
+                _ => m.k.abs(),
+            };
+            k * k / m.ra.max(1e-6)
+        }
+        Kind::Im(m) => {
+            let tau = std::f64::consts::TAU;
+            let psi = comps
+                .iter()
+                .find(|x| x.kind == "el_vhz")
+                .and_then(|x| {
+                    let q = P { comp: x, project, case };
+                    Some(q.num("v_rated").ok()? * (2.0f64 / 3.0).sqrt() / (tau * q.num("f_rated").ok()?.max(1e-9)))
+                })
+                .or_else(|| {
+                    let na = nets.n(c.id, "a");
+                    comps.iter().filter(|x| x.kind == "el_vsource" && (nets.n(x.id, "p") == na || nets.n(x.id, "n") == na)).find_map(|x| {
+                        let q = P { comp: x, project, case };
+                        (q.choice("wave") == "Sine").then(|| Some(q.num("amp").ok()?.abs() / (tau * q.num("freq").ok()?.max(1e-9)))).flatten()
+                    })
+                });
+            match psi {
+                Some(psi) if m.rr > 0.0 => 1.5 * m.pp * m.pp * psi * psi / m.rr,
+                _ => 0.0,
+            }
+        }
+        _ => 0.0,
+    }
 }
 
 // ----------------------------------------------------------------------------------- AC sweep
@@ -1601,9 +1704,11 @@ fn machine_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, 
             }
             _ => None,
         };
+        // transient runs with the direct solvers also hold the damping implicitly (a damper on the shaft, see `Built::step`): stable for any step
+        let implicit = p.study.kind == crate::model::StudyKind::Transient && !(2..=4).contains(&p.study.effective_solver().code());
         if let Some(cd) = damping
-            && cd > 0.0 && dt > 0.8 * j / cd {
-                out.push(Issue { error: false, comp: id, conn: None, msg: format!("the motor ↔ shaft coupling is explicit (one exchange per Run Setup step): with the shaft inertia {} kg·m² and the electrical damping dT/dω ≈ {} N·m·s the time constant is {} s; a step of {} s may oscillate or diverge (stable below the time constant; use a step ≤ {} s or more inertia)", crate::model::fmt_num(j), crate::model::fmt_num(cd), crate::model::fmt_num(j / cd), crate::model::fmt_num(dt), crate::model::fmt_num(0.5 * j / cd)) });
+            && !implicit && cd > 0.0 && dt > 0.8 * j / cd {
+                out.push(Issue { error: false, comp: id, conn: None, msg: format!("the motor ↔ shaft coupling is explicit with this solver (one exchange per Run Setup step; the direct solvers also hold the electrical damping implicitly): with the shaft inertia {} kg·m² and the electrical damping dT/dω ≈ {} N·m·s the time constant is {} s; a step of {} s may oscillate or diverge (stable below the time constant; use a step ≤ {} s or more inertia)", crate::model::fmt_num(j), crate::model::fmt_num(cd), crate::model::fmt_num(j / cd), crate::model::fmt_num(dt), crate::model::fmt_num(0.5 * j / cd)) });
             }
     }
 }

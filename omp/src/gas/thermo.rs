@@ -580,19 +580,28 @@ fn build(file: &str, phase: &str) -> Result<Mech, String> {
 
 impl Mech {
     fn new(file: &str, phase: &str, species: Vec<Species>) -> Mech {
-        let mut b: Vec<f64> = vec![];
+        // break points with the number of species that have one there
+        let mut raw: Vec<f64> = vec![];
         for s in &species {
             for r in &s.ranges[..s.ranges.len() - 1] {
-                b.push(r.thi);
+                raw.push(r.thi);
             }
         }
-        b.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        b.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
-        // too many distinct break points: keep the most common ones (beyond MAX_INT a species uses
-        // its polynomial of the interval mid point slightly outside its range: accurate to ~1e-4)
-        while b.len() > MAX_INT - 1 {
-            b.remove(b.len() / 2);
+        raw.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let mut bc: Vec<(f64, usize)> = vec![];
+        for t in raw {
+            match bc.last_mut() {
+                Some(l) if (t - l.0).abs() < 1e-9 => l.1 += 1,
+                _ => bc.push((t, 1)),
+            }
         }
+        // too many distinct break points: drop the ones few species have (beyond MAX_INT a species uses its
+        // polynomial of the interval mid point slightly outside its range: accurate to ~1e-4 for those few)
+        while bc.len() > MAX_INT - 1 {
+            let rare = bc.iter().enumerate().min_by_key(|(_, b)| b.1).map(|(i, _)| i).unwrap();
+            bc.remove(rare);
+        }
+        let b: Vec<f64> = bc.iter().map(|x| x.0).collect();
         let mut edges = vec![0.0];
         edges.extend(b.iter().copied());
         edges.push(1e5);

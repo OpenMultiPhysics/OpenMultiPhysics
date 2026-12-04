@@ -837,6 +837,11 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         if slip && solver.is_direct() && st.kind == StudyKind::Transient {
             warn(&mut out, Some(c.id), "direct solvers treat clutch / brake friction limits as rigid (no slip): choose ChSolverBB, APGD or PSOR in the Run Setup for slipping clutches and brakes (rigid / shaft systems)".into());
         }
+        // the clearance contact is a one-sided (unilateral) constraint: a direct solver treats it as an equality,
+        // reports contradicting redundant constraints and blows up at the first contact
+        if c.kind == "clearance_joint" && solver.is_direct() && st.kind == StudyKind::Transient {
+            err(&mut out, Some(c.id), "the clearance joint is a one-sided contact constraint that direct solvers cannot enforce: choose ChSolverBB, APGD or PSOR in the Run Setup".into());
+        }
         let rigid_vi = matches!(solver, crate::model::LinearSolver::BarzilaiBorwein | crate::model::LinearSolver::Apgd | crate::model::LinearSolver::Psor);
         // tracked vehicles (kinematic track-shoe joints, no tires), drivers and rigid terrains
         // run with the VI solvers, as in Chrono's btest_VEH_m113Acc (NSC + PSOR)
@@ -850,6 +855,16 @@ pub fn validate(p: &Project) -> Vec<Issue> {
         }
         if crate::vehicle::is_vehicle(&c.kind) && c.kind != "vehicle_tracked" && solver == crate::model::LinearSolver::SparseLU {
             err(&mut out, Some(c.id), "Chrono::Vehicle models contain redundant constraints: use the SparseQR solver or an iterative solver (Run Setup)".into());
+        }
+        // wheeled vehicles with deformable (FEA) tires: the linearized Euler rule drops the centripetal part of the
+        // rotation of the tire mesh within a step and dissipates the wheel spin
+        if c.kind == "vehicle_wheeled" && st.kind == StudyKind::Transient && matches!(choice(c, "tire").as_str(), "ANCF shell" | "Reissner shell" | "FEA (corotational)") {
+            if st.integrator == crate::model::Integrator::EulerImplicitLinearized || crate::assemble::needs_linearized_euler(p).is_some() {
+                warn(&mut out, Some(c.id), "deformable (FEA) tires lose their wheel spin with the linearized Euler integrator (HMMWV with ANCF tires: 21.40 → 21.24 rad/s in 5 ms, still falling): use HHT-α (Run Setup), which keeps it for about 35 % more solver time".into());
+            }
+            if st.dt > 5e-4 + 1e-12 {
+                warn(&mut out, Some(c.id), format!("deformable (FEA) tires: use dt ≤ 5e-4 s (the Newton iteration on the rotating tire mesh needs extra factorizations above that): dt is {} s", crate::model::fmt_num(st.dt)));
+            }
         }
         // tracked vehicles: the braked differential (lock clutches) and the stiff sprocket-shoe contact set the numerics
         if c.kind == "vehicle_tracked" && st.kind == StudyKind::Transient {

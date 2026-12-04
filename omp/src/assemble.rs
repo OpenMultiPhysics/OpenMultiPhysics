@@ -859,10 +859,12 @@ pub fn needs_linearized_euler(project: &Project) -> Option<&'static str> {
     // by overwriting shaft speeds (ChShaft::SetPosDt) before every step, and the Newton integrators
     // (Euler implicit, HHT, Newmark) remove that mismatch on constraints without a position residual
     // (ChShaftsGearbox, ChShaftBodyRotation) with the velocity prediction at the start of each step.
-    // Tracked vehicles stay on the linearized rule: their track contacts are solved by an iterative
-    // solver, and HHT on its inexact solutions diverges (M113: not-a-number within the first second).
-    if project.components.iter().any(|c| c.kind == "vehicle_tracked") {
-        return Some("a tracked vehicle (track contacts with an iterative solver)");
+    // Tracked vehicles: HHT integrates them with the iterative solver of their track contacts (each HHT
+    // step starts its Newton iteration from zero multipliers, so the inexact solutions do not accumulate),
+    // about eight times slower than the linearized rule. Euler implicit (Newton) and Newmark still diverge
+    // on the track contacts (M113: not-a-number within 0.1 s) and stay on the linearized rule.
+    if project.study.integrator != crate::model::Integrator::Hht && project.components.iter().any(|c| c.kind == "vehicle_tracked") {
+        return Some("a tracked vehicle (Euler implicit and Newmark diverge on the track contacts; HHT works)");
     }
     None
 }

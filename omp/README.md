@@ -1327,14 +1327,19 @@ Behaviour that changed with the bundled Chrono and this application, and that re
   fixed in the bundled Chrono: damped transient results now show the damping as specified (ζ = β·ω/2
   for stiffness-proportional β, c/(2·√(k·m)) for a bushing; the integrator's own numerical damping
   ω·h/2 is still present with this integrator, use HHT to avoid it).
-* **Integrator switch.** Models with NSC contact, joint limits or a tracked vehicle run with the linearized Euler
-  integrator automatically; the model check says so. Wheeled vehicles run with any integrator (the velocity
+* **Integrator switch.** Models with NSC contact or joint limits run with the linearized Euler integrator
+  automatically; the model check says so. Tracked vehicles run with the linearized rule or with HHT-α (with its
+  iterative solver, each HHT step starts its Newton iteration from zero multipliers; about eight times slower);
+  Euler implicit (Newton) and Newmark are switched to the linearized rule for them, because they still diverge on
+  the track contacts. Wheeled vehicles run with any integrator (the velocity
   prediction of the Newton integrators carries the shaft speeds that Chrono::Vehicle sets before each step).
 * **Linearized Euler and fast rotation.** The linearized rule drops the centripetal part of a finite rotation
   within a step, so a fast-rotating flexible part is strained and loses spin (a free steel ring at 20 rad/s:
   25 % in 0.02 s at a 1 ms step, 0.1 % at 0.1 ms; more with stiffness-proportional damping). Use HHT-α for
-  rotors and spinning beams. Deformable vehicle tires are an open case: they need the linearized rule in
-  practice and lose wheel spin while they are off the ground.
+  rotors and spinning beams. Deformable vehicle tires (ANCF, Reissner, corotational) lose wheel spin with the
+  linearized rule (HMMWV with ANCF tires off the ground: 21.40 → 21.24 rad/s in 5 ms, still falling); with HHT-α,
+  dt ≤ 0.5 ms and the default SparseQR solver (Accelerate or Pardiso LU) they keep it (21.42 rad/s) for about
+  35 % more solver time (about 1.5 s per 0.5 ms step for a full HMMWV). The model check warns about both.
 * **Default direct solver (SparseQR).** Eigen's rank-revealing `SparseQR` is a left-looking factorization
   without supernodes: on solid meshes it was two to three orders of magnitude slower than a sparse LU
   (tetrahedral solid, 10k unknowns: 160 s for the factorization; 38k: not done after 30 minutes). The default solver now equilibrates the system (symmetric

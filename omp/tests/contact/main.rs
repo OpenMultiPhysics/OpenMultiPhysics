@@ -24,3 +24,5 @@ mod rolling_sphere;
 mod sliding_block_friction;
 mod sliding_to_rolling;
 mod smc_restitution_hooke_hertz;
+mod smc_rolling_sphere_implicit_energy;
+mod smc_trimesh_rest_contact_force;

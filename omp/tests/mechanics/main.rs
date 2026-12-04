@@ -8,6 +8,7 @@ mod brake_stopping_time;
 mod bushing_damping_decay;
 mod bushing_static_deflection;
 mod cardan_joint_speed;
+mod clearance_joint_concentric_start;
 mod compound_pendulum_period;
 mod damped_oscillator;
 mod ellipsoid_mass_inertia;

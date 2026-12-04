@@ -2526,12 +2526,8 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                 }
                 case 43: {
                     auto x = chrono_types::make_shared<ChElementHexaCorot_20>();
-                    // The stiffness of ChElementHexaCorot_20 (ComputeJacobian) takes the vertical
-                    // mid-edge nodes 16..19 on the edges 1-5, 2-6, 3-7, 0-4, although its
-                    // ShapeFunctions() list them as 0-4, 1-5, 2-6, 3-7 (the mesh order). Its mass is
-                    // lumped evenly, so the stiffness order is used.
                     x->SetNodes(X(e, 0), X(e, 1), X(e, 2), X(e, 3), X(e, 4), X(e, 5), X(e, 6), X(e, 7), X(e, 8), X(e, 9), X(e, 10), X(e, 11), X(e, 12), X(e, 13),
-                                X(e, 14), X(e, 15), X(e, 17), X(e, 18), X(e, 19), X(e, 16));
+                                X(e, 14), X(e, 15), X(e, 16), X(e, 17), X(e, 18), X(e, 19));
                     x->SetMaterial(cmat);
                     el = x;
                     break;

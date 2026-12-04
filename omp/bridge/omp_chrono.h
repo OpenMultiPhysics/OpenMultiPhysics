@@ -313,6 +313,8 @@ void omp_set_solver(OmpSys* s, int kind);
 // Solver 1: which factorizations it used so far and why it fell back to QR ("" before the first one)
 const char* omp_solver_note(const OmpSys* s);
 int omp_initialize(OmpSys* s);
+// Returns the cumulative number of Newton solves accepted without convergence (implicit integrators; 0
+// otherwise), or -1 on error
 int omp_step(OmpSys* s, double h);
 int omp_static(OmpSys* s, int nonlinear);
 double omp_time(OmpSys* s);

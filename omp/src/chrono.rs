@@ -296,6 +296,8 @@ impl Default for BodySpec {
 /// A Chrono `ChSystemSMC` with everything created through the bridge.
 pub struct Sim {
     p: *mut OmpSys,
+    /// Newton solves accepted without convergence so far (implicit integrators), as reported by the last step
+    terminated: i32,
 }
 
 // The bridge object is only ever used from one thread at a time.
@@ -328,7 +330,7 @@ impl Sim {
         }
         let d = cs(&data_dir());
         unsafe { omp_set_data_path(d.as_ptr()) };
-        Ok(Sim { p })
+        Ok(Sim { p, terminated: 0 })
     }
 
     /// Cancel flag polled by long solves (frequency response), which then fail with
@@ -1046,7 +1048,14 @@ impl Sim {
 
     pub fn step(&mut self, h: f64) -> R<()> {
         let r = unsafe { omp_step(self.p, h) };
-        self.check(r).map(|_| ())
+        self.terminated = self.check(r)?;
+        Ok(())
+    }
+    /// Number of Newton solves of the implicit integrator (Euler implicit, HHT, Newmark) that hit the
+    /// iteration limit without converging and were accepted as they were, since the start. A run with
+    /// such steps is not a converged solution: raise the iterations, or lower the step or the tolerance.
+    pub fn newton_terminated(&self) -> usize {
+        self.terminated.max(0) as usize
     }
 
     pub fn do_static(&mut self, nonlinear: bool) -> R<()> {

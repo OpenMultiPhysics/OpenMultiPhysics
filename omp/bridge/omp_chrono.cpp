@@ -4145,8 +4145,10 @@ void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol) {
     if (auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper())) {
         if (max_iters > 0)
             ti->SetMaxIters(max_iters);
+        // one tolerance for states and multipliers: the residual |R| and the multipliers are both forces
+        // (N, N·m), so the force-level tolerance of the study applies to both (as in Chrono's default)
         if (abs_tol > 0)
-            ti->SetAbsTolerances(abs_tol, 1e2);
+            ti->SetAbsTolerances(abs_tol);
         ti->SetStepControl(false);
     }
     if (auto hht = std::dynamic_pointer_cast<ChTimestepperHHT>(s->sys.GetTimestepper())) {
@@ -5276,12 +5278,17 @@ int omp_step(OmpSys* s, double h) {
     s->VehicleAdvance(h);
     WrapLimitSolver(s);
     SetViIterations(s);
-    int r = s->sys.DoStepDynamics(h);
-    (void)r;
+    // (the return value of DoStepDynamics is always true: Newton solves that hit the iteration limit
+    // are counted by the implicit timestepper instead)
+    s->sys.DoStepDynamics(h);
     if (const OmpDirectCore* core = DirectCore(s))
         if (core->Refused())
             CheckFreeMotion(s);  // throws: the step was not solved
-    return 0;
+    // cumulative number of Newton solves accepted without convergence (0 for the other integrators)
+    unsigned int terminated = 0;
+    if (auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper()))
+        terminated = ti->GetNumTerminated();
+    return (int)std::min<unsigned int>(terminated, 1000000000u);
     OMP_CATCH(-1)
 }
 

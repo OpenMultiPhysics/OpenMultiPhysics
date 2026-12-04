@@ -21,6 +21,7 @@ mod gear_pair_kinematics;
 mod gear_pulley_rotated_body_b;
 mod geared_two_inertia_modes;
 mod heavy_top_precession;
+mod hht_pendulum_constraint_reaction;
 mod housing_reaction_angular_momentum;
 mod hydraulic_cylinder_hold;
 mod joint_auto_location;

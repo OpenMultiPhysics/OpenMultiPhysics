@@ -29,6 +29,7 @@ mod circuit_lc_energy;
 mod circuit_model_checks;
 mod circuit_mosfet_conduction_loss;
 mod circuit_peltier_module;
+mod circuit_peltier_open_side_conduction;
 mod circuit_pmsm_back_emf;
 mod circuit_pmsm_foc_speed;
 mod circuit_pmsm_load_step;

@@ -927,11 +927,23 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 }
                 rt.attach.push(Attach { elem, at, fn_q, p: 0.0, side });
             }
-            if h != End::Free && cl != End::Free && k > 0.0 {
-                if matches!(h, End::Surf(_)) || matches!(cl, End::Surf(_)) {
+            // the conduction K·(T_h − T_c) of the module is not part of the heat it exchanges with the sides
+            // (Tec::commit); a heat path carries it. An open side sits at the ambient temperature of the circuit
+            // setup, so with one side open the path leads from the wired side to that ambient.
+            if k > 0.0 && !(h == End::Free && cl == End::Free) {
+                if h != End::Free && cl != End::Free && (matches!(h, End::Surf(_)) || matches!(cl, End::Surf(_))) {
                     return Err(format!("{}: wire the sides of a thermoelectric module to lumped nodes (Thermal Masses, or through a Conduction component to an FE surface)", c.name));
                 }
-                rt.links.push(Link { comp: c.name.clone(), kind: "el_peltier", path: Path::Lin(k), a: h, b: cl, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new() });
+                // wired FE surface and open other side: convection-type face load with the ambient as fluid
+                let mut fns = [-1, -1];
+                for (j, e) in [h, cl].iter().enumerate() {
+                    if let End::Surf(si) = *e {
+                        let fid = settable(cx, t_amb + K0)?;
+                        face_load(cx, si, 3, k / rt.surfs[si].area, fid)?;
+                        fns[j] = fid;
+                    }
+                }
+                rt.links.push(Link { comp: c.name.clone(), kind: "el_peltier", path: Path::Lin(k), a: h, b: cl, free: FnSpec::Const { v: t_amb + K0 }, fn_a: fns[0], fn_b: fns[1], q: 0.0, e: 0.0, rad: false, speed: FnSpec::Const { v: 1.0 }, lpm: 0.0, heat: 0.0, leader: String::new(), env: [0.0; 2], debt: [0.0; 2] });
             }
         }
         for a in &rt.attach {
@@ -1668,6 +1680,11 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
                 "th_radiation" if interface == "surface" && !nets.wired(*id, "env") => sink[g] = true,
                 // CFD bodies exchange heat only in the Transient study
                 "cfd_body" => sink[g] |= transient,
+                // a thermoelectric module with one open side conducts to the ambient of the circuit setup
+                "el_peltier" if (interface == "hot" && !nets.wired(*id, "cold")) || (interface == "cold" && !nets.wired(*id, "hot")) => {
+                    heated[g] = true;
+                    sink[g] = true;
+                }
                 k if crate::circuit::is_circuit(k) => {
                     heated[g] = true;
                     if p.comp(*id).map(|c| matches!(c.params.get("thermal"), Some(Value::Bool(true)))).unwrap_or(false) {

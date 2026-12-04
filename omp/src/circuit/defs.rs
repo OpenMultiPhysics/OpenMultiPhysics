@@ -35,7 +35,7 @@ pub fn nmc_ocv() -> FnSpec {
 }
 pub const THERMAL_NOTE: &str = "Junction temperature from a two-stage Foster impedance driven by the conduction and switching losses; it feeds back on R_ds,on / V_ce0 / V_f.";
 
-pub const HEAT_NOTE: &str = "Lumped heat transfer. The dissipated electrical power P heats a thermal mass C and leaves through a thermal resistance R_th to the ambient temperature (Run Setup): C·dT/dt = P − (T − T_amb)/R_th. The resistance follows the temperature: R(T) = R_ref·(1 + α·(T − T_ref)). Wire the heat interface to Heat Transfer components or to a painted surface of a thermal FE part, and the heat flows there instead. R_th is then not used, C is added to the node the interface is wired to, and the temperature comes from that node or surface.";
+pub const HEAT_NOTE: &str = "Lumped heat transfer. The dissipated electrical power P heats a thermal mass C and leaves through a thermal resistance R_th to the ambient temperature (Run Setup): C·dT/dt = P − (T − T_amb)/R_th. The resistance follows the temperature: R(T) = R_ref·(1 + α·(T − T_ref)). Wire the heat interface to Heat Transfer components or to a painted surface of a thermal FE part, and the heat flows there instead. The temperature then comes from that node or surface, and R_th and the initial rise are not used. The resistance follows that temperature through α (or the NTC constant B) and T_ref whenever the heat interface is wired, whether or not the self-heating model is on (set α = 0 for a constant resistance). With the model on, its heat capacity C is also added to a lumped node the interface is wired to (a painted FE surface takes none): leave the model off when a Thermal Mass at the node already carries the mass of this component, or C is counted twice.";
 
 /// Self-heating attributes (heat capacity, thermal resistance to ambient, temperature coefficient of the resistance).
 fn heat_params(c_th: f64, r_th: f64, alpha: f64) -> Vec<ParamDef> {
@@ -43,8 +43,8 @@ fn heat_params(c_th: f64, r_th: f64, alpha: f64) -> Vec<ParamDef> {
         boolean("thermal", "Self-heating model", "Thermal", false).help(HEAT_NOTE),
         num("c_th", "Heat capacity", "Thermal", "J/K", c_th).when("thermal", &["true"]).help("Heat capacity (mass × specific heat) of the heated body, winding or core."),
         num("r_th", "Thermal resistance to ambient", "Thermal", "K/W", r_th).when("thermal", &["true"]).help("Heat transfer to the ambient by conduction / convection / radiation: the steady-state temperature rise is P·R_th."),
-        num("alpha_r", "Resistance temperature coefficient α", "Thermal", "1/K", alpha).when("thermal", &["true"]).help("Relative change of the resistance per kelvin: ≈ +0.0039 copper, +0.0043 aluminium, negative for NTC elements, 0 for no feedback."),
-        num("T_ref", "Reference temperature of R", "Thermal", "°C", 25.0).when("thermal", &["true"]).help("Temperatures of circuit components are in °C (ambient: Run Setup, 25 °C by default); the Heat Transfer components and their channels use kelvin."),
+        num("alpha_r", "Resistance temperature coefficient α", "Thermal", "1/K", alpha).help("Relative change of the resistance per kelvin: ≈ +0.0039 copper, +0.0043 aluminium, negative for NTC elements, 0 for no feedback. Applies whenever the component's heat interface is wired (the temperature of the node or surface then drives the resistance, with or without the self-heating model; set 0 for a constant resistance) and, unwired, with the self-heating model on."),
+        num("T_ref", "Reference temperature of R", "Thermal", "°C", 25.0).help("Temperature at which the resistance attribute applies. Temperatures of circuit components are in °C (ambient: Run Setup, 25 °C by default); the Heat Transfer components and their channels use kelvin. Used with the self-heating model on or the heat interface wired."),
         num("dt0", "Initial temperature rise", "Thermal", "K", 0.0).when("thermal", &["true"]).help("Starting temperature above the ambient (a pre-heated component)."),
     ]
 }
@@ -233,7 +233,7 @@ pub fn defs() -> Vec<CompDef> {
         {
             let mut p = vec![num("r", "Resistance", "Main", "Ω", 1e3)];
             p.extend(heat_params(2.0, 20.0, 0.0039));
-            p.push(num("ntc_b", "NTC B constant (0: linear α)", "Thermal", "K", 0.0).when("thermal", &["true"]).help("Thermistor law R(T) = R_ref·exp(B·(1/T − 1/T_ref)) with absolute temperatures (B ≈ 2500–4500 K for NTC thermistors) instead of the linear coefficient α. 0 uses α."));
+            p.push(num("ntc_b", "NTC B constant (0: linear α)", "Thermal", "K", 0.0).help("Thermistor law R(T) = R_ref·exp(B·(1/T − 1/T_ref)) with absolute temperatures (B ≈ 2500–4500 K for NTC thermistors) instead of the linear coefficient α. 0 uses α. Used with the self-heating model on or the heat interface wired."));
             p
         },
     ));

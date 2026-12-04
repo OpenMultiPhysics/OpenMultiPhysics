@@ -342,7 +342,8 @@ pub fn set_heat_temp(kind: &mut Kind, t: f64) {
         Kind::Batt(b) => {
             if let Some(h) = &mut b.heat {
                 h.set_temp(t);
-                b.r0 = b.r0_ref * h.factor();
+                let f = h.factor();
+                b.set_r_factor(f);
             }
         }
         Kind::Pv(c) => {
@@ -689,7 +690,13 @@ impl Circuit {
                 Kind::Batt(b) => {
                     if let Some(h) = &mut b.heat {
                         h.init(t_amb);
-                        b.r0 = b.r0_ref * h.factor();
+                        let f = h.factor();
+                        b.set_r_factor(f);
+                    }
+                }
+                Kind::Pv(c) => {
+                    if let Some(h) = &mut c.heat {
+                        h.init(t_amb);
                     }
                 }
                 Kind::Tec(m) => {
@@ -1940,7 +1947,8 @@ impl Circuit {
                     let v = Self::volt(&x, b.p) - Self::volt(&x, b.n);
                     let q = b.commit(h, x[nn - 1 + br], v);
                     if let Some(hh) = &mut b.heat {
-                        b.r0 = b.r0_ref * hh.step(q / h.max(1e-300), h, t_amb);
+                        let f = hh.step(q / h.max(1e-300), h, t_amb);
+                        b.set_r_factor(f);
                     }
                 }
                 Kind::Tec(m) => {

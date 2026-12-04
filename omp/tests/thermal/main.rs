@@ -6,6 +6,7 @@ mod common;
 mod battery_runaway_propagation;
 mod conduction_1d_exact;
 mod fe_radiation_exact;
+mod thermal_circuit_loss_into_network;
 mod thermal_coolant_flow_downstream;
 mod thermal_device_loss_energy_audit;
 mod thermal_expansion_magnitude;

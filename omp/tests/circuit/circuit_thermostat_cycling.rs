@@ -11,7 +11,8 @@ fn thermostat_cycles_between_its_switching_temperatures() {
     let mut b = B::new("Thermostat", "");
     let src = b.add("el_vsource", "Supply", 0.0, 0.0, &[("dc", n(v))]);
     let ts = b.add("el_thermostat", "Thermostat", 150.0, 0.0, &[("T_lo", n(t_lo)), ("T_hi", n(t_hi))]);
-    let h = b.add("el_resistor", "Heater", 300.0, 0.0, &[("r", n(r))]);
+    // α = 0: a heat-wired resistor follows the node temperature through α (default 0.0039/K); this test checks the duty ratio at the nominal heater power
+    let h = b.add("el_resistor", "Heater", 300.0, 0.0, &[("r", n(r)), ("alpha_r", n(0.0))]);
     let gnd = b.add("el_ground", "GND", 150.0, 120.0, &[]);
     let m = b.add("th_mass", "Mass", 300.0, 120.0, &[("c", n(c)), ("T0", n(ta))]);
     let cv = b.add("th_convection", "Loss", 450.0, 120.0, &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))]);

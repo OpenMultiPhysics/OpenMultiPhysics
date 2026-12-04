@@ -948,9 +948,27 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
         }
         for a in &rt.attach {
             let t = rt.temp(a.at, 0.0);
+            let kind = &mut crt.circuit.elems[a.elem].kind;
             match a.side {
-                0 => eng::set_heat_temp(&mut crt.circuit.elems[a.elem].kind, t - K0),
-                s => eng::set_side_temp(&mut crt.circuit.elems[a.elem].kind, s == 1, t),
+                0 => {
+                    // placing the device on its node is not a switching operation of a thermostat
+                    let ops = eng::heat_mut(kind).and_then(|h| h.hyst.as_ref().map(|y| y.ops));
+                    eng::set_heat_temp(kind, t - K0);
+                    if let Some(ops) = ops
+                        && let Some(y) = eng::heat_mut(kind).and_then(|h| h.hyst.as_mut()) {
+                            y.ops = ops;
+                        }
+                }
+                s => eng::set_side_temp(kind, s == 1, t),
+            }
+        }
+        // the circuit computed its first outputs (and its DC operating point) before the network's initial temperatures
+        // were placed on the elements: refresh them, so that the first sample shows the node temperature
+        if !rt.attach.is_empty() {
+            if crt.circuit.opts.dc_init {
+                crt.circuit.dc_op()?;
+            } else {
+                crt.circuit.collect();
             }
         }
     }

@@ -133,19 +133,19 @@ pub fn heat_wired(project: &Project, comp: u32) -> bool {
 }
 
 /// Thermal node of an electrically heated component from its Thermal attributes (None: model off).
-/// With the heat interface wired the temperature comes from the thermal network (the losses go there):
-/// the node then only collects the losses, and without the self-heating model its resistance
-/// does not follow the temperature.
+/// With the heat interface wired the temperature comes from the thermal network (the losses go there): the
+/// node then only collects the losses. The resistance follows the temperature of the network through α (or the
+/// NTC constant B) and T_ref whether or not the self-heating model is on; the model's own heat capacity joins the
+/// network node only when the model is on (the node's Thermal Masses carry the mass otherwise).
 fn heat_of_params(p: &P) -> Result<Option<Heat>, String> {
+    let thermal = p.boolean("thermal");
     if heat_wired(p.project, p.comp.id) {
-        let mut h = if p.boolean("thermal") { Heat::new(p.num("c_th")?.max(0.0), 1.0, p.num("alpha_r")?, p.num("T_ref")?, p.num("dt0")?) } else { Heat::new(0.0, 1.0, 0.0, 25.0, 0.0) };
-        if p.boolean("thermal") {
-            h.beta = p.num("ntc_b").unwrap_or(0.0).max(0.0);
-        }
+        let mut h = if thermal { Heat::new(p.num("c_th")?.max(0.0), 1.0, p.num("alpha_r")?, p.num("T_ref")?, p.num("dt0")?) } else { Heat::new(0.0, 1.0, p.num("alpha_r")?, p.num("T_ref")?, 0.0) };
+        h.beta = p.num("ntc_b").unwrap_or(0.0).max(0.0);
         h.ext = true;
         return Ok(Some(h));
     }
-    if !p.boolean("thermal") {
+    if !thermal {
         return Ok(None);
     }
     let (c, rth) = (p.num("c_th")?, p.num("r_th")?);
@@ -210,6 +210,11 @@ impl Built {
         self.sim.step(dt)?;
         if let Some(th) = self.thermal.as_mut() {
             th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt, dt)?;
+            // the network pushed the temperatures of the end of the step into the circuit elements: refresh the
+            // channels (temperatures, temperature-dependent resistances) so that they belong to the same instant
+            if let Some(rt) = self.circuit.as_mut() {
+                rt.circuit.collect();
+            }
         }
         Ok(())
     }
@@ -541,7 +546,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         if r <= 0.0 || c <= 0.0 {
                             return Err(format!("RC pair {}: R and C must be positive", k + 1));
                         }
-                        rc.push(super::cells::Rc { r: r * ns / np, c: c * np / ns, v: 0.0 });
+                        rc.push(super::cells::Rc { r: r * ns / np, r_ref: r * ns / np, c: c * np / ns, v: 0.0 });
                     }
                     let ocv = p.func("ocv");
                     let soc = p.num("soc0")? / 100.0;
@@ -597,7 +602,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     // sensing element: the node of the heat interface, else the ambient temperature of the circuit setup
                     let mut h = super::thermal::Heat::new(0.0, 1e-6, 0.0, 25.0, 0.0);
                     h.ext = heat_wired(project, c.id);
-                    h.hyst = Some(super::thermal::Hyst { t_lo, t_hi, open_on_rise, latch: p.boolean("latch"), closed: open_on_rise, f_on: 1.0, f_off: r_off / r_on, ops: 0 });
+                    h.hyst = Some(super::thermal::Hyst { t_lo, t_hi, open_on_rise, latch: p.boolean("latch"), closed: open_on_rise, f_on: 1.0, f_off: r_off / r_on, ops: 0, live: false });
                     push!(c, "", Kind::R { a: n("p"), b: n("n"), r: r_on, r0: r_on, heat: Some(h) });
                 }
                 "el_capacitor" => {

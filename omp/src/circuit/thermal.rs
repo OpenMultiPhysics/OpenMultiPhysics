@@ -53,6 +53,9 @@ pub struct Hyst {
     pub f_off: f64,
     /// number of switching operations
     pub ops: u64,
+    /// the run has started (first step taken): state changes before that are the initialization of the contacts to the
+    /// starting temperature and are not counted as switching operations
+    pub live: bool,
 }
 
 impl Hyst {
@@ -70,7 +73,7 @@ impl Hyst {
         } else if !self.closed && t >= self.t_hi {
             self.closed = true;
         }
-        if was != self.closed {
+        if was != self.closed && self.live {
             self.ops += 1;
         }
     }
@@ -87,9 +90,7 @@ impl Heat {
         self.t += t_amb;
         self.t_max = self.t;
         if let Some(h) = &mut self.hyst {
-            let ops = h.ops;
             h.update(self.t);
-            h.ops = ops;
         }
     }
 
@@ -116,6 +117,9 @@ impl Heat {
 
     /// Advances the node by `h` with the dissipated power `p` [W] and returns the new resistance multiplier.
     pub fn step(&mut self, p: f64, h: f64, t_amb: f64) -> f64 {
+        if let Some(hy) = &mut self.hyst {
+            hy.live = true;
+        }
         self.p = p;
         self.e += p * h;
         if self.ext {

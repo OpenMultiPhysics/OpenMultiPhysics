@@ -22,7 +22,9 @@ const K0: f64 = 273.15;
 /// One RC polarization pair of a battery (pack values).
 #[derive(Clone, Debug)]
 pub struct Rc {
+    /// resistance at the present temperature and at the reference temperature
     pub r: f64,
+    pub r_ref: f64,
     pub c: f64,
     /// voltage drop in the discharge direction [V]
     pub v: f64,
@@ -58,6 +60,16 @@ pub struct Batt {
 }
 
 impl Batt {
+    /// Scales every resistance of the cell model (series resistance and the polarization resistances) to the present
+    /// temperature: R = R_ref·`f`, with `f` the multiplier of the thermal node ([`Heat::factor`]). The capacitances
+    /// stay, so the time constants of the polarization pairs follow the resistances.
+    pub fn set_r_factor(&mut self, f: f64) {
+        self.r0 = self.r0_ref * f;
+        for k in self.rc.iter_mut() {
+            k.r = k.r_ref * f;
+        }
+    }
+
     /// Open-circuit voltage of the pack at the present state of charge.
     pub fn ocv_pack(&self) -> f64 {
         self.ns * self.ocv.eval(self.soc)

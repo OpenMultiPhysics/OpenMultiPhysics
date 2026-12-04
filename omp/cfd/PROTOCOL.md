@@ -57,9 +57,12 @@ the helper access to a domain's DDFs and device for them. Output: `build/fluidx3
 
 ### `HELLO`
 ```
-@@OMP HELLO proto=2 fluidx3d=v3.9 dim=<2|3> thermal=<0|1> fp=<FP32|FP16S> volume=1 ibm=2 gforce=1 species=1
+@@OMP HELLO proto=2 fluidx3d=v3.9 dim=<2|3> thermal=<0|1> fp=<FP32|FP16S> volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1
 @@OMP END
 ```
+
+`ibmp=1`: marker sets take mode bit 4 (closed surface) and `STEP` reports their enclosed fluid (`IBMP`). `save=1`: `SAVE`
+and `RESTORE` (the lattice of a strongly coupled fluid–structure step).
 
 `heat=2`: the heat of thermal shells is summed over every LBM step (not sampled once per re-voxelization block), `TWALL`
 takes a ramp and replies with the shell size, `STEP … 1` adds the `HEAT` line (thermal variants), `QWALL` cells follow
@@ -284,7 +287,8 @@ re-voxelizations of objects. Used for actuator disks. Before or after `START`.
 Immersed boundary marker set `id` (0 … 255, its own id space): `n × 10` float32 `x y z vx vy vz a nx ny nz` per marker —
 position (cell coordinates) and velocity (lattice units, box frame) at the upload, the surface area the marker stands for
 (cells²; 2D: a length in cells, the marker volume is `a × 1` cell) and its unit normal (zero: no probes). `mode`: bit 1
-log-law wall model, bit 2 two-sided surface (shells). `c`, `v`, `w`: rigid motion of the set at the upload
+log-law wall model, bit 2 two-sided surface (shells), bit 4 closed surface with outward normals (`ibmp=1`: the enclosed
+fluid is reported, `IBMP`). `c`, `v`, `w`: rigid motion of the set at the upload
 (reference point, its velocity, angular velocity; box frame). After `k` LBM steps a marker is at
 `X = c + v·k + R(w·k)·(X0 − c + vr·k)` with the velocity `V = v + w × (X − c − v·k) + R(w·k)·vr`, where
 `vr = V0 − (v + w × (X0 − c))` is its own (deformation) velocity in the upload frame; spinning markers stay on their
@@ -299,6 +303,12 @@ previous spreading `f_old·a` back out of the force field `F` and spreads `f·a`
 cells around the marker (renormalized over them; solid and equilibrium cells get none). `IBMCFG` sets how many such
 passes run per time step (multi-direct forcing: each pass corrects the forces with the velocity the previous one left).
 
+Periodic faces: marker positions need not lie in the box. The cells of a stencil (and of the enclosed-fluid box below)
+are wrapped across the faces as the lattice streams, so a set that straddles or crosses a pair of periodic faces keeps
+its whole stencil (send the positions unwrapped, e.g. the body's position in the box frame). Across a face that is not
+periodic the wrapped cell lies in a wall or far-field face layer (not fluid): such a cell is left out, as a cell outside
+the box was before.
+
 Probes: markers with a normal sample the density at `X + h·n` (two-sided: also `X − h·n`), `h` from `IBMCFG`, outside the
 diffuse forcing band. Wall model (mode bit 1): the tangential fluid velocity relative to the marker at `X + h·n` gives the
 friction velocity of the log law (κ = 0.41, B = 5.2); where the probe lies outside the viscous sublayer (laminar
@@ -309,6 +319,22 @@ the no-slip velocity. `F` keeps every other force
 The same `n` as the previous upload keeps the marker forces reached so far (the markers are the same material points:
 warm start); another `n` starts the set over; `n = 0` removes it (its forces are taken out of the fluid). Before
 `START`, sets are kept and start at `START`.
+
+Enclosed fluid (mode bit 4): at the start and at the end of every `STEP` call the kernel `omp_ibm_enclosed` sums
+`φ·(1, ρu, (x − c_k) × ρu)` over the fluid cells of the markers' bounding box (two cells around it, at most one box length, wrapped across
+periodic faces with each cell taken at its image next to the markers), `c_k = c + v·k` the
+moving reference point, `ρu` the Guo-forcing momentum of the cell, and `φ ∈ [0, 1]` the inside fraction of the cell
+center from the generalized winding number of the markers (Jacobson, Kavan & Sorkine-Hornung 2013), regularized over
+the diffuse band (ε² = ¼ cell²):
+`φ = Σ_k a_k (X_k − x)·n_k / (4π (|X_k − x|² + ε²)^{3/2})` (3D), `Σ_k a_k (X_k − x)·n_k / (2π (|X_k − x|² + ε²))` (2D).
+Per-work-group partial sums are added in double precision on the host. The markers also accelerate the fluid inside,
+whose momentum change belongs to the structure (Kempe & Fröhlich 2012): over a call the structure gets the impulse
+`IBMT_F·n + (P1 − P1')` and the angular impulse about `c_m = c + v·n/2`
+`IBMT_T·n + (L1_abs − L1_abs') − c_m × (P1 − P1')`, with `L_abs = L + c_k × P` about the lattice origin and `'` the
+values at the end of the previous call that stepped the lattice (the first call: `P0`, `L0`). Then the momentum of the
+structure and the fluid outside it is conserved exactly; the rate form `F = IBMT_F + (P1 − P0)/n` misses the fluid the
+re-upload at the new pose takes into or out of the enclosed set (`P0 − P1'`). Cost: two kernel runs per call over
+(box cells × markers) pair terms.
 
 ### `IBMCFG iters h`
 Forcing passes per LBM step of all marker sets (1 … 8, default 1) and the distance of the pressure / wall-model probes
@@ -330,6 +356,15 @@ Applies boundaries, initial flow, objects, then `lbm.run(0)` (initialization: da
 @@OMP END
 ```
 
+### `SAVE`, `RESTORE` (`save=1`)
+`SAVE` keeps a copy of the lattice on the device (DDFs, temperature DDFs, force, velocity, density, temperature fields,
+flags) and on the host (the time step, the markers, rigid motions and applied forces of every marker set, the `VFORCE`
+sets); reply `@@OMP SAVED <bytes>` (device memory of the copy, about one more lattice). `RESTORE` returns the lattice to
+it (the saved state stays for further `RESTORE`s; a new `SAVE` replaces it). The marker sets must be the same as at the
+`SAVE` (ids, marker counts). Both are refused (ERR) while an object moves (re-voxelization), with thermal shells,
+sources, transported scalars or reactions. Used for the sub-iterations of a strongly coupled fluid–structure step: the
+client saves at the start of the study step, and restores before each further iteration.
+
 ### `STEP n revox field`
 Runs `n` LBM time steps, re-voxelizing moving objects every `revox` steps (≥ 1) with their poses advanced by
 `v·k`, `w·k`. Forces and torques of all objects are evaluated after **every** LBM step: moving objects on the host
@@ -346,6 +381,7 @@ the block); the heat of thermal shells after every step. With objects, sources, 
 @@OMP CHEM <substeps> <B_1> … <B_nr>                    with REACT only
 @@OMP F <id> <fx> <fy> <fz> <tx> <ty> <tz> <q>          one per object
 @@OMP IBMT <id> <fx> <fy> <fz> <tx> <ty> <tz>          one per marker set
+@@OMP IBMP <id> <V> <P0x> <P0y> <P0z> <L0x> <L0y> <L0z> <P1x> <P1y> <P1z> <L1x> <L1y> <L1z>   closed sets (mode bit 4)
 @@OMP IBMF <id> <n> <bytes>                             one per marker set, then the payload
 @@OMP P <i> <rho> <ux> <uy> <uz> <T> [<Y_1> … <Y_ns>]   one per probe
 @@OMP FIELD <w> <h> <bytes>                             only when field = 1, then the payload
@@ -363,6 +399,8 @@ the block); the heat of thermal shells after every step. With objects, sources, 
   advection; 0 without `TWALL`). OpenMultiPhysics turns it into a heat flow `Q = ρ·c_p·T_scale·Δx³·q/Δt`.
 * `IBMT`: force of the fluid on marker set `id` (−Σ f·a) and its torque about the moving reference point `c + v·k`,
   box frame, averaged over the LBM steps of the call (the last values when the call ran none).
+* `IBMP`: enclosed fluid of a closed set: volume (Σ φ, cells) at the end of the call, momentum `P` and angular momentum `L`
+  about the moving reference point at the start (0) and the end (1) of the call, lattice units (see `IBM`).
 * `IBMF` payload: `n × 5` float32 per marker, means over the call: the force of the fluid on the marker in the frame of
   the upload (each step's force turned back by `R(−w·k)`: material directions of a spinning set), and the gauge
   density `ρ − 1` of the probe on the + side and on the − side (0 without probes / one-sided).

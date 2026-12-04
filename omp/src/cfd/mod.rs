@@ -8,6 +8,7 @@
 //! `scripts/build_fluidx3d.sh`; protocol in `omp/cfd/PROTOCOL.md`).
 
 pub mod acoustic;
+pub mod coupling;
 pub mod defs;
 pub mod fsi;
 pub mod geom;

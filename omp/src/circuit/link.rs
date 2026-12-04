@@ -238,12 +238,20 @@ impl Built {
             r?;
         }
         self.gas_step(dt)?;
-        self.cfd_step(t0, dt)?;
+        // strong CFD–Chrono coupling: the sub-iterations take the CFD calls and the Chrono step together
+        let strong = self.cfd_strong();
+        if !strong {
+            self.cfd_step(t0, dt)?;
+        }
         self.refrig_step(t0, dt)?;
         if let Some(th) = self.thermal.as_mut() {
             th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0, dt);
         }
-        self.sim.step(dt)?;
+        if strong {
+            self.cfd_coupled_step(t0, dt)?;
+        } else {
+            self.sim.step(dt)?;
+        }
         if let Some(th) = self.thermal.as_mut() {
             th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt, dt)?;
             // the network pushed the temperatures of the end of the step into the circuit elements: refresh the

@@ -9,6 +9,7 @@
 //! deep: its loads are per unit depth times the z size of the box (the span of the 2D model).
 
 use super::acoustic;
+use super::coupling;
 use super::defs::{detailed, fluid_props, is_cfd, BCS, COUPLINGS, DIMS, FACES, FSI_MODES, HEAT_MODES, INLET, OPENINGS, ROTOR_MODELS, SHAPES};
 use super::fsi::{self, mass_props, Anchor, Flex, FlexKind, Markers};
 use super::geom::{self, add, cross, dot, norm, qaxis, qconj, qmul, qrot, scale, sub, unit, Tri, V3};
@@ -136,17 +137,31 @@ struct Rotor {
 /// Immersed boundary markers of an object (detailed coupling); the helper's marker set has the object's id.
 struct IbmObj {
     m: Markers,
-    /// helper mode bits: 1 log-law wall model, 2 two-sided surface
+    /// helper mode bits: 1 log-law wall model, 2 two-sided surface, 4 closed surface (the helper measures the enclosed
+    /// fluid, `IBMP`)
     mode: u32,
     /// fluid volume enclosed by a closed marker surface (per unit fluid density): volume, centroid and inertia tensor
-    /// about the centroid in the object frame (FE parts: reference frame about the reference centroid) — its inertia
-    /// is added back to the marker forces, which also accelerate the enclosed fluid with the body
+    /// about the centroid in the object frame (FE parts: reference frame about the reference centroid). The markers
+    /// also accelerate the enclosed fluid with the body: its momentum change belongs to the structure's load. Measured
+    /// on the lattice (mode bit 4, design note cfd_fsi_implicit 4.1); with an older helper it is estimated from the
+    /// rigid motion of the reference point (unstable for light bodies: the warning of the build says so)
     vol: Option<(f64, V3, [[f64; 3]; 3])>,
-    /// velocity and angular velocity of the reference point at the previous exchange (accelerations)
+    /// velocity and angular velocity of the reference point at the previous exchange (the estimate of older helpers)
     prev: Option<(V3, V3)>,
+    /// force of the enclosed fluid in the last exchange [N] (included in the object's load)
+    f_enc: V3,
+    /// torque of the enclosed fluid in the last exchange [N·m] (with `f_enc`: kept by calls without lattice steps)
+    t_enc: V3,
+    /// reference point and its velocity sent with the last upload (lattice units, box frame)
+    up: (V3, V3),
+    /// enclosed fluid at the end of the last call that stepped the lattice (lattice units, box frame): momentum and
+    /// angular momentum about the lattice origin. The next call's enclosed load is the change from these values, so
+    /// the loads telescope and the body + outer fluid momentum holds exactly (design note cfd_fsi_implicit 4.1)
+    enc_prev: Option<(V3, V3)>,
     /// surface pressure at every marker [Pa] (from the probes; shells: + side minus − side)
     press_m: Vec<f64>,
-    /// mean force of the fluid on every marker over the last exchange [N] (absolute frame, at the middle of the step)
+    /// force of the fluid on every marker over the last exchange [N] (absolute frame, at the middle of the step): the
+    /// impulse of the call spread over the study step
     force: Vec<V3>,
     /// surface pressure of the FE nodes [Pa] (NaN: no marker), FE parts only
     press: Vec<f64>,
@@ -203,6 +218,15 @@ struct Obj {
     /// load relaxation and whether the loads act on the structure
     relax: f64,
     apply: bool,
+    /// added mass estimate [kg] (equivalent ellipsoid, potential flow) and its ratio to the structure's mass (0: none)
+    m_add: f64,
+    r_add: f64,
+    /// one-exchange impulse of the fluid over the structure's mass (k_imp/m_s, coupling::stability): the slope of the
+    /// interface map of the strong coupling
+    r_imp: f64,
+    /// interface velocities the lattice holds during the coming call (strong coupling sub-iterations): rigid bodies the
+    /// body's velocity and angular velocity, FE parts the nodal velocities; None: the Chrono state
+    guess: Option<Vec<V3>>,
     /// loads applied in the last exchange (relaxed): force and torque about the reference point (rigid bodies)
     f_app: V3,
     tq_app: V3,
@@ -402,6 +426,29 @@ struct Dom {
     /// warnings given once: a lattice temperature near the FP16 limit, the backflow of an inlet clipped
     t_warned: bool,
     backflow_warned: bool,
+    /// strong coupling (design note cfd_fsi_implicit 4.6): most sub-iterations per study step (1: staggered), relative
+    /// tolerance of the interface velocities; iterations and residual of the last step; the domain's own state at the
+    /// start of the step (the helper keeps the lattice, `SAVE`)
+    fsi_iter: usize,
+    fsi_tol: f64,
+    cpl_iters: f64,
+    cpl_res: f64,
+    saved: Option<DomSaved>,
+}
+
+/// What a domain changes in a call beyond the lattice, kept at the start of a strongly coupled step.
+struct DomSaved {
+    steps: u64,
+    frames: usize,
+    p_mean: Vec<Option<f64>>,
+    /// far-field velocity and fictitious force last sent: `RESTORE` returns the lattice (its far-field cells) to the
+    /// values of the save, so the resend guards must forget what the iterations sent
+    last_ff: V3,
+    last_gf: V3,
+    /// enclosed fluid of every object's closed marker set at the save (`IbmObj::enc_prev`, in the order of `objs`)
+    enc_prev: Vec<Option<(V3, V3)>>,
+}
+
 /// Reactions of the transported species in a lattice and what they did in the last step.
 struct Reacting {
     tab: react::Table,
@@ -531,6 +578,27 @@ pub struct CfdRt {
     means: Vec<(String, String, String, f64, f64)>,
     /// the sound of all rotors together at their combined microphone (two rotors or more)
     comb: acoustic::Combined,
+    /// strong fluid–structure coupling of the domains (None: staggered)
+    strong: Option<Strong>,
+}
+
+/// Floor of the residual scale of the strong coupling, as a fraction of the reference speed per interface component.
+const RES_FLOOR: f64 = 0.01;
+
+/// State of the strongly coupled step (design note cfd_fsi_implicit 4.6): sub-iterations of the lattice calls and the
+/// Chrono step on the interface velocities until they agree.
+struct Strong {
+    max_iter: usize,
+    tol: f64,
+    update: coupling::Update,
+    /// interface velocities at the start of the previous step (predictor ũ₀ = uⁿ + Δt·aⁿ)
+    u_prev: Option<Vec<f64>>,
+    /// reference speed of the residual [m/s] (the largest reference speed of the domains)
+    u_ref: f64,
+    /// steps that ended at the iteration limit (warned once, counted in the metrics), steps and sub-iterations so far
+    unconverged: usize,
+    steps: usize,
+    iters: usize,
 }
 
 fn connected_domain(project: &Project, comp: u32) -> Vec<u32> {
@@ -754,6 +822,19 @@ pub(crate) fn build(
     let g = st.gravity;
     let gs = cx.ground_shaft_id();
     let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![], comb: Default::default(), strong: None };
+    // strong coupling: one sub-iteration loop runs every domain of the model, so the largest 'Coupling iterations' and
+    // the smallest tolerance of the domains that ask for it apply to all of them (and so do its limits)
+    let mut fsi_iter = 1usize;
+    let mut fsi_tol = f64::INFINITY;
+    for d in &doms {
+        let dp = P { comp: d, project, case };
+        let it = dp.int("fsi_iter")?.clamp(1, 50) as usize;
+        if it > 1 {
+            fsi_iter = fsi_iter.max(it);
+            fsi_tol = fsi_tol.min(dp.num("fsi_tol")?.clamp(1e-8, 0.5));
+        }
+    }
+    let fsi_tol = if fsi_tol.is_finite() { fsi_tol } else { 1e-3 };
     for d in doms {
         let dp = P { comp: d, project, case };
         let name = d.name.clone();
@@ -962,6 +1043,14 @@ pub(crate) fn build(
                 _ => false,
             }
         });
+        // the helper measures the fluid enclosed by closed marker surfaces (IBMP) and saves / restores its lattice
+        // (strong coupling)
+        let ibmp = ver.contains("ibmp=1");
+        let can_save = ver.contains("save=1");
+        // strong coupling: sub-iterations of the fluid and the structure per study step (1: staggered)
+        if fsi_iter > 1 && !can_save {
+            return Err(ctx(format!("'Coupling iterations' > 1 needs a FluidX3D helper ({}) that saves and restores its lattice: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+        }
         if any_ibm && !ver.contains("ibm=2") {
             return Err(ctx(format!("the FluidX3D helper ({}) has no (or an older) immersed boundary method for the detailed coupling: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
         }
@@ -1167,6 +1256,11 @@ pub(crate) fn build(
             heat_fluid: None,
             t_warned: false,
             backflow_warned: false,
+            fsi_iter,
+            fsi_tol,
+            cpl_iters: 0.0,
+            cpl_res: 0.0,
+            saved: None,
         };
         if follow.is_some() {
             if thermal_on {
@@ -1326,6 +1420,10 @@ pub(crate) fn build(
                         ibm: None,
                         relax: if rotor_kind { 1.0 } else { mp.num("relax")?.clamp(0.01, 1.0) },
                         apply: rotor_kind || mp.boolean("loads"),
+                        m_add: 0.0,
+                        r_add: 0.0,
+                        r_imp: 0.0,
+                        guess: None,
                         f_app: [0.0; 3],
                         tq_app: [0.0; 3],
                         g: [0.0; 3],
@@ -1437,8 +1535,9 @@ pub(crate) fn build(
                             }
                             cx.log.push(format!("{mname}: immersed-boundary blades, {} markers (spacing {} m), {} cells across the diameter", mk.len(), fmt(h), fmt(dia / dx)));
                             let (v, c, j) = mass_props(&mesh);
-                            let mode = if mp.boolean("wall_model") { 1 } else { 0 };
-                            obj.ibm = Some(IbmObj { force: vec![[0.0; 3]; mk.len()], press_m: vec![0.0; mk.len()], m: mk, mode, vol: (v > 0.0).then_some((v, c, j)), prev: None, press: vec![], p_range: (0.0, 0.0), viz: None });
+                            // closed blades: the helper measures the fluid they carry along (mode bit 4)
+                            let mode = (if mp.boolean("wall_model") { 1 } else { 0 }) | if v > 0.0 && ibmp { 4 } else { 0 };
+                            obj.ibm = Some(IbmObj { force: vec![[0.0; 3]; mk.len()], press_m: vec![0.0; mk.len()], m: mk, mode, vol: (v > 0.0).then_some((v, c, j)), prev: None, f_enc: [0.0; 3], t_enc: [0.0; 3], up: ([0.0; 3], [0.0; 3]), enc_prev: None, press: vec![], p_range: (0.0, 0.0), viz: None });
                         } else if !actuator {
                             mesh = geom::propeller(blades, dia, mp.num("hub")?, c_root, c_tip, pitch, tc, ccw, t_min);
                             if dia / dx < 100.0 {
@@ -1630,38 +1729,12 @@ pub(crate) fn build(
                                 }
                             }
                         }
-                        // added-mass instability of the staggered coupling: the fluid the structure must accelerate
-                        // (displaced fluid of closed shapes, ρ·π·b²·L/4 of plates and flags of width b) against the
-                        // structure's own mass
-                        if obj.apply && obj.relax >= 0.9 {
-                            let mut added_mass = |fe_rho_mass: Option<f64>| -> Option<(f64, f64)> {
-                                match &obj.flex {
-                                    Some(fx) => {
-                                        let m_s = fe_rho_mass?;
-                                        let ma = match fx.kind {
-                                            FlexKind::Solid => rho * mass_props(&fx.closed_mesh(0.0)).0.abs(),
-                                            FlexKind::Shell => {
-                                                let a: f64 = fx.tris.iter().map(|t| norm(t.1)).sum();
-                                                let (l3, h3) = geom::bounds(&fx.closed_mesh(0.0));
-                                                let lmax = (0..3).map(|k| h3[k] - l3[k]).fold(1e-9, f64::max);
-                                                let b = a / lmax;
-                                                0.25 * PI * rho * b * b * lmax
-                                            }
-                                            FlexKind::Line => {
-                                                let len: f64 = fx.segs.iter().map(|s| norm(sub(fx.ref_pos[s[1] as usize], fx.ref_pos[s[0] as usize]))).sum();
-                                                if dim3 { 0.25 * PI * rho * fx.section.1 * fx.section.1 * len } else { 0.25 * PI * rho * len * len * span }
-                                            }
-                                        };
-                                        Some((ma, m_s))
-                                    }
-                                    None => {
-                                        let Src::Body(b) = src else { return None };
-                                        let m_s = cx.sim.body_get_ext(b)[10];
-                                        let v = if dim3 { geom::volume_centroid(&mesh).0.abs() } else { geom::poly_area_centroid(&poly).0.abs() * span };
-                                        Some((rho * v, m_s))
-                                    }
-                                }
-                            };
+                        let mut m_struct: Option<f64> = None;
+                        // added-mass stability of the staggered coupling (design note cfd_fsi_implicit 4.2, 4.5): the
+                        // fluid the structure moves (equivalent ellipsoid / ellipse / plate, potential flow) against its
+                        // mass, and the impulse the lattice gives within one exchange (forcing band, pressure wave,
+                        // viscous layer: coupling::stability); the scheme holds while ω·(1 + 0.7·k_imp/m_s) < 2
+                        if obj.apply {
                             // mass of an FE part from its density and the coupled geometry (shells: thickness, lines: section)
                             let fe_mass = obj.flex.as_ref().and_then(|fx| {
                                 let fe = project.connections.iter().find_map(|x| {
@@ -1686,16 +1759,104 @@ pub(crate) fn build(
                                     }
                                 }
                             });
-                            if let Some((ma, ms)) = added_mass(fe_mass)
-                                && ms > 0.0
-                                && ma > 0.3 * ms
-                            {
-                                cx.log.push(format!(
-                                    "{mname}: warning: the fluid it moves ({} kg) is {} times its mass ({} kg): the staggered fluid–structure coupling can become unstable (added mass); set 'Load relaxation' to 0.3–0.7 and use a smaller Run Setup step",
-                                    fmt(ma),
-                                    fmt(ma / ms),
-                                    fmt(ms)
-                                ));
+                            let m_s = match (&obj.flex, src) {
+                                (Some(_), _) => fe_mass,
+                                (None, Src::Body(b)) => Some(cx.sim.body_get_ext(b)[10]),
+                                (None, Src::Fixed) => None,
+                            };
+                            let tri_elems = |m: &[Tri]| -> Vec<V3> { m.iter().map(|t| scale(cross(sub(t[1], t[0]), sub(t[2], t[0])), 0.5)).collect() };
+                            let poly_elems = |p: &[[f64; 2]]| -> Vec<V3> {
+                                let sa: f64 = (0..p.len()).map(|i| p[i][0] * p[(i + 1) % p.len()][1] - p[(i + 1) % p.len()][0] * p[i][1]).sum();
+                                let sg = if sa >= 0.0 { 1.0 } else { -1.0 };
+                                (0..p.len()).map(|i| {
+                                    let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                                    // outward normal of a counter-clockwise outline × length × span
+                                    [sg * (b[1] - a[1]) * span, -sg * (b[0] - a[0]) * span, 0.0]
+                                }).collect()
+                            };
+                            let est: Option<coupling::AddedMass> = match &obj.flex {
+                                None if dim3 => {
+                                    let (v, _, j) = mass_props(&mesh);
+                                    (v > 0.0).then(|| coupling::estimate(&coupling::Shape::Solid { v, m2: coupling::second_moments_from_inertia(j) }, rho, &tri_elems(&mesh)))
+                                }
+                                None => {
+                                    let (a, m2) = coupling::poly_moments(&poly);
+                                    (a > 0.0).then(|| coupling::estimate(&coupling::Shape::Section { a, m2, span }, rho, &poly_elems(&poly)))
+                                }
+                                Some(fx) => {
+                                    let p = |k: u32| sub(fx.ref_pos[k as usize], fx.ref_c);
+                                    let len: f64 = fx.segs.iter().map(|s| norm(sub(fx.ref_pos[s[1] as usize], fx.ref_pos[s[0] as usize]))).sum();
+                                    let chord = |pts: Vec<V3>| -> V3 {
+                                        // longest extent of the points (the direction of a line or strip)
+                                        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                                        for q in &pts {
+                                            for k in 0..3 {
+                                                lo[k] = lo[k].min(q[k]);
+                                                hi[k] = hi[k].max(q[k]);
+                                            }
+                                        }
+                                        let d = sub(hi, lo);
+                                        let k = if dim3 { (0..3).max_by(|a, b| d[*a].total_cmp(&d[*b])).unwrap_or(0) } else if d[0] >= d[1] { 0 } else { 1 };
+                                        let mut e = [0.0; 3];
+                                        e[k] = 1.0;
+                                        e
+                                    };
+                                    match fx.kind {
+                                        FlexKind::Solid => {
+                                            let cm = fx.closed_mesh(0.0);
+                                            let (v, _, j) = mass_props(&cm);
+                                            (v.abs() > 0.0).then(|| coupling::estimate(&coupling::Shape::Solid { v: v.abs(), m2: coupling::second_moments_from_inertia(j) }, rho, &tri_elems(&cm)))
+                                        }
+                                        FlexKind::Shell if dim3 => {
+                                            let tris: Vec<Tri> = fx.tris.iter().map(|(t, _)| [p(t[0]), p(t[1]), p(t[2])]).collect();
+                                            let (a, m2) = coupling::sheet_moments(&tris);
+                                            let el: Vec<V3> = fx.tris.iter().map(|t| t.1).collect();
+                                            (a > 0.0).then(|| coupling::estimate(&coupling::Shape::Sheet { a, m2 }, rho, &el))
+                                        }
+                                        FlexKind::Shell => {
+                                            // a shell across the 2D lattice: a strip of its area per span in the plane
+                                            let a: f64 = fx.tris.iter().map(|t| norm(t.1)).sum();
+                                            let dir = chord(fx.ref_pos.clone());
+                                            Some(coupling::estimate(&coupling::Shape::Line2 { l: a / span, dir, span }, rho, &[]))
+                                        }
+                                        FlexKind::Line if dim3 => {
+                                            let r = if fx.section.0 { 0.5 * fx.section.1 } else { (fx.section.1 * fx.section.2 / PI).sqrt() };
+                                            Some(coupling::estimate(&coupling::Shape::Line3 { l: len, r, dir: chord(fx.ref_pos.clone()) }, rho, &[]))
+                                        }
+                                        FlexKind::Line => Some(coupling::estimate(&coupling::Shape::Line2 { l: len, dir: chord(fx.ref_pos.clone()), span }, rho, &[])),
+                                    }
+                                }
+                            };
+                            if let (Some(am), Some(ms)) = (est, m_s.filter(|x| *x > 0.0)) {
+                                let stab = coupling::stability(&am, ms, obj.flex.is_some(), det, dim3, rho, nu, dx, dt, st.dt, obj.relax);
+                                obj.m_add = stab.m_a;
+                                obj.r_add = stab.r;
+                                obj.r_imp = stab.r_imp;
+                                m_struct = Some(ms);
+                                if fsi_iter > 1 {
+                                    if stab.r0 > 0.3 {
+                                        cx.log.push(format!(
+                                            "{mname}: added mass {} kg = {} × its mass ({} kg), fluid impulse within one exchange {} × its mass: strongly coupled ({} coupling iterations at most per step)",
+                                            fmt(stab.m_a),
+                                            fmt(stab.r),
+                                            fmt(ms),
+                                            fmt(stab.r_imp),
+                                            fsi_iter
+                                        ));
+                                    }
+                                } else if stab.warn {
+                                    cx.log.push(format!(
+                                        "{mname}: warning: the fluid it moves ({} kg, equivalent ellipsoid) is {} times its mass ({} kg), and the lattice's feedback within one exchange of {} s is {} times its mass: the staggered fluid–structure coupling is unstable (added mass) at the load relaxation {} (it needs ω < 2/(1 + {}) = {}, a slow and lattice-noisy remedy); set 'Coupling iterations' of {name} to 4–8 (strong coupling, stable for any mass ratio), or use a smaller Run Setup step (fewer LBM steps per exchange lower the feedback, down to the forcing band's share at one LBM step)",
+                                        fmt(stab.m_a),
+                                        fmt(stab.r),
+                                        fmt(ms),
+                                        fmt(st.dt),
+                                        fmt(stab.r0),
+                                        fmt(obj.relax),
+                                        fmt(stab.r0),
+                                        fmt(2.0 / (1.0 + stab.r0))
+                                    ));
+                                }
                             }
                         }
                         // heat transfer
@@ -1745,7 +1906,20 @@ pub(crate) fn build(
                             if wall && mk.two_sided {
                                 cx.log.push(format!("{mname}: the wall model needs a closed surface: not applied to the shell"));
                             }
-                            let mode = (if wall && !mk.two_sided { 1 } else { 0 }) | if mk.two_sided { 2 } else { 0 };
+                            // closed surfaces: the helper measures the momentum of the fluid inside (mode bit 4); an older
+                            // helper leaves the estimate from the rigid motion of the reference point, which feeds the
+                            // high-frequency response of the enclosed fluid back as a negative mass (design note 4.1)
+                            let measured = vol.is_some() && ibmp;
+                            let mode = (if wall && !mk.two_sided { 1 } else { 0 }) | (if mk.two_sided { 2 } else { 0 }) | if measured { 4 } else { 0 };
+                            if let (Some((v, _, _)), false, Some(ms)) = (vol, measured, m_struct)
+                                && rho * v > 0.8 * ms
+                            {
+                                cx.log.push(format!(
+                                    "{mname}: warning: the fluid it encloses ({} kg) is {} times its mass, and the FluidX3D helper is older (no measured enclosed fluid): its momentum is estimated from the body's acceleration, which makes the coupling unstable for bodies this light; rebuild the helper with scripts/build_fluidx3d.sh",
+                                    fmt(rho * v),
+                                    fmt(rho * v / ms)
+                                ));
+                            }
                             cx.log.push(format!(
                                 "{mname}: detailed coupling: {} immersed boundary markers (spacing {} m = {} cells){}{}",
                                 mk.len(),
@@ -1757,7 +1931,7 @@ pub(crate) fn build(
                                     None => String::new(),
                                 }
                             ));
-                            obj.ibm = Some(IbmObj { force: vec![[0.0; 3]; mk.len()], press_m: vec![0.0; mk.len()], m: mk, mode, vol, prev: None, press: vec![], p_range: (0.0, 0.0), viz: None });
+                            obj.ibm = Some(IbmObj { force: vec![[0.0; 3]; mk.len()], press_m: vec![0.0; mk.len()], m: mk, mode, vol, prev: None, f_enc: [0.0; 3], t_enc: [0.0; 3], up: ([0.0; 3], [0.0; 3]), enc_prev: None, press: vec![], p_range: (0.0, 0.0), viz: None });
                         }
                         if obj.heat != HeatMode::None {
                             obj.t_wall_fn = mp.func("T_wall");
@@ -1945,6 +2119,32 @@ pub(crate) fn build(
         } else {
             "x–y plane (2D)".to_string()
         };
+        // ---- strong coupling: what the first version iterates (immersed boundaries and resting solids; the helper refuses
+        // re-voxelized moving solids at run time)
+        if fsi_iter > 1 {
+            let why = if dom.follow.is_some() {
+                Some("the box follows a body".to_string())
+            } else if !dom.inlets.is_empty() || dom.sp.as_ref().is_some_and(|s| !s.names.is_empty()) || dom.passive || dom.react.is_some() {
+                Some("the domain has inlets, transported species or a passive temperature".to_string())
+            } else if let Some(o) = dom.objs.iter().find(|o| o.rotor.is_some()) {
+                Some(format!("{} is a rotor", o.comp))
+            } else if let Some(o) = dom.objs.iter().find(|o| o.ibm.is_none() && (o.flex.is_some() || matches!(o.src, Src::Body(_)))) {
+                Some(format!("{} has the simplified coupling on a body or FE part (a re-voxelized solid; use the detailed coupling, the domain's 'Fluid–structure coupling' can switch all objects)", o.comp))
+            } else {
+                dom.objs.iter().find(|o| o.heat != HeatMode::None).map(|o| format!("{} has heat transfer", o.comp))
+            };
+            if let Some(w) = why {
+                return Err(ctx(format!("the strong fluid–structure coupling ('Coupling iterations' > 1 in a CFD domain; it iterates every CFD domain of the model) does not support this yet: {w}; set 'Coupling iterations' to 1 in every CFD domain")));
+            }
+            for o in dom.objs.iter_mut().filter(|o| o.relax < 1.0) {
+                cx.log.push(format!("{}: 'Load relaxation' {} is not used with the strong coupling (the sub-iterations converge the loads)", o.comp, fmt(o.relax)));
+                o.relax = 1.0;
+            }
+            cx.log.push(format!(
+                "{name}: strong fluid–structure coupling (the largest 'Coupling iterations' of the CFD domains): up to {fsi_iter} sub-iterations per step to a relative interface residual of {} (Aitken relaxation for rigid bodies, IQN-ILS for FE parts); the lattice is saved on the device at every step (one more copy of it)",
+                fmt(fsi_tol)
+            ));
+        }
         // ---- initial placement, sample points, start
         dom.place(&mut cx.sim, thermal.as_ref(), 0.0).map_err(ctx)?;
         let mem = dom.helper.call("START", None, T_INIT).map_err(ctx)?;
@@ -1979,6 +2179,23 @@ pub(crate) fn build(
         };
         rt.domains.push(dom);
     }
+    // strong coupling: one interface over all domains (Aitken for rigid bodies, IQN-ILS once an FE part takes part)
+    if let Some(it) = rt.domains.iter().map(|d| d.fsi_iter).max().filter(|i| *i > 1) {
+        let objs = || rt.domains.iter().flat_map(|d| d.objs.iter()).filter(|o| o.apply && (o.flex.is_some() || matches!(o.src, Src::Body(_))));
+        let fe = objs().any(|o| o.flex.is_some());
+        // first relaxation 1/(1 + k_imp/m_s): the fixed point of the one-degree-of-freedom model in one update
+        let r = objs().map(|o| o.r_imp).fold(0.0, f64::max);
+        rt.strong = Some(Strong {
+            max_iter: it,
+            tol: rt.domains.iter().filter(|d| d.fsi_iter > 1).map(|d| d.fsi_tol).fold(f64::INFINITY, f64::min),
+            update: coupling::Update::new(fe, 1.0 / (1.0 + r)),
+            u_prev: None,
+            u_ref: rt.domains.iter().map(|d| d.viz.u_ref).fold(0.0, f64::max),
+            unconverged: 0,
+            steps: 0,
+            iters: 0,
+        });
+    }
     // channels
     let labels = rt.values();
     for (i, (c, n, u, _)) in labels.iter().enumerate() {
@@ -2005,6 +2222,42 @@ impl Dom {
 
     /// Moves the box with a followed body and places all objects at the poses of time `t`
     /// (`initial`: before START).
+    /// Keeps the lattice (helper `SAVE`) and the domain's own call state at the start of a strongly coupled step.
+    fn save(&mut self) -> Result<(), String> {
+        self.helper
+            .call("SAVE", None, T_STEP)
+            .map_err(|e| format!("{}: strong fluid–structure coupling: the lattice cannot be saved ({e}); set 'Coupling iterations' to 1", self.comp))?;
+        self.saved = Some(DomSaved {
+            steps: self.steps,
+            frames: self.viz.frames.len(),
+            p_mean: self.probes.iter().map(|p| p.p_mean).collect(),
+            last_ff: self.last_ff,
+            last_gf: self.last_gf,
+            enc_prev: self.objs.iter().map(|o| o.ibm.as_ref().and_then(|ib| ib.enc_prev)).collect(),
+        });
+        Ok(())
+    }
+
+    /// Returns the lattice and the domain's call state to the last `save`.
+    fn restore(&mut self) -> Result<(), String> {
+        self.helper.call("RESTORE", None, T_STEP).map_err(|e| format!("{}: strong fluid–structure coupling: the lattice cannot be restored ({e})", self.comp))?;
+        if let Some(s) = self.saved.as_ref() {
+            self.steps = s.steps;
+            self.viz.frames.truncate(s.frames);
+            self.last_ff = s.last_ff;
+            self.last_gf = s.last_gf;
+            for (p, m) in self.probes.iter_mut().zip(&s.p_mean) {
+                p.p_mean = *m;
+            }
+            for (o, e) in self.objs.iter_mut().zip(&s.enc_prev) {
+                if let Some(ib) = o.ibm.as_mut() {
+                    ib.enc_prev = *e;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn place(&mut self, sim: &mut Sim, thermal: Option<&crate::thermal_net::Runtime>, t: f64) -> Result<(), String> {
         let half = scale([self.n[0] as f64 * self.dx, self.n[1] as f64 * self.dx, self.n[2] as f64 * self.dx], 0.5);
         if let Some((b, off)) = self.follow {
@@ -2031,14 +2284,24 @@ impl Dom {
         for o in self.objs.iter_mut() {
             let (pb, qb, vb, wb) = match (&mut o.flex, o.src) {
                 (Some(fx), _) => {
-                    // FE part: its nodes now, the best-fit rigid motion is the pose of the object
-                    let st = sim.nodes_state(&fx.nodes);
+                    // FE part: its nodes now, the best-fit rigid motion is the pose of the object (strong coupling: the
+                    // nodal velocities of the sub-iteration's guess)
+                    let mut st = sim.nodes_state(&fx.nodes);
+                    if let Some(g) = o.guess.as_ref() {
+                        for (s, v) in st.iter_mut().zip(g) {
+                            s[3..6].copy_from_slice(v);
+                        }
+                    }
                     fx.update(&st);
                     (fx.c, fx.q, fx.v, fx.w)
                 }
                 (None, Src::Body(b)) => {
                     let s = sim.body_get(b);
-                    ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]], [s[7], s[8], s[9]], [s[10], s[11], s[12]])
+                    let (vb, wb) = match o.guess.as_deref() {
+                        Some([v, w]) => (*v, *w),
+                        _ => ([s[7], s[8], s[9]], [s[10], s[11], s[12]]),
+                    };
+                    ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]], vb, wb)
                 }
                 (None, Src::Fixed) => ([0.0; 3], [1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0; 3]),
             };
@@ -2069,7 +2332,7 @@ impl Dom {
             }
             if !c.iter().chain(&q).chain(&v).chain(&w).all(|x| x.is_finite()) {
                 return Err(format!(
-                    "{}: its pose or velocity is not finite at t = {} s (the body or structure diverged): use a smaller Run Setup step, a load relaxation below 1 or a lower flow speed",
+                    "{}: its pose or velocity is not finite at t = {} s (the body or structure diverged): use the strong coupling ('Coupling iterations' 4–8 on the domain; a light body in a dense fluid: see the added-mass note of the run log), a smaller Run Setup step or a lower flow speed",
                     o.comp,
                     fmt(t)
                 ));
@@ -2168,7 +2431,7 @@ impl Dom {
                     ql = qmul(qaxis(wl, wn * lag_steps), ql);
                 }
             }
-            if let Some(ib) = o.ibm.as_ref() {
+            if let Some(ib) = o.ibm.as_mut() {
                 // detailed coupling: every marker where the structure is now, with its velocity (lattice units)
                 let n = ib.m.len();
                 let mut pay: Vec<f32> = Vec::with_capacity(10 * n);
@@ -2203,12 +2466,13 @@ impl Dom {
                 }
                 if pay.iter().any(|x| !x.is_finite()) {
                     return Err(format!(
-                        "{}: a marker of the immersed boundary has a non-finite position or velocity at t = {} s (the structure diverged; the payload is not sent to the lattice): use a smaller Run Setup step, a load relaxation below 1, a stiffer or heavier structure or a lower flow speed",
+                        "{}: a marker of the immersed boundary has a non-finite position or velocity at t = {} s (the structure diverged; the payload is not sent to the lattice): use the strong coupling ('Coupling iterations' 4–8 on the domain), a smaller Run Setup step, a stiffer or heavier structure or a lower flow speed",
                         o.comp,
                         fmt(t)
                     ));
                 }
                 ibm_cmds.push((format!("IBM {} {n} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {}", o.id, cl[0], cl[1], cl[2], vl[0], vl[1], vl[2], wl[0], wl[1], wl[2], ib.mode), pay));
+                ib.up = (cl, vl);
             } else {
                 lines.push(format!(
                     "POSE {} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e}",
@@ -2633,8 +2897,8 @@ impl Dom {
         }
         // nothing non-finite may reach Chrono or the thermal network
         let bad = |tag: &str| r.all(tag).iter().any(|f| f.iter().skip(1).any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
-        if bad("F") || bad("IBMT") || bad("P") {
-            return Err(ctx(format!("the lattice diverged at t = {} s (non-finite loads or probe values): use more cells, a smaller lattice velocity, a smaller Run Setup step or a load relaxation below 1", fmt(t0 + dt))));
+        if bad("F") || bad("IBMT") || bad("IBMP") || bad("P") {
+            return Err(ctx(format!("the lattice diverged at t = {} s (non-finite loads or probe values): use more cells, a smaller lattice velocity, a smaller Run Setup step or the strong coupling ('Coupling iterations' > 1 on the domain) for light bodies", fmt(t0 + dt))));
         }
         // scales
         let (dx, dtl, rho) = (self.dx, self.dt, self.rho);
@@ -2741,9 +3005,17 @@ impl Dom {
                 ibmt.insert(v[0] as u8, [v[1], v[2], v[3], v[4], v[5], v[6]]);
             }
         }
+        // enclosed fluid of closed marker sets: volume, momentum and angular momentum at the start and the end of the call
+        let mut ibmp: HashMap<u8, [f64; 13]> = HashMap::new();
+        for f in r.all("IBMP") {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(f64::NAN)).collect();
+            if v.len() >= 14 && v.iter().all(|x| x.is_finite()) {
+                ibmp.insert(v[0] as u8, std::array::from_fn(|k| v[k + 1]));
+            }
+        }
         let ibmf: HashMap<u8, Vec<f32>> = r.ibm.iter().filter_map(|(f, b)| Some((f.first()?.parse::<u8>().ok()?, helper::f32s(b)))).collect();
         if ibmf.values().any(|v| v.iter().any(|x| !x.is_finite())) {
-            return Err(ctx(format!("the lattice diverged at t = {} s (non-finite immersed boundary loads): use a load relaxation below 1, a smaller Run Setup step or more cells", fmt(t0 + dt))));
+            return Err(ctx(format!("the lattice diverged at t = {} s (non-finite immersed boundary loads): use the strong coupling ('Coupling iterations' 4–8 on the domain), a smaller Run Setup step or more cells", fmt(t0 + dt))));
         }
         let u_rel = sub(u_world, self.v_frame);
         self.u_rel = u_rel;
@@ -2760,7 +3032,9 @@ impl Dom {
         // a re-voxelized moving object gets impulses at its re-placements, so its mean force differs strongly between calls
         // of 4 and 5 steps, and holding it over the study step would bias the momentum it receives (by +6 % for a cylinder
         // re-voxelized every 4 steps at 4.8 LBM steps per study step). Its load is the lattice impulse of the call spread
-        // over the study step instead. (Steps shorter than an LBM step keep the held mean.)
+        // over the study step instead. The markers of the immersed boundary objects take the same form, so that the
+        // structure gets exactly the momentum the lattice lost (design note cfd_fsi_implicit 4.1). (Steps shorter than an
+        // LBM step keep the held mean.)
         let k_mom = if dt >= dtl { nsteps as f64 * dtl / dt } else { 1.0 };
         let vf = self.v_frame;
         // reference temperature and thermal flag, read before the objects are borrowed (`t0` stays the step start time)
@@ -2845,9 +3119,12 @@ impl Dom {
             }
             let mut ib_corr = ([0.0; 3], [0.0; 3]);
             if let Some(ib) = o.ibm.as_mut() {
+                // impulse form as for re-voxelized objects (k_mom): the structure gets exactly the momentum the markers
+                // gave the lattice in the call, which a mean force held over the study step does not when the calls
+                // alternate between n and n + 1 LBM steps
                 if let Some(v) = ibmt.get(&o.id) {
-                    o.f = scale([v[0], v[1], v[2]], fs);
-                    o.tq = scale([v[3], v[4], v[5]], ts);
+                    o.f = scale([v[0], v[1], v[2]], fs * k_mom);
+                    o.tq = scale([v[3], v[4], v[5]], ts * k_mom);
                     if !self.dim3 {
                         o.f[2] = 0.0;
                         o.tq = [0.0, 0.0, o.tq[2]];
@@ -2860,7 +3137,7 @@ impl Dom {
                     let half = scale(o.w, 0.5 * dt);
                     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
                     for k in 0..ib.m.len() {
-                        let mut fk = scale([mf[5 * k] as f64, mf[5 * k + 1] as f64, mf[5 * k + 2] as f64], fs);
+                        let mut fk = scale([mf[5 * k] as f64, mf[5 * k + 1] as f64, mf[5 * k + 2] as f64], fs * k_mom);
                         if !self.dim3 {
                             fk[2] = 0.0;
                         }
@@ -2880,31 +3157,62 @@ impl Dom {
                     }
                     ib.p_range = if lo <= hi { (lo, hi) } else { (0.0, 0.0) };
                 }
-                // the markers also accelerate the fluid enclosed by a closed surface with the body: its momentum rate
-                // ρ_f·d/dt ∫u dV (rigid motion of the reference point) goes back into the fluid loads
-                let (a, al) = match ib.prev {
-                    Some((v0, w0)) if dt > 0.0 => (scale(sub(o.v, v0), 1.0 / dt), scale(sub(o.w, w0), 1.0 / dt)),
-                    _ => ([0.0; 3], [0.0; 3]),
-                };
-                ib.prev = Some((o.v, o.w));
-                if let Some((vv, cl, jl)) = ib.vol {
-                    let r = qrot(o.q, cl);
-                    let ac = add(add(a, cross(al, r)), cross(o.w, cross(o.w, r)));
-                    let mut fc = scale(ac, rho * vv);
-                    // inertia tensor of the enclosed fluid, absolute frame: R J Rᵀ
-                    let jw = |x: V3| -> V3 {
-                        let xl = qrot(qconj(o.q), x);
-                        let y = [0, 1, 2].map(|i| jl[i][0] * xl[0] + jl[i][1] * xl[1] + jl[i][2] * xl[2]);
-                        scale(qrot(o.q, y), rho)
-                    };
-                    let mut tc = add(cross(r, fc), add(jw(al), cross(o.w, jw(o.w))));
-                    if !self.dim3 {
-                        fc[2] = 0.0;
-                        tc = [0.0, 0.0, tc[2]];
+                // the markers also accelerate the fluid enclosed by a closed surface with the body: its momentum change
+                // belongs to the load of the structure (Kempe & Fröhlich 2012). The change since the end of the
+                // previous call (coupling::enclosed_impulse), so that the momentum of the structure and the outer fluid
+                // holds exactly, spread over the study step (Δt ≥ Δt_LBM, as k_mom) or over the LBM steps of the call
+                // (held mean). Strong coupling: RESTORE returns the previous values (design note cfd_fsi_implicit 4.1)
+                if ib.mode & 4 != 0 {
+                    if nsteps == 0 {
+                        // no lattice step (field output of a study step shorter than an LBM step): the held load stays
+                        // (f_enc, t_enc), the enclosed fluid of the new pose is taken at the next call with steps
+                    } else if let Some(e) = ibmp.get(&o.id) {
+                        let n = nsteps as f64;
+                        let (jp, jl) = coupling::enclosed_impulse(&mut ib.enc_prev, e, ib.up.0, ib.up.1, n);
+                        // lattice impulse → load over the study step [N, N·m]
+                        let k_imp = if dt >= dtl { dtl / dt } else { 1.0 / n };
+                        ib.f_enc = scale(jp, fs * k_imp);
+                        ib.t_enc = scale(jl, ts * k_imp);
+                        if !self.dim3 {
+                            ib.f_enc[2] = 0.0;
+                            ib.t_enc = [0.0, 0.0, ib.t_enc[2]];
+                        }
+                    } else {
+                        // not measured in this call: the next measurement takes the whole change since enc_prev
+                        (ib.f_enc, ib.t_enc) = ([0.0; 3], [0.0; 3]);
                     }
+                    let (fc, tc) = (ib.f_enc, ib.t_enc);
                     o.f = add(o.f, fc);
                     o.tq = add(o.tq, tc);
                     ib_corr = (fc, tc);
+                } else {
+                    ib.f_enc = [0.0; 3];
+                    // older helper: the momentum rate ρ_f·d/dt ∫u dV from the rigid motion of the reference point
+                    let (a, al) = match ib.prev {
+                        Some((v0, w0)) if dt > 0.0 => (scale(sub(o.v, v0), 1.0 / dt), scale(sub(o.w, w0), 1.0 / dt)),
+                        _ => ([0.0; 3], [0.0; 3]),
+                    };
+                    ib.prev = Some((o.v, o.w));
+                    if let Some((vv, cl, jl)) = ib.vol {
+                        let r = qrot(o.q, cl);
+                        let ac = add(add(a, cross(al, r)), cross(o.w, cross(o.w, r)));
+                        let mut fc = scale(ac, rho * vv);
+                        // inertia tensor of the enclosed fluid, absolute frame: R J Rᵀ
+                        let jw = |x: V3| -> V3 {
+                            let xl = qrot(qconj(o.q), x);
+                            let y = [0, 1, 2].map(|i| jl[i][0] * xl[0] + jl[i][1] * xl[1] + jl[i][2] * xl[2]);
+                            scale(qrot(o.q, y), rho)
+                        };
+                        let mut tc = add(cross(r, fc), add(jw(al), cross(o.w, jw(o.w))));
+                        if !self.dim3 {
+                            fc[2] = 0.0;
+                            tc = [0.0, 0.0, tc[2]];
+                        }
+                        o.f = add(o.f, fc);
+                        o.tq = add(o.tq, tc);
+                        ib_corr = (fc, tc);
+                        ib.f_enc = fc;
+                    }
                 }
             }
             // nodal loads of an FE part: the marker forces (detailed) or the resultant spread over the nodes
@@ -3222,6 +3530,10 @@ impl CfdRt {
             put(&d.comp, "max. lattice velocity", "-", d.umax * d.dt / d.dx);
             put(&d.comp, "LBM time steps", "-", d.steps as f64);
             put(&d.comp, "performance", "MLUPs", d.mlups);
+            if d.fsi_iter > 1 {
+                put(&d.comp, "coupling iterations", "-", d.cpl_iters);
+                put(&d.comp, "coupling residual", "-", d.cpl_res);
+            }
             // transported scalars: what leaves through the far-field faces (net, out of the box positive)
             let n_sp = d.sp.as_ref().map_or(0, |s| s.names.len());
             if let Some(sp) = d.sp.as_ref() {
@@ -3337,6 +3649,16 @@ impl CfdRt {
                         put(&o.comp, "min. surface pressure", "Pa", ib.p_range.0);
                         let q_dyn = 0.5 * d.rho * u * u;
                         put(&o.comp, "min. pressure coefficient C_p", "-", if q_dyn > 1e-12 { ib.p_range.0 / q_dyn } else { 0.0 });
+                        // the force of the fluid the closed surface carries along (included in the force)
+                        if ib.vol.is_some() {
+                            for (k, a) in ["x", "y", "z"].iter().enumerate() {
+                                put(&o.comp, &format!("enclosed fluid force {a}"), "N", ib.f_enc[k]);
+                            }
+                        }
+                    }
+                    if o.m_add > 0.0 {
+                        put(&o.comp, "added mass (estimate)", "kg", o.m_add);
+                        put(&o.comp, "added-mass ratio", "-", o.r_add);
                     }
                     if let Some(fx) = &o.flex {
                         let (el, mx) = fx.deformation();
@@ -3418,6 +3740,146 @@ impl CfdRt {
         self.finish_step(t0, dt);
         Ok(())
     }
+
+    /// Whether the domains are strongly coupled (`fsi_iter` > 1): `Built::step` then calls `coupled_step` in place of
+    /// `step` and the Chrono step.
+    pub fn strong(&self) -> bool {
+        self.strong.is_some()
+    }
+
+    /// Interface velocities of the coupled structures (absolute frame): rigid bodies v and ω·L (L the object's reach,
+    /// so both parts are speeds), FE parts the velocities of their coupled nodes.
+    fn interface(&self, sim: &mut Sim) -> Vec<f64> {
+        let mut x = vec![];
+        for d in &self.domains {
+            for o in d.objs.iter().filter(|o| o.apply && o.rotor.is_none()) {
+                match (&o.flex, o.src) {
+                    (Some(fx), _) => {
+                        for s in sim.nodes_state(&fx.nodes) {
+                            x.extend_from_slice(&s[3..6]);
+                        }
+                    }
+                    (None, Src::Body(b)) => {
+                        let s = sim.body_get(b);
+                        let l = o.reach.max(d.dx);
+                        x.extend_from_slice(&[s[7], s[8], s[9], s[10] * l, s[11] * l, s[12] * l]);
+                    }
+                    (None, Src::Fixed) => {}
+                }
+            }
+        }
+        x
+    }
+
+    /// Sets (Some) or clears (None) the interface velocities the lattice holds in the coming calls (layout of `interface`).
+    fn set_guess(&mut self, x: Option<&[f64]>) {
+        let mut i = 0;
+        for d in self.domains.iter_mut() {
+            let dx = d.dx;
+            for o in d.objs.iter_mut().filter(|o| o.apply && o.rotor.is_none()) {
+                match (o.flex.as_ref().map(|fx| fx.nodes.len()), o.src) {
+                    (Some(n), _) => {
+                        o.guess = x.map(|x| (0..n).map(|k| [x[i + 3 * k], x[i + 3 * k + 1], x[i + 3 * k + 2]]).collect());
+                        i += 3 * n;
+                    }
+                    (None, Src::Body(_)) => {
+                        let l = o.reach.max(dx);
+                        o.guess = x.map(|x| vec![[x[i], x[i + 1], x[i + 2]], [x[i + 3] / l, x[i + 4] / l, x[i + 5] / l]]);
+                        i += 6;
+                    }
+                    (None, Src::Fixed) => {}
+                }
+            }
+        }
+    }
+
+    /// Strongly coupled study step (design note cfd_fsi_implicit 4.6): the lattice and Chrono are saved at the start,
+    /// then each sub-iteration uploads the guess ũ_k of the interface velocities (held by the lattice over the call),
+    /// runs the lattice call, applies its loads and takes the Chrono step; the velocities at its end u(F_k) give the
+    /// residual r_k = u(F_k) − ũ_k and, unless ‖r_k‖ ≤ tol·(‖uⁿ‖ + 0.01·u_ref·√N), the next guess (Aitken / IQN-ILS) after
+    /// both are restored. Converged, the lattice saw the structure move with its end-of-step velocity (an implicit
+    /// interface, stable for any added-mass ratio). The thermal network and the other domains are not iterated (the
+    /// caller runs them around this call).
+    pub fn coupled_step(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, mut gas: Option<&mut crate::gas::link::GasRt>, t0: f64, dt: f64) -> Result<(), String> {
+        let Some(mut sc) = self.strong.take() else {
+            self.step(sim, thermal, gas, t0, dt)?;
+            return sim.step(dt);
+        };
+        let field = std::mem::take(&mut self.want_field);
+        let res = (|| -> Result<(), String> {
+            for d in self.domains.iter_mut() {
+                d.save()?;
+            }
+            sim.state_save().map_err(|e| format!("strong fluid–structure coupling: the Chrono system cannot be saved for the sub-iterations ({e}); set 'Coupling iterations' to 1"))?;
+            let u_n = self.interface(sim);
+            // predictor: uⁿ + Δt·aⁿ with aⁿ from the last two steps
+            let mut x = match sc.u_prev.as_ref() {
+                Some(up) if up.len() == u_n.len() => u_n.iter().zip(up).map(|(a, b)| 2.0 * a - b).collect(),
+                _ => u_n.clone(),
+            };
+            sc.update.reset();
+            // relative to the interface speed, with a floor of 1 % of the reference speed per component: a floor of the
+            // full reference speed accepted the predictor of a slow structure at once (an error of tol·u_ref per step,
+            // amplified by the added-mass ratio in the next one)
+            let scale_r = coupling::l2(&u_n) + RES_FLOOR * sc.u_ref * (u_n.len().max(1) as f64).sqrt();
+            let mut k = 0usize;
+            let mut res;
+            loop {
+                if k > 0 {
+                    for d in self.domains.iter_mut() {
+                        d.restore()?;
+                    }
+                    sim.state_restore().map_err(|e| format!("strong fluid–structure coupling: the Chrono system cannot be restored ({e})"))?;
+                }
+                self.set_guess(Some(&x));
+                for d in self.domains.iter_mut() {
+                    d.step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field, self.g)?;
+                }
+                sim.step(dt)?;
+                let xt = self.interface(sim);
+                let r: Vec<f64> = xt.iter().zip(&x).map(|(a, b)| a - b).collect();
+                res = coupling::l2(&r) / scale_r.max(1e-300);
+                k += 1;
+                if !res.is_finite() {
+                    return Err(format!("strong fluid–structure coupling: the sub-iterations diverged at t = {} s (non-finite interface velocities): use a smaller Run Setup step", fmt(t0 + dt)));
+                }
+                if res <= sc.tol || k >= sc.max_iter {
+                    break;
+                }
+                x = sc.update.next(&x, &xt);
+            }
+            if res > sc.tol {
+                sc.unconverged += 1;
+                if sc.unconverged == 1
+                    && let Some(d) = self.domains.first_mut()
+                {
+                    d.warnings.push(format!(
+                        "{}: Warning: the strong fluid–structure coupling reached its {} sub-iterations at t = {} s with the interface residual {} (tolerance {}): the step was accepted as it is; raise 'Coupling iterations' or the tolerance, or use a smaller Run Setup step (the metric 'steps at the coupling iteration limit' counts such steps)",
+                        d.comp,
+                        k,
+                        fmt(t0 + dt),
+                        fmt(res),
+                        fmt(sc.tol)
+                    ));
+                }
+            }
+            for d in self.domains.iter_mut() {
+                d.cpl_iters = k as f64;
+                d.cpl_res = res;
+                d.saved = None;
+            }
+            sc.u_prev = Some(u_n);
+            sc.steps += 1;
+            sc.iters += k;
+            Ok(())
+        })();
+        self.set_guess(None);
+        self.strong = Some(sc);
+        res?;
+        self.finish_step(t0, dt);
+        Ok(())
+    }
+
     /// Bookkeeping after the domains took a study step: combined rotor tones, second-half histories and means, channels.
     fn finish_step(&mut self, t0: f64, dt: f64) {
         // several rotors: their tones add at one microphone, with the phase each rotor has now
@@ -3489,6 +3951,11 @@ impl CfdRt {
 
     /// Scalar results: means over the second half of the run.
     pub fn metrics(&self, out: &mut Vec<(String, String, f64, String)>) {
+        // strong coupling: sub-iterations per step over the run and the steps accepted at the iteration limit
+        if let (Some(sc), Some(d)) = (self.strong.as_ref(), self.domains.first()) {
+            out.push((d.comp.clone(), "mean coupling iterations".into(), sc.iters as f64 / sc.steps.max(1) as f64, "-".into()));
+            out.push((d.comp.clone(), "steps at the coupling iteration limit".into(), sc.unconverged as f64, "-".into()));
+        }
         // Strouhal number of the lift oscillation: frequency from the upward mean crossings over the second half
         for o in self.domains.iter().flat_map(|d| d.objs.iter()) {
             let h = &o.lift_hist;
@@ -3563,6 +4030,20 @@ impl crate::assemble::Built {
         }
         Ok(())
     }
+
+    /// Whether the CFD domains are strongly coupled to Chrono ('Coupling iterations' > 1): the study step then calls
+    /// `cfd_coupled_step` in place of `cfd_step` and the Chrono step.
+    pub(crate) fn cfd_strong(&self) -> bool {
+        self.cfd.as_ref().is_some_and(|c| c.strong())
+    }
+
+    /// Strongly coupled CFD + Chrono step (sub-iterations; it takes the Chrono step itself).
+    pub(crate) fn cfd_coupled_step(&mut self, t0: f64, dt: f64) -> Result<(), String> {
+        match self.cfd.as_mut() {
+            Some(c) => c.coupled_step(&mut self.sim, self.thermal.as_mut(), self.gas.as_mut(), t0, dt),
+            None => self.sim.step(dt),
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------- model checks
@@ -3577,6 +4058,8 @@ pub(crate) fn device_list() -> &'static Option<Vec<(i32, u64, bool, String)>> {
 /// the total of the domains that leave the OpenCL device to the program (attribute −1), and (device id, bytes) of the
 /// domains that name their device. Used to spread parallel cases over several devices (`run::CasePlan`).
 pub(crate) fn lattice_demand(project: &Project, case: usize) -> (f64, Vec<(i32, f64)>) {
+    // strong coupling (any domain): every lattice keeps a saved copy
+    let any_strong = project.components.iter().any(|c| c.kind == "cfd_domain" && P { comp: c, project, case }.int("fsi_iter").unwrap_or(1) > 1);
     let mut auto = 0.0;
     let mut explicit = vec![];
     for c in project.components.iter().filter(|c| c.kind == "cfd_domain") {
@@ -3587,7 +4070,8 @@ pub(crate) fn lattice_demand(project: &Project, case: usize) -> (f64, Vec<(i32, 
         let dx = longest / cells.max(8) as f64;
         let n = |s: f64| (s / dx).round().max(4.0);
         let count = n(size[0]) * n(size[1]) * if dim3 { n(size[2]) } else { 1.0 };
-        let bytes = count * (if dim3 { 67.0 } else { 65.0 } + if dp.boolean("thermal") { 32.0 } else { 0.0 } + scalar_bytes(&dp));
+        let copies = if any_strong { 2.0 } else { 1.0 };
+        let bytes = copies * count * (if dim3 { 67.0 } else { 65.0 } + if dp.boolean("thermal") { 32.0 } else { 0.0 } + scalar_bytes(&dp));
         if !bytes.is_finite() {
             continue;
         }
@@ -3637,6 +4121,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         return;
     }
     let wired = |id: u32, interface: &str| p.connections.iter().any(|c| (c.a.comp == id && c.a.interface == interface) || (c.b.comp == id && c.b.interface == interface));
+    // strong coupling (any domain): every lattice keeps a saved copy on the device
+    let any_strong = comps.iter().any(|c| c.kind == "cfd_domain" && P { comp: c, project: p, case: 0 }.int("fsi_iter").unwrap_or(1) > 1);
     let get = |c: &crate::model::Component, k: &str| -> String {
         match c.params.get(k) {
             Some(crate::model::Value::Choice(s)) | Some(crate::model::Value::Text(s)) => s.clone(),
@@ -3673,7 +4159,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                             let dx = longest / cells.max(8) as f64;
                             let n = |s: f64| (s / dx).round().max(4.0);
                             let count = n(size[0]) * n(size[1]) * if dim3 { n(size[2]) } else { 1.0 };
-                            let bytes = count * (if dim3 { 67.0 } else { 65.0 } + if thermal { 32.0 } else { 0.0 } + scalar_bytes(&dp));
+                            // strong coupling keeps a second copy of the lattice on the device
+                            let copies = if any_strong { 2.0 } else { 1.0 };
+                            let bytes = copies * count * (if dim3 { 67.0 } else { 65.0 } + if thermal { 32.0 } else { 0.0 } + scalar_bytes(&dp));
                             let want = dp.int("device").unwrap_or(-1);
                             let dev = devs.iter().find(|d| d.0 == want as i32).or_else(|| devs.iter().max_by_key(|d| d.1));
                             if let Some(d) = dev
@@ -3683,7 +4171,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                     out,
                                     c.id,
                                     format!(
-                                        "the lattice of {} M cells needs about {} MB, more than the {} MB of '{}': reduce 'Cells along the longest side' (memory grows with its cube in 3D) or the box size",
+                                        "the lattice of {} M cells needs about {} MB, more than the {} MB of '{}': reduce 'Cells along the longest side' (memory grows with its cube in 3D) or the box size (strong coupling, 'Coupling iterations' > 1, doubles it)",
                                         fmt(count / 1e6),
                                         fmt((bytes / 1048576.0).round()),
                                         d.1,
@@ -3935,6 +4423,37 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             _ => {}
+        }
+    }
+    // strong fluid–structure coupling (design note cfd_fsi_implicit 5.4): one sub-iteration loop runs every CFD domain of
+    // the model, so what it does not support yet is an error anywhere once a domain asks for it
+    if any_strong {
+        let no = "the strong fluid–structure coupling ('Coupling iterations' > 1 in a CFD domain) does not support";
+        let fix = "set 'Coupling iterations' to 1 in every CFD domain";
+        for c in &comps {
+            match c.kind.as_str() {
+                "cfd_domain" => {
+                    if wired(c.id, "follow") {
+                        err(out, c.id, format!("{no} a box that follows a body yet: {fix}"));
+                    }
+                    let passive = get(c, "passive_t") == "true" && get(c, "thermal") != "true";
+                    if !get(c, "species").trim().is_empty() || passive || get(c, "reaction") != REACTIONS[0] {
+                        err(out, c.id, format!("{no} transported species, a passive temperature or reactions yet: {fix}"));
+                    }
+                }
+                k if k == INLET => err(out, c.id, format!("{no} inlets yet: {fix}")),
+                "cfd_rotor" => err(out, c.id, format!("{no} rotors yet: {fix}")),
+                "cfd_body" => {
+                    if get(c, "heat") != HEAT_MODES[0] {
+                        err(out, c.id, format!("{no} heat transfer of bodies yet: set 'Heat transfer' to 'Adiabatic' or {fix}"));
+                    }
+                    let det = connected_domain(p, c.id).first().and_then(|d| p.comp(*d)).is_some_and(|d| detailed(&get(d, "fsi"), get(c, "coupling") == COUPLINGS[1]));
+                    if wired(c.id, "body") && !det {
+                        err(out, c.id, format!("{no} the simplified coupling of a body or FE part (a re-voxelized solid): choose the detailed coupling (here or with the domain's 'Fluid–structure coupling'), or {fix}"));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }

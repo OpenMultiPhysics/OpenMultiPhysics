@@ -1096,6 +1096,34 @@ of the step go to the lattice. The mean force, torque and heat sum of the step c
 and shafts, and on the thermal network, during the step. CFD runs in the Transient study only. The 3D preview never
 starts a helper.
 
+**Fluid–structure coupling: closed bodies and light structures** (design note `docs/design/cfd_fsi_implicit.md`). With the
+detailed (immersed boundary) coupling, the load on a *closed* body (a solid, or a rotor blade mesh) includes the momentum change of
+the fluid the body encloses, which the helper measures over the cells inside the markers at the start and the end of every
+lattice call (channels *enclosed fluid force x / y / z*, included in the body's load). A light body therefore feels its own
+trapped fluid as the added inertia it is, instead of the load being wrong when the body is lighter than the fluid it displaces.
+Shells and beam lines have no enclosed fluid. A helper from an older build keeps the kinematic estimate and the model
+check warns when the enclosed fluid is more than 0.8 times the body's mass.
+The staggered exchange (one lattice call and one Chrono step per Run Setup step) is unstable for structures lighter than the
+fluid they move (the added-mass effect). The run log estimates the added mass of every body (channels *added mass (estimate)*
+in kg and *added-mass ratio* r = m_added/m, ×1.1 for FE parts; translation only, worst principal direction) and warns when the
+staggered coupling cannot be stable: with the relaxation factor ω of `Load relaxation` (1 by default) the condition is
+ω(1 + r) < 1.6. Typically this means bodies with ρ_s ≲ ρ_f (a light flag in water or a dense gas). Lowering `Load relaxation` is no
+cure on the lattice (it lags the loads and excites acoustic modes of the box): raise the domain's **Coupling iterations**
+(`fsi_iter`, default 1 = staggered) instead, 4 to 8 being a good limit. With `fsi_iter` > 1 the step is strongly coupled:
+Chrono and the lattice are saved at the start of the step and both are repeated with corrected interface velocities (Aitken
+relaxation when only rigid bodies take part, IQN-ILS once an FE part does, starting from the predictor 2uⁿ − uⁿ⁻¹ and the
+relaxation 1/(1 + r)) until the relative residual of the interface velocities (what the fluid saw against what the structure
+reached, scaled by the structure's speed plus the reference speed) falls below **Coupling tolerance** (`fsi_tol`, default
+1e-3); a step that reaches the limit first is accepted with a warning. `Load relaxation` is not used then. Typically 2 to 4
+iterations are needed, and the run time grows about with the mean number of iterations (channels of the domain: *coupling
+iterations*, *coupling residual*); the lattice is kept twice on the device. Keep `fsi_iter` at 1 for heavy bodies, where it
+only costs time. The *Turek–Hron style flag* example (`cfd_flag_2d`) has the two cases: a flag of 300 kg/m³ staggered and one of 30 kg/m³ with
+`fsi_iter` 8. **Limits** (the model check or the run refuses them): a box that follows a body, CFD inlets, transported
+species, the passive temperature and reactions, rotors, bodies with heat transfer, contacts in the Chrono model, vehicles,
+peridynamics and particle clouds, voxelized (simplified) bodies that move (use the detailed coupling), and a helper
+build without save support (rebuild with `scripts/build_fluidx3d.sh`). The thermal network, gas networks, circuits and
+controls run once per step, around the loop and not inside it.
+
 **Species, temperature and gas inlets** (design note: `docs/design/cfd_species.md`). A domain can carry the mass
 fractions of up to 16 species of the Gas Setup's mechanism (`species`, names as in the mechanism, e.g. `CO2, H2O, O2`;
 `y_amb`: the mole fractions of the fluid that fills the box and enters through far-field faces, empty: the oxidizer of the

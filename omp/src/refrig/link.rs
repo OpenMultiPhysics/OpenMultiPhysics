@@ -44,6 +44,22 @@ pub struct LoopRt {
     diagram: Vec<(f64, f64)>,
     /// dynamic loop (Transient study); None: quasi-steady
     dynamic: Option<Box<Dynamic>>,
+    /// per heat exchanger, the heat balance with the thermal network
+    settle: Vec<Settle>,
+}
+
+/// Energy bookkeeping of one heat exchanger against its thermal node. The node takes its heat in an
+/// implicit step, so over a step it gives a little more or less than the refrigerant received; the
+/// difference is handed back in the next step.
+#[derive(Clone, Copy, Debug, Default)]
+struct Settle {
+    /// heat into the refrigerant [W] handed to the thermal node in the last step, and that step's length [s] (0: none)
+    q: f64,
+    dt: f64,
+    /// energy the node still owes the refrigerant [J]
+    debt: f64,
+}
+
 }
 
 /// Refrigerant loops of a model.
@@ -237,6 +253,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             (Drive::Shaft, _) => return Err(ce("the shaft drive needs a shaft wired to the 'shaft' interface".into())),
             _ => None,
         };
+        let nhx = hxs.len();
         let lp = Loop {
             fluid: fl,
             comp,
@@ -301,6 +318,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             t_total: 0.0,
             diagram: vec![],
             dynamic: None,
+            settle: vec![Settle::default(); nhx],
         });
     }
     let pure = project.components.iter().all(|c| super::is_refrig(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::control::is_control(&c.kind));
@@ -496,6 +514,16 @@ impl RefRt {
     /// iteration).
     fn update(&mut self, sim: &mut crate::chrono::Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t: f64, dt: Option<f64>, steady: bool) -> Result<(), String> {
         for l in self.loops.iter_mut() {
+            // what the thermal network took from each node in the step it just finished, against the
+            // heat the refrigerant received in that step
+            if let (Some(th), Some(_)) = (thermal.as_deref(), dt) {
+                for (hx, st) in l.lp.hxs.iter().zip(l.settle.iter_mut()) {
+                    if let (Some(i), true) = (hx.ext, st.dt > 0.0) {
+                        st.debt += (st.q - th.ext_heat(i)) * st.dt;
+                        st.dt = 0.0;
+                    }
+                }
+            }
             l.inputs(thermal.as_deref(), t);
             if let (Some(i), Some(th), Drive::Thermostat, false) = (l.sensor, thermal.as_deref(), l.drive, steady) {
                 let ts = th.ext_temp(i);
@@ -539,16 +567,25 @@ impl RefRt {
             } else {
                 l.lp.idle();
             }
-            // heat flows to the thermal nodes: heat leaving a node = g·(T − t_f), exact at the current T
+            // heat flows to the thermal nodes: heat leaving a node = g·(T − t_f) + q, exact at the current T
             if let Some(th) = thermal.as_deref_mut() {
-                for hx in &l.lp.hxs {
+                for (hx, st) in l.lp.hxs.iter().zip(l.settle.iter_mut()) {
                     if let Some(i) = hx.ext {
                         let exchanging = run || live;
+                        let qr = if exchanging { hx.q } else { 0.0 };
+                        // the energy the node still owes the refrigerant is settled in this step; the debt is a
+                        // running total: the payment is part of the node's exchange of this step, so the next
+                        // update books it against the debt
+                        let extra = match dt {
+                            Some(h) if h > 0.0 => st.debt / h,
+                            _ => 0.0,
+                        };
                         if exchanging && hx.g > 1e-12 {
-                            th.ext_set(i, hx.g, hx.t_sec - hx.q / hx.g, 0.0);
+                            th.ext_set(i, hx.g, hx.t_sec - hx.q / hx.g, extra);
                         } else {
-                            th.ext_set(i, 0.0, hx.t_sec, if exchanging { hx.q } else { 0.0 });
+                            th.ext_set(i, 0.0, hx.t_sec, qr + extra);
                         }
+                        (st.q, st.dt) = (qr, dt.unwrap_or(0.0));
                     }
                 }
             }
@@ -582,16 +619,22 @@ impl RefRt {
     /// thermal network (fixed-point iteration).
     pub fn steady(&mut self, sim: &mut crate::chrono::Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>) -> Result<(), String> {
         let mut last: Vec<f64> = vec![];
+        let (mut converged, mut dev) = (true, 0.0);
         for _ in 0..200 {
             self.update(sim, thermal.as_deref_mut(), 0.0, None, true)?;
             let Some(th) = thermal.as_deref_mut() else { break };
             th.steady()?;
             let now: Vec<f64> = self.loops.iter().flat_map(|l| l.lp.hxs.iter().filter_map(|h| h.ext.map(|i| th.ext_temp(i)))).collect();
-            let dev = now.iter().zip(&last).map(|(a, b)| (a - b).abs()).fold(if last.is_empty() { f64::INFINITY } else { 0.0 }, f64::max);
+            dev = now.iter().zip(&last).map(|(a, b)| (a - b).abs()).fold(if last.is_empty() { f64::INFINITY } else { 0.0 }, f64::max);
             last = now;
-            if dev < 1e-5 {
+            converged = dev < 1e-5;
+            if converged {
                 break;
             }
+        }
+        if !converged {
+            self.n_warn += 1;
+            self.warnings.push(format!("the refrigerant loops and the thermal network did not reach a steady state within 200 iterations (largest change of a heat exchanger temperature {dev:.2e} K); the Static result is not converged"));
         }
         self.update(sim, thermal, 0.0, None, true)?;
         self.outputs();

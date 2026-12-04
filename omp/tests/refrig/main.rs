@@ -5,6 +5,7 @@ mod common;
 
 mod refrig_cycle_energy_balance;
 mod refrig_dynamic_charge;
+mod refrig_dynamic_node_energy_balance;
 mod refrig_fridge_cycle_points;
 mod refrig_ideal_cycle_cengel;
 mod refrig_ihx_dynamic_converges;

@@ -1935,7 +1935,7 @@ impl Runtime {
                 let o = p.off + i * (2 + ns);
                 match kind {
                     ChemKind::OneStep { scale, ea } if feed.is_some() => {
-                        self.chem.one_step_off(q.t, t_rate - q.t, q.rho, e, &mut y, dt, scale, ea);
+                        self.chem.one_step_off(q.t, t_rate - q.t, q.rho, e, &mut y, dt, scale, ea)?;
                     }
                     _ => {
                         self.chem.react_at((1, pi, i), kind, q.t, q.rho, e, &mut y, dt)?;

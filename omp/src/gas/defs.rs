@@ -81,7 +81,7 @@ fn cg(kind: &'static str, name: &'static str, icon: &'static str, description: &
 
 fn chem_param(opts: &'static [&'static str], default: &str) -> ParamDef {
     choice("chem", "Chemistry", "Chemistry", opts, default).help(
-        "None: frozen composition. Equilibrium: the gas is held at chemical equilibrium (instant burning, Cantera equilibrate UV; without Cantera complete combustion). Detailed kinetics: the reactions of the mechanism in an adiabatic constant-volume reactor per step (Cantera). Global one-step: fuel + O2 → CO2 + H2O at the Westbrook–Dryer rate (fast; also calibrated to Cantera ignition delays for ducts).",
+        "None: frozen composition. Equilibrium: the gas is held at chemical equilibrium (instant burning, Cantera equilibrate UV; without Cantera complete combustion). Detailed kinetics: the reactions of the mechanism in an adiabatic constant-volume reactor per step (Cantera). Global one-step: fuel + O2 → CO2 + H2O (+ N2 for NH3) at the Westbrook–Dryer rate (fast; also calibrated to Cantera ignition delays for ducts).",
     )
 }
 

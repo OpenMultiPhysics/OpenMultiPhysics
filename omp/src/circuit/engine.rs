@@ -20,7 +20,11 @@
 //!   commutations (diode currents, transistor channel currents, comparator gates) are detected as
 //!   sign changes of a margin quantity during a step with frozen switch states; the step is
 //!   repeated up to the linearly interpolated crossing and the state is switched there.
-//!   The piecewise-linear iteration to consistency (PESLite style) remains as the fallback.
+//!   The piecewise-linear iteration to consistency (PESLite style) remains as the fallback: a step whose
+//!   crossing cannot be located (the shortening cap is reached) is repeated with the switch states
+//!   iterated to consistency instead of being accepted with a wrong state. Peak values of the devices
+//!   (rating checks) are taken only from stage solutions in which the states of the device and of the switch it is in
+//!   series with are consistent.
 //! * Nonlinear devices: ideal / piecewise-linear switches and diodes resolved by iterating the
 //!   on/off states until they are consistent with the solution; Shockley diodes by Newton
 //!   iteration with junction voltage limiting.
@@ -542,6 +546,12 @@ pub struct Circuit {
     edge_legs: Vec<usize>,
     snap: Snap,
     ev_tries: usize,
+    /// the crossing of a switching margin could not be located within `EV_TRIES_MAX` shortenings (or a margin was
+    /// already violated at the start of the step): the rest of this step is taken with the switch states iterated to
+    /// consistency (not frozen) instead of accepting a solution computed with a wrong state
+    unfrozen: bool,
+    /// per element: steps that fell back to `unfrozen` because of a crossing / violated state of this switch
+    fallbacks: Vec<u64>,
     /// a stage of a step that did not start with a restart changed a switch state (unlocated event): repeat the step with backward Euler
     be_retry: bool,
     /// relative pivot tolerance of the LU factorization (relaxed in the stiff initialization after events)
@@ -578,13 +588,20 @@ pub struct Stats {
     pub iterations: u64,
     pub unconverged: u64,
     pub events: u64,
+    /// steps repeated with the switch states iterated to consistency (first-order backward Euler) because a
+    /// switching crossing could not be located or a state was wrong at the start (see `Circuit::unfrozen`)
+    pub fallbacks: u64,
 }
 
+/// pn-junction voltage limiter of the Newton iteration (ngspice `DEVpnjlim`). A forward step larger than 2 vt is
+/// compressed to a logarithmic one, `vold + vt ln(1 + (vnew - vold)/vt)`, which is positive and smaller than the
+/// requested step for every step > 2 vt (the older `2 + ln(arg - 2)` form turns negative just above 2 vt and kicks the
+/// junction backwards). A large reverse step from a forward-biased state lands on `vcrit`.
 fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> f64 {
     if vnew > vcrit && (vnew - vold).abs() > 2.0 * vt {
         if vold > 0.0 {
-            let arg = (vnew - vold) / vt;
-            if arg > 0.0 { vold + vt * (2.0 + (arg - 2.0).max(1e-12).ln()) } else { vold - vt * (2.0 + (2.0 - arg).ln()) }
+            let arg = 1.0 + (vnew - vold) / vt;
+            if arg > 0.0 { vold + vt * arg.ln() } else { vcrit }
         } else {
             vt * (vnew / vt).max(1e-12).ln()
         }
@@ -708,6 +725,8 @@ impl Circuit {
             edge_legs,
             snap: Snap::default(),
             ev_tries: 0,
+            unfrozen: false,
+            fallbacks,
             be_retry: false,
             lu_tol: 1e-18,
             t_step_end: 0.0,
@@ -959,9 +978,18 @@ impl Circuit {
 
     // ------------------------------------------------------------------------------ time stepping
 
+    /// Tolerance for comparing a time with a controller sampling instant. `next_break` and `run_controllers` must
+    /// use the same one: a sampling instant that `next_break` treats as already reached (within the tolerance of
+    /// the step start) has to be executed by `run_controllers` at that step, otherwise the sample is skipped by a
+    /// whole step, or a step is shortened to an instant that is then not recognized.
+    fn time_tol(&self) -> f64 {
+        1e-6 * self.h_sub
+    }
+
     fn run_controllers(&mut self, t: f64) {
+        let tol = self.time_tol();
         for ci in 0..self.ctrls.len() {
-            if t >= self.ctrls[ci].next_t - 1e-9 * self.ctrls[ci].ts {
+            if t >= self.ctrls[ci].next_t - tol {
                 let ctrl_dc = self.ctrls[ci].dc;
                 let vdc = Self::volt(&self.x, ctrl_dc.0) - Self::volt(&self.x, ctrl_dc.1);
                 let mut m = Meas { vdc, ..Default::default() };
@@ -1043,7 +1071,7 @@ impl Circuit {
                 let c = &mut self.ctrls[ci];
                 let ts = c.ts.max(1e-12);
                 c.next_t += ts;
-                while c.next_t <= t + 1e-9 * ts {
+                while c.next_t <= t + tol {
                     c.next_t += ts;
                 }
             }
@@ -1083,6 +1111,17 @@ impl Circuit {
         }
     }
 
+    /// Sets the duty of the averaged legs to its value at time `t`: open-loop duties (time function, mirror) follow `t`,
+    /// a held controller output is unchanged. Used for the stages of a composite step, which end at different times.
+    fn set_avg_duties(&mut self, t: f64) {
+        let d: Vec<f64> = (0..self.legs.len()).map(|k| self.leg_duty(k, t)).collect();
+        for e in self.elems.iter_mut() {
+            if let Kind::AvgLeg { leg, duty, .. } = &mut e.kind {
+                *duty = d[*leg];
+            }
+        }
+    }
+
     /// Duty ratio of leg `k` at time `t` (time function, mirror of another leg, or the held controller output).
     fn leg_duty(&self, k: usize, t: f64) -> f64 {
         let l = &self.legs[k];
@@ -1099,7 +1138,7 @@ impl Circuit {
     /// instants are located, PWM edges, dead-time expiries and the edges of sources.
     fn next_break(&self, t0: f64, t_lim: f64) -> f64 {
         let mut tb = t_lim;
-        let tol = 1e-6 * self.h_sub;
+        let tol = self.time_tol();
         for c in &self.ctrls {
             if c.next_t > t0 + tol && c.next_t < tb {
                 tb = c.next_t;
@@ -1363,26 +1402,39 @@ impl Circuit {
         out.clear();
         for e in &self.elems {
             if let Kind::Sw(s) = &e.kind {
-                let v = Self::volt(x, s.d) - Self::volt(x, s.s);
-                if let Gate::Pin { g, th } = s.gate {
-                    let vg = Self::volt(x, g) - Self::volt(x, s.s) - th;
-                    out.push(if s.gate_on { vg } else { -vg });
-                }
-                if s.spec.kind == SwitchKind::Igbt {
-                    out.push(if !s.gate_on {
-                        f64::INFINITY
-                    } else if s.tr_on {
-                        (v - s.v_ce0) / s.r_ce + 1e-9
-                    } else {
-                        s.v_ce0 + 1e-9 - v
-                    });
-                }
-                if s.spec.diode.is_some() {
-                    let vd = -v;
-                    out.push(if s.d_on { (vd - s.vf) / s.rd + 1e-9 } else { s.vf + 1e-9 - vd });
-                }
+                let (m, n) = Self::sw_margins(x, s);
+                out.extend_from_slice(&m[..n]);
             }
         }
+    }
+
+    /// Margins of one switch (at most three: gate pin, IGBT channel, diode) and their number; the same
+    /// criteria as [`Circuit::update_states`].
+    fn sw_margins(x: &[f64], s: &Sw) -> ([f64; 3], usize) {
+        let mut m = [0.0; 3];
+        let mut n = 0;
+        let v = Self::volt(x, s.d) - Self::volt(x, s.s);
+        if let Gate::Pin { g, th } = s.gate {
+            let vg = Self::volt(x, g) - Self::volt(x, s.s) - th;
+            m[n] = if s.gate_on { vg } else { -vg };
+            n += 1;
+        }
+        if s.spec.kind == SwitchKind::Igbt {
+            m[n] = if !s.gate_on {
+                f64::INFINITY
+            } else if s.tr_on {
+                (v - s.v_ce0) / s.r_ce + 1e-9
+            } else {
+                s.v_ce0 + 1e-9 - v
+            };
+            n += 1;
+        }
+        if s.spec.diode.is_some() {
+            let vd = -v;
+            m[n] = if s.d_on { (vd - s.vf) / s.rd + 1e-9 } else { s.vf + 1e-9 - vd };
+            n += 1;
+        }
+        (m, n)
     }
 
     /// Switches the state behind margin `k`.
@@ -1446,6 +1498,7 @@ impl Circuit {
         let mut h_force: Option<f64> = None;
         let mut tries = 0;
         self.ev_tries = 0;
+        self.unfrozen = false;
         loop {
             match self.try_step(h_want, t_end, h_force, tries >= 24, tries > 0)? {
                 Out::Done(h) => return Ok(h),
@@ -1503,11 +1556,18 @@ impl Circuit {
             self.refresh_derivs(t0, h)?;
         }
         let h_ev_min = (1e-3 * self.h_sub).max(1e-15);
-        let frozen = locate && !force && self.has_nat;
+        let mut frozen = locate && !force && self.has_nat && !self.unfrozen;
         let mut m_a: Vec<f64> = vec![];
         let mut m_b: Vec<f64> = vec![];
         if frozen {
             self.margins(&self.x, &mut m_a);
+            // a state that is already wrong at the start of the step is a crossing at t0 that cannot be located
+            // by shortening the step: iterate the states to consistency (stage solutions with the wrong state
+            // would otherwise be committed, and `cross_time` ignores margins that start violated)
+            if let Some(k) = m_a.iter().position(|m| *m < 0.0) {
+                frozen = false;
+                self.fall_back(k);
+            }
         }
         let s0 = if adaptive { self.sl_cur.clone() } else { vec![] };
         let (fp, hp, pv) = if adaptive { (self.sl_prev.clone(), self.h_last, self.prev_valid) } else { (vec![], 0.0, false) };
@@ -1521,6 +1581,8 @@ impl Circuit {
         if comp {
             let h1 = GAMMA * h;
             let h2 = h - h1;
+            // the averaged legs of an open-loop duty see the duty at the end of the stage
+            self.set_avg_duties(t0 + h1);
             let fl = self.run_stage(Coef::tr(h1), h1, t0, t0 + h1, frozen)?;
             if fl && !restart_step && !force {
                 // a switch state changed inside the step (unlocated event): redo the step as a restart step
@@ -1532,13 +1594,22 @@ impl Circuit {
             }
             if frozen {
                 self.margins(&self.x, &mut m_b);
-                if let Some(tc) = cross_time(&m_a, t0, &m_b, t0 + h1)
-                    && let Some(hc) = self.shorten(tc, t0, h, h_ev_min, false) {
-                        return Ok(Out::Retry(hc));
+                if let Some(tc) = cross_time(&m_a, t0, &m_b, t0 + h1) {
+                    match self.shorten(tc, t0, h, h_ev_min, false) {
+                        Crossing::Shorten(hc) => return Ok(Out::Retry(hc)),
+                        // cannot be located any finer: do not carry the wrong state into the second stage
+                        Crossing::Resolve => {
+                            let k = (0..m_b.len()).find(|k| m_b[*k] < 0.0).unwrap_or(0);
+                            self.fall_back(k);
+                            return Ok(Out::Retry(h));
+                        }
+                        Crossing::Keep => {}
                     }
+                }
                 std::mem::swap(&mut m_a, &mut m_b);
                 t_a = t0 + h1;
             }
+            self.set_avg_duties(t1);
             let fl = self.run_stage(Coef::bdf2(h2, h1), h2, t0 + h1, t1, frozen)?;
             if fl && !restart_step && !force {
                 self.be_retry = true;
@@ -1563,10 +1634,19 @@ impl Circuit {
         if frozen {
             self.margins(&self.x, &mut m_b);
             if m_b.iter().any(|m| *m < 0.0) {
-                if let Some(tc) = cross_time(&m_a, t_a, &m_b, t1)
-                    && let Some(hc) = self.shorten(tc, t0, h, h_ev_min, true) {
-                        return Ok(Out::Retry(hc));
+                if let Some(tc) = cross_time(&m_a, t_a, &m_b, t1) {
+                    match self.shorten(tc, t0, h, h_ev_min, true) {
+                        Crossing::Shorten(hc) => return Ok(Out::Retry(hc)),
+                        // the end of the step is far behind the crossing: repeat with the states iterated to
+                        // consistency instead of accepting the solution of the wrong state
+                        Crossing::Resolve => {
+                            let k = (0..m_b.len()).find(|k| m_b[*k] < 0.0).unwrap_or(0);
+                            self.fall_back(k);
+                            return Ok(Out::Retry(h));
+                        }
+                        Crossing::Keep => {}
                     }
+                }
                 flips = (0..m_b.len()).filter(|k| m_b[*k] < 0.0).collect();
             }
         }
@@ -1607,17 +1687,33 @@ impl Circuit {
         Ok(Out::Done(h))
     }
 
+    /// The rest of this step is taken with the switch states iterated to consistency (`unfrozen`), because the state
+    /// behind margin `k` is wrong at the start or its crossing cannot be located. Counted once per step (the next
+    /// step is again a frozen TR-BDF2 step) and per device for the run-log note.
+    fn fall_back(&mut self, k: usize) {
+        if !self.unfrozen {
+            self.unfrozen = true;
+            self.stats.fallbacks += 1;
+            if let Some((i, _)) = self.marg_idx.get(k) {
+                self.fallbacks[*i] += 1;
+            }
+        }
+    }
+
     /// A crossing of a switching margin at `tc` inside a step of length `h` from `t0`: the step length to
-    /// repeat the step with (landing just behind the crossing), or None if the step is kept (the crossing is
-    /// at its end, or cannot be resolved any finer) and the switch is set there.
-    fn shorten(&mut self, tc: f64, t0: f64, h: f64, h_ev_min: f64, at_end: bool) -> Option<f64> {
+    /// repeat the step with (landing just behind the crossing), keep the step (the crossing is at its end, or
+    /// the step is already at the finest resolution) and set the switch there, or, when the shortenings
+    /// (`EV_TRIES_MAX`) did not locate the crossing, repeat the step with the states iterated to consistency.
+    fn shorten(&mut self, tc: f64, t0: f64, h: f64, h_ev_min: f64, at_end: bool) -> Crossing {
         let hc = ((tc - t0).max(0.0) * 1.002).max(h_ev_min);
         let near_end = at_end && (t0 + h - tc) <= 0.005 * h;
-        if near_end || hc >= h * (1.0 - 1e-6) || self.ev_tries >= 8 {
-            None
+        if near_end || hc >= h * (1.0 - 1e-6) {
+            Crossing::Keep
+        } else if self.ev_tries >= EV_TRIES_MAX {
+            Crossing::Resolve
         } else {
             self.ev_tries += 1;
-            Some(hc)
+            Crossing::Shorten(hc)
         }
     }
 
@@ -2295,6 +2391,16 @@ enum Out {
     Done(f64),
     Retry(f64),
 }
+
+/// How to continue after a switching margin crossed inside a step (see [`Circuit::shorten`]).
+enum Crossing {
+    Shorten(f64),
+    Keep,
+    Resolve,
+}
+
+/// Shortenings of one step to locate a crossing of a switching margin before the states are iterated to consistency.
+const EV_TRIES_MAX: usize = 8;
 
 /// Earliest time in (ta, tb] at which a margin goes from consistent to violated (linear interpolation).
 fn cross_time(ma: &[f64], ta: f64, mb: &[f64], tb: f64) -> Option<f64> {

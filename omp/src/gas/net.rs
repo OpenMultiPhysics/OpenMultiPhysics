@@ -344,6 +344,8 @@ pub struct Runtime {
     pub ns: usize,
     pub cfl: f64,
     pub chem_tmin: f64,
+    /// fuel stream (mass fractions) of the engine's injectors: φ of burned gas of an oxygenated fuel needs it
+    pub fuel_y: Option<Vec<f64>>,
     pub vols: Vec<Vol>,
     pub pipes: Vec<Pipe>,
     pub flows: Vec<Flow>,
@@ -566,7 +568,7 @@ impl Cyl {
 impl Runtime {
     pub fn new(mech: Arc<Mech>, chem: Chem) -> Runtime {
         let ns = mech.n();
-        Runtime { mech, chem, ns, cfl: 0.8, chem_tmin: 700.0, vols: vec![], pipes: vec![], flows: vec![], cyls: vec![], shafts: vec![], mics: vec![], ecus: vec![], x: vec![], r: vec![], t: 0.0, substeps: 0, out: vec![], labels: vec![], report_species: vec![], pure: false, log: vec![], pending_torque: vec![], last_dt: 1.0 }
+        Runtime { mech, chem, ns, cfl: 0.8, chem_tmin: 700.0, fuel_y: None, vols: vec![], pipes: vec![], flows: vec![], cyls: vec![], shafts: vec![], mics: vec![], ecus: vec![], x: vec![], r: vec![], t: 0.0, substeps: 0, out: vec![], labels: vec![], report_species: vec![], pure: false, log: vec![], pending_torque: vec![], last_dt: 1.0 }
     }
 
     /// Sets the opening of flow element `comp` from outside (control blocks): the fraction `open` of an orifice, the
@@ -1471,6 +1473,14 @@ impl Runtime {
 
     // --------------------------------------------------------------------------------- stepping
 
+    /// Equivalence ratio of gas `y` (with the engine's fuel stream when known, see [`Mech::phi_stream`]).
+    pub(super) fn phi_of(&self, y: &[f64]) -> f64 {
+        match &self.fuel_y {
+            Some(f) => self.mech.phi_stream(y, f),
+            None => self.mech.phi(y),
+        }
+    }
+
     fn max_step(&self, left: f64) -> f64 {
         let mut h = left;
         for p in &self.pipes {
@@ -2218,7 +2228,7 @@ impl Runtime {
             o.push(vol.p * 1e-5);
             o.push(vol.t);
             o.push(vol.m);
-            o.push(self.mech.phi(&vol.y).min(99.0));
+            o.push(self.phi_of(&vol.y).min(99.0));
             if vol.chem != ChemKind::None {
                 o.push(vol.hrr);
             }

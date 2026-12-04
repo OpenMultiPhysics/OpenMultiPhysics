@@ -631,7 +631,7 @@ impl Runtime {
             f.pipe_x.push(x);
         }
         for v in &self.vols {
-            f.vols.push([v.p as f32, v.t as f32, v.rho as f32, self.mech.phi(&v.y).min(99.0) as f32, v.hrr as f32]);
+            f.vols.push([v.p as f32, v.t as f32, v.rho as f32, self.phi_of(&v.y).min(99.0) as f32, v.hrr as f32]);
             f.vol_x.push(self.report_species.iter().map(|k| self.x_frac(&v.y, *k) as f32).collect());
         }
         for fl in &self.flows {

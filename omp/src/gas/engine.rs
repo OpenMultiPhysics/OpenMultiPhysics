@@ -191,7 +191,7 @@ impl Runtime {
             // a cycle-averaged MAP detects load transients (the intake pulsates within a cycle)
             let map_slow = lp(self.ecus[ei].map_slow, cyc);
             let lambda_meas = e.lambda.map(|n| {
-                let phi = self.mech.phi(self.y_of(n));
+                let phi = self.phi_of(self.y_of(n));
                 if phi > 1e-6 { 1.0 / phi } else { f64::INFINITY }
             });
             let pedal = e.pedal.eval(t).clamp(0.0, 100.0);
@@ -453,7 +453,7 @@ impl Runtime {
                 continue;
             }
             let v = &self.vols[c.vol];
-            let phi_mix = self.mech.phi(&v.y);
+            let phi_mix = self.phi_of(&v.y);
             let fuel: f64 = self.chem.fuel_species().iter().map(|k| v.y[*k]).sum();
             let rpm = c.omega.abs() * 30.0 / PI;
             let (dur0, delay_ms) = (match c.comb { super::net::Comb::Spark { dur0, .. } => dur0, _ => 45.0 }, sp.delay_ms);

@@ -15,6 +15,7 @@ mod gas_engine_single;
 mod gas_fuel_air_otto;
 mod gas_hcci;
 mod gas_helmholtz;
+mod gas_mech_phi_alcohol_fuel_bound_oxygen;
 mod gas_muffler_tl;
 mod gas_nozzle_converging_choked_thrust;
 mod gas_nozzle_converging_diverging_design;

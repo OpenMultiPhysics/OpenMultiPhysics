@@ -881,6 +881,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             if let FlowKind::FuelInj(inj) = &mut rt.flows[*fi].kind {
                 inj.ecu = Some(ei);
                 cyls.push(inj.cyl);
+                if rt.fuel_y.is_none() {
+                    rt.fuel_y = Some(inj.y.clone());
+                }
                 if fa_stoich == 0.0 {
                     // stoichiometric mixture of this fuel with the oxidizer
                     let xf: String = inj.y.iter().enumerate().filter(|(_, v)| **v > 0.0).map(|(k, v)| format!("{}:{}", mech.species[k].name, v / mech.species[k].w)).collect::<Vec<_>>().join(", ");

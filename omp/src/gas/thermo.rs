@@ -294,13 +294,36 @@ impl Mech {
         }
         e
     }
-    /// Element-based equivalence ratio (2C + H/2 − O_needed … = (2·C + H/2) / O); unburned and
-    /// burned states of the same mixture give the same value.
+    /// Equivalence ratio (fuel oxygen demand / oxygen supplied by the oxidizer) from the element amounts:
+    /// φ = (2C + H/2 − O_fuel) / (O − O_fuel). Burned and unburned states of the same mixture give the same
+    /// value. The oxygen bound in the fuel species present (alcohols, ethers) is not available to the
+    /// oxidation and is taken out of both terms; the oxygen of a fuel that has already burned cannot be told
+    /// from the oxidizer's, so for burned gas of an oxygenated fuel use [`Mech::phi_stream`].
     pub fn phi(&self, y: &[f64]) -> f64 {
         let e = self.elements(y);
         let g = |k: &str| e.get(k).copied().unwrap_or(0.0);
-        let o = g("O");
-        if o <= 0.0 { if g("C") + g("H") > 0.0 { f64::INFINITY } else { 0.0 } } else { (2.0 * g("C") + 0.5 * g("H")) / o }
+        let o_fuel: f64 = (0..self.n()).filter(|k| self.is_fuel(*k)).map(|k| y[k] * self.inv_w[k] * self.species[k].atoms("O")).sum();
+        Self::phi_from(2.0 * g("C") + 0.5 * g("H"), g("O"), o_fuel)
+    }
+    /// Equivalence ratio of burned or unburned gas whose fuel has the composition `fuel` (mass fractions of the
+    /// fuel stream): the fuel amount follows from the carbon (hydrogen for a carbon-free fuel) of the gas and the
+    /// oxygen bound in that fuel is excluded from the oxidizer's, so it is exact for oxygenated fuels
+    /// (methanol, ethanol) also after combustion. Assumes the carbon (hydrogen) of the gas comes from the fuel.
+    pub fn phi_stream(&self, y: &[f64], fuel: &[f64]) -> f64 {
+        let (e, ef) = (self.elements(y), self.elements(fuel));
+        let g = |m: &HashMap<String, f64>, k: &str| m.get(k).copied().unwrap_or(0.0);
+        let m_f = if g(&ef, "C") > 0.0 {
+            g(&e, "C") / g(&ef, "C")
+        } else if g(&ef, "H") > 0.0 {
+            g(&e, "H") / g(&ef, "H")
+        } else {
+            return self.phi(y);
+        };
+        Self::phi_from(2.0 * g(&e, "C") + 0.5 * g(&e, "H"), g(&e, "O"), m_f * g(&ef, "O"))
+    }
+    fn phi_from(demand: f64, o: f64, o_fuel: f64) -> f64 {
+        let (num, den) = (demand - o_fuel, o - o_fuel);
+        if den <= 1e-30 { if num > 1e-30 { f64::INFINITY } else { 0.0 } } else { (num / den).max(0.0) }
     }
     /// Whether species k burns (contains C or H and is not CO2 / H2O).
     pub fn is_fuel(&self, k: usize) -> bool {

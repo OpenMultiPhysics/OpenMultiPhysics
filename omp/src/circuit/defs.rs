@@ -1,9 +1,9 @@
 //! Library definitions of the circuit components (`el_*`): passives, sources, semiconductors,
 //! converters, electric machines, controllers, probes and the circuit setup.
 
-use super::devices::{DIODE_PRESETS, IGBT_PRESETS, MOSFET_PRESETS};
+use super::devices::{DIODE_PRESETS, IGBT_PRESETS, MOSFET_PRESETS, NMOS_PRESETS, NPN_PRESETS, PMOS_PRESETS, PNP_PRESETS};
 use super::waveform::Carrier;
-use crate::library::{boolean, choice, func, housing_axis, housing_interface, int, num, interface, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side, FREQ_STUDY};
+use crate::library::{boolean, choice, func, housing_axis, housing_interface, int, num, interface, text, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side, FREQ_STUDY};
 use crate::model::FnSpec;
 
 /// Whether `kind` is a circuit component.
@@ -81,6 +81,20 @@ fn engine_object(kind: &str) -> &'static str {
         "el_peltier" => "Circuit engine: thermoelectric module (Seebeck EMF and series resistance; Peltier, Joule and conduction heat to two thermal nodes)",
         "el_voice_coil" => "Circuit engine: moving-coil transducer (Bl force factor, coil R and L, mass–spring–damper suspension)",
         "el_zprobe" => "Circuit engine: impedance probe (small-signal analysis of the modified nodal analysis)",
+        "el_nmos" | "el_pmos" => "Circuit engine: EKV v2.6 4-terminal MOSFET (channel current, Ward–Dutton charges, body diodes)",
+        "el_npn" | "el_pnp" => "Circuit engine: Gummel–Poon / Ebers–Moll BJT (transport current, Early/Kirk effects, depletion/transit charges)",
+        "el_opamp" => "Circuit engine: behavioral single-pole slew-rate-limited op-amp macromodel",
+        "el_comparator" => "Circuit engine: behavioral comparator with hysteresis and push-pull / open-drain output",
+        "el_schmitt" => "Circuit engine: behavioral Schmitt trigger with V_T+ / V_T- hysteresis",
+        "el_gate" => "Circuit engine: behavioral CMOS / tri-state logic gate with propagation delays",
+        "el_dff" => "Circuit engine: edge-triggered D flip-flop with async/sync reset, set, and setup/hold checks",
+        "el_dlatch" => "Circuit engine: level-sensitive D latch with async reset",
+        "el_clock" => "Circuit engine: digital clock generator with duty, rise/fall ramps, and optional jitter",
+        "el_pattern" => "Circuit engine: multi-bit digital pattern generator",
+        "el_adc" => "Circuit engine: N-bit analog-to-digital converter",
+        "el_dac" => "Circuit engine: N-bit digital-to-analog converter",
+        "el_saturable_inductor" => "Circuit engine: saturable nonlinear inductor (Core B–H, ψ(i) table, or smooth L(i) with core loss)",
+        "el_solenoid" => "Circuit engine: electro-mechanical solenoid actuator (nonlinear magnetic flux ψ(i,x), co-energy force, plunger dynamics)",
         _ => "Circuit engine: circuit element of the modified nodal analysis",
     }
 }
@@ -438,12 +452,19 @@ pub fn defs() -> Vec<CompDef> {
         "el_diode",
         "Diode",
         "▷|",
-        "Diode (p = anode, n = cathode). Piecewise-linear (V_f + r_d·i) with datasheet-style recovery energy, losses and junction temperature, or an exponential Shockley diode.",
+        "Diode (p = anode, n = cathode). Piecewise-linear (V_f + r_d·i) with datasheet-style recovery energy, losses and junction temperature, or an exponential Shockley diode with series resistance, junction depletion/transit capacitance, and temperature scaling.",
         two_pin_heat(),
         {
             let mut p = vec![choice("mode", "Model", "Main", &["Piecewise linear (V_f + r_d)", "Shockley (exponential)"], "Piecewise linear (V_f + r_d)")];
             p.push(num("is", "Saturation current I_s", "Shockley", "A", 1e-12).when("mode", &["Shockley (exponential)"]));
-            p.push(num("n", "Emission coefficient", "Shockley", "-", 1.0).when("mode", &["Shockley (exponential)"]));
+            p.push(num("n", "Emission coefficient N", "Shockley", "-", 1.0).when("mode", &["Shockley (exponential)"]));
+            p.push(num("rs", "Series resistance R_s", "Shockley", "Ω", 0.0).when("mode", &["Shockley (exponential)"]));
+            p.push(num("cj0", "Zero-bias junction capacitance C_j0", "Shockley", "F", 0.0).when("mode", &["Shockley (exponential)"]));
+            p.push(num("vj", "Junction built-in potential V_j", "Shockley", "V", 0.7).when("mode", &["Shockley (exponential)"]));
+            p.push(num("m", "Grading exponent M", "Shockley", "-", 0.5).when("mode", &["Shockley (exponential)"]));
+            p.push(num("tt", "Transit time τ_t", "Shockley", "s", 0.0).when("mode", &["Shockley (exponential)"]));
+            p.push(num("eg", "Bandgap energy E_g", "Shockley", "eV", 1.11).when("mode", &["Shockley (exponential)"]));
+            p.push(num("xti", "Saturation temperature exponent XTI", "Shockley", "-", 3.0).when("mode", &["Shockley (exponential)"]));
             p.extend(semi_params("diode"));
             p
         },
@@ -478,6 +499,395 @@ pub fn defs() -> Vec<CompDef> {
         "IGBT with free-wheeling diode: unidirectional channel V_ce0(Tj) + r_ce·i while v(g) − v(e) > V_th, diode, switching energies E_on / E_off / E_rr scaled with current, voltage and temperature, losses and junction temperature. Pins: c = collector, g = gate, e = emitter.",
         vec![pin("c", Side::Top), pin("g", Side::Left), pin("e", Side::Bottom), heat_interface(Side::Right)],
         semi_params("igbt"),
+    ));
+    // ---------------------------------------------------------------- analog / logic transistors
+    let logic_mos_params = |is_pmos: bool| -> Vec<ParamDef> {
+        let presets = if is_pmos { PMOS_PRESETS } else { NMOS_PRESETS };
+        let def_preset = if is_pmos { "Generic 180 nm PMOS" } else { "Generic 180 nm NMOS" };
+        vec![
+            choice("preset", "Device data", "Main", presets, def_preset),
+            num("w", "Channel width W", "Geometry", "m", if is_pmos { 2e-6 } else { 1e-6 }),
+            num("l", "Channel length L", "Geometry", "m", 180e-9),
+            num("mult", "Multiplier M", "Geometry", "-", 1.0),
+            num("vth0", "Zero-bias threshold V_th0", "EKV Model", "V", if is_pmos { -0.45 } else { 0.45 }),
+            num("mu0", "Carrier mobility μ_0", "EKV Model", "m²/(V·s)", if is_pmos { 0.015 } else { 0.045 }).when("preset", &["Custom"]),
+            num("tox", "Oxide thickness t_ox", "EKV Model", "m", 4.0e-9).when("preset", &["Custom"]),
+            num("gamma", "Body-effect coefficient γ", "EKV Model", "V^0.5", if is_pmos { 0.45 } else { 0.42 }).when("preset", &["Custom"]),
+            num("phi_f", "Surface potential 2φ_F", "EKV Model", "V", 0.7).when("preset", &["Custom"]),
+            num("lambda", "Channel-length modulation λ", "EKV Model", "1/V", 0.1).when("preset", &["Custom"]),
+            num("vsat", "Saturation velocity v_sat", "EKV Model", "m/s", if is_pmos { 8.0e4 } else { 1.0e5 }).when("preset", &["Custom"]),
+            num("theta", "Mobility degradation θ", "EKV Model", "1/V", 0.2).when("preset", &["Custom"]),
+            num("dibl", "DIBL coefficient η", "EKV Model", "-", 0.05).when("preset", &["Custom"]),
+            num("alpha_vth", "Threshold tempco α_Vth", "Thermal", "V/K", if is_pmos { 1.5e-3 } else { -1.5e-3 }).when("preset", &["Custom"]),
+            num("k_mu", "Mobility temperature exponent k_μ", "Thermal", "-", 1.5).when("preset", &["Custom"]),
+            num("cj0", "Junction capacitance C_j0", "Capacitance", "F/m²", 1.0e-3).when("preset", &["Custom"]),
+            num("cgso", "Gate-source overlap C_gso", "Capacitance", "F/m", 2.0e-10).when("preset", &["Custom"]),
+            num("cgdo", "Gate-drain overlap C_gdo", "Capacitance", "F/m", 2.0e-10).when("preset", &["Custom"]),
+            num("cgbo", "Gate-bulk overlap C_gbo", "Capacitance", "F/m", 0.0).when("preset", &["Custom"]),
+            boolean("thermal", "Self-heating model", "Thermal", false),
+            num("rth_jc", "R_th junction → case", "Thermal", "K/W", 100.0).when("thermal", &["true"]),
+            num("r_ca", "R_th case → ambient", "Thermal", "K/W", 50.0).when("thermal", &["true"]),
+            num("c_th", "Thermal capacitance C_th", "Thermal", "J/K", 1.0e-3).when("thermal", &["true"]),
+            text("device_json", "Device JSON (omp-device/v1)", "Device data", "").help("Optional omp-device/v1 JSON payload overriding the preset and model parameters."),
+        ]
+    };
+    v.push(ce(
+        "el_nmos",
+        "NMOS Transistor (4-pin)",
+        "M_n",
+        "4-terminal enhancement NMOS transistor (d, g, s, b) using the charge-conserving EKV v2.6 compact model (subthreshold, moderate, and strong inversion, velocity saturation, DIBL, body effect, Ward–Dutton channel charges, overlap and body-diode junction capacitances).",
+        vec![pin("d", Side::Top), pin("g", Side::Left), pin("s", Side::Bottom), pin("b", Side::Right), heat_interface(Side::Bottom)],
+        logic_mos_params(false),
+    ));
+    v.push(ce(
+        "el_pmos",
+        "PMOS Transistor (4-pin)",
+        "M_p",
+        "4-terminal enhancement PMOS transistor (d, g, s, b) using the charge-conserving EKV v2.6 compact model (subthreshold, moderate, and strong inversion, velocity saturation, DIBL, body effect, Ward–Dutton channel charges, overlap and body-diode junction capacitances).",
+        vec![pin("d", Side::Bottom), pin("g", Side::Left), pin("s", Side::Top), pin("b", Side::Right), heat_interface(Side::Bottom)],
+        logic_mos_params(true),
+    ));
+    let bjt_params = |is_pnp: bool| -> Vec<ParamDef> {
+        let presets = if is_pnp { PNP_PRESETS } else { NPN_PRESETS };
+        let def_preset = if is_pnp { "Generic Small-Signal PNP" } else { "Generic Small-Signal NPN" };
+        vec![
+            choice("preset", "Device data", "Main", presets, def_preset),
+            num("is", "Transport saturation current I_S", "Gummel-Poon", "A", 1.0e-14).when("preset", &["Custom"]),
+            num("bf", "Forward current gain β_F", "Gummel-Poon", "-", if is_pnp { 120.0 } else { 150.0 }).when("preset", &["Custom"]),
+            num("br", "Reverse current gain β_R", "Gummel-Poon", "-", 2.0).when("preset", &["Custom"]),
+            num("nf", "Forward emission N_F", "Gummel-Poon", "-", 1.0).when("preset", &["Custom"]),
+            num("nr", "Reverse emission N_R", "Gummel-Poon", "-", 1.0).when("preset", &["Custom"]),
+            num("vaf", "Forward Early voltage V_AF", "Gummel-Poon", "V", if is_pnp { 80.0 } else { 100.0 }).when("preset", &["Custom"]),
+            num("var", "Reverse Early voltage V_AR", "Gummel-Poon", "V", 0.0).when("preset", &["Custom"]),
+            num("ikf", "Forward knee current I_KF", "Gummel-Poon", "A", 0.1).when("preset", &["Custom"]),
+            num("rb", "Base ohmic resistance R_B", "Parasitics", "Ω", 10.0).when("preset", &["Custom"]),
+            num("rc", "Collector ohmic resistance R_C", "Parasitics", "Ω", 1.0).when("preset", &["Custom"]),
+            num("re", "Emitter ohmic resistance R_E", "Parasitics", "Ω", 0.5).when("preset", &["Custom"]),
+            num("cje", "B-E depletion capacitance C_je", "Capacitance", "F", 4.0e-12).when("preset", &["Custom"]),
+            num("cjc", "B-C depletion capacitance C_jc", "Capacitance", "F", 2.0e-12).when("preset", &["Custom"]),
+            num("tf", "Forward transit time τ_F", "Capacitance", "s", 2.0e-10).when("preset", &["Custom"]),
+            num("tr", "Reverse transit time τ_R", "Capacitance", "s", 5.0e-9).when("preset", &["Custom"]),
+            num("eg", "Bandgap energy E_g", "Thermal", "eV", 1.11).when("preset", &["Custom"]),
+            num("xti", "Saturation temp exponent XTI", "Thermal", "-", 3.0).when("preset", &["Custom"]),
+            num("xtb", "Beta temp exponent XTB", "Thermal", "-", 1.5).when("preset", &["Custom"]),
+            boolean("thermal", "Self-heating model", "Thermal", false),
+            num("rth_jc", "R_th junction → case", "Thermal", "K/W", 80.0).when("thermal", &["true"]),
+            num("r_ca", "R_th case → ambient", "Thermal", "K/W", 40.0).when("thermal", &["true"]),
+            num("c_th", "Thermal capacitance C_th", "Thermal", "J/K", 5.0e-3).when("thermal", &["true"]),
+            text("device_json", "Device JSON (omp-device/v1)", "Device data", "").help("Optional omp-device/v1 JSON payload overriding the preset and model parameters."),
+        ]
+    };
+    v.push(ce(
+        "el_npn",
+        "NPN BJT",
+        "Q_n",
+        "NPN bipolar junction transistor (c, b, e) with Gummel–Poon / Ebers–Moll transport currents, Early and Kirk high-injection effects, ohmic terminal resistances, depletion and transit charges, and temperature scaling.",
+        vec![pin("c", Side::Top), pin("b", Side::Left), pin("e", Side::Bottom), heat_interface(Side::Right)],
+        bjt_params(false),
+    ));
+    v.push(ce(
+        "el_pnp",
+        "PNP BJT",
+        "Q_p",
+        "PNP bipolar junction transistor (c, b, e) with Gummel–Poon / Ebers–Moll transport currents, Early and Kirk high-injection effects, ohmic terminal resistances, depletion and transit charges, and temperature scaling.",
+        vec![pin("c", Side::Bottom), pin("b", Side::Left), pin("e", Side::Top), heat_interface(Side::Right)],
+        bjt_params(true),
+    ));
+    // ---------------------------------------------------------------- analog & mixed-signal ICs / logic
+    v.push(ce(
+        "el_opamp",
+        "Op-Amp",
+        "▷",
+        "Single-pole slew-rate-limited operational amplifier macromodel with finite open-loop gain A_0, GBW, slew rate SR, input R_in || C_in, input offset V_os, rail-clamped output behind R_out, and quiescent/load rail current.",
+        vec![pin("inp", Side::Left), pin("inm", Side::Left), pin("out", Side::Right), pin("vdd", Side::Top), pin("vss", Side::Bottom), heat_interface(Side::Bottom)],
+        {
+            let mut p = vec![
+                num("a0", "Open-loop DC gain A_0", "Main", "-", 1.0e5),
+                num("gbw", "Gain-bandwidth product GBW", "Main", "Hz", 10.0e6),
+                num("sr", "Slew rate SR", "Main", "V/s", 1.0e7),
+                num("rin", "Differential input resistance R_in", "Main", "Ω", 1.0e12),
+                num("cin", "Differential input capacitance C_in", "Main", "F", 2.0e-12),
+                num("rout", "Output resistance R_out", "Main", "Ω", 50.0),
+                num("vos", "Input offset voltage V_os", "Main", "V", 0.0),
+                num("vdrop", "Rail saturation headroom V_drop", "Rails", "V", 0.1),
+                boolean("rail_powered", "Powered by vdd / vss pins", "Rails", true),
+                num("vdd_nom", "Nominal V_DD (when unpowered)", "Rails", "V", 15.0).when("rail_powered", &["false"]),
+                num("vss_nom", "Nominal V_SS (when unpowered)", "Rails", "V", -15.0).when("rail_powered", &["false"]),
+                num("iq", "Quiescent supply current I_Q", "Rails", "A", 1.0e-3),
+            ];
+            p.extend(heat_params(0.5, 50.0, 0.0));
+            p
+        },
+    ));
+    v.push(ce(
+        "el_comparator",
+        "Comparator",
+        "⚖",
+        "Behavioral analog comparator with hysteresis band, propagation delay t_pd, and push-pull or open-drain output stage.",
+        vec![pin("inp", Side::Left), pin("inm", Side::Left), pin("out", Side::Right), pin("vdd", Side::Top), pin("vss", Side::Bottom)],
+        vec![
+            boolean("open_drain", "Open-drain output", "Main", false),
+            num("tpd", "Propagation delay t_pd", "Main", "s", 10.0e-9),
+            num("hyst", "Hysteresis voltage", "Main", "V", 5.0e-3),
+            num("vos", "Input offset voltage V_os", "Main", "V", 0.0),
+            num("rout", "Output resistance R_out", "Main", "Ω", 20.0),
+            num("cin", "Input capacitance C_in", "Main", "F", 2.0e-12),
+            num("cout", "Output capacitance C_out", "Main", "F", 5.0e-15),
+            boolean("rail_powered", "Powered by vdd / vss pins", "Rails", true),
+            num("vdd_nom", "Nominal V_DD", "Rails", "V", 5.0).when("rail_powered", &["false"]),
+            num("vss_nom", "Nominal V_SS", "Rails", "V", 0.0).when("rail_powered", &["false"]),
+        ],
+    ));
+    v.push(ce(
+        "el_schmitt",
+        "Schmitt Trigger",
+        "⊓⊔",
+        "Single-ended Schmitt trigger buffer/inverter with normalized upper/lower hysteresis thresholds V_T+ and V_T-.",
+        vec![pin("in", Side::Left), pin("out", Side::Right), pin("vdd", Side::Top), pin("vss", Side::Bottom)],
+        vec![
+            boolean("inverting", "Inverting", "Main", true),
+            num("vtp_frac", "Upper threshold V_T+ / (V_DD − V_SS)", "Main", "-", 0.65),
+            num("vtn_frac", "Lower threshold V_T− / (V_DD − V_SS)", "Main", "-", 0.35),
+            num("tpd", "Propagation delay t_pd", "Main", "s", 2.0e-9),
+            num("rout", "Output resistance R_out", "Main", "Ω", 50.0),
+            num("cin", "Input capacitance C_in", "Main", "F", 10.0e-15),
+            num("cout", "Output capacitance C_out", "Main", "F", 10.0e-15),
+            boolean("rail_powered", "Powered by vdd / vss pins", "Rails", true),
+            num("vdd_nom", "Nominal V_DD", "Rails", "V", 1.8).when("rail_powered", &["false"]),
+            num("vss_nom", "Nominal V_SS", "Rails", "V", 0.0).when("rail_powered", &["false"]),
+        ],
+    ));
+    v.push(ce(
+        "el_gate",
+        "Logic Gate",
+        "&",
+        "Behavioral CMOS / tri-state logic gate (NOT, BUF, AND, NAND, OR, NOR, XOR, XNOR, MUX2, TRI) with asymmetric propagation delays t_pLH / t_pHL, input R_in || C_in, pull-up/pull-down drive impedances, and supply rail current.",
+        vec![pin("a", Side::Left), pin("b", Side::Left), pin("c", Side::Left), pin("d", Side::Left), pin("en", Side::Top), pin("out", Side::Right), pin("vdd", Side::Top), pin("vss", Side::Bottom), heat_interface(Side::Bottom)],
+        {
+            let mut p = vec![
+                choice("func", "Logic function", "Main", &["NOT", "BUF", "AND", "NAND", "OR", "NOR", "XOR", "XNOR", "MUX2", "TRI"], "NAND"),
+                int("n_in", "Number of inputs (2..4)", "Main", 2),
+                num("vil_frac", "V_IL / (V_DD − V_SS)", "Thresholds", "-", 0.3),
+                num("vih_frac", "V_IH / (V_DD − V_SS)", "Thresholds", "-", 0.7),
+                num("tp_lh", "Low-to-high delay t_pLH", "Timing", "s", 100.0e-12),
+                num("tp_hl", "High-to-low delay t_pHL", "Timing", "s", 100.0e-12),
+                num("rout_p", "Pull-up resistance R_out,p", "Drive", "Ω", 100.0),
+                num("rout_n", "Pull-down resistance R_out,n", "Drive", "Ω", 100.0),
+                num("cin", "Input capacitance C_in", "Drive", "F", 5.0e-15),
+                num("cout", "Output capacitance C_out", "Drive", "F", 5.0e-15),
+                boolean("internal_rails", "Use internal nominal rails", "Rails", false),
+                num("vdd_nom", "Nominal V_DD", "Rails", "V", 1.8).when("internal_rails", &["true"]),
+                num("vss_nom", "Nominal V_SS", "Rails", "V", 0.0).when("internal_rails", &["true"]),
+            ];
+            p.extend(heat_params(1.0e-3, 100.0, 0.0));
+            p
+        },
+    ));
+    v.push(ce(
+        "el_dff",
+        "D Flip-Flop",
+        "DFF",
+        "Edge-triggered D flip-flop with optional async/sync reset, async set, complementary outputs (q, qn), and setup/hold timing violation detection.",
+        vec![pin("d", Side::Left), pin("clk", Side::Left), pin("rst", Side::Left), pin("set", Side::Left), pin("q", Side::Right), pin("qn", Side::Right), pin("vdd", Side::Top), pin("vss", Side::Bottom), heat_interface(Side::Bottom)],
+        {
+            let mut p = vec![
+                choice("edge", "Clock edge", "Main", &["Rising", "Falling"], "Rising"),
+                choice("reset_mode", "Reset mode", "Main", &["None", "Async High", "Async Low", "Sync High"], "None"),
+                num("t_setup", "Setup time t_setup", "Timing", "s", 50.0e-12),
+                num("t_hold", "Hold time t_hold", "Timing", "s", 30.0e-12),
+                num("tp_cq", "Clock-to-Q delay t_pCQ", "Timing", "s", 150.0e-12),
+                num("rout", "Output resistance R_out", "Drive", "Ω", 100.0),
+                num("cin", "Input capacitance C_in", "Drive", "F", 5.0e-15),
+                num("cout", "Output capacitance C_out", "Drive", "F", 5.0e-15),
+                boolean("init_q", "Initial Q state", "Initial state", false),
+                boolean("internal_rails", "Use internal nominal rails", "Rails", false),
+                num("vdd_nom", "Nominal V_DD", "Rails", "V", 1.8).when("internal_rails", &["true"]),
+                num("vss_nom", "Nominal V_SS", "Rails", "V", 0.0).when("internal_rails", &["true"]),
+            ];
+            p.extend(heat_params(1.0e-3, 100.0, 0.0));
+            p
+        },
+    ));
+    v.push(ce(
+        "el_dlatch",
+        "D Latch",
+        "DLT",
+        "Level-sensitive D latch with optional async reset and complementary outputs (q, qn).",
+        vec![pin("d", Side::Left), pin("en", Side::Left), pin("rst", Side::Left), pin("q", Side::Right), pin("qn", Side::Right), pin("vdd", Side::Top), pin("vss", Side::Bottom), heat_interface(Side::Bottom)],
+        {
+            let mut p = vec![
+                boolean("active_high", "Enable active high", "Main", true),
+                num("tp_dq", "D-to-Q delay t_pDQ", "Timing", "s", 120.0e-12),
+                num("tp_enq", "Enable-to-Q delay t_pENQ", "Timing", "s", 120.0e-12),
+                num("rout", "Output resistance R_out", "Drive", "Ω", 100.0),
+                num("cin", "Input capacitance C_in", "Drive", "F", 5.0e-15),
+                num("cout", "Output capacitance C_out", "Drive", "F", 5.0e-15),
+                boolean("init_q", "Initial Q state", "Initial state", false),
+                boolean("internal_rails", "Use internal nominal rails", "Rails", false),
+                num("vdd_nom", "Nominal V_DD", "Rails", "V", 1.8).when("internal_rails", &["true"]),
+                num("vss_nom", "Nominal V_SS", "Rails", "V", 0.0).when("internal_rails", &["true"]),
+            ];
+            p.extend(heat_params(1.0e-3, 100.0, 0.0));
+            p
+        },
+    ));
+    v.push(ce(
+        "el_clock",
+        "Clock Generator",
+        "CLK",
+        "Digital clock generator with configurable frequency, duty ratio, voltage levels, rise/fall times, delay, optional deterministic RMS cycle jitter, and output resistance.",
+        vec![pin("out", Side::Right), pin("vss", Side::Bottom)],
+        vec![
+            num("freq", "Clock frequency", "Main", "Hz", 100.0e6),
+            num("duty", "Duty cycle", "Main", "-", 0.5),
+            num("v_lo", "Low voltage V_lo", "Levels", "V", 0.0),
+            num("v_hi", "High voltage V_hi", "Levels", "V", 1.8),
+            num("tr", "Rise time t_r", "Timing", "s", 50.0e-12),
+            num("tf", "Fall time t_f", "Timing", "s", 50.0e-12),
+            num("delay", "Initial delay", "Timing", "s", 0.0),
+            num("jitter_rms", "RMS cycle jitter", "Timing", "s", 0.0),
+            num("rout", "Output resistance R_out", "Drive", "Ω", 10.0),
+        ],
+    ));
+    v.push(ce(
+        "el_pattern",
+        "Digital Pattern Source",
+        "PAT",
+        "Multi-bit digital pattern generator (1..8 bits, pins b0..b7; pins b1..b7 optional depending on width) supporting binary, hex, and decimal word sequences.",
+        vec![
+            pin("b0", Side::Right), pin("b1", Side::Right), pin("b2", Side::Right), pin("b3", Side::Right),
+            pin("b4", Side::Right), pin("b5", Side::Right), pin("b6", Side::Right), pin("b7", Side::Right),
+            pin("vss", Side::Bottom),
+        ],
+        vec![
+            int("width", "Bus width (1..8)", "Main", 4),
+            num("f_bit", "Bit / word rate", "Main", "Hz", 100.0e6),
+            text("pattern", "Pattern sequence", "Main", "0,1,2,3"),
+            boolean("repeat", "Repeat sequence", "Main", true),
+            num("v_lo", "Low voltage V_lo", "Levels", "V", 0.0),
+            num("v_hi", "High voltage V_hi", "Levels", "V", 1.8),
+            num("tr", "Rise time t_r", "Timing", "s", 50.0e-12),
+            num("tf", "Fall time t_f", "Timing", "s", 50.0e-12),
+            num("rout", "Output resistance R_out", "Drive", "Ω", 10.0),
+        ],
+    ));
+    v.push(ce(
+        "el_adc",
+        "ADC (Analog → Digital)",
+        "ADC",
+        "N-bit analog-to-digital converter sampling (in − vref_n) on rising clk edges (or periodic ts > 0) and driving digital bit pins b0..b7 (optional) plus normalized signal output sig_out.",
+        vec![
+            pin("in", Side::Left), pin("vref_n", Side::Bottom), pin("clk", Side::Left),
+            pin("b0", Side::Right), pin("b1", Side::Right), pin("b2", Side::Right), pin("b3", Side::Right),
+            pin("b4", Side::Right), pin("b5", Side::Right), pin("b6", Side::Right), pin("b7", Side::Right),
+            sig("sig_out", Side::Right),
+        ],
+        vec![
+            int("bits", "Resolution (bits)", "Main", 8),
+            num("v_fs", "Full-scale voltage V_fs", "Main", "V", 1.8),
+            num("v_ref_lo", "Lower reference offset", "Main", "V", 0.0),
+            num("v_lo", "Digital output V_lo", "Levels", "V", 0.0),
+            num("v_hi", "Digital output V_hi", "Levels", "V", 1.8),
+            num("ts", "Periodic sample interval (0 = clk pin)", "Timing", "s", 0.0),
+            num("rout", "Bit output resistance R_out", "Drive", "Ω", 50.0),
+            num("cin", "Analog input capacitance C_in", "Drive", "F", 10.0e-15),
+            num("tr", "Bit output rise/fall time t_r", "Timing", "s", 50.0e-12),
+        ],
+    ));
+    v.push(ce(
+        "el_dac",
+        "DAC (Digital → Analog)",
+        "DAC",
+        "N-bit digital-to-analog converter reconstructing analog output voltage from digital bit pins b0..b7 (optional) or sig_in relative to vref_n.",
+        vec![
+            pin("b0", Side::Left), pin("b1", Side::Left), pin("b2", Side::Left), pin("b3", Side::Left),
+            pin("b4", Side::Left), pin("b5", Side::Left), pin("b6", Side::Left), pin("b7", Side::Left),
+            sig("sig_in", Side::Left), pin("out", Side::Right), pin("vref_n", Side::Bottom),
+        ],
+        vec![
+            int("bits", "Resolution (bits)", "Main", 8),
+            num("v_fs", "Full-scale voltage V_fs", "Main", "V", 1.8),
+            num("v_ref_lo", "Lower reference offset", "Main", "V", 0.0),
+            num("v_th", "Digital input threshold V_th", "Levels", "V", 0.9),
+            boolean("full_scale_max", "Full-scale code = 2^N − 1", "Main", false),
+            num("rout", "Analog output resistance R_out", "Drive", "Ω", 50.0),
+            num("tr", "Output settling time t_r", "Timing", "s", 1.0e-9),
+            num("cin", "Bit input capacitance C_in", "Drive", "F", 5.0e-15),
+        ],
+    ));
+    // ---------------------------------------------------------------- saturable magnetics
+    v.push(ce(
+        "el_saturable_inductor",
+        "Saturable Inductor",
+        "∿B",
+        "Nonlinear saturable inductor with Core B–H reluctance curve, monotone PCHIP ψ(i) table, or smooth L_diff(i) saturation, plus series copper resistance R(T) and Steinmetz/eddy core loss.",
+        two_pin_heat(),
+        {
+            let mut p = vec![
+                choice("model", "Saturation model", "Main", &["Smooth L(i)", "Core B-H", "Flux table psi(i)"], "Smooth L(i)"),
+                num("l0", "Unsaturated inductance L_0", "Main", "H", 10.0e-3).when("model", &["Smooth L(i)"]),
+                num("l_inf", "Saturated inductance L_∞", "Main", "H", 1.0e-3).when("model", &["Smooth L(i)"]),
+                num("i_sat", "Saturation current I_sat", "Main", "A", 5.0).when("model", &["Smooth L(i)"]),
+                num("sat_n", "Saturation sharpness exponent n", "Main", "-", 1.0).when("model", &["Smooth L(i)"]),
+                choice("material", "Core material", "Core", &["M19 Silicon Steel", "Ferrite N87", "Custom B-H"], "M19 Silicon Steel").when("model", &["Core B-H"]),
+                func("bh_table", "Core B(H) curve", "Core", "H [A/m]", "B [T]", FnSpec::Table { pts: vec![[0.0, 0.0], [100.0, 0.7], [500.0, 1.4], [5000.0, 1.75], [50000.0, 1.95]] }).when("model", &["Core B-H"]).when("material", &["Custom B-H"]),
+                num("n_turns", "Turns N", "Core", "-", 100.0).when("model", &["Core B-H"]),
+                num("a_c", "Core cross-section A_c", "Core", "m²", 2.0e-4).when("model", &["Core B-H"]),
+                num("l_c", "Core path length l_c", "Core", "m", 0.10).when("model", &["Core B-H"]),
+                num("gap", "Air gap length g", "Core", "m", 0.0).when("model", &["Core B-H"]),
+                num("k_stack", "Stacking factor", "Core", "-", 0.95).when("model", &["Core B-H"]),
+                func("psi_table", "Flux linkage ψ(i)", "Main", "i [A]", "ψ [Wb]", FnSpec::Table { pts: vec![[0.0, 0.0], [2.0, 0.02], [5.0, 0.035], [20.0, 0.05]] }).when("model", &["Flux table psi(i)"]),
+                num("r", "Winding resistance R", "Electrical", "Ω", 0.1),
+                num("ic", "Initial current", "Initial state", "A", 0.0),
+                num("k_steinmetz", "Steinmetz constant k_i", "Core loss", "-", 0.0),
+                num("alpha", "Steinmetz frequency exponent α", "Core loss", "-", 1.5),
+                num("beta", "Steinmetz flux exponent β", "Core loss", "-", 2.2),
+                num("k_eddy", "Eddy-current coefficient k_e", "Core loss", "-", 0.0),
+            ];
+            p.extend(heat_params(5.0, 10.0, 0.00393));
+            p
+        },
+    ));
+    v.push(ce(
+        "el_solenoid",
+        "Solenoid Actuator",
+        "⌸",
+        "Electro-mechanical solenoid actuator with nonlinear core reluctance / 2D flux LUT ψ(i, x), co-energy electromagnetic force F_em, internal plunger mass-spring-damper-stop mechanics, or translational Shaft coupling.",
+        vec![pin("p", Side::Left), pin("n", Side::Left), interface("shaft", Domain::Shaft, false, Side::Right), housing_interface(Side::Right), heat_interface(Side::Bottom), sig("sense", Side::Top)],
+        {
+            let mut p = vec![
+                choice("mag_mode", "Magnetic model", "Magnetic", &["Analytic reluctance", "2D LUT"], "Analytic reluctance"),
+                choice("material", "Core material", "Magnetic", &["M19 Silicon Steel", "Ferrite N87", "Custom B-H"], "M19 Silicon Steel").when("mag_mode", &["Analytic reluctance"]),
+                func("bh_table", "Core B(H) curve", "Magnetic", "H [A/m]", "B [T]", FnSpec::Table { pts: vec![[0.0, 0.0], [100.0, 0.7], [500.0, 1.4], [5000.0, 1.75], [50000.0, 1.95]] }).when("mag_mode", &["Analytic reluctance"]).when("material", &["Custom B-H"]),
+                num("n_turns", "Turns N", "Magnetic", "-", 300.0).when("mag_mode", &["Analytic reluctance"]),
+                num("a_c", "Core area A_c", "Magnetic", "m²", 2.0e-4).when("mag_mode", &["Analytic reluctance"]),
+                num("l_c", "Core length l_c", "Magnetic", "m", 0.10).when("mag_mode", &["Analytic reluctance"]),
+                num("k_stack", "Stacking factor", "Magnetic", "-", 0.95).when("mag_mode", &["Analytic reluctance"]),
+                num("a_g", "Air-gap area A_g", "Magnetic", "m²", 2.0e-4).when("mag_mode", &["Analytic reluctance"]),
+                num("g0", "Nominal gap g_0", "Magnetic", "m", 0.5e-3).when("mag_mode", &["Analytic reluctance"]),
+                num("g_min", "Minimum gap floor g_min", "Magnetic", "m", 5.0e-5).when("mag_mode", &["Analytic reluctance"]),
+                num("gap_sign", "Gap sign (+1 opens with +x)", "Magnetic", "-", 1.0).when("mag_mode", &["Analytic reluctance"]),
+                num("r_leak", "Parasitic sleeve reluctance", "Magnetic", "1/H", 0.0).when("mag_mode", &["Analytic reluctance"]),
+                num("l_leak", "Leakage inductance L_leak", "Magnetic", "H", 1.0e-3).when("mag_mode", &["Analytic reluctance"]),
+                text("psi_lut", "2D Flux LUT ψ(i, x) JSON", "Magnetic", "").when("mag_mode", &["2D LUT"]),
+                text("force_lut", "2D Force LUT F(i, x) JSON (optional)", "Magnetic", "").when("mag_mode", &["2D LUT"]),
+                num("r", "Coil resistance R", "Electrical", "Ω", 4.0),
+                num("mass", "Plunger mass", "Mechanics", "kg", 0.05),
+                num("k_spring", "Return spring stiffness", "Mechanics", "N/m", 400.0),
+                num("x_rest", "Spring rest position", "Mechanics", "m", 5.0e-3),
+                num("b", "Viscous damping", "Mechanics", "N·s/m", 2.0),
+                num("x_min", "Minimum stroke x_min", "Mechanics", "m", 0.0),
+                num("x_max", "Maximum stroke x_max", "Mechanics", "m", 6.0e-3),
+                num("k_stop", "End-stop stiffness", "Mechanics", "N/m", 1.0e6),
+                num("c_stop", "End-stop damping", "Mechanics", "N·s/m", 50.0),
+                func("load", "External force", "Mechanics", "t [s]", "N", FnSpec::Const { v: 0.0 }),
+                num("x0", "Initial stroke", "Initial state", "m", 5.0e-3),
+                num("w0", "Initial velocity", "Initial state", "m/s", 0.0),
+                housing_axis("Mechanics"),
+            ];
+            p.extend(heat_params(10.0, 8.0, 0.00393));
+            p
+        },
     ));
     // ---------------------------------------------------------------- converters
     {
@@ -702,6 +1112,11 @@ pub fn notes(kind: &str) -> &'static str {
         "el_voice_coil" => "Moving-coil transducer: the DC machine equations with translational mechanics (force factor Bl in place of the torque constant). Without the shaft interface the built-in mechanics M_ms·ẍ = Bl·i − R_ms·ẋ − K_ms·x − F_ext applies; with the shaft interface wired the Shaft (as a translational coordinate, e.g. through a Shaft–Body Translation) moves the coil. The AC sweep (Steady State study) includes the motional impedance Bl²/(R_ms + jωM_ms + K_ms/jω) of the built-in mechanics, so an Impedance Probe across the coil gives the loudspeaker impedance curve (peak R_e + Bl²/R_ms at f_s).",
         "el_afe_ctrl" | "el_dab_ctrl" => "Converter controllers are sampled-data blocks: at every sampling instant they read the DC link voltages, the sensed grid voltages or converter leg currents and update the duty ratios (active front end) or the phase shift of the secondary bridge (dual active bridge) held for the next period. The converters must use the switching model. Wire 'cmd' to the controlled converter.\n\nLimits: the active front end has the channels 'modulation index' (|v|/(V_dc/√3)), 'voltage demand / limit' (largest |v_unlimited|/v_max over each output interval, ≥ 1: the converter voltage was limited), 'current limited' and 'voltage limited' (0/1 flags of the interval); the dual active bridge has 'phase shift demand / limit' (largest requested share of the maximum power transfer, ≥ 1: limited by d_max, the slew limit or D = ½), 'current limited' and 'phase shift limited' (flags). The integrators of the outer loops stop while the limited inner quantity falls short of the demand, so they do not wind up. A run-log note lists every controller that was limited for more than 1 % of the run.",
         "el_foc" | "el_vhz" | "el_dc_ctrl" => "Controllers are sampled-data blocks: at every sampling instant they read the machine currents, angle and speed and the DC link voltage and update the duty ratios, which are applied from that instant and held over the next period (no computation delay; the FOC rotates its voltage with the rotor angle in the middle of that period). The FOC limits the voltage to the linear range of the modulator: V_dc/√3 (SVPWM, DPWM) or V_dc/2 (SPWM). Wire 'meas' to the machine's sense interface and 'cmd' to the converter.\n\nLimits (channels appended after the control signals): 'modulation index' |v|/(V_dc/√3) (DC drive: |u|/V_dc); 'voltage demand / limit', the largest ratio of the unlimited voltage command to the voltage limit over each output interval (≥ 1: the voltage was limited, even for a few samples); the 0/1 flags 'voltage limited' and 'current limited' of the interval; for the FOC also 'realizable torque', the torque the limited current and voltage can deliver (next to the requested 'torque reference' in torque mode), and 'id field weakening'. The metrics give the share of the run at each limit, and the run log notes every drive limited for more than 1 % of the run.\n\nInertia: with the machine's shaft interface wired, the machine's own inertia attribute is not part of the dynamics (the Shaft line is); set 'Total inertia estimate' of a speed controller to the inertia of that line.",
+        "el_nmos" | "el_pmos" => "4-terminal compact EKV v2.6 MOSFET (d, g, s, b) with smooth weak/moderate/strong inversion, DIBL, velocity saturation, Ward–Dutton charge conservation, overlap capacitances, and body diodes.",
+        "el_npn" | "el_pnp" => "Gummel–Poon / Ebers–Moll BJT (c, b, e) with transport currents, Early/Kirk effects, ohmic terminal resistances, depletion and transit charges, and temperature scaling.",
+        "el_opamp" | "el_comparator" | "el_schmitt" => "Behavioral analog IC macromodels with finite bandwidth/slew rate (op-amp) or hysteresis (comparator, Schmitt trigger) and supply rail coupling.",
+        "el_gate" | "el_dff" | "el_dlatch" | "el_clock" | "el_pattern" | "el_adc" | "el_dac" => "Behavioral digital and mixed-signal cells with rail-referenced thresholds, propagation delays, and timing violation monitoring.",
+        "el_saturable_inductor" | "el_solenoid" => "Circuit-native nonlinear saturable magnetics with B–H / ψ(i) / 2D LUT saturation, Steinmetz/eddy core losses, and co-energy force.",
         _ => "",
     }
 }

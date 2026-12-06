@@ -4,9 +4,11 @@
 
 use super::control::{Afe, Controller, CtrlKind, Dab, DcDrive, Foc, Leg, Modulation, Vhz};
 use super::defs::SQUARE_WAVE;
-use super::devices::{self, DiodeSpec, LossSpec, SwitchKind, SwitchSpec, ThermalSpec};
+use super::devices::{self, DiodeSpec, ImportedDevice, LossSpec, SwitchKind, SwitchSpec, ThermalSpec};
 use super::engine::{self as eng, heat_of, Circuit, Elem, Gate, Ind, Kind, Meter, Options, Src, Sw};
+use super::logic::{AdcModel, ClockGen, ComparatorModel, DLatchModel, DacModel, DffModel, EdgeKind, GateFunc, LogicGateModel, OpAmpModel, OpAmpParams, PatternGen, ResetMode, SchmittModel};
 use super::machines::{Dcm, Im, Mech, Pmsm};
+use super::semi::{BhCurve as SemiBhCurve, BjtParams, BjtState, CoreLossParams, EkvmosParams, EkvmosState, Lut2d, PchipSpline, SatIndModel, SatInductorParams, SatInductorState, ShockleyParams, ShockleyState, SolenoidMag, SolenoidParams, SolenoidState};
 use super::thermal::Heat;
 use super::waveform::{Carrier, Waveform};
 use crate::assemble::{Built, Ctx, Probe, P};
@@ -14,7 +16,8 @@ use crate::library::{self, Domain};
 use crate::model::{FnSpec, Project, Study, Value};
 use crate::validate::Issue;
 use num_complex::Complex64;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Coupling of a machine to a Chrono shaft: the machine element, the shaft and the externally
 /// driven torque item.
@@ -44,6 +47,15 @@ pub struct Runtime {
     /// electrodes of electrostatics parts wired to the circuit: (Chrono function of the electrode potential,
     /// circuit node), set to the node voltage after every circuit step
     pub electrodes: Vec<(i32, usize)>,
+    /// open-loop converter leg indices by component name (converters without an attached controller)
+    pub(crate) conv_legs: HashMap<String, Vec<usize>>,
+    /// Thevenin companion ports for `mag_mmf` / `mag_winding` components wired to `Domain::Electric`
+    pub mag_ports: Vec<crate::mag::link::MagCircuitPort>,
+    saved_waves: HashMap<String, Waveform>,
+    saved_ctrl: HashMap<(String, String), Option<FnSpec>>,
+    saved_legs: HashMap<(String, String), Vec<Option<FnSpec>>>,
+    saved_loads: HashMap<String, FnSpec>,
+    live_locked: HashSet<(String, String)>,
 }
 
 impl Runtime {
@@ -77,6 +89,28 @@ impl Runtime {
                     out.push((name.clone(), "average switching loss".into(), (s.e_on + s.e_off + s.e_rr) / t, "W".into()));
                     out.push((name, "peak junction temperature".into(), s.tj_max, "°C".into()));
                 }
+                Kind::Mosfet(m) => {
+                    out.push((name.clone(), "average power".into(), m.e_diss / t, "W".into()));
+                    out.push((name, "peak junction temperature".into(), m.tj_max, "°C".into()));
+                }
+                Kind::Bjt(q) => {
+                    out.push((name.clone(), "average power".into(), q.e_diss / t, "W".into()));
+                    out.push((name, "peak junction temperature".into(), q.tj_max, "°C".into()));
+                }
+                Kind::Shockley(d) => {
+                    out.push((name.clone(), "average conduction loss".into(), d.e_cond / t, "W".into()));
+                    out.push((name, "peak junction temperature".into(), d.tj_max, "°C".into()));
+                }
+                Kind::Dff(d) if d.violations > 0 => {
+                    out.push((name, "timing violations".into(), d.violations as f64, "-".into()));
+                }
+                Kind::SatInd(s) => {
+                    out.push((name.clone(), "average copper loss".into(), s.e_cu / t, "W".into()));
+                    out.push((name, "average core loss".into(), s.e_core / t, "W".into()));
+                }
+                Kind::Solenoid(s) => {
+                    out.push((name, "average copper loss".into(), s.e_cu / t, "W".into()));
+                }
                 Kind::Ammeter(m) => {
                     out.push((name.clone(), "average power".into(), m.e / t, "W".into()));
                     out.push((name, "RMS current".into(), (m.acc2 / t).sqrt(), "A".into()));
@@ -107,6 +141,9 @@ impl Runtime {
     /// Makes the voltage or current source `comp` a DC source of value `v` (control blocks). False when the
     /// component is not a source of the circuit.
     pub fn set_source(&mut self, comp: &str, v: f64) -> bool {
+        if self.live_locked.contains(&(comp.to_string(), "dc".to_string())) {
+            return true;
+        }
         let mut ok = false;
         for e in self.circuit.elems.iter_mut().filter(|e| e.comp == comp) {
             if let Kind::V(s) | Kind::I(s) = &mut e.kind {
@@ -123,6 +160,15 @@ impl Runtime {
     pub fn set_reference(&mut self, comp: &str, v: f64) -> bool {
         let mut ok = false;
         for c in self.circuit.ctrls.iter_mut().filter(|c| c.comp == comp) {
+            let field = match &c.kind {
+                CtrlKind::Vhz(_) => "f_ref",
+                CtrlKind::Foc(_) | CtrlKind::Dc(_) => "ref",
+                _ => continue,
+            };
+            if self.live_locked.contains(&(comp.to_string(), field.to_string())) {
+                ok = true;
+                continue;
+            }
             let r = match &mut c.kind {
                 CtrlKind::Foc(f) => &mut f.speed_ref,
                 CtrlKind::Dc(d) => &mut d.speed_ref,
@@ -133,6 +179,285 @@ impl Runtime {
             ok = true;
         }
         ok
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a circuit drive / converter controller
+    /// (`el_foc`, `el_dc_ctrl`, `el_vhz`, `el_afe_ctrl`, `el_dab_ctrl`). `field` is `"ref"`, `"f_ref"`, or `"enable"`.
+    pub fn set_live_ctrl(&mut self, comp: &str, field: &str, val: Option<f64>) {
+        let key = (comp.to_string(), field.to_string());
+        for c in self.circuit.ctrls.iter_mut().filter(|c| c.comp == comp) {
+            match (&mut c.kind, field) {
+                (CtrlKind::Foc(f), "ref") => match val {
+                    Some(v) => {
+                        self.saved_ctrl.entry(key.clone()).or_insert_with(|| Some(f.speed_ref.clone()));
+                        f.speed_ref = FnSpec::Const { v };
+                        self.live_locked.insert(key.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&key);
+                        if let Some(Some(orig)) = self.saved_ctrl.remove(&key) {
+                            f.speed_ref = orig;
+                        }
+                    }
+                },
+                (CtrlKind::Foc(f), "enable") => match val {
+                    Some(v) => {
+                        self.saved_ctrl.entry(key.clone()).or_insert_with(|| f.enable.clone());
+                        f.enable = Some(FnSpec::Const { v: v.clamp(0.0, 1.0) });
+                        self.live_locked.insert(key.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&key);
+                        if let Some(orig) = self.saved_ctrl.remove(&key) {
+                            f.enable = orig;
+                        }
+                    }
+                },
+                (CtrlKind::Dc(d), "ref") => match val {
+                    Some(v) => {
+                        self.saved_ctrl.entry(key.clone()).or_insert_with(|| Some(d.speed_ref.clone()));
+                        d.speed_ref = FnSpec::Const { v };
+                        self.live_locked.insert(key.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&key);
+                        if let Some(Some(orig)) = self.saved_ctrl.remove(&key) {
+                            d.speed_ref = orig;
+                        }
+                    }
+                },
+                (CtrlKind::Dc(d), "enable") => match val {
+                    Some(v) => {
+                        self.saved_ctrl.entry(key.clone()).or_insert_with(|| d.enable.clone());
+                        d.enable = Some(FnSpec::Const { v: v.clamp(0.0, 1.0) });
+                        self.live_locked.insert(key.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&key);
+                        if let Some(orig) = self.saved_ctrl.remove(&key) {
+                            d.enable = orig;
+                        }
+                    }
+                },
+                (CtrlKind::Vhz(vhz), "f_ref") => match val {
+                    Some(v) => {
+                        self.saved_ctrl.entry(key.clone()).or_insert_with(|| Some(vhz.f_ref.clone()));
+                        vhz.f_ref = FnSpec::Const { v };
+                        self.live_locked.insert(key.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&key);
+                        if let Some(Some(orig)) = self.saved_ctrl.remove(&key) {
+                            vhz.f_ref = orig;
+                        }
+                    }
+                },
+                (CtrlKind::Vhz(vhz), "enable") => match val {
+                    Some(v) => {
+                        self.saved_ctrl.entry(key.clone()).or_insert_with(|| vhz.enable.clone());
+                        vhz.enable = Some(FnSpec::Const { v: v.clamp(0.0, 1.0) });
+                        self.live_locked.insert(key.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&key);
+                        if let Some(orig) = self.saved_ctrl.remove(&key) {
+                            vhz.enable = orig;
+                        }
+                    }
+                },
+                (CtrlKind::Afe(a), "ref") => match val {
+                    Some(v) => {
+                        self.saved_ctrl.entry(key.clone()).or_insert_with(|| Some(a.vdc_ref.clone()));
+                        a.vdc_ref = FnSpec::Const { v: v.max(0.0) };
+                        self.live_locked.insert(key.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&key);
+                        if let Some(Some(orig)) = self.saved_ctrl.remove(&key) {
+                            a.vdc_ref = orig;
+                        }
+                    }
+                },
+                (CtrlKind::Dab(d), "ref") => match val {
+                    Some(v) => {
+                        self.saved_ctrl.entry(key.clone()).or_insert_with(|| Some(d.vref.clone()));
+                        d.vref = FnSpec::Const { v: v.max(0.0) };
+                        self.live_locked.insert(key.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&key);
+                        if let Some(Some(orig)) = self.saved_ctrl.remove(&key) {
+                            d.vref = orig;
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a voltage or current source (`el_vsource`, `el_isource`).
+    pub fn set_live_source(&mut self, comp: &str, val: Option<f64>) {
+        let lock = (comp.to_string(), "dc".to_string());
+        for e in self.circuit.elems.iter_mut().filter(|e| e.comp == comp) {
+            if let Kind::V(s) | Kind::I(s) = &mut e.kind {
+                match val {
+                    Some(v) => {
+                        self.saved_waves.entry(comp.to_string()).or_insert_with(|| s.wave.clone());
+                        s.wave = Waveform::Dc(v);
+                        self.live_locked.insert(lock.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&lock);
+                        if let Some(orig) = self.saved_waves.remove(comp) {
+                            s.wave = orig;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on an `el_pwm` source's duty ratio.
+    pub fn set_live_pwm_duty(&mut self, comp: &str, val: Option<f64>) {
+        for e in self.circuit.elems.iter_mut().filter(|e| e.comp == comp) {
+            if let Kind::V(s) = &mut e.kind {
+                match val {
+                    Some(v) => {
+                        self.saved_waves.entry(comp.to_string()).or_insert_with(|| s.wave.clone());
+                        if let Waveform::Pwm { duty, .. } = &mut s.wave {
+                            *duty = FnSpec::Const { v: v.clamp(0.0, 1.0) };
+                        }
+                    }
+                    None => {
+                        if let Some(orig) = self.saved_waves.remove(comp) {
+                            s.wave = orig;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on an open-loop converter (`el_half_bridge`, `el_hbridge`, `el_inverter3`).
+    pub fn set_live_conv(&mut self, comp: &str, field: &str, val: Option<f64>) {
+        let Some(leg_ids) = self.conv_legs.get(comp).cloned() else { return };
+        let key = (comp.to_string(), field.to_string());
+        match field {
+            "duty" => match val {
+                Some(v) => {
+                    let v = v.clamp(0.0, 1.0);
+                    self.saved_legs.entry(key).or_insert_with(|| leg_ids.iter().map(|&li| self.circuit.legs[li].duty_fn.clone()).collect());
+                    for &li in &leg_ids {
+                        if self.circuit.legs[li].mirror.is_none() {
+                            self.circuit.legs[li].duty_fn = Some(FnSpec::Const { v });
+                        }
+                    }
+                }
+                None => {
+                    if let Some(orig) = self.saved_legs.remove(&key) {
+                        for (&li, f) in leg_ids.iter().zip(orig) {
+                            self.circuit.legs[li].duty_fn = f;
+                        }
+                    }
+                }
+            },
+            "shift" => match val {
+                Some(v) => {
+                    self.saved_legs.entry(key).or_insert_with(|| leg_ids.iter().map(|&li| self.circuit.legs[li].phase_fn.clone()).collect());
+                    for &li in &leg_ids {
+                        if self.circuit.legs[li].phase_fn.is_some() {
+                            self.circuit.legs[li].phase_fn = Some(FnSpec::Const { v });
+                        }
+                    }
+                }
+                None => {
+                    if let Some(orig) = self.saved_legs.remove(&key) {
+                        for (&li, f) in leg_ids.iter().zip(orig) {
+                            self.circuit.legs[li].phase_fn = f;
+                        }
+                    }
+                }
+            },
+            "f_out" | "m" => match val {
+                Some(v) => {
+                    let skey = (comp.to_string(), "inv3".to_string());
+                    self.saved_legs.entry(skey).or_insert_with(|| leg_ids.iter().map(|&li| self.circuit.legs[li].duty_fn.clone()).collect());
+                    for &li in &leg_ids {
+                        if let Some(FnSpec::Sine { amp, freq, .. }) = &mut self.circuit.legs[li].duty_fn {
+                            if field == "f_out" {
+                                *freq = v;
+                            } else {
+                                *amp = 0.5 * v.clamp(0.0, 1.15);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let skey = (comp.to_string(), "inv3".to_string());
+                    if let Some(orig) = self.saved_legs.remove(&skey) {
+                        for (&li, f) in leg_ids.iter().zip(orig) {
+                            self.circuit.legs[li].duty_fn = f;
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a standalone electric machine's
+    /// mechanical load (`el_pmsm`, `el_induction`, `el_dc_motor`, `el_voice_coil`) or a PV panel's irradiance (`el_pv`).
+    pub fn set_live_load(&mut self, comp: &str, val: Option<f64>) {
+        for e in self.circuit.elems.iter_mut().filter(|e| e.comp == comp) {
+            match &mut e.kind {
+                Kind::Pmsm(m) if !m.mech.ext => match val {
+                    Some(v) => {
+                        self.saved_loads.entry(comp.to_string()).or_insert_with(|| m.mech.load.clone());
+                        m.mech.load = FnSpec::Const { v };
+                    }
+                    None => {
+                        if let Some(orig) = self.saved_loads.remove(comp) {
+                            m.mech.load = orig;
+                        }
+                    }
+                },
+                Kind::Im(m) if !m.mech.ext => match val {
+                    Some(v) => {
+                        self.saved_loads.entry(comp.to_string()).or_insert_with(|| m.mech.load.clone());
+                        m.mech.load = FnSpec::Const { v };
+                    }
+                    None => {
+                        if let Some(orig) = self.saved_loads.remove(comp) {
+                            m.mech.load = orig;
+                        }
+                    }
+                },
+                Kind::Dcm(m) if !m.mech.ext => match val {
+                    Some(v) => {
+                        self.saved_loads.entry(comp.to_string()).or_insert_with(|| m.mech.load.clone());
+                        m.mech.load = FnSpec::Const { v };
+                    }
+                    None => {
+                        if let Some(orig) = self.saved_loads.remove(comp) {
+                            m.mech.load = orig;
+                        }
+                    }
+                },
+                Kind::Pv(pv) => match val {
+                    Some(v) => {
+                        self.saved_loads.entry(comp.to_string()).or_insert_with(|| pv.irr.clone());
+                        pv.irr = FnSpec::Const { v: v.max(0.0) };
+                    }
+                    None => {
+                        if let Some(orig) = self.saved_loads.remove(comp) {
+                            pv.irr = orig;
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
     }
 }
 
@@ -166,11 +491,53 @@ fn heat_of_params(p: &P) -> Result<Option<Heat>, String> {
     Ok(Some(h))
 }
 
+fn semi_heat_of_params(p: &P, is_diode: bool) -> Result<Option<Heat>, String> {
+    let thermal = p.boolean("thermal");
+    if heat_wired(p.project, p.comp.id) {
+        let c = if thermal && !is_diode { p.num("c_th")?.max(0.0) } else { 0.0 };
+        let mut h = Heat::new(c, 1.0, 0.0, 25.0, 0.0);
+        h.ext = true;
+        return Ok(Some(h));
+    }
+    if !thermal {
+        return Ok(None);
+    }
+    let rth = (p.num("rth_jc")?.max(0.0) + p.num("r_ca")?.max(0.0)).max(1e-6);
+    let c = if is_diode {
+        (p.num("tau1")?.max(1e-6) / p.num("rth_jc")?.max(1e-3)).max(1e-5)
+    } else {
+        p.num("c_th")?.max(1e-6)
+    };
+    Ok(Some(Heat::new(c, rth, 0.0, 25.0, 0.0)))
+}
+
+fn lut2d_from_json(raw: &str, odd_in_i: bool) -> Result<Lut2d, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Vals {
+        Flat(Vec<f64>),
+        Nested(Vec<Vec<f64>>),
+    }
+    #[derive(serde::Deserialize)]
+    struct LutDoc {
+        i_grid: Vec<f64>,
+        x_grid: Vec<f64>,
+        vals: Vals,
+    }
+    let doc: LutDoc = serde_json::from_str(raw).map_err(|e| format!("invalid 2D LUT JSON: {e}"))?;
+    let vals = match doc.vals {
+        Vals::Flat(v) => v,
+        Vals::Nested(rows) => rows.into_iter().flatten().collect(),
+    };
+    Lut2d::new(doc.i_grid, doc.x_grid, vals, odd_in_i)
+}
+
 fn mech_of(kind: &mut Kind) -> Option<&mut Mech> {
     match kind {
         Kind::Pmsm(m) => Some(&mut m.mech),
         Kind::Im(m) => Some(&mut m.mech),
         Kind::Dcm(m) => Some(&mut m.mech),
+        Kind::Solenoid(s) => Some(&mut s.mech),
         _ => None,
     }
 }
@@ -181,6 +548,10 @@ fn sync_machine(kind: &mut Kind, s: [f64; 3], t: f64) {
         Kind::Pmsm(m) => m.sync(s, t),
         Kind::Im(m) => m.sync(s, t),
         Kind::Dcm(m) => m.sync(s, t),
+        Kind::Solenoid(m) => {
+            m.mech.sync(s, t);
+            m.x_stage = m.mech.theta;
+        }
         _ => {}
     }
 }
@@ -219,6 +590,9 @@ impl Built {
         }
         if let Some(mut rt) = self.circuit.take() {
             let t0 = rt.circuit.t;
+            if let Some(mag) = self.mag.as_mut() {
+                mag.prepare_circuit_ports(t0, dt, &mut rt.circuit, &mut self.sim)?;
+            }
             let mut w_bar = Vec::with_capacity(rt.links.len());
             for l in &rt.links {
                 let s = self.link_state(l);
@@ -235,6 +609,17 @@ impl Built {
                 }
             }
             self.circuit = Some(rt);
+            r?;
+        }
+        if let Some(mut mag) = self.mag.take() {
+            let r = mag.step_transient(t0, dt, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
+            if r.is_ok() {
+                mag.commit_step(dt);
+                if let Some(th) = self.thermal.as_mut() {
+                    mag.push_heat_to_thermal(th, dt);
+                }
+            }
+            self.mag = Some(mag);
             r?;
         }
         self.gas_step(dt)?;
@@ -254,6 +639,9 @@ impl Built {
         }
         if let Some(th) = self.thermal.as_mut() {
             th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt, dt)?;
+            if let Some(mag) = self.mag.as_mut() {
+                mag.pull_temp_from_thermal(th);
+            }
             // the network pushed the temperatures of the end of the step into the circuit elements: refresh the
             // channels (temperatures, temperature-dependent resistances) so that they belong to the same instant
             if let Some(rt) = self.circuit.as_mut() {
@@ -271,6 +659,19 @@ impl Built {
         if let Some(rt) = self.circuit.as_ref() {
             push_electrodes(&mut self.sim, rt);
         }
+        if let Some(mut mag) = self.mag.take() {
+            let r = if let Some(rt) = self.circuit.as_ref() {
+                mag.solve_static_with_circuit(&rt.circuit, &mut self.sim)
+            } else {
+                mag.solve_static(0.0).and_then(|_| {
+                    mag.push_forces_to_chrono(&mut self.sim)?;
+                    mag.collect_channels();
+                    Ok(())
+                })
+            };
+            self.mag = Some(mag);
+            r?;
+        }
         if self.circuit.as_ref().is_some_and(|rt| rt.pure) {
             return Ok(());
         }
@@ -280,12 +681,16 @@ impl Built {
                     Kind::Dcm(m) => m.k * m.i,
                     Kind::Pmsm(m) => m.te,
                     Kind::Im(m) => m.te,
+                    Kind::Solenoid(s) => s.eval.f_em,
                     _ => 0.0,
                 };
                 self.sim.shaft_torque_set(l.item, te);
             }
         }
-        if self.thermal.as_ref().is_some_and(|t| t.pure) || self.refrig.as_ref().is_some_and(|r| r.pure) {
+        if self.thermal.as_ref().is_some_and(|t| t.pure)
+            || self.refrig.as_ref().is_some_and(|r| r.pure)
+            || self.mag.as_ref().is_some_and(|m| m.pure)
+        {
             return Ok(());
         }
         self.sim.do_static(nonlinear)
@@ -319,7 +724,17 @@ impl Built {
             }
         }
         crate::control::sample(self, 0.0)?;
-        let coupled = self.circuit.as_ref().is_some_and(|rt| self.thermal.is_some() || self.refrig.is_some() || rt.circuit.elems.iter().any(|e| heat_of(&e.kind).is_some()));
+        let coupled = self.circuit.as_ref().is_some_and(|rt| {
+            self.thermal.is_some()
+                || self.refrig.is_some()
+                || rt.circuit.elems.iter().any(|e| {
+                    heat_of(&e.kind).is_some()
+                        || matches!(
+                            &e.kind,
+                            Kind::Sw(s) if s.spec.kind != SwitchKind::Ideal && !s.ext_case && (s.spec.thermal.r_jc > 0.0 || s.spec.thermal.r_ca > 0.0)
+                        )
+                })
+        });
         if self.circuit.is_none() || !coupled {
             if let Some(rt) = self.circuit.as_mut() {
                 rt.circuit.dc_op()?;
@@ -372,6 +787,15 @@ impl Built {
             } else if let Some(r) = self.refrig.as_mut() {
                 r.steady(&mut self.sim, None)?;
             }
+            // steady junction temperatures for switches wired to a thermal network (r_jc > 0):
+            // t_case was just updated by steady_coupled, now update tj = t_case + p_cond * r_jc
+            // and refresh temperature-dependent device parameters before convergence check / next dc_op
+            let t_amb = rt.circuit.opts.t_amb;
+            for e in rt.circuit.elems.iter_mut() {
+                if let Kind::Sw(s) = &mut e.kind && s.ext_case {
+                    s.update_static_tj(t_amb);
+                }
+            }
             // change of the temperatures and under-relaxed update
             let mut d_t = 0.0f64;
             let after: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
@@ -412,6 +836,23 @@ impl Built {
                     y.live = live;
                 }
             }
+            // Reset peak-temperature latches to the final steady-state temperatures so Static metrics
+            // do not report intermediate Picard-iteration overshoots.
+            for e in rt.circuit.elems.iter_mut() {
+                if let Kind::Sw(s) = &mut e.kind {
+                    s.tj_max = s.tj;
+                } else if let Kind::Mosfet(m) = &mut e.kind {
+                    m.tj_max = m.tj;
+                } else if let Kind::Bjt(q) = &mut e.kind {
+                    q.tj_max = q.tj;
+                } else if let Kind::Shockley(d) = &mut e.kind {
+                    d.tj_max = d.tj;
+                } else if let Some(h) = eng::heat_mut(&mut e.kind) {
+                    h.t_max = h.t;
+                }
+            }
+            // refresh output channels from the converged static state (temperatures, resistances, powers)
+            rt.circuit.collect();
         }
         if !converged {
             self.log.push(format!(
@@ -425,18 +866,28 @@ impl Built {
 /// Temperatures [°C; a thermoelectric module: hot and cold side in K] a thermal network sets on an element.
 fn temps_of(kind: &Kind) -> Option<[f64; 2]> {
     match kind {
-        Kind::Sw(s) if s.ext_case => Some([s.t_case, 0.0]),
+        Kind::Sw(s) if s.ext_case => Some([s.t_case, s.tj]),
+        Kind::Sw(s) if s.spec.thermal.r_jc > 0.0 || s.spec.thermal.r_ca > 0.0 => Some([s.tj, 0.0]),
         Kind::Tec(m) => Some([m.t_h, m.t_c]),
         k => heat_of(k).map(|h| [h.t, 0.0]),
     }
 }
 
 fn set_temps(kind: &mut Kind, t: [f64; 2]) {
-    if let Kind::Tec(_) = kind {
-        eng::set_side_temp(kind, true, t[0]);
-        eng::set_side_temp(kind, false, t[1]);
-    } else {
-        eng::set_heat_temp(kind, t[0]);
+    match kind {
+        Kind::Tec(_) => {
+            eng::set_side_temp(kind, true, t[0]);
+            eng::set_side_temp(kind, false, t[1]);
+        }
+        Kind::Sw(s) => {
+            if s.ext_case {
+                s.t_case = t[0];
+                s.set_tj(t[1]);
+            } else {
+                s.set_tj(t[0]);
+            }
+        }
+        _ => eng::set_heat_temp(kind, t[0]),
     }
 }
 
@@ -445,6 +896,12 @@ fn set_temps(kind: &mut Kind, t: [f64; 2]) {
 fn static_self_heat(c: &mut Circuit) {
     let t_amb = c.opts.t_amb;
     for e in c.elems.iter_mut() {
+        if let Kind::Sw(s) = &mut e.kind {
+            if !s.ext_case {
+                s.update_static_tj(t_amb);
+            }
+            continue;
+        }
         let Some(h) = eng::heat_mut(&mut e.kind) else { continue };
         if h.ext {
             continue;
@@ -494,7 +951,7 @@ impl Nets {
     pub fn new(project: &Project) -> Nets {
         let mut keys: Vec<(u32, String, Domain)> = vec![];
         // electrodes (voltage_bc) have a 'pin' that wires them to a circuit node
-        for c in project.components.iter().filter(|c| super::is_circuit(&c.kind) || c.kind == "voltage_bc") {
+        for c in project.components.iter().filter(|c| super::is_circuit(&c.kind) || c.kind == "voltage_bc" || crate::mag::is_magnetic(&c.kind)) {
             for pt in library::interfaces_of(c) {
                 if matches!(pt.domain, Domain::Electric | Domain::Signal) {
                     keys.push((c.id, pt.name.clone(), pt.domain));
@@ -671,7 +1128,7 @@ fn mech_of_params(p: &P, inertia: &str) -> Result<Mech, String> {
 /// No Chrono components besides the circuit, the heat network, refrigerant loops and control blocks (one definition for
 /// the model check and the build, so that both agree on what a pure circuit model is).
 fn is_pure(project: &Project) -> bool {
-    project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind))
+    project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind) || crate::mag::is_magnetic(&c.kind))
 }
 
 struct ConvInfo {
@@ -710,6 +1167,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         t_amb: cs.t_amb,
         step: cs.step.max(0.0),
         sw_points: cs.sw_points,
+        sparse_threshold: cs.sparse_threshold,
+        continuation: cs.continuation,
+        step_halving: cs.step_halving,
+        logic_vdd_default: cs.logic_vdd_default,
+        logic_vil_frac: cs.logic_vil_frac,
+        logic_vih_frac: cs.logic_vih_frac,
     };
     let mut elems: Vec<Elem> = vec![];
     let mut legs: Vec<Leg> = vec![];
@@ -717,6 +1180,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     let mut motor: HashMap<u32, usize> = HashMap::new();
     let mut links_wanted: Vec<(usize, u32)> = vec![];
     let mut zprobes = vec![];
+    let mut extra_nodes = 0usize;
     let t_amb = opts.t_amb;
 
     macro_rules! push {
@@ -868,7 +1332,26 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 }
                 "el_diode" => {
                     if p.choice("mode").starts_with("Shockley") {
-                        push!(c, "", Kind::Diode { a: n("p"), k: n("n"), is: p.num("is")?, nvt: p.num("n")? * 0.025852, vd: 0.0, id: 0.0 });
+                        let sp = ShockleyParams {
+                            is0: p.num("is")?,
+                            n: p.num("n")?,
+                            rs: p.num("rs")?,
+                            cj0: p.num("cj0")?,
+                            vj: p.num("vj")?,
+                            m: p.num("m")?,
+                            fc: 0.5,
+                            tt: p.num("tt")?,
+                            eg: p.num("eg")?,
+                            xti: p.num("xti")?,
+                            t_nom: 25.0,
+                        };
+                        let mut st = ShockleyState::new(sp, n("p"), n("n"), t_amb);
+                        st.heat = if heat_wired(project, c.id) {
+                            semi_heat_of_params(&p, true)?
+                        } else {
+                            None
+                        };
+                        push!(c, "", Kind::Shockley(st));
                     } else {
                         let spec = semi_spec(&p, "el_diode")?;
                         let mut sw = Sw::new(n("n"), n("p"), Gate::Off, spec, t_amb);
@@ -1033,6 +1516,504 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     elems[i].emit = false;
                     zprobes.push((c.name.clone(), n("p"), n("n")));
                 }
+                "el_nmos" | "el_pmos" => {
+                    let is_pmos = c.kind == "el_pmos";
+                    let dj = p.text("device_json");
+                    let mut ep = if !dj.trim().is_empty() {
+                        match devices::import_device_json(&dj)? {
+                            ImportedDevice::LogicMos { spec, .. } => {
+                                let w = spec.w;
+                                let l = spec.l;
+                                EkvmosParams {
+                                    is_pmos,
+                                    w,
+                                    l,
+                                    vth0: if is_pmos { -spec.vth0.abs() } else { spec.vth0.abs() },
+                                    tox: spec.tox,
+                                    gamma: spec.gamma,
+                                    phi_f: if spec.phi_f < 0.55 { 2.0 * spec.phi_f } else { spec.phi_f },
+                                    mu0: spec.mu0,
+                                    theta: spec.theta,
+                                    vsat: spec.vsat,
+                                    lambda: spec.lambda,
+                                    dibl: spec.dibl,
+                                    alpha_vth: if is_pmos { -spec.alpha_vth } else { spec.alpha_vth },
+                                    k_mu: spec.k_mu.abs(),
+                                    cj0: if spec.cj0 > 0.0 && spec.cj0 < 1e-8 {
+                                        spec.cj0 / (3.0 * w * l).max(1e-18)
+                                    } else if spec.cj0 >= 1e-8 {
+                                        spec.cj0
+                                    } else {
+                                        1.0e-3
+                                    },
+                                    cgso: spec.cgso,
+                                    cgdo: spec.cgdo,
+                                    cgbo: spec.cgbo,
+                                    ad: 3.0 * w * l,
+                                    as_: 3.0 * w * l,
+                                    ..if is_pmos { EkvmosParams::pmos_180nm() } else { EkvmosParams::nmos_180nm() }
+                                }
+                            }
+                            _ => return Err("device_json is not a logic MOSFET specification".into()),
+                        }
+                    } else {
+                        let preset = p.choice("preset");
+                        if preset != "Custom" {
+                            let mut base = EkvmosParams::preset(&preset)
+                                .ok_or_else(|| format!("unknown MOSFET preset '{preset}'"))?;
+                            if c.params.contains_key("w") { base.w = p.num("w")?; }
+                            if c.params.contains_key("l") { base.l = p.num("l")?; }
+                            if c.params.contains_key("mult") { base.mult = p.num("mult")?; }
+                            if c.params.contains_key("vth0") {
+                                let v = p.num("vth0")?;
+                                base.vth0 = if is_pmos { -v.abs() } else { v.abs() };
+                            }
+                            base.is_pmos = is_pmos;
+                            base.ad = 3.0 * base.w * base.l;
+                            base.as_ = 3.0 * base.w * base.l;
+                            base
+                        } else {
+                            let w = p.num("w")?;
+                            let l = p.num("l")?;
+                            let vth_raw = p.num("vth0")?;
+                            EkvmosParams {
+                                is_pmos,
+                                w,
+                                l,
+                                mult: p.num("mult")?,
+                                vth0: if is_pmos { -vth_raw.abs() } else { vth_raw.abs() },
+                                tox: p.num("tox")?,
+                                gamma: p.num("gamma")?,
+                                phi_f: p.num("phi_f")?,
+                                mu0: p.num("mu0")?,
+                                theta: p.num("theta")?,
+                                vsat: p.num("vsat")?,
+                                lambda: p.num("lambda")?,
+                                dibl: p.num("dibl")?,
+                                alpha_vth: p.num("alpha_vth")?,
+                                k_mu: p.num("k_mu")?.abs(),
+                                cgso: p.num("cgso")?,
+                                cgdo: p.num("cgdo")?,
+                                cgbo: p.num("cgbo")?,
+                                cj0: p.num("cj0")?,
+                                ad: 3.0 * w * l,
+                                as_: 3.0 * w * l,
+                                ..if is_pmos { EkvmosParams::pmos_180nm() } else { EkvmosParams::nmos_180nm() }
+                            }
+                        }
+                    };
+                    if ep.w <= 0.0 || ep.l <= 0.0 || ep.mult <= 0.0 || ep.tox <= 0.0 {
+                        return Err("channel width, length, multiplier and oxide thickness must be positive".into());
+                    }
+                    ep.is_pmos = is_pmos;
+                    let mut st = EkvmosState::new(ep, [n("d"), n("g"), n("s"), n("b")], t_amb);
+                    st.heat = semi_heat_of_params(&p, false)?;
+                    push!(c, "", Kind::Mosfet(st));
+                }
+                "el_npn" | "el_pnp" => {
+                    let is_pnp = c.kind == "el_pnp";
+                    let dj = p.text("device_json");
+                    let mut bp = if !dj.trim().is_empty() {
+                        match devices::import_device_json(&dj)? {
+                            ImportedDevice::Bjt { spec, .. } => BjtParams {
+                                is_pnp,
+                                is0: spec.is,
+                                bf: spec.bf,
+                                br: spec.br,
+                                nf: spec.nf,
+                                nr: spec.nr,
+                                vaf: spec.vaf,
+                                var: spec.var,
+                                ikf: spec.ikf,
+                                rb: spec.rb,
+                                rc: spec.rc,
+                                re: spec.re,
+                                cje: spec.cje,
+                                cjc: spec.cjc,
+                                tf: spec.tf,
+                                tr: spec.tr,
+                                eg: spec.eg,
+                                xti: spec.xti,
+                                xtb: spec.xtb,
+                                ..BjtParams::small_signal_npn()
+                            },
+                            _ => return Err("device_json is not a BJT specification".into()),
+                        }
+                    } else {
+                        let preset = p.choice("preset");
+                        if preset != "Custom" {
+                            BjtParams::preset(&preset)
+                                .or_else(|| {
+                                    devices::bjt_preset(&preset, is_pnp).map(|spec| BjtParams {
+                                        is_pnp,
+                                        is0: spec.is,
+                                        bf: spec.bf,
+                                        br: spec.br,
+                                        nf: spec.nf,
+                                        nr: spec.nr,
+                                        vaf: spec.vaf,
+                                        var: spec.var,
+                                        ikf: spec.ikf,
+                                        rb: spec.rb,
+                                        rc: spec.rc,
+                                        re: spec.re,
+                                        cje: spec.cje,
+                                        cjc: spec.cjc,
+                                        tf: spec.tf,
+                                        tr: spec.tr,
+                                        eg: spec.eg,
+                                        xti: spec.xti,
+                                        xtb: spec.xtb,
+                                        ..BjtParams::small_signal_npn()
+                                    })
+                                })
+                                .ok_or_else(|| format!("unknown BJT preset '{preset}'"))?
+                        } else {
+                            BjtParams {
+                                is_pnp,
+                                is0: p.num("is")?,
+                                bf: p.num("bf")?,
+                                br: p.num("br")?,
+                                nf: p.num("nf")?,
+                                nr: p.num("nr")?,
+                                vaf: p.num("vaf")?,
+                                var: p.num("var")?,
+                                ikf: p.num("ikf")?,
+                                rb: p.num("rb")?,
+                                rc: p.num("rc")?,
+                                re: p.num("re")?,
+                                cje: p.num("cje")?,
+                                cjc: p.num("cjc")?,
+                                tf: p.num("tf")?,
+                                tr: p.num("tr")?,
+                                eg: p.num("eg")?,
+                                xti: p.num("xti")?,
+                                xtb: p.num("xtb")?,
+                                ..BjtParams::small_signal_npn()
+                            }
+                        }
+                    };
+                    bp.is_pnp = is_pnp;
+                    let nc = n("c");
+                    let nb = n("b");
+                    let ne = n("e");
+                    let ci = if bp.rc > 0.0 {
+                        let k = nets.n_nodes + extra_nodes;
+                        extra_nodes += 1;
+                        k
+                    } else { nc };
+                    let bi = if bp.rb > 0.0 {
+                        let k = nets.n_nodes + extra_nodes;
+                        extra_nodes += 1;
+                        k
+                    } else { nb };
+                    let ei = if bp.re > 0.0 {
+                        let k = nets.n_nodes + extra_nodes;
+                        extra_nodes += 1;
+                        k
+                    } else { ne };
+                    let mut st = BjtState::new(bp, [nc, nb, ne], [ci, bi, ei], t_amb);
+                    st.heat = semi_heat_of_params(&p, false)?;
+                    push!(c, "", Kind::Bjt(st));
+                }
+                "el_opamp" => {
+                    let op = OpAmpParams {
+                        rin: p.num("rin")?,
+                        cin: p.num("cin")?,
+                        a0: p.num("a0")?,
+                        gbw: p.num("gbw")?,
+                        sr: p.num("sr")?,
+                        rout: p.num("rout")?,
+                        vos: p.num("vos")?,
+                        vdrop: p.num("vdrop")?,
+                        rail_powered: p.boolean("rail_powered"),
+                        vdd_nom: p.num("vdd_nom")?,
+                        vss_nom: p.num("vss_nom")?,
+                        iq: p.num("iq")?,
+                        cp: 10.0e-12,
+                    };
+                    let mut m = OpAmpModel::new(op, n("inp"), n("inm"), n("out"), n("vdd"), n("vss"));
+                    m.heat = heat_of_params(&p)?;
+                    push!(c, "", Kind::OpAmp(m));
+                }
+                "el_comparator" => {
+                    let mut m = ComparatorModel::new(
+                        p.boolean("open_drain"),
+                        p.num("tpd")?,
+                        p.num("hyst")?,
+                        p.num("vos")?,
+                        p.num("rout")?,
+                        p.num("cin")?,
+                        n("inp"),
+                        n("inm"),
+                        n("out"),
+                        n("vdd"),
+                        n("vss"),
+                    );
+                    m.cout = p.num("cout")?;
+                    m.rail_powered = p.boolean("rail_powered");
+                    m.vdd_nom = p.num("vdd_nom")?;
+                    m.vss_nom = p.num("vss_nom")?;
+                    push!(c, "", Kind::Comparator(m));
+                }
+                "el_schmitt" => {
+                    let mut m = SchmittModel::new(
+                        p.boolean("inverting"),
+                        p.num("vtp_frac")?,
+                        p.num("vtn_frac")?,
+                        p.num("tpd")?,
+                        p.num("rout")?,
+                        p.num("cin")?,
+                        p.num("cout")?,
+                        n("in"),
+                        n("out"),
+                        n("vdd"),
+                        n("vss"),
+                    );
+                    m.rail_powered = p.boolean("rail_powered");
+                    m.vdd_nom = p.num("vdd_nom")?;
+                    m.vss_nom = p.num("vss_nom")?;
+                    push!(c, "", Kind::Schmitt(m));
+                }
+                "el_gate" => {
+                    let func = match p.choice("func").as_str() {
+                        "NOT" => GateFunc::Not,
+                        "BUF" => GateFunc::Buf,
+                        "AND" => GateFunc::And,
+                        "NAND" => GateFunc::Nand,
+                        "OR" => GateFunc::Or,
+                        "NOR" => GateFunc::Nor,
+                        "XOR" => GateFunc::Xor,
+                        "XNOR" => GateFunc::Xnor,
+                        "MUX2" => GateFunc::Mux2,
+                        "TRI" => GateFunc::Tri,
+                        other => return Err(format!("unknown logic gate function '{other}'")),
+                    };
+                    let mut m = LogicGateModel::new(
+                        func,
+                        p.int("n_in")?.max(1) as usize,
+                        [n("a"), n("b"), n("c"), n("d")],
+                        n("en"),
+                        n("out"),
+                        n("vdd"),
+                        n("vss"),
+                    );
+                    m.vil_frac = if c.params.contains_key("vil_frac") { p.num("vil_frac")? } else { opts.logic_vil_frac };
+                    m.vih_frac = if c.params.contains_key("vih_frac") { p.num("vih_frac")? } else { opts.logic_vih_frac };
+                    m.tp_lh = p.num("tp_lh")?;
+                    m.tp_hl = p.num("tp_hl")?;
+                    m.rout_p = p.num("rout_p")?;
+                    m.rout_n = p.num("rout_n")?;
+                    m.cin = p.num("cin")?;
+                    m.cout = p.num("cout")?;
+                    m.internal_rails = p.boolean("internal_rails");
+                    m.vdd_nom = if c.params.contains_key("vdd_nom") { p.num("vdd_nom")? } else { opts.logic_vdd_default };
+                    m.vss_nom = p.num("vss_nom")?;
+                    m.heat = heat_of_params(&p)?;
+                    push!(c, "", Kind::Gate(m));
+                }
+                "el_dff" => {
+                    let edge = if p.choice("edge") == "Falling" { EdgeKind::Falling } else { EdgeKind::Rising };
+                    let reset_mode = match p.choice("reset_mode").as_str() {
+                        "Async High" => ResetMode::AsyncHigh,
+                        "Async Low" => ResetMode::AsyncLow,
+                        "Sync High" => ResetMode::SyncHigh,
+                        _ => ResetMode::None,
+                    };
+                    let mut m = DffModel::new(
+                        edge,
+                        reset_mode,
+                        p.boolean("init_q"),
+                        n("d"),
+                        n("clk"),
+                        n("rst"),
+                        n("set"),
+                        n("q"),
+                        n("qn"),
+                        n("vdd"),
+                        n("vss"),
+                    );
+                    m.t_setup = p.num("t_setup")?;
+                    m.t_hold = p.num("t_hold")?;
+                    m.tp_cq = p.num("tp_cq")?;
+                    m.rout = p.num("rout")?;
+                    m.cin = p.num("cin")?;
+                    m.cout = p.num("cout")?;
+                    m.internal_rails = p.boolean("internal_rails");
+                    m.vdd_nom = if c.params.contains_key("vdd_nom") { p.num("vdd_nom")? } else { opts.logic_vdd_default };
+                    m.vss_nom = p.num("vss_nom")?;
+                    m.heat = heat_of_params(&p)?;
+                    push!(c, "", Kind::Dff(m));
+                }
+                "el_dlatch" => {
+                    let mut m = DLatchModel::new(
+                        p.boolean("active_high"),
+                        p.boolean("init_q"),
+                        n("d"),
+                        n("en"),
+                        n("rst"),
+                        n("q"),
+                        n("qn"),
+                        n("vdd"),
+                        n("vss"),
+                    );
+                    m.tp_dq = p.num("tp_dq")?;
+                    m.tp_enq = p.num("tp_enq")?;
+                    m.rout = p.num("rout")?;
+                    m.cin = p.num("cin")?;
+                    m.cout = p.num("cout")?;
+                    m.internal_rails = p.boolean("internal_rails");
+                    m.vdd_nom = if c.params.contains_key("vdd_nom") { p.num("vdd_nom")? } else { opts.logic_vdd_default };
+                    m.vss_nom = p.num("vss_nom")?;
+                    m.heat = heat_of_params(&p)?;
+                    push!(c, "", Kind::DLatch(m));
+                }
+                "el_clock" => {
+                    let mut m = ClockGen::new(p.num("freq")?, n("out"), n("vss"));
+                    m.duty = p.num("duty")?;
+                    m.v_lo = p.num("v_lo")?;
+                    m.v_hi = p.num("v_hi")?;
+                    m.tr = p.num("tr")?;
+                    m.tf = p.num("tf")?;
+                    m.delay = p.num("delay")?;
+                    m.jitter_rms = p.num("jitter_rms")?;
+                    m.rout = p.num("rout")?;
+                    push!(c, "", Kind::Clock(m));
+                }
+                "el_pattern" => {
+                    let mut m = PatternGen::from_str(
+                        p.int("width")?.clamp(1, 8) as usize,
+                        p.num("f_bit")?,
+                        &p.text("pattern"),
+                        p.boolean("repeat"),
+                        [n("b0"), n("b1"), n("b2"), n("b3"), n("b4"), n("b5"), n("b6"), n("b7")],
+                        n("vss"),
+                    )?;
+                    m.v_lo = p.num("v_lo")?;
+                    m.v_hi = p.num("v_hi")?;
+                    m.tr = p.num("tr")?;
+                    m.tf = p.num("tf")?;
+                    m.rout = p.num("rout")?;
+                    push!(c, "", Kind::Pattern(m));
+                }
+                "el_adc" => {
+                    let mut m = AdcModel::new(
+                        p.int("bits")?.clamp(1, 12) as u8,
+                        p.num("v_fs")?,
+                        n("in"),
+                        n("vref_n"),
+                        n("clk"),
+                        [n("b0"), n("b1"), n("b2"), n("b3"), n("b4"), n("b5"), n("b6"), n("b7"), 0, 0, 0, 0],
+                    );
+                    m.v_ref_lo = p.num("v_ref_lo")?;
+                    m.v_lo = p.num("v_lo")?;
+                    m.v_hi = p.num("v_hi")?;
+                    m.ts = p.num("ts")?;
+                    m.rout = p.num("rout")?;
+                    m.cin = p.num("cin")?;
+                    m.tr = p.num("tr")?;
+                    push!(c, "", Kind::Adc(m));
+                }
+                "el_dac" => {
+                    let mut m = DacModel::new(
+                        p.int("bits")?.clamp(1, 12) as u8,
+                        p.num("v_fs")?,
+                        [n("b0"), n("b1"), n("b2"), n("b3"), n("b4"), n("b5"), n("b6"), n("b7"), 0, 0, 0, 0],
+                        n("out"),
+                        n("vref_n"),
+                    );
+                    m.v_ref_lo = p.num("v_ref_lo")?;
+                    m.v_th = p.num("v_th")?;
+                    m.full_scale_max = p.boolean("full_scale_max");
+                    m.rout = p.num("rout")?;
+                    m.tr = p.num("tr")?;
+                    m.cin = p.num("cin")?;
+                    push!(c, "", Kind::Dac(m));
+                }
+                "el_saturable_inductor" => {
+                    let (model, vol) = match p.choice("model").as_str() {
+                        "Core B-H" => {
+                            let bh = match p.choice("material").as_str() {
+                                "Ferrite N87" => SemiBhCurve::ferrite_n87(),
+                                "Custom B-H" => SemiBhCurve::from_bh_table(&table_points(&p.func("bh_table")))?,
+                                _ => SemiBhCurve::m19(),
+                            };
+                            let (a_c, l_c) = (p.num("a_c")?, p.num("l_c")?);
+                            (SatIndModel::CoreBH { bh, n_turns: p.num("n_turns")?, a_c, l_c, gap: p.num("gap")?, k_stack: p.num("k_stack")? }, a_c * l_c)
+                        }
+                        "Flux table psi(i)" => {
+                            let pts = table_points(&p.func("psi_table"));
+                            let has_neg = pts.iter().any(|x| x[0] < 0.0);
+                            let sp = if has_neg { PchipSpline::new(&pts, 1e-12)? } else { PchipSpline::new_odd(&pts, 1e-12)? };
+                            (SatIndModel::PsiTable(sp), 1e-5)
+                        }
+                        _ => (SatIndModel::SmoothL { l0: p.num("l0")?, l_inf: p.num("l_inf")?, i_sat: p.num("i_sat")?, n: p.num("sat_n")? }, 1e-5),
+                    };
+                    let sp = SatInductorParams {
+                        model,
+                        r0: p.num("r")?,
+                        tc_r: p.num("alpha_r")?,
+                        t_ref: p.num("T_ref")?,
+                        core_loss: CoreLossParams {
+                            k_steinmetz: p.num("k_steinmetz")?,
+                            alpha: p.num("alpha")?,
+                            beta: p.num("beta")?,
+                            k_eddy: p.num("k_eddy")?,
+                            volume: vol.max(1e-9),
+                            delta_b_ref: 1.0,
+                        },
+                    };
+                    let mut st = SatInductorState::new(sp, n("p"), n("n"), p.num("ic")?, t_amb);
+                    st.heat = heat_of_params(&p)?;
+                    push!(c, "", Kind::SatInd(st));
+                }
+                "el_solenoid" => {
+                    let mag = if p.choice("mag_mode") == "2D LUT" {
+                        let psi_raw = p.text("psi_lut");
+                        let psi = lut2d_from_json(&psi_raw, true)?;
+                        let f_raw = p.text("force_lut");
+                        let force = if f_raw.trim().is_empty() { None } else { Some(lut2d_from_json(&f_raw, false)?) };
+                        SolenoidMag::Lut { psi, force }
+                    } else {
+                        let bh = match p.choice("material").as_str() {
+                            "Ferrite N87" => SemiBhCurve::ferrite_n87(),
+                            "Custom B-H" => SemiBhCurve::from_bh_table(&table_points(&p.func("bh_table")))?,
+                            _ => SemiBhCurve::m19(),
+                        };
+                        SolenoidMag::Analytic {
+                            bh,
+                            n_turns: p.num("n_turns")?,
+                            a_c: p.num("a_c")?,
+                            l_c: p.num("l_c")?,
+                            k_stack: p.num("k_stack")?,
+                            a_g: p.num("a_g")?,
+                            g0: p.num("g0")?,
+                            g_min: p.num("g_min")?,
+                            gap_sign: p.num("gap_sign")?,
+                            r_leak: p.num("r_leak")?,
+                            l_leak: p.num("l_leak")?,
+                        }
+                    };
+                    let sp = SolenoidParams {
+                        mag,
+                        r0: p.num("r")?,
+                        tc_r: p.num("alpha_r")?,
+                        t_ref: p.num("T_ref")?,
+                        mass: p.num("mass")?,
+                        k_spring: p.num("k_spring")?,
+                        x_rest: p.num("x_rest")?,
+                        damping: p.num("b")?,
+                        x_min: p.num("x_min")?,
+                        x_max: p.num("x_max")?,
+                        k_stop: p.num("k_stop")?,
+                        c_stop: p.num("c_stop")?,
+                        f_ext: p.func("load"),
+                    };
+                    let mut st = SolenoidState::new(sp, n("p"), n("n"), p.num("x0")?, p.num("w0")?, t_amb);
+                    st.heat = heat_of_params(&p)?;
+                    let ei = push!(c, "", Kind::Solenoid(st));
+                    links_wanted.push((ei, c.id));
+                }
                 "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" => {}
                 other => return Err(format!("unknown circuit component '{other}'")),
             }
@@ -1191,8 +2172,14 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             continue;
         }
         // the reaction of the machine torque: the ground, or the body wired to the housing interface (stator)
+        let linear = matches!(&elems[ei].kind, Kind::Dcm(d) if d.linear) || matches!(&elems[ei].kind, Kind::Solenoid(_));
         let axis = project.comp(cid).map(|c| P { comp: c, project, case }.vec3("housing_axis")).transpose()?.unwrap_or([0.0, 0.0, 1.0]);
-        let rs = cx.reaction_shaft(cid, "housing", axis).map_err(|e| format!("{}: {e}", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")))?;
+        let rs = if linear {
+            cx.reaction_shaft_translation(cid, "housing", axis)
+        } else {
+            cx.reaction_shaft(cid, "housing", axis)
+        }
+        .map_err(|e| format!("{}: {e}", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")))?;
         let housing = (rs != gs).then_some(rs);
         let item = cx.sim.shaft_couple_add(12, sid, rs, -1, &[], -1, -1)?;
         // shaft state relative to the housing; a rotor counts its angle from the start, a coil's position is the shaft coordinate
@@ -1203,15 +2190,16 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 s[k] -= sh[k];
             }
         }
-        let linear = matches!(&elems[ei].kind, Kind::Dcm(d) if d.linear);
         let theta0 = if linear { 0.0 } else { s[0] };
         s[0] -= theta0;
         sync_machine(&mut elems[ei].kind, s, 0.0);
         if let Some(m) = mech_of(&mut elems[ei].kind) {
             m.ext = true;
         }
+        // Current-regulated drives (FOC, DC drive) cancel natural back-EMF damping; voltage-fed open-loop V/Hz keeps it.
+        let current_regulated = ctrls.iter().any(|k| k.machine == Some(ei) && matches!(k.kind, CtrlKind::Foc(_) | CtrlKind::Dc(_)));
         let damp = match project.comp(cid) {
-            Some(comp) if implicit && !ctrls.iter().any(|k| k.machine == Some(ei)) => em_damping(project, &comps, &nets, case, comp, &elems[ei].kind),
+            Some(comp) if implicit && !current_regulated => em_damping(project, &comps, &nets, case, comp, &elems[ei].kind),
             _ => 0.0,
         };
         if damp > 0.0 {
@@ -1225,7 +2213,6 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     // (Maxwell matrices of the part: the branch currents sum to I = C dV/dt + G V). Electrodes that are not wired
     // keep their imposed potential through a voltage source on a node of their own; time-varying space charge draws
     // the induced current Q_ρ·dg/dt from the electrode node.
-    let mut extra_nodes = 0usize;
     let mut el_links: Vec<(i32, usize)> = vec![];
     // parts with a port and the circuit node of each of their electrodes, to start them at the circuit's state of t = 0
     let mut el_starts: Vec<(std::sync::Arc<crate::fe::electro::Post>, Vec<usize>)> = vec![];
@@ -1252,8 +2239,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let gmax = port.g.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
         // negative branches (a discrete Maxwell matrix need not be an M-matrix: obtuse tetrahedra, electrodes that
         // screen each other) cannot be stamped: the circuit engine takes capacitors and resistors as positive. They
-        // are left out and reported with their size relative to the largest matrix entry.
-        let (mut neg_c, mut neg_g) = (0.0f64, 0.0f64);
+        // are left out and reported with their size relative to the matrix / local terminal scale.
+        let (mut neg_c, mut neg_g, mut neg_g_rel) = (0.0f64, 0.0f64, 0.0f64);
         for k in 0..n {
             for j in k..n {
                 let (a, b, c, g) = if j == k {
@@ -1267,8 +2254,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 if c < -1e-12 * cmax {
                     neg_c = neg_c.max(-c);
                 }
-                if g < -1e-12 * gmax {
+                // Compare dropped conductance against local terminal diagonal scale so weakly coupled
+                // electrodes still surface warnings even when another electrode dominates global gmax.
+                let g_scale = port.g[k][k].abs().min(port.g[j][j].abs());
+                let g_ref = if g_scale > 0.0 { g_scale } else { gmax };
+                if g < -1e-12 * g_ref {
                     neg_g = neg_g.max(-g);
+                    if g_ref > 0.0 {
+                        neg_g_rel = neg_g_rel.max(-g / g_ref);
+                    }
                 }
                 if c > 1e-12 * cmax {
                     elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::C { a, b, c, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }) });
@@ -1333,12 +2327,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         }
         if neg_c > 0.0 || neg_g > 0.0 {
             cx.log.push(format!(
-                "{}: circuit port: negative branches left out (largest capacitance {:.3e} F = {:.2e} of the largest matrix entry, conductance {:.3e} S = {:.2e}); refine the mesh between the electrodes if this is not small",
+                "{}: circuit port: negative branches left out (largest capacitance {:.3e} F = {:.2e} of the largest matrix entry, conductance {:.3e} S = {:.2e} of the local terminal diagonal); refine the mesh between the electrodes if this is not small",
                 post.name,
                 neg_c,
                 if cmax > 0.0 { neg_c / cmax } else { 0.0 },
                 neg_g,
-                if gmax > 0.0 { neg_g / gmax } else { 0.0 }
+                neg_g_rel
             ));
         }
         for e in &port.electrodes {
@@ -1356,11 +2350,50 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             cx.log.push(format!("{}: the elements have several relaxation times ε/σ; the circuit sees the part as C ∥ G without its relaxation modes", post.name));
         }
     }
+    // Magnetic circuit ports (`mag_mmf` / `mag_winding` wired to `Domain::Electric`)
+    let mut mag_ports: Vec<crate::mag::link::MagCircuitPort> = vec![];
+    for c in project.components.iter().filter(|c| matches!(c.kind.as_str(), "mag_mmf" | "mag_winding")) {
+        let has_elec = project.connections.iter().any(|x| {
+            (x.a.comp == c.id && matches!(x.a.interface.as_str(), "p" | "n"))
+                || (x.b.comp == c.id && matches!(x.b.interface.as_str(), "p" | "n"))
+        });
+        if !has_elec {
+            continue;
+        }
+        let p_node = nets.n(c.id, "p");
+        let n_node = nets.n(c.id, "n");
+        let mid = nets.n_nodes + extra_nodes;
+        extra_nodes += 1;
+        let pc = P { comp: c, project, case };
+        let r_init = if c.kind == "mag_mmf" {
+            pc.num("r").unwrap_or(1.0).max(1e-6)
+        } else {
+            (pc.num("r_dc").unwrap_or(0.5) + pc.num("r_end").unwrap_or(0.0)).max(1e-6)
+        };
+        let r_elem = elems.len();
+        elems.push(Elem { emit: false, ..Elem::new(&c.name, "R", Kind::R { a: p_node, b: mid, r: r_init, r0: r_init, heat: None }) });
+        let v_elem = elems.len();
+        elems.push(Elem {
+            emit: false,
+            ..Elem::new(&c.name, "V", Kind::V(Src { p: mid, n: n_node, last: 0.0, wave: Waveform::Dc(0.0), ac_mag: 0.0, ac_phase: 0.0 }))
+        });
+        mag_ports.push(crate::mag::link::MagCircuitPort {
+            comp_id: c.id,
+            comp_name: c.name.clone(),
+            r_elem,
+            v_elem,
+            p: p_node,
+            n: n_node,
+        });
+    }
     let mut circuit = Circuit::new(nets.n_nodes + extra_nodes, elems, legs, ctrls, opts)?;
     for (k, g) in port_gmin {
         if k > 0 && k < circuit.gmin.len() {
             circuit.gmin[k] = circuit.gmin[k].min(g);
         }
+    }
+    if project.study.dt > 0.0 {
+        circuit.set_step(project.study.dt);
     }
     circuit.init()?;
     // wired electrodes start at the node voltages of the circuit's initial state (the DC operating point, or the
@@ -1374,8 +2407,26 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let (c, n, u) = circuit.labels[i].clone();
         cx.ch(&c, &n, &u, Probe::Circuit(i));
     }
+    let conv_legs: HashMap<String, Vec<usize>> = conv
+        .iter()
+        .filter(|(_, ci)| !ci.taken)
+        .filter_map(|(cid, ci)| project.comp(*cid).map(|c| (c.name.clone(), ci.legs.clone())))
+        .collect();
     cx.log.push(format!("circuit: {} nodes, {} elements, {} output channels, {} motor(s) coupled to Chrono shafts", circuit.n_nodes, circuit.elems.len(), nl, links.len()));
-    Ok(Some(Runtime { circuit, links, zprobes, pure, electrodes: el_links }))
+    Ok(Some(Runtime {
+        circuit,
+        links,
+        zprobes,
+        pure,
+        electrodes: el_links,
+        conv_legs,
+        mag_ports,
+        saved_waves: HashMap::new(),
+        saved_ctrl: HashMap::new(),
+        saved_legs: HashMap::new(),
+        saved_loads: HashMap::new(),
+        live_locked: HashSet::new(),
+    }))
 }
 
 /// Electromagnetic damping c = −dT/dω [N·m·s] of a voltage-fed machine on a shaft, from the back-EMF at constant
@@ -1535,8 +2586,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     }
     {
         let cs = &p.study.circuit;
-        if !(cs.step == 0.0 || (cs.step.is_finite() && cs.step >= crate::model::MIN_TIME_STEP)) {
-            err(out, None, format!("Run Setup: the circuit time step must be 0 (automatic) or at least {} s", crate::model::fmt_sci(crate::model::MIN_TIME_STEP)));
+        if !(cs.step == 0.0 || (cs.step.is_finite() && cs.step >= crate::model::MIN_CIRCUIT_STEP)) {
+            err(out, None, format!("Run Setup: the circuit time step must be 0 (automatic) or at least {} s", crate::model::fmt_sci(crate::model::MIN_CIRCUIT_STEP)));
         }
         if !(cs.sw_points.is_finite() && cs.sw_points >= 1.0) {
             err(out, None, "Run Setup: steps per switching period must be at least 1".into());
@@ -1555,6 +2606,101 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     }
     if !pure && p.study.kind == StudyKind::Static && comps.iter().any(|c| matches!(c.kind.as_str(), "el_pmsm" | "el_induction")) {
         warn(out, None, "Static study: the circuit gives its DC operating point; three-phase machines carry no current there and apply no torque to their shafts (only DC motors do)".into());
+    }
+    if p.study.kind == StudyKind::Transient {
+        let cs = &p.study.circuit;
+        let choice_of = |c: &crate::model::Component, key: &str| -> String {
+            match c.params.get(key) {
+                Some(Value::Choice(s)) | Some(Value::Text(s)) => s.clone(),
+                _ => library::def(&c.kind).and_then(|d| d.param(key)).map(|p| p.default.display()).unwrap_or_default(),
+            }
+        };
+        let num_of = |c: &crate::model::Component, key: &str| -> Option<f64> {
+            match c.params.get(key).cloned().or_else(|| library::def(&c.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()))? {
+                Value::Num(v) => Some(v),
+                Value::Int(i) => Some(i as f64),
+                _ => None,
+            }
+        };
+        let has_switching = comps.iter().any(|c| {
+            matches!(
+                c.kind.as_str(),
+                "el_mosfet" | "el_igbt" | "el_diode" | "el_switch" | "el_pwm" | "el_comparator" | "el_schmitt" | "el_thermostat"
+            ) || (matches!(c.kind.as_str(), "el_half_bridge" | "el_hbridge" | "el_inverter3")
+                && choice_of(c, "model").starts_with("Switching"))
+        });
+        let has_inductive = comps.iter().any(|c| {
+            matches!(
+                c.kind.as_str(),
+                "el_inductor" | "el_coupled_inductors" | "el_transformer" | "el_saturable_inductor" | "el_solenoid" | "el_pmsm" | "el_induction" | "el_dc_motor" | "el_voice_coil"
+            )
+        });
+        let has_cap = comps.iter().any(|c| c.kind == "el_capacitor");
+        let has_reactive = has_inductive || has_cap;
+        let has_lc_or_ac_machine = (has_inductive && has_cap) || comps.iter().any(|c| matches!(c.kind.as_str(), "el_pmsm" | "el_induction"));
+
+        if cs.method == crate::model::CircuitMethod::Trapezoidal && has_switching && has_reactive {
+            warn(
+                out,
+                None,
+                "Run Setup → Electrical circuits: Trapezoidal integration is A-stable but not L-stable: stiff fast modes after switching events can ring with alternating-sign sawtooth oscillations. Choose 'TR-BDF2' (default, second-order L-stable) or 'BDF2 (Gear-2)' for switching circuits".into(),
+            );
+        }
+        if !cs.locate_events && has_switching {
+            warn(
+                out,
+                None,
+                "Run Setup → Electrical circuits: 'Locate switching events' is off: switching edges are quantized to the discrete step grid, causing artificial duty-ratio bias, sub-harmonic jitter and switching-loss error. Enable 'Locate switching events'".into(),
+            );
+        }
+        if cs.method == crate::model::CircuitMethod::BackwardEuler && has_lc_or_ac_machine {
+            warn(
+                out,
+                None,
+                "Run Setup → Electrical circuits: Backward Euler is first-order and introduces strong artificial numerical damping that attenuates LC resonances and AC waveforms. Choose 'TR-BDF2' (default, second-order L-stable) or 'Trapezoidal' (smooth linear circuits)".into(),
+            );
+        }
+        if !cs.adaptive && cs.step > 0.0 {
+            for c in &comps {
+                if (matches!(c.kind.as_str(), "el_half_bridge" | "el_hbridge" | "el_inverter3") && choice_of(c, "model").starts_with("Switching"))
+                    || c.kind == "el_pwm"
+                {
+                    if let Some(fsw) = num_of(c, "fsw").filter(|f| *f > 0.0) {
+                        let spp = 1.0 / (fsw * cs.step);
+                        if spp < 10.0 {
+                            warn(
+                                out,
+                                Some(c.id),
+                                format!(
+                                    "fixed circuit step {} s resolves only {:.1} steps per {} Hz switching period, distorting duty cycle and ripple; set circuit step to 0 (automatic), ≤ {} s, or enable adaptive stepping",
+                                    crate::model::fmt_sci(cs.step),
+                                    spp,
+                                    crate::model::fmt_num(fsw),
+                                    crate::model::fmt_sci(1.0 / (20.0 * fsw))
+                                ),
+                            );
+                        }
+                    }
+                } else if matches!(c.kind.as_str(), "el_vsource" | "el_isource") && choice_of(c, "wave") == "Sine" {
+                    if let Some(freq) = num_of(c, "freq").filter(|f| *f > 0.0) {
+                        let spp = 1.0 / (freq * cs.step);
+                        if spp < 10.0 {
+                            warn(
+                                out,
+                                Some(c.id),
+                                format!(
+                                    "fixed circuit step {} s resolves only {:.1} steps per {} Hz sine cycle, causing amplitude attenuation and phase lag; set circuit step to 0 (automatic), ≤ {} s, or enable adaptive stepping",
+                                    crate::model::fmt_sci(cs.step),
+                                    spp,
+                                    crate::model::fmt_num(freq),
+                                    crate::model::fmt_sci(1.0 / (20.0 * freq))
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
     machine_checks(p, &comps, &nets, out);
     source_loop_checks(p, &comps, &nets, out);
@@ -1583,21 +2729,21 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 let must = matches!((c.kind.as_str(), pt.name.as_str()), ("el_ground", _) | ("el_mosfet" | "el_igbt" | "el_switch", "g") | ("el_half_bridge" | "el_hbridge" | "el_inverter3", "dcp" | "dcn"));
                 if must {
                     err(out, id, format!("pin '{}' is not connected: wire it to the circuit (a gate to its driver, the DC pins to the DC link)", pt.name));
-                } else if !matches!(c.kind.as_str(), "el_voltmeter") && !(c.kind == "el_zprobe") && !(c.kind == "el_afe_ctrl" && pt.name == "n") {
+                } else if !is_optional_pin(c, &pt.name) {
                     warn(out, id, format!("pin '{}' is not connected (open): wire it to another pin, or to an Electrical Ground if it should be at 0 V", pt.name));
                 }
             }
         }
-        // controller sampling time: 0 (automatic) or within [1e-8 s, ∞)
+        // controller sampling time: 0 (automatic) or within [MIN_CIRCUIT_STEP, ∞)
         let step_ok = |c: &crate::model::Component| {
             match c.params.get("ts") {
-                Some(Value::Num(v)) => *v == 0.0 || (v.is_finite() && *v >= crate::model::MIN_TIME_STEP),
+                Some(Value::Num(v)) => *v == 0.0 || (v.is_finite() && *v >= crate::model::MIN_CIRCUIT_STEP),
                 _ => true,
             }
         };
         let pos = |k: &str| p.comp(c.id).map(|cc| matches!(cc.params.get(k), Some(Value::Num(v)) if *v <= 0.0)).unwrap_or(false);
         match c.kind.as_str() {
-            "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" if !step_ok(c) => err(out, id, format!("the sampling time must be 0 (automatic) or at least {} s", crate::model::fmt_sci(crate::model::MIN_TIME_STEP))),
+            "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" if !step_ok(c) => err(out, id, format!("the sampling time must be 0 (automatic) or at least {} s", crate::model::fmt_sci(crate::model::MIN_CIRCUIT_STEP))),
             "el_resistor" if pos("r") => warn(out, id, "the resistance is zero or negative (a tiny minimum resistance is used)".into()),
             "el_capacitor" if pos("c") => err(out, id, "the capacitance must be positive".into()),
             "el_inductor" if pos("l") => err(out, id, "the inductance must be positive".into()),
@@ -1689,6 +2835,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             for pt in def.interfaces.iter().filter(|x| x.domain == Domain::Electric) {
                 let n = nets.n(c.id, &pt.name);
+                if is_optional_pin(c, &pt.name) && nets.pins.get(&n).copied().unwrap_or(0) <= 1 {
+                    continue;
+                }
                 let r = find(&mut cparent, n);
                 if r != g && reported.insert(r) {
                     warn(out, Some(c.id), "part of the circuit has no connection to ground (its potential is arbitrary): wire one of its nodes to an Electrical Ground (an isolated transformer secondary needs its own ground too)".into());
@@ -1712,6 +2861,46 @@ enum Tie {
 /// Explicit port pairs of a component: the branches between its pins. The windings of a transformer, the gate of a
 /// transistor and the control inputs of a dependent source are ports of their own and tie nothing to the main
 /// branch. None: no electrical branch (ground, meters and probes, controllers: sense inputs only).
+fn is_optional_pin(c: &crate::model::Component, pin: &str) -> bool {
+    match c.kind.as_str() {
+        "el_voltmeter" | "el_zprobe" => true,
+        "el_afe_ctrl" if pin == "n" => true,
+        "el_opamp" | "el_comparator" | "el_schmitt" => matches!(pin, "vdd" | "vss") && !matches!(c.params.get("rail_powered"), Some(Value::Bool(true))),
+        "el_gate" => {
+            if matches!(c.params.get("internal_rails"), Some(Value::Bool(true))) && matches!(pin, "vdd" | "vss") {
+                return true;
+            }
+            let func = attr_choice(c, "func");
+            if pin == "en" && func != "TRI" {
+                return true;
+            }
+            let n_in = attr_num(c, "n_in").unwrap_or(2.0) as usize;
+            matches!((pin, n_in), ("b", 0..=1) | ("c", 0..=2) | ("d", 0..=3))
+                && !(func == "NOT" || func == "BUF" || func == "TRI")
+                || (matches!(func.as_str(), "NOT" | "BUF" | "TRI") && matches!(pin, "b" | "c" | "d"))
+                || (func == "MUX2" && pin == "d")
+        }
+        "el_dff" => {
+            matches!(pin, "rst" | "set" | "qn")
+                || (matches!(pin, "vdd" | "vss") && matches!(c.params.get("internal_rails"), Some(Value::Bool(true))))
+        }
+        "el_dlatch" => {
+            matches!(pin, "rst" | "qn")
+                || (matches!(pin, "vdd" | "vss") && matches!(c.params.get("internal_rails"), Some(Value::Bool(true))))
+        }
+        "el_pattern" => {
+            let w = attr_num(c, "width").unwrap_or(4.0).clamp(1.0, 8.0) as usize;
+            pin.strip_prefix('b').and_then(|s| s.parse::<usize>().ok()).is_some_and(|i| i >= w)
+        }
+        "el_adc" => {
+            (pin == "clk" && attr_num(c, "ts").unwrap_or(0.0) > 0.0)
+                || pin.strip_prefix('b').and_then(|s| s.parse::<usize>().ok()).is_some()
+        }
+        "el_dac" => pin.strip_prefix('b').and_then(|s| s.parse::<usize>().ok()).is_some(),
+        _ => false,
+    }
+}
+
 fn branches(c: &crate::model::Component, nets: &Nets) -> Option<Vec<(usize, usize, Tie)>> {
     let n = |pin: &str| nets.n(c.id, pin);
     Some(match c.kind.as_str() {
@@ -1725,6 +2914,60 @@ fn branches(c: &crate::model::Component, nets: &Nets) -> Option<Vec<(usize, usiz
         "el_coupled_inductors" | "el_transformer" | "el_ideal_transformer" => vec![(n("p1"), n("n1"), Tie::Dc), (n("p2"), n("n2"), Tie::Dc)],
         "el_switch" | "el_mosfet" => vec![(n("d"), n("s"), Tie::Dc)],
         "el_igbt" => vec![(n("c"), n("e"), Tie::Dc)],
+        "el_nmos" | "el_pmos" => vec![(n("d"), n("s"), Tie::Dc), (n("b"), n("s"), Tie::Dc)],
+        "el_npn" | "el_pnp" => vec![(n("c"), n("e"), Tie::Dc), (n("b"), n("e"), Tie::Dc)],
+        "el_opamp" | "el_comparator" => vec![(n("inp"), n("inm"), Tie::Dc), (n("out"), n("vss"), Tie::Dc), (n("vdd"), n("vss"), Tie::Dc)],
+        "el_schmitt" => vec![(n("in"), n("vss"), Tie::Dc), (n("out"), n("vss"), Tie::Dc), (n("vdd"), n("vss"), Tie::Dc)],
+        "el_gate" => {
+            let vss = n("vss");
+            let mut v = vec![(n("a"), vss, Tie::Dc), (n("out"), vss, Tie::Dc), (n("vdd"), vss, Tie::Dc)];
+            for p in ["b", "c", "d", "en"] {
+                let np = n(p);
+                if np != 0 {
+                    v.push((np, vss, Tie::Dc));
+                }
+            }
+            v
+        }
+        "el_dff" => {
+            let vss = n("vss");
+            ["d", "clk", "rst", "set", "q", "qn", "vdd"].into_iter().filter_map(|p| {
+                let np = n(p);
+                if np != 0 || matches!(p, "d" | "clk" | "q") { Some((np, vss, Tie::Dc)) } else { None }
+            }).collect()
+        }
+        "el_dlatch" => {
+            let vss = n("vss");
+            ["d", "en", "rst", "q", "qn", "vdd"].into_iter().filter_map(|p| {
+                let np = n(p);
+                if np != 0 || matches!(p, "d" | "en" | "q") { Some((np, vss, Tie::Dc)) } else { None }
+            }).collect()
+        }
+        "el_clock" => vec![(n("out"), n("vss"), Tie::Dc)],
+        "el_pattern" => {
+            let vss = n("vss");
+            let w = attr_num(c, "width").unwrap_or(4.0).clamp(1.0, 8.0) as usize;
+            (0..w).map(|i| (n(&format!("b{i}")), vss, Tie::Dc)).collect()
+        }
+        "el_adc" => {
+            let vr = n("vref_n");
+            let mut v = vec![(n("in"), vr, Tie::Dc)];
+            if n("clk") != 0 { v.push((n("clk"), vr, Tie::Dc)); }
+            for i in 0..8 {
+                let nb = n(&format!("b{i}"));
+                if nb != 0 { v.push((nb, vr, Tie::Dc)); }
+            }
+            v
+        }
+        "el_dac" => {
+            let vr = n("vref_n");
+            let mut v = vec![(n("out"), vr, Tie::Dc)];
+            for i in 0..8 {
+                let nb = n(&format!("b{i}"));
+                if nb != 0 { v.push((nb, vr, Tie::Dc)); }
+            }
+            v
+        }
         // converter legs: every output between the DC rails
         "el_half_bridge" => vec![(n("dcp"), n("out"), Tie::Dc), (n("out"), n("dcn"), Tie::Dc)],
         "el_hbridge" | "el_inverter3" => {
@@ -2160,6 +3403,20 @@ fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, o
             }
         }
     }
+    for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "mag_mmf" | "mag_winding")) {
+        let has_elec = p.connections.iter().any(|x| {
+            (x.a.comp == c.id && matches!(x.a.interface.as_str(), "p" | "n"))
+                || (x.b.comp == c.id && matches!(x.b.interface.as_str(), "p" | "n"))
+        });
+        if has_elec {
+            let (np, nn) = (nets.n(c.id, "p"), nets.n(c.id, "n"));
+            stamped.push((np, c.id));
+            stamped.push((nn, c.id));
+            join(&mut all, np, nn);
+            join(&mut tran, np, nn);
+            join(&mut dc, np, nn);
+        }
+    }
     let use_dc = p.study.kind == crate::model::StudyKind::Static || p.study.circuit.dc_init;
     let (ga, gt, gd) = (find(&mut all, 0), find(&mut tran, 0), find(&mut dc, 0));
     let mut seen_t = std::collections::HashSet::new();
@@ -2180,4 +3437,207 @@ fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, o
             out.push(Issue { error: true, comp: Some(cid), conn: None, msg: "a node of this component has no DC path to ground (only capacitors, current sources or machine windings lead to it): the DC operating point is undefined. Add a resistor to ground (e.g. 1 MΩ) or switch off 'start from the DC operating point'".into() });
         }
     }
+}
+
+/// Runs a DC Sweep parametric study (`StudyKind::DcSweep`), supporting single-variable DC sweeps
+/// and nested 2-variable parametric family sweeps across sources or component attributes.
+pub fn run_dc_sweep(
+    project: &Project,
+    case: usize,
+    res: &mut crate::run::CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    kpi_only: bool,
+    say: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let ds = &project.study.dc_sweep;
+    if ds.primary_comp.trim().is_empty() {
+        return Err("DC Sweep: primary sweep component is empty".into());
+    }
+    let n1 = ds.steps.max(2);
+    let make_grid = |start: f64, stop: f64, n: usize, log: bool| -> Result<Vec<f64>, String> {
+        if !start.is_finite() || !stop.is_finite() {
+            return Err("DC Sweep: sweep bounds must be finite".into());
+        }
+        if log {
+            if start <= 0.0 || stop <= 0.0 {
+                return Err("DC Sweep: log-spaced sweep bounds must be positive".into());
+            }
+            let (la, lb) = (start.ln(), stop.ln());
+            Ok((0..n).map(|i| (la + (lb - la) * (i as f64) / ((n - 1).max(1) as f64)).exp()).collect())
+        } else {
+            Ok((0..n).map(|i| start + (stop - start) * (i as f64) / ((n - 1).max(1) as f64)).collect())
+        }
+    };
+    let x_vals = make_grid(ds.start, ds.stop, n1, ds.log)?;
+    let has_outer = ds.secondary_enabled && !ds.secondary_comp.trim().is_empty() && !ds.secondary_values.is_empty();
+    let y_vals: Vec<f64> = if has_outer { ds.secondary_values.clone() } else { vec![0.0] };
+
+    let apply_val = |proj: &mut Project, comp_name: &str, attr: &str, val: f64| -> Result<(String, String), String> {
+        let comp = proj
+            .components
+            .iter_mut()
+            .find(|c| c.name == comp_name)
+            .ok_or_else(|| format!("DC Sweep: component '{comp_name}' not found"))?;
+        let key = if attr.trim().is_empty() {
+            match comp.kind.as_str() {
+                "el_vsource" | "el_isource" => {
+                    comp.params.insert("wave".into(), Value::Choice("DC".into()));
+                    "dc".to_string()
+                }
+                _ => return Err(format!("DC Sweep: specify parameter 'attr' for component '{comp_name}' ({})", comp.kind)),
+            }
+        } else {
+            if matches!(comp.kind.as_str(), "el_vsource" | "el_isource") && attr.trim() == "dc" {
+                comp.params.insert("wave".into(), Value::Choice("DC".into()));
+            }
+            attr.trim().to_string()
+        };
+        let unit = library::def(&comp.kind)
+            .and_then(|d| d.param(&key))
+            .map(|p| match p.kind {
+                library::ParamKind::Num(u) | library::ParamKind::Vec3(u) => u.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_else(|| match comp.kind.as_str() {
+                "el_vsource" => "V".into(),
+                "el_isource" => "A".into(),
+                _ => String::new(),
+            });
+        comp.params.insert(key.clone(), Value::Num(val));
+        Ok((key, unit))
+    };
+
+    let mut preview_proj = project.clone();
+    let (key1, x_unit) = apply_val(&mut preview_proj, ds.primary_comp.trim(), ds.primary_attr.trim(), x_vals[0])?;
+    let x_label = if ds.primary_attr.trim().is_empty() {
+        ds.primary_comp.trim().to_string()
+    } else {
+        format!("{}.{}", ds.primary_comp.trim(), key1)
+    };
+    let (key2, unit2) = if has_outer {
+        apply_val(&mut preview_proj, ds.secondary_comp.trim(), ds.secondary_attr.trim(), y_vals[0])?
+    } else {
+        (String::new(), String::new())
+    };
+    let fast_source1 = preview_proj
+        .components
+        .iter()
+        .find(|c| c.name == ds.primary_comp.trim())
+        .is_some_and(|c| matches!(c.kind.as_str(), "el_vsource" | "el_isource") && key1 == "dc");
+
+    let total = x_vals.len() * y_vals.len();
+    let mut done = 0usize;
+    let mut x_unit_final = x_unit;
+
+    for (j, &v2) in y_vals.iter().enumerate() {
+        let mut proj_outer = project.clone();
+        proj_outer.study.kind = crate::model::StudyKind::Static;
+        if has_outer {
+            apply_val(&mut proj_outer, ds.secondary_comp.trim(), &key2, v2)?;
+        }
+
+        let mut fast_built: Option<Built> = if fast_source1 {
+            let (_, xu) = apply_val(&mut proj_outer, ds.primary_comp.trim(), &key1, x_vals[0])?;
+            x_unit_final = xu;
+            Some(crate::assemble::assemble(&proj_outer, case)?)
+        } else {
+            None
+        };
+
+        let mut ch_meta: Vec<(String, String, String)> = Vec::new();
+        let mut ch_series: Vec<Vec<f64>> = Vec::new();
+        let mut rec: Option<super::viz::Recorder> = None;
+
+        for (i, &v1) in x_vals.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::run::STOPPED.into());
+            }
+            let mut b = if let Some(mut fb) = fast_built.take() {
+                if let Some(rt) = fb.circuit.as_mut() {
+                    for e in &mut rt.circuit.elems {
+                        if e.comp == ds.primary_comp.trim() {
+                            match &mut e.kind {
+                                Kind::V(s) | Kind::I(s) => {
+                                    s.wave = Waveform::Dc(v1);
+                                    s.last = v1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                fb
+            } else {
+                let mut proj_i = proj_outer.clone();
+                let (_, xu) = apply_val(&mut proj_i, ds.primary_comp.trim(), &key1, v1)?;
+                x_unit_final = xu;
+                crate::assemble::assemble(&proj_i, case)?
+            };
+
+            b.do_static(project.study.static_nonlinear)?;
+            if let Some(rt) = b.circuit.as_mut() {
+                rt.circuit.collect();
+                if i == 0 {
+                    ch_meta = rt.circuit.labels.clone();
+                    ch_series = vec![Vec::with_capacity(x_vals.len()); ch_meta.len()];
+                }
+                for (k, v) in rt.circuit.out.iter().enumerate() {
+                    if k < ch_series.len() {
+                        ch_series[k].push(*v);
+                    }
+                }
+                if !kpi_only && j == 0 {
+                    let r = rec.get_or_insert_with(|| super::viz::Recorder::new(&proj_outer, rt, case));
+                    r.sample_at(rt, Some(v1));
+                }
+            }
+            if fast_source1 {
+                fast_built = Some(b);
+            }
+            done += 1;
+            progress(done as f32 / total.max(1) as f32);
+        }
+
+        if let Some(r) = rec.take() {
+            let mut viz = r.finish();
+            viz.sweep_name = x_label.clone();
+            viz.sweep_unit = x_unit_final.clone();
+            if has_outer {
+                viz.sweep_secondary = if unit2.is_empty() {
+                    format!("{} = {}", ds.secondary_comp.trim(), crate::model::fmt_num(v2))
+                } else {
+                    format!("{} = {} {}", ds.secondary_comp.trim(), crate::model::fmt_num(v2), unit2)
+                };
+            }
+            res.circ = Some(viz);
+        }
+
+        let suffix = if has_outer {
+            format!(" ({}={} {})", ds.secondary_comp.trim(), crate::model::fmt_num(v2), unit2)
+        } else {
+            String::new()
+        };
+        for ((comp, ch_name, unit), vals) in ch_meta.into_iter().zip(ch_series) {
+            if vals.len() != x_vals.len() {
+                continue;
+            }
+            let name = if suffix.is_empty() { ch_name } else { format!("{ch_name}{suffix}") };
+            res.curves.push(crate::run::Curve {
+                comp,
+                name,
+                x_name: x_label.clone(),
+                x_unit: x_unit_final.clone(),
+                unit,
+                x: x_vals.clone(),
+                y: vals,
+                log_x: ds.log,
+                log_y: false,
+                domain: crate::run::CurveDomain::Circuit,
+            });
+        }
+    }
+
+    say(format!("DC Sweep '{}': {} curves × {} points", x_label, res.curves.len(), x_vals.len()));
+    Ok(())
 }

@@ -1,4 +1,4 @@
-//! Shockley diode (I_s = 1 pA, n = 1, V_T = 25.852 mV as in the engine) behind 100 Ω, driven by a staircase of source
+//! Shockley diode (I_s = 1 pA, n = 1, V_T at 25 °C as in the engine) behind 100 Ω, driven by a staircase of source
 //! voltages 1, 10, 3, 30, 0.5 V with 0.1 ms edges. Each edge asks the Newton iteration for a junction voltage step of
 //! many V_T, which the voltage limiter must compress (ngspice `pnjlim`: V_old + V_T·ln(1 + ΔV/V_T), always forward for
 //! a forward step; the old `2 + ln(arg − 2)` form kicked the junction backwards for 2 V_T < ΔV < 2.135 V_T).
@@ -9,7 +9,7 @@
 use crate::common::*;
 
 fn solve_vd(v: f64) -> f64 {
-    let (is, nvt, r) = (1e-12, 0.025852, 100.0);
+    let (is, nvt, r) = (1e-12, omp::circuit::semi::thermal_voltage(25.0), 100.0);
     let (mut lo, mut hi) = (0.0, v);
     for _ in 0..200 {
         let m = 0.5 * (lo + hi);

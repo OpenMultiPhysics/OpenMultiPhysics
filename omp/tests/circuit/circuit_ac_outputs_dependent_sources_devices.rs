@@ -114,8 +114,8 @@ fn ac_sweep_reports_dependent_sources_transformer_diodes_and_legs() {
     check("T1", "primary voltage amplitude", 1.0);
     check("T1", "secondary voltage amplitude", 0.25);
     check("T1", "primary current amplitude", 0.25 / 10.0 / 4.0);
-    // Shockley diode: bias point by bisection
-    let (is, nvt) = (1e-12_f64, 0.025852_f64);
+    // Shockley diode: bias point by bisection (25 °C)
+    let (is, nvt) = (1e-12_f64, omp::circuit::semi::thermal_voltage(25.0));
     let (mut lo, mut hi) = (0.0_f64, 5.0_f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);

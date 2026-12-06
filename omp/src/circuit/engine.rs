@@ -31,10 +31,17 @@
 //! * DC operating point (capacitors open, inductors short) and AC small-signal analysis around it.
 
 use super::control::{hbridge_duties, Controller, CtrlKind, Leg, Meas};
-use crate::model::CircuitMethod;
+use crate::model::{CircuitMethod, MIN_CIRCUIT_STEP};
 use super::devices::{SwitchKind, SwitchSpec};
-use super::linalg::{solve_complex, Lu, Mat};
+use super::linalg::{solve_complex_auto, CircuitMatrix, ComplexCircuitMatrix, DEFAULT_SPARSE_THRESHOLD};
+use super::logic::{
+    AdcModel, ClockGen, ComparatorModel, DacModel, DffModel, DLatchModel, LogicGateModel, OpAmpModel, PatternGen,
+    SchmittModel,
+};
 use super::machines::{y3, Dcm, Im, Pmsm};
+use super::semi::{
+    pnjlim, BjtState, EkvmosState, MnaSink, SatInductorState, ShockleyState, SolenoidState,
+};
 use super::thermal::Heat;
 use super::waveform::{pwm_next_edge, Waveform};
 use num_complex::Complex64;
@@ -172,6 +179,27 @@ impl Sw {
         sw
     }
 
+    /// Updates the steady-state junction temperature and temperature-dependent parameters
+    /// from the present conduction loss (used in static electro-thermal coupling).
+    pub fn update_static_tj(&mut self, t_amb: f64) {
+        let th = self.spec.thermal;
+        let tj = if self.ext_case {
+            (self.t_case + self.p_cond * th.r_jc.max(0.0)).min(500.0)
+        } else if th.r_jc > 0.0 || th.r_ca > 0.0 {
+            (t_amb + self.p_cond * (th.r_jc.max(0.0) + th.r_ca.max(0.0))).min(500.0)
+        } else {
+            t_amb
+        };
+        self.set_tj(tj);
+    }
+
+    /// Sets the junction temperature [°C] directly and refreshes the temperature-dependent parameters.
+    pub fn set_tj(&mut self, tj: f64) {
+        self.tj = tj;
+        self.tj_max = self.tj_max.max(tj);
+        self.refresh_params();
+    }
+
     /// Temperature dependent parameters at the present junction temperature.
     fn refresh_params(&mut self) {
         let sp = &self.spec;
@@ -273,6 +301,38 @@ pub enum Kind {
     Tec(super::cells::Tec),
     /// photovoltaic cell / module (single-diode model, Newton-linearized Norton equivalent)
     Pv(super::cells::Pv),
+    /// 4-terminal compact EKV v2.6 MOSFET (`el_nmos`, `el_pmos`)
+    Mosfet(EkvmosState),
+    /// Gummel-Poon / Ebers-Moll BJT (`el_npn`, `el_pnp`)
+    Bjt(BjtState),
+    /// upgraded Shockley diode with series resistance, depletion/transit cap, and temperature scaling
+    Shockley(ShockleyState),
+    /// behavioral single-pole slew-rate-limited op-amp (`el_opamp`)
+    OpAmp(OpAmpModel),
+    /// behavioral comparator with hysteresis (`el_comparator`)
+    Comparator(ComparatorModel),
+    /// behavioral Schmitt trigger (`el_schmitt`)
+    Schmitt(SchmittModel),
+    /// behavioral CMOS / tri-state logic gate (`el_gate`)
+    Gate(LogicGateModel),
+    /// edge-triggered D flip-flop (`el_dff`)
+    Dff(DffModel),
+    /// level-sensitive D latch (`el_dlatch`)
+    DLatch(DLatchModel),
+    /// digital clock generator (`el_clock`)
+    Clock(ClockGen),
+    /// multi-bit digital pattern generator (`el_pattern`)
+    Pattern(PatternGen),
+    /// N-bit ADC (`el_adc`)
+    Adc(AdcModel),
+    /// N-bit DAC (`el_dac`)
+    Dac(DacModel),
+    /// saturable nonlinear inductor (`el_saturable_inductor`)
+    SatInd(SatInductorState),
+    /// electro-mechanical solenoid actuator (`el_solenoid`)
+    Solenoid(SolenoidState),
+    /// Thevenin/Norton companion port for external magnetic winding (`mag_mmf` / `mag_winding`) coupling
+    MagPort { p: Node, n: Node, br: usize, r_th: f64, v_th: f64, r_dc: f64, i: f64, v: f64 },
 }
 
 /// Mutable thermal node of a component, if it has one.
@@ -285,6 +345,15 @@ pub fn heat_mut(kind: &mut Kind) -> Option<&mut Heat> {
         Kind::Dcm(m) => m.heat.as_mut(),
         Kind::Batt(b) => b.heat.as_mut(),
         Kind::Pv(c) => c.heat.as_mut(),
+        Kind::Mosfet(m) => m.heat.as_mut(),
+        Kind::Bjt(b) => b.heat.as_mut(),
+        Kind::Shockley(s) => s.heat.as_mut(),
+        Kind::OpAmp(o) => o.heat.as_mut(),
+        Kind::Gate(g) => g.heat.as_mut(),
+        Kind::Dff(d) => d.heat.as_mut(),
+        Kind::DLatch(l) => l.heat.as_mut(),
+        Kind::SatInd(s) => s.heat.as_mut(),
+        Kind::Solenoid(s) => s.heat.as_mut(),
         _ => None,
     }
 }
@@ -351,6 +420,61 @@ pub fn set_heat_temp(kind: &mut Kind, t: f64) {
                 h.set_temp(t);
             }
         }
+        Kind::Mosfet(m) => {
+            if let Some(h) = &mut m.heat {
+                h.set_temp(t);
+                m.tj = h.t;
+                m.tj_max = m.tj_max.max(m.tj);
+            }
+        }
+        Kind::Bjt(b) => {
+            if let Some(h) = &mut b.heat {
+                h.set_temp(t);
+                b.tj = h.t;
+                b.tj_max = b.tj_max.max(b.tj);
+            }
+        }
+        Kind::Shockley(s) => {
+            if let Some(h) = &mut s.heat {
+                h.set_temp(t);
+                s.tj = h.t;
+                s.tj_max = s.tj_max.max(s.tj);
+            }
+        }
+        Kind::SatInd(s) => {
+            if let Some(h) = &mut s.heat {
+                h.set_temp(t);
+                let ht = h.t;
+                s.refresh_temp(ht);
+            }
+        }
+        Kind::Solenoid(s) => {
+            if let Some(h) = &mut s.heat {
+                h.set_temp(t);
+                let ht = h.t;
+                s.refresh_temp(ht);
+            }
+        }
+        Kind::OpAmp(o) => {
+            if let Some(h) = &mut o.heat {
+                h.set_temp(t);
+            }
+        }
+        Kind::Gate(g) => {
+            if let Some(h) = &mut g.heat {
+                h.set_temp(t);
+            }
+        }
+        Kind::Dff(d) => {
+            if let Some(h) = &mut d.heat {
+                h.set_temp(t);
+            }
+        }
+        Kind::DLatch(l) => {
+            if let Some(h) = &mut l.heat {
+                h.set_temp(t);
+            }
+        }
         _ => {}
     }
 }
@@ -396,6 +520,15 @@ pub fn heat_of(kind: &Kind) -> Option<&Heat> {
         Kind::Dcm(m) => m.heat.as_ref(),
         Kind::Batt(b) => b.heat.as_ref(),
         Kind::Pv(c) => c.heat.as_ref(),
+        Kind::Mosfet(m) => m.heat.as_ref(),
+        Kind::Bjt(b) => b.heat.as_ref(),
+        Kind::Shockley(s) => s.heat.as_ref(),
+        Kind::OpAmp(o) => o.heat.as_ref(),
+        Kind::Gate(g) => g.heat.as_ref(),
+        Kind::Dff(d) => d.heat.as_ref(),
+        Kind::DLatch(l) => l.heat.as_ref(),
+        Kind::SatInd(s) => s.heat.as_ref(),
+        Kind::Solenoid(s) => s.heat.as_ref(),
         _ => None,
     }
 }
@@ -420,7 +553,19 @@ impl Elem {
     fn n_branch(&self) -> usize {
         match &self.kind {
             Kind::Ind(l) => l.nw,
-            Kind::V(_) | Kind::Vcvs { .. } | Kind::Cccs { .. } | Kind::Xfmr { .. } | Kind::AvgLeg { .. } | Kind::Dcm(_) | Kind::Ammeter(_) | Kind::Batt(_) | Kind::Tec(_) => 1,
+            Kind::V(_)
+            | Kind::Vcvs { .. }
+            | Kind::Cccs { .. }
+            | Kind::Xfmr { .. }
+            | Kind::AvgLeg { .. }
+            | Kind::Dcm(_)
+            | Kind::Ammeter(_)
+            | Kind::Batt(_)
+            | Kind::Tec(_)
+            | Kind::OpAmp(_)
+            | Kind::SatInd(_)
+            | Kind::Solenoid(_)
+            | Kind::MagPort { .. } => 1,
             Kind::Ccvs { .. } => 2,
             _ => 0,
         }
@@ -477,6 +622,18 @@ pub struct Options {
     /// user step (0: automatic) and steps per switching period of the automatic choice
     pub step: f64,
     pub sw_points: f64,
+    /// unknown-count threshold at or above which `faer` CSC sparse LU replaces dense LU
+    pub sparse_threshold: usize,
+    /// enable Gmin / source-stepping / pseudo-transient continuation fallback in `dc_op`
+    pub continuation: bool,
+    /// enable Newton non-convergence snapshot rollback and step-halving in transient runs
+    pub step_halving: bool,
+    /// default logic rail supply voltage when gates use internal rails [V]
+    pub logic_vdd_default: f64,
+    /// default normalized low-input threshold `V_IL / (V_DD - V_SS)`
+    pub logic_vil_frac: f64,
+    /// default normalized high-input threshold `V_IH / (V_DD - V_SS)`
+    pub logic_vih_frac: f64,
 }
 
 impl Default for Options {
@@ -496,6 +653,12 @@ impl Default for Options {
             t_amb: 25.0,
             step: 0.0,
             sw_points: 50.0,
+            sparse_threshold: DEFAULT_SPARSE_THRESHOLD,
+            continuation: true,
+            step_halving: true,
+            logic_vdd_default: 1.8,
+            logic_vil_frac: 0.3,
+            logic_vih_frac: 0.7,
         }
     }
 }
@@ -508,7 +671,7 @@ enum Mode {
 
 /// Matrix / right-hand side being stamped.
 struct St<'a> {
-    a: &'a mut Mat,
+    a: &'a mut CircuitMatrix,
     z: &'a mut Vec<f64>,
 }
 
@@ -519,11 +682,14 @@ impl St<'_> {
     }
     #[inline]
     fn m(&mut self, r: Option<usize>, c: Option<usize>, v: f64) {
-        if let (Some(r), Some(c)) = (r, c) {
+        if v != 0.0 && let (Some(r), Some(c)) = (r, c) {
             self.a.add(r, c, v);
         }
     }
     fn cond(&mut self, p: Node, n: Node, g: f64) {
+        if g == 0.0 {
+            return;
+        }
         let (rp, rn) = (Self::row(p), Self::row(n));
         self.m(rp, rp, g);
         self.m(rn, rn, g);
@@ -532,13 +698,67 @@ impl St<'_> {
     }
     /// current `i` injected into node `n`
     fn inj(&mut self, n: Node, i: f64) {
-        if let Some(r) = Self::row(n) {
+        if i != 0.0 && let Some(r) = Self::row(n) {
             self.z[r] += i;
         }
     }
     fn rhs(&mut self, row: usize, v: f64) {
         self.z[row] += v;
     }
+}
+
+impl MnaSink for St<'_> {
+    #[inline]
+    fn add_mat(&mut self, r_node: Node, c_node: Node, val: f64) {
+        if val != 0.0 && let (Some(r), Some(c)) = (Self::row(r_node), Self::row(c_node)) {
+            self.a.add(r, c, val);
+        }
+    }
+    #[inline]
+    fn add_rhs(&mut self, node: Node, val: f64) {
+        if val != 0.0 && let Some(r) = Self::row(node) {
+            self.z[r] += val;
+        }
+    }
+    #[inline]
+    fn add_br_mat(&mut self, br_row: usize, col_node: Node, val: f64) {
+        if val != 0.0 && let Some(c) = Self::row(col_node) {
+            self.a.add(br_row, c, val);
+        }
+    }
+    #[inline]
+    fn add_mat_br(&mut self, row_node: Node, br_col: usize, val: f64) {
+        if val != 0.0 && let Some(r) = Self::row(row_node) {
+            self.a.add(r, br_col, val);
+        }
+    }
+    #[inline]
+    fn add_br_br(&mut self, br_row: usize, br_col: usize, val: f64) {
+        if val != 0.0 {
+            self.a.add(br_row, br_col, val);
+        }
+    }
+    #[inline]
+    fn add_br_rhs(&mut self, br_row: usize, val: f64) {
+        if val != 0.0 {
+            self.z[br_row] += val;
+        }
+    }
+}
+
+/// Exact parameter sensitivities `dJ / dp_k` from a DC or AC circuit adjoint solve.
+#[derive(Clone, Debug, Default)]
+pub struct CircuitGrads {
+    /// `(elem_idx, dJ/dR)` for resistors and inductor winding resistances.
+    pub elem_r: Vec<(usize, f64)>,
+    /// `(elem_idx, dJ/dC)` for capacitors (AC).
+    pub elem_c: Vec<(usize, f64)>,
+    /// `(elem_idx, dJ/dL)` for inductors (AC).
+    pub elem_l: Vec<(usize, f64)>,
+    /// `(elem_idx, dJ/dV)` for voltage sources (DC value or AC magnitude).
+    pub elem_v: Vec<(usize, f64)>,
+    /// `(elem_idx, dJ/dI)` for current sources (DC value or AC magnitude).
+    pub elem_i: Vec<(usize, f64)>,
 }
 
 /// Circuit with its time-domain state.
@@ -554,10 +774,11 @@ pub struct Circuit {
     pub t: f64,
     n_unk: usize,
     pub x: Vec<f64>,
-    a: Mat,
+    mat: CircuitMatrix,
     z: Vec<f64>,
-    lu: Option<Lu>,
-    a_fact: Vec<f64>,
+    dc_scale: f64,
+    ptc_c: f64,
+    ptc_x_prev: Vec<f64>,
     gates: Vec<bool>,
     /// the next step starts after a switching event / source jump: re-initialize the derivatives
     restart: bool,
@@ -640,23 +861,6 @@ pub struct Stats {
     pub fallbacks: u64,
 }
 
-/// pn-junction voltage limiter of the Newton iteration (ngspice `DEVpnjlim`). A forward step larger than 2 vt is
-/// compressed to a logarithmic one, `vold + vt ln(1 + (vnew - vold)/vt)`, which is positive and smaller than the
-/// requested step for every step > 2 vt (the older `2 + ln(arg - 2)` form turns negative just above 2 vt and kicks the
-/// junction backwards). A large reverse step from a forward-biased state lands on `vcrit`.
-fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> f64 {
-    if vnew > vcrit && (vnew - vold).abs() > 2.0 * vt {
-        if vold > 0.0 {
-            let arg = 1.0 + (vnew - vold) / vt;
-            if arg > 0.0 { vold + vt * arg.ln() } else { vcrit }
-        } else {
-            vt * (vnew / vt).max(1e-12).ln()
-        }
-    } else {
-        vnew
-    }
-}
-
 impl Circuit {
     pub fn new(n_nodes: usize, mut elems: Vec<Elem>, legs: Vec<Leg>, ctrls: Vec<Controller>, opts: Options) -> Result<Circuit, String> {
         let mut nb = 0;
@@ -665,7 +869,22 @@ impl Circuit {
             nb += e.n_branch();
         }
         let n_unk = n_nodes.saturating_sub(1) + nb;
-        let nonlinear = elems.iter().any(|e| matches!(e.kind, Kind::Diode { .. } | Kind::Pv(_)));
+        let nonlinear = elems.iter().any(|e| {
+            matches!(
+                e.kind,
+                Kind::Diode { .. }
+                    | Kind::Pv(_)
+                    | Kind::Mosfet(_)
+                    | Kind::Bjt(_)
+                    | Kind::Shockley(_)
+                    | Kind::OpAmp(_)
+                    | Kind::SatInd(_)
+                    | Kind::Solenoid(_)
+                    | Kind::Gate(_)
+                    | Kind::Comparator(_)
+                    | Kind::Schmitt(_)
+            )
+        });
         // heated components start at the ambient temperature plus their initial rise
         let t_amb = opts.t_amb;
         for e in elems.iter_mut() {
@@ -712,6 +931,61 @@ impl Circuit {
                         h.init(t_amb);
                     }
                 }
+                Kind::Mosfet(m) => {
+                    if let Some(h) = &mut m.heat {
+                        h.init(t_amb);
+                        m.tj = h.t;
+                        m.tj_max = m.tj_max.max(m.tj);
+                    }
+                }
+                Kind::Bjt(b) => {
+                    if let Some(h) = &mut b.heat {
+                        h.init(t_amb);
+                        b.tj = h.t;
+                        b.tj_max = b.tj_max.max(b.tj);
+                    }
+                }
+                Kind::Shockley(s) => {
+                    if let Some(h) = &mut s.heat {
+                        h.init(t_amb);
+                        s.tj = h.t;
+                        s.tj_max = s.tj_max.max(s.tj);
+                    }
+                }
+                Kind::SatInd(s) => {
+                    if let Some(h) = &mut s.heat {
+                        h.init(t_amb);
+                        let ht = h.t;
+                        s.refresh_temp(ht);
+                    }
+                }
+                Kind::Solenoid(s) => {
+                    if let Some(h) = &mut s.heat {
+                        h.init(t_amb);
+                        let ht = h.t;
+                        s.refresh_temp(ht);
+                    }
+                }
+                Kind::OpAmp(o) => {
+                    if let Some(h) = &mut o.heat {
+                        h.init(t_amb);
+                    }
+                }
+                Kind::Gate(g) => {
+                    if let Some(h) = &mut g.heat {
+                        h.init(t_amb);
+                    }
+                }
+                Kind::Dff(d) => {
+                    if let Some(h) = &mut d.heat {
+                        h.init(t_amb);
+                    }
+                }
+                Kind::DLatch(l) => {
+                    if let Some(h) = &mut l.heat {
+                        h.init(t_amb);
+                    }
+                }
                 Kind::Tec(m) => {
                     if !m.ext_h {
                         m.t_h = t_amb + 273.15;
@@ -726,16 +1000,22 @@ impl Circuit {
         let gates = vec![false; legs.len() * 2];
         let mut marg_idx = vec![];
         for (i, e) in elems.iter().enumerate() {
-            if let Kind::Sw(s) = &e.kind {
-                if matches!(s.gate, Gate::Pin { .. }) {
+            match &e.kind {
+                Kind::Sw(s) => {
+                    if matches!(s.gate, Gate::Pin { .. }) {
+                        marg_idx.push((i, 0u8));
+                    }
+                    if s.spec.kind == SwitchKind::Igbt {
+                        marg_idx.push((i, 1));
+                    }
+                    if s.spec.diode.is_some() {
+                        marg_idx.push((i, 2));
+                    }
+                }
+                Kind::Comparator(_) | Kind::Schmitt(_) => {
                     marg_idx.push((i, 0u8));
                 }
-                if s.spec.kind == SwitchKind::Igbt {
-                    marg_idx.push((i, 1));
-                }
-                if s.spec.diode.is_some() {
-                    marg_idx.push((i, 2));
-                }
+                _ => {}
             }
         }
         let has_nat = !marg_idx.is_empty();
@@ -763,6 +1043,7 @@ impl Circuit {
             partners[v[1]].push(v[0]);
         }
         let fallbacks = vec![0; elems.len()];
+        let mat = CircuitMatrix::with_threshold(n_unk, opts.sparse_threshold);
         let mut c = Circuit {
             elems,
             n_nodes,
@@ -773,10 +1054,11 @@ impl Circuit {
             t: 0.0,
             n_unk,
             x: vec![0.0; n_unk],
-            a: Mat::zeros(n_unk),
+            mat,
             z: vec![0.0; n_unk],
-            lu: None,
-            a_fact: vec![],
+            dc_scale: 1.0,
+            ptc_c: 0.0,
+            ptc_x_prev: vec![],
             gates,
             restart: true,
             nonlinear,
@@ -913,27 +1195,51 @@ impl Circuit {
                         // gate driven by a source: handled by the source frequency
                     }
                 }
+                Kind::Clock(c) => {
+                    if c.freq > 0.0 {
+                        h = h.min(1.0 / (c.freq * 16.0));
+                    }
+                }
+                Kind::Pattern(p) => {
+                    if p.f_bit > 0.0 {
+                        h = h.min(1.0 / (p.f_bit * 8.0));
+                    }
+                }
+                Kind::Adc(a) => {
+                    if a.ts > 0.0 {
+                        h = h.min(a.ts);
+                    }
+                }
                 _ => {}
             }
         }
         for k in &self.ctrls {
             h = h.min(k.ts);
         }
-        h.max(1e-12)
+        h.max(MIN_CIRCUIT_STEP)
     }
 
     // ------------------------------------------------------------------------------ stamping
 
-    fn stamp(&mut self, mode: Mode, t: f64) {
+    fn stamp(&mut self, mode: Mode, t: f64, x: &[f64]) {
         let nn = self.n_nodes;
-        self.a.clear();
+        self.mat.clear();
         self.z.iter_mut().for_each(|v| *v = 0.0);
-        let mut st = St { a: &mut self.a, z: &mut self.z };
+        let ptc_g = match mode {
+            Mode::Tran { cf, .. } if self.ptc_c > 0.0 => cf.a0 * self.ptc_c,
+            _ => 0.0,
+        };
+        let mut st = St { a: &mut self.mat, z: &mut self.z };
         for k in 1..nn {
-            st.a.add(k - 1, k - 1, self.gmin[k]);
+            st.a.add(k - 1, k - 1, self.gmin[k] + ptc_g);
+            if ptc_g > 0.0 && let Some(&vp) = self.ptc_x_prev.get(k - 1) {
+                st.z[k - 1] += ptc_g * vp;
+            }
         }
+        let dc_scale = self.dc_scale;
+        let ptc = self.ptc_c > 0.0;
         for e in &self.elems {
-            stamp_elem(e, &mut st, mode, t, nn);
+            stamp_elem(e, &mut st, mode, t, nn, x, dc_scale, ptc);
         }
     }
 
@@ -943,47 +1249,119 @@ impl Circuit {
         if self.n_unk == 0 {
             return Ok(vec![]);
         }
-        if self.lu.is_none() || self.a_fact != self.a.a {
-            self.lu = Lu::factor_tol(&self.a, self.lu_tol);
-            self.a_fact = self.a.a.clone();
-        }
-        match &self.lu {
-            Some(lu) => Ok(lu.solve(&self.z)),
-            None => Err("the circuit equations are singular: check for a missing ground, floating nodes without a DC path, a loop of voltage sources / inductors, or a cut set of current sources".into()),
-        }
+        self.mat.factor_tol(self.lu_tol)?;
+        self.mat.solve(&self.z)
     }
 
-    /// Resolves nonlinear devices and switch states for the step at time `t`. With `frozen` the switch
-    /// states are kept (only Shockley diodes iterate): the caller watches the switching margins.
-    /// Returns true if the iteration changed a switch state.
-    fn solve_step(&mut self, mode: Mode, t: f64, frozen: bool) -> Result<bool, String> {
+    /// Resolves nonlinear devices and switch states for the step at time `t`. Returns `(flipped, converged)`.
+    fn solve_step_core(&mut self, mode: Mode, t: f64, frozen: bool) -> Result<(bool, bool), String> {
         let mut xk = self.x.clone();
         let mut converged = false;
         let mut flipped = false;
         let max = self.opts.max_iter.max(2);
+        let nn = self.n_nodes;
+        let is_dc = matches!(mode, Mode::Dc) || self.ptc_c > 0.0;
+        let cf_opt = match mode {
+            Mode::Dc => None,
+            Mode::Tran { cf, .. } => Some(cf),
+        };
         for it in 0..max {
-            // Newton operating points of Shockley diodes
+            // Newton operating points of nonlinear semiconductor and magnetic devices
             if self.nonlinear {
                 for e in self.elems.iter_mut() {
-                    if let Kind::Diode { a, k, is, nvt, vd, id } = &mut e.kind {
-                        let vnew = Self::volt(&xk, *a) - Self::volt(&xk, *k);
-                        let vcrit = *nvt * (*nvt / (std::f64::consts::SQRT_2 * *is)).ln();
-                        *vd = pnjlim(vnew, *vd, *nvt, vcrit);
-                        *id = *is * ((*vd / *nvt).min(80.0).exp() - 1.0);
-                    }
-                    if let Kind::Pv(c) = &mut e.kind {
-                        c.refresh(t);
-                        let v = Self::volt(&xk, c.p) - Self::volt(&xk, c.n);
-                        let (i, g) = c.current(v, c.i_op);
-                        c.v0 = v;
-                        c.i_op = i;
-                        c.g_op = g;
+                    let b = nn - 1 + e.br;
+                    match &mut e.kind {
+                        Kind::Diode { a, k, is, nvt, vd, id } => {
+                            let vnew = Self::volt(&xk, *a) - Self::volt(&xk, *k);
+                            let vcrit = *nvt * (*nvt / (std::f64::consts::SQRT_2 * *is)).ln();
+                            *vd = pnjlim(vnew, *vd, *nvt, vcrit);
+                            *id = *is * ((*vd / *nvt).min(80.0).exp() - 1.0);
+                        }
+                        Kind::Pv(c) => {
+                            c.refresh(t);
+                            let v = Self::volt(&xk, c.p) - Self::volt(&xk, c.n);
+                            let (i, g) = c.current(v, c.i_op);
+                            c.v0 = v;
+                            c.i_op = i;
+                            c.g_op = g;
+                        }
+                        Kind::Mosfet(m) => {
+                            let v = [
+                                Self::volt(&xk, m.nodes[0]),
+                                Self::volt(&xk, m.nodes[1]),
+                                Self::volt(&xk, m.nodes[2]),
+                                Self::volt(&xk, m.nodes[3]),
+                            ];
+                            m.update_newton(v);
+                        }
+                        Kind::Bjt(bj) => {
+                            let v = [
+                                Self::volt(&xk, bj.int_nodes[0]),
+                                Self::volt(&xk, bj.int_nodes[1]),
+                                Self::volt(&xk, bj.int_nodes[2]),
+                            ];
+                            bj.update_newton_intrinsic(v);
+                        }
+                        Kind::Shockley(s) => {
+                            let v_ak = Self::volt(&xk, s.a) - Self::volt(&xk, s.k);
+                            s.update_newton(v_ak, cf_opt);
+                        }
+                        Kind::OpAmp(o) => {
+                            let v_nodes = [
+                                Self::volt(&xk, o.inp),
+                                Self::volt(&xk, o.inm),
+                                Self::volt(&xk, o.out),
+                                Self::volt(&xk, o.vdd),
+                                Self::volt(&xk, o.vss),
+                            ];
+                            let v1 = xk.get(b).copied().unwrap_or(0.0);
+                            o.update_newton(v_nodes, v1);
+                        }
+                        Kind::SatInd(s) => {
+                            let i_tr = xk.get(b).copied().unwrap_or(0.0);
+                            s.update_newton(i_tr);
+                        }
+                        Kind::Solenoid(s) => {
+                            let i_tr = xk.get(b).copied().unwrap_or(0.0);
+                            s.update_newton(i_tr, is_dc);
+                        }
+                        Kind::Gate(g) if is_dc => {
+                            let v_in = [
+                                Self::volt(&xk, g.inputs[0]),
+                                Self::volt(&xk, g.inputs[1]),
+                                Self::volt(&xk, g.inputs[2]),
+                                Self::volt(&xk, g.inputs[3]),
+                            ];
+                            g.update_dc(v_in, Self::volt(&xk, g.en), Self::volt(&xk, g.vdd), Self::volt(&xk, g.vss));
+                        }
+                        Kind::Comparator(c) if is_dc => {
+                            c.set_dc(Self::volt(&xk, c.inp), Self::volt(&xk, c.inm));
+                        }
+                        Kind::Schmitt(s) if is_dc => {
+                            s.update_state(Self::volt(&xk, s.in_pin), Self::volt(&xk, s.vdd), Self::volt(&xk, s.vss));
+                            s.prepare_step(0.0);
+                        }
+                        _ => {}
                     }
                 }
             }
-            self.stamp(mode, t);
+            if is_dc {
+                for e in self.elems.iter_mut() {
+                    if let Kind::Dac(d) = &mut e.kind {
+                        let mut bv = [0.0; 12];
+                        for k in 0..d.bits as usize {
+                            bv[k] = Self::volt(&xk, d.bit_pins[k]);
+                        }
+                        d.decode(None, &bv[..d.bits as usize], Self::volt(&xk, d.vref_n));
+                    }
+                }
+            }
+            self.stamp(mode, t, &xk);
             let xn = self.solve_linear()?;
             self.stats.iterations += 1;
+            if xn.iter().any(|v| !v.is_finite()) {
+                return Err("non-finite circuit solution".into());
+            }
             let changed = !frozen && self.update_states(&xn);
             flipped |= changed;
             let mut dev = 0.0f64;
@@ -999,52 +1377,128 @@ impl Circuit {
                 break;
             }
         }
+        self.x = xk;
+        // Keep nonlinear device operating points synced with the final x
+        if self.nonlinear {
+            for e in self.elems.iter_mut() {
+                let b = nn - 1 + e.br;
+                match &mut e.kind {
+                    Kind::Diode { a, k, is, nvt, vd, id } => {
+                        let v = Self::volt(&self.x, *a) - Self::volt(&self.x, *k);
+                        *vd = v;
+                        *id = *is * ((*vd / *nvt).min(80.0).exp() - 1.0);
+                    }
+                    Kind::Mosfet(m) => {
+                        let v = [
+                            Self::volt(&self.x, m.nodes[0]),
+                            Self::volt(&self.x, m.nodes[1]),
+                            Self::volt(&self.x, m.nodes[2]),
+                            Self::volt(&self.x, m.nodes[3]),
+                        ];
+                        m.sync_voltages(v);
+                    }
+                    Kind::Bjt(bj) => {
+                        let v = [
+                            Self::volt(&self.x, bj.int_nodes[0]),
+                            Self::volt(&self.x, bj.int_nodes[1]),
+                            Self::volt(&self.x, bj.int_nodes[2]),
+                        ];
+                        bj.v_op = v;
+                        bj.eval = bj.params.eval_intrinsic(v[0], v[1], v[2], bj.tj);
+                    }
+                    Kind::Shockley(s) => {
+                        let v_ak = Self::volt(&self.x, s.a) - Self::volt(&self.x, s.k);
+                        s.update_newton(v_ak, cf_opt);
+                    }
+                    Kind::OpAmp(o) => {
+                        let v_nodes = [
+                            Self::volt(&self.x, o.inp),
+                            Self::volt(&self.x, o.inm),
+                            Self::volt(&self.x, o.out),
+                            Self::volt(&self.x, o.vdd),
+                            Self::volt(&self.x, o.vss),
+                        ];
+                        let v1 = self.x.get(b).copied().unwrap_or(0.0);
+                        o.update_newton(v_nodes, v1);
+                    }
+                    Kind::SatInd(s) => {
+                        let i_tr = self.x.get(b).copied().unwrap_or(0.0);
+                        s.update_newton(i_tr);
+                    }
+                    Kind::Solenoid(s) => {
+                        let i_tr = self.x.get(b).copied().unwrap_or(0.0);
+                        s.update_newton(i_tr, is_dc);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok((flipped, converged))
+    }
+
+    /// Resolves nonlinear devices and switch states for the step at time `t`. With `frozen` the switch
+    /// states are kept: the caller watches the switching margins.
+    /// Returns true if the iteration changed a switch state.
+    fn solve_step(&mut self, mode: Mode, t: f64, frozen: bool) -> Result<bool, String> {
+        let (flipped, converged) = self.solve_step_core(mode, t, frozen)?;
         if !converged {
             self.stats.unconverged += 1;
         }
-        self.x = xk;
         Ok(flipped)
     }
 
-    /// Re-evaluates the on / off states of switches and diodes for the trial solution; true if any changed.
+    /// Re-evaluates the on / off states of switches, diodes, comparators, and Schmitt triggers for the trial solution; true if any changed.
     fn update_states(&mut self, x: &[f64]) -> bool {
         let mut changed = false;
         for e in self.elems.iter_mut() {
-            if let Kind::Sw(s) = &mut e.kind {
-                let v = Self::volt(x, s.d) - Self::volt(x, s.s);
-                // gate
-                let g = match s.gate {
-                    Gate::Off => false,
-                    Gate::Driven(_) => s.gate_on,
-                    Gate::Pin { g, th } => Self::volt(x, g) - Self::volt(x, s.s) > th,
-                };
-                if g != s.gate_on {
-                    s.gate_on = g;
-                    changed = true;
-                }
-                // transistor branch of an IGBT: conducts while the current is positive
-                if s.spec.kind == SwitchKind::Igbt {
-                    let on = if !s.gate_on {
-                        false
-                    } else if s.tr_on {
-                        (v - s.v_ce0) / s.r_ce >= -1e-9
-                    } else {
-                        v > s.v_ce0 + 1e-9
+            match &mut e.kind {
+                Kind::Sw(s) => {
+                    let v = Self::volt(x, s.d) - Self::volt(x, s.s);
+                    // gate
+                    let g = match s.gate {
+                        Gate::Off => false,
+                        Gate::Driven(_) => s.gate_on,
+                        Gate::Pin { g, th } => Self::volt(x, g) - Self::volt(x, s.s) > th,
                     };
-                    if on != s.tr_on {
-                        s.tr_on = on;
+                    if g != s.gate_on {
+                        s.gate_on = g;
+                        changed = true;
+                    }
+                    // transistor branch of an IGBT: conducts while the current is positive
+                    if s.spec.kind == SwitchKind::Igbt {
+                        let on = if !s.gate_on {
+                            false
+                        } else if s.tr_on {
+                            (v - s.v_ce0) / s.r_ce >= -1e-9
+                        } else {
+                            v > s.v_ce0 + 1e-9
+                        };
+                        if on != s.tr_on {
+                            s.tr_on = on;
+                            changed = true;
+                        }
+                    }
+                    // diode: anode = source, cathode = drain
+                    if s.spec.diode.is_some() {
+                        let vd = -v;
+                        let on = if s.d_on { (vd - s.vf) / s.rd >= -1e-9 } else { vd > s.vf + 1e-9 };
+                        if on != s.d_on {
+                            s.d_on = on;
+                            changed = true;
+                        }
+                    }
+                }
+                Kind::Comparator(c) => {
+                    if c.update_state(Self::volt(x, c.inp), Self::volt(x, c.inm)) {
                         changed = true;
                     }
                 }
-                // diode: anode = source, cathode = drain
-                if s.spec.diode.is_some() {
-                    let vd = -v;
-                    let on = if s.d_on { (vd - s.vf) / s.rd >= -1e-9 } else { vd > s.vf + 1e-9 };
-                    if on != s.d_on {
-                        s.d_on = on;
+                Kind::Schmitt(s) => {
+                    if s.update_state(Self::volt(x, s.in_pin), Self::volt(x, s.vdd), Self::volt(x, s.vss)) {
                         changed = true;
                     }
                 }
+                _ => {}
             }
         }
         changed
@@ -1232,11 +1686,29 @@ impl Circuit {
                 }
         }
         for e in &self.elems {
-            if let Kind::V(s) | Kind::I(s) = &e.kind
-                && let Some(te) = s.wave.next_break(t0, tb)
-                && te > t0 + tol && te < tb {
-                    tb = te;
+            match &e.kind {
+                Kind::V(s) | Kind::I(s) => {
+                    if let Some(te) = s.wave.next_break(t0, tb) && te > t0 + tol && te < tb {
+                        tb = te;
+                    }
                 }
+                Kind::Clock(c) => {
+                    if let Some(te) = c.next_break(t0, tb) && te > t0 + tol && te < tb {
+                        tb = te;
+                    }
+                }
+                Kind::Pattern(p) => {
+                    if let Some(te) = p.next_break(t0, tb) && te > t0 + tol && te < tb {
+                        tb = te;
+                    }
+                }
+                Kind::Adc(a) => {
+                    if a.ts > 0.0 && a.next_sample_t > t0 + tol && a.next_sample_t < tb {
+                        tb = a.next_sample_t;
+                    }
+                }
+                _ => {}
+            }
         }
         tb
     }
@@ -1306,9 +1778,11 @@ impl Circuit {
         }
     }
 
-    /// Source values of a stage ending at `t_src` (edges: the value just before the end), machine companions.
+    /// Source values of a stage ending at `t_src` (edges: the value just before the end), machine companions,
+    /// behavioral logic delays, and solenoid stroke predictions.
     fn prepare_stage(&mut self, t0: f64, h: f64, t_src: f64, cf: Coef) {
         let edge = self.opts.locate_events;
+        let x = &self.x;
         for e in self.elems.iter_mut() {
             match &mut e.kind {
                 Kind::V(s) | Kind::I(s) => {
@@ -1317,16 +1791,52 @@ impl Circuit {
                 }
                 Kind::Pmsm(m) => m.prepare(t0, h, cf),
                 Kind::Im(m) => m.prepare(t0, h, cf),
+                Kind::Solenoid(s) => s.prepare(t0, h),
+                Kind::Comparator(c) => c.prepare_step(h),
+                Kind::Schmitt(s) => s.prepare_step(h),
+                Kind::Gate(g) => {
+                    let v_in = [
+                        Self::volt(x, g.inputs[0]),
+                        Self::volt(x, g.inputs[1]),
+                        Self::volt(x, g.inputs[2]),
+                        Self::volt(x, g.inputs[3]),
+                    ];
+                    g.prepare_step(v_in, Self::volt(x, g.en), Self::volt(x, g.vdd), Self::volt(x, g.vss), h);
+                }
+                Kind::Dff(d) => d.prepare_step(h),
+                Kind::DLatch(l) => {
+                    l.prepare_step(
+                        Self::volt(x, l.d),
+                        Self::volt(x, l.en),
+                        Self::volt(x, l.rst),
+                        Self::volt(x, l.vdd),
+                        Self::volt(x, l.vss),
+                        h,
+                    );
+                }
+                Kind::Adc(a) => a.prepare_step(h),
+                Kind::Dac(d) => {
+                    let mut bv = [0.0; 12];
+                    for k in 0..d.bits as usize {
+                        bv[k] = Self::volt(x, d.bit_pins[k]);
+                    }
+                    d.decode(None, &bv[..d.bits as usize], Self::volt(x, d.vref_n));
+                    d.prepare_step(h);
+                }
                 _ => {}
             }
         }
     }
 
     /// One solved and committed stage of length `h` from `t0` (sources evaluated at `t_src`).
-    fn run_stage(&mut self, cf: Coef, h: f64, t0: f64, t_src: f64, frozen: bool) -> Result<bool, String> {
+    /// Returns `(flipped, converged)`.
+    fn run_stage(&mut self, cf: Coef, h: f64, t0: f64, t_src: f64, frozen: bool) -> Result<(bool, bool), String> {
         self.t = t0;
         self.prepare_stage(t0, h, t_src, cf);
-        let flipped = self.solve_step(Mode::Tran { h, cf }, t0 + h, frozen)?;
+        let (flipped, converged) = self.solve_step_core(Mode::Tran { h, cf }, t0 + h, frozen)?;
+        if !converged && self.opts.step_halving {
+            return Ok((flipped, false));
+        }
         self.stage_frozen = frozen;
         self.commit(h, cf);
         self.h_last = h;
@@ -1336,14 +1846,14 @@ impl Circuit {
         if self.opts.adaptive {
             self.shift_slots();
         }
-        Ok(flipped)
+        Ok((flipped, converged))
     }
 
     /// Consistent initialization at the start of a step after a switching event: the circuit is solved once
     /// with the dynamic states frozen (a tiny backward-Euler step) in the new topology, which gives the state
     /// derivatives (capacitor currents, inductor voltages, machine terminal voltages) the trapezoidal stage needs.
     fn refresh_derivs(&mut self, t0: f64, h: f64) -> Result<(), String> {
-        let eps = (1e-3 * h).max(1e-15);
+        let eps = (1e-3 * h).max(1e-18);
         let cf = Coef::be(eps);
         let nn = self.n_nodes;
         let locate = self.opts.locate_events;
@@ -1352,6 +1862,7 @@ impl Circuit {
                 Kind::V(s) | Kind::I(s) => s.last = s.wave.eval(if locate { if s.wave.has_edges() { t0 + 1e-6 * h } else { t0 } } else { t0 + h }),
                 Kind::Pmsm(m) => m.prepare(t0, eps, cf),
                 Kind::Im(m) => m.prepare(t0, eps, cf),
+                Kind::Solenoid(s) => s.prepare(t0, eps),
                 _ => {}
             }
         }
@@ -1382,6 +1893,44 @@ impl Circuit {
                 }
                 Kind::Pmsm(m) => m.set_terminal_voltage([Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])]),
                 Kind::Im(m) => m.set_terminal_voltage([Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])]),
+                Kind::Mosfet(m) => {
+                    let v = [
+                        Self::volt(&x, m.nodes[0]),
+                        Self::volt(&x, m.nodes[1]),
+                        Self::volt(&x, m.nodes[2]),
+                        Self::volt(&x, m.nodes[3]),
+                    ];
+                    m.refresh_derivs(v, cf);
+                }
+                Kind::Bjt(bj) => {
+                    let v = [
+                        Self::volt(&x, bj.int_nodes[0]),
+                        Self::volt(&x, bj.int_nodes[1]),
+                        Self::volt(&x, bj.int_nodes[2]),
+                    ];
+                    bj.refresh_derivs(v, cf);
+                }
+                Kind::Shockley(s) => s.refresh_derivs(Self::volt(&x, s.a) - Self::volt(&x, s.k), cf),
+                Kind::SatInd(s) => {
+                    let cur = x[nn - 1 + br];
+                    let v = Self::volt(&x, s.p) - Self::volt(&x, s.n);
+                    s.refresh_derivs(cur, v);
+                }
+                Kind::Solenoid(s) => {
+                    let cur = x[nn - 1 + br];
+                    let v = Self::volt(&x, s.p) - Self::volt(&x, s.n);
+                    s.refresh_derivs(cur, v);
+                }
+                Kind::OpAmp(o) => {
+                    let v_nodes = [
+                        Self::volt(&x, o.inp),
+                        Self::volt(&x, o.inm),
+                        Self::volt(&x, o.out),
+                        Self::volt(&x, o.vdd),
+                        Self::volt(&x, o.vss),
+                    ];
+                    o.refresh_derivs(v_nodes, x[nn - 1 + br], cf);
+                }
                 // quantities integrated by the trapezoidal rule start from their value in the new topology
                 Kind::Sw(s) => {
                     let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
@@ -1448,6 +1997,12 @@ impl Circuit {
                         out.push((k.v, (k.r * b.i - k.v) / (k.r * k.c).max(1e-30)));
                     }
                 }
+                Kind::Mosfet(m) => out.extend_from_slice(&m.lte_slots()),
+                Kind::Bjt(b) => out.extend_from_slice(&b.lte_slots()),
+                Kind::Shockley(s) => out.push(s.lte_slot()),
+                Kind::SatInd(s) => out.push(s.lte_slot()),
+                Kind::Solenoid(s) => out.push(s.lte_slot()),
+                Kind::OpAmp(o) => out.extend_from_slice(&o.lte_slots()),
                 _ => {}
             }
         }
@@ -1501,9 +2056,14 @@ impl Circuit {
     fn margins(&self, x: &[f64], out: &mut Vec<f64>) {
         out.clear();
         for e in &self.elems {
-            if let Kind::Sw(s) = &e.kind {
-                let (m, n) = Self::sw_margins(x, s);
-                out.extend_from_slice(&m[..n]);
+            match &e.kind {
+                Kind::Sw(s) => {
+                    let (m, n) = Self::sw_margins(x, s);
+                    out.extend_from_slice(&m[..n]);
+                }
+                Kind::Comparator(c) => out.push(c.margin(Self::volt(x, c.inp), Self::volt(x, c.inm))),
+                Kind::Schmitt(s) => out.push(s.margin(Self::volt(x, s.in_pin), Self::volt(x, s.vdd), Self::volt(x, s.vss))),
+                _ => {}
             }
         }
     }
@@ -1540,18 +2100,22 @@ impl Circuit {
     /// Switches the state behind margin `k`.
     fn flip(&mut self, k: usize) {
         let (i, what) = self.marg_idx[k];
-        if let Kind::Sw(s) = &mut self.elems[i].kind {
-            match what {
+        match &mut self.elems[i].kind {
+            Kind::Sw(s) => match what {
                 0 => s.gate_on = !s.gate_on,
                 1 => s.tr_on = !s.tr_on,
                 _ => s.d_on = !s.d_on,
-            }
+            },
+            Kind::Comparator(c) => c.high = !c.high,
+            Kind::Schmitt(s) => s.input_high = !s.input_high,
+            _ => {}
         }
     }
 
     // ---- stepping
 
     fn take_snapshot(&mut self, t0: f64) {
+        let tol = self.time_tol();
         let sn = &mut self.snap;
         sn.t = self.t;
         sn.x.clone_from(&self.x);
@@ -1564,7 +2128,7 @@ impl Circuit {
         sn.sl_cur.clone_from(&self.sl_cur);
         sn.sl_prev.clone_from(&self.sl_prev);
         sn.prev_valid = self.prev_valid;
-        let due = self.ctrls.iter().any(|c| t0 >= c.next_t - 1e-9 * c.ts);
+        let due = self.ctrls.iter().any(|c| t0 >= c.next_t - tol);
         sn.ctrls = if due { Some(self.ctrls.clone()) } else { None };
     }
 
@@ -1588,10 +2152,11 @@ impl Circuit {
     }
 
     /// Takes one accepted step of at most `h_want` that ends no later than `t_end`; returns its length.
-    /// Steps rejected by the error control or shortened to land on a switching instant are repeated.
+    /// Steps rejected by the error control, shortened to land on a switching instant, or halved on Newton
+    /// non-convergence are repeated cleanly from the step-start snapshot.
     fn step_once(&mut self, h_want: f64, t_end: f64) -> Result<f64, String> {
         let t0 = self.t;
-        let rej = self.opts.adaptive || self.has_nat;
+        let rej = self.opts.adaptive || self.has_nat || (self.opts.step_halving && self.nonlinear);
         if rej {
             self.take_snapshot(t0);
         }
@@ -1599,8 +2164,9 @@ impl Circuit {
         let mut tries = 0;
         self.ev_tries = 0;
         self.unfrozen = false;
+        let max_tries = if self.opts.step_halving { 32 } else { 24 };
         loop {
-            match self.try_step(h_want, t_end, h_force, tries >= 24, tries > 0)? {
+            match self.try_step(h_want, t_end, h_force, tries >= max_tries, tries > 0)? {
                 Out::Done(h) => return Ok(h),
                 Out::Retry(h) => {
                     self.restore_snapshot();
@@ -1638,7 +2204,7 @@ impl Circuit {
                 }
             }
         };
-        if (t_end - (t0 + h)).abs() < 1e-12 * h.max(1e-12) {
+        if (t_end - (t0 + h)).abs() < 1e-12 * h.max(MIN_CIRCUIT_STEP) {
             h = rem;
         }
         if h <= 0.0 || !h.is_finite() {
@@ -1655,7 +2221,7 @@ impl Circuit {
         if restart_step {
             self.refresh_derivs(t0, h)?;
         }
-        let h_ev_min = (1e-3 * self.h_sub).max(1e-15);
+        let h_ev_min = (1e-3 * self.h_sub).max(1e-18);
         let mut frozen = locate && !force && self.has_nat && !self.unfrozen;
         let mut m_a: Vec<f64> = vec![];
         let mut m_b: Vec<f64> = vec![];
@@ -1676,6 +2242,7 @@ impl Circuit {
             CircuitMethod::Trapezoidal | CircuitMethod::Bdf2 => restart_step || self.h_last <= 0.0,
             CircuitMethod::BackwardEuler => false,
         };
+        let can_halve = self.opts.step_halving && !force && h > 2.0 * MIN_CIRCUIT_STEP;
         let mut sg: Option<Vec<(f64, f64)>> = None;
         let mut t_a = t0;
         if comp {
@@ -1683,7 +2250,21 @@ impl Circuit {
             let h2 = h - h1;
             // the averaged legs of an open-loop duty see the duty at the end of the stage
             self.set_avg_duties(t0 + h1);
-            let fl = self.run_stage(Coef::tr(h1), h1, t0, t0 + h1, frozen)?;
+            let (fl, conv) = match self.run_stage(Coef::tr(h1), h1, t0, t0 + h1, frozen) {
+                Ok(r) => r,
+                Err(_) if can_halve => {
+                    self.be_retry = true;
+                    return Ok(Out::Retry((0.5 * h).max(MIN_CIRCUIT_STEP)));
+                }
+                Err(e) => return Err(e),
+            };
+            if !conv {
+                if can_halve {
+                    self.be_retry = true;
+                    return Ok(Out::Retry((0.5 * h).max(MIN_CIRCUIT_STEP)));
+                }
+                self.stats.unconverged += 1;
+            }
             if fl && !restart_step && !force {
                 // a switch state changed inside the step (unlocated event): redo the step as a restart step
                 self.be_retry = true;
@@ -1710,7 +2291,21 @@ impl Circuit {
                 t_a = t0 + h1;
             }
             self.set_avg_duties(t1);
-            let fl = self.run_stage(Coef::bdf2(h2, h1), h2, t0 + h1, t1, frozen)?;
+            let (fl, conv) = match self.run_stage(Coef::bdf2(h2, h1), h2, t0 + h1, t1, frozen) {
+                Ok(r) => r,
+                Err(_) if can_halve => {
+                    self.be_retry = true;
+                    return Ok(Out::Retry((0.5 * h).max(MIN_CIRCUIT_STEP)));
+                }
+                Err(e) => return Err(e),
+            };
+            if !conv {
+                if can_halve {
+                    self.be_retry = true;
+                    return Ok(Out::Retry((0.5 * h).max(MIN_CIRCUIT_STEP)));
+                }
+                self.stats.unconverged += 1;
+            }
             if fl && !restart_step && !force {
                 self.be_retry = true;
                 return Ok(Out::Retry(h));
@@ -1722,7 +2317,21 @@ impl Circuit {
                 CircuitMethod::Trapezoidal => Coef::tr(h),
                 _ => Coef::bdf2(h, self.h_last),
             };
-            let fl = self.run_stage(cf, h, t0, t1, frozen)?;
+            let (fl, conv) = match self.run_stage(cf, h, t0, t1, frozen) {
+                Ok(r) => r,
+                Err(_) if can_halve => {
+                    self.be_retry = true;
+                    return Ok(Out::Retry((0.5 * h).max(MIN_CIRCUIT_STEP)));
+                }
+                Err(e) => return Err(e),
+            };
+            if !conv {
+                if can_halve {
+                    self.be_retry = true;
+                    return Ok(Out::Retry((0.5 * h).max(MIN_CIRCUIT_STEP)));
+                }
+                self.stats.unconverged += 1;
+            }
             if fl && !restart_step && !force && !be_step && method != CircuitMethod::BackwardEuler {
                 self.be_retry = true;
                 return Ok(Out::Retry(h));
@@ -1876,8 +2485,9 @@ impl Circuit {
                         l.r[0] = l.r0[0] * f;
                     }
                 }
-                Kind::Diode { a, k: kk, id, .. } => {
-                    let _ = (a, kk, id);
+                Kind::Diode { a, k: kk, is, nvt, vd, id } => {
+                    *vd = Self::volt(&x, *a) - Self::volt(&x, *kk);
+                    *id = *is * ((*vd / *nvt).min(80.0).exp() - 1.0);
                 }
                 Kind::Sw(s) => {
                     let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
@@ -2012,6 +2622,120 @@ impl Circuit {
                     m.e += 0.5 * (m.pw + pw) * h;
                     m.val = cur;
                     m.pw = pw;
+                }
+                Kind::Mosfet(m) => {
+                    let v = [
+                        Self::volt(&x, m.nodes[0]),
+                        Self::volt(&x, m.nodes[1]),
+                        Self::volt(&x, m.nodes[2]),
+                        Self::volt(&x, m.nodes[3]),
+                    ];
+                    m.commit(v, h, cf, t_amb);
+                }
+                Kind::Bjt(bj) => {
+                    let v_int = [
+                        Self::volt(&x, bj.int_nodes[0]),
+                        Self::volt(&x, bj.int_nodes[1]),
+                        Self::volt(&x, bj.int_nodes[2]),
+                    ];
+                    let v_ext = [
+                        Self::volt(&x, bj.nodes[0]),
+                        Self::volt(&x, bj.nodes[1]),
+                        Self::volt(&x, bj.nodes[2]),
+                    ];
+                    bj.commit(v_int, v_ext, h, cf, t_amb);
+                }
+                Kind::Shockley(s) => {
+                    s.commit(Self::volt(&x, s.a) - Self::volt(&x, s.k), h, cf, t_amb);
+                }
+                Kind::OpAmp(o) => {
+                    let v_nodes = [
+                        Self::volt(&x, o.inp),
+                        Self::volt(&x, o.inm),
+                        Self::volt(&x, o.out),
+                        Self::volt(&x, o.vdd),
+                        Self::volt(&x, o.vss),
+                    ];
+                    o.commit(v_nodes, x[nn - 1 + br], h, cf, t_amb);
+                }
+                Kind::Comparator(c) => {
+                    c.commit(
+                        Self::volt(&x, c.inp),
+                        Self::volt(&x, c.inm),
+                        Self::volt(&x, c.out),
+                        Self::volt(&x, c.vdd),
+                        Self::volt(&x, c.vss),
+                        cf,
+                    );
+                }
+                Kind::Schmitt(s) => {
+                    s.commit(
+                        Self::volt(&x, s.in_pin),
+                        Self::volt(&x, s.out),
+                        Self::volt(&x, s.vdd),
+                        Self::volt(&x, s.vss),
+                        cf,
+                    );
+                }
+                Kind::Gate(g) => {
+                    let v_in = [
+                        Self::volt(&x, g.inputs[0]),
+                        Self::volt(&x, g.inputs[1]),
+                        Self::volt(&x, g.inputs[2]),
+                        Self::volt(&x, g.inputs[3]),
+                    ];
+                    g.commit(
+                        v_in,
+                        Self::volt(&x, g.en),
+                        Self::volt(&x, g.out),
+                        Self::volt(&x, g.vdd),
+                        Self::volt(&x, g.vss),
+                        h,
+                        cf,
+                        t_amb,
+                    );
+                }
+                Kind::Dff(d) => {
+                    d.commit(
+                        t1,
+                        [Self::volt(&x, d.d), Self::volt(&x, d.clk), Self::volt(&x, d.rst), Self::volt(&x, d.set)],
+                        [Self::volt(&x, d.q), Self::volt(&x, d.qn)],
+                        Self::volt(&x, d.vdd),
+                        Self::volt(&x, d.vss),
+                        h,
+                        cf,
+                        t_amb,
+                    );
+                }
+                Kind::DLatch(l) => {
+                    l.commit(
+                        [Self::volt(&x, l.d), Self::volt(&x, l.en), Self::volt(&x, l.rst)],
+                        [Self::volt(&x, l.q), Self::volt(&x, l.qn)],
+                        Self::volt(&x, l.vdd),
+                        Self::volt(&x, l.vss),
+                        h,
+                        cf,
+                        t_amb,
+                    );
+                }
+                Kind::Adc(a) => {
+                    a.commit(t1, Self::volt(&x, a.in_pin), Self::volt(&x, a.vref_n), Self::volt(&x, a.clk), cf);
+                }
+                Kind::Dac(d) => {
+                    d.commit(Self::volt(&x, d.out), Self::volt(&x, d.vref_n));
+                }
+                Kind::SatInd(s) => {
+                    let cur = x[nn - 1 + br];
+                    let v_pn = Self::volt(&x, s.p) - Self::volt(&x, s.n);
+                    s.commit(cur, v_pn, h, cf, t_amb);
+                }
+                Kind::Solenoid(s) => {
+                    let cur = x[nn - 1 + br];
+                    s.commit(t1, cur, h, cf, t_amb);
+                }
+                Kind::MagPort { p, n, i, v, .. } => {
+                    *i = x[nn - 1 + br];
+                    *v = Self::volt(&x, *p) - Self::volt(&x, *n);
                 }
                 _ => {}
             }
@@ -2237,7 +2961,136 @@ impl Circuit {
             // the real DC link and grid voltages at t = 0, before the first step is solved (otherwise they see 0 V and fall
             // back to a nominal value); the outputs at t = 0 are collected from this state too, so that pre-charged
             // capacitors and inductors (initial conditions) show their voltages and currents at the first output point
-            if self.refresh_derivs(0.0, 1e-6).is_err() {
+            let h_init = if self.opts.step > 0.0 {
+                self.opts.step.min(1e-6)
+            } else if self.h_sub > 0.0 {
+                self.h_sub.min(1e-6)
+            } else {
+                1e-6
+            };
+            if self.refresh_derivs(0.0, h_init).is_ok() {
+                let x = self.x.clone();
+                let nn = self.n_nodes;
+                for e in self.elems.iter_mut() {
+                    let br = e.br;
+                    match &mut e.kind {
+                        Kind::C { i0, i, .. } => *i = *i0,
+                        Kind::Sw(s) => {
+                            let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
+                            let (i_tr, i_d) = s.currents(v);
+                            s.v_ds = v;
+                            s.v_ds_prev = v;
+                            s.i_tr = i_tr;
+                            s.i_d = i_d;
+                            s.i_tr_prev = i_tr;
+                            s.i_d_prev = i_d;
+                            s.prev_gate_on = s.gate_on;
+                            s.prev_d_on = s.d_on;
+                            s.p_cond = (v * i_tr).max(0.0) + (-v * i_d).max(0.0);
+                        }
+                        Kind::Pv(c) => {
+                            let v = Self::volt(&x, c.p) - Self::volt(&x, c.n);
+                            let (i, _) = c.current(v, c.i_op);
+                            c.v = v;
+                            c.i = i;
+                        }
+                        Kind::Dcm(m) => {
+                            m.i = x[nn - 1 + br];
+                            m.i_m = m.i;
+                            m.v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                            m.te = m.k * m.i;
+                            m.p_el = m.v * m.i;
+                            m.p_cu = m.ra * m.i * m.i;
+                        }
+                        Kind::Batt(b) => {
+                            b.i = -x[nn - 1 + br];
+                            b.v = Self::volt(&x, b.p) - Self::volt(&x, b.n);
+                        }
+                        Kind::Tec(m) => {
+                            m.i = x[nn - 1 + br];
+                            m.v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                            let (pel_c, pel_h, joule) = (m.alpha * m.i * m.t_c, m.alpha * m.i * m.t_h, m.i * m.i * m.r);
+                            let cond = m.k * (m.t_h - m.t_c);
+                            m.q_c = pel_c - 0.5 * joule - cond;
+                            m.q_h = pel_h + 0.5 * joule - cond;
+                        }
+                        Kind::Mosfet(m) => {
+                            let v = [
+                                Self::volt(&x, m.nodes[0]),
+                                Self::volt(&x, m.nodes[1]),
+                                Self::volt(&x, m.nodes[2]),
+                                Self::volt(&x, m.nodes[3]),
+                            ];
+                            m.sync_voltages(v);
+                            m.q0 = m.eval.q;
+                            m.qm = m.eval.q;
+                            m.iq0 = [0.0; 4];
+                            m.i_term = m.eval.i_dc;
+                        }
+                        Kind::Bjt(bj) => {
+                            let v = [
+                                Self::volt(&x, bj.int_nodes[0]),
+                                Self::volt(&x, bj.int_nodes[1]),
+                                Self::volt(&x, bj.int_nodes[2]),
+                            ];
+                            bj.v_op = v;
+                            bj.eval = bj.params.eval_intrinsic(v[0], v[1], v[2], bj.tj);
+                            bj.q0 = bj.eval.q;
+                            bj.qm = bj.eval.q;
+                            bj.iq0 = [0.0; 3];
+                            bj.i_term = bj.eval.i_dc;
+                        }
+                        Kind::Shockley(s) => {
+                            s.update_newton(Self::volt(&x, s.a) - Self::volt(&x, s.k), None);
+                            s.q0 = s.q_d;
+                            s.qm = s.q_d;
+                            s.iq0 = 0.0;
+                            s.i_tot = s.id_dc;
+                        }
+                        Kind::SatInd(s) => {
+                            let cur = x[nn - 1 + br];
+                            s.update_newton(cur);
+                            s.psi0 = s.psi_op;
+                            s.psim = s.psi_op;
+                            s.vl0 = 0.0;
+                            s.i0 = cur;
+                            s.b0 = s.b_op;
+                        }
+                        Kind::Solenoid(s) => {
+                            let cur = x[nn - 1 + br];
+                            s.x_stage = s.mech.theta;
+                            s.update_newton(cur, true);
+                            s.psi0 = s.eval.psi;
+                            s.psim = s.eval.psi;
+                            s.vl0 = 0.0;
+                            s.i0 = cur;
+                            s.f_em0 = s.eval.f_em;
+                        }
+                        Kind::OpAmp(o) => {
+                            let v_nodes = [
+                                Self::volt(&x, o.inp),
+                                Self::volt(&x, o.inm),
+                                Self::volt(&x, o.out),
+                                Self::volt(&x, o.vdd),
+                                Self::volt(&x, o.vss),
+                            ];
+                            let v1 = x[nn - 1 + br];
+                            o.update_newton(v_nodes, v1);
+                            o.vid0 = o.vid_op;
+                            o.vidm = o.vid_op;
+                            o.icin0 = 0.0;
+                            o.v1_0 = v1;
+                            o.v1_m = v1;
+                            o.icp0 = 0.0;
+                        }
+                        Kind::MagPort { p, n, i, v, .. } => {
+                            *i = x[nn - 1 + br];
+                            *v = Self::volt(&x, *p) - Self::volt(&x, *n);
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
                 self.x.iter_mut().for_each(|v| *v = 0.0);
             }
         }
@@ -2245,26 +3098,8 @@ impl Circuit {
         Ok(())
     }
 
-    /// DC operating point at t = 0 (sources at their DC value, capacitors open, inductors short).
-    pub fn dc_op(&mut self) -> Result<(), String> {
-        self.refresh_duties(0.0);
-        for (k, l) in self.legs.iter_mut().enumerate() {
-            l.update(0.0);
-            self.gates[2 * k] = l.gate_hi;
-            self.gates[2 * k + 1] = l.gate_lo;
-        }
-        for e in self.elems.iter_mut() {
-            match &mut e.kind {
-                Kind::Sw(s) => {
-                    if let Gate::Driven(k) = s.gate {
-                        s.gate_on = self.gates[k];
-                    }
-                }
-                Kind::AvgLeg { leg, duty, .. } => *duty = self.legs[*leg].duty,
-                _ => {}
-            }
-        }
-        self.solve_step(Mode::Dc, 0.0, false)?;
+    /// Syncs dynamic states from `self.x` at a converged DC / PTC operating point without accumulating energy.
+    fn sync_dc_states(&mut self) {
         let x = self.x.clone();
         let nn = self.n_nodes;
         for e in self.elems.iter_mut() {
@@ -2283,6 +3118,229 @@ impl Circuit {
                         l.vl0[w] = 0.0;
                     }
                 }
+                Kind::Mosfet(m) => {
+                    let v = [
+                        Self::volt(&x, m.nodes[0]),
+                        Self::volt(&x, m.nodes[1]),
+                        Self::volt(&x, m.nodes[2]),
+                        Self::volt(&x, m.nodes[3]),
+                    ];
+                    m.sync_voltages(v);
+                    m.q0 = m.eval.q;
+                    m.qm = m.eval.q;
+                    m.iq0 = [0.0; 4];
+                    m.i_term = m.eval.i_dc;
+                }
+                Kind::Bjt(bj) => {
+                    let v = [
+                        Self::volt(&x, bj.int_nodes[0]),
+                        Self::volt(&x, bj.int_nodes[1]),
+                        Self::volt(&x, bj.int_nodes[2]),
+                    ];
+                    bj.v_op = v;
+                    bj.eval = bj.params.eval_intrinsic(v[0], v[1], v[2], bj.tj);
+                    bj.q0 = bj.eval.q;
+                    bj.qm = bj.eval.q;
+                    bj.iq0 = [0.0; 3];
+                    bj.i_term = bj.eval.i_dc;
+                }
+                Kind::Shockley(s) => {
+                    s.update_newton(Self::volt(&x, s.a) - Self::volt(&x, s.k), None);
+                    s.q0 = s.q_d;
+                    s.qm = s.q_d;
+                    s.iq0 = 0.0;
+                    s.i_tot = s.id_dc;
+                }
+                Kind::SatInd(s) => {
+                    let cur = x[nn - 1 + br];
+                    s.update_newton(cur);
+                    s.psi0 = s.psi_op;
+                    s.psim = s.psi_op;
+                    s.vl0 = 0.0;
+                    s.i0 = cur;
+                    s.b0 = s.b_op;
+                }
+                Kind::Solenoid(s) => {
+                    let cur = x[nn - 1 + br];
+                    s.x_stage = s.mech.theta;
+                    s.update_newton(cur, true);
+                    s.psi0 = s.eval.psi;
+                    s.psim = s.eval.psi;
+                    s.vl0 = 0.0;
+                    s.i0 = cur;
+                    s.f_em0 = s.eval.f_em;
+                }
+                Kind::OpAmp(o) => {
+                    let v_nodes = [
+                        Self::volt(&x, o.inp),
+                        Self::volt(&x, o.inm),
+                        Self::volt(&x, o.out),
+                        Self::volt(&x, o.vdd),
+                        Self::volt(&x, o.vss),
+                    ];
+                    let v1 = x[nn - 1 + br];
+                    o.update_newton(v_nodes, v1);
+                    o.vid0 = o.vid_op;
+                    o.vidm = o.vid_op;
+                    o.icin0 = 0.0;
+                    o.v1_0 = v1;
+                    o.v1_m = v1;
+                    o.icp0 = 0.0;
+                    let v_mid = 0.5 * (o.vdd_op + o.vss_op);
+                    let v_clamp = super::logic::smooth_clamp(
+                        v_mid + o.v1_op,
+                        o.vss_op + o.params.vdrop,
+                        o.vdd_op - o.params.vdrop,
+                        0.02,
+                    )
+                    .0;
+                    o.i_out = (v_clamp - o.vout_op) / o.params.rout.max(R_MIN);
+                    o.p_diss = ((v_clamp - o.vout_op).powi(2) / o.params.rout.max(R_MIN)).max(0.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// DC operating point at t = 0 (sources at their DC value, capacitors open, inductors short).
+    /// When `opts.continuation == true`, falls back through Gmin stepping -> source stepping ->
+    /// Pseudo-Transient Continuation (PTC, `C_ptc = 1e-11 F`) if direct Newton fails.
+    pub fn dc_op(&mut self) -> Result<(), String> {
+        self.refresh_duties(0.0);
+        for (k, l) in self.legs.iter_mut().enumerate() {
+            l.update(0.0);
+            self.gates[2 * k] = l.gate_hi;
+            self.gates[2 * k + 1] = l.gate_lo;
+        }
+        for e in self.elems.iter_mut() {
+            match &mut e.kind {
+                Kind::Sw(s) => {
+                    if let Gate::Driven(k) = s.gate {
+                        s.gate_on = self.gates[k];
+                    }
+                }
+                Kind::AvgLeg { leg, duty, .. } => *duty = self.legs[*leg].duty,
+                _ => {}
+            }
+        }
+
+        self.dc_scale = 1.0;
+        self.ptc_c = 0.0;
+        let direct = self.solve_step_core(Mode::Dc, 0.0, false);
+        let mut converged = matches!(direct, Ok((_, true)));
+
+        if !converged && self.opts.continuation {
+            self.take_snapshot(0.0);
+            let orig_gmin = self.gmin.clone();
+
+            // 1. Gmin stepping: 1e-2 -> 1e-12 S -> 0
+            let gmin_ladder = [1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 0.0];
+            let mut ok = true;
+            for &g in &gmin_ladder {
+                for k in 1..self.n_nodes {
+                    self.gmin[k] = orig_gmin[k] + g;
+                }
+                if !matches!(self.solve_step_core(Mode::Dc, 0.0, false), Ok((_, true))) {
+                    ok = false;
+                    break;
+                }
+            }
+            self.gmin = orig_gmin.clone();
+            if ok {
+                converged = true;
+            } else {
+                self.restore_snapshot();
+            }
+
+            // 2. Source stepping: 0 -> 100 % with bisection
+            if !converged {
+                self.x.fill(0.0);
+                let mut s_cur = 0.0f64;
+                let mut ds = 0.05f64;
+                let mut ok_src = matches!(self.solve_step_core(Mode::Dc, 0.0, false), Ok((_, true)));
+                if ok_src {
+                    while s_cur < 1.0 - 1e-12 {
+                        let s_next = (s_cur + ds).min(1.0);
+                        self.dc_scale = s_next;
+                        let saved_x = self.x.clone();
+                        if matches!(self.solve_step_core(Mode::Dc, 0.0, false), Ok((_, true))) {
+                            s_cur = s_next;
+                            ds = (ds * 1.5).min(0.25);
+                        } else {
+                            self.x = saved_x;
+                            ds *= 0.5;
+                            if ds < 1e-4 {
+                                ok_src = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.dc_scale = 1.0;
+                if ok_src {
+                    converged = true;
+                } else {
+                    self.restore_snapshot();
+                }
+            }
+
+            // 3. Pseudo-Transient Continuation (PTC): C_ptc = 1e-11 F Backward Euler
+            if !converged {
+                self.x.fill(0.0);
+                self.sync_dc_states();
+                self.dc_scale = 1.0;
+                self.ptc_c = 1.0e-11;
+                self.ptc_x_prev = self.x.clone();
+                let mut h_ptc = 1.0e-11;
+                let mut ok_ptc = false;
+                for _ in 0..80 {
+                    let cf = Coef::be(h_ptc);
+                    match self.solve_step_core(Mode::Tran { h: h_ptc, cf }, 0.0, false) {
+                        Ok((_, true)) => {
+                            let max_dx = self
+                                .x
+                                .iter()
+                                .zip(&self.ptc_x_prev)
+                                .map(|(a, b)| (a - b).abs() / (1.0 + a.abs().max(b.abs())))
+                                .fold(0.0f64, f64::max);
+                            self.ptc_x_prev = self.x.clone();
+                            self.sync_dc_states();
+                            if max_dx <= (self.opts.abstol + self.opts.reltol) && h_ptc >= 1.0e-4 {
+                                ok_ptc = true;
+                                break;
+                            }
+                            h_ptc = (h_ptc * 2.0).min(1.0);
+                        }
+                        _ => {
+                            self.x = self.ptc_x_prev.clone();
+                            h_ptc *= 0.25;
+                            if h_ptc < 1.0e-15 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.ptc_c = 0.0;
+                self.ptc_x_prev.clear();
+                if ok_ptc && matches!(self.solve_step_core(Mode::Dc, 0.0, false), Ok((_, true))) {
+                    converged = true;
+                }
+            }
+        }
+
+        if !converged {
+            // Final polish / preserve error reporting on genuine singularity
+            let (_, conv) = self.solve_step_core(Mode::Dc, 0.0, false)?;
+            if !conv {
+                self.stats.unconverged += 1;
+            }
+        }
+        self.sync_dc_states();
+        let x = self.x.clone();
+        let nn = self.n_nodes;
+        for e in self.elems.iter_mut() {
+            let br = e.br;
+            match &mut e.kind {
                 Kind::Sw(s) => {
                     let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
                     s.v_ds = v;
@@ -2306,6 +3364,8 @@ impl Circuit {
                     m.i = x[nn - 1 + br];
                     m.v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
                     m.te = m.k * m.i;
+                    m.p_el = m.v * m.i;
+                    m.p_cu = m.ra * m.i * m.i;
                 }
                 Kind::Batt(b) => {
                     b.i = -x[nn - 1 + br];
@@ -2315,10 +3375,16 @@ impl Circuit {
                     for k in b.rc.iter_mut() {
                         k.v = k.r * i;
                     }
+                    let t = b.heat.as_ref().map(|h| h.t).unwrap_or(self.opts.t_amb) + 273.15;
+                    b.p_heat = (b.r0 + b.rc.iter().map(|k| k.r).sum::<f64>()) * i * i - b.ns * i * t * b.dudt;
                 }
                 Kind::Tec(m) => {
                     m.i = x[nn - 1 + br];
                     m.v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                    let (pel_c, pel_h, joule) = (m.alpha * m.i * m.t_c, m.alpha * m.i * m.t_h, m.i * m.i * m.r);
+                    let cond = m.k * (m.t_h - m.t_c);
+                    m.q_c = pel_c - 0.5 * joule - cond;
+                    m.q_h = pel_h + 0.5 * joule - cond;
                 }
                 // photovoltaic cell: terminal voltage and current of the operating point (the energy starts at zero)
                 Kind::Pv(c) => {
@@ -2326,6 +3392,31 @@ impl Circuit {
                     let (i, _) = c.current(v, c.i_op);
                     c.v = v;
                     c.i = i;
+                }
+                Kind::Adc(a) => {
+                    let (code, norm) = a.quantize(Self::volt(&x, a.in_pin), Self::volt(&x, a.vref_n));
+                    a.code = code;
+                    a.sig_out = norm;
+                }
+                Kind::Dac(d) => {
+                    d.v_drive = d.v_target;
+                    d.v_drive0 = d.v_target;
+                    d.i_out = (d.v_drive - (Self::volt(&x, d.out) - Self::volt(&x, d.vref_n))) / d.rout.max(R_MIN);
+                }
+                Kind::Gate(g) => {
+                    let v_out = Self::volt(&x, g.out);
+                    let vdd = if g.internal_rails { g.vdd_nom } else { Self::volt(&x, g.vdd) };
+                    let vss = if g.internal_rails { g.vss_nom } else { Self::volt(&x, g.vss) };
+                    let dv = vdd - vss;
+                    let (gp, gn) = g.output_conductances(dv);
+                    let ip = gp * (vdd - v_out);
+                    let in_ = gn * (v_out - vss);
+                    g.i_vdd = if dv > 1e-6 { ip } else { 0.0 };
+                    g.p_gate = if dv > 1e-6 { ((vdd - v_out) * ip + (v_out - vss) * in_).max(0.0) } else { 0.0 };
+                }
+                Kind::MagPort { p, n, i, v, .. } => {
+                    *i = x[nn - 1 + br];
+                    *v = Self::volt(&x, *p) - Self::volt(&x, *n);
                 }
                 Kind::Voltmeter(m) => m.val = Self::volt(&x, m.p) - Self::volt(&x, m.n),
                 Kind::Ammeter(m) => {
@@ -2352,6 +3443,15 @@ impl Circuit {
                     (b.r0 + b.rc.iter().map(|k| k.r).sum::<f64>()) * b.i * b.i - b.ns * b.i * t * b.dudt
                 }
                 Kind::Pv(c) if c.heat.is_some() => c.absorb * c.g * c.area - c.v * c.i,
+                Kind::Mosfet(m) if m.heat.is_some() => m.eval.p_diss,
+                Kind::Bjt(bj) if bj.heat.is_some() => bj.total_power(),
+                Kind::Shockley(s) if s.heat.is_some() => s.p_cond,
+                Kind::OpAmp(o) if o.heat.is_some() => o.p_diss,
+                Kind::Gate(g) if g.heat.is_some() => g.p_gate,
+                Kind::Dff(d) if d.heat.is_some() => d.p_diss,
+                Kind::DLatch(l) if l.heat.is_some() => l.p_diss,
+                Kind::SatInd(s) if s.heat.is_some() => s.r.max(R_MIN) * x[nn - 1 + br] * x[nn - 1 + br],
+                Kind::Solenoid(s) if s.heat.is_some() => s.r.max(R_MIN) * x[nn - 1 + br] * x[nn - 1 + br],
                 _ => continue,
             };
             if let Some(h) = heat_mut(&mut e.kind) {
@@ -2368,56 +3468,59 @@ impl Circuit {
     /// `inject`: a unit test current from the second to the first node with all sources zeroed
     /// (impedance measurement) instead of the AC source excitation.
     pub fn ac_solve(&self, f: f64, inject: Option<(Node, Node)>) -> Result<Vec<Complex64>, String> {
+        let (trips, z) = self.ac_assemble_triplets(f, inject);
+        solve_complex_auto(self.n_unk, self.opts.sparse_threshold, &trips, &z)
+    }
+
+    fn ac_assemble_triplets(&self, f: f64, inject: Option<(Node, Node)>) -> (Vec<(usize, usize, Complex64)>, Vec<Complex64>) {
         let n = self.n_unk;
         let w = std::f64::consts::TAU * f;
-        let mut a = vec![Complex64::new(0.0, 0.0); n * n];
+        let mut trips: Vec<(usize, usize, Complex64)> = Vec::with_capacity(n * 4);
         let mut z = vec![Complex64::new(0.0, 0.0); n];
         let nn = self.n_nodes;
-        let mut add = |r: Option<usize>, c: Option<usize>, v: Complex64, a: &mut Vec<Complex64>| {
-            if let (Some(r), Some(c)) = (r, c) {
-                a[r * n + c] += v;
+        let mut add = |r: Option<usize>, c: Option<usize>, v: Complex64| {
+            if (v.re != 0.0 || v.im != 0.0) && let (Some(r), Some(c)) = (r, c) {
+                trips.push((r, c, v));
             }
         };
         let rw = |nd: Node| if nd == 0 { None } else { Some(nd - 1) };
         let cm = |re: f64, im: f64| Complex64::new(re, im);
         let zero_src = inject.is_some();
         for k in 1..nn {
-            a[(k - 1) * n + k - 1] += cm(self.gmin[k], 0.0);
+            add(Some(k - 1), Some(k - 1), cm(self.gmin[k], 0.0));
         }
-        let admit = |p: Node, q: Node, y: Complex64, a: &mut Vec<Complex64>, add: &mut dyn FnMut(Option<usize>, Option<usize>, Complex64, &mut Vec<Complex64>)| {
+        let admit = |p: Node, q: Node, y: Complex64, add: &mut dyn FnMut(Option<usize>, Option<usize>, Complex64)| {
             let (rp, rq) = (rw(p), rw(q));
-            add(rp, rp, y, a);
-            add(rq, rq, y, a);
-            add(rp, rq, -y, a);
-            add(rq, rp, -y, a);
+            add(rp, rp, y);
+            add(rq, rq, y);
+            add(rp, rq, -y);
+            add(rq, rp, -y);
         };
         for e in &self.elems {
             let b = nn - 1 + e.br;
             match &e.kind {
-                Kind::R { a: p, b: q, r, .. } => admit(*p, *q, cm(1.0 / r.max(R_MIN), 0.0), &mut a, &mut add),
-                Kind::C { a: p, b: q, c, .. } => admit(*p, *q, cm(0.0, w * c), &mut a, &mut add),
+                Kind::R { a: p, b: q, r, .. } => admit(*p, *q, cm(1.0 / r.max(R_MIN), 0.0), &mut add),
+                Kind::C { a: p, b: q, c, .. } => admit(*p, *q, cm(0.0, w * c), &mut add),
                 Kind::Ind(l) => {
                     for k in 0..l.nw {
-                        add(rw(l.p[k]), Some(b + k), cm(1.0, 0.0), &mut a);
-                        add(rw(l.n[k]), Some(b + k), cm(-1.0, 0.0), &mut a);
-                        add(Some(b + k), rw(l.p[k]), cm(1.0, 0.0), &mut a);
-                        add(Some(b + k), rw(l.n[k]), cm(-1.0, 0.0), &mut a);
+                        add(rw(l.p[k]), Some(b + k), cm(1.0, 0.0));
+                        add(rw(l.n[k]), Some(b + k), cm(-1.0, 0.0));
+                        add(Some(b + k), rw(l.p[k]), cm(1.0, 0.0));
+                        add(Some(b + k), rw(l.n[k]), cm(-1.0, 0.0));
                         for j in 0..l.nw {
                             let rr = if j == k { l.r[k].max(R_MIN) } else { 0.0 };
-                            add(Some(b + k), Some(b + j), cm(-rr, -w * l.l[k][j]), &mut a);
+                            add(Some(b + k), Some(b + j), cm(-rr, -w * l.l[k][j]));
                         }
                     }
                 }
-                // a voltage source wired across the probe terminals is opened (branch current 0): the
-                // probe then measures the impedance that source drives (zeroed, it would short the probe)
                 Kind::V(s) if inject.is_some_and(|(p, q)| (s.p == p && s.n == q) || (s.p == q && s.n == p)) => {
-                    add(Some(b), Some(b), cm(1.0, 0.0), &mut a);
+                    add(Some(b), Some(b), cm(1.0, 0.0));
                 }
                 Kind::V(s) => {
-                    add(rw(s.p), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(s.n), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(s.p), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(s.n), cm(-1.0, 0.0), &mut a);
+                    add(rw(s.p), Some(b), cm(1.0, 0.0));
+                    add(rw(s.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(s.p), cm(1.0, 0.0));
+                    add(Some(b), rw(s.n), cm(-1.0, 0.0));
                     if !zero_src {
                         z[b] += Complex64::from_polar(s.ac_mag, s.ac_phase.to_radians());
                     }
@@ -2434,99 +3537,270 @@ impl Circuit {
                     }
                 }
                 Kind::Vcvs { p, n: q, cp, cn, mu } => {
-                    add(rw(*p), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(*q), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(*p), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(*q), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(*cp), cm(-mu, 0.0), &mut a);
-                    add(Some(b), rw(*cn), cm(*mu, 0.0), &mut a);
+                    add(rw(*p), Some(b), cm(1.0, 0.0));
+                    add(rw(*q), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(*p), cm(1.0, 0.0));
+                    add(Some(b), rw(*q), cm(-1.0, 0.0));
+                    add(Some(b), rw(*cp), cm(-mu, 0.0));
+                    add(Some(b), rw(*cn), cm(*mu, 0.0));
                 }
                 Kind::Vccs { p, n: q, cp, cn, gm } => {
-                    add(rw(*p), rw(*cp), cm(-gm, 0.0), &mut a);
-                    add(rw(*p), rw(*cn), cm(*gm, 0.0), &mut a);
-                    add(rw(*q), rw(*cp), cm(*gm, 0.0), &mut a);
-                    add(rw(*q), rw(*cn), cm(-gm, 0.0), &mut a);
+                    add(rw(*p), rw(*cp), cm(-gm, 0.0));
+                    add(rw(*p), rw(*cn), cm(*gm, 0.0));
+                    add(rw(*q), rw(*cp), cm(*gm, 0.0));
+                    add(rw(*q), rw(*cn), cm(-gm, 0.0));
                 }
                 Kind::Ccvs { p, n: q, sp, sn, rm } => {
-                    // sense branch b (0 V), output branch b + 1
-                    add(rw(*sp), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(*sn), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(*sp), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(*sn), cm(-1.0, 0.0), &mut a);
-                    add(rw(*p), Some(b + 1), cm(1.0, 0.0), &mut a);
-                    add(rw(*q), Some(b + 1), cm(-1.0, 0.0), &mut a);
-                    add(Some(b + 1), rw(*p), cm(1.0, 0.0), &mut a);
-                    add(Some(b + 1), rw(*q), cm(-1.0, 0.0), &mut a);
-                    add(Some(b + 1), Some(b), cm(-rm, 0.0), &mut a);
+                    add(rw(*sp), Some(b), cm(1.0, 0.0));
+                    add(rw(*sn), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(*sp), cm(1.0, 0.0));
+                    add(Some(b), rw(*sn), cm(-1.0, 0.0));
+                    add(rw(*p), Some(b + 1), cm(1.0, 0.0));
+                    add(rw(*q), Some(b + 1), cm(-1.0, 0.0));
+                    add(Some(b + 1), rw(*p), cm(1.0, 0.0));
+                    add(Some(b + 1), rw(*q), cm(-1.0, 0.0));
+                    add(Some(b + 1), Some(b), cm(-rm, 0.0));
                 }
                 Kind::Cccs { p, n: q, sp, sn, beta } => {
-                    add(rw(*sp), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(*sn), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(*sp), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(*sn), cm(-1.0, 0.0), &mut a);
-                    add(rw(*p), Some(b), cm(-beta, 0.0), &mut a);
-                    add(rw(*q), Some(b), cm(*beta, 0.0), &mut a);
+                    add(rw(*sp), Some(b), cm(1.0, 0.0));
+                    add(rw(*sn), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(*sp), cm(1.0, 0.0));
+                    add(Some(b), rw(*sn), cm(-1.0, 0.0));
+                    add(rw(*p), Some(b), cm(-beta, 0.0));
+                    add(rw(*q), Some(b), cm(*beta, 0.0));
                 }
                 Kind::Xfmr { p1, n1, p2, n2, ratio } => {
-                    add(rw(*p1), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(*n1), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(rw(*p2), Some(b), cm(-ratio, 0.0), &mut a);
-                    add(rw(*n2), Some(b), cm(*ratio, 0.0), &mut a);
-                    add(Some(b), rw(*p1), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(*n1), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(*p2), cm(-ratio, 0.0), &mut a);
-                    add(Some(b), rw(*n2), cm(*ratio, 0.0), &mut a);
+                    add(rw(*p1), Some(b), cm(1.0, 0.0));
+                    add(rw(*n1), Some(b), cm(-1.0, 0.0));
+                    add(rw(*p2), Some(b), cm(-ratio, 0.0));
+                    add(rw(*n2), Some(b), cm(*ratio, 0.0));
+                    add(Some(b), rw(*p1), cm(1.0, 0.0));
+                    add(Some(b), rw(*n1), cm(-1.0, 0.0));
+                    add(Some(b), rw(*p2), cm(-ratio, 0.0));
+                    add(Some(b), rw(*n2), cm(*ratio, 0.0));
                 }
                 Kind::Diode { a: p, k: q, is, nvt, vd, .. } => {
                     let g = is / nvt * (vd / nvt).min(80.0).exp();
-                    admit(*p, *q, cm(g + GMIN, 0.0), &mut a, &mut add);
+                    admit(*p, *q, cm(g + GMIN, 0.0), &mut add);
                 }
-                Kind::Sw(s) => admit(s.d, s.s, cm(s.ac_conductance(), 0.0), &mut a, &mut add),
+                Kind::Sw(s) => admit(s.d, s.s, cm(s.ac_conductance(), 0.0), &mut add),
                 Kind::AvgLeg { dcp, dcn, out, duty, .. } => {
-                    add(rw(*dcp), Some(b), cm(-duty, 0.0), &mut a);
-                    add(rw(*dcn), Some(b), cm(-(1.0 - duty), 0.0), &mut a);
-                    add(rw(*out), Some(b), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(*out), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(*dcp), cm(-duty, 0.0), &mut a);
-                    add(Some(b), rw(*dcn), cm(-(1.0 - duty), 0.0), &mut a);
+                    add(rw(*dcp), Some(b), cm(-duty, 0.0));
+                    add(rw(*dcn), Some(b), cm(-(1.0 - duty), 0.0));
+                    add(rw(*out), Some(b), cm(1.0, 0.0));
+                    add(Some(b), rw(*out), cm(1.0, 0.0));
+                    add(Some(b), rw(*dcp), cm(-duty, 0.0));
+                    add(Some(b), rw(*dcn), cm(-(1.0 - duty), 0.0));
                 }
                 Kind::Dcm(m) => {
-                    add(rw(m.p), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(m.n), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(m.p), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(m.n), cm(-1.0, 0.0), &mut a);
+                    add(rw(m.p), Some(b), cm(1.0, 0.0));
+                    add(rw(m.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(m.p), cm(1.0, 0.0));
+                    add(Some(b), rw(m.n), cm(-1.0, 0.0));
                     let mut z = cm(m.ra.max(R_MIN), w * m.la);
-                    // moving coil: motional impedance Bl²/(R_ms + jωM_ms + K_ms/(jω)) of the built-in mechanics
                     if m.linear && w > 0.0 {
                         z += cm(m.k * m.k, 0.0) / cm(m.mech.b, w * m.mech.j - m.mech.k_s / w);
                     }
-                    add(Some(b), Some(b), -z, &mut a);
+                    add(Some(b), Some(b), -z);
                 }
                 Kind::Batt(bt) => {
-                    // small-signal impedance R0 + Σ R_k/(1 + jωR_kC_k), sources off
                     let mut z = cm(bt.r0.max(R_MIN), 0.0);
                     for k in &bt.rc {
                         z += cm(k.r, 0.0) / cm(1.0, w * k.r * k.c);
                     }
-                    add(rw(bt.p), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(bt.n), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(bt.p), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(bt.n), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), Some(b), -z, &mut a);
+                    add(rw(bt.p), Some(b), cm(1.0, 0.0));
+                    add(rw(bt.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(bt.p), cm(1.0, 0.0));
+                    add(Some(b), rw(bt.n), cm(-1.0, 0.0));
+                    add(Some(b), Some(b), -z);
                 }
-                Kind::Pv(c) => admit(c.p, c.n, cm((-c.g_op).max(0.0), 0.0), &mut a, &mut add),
+                Kind::Pv(c) => admit(c.p, c.n, cm((-c.g_op).max(0.0), 0.0), &mut add),
                 Kind::Tec(m) => {
-                    add(rw(m.p), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(m.n), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(m.p), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(m.n), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), Some(b), cm(-m.r.max(R_MIN), 0.0), &mut a);
+                    add(rw(m.p), Some(b), cm(1.0, 0.0));
+                    add(rw(m.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(m.p), cm(1.0, 0.0));
+                    add(Some(b), rw(m.n), cm(-1.0, 0.0));
+                    add(Some(b), Some(b), cm(-m.r.max(R_MIN), 0.0));
                 }
                 Kind::Ammeter(m) => {
-                    add(rw(m.p), Some(b), cm(1.0, 0.0), &mut a);
-                    add(rw(m.n), Some(b), cm(-1.0, 0.0), &mut a);
-                    add(Some(b), rw(m.p), cm(1.0, 0.0), &mut a);
-                    add(Some(b), rw(m.n), cm(-1.0, 0.0), &mut a);
+                    add(rw(m.p), Some(b), cm(1.0, 0.0));
+                    add(rw(m.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(m.p), cm(1.0, 0.0));
+                    add(Some(b), rw(m.n), cm(-1.0, 0.0));
+                }
+                Kind::Mosfet(m) => {
+                    let y = m.ac_admittance(w);
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            add(rw(m.nodes[r]), rw(m.nodes[c]), y[r][c]);
+                        }
+                    }
+                }
+                Kind::Bjt(bj) => {
+                    let ohms = [bj.params.rc, bj.params.rb, bj.params.re];
+                    for k in 0..3 {
+                        if bj.nodes[k] != bj.int_nodes[k] && ohms[k] > 0.0 {
+                            admit(bj.nodes[k], bj.int_nodes[k], cm(1.0 / ohms[k].max(R_MIN), 0.0), &mut add);
+                        }
+                    }
+                    let y = bj.ac_admittance_intrinsic(w);
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            add(rw(bj.int_nodes[r]), rw(bj.int_nodes[c]), y[r][c]);
+                        }
+                    }
+                }
+                Kind::Shockley(s) => admit(s.a, s.k, s.ac_admittance(w), &mut add),
+                Kind::OpAmp(o) => {
+                    o.stamp_ac(b, w, |rn, rbr, cn, cbr, v| {
+                        let r_idx = rbr.or_else(|| rn.and_then(rw));
+                        let c_idx = cbr.or_else(|| cn.and_then(rw));
+                        add(r_idx, c_idx, v);
+                    });
+                }
+                Kind::SatInd(s) => {
+                    add(rw(s.p), Some(b), cm(1.0, 0.0));
+                    add(rw(s.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(s.p), cm(1.0, 0.0));
+                    add(Some(b), rw(s.n), cm(-1.0, 0.0));
+                    add(Some(b), Some(b), -s.ac_impedance(w));
+                }
+                Kind::Solenoid(s) => {
+                    add(rw(s.p), Some(b), cm(1.0, 0.0));
+                    add(rw(s.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(s.p), cm(1.0, 0.0));
+                    add(Some(b), rw(s.n), cm(-1.0, 0.0));
+                    add(Some(b), Some(b), -s.ac_impedance(w));
+                }
+                Kind::MagPort { p, n, r_dc, r_th, .. } => {
+                    let r_ac = if *r_dc > 0.0 { *r_dc } else { *r_th }.max(R_MIN);
+                    add(rw(*p), Some(b), cm(1.0, 0.0));
+                    add(rw(*n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(*p), cm(1.0, 0.0));
+                    add(Some(b), rw(*n), cm(-1.0, 0.0));
+                    add(Some(b), Some(b), cm(-r_ac, 0.0));
+                }
+                Kind::Comparator(c) => {
+                    let vdd_pin = Self::volt(&self.x, c.vdd);
+                    let vss_pin = Self::volt(&self.x, c.vss);
+                    let (_, _, dv) = super::logic::resolve_rails(vdd_pin, vss_pin, c.rail_powered, c.vdd_nom, c.vss_nom);
+                    let v_ref = if c.rail_powered { c.vss } else { 0 };
+                    admit(c.inp, c.inm, cm(1.0 / c.rin.max(R_MIN), w * c.cin), &mut add);
+                    admit(c.out, v_ref, cm(0.0, w * c.cout), &mut add);
+                    let g_on = 1.0 / c.rout.max(R_MIN);
+                    let gp = if dv <= 1e-6 || c.open_drain { c.g_off } else { c.s * g_on + c.g_off };
+                    let gn = if dv <= 1e-6 { c.g_off } else { (1.0 - c.s) * g_on + c.g_off };
+                    if c.rail_powered {
+                        admit(c.out, c.vdd, cm(gp, 0.0), &mut add);
+                        admit(c.out, c.vss, cm(gn, 0.0), &mut add);
+                    } else {
+                        admit(c.out, 0, cm(gp + gn, 0.0), &mut add);
+                    }
+                }
+                Kind::Schmitt(s) => {
+                    let vdd_pin = Self::volt(&self.x, s.vdd);
+                    let vss_pin = Self::volt(&self.x, s.vss);
+                    let (_, _, dv) = super::logic::resolve_rails(vdd_pin, vss_pin, s.rail_powered, s.vdd_nom, s.vss_nom);
+                    let v_ref = if s.rail_powered { s.vss } else { 0 };
+                    admit(s.in_pin, v_ref, cm(1.0 / s.rin.max(R_MIN), w * s.cin), &mut add);
+                    admit(s.out, v_ref, cm(0.0, w * s.cout), &mut add);
+                    let g_on = 1.0 / s.rout.max(R_MIN);
+                    let gp = if dv <= 1e-6 { s.g_off } else { s.s * g_on + s.g_off };
+                    let gn = if dv <= 1e-6 { s.g_off } else { (1.0 - s.s) * g_on + s.g_off };
+                    if s.rail_powered {
+                        admit(s.out, s.vdd, cm(gp, 0.0), &mut add);
+                        admit(s.out, s.vss, cm(gn, 0.0), &mut add);
+                    } else {
+                        admit(s.out, 0, cm(gp + gn, 0.0), &mut add);
+                    }
+                }
+                Kind::Gate(g) => {
+                    let v_ref = if g.internal_rails { 0 } else { g.vss };
+                    for k in 0..g.n_in.clamp(1, 4) {
+                        admit(g.inputs[k], v_ref, cm(1.0 / g.rin.max(R_MIN), w * g.cin), &mut add);
+                    }
+                    admit(g.out, v_ref, cm(0.0, w * g.cout), &mut add);
+                    let dv = if g.internal_rails { g.vdd_nom - g.vss_nom } else { Self::volt(&self.x, g.vdd) - Self::volt(&self.x, g.vss) };
+                    let (gp, gn) = g.output_conductances(dv);
+                    if !g.internal_rails {
+                        admit(g.out, g.vdd, cm(gp, 0.0), &mut add);
+                        admit(g.out, g.vss, cm(gn, 0.0), &mut add);
+                    } else {
+                        admit(g.out, 0, cm(gp + gn, 0.0), &mut add);
+                    }
+                }
+                Kind::Clock(c) => admit(c.out, c.vss, cm(1.0 / c.rout.max(R_MIN), 0.0), &mut add),
+                Kind::Pattern(p) => {
+                    let g = 1.0 / p.rout.max(R_MIN);
+                    for k in 0..p.width.min(8) {
+                        if p.pins[k] != 0 {
+                            admit(p.pins[k], p.vss, cm(g, 0.0), &mut add);
+                        }
+                    }
+                }
+                Kind::Adc(a) => {
+                    admit(a.in_pin, a.vref_n, cm(1e-9, w * a.cin), &mut add);
+                    if a.clk != 0 {
+                        admit(a.clk, a.vref_n, cm(1e-9, 0.0), &mut add);
+                    }
+                    let g = 1.0 / a.rout.max(R_MIN);
+                    for k in 0..a.bits as usize {
+                        if a.bit_pins[k] != 0 {
+                            admit(a.bit_pins[k], a.vref_n, cm(g, 0.0), &mut add);
+                        }
+                    }
+                }
+                Kind::Dac(d) => {
+                    for k in 0..d.bits as usize {
+                        if d.bit_pins[k] != 0 {
+                            admit(d.bit_pins[k], d.vref_n, cm(1e-8, w * d.cin), &mut add);
+                        }
+                    }
+                    admit(d.out, d.vref_n, cm(1.0 / d.rout.max(R_MIN), 0.0), &mut add);
+                }
+                Kind::Dff(d) => {
+                    let v_ref = if d.internal_rails { 0 } else { d.vss };
+                    for &pin in &[d.d, d.clk, d.rst, d.set] {
+                        if pin != 0 {
+                            admit(pin, v_ref, cm(1.0 / d.rin.max(R_MIN), w * d.cin), &mut add);
+                        }
+                    }
+                    let dv = if d.internal_rails { d.vdd_nom - d.vss_nom } else { Self::volt(&self.x, d.vdd) - Self::volt(&self.x, d.vss) };
+                    let g_on = 1.0 / d.rout.max(R_MIN);
+                    for (&pin, &s) in [d.q, d.qn].iter().zip(&[d.s_q, 1.0 - d.s_q]) {
+                        if pin != 0 {
+                            admit(pin, v_ref, cm(0.0, w * d.cout), &mut add);
+                            let (gp, gn) = if dv <= 1e-6 { (d.g_off, d.g_off) } else { (s * g_on + d.g_off, (1.0 - s) * g_on + d.g_off) };
+                            if !d.internal_rails {
+                                admit(pin, d.vdd, cm(gp, 0.0), &mut add);
+                                admit(pin, d.vss, cm(gn, 0.0), &mut add);
+                            } else {
+                                admit(pin, 0, cm(gp + gn, 0.0), &mut add);
+                            }
+                        }
+                    }
+                }
+                Kind::DLatch(l) => {
+                    let v_ref = if l.internal_rails { 0 } else { l.vss };
+                    for &pin in &[l.d, l.en, l.rst] {
+                        if pin != 0 {
+                            admit(pin, v_ref, cm(1.0 / l.rin.max(R_MIN), w * l.cin), &mut add);
+                        }
+                    }
+                    let dv = if l.internal_rails { l.vdd_nom - l.vss_nom } else { Self::volt(&self.x, l.vdd) - Self::volt(&self.x, l.vss) };
+                    let g_on = 1.0 / l.rout.max(R_MIN);
+                    for (&pin, &s) in [l.q, l.qn].iter().zip(&[l.s_q, 1.0 - l.s_q]) {
+                        if pin != 0 {
+                            admit(pin, v_ref, cm(0.0, w * l.cout), &mut add);
+                            let (gp, gn) = if dv <= 1e-6 { (l.g_off, l.g_off) } else { (s * g_on + l.g_off, (1.0 - s) * g_on + l.g_off) };
+                            if !l.internal_rails {
+                                admit(pin, l.vdd, cm(gp, 0.0), &mut add);
+                                admit(pin, l.vss, cm(gn, 0.0), &mut add);
+                            } else {
+                                admit(pin, 0, cm(gp + gn, 0.0), &mut add);
+                            }
+                        }
+                    }
                 }
                 // three-phase machines are not part of the small-signal model (open terminals)
                 Kind::Pmsm(_) | Kind::Im(_) | Kind::Voltmeter(_) | Kind::Zprobe { .. } | Kind::LossSum { .. } => {}
@@ -2540,7 +3814,188 @@ impl Circuit {
                 z[r] -= cm(1.0, 0.0);
             }
         }
-        solve_complex(n, &mut a, &mut z).ok_or_else(|| "the AC circuit equations are singular".to_string())
+        (trips, z)
+    }
+
+    /// Solves the DC adjoint system `J_MNA^T lambda = dj_dx` at the converged operating point `self.x`.
+    /// For nonlinear devices (`Diode`, `Pv`, `Mosfet`, `Bjt`, `Shockley`, `OpAmp`, `SatInd`, `Solenoid`),
+    /// refreshes their tangent conductance at `self.x` and ensures the `Mode::Dc` Jacobian is stamped and
+    /// LU-factored before calling `CircuitMatrix::solve_transpose`.
+    pub fn dc_adjoint(&mut self, dj_dx: &[f64]) -> Result<Vec<f64>, String> {
+        if dj_dx.len() != self.n_unk {
+            return Err(format!("dc_adjoint: dj_dx length {} != n_unk {}", dj_dx.len(), self.n_unk));
+        }
+        if self.n_unk == 0 {
+            return Ok(vec![]);
+        }
+        if self.nonlinear {
+            let nn = self.n_nodes;
+            for e in self.elems.iter_mut() {
+                let b = nn - 1 + e.br;
+                match &mut e.kind {
+                    Kind::Diode { a, k, is, nvt, vd, id } => {
+                        let v = Self::volt(&self.x, *a) - Self::volt(&self.x, *k);
+                        *vd = v;
+                        *id = *is * ((v / *nvt).min(80.0).exp() - 1.0);
+                    }
+                    Kind::Pv(c) => {
+                        let v = Self::volt(&self.x, c.p) - Self::volt(&self.x, c.n);
+                        let (i, g) = c.current(v, c.i_op);
+                        c.v0 = v;
+                        c.i_op = i;
+                        c.g_op = g;
+                    }
+                    Kind::Mosfet(m) => {
+                        m.sync_voltages([
+                            Self::volt(&self.x, m.nodes[0]),
+                            Self::volt(&self.x, m.nodes[1]),
+                            Self::volt(&self.x, m.nodes[2]),
+                            Self::volt(&self.x, m.nodes[3]),
+                        ]);
+                    }
+                    Kind::Bjt(bj) => {
+                        let v = [
+                            Self::volt(&self.x, bj.int_nodes[0]),
+                            Self::volt(&self.x, bj.int_nodes[1]),
+                            Self::volt(&self.x, bj.int_nodes[2]),
+                        ];
+                        bj.v_op = v;
+                        bj.eval = bj.params.eval_intrinsic(v[0], v[1], v[2], bj.tj);
+                    }
+                    Kind::Shockley(s) => s.update_newton(Self::volt(&self.x, s.a) - Self::volt(&self.x, s.k), None),
+                    Kind::OpAmp(o) => {
+                        let vn = [
+                            Self::volt(&self.x, o.inp),
+                            Self::volt(&self.x, o.inm),
+                            Self::volt(&self.x, o.out),
+                            Self::volt(&self.x, o.vdd),
+                            Self::volt(&self.x, o.vss),
+                        ];
+                        o.update_newton(vn, self.x.get(b).copied().unwrap_or(0.0));
+                    }
+                    Kind::SatInd(s) => s.update_newton(self.x.get(b).copied().unwrap_or(0.0)),
+                    Kind::Solenoid(s) => s.update_newton(self.x.get(b).copied().unwrap_or(0.0), true),
+                    _ => {}
+                }
+            }
+        }
+        let x_snap = self.x.clone();
+        self.stamp(Mode::Dc, 0.0, &x_snap);
+        self.mat.factor_tol(self.lu_tol)?;
+        self.mat.solve_transpose(dj_dx)
+    }
+
+    /// Exact analytical DC parameter sensitivities `dJ / dp_k = lambda^T (dz/dp_k - dA/dp_k * x)`
+    /// for resistors (`Kind::R`), inductor winding resistances (`Kind::Ind`), DC voltage sources (`Kind::V`),
+    /// and DC current sources (`Kind::I`).
+    pub fn dc_param_grads(&mut self, dj_dx: &[f64]) -> Result<CircuitGrads, String> {
+        let lam = self.dc_adjoint(dj_dx)?;
+        let nn = self.n_nodes;
+        let v_at = |nd: Node| if nd == 0 { 0.0 } else { self.x[nd - 1] };
+        let l_at = |nd: Node| if nd == 0 { 0.0 } else { lam[nd - 1] };
+        let mut grads = CircuitGrads::default();
+        for (ei, e) in self.elems.iter().enumerate() {
+            let b = nn - 1 + e.br;
+            match &e.kind {
+                Kind::R { a, b: q, r, .. } => {
+                    let g = if *r > R_MIN {
+                        (l_at(*a) - l_at(*q)) * (v_at(*a) - v_at(*q)) / (*r * *r)
+                    } else {
+                        0.0
+                    };
+                    grads.elem_r.push((ei, g));
+                }
+                Kind::Ind(l) => {
+                    for w in 0..l.nw {
+                        let g = if l.r[w] > R_MIN { lam[b + w] * self.x[b + w] } else { 0.0 };
+                        grads.elem_r.push((ei, g));
+                    }
+                }
+                Kind::V(_) => grads.elem_v.push((ei, lam[b])),
+                Kind::I(s) => grads.elem_i.push((ei, l_at(s.p) - l_at(s.n))),
+                _ => {}
+            }
+        }
+        Ok(grads)
+    }
+
+    /// Solves the AC small-signal system `Y x = z` and its unconjugated transpose adjoint `Y^T lambda = dj_dv^T`
+    /// reusing a single [`ComplexCircuitMatrix`] factorization, returning `(x, lambda, grads)`.
+    ///
+    /// Convention: `dj_dv` is the Wirtinger derivative `∂J/∂x` of a real scalar objective `J(x, x*)`
+    /// satisfying `δJ = 2 Re(Σ dj_dv[k] · δx[k])` (e.g., `conj(x[k]) / (2 |x[k]|)` for `J = |x[k]|`,
+    /// or `0.5` for `J = Re(x[k])`). Parameter sensitivities are `dJ/dp_k = 2 Re[lambda^T (dz/dp_k - dY/dp_k · x)]`.
+    pub fn ac_solve_with_adjoint(
+        &self,
+        f: f64,
+        inject: Option<(Node, Node)>,
+        dj_dv: &[Complex64],
+    ) -> Result<(Vec<Complex64>, Vec<Complex64>, CircuitGrads), String> {
+        if dj_dv.len() != self.n_unk {
+            return Err(format!("ac_solve_with_adjoint: dj_dv length {} != n_unk {}", dj_dv.len(), self.n_unk));
+        }
+        if self.n_unk == 0 {
+            return Ok((vec![], vec![], CircuitGrads::default()));
+        }
+        let (trips, z) = self.ac_assemble_triplets(f, inject);
+        let mut cm = ComplexCircuitMatrix::with_threshold(self.n_unk, self.opts.sparse_threshold);
+        for (r, c, v) in trips {
+            cm.add(r, c, v);
+        }
+        cm.factor().map_err(|_| "the AC circuit equations are singular".to_string())?;
+        let x = cm.solve(&z)?;
+        let lam = cm.solve_transpose(dj_dv)?;
+
+        let w = std::f64::consts::TAU * f;
+        let zero = Complex64::new(0.0, 0.0);
+        let nn = self.n_nodes;
+        let v_at = |nd: Node| if nd == 0 { zero } else { x[nd - 1] };
+        let l_at = |nd: Node| if nd == 0 { zero } else { lam[nd - 1] };
+        let zero_src = inject.is_some();
+        let mut grads = CircuitGrads::default();
+        for (ei, e) in self.elems.iter().enumerate() {
+            let b = nn - 1 + e.br;
+            match &e.kind {
+                Kind::R { a: p, b: q, r, .. } => {
+                    let g = if *r > R_MIN {
+                        2.0 * ((l_at(*p) - l_at(*q)) * (v_at(*p) - v_at(*q)) / (*r * *r)).re
+                    } else {
+                        0.0
+                    };
+                    grads.elem_r.push((ei, g));
+                }
+                Kind::C { a: p, b: q, .. } => {
+                    let g = 2.0 * (-Complex64::new(0.0, w) * (l_at(*p) - l_at(*q)) * (v_at(*p) - v_at(*q))).re;
+                    grads.elem_c.push((ei, g));
+                }
+                Kind::Ind(l) => {
+                    for k in 0..l.nw {
+                        let gr = if l.r[k] > R_MIN { 2.0 * (lam[b + k] * x[b + k]).re } else { 0.0 };
+                        grads.elem_r.push((ei, gr));
+                        let gl = 2.0 * (Complex64::new(0.0, w) * lam[b + k] * x[b + k]).re;
+                        grads.elem_l.push((ei, gl));
+                    }
+                }
+                Kind::V(s) => {
+                    if zero_src {
+                        grads.elem_v.push((ei, 0.0));
+                    } else {
+                        let unit = Complex64::from_polar(1.0, s.ac_phase.to_radians());
+                        grads.elem_v.push((ei, 2.0 * (lam[b] * unit).re));
+                    }
+                }
+                Kind::I(s) => {
+                    if zero_src {
+                        grads.elem_i.push((ei, 0.0));
+                    } else {
+                        let unit = Complex64::from_polar(1.0, s.ac_phase.to_radians());
+                        grads.elem_i.push((ei, 2.0 * ((l_at(s.p) - l_at(s.n)) * unit).re));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((x, lam, grads))
     }
 
     /// Complex value of an element's channels in an AC solution: (label, unit, value).
@@ -2641,6 +4096,59 @@ impl Circuit {
                 out("current", "A", xs[br]);
                 out("voltage", "V", v(m.p) - v(m.n));
             }
+            Kind::Mosfet(m) => {
+                let vd = v(m.nodes[0]);
+                let vg = v(m.nodes[1]);
+                let vs = v(m.nodes[2]);
+                let vb = v(m.nodes[3]);
+                let y = m.ac_admittance(w);
+                let id = y[0][0] * vd + y[0][1] * vg + y[0][2] * vs + y[0][3] * vb;
+                if m.params.is_pmos {
+                    out("Vsd", "V", vs - vd);
+                    out("Isd", "A", -id);
+                } else {
+                    out("Vds", "V", vd - vs);
+                    out("Ids", "A", id);
+                }
+            }
+            Kind::Bjt(bj) => {
+                let y = bj.ac_admittance_intrinsic(w);
+                let vc = v(bj.int_nodes[0]);
+                let vb = v(bj.int_nodes[1]);
+                let ve = v(bj.int_nodes[2]);
+                let ic = y[0][0] * vc + y[0][1] * vb + y[0][2] * ve;
+                let ib = y[1][0] * vc + y[1][1] * vb + y[1][2] * ve;
+                if bj.params.is_pnp {
+                    out("Vec", "V", v(bj.nodes[2]) - v(bj.nodes[0]));
+                    out("Ic", "A", ic);
+                    out("Ib", "A", ib);
+                } else {
+                    out("Vce", "V", v(bj.nodes[0]) - v(bj.nodes[2]));
+                    out("Ic", "A", ic);
+                    out("Ib", "A", ib);
+                }
+            }
+            Kind::Shockley(s) => {
+                let vv = v(s.a) - v(s.k);
+                out("voltage", "V", vv);
+                out("current", "A", vv * s.ac_admittance(w));
+            }
+            Kind::OpAmp(o) => {
+                out("vout", "V", v(o.out));
+                out("vid", "V", v(o.inp) - v(o.inm));
+            }
+            Kind::SatInd(s) => {
+                out("current", "A", xs[br]);
+                out("voltage", "V", v(s.p) - v(s.n));
+            }
+            Kind::Solenoid(s) => {
+                out("current", "A", xs[br]);
+                out("voltage", "V", v(s.p) - v(s.n));
+            }
+            Kind::MagPort { p, n, .. } => {
+                out("current", "A", xs[br]);
+                out("voltage", "V", v(*p) - v(*n));
+            }
             _ => {}
         }
     }
@@ -2678,9 +4186,15 @@ fn cross_time(ma: &[f64], ta: f64, mb: &[f64], tb: f64) -> Option<f64> {
 
 // ----------------------------------------------------------------------------------- element stamps
 
-fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
+fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize, x: &[f64], dc_scale: f64, ptc: bool) {
     let b = nn - 1 + e.br;
     let rw = St::row;
+    let dc_src = matches!(mode, Mode::Dc) || ptc;
+    let cf_opt = match mode {
+        Mode::Dc => None,
+        Mode::Tran { cf, .. } => Some(cf),
+    };
+    let vol = |nd: Node| if nd == 0 { 0.0 } else { x.get(nd - 1).copied().unwrap_or(0.0) };
     match &e.kind {
         Kind::R { a, b: q, r, .. } => st.cond(*a, *q, 1.0 / r.max(R_MIN)),
         Kind::C { a, b: q, c, v0, vm, i0, .. } => {
@@ -2716,10 +4230,7 @@ fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
             }
         }
         Kind::V(s) => {
-            let val = match mode {
-                Mode::Dc => s.wave.dc_value(),
-                Mode::Tran { .. } => s.last,
-            };
+            let val = if dc_src { s.wave.dc_value() * dc_scale } else { s.last };
             st.m(rw(s.p), Some(b), 1.0);
             st.m(rw(s.n), Some(b), -1.0);
             st.m(Some(b), rw(s.p), 1.0);
@@ -2727,10 +4238,7 @@ fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
             st.rhs(b, val);
         }
         Kind::I(s) => {
-            let val = match mode {
-                Mode::Dc => s.wave.dc_value(),
-                Mode::Tran { .. } => s.last,
-            };
+            let val = if dc_src { s.wave.dc_value() * dc_scale } else { s.last };
             st.inj(s.p, val);
             st.inj(s.n, -val);
         }
@@ -2881,6 +4389,56 @@ fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize) {
             if let Mode::Tran { .. } = mode {
                 stamp_norton(st, m.nodes, m.y, m.ieq);
             }
+        }
+        Kind::Mosfet(m) => m.stamp(st, cf_opt),
+        Kind::Bjt(bj) => bj.stamp(st, cf_opt),
+        Kind::Shockley(s) => s.stamp(st),
+        Kind::OpAmp(o) => o.stamp(st, b, cf_opt),
+        Kind::Comparator(c) => c.stamp(st, vol(c.vdd), vol(c.vss), cf_opt),
+        Kind::Schmitt(s) => s.stamp(st, vol(s.vdd), vol(s.vss), cf_opt),
+        Kind::Gate(g) => g.stamp(st, vol(g.vdd), vol(g.vss), cf_opt),
+        Kind::Dff(d) => d.stamp(st, vol(d.vdd), vol(d.vss), cf_opt),
+        Kind::DLatch(l) => l.stamp(st, vol(l.vdd), vol(l.vss), cf_opt),
+        Kind::Clock(c) => {
+            if dc_src && dc_scale != 1.0 {
+                let mut c_scaled = c.clone();
+                c_scaled.v_lo *= dc_scale;
+                c_scaled.v_hi *= dc_scale;
+                c_scaled.stamp(st, t, true);
+            } else {
+                c.stamp(st, t, dc_src);
+            }
+        }
+        Kind::Pattern(p) => {
+            if dc_src && dc_scale != 1.0 {
+                let mut p_scaled = p.clone();
+                p_scaled.v_lo *= dc_scale;
+                p_scaled.v_hi *= dc_scale;
+                p_scaled.stamp(st, t, true);
+            } else {
+                p.stamp(st, t, dc_src);
+            }
+        }
+        Kind::Adc(a) => a.stamp(st, cf_opt),
+        Kind::Dac(d) => {
+            if dc_src && dc_scale != 1.0 {
+                let mut d_scaled = d.clone();
+                d_scaled.v_target *= dc_scale;
+                d_scaled.stamp(st, true);
+            } else {
+                d.stamp(st, dc_src);
+            }
+        }
+        Kind::SatInd(s) => s.stamp(st, b, cf_opt),
+        Kind::Solenoid(s) => s.stamp(st, b, cf_opt),
+        Kind::MagPort { p, n, r_th, v_th, r_dc, .. } => {
+            st.m(rw(*p), Some(b), 1.0);
+            st.m(rw(*n), Some(b), -1.0);
+            st.m(Some(b), rw(*p), 1.0);
+            st.m(Some(b), rw(*n), -1.0);
+            let (r_eff, v_eff) = if dc_src { (r_dc.max(R_MIN), 0.0) } else { (r_th.max(R_MIN), *v_th) };
+            st.m(Some(b), Some(b), -r_eff);
+            st.rhs(b, v_eff);
         }
         Kind::Voltmeter(_) | Kind::Zprobe { .. } | Kind::LossSum { .. } => {}
     }
@@ -3141,6 +4699,181 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             f("switching loss (average)", "W", 0.0);
             f("total loss (average)", "W", 0.0);
             f("peak junction temperature", "°C", 0.0);
+        }
+        Kind::Mosfet(m) => {
+            let (vd, vg, vs, vb) = (vol(m.nodes[0]), vol(m.nodes[1]), vol(m.nodes[2]), vol(m.nodes[3]));
+            if m.params.is_pmos {
+                f("Vsd", "V", vs - vd);
+                f("Vsg", "V", vs - vg);
+                f("Vbs", "V", vb - vs);
+                f("Isd", "A", -m.eval.ids);
+            } else {
+                f("Vds", "V", vd - vs);
+                f("Vgs", "V", vg - vs);
+                f("Vbs", "V", vb - vs);
+                f("Ids", "A", m.eval.ids);
+            }
+            f("gm", "S", m.eval.gm);
+            f("gds", "S", m.eval.gds);
+            f("power", "W", m.eval.p_diss);
+            f("Tj", "°C", m.tj);
+        }
+        Kind::Bjt(bj) => {
+            let (vc, vb, ve) = (vol(bj.nodes[0]), vol(bj.nodes[1]), vol(bj.nodes[2]));
+            if bj.params.is_pnp {
+                f("Vec", "V", ve - vc);
+                f("Veb", "V", ve - vb);
+            } else {
+                f("Vce", "V", vc - ve);
+                f("Vbe", "V", vb - ve);
+            }
+            f("Ic", "A", bj.i_term[0]);
+            f("Ib", "A", bj.i_term[1]);
+            f("Ie", "A", bj.i_term[2]);
+            f("power", "W", bj.total_power());
+            f("Tj", "°C", bj.tj);
+        }
+        Kind::Shockley(s) => {
+            f("voltage", "V", vol(s.a) - vol(s.k));
+            f("current", "A", s.i_tot);
+            f("power", "W", s.p_cond);
+            f("energy", "J", s.e_cond);
+            if s.heat.is_some() {
+                f("Tj", "°C", s.tj);
+            }
+        }
+        Kind::OpAmp(o) => {
+            f("vout", "V", vol(o.out));
+            f("vid", "V", vol(o.inp) - vol(o.inm));
+            f("iout", "A", o.i_out);
+            f("power", "W", o.p_diss);
+            if let Some(h) = &o.heat {
+                f("Tj", "°C", h.t);
+            }
+        }
+        Kind::Comparator(c) => {
+            f("vout", "V", vol(c.out));
+            f("vid", "V", vol(c.inp) - vol(c.inm));
+            f("state", "-", if c.high { 1.0 } else { 0.0 });
+            f("iout", "A", c.i_out);
+        }
+        Kind::Schmitt(s) => {
+            f("vin", "V", vol(s.in_pin));
+            f("vout", "V", vol(s.out));
+            f("state", "-", if s.target_high() { 1.0 } else { 0.0 });
+        }
+        Kind::Gate(g) => {
+            f("vout", "V", vol(g.out));
+            f("logic_out", "-", if g.logic_out { 1.0 } else { 0.0 });
+            f("i_vdd", "A", g.i_vdd);
+            f("power", "W", g.p_gate);
+            if let Some(h) = &g.heat {
+                f("Tj", "°C", h.t);
+            }
+        }
+        Kind::Dff(d) => {
+            f("q", "V", vol(d.q));
+            f("qn", "V", vol(d.qn));
+            f("logic_q", "-", if d.logic_q { 1.0 } else { 0.0 });
+            f("violations", "-", d.violations as f64);
+            f("power", "W", d.p_diss);
+            if let Some(h) = &d.heat {
+                f("Tj", "°C", h.t);
+            }
+        }
+        Kind::DLatch(l) => {
+            f("q", "V", vol(l.q));
+            f("qn", "V", vol(l.qn));
+            f("logic_q", "-", if l.logic_q { 1.0 } else { 0.0 });
+            f("power", "W", l.p_diss);
+            if let Some(h) = &l.heat {
+                f("Tj", "°C", h.t);
+            }
+        }
+        Kind::Clock(c) => {
+            let v = vol(c.out) - vol(c.vss);
+            f("voltage", "V", v);
+            f("logic", "-", if c.logic(t) { 1.0 } else { 0.0 });
+            f("current", "A", (c.eval(t) - v) / c.rout.max(R_MIN));
+        }
+        Kind::Pattern(p) => {
+            let vs = vol(p.vss);
+            for b in 0..p.width.min(8) {
+                let lbl = match b {
+                    0 => "b0",
+                    1 => "b1",
+                    2 => "b2",
+                    3 => "b3",
+                    4 => "b4",
+                    5 => "b5",
+                    6 => "b6",
+                    _ => "b7",
+                };
+                f(lbl, "V", vol(p.pins[b]) - vs);
+            }
+            f("bus", "-", p.eval_bus(t) as f64);
+        }
+        Kind::Adc(a) => {
+            let vn = vol(a.vref_n);
+            f("code", "-", a.code as f64);
+            f("v_in", "V", vol(a.in_pin) - vn);
+            for b in 0..(a.bits as usize).min(12) {
+                let lbl = match b {
+                    0 => "b0",
+                    1 => "b1",
+                    2 => "b2",
+                    3 => "b3",
+                    4 => "b4",
+                    5 => "b5",
+                    6 => "b6",
+                    7 => "b7",
+                    8 => "b8",
+                    9 => "b9",
+                    10 => "b10",
+                    _ => "b11",
+                };
+                f(lbl, "V", vol(a.bit_pins[b]) - vn);
+            }
+        }
+        Kind::Dac(d) => {
+            f("vout", "V", vol(d.out) - vol(d.vref_n));
+            f("code", "-", d.code as f64);
+            f("iout", "A", d.i_out);
+        }
+        Kind::SatInd(s) => {
+            f("voltage", "V", vol(s.p) - vol(s.n));
+            f("current", "A", cur(0));
+            f("flux linkage", "Wb", s.psi_op);
+            f("inductance L_diff", "H", s.ld_op);
+            f("core loss", "W", s.p_core);
+            f("copper loss", "W", s.p_cu);
+            if let Some(h) = &s.heat {
+                f("temperature", "°C", h.t);
+                f("winding resistance", "Ω", s.r);
+            }
+        }
+        Kind::Solenoid(s) => {
+            let v = vol(s.p) - vol(s.n);
+            let i = cur(0);
+            f("voltage", "V", v);
+            f("current", "A", i);
+            f("flux linkage", "Wb", s.eval.psi);
+            f("force", "N", s.eval.f_em);
+            f("position", "m", s.mech.theta);
+            f("velocity", "m/s", s.mech.omega);
+            f("copper loss", "W", s.p_cu);
+            f("power", "W", v * i);
+            if let Some(h) = &s.heat {
+                f("temperature", "°C", h.t);
+                f("coil resistance", "Ω", s.r);
+            }
+        }
+        Kind::MagPort { p, n, .. } => {
+            let v = vol(*p) - vol(*n);
+            let i = cur(0);
+            f("voltage", "V", v);
+            f("current", "A", i);
+            f("power", "W", v * i);
         }
     }
 }

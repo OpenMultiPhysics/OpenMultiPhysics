@@ -21,6 +21,38 @@ fn fin(x: f64) -> f32 {
     if x.is_finite() { x as f32 } else { 0.0 }
 }
 
+/// Metadata for one multi-bit digital bus in [`LogicVizMeta`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LogicBusMeta {
+    pub name: String,
+    pub comp: String,
+    pub bits: Vec<String>,
+    #[serde(default)]
+    pub radix: String,
+}
+
+/// Recorded setup/hold timing violation summary for [`LogicVizMeta`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LogicViolationMeta {
+    pub comp: String,
+    pub kind: String,
+    pub t: f64,
+    pub count: u64,
+}
+
+/// Logic-analyzer / mixed-signal metadata stored alongside [`CircuitViz`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LogicVizMeta {
+    pub vdd: f64,
+    pub vss: f64,
+    pub vil_frac: f64,
+    pub vih_frac: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buses: Vec<LogicBusMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<LogicViolationMeta>,
+}
+
 /// Everything the Circuit and Motor views need of a result.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CircuitViz {
@@ -35,6 +67,16 @@ pub struct CircuitViz {
     /// per result frame: state of every machine (aligned with `frames`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub motor_frames: Vec<MotorFrame>,
+    /// optional logic-analyzer threshold, bus, and timing-violation metadata
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logic_meta: Option<LogicVizMeta>,
+    /// DC Sweep: primary swept parameter name, unit, and secondary slice description (if 2D sweep)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sweep_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sweep_unit: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sweep_secondary: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -286,17 +328,22 @@ pub fn route(a: [f32; 2], da: [f32; 2], b: [f32; 2], db: [f32; 2]) -> Vec<[f32; 
 /// Primary terminal pair of a component (voltage / current of the glyph).
 fn main_pins(kind: &str) -> (&'static str, &'static str) {
     match kind {
-        "el_switch" | "el_mosfet" => ("d", "s"),
-        "el_igbt" => ("c", "e"),
+        "el_switch" | "el_mosfet" | "el_nmos" | "el_pmos" => ("d", "s"),
+        "el_igbt" | "el_npn" | "el_pnp" => ("c", "e"),
         "el_half_bridge" | "el_hbridge" | "el_inverter3" => ("dcp", "dcn"),
         "el_pmsm" | "el_induction" => ("a", "b"),
         "el_transformer" | "el_ideal_transformer" | "el_coupled_inductors" => ("p1", "n1"),
+        "el_opamp" | "el_comparator" | "el_schmitt" | "el_gate" | "el_clock" => ("out", "vss"),
+        "el_dff" | "el_dlatch" => ("q", "vss"),
+        "el_pattern" => ("b0", "vss"),
+        "el_adc" => ("in", "vref_n"),
+        "el_dac" => ("out", "vref_n"),
         _ => ("p", "n"),
     }
 }
 
 /// (node, current into the element at that node) of every terminal of an element.
-fn contribs(e: &Elem, x: &[f64], nn: usize) -> Vec<(usize, f64)> {
+fn contribs(e: &Elem, x: &[f64], nn: usize, t: f64) -> Vec<(usize, f64)> {
     let br = nn - 1 + e.br;
     let cur = |k: usize| x.get(br + k).copied().unwrap_or(0.0);
     let vol = |n: usize| if n == 0 { 0.0 } else { x.get(n - 1).copied().unwrap_or(0.0) };
@@ -339,12 +386,113 @@ fn contribs(e: &Elem, x: &[f64], nn: usize) -> Vec<(usize, f64)> {
         Kind::Tec(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
         Kind::Pv(c) => vec![(c.p, -c.i), (c.n, c.i)],
         Kind::Ammeter(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
+        Kind::Mosfet(m) => (0..4).map(|k| (m.nodes[k], m.i_term[k])).collect(),
+        Kind::Bjt(b) => (0..3).map(|k| (b.nodes[k], b.i_term[k])).collect(),
+        Kind::Shockley(s) => vec![(s.a, s.i_tot), (s.k, -s.i_tot)],
+        Kind::SatInd(s) => vec![(s.p, cur(0)), (s.n, -cur(0))],
+        Kind::Solenoid(s) => vec![(s.p, cur(0)), (s.n, -cur(0))],
+        Kind::MagPort { p, n, .. } => vec![(*p, cur(0)), (*n, -cur(0))],
+        Kind::OpAmp(o) => {
+            let i_in = (vol(o.inp) - vol(o.inm)) / o.params.rin.max(1e-9);
+            vec![(o.inp, i_in), (o.inm, -i_in), (o.out, -o.i_out)]
+        }
+        Kind::Comparator(c) => {
+            let i_in = (vol(c.inp) - vol(c.inm)) / c.rin.max(1e-9);
+            vec![(c.inp, i_in), (c.inm, -i_in), (c.out, -c.i_out)]
+        }
+        Kind::Schmitt(s) => {
+            let vdd = if s.rail_powered { vol(s.vdd) } else { s.vdd_nom };
+            let vss = if s.rail_powered { vol(s.vss) } else { s.vss_nom };
+            let dv = vdd - vss;
+            let g_on = 1.0 / s.rout.max(1e-9);
+            let gp = if dv <= 1e-6 { s.g_off } else { s.s * g_on + s.g_off };
+            let gn = if dv <= 1e-6 { s.g_off } else { (1.0 - s.s) * g_on + s.g_off };
+            let vo = vol(s.out);
+            let i_out = gp * (vdd - vo) - gn * (vo - vss);
+            vec![(s.out, -i_out)]
+        }
+        Kind::Gate(g) => {
+            let vdd = if g.internal_rails { g.vdd_nom } else { vol(g.vdd) };
+            let vss = if g.internal_rails { g.vss_nom } else { vol(g.vss) };
+            let dv = vdd - vss;
+            let (gp, gn) = g.output_conductances(dv);
+            let vo = vol(g.out);
+            let ip = gp * (vdd - vo);
+            let in_ = gn * (vo - vss);
+            if g.internal_rails {
+                vec![(g.out, -(ip - in_))]
+            } else {
+                vec![(g.vdd, ip), (g.vss, -in_), (g.out, -(ip - in_))]
+            }
+        }
+        Kind::Dff(d) => {
+            let vdd = if d.internal_rails { d.vdd_nom } else { vol(d.vdd) };
+            let vss = if d.internal_rails { d.vss_nom } else { vol(d.vss) };
+            let dv = vdd - vss;
+            let g_on = 1.0 / d.rout.max(1e-9);
+            let mut cs = vec![];
+            for (&pin, &s) in [d.q, d.qn].iter().zip(&[d.s_q, 1.0 - d.s_q]) {
+                if pin != 0 {
+                    let (gp, gn) = if dv <= 1e-6 { (d.g_off, d.g_off) } else { (s * g_on + d.g_off, (1.0 - s) * g_on + d.g_off) };
+                    let vo = vol(pin);
+                    cs.push((pin, -(gp * (vdd - vo) - gn * (vo - vss))));
+                }
+            }
+            cs
+        }
+        Kind::DLatch(l) => {
+            let vdd = if l.internal_rails { l.vdd_nom } else { vol(l.vdd) };
+            let vss = if l.internal_rails { l.vss_nom } else { vol(l.vss) };
+            let dv = vdd - vss;
+            let g_on = 1.0 / l.rout.max(1e-9);
+            let mut cs = vec![];
+            for (&pin, &s) in [l.q, l.qn].iter().zip(&[l.s_q, 1.0 - l.s_q]) {
+                if pin != 0 {
+                    let (gp, gn) = if dv <= 1e-6 { (l.g_off, l.g_off) } else { (s * g_on + l.g_off, (1.0 - s) * g_on + l.g_off) };
+                    let vo = vol(pin);
+                    cs.push((pin, -(gp * (vdd - vo) - gn * (vo - vss))));
+                }
+            }
+            cs
+        }
+        Kind::Clock(c) => {
+            let i = (vol(c.out) - vol(c.vss) - c.eval(t)) / c.rout.max(1e-9);
+            vec![(c.out, i), (c.vss, -i)]
+        }
+        Kind::Pattern(p) => {
+            let v_pins = p.eval_pins(t);
+            let vs = vol(p.vss);
+            let mut cs = vec![];
+            let mut i_vss = 0.0;
+            for b in 0..p.width.min(8) {
+                if p.pins[b] != 0 {
+                    let i = (vol(p.pins[b]) - vs - v_pins[b]) / p.rout.max(1e-9);
+                    cs.push((p.pins[b], i));
+                    i_vss -= i;
+                }
+            }
+            cs.push((p.vss, i_vss));
+            cs
+        }
+        Kind::Adc(a) => {
+            let mut cs = vec![];
+            let vn = vol(a.vref_n);
+            for b in 0..(a.bits as usize).min(12) {
+                if a.bit_pins[b] != 0 {
+                    let vt = a.v_lo + a.s_bits[b] * (a.v_hi - a.v_lo);
+                    let i = (vol(a.bit_pins[b]) - vn - vt) / a.rout.max(1e-9);
+                    cs.push((a.bit_pins[b], i));
+                }
+            }
+            cs
+        }
+        Kind::Dac(d) => vec![(d.out, -d.i_out), (d.vref_n, d.i_out)],
         Kind::Voltmeter(_) | Kind::Zprobe { .. } | Kind::LossSum { .. } => vec![],
     }
 }
 
 /// Complex counterpart of [`contribs`] for the AC solution (the elements of the sweep).
-fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64) -> Vec<(usize, Complex64)> {
+fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64, inject: Option<(usize, usize)>) -> Vec<(usize, Complex64)> {
     let nn = c.n_nodes;
     let w = std::f64::consts::TAU * f;
     let br = nn - 1 + e.br;
@@ -397,6 +545,41 @@ fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64) -> Vec<(usize, C
             let i = (v(c.p) - v(c.n)) * (-c.g_op).max(0.0);
             vec![(c.p, i), (c.n, -i)]
         }
+        Kind::Mosfet(m) => {
+            let y = m.ac_admittance(w);
+            let vs = [v(m.nodes[0]), v(m.nodes[1]), v(m.nodes[2]), v(m.nodes[3])];
+            (0..4)
+                .map(|r| {
+                    let i = (0..4).fold(z, |acc, c| acc + y[r][c] * vs[c]);
+                    (m.nodes[r], i)
+                })
+                .collect()
+        }
+        Kind::Bjt(b) => {
+            let y = b.ac_admittance_intrinsic(w);
+            let vs = [v(b.int_nodes[0]), v(b.int_nodes[1]), v(b.int_nodes[2])];
+            (0..3)
+                .map(|r| {
+                    let i = (0..3).fold(z, |acc, c| acc + y[r][c] * vs[c]);
+                    (b.nodes[r], i)
+                })
+                .collect()
+        }
+        Kind::Shockley(s) => {
+            let i = (v(s.a) - v(s.k)) * s.ac_admittance(w);
+            vec![(s.a, i), (s.k, -i)]
+        }
+        Kind::OpAmp(o) => {
+            let (i_in, i_out_into) = o.ac_currents(v(o.inp), v(o.inm), v(o.out), v(o.vdd), v(o.vss), xs[br], w);
+            vec![(o.inp, i_in), (o.inm, -i_in), (o.out, i_out_into)]
+        }
+        Kind::Zprobe { p, n } if inject == Some((*p, *n)) => {
+            // Test injection adds +1 A into node `p` and -1 A into node `n` -> -1 A into probe at `p`, +1 A at `n`.
+            vec![(*p, Complex64::new(-1.0, 0.0)), (*n, Complex64::new(1.0, 0.0))]
+        }
+        Kind::SatInd(s) => vec![(s.p, xs[br]), (s.n, -xs[br])],
+        Kind::Solenoid(s) => vec![(s.p, xs[br]), (s.n, -xs[br])],
+        Kind::MagPort { p, n, .. } => vec![(*p, xs[br]), (*n, -xs[br])],
         _ => vec![(0, z)],
     }
 }
@@ -449,7 +632,30 @@ impl Recorder {
         let mut motors: Vec<MotorRec> = vec![];
         let mut lo = [f32::INFINITY; 2];
         let mut hi = [f32::NEG_INFINITY; 2];
+        let mut has_logic = false;
+        let mut buses: Vec<LogicBusMeta> = vec![];
         for c in project.components.iter().filter(|c| super::is_circuit(&c.kind)) {
+            if matches!(
+                c.kind.as_str(),
+                "el_gate" | "el_dff" | "el_dlatch" | "el_clock" | "el_pattern" | "el_adc" | "el_dac" | "el_schmitt" | "el_comparator"
+            ) {
+                has_logic = true;
+            }
+            if matches!(c.kind.as_str(), "el_pattern" | "el_adc" | "el_dac") {
+                let p = P { comp: c, project, case };
+                let width = match c.kind.as_str() {
+                    "el_pattern" => p.int("width").unwrap_or(4).clamp(1, 8) as usize,
+                    _ => p.int("bits").unwrap_or(8).clamp(1, 32) as usize,
+                };
+                if width > 1 {
+                    buses.push(LogicBusMeta {
+                        name: format!("{}.bus", c.name),
+                        comp: c.name.clone(),
+                        bits: (0..width).map(|b| format!("b{b}")).collect(),
+                        radix: "hex".into(),
+                    });
+                }
+            }
             let pts = library::interface_points(c);
             let size = library::map_size(c);
             let mut pins = vec![];
@@ -593,7 +799,20 @@ impl Recorder {
                 }
             }
         }
-        let viz = CircuitViz { layout, machines, ..Default::default() };
+        let logic_meta = if has_logic {
+            let cs = &project.study.circuit;
+            Some(LogicVizMeta {
+                vdd: cs.logic_vdd_default,
+                vss: 0.0,
+                vil_frac: cs.logic_vil_frac,
+                vih_frac: cs.logic_vih_frac,
+                buses,
+                violations: Vec::new(),
+            })
+        } else {
+            None
+        };
+        let viz = CircuitViz { layout, machines, logic_meta, ..Default::default() };
         Recorder { viz, comps, pin_tab, order, parent, ewires, motors }
     }
 
@@ -604,7 +823,7 @@ impl Recorder {
         for c in &self.comps {
             let mut cs: Vec<(usize, f64)> = vec![];
             for &ei in &c.elems {
-                cs.extend(contribs(&circ.elems[ei], &circ.x, circ.n_nodes));
+                cs.extend(contribs(&circ.elems[ei], &circ.x, circ.n_nodes, circ.t));
             }
             let mut used: Vec<usize> = vec![];
             for (_, node, pi) in &c.pins {
@@ -708,12 +927,90 @@ impl Recorder {
                         st.temp = Some(fin(h.t));
                     }
                 }
+                Kind::Batt(b) => {
+                    st.x = vec![fin(b.soc), fin(b.ocv_pack())];
+                    if let Some(h) = &b.heat {
+                        st.temp = Some(fin(h.t));
+                    }
+                }
+                Kind::Pv(c) => {
+                    st.x = vec![fin(c.g)];
+                    st.temp = Some(fin(c.temp()));
+                }
+                Kind::Tec(m) => {
+                    st.x = vec![fin(m.q_c), fin(m.q_h)];
+                    // Tec stores side temperatures in K; CompSt::temp is °C.
+                    st.temp = Some(fin(0.5 * (m.t_h + m.t_c) - 273.15));
+                }
                 Kind::V(s) => {
                     st.v = fin(vol(s.p) - vol(s.n));
                 }
                 Kind::I(s) => {
                     st.v = fin(vol(s.p) - vol(s.n));
                     st.i = fin(-s.last);
+                }
+                Kind::Mosfet(m) => {
+                    st.on = if m.eval.ids.abs() > 1e-6 { 1 } else { 0 };
+                    st.x = vec![fin(m.eval.gm), fin(m.eval.gds)];
+                    if m.heat.is_some() {
+                        st.temp = Some(fin(m.tj));
+                    }
+                }
+                Kind::Bjt(b) => {
+                    st.on = if b.eval.ic.abs() > 1e-6 { 1 } else { 0 };
+                    st.x = vec![fin(b.eval.gm)];
+                    if b.heat.is_some() {
+                        st.temp = Some(fin(b.tj));
+                    }
+                }
+                Kind::Shockley(s) => {
+                    st.on = if s.id_dc.abs() > 1e-6 { 2 } else { 0 };
+                    if s.heat.is_some() {
+                        st.temp = Some(fin(s.tj));
+                    }
+                }
+                Kind::OpAmp(o) => {
+                    st.x = vec![fin(o.v1_op)];
+                    if let Some(h) = &o.heat {
+                        st.temp = Some(fin(h.t));
+                    }
+                }
+                Kind::Comparator(c) => st.on = if c.high { 1 } else { 0 },
+                Kind::Schmitt(s) => st.on = if s.target_high() { 1 } else { 0 },
+                Kind::Gate(g) => {
+                    st.on = if g.logic_out { 1 } else { 0 };
+                    if let Some(h) = &g.heat {
+                        st.temp = Some(fin(h.t));
+                    }
+                }
+                Kind::Dff(d) => {
+                    st.on = if d.logic_q { 1 } else { 0 };
+                    st.x = vec![d.violations as f32];
+                    if let Some(h) = &d.heat {
+                        st.temp = Some(fin(h.t));
+                    }
+                }
+                Kind::DLatch(l) => {
+                    st.on = if l.logic_q { 1 } else { 0 };
+                    if let Some(h) = &l.heat {
+                        st.temp = Some(fin(h.t));
+                    }
+                }
+                Kind::Clock(c) => st.on = if c.logic(circ.t) { 1 } else { 0 },
+                Kind::Pattern(p) => st.x = vec![p.eval_bus(circ.t) as f32],
+                Kind::Adc(a) => st.x = vec![a.code as f32, fin(a.sig_out)],
+                Kind::Dac(d) => st.x = vec![d.code as f32, fin(d.v_target)],
+                Kind::SatInd(s) => {
+                    st.x = vec![fin(s.psi_op), fin(s.ld_op)];
+                    if let Some(h) = &s.heat {
+                        st.temp = Some(fin(h.t));
+                    }
+                }
+                Kind::Solenoid(s) => {
+                    st.x = vec![fin(s.mech.theta), fin(s.mech.omega), fin(s.eval.f_em)];
+                    if let Some(h) = &s.heat {
+                        st.temp = Some(fin(h.t));
+                    }
                 }
                 _ => {}
             }
@@ -749,6 +1046,31 @@ impl Recorder {
             c: (0..self.comps.len()).map(|ci| self.comp_state(circ, ci, &pin_i, &vol)).collect(),
         };
         self.viz.frames.push(frame);
+        if let Some(lm) = &mut self.viz.logic_meta {
+            let mut push_if_new = |comp: &str, kind: &str, t_v: f64, count: u64| {
+                let last = lm.violations.iter().rev().find(|v| v.comp == comp && v.kind == kind);
+                if last.is_none_or(|v| v.count != count || (v.t - t_v).abs() > 1e-18) {
+                    lm.violations.push(LogicViolationMeta {
+                        comp: comp.to_string(),
+                        kind: kind.to_string(),
+                        t: t_v,
+                        count,
+                    });
+                }
+            };
+            for e in &circ.elems {
+                if let Kind::Dff(d) = &e.kind && d.violations > 0 {
+                    if d.setup_violations > 0 {
+                        let t_s = d.last_setup_violation_t.or(d.last_violation_t).unwrap_or(circ.t);
+                        push_if_new(&e.comp, "setup", t_s, d.setup_violations);
+                    }
+                    if d.hold_violations > 0 {
+                        let t_h = d.last_hold_violation_t.or(d.last_violation_t).unwrap_or(circ.t);
+                        push_if_new(&e.comp, "hold", t_h, d.hold_violations);
+                    }
+                }
+            }
+        }
         if !self.motors.is_empty() {
             let m = self.motors.iter().map(|mr| motor_state(circ, mr)).collect();
             self.viz.motor_frames.push(MotorFrame { m });
@@ -761,13 +1083,21 @@ impl Recorder {
         let circ = &rt.circuit;
         let step = freqs.len().div_ceil(200).max(1);
         for f in freqs.iter().step_by(step) {
-            let Ok(xs) = circ.ac_solve(*f, None) else { continue };
+            let (xs, inject) = match circ.ac_solve(*f, None) {
+                Ok(xs) if xs.iter().any(|x| x.norm_sqr() > 1e-60) || rt.zprobes.is_empty() => (xs, None),
+                Ok(_) => {
+                    let (_, p, n) = rt.zprobes[0];
+                    let Ok(xz) = circ.ac_solve(*f, Some((p, n))) else { continue };
+                    (xz, Some((p, n)))
+                }
+                Err(_) => continue,
+            };
             let vol = |n: usize| if n == 0 { Complex64::new(0.0, 0.0) } else { xs.get(n - 1).copied().unwrap_or_default() };
             let mut pin_i = vec![Complex64::new(0.0, 0.0); self.pin_tab.len()];
             for c in &self.comps {
                 let mut cs: Vec<(usize, Complex64)> = vec![];
                 for &ei in &c.elems {
-                    cs.extend(ac_contribs(circ, &circ.elems[ei], &xs, *f));
+                    cs.extend(ac_contribs(circ, &circ.elems[ei], &xs, *f, inject));
                 }
                 let mut used: Vec<usize> = vec![];
                 for (_, node, pi) in &c.pins {
@@ -832,6 +1162,42 @@ fn label_of(c: &crate::model::Component, p: &P) -> String {
             }
         }
         "el_half_bridge" | "el_hbridge" | "el_inverter3" => si(num("fsw"), "Hz"),
+        "el_nmos" | "el_pmos" => format!("W/L {}/{}", si(num("w"), "m"), si(num("l"), "m")),
+        "el_npn" | "el_pnp" => match c.params.get("preset") {
+            Some(Value::Choice(s)) if s != "Custom" => s.chars().take(24).collect(),
+            _ => format!("β={}", fmt_num(num("bf"))),
+        },
+        "el_opamp" => format!("GBW {}", si(num("gbw"), "Hz")),
+        "el_comparator" => format!("tpd {}", si(num("tpd"), "s")),
+        "el_schmitt" => if p.boolean("inverting") { "INV Schmitt".into() } else { "Schmitt".into() },
+        "el_gate" => p.choice("func"),
+        "el_dff" => "DFF".into(),
+        "el_dlatch" => "DLatch".into(),
+        "el_clock" => si(num("freq"), "Hz"),
+        "el_pattern" => format!("{}b {}", p.int("width").unwrap_or(4), si(num("f_bit"), "Hz")),
+        "el_adc" => format!("{}-bit ADC", p.int("bits").unwrap_or(8)),
+        "el_dac" => format!("{}-bit DAC", p.int("bits").unwrap_or(8)),
+        "el_saturable_inductor" => p.choice("model"),
+        "el_solenoid" => format!("N={}", fmt_num(num("n_turns"))),
+        "el_battery" => {
+            let ns = num("ns").round().max(1.0);
+            let np = num("np").round().max(1.0);
+            if ns > 1.0 || np > 1.0 {
+                format!("{}s{}p {} Ah", fmt_num(ns), fmt_num(np), fmt_num(num("capacity") * np))
+            } else {
+                format!("{} Ah", fmt_num(num("capacity")))
+            }
+        }
+        "el_pv" => format!("{} / {}", si(num("voc"), "V"), si(num("isc"), "A")),
+        "el_peltier" => {
+            if p.choice("spec") == super::defs::TEC_SPECS[1] {
+                format!("{} / {}", si(num("i_max"), "A"), si(num("v_max"), "V"))
+            } else {
+                format!("α {}", si(num("alpha"), "V/K"))
+            }
+        }
+        "el_thermostat" => format!("{}–{} K", fmt_num(num("T_lo")), fmt_num(num("T_hi"))),
+        "el_voice_coil" => format!("Bl {}, {}", fmt_num(num("bl")), si(num("re"), "Ω")),
         _ => String::new(),
     }
 }

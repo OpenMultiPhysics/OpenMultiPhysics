@@ -1,0 +1,1190 @@
+//! Digital Timing / Logic Analyzer viewer (`RTab::Timing`).
+//!
+//! Renders stacked stepped/piecewise-linear digital waveforms with V_IL..V_IH threshold shading
+//! and indeterminate-level amber hatching, decoded multi-bit bus lanes (Hex, Binary, Unsigned,
+//! Signed) using `LogicVizMeta::buses`, setup/hold timing violation markers (`LogicVizMeta::violations`),
+//! dual interactive time cursors, and automated timing/delay readouts (t_r, t_f, t_pLH, t_pHL,
+//! frequency, period, duty cycle).
+
+use super::viewkit::{self, fmt2, fmt_time, theme};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    StrokeKind, Vec2,
+};
+use omp::circuit::viz::{LogicBusMeta, LogicVizMeta};
+use omp::run::CaseResult;
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BusRadix {
+    Hex,
+    Bin,
+    Unsigned,
+    Signed,
+}
+
+impl BusRadix {
+    pub const ALL: [BusRadix; 4] = [BusRadix::Hex, BusRadix::Bin, BusRadix::Unsigned, BusRadix::Signed];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BusRadix::Hex => "Hex",
+            BusRadix::Bin => "Bin",
+            BusRadix::Unsigned => "Dec",
+            BusRadix::Signed => "Signed",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "bin" | "binary" => BusRadix::Bin,
+            "dec" | "uint" | "unsigned" => BusRadix::Unsigned,
+            "int" | "signed" => BusRadix::Signed,
+            _ => BusRadix::Hex,
+        }
+    }
+
+    pub fn format(self, val: u64, bits: usize) -> String {
+        match self {
+            BusRadix::Hex => {
+                let digits = bits.div_ceil(4).max(1);
+                format!("0x{:0w$X}", val, w = digits)
+            }
+            BusRadix::Bin => format!("0b{:0w$b}", val, w = bits.max(1)),
+            BusRadix::Unsigned => format!("{val}"),
+            BusRadix::Signed => {
+                let shift = 64usize.saturating_sub(bits.clamp(1, 64));
+                let sval = ((val << shift) as i64) >> shift;
+                format!("{sval}")
+            }
+        }
+    }
+}
+
+pub fn has_data(r: &CaseResult) -> bool {
+    if r.kind != omp::model::StudyKind::Transient || r.time.len() < 2 {
+        return false;
+    }
+    let has_meta = r
+        .circ
+        .as_ref()
+        .is_some_and(|c| c.logic_meta.is_some() && (!r.time.is_empty() || !c.frames.is_empty()));
+    let has_logic_comp_ch = r.circ.as_ref().is_some_and(|c| {
+        let logic_names: BTreeSet<&str> = c
+            .layout
+            .comps
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.kind.as_str(),
+                    "el_gate"
+                        | "el_dff"
+                        | "el_dlatch"
+                        | "el_clock"
+                        | "el_pattern"
+                        | "el_adc"
+                        | "el_dac"
+                        | "el_comparator"
+                        | "el_schmitt"
+                        | "el_nmos"
+                        | "el_pmos"
+                )
+            })
+            .map(|g| g.name.as_str())
+            .collect();
+        let has_cmos_stim = c
+            .layout
+            .comps
+            .iter()
+            .any(|g| matches!(g.kind.as_str(), "el_nmos" | "el_pmos"))
+            && c.layout
+                .comps
+                .iter()
+                .any(|g| g.kind == "el_vsource" && matches!(g.wave.as_str(), "pulse" | "fn"));
+        has_cmos_stim
+            || r.channels.iter().any(|ch| {
+                logic_names.contains(ch.comp.as_str())
+                    && matches!(
+                        ch.name.as_str(),
+                        "logic_out" | "logic_q" | "logic" | "bus" | "code" | "violations"
+                    )
+            })
+    });
+    has_meta || has_logic_comp_ch
+}
+
+/// Extracted timing signal (voltage or logic trace aligned with `time`).
+struct SigInfo {
+    idx: usize,
+    label: String,
+    #[allow(dead_code)]
+    comp: String,
+    #[allow(dead_code)]
+    name: String,
+    unit: String,
+    is_voltage: bool,
+    is_logic: bool,
+}
+
+fn collect_signals(r: &CaseResult) -> Vec<SigInfo> {
+    let mut out = Vec::new();
+    let (logic_comps, cmos_comps, stim_comps, has_digital_ctx) = if let Some(c) = &r.circ {
+        let mut lc = BTreeSet::new();
+        let mut cc = BTreeSet::new();
+        let mut sc = BTreeSet::new();
+        let mut has_dig = c.logic_meta.is_some();
+        for g in &c.layout.comps {
+            match g.kind.as_str() {
+                "el_gate"
+                | "el_dff"
+                | "el_dlatch"
+                | "el_clock"
+                | "el_pattern"
+                | "el_adc"
+                | "el_dac"
+                | "el_comparator"
+                | "el_schmitt" => {
+                    lc.insert(g.name.as_str());
+                    has_dig = true;
+                }
+                "el_nmos" | "el_pmos" => {
+                    cc.insert(g.name.as_str());
+                }
+                "el_vsource" if matches!(g.wave.as_str(), "pulse" | "fn") => {
+                    sc.insert(g.name.as_str());
+                }
+                _ => {}
+            }
+        }
+        if !cc.is_empty() && (!sc.is_empty() || lc.iter().any(|n| c.layout.comps.iter().any(|g| g.name == *n && matches!(g.kind.as_str(), "el_clock" | "el_pattern")))) {
+            has_dig = true;
+        }
+        (lc, cc, sc, has_dig)
+    } else {
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), false)
+    };
+
+    for (i, ch) in r.channels.iter().enumerate() {
+        let is_v = ch.unit == "V";
+        let ln = ch.name.as_str();
+        let is_dig = logic_comps.contains(ch.comp.as_str());
+        let is_cmos = has_digital_ctx && cmos_comps.contains(ch.comp.as_str());
+        let is_stim = has_digital_ctx && stim_comps.contains(ch.comp.as_str());
+        let is_bit = ln
+            .strip_prefix('b')
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+        let is_logic = (is_v
+            && (is_dig
+                || (is_cmos && ln != "Vbs")
+                || (is_stim && ln == "voltage")
+                || (is_dig && (matches!(ln, "vout" | "q" | "qn" | "vin" | "out") || is_bit))))
+            || (is_dig && matches!(ln, "logic_out" | "logic_q" | "logic" | "state"));
+        out.push(SigInfo {
+            idx: i,
+            label: format!("{}.{}", ch.comp, ch.name),
+            comp: ch.comp.clone(),
+            name: ch.name.clone(),
+            unit: ch.unit.clone(),
+            is_voltage: is_v,
+            is_logic,
+        });
+    }
+    out
+}
+
+/// Interpolate a trace `y` sampled at `t` at arbitrary `tq`.
+fn sample_at(t: &[f64], y: &[f64], tq: f64) -> f64 {
+    if t.is_empty() || y.is_empty() {
+        return 0.0;
+    }
+    let n = t.len().min(y.len());
+    if tq <= t[0] {
+        return y[0];
+    }
+    if tq >= t[n - 1] {
+        return y[n - 1];
+    }
+    let i = t[..n].partition_point(|&x| x < tq);
+    if i == 0 {
+        return y[0];
+    }
+    let dt = t[i] - t[i - 1];
+    if dt <= 0.0 {
+        return y[i];
+    }
+    let a = ((tq - t[i - 1]) / dt).clamp(0.0, 1.0);
+    y[i - 1] + a * (y[i] - y[i - 1])
+}
+
+/// First upward (`rising = true`) or downward (`rising = false`) crossing of `thresh` after `t_min`.
+fn crossings(t: &[f64], y: &[f64], thresh: f64, rising: bool) -> Vec<f64> {
+    let mut out = Vec::new();
+    let n = t.len().min(y.len());
+    for i in 1..n {
+        let (y0, y1) = (y[i - 1], y[i]);
+        if !y0.is_finite() || !y1.is_finite() {
+            continue;
+        }
+        let hit = if rising { y0 < thresh && y1 >= thresh } else { y0 > thresh && y1 <= thresh };
+        if hit {
+            let dy = y1 - y0;
+            let frac = if dy.abs() > 1e-18 { ((thresh - y0) / dy).clamp(0.0, 1.0) } else { 0.5 };
+            out.push(t[i - 1] + frac * (t[i] - t[i - 1]));
+        }
+    }
+    out
+}
+
+struct EdgeStats {
+    tr: Option<f64>,
+    tf: Option<f64>,
+    freq: Option<f64>,
+    #[allow(dead_code)]
+    period: Option<f64>,
+    duty: Option<f64>,
+    #[allow(dead_code)]
+    v_min: f64,
+    #[allow(dead_code)]
+    v_max: f64,
+}
+
+fn compute_edge_stats(t: &[f64], y: &[f64], v_lo: f64, v_hi: f64) -> EdgeStats {
+    let (mut vmin, mut vmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in y {
+        if v.is_finite() {
+            vmin = vmin.min(v);
+            vmax = vmax.max(v);
+        }
+    }
+    if !vmin.is_finite() {
+        return EdgeStats { tr: None, tf: None, freq: None, period: None, duty: None, v_min: 0.0, v_max: 0.0 };
+    }
+    let lo = v_lo.min(v_hi);
+    let hi = v_lo.max(v_hi);
+    let span = (hi - lo).max(1e-9);
+    let v10 = lo + 0.1 * span;
+    let v50 = lo + 0.5 * span;
+    let v90 = lo + 0.9 * span;
+
+    let r10 = crossings(t, y, v10, true);
+    let r90 = crossings(t, y, v90, true);
+    let tr = r90.iter().rev().find_map(|&t1| r10.iter().rev().find(|&&t0| t0 <= t1).map(|&t0| t1 - t0));
+
+    let f90 = crossings(t, y, v90, false);
+    let f10 = crossings(t, y, v10, false);
+    let tf = f10.iter().rev().find_map(|&t1| f90.iter().rev().find(|&&t0| t0 <= t1).map(|&t0| t1 - t0));
+
+    let r50 = crossings(t, y, v50, true);
+    let f50 = crossings(t, y, v50, false);
+    let period = if r50.len() >= 2 {
+        let n = r50.len();
+        Some(r50[n - 1] - r50[n - 2])
+    } else if f50.len() >= 2 {
+        let n = f50.len();
+        Some(f50[n - 1] - f50[n - 2])
+    } else {
+        None
+    };
+    let freq = period.filter(|&p| p > 0.0).map(|p| 1.0 / p);
+    let duty = if let Some(per) = period.filter(|&p| p > 0.0) {
+        r50.iter().rev().find_map(|&tr0| {
+            f50.iter().find(|&&tf0| tf0 > tr0 && tf0 - tr0 <= per).map(|&tf0| ((tf0 - tr0) / per).clamp(0.0, 1.0))
+        })
+    } else {
+        None
+    };
+    EdgeStats { tr, tf, freq, period, duty, v_min: vmin, v_max: vmax }
+}
+
+fn prop_delay(
+    t: &[f64],
+    y_in: &[f64],
+    y_out: &[f64],
+    v_mid: f64,
+    out_rising: bool,
+) -> Option<f64> {
+    let out_edges = crossings(t, y_out, v_mid, out_rising);
+    let in_all_r = crossings(t, y_in, v_mid, true);
+    let in_all_f = crossings(t, y_in, v_mid, false);
+    let mut in_edges: Vec<f64> = in_all_r.into_iter().chain(in_all_f).collect();
+    in_edges.sort_by(|a, b| a.total_cmp(b));
+    for &to in out_edges.iter().rev() {
+        if let Some(&ti) = in_edges.iter().rev().find(|&&ti| ti <= to) {
+            return Some(to - ti);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BusWord {
+    Known(u64),
+    Unknown,
+}
+
+struct BusSeg {
+    t0: f64,
+    t1: f64,
+    word: BusWord,
+}
+
+fn decode_bus(
+    r: &CaseResult,
+    bus: &LogicBusMeta,
+    v_il: f64,
+    v_ih: f64,
+) -> Vec<BusSeg> {
+    let t = &r.time;
+    if t.len() < 2 || bus.bits.is_empty() {
+        return Vec::new();
+    }
+    // Look up bit channels `comp.b0`, `comp.b1`, ...
+    let bit_chans: Vec<Option<usize>> = bus
+        .bits
+        .iter()
+        .map(|b| r.channels.iter().position(|ch| ch.comp == bus.comp && ch.name == *b))
+        .collect();
+    let has_bits = bit_chans.iter().any(|c| c.is_some());
+    let fallback_bus = r
+        .channels
+        .iter()
+        .position(|ch| ch.comp == bus.comp && matches!(ch.name.as_str(), "bus" | "code"));
+
+    let mut segs: Vec<BusSeg> = Vec::new();
+    let mut cur_word: Option<BusWord> = None;
+    let mut cur_t0 = t[0];
+
+    for (si, &ti) in t.iter().enumerate() {
+        let word = if has_bits {
+            let mut val = 0u64;
+            let mut unk = false;
+            for (bi, ch_opt) in bit_chans.iter().enumerate() {
+                if bi >= 64 {
+                    break;
+                }
+                if let Some(ci) = ch_opt {
+                    let v = r.data.get(*ci).and_then(|d| d.get(si)).copied().unwrap_or(0.0);
+                    if !v.is_finite() || (v >= v_il && v <= v_ih) {
+                        unk = true;
+                        break;
+                    } else if v > v_ih {
+                        val |= 1u64 << bi;
+                    }
+                }
+            }
+            if unk { BusWord::Unknown } else { BusWord::Known(val) }
+        } else if let Some(ci) = fallback_bus {
+            let v = r.data.get(ci).and_then(|d| d.get(si)).copied().unwrap_or(0.0);
+            if v.is_finite() && v >= 0.0 {
+                BusWord::Known(v.round() as u64)
+            } else {
+                BusWord::Unknown
+            }
+        } else {
+            BusWord::Unknown
+        };
+
+        match cur_word {
+            None => {
+                cur_word = Some(word);
+                cur_t0 = ti;
+            }
+            Some(w) if w != word => {
+                segs.push(BusSeg { t0: cur_t0, t1: ti, word: w });
+                cur_word = Some(word);
+                cur_t0 = ti;
+            }
+            _ => {}
+        }
+    }
+    if let Some(w) = cur_word {
+        segs.push(BusSeg { t0: cur_t0, t1: *t.last().unwrap_or(&cur_t0), word: w });
+    }
+    segs
+}
+
+#[derive(Clone)]
+struct EdgeSummary {
+    tplh: Option<f64>,
+    tphl: Option<f64>,
+    tr: Option<f64>,
+    tf: Option<f64>,
+    freq: Option<f64>,
+    duty: Option<f64>,
+}
+
+pub struct TimingView {
+    /// Selected signal indices into `r.channels`.
+    pub sel_sigs: BTreeSet<usize>,
+    /// Selected bus indices into `LogicVizMeta::buses`.
+    pub sel_buses: BTreeSet<usize>,
+    /// Per-bus radix overrides.
+    pub bus_radix: HashMap<usize, BusRadix>,
+    pub show_analog: bool,
+    pub show_violations: bool,
+    pub shade_indeterminate: bool,
+    /// Override thresholds (initialized from `LogicVizMeta`).
+    pub vdd: f64,
+    pub vss: f64,
+    pub vil_frac: f64,
+    pub vih_frac: f64,
+    /// Dual time cursors A and B.
+    pub cursor_a: f64,
+    pub cursor_b: f64,
+    /// Reference input and target output channel indices for propagation delay readout.
+    pub delay_in: Option<usize>,
+    pub delay_out: Option<usize>,
+    /// Visible time window `[t_lo, t_hi]`.
+    t_view: (f64, f64),
+    init: Option<(usize, usize, usize, usize)>,
+    bus_cache_key: Option<(usize, usize, u64, u64)>,
+    bus_cache: HashMap<usize, Vec<BusSeg>>,
+    edge_cache: Option<((usize, usize, Option<usize>, Option<usize>, u64, u64, u64, u64), EdgeSummary)>,
+}
+
+impl Default for TimingView {
+    fn default() -> Self {
+        Self {
+            sel_sigs: BTreeSet::new(),
+            sel_buses: BTreeSet::new(),
+            bus_radix: HashMap::new(),
+            show_analog: false,
+            show_violations: true,
+            shade_indeterminate: true,
+            vdd: 1.8,
+            vss: 0.0,
+            vil_frac: 0.3,
+            vih_frac: 0.7,
+            cursor_a: 0.0,
+            cursor_b: 0.0,
+            delay_in: None,
+            delay_out: None,
+            t_view: (0.0, 1.0),
+            init: None,
+            bus_cache_key: None,
+            bus_cache: HashMap::new(),
+            edge_cache: None,
+        }
+    }
+}
+
+impl TimingView {
+    pub fn refit(&mut self) {
+        self.init = None;
+        self.bus_cache_key = None;
+        self.bus_cache.clear();
+        self.edge_cache = None;
+    }
+
+    pub fn reset(&mut self, results: &[CaseResult]) {
+        self.refit();
+        if let Some(r) = results.first() {
+            self.ensure_init(r.case, r);
+        }
+    }
+
+    fn ensure_init(&mut self, case: usize, r: &CaseResult) {
+        let key = (case, r.channels.len(), r.time.len(), r.time.as_ptr() as usize);
+        if self.init == Some(key) {
+            return;
+        }
+        self.init = Some(key);
+        self.bus_cache_key = None;
+        self.bus_cache.clear();
+        self.edge_cache = None;
+        self.sel_sigs.clear();
+        self.sel_buses.clear();
+        self.bus_radix.clear();
+
+        let meta = r.circ.as_ref().and_then(|c| c.logic_meta.as_ref());
+        if let Some(m) = meta {
+            self.vdd = m.vdd;
+            self.vss = m.vss;
+            if self.vdd <= self.vss + 1e-3 {
+                self.vdd = self.vss + 1.8;
+            }
+            self.vil_frac = m.vil_frac.clamp(0.05, 0.49);
+            self.vih_frac = m.vih_frac.clamp(self.vil_frac + 0.02, 0.95);
+            for (bi, b) in m.buses.iter().enumerate() {
+                self.sel_buses.insert(bi);
+                self.bus_radix.insert(bi, BusRadix::from_str(&b.radix));
+            }
+        } else {
+            self.vdd = 1.8;
+            self.vss = 0.0;
+            self.vil_frac = 0.3;
+            self.vih_frac = 0.7;
+        }
+
+        let sigs = collect_signals(r);
+        for s in &sigs {
+            if s.is_logic && s.is_voltage && self.sel_sigs.len() < 12 {
+                self.sel_sigs.insert(s.idx);
+            }
+        }
+        if self.sel_sigs.is_empty() {
+            for s in &sigs {
+                if s.is_logic && self.sel_sigs.len() < 8 {
+                    self.sel_sigs.insert(s.idx);
+                }
+            }
+        }
+        let logic_v: Vec<usize> = sigs.iter().filter(|s| s.is_logic && s.is_voltage).map(|s| s.idx).collect();
+        self.delay_in = logic_v.first().copied();
+        self.delay_out = logic_v.get(1).copied().or(self.delay_in);
+
+        let t0 = r.time.first().copied().unwrap_or(0.0);
+        let t1 = r.time.last().copied().unwrap_or(1.0);
+        let span = (t1 - t0).max(1e-18);
+        self.t_view = (t0, t0 + span);
+        self.cursor_a = t0 + 0.25 * span;
+        self.cursor_b = t0 + 0.50 * span;
+    }
+
+    fn thresholds(&self) -> (f64, f64) {
+        let span = (self.vdd - self.vss).max(1e-6);
+        (self.vss + self.vil_frac * span, self.vss + self.vih_frac * span)
+    }
+
+    pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        self.ensure_init(r.case, r);
+        let meta: Option<&LogicVizMeta> = r.circ.as_ref().and_then(|c| c.logic_meta.as_ref());
+        let sigs = collect_signals(r);
+
+        ui.label(RichText::new("Logic Thresholds").strong());
+        egui::Grid::new("timing_thresh").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label("V_DD [V]");
+            ui.add(egui::DragValue::new(&mut self.vdd).speed(0.05).range(-99.0..=100.0));
+            ui.end_row();
+            ui.label("V_SS [V]");
+            ui.add(egui::DragValue::new(&mut self.vss).speed(0.05).range(-100.0..=99.0));
+            ui.end_row();
+            ui.label("V_IL / span");
+            ui.add(egui::DragValue::new(&mut self.vil_frac).speed(0.01).range(0.05..=0.49));
+            ui.end_row();
+            ui.label("V_IH / span");
+            ui.add(egui::DragValue::new(&mut self.vih_frac).speed(0.01).range(0.51..=0.95));
+            ui.end_row();
+        });
+        if self.vdd <= self.vss + 1e-3 {
+            self.vdd = self.vss + 1e-3;
+        }
+        if self.vih_frac <= self.vil_frac + 0.02 {
+            self.vih_frac = (self.vil_frac + 0.02).min(0.95);
+        }
+        let (v_il, v_ih) = self.thresholds();
+        ui.label(RichText::new(format!("V_IL = {} V, V_IH = {} V", fmt2(v_il), fmt2(v_ih))).small().weak());
+        ui.checkbox(&mut self.shade_indeterminate, "shade V_IL..V_IH (X)");
+        ui.checkbox(&mut self.show_violations, "setup/hold markers");
+        ui.checkbox(&mut self.show_analog, "include analog channels");
+        ui.separator();
+
+        if let Some(m) = meta && !m.buses.is_empty() {
+            ui.label(RichText::new("Buses").strong());
+            for (bi, b) in m.buses.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let mut on = self.sel_buses.contains(&bi);
+                    if ui.checkbox(&mut on, format!("{} ({}b)", b.name, b.bits.len())).changed() {
+                        if on {
+                            self.sel_buses.insert(bi);
+                        } else {
+                            self.sel_buses.remove(&bi);
+                        }
+                    }
+                    let cur = self.bus_radix.get(&bi).copied().unwrap_or(BusRadix::Hex);
+                    egui::ComboBox::from_id_salt(("bus_rad", bi))
+                        .selected_text(cur.name())
+                        .width(62.0)
+                        .show_ui(ui, |ui| {
+                            for rad in BusRadix::ALL {
+                                if ui.selectable_label(cur == rad, rad.name()).clicked() {
+                                    self.bus_radix.insert(bi, rad);
+                                }
+                            }
+                        });
+                });
+            }
+            ui.separator();
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Signals").strong());
+            if ui.small_button("logic").on_hover_text("Select logic voltage signals").clicked() {
+                self.sel_sigs.clear();
+                for s in &sigs {
+                    if s.is_logic && s.is_voltage {
+                        self.sel_sigs.insert(s.idx);
+                    }
+                }
+            }
+            if ui.small_button("clear").clicked() {
+                self.sel_sigs.clear();
+            }
+        });
+        for s in &sigs {
+            if !self.show_analog && !s.is_logic {
+                continue;
+            }
+            let mut on = self.sel_sigs.contains(&s.idx);
+            if ui.checkbox(&mut on, format!("{} [{}]", s.label, s.unit)).changed() {
+                if on {
+                    self.sel_sigs.insert(s.idx);
+                } else {
+                    self.sel_sigs.remove(&s.idx);
+                }
+            }
+        }
+
+        if let Some(m) = meta && !m.violations.is_empty() {
+            ui.separator();
+            ui.label(RichText::new(format!("Timing Violations ({})", m.violations.len())).strong().color(Color32::from_rgb(235, 95, 85)));
+            for v in &m.violations {
+                ui.label(RichText::new(format!("{} ({}) @ {} ×{}", v.comp, v.kind, fmt_time(v.t), v.count)).small().color(Color32::from_rgb(235, 110, 95)));
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, _case: usize, r: &CaseResult) {
+        self.ensure_init(r.case, r);
+        if r.time.len() < 2 {
+            ui.label(RichText::new("No transient time history for timing analysis.").weak());
+            return;
+        }
+        let meta = r.circ.as_ref().and_then(|c| c.logic_meta.as_ref());
+        let sigs = collect_signals(r);
+        let t_min = r.time[0];
+        let t_max = *r.time.last().unwrap_or(&1.0);
+        let t_span = (t_max - t_min).max(1e-18);
+        let (v_il, v_ih) = self.thresholds();
+        let v_mid = 0.5 * (v_il + v_ih);
+        let dark = ui.visuals().dark_mode;
+        let (bg, tc, wall) = theme(dark);
+        let col_lo = if dark { Color32::from_rgb(70, 145, 240) } else { Color32::from_rgb(28, 92, 195) };
+        let col_hi = if dark { Color32::from_rgb(70, 210, 115) } else { Color32::from_rgb(20, 140, 62) };
+        let col_x = if dark { Color32::from_rgb(245, 180, 50) } else { Color32::from_rgb(185, 112, 8) };
+        let col_bus = if dark { Color32::from_rgb(95, 195, 195) } else { Color32::from_rgb(20, 130, 138) };
+        let col_cur_a = if dark { Color32::from_rgb(70, 200, 230) } else { Color32::from_rgb(18, 125, 165) };
+        let col_cur_b = if dark { Color32::from_rgb(245, 165, 65) } else { Color32::from_rgb(190, 100, 15) };
+        let col_analog = if dark { Color32::from_rgb(130, 175, 240) } else { Color32::from_rgb(45, 95, 185) };
+
+        // Top toolbar: fit, zoom, delay pair, cursor readout
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Fit").on_hover_text("Reset time zoom to full simulation window (or double-click canvas)").clicked() {
+                self.t_view = (t_min, t_max);
+            }
+            ui.separator();
+            let dt_ab = self.cursor_b - self.cursor_a;
+            let f_ab = if dt_ab.abs() > 1e-18 { format!(" ({} Hz)", fmt2(1.0 / dt_ab.abs())) } else { String::new() };
+            ui.label(RichText::new(format!("A: {}", fmt_time(self.cursor_a))).color(col_cur_a));
+            ui.label(RichText::new(format!("B: {}", fmt_time(self.cursor_b))).color(col_cur_b));
+            ui.label(RichText::new(format!("Δt = {}{f_ab}", fmt_time(dt_ab))).strong());
+            ui.separator();
+
+            let label_of = |idx: Option<usize>| -> String {
+                idx.and_then(|i| sigs.iter().find(|s| s.idx == i))
+                    .map(|s| s.label.clone())
+                    .unwrap_or_else(|| "(none)".into())
+            };
+            ui.label("Ref:");
+            egui::ComboBox::from_id_salt("timing_ref")
+                .selected_text(label_of(self.delay_in))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for s in sigs.iter().filter(|s| s.is_voltage) {
+                        ui.selectable_value(&mut self.delay_in, Some(s.idx), &s.label);
+                    }
+                });
+            ui.label("Out:");
+            egui::ComboBox::from_id_salt("timing_out")
+                .selected_text(label_of(self.delay_out))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for s in sigs.iter().filter(|s| s.is_voltage) {
+                        ui.selectable_value(&mut self.delay_out, Some(s.idx), &s.label);
+                    }
+                });
+            if let (Some(i_in), Some(i_out)) = (self.delay_in, self.delay_out)
+                && let (Some(yin), Some(yout)) = (r.data.get(i_in), r.data.get(i_out))
+            {
+                let (w0, w1) = if (self.t_view.1 - self.t_view.0) < t_span * 0.999 {
+                    self.t_view
+                } else {
+                    (t_min, t_max)
+                };
+                let ekey = (
+                    r.case,
+                    r.time.len(),
+                    Some(i_in),
+                    Some(i_out),
+                    w0.to_bits(),
+                    w1.to_bits(),
+                    v_il.to_bits(),
+                    v_ih.to_bits(),
+                );
+                let summary = if let Some((k0, s)) = &self.edge_cache && *k0 == ekey {
+                    s.clone()
+                } else {
+                    let i0 = r.time.partition_point(|&t| t < w0);
+                    let i1 = r.time.partition_point(|&t| t <= w1).min(r.time.len()).min(yin.len()).min(yout.len());
+                    let s = if i1 > i0 + 1 {
+                        let ts = &r.time[i0..i1];
+                        let yis = &yin[i0..i1];
+                        let yos = &yout[i0..i1];
+                        let stats = compute_edge_stats(ts, yos, self.vss, self.vdd);
+                        EdgeSummary {
+                            tplh: prop_delay(ts, yis, yos, v_mid, true),
+                            tphl: prop_delay(ts, yis, yos, v_mid, false),
+                            tr: stats.tr,
+                            tf: stats.tf,
+                            freq: stats.freq,
+                            duty: stats.duty,
+                        }
+                    } else {
+                        EdgeSummary { tplh: None, tphl: None, tr: None, tf: None, freq: None, duty: None }
+                    };
+                    self.edge_cache = Some((ekey, s.clone()));
+                    s
+                };
+                let mut parts = Vec::new();
+                if let Some(v) = summary.tplh { parts.push(format!("t_pLH={}", fmt_time(v))); }
+                if let Some(v) = summary.tphl { parts.push(format!("t_pHL={}", fmt_time(v))); }
+                if let Some(v) = summary.tr { parts.push(format!("t_r={}", fmt_time(v))); }
+                if let Some(v) = summary.tf { parts.push(format!("t_f={}", fmt_time(v))); }
+                if let Some(f) = summary.freq { parts.push(format!("f={} Hz", fmt2(f))); }
+                if let Some(d) = summary.duty { parts.push(format!("D={}%", fmt2(d * 100.0))); }
+                if !parts.is_empty() {
+                    ui.label(RichText::new(parts.join("  ·  ")).small().strong());
+                }
+            }
+        });
+        ui.label(RichText::new("Click/drag: Cursor A · Right-drag or Shift+drag: Cursor B · Ctrl/Cmd+scroll or pinch: zoom · Middle/Alt+drag or Horiz scroll: pan · Double-click: fit").small().weak());
+
+        let buses: Vec<(usize, &LogicBusMeta)> = meta
+            .map(|m| m.buses.iter().enumerate().filter(|(i, _)| self.sel_buses.contains(i)).collect())
+            .unwrap_or_default();
+        let active_sigs: Vec<&SigInfo> = sigs.iter().filter(|s| self.sel_sigs.contains(&s.idx)).collect();
+        let total_lanes = buses.len() + active_sigs.len();
+
+        if total_lanes == 0 {
+            ui.label(RichText::new("Select buses or signals in the tree on the left.").weak());
+            return;
+        }
+
+        // Refresh bus decode cache once per threshold/case change
+        let bkey = (r.case, r.time.len(), v_il.to_bits(), v_ih.to_bits());
+        if self.bus_cache_key != Some(bkey) {
+            self.bus_cache.clear();
+            if let Some(m) = meta {
+                for (bi, bus) in m.buses.iter().enumerate() {
+                    self.bus_cache.insert(bi, decode_bus(r, bus, v_il, v_ih));
+                }
+            }
+            self.bus_cache_key = Some(bkey);
+        }
+
+        // Stacked lane canvas
+        let lane_h_bus = 34.0f32;
+        let lane_h_sig = 52.0f32;
+        let ruler_h = 26.0f32;
+        let gutter_w = 185.0f32;
+        let content_h = ruler_h + buses.len() as f32 * lane_h_bus + active_sigs.len() as f32 * lane_h_sig + 16.0;
+        let avail_h = ui.available_height().max(200.0);
+
+        egui::ScrollArea::vertical().id_salt("timing_lanes_scroll").show(ui, |ui| {
+            let sz = Vec2::new(ui.available_width(), content_h.max(avail_h - 4.0));
+            let (resp, painter) = ui.allocate_painter(sz, Sense::click_and_drag());
+            let rect = resp.rect;
+            let viewport = ui.clip_rect().intersect(rect);
+            painter.rect_filled(rect, 0.0, bg);
+            let painter = painter.with_clip_rect(rect);
+
+            let wave_rect = Rect::from_min_max(
+                Pos2::new(rect.left() + gutter_w, rect.top() + ruler_h),
+                Pos2::new(rect.right() - 8.0, rect.bottom()),
+            );
+
+            // Pan / Zoom on time axis
+            if resp.double_clicked() {
+                self.t_view = (t_min, t_max);
+            }
+            let (mods, sec_down) = ui.input(|i| (i.modifiers, i.pointer.secondary_down()));
+            if resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged() && (mods.alt || mods.ctrl || mods.command)) {
+                let dt = -(resp.drag_delta().x as f64) / (wave_rect.width().max(1.0) as f64) * (self.t_view.1 - self.t_view.0);
+                let w = self.t_view.1 - self.t_view.0;
+                let nl = (self.t_view.0 + dt).clamp(t_min, (t_max - w).max(t_min));
+                self.t_view = (nl, nl + w);
+            } else if resp.clicked() || resp.secondary_clicked() || resp.dragged() || resp.dragged_by(egui::PointerButton::Secondary) {
+                if let Some(pos) = resp.interact_pointer_pos() && wave_rect.contains(pos) {
+                    let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+                    let t_hit = self.t_view.0 + frac.clamp(0.0, 1.0) * (self.t_view.1 - self.t_view.0);
+                    if mods.shift || resp.secondary_clicked() || resp.dragged_by(egui::PointerButton::Secondary) || sec_down {
+                        self.cursor_b = t_hit;
+                    } else {
+                        self.cursor_a = t_hit;
+                    }
+                }
+            }
+            if resp.hovered() {
+                let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+                let ctrl_zoom = mods.ctrl || mods.command;
+                let zoom_f = if (zd - 1.0).abs() > 1e-4 {
+                    zd as f64
+                } else if ctrl_zoom && scroll.y.abs() > 0.0 {
+                    (scroll.y as f64 * 0.0025).exp()
+                } else {
+                    1.0
+                };
+                if (zoom_f - 1.0).abs() > 1e-4 && let Some(pos) = resp.hover_pos() {
+                    let frac = (((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64).clamp(0.0, 1.0);
+                    let t_piv = self.t_view.0 + frac * (self.t_view.1 - self.t_view.0);
+                    let w = ((self.t_view.1 - self.t_view.0) / zoom_f).clamp(t_span * 1e-6, t_span);
+                    let nl = (t_piv - frac * w).clamp(t_min, (t_max - w).max(t_min));
+                    self.t_view = (nl, nl + w);
+                    if ctrl_zoom {
+                        ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+                    }
+                } else if scroll.x.abs() > 0.0 {
+                    let w = self.t_view.1 - self.t_view.0;
+                    let dt = -(scroll.x as f64) / (wave_rect.width().max(1.0) as f64) * w;
+                    let nl = (self.t_view.0 + dt).clamp(t_min, (t_max - w).max(t_min));
+                    self.t_view = (nl, nl + w);
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta.x = 0.0);
+                }
+            }
+
+            let (tv0, tv1) = self.t_view;
+            let tv_span = (tv1 - tv0).max(1e-18);
+            let x_of = |t: f64| -> f32 {
+                wave_rect.left() + (((t - tv0) / tv_span) as f32) * wave_rect.width()
+            };
+
+            // Ruler & vertical time grid (clipped horizontally to wave_rect)
+            let ruler_clip_rect = Rect::from_min_max(
+                Pos2::new(wave_rect.left(), rect.top()),
+                Pos2::new(wave_rect.right(), rect.bottom()),
+            );
+            let ruler_clip = painter.with_clip_rect(ruler_clip_rect);
+            let grid_col = wall.gamma_multiply(0.18);
+            let n_ticks = ((wave_rect.width() / 110.0).floor() as usize).clamp(3, 12);
+            for i in 0..=n_ticks {
+                let f = i as f64 / n_ticks as f64;
+                let t_tick = tv0 + f * tv_span;
+                let x = wave_rect.left() + (f as f32) * wave_rect.width();
+                ruler_clip.line_segment([Pos2::new(x, rect.top() + ruler_h - 6.0), Pos2::new(x, rect.bottom())], Stroke::new(1.0, grid_col));
+                let align = if i == 0 {
+                    Align2::LEFT_TOP
+                } else if i == n_ticks {
+                    Align2::RIGHT_TOP
+                } else {
+                    Align2::CENTER_TOP
+                };
+                ruler_clip.text(Pos2::new(x, rect.top() + 6.0), align, fmt_time(t_tick), FontId::proportional(10.5), tc.gamma_multiply(0.75));
+            }
+            painter.line_segment([Pos2::new(rect.left(), rect.top() + ruler_h), Pos2::new(rect.right(), rect.top() + ruler_h)], Stroke::new(1.0, wall.gamma_multiply(0.45)));
+            painter.line_segment([Pos2::new(wave_rect.left(), rect.top()), Pos2::new(wave_rect.left(), rect.bottom())], Stroke::new(1.0, wall.gamma_multiply(0.45)));
+
+            let wave_clip = painter.with_clip_rect(wave_rect);
+
+            let mut y_cur = rect.top() + ruler_h;
+
+            // 1. Bus lanes
+            for (bi, bus) in &buses {
+                let lane = Rect::from_min_max(Pos2::new(rect.left(), y_cur), Pos2::new(rect.right(), y_cur + lane_h_bus));
+                let wlane = Rect::from_min_max(Pos2::new(wave_rect.left(), y_cur + 4.0), Pos2::new(wave_rect.right(), y_cur + lane_h_bus - 4.0));
+                y_cur += lane_h_bus;
+
+                painter.line_segment([Pos2::new(lane.left(), lane.bottom()), Pos2::new(lane.right(), lane.bottom())], Stroke::new(1.0, grid_col));
+                let radix = self.bus_radix.get(bi).copied().unwrap_or(BusRadix::Hex);
+                let segs = self.bus_cache.get(bi).map(|v| v.as_slice()).unwrap_or(&[]);
+                let val_a = segs
+                    .iter()
+                    .find(|s| self.cursor_a >= s.t0 && self.cursor_a <= s.t1)
+                    .map(|s| match s.word {
+                        BusWord::Known(w) => radix.format(w, bus.bits.len()),
+                        BusWord::Unknown => "X".into(),
+                    })
+                    .unwrap_or_else(|| "–".into());
+
+                painter.text(Pos2::new(lane.left() + 8.0, lane.center().y - 6.0), Align2::LEFT_CENTER, &bus.name, FontId::proportional(11.5), tc);
+                painter.text(Pos2::new(lane.left() + 8.0, lane.center().y + 7.0), Align2::LEFT_CENTER, format!("{} ({})", val_a, radix.name()), FontId::monospace(10.5), col_hi);
+
+                let ym = wlane.center().y;
+                let yt = wlane.top();
+                let yb = wlane.bottom();
+                for seg in segs {
+                    if seg.t1 < tv0 || seg.t0 > tv1 {
+                        continue;
+                    }
+                    let x0 = x_of(seg.t0).max(wave_rect.left());
+                    let x1 = x_of(seg.t1).min(wave_rect.right());
+                    let w = x1 - x0;
+                    if w < 1.0 {
+                        continue;
+                    }
+                    let bevel = (w * 0.2).min(5.0);
+                    let stroke_col = match seg.word {
+                        BusWord::Known(_) => col_bus,
+                        BusWord::Unknown => col_x,
+                    };
+                    let fill_col = stroke_col.gamma_multiply(0.16);
+                    let pts = vec![
+                        Pos2::new(x0, ym),
+                        Pos2::new(x0 + bevel, yt),
+                        Pos2::new(x1 - bevel, yt),
+                        Pos2::new(x1, ym),
+                        Pos2::new(x1 - bevel, yb),
+                        Pos2::new(x0 + bevel, yb),
+                    ];
+                    wave_clip.add(Shape::convex_polygon(pts.clone(), fill_col, Stroke::new(1.3, stroke_col)));
+                    if w > 28.0 {
+                        let lbl = match seg.word {
+                            BusWord::Known(v) => radix.format(v, bus.bits.len()),
+                            BusWord::Unknown => "X".into(),
+                        };
+                        wave_clip.text(Pos2::new(0.5 * (x0 + x1), ym), Align2::CENTER_CENTER, lbl, FontId::monospace(10.5), tc);
+                    }
+                }
+            }
+
+            // 2. Signal lanes
+            for s in &active_sigs {
+                let lane = Rect::from_min_max(Pos2::new(rect.left(), y_cur), Pos2::new(rect.right(), y_cur + lane_h_sig));
+                let wlane = Rect::from_min_max(Pos2::new(wave_rect.left(), y_cur + 6.0), Pos2::new(wave_rect.right(), y_cur + lane_h_sig - 6.0));
+                y_cur += lane_h_sig;
+
+                painter.line_segment([Pos2::new(lane.left(), lane.bottom()), Pos2::new(lane.right(), lane.bottom())], Stroke::new(1.0, grid_col));
+                let Some(ys) = r.data.get(s.idx) else { continue };
+                let val_a = sample_at(&r.time, ys, self.cursor_a);
+
+                let (y_lo, y_hi) = if s.is_voltage {
+                    (self.vss.min(self.vdd), self.vdd.max(self.vss + 1e-6))
+                } else {
+                    let mut lo = f64::INFINITY;
+                    let mut hi = f64::NEG_INFINITY;
+                    for &v in ys {
+                        if v.is_finite() {
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                        }
+                    }
+                    if !lo.is_finite() || hi - lo < 1e-9 { (0.0, 1.0) } else { (lo, hi) }
+                };
+                let y_px = |v: f64| -> f32 {
+                    let f = ((v - y_lo) / (y_hi - y_lo).max(1e-12)).clamp(-0.15, 1.15) as f32;
+                    wlane.bottom() - f * wlane.height()
+                };
+
+                let state_col = if s.is_voltage {
+                    if val_a < v_il { col_lo } else if val_a > v_ih { col_hi } else { col_x }
+                } else {
+                    col_analog
+                };
+                let state_tag = if s.is_voltage {
+                    if val_a < v_il { "0" } else if val_a > v_ih { "1" } else { "X" }
+                } else {
+                    ""
+                };
+
+                painter.text(Pos2::new(lane.left() + 8.0, lane.center().y - 7.0), Align2::LEFT_CENTER, &s.label, FontId::proportional(11.5), tc);
+                let val_txt = if state_tag.is_empty() {
+                    viewkit::fmt_unit(val_a, &s.unit)
+                } else {
+                    format!("{}  [{state_tag}]", viewkit::fmt_unit(val_a, &s.unit))
+                };
+                painter.text(Pos2::new(lane.left() + 8.0, lane.center().y + 8.0), Align2::LEFT_CENTER, val_txt, FontId::monospace(10.5), state_col);
+
+                // V_IL..V_IH threshold band shading
+                if s.is_voltage && self.shade_indeterminate {
+                    let y_ih = y_px(v_ih);
+                    let y_il = y_px(v_il);
+                    let band = Rect::from_min_max(Pos2::new(wave_rect.left(), y_ih.min(y_il)), Pos2::new(wave_rect.right(), y_ih.max(y_il)));
+                    wave_clip.rect_filled(band, 0.0, col_x.gamma_multiply(0.08));
+                    let dash_col = col_x.gamma_multiply(0.35);
+                    wave_clip.line_segment([Pos2::new(wave_rect.left(), y_ih), Pos2::new(wave_rect.right(), y_ih)], Stroke::new(0.8, dash_col));
+                    wave_clip.line_segment([Pos2::new(wave_rect.left(), y_il), Pos2::new(wave_rect.right(), y_il)], Stroke::new(0.8, dash_col));
+                }
+
+                // Draw waveform segments inside [tv0, tv1] using min/max pixel envelopes when dense
+                let i_start = r.time.partition_point(|&t| t < tv0).saturating_sub(1);
+                let i_end = (r.time.partition_point(|&t| t <= tv1) + 1).min(r.time.len()).min(ys.len());
+                let n_vis = i_end.saturating_sub(i_start);
+                let n_pix = wave_rect.width().ceil().max(1.0) as usize;
+                let color_of = |v: f64| -> Color32 {
+                    if s.is_voltage {
+                        if v < v_il { col_lo } else if v > v_ih { col_hi } else { col_x }
+                    } else {
+                        col_analog
+                    }
+                };
+                if n_vis <= (n_pix * 2).max(2000) {
+                    let mut prev: Option<(Pos2, f64)> = None;
+                    for i in i_start..i_end {
+                        let ti = r.time[i];
+                        let vi = ys[i];
+                        if !vi.is_finite() {
+                            prev = None;
+                            continue;
+                        }
+                        let pt = Pos2::new(x_of(ti), y_px(vi));
+                        if let Some((p0, v0)) = prev {
+                            let vavg = 0.5 * (v0 + vi);
+                            let seg_col = color_of(vavg);
+                            let in_x = (v0 >= v_il && v0 <= v_ih) || (vi >= v_il && vi <= v_ih);
+                            if s.is_voltage && self.shade_indeterminate && in_x {
+                                let xr = Rect::from_min_max(Pos2::new(p0.x, wlane.top()), Pos2::new(pt.x.max(p0.x + 1.0), wlane.bottom()));
+                                wave_clip.rect_filled(xr, 0.0, col_x.gamma_multiply(0.22));
+                            }
+                            wave_clip.line_segment([p0, pt], Stroke::new(1.7, seg_col));
+                        }
+                        prev = Some((pt, vi));
+                    }
+                } else {
+                    #[derive(Clone, Copy)]
+                    struct Bucket {
+                        first: f64,
+                        last: f64,
+                        vmin: f64,
+                        vmax: f64,
+                        has_x: bool,
+                    }
+                    let mut buckets: Vec<Option<Bucket>> = vec![None; n_pix];
+                    let w_px = n_pix as f64;
+                    for i in i_start..i_end {
+                        let vi = ys[i];
+                        if !vi.is_finite() {
+                            continue;
+                        }
+                        let frac = ((r.time[i] - tv0) / tv_span).clamp(0.0, 0.999999);
+                        let b = (frac * w_px) as usize;
+                        let in_x = s.is_voltage && vi >= v_il && vi <= v_ih;
+                        match &mut buckets[b] {
+                            Some(bk) => {
+                                bk.last = vi;
+                                bk.vmin = bk.vmin.min(vi);
+                                bk.vmax = bk.vmax.max(vi);
+                                bk.has_x |= in_x;
+                            }
+                            slot @ None => {
+                                *slot = Some(Bucket { first: vi, last: vi, vmin: vi, vmax: vi, has_x: in_x });
+                            }
+                        }
+                    }
+                    let mut prev_pt: Option<(Pos2, f64)> = None;
+                    for (b, slot) in buckets.into_iter().enumerate() {
+                        let Some(bk) = slot else { continue };
+                        let x = wave_rect.left() + (b as f32 + 0.5) * (wave_rect.width() / n_pix as f32);
+                        let y0 = y_px(bk.vmin);
+                        let y1 = y_px(bk.vmax);
+                        let pf = Pos2::new(x, y_px(bk.first));
+                        let pl = Pos2::new(x, y_px(bk.last));
+                        if let Some((p0, v0)) = prev_pt {
+                            wave_clip.line_segment([p0, pf], Stroke::new(1.7, color_of(0.5 * (v0 + bk.first))));
+                        }
+                        if s.is_voltage && self.shade_indeterminate && bk.has_x {
+                            let xr = Rect::from_min_max(Pos2::new(x - 0.5, wlane.top()), Pos2::new(x + 0.5, wlane.bottom()));
+                            wave_clip.rect_filled(xr, 0.0, col_x.gamma_multiply(0.22));
+                        }
+                        if (y0 - y1).abs() > 0.5 {
+                            wave_clip.line_segment([Pos2::new(x, y0), Pos2::new(x, y1)], Stroke::new(1.7, color_of(0.5 * (bk.vmin + bk.vmax))));
+                        }
+                        prev_pt = Some((pl, bk.last));
+                    }
+                }
+            }
+
+            // 3. Setup/Hold violation markers (staggered vertically when labels overlap)
+            if self.show_violations && let Some(m) = meta {
+                let vcol = if dark { Color32::from_rgb(235, 75, 75) } else { Color32::from_rgb(195, 35, 35) };
+                let mut row_ends: Vec<f32> = Vec::new();
+                for v in &m.violations {
+                    if v.t < tv0 || v.t > tv1 {
+                        continue;
+                    }
+                    let vx = x_of(v.t);
+                    let txt = format!("{} {}", v.comp, v.kind);
+                    let g = wave_clip.layout_no_wrap(txt, FontId::proportional(10.0), vcol);
+                    let lw = g.size().x + 14.0;
+                    let row = row_ends.iter().position(|&rx| vx > rx + 4.0).unwrap_or_else(|| {
+                        row_ends.push(f32::NEG_INFINITY);
+                        row_ends.len() - 1
+                    });
+                    row_ends[row] = vx + lw;
+                    let fy = rect.top() + ruler_h + 2.0 + (row.min(5) as f32) * 14.0;
+                    wave_clip.line_segment([Pos2::new(vx, rect.top() + ruler_h), Pos2::new(vx, rect.bottom())], Stroke::new(1.5, vcol));
+                    let flag = vec![
+                        Pos2::new(vx, fy),
+                        Pos2::new(vx + 8.0, fy + 5.0),
+                        Pos2::new(vx, fy + 10.0),
+                    ];
+                    wave_clip.add(Shape::convex_polygon(flag, vcol, Stroke::NONE));
+                    wave_clip.galley(Pos2::new(vx + 10.0, fy - 1.0), g, vcol);
+                }
+            }
+
+            // 4. Dual cursors A and B
+            for (t_c, col, tag) in [
+                (self.cursor_a, col_cur_a, "A"),
+                (self.cursor_b, col_cur_b, "B"),
+            ] {
+                if t_c >= tv0 && t_c <= tv1 {
+                    let cx = x_of(t_c);
+                    wave_clip.line_segment([Pos2::new(cx, rect.top() + ruler_h), Pos2::new(cx, rect.bottom())], Stroke::new(1.4, col));
+                    let badge = Rect::from_center_size(Pos2::new(cx, rect.top() + ruler_h - 8.0), Vec2::new(16.0, 14.0));
+                    ruler_clip.rect_filled(badge, CornerRadius::same(3), col);
+                    ruler_clip.text(badge.center(), Align2::CENTER_CENTER, tag, FontId::proportional(10.0), if dark { Color32::BLACK } else { Color32::WHITE });
+                }
+            }
+
+            // 5. Hover time tooltip (buses + signals, viewport clamped, +N more)
+            if let Some(pos) = resp.hover_pos() && wave_rect.contains(pos) {
+                let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+                let th = tv0 + frac * tv_span;
+                let mut rows: Vec<String> = Vec::new();
+                for (bi, bus) in &buses {
+                    let radix = self.bus_radix.get(bi).copied().unwrap_or(BusRadix::Hex);
+                    let segs = self.bus_cache.get(bi).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let vtxt = segs
+                        .iter()
+                        .find(|s| th >= s.t0 && th <= s.t1)
+                        .map(|s| match s.word {
+                            BusWord::Known(w) => radix.format(w, bus.bits.len()),
+                            BusWord::Unknown => "X".into(),
+                        })
+                        .unwrap_or_else(|| "–".into());
+                    rows.push(format!("{}: {vtxt}", bus.name));
+                }
+                for s in &active_sigs {
+                    if let Some(ys) = r.data.get(s.idx) {
+                        let v = sample_at(&r.time, ys, th);
+                        rows.push(format!("{}: {}", s.label, viewkit::fmt_unit(v, &s.unit)));
+                    }
+                }
+                const MAX_TIP_ROWS: usize = 8;
+                let mut lines = vec![format!("t = {}", fmt_time(th))];
+                let total_rows = rows.len();
+                lines.extend(rows.into_iter().take(MAX_TIP_ROWS));
+                if total_rows > MAX_TIP_ROWS {
+                    lines.push(format!("+{} more", total_rows - MAX_TIP_ROWS));
+                }
+                let text = lines.join("\n");
+                let g = painter.layout_no_wrap(text, FontId::proportional(12.0), tc);
+                let mut tr = Rect::from_min_size(pos + Vec2::new(16.0, 12.0), g.size() + Vec2::splat(12.0));
+                if tr.right() > viewport.right() {
+                    tr = tr.translate(Vec2::new((viewport.right() - tr.right()).min(-tr.width() - 28.0).max(viewport.left() - tr.left()), 0.0));
+                }
+                if tr.left() < viewport.left() {
+                    tr = tr.translate(Vec2::new(viewport.left() - tr.left() + 2.0, 0.0));
+                }
+                if tr.bottom() > viewport.bottom() {
+                    tr = tr.translate(Vec2::new(0.0, viewport.bottom() - tr.bottom() - 2.0));
+                }
+                if tr.top() < viewport.top() {
+                    tr = tr.translate(Vec2::new(0.0, viewport.top() - tr.top() + 2.0));
+                }
+                painter.rect_filled(tr, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 235) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 242) });
+                painter.rect_stroke(tr, CornerRadius::same(4), Stroke::new(1.0, wall), StrokeKind::Inside);
+                painter.galley(tr.min + Vec2::splat(6.0), g, tc);
+            }
+        });
+    }
+}

@@ -244,6 +244,8 @@ pub struct OmpApp {
     scroll_tab: bool,
     recent: Vec<PathBuf>,
     pending: Option<Pending>,
+    /// action to resume once an async background save for `(doc_id, after)` completes
+    pending_after_save: Option<(u64, AfterSave)>,
     allow_close: bool,
     /// window title last sent to the OS
     window_title: String,
@@ -318,6 +320,7 @@ impl OmpApp {
             scroll_tab: true,
             recent: load_recent(),
             pending: None,
+            pending_after_save: None,
             allow_close: false,
             window_title: String::new(),
             lib_filter: String::new(),
@@ -515,11 +518,13 @@ impl OmpApp {
         }
     }
 
-    /// Saves tab `i`; false when it was cancelled or failed.
-    fn save_doc(&mut self, i: usize, as_new: bool, with_results: bool) -> bool {
-        let Some(p) = self.docs[i].save(as_new, with_results) else { return false };
-        self.add_recent(&p);
-        true
+    /// Saves tab `i`, returning its [`doc::SaveOutcome`].
+    fn save_doc(&mut self, i: usize, as_new: bool, with_results: bool) -> doc::SaveOutcome {
+        let out = self.docs[i].save(as_new, with_results);
+        if let doc::SaveOutcome::Saved(ref p) = out {
+            self.add_recent(p);
+        }
+        out
     }
 
     /// Save / Save as / Save with results. A model without a file asks first whether to store
@@ -534,17 +539,27 @@ impl OmpApp {
     }
 
     /// "Save all" on quit: saves the changed models one by one, then quits. Pauses at a model
-    /// without a file (the first-save dialog resumes here); stops when a save does not succeed.
+    /// without a file (the first-save dialog resumes here) or an in-flight async `.ompr` save;
+    /// stops when a save does not succeed.
     fn save_all_and_quit(&mut self, ctx: &egui::Context) {
         self.pending = None;
         while let Some(i) = self.docs.iter().position(|d| d.dirty()) {
+            if self.docs[i].saving() {
+                self.pending_after_save = Some((self.docs[i].id, AfterSave::Quit));
+                return;
+            }
             if self.docs[i].path.is_none() {
                 self.activate(i);
                 self.pending = Some(Pending::SaveChoice(self.docs[i].id, AfterSave::Quit));
                 return;
             }
-            if !self.save_doc(i, false, false) {
-                return;
+            match self.save_doc(i, false, false) {
+                doc::SaveOutcome::Saved(_) => {}
+                doc::SaveOutcome::StartedAsync => {
+                    self.pending_after_save = Some((self.docs[i].id, AfterSave::Quit));
+                    return;
+                }
+                doc::SaveOutcome::CancelledOrFailed => return,
             }
         }
         self.allow_close = true;
@@ -735,8 +750,12 @@ impl OmpApp {
                     Some(0) => {
                         if self.docs[i].path.is_none() {
                             self.pending = Some(Pending::SaveChoice(id, AfterSave::CloseTab));
-                        } else if self.save_doc(i, false, false) {
-                            self.close_doc(i);
+                        } else {
+                            match self.save_doc(i, false, false) {
+                                doc::SaveOutcome::Saved(_) => self.close_doc(i),
+                                doc::SaveOutcome::StartedAsync => self.pending_after_save = Some((id, AfterSave::CloseTab)),
+                                doc::SaveOutcome::CancelledOrFailed => {}
+                            }
                         }
                     }
                     Some(1) => {
@@ -768,12 +787,18 @@ impl OmpApp {
                     return;
                 };
                 let Some(with_results) = choice else { return };
-                if self.save_doc(i, true, with_results) {
-                    match then {
+                match self.save_doc(i, true, with_results) {
+                    doc::SaveOutcome::Saved(_) => match then {
                         AfterSave::Nothing => {}
                         AfterSave::CloseTab => self.close_doc(i),
                         AfterSave::Quit => self.save_all_and_quit(ctx),
+                    },
+                    doc::SaveOutcome::StartedAsync => {
+                        if !matches!(then, AfterSave::Nothing) {
+                            self.pending_after_save = Some((id, then));
+                        }
                     }
+                    doc::SaveOutcome::CancelledOrFailed => {}
                 }
             }
             Pending::Rerun(id) => {
@@ -1318,7 +1343,7 @@ impl OmpApp {
     }
 
     fn screenshot_step(&mut self, ctx: &egui::Context) {
-        let running = self.docs.iter().any(|d| d.running() || d.rt_running() || d.preview_rx.is_some()) || self.autorun;
+        let running = self.docs.iter().any(|d| d.running() || d.rt_running() || d.saving() || d.preview_rx.is_some()) || self.autorun;
         let Some((path, frames)) = &mut self.shot else { return };
         if *frames == u32::MAX {
             if !std::path::Path::new(path.as_str()).exists() {
@@ -1410,12 +1435,38 @@ impl eframe::App for OmpApp {
         }
         // every tab polls its own run; only the shown one rebuilds its preview
         let active = self.active;
+        let mut completed_saves: Vec<(u64, PathBuf)> = Vec::new();
         for (i, d) in self.docs.iter_mut().enumerate() {
             d.poll(i == active);
+            if let Some(p) = d.just_saved.take() {
+                completed_saves.push((d.id, p));
+            }
             // pause animations, frame export and audio of models not shown in the Results view
             if self.home || i != active || d.view != View::Results {
                 d.rview.pause();
             }
+        }
+        for (doc_id, p) in completed_saves {
+            self.add_recent(&p);
+            if let Some((pid, then)) = self.pending_after_save
+                && pid == doc_id
+            {
+                self.pending_after_save = None;
+                match then {
+                    AfterSave::Nothing => {}
+                    AfterSave::CloseTab => {
+                        if let Some(idx) = self.docs.iter().position(|d| d.id == doc_id) {
+                            self.close_doc(idx);
+                        }
+                    }
+                    AfterSave::Quit => self.save_all_and_quit(&ctx),
+                }
+            }
+        }
+        if let Some((pid, _)) = self.pending_after_save
+            && !self.docs.iter().any(|d| d.id == pid && d.saving())
+        {
+            self.pending_after_save = None;
         }
         for job in self.assistant.take_jobs() {
             self.docs[self.active].run_job(job);
@@ -1427,7 +1478,7 @@ impl eframe::App for OmpApp {
         }
         if !self.home && self.docs[self.active].view == View::Realtime && self.docs[self.active].rt_running() && !self.docs[self.active].rt.paused {
             ctx.request_repaint();
-        } else if self.docs.iter().enumerate().any(|(i, d)| d.running() || d.rt_running() || d.preview_rx.is_some() || (i == self.active && (d.changed_at.is_some() || (self.show_geom_editor && d.geom_editor.has_active_job())))) {
+        } else if self.docs.iter().enumerate().any(|(i, d)| d.running() || d.rt_running() || d.saving() || d.preview_rx.is_some() || (i == self.active && (d.changed_at.is_some() || (self.show_geom_editor && d.geom_editor.has_active_job())))) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.handle_keys(&ctx);
@@ -1600,7 +1651,7 @@ impl eframe::App for OmpApp {
                             ui.label(RichText::new(format!("Results of '{}'", d.results_name)).weak());
                         }
                         let running = d.running();
-                        if let Some(action) = d.rview.show(ui, &d.results, running, d.opt_result.as_ref(), d.mc_result.as_ref()) {
+                        if let Some(action) = d.rview.show(ui, &d.results, running, d.opt_result.as_deref(), d.mc_result.as_deref()) {
                             match action {
                                 opt_view::DesignSpaceAction::ApplyToModel(idx) => d.apply_candidate(idx),
                                 opt_view::DesignSpaceAction::AddAsCase(idx) => d.add_candidate_as_case(idx),

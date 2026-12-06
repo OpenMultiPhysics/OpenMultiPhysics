@@ -442,16 +442,17 @@ impl OmpApp {
             ui.close();
         }
         ui.separator();
-        if ui.add(egui::Button::new("Save").shortcut_text(format!("{m}S"))).clicked() {
+        let saving = self.docs[self.active].saving();
+        if ui.add_enabled(!saving, egui::Button::new("Save").shortcut_text(format!("{m}S"))).on_disabled_hover_text("Saving in background…").clicked() {
             ui.close();
             self.save_active(false, false);
         }
-        if ui.button("Save as…").clicked() {
+        if ui.add_enabled(!saving, egui::Button::new("Save as…")).on_disabled_hover_text("Saving in background…").clicked() {
             ui.close();
             self.save_active(true, false);
         }
         let has_res = self.docs[self.active].has_saveable_results();
-        if ui.add_enabled(has_res, egui::Button::new("Save with results…")).on_hover_text("Store the model and its simulation results in one .ompr file").on_disabled_hover_text("Run the model first").clicked() {
+        if ui.add_enabled(!saving && has_res, egui::Button::new("Save with results…")).on_hover_text("Store the model and its simulation results in one .ompr file").on_disabled_hover_text(if saving { "Saving in background…" } else { "Run the model first" }).clicked() {
             ui.close();
             self.save_active(true, true);
         }
@@ -562,6 +563,9 @@ impl OmpApp {
         }
         if ui.add(egui::Button::new(icons::atom(icons::views::LOG)).frame_when_inactive(false)).on_hover_text("Messages: run log and notices (click to show them in the side panel)").clicked() {
             *open_tab = Some(BottomTab::Messages);
+        }
+        if d.saving() {
+            ui.add_enabled(false, icons::button(ic::BUSY, "Saving…")).on_disabled_hover_text("Compressing and writing .ompr file in the background");
         }
         if rt_running {
             if ui.add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, Color32::WHITE), RichText::new("Stop Live").color(Color32::WHITE).strong())).fill(Color32::from_rgb(185, 55, 50))).on_hover_text("Stop the active real-time simulation").clicked() {

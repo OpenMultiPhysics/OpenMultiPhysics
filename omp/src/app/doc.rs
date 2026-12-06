@@ -25,6 +25,24 @@ use std::time::{Duration, Instant};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// In-flight background `.ompr` save job.
+pub struct SaveJob {
+    pub path: PathBuf,
+    saved_project: Project,
+    parts: Vec<String>,
+    rx: Receiver<Result<(), String>>,
+}
+
+/// Outcome of calling [`Doc::save`].
+pub enum SaveOutcome {
+    /// Finished synchronously (plain `.omp.json`).
+    Saved(PathBuf),
+    /// Dispatched to a background thread (`.ompr` with results).
+    StartedAsync,
+    /// User cancelled the file dialog, a save was already running, or an error occurred.
+    CancelledOrFailed,
+}
+
 pub struct Doc {
     /// stable identity (tab indices shift when tabs are closed)
     pub id: u64,
@@ -42,7 +60,7 @@ pub struct Doc {
     pub edit_at: Instant,
     pub view: View,
     pub canvas: Canvas,
-    pub results: Vec<CaseResult>,
+    pub results: Arc<Vec<CaseResult>>,
     pub results_name: String,
     /// the model the current results were computed from (a stopped run leaves `None`);
     /// equal to `project` means "already calculated"
@@ -55,8 +73,8 @@ pub struct Doc {
     pub progress: Vec<(usize, f32)>,
     /// names of the cases of the run in progress, by case index
     pub run_names: Vec<String>,
-    pub opt_result: Option<OptimizationResult>,
-    pub mc_result: Option<MonteCarloResult>,
+    pub opt_result: Option<Arc<OptimizationResult>>,
+    pub mc_result: Option<Arc<MonteCarloResult>>,
     pub surrogates: BTreeMap<String, SurrogateModel>,
     pub design_log: Vec<DesignLogEntry>,
     pub opt_rx: Option<Receiver<OptMsg>>,
@@ -67,6 +85,9 @@ pub struct Doc {
     pub mc_cancel: Arc<AtomicBool>,
     pub mc_progress: Option<(usize, usize, String)>,
     mc_err: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    pub save_job: Option<SaveJob>,
+    /// populated for one frame when a background save finishes so `OmpApp` can update recents / pending close
+    pub just_saved: Option<PathBuf>,
     pub messages: Vec<(bool, String)>,
     // model checks and preview
     pub issues: Vec<Issue>,
@@ -98,7 +119,7 @@ impl Doc {
             path,
             view: View::Map,
             canvas: Canvas::default(),
-            results: vec![],
+            results: Arc::new(vec![]),
             results_project: None,
             run_project: None,
             rview: ResultsView::default(),
@@ -118,6 +139,8 @@ impl Doc {
             mc_cancel: Arc::new(AtomicBool::new(false)),
             mc_progress: None,
             mc_err: None,
+            save_job: None,
+            just_saved: None,
             messages: vec![],
             changed_at: Some(Instant::now() - Duration::from_secs(10)),
             preview: None,
@@ -157,6 +180,10 @@ impl Doc {
         self.rx.is_some() || self.opt_rx.is_some() || self.mc_rx.is_some()
     }
 
+    pub fn saving(&self) -> bool {
+        self.save_job.is_some()
+    }
+
     pub fn rt_running(&self) -> bool {
         self.rt.is_running()
     }
@@ -185,7 +212,7 @@ impl Doc {
 
     /// Transfers a real-time `CaseResult` into `View::Results`.
     fn apply_realtime_result(&mut self, res: Box<omp::run::CaseResult>) {
-        self.results = vec![*res];
+        self.results = Arc::new(vec![*res]);
         self.results_name = self.project.name.clone();
         self.results_project = None;
         self.rview.reset(&self.results);
@@ -242,7 +269,7 @@ impl Doc {
     /// Stores results loaded from an .ompr file as the results of this model.
     pub fn set_loaded_results(&mut self, results: Vec<CaseResult>) {
         self.messages.push((false, format!("loaded {} saved result case(s)", results.len())));
-        self.results = results;
+        self.results = Arc::new(results);
         self.results_name = self.project.name.clone();
         self.results_project = Some(self.project.clone());
         self.rview.reset(&self.results);
@@ -253,13 +280,13 @@ impl Doc {
         if let Some(o) = opt {
             self.messages.push((false, format!("loaded optimization archive ({} candidates)", o.candidates.len())));
             self.design_log.extend(o.log.iter().cloned());
-            self.opt_result = Some(o);
-            self.rview.opt_view.sync_opt(self.opt_result.as_ref());
+            self.opt_result = Some(Arc::new(o));
+            self.rview.opt_view.sync_opt(self.opt_result.as_deref());
         }
         if let Some(m) = mc {
             self.messages.push((false, format!("loaded Monte Carlo archive ({} samples)", m.samples_x.len())));
-            self.mc_result = Some(m);
-            self.rview.opt_view.sync_mc(self.mc_result.as_ref());
+            self.mc_result = Some(Arc::new(m));
+            self.rview.opt_view.sync_mc(self.mc_result.as_deref());
         }
         if self.opt_result.is_some() || self.mc_result.is_some() {
             self.rview.tab = results::RTab::DesignSpace;
@@ -359,13 +386,16 @@ impl Doc {
     /// Applies one edit that the assistant or an MCP client queued (it arrives from another
     /// thread and runs here, so it goes through the normal change / undo path).
     pub fn run_job(&mut self, job: UiJob) {
+        let mut opt_tmp = self.opt_result.take().map(Arc::unwrap_or_clone);
+        let mut mc_tmp = self.mc_result.take().map(Arc::unwrap_or_clone);
+        let results_mut = Arc::make_mut(&mut self.results);
         let mut c = omp::mcp::tools::Ctx::new(
             &mut self.project,
             &mut self.path,
-            &mut self.results,
+            results_mut,
             &mut self.results_name,
-            &mut self.opt_result,
-            &mut self.mc_result,
+            &mut opt_tmp,
+            &mut mc_tmp,
             &mut self.surrogates,
             &mut self.design_log,
         );
@@ -373,6 +403,8 @@ impl Doc {
         let r = (job.f)(&mut c);
         let depth_after = c.project.nav.len();
         let (touched, replaced, results_changed, opt_mc_changed, saved_now) = (c.touched, c.replaced, c.results_changed, c.opt_mc_changed, c.saved_now);
+        self.opt_result = opt_tmp.map(Arc::new);
+        self.mc_result = mc_tmp.map(Arc::new);
         let _ = job.reply.send(r);
         if touched {
             self.messages.push((false, format!("assistant: {}", job.label)));
@@ -416,8 +448,8 @@ impl Doc {
             }
         }
         if opt_mc_changed {
-            self.rview.opt_view.sync_opt(self.opt_result.as_ref());
-            self.rview.opt_view.sync_mc(self.mc_result.as_ref());
+            self.rview.opt_view.sync_opt(self.opt_result.as_deref());
+            self.rview.opt_view.sync_mc(self.mc_result.as_deref());
             if !results_changed {
                 self.rview.reset(&self.results);
             }
@@ -480,7 +512,7 @@ impl Doc {
         let c = self.cancel.clone();
         std::thread::spawn(move || run::run_all_live(p, c, tx, true));
         self.rx = Some(rx);
-        self.results.clear();
+        self.results = Arc::new(vec![]);
         self.results_project = None;
         self.run_project = Some(self.project.clone());
         self.results_name = self.project.name.clone();
@@ -761,7 +793,7 @@ impl Doc {
             .spawn(move || run::run_all_live(proj, c, tx, true))
             .ok();
         self.rx = Some(rx);
-        self.results.clear();
+        self.results = Arc::new(vec![]);
         self.results_project = None;
         self.run_project = None;
         self.results_name = format!("{} ({case_label})", self.project.name);
@@ -841,8 +873,8 @@ impl Doc {
                 let n = res.candidates.len();
                 let method = res.method_used.clone();
                 self.design_log.extend(res.log.iter().cloned());
-                self.opt_result = Some(res);
-                self.rview.opt_view.sync_opt(self.opt_result.as_ref());
+                self.opt_result = Some(Arc::new(res));
+                self.rview.opt_view.sync_opt(self.opt_result.as_deref());
                 self.opt_rx = None;
                 self.opt_progress = None;
                 self.opt_err = None;
@@ -887,8 +919,8 @@ impl Doc {
                     summary: format!("Evaluated {n} samples (Pf = {:.3}%, β = {:.2})", pf * 100.0, res.reliability_beta),
                     verified: true,
                 });
-                self.mc_result = Some(res);
-                self.rview.opt_view.sync_mc(self.mc_result.as_ref());
+                self.mc_result = Some(Arc::new(res));
+                self.rview.opt_view.sync_mc(self.mc_result.as_deref());
                 self.mc_rx = None;
                 self.mc_progress = None;
                 self.mc_err = None;
@@ -904,6 +936,33 @@ impl Doc {
                     && let Some(err) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
                 {
                     self.messages.push((true, format!("Monte Carlo failed: {err}")));
+                }
+            }
+        }
+        if let Some(job) = self.save_job.take() {
+            match job.rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.messages.push((
+                        false,
+                        if job.parts.is_empty() {
+                            format!("saved {}", job.path.display())
+                        } else {
+                            format!("saved {} with {}", job.path.display(), job.parts.join(", "))
+                        },
+                    ));
+                    self.path = Some(job.path.clone());
+                    self.saved = job.saved_project;
+                    self.dirty_flag = self.dirty();
+                    self.just_saved = Some(job.path);
+                }
+                Ok(Err(e)) => {
+                    self.messages.push((true, format!("save failed: {e}")));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.save_job = Some(job);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.messages.push((true, "save failed: background writer stopped unexpectedly".into()));
                 }
             }
         }
@@ -938,9 +997,10 @@ impl Doc {
                 }
                 RunMsg::Begin(r) => {
                     // the first samples of a running case: its partial result is shown until the final one replaces it
-                    let first = self.results.is_empty();
-                    let at = self.results.iter().position(|x| x.case > r.case).unwrap_or(self.results.len());
-                    self.results.insert(at, *r);
+                    let res = Arc::make_mut(&mut self.results);
+                    let first = res.is_empty();
+                    let at = res.iter().position(|x| x.case > r.case).unwrap_or(res.len());
+                    res.insert(at, *r);
                     if first {
                         self.rview.live_begin(&self.results);
                     } else {
@@ -948,7 +1008,7 @@ impl Doc {
                     }
                 }
                 RunMsg::Update { case, upd } => {
-                    if let Some(r) = self.results.iter_mut().find(|r| r.case == case) {
+                    if let Some(r) = Arc::make_mut(&mut self.results).iter_mut().find(|r| r.case == case) {
                         r.apply(*upd);
                         self.rview.live_update(&self.results);
                     }
@@ -962,9 +1022,10 @@ impl Doc {
                         p.1 = 1.0;
                     }
                     // the final result replaces the partial one of the case
-                    match self.results.iter().position(|x| x.case == r.case) {
-                        Some(i) => self.results[i] = *r,
-                        None => self.results.push(*r),
+                    let res = Arc::make_mut(&mut self.results);
+                    match res.iter().position(|x| x.case == r.case) {
+                        Some(i) => res[i] = *r,
+                        None => res.push(*r),
                     }
                 }
                 RunMsg::Finished => finished = true,
@@ -973,7 +1034,7 @@ impl Doc {
         self.rview.live_progress = self.progress.iter().map(|p| (self.run_names.get(p.0).cloned().unwrap_or_default(), p.1)).collect();
         if finished {
             self.rx = None;
-            self.results.sort_by_key(|r| r.case);
+            Arc::make_mut(&mut self.results).sort_by_key(|r| r.case);
             self.rview.reset(&self.results);
             // a stopped or failed run is not "calculated": running again does not ask
             let complete = !self.cancel.load(Ordering::Relaxed) && self.results.iter().any(|r| r.error.is_none());
@@ -996,9 +1057,13 @@ impl Doc {
         }
     }
 
-    /// Saves the model. A `.ompr` path (or `with_results`) also stores the simulation results.
-    /// Returns the file written.
-    pub fn save(&mut self, as_new: bool, with_results: bool) -> Option<PathBuf> {
+    /// Saves the model. A `.ompr` path (or `with_results`) also stores the simulation results
+    /// asynchronously on a background thread so large multi-case results never freeze the UI.
+    pub fn save(&mut self, as_new: bool, with_results: bool) -> SaveOutcome {
+        if self.saving() {
+            self.messages.push((false, "a save is already in progress for this model".into()));
+            return SaveOutcome::CancelledOrFailed;
+        }
         let is_ompr = |p: &std::path::Path| p.extension().is_some_and(|e| e == "ompr");
         let first = self.path.is_none();
         let path = if as_new || first || (with_results && !self.path.as_deref().is_some_and(is_ompr)) {
@@ -1011,58 +1076,89 @@ impl Doc {
         } else {
             self.path.clone()
         };
-        let mut path = path?;
+        let Some(mut path) = path else {
+            return SaveOutcome::CancelledOrFailed;
+        };
         // the file type follows the explicit choice, also when a name with the other extension was typed
         if (with_results || first) && is_ompr(&path) != with_results {
             path.set_extension(if with_results { "ompr" } else { "omp.json" });
             // the file dialog did not ask about overwriting this name
             if path.exists() {
                 self.messages.push((true, format!("not saved: {} already exists", path.display())));
-                return None;
+                return SaveOutcome::CancelledOrFailed;
             }
         }
         let ompr = is_ompr(&path);
         // results are only stored if they belong to this model
-        let res = (ompr && !self.running() && !self.results.is_empty() && self.results_name == self.project.name).then_some(&self.results[..]);
-        let opt_r = if ompr && !self.running() { self.opt_result.as_ref() } else { None };
-        let mc_r = if ompr && !self.running() { self.mc_result.as_ref() } else { None };
-        if ompr && res.is_none() && !self.results.is_empty() {
+        let include_res = ompr && !self.running() && !self.results.is_empty() && self.results_name == self.project.name;
+        let opt_arc = if ompr && !self.running() { self.opt_result.clone() } else { None };
+        let mc_arc = if ompr && !self.running() { self.mc_result.clone() } else { None };
+        if ompr && !include_res && !self.results.is_empty() {
             self.messages.push((true, if self.running() { "the run is still in progress: the partial results were not saved" } else { "the results belong to another model and were not saved" }.into()));
         }
-        let res_arg = if ompr { Some(res.unwrap_or(&[])) } else { None };
-        match run::save_file_full(&path, &self.project, res_arg, opt_r, mc_r) {
-            Ok(()) => {
-                let n = res.map(|r| r.len()).unwrap_or(0);
-                let mut parts = Vec::new();
-                if n > 0 {
-                    parts.push(format!("{n} result case(s)"));
-                }
-                if opt_r.is_some() {
-                    parts.push("optimization results".into());
-                }
-                if mc_r.is_some() {
-                    parts.push("Monte Carlo results".into());
-                }
-                self.messages.push((false, if parts.is_empty() { format!("saved {}", path.display()) } else { format!("saved {} with {}", path.display(), parts.join(", ")) }));
-                self.path = Some(path.clone());
-                self.saved = self.project.clone();
-                self.dirty_flag = false;
-                Some(path)
+
+        if ompr {
+            let n = if include_res { self.results.len() } else { 0 };
+            let mut parts = Vec::new();
+            if n > 0 {
+                parts.push(format!("{n} result case(s)"));
             }
-            Err(e) => {
-                self.messages.push((true, format!("save failed: {e}")));
-                None
+            if opt_arc.is_some() {
+                parts.push("optimization results".into());
+            }
+            if mc_arc.is_some() {
+                parts.push("Monte Carlo results".into());
+            }
+            // Zero-copy Arc clone of results so the UI thread never blocks or duplicates gigabytes.
+            let res_arc = include_res.then(|| Arc::clone(&self.results));
+            let saved_project = self.project.clone();
+            let proj_for_bg = saved_project.clone();
+            let path_for_bg = path.clone();
+            let (tx, rx) = channel();
+            let spawn_res = std::thread::Builder::new().name("omp-save".into()).spawn(move || {
+                let res_slice = Some(res_arc.as_deref().map(|v| v.as_slice()).unwrap_or(&[]));
+                let out = run::save_file_full(&path_for_bg, &proj_for_bg, res_slice, opt_arc.as_deref(), mc_arc.as_deref());
+                let _ = tx.send(out);
+            });
+            match spawn_res {
+                Ok(_) => {
+                    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.ompr");
+                    self.messages.push((false, format!("saving {fname} in background…")));
+                    self.save_job = Some(SaveJob { path, saved_project, parts, rx });
+                    SaveOutcome::StartedAsync
+                }
+                Err(e) => {
+                    self.messages.push((true, format!("save failed: could not spawn background thread ({e})")));
+                    SaveOutcome::CancelledOrFailed
+                }
+            }
+        } else {
+            match run::save_file_full(&path, &self.project, None, None, None) {
+                Ok(()) => {
+                    self.messages.push((false, format!("saved {}", path.display())));
+                    self.path = Some(path.clone());
+                    self.saved = self.project.clone();
+                    self.dirty_flag = false;
+                    SaveOutcome::Saved(path)
+                }
+                Err(e) => {
+                    self.messages.push((true, format!("save failed: {e}")));
+                    SaveOutcome::CancelledOrFailed
+                }
             }
         }
     }
 
-    /// Waits briefly for the run / preview workers (used when the application quits).
+    /// Waits briefly for the run / preview / save workers (used when the application quits).
     pub fn shutdown_workers(&mut self) -> bool {
         self.cancel.store(true, Ordering::Relaxed);
         self.opt_cancel.store(true, Ordering::Relaxed);
         self.mc_cancel.store(true, Ordering::Relaxed);
         let mut idle = true;
         idle &= self.rt.shutdown();
+        if let Some(job) = self.save_job.take() {
+            idle &= super::wait_worker(&job.rx, |_| true, Duration::from_secs(30));
+        }
         if let Some(rx) = self.rx.take() {
             idle &= super::wait_worker(&rx, |m| matches!(m, RunMsg::Finished), Duration::from_secs(3));
         }

@@ -2617,6 +2617,18 @@ pub fn save_file(path: &std::path::Path, project: &Project, results: Option<&[Ca
     save_file_full(path, project, results, None, None)
 }
 
+/// Borrowed view of [`SavedModel`] for zero-clone serialization.
+#[derive(serde::Serialize)]
+struct SavedModelRef<'a> {
+    format: &'static str,
+    project: &'a Project,
+    results: &'a [CaseResult],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opt_result: Option<&'a crate::opt::schema::OptimizationResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mc_result: Option<&'a crate::opt::schema::MonteCarloResult>,
+}
+
 /// Saves `project` along with optional case, optimization, and Monte Carlo results.
 pub fn save_file_full(
     path: &std::path::Path,
@@ -2626,6 +2638,9 @@ pub fn save_file_full(
     mc_result: Option<&crate::opt::schema::MonteCarloResult>,
 ) -> Result<(), String> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     // an open subassembly is written back first: files hold the whole model
     let project = project.rooted();
     let project: &Project = &project;
@@ -2633,17 +2648,40 @@ pub fn save_file_full(
         let s = serde_json::to_string_pretty(project).map_err(|e| e.to_string())?;
         std::fs::write(path, s).map_err(|e| e.to_string())
     } else {
-        let m = SavedModel {
-            format: RESULTS_FORMAT.into(),
-            project: project.clone(),
-            results: results.map(|r| r.to_vec()).unwrap_or_default(),
-            opt_result: opt_result.cloned(),
-            mc_result: mc_result.cloned(),
+        let m = SavedModelRef {
+            format: RESULTS_FORMAT,
+            project,
+            results: results.unwrap_or(&[]),
+            opt_result,
+            mc_result,
         };
-        let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let mut gz = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::fast());
-        serde_json::to_writer(&mut gz, &m).map_err(|e| e.to_string())?;
-        gz.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())
+        // Write to a sibling temporary file and atomically rename on completion so an interrupted
+        // or failed save never corrupts an existing .ompr file.
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("model.ompr");
+        let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+        let write_res: Result<(), String> = (|| {
+            let f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            // Buffer both sides of GzEncoder: serde_json emits millions of tiny writes, and
+            // batching them into 256 KiB chunks before deflate avoids per-token zlib overhead.
+            let gz = flate2::write::GzEncoder::new(
+                std::io::BufWriter::with_capacity(256 * 1024, f),
+                flate2::Compression::fast(),
+            );
+            let mut bw = std::io::BufWriter::with_capacity(256 * 1024, gz);
+            serde_json::to_writer(&mut bw, &m).map_err(|e| e.to_string())?;
+            let gz = bw.into_inner().map_err(|e| e.into_error().to_string())?;
+            gz.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 }
 

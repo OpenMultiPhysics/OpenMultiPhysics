@@ -23,6 +23,7 @@ mod flow;
 mod harmonic;
 mod icons;
 mod home;
+mod mag3d;
 mod mag_view;
 mod mech_view;
 mod model_tree;

@@ -3489,6 +3489,603 @@ fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, o
     }
 }
 
+/// Finite guard for visualization scalars (replaces NaN/Inf with 0.0).
+#[inline]
+fn fin64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Normalizes a 3D axis vector, falling back to `+Z` when degenerate.
+fn unit_axis(v: [f64; 3]) -> [f64; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if n > 1e-12 && n.is_finite() {
+        [v[0] / n, v[1] / n, v[2] / n]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Samples a symmetric `[-H_max..+H_max]` reference B-H curve for `CoreBhViz` from a circuit
+/// `SemiBhCurve` (`FrohlichKennelly` or `PchipBH`).
+fn sample_semi_bh_curve(comp: &str, bh: &SemiBhCurve) -> crate::mag::viz::CoreBhViz {
+    const N_PTS: usize = 121;
+    let mut curve = Vec::with_capacity(N_PTS);
+    match bh {
+        SemiBhCurve::FrohlichKennelly { h0, .. } => {
+            let h_lim = (50.0 * h0.max(10.0)).max(1.0e4);
+            for i in 0..N_PTS {
+                let s = 2.0 * (i as f64 / (N_PTS - 1) as f64) - 1.0;
+                // Cluster samples near H = 0 to resolve the unsaturated knee accurately
+                let h = h_lim * s * s.abs();
+                let (b, _) = bh.b_of_h(h);
+                if h.is_finite() && b.is_finite() {
+                    curve.push([h as f32, b as f32]);
+                }
+            }
+        }
+        SemiBhCurve::PchipBH(sp) => {
+            let b_lim = sp.x.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(0.5);
+            for i in 0..N_PTS {
+                let s = 2.0 * (i as f64 / (N_PTS - 1) as f64) - 1.0;
+                let b = b_lim * s;
+                let (h, _) = bh.h_of_b(b);
+                if h.is_finite() && b.is_finite() {
+                    curve.push([h as f32, b as f32]);
+                }
+            }
+        }
+    }
+    crate::mag::viz::CoreBhViz {
+        comp: comp.to_string(),
+        curve,
+        history: Vec::new(),
+    }
+}
+
+/// Walks connections from `comp_id`'s `shaft` interface (through `shaft` -> `shaft_body_trans` /
+/// `shaft_body` -> `body`) or `housing` interface to locate an attached 3D rigid `body`.
+/// Returns `(body_name, origin_pos, optional_link_axis)`.
+fn find_linked_3d_body(
+    project: &Project,
+    comp_id: u32,
+    case: usize,
+) -> (Option<String>, [f64; 3], Option<[f64; 3]>) {
+    let neighbors = |cid: u32, ifc: &str| -> Vec<u32> {
+        project
+            .connections
+            .iter()
+            .filter_map(|con| {
+                if con.a.comp == cid && con.a.interface == ifc {
+                    Some(con.b.comp)
+                } else if con.b.comp == cid && con.b.interface == ifc {
+                    Some(con.a.comp)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    // 1. Walk shaft chain (solenoid/voice_coil.shaft -> shaft -> shaft_body_trans -> body)
+    let mut visited: HashSet<u32> = HashSet::from([comp_id]);
+    let mut queue: std::collections::VecDeque<u32> = neighbors(comp_id, "shaft").into();
+    while let Some(nid) = queue.pop_front() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(nc) = project.comp(nid) else { continue };
+        if nc.kind == "body" {
+            let pos = (P { comp: nc, project, case }).vec3("pos").unwrap_or([0.0; 3]);
+            return (Some(nc.name.clone()), pos, None);
+        }
+        if matches!(nc.kind.as_str(), "shaft_body_trans" | "shaft_body") {
+            let link_axis = (P { comp: nc, project, case }).vec3("axis").ok();
+            for bid in neighbors(nid, "body") {
+                if let Some(bc) = project.comp(bid)
+                    && bc.kind == "body"
+                {
+                    let pos = (P { comp: bc, project, case }).vec3("pos").unwrap_or([0.0; 3]);
+                    return (Some(bc.name.clone()), pos, link_axis);
+                }
+            }
+        }
+        let shaft_ifcs: Vec<String> = library::interfaces_of(nc)
+            .into_iter()
+            .filter(|pt| pt.domain == Domain::Shaft)
+            .map(|pt| pt.name.clone())
+            .collect();
+        for con in &project.connections {
+            let other = if con.a.comp == nid && shaft_ifcs.contains(&con.a.interface) {
+                con.b.comp
+            } else if con.b.comp == nid && shaft_ifcs.contains(&con.b.interface) {
+                con.a.comp
+            } else {
+                continue;
+            };
+            if !visited.contains(&other) {
+                queue.push_back(other);
+            }
+        }
+    }
+
+    // 2. Fallback: body directly attached to housing interface
+    for bid in neighbors(comp_id, "housing") {
+        if let Some(bc) = project.comp(bid)
+            && bc.kind == "body"
+        {
+            let pos = (P { comp: bc, project, case }).vec3("pos").unwrap_or([0.0; 3]);
+            return (Some(bc.name.clone()), pos, None);
+        }
+    }
+
+    (None, [0.0, 0.0, 0.0], None)
+}
+
+/// Halves a time-series vector by keeping even indices plus the final sample until `len <= max_frames`.
+fn downsample_keep_last<T: Clone>(v: &mut Vec<T>, max_frames: usize) {
+    let cap = max_frames.max(2);
+    while v.len() > cap {
+        let last_idx = v.len() - 1;
+        let last = v.last().cloned();
+        let mut out: Vec<T> = v.iter().step_by(2).cloned().collect();
+        if last_idx % 2 != 0
+            && let Some(l) = last
+        {
+            out.push(l);
+        }
+        *v = out;
+    }
+}
+
+struct TrackedMagDevice {
+    elem_idx: usize,
+    core_idx: Option<usize>,
+    viz: crate::mag::viz::MagDeviceViz,
+}
+
+/// Records magnetic operating-point histories and core B-H trajectories for circuit-native
+/// magnetic components (`el_solenoid`, `el_saturable_inductor`, `el_transformer`,
+/// `el_coupled_inductors`, `el_ideal_transformer`, `el_voice_coil`, `el_inductor`, `el_pmsm`,
+/// `el_induction`, `el_dc_motor`) into [`crate::mag::viz::MagViz`].
+///
+/// Recorded quantities (SI units):
+/// * Current $i$ [A], terminal voltage $v$ [V], flux linkage $\psi$ [Wb], differential inductance
+///   $L_d = \partial\psi/\partial i$ [H], magnetic flux density $B$ [T], field strength $H(B)$ [A/m].
+/// * Electromagnetic force $F_{\text{em}}$ [N] (solenoid co-energy force, voice coil $Bl\cdot i$)
+///   or torque $T_e$ [N·m] (rotating machines).
+/// * Stored magnetic energy $W_m$ [J] ($\frac{1}{2} L i^2$, $\frac{1}{2}(L_1 i_1^2 + 2 M i_1 i_2 + L_2 i_2^2)$,
+///   or $\frac{1}{2}\psi i$ for saturable devices; $\frac{3}{4}(L_d i_d^2 + L_q i_q^2)$ for PMSM;
+///   $\frac{3}{4}(L_\sigma |i_s|^2 + |\psi_R|^2/L_m)$ for IM).
+/// * Copper loss $P_{\text{cu}} = R i^2$ [W], core loss $P_{\text{fe}}$ [W], position $x$ [m],
+///   and solenoid air gap $g = \max(g_0 + \text{sgn}\cdot x, g_{\min})$ [m].
+pub struct CircuitMagRecorder {
+    devices: Vec<TrackedMagDevice>,
+    cores: Vec<crate::mag::viz::CoreBhViz>,
+}
+
+impl CircuitMagRecorder {
+    /// Scans `rt.circuit.elems` and initializes device metadata, 3D actuator anchors, and B-H
+    /// reference curves for all magnetic components in the circuit.
+    pub fn new(project: &Project, rt: &Runtime, case: usize) -> Self {
+        let mut devices = Vec::new();
+        let mut cores = Vec::new();
+        let mut seen_comps: HashSet<String> = HashSet::new();
+
+        for (ei, e) in rt.circuit.elems.iter().enumerate() {
+            if seen_comps.contains(&e.comp) {
+                continue;
+            }
+            let comp_opt = project.components.iter().find(|c| c.name == e.comp);
+
+            let (kind_str, dedicated, core_idx, anchor_3d) = match &e.kind {
+                Kind::Solenoid(s) => {
+                    let ci = if let SolenoidMag::Analytic { bh, .. } = &s.params.mag {
+                        let idx = cores.len();
+                        cores.push(sample_semi_bh_curve(&e.comp, bh));
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    let (a_g, l_c, g0, gap_sign, n_turns) = match &s.params.mag {
+                        SolenoidMag::Analytic { a_g, l_c, g0, gap_sign, n_turns, .. } => {
+                            (*a_g, *l_c, *g0, *gap_sign, *n_turns)
+                        }
+                        SolenoidMag::Lut { .. } => (2.0e-4, 0.10, 0.5e-3, 1.0, 300.0),
+                    };
+                    let radius = (a_g.max(0.0) / std::f64::consts::PI).sqrt().max(0.008);
+                    let length = (0.5 * l_c).clamp(0.02, 0.25);
+                    let (body_comp, origin, link_axis) = comp_opt
+                        .map(|c| find_linked_3d_body(project, c.id, case))
+                        .unwrap_or((None, [0.0; 3], None));
+                    let axis_raw = if let Some(c) = comp_opt
+                        && c.params.contains_key("housing_axis")
+                    {
+                        (P { comp: c, project, case }).vec3("housing_axis").unwrap_or([0.0, 0.0, 1.0])
+                    } else if let Some(la) = link_axis {
+                        la
+                    } else if let Some(c) = comp_opt {
+                        (P { comp: c, project, case }).vec3("housing_axis").unwrap_or([0.0, 0.0, 1.0])
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+                    let meta = crate::mag::viz::MagDevice3dMeta {
+                        body_comp,
+                        origin,
+                        axis: unit_axis(axis_raw),
+                        radius,
+                        length,
+                        g0,
+                        gap_sign,
+                        n_turns,
+                    };
+                    ("el_solenoid".to_string(), true, ci, Some(meta))
+                }
+                Kind::SatInd(s) => {
+                    let ci = if let SatIndModel::CoreBH { bh, .. } = &s.params.model {
+                        let idx = cores.len();
+                        cores.push(sample_semi_bh_curve(&e.comp, bh));
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    ("el_saturable_inductor".to_string(), true, ci, None)
+                }
+                Kind::Xfmr { .. } => ("el_ideal_transformer".to_string(), true, None, None),
+                Kind::Ind(l) => {
+                    if l.nw > 1 {
+                        let k = comp_opt
+                            .map(|c| c.kind.clone())
+                            .unwrap_or_else(|| "el_coupled_inductors".to_string());
+                        (k, true, None, None)
+                    } else {
+                        let k = comp_opt
+                            .map(|c| c.kind.clone())
+                            .unwrap_or_else(|| "el_inductor".to_string());
+                        (k, false, None, None)
+                    }
+                }
+                Kind::Dcm(m) if m.linear => {
+                    let anchor = comp_opt.and_then(|c| {
+                        let (body_comp, origin, link_axis) = find_linked_3d_body(project, c.id, case);
+                        body_comp.as_ref()?;
+                        let radius = if m.sd > 0.0 {
+                            (m.sd / std::f64::consts::PI).sqrt().clamp(0.01, 0.15)
+                        } else {
+                            0.02
+                        };
+                        Some(crate::mag::viz::MagDevice3dMeta {
+                            body_comp,
+                            origin,
+                            axis: unit_axis(link_axis.unwrap_or([0.0, 0.0, 1.0])),
+                            radius,
+                            length: 0.03,
+                            g0: 0.0,
+                            gap_sign: 1.0,
+                            n_turns: 1.0,
+                        })
+                    });
+                    ("el_voice_coil".to_string(), true, None, anchor)
+                }
+                Kind::Dcm(_) => ("el_dc_motor".to_string(), false, None, None),
+                Kind::Pmsm(_) => ("el_pmsm".to_string(), false, None, None),
+                Kind::Im(_) => ("el_induction".to_string(), false, None, None),
+                _ => continue,
+            };
+
+            seen_comps.insert(e.comp.clone());
+            devices.push(TrackedMagDevice {
+                elem_idx: ei,
+                core_idx,
+                viz: crate::mag::viz::MagDeviceViz {
+                    comp: e.comp.clone(),
+                    kind: kind_str,
+                    dedicated,
+                    anchor_3d,
+                    frames: Vec::new(),
+                },
+            });
+        }
+
+        Self { devices, cores }
+    }
+
+    pub fn has_devices(&self) -> bool {
+        !self.devices.is_empty()
+    }
+
+    /// Reads the current operating point `(MagDeviceFrame, Option<(H, B)>)` for one circuit element.
+    fn read_device_frame(
+        rt: &Runtime,
+        e: &Elem,
+        t: f64,
+        freq: Option<f64>,
+    ) -> (crate::mag::viz::MagDeviceFrame, Option<(f64, f64)>) {
+        let x = &rt.circuit.x;
+        let nn = rt.circuit.n_nodes;
+        let vol = |n: usize| if n == 0 { 0.0 } else { x.get(n - 1).copied().unwrap_or(0.0) };
+        let br_base = nn.saturating_sub(1) + e.br;
+        let cur = |k: usize| x.get(br_base + k).copied().unwrap_or(0.0);
+
+        let mut f = crate::mag::viz::MagDeviceFrame {
+            t,
+            freq,
+            ..Default::default()
+        };
+        let mut bh_sample: Option<(f64, f64)> = None;
+
+        match &e.kind {
+            Kind::Solenoid(s) => {
+                let i = fin64(cur(0));
+                let v = fin64(vol(s.p) - vol(s.n));
+                f.current_a = i;
+                f.voltage_v = v;
+                f.flux_wb = fin64(s.eval.psi);
+                f.inductance_h = fin64(s.eval.ld);
+                f.force_n = fin64(s.eval.f_em);
+                f.position_m = fin64(s.mech.theta);
+                f.copper_loss_w = fin64(s.r * i * i);
+                f.energy_j = fin64((0.5 * s.eval.psi * i).max(0.0));
+                if let SolenoidMag::Analytic { bh, g0, g_min, gap_sign, .. } = &s.params.mag {
+                    let b = fin64(s.eval.b_core);
+                    let h = fin64(bh.h_of_b(b).0);
+                    f.b_t = b;
+                    f.h_am = h;
+                    f.gap_m = fin64((g0 + gap_sign * s.mech.theta).max(g_min.max(1e-7)));
+                    bh_sample = Some((h, b));
+                }
+            }
+            Kind::SatInd(s) => {
+                let i = fin64(cur(0));
+                let v = fin64(vol(s.p) - vol(s.n));
+                f.current_a = i;
+                f.voltage_v = v;
+                f.flux_wb = fin64(s.psi_op);
+                f.inductance_h = fin64(s.ld_op);
+                f.copper_loss_w = fin64(s.r * i * i);
+                f.core_loss_w = fin64(s.p_core);
+                f.energy_j = fin64((0.5 * s.psi_op * i).max(0.0));
+                if let SatIndModel::CoreBH { bh, gap, .. } = &s.params.model {
+                    let b = fin64(s.b_op);
+                    let h = fin64(bh.h_of_b(b).0);
+                    f.b_t = b;
+                    f.h_am = h;
+                    f.gap_m = fin64(gap.max(0.0));
+                    bh_sample = Some((h, b));
+                }
+            }
+            Kind::Ind(l) => {
+                let i1 = fin64(cur(0));
+                let i2 = if l.nw > 1 { fin64(cur(1)) } else { 0.0 };
+                f.current_a = i1;
+                f.voltage_v = fin64(vol(l.p[0]) - vol(l.n[0]));
+                f.inductance_h = fin64(l.l[0][0]);
+                f.flux_wb = fin64(l.l[0][0] * i1 + l.l[0][1] * i2);
+                f.energy_j = fin64(
+                    (0.5 * (l.l[0][0] * i1 * i1 + 2.0 * l.l[0][1] * i1 * i2 + l.l[1][1] * i2 * i2))
+                        .max(0.0),
+                );
+                f.copper_loss_w = fin64(l.r[0] * i1 * i1 + if l.nw > 1 { l.r[1] * i2 * i2 } else { 0.0 });
+            }
+            Kind::Xfmr { p1, n1, .. } => {
+                f.current_a = fin64(cur(0));
+                f.voltage_v = fin64(vol(*p1) - vol(*n1));
+            }
+            Kind::Dcm(m) => {
+                let i = fin64(if br_base < x.len() { cur(0) } else { m.i });
+                let v = fin64(vol(m.p) - vol(m.n));
+                f.current_a = i;
+                f.voltage_v = v;
+                f.inductance_h = fin64(m.la);
+                f.flux_wb = fin64(m.la * i);
+                f.energy_j = fin64((0.5 * m.la * i * i).max(0.0));
+                f.copper_loss_w = fin64(m.ra * i * i);
+                if m.linear {
+                    f.force_n = fin64(m.k * i);
+                    f.position_m = fin64(m.mech.theta);
+                } else {
+                    f.torque_nm = fin64(m.k * i);
+                }
+            }
+            Kind::Pmsm(m) => {
+                f.current_a = fin64(m.idq[0].hypot(m.idq[1]));
+                f.voltage_v = fin64(m.vdq[0].hypot(m.vdq[1]));
+                f.flux_wb = fin64(m.psi[0].hypot(m.psi[1]));
+                f.inductance_h = fin64(0.5 * (m.ld + m.lq));
+                f.torque_nm = fin64(m.te);
+                f.energy_j = fin64((0.75 * (m.ld * m.idq[0] * m.idq[0] + m.lq * m.idq[1] * m.idq[1])).max(0.0));
+                let (p_core, p_ac) = e
+                    .pmsm_lut
+                    .as_deref()
+                    .map_or((0.0, 0.0), |lr| (lr.p_stator_core + lr.p_rotor, lr.p_winding_ac));
+                f.copper_loss_w = fin64(m.p_cu + p_ac);
+                f.core_loss_w = fin64(p_core);
+            }
+            Kind::Im(m) => {
+                f.current_a = fin64(m.iab[0].hypot(m.iab[1]));
+                f.voltage_v = fin64(m.vab[0].hypot(m.vab[1]));
+                f.flux_wb = fin64(m.x[0].hypot(m.x[1]));
+                f.inductance_h = fin64(m.lsgm + m.lm);
+                f.torque_nm = fin64(m.te);
+                let is2 = m.iab[0] * m.iab[0] + m.iab[1] * m.iab[1];
+                let psir2 = m.x[2] * m.x[2] + m.x[3] * m.x[3];
+                f.energy_j = fin64((0.75 * (m.lsgm * is2 + psir2 / m.lm.max(1e-12))).max(0.0));
+                f.copper_loss_w = fin64(m.p_cu);
+            }
+            _ => {}
+        }
+
+        (f, bh_sample)
+    }
+
+    /// Appends one operating-point sample at time / sweep coordinate `t` (and optional frequency `freq`).
+    pub fn sample(&mut self, rt: &Runtime, t: f64, freq: Option<f64>) {
+        for dev in &mut self.devices {
+            let Some(e) = rt
+                .circuit
+                .elems
+                .get(dev.elem_idx)
+                .filter(|e| e.comp == dev.viz.comp)
+                .or_else(|| rt.circuit.elems.iter().find(|e| e.comp == dev.viz.comp))
+            else {
+                continue;
+            };
+            let (frame, bh_sample) = Self::read_device_frame(rt, e, t, freq);
+            dev.viz.frames.push(frame);
+            if let (Some(ci), Some((h, b))) = (dev.core_idx, bh_sample)
+                && let Some(core) = self.cores.get_mut(ci)
+            {
+                core.push_sample(t, h, b);
+            }
+        }
+    }
+
+    /// Halves stored device frames and core B-H operating histories (keeping even indices plus the
+    /// final frame) whenever their length exceeds `max_frames`.
+    pub fn downsample(&mut self, max_frames: usize) {
+        for dev in &mut self.devices {
+            downsample_keep_last(&mut dev.viz.frames, max_frames);
+        }
+        for core in &mut self.cores {
+            downsample_keep_last(&mut core.history, max_frames);
+        }
+    }
+
+    /// Builds a lightweight single-frame [`crate::mag::viz::MagViz`] snapshot of the current state
+    /// of all tracked devices (including `anchor_3d`) for live real-time 3D overlay rendering.
+    pub fn snapshot_latest(&self, rt: &Runtime, t: f64) -> Option<crate::mag::viz::MagViz> {
+        if self.devices.is_empty() {
+            return None;
+        }
+        let mut devices = Vec::with_capacity(self.devices.len());
+        let mut cores = Vec::new();
+        for dev in &self.devices {
+            let Some(e) = rt
+                .circuit
+                .elems
+                .get(dev.elem_idx)
+                .filter(|e| e.comp == dev.viz.comp)
+                .or_else(|| rt.circuit.elems.iter().find(|e| e.comp == dev.viz.comp))
+            else {
+                continue;
+            };
+            let (frame, bh_sample) = Self::read_device_frame(rt, e, t, None);
+            devices.push(crate::mag::viz::MagDeviceViz {
+                comp: dev.viz.comp.clone(),
+                kind: dev.viz.kind.clone(),
+                dedicated: dev.viz.dedicated,
+                anchor_3d: dev.viz.anchor_3d.clone(),
+                frames: vec![frame],
+            });
+            if let (Some(ci), Some((h, b))) = (dev.core_idx, bh_sample)
+                && let Some(core) = self.cores.get(ci)
+            {
+                let mut c = crate::mag::viz::CoreBhViz {
+                    comp: core.comp.clone(),
+                    curve: core.curve.clone(),
+                    history: Vec::with_capacity(1),
+                };
+                c.push_sample(t, h, b);
+                cores.push(c);
+            }
+        }
+        if devices.is_empty() && cores.is_empty() {
+            None
+        } else {
+            Some(crate::mag::viz::MagViz {
+                cores,
+                devices,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Finalizes recorded device histories and core B-H trajectories into a [`crate::mag::viz::MagViz`].
+    pub fn finish(self) -> Option<crate::mag::viz::MagViz> {
+        let devices: Vec<crate::mag::viz::MagDeviceViz> = self
+            .devices
+            .into_iter()
+            .map(|d| d.viz)
+            .filter(|d| !d.frames.is_empty())
+            .collect();
+        let cores: Vec<crate::mag::viz::CoreBhViz> = self
+            .cores
+            .into_iter()
+            .filter(|c| !c.history.is_empty())
+            .collect();
+        if devices.is_empty() && cores.is_empty() {
+            None
+        } else {
+            Some(crate::mag::viz::MagViz {
+                cores,
+                devices,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+/// Appends single-point sweep frames from `step` into the multi-frame `MagViz` accumulator `acc`.
+fn append_mag_viz_frame(
+    acc: &mut Option<crate::mag::viz::MagViz>,
+    step: Option<crate::mag::viz::MagViz>,
+) {
+    let Some(s) = step else { return };
+    let Some(a) = acc.as_mut() else {
+        *acc = Some(s);
+        return;
+    };
+    for sd in s.domains {
+        if let Some(ad) = a.domains.iter_mut().find(|d| d.comp == sd.comp) {
+            ad.frames.extend(sd.frames);
+        } else {
+            a.domains.push(sd);
+        }
+    }
+    for sc in s.cores {
+        if let Some(ac) = a.cores.iter_mut().find(|c| c.comp == sc.comp) {
+            ac.history.extend(sc.history);
+        } else {
+            a.cores.push(sc);
+        }
+    }
+    for si in s.islands {
+        if let Some(ai) = a.islands.iter_mut().find(|isl| isl.name == si.name) {
+            ai.frames.extend(si.frames);
+        } else {
+            a.islands.push(si);
+        }
+    }
+    if a.layout.is_none() {
+        a.layout = s.layout;
+    }
+    for sdev in s.devices {
+        if let Some(adev) = a.devices.iter_mut().find(|d| d.comp == sdev.comp) {
+            adev.frames.extend(sdev.frames);
+        } else {
+            a.devices.push(sdev);
+        }
+    }
+}
+
+/// Appends single-point sweep frames from `step` into the multi-frame `Mag3dViz` accumulator `acc`.
+fn append_mag3d_viz_frame(
+    acc: &mut Option<crate::mag::viz::Mag3dViz>,
+    step: Option<crate::mag::viz::Mag3dViz>,
+) {
+    let Some(s) = step else { return };
+    let Some(a) = acc.as_mut() else {
+        *acc = Some(s);
+        return;
+    };
+    for sd in s.domains {
+        if let Some(ad) = a.domains.iter_mut().find(|d| d.comp == sd.comp) {
+            ad.frames.extend(sd.frames);
+        } else {
+            a.domains.push(sd);
+        }
+    }
+}
+
 /// Runs a DC Sweep parametric study (`StudyKind::DcSweep`), supporting single-variable DC sweeps
 /// and nested 2-variable parametric family sweeps across sources or component attributes.
 pub fn run_dc_sweep(
@@ -3535,26 +4132,44 @@ pub fn run_dc_sweep(
                     comp.params.insert("wave".into(), Value::Choice("DC".into()));
                     "dc".to_string()
                 }
+                "mag_mmf" => {
+                    comp.params.insert("mode".into(), Value::Choice("Imposed MMF".into()));
+                    "mmf".to_string()
+                }
+                "mag_winding" => "i_src".to_string(),
                 _ => return Err(format!("DC Sweep: specify parameter 'attr' for component '{comp_name}' ({})", comp.kind)),
             }
         } else {
-            if matches!(comp.kind.as_str(), "el_vsource" | "el_isource") && attr.trim() == "dc" {
+            let k = attr.trim();
+            if matches!(comp.kind.as_str(), "el_vsource" | "el_isource") && k == "dc" {
                 comp.params.insert("wave".into(), Value::Choice("DC".into()));
+            } else if comp.kind == "mag_mmf" && k == "mmf" {
+                comp.params.insert("mode".into(), Value::Choice("Imposed MMF".into()));
+            } else if comp.kind == "mag_mmf" && k == "i_src" {
+                comp.params.insert("mode".into(), Value::Choice("Electrical winding".into()));
             }
-            attr.trim().to_string()
+            k.to_string()
         };
-        let unit = library::def(&comp.kind)
-            .and_then(|d| d.param(&key))
+        let pdef = library::def(&comp.kind).and_then(|d| d.param(&key));
+        let is_func = matches!(pdef.map(|p| &p.kind), Some(library::ParamKind::Func(_, _)));
+        let unit = pdef
             .map(|p| match p.kind {
-                library::ParamKind::Num(u) | library::ParamKind::Vec3(u) => u.to_string(),
+                library::ParamKind::Num(u)
+                | library::ParamKind::Vec3(u)
+                | library::ParamKind::Func(_, u) => u.to_string(),
                 _ => String::new(),
             })
             .unwrap_or_else(|| match comp.kind.as_str() {
                 "el_vsource" => "V".into(),
-                "el_isource" => "A".into(),
+                "el_isource" | "mag_winding" => "A".into(),
+                "mag_mmf" => "A·turns".into(),
                 _ => String::new(),
             });
-        comp.params.insert(key.clone(), Value::Num(val));
+        if is_func {
+            comp.params.insert(key.clone(), Value::Func(FnSpec::Const { v: val }));
+        } else {
+            comp.params.insert(key.clone(), Value::Num(val));
+        }
         Ok((key, unit))
     };
 
@@ -3597,7 +4212,12 @@ pub fn run_dc_sweep(
 
         let mut ch_meta: Vec<(String, String, String)> = Vec::new();
         let mut ch_series: Vec<Vec<f64>> = Vec::new();
+        let mut mag_ch_meta: Vec<(String, String, String, usize)> = Vec::new();
+        let mut mag_ch_series: Vec<Vec<f64>> = Vec::new();
         let mut rec: Option<super::viz::Recorder> = None;
+        let mut mag_rec: Option<CircuitMagRecorder> = None;
+        let mut dc_mag: Option<crate::mag::viz::MagViz> = None;
+        let mut dc_mag_3d: Option<crate::mag::viz::Mag3dViz> = None;
 
         for (i, &v1) in x_vals.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -3640,6 +4260,34 @@ pub fn run_dc_sweep(
                 if !kpi_only && j == 0 {
                     let r = rec.get_or_insert_with(|| super::viz::Recorder::new(&proj_outer, rt, case));
                     r.sample_at(rt, Some(v1));
+                    let mr = mag_rec.get_or_insert_with(|| CircuitMagRecorder::new(&proj_outer, rt, case));
+                    mr.sample(rt, v1, None);
+                }
+            }
+            if let Some(m) = b.mag.as_mut() {
+                if i == 0 {
+                    mag_ch_meta = b
+                        .channels
+                        .iter()
+                        .filter_map(|ch| match ch.probe {
+                            Probe::Mag(idx) => Some((ch.comp.clone(), ch.name.clone(), ch.unit.clone(), idx)),
+                            _ => None,
+                        })
+                        .collect();
+                    mag_ch_series = vec![Vec::with_capacity(x_vals.len()); mag_ch_meta.len()];
+                }
+                for (k, &(_, _, _, idx)) in mag_ch_meta.iter().enumerate() {
+                    if let Some(v) = m.out.get(idx).copied() {
+                        mag_ch_series[k].push(v);
+                    }
+                }
+                if !kpi_only && j == 0 {
+                    m.collect_viz_frame(v1);
+                    if !fast_source1 {
+                        let (mv_i, mv3_i) = m.finish_viz();
+                        append_mag_viz_frame(&mut dc_mag, mv_i);
+                        append_mag3d_viz_frame(&mut dc_mag_3d, mv3_i);
+                    }
                 }
             }
             if fast_source1 {
@@ -3663,12 +4311,57 @@ pub fn run_dc_sweep(
             res.circ = Some(viz);
         }
 
+        if !kpi_only && j == 0 {
+            if fast_source1
+                && let Some((mv, mv3)) = fast_built
+                    .as_ref()
+                    .and_then(|fb| fb.mag.as_ref())
+                    .map(|m| m.finish_viz())
+            {
+                dc_mag = mv;
+                dc_mag_3d = mv3;
+            }
+            let circ_mag = mag_rec.take().and_then(|mr| mr.finish());
+            let mut merged_mag = crate::mag::viz::merge_mag_viz(dc_mag, circ_mag);
+            if let Some(mv) = merged_mag.as_mut() {
+                if mv.layout.is_none() && !mv.islands.is_empty() {
+                    mv.layout = crate::mag::viz::build_mag_net_layout(&proj_outer);
+                }
+                mv.sweep_name = x_label.clone();
+                mv.sweep_unit = x_unit_final.clone();
+            }
+            res.mag = merged_mag;
+            if let Some(mv3) = dc_mag_3d.as_mut() {
+                mv3.sweep_name = x_label.clone();
+                mv3.sweep_unit = x_unit_final.clone();
+            }
+            res.mag_3d = dc_mag_3d;
+        }
+
         let suffix = if has_outer {
             format!(" ({}={} {})", ds.secondary_comp.trim(), crate::model::fmt_num(v2), unit2)
         } else {
             String::new()
         };
         for ((comp, ch_name, unit), vals) in ch_meta.into_iter().zip(ch_series) {
+            if vals.len() != x_vals.len() {
+                continue;
+            }
+            let name = if suffix.is_empty() { ch_name } else { format!("{ch_name}{suffix}") };
+            res.curves.push(crate::run::Curve {
+                comp,
+                name,
+                x_name: x_label.clone(),
+                x_unit: x_unit_final.clone(),
+                unit,
+                x: x_vals.clone(),
+                y: vals,
+                log_x: ds.log,
+                log_y: false,
+                domain: crate::run::CurveDomain::Circuit,
+            });
+        }
+        for ((comp, ch_name, unit, _), vals) in mag_ch_meta.into_iter().zip(mag_ch_series) {
             if vals.len() != x_vals.len() {
                 continue;
             }

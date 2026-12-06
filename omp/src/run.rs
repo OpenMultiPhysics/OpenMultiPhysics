@@ -390,6 +390,10 @@ pub struct LiveUpdate {
     pub harmonics: Vec<Harmonic>,
     /// replaces `spectra[keep..]`: (keep, new tail)
     pub spectra: Option<(usize, Vec<Spectrum>)>,
+    /// latest magnetics visualization snapshot (when present)
+    pub mag: Option<crate::mag::viz::MagViz>,
+    /// latest 3D magnetics visualization snapshot (when present)
+    pub mag_3d: Option<crate::mag::viz::Mag3dViz>,
 }
 
 /// Live output of a running case: the start (a result without the samples to come) and the updates.
@@ -411,6 +415,12 @@ impl CaseResult {
         if let Some((keep, tail)) = u.spectra {
             self.spectra.truncate(keep);
             self.spectra.extend(tail);
+        }
+        if u.mag.is_some() {
+            self.mag = u.mag;
+        }
+        if u.mag_3d.is_some() {
+            self.mag_3d = u.mag_3d;
         }
     }
 }
@@ -1131,9 +1141,15 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
             // schematic with the AC steady state at every frequency (Circuit view)
             if !kpi_only {
                 if let Some(rt) = &b.circuit {
+                    let freqs = crate::model::sweep_freqs(st.f_min, st.f_max, st.n_freq, st.freq_log);
                     let mut rec = crate::circuit::viz::Recorder::new(project, rt, case);
-                    rec.sample_ac(rt, &crate::model::sweep_freqs(st.f_min, st.f_max, st.n_freq, st.freq_log));
+                    rec.sample_ac(rt, &freqs);
                     res.circ = Some(rec.finish());
+                    let mut cmag = crate::circuit::link::CircuitMagRecorder::new(project, rt, case);
+                    if cmag.has_devices() {
+                        cmag.sample(rt, 0.0, freqs.first().copied());
+                        res.mag = crate::mag::viz::merge_mag_viz(res.mag.take(), cmag.finish());
+                    }
                 }
             }
             if ac_pure && b.mag.is_none() {
@@ -1172,7 +1188,10 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                     res.frames.push(snapshot(&mut b, 0.0));
                 }
             }
-            if crate::mag::link::run_freq(&mut b, st, &mut res, &mut |s| lg.say(s))? {
+            let prev_mag = res.mag.take();
+            let pure_mag = crate::mag::link::run_freq(&mut b, st, &mut res, &mut |s| lg.say(s))?;
+            res.mag = crate::mag::viz::merge_mag_viz(res.mag.take(), prev_mag);
+            if pure_mag {
                 return Ok(());
             }
             res.time.clear();
@@ -1208,12 +1227,18 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                         m.collect_viz_frame(0.0);
                     }
                 }
-                // circuit schematic states and mechanical energies (Circuit, Motor, Mechanics views)
+                // circuit schematic states and mechanical energies (Circuit, Motor, Mechanics, Magnetics views)
                 let mut crec = (!kpi_only)
                     .then(|| b.circuit.as_ref().map(|rt| crate::circuit::viz::Recorder::new(project, rt, case)))
                     .flatten();
+                let mut cmag = (!kpi_only)
+                    .then(|| b.circuit.as_ref().map(|rt| crate::circuit::link::CircuitMagRecorder::new(project, rt, case)))
+                    .flatten();
                 if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
                     rec.sample(rt);
+                }
+                if let (Some(cm), Some(rt)) = (cmag.as_mut(), b.circuit.as_ref()) {
+                    cm.sample(rt, 0.0, None);
                 }
                 let mut energy: Vec<[f64; 4]> = if kpi_only { vec![] } else { vec![b.sim.energy()] };
                 if has_analysis {
@@ -1275,6 +1300,9 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                             if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
                                 rec.sample(rt);
                             }
+                            if let (Some(cm), Some(rt)) = (cmag.as_mut(), b.circuit.as_ref()) {
+                                cm.sample(rt, t, None);
+                            }
                             energy.push(b.sim.energy());
                         }
                         if has_analysis {
@@ -1283,7 +1311,17 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                         }
                         progress(chrono_frac * k as f32 / nsteps as f32);
                         if live_on && sent < res.time.len() && last_emit.elapsed().as_secs_f64() >= LIVE_EVERY {
-                            emit(LiveMsg::Update(samples_since(&res, sent)));
+                            let mut upd = samples_since(&res, sent);
+                            if !kpi_only {
+                                let (lmv, lmv3) = b.mag.as_ref().map(|m| m.finish_viz()).unwrap_or((None, None));
+                                let cm_live = cmag
+                                    .as_ref()
+                                    .zip(b.circuit.as_ref())
+                                    .and_then(|(cm, rt)| cm.snapshot_latest(rt, t));
+                                upd.mag = crate::mag::viz::merge_mag_viz(lmv, cm_live);
+                                upd.mag_3d = lmv3;
+                            }
+                            emit(LiveMsg::Update(upd));
                             sent = res.time.len();
                             last_emit = Instant::now();
                         }
@@ -1291,9 +1329,10 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                 }
                 if !kpi_only {
                     res.circ = crec.map(|r| r.finish());
-                    if let Some(m) = b.mag.as_ref() {
-                        (res.mag, res.mag_3d) = m.finish_viz();
-                    }
+                    let (mv, mv3) = b.mag.as_ref().map(|m| m.finish_viz()).unwrap_or((None, None));
+                    let cm_fin = cmag.and_then(|cm| cm.finish());
+                    res.mag = crate::mag::viz::merge_mag_viz(mv, cm_fin);
+                    res.mag_3d = mv3;
                     res.mech = crate::mechviz::build(project, &res, &energy);
                     res.therm = crate::thermviz::build(project, &res);
                 }
@@ -1335,12 +1374,18 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                 if !kpi_only {
                     res.frames.push(snapshot(&mut b, 0.0));
                 }
-                // schematic states (Circuit / Motor / Flow views): frame 0 initial, frame 1 equilibrium
+                // schematic states (Circuit / Motor / Flow / Magnetics views): frame 0 initial, frame 1 equilibrium
                 let mut crec = (!kpi_only)
                     .then(|| b.circuit.as_ref().map(|rt| crate::circuit::viz::Recorder::new(project, rt, case)))
                     .flatten();
+                let mut cmag = (!kpi_only)
+                    .then(|| b.circuit.as_ref().map(|rt| crate::circuit::link::CircuitMagRecorder::new(project, rt, case)))
+                    .flatten();
                 if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
                     rec.sample_at(rt, Some(0.0));
+                }
+                if let (Some(cm), Some(rt)) = (cmag.as_mut(), b.circuit.as_ref()) {
+                    cm.sample(rt, 0.0, None);
                 }
                 if !kpi_only {
                     if let Some(g) = &b.gas {
@@ -1370,15 +1415,23 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                 if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
                     rec.sample_at(rt, Some(1.0));
                 }
+                if let (Some(cm), Some(rt)) = (cmag.as_mut(), b.circuit.as_ref()) {
+                    cm.sample(rt, 1.0, None);
+                }
                 if !kpi_only {
                     res.circ = crec.map(|r| r.finish());
                     if let Some(g) = &b.gas {
                         res.flow_frames.push(g.net.flow_frame());
                     }
-                    if let Some(m) = b.mag.as_mut() {
+                    let (mv, mv3) = if let Some(m) = b.mag.as_mut() {
                         m.collect_viz_frame(1.0);
-                        (res.mag, res.mag_3d) = m.finish_viz();
-                    }
+                        m.finish_viz()
+                    } else {
+                        (None, None)
+                    };
+                    let cm_fin = cmag.and_then(|cm| cm.finish());
+                    res.mag = crate::mag::viz::merge_mag_viz(mv, cm_fin);
+                    res.mag_3d = mv3;
                     base_energy.push(b.sim.energy());
                 }
                 lg.say("static equilibrium reached (frame 0: initial, frame 1: equilibrium)".into());
@@ -1394,11 +1447,26 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                 record(&mut b, &mut res.data);
                 if !kpi_only {
                     res.frames.push(snapshot(&mut b, 0.0));
+                    let mut cm_fin = None;
                     if let Some(rt) = &b.circuit {
                         let mut rec = crate::circuit::viz::Recorder::new(project, rt, case);
                         rec.sample_at(rt, Some(0.0));
                         res.circ = Some(rec.finish());
+                        let mut cmag = crate::circuit::link::CircuitMagRecorder::new(project, rt, case);
+                        if cmag.has_devices() {
+                            cmag.sample(rt, 0.0, None);
+                            cm_fin = cmag.finish();
+                        }
                     }
+                    let (mv, mv3) = if let Some(m) = b.mag.as_mut() {
+                        let _ = m.solve_static(0.0);
+                        m.collect_viz_frame(0.0);
+                        m.finish_viz()
+                    } else {
+                        (None, None)
+                    };
+                    res.mag = crate::mag::viz::merge_mag_viz(mv, cm_fin);
+                    res.mag_3d = mv3;
                     base_energy.push(b.sim.energy());
                 }
                 progress(0.1);
@@ -1477,6 +1545,22 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                         let mut rec = crate::circuit::viz::Recorder::new(project, rt, case);
                         rec.sample_at(rt, Some(0.0));
                         res.circ = Some(rec.finish());
+                        if res.mag.is_none() {
+                            let mut cmag = crate::circuit::link::CircuitMagRecorder::new(project, rt, case);
+                            if cmag.has_devices() {
+                                cmag.sample(rt, 0.0, None);
+                                res.mag = cmag.finish();
+                            }
+                        }
+                    }
+                    if res.mag.is_none() && res.mag_3d.is_none()
+                        && let Some(m) = b.mag.as_mut()
+                    {
+                        let _ = m.solve_static(0.0);
+                        m.collect_viz_frame(0.0);
+                        let (mv, mv3) = m.finish_viz();
+                        res.mag = crate::mag::viz::merge_mag_viz(res.mag.take(), mv);
+                        res.mag_3d = mv3;
                     }
                     base_energy.push(b.sim.energy());
                 }

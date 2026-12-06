@@ -245,12 +245,33 @@ impl MagFrame {
     }
 }
 
+fn default_axis_z() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+fn is_default_axis_z(v: &[f64; 3]) -> bool {
+    *v == [0.0, 0.0, 1.0]
+}
+
+fn is_zero_v3(v: &[f64; 3]) -> bool {
+    *v == [0.0, 0.0, 0.0]
+}
+
 /// One 2D planar or 2D axisymmetric domain mesh and its field frames.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MagDomainViz {
     pub comp: String,
     pub axisymmetric: bool,
     pub depth: f64,
+    /// Out-of-plane extrusion axis (planar) or revolution symmetry axis (axisymmetric) in 3D world space.
+    #[serde(default = "default_axis_z", skip_serializing_if = "is_default_axis_z")]
+    pub axis: [f64; 3],
+    /// World-space origin of the 2D / meridional coordinate frame.
+    #[serde(default, skip_serializing_if = "is_zero_v3")]
+    pub origin: [f64; 3],
+    /// Linear translation axis in the 2D plane (defaults to `[1, 0, 0]` when zero).
+    #[serde(default, skip_serializing_if = "is_zero_v3")]
+    pub motion_axis: [f64; 3],
     /// Node coordinates `[x, y]` or `[r, z]` [m].
     pub nodes: Vec<[f32; 2]>,
     /// Corner triangles `[n0, n1, n2]` (one per element, matching `elem_region`).
@@ -301,6 +322,9 @@ impl MagDomainViz {
             comp: comp.into(),
             axisymmetric: false,
             depth: model.depth,
+            axis: default_axis_z(),
+            origin: [0.0; 3],
+            motion_axis: [0.0; 3],
             nodes,
             tris,
             elem_region,
@@ -348,6 +372,9 @@ impl MagDomainViz {
             comp: comp.into(),
             axisymmetric: true,
             depth: 1.0,
+            axis: default_axis_z(),
+            origin: [0.0; 3],
+            motion_axis: [0.0; 3],
             nodes,
             tris,
             elem_region,
@@ -402,6 +429,179 @@ pub struct MagIslandViz {
     pub frames: Vec<ReluctanceFrameViz>,
 }
 
+/// Pin of a 0D magnetic reluctance component on the model-map schematic.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagNetPin {
+    pub name: String,
+    pub pos: [f32; 2],
+    pub dir: [f32; 2],
+}
+
+/// Component geometry of a 0D magnetic reluctance network on the model-map schematic.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagNetComp {
+    pub name: String,
+    pub kind: String,
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub pins: Vec<MagNetPin>,
+}
+
+/// Routed magnetic connection wire between two 0D magnetic component pins.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagNetLink {
+    pub a: (usize, usize),
+    pub b: (usize, usize),
+    pub pts: Vec<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_comp: Option<String>,
+}
+
+/// Model-map schematic layout for 0D magnetic reluctance networks.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagNetLayout {
+    pub comps: Vec<MagNetComp>,
+    pub links: Vec<MagNetLink>,
+    pub lo: [f32; 2],
+    pub hi: [f32; 2],
+}
+
+/// Builds a model-map schematic layout of 0D magnetic reluctance components (`mag_ground`,
+/// `mag_mmf`, `mag_core`, `mag_reluctance`, `mag_pm`, `mag_flux_probe`) and their magnetic wires.
+pub fn build_mag_net_layout(project: &crate::model::Project) -> Option<MagNetLayout> {
+    use crate::circuit::viz::route;
+    use crate::library::{self, Domain};
+    use std::collections::HashMap;
+
+    let mut layout = MagNetLayout::default();
+    let mut pin_map: HashMap<(u32, String), (usize, usize, [f32; 2], [f32; 2])> = HashMap::new();
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+
+    for c in &project.components {
+        if !matches!(
+            c.kind.as_str(),
+            "mag_ground" | "mag_mmf" | "mag_core" | "mag_reluctance" | "mag_pm" | "mag_flux_probe"
+        ) {
+            continue;
+        }
+        let pts = library::interface_points(c);
+        let mag_pts: Vec<_> = pts.into_iter().filter(|(pd, _, _)| pd.domain == Domain::Magnetic).collect();
+        if mag_pts.is_empty() {
+            continue;
+        }
+        let ci = layout.comps.len();
+        let size = library::map_size(c);
+        let mut pins = Vec::with_capacity(mag_pts.len());
+        for (pd, pos, dir) in mag_pts {
+            pin_map.insert((c.id, pd.name.clone()), (ci, pins.len(), pos, dir));
+            pins.push(MagNetPin { name: pd.name, pos, dir });
+        }
+        lo[0] = lo[0].min(c.pos[0] - 0.5 * size[0]);
+        lo[1] = lo[1].min(c.pos[1] - 0.5 * size[1]);
+        hi[0] = hi[0].max(c.pos[0] + 0.5 * size[0]);
+        hi[1] = hi[1].max(c.pos[1] + 0.5 * size[1]);
+        layout.comps.push(MagNetComp {
+            name: c.name.clone(),
+            kind: c.kind.clone(),
+            pos: c.pos,
+            size,
+            pins,
+        });
+    }
+    if layout.comps.is_empty() {
+        return None;
+    }
+    let map_paths = crate::demos::layout_flow::conn_paths(project);
+    for (ci, con) in project.connections.iter().enumerate() {
+        let ka = (con.a.comp, con.a.interface.clone());
+        let kb = (con.b.comp, con.b.interface.clone());
+        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (pin_map.get(&ka), pin_map.get(&kb)) else {
+            continue;
+        };
+        let pts = if (con.auto_sides || con.ends.is_some())
+            && let Some((mp, _, _)) = map_paths.get(ci).and_then(|o| o.as_ref())
+            && mp.len() >= 2
+        {
+            mp.clone()
+        } else if con.pts.is_empty() {
+            route(pa, da, pb, db)
+        } else {
+            let mut v = vec![pa];
+            v.extend(con.pts.iter().copied());
+            v.push(pb);
+            v
+        };
+        for q in &pts {
+            lo[0] = lo[0].min(q[0]);
+            lo[1] = lo[1].min(q[1]);
+            hi[0] = hi[0].max(q[0]);
+            hi[1] = hi[1].max(q[1]);
+        }
+        let branch_comp = if layout.comps[ca].kind != "mag_ground" {
+            Some(layout.comps[ca].name.clone())
+        } else if layout.comps[cb].kind != "mag_ground" {
+            Some(layout.comps[cb].name.clone())
+        } else {
+            None
+        };
+        layout.links.push(MagNetLink { a: (ca, ia), b: (cb, ib), pts, branch_comp });
+    }
+    layout.lo = [lo[0] - 32.0, lo[1] - 32.0];
+    layout.hi = [hi[0] + 32.0, hi[1] + 32.0];
+    Some(layout)
+}
+
+/// One frame of magnetic operating quantities for a lumped / circuit-native magnetic device
+/// (`el_solenoid`, `el_saturable_inductor`, `el_inductor`, `el_transformer`, `el_voice_coil`, machines).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagDeviceFrame {
+    pub t: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq: Option<f64>,
+    pub current_a: f64,
+    pub voltage_v: f64,
+    pub flux_wb: f64,
+    pub b_t: f64,
+    pub h_am: f64,
+    pub inductance_h: f64,
+    pub force_n: f64,
+    pub torque_nm: f64,
+    pub energy_j: f64,
+    pub core_loss_w: f64,
+    pub copper_loss_w: f64,
+    pub position_m: f64,
+    pub gap_m: f64,
+}
+
+/// Optional 3D anchor metadata allowing a lumped magnetic actuator (`el_solenoid`, `el_voice_coil`)
+/// to render coil/flux/force overlays in the 3D Animation view.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagDevice3dMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_comp: Option<String>,
+    pub origin: [f64; 3],
+    pub axis: [f64; 3],
+    pub radius: f64,
+    pub length: f64,
+    pub g0: f64,
+    pub gap_sign: f64,
+    pub n_turns: f64,
+}
+
+/// Magnetic operating-point history for one circuit-native / lumped magnetic device.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagDeviceViz {
+    pub comp: String,
+    pub kind: String,
+    /// True for dedicated magnetic components (`el_solenoid`, `el_saturable_inductor`, `el_transformer`, `el_coupled_inductors`, `el_voice_coil`).
+    #[serde(default)]
+    pub dedicated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_3d: Option<MagDevice3dMeta>,
+    pub frames: Vec<MagDeviceFrame>,
+}
+
 /// All 0D/2D/axisymmetric magnetics visualization payloads of a case.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MagViz {
@@ -410,6 +610,63 @@ pub struct MagViz {
     pub cores: Vec<CoreBhViz>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub islands: Vec<MagIslandViz>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<MagNetLayout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<MagDeviceViz>,
+    /// Sweep axis label when populated by a DC Sweep study.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sweep_name: String,
+    /// Sweep axis unit when populated by a DC Sweep study.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sweep_unit: String,
+}
+
+impl MagViz {
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_empty()
+            && self.cores.is_empty()
+            && self.islands.is_empty()
+            && self.devices.is_empty()
+    }
+
+    /// Merges another `MagViz` (e.g. circuit-native magnetic devices & B-H curves) into `self`.
+    pub fn merge(&mut self, other: MagViz) {
+        self.domains.extend(other.domains);
+        for c in other.cores {
+            if !self.cores.iter().any(|x| x.comp == c.comp) {
+                self.cores.push(c);
+            }
+        }
+        self.islands.extend(other.islands);
+        if self.layout.is_none() {
+            self.layout = other.layout;
+        }
+        for d in other.devices {
+            if !self.devices.iter().any(|x| x.comp == d.comp) {
+                self.devices.push(d);
+            }
+        }
+        if self.sweep_name.is_empty() {
+            self.sweep_name = other.sweep_name;
+        }
+        if self.sweep_unit.is_empty() {
+            self.sweep_unit = other.sweep_unit;
+        }
+    }
+}
+
+/// Merges two optional `MagViz` payloads cleanly.
+pub fn merge_mag_viz(base: Option<MagViz>, extra: Option<MagViz>) -> Option<MagViz> {
+    match (base, extra) {
+        (Some(mut a), Some(b)) => {
+            a.merge(b);
+            (!a.is_empty()).then_some(a)
+        }
+        (Some(a), None) => (!a.is_empty()).then_some(a),
+        (None, Some(b)) => (!b.is_empty()).then_some(b),
+        (None, None) => None,
+    }
 }
 
 /// One 3D field frame stored compactly via 16-bit delta-coded `QField`.
@@ -429,6 +686,16 @@ pub struct Mag3dFrame {
     #[serde(default, skip_serializing_if = "QField::is_empty")]
     pub bz_im: QField,
     pub b_mag: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub hx: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub hy: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub hz: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub h_mag: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub energy_density: QField,
     #[serde(default, skip_serializing_if = "QField::is_empty")]
     pub j_mag: QField,
     #[serde(default, skip_serializing_if = "QField::is_empty")]
@@ -512,8 +779,66 @@ impl Mag3dFrame {
             b_mag: QField::new(&b_mag),
             j_mag: if j_mag.is_empty() { QField::default() } else { QField::new(j_mag) },
             loss_density: if loss_density.is_empty() { QField::default() } else { QField::new(loss_density) },
+            ..Default::default()
         }
     }
+
+    /// Attaches element magnetic field intensity `(hx, hy, hz)` [A/m] and magnetic energy density
+    /// `w_m = 0.5 * (B · H)` [J/m³] (computed from decoded `B` when `energy_density` is empty).
+    pub fn with_h_and_energy(
+        mut self,
+        hx: &[f32],
+        hy: &[f32],
+        hz: &[f32],
+        energy_density: &[f32],
+    ) -> Self {
+        if !hx.is_empty() && hx.len() == hy.len() && hx.len() == hz.len() {
+            let h_mag: Vec<f32> = hx
+                .iter()
+                .zip(hy)
+                .zip(hz)
+                .map(|((&x, &y), &z)| (x * x + y * y + z * z).sqrt())
+                .collect();
+            self.hx = QField::new(hx);
+            self.hy = QField::new(hy);
+            self.hz = QField::new(hz);
+            self.h_mag = QField::new(&h_mag);
+            if energy_density.is_empty() && !self.bx.is_empty() {
+                let bx = self.bx.decode();
+                let by = self.by.decode();
+                let bz = self.bz.decode();
+                let wm: Vec<f32> = (0..hx.len().min(bx.len()))
+                    .map(|i| 0.5 * (bx[i] * hx[i] + by[i] * hy[i] + bz[i] * hz[i]).max(0.0))
+                    .collect();
+                self.energy_density = QField::new(&wm);
+            }
+        }
+        if !energy_density.is_empty() {
+            self.energy_density = QField::new(energy_density);
+        }
+        self
+    }
+}
+
+/// 3D spatial field probe marker (`mag_field_probe`) for 3D visualization & inspection.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagProbe3dViz {
+    pub name: String,
+    pub pos: [f64; 3],
+}
+
+/// 3D coil / winding geometry (`mag_winding` with Circular loop, Coaxial solenoid, or Rect loop)
+/// for drawing excitation coils in 3D Animation and cross-sections.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagCoil3dViz {
+    pub name: String,
+    pub shape: String,
+    pub center: [f64; 3],
+    pub axis: [f64; 3],
+    pub radius: f64,
+    pub r_outer: f64,
+    pub length: f64,
+    pub turns: f64,
 }
 
 /// 3D magnetic domain mesh and compact quantized field frames for `View3D`.
@@ -525,6 +850,10 @@ pub struct Mag3dDomainViz {
     pub tets: Vec<[u32; 4]>,
     pub elem_region: Vec<u32>,
     pub region_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<MagProbe3dViz>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coils: Vec<MagCoil3dViz>,
     pub frames: Vec<Mag3dFrame>,
 }
 
@@ -532,6 +861,10 @@ pub struct Mag3dDomainViz {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Mag3dViz {
     pub domains: Vec<Mag3dDomainViz>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sweep_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sweep_unit: String,
 }
 
 pub fn has_mag_frames(v: &Option<MagViz>) -> bool {
@@ -539,12 +872,36 @@ pub fn has_mag_frames(v: &Option<MagViz>) -> bool {
         m.domains.iter().any(|d| !d.frames.is_empty())
             || m.cores.iter().any(|c| !c.history.is_empty())
             || m.islands.iter().any(|isl| !isl.frames.is_empty())
+            || m.devices.iter().any(|dev| !dev.frames.is_empty())
     })
 }
 
 pub fn has_mag3d_frames(v: &Option<Mag3dViz>) -> bool {
     v.as_ref()
         .is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()))
+}
+
+/// True when the case has any magnetics field/device data that can be rendered in the 3D Animation view
+/// (3D FE domains, 2D planar/axisymmetric FE domains, or 3D-anchored magnetic actuators).
+pub fn has_mag_3d_overlay(mag: &Option<MagViz>, mag_3d: &Option<Mag3dViz>) -> bool {
+    has_mag3d_frames(mag_3d)
+        || mag.as_ref().is_some_and(|m| {
+            m.domains.iter().any(|d| !d.frames.is_empty())
+                || m.devices.iter().any(|d| d.anchor_3d.is_some() && !d.frames.is_empty())
+        })
+}
+
+/// True when the case has primary/dedicated magnetics components (0D/2D/3D `mag_*` or dedicated
+/// circuit-native magnetics like `el_solenoid` / `el_saturable_inductor`), as opposed to only a
+/// plain RLC `el_inductor` or standard electric machine.
+pub fn has_primary_mag(mag: &Option<MagViz>, mag_3d: &Option<Mag3dViz>) -> bool {
+    has_mag3d_frames(mag_3d)
+        || mag.as_ref().is_some_and(|m| {
+            m.domains.iter().any(|d| !d.frames.is_empty())
+                || m.cores.iter().any(|c| !c.history.is_empty())
+                || m.islands.iter().any(|isl| !isl.frames.is_empty())
+                || m.devices.iter().any(|d| d.dedicated && !d.frames.is_empty())
+        })
 }
 
 /// Builds a generic complex [`FieldResult`] for the `Fields` tab from harmonic magnetic solutions.

@@ -110,6 +110,8 @@ pub struct ResultsView {
     pub nozzle: super::nozzle_view::NozzleView,
     /// 2D/axi magnetic fields and hysteresis loops
     pub mag: super::mag_view::MagView,
+    /// magnetics overlays in the 3D Animation (2D planar, 2D axisymmetric, 3D coils/probes, actuators)
+    pub mag3: super::mag3d::MagOverlay3d,
     /// digital timing / logic analyzer view
     pub timing: super::timing_view::TimingView,
     /// electrical schematic, electric machines and mechanical power-flow views
@@ -288,6 +290,7 @@ impl Default for ResultsView {
             cfd3: Default::default(),
             nozzle: Default::default(),
             mag: Default::default(),
+            mag3: Default::default(),
             timing: Default::default(),
             circuit: Default::default(),
             motor: Default::default(),
@@ -436,7 +439,7 @@ impl ResultsView {
                 Some(RTab::Thermal)
             } else if super::circuit_view::has_data(r) {
                 Some(RTab::Circuit)
-            } else if super::mag_view::has_data(r) {
+            } else if omp::mag::viz::has_primary_mag(&r.mag, &r.mag_3d) {
                 Some(RTab::Magnetics)
             } else if super::mech_view::has_data(r) {
                 Some(RTab::Mechanics)
@@ -482,7 +485,7 @@ impl ResultsView {
                         RTab::Thermal
                     } else if super::circuit_view::has_data(r) {
                         RTab::Circuit
-                    } else if super::mag_view::has_data(r) {
+                    } else if omp::mag::viz::has_primary_mag(&r.mag, &r.mag_3d) {
                         RTab::Magnetics
                     } else if super::mech_view::has_data(r) {
                         RTab::Mechanics
@@ -526,6 +529,8 @@ impl ResultsView {
         self.nozzle.reset();
         self.audio.reset();
         self.mag.refit();
+        self.mag3.reset();
+        self.view.mag3d.active_domain = None;
         self.timing.reset(results);
         self.circuit.refit();
         self.motor.refit();
@@ -1210,39 +1215,9 @@ impl ResultsView {
         if !self.harmonic_mode(r) {
             self.cfd3.tree(ui, r);
             self.nozzle.anim_tree(ui, r);
-            if omp::mag::viz::has_mag3d_frames(&r.mag_3d) {
+            if super::mag3d::MagOverlay3d::has_data(r.mag.as_ref(), r.mag_3d.as_ref()) {
                 ui.separator();
-                ui.label(RichText::new("3D Magnetics").strong());
-                let m3 = &mut self.view.mag3d;
-                ui.horizontal(|ui| {
-                    ui.label("Field");
-                    egui::ComboBox::from_id_salt("mag3d_field")
-                        .selected_text(m3.field.label())
-                        .width(140.0)
-                        .show_ui(ui, |ui| {
-                            for &f in super::view3d::Mag3dField::ALL.iter() {
-                                ui.selectable_value(&mut m3.field, f, f.label());
-                            }
-                        });
-                });
-                ui.checkbox(&mut m3.global_range, "global color range")
-                    .on_hover_text("Fix the color range across all frames instead of auto-ranging per frame");
-                ui.checkbox(&mut m3.show_surface, "surface heatmap");
-                if m3.show_surface {
-                    ui.checkbox(&mut m3.skip_air_surface, "hide outer air boundary");
-                }
-                ui.checkbox(&mut m3.show_slice, "cut slice plane");
-                if m3.show_slice {
-                    ui.horizontal(|ui| {
-                        ui.label("Axis");
-                        ui.selectable_value(&mut m3.slice_axis, 0, "X");
-                        ui.selectable_value(&mut m3.slice_axis, 1, "Y");
-                        ui.selectable_value(&mut m3.slice_axis, 2, "Z");
-                    });
-                    ui.add(egui::Slider::new(&mut m3.slice_pos, 0.02..=0.98).text("slice pos").max_decimals(2));
-                    ui.add(egui::Slider::new(&mut m3.slice_alpha, 0.1..=1.0).text("opacity").max_decimals(2));
-                }
-                ui.checkbox(&mut m3.show_vectors, "B vector glyphs");
+                self.mag3.tree_with_3d(ui, r.mag.as_ref(), r.mag_3d.as_ref(), &mut self.view.mag3d);
             }
         }
         if !r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty()) {
@@ -1541,7 +1516,14 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         let has_m3d = omp::mag::viz::has_mag3d_frames(&r.mag_3d);
-        if (r.frames.is_empty() && !has_m3d) || (r.visuals.is_empty() && !super::cfd3d::has_data(r) && !super::nozzle_view::has_data(r) && !has_m3d) {
+        let has_mag_ov = super::mag3d::MagOverlay3d::has_data(r.mag.as_ref(), r.mag_3d.as_ref());
+        if (r.frames.is_empty() && !has_m3d && !has_mag_ov)
+            || (r.visuals.is_empty()
+                && !super::cfd3d::has_data(r)
+                && !super::nozzle_view::has_data(r)
+                && !has_m3d
+                && !has_mag_ov)
+        {
             ui.label(RichText::new("This model has no 3D geometry (0D power-train models are shown as plots).").weak());
             return;
         }
@@ -1550,53 +1532,70 @@ impl ResultsView {
             return;
         }
         self.anim_controls(ui, results);
-        let times: Vec<f64> = if !r.frames.is_empty() {
-            r.frames.iter().map(|f| f.t).collect()
+        let mag_times = if has_m3d || has_mag_ov {
+            super::mag_view::times(r)
         } else {
-            r.mag_3d
-                .as_ref()
-                .and_then(|m| m.domains.first())
-                .map(|d| {
-                    let n = d.frames.len();
-                    if n > 1 && (d.frames[0].freq.is_some() || d.frames[n - 1].t <= d.frames[0].t) {
-                        (0..n).map(|i| i as f64).collect()
-                    } else {
-                        d.frames.iter().map(|f| f.t).collect()
-                    }
-                })
-                .unwrap_or_else(|| vec![0.0])
+            vec![]
+        };
+        let times: Vec<f64> = if r.frames.len() > 1 || (r.frames.len() == 1 && mag_times.len() <= 1) {
+            r.frames.iter().map(|f| f.t).collect()
+        } else if !mag_times.is_empty() {
+            mag_times
+        } else {
+            vec![0.0]
         };
         if times.len() > 1 {
-            self.playback(ui, &times, false);
+            let short = r.frames.len() <= 1 && (has_m3d || has_mag_ov);
+            self.playback(ui, &times, short);
         }
         let dummy_snap = Snapshot::default();
         let (snap, ref_snap) = if r.frames.is_empty() {
             (&dummy_snap, &dummy_snap)
         } else {
+            let sf = self.frame.min(r.frames.len() - 1);
             // deformable terrain: the frames store the changed tiles only, the shown ground accumulates them
-            let key = (self.anim_case, self.frame, r.frames.len());
+            let key = (self.anim_case, sf, r.frames.len());
             let mut soil = self.soil_snap.take().filter(|(k, _)| *k == key);
             if soil.is_none() && r.frames[0].soil.iter().any(|t| !t.is_empty()) {
-                let mut s = r.frames[self.frame].clone();
-                s.soil = self.soil_acc.at(&r.frames, self.frame);
+                let mut s = r.frames[sf].clone();
+                s.soil = self.soil_acc.at(&r.frames, sf);
                 soil = Some((key, s));
             }
             self.soil_snap = soil;
-            (self.soil_snap.as_ref().map(|(_, s)| s).unwrap_or(&r.frames[self.frame]), &r.frames[0])
+            (self.soil_snap.as_ref().map(|(_, s)| s).unwrap_or(&r.frames[sf]), &r.frames[0])
         };
         let m3d_freq = r
             .mag_3d
             .as_ref()
             .and_then(|m| m.domains.first())
             .and_then(|d| d.frames.get(self.frame.min(d.frames.len().saturating_sub(1))))
-            .and_then(|f| f.freq);
+            .and_then(|f| f.freq)
+            .or_else(|| {
+                r.mag
+                    .as_ref()
+                    .and_then(|m| m.domains.first())
+                    .and_then(|d| d.frames.get(self.frame.min(d.frames.len().saturating_sub(1))))
+                    .and_then(|f| f.freq)
+            });
+        let m3d_harm_anim = self.view.mag3d.animate_harmonic
+            && r.mag_3d.as_ref().is_some_and(|m| {
+                m.domains.iter().any(|d| {
+                    d.frames
+                        .get(self.frame.min(d.frames.len().saturating_sub(1)))
+                        .is_some_and(|fr| fr.freq.is_some() && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty()))
+                })
+            });
         let t_now = times.get(self.frame.min(times.len().saturating_sub(1))).copied().unwrap_or(snap.t);
         let overlay = if let Some(fhz) = m3d_freq {
             format!("{} · {} Hz", r.case_name, viewkit::fmt2(fhz))
+        } else if r.kind == StudyKind::DcSweep
+            && let Some(m) = r.mag.as_ref().filter(|m| !m.sweep_name.is_empty())
+        {
+            format!("{} · {} = {}", r.case_name, m.sweep_name, viewkit::fmt_unit(t_now, &m.sweep_unit))
         } else {
             format!("{} · t = {}", r.case_name, viewkit::fmt_time(t_now))
         };
-        let (arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
+        let (mut arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
         // CFD domains: objects and probes at their poses, box outlines, the flow quantity on the output planes
         self.cfd3.prepare(self.anim_case, r);
@@ -1611,11 +1610,26 @@ impl ResultsView {
             }
         };
         let dark = ui.visuals().dark_mode;
+        let ui_time = ui.input(|i| i.time);
         let hide_primary = !self.cfd3.cfg.vis.primary && super::cfd3d::has_data(r);
         let mut cfd = self.cfd3.frame(r, snap, &cm, dark);
         let noz = self.nozzle.frame3(self.anim_case, r, snap, &cm);
         let cfd_legend = cfd.legend.is_some();
         let snap = cfd.snap.as_ref().unwrap_or(snap);
+        let mag_out = if has_mag_ov {
+            self.mag3.frame(r.mag.as_ref(), r.mag_3d.as_ref(), self.frame, self.cfd3.visuals(r), snap, &cm, dark, ui_time)
+        } else {
+            Default::default()
+        };
+        if mag_out.animating_harmonic || m3d_harm_anim {
+            ui.ctx().request_repaint();
+        }
+        let mag_3d_phase = if m3d_harm_anim {
+            Some((ui_time as f32) * std::f32::consts::TAU * 0.35)
+        } else {
+            None
+        };
+        arrows.extend(mag_out.arrows);
         // tracer particles are traced a little every frame until done
         let overlay = match cfd.tracing {
             Some((k, n)) => {
@@ -1624,6 +1638,16 @@ impl ResultsView {
             }
             None => overlay,
         };
+        let merge_bounds = |a: Option<([f64; 3], [f64; 3])>, b: Option<([f64; 3], [f64; 3])>| match (a, b) {
+            (Some((la, ha)), Some((lb, hb))) => Some((
+                [la[0].min(lb[0]), la[1].min(lb[1]), la[2].min(lb[2])],
+                [ha[0].max(hb[0]), ha[1].max(hb[1]), ha[2].max(hb[2])],
+            )),
+            (a, b) => a.or(b),
+        };
+        let base_legend = cfd.legend.take().or(noz.legend.clone());
+        let had_base_legend = base_legend.is_some();
+        let main_legend = base_legend.or(mag_out.legend.clone());
         let o = DrawOpts {
             reference: Some(ref_snap),
             t_range: self.t_range(r),
@@ -1631,17 +1655,24 @@ impl ResultsView {
             overlay,
             arrows,
             field_label: r.field_name.clone(),
-            surfaces: std::mem::take(&mut cfd.surfaces).into_iter().chain(noz.surfaces).collect(),
-            lines3d: std::mem::take(&mut cfd.lines).into_iter().chain(noz.lines).collect(),
-            legend: cfd.legend.take().or(noz.legend.clone()),
-            legends: std::mem::take(&mut cfd.legends).into_iter().chain(if cfd_legend { noz.legend.clone() } else { None }).chain(noz.legend_plane).collect(),
-            meshes: std::mem::take(&mut cfd.meshes),
-            dots: std::mem::take(&mut cfd.dots),
+            surfaces: std::mem::take(&mut cfd.surfaces).into_iter().chain(noz.surfaces).chain(mag_out.surfaces).collect(),
+            lines3d: std::mem::take(&mut cfd.lines).into_iter().chain(noz.lines).chain(mag_out.lines3d).collect(),
+            polylines: mag_out.polylines,
+            legend: main_legend,
+            legends: std::mem::take(&mut cfd.legends)
+                .into_iter()
+                .chain(if cfd_legend { noz.legend.clone() } else { None })
+                .chain(noz.legend_plane)
+                .chain(if had_base_legend { mag_out.legend } else { None })
+                .collect(),
+            meshes: std::mem::take(&mut cfd.meshes).into_iter().chain(mag_out.meshes).collect(),
+            dots: std::mem::take(&mut cfd.dots).into_iter().chain(mag_out.dots).collect(),
             values: if hide_primary { None } else { cfd.values.as_ref() },
             paint: if hide_primary { None } else { cfd.paint.as_ref() },
-            bounds: cfd.bounds.or(noz.bounds),
-            mag_3d: r.mag_3d.as_ref(),
+            bounds: merge_bounds(cfd.bounds.or(noz.bounds), mag_out.bounds),
+            mag_3d: self.mag3.enabled.then_some(r.mag_3d.as_ref()).flatten(),
             mag_3d_frame: self.frame,
+            mag_3d_phase,
             ..Default::default()
         };
         let view_rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
@@ -1651,12 +1682,20 @@ impl ResultsView {
         }
         let ev = self.view.show(ui, self.cfd3.visuals(r), snap, &o);
         self.view.field = shown_field;
-        // read-out of the flow quantity under the pointer
+        // read-out of the flow or magnetic quantity under the pointer
         if let (Some(p), Some(pos)) = (ev.hover_point, ui.input(|i| i.pointer.hover_pos()))
             && view_rect.contains(pos)
-            && let Some(text) = self.cfd3.readout(r, &cfd, p) {
-                super::viewkit::tip(&ui.painter().with_clip_rect(view_rect), view_rect, pos, &text, dark);
-            }
+            && let Some(text) = self
+                .cfd3
+                .readout(r, &cfd, p)
+                .or_else(|| {
+                    (has_m3d || has_mag_ov)
+                        .then(|| self.mag3.readout(r.mag.as_ref(), r.mag_3d.as_ref(), self.frame, p, ui_time))
+                        .flatten()
+                })
+        {
+            super::viewkit::tip(&ui.painter().with_clip_rect(view_rect), view_rect, pos, &text, dark);
+        }
     }
 
     /// Play / pause, speed and frame slider over frames at `times`. `short` runs (gas dynamics:
@@ -2885,7 +2924,7 @@ pub fn quantity_group(name: &str, unit: &str) -> &'static str {
         "Ω" | "kΩ" | "MΩ" | "mΩ" | "Ohm" | "S" | "S/m" | "H" | "mH" | "µH" | "uH" | "nH" | "1/H" | "F" | "µF" | "uF" | "mF" | "nF" | "pF" | "K/W" => {
             return "Resistance / impedance";
         }
-        "Wb" | "mWb" | "Wb/m" | "T" | "mT" | "Vs" | "A/m" | "A·turns" => return "Flux",
+        "Wb" | "mWb" | "Wb/m" | "Wb/(2π)" | "T" | "mT" | "Vs" | "A/m" | "A·turns" => return "Flux",
         "dB" | "dB(A)" | "dBΩ" => return "Acoustic",
         "%" | "-" | "" | "1" => {}
         _ => {}
@@ -2912,6 +2951,8 @@ pub fn quantity_group(name: &str, unit: &str) -> &'static str {
         "Power"
     } else if has(&["energy", "work"]) {
         "Energy"
+    } else if has(&["magnet", "reluctance", "mmf", "co-energy", "coenergy", "demag", "permeability", "flux"]) {
+        "Flux"
     } else if has(&["position", "displacement", "length", "stroke", "height"]) {
         "Position"
     } else if has(&["efficiency", "cop", "ratio", "fraction", "slip", "factor", "duty", "soc", "charge", "lambda", "mach", "humidity", "quality"]) {
@@ -2922,10 +2963,10 @@ pub fn quantity_group(name: &str, unit: &str) -> &'static str {
 }
 
 /// True when the case has 3D geometry and frames to show / animate (the Animation tab): Chrono visuals,
-/// or CFD domains alone (their boxes, immersed bodies and flow are drawn by the animation).
+/// CFD / rocket-nozzle domains, or 2D / axisymmetric / 3D magnetics overlays.
 pub fn has_animation(r: &CaseResult) -> bool {
     (!r.frames.is_empty() && (!r.visuals.is_empty() || super::cfd3d::has_data(r) || super::nozzle_view::has_data(r)))
-        || omp::mag::viz::has_mag3d_frames(&r.mag_3d)
+        || omp::mag::viz::has_mag_3d_overlay(&r.mag, &r.mag_3d)
 }
 
 /// Whether tab `t` has anything to show for `results` (tabs without are hidden): Animation needs a

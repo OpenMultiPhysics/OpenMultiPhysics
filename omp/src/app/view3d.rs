@@ -36,19 +36,29 @@ pub enum Mag3dField {
     Bx,
     By,
     Bz,
+    HMag,
+    Hx,
+    Hy,
+    Hz,
     JMag,
     LossDensity,
+    EnergyDensity,
     Phi,
 }
 
 impl Mag3dField {
-    pub const ALL: [Mag3dField; 7] = [
+    pub const ALL: [Mag3dField; 12] = [
         Mag3dField::BMag,
         Mag3dField::Bx,
         Mag3dField::By,
         Mag3dField::Bz,
+        Mag3dField::HMag,
+        Mag3dField::Hx,
+        Mag3dField::Hy,
+        Mag3dField::Hz,
         Mag3dField::JMag,
         Mag3dField::LossDensity,
+        Mag3dField::EnergyDensity,
         Mag3dField::Phi,
     ];
 
@@ -58,14 +68,45 @@ impl Mag3dField {
             Mag3dField::Bx => "Bx [T]",
             Mag3dField::By => "By [T]",
             Mag3dField::Bz => "Bz [T]",
+            Mag3dField::HMag => "|H| [A/m]",
+            Mag3dField::Hx => "Hx [A/m]",
+            Mag3dField::Hy => "Hy [A/m]",
+            Mag3dField::Hz => "Hz [A/m]",
             Mag3dField::JMag => "|J| [A/m²]",
             Mag3dField::LossDensity => "loss density [W/m³]",
+            Mag3dField::EnergyDensity => "energy density [J/m³]",
             Mag3dField::Phi => "φ [A]",
         }
     }
 
     pub fn signed(self) -> bool {
-        matches!(self, Mag3dField::Bx | Mag3dField::By | Mag3dField::Bz | Mag3dField::Phi)
+        matches!(
+            self,
+            Mag3dField::Bx
+                | Mag3dField::By
+                | Mag3dField::Bz
+                | Mag3dField::Hx
+                | Mag3dField::Hy
+                | Mag3dField::Hz
+                | Mag3dField::Phi
+        )
+    }
+
+    pub fn available(self, fr: &omp::mag::viz::Mag3dFrame) -> bool {
+        match self {
+            Mag3dField::BMag => !fr.b_mag.is_empty(),
+            Mag3dField::Bx => !fr.bx.is_empty(),
+            Mag3dField::By => !fr.by.is_empty(),
+            Mag3dField::Bz => !fr.bz.is_empty(),
+            Mag3dField::HMag => !fr.h_mag.is_empty(),
+            Mag3dField::Hx => !fr.hx.is_empty(),
+            Mag3dField::Hy => !fr.hy.is_empty(),
+            Mag3dField::Hz => !fr.hz.is_empty(),
+            Mag3dField::JMag => !fr.j_mag.is_empty(),
+            Mag3dField::LossDensity => !fr.loss_density.is_empty(),
+            Mag3dField::EnergyDensity => !fr.energy_density.is_empty(),
+            Mag3dField::Phi => !fr.phi.is_empty(),
+        }
     }
 }
 
@@ -73,6 +114,8 @@ impl Mag3dField {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Mag3dOpts {
     pub field: Mag3dField,
+    /// Optional index into `Mag3dViz::domains` when selecting a specific 3D domain's field range.
+    pub active_domain: Option<usize>,
     pub global_range: bool,
     pub show_surface: bool,
     pub skip_air_surface: bool,
@@ -81,13 +124,28 @@ pub struct Mag3dOpts {
     pub slice_pos: f32,
     pub slice_alpha: f32,
     pub show_vectors: bool,
+    /// Show H vector glyphs instead of B vector glyphs when H data is present.
+    pub vector_h: bool,
     pub max_vectors: usize,
+    /// Trace 3D bidirectional RK4 B-field streamlines seeded around magnets/coils/cores.
+    pub show_streamlines: bool,
+    /// Target number of streamline seed points (4..=120).
+    pub n_streamlines: usize,
+    /// Render a marching-tetrahedra |B| isosurface at `iso_frac * peak |B|`.
+    pub show_isosurface: bool,
+    /// Isosurface threshold fraction of peak |B| in (0.05..=0.95).
+    pub iso_frac: f32,
+    /// Isosurface opacity in (0.1..=1.0).
+    pub iso_alpha: f32,
+    /// Animate AC harmonic phase Re(B e^{jωt}) for harmonic 3D MQS frames.
+    pub animate_harmonic: bool,
 }
 
 impl Default for Mag3dOpts {
     fn default() -> Self {
         Self {
             field: Mag3dField::BMag,
+            active_domain: None,
             global_range: true,
             show_surface: true,
             skip_air_surface: true,
@@ -96,8 +154,100 @@ impl Default for Mag3dOpts {
             slice_pos: 0.5,
             slice_alpha: 0.92,
             show_vectors: true,
+            vector_h: false,
             max_vectors: 300,
+            show_streamlines: false,
+            n_streamlines: 24,
+            show_isosurface: false,
+            iso_frac: 0.35,
+            iso_alpha: 0.55,
+            animate_harmonic: false,
         }
+    }
+}
+
+impl Mag3dOpts {
+    /// Draws the complete 3D magnetics display controls (field selector, surface heatmap,
+    /// cut slice plane, B/H vector glyphs, RK4 B-field streamlines, and |B| isosurface).
+    #[allow(dead_code)]
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.ui_for(ui, None);
+    }
+
+    /// Draws 3D magnetic tet-mesh display controls without the flat field ComboBox
+    /// (used below the unified nested component -> quantity dropdown in `MagOverlay3d`).
+    pub fn ui_display_opts(&mut self, ui: &mut egui::Ui, m3d: Option<&omp::mag::viz::Mag3dViz>) {
+        let fr0 = m3d
+            .and_then(|m| {
+                self.active_domain
+                    .and_then(|i| m.domains.get(i))
+                    .or_else(|| m.domains.first())
+            })
+            .and_then(|d| d.frames.first());
+        ui.checkbox(&mut self.global_range, "global color range")
+            .on_hover_text("Fix the color range across all frames instead of auto-ranging per frame");
+        if fr0.is_some_and(|fr| fr.freq.is_some() && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty())) {
+            ui.checkbox(&mut self.animate_harmonic, "animate harmonic phase (AC)");
+        }
+        ui.checkbox(&mut self.show_surface, "surface heatmap");
+        if self.show_surface {
+            ui.checkbox(&mut self.skip_air_surface, "hide outer air boundary");
+        }
+        ui.checkbox(&mut self.show_slice, "cut slice plane");
+        if self.show_slice {
+            ui.horizontal(|ui| {
+                ui.label("Axis");
+                ui.selectable_value(&mut self.slice_axis, 0, "X");
+                ui.selectable_value(&mut self.slice_axis, 1, "Y");
+                ui.selectable_value(&mut self.slice_axis, 2, "Z");
+            });
+            ui.add(egui::Slider::new(&mut self.slice_pos, 0.02..=0.98).text("slice pos").max_decimals(2));
+            ui.add(egui::Slider::new(&mut self.slice_alpha, 0.1..=1.0).text("opacity").max_decimals(2));
+        }
+        ui.checkbox(&mut self.show_vectors, "field vector glyphs");
+        if self.show_vectors && fr0.is_none_or(|fr| !fr.hx.is_empty()) {
+            ui.horizontal(|ui| {
+                ui.label("Vector");
+                ui.radio_value(&mut self.vector_h, false, "B");
+                ui.radio_value(&mut self.vector_h, true, "H");
+            });
+        }
+        ui.checkbox(&mut self.show_streamlines, "B-field streamlines (RK4)")
+            .on_hover_text("Bidirectional RK4 magnetic flux streamlines seeded around magnets, coils, cores, and high-|B| zones");
+        if self.show_streamlines {
+            ui.add(egui::Slider::new(&mut self.n_streamlines, 6..=96).text("seeds"));
+        }
+        ui.checkbox(&mut self.show_isosurface, "|B| isosurface")
+            .on_hover_text("Marching-tetrahedra constant-|B| contour surface at a fraction of peak |B|");
+        if self.show_isosurface {
+            ui.add(egui::Slider::new(&mut self.iso_frac, 0.05..=0.95).text("|B| / B_max").max_decimals(2));
+            ui.add(egui::Slider::new(&mut self.iso_alpha, 0.1..=1.0).text("iso opacity").max_decimals(2));
+        }
+    }
+
+    /// Context-aware 3D magnetics controls filtered by available fields in `m3d`.
+    #[allow(dead_code)]
+    pub fn ui_for(&mut self, ui: &mut egui::Ui, m3d: Option<&omp::mag::viz::Mag3dViz>) {
+        let fr0 = m3d.and_then(|m| m.domains.first()).and_then(|d| d.frames.first());
+        if let Some(fr) = fr0
+            && !self.field.available(fr)
+        {
+            self.field = Mag3dField::BMag;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Field");
+            egui::ComboBox::from_id_salt("mag3d_field")
+                .selected_text(self.field.label())
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for &f in Mag3dField::ALL.iter() {
+                        if fr0.is_none_or(|fr| f.available(fr)) {
+                            ui.selectable_value(&mut self.field, f, f.label());
+                        }
+                    }
+                });
+        });
+        self.ui_display_opts(ui, m3d);
     }
 }
 
@@ -855,6 +1005,8 @@ pub struct DrawOpts<'a> {
     /// 3D magnetic domain fields (`CaseResult::mag_3d`) and active frame index
     pub mag_3d: Option<&'a omp::mag::viz::Mag3dViz>,
     pub mag_3d_frame: usize,
+    /// Optional harmonic phase angle [rad] for animating 3D harmonic MQS fields
+    pub mag_3d_phase: Option<f32>,
 }
 
 /// Rigid-body surfaces colored by a field around them, point by point (e.g. the pressure of the fluid on the bodies
@@ -2210,8 +2362,13 @@ impl View3D {
         }
         if let Some(m3d) = o.mag_3d && !m3d.domains.is_empty() {
             let show_mag_surf = self.mag3d.show_surface && (self.field == Field::MagB || visuals.is_empty());
-            if show_mag_surf || self.mag3d.show_slice || self.mag3d.show_vectors {
-                if let Some(ml) = self.append_mag3d(&mut sc, m3d, o.mag_3d_frame, show_mag_surf, dark)
+            if show_mag_surf
+                || self.mag3d.show_slice
+                || self.mag3d.show_vectors
+                || self.mag3d.show_streamlines
+                || self.mag3d.show_isosurface
+            {
+                if let Some(ml) = self.append_mag3d(&mut sc, m3d, o.mag_3d_frame, o.mag_3d_phase, show_mag_surf, dark)
                     && legend.is_none()
                 {
                     legend = Some(ml);
@@ -2236,6 +2393,7 @@ impl View3D {
         sc: &mut Scene<'c>,
         m3d: &omp::mag::viz::Mag3dViz,
         frame_idx: usize,
+        phase_rad: Option<f32>,
         show_surf: bool,
         _dark: bool,
     ) -> Option<(&'static str, f32, f32)> {
@@ -2246,16 +2404,46 @@ impl View3D {
                 Mag3dField::Bx => &fr.bx,
                 Mag3dField::By => &fr.by,
                 Mag3dField::Bz => &fr.bz,
+                Mag3dField::HMag => &fr.h_mag,
+                Mag3dField::Hx => &fr.hx,
+                Mag3dField::Hy => &fr.hy,
+                Mag3dField::Hz => &fr.hz,
                 Mag3dField::JMag => &fr.j_mag,
                 Mag3dField::LossDensity => &fr.loss_density,
+                Mag3dField::EnergyDensity => &fr.energy_density,
                 Mag3dField::Phi => &fr.phi,
             }
         }
+        let harm_sc = if self.mag3d.animate_harmonic {
+            phase_rad.map(|th| th.sin_cos())
+        } else {
+            None
+        };
+        let decode_harm_comp = |re_q: &omp::cfd::viz::QField, im_q: &omp::cfd::viz::QField| -> Vec<f32> {
+            let re = re_q.decode();
+            if let Some((sin_t, cos_t)) = harm_sc
+                && !im_q.is_empty()
+            {
+                let im = im_q.decode();
+                re.iter()
+                    .enumerate()
+                    .map(|(i, &r)| r * cos_t - im.get(i).copied().unwrap_or(0.0) * sin_t)
+                    .collect()
+            } else {
+                re
+            }
+        };
 
         let mut f_lo = f32::INFINITY;
         let mut f_hi = f32::NEG_INFINITY;
         let mut bmax = 0.0f32;
-        for d in &m3d.domains {
+        for (di, d) in m3d.domains.iter().enumerate() {
+            if let Some(ad) = self.mag3d.active_domain
+                && ad < m3d.domains.len()
+                && di != ad
+            {
+                continue;
+            }
             if self.mag3d.global_range {
                 for fr in &d.frames {
                     let qf = qfield_of(fr, field);
@@ -2313,7 +2501,16 @@ impl View3D {
                 continue;
             }
             let qf = qfield_of(fr, field);
-            let vals = if qf.is_empty() {
+            let has_im_b = harm_sc.is_some()
+                && fr.freq.is_some()
+                && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty());
+            let vals = if has_im_b && field == Mag3dField::Bx {
+                decode_harm_comp(&fr.bx, &fr.bx_im)
+            } else if has_im_b && field == Mag3dField::By {
+                decode_harm_comp(&fr.by, &fr.by_im)
+            } else if has_im_b && field == Mag3dField::Bz {
+                decode_harm_comp(&fr.bz, &fr.bz_im)
+            } else if qf.is_empty() {
                 if is_nodal { vec![0.0f32; dom.verts.len()] } else { vec![0.0f32; dom.tets.len()] }
             } else {
                 qf.decode()
@@ -2459,43 +2656,450 @@ impl View3D {
                 }
             }
 
-            // 3. 3D B vector glyphs
-            if self.mag3d.show_vectors && !fr.bx.is_empty() && !fr.by.is_empty() && !fr.bz.is_empty() && b_tet.len() >= dom.tets.len() {
-                let bx = fr.bx.decode();
-                let by = fr.by.decode();
-                let bz = fr.bz.decode();
-                let step = (dom.tets.len() / self.mag3d.max_vectors.max(1)).max(1);
-                let arrow_len = ext * 0.065;
-                for (ti, t) in dom.tets.iter().enumerate().step_by(step) {
-                    let bm = b_tet[ti];
-                    if bm < 0.02 * bmax {
+            // 3. 3D |B| marching-tetrahedra isosurface
+            if self.mag3d.show_isosurface && b_tet.len() >= dom.tets.len() {
+                let mut b_sum = vec![0.0f32; dom.verts.len()];
+                let mut b_cnt = vec![0u32; dom.verts.len()];
+                for (ti, t) in dom.tets.iter().enumerate() {
+                    let bv = b_tet[ti];
+                    for &vi in t {
+                        let idx = vi as usize;
+                        if idx < b_sum.len() {
+                            b_sum[idx] += bv;
+                            b_cnt[idx] += 1;
+                        }
+                    }
+                }
+                let b_node: Vec<f32> = b_sum
+                    .iter()
+                    .zip(&b_cnt)
+                    .map(|(&s, &c)| if c > 0 { s / c as f32 } else { 0.0 })
+                    .collect();
+                let iso_frac = self.mag3d.iso_frac.clamp(0.02, 0.98);
+                let iso_val = iso_frac * bmax;
+                let alpha = (self.mag3d.iso_alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
+                let iso_col = if field == Mag3dField::BMag {
+                    cm_a(iso_val, alpha)
+                } else {
+                    let c = colormap(iso_frac);
+                    let [r, g, b, _] = c.to_srgba_unmultiplied();
+                    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+                };
+                sc.blend = alpha < 255;
+
+                for t in &dom.tets {
+                    let idxs = [t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize];
+                    if idxs.iter().any(|&i| i >= dom.verts.len() || i >= b_node.len()) {
                         continue;
                     }
-                    let mut c = [0.0f64; 3];
+                    let ds = idxs.map(|i| (b_node[i] - iso_val) as f64);
+                    let mut neg = [0usize; 4];
+                    let mut pos = [0usize; 4];
+                    let (mut nn, mut np) = (0usize, 0usize);
+                    for (k, &d) in ds.iter().enumerate() {
+                        if d < 0.0 {
+                            neg[nn] = k;
+                            nn += 1;
+                        } else {
+                            pos[np] = k;
+                            np += 1;
+                        }
+                    }
+                    if nn == 0 || np == 0 {
+                        continue;
+                    }
+                    let pts = idxs.map(|i| {
+                        let p = dom.verts[i];
+                        [p[0] as f64, p[1] as f64, p[2] as f64]
+                    });
+                    // Outward orientation points from higher |B| (pos) toward lower |B| (neg)
+                    let mut c_neg = [0.0; 3];
+                    for &k in &neg[..nn] {
+                        c_neg = add(c_neg, scale(pts[k], 1.0 / nn as f64));
+                    }
+                    let mut c_pos = [0.0; 3];
+                    for &k in &pos[..np] {
+                        c_pos = add(c_pos, scale(pts[k], 1.0 / np as f64));
+                    }
+                    let out_dir = sub(c_neg, c_pos);
+                    let lerp_pt = |i: usize, j: usize| -> [f64; 3] {
+                        let den = ds[j] - ds[i];
+                        let s = if den.abs() > 1e-18 { (-ds[i] / den).clamp(0.0, 1.0) } else { 0.5 };
+                        add(pts[i], scale(sub(pts[j], pts[i]), s))
+                    };
+                    let mut emit_iso_tri = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| {
+                        let mut n = cross(sub(p1, p0), sub(p2, p0));
+                        if dot(n, out_dir) < 0.0 {
+                            n = scale(n, -1.0);
+                        }
+                        sc.tri_smooth([p0, p1, p2], [n; 3], [iso_col; 3]);
+                    };
+                    if nn == 1 && np == 3 {
+                        let a = neg[0];
+                        emit_iso_tri(lerp_pt(a, pos[0]), lerp_pt(a, pos[1]), lerp_pt(a, pos[2]));
+                    } else if nn == 3 && np == 1 {
+                        let a = pos[0];
+                        emit_iso_tri(lerp_pt(a, neg[0]), lerp_pt(a, neg[1]), lerp_pt(a, neg[2]));
+                    } else if nn == 2 && np == 2 {
+                        let q0 = lerp_pt(neg[0], pos[0]);
+                        let q1 = lerp_pt(neg[0], pos[1]);
+                        let q2 = lerp_pt(neg[1], pos[1]);
+                        let q3 = lerp_pt(neg[1], pos[0]);
+                        emit_iso_tri(q0, q1, q2);
+                        emit_iso_tri(q0, q2, q3);
+                    }
+                }
+            }
+
+            let need_b_vec = ((self.mag3d.show_vectors && !self.mag3d.vector_h) || self.mag3d.show_streamlines)
+                && !fr.bx.is_empty()
+                && !fr.by.is_empty()
+                && !fr.bz.is_empty()
+                && b_tet.len() >= dom.tets.len();
+            let b_vecs = if need_b_vec {
+                if has_im_b {
+                    Some((
+                        decode_harm_comp(&fr.bx, &fr.bx_im),
+                        decode_harm_comp(&fr.by, &fr.by_im),
+                        decode_harm_comp(&fr.bz, &fr.bz_im),
+                    ))
+                } else {
+                    Some((fr.bx.decode(), fr.by.decode(), fr.bz.decode()))
+                }
+            } else {
+                None
+            };
+            let h_vecs = if self.mag3d.show_vectors
+                && self.mag3d.vector_h
+                && !fr.hx.is_empty()
+                && !fr.hy.is_empty()
+                && !fr.hz.is_empty()
+            {
+                let hx = fr.hx.decode();
+                let hy = fr.hy.decode();
+                let hz = fr.hz.decode();
+                let hmax = fr.h_mag.hi.max(1e-6);
+                Some((hx, hy, hz, hmax))
+            } else {
+                None
+            };
+            let b_color = |bm: f32, alpha: u8| -> Color32 {
+                if field == Mag3dField::BMag {
+                    cm_a(bm, alpha)
+                } else {
+                    let t = (bm / bmax).clamp(0.0, 1.0);
+                    let c = colormap(t);
+                    let [r, g, b, _] = c.to_srgba_unmultiplied();
+                    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+                }
+            };
+
+            // 4. 3D B or H vector glyphs
+            if self.mag3d.show_vectors {
+                let step = (dom.tets.len() / self.mag3d.max_vectors.max(1)).max(1);
+                let arrow_len = ext * 0.065;
+                if let Some((ref hx, ref hy, ref hz, hmax)) = h_vecs {
+                    for (ti, t) in dom.tets.iter().enumerate().step_by(step) {
+                        let hm = (hx[ti] * hx[ti] + hy[ti] * hy[ti] + hz[ti] * hz[ti]).sqrt();
+                        if hm < 0.02 * hmax {
+                            continue;
+                        }
+                        let mut c = [0.0f64; 3];
+                        for &vi in t {
+                            let p = dom.verts[vi as usize];
+                            c[0] += p[0] as f64 * 0.25;
+                            c[1] += p[1] as f64 * 0.25;
+                            c[2] += p[2] as f64 * 0.25;
+                        }
+                        let dir = [hx[ti] as f64 / hm as f64, hy[ti] as f64 / hm as f64, hz[ti] as f64 / hm as f64];
+                        let l = arrow_len * (0.35 + 0.65 * (hm / hmax).sqrt() as f64);
+                        let tip = add(c, scale(dir, l));
+                        let col = if field == Mag3dField::HMag {
+                            cm_a(hm, 235)
+                        } else {
+                            let tc = colormap((hm / hmax).clamp(0.0, 1.0));
+                            let [r, g, b, _] = tc.to_srgba_unmultiplied();
+                            Color32::from_rgba_unmultiplied(r, g, b, 235)
+                        };
+                        sc.line(&[c, tip], Stroke::new(1.5, col));
+                        let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                        let ortho = norm(cross(dir, up));
+                        let head_b = sub(tip, scale(dir, l * 0.28));
+                        let w = l * 0.14;
+                        sc.line(&[tip, add(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                        sc.line(&[tip, sub(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                    }
+                } else if let Some((ref bx, ref by, ref bz)) = b_vecs {
+                    for (ti, t) in dom.tets.iter().enumerate().step_by(step) {
+                        let bm = if has_im_b {
+                            (bx[ti] * bx[ti] + by[ti] * by[ti] + bz[ti] * bz[ti]).sqrt()
+                        } else {
+                            b_tet[ti]
+                        };
+                        if bm < 0.02 * bmax {
+                            continue;
+                        }
+                        let mut c = [0.0f64; 3];
+                        for &vi in t {
+                            let p = dom.verts[vi as usize];
+                            c[0] += p[0] as f64 * 0.25;
+                            c[1] += p[1] as f64 * 0.25;
+                            c[2] += p[2] as f64 * 0.25;
+                        }
+                        let dir = [bx[ti] as f64 / bm as f64, by[ti] as f64 / bm as f64, bz[ti] as f64 / bm as f64];
+                        let l = arrow_len * (0.35 + 0.65 * (bm / bmax).sqrt() as f64);
+                        let tip = add(c, scale(dir, l));
+                        let col = b_color(bm, 235);
+                        sc.line(&[c, tip], Stroke::new(1.5, col));
+                        let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                        let ortho = norm(cross(dir, up));
+                        let head_b = sub(tip, scale(dir, l * 0.28));
+                        let w = l * 0.14;
+                        sc.line(&[tip, add(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                        sc.line(&[tip, sub(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                    }
+                }
+            }
+
+            // 5. 3D RK4 B-field streamlines (seeded around magnets/coils/cores or domain box)
+            if self.mag3d.show_streamlines
+                && let Some((ref bx, ref by, ref bz)) = b_vecs
+            {
+                // Smooth vertex-averaged B field for C0 barycentric interpolation inside tets
+                let nv = dom.verts.len();
+                let mut bn = vec![[0.0f64; 3]; nv];
+                let mut bc = vec![0u32; nv];
+                for (ti, t) in dom.tets.iter().enumerate() {
+                    let b = [bx[ti] as f64, by[ti] as f64, bz[ti] as f64];
+                    for &vi in t {
+                        let idx = vi as usize;
+                        if idx < nv {
+                            bn[idx][0] += b[0];
+                            bn[idx][1] += b[1];
+                            bn[idx][2] += b[2];
+                            bc[idx] += 1;
+                        }
+                    }
+                }
+                for i in 0..nv {
+                    if bc[i] > 0 {
+                        let inv = 1.0 / bc[i] as f64;
+                        bn[i][0] *= inv;
+                        bn[i][1] *= inv;
+                        bn[i][2] *= inv;
+                    }
+                }
+
+                // Uniform 12×12×12 spatial hash over domain AABB for fast point-in-tet lookup
+                const GN: usize = 12;
+                let span = [
+                    (dhi[0] - dlo[0]).max(1e-9),
+                    (dhi[1] - dlo[1]).max(1e-9),
+                    (dhi[2] - dlo[2]).max(1e-9),
+                ];
+                let cell_idx = |x: f64, lo: f64, sp: f64| -> usize {
+                    (((x - lo) / sp) * (GN as f64)).floor().clamp(0.0, (GN - 1) as f64) as usize
+                };
+                let mut grid: Vec<Vec<usize>> = vec![Vec::new(); GN * GN * GN];
+                for (ti, t) in dom.tets.iter().enumerate() {
+                    let mut tlo = [f64::INFINITY; 3];
+                    let mut thi = [f64::NEG_INFINITY; 3];
                     for &vi in t {
                         let p = dom.verts[vi as usize];
-                        c[0] += p[0] as f64 * 0.25;
-                        c[1] += p[1] as f64 * 0.25;
-                        c[2] += p[2] as f64 * 0.25;
+                        for ax in 0..3 {
+                            tlo[ax] = tlo[ax].min(p[ax] as f64);
+                            thi[ax] = thi[ax].max(p[ax] as f64);
+                        }
                     }
-                    let dir = [bx[ti] as f64 / bm as f64, by[ti] as f64 / bm as f64, bz[ti] as f64 / bm as f64];
-                    let l = arrow_len * (0.35 + 0.65 * (bm / bmax).sqrt() as f64);
-                    let tip = add(c, scale(dir, l));
-                    let col = if field == Mag3dField::BMag {
-                        cm_a(bm, 235)
+                    let ix0 = cell_idx(tlo[0], dlo[0], span[0]);
+                    let ix1 = cell_idx(thi[0], dlo[0], span[0]);
+                    let iy0 = cell_idx(tlo[1], dlo[1], span[1]);
+                    let iy1 = cell_idx(thi[1], dlo[1], span[1]);
+                    let iz0 = cell_idx(tlo[2], dlo[2], span[2]);
+                    let iz1 = cell_idx(thi[2], dlo[2], span[2]);
+                    for iz in iz0..=iz1 {
+                        for iy in iy0..=iy1 {
+                            for ix in ix0..=ix1 {
+                                grid[(iz * GN + iy) * GN + ix].push(ti);
+                            }
+                        }
+                    }
+                }
+
+                let eval_in_tet = |ti: usize, p: [f64; 3]| -> Option<[f64; 3]> {
+                    let t = dom.tets[ti];
+                    let v0 = dom.verts[t[0] as usize];
+                    let v1 = dom.verts[t[1] as usize];
+                    let v2 = dom.verts[t[2] as usize];
+                    let v3 = dom.verts[t[3] as usize];
+                    let p0 = [v0[0] as f64, v0[1] as f64, v0[2] as f64];
+                    let e1 = [v1[0] as f64 - p0[0], v1[1] as f64 - p0[1], v1[2] as f64 - p0[2]];
+                    let e2 = [v2[0] as f64 - p0[0], v2[1] as f64 - p0[1], v2[2] as f64 - p0[2]];
+                    let e3 = [v3[0] as f64 - p0[0], v3[1] as f64 - p0[1], v3[2] as f64 - p0[2]];
+                    let det = dot(e1, cross(e2, e3));
+                    if det.abs() < 1e-24 {
+                        return None;
+                    }
+                    let inv = 1.0 / det;
+                    let dp = sub(p, p0);
+                    let w1 = dot(dp, cross(e2, e3)) * inv;
+                    let w2 = dot(e1, cross(dp, e3)) * inv;
+                    let w3 = dot(e1, cross(e2, dp)) * inv;
+                    let w0 = 1.0 - w1 - w2 - w3;
+                    if w0 < -1e-3 || w1 < -1e-3 || w2 < -1e-3 || w3 < -1e-3 {
+                        return None;
+                    }
+                    let b0 = bn[t[0] as usize];
+                    let b1 = bn[t[1] as usize];
+                    let b2 = bn[t[2] as usize];
+                    let b3 = bn[t[3] as usize];
+                    Some([
+                        w0 * b0[0] + w1 * b1[0] + w2 * b2[0] + w3 * b3[0],
+                        w0 * b0[1] + w1 * b1[1] + w2 * b2[1] + w3 * b3[1],
+                        w0 * b0[2] + w1 * b1[2] + w2 * b2[2] + w3 * b3[2],
+                    ])
+                };
+
+                let sample_b = |p: [f64; 3], hint: &mut Option<usize>| -> Option<[f64; 3]> {
+                    for ax in 0..3 {
+                        if p[ax] < dlo[ax] || p[ax] > dhi[ax] {
+                            return None;
+                        }
+                    }
+                    if let Some(ti) = *hint
+                        && let Some(b) = eval_in_tet(ti, p)
+                    {
+                        return Some(b);
+                    }
+                    let ix = cell_idx(p[0], dlo[0], span[0]);
+                    let iy = cell_idx(p[1], dlo[1], span[1]);
+                    let iz = cell_idx(p[2], dlo[2], span[2]);
+                    for &ti in &grid[(iz * GN + iy) * GN + ix] {
+                        if let Some(b) = eval_in_tet(ti, p) {
+                            *hint = Some(ti);
+                            return Some(b);
+                        }
+                    }
+                    None
+                };
+
+                // Seed selection: prioritize magnets/coils/cores/non-air regions, then high-|B| tets
+                let is_source_reg = |rid: usize| -> bool {
+                    dom.region_names.get(rid).is_some_and(|n| {
+                        let ln = n.to_ascii_lowercase();
+                        !ln.contains("air") && !ln.contains("vacuum")
+                    })
+                };
+                let mut cand_primary: Vec<usize> = Vec::new();
+                let mut cand_fallback: Vec<usize> = Vec::new();
+                for (ti, &bm) in b_tet.iter().enumerate() {
+                    if bm < 0.04 * bmax {
+                        continue;
+                    }
+                    let rid = dom.elem_region.get(ti).copied().unwrap_or(0) as usize;
+                    if is_source_reg(rid) {
+                        cand_primary.push(ti);
+                    } else if bm >= 0.10 * bmax {
+                        cand_fallback.push(ti);
+                    }
+                }
+                let pool = if cand_primary.len() >= 4 {
+                    &cand_primary
+                } else if !cand_fallback.is_empty() {
+                    &cand_fallback
+                } else {
+                    &cand_primary
+                };
+                let n_seeds = self.mag3d.n_streamlines.clamp(4, 120);
+                let mut seeds: Vec<(usize, [f64; 3])> = Vec::with_capacity(n_seeds);
+                if !pool.is_empty() {
+                    let stride = (pool.len() / n_seeds).max(1);
+                    for &ti in pool.iter().step_by(stride).take(n_seeds) {
+                        let t = dom.tets[ti];
+                        let mut c = [0.0f64; 3];
+                        for &vi in &t {
+                            let p = dom.verts[vi as usize];
+                            c[0] += p[0] as f64 * 0.25;
+                            c[1] += p[1] as f64 * 0.25;
+                            c[2] += p[2] as f64 * 0.25;
+                        }
+                        seeds.push((ti, c));
+                    }
+                }
+
+                let ds = ext * 0.016;
+                let max_steps = 85usize;
+                let b_min = (0.005 * bmax as f64).max(1e-12);
+                let rk4_dir = |p: [f64; 3], sgn: f64, hint: &mut Option<usize>| -> Option<([f64; 3], f64)> {
+                    let b = sample_b(p, hint)?;
+                    let bm = dot(b, b).sqrt();
+                    if bm < b_min {
+                        return None;
+                    }
+                    Some((scale(b, sgn / bm), bm))
+                };
+                let trace_branch = |seed_ti: usize, seed: [f64; 3], sgn: f64| -> Vec<([f64; 3], f32)> {
+                    let mut pts = Vec::with_capacity(max_steps);
+                    let mut p = seed;
+                    let mut hint = Some(seed_ti);
+                    for step in 0..max_steps {
+                        let Some((k1, bm1)) = rk4_dir(p, sgn, &mut hint) else { break };
+                        if step == 0 {
+                            pts.push((p, bm1 as f32));
+                        }
+                        let Some((k2, _)) = rk4_dir(add(p, scale(k1, 0.5 * ds)), sgn, &mut hint) else { break };
+                        let Some((k3, _)) = rk4_dir(add(p, scale(k2, 0.5 * ds)), sgn, &mut hint) else { break };
+                        let Some((k4, bm4)) = rk4_dir(add(p, scale(k3, ds)), sgn, &mut hint) else { break };
+                        let dp = scale(
+                            add(add(k1, scale(add(k2, k3), 2.0)), k4),
+                            ds / 6.0,
+                        );
+                        let pn = add(p, dp);
+                        pts.push((pn, bm4 as f32));
+                        p = pn;
+                        if step >= 8 {
+                            let d_seed = sub(p, seed);
+                            if dot(d_seed, d_seed) < (1.25 * ds) * (1.25 * ds) {
+                                break;
+                            }
+                        }
+                    }
+                    pts
+                };
+
+                for (seed_ti, seed) in seeds {
+                    let mut bwd = trace_branch(seed_ti, seed, -1.0);
+                    let fwd = trace_branch(seed_ti, seed, 1.0);
+                    bwd.reverse();
+                    let mut full = bwd;
+                    if !full.is_empty() && !fwd.is_empty() {
+                        full.extend_from_slice(&fwd[1..]);
                     } else {
-                        let t = (bm / bmax).clamp(0.0, 1.0);
-                        let c = colormap(t);
-                        let [r, g, b, _] = c.to_srgba_unmultiplied();
-                        Color32::from_rgba_unmultiplied(r, g, b, 235)
-                    };
-                    sc.line(&[c, tip], Stroke::new(1.5, col));
-                    let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-                    let ortho = norm(cross(dir, up));
-                    let head_b = sub(tip, scale(dir, l * 0.28));
-                    let w = l * 0.14;
-                    sc.line(&[tip, add(head_b, scale(ortho, w))], Stroke::new(1.3, col));
-                    sc.line(&[tip, sub(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                        full.extend_from_slice(&fwd);
+                    }
+                    if full.len() < 2 {
+                        continue;
+                    }
+                    for w in full.windows(2) {
+                        let bm = 0.5 * (w[0].1 + w[1].1);
+                        sc.line(&[w[0].0, w[1].0], Stroke::new(1.7, b_color(bm, 230)));
+                    }
+                    // Mid-streamline directional arrowhead along +B
+                    let mid = full.len() / 2;
+                    let p0 = full[mid - 1].0;
+                    let p1 = full[mid].0;
+                    let seg = sub(p1, p0);
+                    let sl = dot(seg, seg).sqrt();
+                    if sl > 1e-12 {
+                        let dir = scale(seg, 1.0 / sl);
+                        let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                        let ortho = norm(cross(dir, up));
+                        let hl = ext * 0.024;
+                        let base = sub(p1, scale(dir, hl));
+                        let col = b_color(full[mid].1, 245);
+                        sc.line(&[p1, add(base, scale(ortho, hl * 0.45))], Stroke::new(1.5, col));
+                        sc.line(&[p1, sub(base, scale(ortho, hl * 0.45))], Stroke::new(1.5, col));
+                    }
                 }
             }
         }
@@ -2614,18 +3218,36 @@ impl View3D {
             k.u64(m3d.domains.as_ptr() as u64);
             k.u64(m3d.domains.len() as u64);
             k.u64(o.mag_3d_frame as u64);
+            for d in &m3d.domains {
+                k.u64(d.frames.len() as u64);
+                if let Some(fr) = d.frames.get(o.mag_3d_frame).or_else(|| d.frames.last()) {
+                    k.u64(fr.t.to_bits());
+                    k.f32(fr.b_mag.hi);
+                }
+            }
+            if let Some(ph) = o.mag_3d_phase && self.mag3d.animate_harmonic {
+                k.u64(((ph * 60.0).round() as i64) as u64);
+            }
             k.u64(
                 self.mag3d.show_surface as u64
                     | ((self.mag3d.skip_air_surface as u64) << 1)
                     | ((self.mag3d.show_slice as u64) << 2)
                     | ((self.mag3d.show_vectors as u64) << 3)
                     | ((self.mag3d.global_range as u64) << 4)
+                    | ((self.mag3d.show_streamlines as u64) << 5)
+                    | ((self.mag3d.show_isosurface as u64) << 6)
+                    | ((self.mag3d.vector_h as u64) << 7)
+                    | ((self.mag3d.animate_harmonic as u64) << 12)
                     | ((self.mag3d.slice_axis as u64) << 8)
                     | ((self.mag3d.field as u64) << 16),
             );
             k.f32(self.mag3d.slice_pos);
             k.f32(self.mag3d.slice_alpha);
             k.u64(self.mag3d.max_vectors as u64);
+            k.u64(self.mag3d.n_streamlines as u64);
+            k.f32(self.mag3d.iso_frac);
+            k.f32(self.mag3d.iso_alpha);
+            k.u64(self.mag3d.active_domain.map(|i| i as u64 + 1).unwrap_or(0));
         } else {
             k.u64(0);
         }

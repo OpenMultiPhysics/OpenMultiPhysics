@@ -325,6 +325,8 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"cases": json!({"type": "array", "items": {"type": "integer"}, "description": "case indices to run (default: all active cases)"}), "query": st("only report channels / spectra whose component or name contains this text"), "max_channels": int("most channels reported per case (default 24)"), "timeout_s": nu("stop after this many seconds (default 900)")}), &[])),
         t("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples).",
             obj(json!({"case": int("case index (default: all)"), "query": st("filter channels / spectra by component or name text"), "samples": int("return this many evenly spaced samples of each matching channel"), "max_channels": int("most channels (default 24)")}), &[])),
+        t("get_mag_field_summary", ReadOnly, "Structured JSON magnetics summary of the last run: peak |B|, stored energy / co-energy, winding flux linkages and inductances, core / eddy / copper losses, electromagnetic forces and torques, permanent-magnet demagnetization margins, 0D reluctance branch operating points, harmonic MQS spectrum peaks, and per-region field statistics (2D planar, axisymmetric, and 3D domains).",
+            obj(json!({"case": int("case index (default: all cases with magnetics results)"), "domain": st("optional substring filter on domain / component name"), "frame": int("optional frame index (default: last frame)")}), &[])),
         t("list_examples", ReadOnly, leak(format!("Search the built-in example models, which are grouped by physics ({}; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples.", physics_words())),
             obj(json!({"query": st("search words"), "physics": st(&format!("only examples of this physics: {}", physics_words())), "limit": int("most results (default 25)")}), &[])),
         t("load_example", Replaces, "Open a built-in example model (replaces the open model; the app can undo it).", obj(json!({"name": st("example id, number or part of its name (list_examples)")}), &["name"])),
@@ -894,6 +896,7 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         "arrange_layout" => arrange_layout_tool(c.project),
         "validate_model" => Ok(validate_text(c.project)),
         "get_results" => get_results(c, a),
+        "get_mag_field_summary" => get_mag_field_summary(c, a),
         "list_examples" => list_examples(a),
         "load_example" => load_example(c, a),
         "new_model" => {
@@ -2742,6 +2745,45 @@ fn get_results(c: &Ctx, a: &Json) -> Result<String, String> {
         s += &summary::summarize_case(r, &o);
     }
     Ok(s)
+}
+
+fn get_mag_field_summary(c: &Ctx, a: &Json) -> Result<String, String> {
+    if c.results.is_empty() {
+        return Err("no results yet; run_study first".into());
+    }
+    let case = u_arg(a, "case")?;
+    let domain = s_arg(a, "domain");
+    let frame = u_arg(a, "frame")?;
+    let rs: Vec<&CaseResult> = c
+        .results
+        .iter()
+        .filter(|r| case.is_none_or(|i| r.case == i))
+        .collect();
+    if rs.is_empty() {
+        return Err(format!(
+            "no results for case {}; cases with results: {}",
+            case.unwrap_or(0),
+            c.results
+                .iter()
+                .map(|r| r.case.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let mut summaries = Vec::new();
+    for r in rs {
+        if let Some(s) = crate::mag::link::summarize_case_result(r, domain, frame) {
+            summaries.push(s);
+        }
+    }
+    if summaries.is_empty() {
+        return Err("no magnetics results found in the last run (no mag_* domains, reluctance networks, or magnetics channels)".into());
+    }
+    if summaries.len() == 1 {
+        serde_json::to_string_pretty(&summaries[0]).map_err(|e| e.to_string())
+    } else {
+        serde_json::to_string_pretty(&summaries).map_err(|e| e.to_string())
+    }
 }
 
 /// Runs the active cases (or `cases`) on a copy of the model on worker threads; the results go

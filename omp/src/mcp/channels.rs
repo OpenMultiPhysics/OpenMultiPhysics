@@ -16,7 +16,7 @@ fn skipped(kind: &str) -> Option<&'static str> {
         return Some("channels are created per domain and object when the run starts (forces, torques, loads, probe values); see the manual");
     }
     if FE.contains(&kind) {
-        return Some("channels (displacements, stresses, temperatures per connection area) exist after a run and depend on the mesh");
+        return Some("channels (displacements, stresses, temperatures per geometry interface) exist after a run and depend on the mesh");
     }
     if kind.starts_with("vehicle_") || kind.starts_with("veh_") {
         return Some("channels exist after a run: chassis motion (also roll / pitch rate and, with Cd > 0, the aerodynamic drag force), engine, transmission (also the torque converter: slippage, torques, output speed), driver inputs, per wheel tire forces, slip, camber angle, tire deflection and suspension values, tracked vehicles: sprocket and maximum track shoe tension; a vehicle terrain on SCM soil adds the soil sinkage under each wheel");
@@ -27,16 +27,24 @@ fn skipped(kind: &str) -> Option<&'static str> {
     if kind == "chem_reactor" {
         return None;
     }
+    if kind == "mag_ground" {
+        return Some("magnetic scalar potential reference node (U = 0 A·turns); produces no result channels of its own");
+    }
+    if matches!(kind, "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d") {
+        return Some("channels (stored energy, co-energy, max |B|, total eddy loss, total core loss) exist after a run and depend on the bound geometry / regions and mesh");
+    }
     if kind.starts_with("chem_") {
         return Some("results are curves and metrics of the study, not time channels");
     }
     None
 }
 
+type ChannelMap = HashMap<String, Option<Vec<(String, String)>>>;
+
 /// Result channels of `kind` as (name, unit), x / y / z variants collapsed, or `None` when the
 /// kind cannot be probed (see [`note`]). Cached.
 pub fn channels_of(kind: &str) -> Option<Vec<(String, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Vec<(String, String)>>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<ChannelMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(kind) {
         return v.clone();
@@ -56,18 +64,52 @@ pub fn note(kind: &str) -> &'static str {
     skipped(kind).unwrap_or("channels appear after the first run (this component needs other components around it to be assembled alone)")
 }
 
-fn first_interface(kind: &str, domain: Domain) -> Option<&'static str> {
-    library::def(kind).and_then(|d| d.interfaces.iter().find(|p| p.domain == domain)).map(|p| p.name.as_str())
-}
-
 fn probe(kind: &str) -> Option<Vec<(String, String)>> {
     let mut p = Project::default();
     p.components.clear();
+    p.geometries.clear();
     let id = p.add(kind, [0.0, 0.0]);
     if kind.starts_with("el_") && kind != "el_ground" {
         let g = p.add("el_ground", [150.0, 0.0]);
-        if let Some(pin) = first_interface(kind, Domain::Electric) {
-            p.connect((id, pin), (g, "p"));
+        if let Some(def) = library::def(kind) {
+            let pins: Vec<&str> = def
+                .interfaces
+                .iter()
+                .filter(|x| x.domain == Domain::Electric)
+                .map(|x| x.name.as_str())
+                .collect();
+            let mut has_ref = false;
+            for (idx, pin) in pins.iter().enumerate() {
+                let is_ref = matches!(
+                    *pin,
+                    "s" | "b" | "e" | "vss" | "vref_n" | "inm" | "n" | "n1" | "n2" | "cn" | "dcn"
+                );
+                if is_ref || (!has_ref && idx + 1 == pins.len()) {
+                    has_ref = true;
+                    p.connect((id, *pin), (g, "p"));
+                } else {
+                    let r = p.add("el_resistor", [300.0, (idx as f32) * 80.0]);
+                    p.set(r, "r", crate::model::Value::Num(1000.0));
+                    p.connect((id, *pin), (r, "p"));
+                    p.connect((r, "n"), (g, "p"));
+                }
+            }
+        }
+    }
+    if kind.starts_with("mag_") && kind != "mag_ground" {
+        if matches!(kind, "mag_mmf" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_flux_probe") {
+            let mg = p.add("mag_ground", [150.0, 0.0]);
+            p.connect((id, "a"), (mg, "m"));
+            p.connect((id, "b"), (mg, "m"));
+        } else if matches!(kind, "mag_winding" | "mag_magnet" | "mag_motion_link" | "mag_field_probe") {
+            let dom = p.add("mag_domain_2d", [150.0, 0.0]);
+            p.set(dom, "size", crate::model::Value::Num(0.1));
+            if let Some(dc) = p.comp_mut(dom) {
+                dc.mag_regions = Some(
+                    r#"[{"name":"air","material":"Air","features":[{"op":"Union","shape":{"type":"Rect","center":[0.0,0.0],"size":[0.2,0.2],"angle":0.0}}]}]"#.to_string(),
+                );
+            }
+            p.connect((id, "domain"), (dom, "domain"));
         }
     }
     if matches!(kind, "ref_compressor" | "ref_condenser" | "ref_evaporator" | "ref_valve") {

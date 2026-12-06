@@ -67,6 +67,248 @@ pub struct PendingConn {
     pub auto_sides: bool,
 }
 
+/// How component boxes and icons on the Model Map are colored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MapColorMode {
+    /// Color by primary physics domain (Mechanics, Electrical, Thermal, Fluids, CFD, Chemistry, Acoustics, Control).
+    Physics,
+    /// Color by dimensionality (0D, 1D, 2D, 3D).
+    Dimensionality,
+    /// Color by engineering role / part type (Body, Flexible/FE, Connection, Drive/Source, Boundary, Analysis/Probe).
+    #[default]
+    PartType,
+    /// Color by underlying physics solver / engine (Chrono, Cantera, FluidX3D, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM).
+    Solver,
+    /// Color by validation & model status (Error, Warning, Parameterized, Disconnected, Valid).
+    Status,
+}
+
+impl MapColorMode {
+    pub const ALL: [MapColorMode; 5] = [
+        MapColorMode::Physics,
+        MapColorMode::Dimensionality,
+        MapColorMode::PartType,
+        MapColorMode::Solver,
+        MapColorMode::Status,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Physics => "Physics",
+            Self::Dimensionality => "Dimensionality",
+            Self::PartType => "Part type",
+            Self::Solver => "Solver / engine",
+            Self::Status => "Status / checks",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            Self::Physics => "Color components by primary physics domain (Mechanics, Electrical, Thermal, Fluids, CFD, Chemistry, Acoustics, Control)",
+            Self::Dimensionality => "Color components by spatial dimensionality (0D, 1D, 2D, 3D)",
+            Self::PartType => "Color components by role (Rigid body, Flexible/FE, Connection/joint, Drive/source, Boundary condition, Analysis/probe)",
+            Self::Solver => "Color components by underlying solver or library (Chrono, Cantera, FluidX3D, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM)",
+            Self::Status => "Color components by model check status (Error, Warning, Parameterized, Unwired, OK)",
+        }
+    }
+}
+
+/// Returns `(color, short_band_tag, legend_label)` for a non-subassembly component under `mode`.
+pub fn comp_color_and_tag(
+    mode: MapColorMode,
+    c: &omp::model::Component,
+    d: &library::CompDef,
+    project: &Project,
+    issues: &[Issue],
+) -> (Color32, &'static str, &'static str) {
+    use library::{Cat, Physics};
+    match mode {
+        MapColorMode::Dimensionality => {
+            let label = match d.dim {
+                library::Dim::D0 => "0D",
+                library::Dim::D1 => "1D",
+                library::Dim::D2 => "2D",
+                library::Dim::D3 => "3D",
+            };
+            (rgb(d.dim.color()), d.dim.short(), label)
+        }
+        MapColorMode::Physics => {
+            // Control blocks get their own distinct color so they stand out in coupled models
+            if omp::control::is_control(d.kind) {
+                return (Color32::from_rgb(176, 146, 72), "CTRL", "Control");
+            }
+            // Multiphysics FE parts can override their active physics via the `physics` attribute
+            if let Some(omp::model::Value::Choice(ph)) = c.params.get("physics") {
+                let p = ph.to_lowercase();
+                if p.contains("electro") {
+                    return (Color32::from_rgb(220, 82, 82), "ELEC", "Electrical");
+                }
+                if p.contains("thermal") && !p.contains("elastic") && !p.contains("deform") {
+                    return (Color32::from_rgb(232, 118, 42), "THERM", "Thermal");
+                }
+            }
+            // Primary physics from category first, falling back to CompDef::physics()
+            match d.cat {
+                Cat::Electric => (Color32::from_rgb(220, 82, 82), "ELEC", "Electrical"),
+                Cat::Magnetic => (Color32::from_rgb(75, 195, 180), "MAG", "Magnetics"),
+                Cat::Thermal => (Color32::from_rgb(232, 118, 42), "THERM", "Thermal"),
+                Cat::Gas | Cat::Refrigeration => (Color32::from_rgb(46, 176, 188), "FLUID", "Fluids"),
+                Cat::Cfd => (Color32::from_rgb(56, 122, 224), "CFD", "CFD"),
+                Cat::Chemistry => (Color32::from_rgb(56, 168, 108), "CHEM", "Chemistry"),
+                Cat::Vehicle | Cat::Valvetrain | Cat::Rigid | Cat::Flexible => (Color32::from_rgb(82, 138, 212), "MECH", "Mechanics"),
+                _ => {
+                    let ps = d.physics();
+                    let primary = if ps.contains(&Physics::Acoustics) {
+                        Physics::Acoustics
+                    } else if ps.contains(&Physics::Cfd) {
+                        Physics::Cfd
+                    } else if ps.contains(&Physics::Chemistry) {
+                        Physics::Chemistry
+                    } else if ps.contains(&Physics::Electric) {
+                        Physics::Electric
+                    } else if ps.contains(&Physics::Magnetic) {
+                        Physics::Magnetic
+                    } else if ps.contains(&Physics::Thermal) {
+                        Physics::Thermal
+                    } else if ps.contains(&Physics::Fluids) {
+                        Physics::Fluids
+                    } else {
+                        Physics::Mechanics
+                    };
+                    match primary {
+                        Physics::Mechanics => (Color32::from_rgb(82, 138, 212), "MECH", "Mechanics"),
+                        Physics::Electric => (Color32::from_rgb(220, 82, 82), "ELEC", "Electrical"),
+                        Physics::Thermal => (Color32::from_rgb(232, 118, 42), "THERM", "Thermal"),
+                        Physics::Fluids => (Color32::from_rgb(46, 176, 188), "FLUID", "Fluids"),
+                        Physics::Cfd => (Color32::from_rgb(56, 122, 224), "CFD", "CFD"),
+                        Physics::Chemistry => (Color32::from_rgb(56, 168, 108), "CHEM", "Chemistry"),
+                        Physics::Acoustics => (Color32::from_rgb(168, 106, 218), "ACOUST", "Acoustics"),
+                        Physics::Magnetic => (Color32::from_rgb(75, 195, 180), "MAG", "Magnetics"),
+                    }
+                }
+            }
+        }
+        MapColorMode::PartType => {
+            let k = d.kind;
+            // 1. Control / Probe / Analysis
+            if d.cat == Cat::Analysis
+                || omp::control::is_control(k)
+                || k.contains("probe")
+                || k.ends_with("_mic")
+                || k.starts_with("ac_")
+                || k.starts_with("wbm_")
+            {
+                return (Color32::from_rgb(92, 162, 192), "EVAL", "Analysis / probe");
+            }
+            // 2. Actuators / Motors / Drives / Sources
+            if k.starts_with("motor_")
+                || k.contains("actuator")
+                || matches!(
+                    k,
+                    "force"
+                        | "torque_source"
+                        | "applied_torque"
+                        | "engine"
+                        | "prescribed_motion"
+                        | "vehicle_driver"
+                        | "el_vsource"
+                        | "el_isource"
+                        | "el_clock"
+                        | "el_pattern"
+                        | "el_foc"
+                        | "el_dc_ctrl"
+                        | "el_vhz"
+                        | "mag_mmf"
+                        | "th_heat"
+                        | "gas_source"
+                        | "vt_actuator"
+                )
+            {
+                return (Color32::from_rgb(216, 84, 78), "DRIVE", "Drive / source");
+            }
+            // 3. Boundary conditions & grounds / terrains / ambient
+            if d.cat == Cat::Boundary
+                || k.ends_with("_bc")
+                || matches!(
+                    k,
+                    "fix"
+                        | "ground"
+                        | "el_ground"
+                        | "el_gnd"
+                        | "mag_ground"
+                        | "th_amb"
+                        | "gas_ambient"
+                        | "cfd_inlet"
+                        | "cfd_outlet"
+                        | "vehicle_terrain"
+                )
+            {
+                return (Color32::from_rgb(166, 102, 208), "BC", "Boundary condition");
+            }
+            // 4. Flexible / FEA / Peridynamics
+            if d.cat == Cat::Flexible || k.starts_with("fe_") || k == "peri_solid" {
+                return (Color32::from_rgb(54, 170, 138), "FLEX", "Flexible / FE");
+            }
+            // 5. Constraints / Joints / Connections / Flow links
+            if d.cat == Cat::Connection
+                || k.contains("valve")
+                || k.contains("pipe")
+                || k.contains("duct")
+                || k.contains("spring")
+                || k.contains("damper")
+                || k.contains("gear")
+                || k.contains("clutch")
+                || k.contains("brake")
+                || k.contains("bushing")
+                || matches!(k, "th_cond" | "th_conv" | "th_rad" | "el_r" | "el_l" | "el_c" | "el_switch" | "el_diode" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_motion_link" | "mag_winding")
+            {
+                return (Color32::from_rgb(214, 140, 52), "CONN", "Constraint / link");
+            }
+            // 6. Rigid / physical bodies, vehicles, domains, reactors
+            (Color32::from_rgb(74, 142, 212), "BODY", "Body / part")
+        }
+        MapColorMode::Solver => match d.physics_lib() {
+            "Cantera" => (Color32::from_rgb(58, 168, 108), "CANTERA", "Cantera"),
+            "FluidX3D" => (Color32::from_rgb(52, 126, 226), "FLUIDX3D", "FluidX3D"),
+            "Circuit engine" => (Color32::from_rgb(220, 84, 82), "CIRCUIT", "Circuit engine"),
+            "Thermal network" => (Color32::from_rgb(230, 120, 44), "THERMAL", "Thermal network"),
+            "Gas network" => (Color32::from_rgb(46, 176, 188), "GAS", "Gas network"),
+            "Refrigerant cycle" => (Color32::from_rgb(48, 178, 152), "REFRIG", "Refrigerant"),
+            "Valvetrain engine" => (Color32::from_rgb(190, 146, 76), "VALVE", "Valvetrain"),
+            "WBM" => (Color32::from_rgb(168, 106, 218), "WBM", "WBM acoustics"),
+            _ => (Color32::from_rgb(78, 136, 210), "CHRONO", "Chrono"),
+        },
+        MapColorMode::Status => {
+            let mut has_err = false;
+            let mut has_warn = false;
+            for iss in issues {
+                if iss.comp == Some(c.id) {
+                    if iss.error {
+                        has_err = true;
+                    } else {
+                        has_warn = true;
+                    }
+                }
+            }
+            if has_err {
+                return (Color32::from_rgb(220, 72, 68), "ERROR", "Error");
+            }
+            if has_warn {
+                return (Color32::from_rgb(222, 156, 44), "WARN", "Warning");
+            }
+            let has_param = c.params.values().any(|v| matches!(v, omp::model::Value::Param(_))) || !c.fn_exprs.is_empty();
+            if has_param {
+                return (Color32::from_rgb(62, 162, 206), "PARAM", "Parameterized");
+            }
+            let wired = project.connections.iter().any(|cn| cn.a.comp == c.id || cn.b.comp == c.id);
+            if !wired && !d.interfaces.is_empty() {
+                return (Color32::from_rgb(128, 134, 146), "UNWIRED", "Unwired");
+            }
+            (Color32::from_rgb(64, 166, 102), "OK", "Valid")
+        }
+    }
+}
+
 pub struct Canvas {
     pub pan: Vec2,
     pub zoom: f32,
@@ -93,6 +335,20 @@ pub struct Canvas {
     pub placing_sub: Option<String>,
     /// note shown in the hint line (what the last action did)
     pub info: Option<String>,
+    /// live search filter for components placed on the map (entered in the Model Tree)
+    pub search: String,
+    /// whether the Autodesk Fusion-style Model Tree overlay on the left of the map is expanded
+    pub tree_open: bool,
+    /// one-shot request to pan/center the map onto this component id
+    pub focus_comp: Option<u32>,
+    /// if true, `focus_comp` only pans when the component is currently off-screen
+    pub focus_if_offscreen: bool,
+    /// screen rect of the map viewport on the last frame (anchor for the Model Tree overlay)
+    pub last_rect: Rect,
+    /// how component boxes and icons are colored on the map
+    pub color_mode: MapColorMode,
+    /// automatically attach connections to the facing sides of their boxes (shortest lines)
+    pub tidy_lines: bool,
 }
 
 impl Default for Canvas {
@@ -114,8 +370,60 @@ impl Default for Canvas {
             multi: vec![],
             placing_sub: None,
             info: None,
+            search: String::new(),
+            tree_open: true,
+            focus_comp: None,
+            focus_if_offscreen: false,
+            last_rect: Rect::NOTHING,
+            color_mode: MapColorMode::PartType,
+            tidy_lines: true,
         }
     }
+}
+
+/// Returns true if placed component `c` matches the lowercase search query (space-separated AND tokens
+/// across component name, kind, category, physics reference, subassembly name, bound geometry, and note).
+pub fn comp_matches_search(c: &omp::model::Component, project: &Project, query_lc: &str) -> bool {
+    let q = query_lc.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let name_lc = c.name.to_lowercase();
+    let kind_lc = c.kind.to_lowercase();
+    let note_lc = c.note.to_lowercase();
+    let sub_lc = c.sub.as_ref().map(|s| s.def.to_lowercase()).unwrap_or_default();
+    let (def_name, def_cat, def_dim, def_phys) = library::def(&c.kind)
+        .map(|d| (d.name.to_lowercase(), d.cat.name().to_lowercase(), d.dim.short().to_lowercase(), d.physics_ref().to_lowercase()))
+        .unwrap_or_default();
+    let (geom_name, geom_reg) = c
+        .geom
+        .as_ref()
+        .map(|gr| {
+            let gn = project.geometry(gr.asset_id).map(|a| a.name.to_lowercase()).unwrap_or_default();
+            let gr_name = gr.region.as_deref().unwrap_or("").to_lowercase();
+            (gn, gr_name)
+        })
+        .unwrap_or_default();
+    q.split_whitespace().all(|tok| {
+        name_lc.contains(tok)
+            || kind_lc.contains(tok)
+            || def_name.contains(tok)
+            || def_cat.contains(tok)
+            || def_dim.contains(tok)
+            || def_phys.contains(tok)
+            || sub_lc.contains(tok)
+            || geom_name.contains(tok)
+            || geom_reg.contains(tok)
+            || note_lc.contains(tok)
+    })
+}
+
+fn dim_color(col: Color32, bg: Color32, t: f32) -> Color32 {
+    let inv = 1.0 - t;
+    let r = (col.r() as f32 * inv + bg.r() as f32 * t).round().clamp(0.0, 255.0) as u8;
+    let g = (col.g() as f32 * inv + bg.g() as f32 * t).round().clamp(0.0, 255.0) as u8;
+    let b = (col.b() as f32 * inv + bg.b() as f32 * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(r, g, b, col.a())
 }
 
 impl Canvas {
@@ -414,16 +722,55 @@ pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
     out
 }
 
-/// Side and position of an interface on its box.
-fn interface_place(c: &omp::model::Component, interface: &str) -> Option<InterfacePlace> {
-    let (_, p, ..) = interface_positions(c).into_iter().find(|x| x.0 == interface)?;
-    Some(nearest_side(comp_rect(c), p))
+/// Outward unit normal for a box side (canvas/screen coordinates).
+fn side_outward(side: Side) -> Vec2 {
+    match side {
+        Side::Left => Vec2::new(-1.0, 0.0),
+        Side::Right => Vec2::new(1.0, 0.0),
+        Side::Top => Vec2::new(0.0, -1.0),
+        Side::Bottom => Vec2::new(0.0, 1.0),
+    }
 }
 
 impl Canvas {
+    /// Toggles automatic facing-side attachment ("Tidy lines").
+    /// Turning it on attaches all connections to their facing sides; turning it off freezes
+    /// any `auto_sides` connections at their current box sides so moving boxes won't re-side them.
+    pub fn set_tidy_lines(&mut self, project: &mut Project, on: bool) -> bool {
+        self.tidy_lines = on;
+        let mut changed = false;
+        if on {
+            for c in &mut project.connections {
+                if !c.auto_sides || c.ends.is_some() {
+                    c.auto_sides = true;
+                    c.ends = None;
+                    changed = true;
+                }
+            }
+        } else {
+            let ends = conn_points(project);
+            let boxes: HashMap<u32, Rect> = project
+                .components
+                .iter()
+                .map(|c| (c.id, Rect::from_center_size(Pos2::new(c.pos[0], c.pos[1]), comp_size(c))))
+                .collect();
+            for (ci, c) in project.connections.iter_mut().enumerate() {
+                if c.auto_sides {
+                    if let (Some((pa, pb)), Some(&ra), Some(&rb)) = (ends.get(ci).copied().flatten(), boxes.get(&c.a.comp), boxes.get(&c.b.comp)) {
+                        c.ends = Some([nearest_side(ra, pa), nearest_side(rb, pb)]);
+                    }
+                    c.auto_sides = false;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Connects `a` and `b` (optionally with fixed interfaces): directly when the interface pair is
     /// obvious, else through the interface-choice popup. Returns true if the project changed.
     pub fn request_connection(&mut self, project: &mut Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>, ends: Option<[InterfacePlace; 2]>, auto_sides: bool) -> bool {
+        let auto_sides = auto_sides || (self.tidy_lines && ends.is_none());
         let names = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
         let pairs = omp::validate::interface_pairs(project, a, pa, b, pb);
         if pairs.is_empty() {
@@ -540,9 +887,13 @@ impl Canvas {
         // margin: a line bend or a note at the edge of the content keeps clear of the panel border
         let (lo, hi) = (lo - Vec2::splat(24.0), hi + Vec2::splat(24.0));
         let size = hi - lo;
-        self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(0.3, 1.6);
+        // leave room on the left for the floating Model Tree overlay when open
+        let left_pad = if self.tree_open && rect.width() > 540.0 { 244.0 } else { 0.0 };
+        let avail_w = (rect.width() - left_pad).max(120.0);
+        self.zoom = (avail_w / size.x).min(rect.height() / size.y).clamp(0.3, 1.6);
         let center = (lo.to_vec2() + hi.to_vec2()) * 0.5;
-        self.pan = rect.size() * 0.5 - center * self.zoom;
+        let view_center = Vec2::new(left_pad + avail_w * 0.5, rect.height() * 0.5);
+        self.pan = view_center - center * self.zoom;
     }
 
     /// Draws and edits the model map. Returns true if the project changed.
@@ -551,10 +902,24 @@ impl Canvas {
         let avail = ui.available_size();
         let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
         let rect = resp.rect;
+        self.last_rect = rect;
         let origin = rect.min;
         if self.fit_request {
             self.fit(project, rect);
             self.fit_request = false;
+        }
+        if let Some(fid) = self.focus_comp.take()
+            && let Some(c) = project.comp(fid)
+        {
+            let left_pad = if self.tree_open && rect.width() > 540.0 { 244.0 } else { 0.0 };
+            let vis_rect = Rect::from_min_max(Pos2::new(rect.left() + left_pad, rect.top()), rect.max);
+            let cur_screen = self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1]));
+            if !self.focus_if_offscreen || !vis_rect.shrink(32.0).contains(cur_screen) {
+                self.zoom = self.zoom.max(0.85);
+                let target_center = vis_rect.center() - origin;
+                self.pan = target_center - Vec2::new(c.pos[0], c.pos[1]) * self.zoom;
+            }
+            self.focus_if_offscreen = false;
         }
         let dark = ui.visuals().dark_mode;
         let bg = if dark { Color32::from_rgb(30, 32, 38) } else { Color32::from_rgb(246, 247, 250) };
@@ -580,15 +945,59 @@ impl Canvas {
             }
         }
 
-        let pointer = resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()));
+        let dnd_active = resp.dnd_hover_payload::<&'static str>().is_some() || resp.dnd_release_payload::<&'static str>().is_some();
+        let pointer = if resp.hovered() || !matches!(self.drag, Drag::None) || dnd_active {
+            resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()))
+        } else {
+            None
+        };
         let shift = ui.input(|i| i.modifiers.shift);
         let mut action: Option<Action> = None;
 
+        // connection attachment points (canvas), computed first so rearranged interfaces
+        // live at their actual attachment location(s) instead of leaving orphaned default-side dots
+        let ends = conn_points(project);
         // interface screen positions
         let mut interfaces: Vec<(InterfaceRef, Pos2, Domain, bool, Vec2)> = vec![];
-        for c in &project.components {
-            for (name, p, d, owner, dir) in interface_positions(c) {
-                interfaces.push((InterfaceRef { comp: c.id, interface: name }, self.to_screen(origin, p), d, owner, dir));
+        {
+            let mut has_default_conn: std::collections::HashSet<(u32, &str)> = Default::default();
+            let mut rearranged_pts: HashMap<(u32, &str), Vec<Pos2>> = HashMap::new();
+            for (c, e) in project.connections.iter().zip(&ends) {
+                let Some((pa, pb)) = *e else { continue };
+                if c.auto_sides || c.ends.is_some() {
+                    for (r, pt) in [(&c.a, pa), (&c.b, pb)] {
+                        let pts = rearranged_pts.entry((r.comp, r.interface.as_str())).or_default();
+                        if !pts.iter().any(|q| q.distance(pt) < 0.5) {
+                            pts.push(pt);
+                        }
+                    }
+                } else {
+                    has_default_conn.insert((c.a.comp, c.a.interface.as_str()));
+                    has_default_conn.insert((c.b.comp, c.b.interface.as_str()));
+                }
+            }
+            for c in &project.components {
+                let cr = comp_rect(c);
+                for (name, p_def, d, owner, dir_def) in interface_positions(c) {
+                    let key = (c.id, name.as_str());
+                    if let Some(pts) = rearranged_pts.get(&key)
+                        && !pts.is_empty()
+                    {
+                        let keep_def = has_default_conn.contains(&key);
+                        if keep_def {
+                            interfaces.push((InterfaceRef { comp: c.id, interface: name.clone() }, self.to_screen(origin, p_def), d, owner, dir_def));
+                        }
+                        for &pt in pts {
+                            if keep_def && pt.distance(p_def) < 0.5 {
+                                continue;
+                            }
+                            let dir = side_outward(nearest_side(cr, pt).side);
+                            interfaces.push((InterfaceRef { comp: c.id, interface: name.clone() }, self.to_screen(origin, pt), d, owner, dir));
+                        }
+                    } else {
+                        interfaces.push((InterfaceRef { comp: c.id, interface: name }, self.to_screen(origin, p_def), d, owner, dir_def));
+                    }
+                }
             }
         }
         let interface_r = (6.0 * self.zoom).clamp(4.5, 9.0);
@@ -611,7 +1020,6 @@ impl Canvas {
         let hit_corner = |p: Pos2| -> Option<u32> { comp_rects.iter().rev().find(|(_, r)| r.right_bottom().distance(p) < 9.0).map(|(id, _)| *id) };
         let find_interface = |r: &InterfaceRef| interfaces.iter().find(|x| &x.0 == r);
         // connection polylines (screen)
-        let ends = conn_points(project);
         let paths: Vec<Option<(Vec<Pos2>, Domain)>> = project
             .connections
             .iter()
@@ -761,16 +1169,55 @@ impl Canvas {
                             c.interface_places.insert(interface.clone(), InterfacePlace { side: pl.side, order: pl.order });
                             changed = true;
                         }
+                        // keep any rearranged connections attached to this interface in sync with the new side
+                        let comp_box: HashMap<u32, Rect> = project.components.iter().map(|c| (c.id, comp_rect(c))).collect();
+                        for (ci, conn) in project.connections.iter_mut().enumerate() {
+                            let a_match = conn.a.comp == from_comp && conn.a.interface == *interface;
+                            let b_match = conn.b.comp == from_comp && conn.b.interface == *interface;
+                            if !a_match && !b_match {
+                                continue;
+                            }
+                            if conn.auto_sides {
+                                if let (Some((pa, pb)), Some(&ra), Some(&rb)) = (ends.get(ci).copied().flatten(), comp_box.get(&conn.a.comp), comp_box.get(&conn.b.comp)) {
+                                    let ea = if a_match { pl } else { nearest_side(ra, pa) };
+                                    let eb = if b_match { pl } else { nearest_side(rb, pb) };
+                                    conn.auto_sides = false;
+                                    conn.ends = Some([ea, eb]);
+                                    changed = true;
+                                }
+                            } else if let Some([ea, eb]) = conn.ends.as_mut() {
+                                if a_match {
+                                    *ea = pl;
+                                }
+                                if b_match {
+                                    *eb = pl;
+                                }
+                                changed = true;
+                            }
+                        }
                         self.message = None;
                     } else if let Some(i) = on_interface {
                         // dropped on an interface: that interface is the other end
                         let to = interfaces[i].0.clone();
-                        let ends = if from_interface.is_some() || self.edit_conn {
+                        let to_pos = interfaces[i].1;
+                        let ends = if self.edit_conn {
                             None
+                        } else if from_interface.is_some() {
+                            // preserve exact attachment sides if either interface dot was rearranged
+                            let a_rearranged = project.comp(from_comp).and_then(|c| interface_positions(c).into_iter().find(|x| Some(x.0.as_str()) == from_interface.as_deref())).is_some_and(|(_, p0, ..)| self.to_canvas(origin, start).distance(p0) > 0.5);
+                            let b_rearranged = project.comp(to.comp).and_then(|c| interface_positions(c).into_iter().find(|x| x.0 == to.interface)).is_some_and(|(_, p0, ..)| self.to_canvas(origin, to_pos).distance(p0) > 0.5);
+                            if a_rearranged || b_rearranged {
+                                match (project.comp(from_comp).map(comp_rect), project.comp(to.comp).map(comp_rect)) {
+                                    (Some(ra), Some(rb)) => Some([nearest_side(ra, self.to_canvas(origin, start)), nearest_side(rb, self.to_canvas(origin, to_pos))]),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
                         } else {
                             let ra = own.unwrap();
                             let a_place = nearest_side(Rect::from_min_max(self.to_canvas(origin, ra.min), self.to_canvas(origin, ra.max)), self.to_canvas(origin, start));
-                            project.comp(to.comp).and_then(|c| interface_place(c, &to.interface)).map(|b_place| [a_place, b_place])
+                            project.comp(to.comp).map(|c| [a_place, nearest_side(comp_rect(c), self.to_canvas(origin, to_pos))])
                         };
                         changed |= self.request_connection(project, from_comp, from_interface.as_deref(), to.comp, Some(&to.interface), ends, self.edit_conn);
                     } else if let Some(b) = target {
@@ -778,10 +1225,7 @@ impl Canvas {
                         let crect = |id: u32| project.comp(id).map(comp_rect);
                         let ends = match (crect(from_comp), crect(b)) {
                             (Some(ra), Some(rb)) if !self.edit_conn => {
-                                let a_place = match &from_interface {
-                                    Some(interface) => project.comp(from_comp).and_then(|c| interface_place(c, interface)).unwrap_or(nearest_side(ra, self.to_canvas(origin, start))),
-                                    None => nearest_side(ra, self.to_canvas(origin, start)),
-                                };
+                                let a_place = nearest_side(ra, self.to_canvas(origin, start));
                                 Some([a_place, nearest_side(rb, self.to_canvas(origin, p))])
                             }
                             _ => None,
@@ -1010,14 +1454,38 @@ impl Canvas {
                 if ui.button("Duplicate").clicked() {
                     if let Some(c) = project.comp(id).cloned() {
                         let nid = project.add(&c.kind, [c.pos[0] + 30.0, c.pos[1] + 30.0]);
+                        let auto_aid = project.comp(nid).and_then(|n| n.geom.as_ref().map(|g| g.asset_id));
+                        let cloned_geom = c.geom.as_ref().map(|gr| {
+                            if let Some(mut asset_copy) = project.geometry(gr.asset_id).cloned() {
+                                asset_copy.name = project.unique_geometry_name(&format!("{} Copy", asset_copy.name));
+                                let new_aid = project.add_geometry(asset_copy);
+                                omp::geom::GeomRef {
+                                    asset_id: new_aid,
+                                    region: gr.region.clone(),
+                                    profile: gr.profile.clone(),
+                                    interfaces: Vec::new(),
+                                }
+                            } else {
+                                gr.clone()
+                            }
+                        });
                         if let Some(n) = project.comp_mut(nid) {
                             n.params = c.params.clone();
-                            n.fe = c.fe.clone();
+                            n.units = c.units.clone();
+                            n.fn_exprs = c.fn_exprs.clone();
+                            n.geom = cloned_geom;
                             if c.sub.is_some() {
                                 n.sub = c.sub.clone();
                                 n.size = c.size;
                             }
                         }
+                        if let Some(aid) = auto_aid
+                            && project.comp(nid).is_none_or(|n| n.geom.as_ref().is_none_or(|g| g.asset_id != aid))
+                            && !project.components.iter().any(|x| x.geom.as_ref().is_some_and(|g| g.asset_id == aid))
+                        {
+                            project.geometries.retain(|g| g.id != aid);
+                        }
+                        omp::geom::sync::sync_geometries(project);
                         self.selected = Some(Selection::Comp(nid));
                         changed = true;
                     }
@@ -1113,31 +1581,58 @@ impl Canvas {
         });
 
         // ---------------------------------------------------------------- drawing
+        let query_lc = self.search.trim().to_lowercase();
+        let search_active = !query_lc.is_empty();
+        let matched_ids: std::collections::HashSet<u32> = if search_active {
+            project
+                .components
+                .iter()
+                .filter(|c| comp_matches_search(c, project, &query_lc))
+                .map(|c| c.id)
+                .collect()
+        } else {
+            Default::default()
+        };
+
         let bad_conn: Vec<usize> = issues.iter().filter(|i| i.error).filter_map(|i| i.conn).collect();
-        // ends of side-attached lines, painted over the boxes so they stay visible:
-        // (point, direction into the line, color, interface label)
-        let mut end_marks: Vec<(Pos2, Vec2, Pos2, Color32, Option<String>)> = vec![];
+        // interface labels for side-attached lines on multi-interface boxes, painted over boxes
+        // (point, direction into the line, box center, interface label, dimmed)
+        let mut end_labels: Vec<(Pos2, Vec2, Pos2, String, bool)> = vec![];
         let hover_conn = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() { hit_conn(p).map(|x| x.0) } else { None });
         for (i, c) in paths.iter().enumerate() {
             let Some((pts, dom)) = c else { continue };
             let sel = self.selected == Some(Selection::Conn(i));
-            let w = if sel { 3.5 } else { 2.2 } * self.zoom.sqrt();
-            let col = if bad_conn.contains(&i) {
+            let conn = &project.connections[i];
+            let a_match = !search_active || matched_ids.contains(&conn.a.comp);
+            let b_match = !search_active || matched_ids.contains(&conn.b.comp);
+            let (conn_dim_t, width_scale) = if !search_active || sel || (a_match && b_match) {
+                (0.0_f32, 1.0_f32)
+            } else if a_match || b_match {
+                (0.50_f32, 0.85_f32)
+            } else {
+                (0.80_f32, 0.65_f32)
+            };
+            let w = if sel { 3.5 } else { 2.2 * width_scale } * self.zoom.sqrt();
+            let base_col = if bad_conn.contains(&i) {
                 Color32::from_rgb(235, 80, 70)
             } else if sel {
                 Color32::from_rgb(255, 230, 90)
             } else {
                 rgb(dom.color())
             };
+            let col = if conn_dim_t > 0.0 { dim_color(base_col, bg, conn_dim_t) } else { base_col };
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, col)));
-            // lines attached to a box side (not at the interface): dot + interface name on multi-interface boxes
-            let conn = &project.connections[i];
-            if conn.auto_sides || conn.ends.is_some() {
+            // lines attached to a box side: label the interface on multi-interface boxes (dot is drawn via `interfaces`)
+            if (conn.auto_sides || conn.ends.is_some()) && self.zoom > 0.55 {
                 for (end, r, q) in [(0usize, &conn.a, pts[1]), (1, &conn.b, pts[pts.len() - 2])] {
-                    let at = if end == 0 { pts[0] } else { pts[pts.len() - 1] };
                     let multi = project.comp(r.comp).map(|c| library::interfaces_of(c).len() > 1).unwrap_or(false);
+                    if !multi {
+                        continue;
+                    }
+                    let at = if end == 0 { pts[0] } else { pts[pts.len() - 1] };
                     let center = comp_rects.iter().find(|x| x.0 == r.comp).map(|x| x.1.center()).unwrap_or(at);
-                    end_marks.push((at, (q - at).normalized(), center, col, if multi && self.zoom > 0.55 { Some(r.interface.clone()) } else { None }));
+                    let end_dim = search_active && !sel && !matched_ids.contains(&r.comp);
+                    end_labels.push((at, (q - at).normalized(), center, r.interface.clone(), end_dim));
                 }
             }
             if sel || hover_conn == Some(i) {
@@ -1156,7 +1651,12 @@ impl Canvas {
             let sig_col = if dark { Color32::from_rgb(150, 160, 185) } else { Color32::from_rgb(105, 115, 140) };
             for (a, b) in signal_links(project) {
                 let (Some(ra), Some(rb)) = (comp_rects.iter().find(|x| x.0 == a).map(|x| x.1), comp_rects.iter().find(|x| x.0 == b).map(|x| x.1)) else { continue };
-                paint_signal_link(&painter, ra, rb, sig_col, self.zoom);
+                let col = if search_active && !(matched_ids.contains(&a) && matched_ids.contains(&b)) {
+                    dim_color(sig_col, bg, 0.78)
+                } else {
+                    sig_col
+                };
+                paint_signal_link(&painter, ra, rb, col, self.zoom);
             }
         }
         if let Drag::Wire(from, start) = &self.drag {
@@ -1192,17 +1692,40 @@ impl Canvas {
         }
         let fs = (12.0 * self.zoom).clamp(7.0, 18.0);
         let mut issue_tip: Option<(Rect, Vec<(bool, String)>, bool)> = None;
+        let mut legend_items: Vec<(&'static str, Color32)> = Vec::new();
+        // component name labels are collected here and painted AFTER all connection lines and interface dots
+        // so component names are never obscured by bottom-edge dots or outgoing wires
+        let mut comp_labels: Vec<(Rect, std::sync::Arc<egui::Galley>, Color32)> = Vec::new();
         for c in &project.components {
             let def = library::def(&c.kind);
             // a subassembly block has its own colour and band text
-            let (dc, tag) = match (&c.sub, def) {
-                (Some(_), _) => (Color32::from_rgb(150, 110, 215), "SUBASSEMBLY"),
-                (None, Some(d)) => (rgb(d.dim.color()), d.dim.short()),
+            let (base_dc, tag, legend_lbl) = match (&c.sub, def) {
+                (Some(_), _) => (Color32::from_rgb(150, 110, 215), "SUBASSEMBLY", "Subassembly"),
+                (None, Some(d)) => comp_color_and_tag(self.color_mode, c, d, project, issues),
                 (None, None) => continue,
             };
+            if !legend_items.iter().any(|(l, _)| *l == legend_lbl) {
+                legend_items.push((legend_lbl, base_dc));
+            }
             let r = Rect::from_center_size(self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])), comp_size(c) * self.zoom);
             let sel = self.selected == Some(Selection::Comp(c.id)) || self.multi.contains(&c.id);
-            let fill = if dark { Color32::from_rgb(44, 47, 56) } else { Color32::WHITE };
+            let is_match = !search_active || matched_ids.contains(&c.id);
+            let dimmed = search_active && !is_match;
+            let search_hl = search_active && is_match;
+            let base_fill = if dark { Color32::from_rgb(44, 47, 56) } else { Color32::WHITE };
+            let fill = if dimmed { dim_color(base_fill, bg, 0.74) } else { base_fill };
+            let dc = if dimmed { dim_color(base_dc, bg, 0.76) } else { base_dc };
+            let band_text_col = if dimmed { dim_color(Color32::WHITE, bg, 0.72) } else { Color32::WHITE };
+            let label_col = if dimmed { dim_color(text_col, bg, 0.76) } else { text_col };
+
+            if search_hl {
+                let glow = if dark {
+                    Color32::from_rgba_unmultiplied(64, 165, 255, 62)
+                } else {
+                    Color32::from_rgba_unmultiplied(35, 132, 245, 48)
+                };
+                painter.rect_filled(r.expand(5.5), CornerRadius::same(12), glow);
+            }
             if c.sub.is_some() {
                 // stacked sheets behind the block
                 for k in [2.0_f32, 1.0] {
@@ -1210,11 +1733,11 @@ impl Canvas {
                     painter.rect_stroke(r.translate(Vec2::new(4.0 * k, 4.0 * k)), CornerRadius::same(8), Stroke::new(1.0, dc.gamma_multiply(0.6)), StrokeKind::Outside);
                 }
             }
-            painter.rect_filled(r.translate(Vec2::new(2.0, 3.0)), CornerRadius::same(8), Color32::from_black_alpha(40));
+            painter.rect_filled(r.translate(Vec2::new(2.0, 3.0)), CornerRadius::same(8), Color32::from_black_alpha(if dimmed { 10 } else { 40 }));
             painter.rect_filled(r, CornerRadius::same(8), fill);
             let band = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + 13.0 * self.zoom));
             painter.rect_filled(band, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, dc);
-            painter.text(band.center(), Align2::CENTER_CENTER, tag, FontId::proportional(9.0 * self.zoom.max(0.8)), Color32::WHITE);
+            painter.text(band.center(), Align2::CENTER_CENTER, tag, FontId::proportional(9.0 * self.zoom.max(0.8)), band_text_col);
             let body = Rect::from_min_max(Pos2::new(r.left() + 3.0, band.bottom() + 2.0), Pos2::new(r.right() - 3.0, r.bottom() - 3.0));
             match self.texture(ui.ctx(), c) {
                 Some(tex) => {
@@ -1222,21 +1745,29 @@ impl Canvas {
                     let ts = tex.size_vec2();
                     let k = (body.width() / ts.x).min(body.height() / ts.y);
                     let ir = Rect::from_center_size(body.center(), ts * k);
-                    painter.image(tex.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    let tint = if dimmed { Color32::from_white_alpha(65) } else { Color32::WHITE };
+                    painter.image(tex.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
                 }
                 None => {
                     if let Some(s) = &c.sub {
                         // definition name and size of the block; the ports are labelled at the sides
                         painter.text(body.center() + Vec2::new(0.0, -5.0 * self.zoom), Align2::CENTER_CENTER, s.def.clone(), FontId::proportional((12.5 * self.zoom).clamp(8.0, 20.0)), dc);
                         let sub = format!("{} port(s){}", s.ports.len(), if c.params.is_empty() { String::new() } else { format!(" · {} parameter(s)", c.params.len()) });
-                        painter.text(body.center() + Vec2::new(0.0, 9.0 * self.zoom), Align2::CENTER_CENTER, sub, FontId::proportional((9.5 * self.zoom).clamp(7.0, 13.0)), text_col.gamma_multiply(0.6));
+                        painter.text(body.center() + Vec2::new(0.0, 9.0 * self.zoom), Align2::CENTER_CENTER, sub, FontId::proportional((9.5 * self.zoom).clamp(7.0, 13.0)), label_col.gamma_multiply(0.6));
                     } else if let Some(def) = def {
                         let fs_icon = (22.0 * self.zoom * (body.height() / (BOX_H - 15.0) / self.zoom.max(1e-3)).min(body.width() / (BOX_W - 6.0) / self.zoom.max(1e-3)).clamp(0.6, 4.0)).max(6.0);
                         super::icons::paint(&painter, Rect::from_center_size(body.center(), Vec2::splat(1.25 * fs_icon)), super::icons::kind(def.kind), dc);
                     }
                 }
             }
-            painter.rect_stroke(r, CornerRadius::same(8), Stroke::new(if sel { 2.5 } else { 1.0 }, if sel { Color32::from_rgb(255, 210, 60) } else { dc.gamma_multiply(0.8) }), StrokeKind::Outside);
+            let (stroke_w, stroke_col) = if sel {
+                (2.5, Color32::from_rgb(255, 210, 60))
+            } else if search_hl {
+                (2.4, Color32::from_rgb(56, 152, 255))
+            } else {
+                (1.0, dc.gamma_multiply(0.8))
+            };
+            painter.rect_stroke(r, CornerRadius::same(8), Stroke::new(stroke_w, stroke_col), StrokeKind::Outside);
             // resize handle (selected box or hovered corner)
             let corner_hover = pointer.map(|p| r.right_bottom().distance(p) < 9.0).unwrap_or(false);
             if sel || corner_hover {
@@ -1248,19 +1779,19 @@ impl Canvas {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
                 }
             }
-            // the name sits on a background patch: a line leaving the bottom side stays readable under it
-            let name_galley = painter.layout_no_wrap(c.name.clone(), FontId::proportional(fs), text_col);
-            let name_rect = Rect::from_min_size(Pos2::new(r.center().x - name_galley.size().x * 0.5, r.bottom() + 3.0), name_galley.size());
-            painter.rect_filled(name_rect.expand2(Vec2::new(3.0, 0.0)), 2.0, bg.gamma_multiply(0.92));
-            painter.galley(name_rect.min, name_galley, text_col);
+            // defer name painting until after interface dots so bottom-side dots never cover the label
+            let name_galley = painter.layout_no_wrap(c.name.clone(), FontId::proportional(fs), label_col);
+            let name_rect = Rect::from_min_size(Pos2::new(r.center().x - name_galley.size().x * 0.5, r.bottom() + 4.0), name_galley.size());
+            comp_labels.push((name_rect, name_galley, label_col));
             // validation badge
             let mine: Vec<&Issue> = issues.iter().filter(|i| i.comp == Some(c.id)).collect();
             if !mine.is_empty() {
                 let err = mine.iter().any(|i| i.error);
-                let col = if err { Color32::from_rgb(235, 80, 70) } else { Color32::from_rgb(240, 170, 50) };
+                let base_col = if err { Color32::from_rgb(235, 80, 70) } else { Color32::from_rgb(240, 170, 50) };
+                let col = if dimmed { dim_color(base_col, bg, 0.74) } else { base_col };
                 let bc = Pos2::new(r.right() - 2.0, r.top() + 2.0);
                 painter.circle_filled(bc, 8.0, col);
-                painter.text(bc, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), Color32::WHITE);
+                painter.text(bc, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), band_text_col);
                 if pointer.map(|p| p.distance(bc) < 10.0 || r.contains(p)).unwrap_or(false) && matches!(self.drag, Drag::None) {
                     // painted last (over every box, line and interface) once all boxes are drawn
                     let t = mine.iter().map(|i| (i.error, i.msg.clone())).collect::<Vec<_>>();
@@ -1273,27 +1804,24 @@ impl Canvas {
             painter.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(120, 170, 255, 30));
             painter.rect_stroke(band, 0.0, Stroke::new(1.0, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
         }
-        // line ends on top of the boxes
-        for (at, dir, center, col, label) in &end_marks {
-            let r = (3.2 * self.zoom.sqrt()).max(2.6);
-            painter.circle_filled(*at, r + 1.2, bg);
-            painter.circle_filled(*at, r, *col);
-            if let Some(l) = label {
-                // beside the line, on the side away from the box
-                let perp = Vec2::new(dir.y, -dir.x);
-                // a line leaving the bottom side runs past the name of the box: the label goes below the name
-                let along = 14.0 * self.zoom.sqrt() + if dir.y > 0.5 { fs * 1.4 } else { 0.0 };
-                let off = |sg: f32| *at + *dir * along + perp * 9.0 * sg;
-                let lp = if off(1.0).distance(*center) >= off(-1.0).distance(*center) { off(1.0) } else { off(-1.0) };
-                painter.text(lp, Align2::CENTER_CENTER, l, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), text_col.gamma_multiply(0.75));
-            }
+        // interface labels for side-attached lines on multi-interface boxes
+        for (at, dir, center, label, end_dim) in &end_labels {
+            // beside the line, on the side away from the box
+            let perp = Vec2::new(dir.y, -dir.x);
+            // a line leaving the bottom side runs past the name of the box: the label goes below the name
+            let along = 14.0 * self.zoom.sqrt() + if dir.y > 0.5 { fs * 1.4 } else { 0.0 };
+            let off = |sg: f32| *at + *dir * along + perp * 9.0 * sg;
+            let lp = if off(1.0).distance(*center) >= off(-1.0).distance(*center) { off(1.0) } else { off(-1.0) };
+            let lcol = if *end_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.75) };
+            painter.text(lp, Align2::CENTER_CENTER, label, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), lcol);
         }
         // interfaces
         let connected: std::collections::HashSet<&InterfaceRef> = project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
         let mut hovered_interface: Option<String> = None;
         let block_ids: std::collections::HashSet<u32> = project.components.iter().filter(|c| c.sub.is_some()).map(|c| c.id).collect();
         for (pr, p, dom, owner, dir) in &interfaces {
-            let col = rgb(dom.color());
+            let iface_dim = search_active && !matched_ids.contains(&pr.comp);
+            let col = if iface_dim { dim_color(rgb(dom.color()), bg, 0.78) } else { rgb(dom.color()) };
             let is_con = connected.contains(pr);
             if block_ids.contains(&pr.comp) && self.zoom > 0.55 {
                 // port name inside the block, next to the port
@@ -1306,7 +1834,8 @@ impl Canvas {
                 } else {
                     (Align2::CENTER_BOTTOM, Vec2::new(0.0, -interface_r - 3.0))
                 };
-                painter.text(*p + off, anchor, &pr.interface, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), text_col.gamma_multiply(0.8));
+                let pcol = if iface_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.8) };
+                painter.text(*p + off, anchor, &pr.interface, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), pcol);
             }
             if *owner {
                 let r = Rect::from_center_size(*p, Vec2::splat(interface_r * 1.8));
@@ -1331,11 +1860,25 @@ impl Canvas {
                 }
             }
         }
+        // component name labels painted after all lines and interface dots so they stay cleanly readable
+        let label_pill_bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 228);
+        for (name_rect, name_galley, label_col) in comp_labels {
+            painter.rect_filled(name_rect.expand2(Vec2::new(4.0, 1.0)), CornerRadius::same(3), label_pill_bg);
+            painter.galley(name_rect.min, name_galley, label_col);
+        }
         for (i, n) in project.notes.iter().enumerate() {
             let s = self.to_screen(origin, Pos2::new(n.pos[0], n.pos[1]));
             let sel = self.selected == Some(Selection::Note(i));
-            let galley = painter.layout(n.text.clone(), note_font.clone(), if sel { Color32::from_rgb(255, 210, 60) } else { text_col.gamma_multiply(0.75) }, note_wrap);
-            painter.galley(s, galley, text_col);
+            let note_dim = search_active && !sel && !n.text.to_lowercase().contains(&query_lc);
+            let ncol = if sel {
+                Color32::from_rgb(255, 210, 60)
+            } else if note_dim {
+                dim_color(text_col, bg, 0.80)
+            } else {
+                text_col.gamma_multiply(0.75)
+            };
+            let galley = painter.layout(n.text.clone(), note_font.clone(), ncol, note_wrap);
+            painter.galley(s, galley, ncol);
         }
         if let Some(t) = hovered_interface
             && let Some(p) = pointer {
@@ -1398,7 +1941,7 @@ impl Canvas {
         } else if self.multi.len() >= 2 {
             format!("{} components selected: drag to move them together · right-click: create a subassembly · Del: delete · click the background to deselect", self.multi.len())
         } else if project.components.is_empty() {
-            "Drag a component from the library on the left onto the map (or click it, then click here). Drag from an interface to another interface to connect.".into()
+            "Open Component Library (top-left) and drag a component onto the map (or click it, then click here). Drag from an interface to another interface to connect.".into()
         } else {
             "drag: move / pan · shift+click or shift+drag: select several (right-click: create a subassembly) · double-click a subassembly block: edit its inside · drag from an interface or a box border onto another box: connect · drag an interface onto a side of its box: move it · drag a box corner: resize · drag a line: add a bend point · click a bend point + Del (or double-click it): remove it · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
         };
@@ -1413,6 +1956,37 @@ impl Canvas {
             painter.rect_stroke(hr, 4.0, Stroke::new(1.0, hc), StrokeKind::Inside);
         }
         painter.galley(hr.min + Vec2::splat(4.0), hg, hc);
+
+        // Compact color legend pill in top-right corner of the map (shows categories present in the model)
+        if !legend_items.is_empty() && rect.width() > 360.0 {
+            let lfont = FontId::proportional(11.0);
+            let ltc = if dark { Color32::from_gray(205) } else { Color32::from_gray(65) };
+            let swatches: Vec<(Color32, std::sync::Arc<egui::Galley>)> = legend_items
+                .iter()
+                .map(|(lbl, col)| (*col, painter.layout_no_wrap((*lbl).to_string(), lfont.clone(), ltc)))
+                .collect();
+            let mut total_w = 10.0;
+            for (_, g) in &swatches {
+                total_w += 10.0 + 4.0 + g.size().x + 10.0;
+            }
+            if total_w < rect.width() - 40.0 {
+                let lh = 22.0;
+                let lr = Rect::from_min_size(Pos2::new(rect.right() - total_w - 8.0, rect.top() + 8.0), Vec2::new(total_w, lh));
+                let lbg = if dark { Color32::from_rgba_unmultiplied(30, 32, 38, 225) } else { Color32::from_rgba_unmultiplied(250, 250, 252, 230) };
+                let lstroke = if dark { Color32::from_gray(62) } else { Color32::from_gray(205) };
+                painter.rect_filled(lr, CornerRadius::same(6), lbg);
+                painter.rect_stroke(lr, CornerRadius::same(6), Stroke::new(1.0, lstroke), StrokeKind::Inside);
+                let mut x = lr.left() + 8.0;
+                let cy = lr.center().y;
+                for (col, g) in swatches {
+                    let sr = Rect::from_center_size(Pos2::new(x + 4.5, cy), Vec2::splat(9.0));
+                    painter.rect_filled(sr, CornerRadius::same(2), col);
+                    x += 13.0;
+                    painter.galley(Pos2::new(x, cy - g.size().y * 0.5), g.clone(), ltc);
+                    x += g.size().x + 10.0;
+                }
+            }
+        }
         if (self.placing.is_some() || self.placing_sub.is_some())
             && let Some(p) = pointer
                 && rect.contains(p) {

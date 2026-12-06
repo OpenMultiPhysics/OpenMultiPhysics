@@ -10,67 +10,247 @@
 //! have `nj + nj_ext` rings. The upper half of the meridional plane shows the cells at azimuth 0 (cell 0), the lower half
 //! those at azimuth π (the same cell of an axisymmetric result).
 
-use super::viewkit::{self, fmt2};
+use super::viewkit::{self, fmt2, Cam, Hover, UnitSel};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use egui_plot::LineStyle;
 use omp::gas::nozzle_fv::FieldViz;
-use omp::run::{CaseResult, Snapshot};
+use omp::run::{CaseResult, Curve, CurveDomain, Snapshot};
+use std::collections::HashMap;
+use std::f64::consts::TAU;
 use wbm::render::Colormap;
 
 type V3 = [f64; 3];
 /// Triangle surface for the 3D view: vertices, triangles, per-vertex colors, shaded.
 pub type Surf3 = (Vec<V3>, Vec<[u32; 3]>, Vec<Color32>, bool);
 
-/// Domains of a result that have frames to show.
+/// Domains or quasi-1D nozzle curves that the Nozzle view can show.
 pub fn has_data(r: &CaseResult) -> bool {
+    has_fields(r) || has_curves(r)
+}
+
+fn has_fields(r: &CaseResult) -> bool {
     r.nozzle_fields.iter().any(usable)
+}
+
+fn has_curves(r: &CaseResult) -> bool {
+    r.curves.iter().any(|c| c.domain == CurveDomain::Nozzle)
 }
 
 fn usable(f: &FieldViz) -> bool {
     !f.frames.is_empty() && !f.fields.is_empty() && f.x.len() >= 2 && f.r_wall.len() == f.x.len() && f.eta.len() == f.nj + f.nj_ext + 1 && f.ni + f.ni_ext + 1 == f.x.len() && f.nth.len() >= f.nj && f.nj > 0 && f.ni > 0
 }
 
-/// Times of the shared slider: the result frames (the nozzle frames are every `field_every`-th of them and the view
-/// shows the nearest one), else the nozzle frames themselves.
+/// Times of the shared slider: nozzle field frame times (matches `field_every` cadence), else result
+/// frames, else a single state for quasi-1D curve-only results.
 pub fn times(r: &CaseResult) -> Vec<f64> {
+    if let Some(f) = r.nozzle_fields.iter().filter(|f| usable(f)).max_by_key(|f| f.frames.len()) {
+        return f.frames.iter().map(|x| x.t).collect();
+    }
     if !r.frames.is_empty() {
         return r.frames.iter().map(|s| s.t).collect();
     }
-    r.nozzle_fields.iter().find(|f| usable(f)).map(|f| f.frames.iter().map(|x| x.t).collect()).unwrap_or_default()
+    if has_curves(r) {
+        return vec![r.time.last().copied().unwrap_or(0.0)];
+    }
+    vec![]
 }
 
-/// Robust range of a field: the 0.5 … 99.5 % quantiles of the cell values over all frames (`frame` None) or of one
-/// frame (a few floor-limited or near-vacuum cells would otherwise set the scale); symmetric for signed fields.
-fn quantile_range(f: &FieldViz, fi: usize, frame: Option<usize>) -> Option<(f32, f32)> {
-    let qs: Vec<&omp::cfd::viz::QField> = match frame {
-        Some(k) => f.frames.get(k).and_then(|x| x.v.get(fi)).into_iter().collect(),
-        None => f.frames.iter().filter_map(|x| x.v.get(fi)).collect(),
-    };
-    let total: usize = qs.iter().map(|q| q.len()).sum();
-    let stride = (total / 200_000).max(1);
-    let mut v: Vec<f32> = vec![];
-    for q in qs {
-        for i in (0..q.len()).step_by(stride) {
-            let x = q.get(i);
-            if x.is_finite() {
-                v.push(x);
+/// Field selected in the Nozzle view: stored from `FieldViz` or derived on the fly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum NField {
+    Stored(usize),
+    Speed,
+    Ur,
+    Utheta,
+    Schlieren,
+    P0,
+    T0,
+}
+
+impl NField {
+    fn name(self, f: &FieldViz) -> String {
+        match self {
+            NField::Stored(i) => f.fields.get(i).map(|m| m.name.clone()).unwrap_or_default(),
+            NField::Speed => "speed |u|".into(),
+            NField::Ur => "radial velocity u_r".into(),
+            NField::Utheta => "azimuthal velocity u_θ".into(),
+            NField::Schlieren => "numerical schlieren |∇ρ|".into(),
+            NField::P0 => "total pressure p0".into(),
+            NField::T0 => "total temperature T0".into(),
+        }
+    }
+    fn unit(self, f: &FieldViz) -> String {
+        match self {
+            NField::Stored(i) => f.fields.get(i).map(|m| m.unit.clone()).unwrap_or_default(),
+            NField::Speed | NField::Ur | NField::Utheta => "m/s".into(),
+            NField::Schlieren => "kg/m⁴".into(),
+            NField::P0 => "Pa".into(),
+            NField::T0 => "K".into(),
+        }
+    }
+    fn signed(self, f: &FieldViz) -> bool {
+        match self {
+            NField::Stored(i) => f.fields.get(i).is_some_and(|m| m.signed),
+            NField::Ur | NField::Utheta => true,
+            _ => false,
+        }
+    }
+    fn available(self, f: &FieldViz) -> bool {
+        match self {
+            NField::Stored(i) => i < f.fields.len(),
+            NField::Speed => field_named(f, "axial velocity").is_some(),
+            NField::Ur => field_named(f, "velocity y").is_some(),
+            NField::Utheta => f.dim3 && field_named(f, "velocity z").is_some(),
+            NField::Schlieren => field_named(f, "density").is_some(),
+            NField::P0 => field_named(f, "pressure").is_some() && field_named(f, "mach").is_some(),
+            NField::T0 => field_named(f, "temperature").is_some() && field_named(f, "mach").is_some(),
+        }
+    }
+}
+
+/// Computes all cell values of field `nf` for frame `fi` of `f`.
+fn eval_field(f: &FieldViz, lay: &Layout, fi: usize, nf: NField) -> Option<Vec<f32>> {
+    let fr = f.frames.get(fi)?;
+    if let NField::Stored(idx) = nf {
+        let q = fr.v.get(idx).filter(|q| q.len() == lay.nc)?;
+        return Some((0..lay.nc).map(|c| q.get(c)).collect());
+    }
+    let get = |key: &str| field_named(f, key).and_then(|i| fr.v.get(i)).filter(|q| q.len() == lay.nc);
+    match nf {
+        NField::Stored(_) => unreachable!(),
+        NField::Speed => {
+            let ux = get("axial velocity")?;
+            let uy = get("velocity y");
+            let uz = get("velocity z");
+            Some((0..lay.nc).map(|c| {
+                let a = ux.get(c);
+                let b = uy.map_or(0.0, |q| q.get(c));
+                let d = uz.map_or(0.0, |q| q.get(c));
+                (a * a + b * b + d * d).sqrt()
+            }).collect())
+        }
+        NField::Ur | NField::Utheta => {
+            let uy = get("velocity y")?;
+            let uz = get("velocity z");
+            let mut out = vec![0.0f32; lay.nc];
+            for i in 0..f.ni + f.ni_ext {
+                for j in 0..Layout::rings(f, i) {
+                    let nk = lay.nth(j);
+                    for k in 0..nk {
+                        let c = lay.base[i] + lay.off[j] + k;
+                        let th = if f.dim3 { TAU * (k as f64 + 0.5) / nk as f64 } else { 0.0 };
+                        let (vy, vz) = (uy.get(c) as f64, uz.map_or(0.0, |q| q.get(c) as f64));
+                        out[c] = if nf == NField::Ur {
+                            (vy * th.cos() + vz * th.sin()) as f32
+                        } else {
+                            (-vy * th.sin() + vz * th.cos()) as f32
+                        };
+                    }
+                }
+            }
+            Some(out)
+        }
+        NField::Schlieren => {
+            let rho = get("density")?;
+            let mut out = vec![0.0f32; lay.nc];
+            let xc = |i: usize| 0.5 * (f.x[i] + f.x[i + 1]) as f64;
+            let rc = |i: usize, j: usize| 0.5 * (f.eta[j] + f.eta[j + 1]) as f64 * 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64;
+            for i in 0..f.ni + f.ni_ext {
+                let nr = Layout::rings(f, i);
+                for j in 0..nr {
+                    let nk = lay.nth(j);
+                    for k in 0..nk {
+                        let c = lay.base[i] + lay.off[j] + k;
+                        let kc = |ii: usize, jj: usize| {
+                            let n2 = lay.nth(jj);
+                            let kk = (k * n2 / nk).min(n2 - 1);
+                            lay.base[ii] + lay.off[jj] + kk
+                        };
+                        let i0 = if i > 0 && j < Layout::rings(f, i - 1) { i - 1 } else { i };
+                        let i1 = if i + 1 < f.ni + f.ni_ext && j < Layout::rings(f, i + 1) { i + 1 } else { i };
+                        let drdx = if i1 > i0 {
+                            (rho.get(kc(i1, j)) - rho.get(kc(i0, j))) as f64 / (xc(i1) - xc(i0)).abs().max(1e-12)
+                        } else {
+                            0.0
+                        };
+                        let j0 = j.saturating_sub(1);
+                        let j1 = (j + 1).min(nr - 1);
+                        let drdr = if j1 > j0 {
+                            (rho.get(kc(i, j1)) - rho.get(kc(i, j0))) as f64 / (rc(i, j1) - rc(i, j0)).abs().max(1e-12)
+                        } else {
+                            0.0
+                        };
+                        out[c] = (drdx * drdx + drdr * drdr).sqrt() as f32;
+                    }
+                }
+            }
+            Some(out)
+        }
+        NField::P0 | NField::T0 => {
+            let p = get("pressure");
+            let t = get("temperature");
+            let rho = get("density");
+            let mach = get("mach")?;
+            let ux = get("axial velocity");
+            let uy = get("velocity y");
+            let uz = get("velocity z");
+            if (nf == NField::P0 && p.is_none()) || (nf == NField::T0 && t.is_none()) {
+                return None;
+            }
+            Some((0..lay.nc).map(|c| {
+                let m = (mach.get(c) as f64).max(0.0);
+                let pv = p.map_or(0.0, |q| q.get(c) as f64);
+                let tv = t.map_or(0.0, |q| q.get(c) as f64);
+                let gamma = if let (Some(rq), Some(uxq)) = (rho, ux) && m > 1e-3 && pv > 0.0 {
+                    let u2 = (uxq.get(c) as f64).powi(2) + uy.map_or(0.0, |q| q.get(c) as f64).powi(2) + uz.map_or(0.0, |q| q.get(c) as f64).powi(2);
+                    let a2 = u2 / (m * m);
+                    (rq.get(c) as f64 * a2 / pv).clamp(1.05, 1.67)
+                } else {
+                    1.4
+                };
+                let tau = 1.0 + 0.5 * (gamma - 1.0) * m * m;
+                if nf == NField::T0 {
+                    (tv * tau) as f32
+                } else {
+                    (pv * tau.powf(gamma / (gamma - 1.0))) as f32
+                }
+            }).collect())
+        }
+    }
+}
+
+/// Robust range of a field: 0.5 … 99.5 % quantiles (or full min/max when `full`), symmetric for signed fields.
+fn range_from_vals(vals: &[f32], signed: bool, full: bool) -> (f32, f32) {
+    if !full && vals.len() >= 16 {
+        let stride = (vals.len() / 200_000).max(1);
+        let mut s: Vec<f32> = vals.iter().step_by(stride).copied().filter(|x| x.is_finite()).collect();
+        if s.len() >= 8 {
+            s.sort_by(|a, b| a.total_cmp(b));
+            let at = |p: f64| s[((s.len() - 1) as f64 * p).round() as usize];
+            let (lo, hi) = (at(0.005), at(0.995));
+            if hi - lo >= 1e-12 * lo.abs().max(hi.abs()).max(1e-30) {
+                return if signed { let m = lo.abs().max(hi.abs()); (-m, m) } else { (lo, hi) };
             }
         }
     }
-    if v.len() < 8 {
-        return None;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &x in vals {
+        if x.is_finite() {
+            lo = lo.min(x);
+            hi = hi.max(x);
+        }
     }
-    v.sort_by(|a, b| a.total_cmp(b));
-    let at = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-    let (lo, hi) = (at(0.005), at(0.995));
-    if hi - lo < 1e-12 * lo.abs().max(hi.abs()).max(1e-30) {
-        return None;
+    if !lo.is_finite() {
+        return (0.0, 1.0);
     }
-    Some(if f.fields[fi].signed {
-        let m = lo.abs().max(hi.abs());
+    if signed {
+        let m = lo.abs().max(hi.abs()).max(1e-12);
         (-m, m)
+    } else if hi - lo < 1e-12 {
+        (lo, lo + 1.0)
     } else {
         (lo, hi)
-    })
+    }
 }
 
 /// Cell numbering of a grid.
@@ -105,34 +285,21 @@ impl Layout {
     fn nth(&self, j: usize) -> usize {
         self.off[j + 1] - self.off[j]
     }
-    /// Cell of the upper (azimuth 0) or lower (azimuth π) half of the meridional plane.
-    fn cell(&self, f: &FieldViz, i: usize, j: usize, upper: bool) -> usize {
-        let k = if upper || !f.dim3 { 0 } else { self.nth(j) / 2 };
+    /// Cell of the meridional plane at `az_deg` (upper) or `az_deg + 180°` (lower).
+    fn cell_az(&self, f: &FieldViz, i: usize, j: usize, az_deg: f64, upper: bool) -> usize {
+        let nk = self.nth(j);
+        let k = if !f.dim3 || nk <= 1 {
+            0
+        } else {
+            let deg = (az_deg + if upper { 0.0 } else { 180.0 }).rem_euclid(360.0);
+            ((deg / 360.0) * nk as f64).floor() as usize % nk
+        };
         self.base[i] + self.off[j] + k
     }
-}
-
-/// Run-wide range of field `fi` (the frames store their exact extremes); symmetric for signed fields.
-fn range(f: &FieldViz, fi: usize) -> (f32, f32) {
-    let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
-    for fr in &f.frames {
-        if let Some(q) = fr.v.get(fi) {
-            if q.lo.is_finite() && q.hi.is_finite() {
-                a = a.min(q.lo);
-                b = b.max(q.hi);
-            }
-        }
-    }
-    if !a.is_finite() {
-        return (0.0, 1.0);
-    }
-    if f.fields[fi].signed {
-        let m = a.abs().max(b.abs()).max(1e-12);
-        (-m, m)
-    } else if b - a < 1e-12 {
-        (a, a + 1.0)
-    } else {
-        (a, b)
+    /// Cell of the upper (azimuth 0) or lower (azimuth π) half of the meridional plane.
+    #[allow(dead_code)]
+    fn cell(&self, f: &FieldViz, i: usize, j: usize, upper: bool) -> usize {
+        self.cell_az(f, i, j, 0.0, upper)
     }
 }
 
@@ -166,14 +333,28 @@ fn mount_body(f: &FieldViz) -> Option<usize> {
     f.body.and_then(|b| usize::try_from(b).ok())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SliceMode {
+    Meridional,
+    CrossSection,
+}
+
 pub struct NozzleView {
     pub domain: usize,
-    pub field: usize,
+    pub field: NField,
     /// color scale over the whole run (else per frame)
     pub fixed: bool,
     /// equal scale of both axes (else the plane fills the area)
     pub equal: bool,
+    pub log_color: bool,
     pub cmap: Option<Colormap>,
+    /// 3D azimuth angle [deg] for meridional slice upper half (lower half is +180°)
+    pub az_deg: f64,
+    slice_mode: SliceMode,
+    /// axial position fraction (0..1) of the (r, θ) cross-section slice
+    pub slice_x: f64,
+    /// show 1D axial profiles and performance KPIs below the field
+    pub show_profiles: bool,
     /// 3D animation: show the nozzle, color its wall by the pressure, show the meridional plane
     pub show3: bool,
     pub wall_p: bool,
@@ -182,67 +363,119 @@ pub struct NozzleView {
     pub plane_ext: bool,
     /// full minimum-maximum range instead of the 0.5 … 99.5 % quantiles
     pub full: bool,
-    ranges: std::collections::HashMap<(usize, usize, usize, Option<usize>, bool), (f32, f32)>,
-    init: Option<(usize, usize)>,
+    cam: Cam,
+    ranges: HashMap<(usize, usize, usize, usize, NField, Option<usize>, bool), (f32, f32)>,
+    init: Option<(usize, usize, usize, usize, usize)>,
     cache3: Option<(Key3, Vec<Surf3>)>,
 }
 
-type Key3 = (usize, usize, usize, usize, usize, bool, bool, bool, bool, bool);
+type Key3 = (usize, usize, usize, NField, usize, usize, bool, bool, bool, bool, bool, u64);
 
 impl Default for NozzleView {
     fn default() -> Self {
-        NozzleView { domain: 0, field: 0, fixed: true, equal: true, cmap: None, show3: true, wall_p: true, plane3: true, plane_ext: false, full: false, ranges: Default::default(), init: None, cache3: None }
+        NozzleView {
+            domain: 0,
+            field: NField::Stored(0),
+            fixed: true,
+            equal: true,
+            log_color: false,
+            cmap: None,
+            az_deg: 0.0,
+            slice_mode: SliceMode::Meridional,
+            slice_x: 0.85,
+            show_profiles: true,
+            show3: true,
+            wall_p: true,
+            plane3: true,
+            plane_ext: false,
+            full: false,
+            cam: Cam::default(),
+            ranges: Default::default(),
+            init: None,
+            cache3: None,
+        }
     }
 }
 
 impl NozzleView {
+    pub fn reset(&mut self) {
+        self.init = None;
+        self.cache3 = None;
+        self.ranges.clear();
+        self.cam.fitted = false;
+        self.domain = 0;
+        self.field = NField::Stored(0);
+    }
+
     fn dom<'a>(&mut self, r: &'a CaseResult) -> Option<&'a FieldViz> {
         let ok: Vec<usize> = (0..r.nozzle_fields.len()).filter(|i| usable(&r.nozzle_fields[*i])).collect();
         let d = if ok.contains(&self.domain) { self.domain } else { *ok.first()? };
         self.domain = d;
         let f = &r.nozzle_fields[d];
-        if self.field >= f.fields.len() {
-            self.field = 0;
+        if !self.field.available(f) {
+            self.field = NField::Stored(0);
         }
         Some(f)
     }
 
     /// Defaults for a result shown for the first time: Mach number.
     fn ensure_init(&mut self, case: usize, r: &CaseResult) {
-        let key = (case, r.nozzle_fields.len());
+        let key = (case, r.nozzle_fields.as_ptr() as usize, r.nozzle_fields.len(), r.curves.as_ptr() as usize, r.curves.len());
         if self.init == Some(key) {
             return;
         }
         self.init = Some(key);
         self.cache3 = None;
         self.ranges.clear();
+        self.cam.fitted = false;
         if let Some(f) = self.dom(r) {
             if let Some(m) = field_named(f, "mach").or_else(|| field_named(f, "pressure")) {
-                self.field = m;
+                self.field = NField::Stored(m);
             }
         }
     }
 
-    /// Color range of field `fi`: over the whole run (`frame` None) or of one frame; robust unless `full`.
-    fn rng(&mut self, case: usize, f: &FieldViz, fi: usize, frame: Option<usize>) -> (f32, f32) {
-        let key = (case, self.domain, fi, frame, self.full);
+    /// Color range of field `nf`: over the whole run (`frame` None) or of one frame; robust unless `full`.
+    fn rng(&mut self, case: usize, f: &FieldViz, nf: NField, frame: Option<usize>) -> (f32, f32) {
+        let key = (case, self.domain, f.frames.as_ptr() as usize, f.frames.len(), nf, frame, self.full);
         if let Some(r) = self.ranges.get(&key) {
             return *r;
         }
-        let full = || match frame {
-            None => range(f, fi),
-            Some(k) => match f.frames.get(k).and_then(|x| x.v.get(fi)) {
-                Some(q) if f.fields[fi].signed => {
-                    let m = q.lo.abs().max(q.hi.abs()).max(1e-12);
-                    (-m, m)
+        let lay = Layout::new(f);
+        let signed = nf.signed(f);
+        let rg = match frame {
+            Some(fi) => eval_field(f, &lay, fi, nf).map(|v| range_from_vals(&v, signed, self.full)).unwrap_or((0.0, 1.0)),
+            None => {
+                let nframes = f.frames.len();
+                let step = (nframes / 24).max(1);
+                let mut sample = Vec::new();
+                for fi in (0..nframes).step_by(step) {
+                    if let Some(v) = eval_field(f, &lay, fi, nf) {
+                        let s = (v.len() / 20_000).max(1);
+                        sample.extend(v.into_iter().step_by(s).filter(|x| x.is_finite()));
+                    }
                 }
-                Some(q) => (q.lo, if q.hi - q.lo < 1e-12 { q.lo + 1.0 } else { q.hi }),
-                None => (0.0, 1.0),
-            },
+                if nframes > 1 && !(nframes - 1).is_multiple_of(step)
+                    && let Some(v) = eval_field(f, &lay, nframes - 1, nf)
+                {
+                    let s = (v.len() / 20_000).max(1);
+                    sample.extend(v.into_iter().step_by(s).filter(|x| x.is_finite()));
+                }
+                range_from_vals(&sample, signed, self.full)
+            }
         };
-        let r = if self.full { full() } else { quantile_range(f, fi, frame).unwrap_or_else(full) };
-        self.ranges.insert(key, r);
-        r
+        self.ranges.insert(key, rg);
+        rg
+    }
+
+    fn all_fields(f: &FieldViz) -> Vec<NField> {
+        let mut out: Vec<NField> = (0..f.fields.len()).map(NField::Stored).collect();
+        for d in [NField::Speed, NField::Ur, NField::Utheta, NField::Schlieren, NField::P0, NField::T0] {
+            if d.available(f) {
+                out.push(d);
+            }
+        }
+        out
     }
 
     fn field_list(&mut self, ui: &mut egui::Ui, f: &FieldViz) {
@@ -255,8 +488,19 @@ impl NozzleView {
                 }
             }
             let label = if m.unit.is_empty() { m.name.clone() } else { format!("{} [{}]", m.name, m.unit) };
-            if ui.radio(self.field == i, label).clicked() {
-                self.field = i;
+            if ui.radio(self.field == NField::Stored(i), label).clicked() {
+                self.field = NField::Stored(i);
+            }
+        }
+        let derived: Vec<NField> = [NField::Speed, NField::Ur, NField::Utheta, NField::Schlieren, NField::P0, NField::T0].into_iter().filter(|d| d.available(f)).collect();
+        if !derived.is_empty() {
+            ui.label(RichText::new("Derived").small().weak());
+            for d in derived {
+                let u = d.unit(f);
+                let label = if u.is_empty() { d.name(f) } else { format!("{} [{}]", d.name(f), u) };
+                if ui.radio(self.field == d, label).clicked() {
+                    self.field = d;
+                }
             }
         }
     }
@@ -269,6 +513,7 @@ impl NozzleView {
                 let f = &r.nozzle_fields[i];
                 if ui.radio(self.domain == i, &f.comp).on_hover_text(format!("{} grid {} × {} cells{}, {} frames", if f.dim3 { "3D" } else { "axisymmetric" }, f.ni, f.nj, if f.ni_ext > 0 { " + external region" } else { "" }, f.frames.len())).clicked() {
                     self.domain = i;
+                    self.cam.fitted = false;
                 }
             }
             ui.separator();
@@ -278,20 +523,62 @@ impl NozzleView {
     /// Selector of the Nozzle tab.
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         self.domain_list(ui, r);
-        let Some(f) = self.dom(r) else { return };
+        let Some(f) = self.dom(r).cloned() else {
+            if has_curves(r) {
+                ui.label(RichText::new("Quasi-1D Nozzle").strong());
+                ui.label(RichText::new("Showing 1D axial profiles and performance metrics from the steady / quasi-1D nozzle solution.").small().weak());
+            }
+            return;
+        };
         ui.label(RichText::new("Field").strong());
-        self.field_list(ui, f);
+        self.field_list(ui, &f);
         ui.separator();
+        ui.label(RichText::new("Display").strong());
+        ui.horizontal(|ui| {
+            ui.label("Colormap");
+            let cur = self.cmap.map(|c| c.name()).unwrap_or("Default");
+            egui::ComboBox::from_id_salt("noz_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.cmap, None, "Default");
+                for c in Colormap::ALL {
+                    ui.selectable_value(&mut self.cmap, Some(c), c.name());
+                }
+            });
+        });
+        ui.checkbox(&mut self.log_color, "logarithmic color scale").on_hover_text("Logarithmic color mapping for positive fields (pressure, density, schlieren)");
         ui.checkbox(&mut self.fixed, "one color scale for the whole run");
         ui.checkbox(&mut self.full, "full min–max color range").on_hover_text("Off: 0.5 … 99.5 % of the cell values (a few floor-limited cells do not set the scale; values beyond are clamped)");
-        ui.checkbox(&mut self.equal, "equal scale of x and y").on_hover_text("Off: the plane fills the area (a long nozzle is stretched across)");
+        if ui.checkbox(&mut self.equal, "equal scale of x and y").on_hover_text("Off: the plane fills the area (a long nozzle is stretched across)").changed() {
+            self.cam.fitted = false;
+        }
+        if f.dim3 {
+            ui.separator();
+            ui.label(RichText::new("Slice").strong());
+            ui.horizontal(|ui| {
+                if ui.selectable_value(&mut self.slice_mode, SliceMode::Meridional, "Meridional (x–r)").changed() {
+                    self.cam.fitted = false;
+                }
+                if ui.selectable_value(&mut self.slice_mode, SliceMode::CrossSection, "Cross-section (r–θ)").changed() {
+                    self.cam.fitted = false;
+                }
+            });
+            match self.slice_mode {
+                SliceMode::Meridional => {
+                    ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("azimuth")).on_hover_text("Azimuth angle θ of the upper half (lower half is θ + 180°)");
+                }
+                SliceMode::CrossSection => {
+                    ui.add(egui::Slider::new(&mut self.slice_x, 0.0..=1.0).max_decimals(2).text("x station")).on_hover_text("Axial station along the nozzle (0: inlet, 1: exit/end)");
+                }
+            }
+        }
         ui.separator();
-        ui.label(RichText::new("The upper half shows the cells at azimuth 0, the lower half those at azimuth 180° (3D). Hover the plane for the cell values.").small().weak());
+        ui.checkbox(&mut self.show_profiles, "1D axial profiles & KPIs");
+        ui.separator();
+        ui.label(RichText::new("Drag to pan, scroll / pinch to zoom, double-click to fit. Hover the plane for cell values.").small().weak());
     }
 
     /// Controls of the nozzle in the 3D Animation tree.
     pub fn anim_tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
-        if !has_data(r) {
+        if !has_fields(r) {
             return;
         }
         ui.separator();
@@ -306,11 +593,13 @@ impl NozzleView {
         if self.plane3 {
             ui.checkbox(&mut self.plane_ext, "also in the external region (translucent)");
             ui.checkbox(&mut self.full, "full min–max color range");
-            if let Some(f) = self.dom(r) {
-                let m = &f.fields[self.field];
-                egui::ComboBox::from_id_salt("noz3_field").selected_text(m.name.clone()).show_ui(ui, |ui| {
-                    for (i, m) in f.fields.iter().enumerate() {
-                        ui.selectable_value(&mut self.field, i, &m.name);
+            if let Some(f) = self.dom(r).cloned() {
+                if f.dim3 {
+                    ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("azimuth"));
+                }
+                egui::ComboBox::from_id_salt("noz3_field").selected_text(self.field.name(&f)).width(140.0).show_ui(ui, |ui| {
+                    for nf in Self::all_fields(&f) {
+                        ui.selectable_value(&mut self.field, nf, nf.name(&f));
                     }
                 });
             }
@@ -319,83 +608,218 @@ impl NozzleView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, t: f64) {
         self.ensure_init(case, r);
-        let (field, fixed, equal) = (self.field, self.fixed, self.equal);
-        let cmap_sel = self.cmap;
-        let Some(f) = self.dom(r) else { return };
-        let (field, fixed, equal) = if field < f.fields.len() { (field, fixed, equal) } else { (0, fixed, equal) };
-        let lay = Layout::new(f);
-        let fi = frame_at(f, t);
+        if !has_fields(r) {
+            self.show_quasi_1d(ui, r, t);
+            return;
+        }
+        let Some(f) = self.dom(r).cloned() else { return };
+        let field = if self.field.available(&f) { self.field } else { NField::Stored(0) };
+        let lay = Layout::new(&f);
+        let fi = frame_at(&f, t);
         let fr = &f.frames[fi];
-        let Some(q) = fr.v.get(field).filter(|q| q.len() == lay.nc) else {
+        let Some(vals) = eval_field(&f, &lay, fi, field) else {
             ui.label(RichText::new("The frames of this nozzle do not match its grid.").weak());
             return;
         };
-        let meta = &f.fields[field];
-        let (lo, hi) = self.rng(case, f, field, if fixed { None } else { Some(fi) });
-        let cmap = cmap_sel.unwrap_or(if meta.signed { Colormap::Diverging } else { Colormap::Turbo });
-        let dark = ui.visuals().dark_mode;
-        let tc = if dark { Color32::from_gray(215) } else { Color32::from_gray(40) };
-        let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::hover());
-        let area = Rect::from_min_max(resp.rect.min + Vec2::new(56.0, 26.0), resp.rect.max - Vec2::new(96.0, 30.0));
-        let (x0, x1) = (f.x[0] as f64, *f.x.last().unwrap() as f64);
-        let hh = half_height(f);
-        let (wx, wy) = ((x1 - x0).max(1e-9), (2.0 * hh).max(1e-9));
-        let scale = if equal { (area.width() as f64 / wx).min(area.height() as f64 / wy) } else { f64::NAN };
-        let (sx, sy) = if equal { (scale, scale) } else { (area.width() as f64 / wx, area.height() as f64 / wy) };
-        let (pw, ph) = ((wx * sx) as f32, (wy * sy) as f32);
-        let plane = Rect::from_center_size(area.center(), Vec2::new(pw, ph));
-        let to_screen = |x: f64, y: f64| Pos2::new(plane.left() + ((x - x0) * sx) as f32, plane.center().y - (y * sy) as f32);
-        // the cells, colored
-        let ground = if dark { Color32::from_rgb(28, 30, 36) } else { Color32::from_rgb(238, 239, 242) };
-        painter.rect_filled(plane, 0.0, ground);
-        let mut mesh = egui::Mesh::default();
+        let (lo, hi) = self.rng(case, &f, field, if self.fixed { None } else { Some(fi) });
+        let signed = field.signed(&f);
+        let log_scale = self.log_color && !signed && hi > 0.0;
+        let (c_lo, c_hi) = if log_scale {
+            let lhi = hi.max(1e-30).log10();
+            let llo = lo.max(hi * 1e-6).max(1e-30).log10().min(lhi - 0.1);
+            (llo, lhi)
+        } else {
+            (lo, hi)
+        };
+        let cmap = self.cmap.unwrap_or(if signed { Colormap::Diverging } else { Colormap::Turbo });
+        let map_t = |v: f32| -> f32 {
+            let mv = if log_scale { v.max(1e-30).log10() } else { v };
+            ((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0)
+        };
         let col = |v: f32| {
-            let c = cmap.eval(((v - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0) as f64);
+            let c = cmap.eval(map_t(v) as f64);
             Color32::from_rgb(c[0], c[1], c[2])
         };
-        for i in 0..f.ni + f.ni_ext {
-            let (xa, xb, ra, rb) = (f.x[i] as f64, f.x[i + 1] as f64, f.r_wall[i] as f64, f.r_wall[i + 1] as f64);
-            for j in 0..Layout::rings(f, i) {
-                let (ea, eb) = (f.eta[j] as f64, f.eta[j + 1] as f64);
-                for upper in [true, false] {
-                    let c = col(q.get(lay.cell(f, i, j, upper)));
-                    let sgn = if upper { 1.0 } else { -1.0 };
+
+        let comp_name = f.comp.clone();
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
+                self.cam.fitted = false;
+            }
+            ui.label(RichText::new(format!(
+                "{} — {} [{}], t = {}, throat r = {} m{}",
+                f.comp,
+                field.name(&f),
+                field.unit(&f),
+                viewkit::fmt_time(fr.t),
+                fmt2(f.r_throat as f64),
+                if f.dim3 {
+                    match self.slice_mode {
+                        SliceMode::Meridional => format!("  (3D: θ = {}° / {}°)", fmt2(self.az_deg), fmt2((self.az_deg + 180.0).rem_euclid(360.0))),
+                        SliceMode::CrossSection => format!("  (3D: cross-section at x = {} m)", fmt2(f.x[0] as f64 + self.slice_x * (*f.x.last().unwrap() as f64 - f.x[0] as f64))),
+                    }
+                } else {
+                    "  (axisymmetric)".into()
+                }
+            )).small().weak());
+        });
+
+        let has_prof = self.show_profiles;
+        let prof_h = if has_prof { (ui.available_height() * 0.36).clamp(170.0, 320.0) } else { 0.0 };
+        let avail_h = (ui.available_height() - prof_h - if has_prof { 6.0 } else { 0.0 }).max(160.0);
+        let dark = ui.visuals().dark_mode;
+        let tc = if dark { Color32::from_gray(215) } else { Color32::from_gray(40) };
+        let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), avail_h), Sense::click_and_drag());
+        let rect = resp.rect;
+        let ground = if dark { Color32::from_rgb(28, 30, 36) } else { Color32::from_rgb(238, 239, 242) };
+        painter.rect_filled(rect, 0.0, ground);
+
+        let cross = f.dim3 && self.slice_mode == SliceMode::CrossSection;
+        if cross {
+            // (r, theta) cross-section at axial station slice_x
+            let x0 = f.x[0] as f64;
+            let x1 = *f.x.last().unwrap() as f64;
+            let x_target = x0 + self.slice_x.clamp(0.0, 1.0) * (x1 - x0);
+            let i = (0..f.ni + f.ni_ext).min_by(|a, b| {
+                let ca = 0.5 * (f.x[*a] + f.x[*a + 1]) as f64;
+                let cb = 0.5 * (f.x[*b] + f.x[*b + 1]) as f64;
+                (ca - x_target).abs().partial_cmp(&(cb - x_target).abs()).unwrap_or(std::cmp::Ordering::Equal)
+            }).unwrap_or(0);
+            let nr = Layout::rings(&f, i);
+            let rw = 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64;
+            let r_max = (f.eta[nr] as f64 * rw).max(1e-9);
+            let cw = 420.0_f32;
+            self.cam.handle(ui, &resp, [0.0, 0.0], [cw, cw], 100.0);
+            let cp = painter.with_clip_rect(rect);
+            let plane = Rect::from_min_size(rect.min + self.cam.pan, Vec2::splat(cw * self.cam.zoom));
+            let center = plane.center();
+            let rad_px = 0.5 * plane.width();
+            let to_pt = |r: f64, th: f64| Pos2::new(center.x + (r / r_max * th.cos()) as f32 * rad_px, center.y - (r / r_max * th.sin()) as f32 * rad_px);
+            let mut mesh = egui::Mesh::default();
+            for j in 0..nr {
+                let (ra, rb) = (f.eta[j] as f64 * rw, f.eta[j + 1] as f64 * rw);
+                let nk = lay.nth(j);
+                for k in 0..nk {
+                    let c = col(vals[lay.base[i] + lay.off[j] + k]);
+                    let (ta, tb) = (TAU * k as f64 / nk as f64, TAU * (k + 1) as f64 / nk as f64);
                     let n = mesh.vertices.len() as u32;
-                    for (x, y) in [(xa, ea * ra), (xb, ea * rb), (xb, eb * rb), (xa, eb * ra)] {
-                        mesh.colored_vertex(to_screen(x, sgn * y), c);
+                    for (r, th) in [(ra, ta), (rb, ta), (rb, tb), (ra, tb)] {
+                        mesh.colored_vertex(to_pt(r, th), c);
                     }
                     mesh.add_triangle(n, n + 1, n + 2);
                     mesh.add_triangle(n, n + 2, n + 3);
                 }
             }
-        }
-        painter.add(egui::Shape::mesh(mesh));
-        painter.rect_stroke(plane, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.4)), StrokeKind::Outside);
-        // wall contour, axis, throat, engine base
-        let wall_c = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
-        for sgn in [1.0, -1.0] {
-            let pts: Vec<Pos2> = (0..=f.ni).map(|i| to_screen(f.x[i] as f64, sgn * f.r_wall[i] as f64)).collect();
-            painter.add(egui::Shape::line(pts, Stroke::new(2.2, wall_c)));
-        }
-        painter.line_segment([to_screen(x0, 0.0), to_screen(x1, 0.0)], Stroke::new(1.0, tc.gamma_multiply(0.35)));
-        let tp = to_screen(f.x_throat as f64, f.r_throat as f64);
-        painter.circle_filled(tp, 3.0, wall_c);
-        if f.ni_ext > 0 && f.nj_ext > 0 {
-            let xe = f.x[f.ni] as f64;
-            let re = f.r_wall[f.ni] as f64;
-            let top = f.eta[f.nj + f.nj_ext] as f64 * re;
-            let base_c = Color32::from_rgb(190, 120, 60);
-            for sgn in [1.0, -1.0] {
-                painter.line_segment([to_screen(xe, sgn * re), to_screen(xe, sgn * top)], Stroke::new(2.5, base_c));
+            cp.add(egui::Shape::mesh(mesh));
+            let wall_c = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
+            let nseg = 72;
+            let ring_pts: Vec<Pos2> = (0..=nseg).map(|s| to_pt(rw, TAU * s as f64 / nseg as f64)).collect();
+            cp.add(egui::Shape::line(ring_pts, Stroke::new(2.0, wall_c)));
+            cp.text(plane.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("r = {} m (wall {} m)", fmt2(r_max), fmt2(rw)), FontId::proportional(11.0), tc);
+
+            if let Some(p) = resp.hover_pos().filter(|p| rect.contains(*p)) {
+                let dx = (p.x - center.x) as f64 / rad_px as f64 * r_max;
+                let dy = (center.y - p.y) as f64 / rad_px as f64 * r_max;
+                let rr = dx.hypot(dy);
+                let th = dy.atan2(dx).rem_euclid(TAU);
+                let eta = rr / rw.max(1e-12);
+                let j = f.eta.partition_point(|e| (*e as f64) <= eta).saturating_sub(1);
+                if j < nr && eta <= f.eta[nr] as f64 {
+                    let nk = lay.nth(j);
+                    let k = ((th / TAU) * nk as f64).floor() as usize % nk;
+                    let c = lay.base[i] + lay.off[j] + k;
+                    let xc = 0.5 * (f.x[i] + f.x[i + 1]) as f64;
+                    let mut text = format!("x = {} m, r = {} m, θ = {}° (cell {i}, {j}, {k})\n{} = {} {}", fmt2(xc), fmt2(rr), fmt2(th.to_degrees()), field.name(&f), fmt2(vals[c] as f64), field.unit(&f));
+                    for (m, q) in f.fields.iter().zip(&fr.v) {
+                        if q.len() == lay.nc {
+                            text += &format!("\n{} = {} {}", m.name, fmt2(q.get(c) as f64), m.unit);
+                        }
+                    }
+                    viewkit::tip(&painter, rect, p, &text, dark);
+                }
             }
-            painter.text(to_screen(xe, top) + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, "engine base", FontId::proportional(11.0), base_c);
+        } else {
+            // Meridional (x, r) plane with pan/zoom Cam
+            let (x0, x1) = (f.x[0] as f64, *f.x.last().unwrap() as f64);
+            let hh = half_height(&f);
+            let (wx, wy) = ((x1 - x0).max(1e-9), (2.0 * hh).max(1e-9));
+            let cw = 560.0_f32;
+            let ch = if self.equal { (cw * (wy / wx) as f32).clamp(90.0, 560.0) } else { 320.0 };
+            self.cam.handle(ui, &resp, [0.0, 0.0], [cw, ch], 100.0);
+            let cp = painter.with_clip_rect(rect);
+            let plane = Rect::from_min_size(rect.min + self.cam.pan, Vec2::new(cw, ch) * self.cam.zoom);
+            let (sx, sy) = (plane.width() as f64 / wx, plane.height() as f64 / wy);
+            let to_screen = |x: f64, y: f64| Pos2::new(plane.left() + ((x - x0) * sx) as f32, plane.center().y - (y * sy) as f32);
+
+            let mut mesh = egui::Mesh::default();
+            for i in 0..f.ni + f.ni_ext {
+                let (xa, xb, ra, rb) = (f.x[i] as f64, f.x[i + 1] as f64, f.r_wall[i] as f64, f.r_wall[i + 1] as f64);
+                for j in 0..Layout::rings(&f, i) {
+                    let (ea, eb) = (f.eta[j] as f64, f.eta[j + 1] as f64);
+                    for upper in [true, false] {
+                        let c = col(vals[lay.cell_az(&f, i, j, self.az_deg, upper)]);
+                        let sgn = if upper { 1.0 } else { -1.0 };
+                        let n = mesh.vertices.len() as u32;
+                        for (x, y) in [(xa, ea * ra), (xb, ea * rb), (xb, eb * rb), (xa, eb * ra)] {
+                            mesh.colored_vertex(to_screen(x, sgn * y), c);
+                        }
+                        mesh.add_triangle(n, n + 1, n + 2);
+                        mesh.add_triangle(n, n + 2, n + 3);
+                    }
+                }
+            }
+            cp.add(egui::Shape::mesh(mesh));
+            cp.rect_stroke(plane, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.4)), StrokeKind::Outside);
+            let wall_c = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
+            for sgn in [1.0, -1.0] {
+                let pts: Vec<Pos2> = (0..=f.ni).map(|i| to_screen(f.x[i] as f64, sgn * f.r_wall[i] as f64)).collect();
+                cp.add(egui::Shape::line(pts, Stroke::new(2.2, wall_c)));
+            }
+            cp.line_segment([to_screen(x0, 0.0), to_screen(x1, 0.0)], Stroke::new(1.0, tc.gamma_multiply(0.35)));
+            let tp = to_screen(f.x_throat as f64, f.r_throat as f64);
+            cp.circle_filled(tp, 3.0, wall_c);
+            if f.ni_ext > 0 && f.nj_ext > 0 {
+                let xe = f.x[f.ni] as f64;
+                let re = f.r_wall[f.ni] as f64;
+                let top = f.eta[f.nj + f.nj_ext] as f64 * re;
+                let base_c = Color32::from_rgb(190, 120, 60);
+                for sgn in [1.0, -1.0] {
+                    cp.line_segment([to_screen(xe, sgn * re), to_screen(xe, sgn * top)], Stroke::new(2.5, base_c));
+                }
+                cp.text(to_screen(xe, top) + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, "engine base", FontId::proportional(11.0), base_c);
+            }
+            cp.text(plane.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("x = {} m", fmt2(x0)), FontId::proportional(11.0), tc);
+            cp.text(plane.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(x1)), FontId::proportional(11.0), tc);
+            cp.text(plane.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("r = {} m", fmt2(hh)), FontId::proportional(11.0), tc);
+
+            if let Some(p) = resp.hover_pos().filter(|p| rect.contains(*p) && plane.contains(*p)) {
+                let xw = x0 + ((p.x - plane.left()) as f64) / sx;
+                let yw = ((plane.center().y - p.y) as f64) / sy;
+                let i = (f.x.partition_point(|x| (*x as f64) <= xw)).saturating_sub(1).min(f.ni + f.ni_ext - 1);
+                let t = ((xw - f.x[i] as f64) / (f.x[i + 1] - f.x[i]).max(1e-12) as f64).clamp(0.0, 1.0);
+                let rw = f.r_wall[i] as f64 + t * (f.r_wall[i + 1] - f.r_wall[i]) as f64;
+                let eta = yw.abs() / rw.max(1e-12);
+                let j = f.eta.partition_point(|e| (*e as f64) <= eta).saturating_sub(1);
+                if j < Layout::rings(&f, i) && eta <= *f.eta.last().unwrap() as f64 {
+                    let c = lay.cell_az(&f, i, j, self.az_deg, yw >= 0.0);
+                    let mut text = format!("x = {} m, r = {} m (cell {i}, {j})\n{} = {} {}", fmt2(xw), fmt2(yw.abs()), field.name(&f), fmt2(vals[c] as f64), field.unit(&f));
+                    for (m, q) in f.fields.iter().zip(&fr.v) {
+                        if q.len() == lay.nc {
+                            text += &format!("\n{} = {} {}", m.name, fmt2(q.get(c) as f64), m.unit);
+                        }
+                    }
+                    viewkit::tip(&painter, rect, p, &text, dark);
+                } else if eta < 1.0 + 1e-9 || j >= Layout::rings(&f, i) {
+                    viewkit::tip(&painter, rect, p, "outside the grid (wall or engine base)", dark);
+                }
+            }
         }
-        painter.text(resp.rect.min + Vec2::new(56.0, 4.0), Align2::LEFT_TOP, format!("{} — {} [{}], t = {}, throat r = {} m{}", f.comp, meta.name, meta.unit, viewkit::fmt_time(fr.t), fmt2(f.r_throat as f64), if f.dim3 { "  (3D: azimuth 0 above, 180° below the axis)" } else { "  (axisymmetric)" }), FontId::proportional(12.5), tc);
-        painter.text(plane.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("x = {} m", fmt2(x0)), FontId::proportional(11.0), tc);
-        painter.text(plane.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(x1)), FontId::proportional(11.0), tc);
-        painter.text(plane.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("r = {} m", fmt2(hh)), FontId::proportional(11.0), tc);
-        // color bar
-        let bar = Rect::from_min_max(Pos2::new(resp.rect.right() - 80.0, plane.top()), Pos2::new(resp.rect.right() - 66.0, plane.bottom().max(plane.top() + 60.0)));
+
+        // fixed-position color bar inside rect
+        let bar_h = (rect.height() - 60.0).clamp(60.0, 200.0);
+        let bar = Rect::from_min_size(Pos2::new(rect.right() - 82.0, rect.top() + 26.0), Vec2::new(14.0, bar_h));
+        let bg_bar = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 210) };
+        painter.rect_filled(Rect::from_min_max(bar.min - Vec2::new(6.0, 8.0), Pos2::new(rect.right() - 4.0, bar.bottom() + 22.0)), 4.0, bg_bar);
         let nseg = 64;
         for s in 0..nseg {
             let t0 = s as f32 / nseg as f32;
@@ -405,62 +829,176 @@ impl NozzleView {
             painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1 + 0.5)), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
         }
         painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
-        for (y, v) in [(bar.top(), hi), (bar.center().y, 0.5 * (lo + hi)), (bar.bottom(), lo)] {
-            painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, fmt2(v as f64), FontId::proportional(10.5), tc);
+        let fmt_bar = |v: f32| if log_scale { fmt2(10f64.powf(v as f64)) } else { fmt2(v as f64) };
+        for (y, v) in [(bar.top(), c_hi), (bar.center().y, 0.5 * (c_lo + c_hi)), (bar.bottom(), c_lo)] {
+            painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, fmt_bar(v), FontId::proportional(10.5), tc);
         }
-        painter.text(Pos2::new(bar.center().x, bar.bottom() + 4.0), Align2::CENTER_TOP, &meta.unit, FontId::proportional(10.5), tc);
-        // read-out
-        if let Some(p) = resp.hover_pos().filter(|p| plane.contains(*p)) {
-            let xw = x0 + ((p.x - plane.left()) as f64) / sx;
-            let yw = ((plane.center().y - p.y) as f64) / sy;
-            let i = (f.x.partition_point(|x| (*x as f64) <= xw)).saturating_sub(1).min(f.ni + f.ni_ext - 1);
-            let t = ((xw - f.x[i] as f64) / (f.x[i + 1] - f.x[i]).max(1e-12) as f64).clamp(0.0, 1.0);
-            let rw = f.r_wall[i] as f64 + t * (f.r_wall[i + 1] - f.r_wall[i]) as f64;
-            let eta = yw.abs() / rw.max(1e-12);
-            let j = f.eta.partition_point(|e| (*e as f64) <= eta).saturating_sub(1);
-            if j < Layout::rings(f, i) && eta <= *f.eta.last().unwrap() as f64 {
-                let c = lay.cell(f, i, j, yw >= 0.0);
-                let mut text = format!("x = {} m, r = {} m (cell {i}, {j})", fmt2(xw), fmt2(yw.abs()));
-                for (m, q) in f.fields.iter().zip(&fr.v) {
-                    if q.len() == lay.nc {
-                        text += &format!("\n{} = {} {}", m.name, fmt2(q.get(c) as f64), m.unit);
+        let u_lbl = field.unit(&f);
+        painter.text(Pos2::new(bar.center().x, bar.bottom() + 4.0), Align2::CENTER_TOP, if log_scale { format!("{u_lbl} (log)") } else { u_lbl }, FontId::proportional(10.5), tc);
+
+        if has_prof {
+            ui.add_space(6.0);
+            self.profiles_and_kpis(ui, r, Some((&f, fi, &lay)), &comp_name, fr.t, prof_h);
+        }
+    }
+
+    /// Quasi-1D nozzle view: KPI summary strip + 1D axial profile plots.
+    fn show_quasi_1d(&mut self, ui: &mut egui::Ui, r: &CaseResult, t: f64) {
+        let comp = r.curves.iter().find(|c| c.domain == CurveDomain::Nozzle).map(|c| c.comp.clone()).unwrap_or_default();
+        self.profiles_and_kpis(ui, r, None, &comp, t, ui.available_height());
+    }
+
+    fn profiles_and_kpis(&self, ui: &mut egui::Ui, r: &CaseResult, fv: Option<(&FieldViz, usize, &Layout)>, comp: &str, t: f64, h: f32) {
+        let base_comp = comp.split(" (").next().unwrap_or(comp);
+        let chan_val = |name: &str| -> Option<(f64, String)> {
+            let idx = r.channels.iter().position(|c| (c.comp == comp || c.comp == base_comp) && c.name == name)?;
+            let d = r.data.get(idx)?;
+            if d.is_empty() {
+                return None;
+            }
+            let k = r.time.partition_point(|x| *x < t).min(d.len() - 1);
+            let v = d[k];
+            v.is_finite().then(|| (v, r.channels[idx].unit.clone()))
+        };
+        let metric_val = |keys: &[&str]| -> Option<(f64, String)> {
+            for k in keys {
+                if let Some(m) = r.metrics.iter().find(|m| (m.0 == comp || m.0 == base_comp) && m.1.contains(k)) {
+                    if m.2.is_finite() {
+                        return Some((m.2, m.3.clone()));
                     }
                 }
-                viewkit::tip(&painter, resp.rect, p, &text, dark);
-            } else if eta < 1.0 + 1e-9 || j >= Layout::rings(f, i) {
-                viewkit::tip(&painter, resp.rect, p, "outside the grid (wall or engine base)", dark);
             }
-        }
+            None
+        };
+        let kpis = [
+            ("Thrust", chan_val("thrust").or_else(|| metric_val(&["thrust (final", "thrust"]))),
+            ("Isp", chan_val("specific impulse").or_else(|| metric_val(&["specific impulse", "Isp (back pressure)", "Isp (vacuum)"]))),
+            ("c*", chan_val("characteristic velocity c*").or_else(|| metric_val(&["characteristic velocity", "c*"]))),
+            ("C_F", chan_val("thrust coefficient").or_else(|| metric_val(&["thrust coefficient", "C_F (back pressure)", "C_F (vacuum)"]))),
+            ("Shock x", chan_val("shock position (from throat)").or_else(|| metric_val(&["shock position"]))),
+        ];
+        egui::ScrollArea::vertical().id_salt("nozzle_prof_scroll").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+            if kpis.iter().any(|(_, v)| v.is_some()) {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, val) in &kpis {
+                        if let Some((v, u)) = val {
+                            let sel = UnitSel::get(ui.ctx(), u);
+                            let txt = if sel.shown.is_empty() || sel.shown == "-" { fmt2(sel.v(*v)) } else { format!("{} {}", fmt2(sel.v(*v)), sel.shown) };
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(*label).small().weak());
+                                    ui.label(RichText::new(txt).strong());
+                                });
+                            });
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            let mut curves: Vec<&Curve> = r.curves.iter().filter(|c| c.domain == CurveDomain::Nozzle).collect();
+            // fallback live axial centerline profiles from FieldViz if no CurveDomain::Nozzle curves were stored
+            let mut live_curves: Vec<Curve> = vec![];
+            if curves.is_empty()
+                && let Some((f, fi, lay)) = fv
+            {
+                let xs: Vec<f64> = (0..f.ni + f.ni_ext).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
+                for (key, nm, unit, log_y) in [("mach", "axis Mach number", "-", false), ("pressure", "axis pressure", "Pa", true), ("temperature", "axis temperature", "K", false)] {
+                    if let Some(idx) = field_named(f, key)
+                        && let Some(q) = f.frames[fi].v.get(idx).filter(|q| q.len() == lay.nc)
+                    {
+                        let y: Vec<f64> = (0..f.ni + f.ni_ext).map(|i| q.get(lay.cell_az(f, i, 0, self.az_deg, true)) as f64).collect();
+                        live_curves.push(Curve { comp: f.comp.clone(), name: nm.into(), x_name: "x from nozzle inlet".into(), x_unit: "m".into(), unit: unit.into(), x: xs.clone(), y, log_x: false, log_y, domain: CurveDomain::Nozzle });
+                    }
+                }
+            }
+            let src: Vec<&Curve> = if curves.is_empty() { live_curves.iter().collect() } else { curves.drain(..).collect() };
+            if src.is_empty() {
+                return;
+            }
+            // group by (y unit, log_y)
+            let mut groups: Vec<(String, bool)> = vec![];
+            for c in &src {
+                let g = (c.unit.clone(), c.log_y);
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
+            let avail = (ui.available_width() - 8.0).max(200.0);
+            let cols = ((avail / 300.0).floor() as usize).clamp(1, groups.len().min(3));
+            let gap = ui.spacing().item_spacing.x;
+            let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+            let ph = if fv.is_some() { 160.0 } else { 240.0 };
+            let link = egui::Id::unique(("noz_axial_link", comp));
+            for row in groups.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    for (unit, log_y) in row {
+                        let members: Vec<&Curve> = src.iter().copied().filter(|c| &c.unit == unit && c.log_y == *log_y).collect();
+                        let ynat = if unit == "-" { "" } else { unit.as_str() };
+                        let (xs, ys) = (UnitSel::get(ui.ctx(), "m"), UnitSel::get(ui.ctx(), ynat));
+                        let ly = *log_y;
+                        let mut plot = viewkit::with_legend(ui, viewkit::plot(("noz_prof", unit, ly, &xs.shown, &ys.shown)).width(w).height(ph).link_axis(link, [true, false]));
+                        if ly {
+                            let spacer = |i: egui_plot::GridInput| if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] };
+                            plot = plot.y_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).y_axis_formatter(|m, _| viewkit::log_tick(m.value));
+                        }
+                        let resp = plot.show(ui, |pu| {
+                            let mut hv = Hover::begin_scaled(pu, Some(link), [true, !ly]);
+                            for (ci, c) in members.iter().enumerate() {
+                                let pts: Vec<[f64; 2]> = c
+                                    .x
+                                    .iter()
+                                    .zip(&c.y)
+                                    .filter_map(|(x, y)| {
+                                        if !x.is_finite() || !y.is_finite() {
+                                            return None;
+                                        }
+                                        let yv = ys.v(*y);
+                                        if ly && !(yv > 0.0) {
+                                            return None;
+                                        }
+                                        Some([xs.v(*x), if ly { yv.log10() } else { yv }])
+                                    })
+                                    .collect();
+                                hv.line(pu, format!("{} ({})", c.name, c.comp), viewkit::pal(ci), 1.8, LineStyle::Solid, &ys.shown, pts);
+                            }
+                            hv
+                        });
+                        resp.inner.paint_with(ui, &resp.transform, "x", &xs.shown, &|x| x, &move |y| if ly { 10f64.powf(y) } else { y });
+                        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("x from inlet", "m")), Some((if unit == "-" { "Mach / ratio" } else if ly { "log scale" } else { "" }, ynat)));
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
     }
 
     /// The nozzle for the 3D Animation at the time of `snap`: translucent wall (colored by the wall pressure), the
     /// meridional plane inside, the contour lines and the bounds. `cm` is the colormap of the view.
     pub fn frame3(&mut self, case: usize, r: &CaseResult, snap: &Snapshot, cm: &dyn Fn(f32) -> Color32) -> Nozzle3 {
         let mut out = Nozzle3::default();
-        if !self.show3 || !has_data(r) {
+        if !self.show3 || !has_fields(r) {
             return out;
         }
         self.ensure_init(case, r);
-        let (domain, field, wall_p, plane3) = (self.domain, self.field, self.wall_p, self.plane3);
-        let Some(f) = self.dom(r) else { return out };
-        let lay = Layout::new(f);
-        let fi = frame_at(f, snap.t);
-        let fr = &f.frames[fi];
-        let field = field.min(f.fields.len() - 1);
-        let (plane_ext, full) = (self.plane_ext, self.full);
-        let key: Key3 = (case, domain, fi, field, f.frames.len(), wall_p, plane3, self.fixed, plane_ext, full);
+        let (domain, wall_p, plane3) = (self.domain, self.wall_p, self.plane3);
+        let Some(f) = self.dom(r).cloned() else { return out };
+        let lay = Layout::new(&f);
+        let fi = frame_at(&f, snap.t);
+        let field = if self.field.available(&f) { self.field } else { NField::Stored(0) };
+        let (plane_ext, full, fixed) = (self.plane_ext, self.full, self.fixed);
+        let key: Key3 = (case, domain, fi, field, f.frames.as_ptr() as usize, f.frames.len(), wall_p, plane3, fixed, plane_ext, full, self.az_deg.to_bits());
         if self.cache3.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut surfs: Vec<Surf3> = vec![];
             if plane3 {
-                if let Some(q) = fr.v.get(field).filter(|q| q.len() == lay.nc) {
-                    let (lo, hi) = self.rng(case, f, field, if self.fixed { None } else { Some(fi) });
+                if let Some(vals) = eval_field(&f, &lay, fi, field) {
+                    let (lo, hi) = self.rng(case, &f, field, if fixed { None } else { Some(fi) });
                     let (mut v, mut t, mut c) = (vec![], vec![], vec![]);
                     for i in 0..(if plane_ext { f.ni + f.ni_ext } else { f.ni }) {
                         let (xa, xb, ra, rb) = (f.x[i] as f64, f.x[i + 1] as f64, f.r_wall[i] as f64, f.r_wall[i + 1] as f64);
-                        for j in 0..Layout::rings(f, i) {
+                        for j in 0..Layout::rings(&f, i) {
                             let (ea, eb) = (f.eta[j] as f64, f.eta[j + 1] as f64);
                             for upper in [true, false] {
-                                let col = cm(((q.get(lay.cell(f, i, j, upper)) - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0));
+                                let col = cm(((vals[lay.cell_az(&f, i, j, self.az_deg, upper)] - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0));
                                 // the external region (plume) is translucent
                                 let col = if i >= f.ni { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 80) } else { col };
                                 let sgn = if upper { 1.0 } else { -1.0 };
@@ -479,15 +1017,17 @@ impl NozzleView {
             }
             // wall: surface of revolution about the nozzle axis
             let naz = 48usize;
-            let pf = field_named(f, "pressure").filter(|_| wall_p);
-            let prange = pf.map(|p| self.rng(case, f, p, None));
+            let pf = field_named(&f, "pressure").filter(|_| wall_p);
+            let pfield = pf.map(NField::Stored);
+            let prange = pfield.map(|p| self.rng(case, &f, p, if fixed { None } else { Some(fi) }));
             let (mut v, mut t, mut c) = (vec![], vec![], vec![]);
             let alpha = if plane3 { 70 } else { 255 };
             let grey = if wall_p && pf.is_some() { None } else { Some(Color32::from_rgba_unmultiplied(170, 175, 185, alpha)) };
             let jw = f.nj - 1;
+            let fr = &f.frames[fi];
             for i in 0..=f.ni {
                 for a in 0..naz {
-                    let th = std::f64::consts::TAU * a as f64 / naz as f64;
+                    let th = TAU * a as f64 / naz as f64;
                     let rw = f.r_wall[i] as f64;
                     v.push([f.x[i] as f64, rw * th.cos(), rw * th.sin()]);
                     let col = match (grey, pf) {
@@ -527,7 +1067,7 @@ impl NozzleView {
         let nz = [ax[1] * ry[2] - ax[2] * ry[1], ax[2] * ry[0] - ax[0] * ry[2], ax[0] * ry[1] - ax[1] * ry[0]];
         let tp = f.throat_pos.map(|x| x as f64);
         let xt = f.x_throat as f64;
-        let (bp, bq) = match mount_body(f).and_then(|b| snap.bodies.get(b)) {
+        let (bp, bq) = match mount_body(&f).and_then(|b| snap.bodies.get(b)) {
             Some(p) => ([p[0], p[1], p[2]], [p[3], p[4], p[5], p[6]]),
             None => ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
         };
@@ -560,13 +1100,13 @@ impl NozzleView {
         if lo[0].is_finite() {
             out.bounds = Some((lo, hi));
         }
-        if let Some(p) = field_named(f, "pressure").filter(|_| wall_p) {
-            let (a, b) = self.rng(case, f, p, None);
+        if let Some(p) = field_named(&f, "pressure").filter(|_| wall_p) {
+            let (a, b) = self.rng(case, &f, NField::Stored(p), if fixed { None } else { Some(fi) });
             out.legend = Some((format!("{} [{}]", f.fields[p].name, f.fields[p].unit), a, b));
         }
-        if plane3 && !(wall_p && field_named(f, "pressure") == Some(field)) {
-            let (a, b) = self.rng(case, f, field, if self.fixed { None } else { Some(fi) });
-            out.legend_plane = Some((format!("{} [{}]", f.fields[field].name, f.fields[field].unit), a, b));
+        if plane3 && !(wall_p && field_named(&f, "pressure").map(NField::Stored) == Some(field)) {
+            let (a, b) = self.rng(case, &f, field, if fixed { None } else { Some(fi) });
+            out.legend_plane = Some((format!("{} [{}]", field.name(&f), field.unit(&f)), a, b));
         }
         out
     }

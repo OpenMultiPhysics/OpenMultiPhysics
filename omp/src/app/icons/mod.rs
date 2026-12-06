@@ -28,11 +28,23 @@ use pen::{GRID, Op, Pen};
 /// Default icon size next to body text, in points.
 pub const SIZE: f32 = 16.0;
 
+/// Geometry Editor toolbar icon.
+pub const GEOM: Icon = Icon("geom");
+
 /// Placeholder for a name no module draws (a rounded square with a question mark).
 const MISSING: Icon = Icon("missing");
 
 fn draw(icon: Icon) -> Pen {
     let mut p = Pen::new();
+    if icon.0 == "geom" {
+        // Isometric prism with highlighted top vertex/edges
+        p.poly(&[[12.0, 3.0], [20.5, 7.5], [20.5, 16.5], [12.0, 21.0], [3.5, 16.5], [3.5, 7.5], [12.0, 3.0]]);
+        p.line([3.5, 7.5], [12.0, 12.0]);
+        p.line([20.5, 7.5], [12.0, 12.0]);
+        p.line([12.0, 12.0], [12.0, 21.0]);
+        p.dot([12.0, 12.0], 1.4);
+        return p;
+    }
     if !(ui::draw(icon.0, &mut p) || views::draw(icon.0, &mut p) || comp_mech::draw(icon.0, &mut p) || comp_phys::draw(icon.0, &mut p)) {
         debug_assert!(icon == MISSING || cfg!(test), "icon {:?} is not drawn by any module", icon.0);
         p = Pen::new();
@@ -150,6 +162,7 @@ pub fn physics(p: omp::library::Physics) -> Icon {
         Ph::Fluids => Icon("phys_fluids"),
         Ph::Mechanics => Icon("phys_mechanics"),
         Ph::Thermal => Icon("phys_thermal"),
+        Ph::Magnetic => Icon("phys_magnetic"),
     }
 }
 
@@ -167,8 +180,8 @@ mod tests {
                 assert!(!p.ops.is_empty(), "{:?} draws nothing", i.0);
             }
         }
-        for name in ["component", "phys_acoustics", "phys_chemistry", "phys_electric", "phys_cfd", "phys_fluids", "phys_mechanics", "phys_thermal"] {
-            assert!(ui::draw(name, &mut Pen::new()), "{name} not drawn");
+        for name in ["geom", "component", "phys_acoustics", "phys_chemistry", "phys_electric", "phys_cfd", "phys_fluids", "phys_magnetic", "phys_mechanics", "phys_thermal"] {
+            assert!(!draw(Icon(name)).ops.is_empty(), "{name} not drawn");
         }
         for d in omp::library::library() {
             assert!(kind(d.kind) != Icon("component"), "component kind {} has no icon", d.kind);

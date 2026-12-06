@@ -8,8 +8,8 @@
 //! scalar fields of a domain (`DomainViz::extras`: chemistry species, heat release, ...) are listed after the flow
 //! fields.
 
-use super::viewkit::{self, fmt2, FieldVis, QSel, Qty, Trace};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use super::viewkit::{self, fmt2, Cam, FieldVis, QSel, Qty, Trace};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::cfd::viz::{DomainViz, FieldFrame};
 use std::borrow::Cow;
 use omp::run::CaseResult;
@@ -23,13 +23,14 @@ pub enum CField {
     Un,
     Pressure,
     Vorticity,
+    QCriterion,
     Temperature,
     /// extra scalar field `i` of the domain (`DomainViz::extras`)
     Extra(usize),
 }
 
 impl CField {
-    pub const ALL: [CField; 7] = [CField::Speed, CField::Ua, CField::Ub, CField::Un, CField::Pressure, CField::Vorticity, CField::Temperature];
+    pub const ALL: [CField; 8] = [CField::Speed, CField::Ua, CField::Ub, CField::Un, CField::Pressure, CField::Vorticity, CField::QCriterion, CField::Temperature];
     pub fn name(self, d: &DomainViz) -> String {
         let ax = ["x", "y", "z"];
         match self {
@@ -39,6 +40,7 @@ impl CField {
             CField::Un => format!("velocity u_{} (normal)", ax[d.axes[2]]),
             CField::Pressure => "gauge pressure".into(),
             CField::Vorticity => format!("vorticity ω_{}", ax[d.axes[2]]),
+            CField::QCriterion => "Q-criterion".into(),
             CField::Temperature => "temperature".into(),
             CField::Extra(i) => d.extras.get(i).map(|m| m.name.clone()).unwrap_or_default(),
         }
@@ -48,6 +50,7 @@ impl CField {
             CField::Speed | CField::Ua | CField::Ub | CField::Un => "m/s".into(),
             CField::Pressure => "Pa".into(),
             CField::Vorticity => "1/s".into(),
+            CField::QCriterion => "1/s²".into(),
             CField::Temperature => "K".into(),
             CField::Extra(i) => d.extras.get(i).map(|m| m.unit.clone()).unwrap_or_default(),
         }
@@ -98,17 +101,18 @@ pub struct CfdView {
     pub plane_pos: f64,
     /// the field map can be hidden (streamlines, arrows, probes and solids stay)
     pub vis: FieldVis,
+    cam: Cam,
     qs: QSel,
     sel: Option<usize>,
-    /// (case, domain) the defaults were chosen for
-    init: Option<(usize, usize)>,
-    tex: Option<((usize, usize, usize, CField, u8, bool, bool, bool, PlaneKey), egui::TextureHandle)>,
-    /// (case, domain, field, mean, plane) → run-wide range
-    range: Option<((usize, usize, CField, bool, PlaneKey), (f32, f32))>,
-    /// (case, domain, plane) → mean frame over the second half of the run
-    avg: Option<((usize, usize, PlaneKey), FieldFrame)>,
-    /// (case, domain, frame or usize::MAX for the mean, plane) → streamlines
-    lines: Option<((usize, usize, usize, PlaneKey), Lines)>,
+    /// (case, domain, domains ptr, frames len) the defaults were chosen for
+    init: Option<(usize, usize, usize, usize)>,
+    tex: Option<((usize, usize, usize, usize, usize, CField, u8, bool, bool, bool, PlaneKey), egui::TextureHandle)>,
+    /// (case, domain, frames ptr, frames len, field, mean, plane) → run-wide range
+    range: Option<((usize, usize, usize, usize, CField, bool, PlaneKey), (f32, f32))>,
+    /// (case, domain, frames ptr, frames len, plane) → mean frame over the second half of the run
+    avg: Option<((usize, usize, usize, usize, PlaneKey), FieldFrame)>,
+    /// (case, domain, frames ptr, frames len, frame or usize::MAX for the mean, plane) → streamlines
+    lines: Option<((usize, usize, usize, usize, usize, PlaneKey), Lines)>,
 }
 
 impl Default for CfdView {
@@ -125,6 +129,7 @@ impl Default for CfdView {
             plane: None,
             plane_pos: 0.5,
             vis: FieldVis::default(),
+            cam: Cam::default(),
             qs: QSel::default(),
             sel: None,
             init: None,
@@ -141,7 +146,44 @@ pub fn has_data(r: &CaseResult) -> bool {
 }
 
 pub fn times(r: &CaseResult) -> Vec<f64> {
+    if let Some(d) = r.cfd.as_ref().and_then(|c| c.domains.iter().max_by_key(|d| d.frames.len()))
+        && !d.frames.is_empty()
+    {
+        return d.frames.iter().map(|f| f.t).collect();
+    }
     r.time.clone()
+}
+
+pub fn q_criterion_2d(fr: &FieldFrame, extent: [f64; 2]) -> Vec<f32> {
+    let (w, h) = (fr.w, fr.h);
+    if w < 2 || h < 2 || fr.ua.len() != w * h || fr.ub.len() != w * h {
+        return vec![0.0; w * h];
+    }
+    let (dxp, dyp) = (extent[0] / w as f64, extent[1] / h as f64);
+    let at = |v: &[f32], i: usize, j: usize| v[j * w + i] as f64;
+    let mut out = vec![0.0f32; w * h];
+    for j in 0..h {
+        for i in 0..w {
+            let n = j * w + i;
+            if fr.solid.get(n).is_some_and(|s| *s > 127) {
+                continue;
+            }
+            let (i0, i1) = (i.saturating_sub(1), (i + 1).min(w - 1));
+            let (j0, j1) = (j.saturating_sub(1), (j + 1).min(h - 1));
+            let dx = ((i1 - i0) as f64 * dxp).max(1e-12);
+            let dy = ((j1 - j0) as f64 * dyp).max(1e-12);
+            let dudx = (at(&fr.ua, i1, j) - at(&fr.ua, i0, j)) / dx;
+            let dvdx = (at(&fr.ub, i1, j) - at(&fr.ub, i0, j)) / dx;
+            let dudy = (at(&fr.ua, i, j1) - at(&fr.ua, i, j0)) / dy;
+            let dvdy = (at(&fr.ub, i, j1) - at(&fr.ub, i, j0)) / dy;
+            let sxy = 0.5 * (dudy + dvdx);
+            let o12 = 0.5 * (dvdx - dudy);
+            let norm_s2 = dudx * dudx + dvdy * dvdy + 2.0 * sxy * sxy;
+            let norm_w2 = 2.0 * o12 * o12;
+            out[n] = (0.5 * (norm_w2 - norm_s2)) as f32;
+        }
+    }
+    out
 }
 
 pub fn values(f: CField, fr: &FieldFrame, d: &DomainViz) -> Vec<f32> {
@@ -152,6 +194,7 @@ pub fn values(f: CField, fr: &FieldFrame, d: &DomainViz) -> Vec<f32> {
         CField::Un => fr.normal(),
         CField::Pressure => fr.p.clone(),
         CField::Vorticity => fr.vorticity(d.extent),
+        CField::QCriterion => q_criterion_2d(fr, d.extent),
         CField::Temperature => if fr.temp.is_empty() { vec![0.0; fr.w * fr.h] } else { fr.temp.clone() },
         CField::Extra(i) => match fr.extra.get(i) {
             Some(e) if e.v.len() == fr.w * fr.h => e.v.clone(),
@@ -350,16 +393,29 @@ pub fn streamlines(fr: &FieldFrame) -> Lines {
     out
 }
 
-/// Quantities of a component of the domain: its result channels, the main loads first.
+/// Quantities of a component or CFD domain: its result channels, the main loads/totals first.
 fn qtys(r: &CaseResult, comp: &str) -> Vec<Qty> {
-    const PRIMARY: &[&str] = &["drag", "lift", "thrust", "torque", "heat flow", "wall temperature", "speed", "temperature"];
+    const PRIMARY: &[&str] = &[
+        "drag",
+        "lift",
+        "thrust",
+        "torque",
+        "heat flow",
+        "wall temperature",
+        "speed",
+        "temperature",
+        "max. flow speed",
+        "heat release rate",
+        "tonal OASPL",
+        "tonal OASPL (all rotors)",
+    ];
     let mut v: Vec<Qty> = r
         .channels
         .iter()
         .filter(|c| c.comp == comp)
         .map(|c| {
             let q = Qty::new(c.name.clone(), c.name.clone(), c.unit.clone());
-            if PRIMARY.contains(&c.name.as_str()) { q.primary() } else { q }
+            if PRIMARY.contains(&c.name.as_str()) || c.name.ends_with(" conversion") { q.primary() } else { q }
         })
         .collect();
     v.sort_by_key(|q| !q.primary);
@@ -371,17 +427,29 @@ fn series(r: &CaseResult, comp: &str, key: &str) -> Vec<[f64; 2]> {
 }
 
 impl CfdView {
+    pub fn reset(&mut self) {
+        self.init = None;
+        self.tex = None;
+        self.range = None;
+        self.avg = None;
+        self.lines = None;
+        self.qs.reset();
+        self.sel = None;
+        self.cam.fitted = false;
+    }
+
     /// Defaults for a domain shown for the first time: temperature for heat transfer, the main loads plotted.
     fn ensure_init(&mut self, case: usize, r: &CaseResult) {
         let Some(c) = &r.cfd else { return };
         let Some(d) = c.domains.get(self.domain.min(c.domains.len().saturating_sub(1))) else { return };
-        let key = (case, self.domain);
+        let key = (case, self.domain, c.domains.as_ptr() as usize, d.frames.len());
         if self.init == Some(key) {
             return;
         }
         self.init = Some(key);
         self.qs.reset();
         self.sel = None;
+        self.cam.fitted = false;
         if d.thermal {
             self.field = CField::Temperature;
         }
@@ -415,6 +483,7 @@ impl CfdView {
             if ui.radio(self.domain == i, &d.comp).on_hover_text(format!("{}×{}×{} cells, Δx = {} m, LBM Δt = {}, reference speed {} m/s, {} frames", d.cells[0], d.cells[1], d.cells[2], fmt2(d.dx), viewkit::fmt_time(d.dt), fmt2(d.u_ref), d.frames.len())).clicked() {
                 self.domain = i;
                 self.tex = None;
+                self.cam.fitted = false;
             }
         }
         self.domain = self.domain.min(c.domains.len().saturating_sub(1));
@@ -450,9 +519,13 @@ impl CfdView {
             ui.separator();
             ui.label(RichText::new("Plane").strong());
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.plane, None, "stored").on_hover_text(format!("The output plane stored at full resolution: {}", d.plane));
+                if ui.selectable_value(&mut self.plane, None, "stored").on_hover_text(format!("The output plane stored at full resolution: {}", d.plane)).changed() {
+                    self.cam.fitted = false;
+                }
                 for (a, name) in ["x", "y", "z"].iter().enumerate() {
-                    ui.selectable_value(&mut self.plane, Some(a), *name).on_hover_text(format!("Plane normal to {name} cut from the volume output (block resolution, interpolated)"));
+                    if ui.selectable_value(&mut self.plane, Some(a), *name).on_hover_text(format!("Plane normal to {name} cut from the volume output (block resolution, interpolated)")).changed() {
+                        self.cam.fitted = false;
+                    }
                 }
             });
             if let Some(a) = self.plane {
@@ -464,11 +537,14 @@ impl CfdView {
         ui.separator();
         ui.label(RichText::new("Display").strong());
         self.vis.controls(ui, "Field map", false);
-        egui::ComboBox::from_label("Colormap").selected_text(self.cmap.map(|c| c.name()).unwrap_or("Automatic")).show_ui(ui, |ui| {
-            ui.selectable_value(&mut self.cmap, None, "Automatic");
-            for c in Colormap::ALL {
-                ui.selectable_value(&mut self.cmap, Some(c), c.name());
-            }
+        ui.horizontal(|ui| {
+            ui.label("Colormap");
+            egui::ComboBox::from_id_salt("cfd_cmap").selected_text(self.cmap.map(|c| c.name()).unwrap_or("Automatic")).width(120.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.cmap, None, "Automatic");
+                for c in Colormap::ALL {
+                    ui.selectable_value(&mut self.cmap, Some(c), c.name());
+                }
+            });
         });
         ui.checkbox(&mut self.fixed, "One color scale for the whole run");
         ui.horizontal(|ui| {
@@ -480,11 +556,18 @@ impl CfdView {
         ui.checkbox(&mut self.probes, "Probes (with their values)");
         ui.checkbox(&mut self.plot, "Graphs of the checked quantities");
         ui.separator();
-        ui.label(RichText::new("Objects").strong());
-        if let Some(ci) = self.sel.filter(|i| *i < d.objects.len()) {
-            self.qs.ensure_defaults(ci, &qtys(r, &d.objects[ci]));
+        ui.label(RichText::new("Objects & Domain").strong());
+        let dom_ci = d.objects.len();
+        if let Some(ci) = self.sel.filter(|i| *i <= dom_ci) {
+            let comp = if ci == dom_ci { &d.comp } else { &d.objects[ci] };
+            self.qs.ensure_defaults(ci, &qtys(r, comp));
         }
         self.qs.track(self.sel);
+        if !qtys(r, &d.comp).is_empty()
+            && self.qs.node(ui, dom_ci, &format!("{} (domain)", d.comp), self.sel == Some(dom_ci), &|| qtys(r, &d.comp))
+        {
+            self.sel = if self.sel == Some(dom_ci) { None } else { Some(dom_ci) };
+        }
         for (i, o) in d.objects.iter().enumerate() {
             if self.qs.node(ui, i, o, self.sel == Some(i), &|| qtys(r, o)) {
                 self.sel = if self.sel == Some(i) { None } else { Some(i) };
@@ -492,7 +575,7 @@ impl CfdView {
         }
         ui.separator();
         ui.label(
-            RichText::new("Solids are grey. Hover the field for values; tick quantities of the bodies, rotors and probes to plot them. Streamlines show the direction of the in-plane flow; with a moving box (domain following a body) the velocities are absolute.")
+            RichText::new("Solids are grey. Drag to pan, scroll to zoom, double-click to fit. Hover the field for values; tick quantities of the domain, bodies, rotors and probes to plot them.")
                 .small()
                 .weak(),
         );
@@ -500,13 +583,15 @@ impl CfdView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         self.ensure_init(case, r);
+        let t = times(r).get(k).copied().or_else(|| r.time.get(k).copied()).unwrap_or(0.0);
         let Some(c) = &r.cfd else { return };
         let Some(d0) = c.domains.get(self.domain.min(c.domains.len().saturating_sub(1))) else { return };
         if d0.frames.is_empty() {
             ui.label(RichText::new("This domain has no field frames.").weak());
             return;
         }
-        let t = r.time.get(k).copied().unwrap_or(0.0);
+        let fptr = d0.frames.as_ptr() as usize;
+        let flen = d0.frames.len();
         // the plane: the stored output plane, or a plane across the box cut from the volume output
         let cut: Option<(usize, f64)> = self.plane.filter(|_| d0.dim3 && d0.frames.iter().any(|f| f.vol.is_some())).map(|a| (a, self.plane_pos.clamp(0.0, 1.0)));
         let pkey: PlaneKey = match cut {
@@ -516,8 +601,8 @@ impl CfdView {
         let view_dom: Option<DomainViz> = cut.map(|(a, pos)| d0.plane_view(a, pos));
         // geometry of the shown plane (its frames stay in `d0`)
         let d: &DomainViz = view_dom.as_ref().unwrap_or(d0);
-        if self.mean && self.avg.as_ref().is_none_or(|(k2, _)| *k2 != (case, self.domain, pkey)) {
-            self.avg = mean_frame(d0, cut).map(|f| ((case, self.domain, pkey), f));
+        if self.mean && self.avg.as_ref().is_none_or(|(k2, _)| *k2 != (case, self.domain, fptr, flen, pkey)) {
+            self.avg = mean_frame(d0, cut).map(|f| ((case, self.domain, fptr, flen, pkey), f));
         }
         let mean = self.mean && self.avg.is_some();
         let fi = if mean { usize::MAX } else { frame_at(d0, t) };
@@ -541,7 +626,7 @@ impl CfdView {
         let (lo, hi) = if mean {
             range_of(&vals, &fr.solid, signed)
         } else if self.fixed {
-            let key = (case, self.domain, field, false, pkey);
+            let key = (case, self.domain, fptr, flen, field, false, pkey);
             match &self.range {
                 Some((k2, rg)) if *k2 == key => *rg,
                 _ => {
@@ -569,7 +654,7 @@ impl CfdView {
         let dark = ui.visuals().dark_mode;
         let primary = self.vis.primary;
         // texture
-        let key = (case, self.domain, fi, field, cmap as u8, self.fixed, mean, primary, pkey);
+        let key = (case, self.domain, fptr, flen, fi, field, cmap as u8, self.fixed, mean, primary, pkey);
         if self.tex.as_ref().is_none_or(|(k2, _)| *k2 != key) {
             let solid_c = if dark { [70u8, 72, 78] } else { [150, 152, 158] };
             // the field map hidden: a plain ground, the solids stay
@@ -589,27 +674,39 @@ impl CfdView {
             let tex = ui.ctx().load_texture("cfd_field", img, egui::TextureOptions::LINEAR);
             self.tex = Some((key, tex));
         }
+        let when = if mean { format!("mean over t = {} … {}", viewkit::fmt_time(0.5 * (d0.frames[0].t + fr.t)), viewkit::fmt_time(fr.t)) } else { format!("t = {}", viewkit::fmt_time(fr.t)) };
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
+                self.cam.fitted = false;
+            }
+            ui.label(RichText::new(format!("{} — {} [{}]{}, {} ({})", d.comp, field.name(d), unit, if primary { "" } else { " (field map hidden)" }, when, d.plane)).strong());
+        });
+        let bpf_rows = collect_bpf_bars(r, d, t);
+        let bpf_h = if !bpf_rows.is_empty() && self.plot { 72.0 } else { 0.0 };
         let plot_h = if self.plot { (ui.available_height() * 0.32).clamp(140.0, 280.0) } else { 0.0 };
-        let avail = Vec2::new(ui.available_width(), (ui.available_height() - plot_h - 8.0).max(120.0));
-        let (resp, painter) = ui.allocate_painter(avail, Sense::hover());
+        let avail = Vec2::new(ui.available_width(), (ui.available_height() - plot_h - bpf_h - 8.0).max(120.0));
+        let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
+        let rect = resp.rect;
+        let bg = if dark { Color32::from_rgb(24, 26, 30) } else { Color32::from_rgb(246, 247, 249) };
         let tc = if dark { Color32::from_gray(215) } else { Color32::from_gray(40) };
-        let area = Rect::from_min_max(resp.rect.min + Vec2::new(56.0, 22.0), resp.rect.max - Vec2::new(90.0, 30.0));
+        painter.rect_filled(rect, 0.0, bg);
         let aspect = (d.extent[0] / d.extent[1].max(1e-12)) as f32;
-        let (w, h) = if area.width() / area.height().max(1.0) > aspect { (area.height() * aspect, area.height()) } else { (area.width(), area.width() / aspect) };
-        let img_r = Rect::from_center_size(area.center(), Vec2::new(w, h));
+        let cw = 560.0_f32;
+        let ch = (cw / aspect.max(1e-4)).clamp(80.0, 900.0);
+        self.cam.handle(ui, &resp, [0.0, 0.0], [cw, ch], 105.0);
+        let img_r = Rect::from_min_size(rect.min + self.cam.pan, Vec2::new(cw, ch) * self.cam.zoom);
+        let cp = painter.with_clip_rect(rect);
         if let Some((_, tex)) = &self.tex {
-            painter.image(tex.id(), img_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            cp.image(tex.id(), img_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
-        painter.rect_stroke(img_r, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
+        cp.rect_stroke(img_r, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
         let ax = ["x", "y", "z"];
         let to_screen = |p: [f64; 2]| Pos2::new(img_r.left() + (p[0] / d.extent[0]) as f32 * img_r.width(), img_r.bottom() - (p[1] / d.extent[1]) as f32 * img_r.height());
         let px = |p: [f32; 2]| Pos2::new(img_r.left() + (p[0] + 0.5) / fr.w as f32 * img_r.width(), img_r.bottom() - (p[1] + 0.5) / fr.h as f32 * img_r.height());
-        let when = if mean { format!("mean over t = {} … {}", viewkit::fmt_time(0.5 * (d0.frames[0].t + fr.t)), viewkit::fmt_time(fr.t)) } else { format!("t = {}", viewkit::fmt_time(fr.t)) };
-        painter.text(resp.rect.min + Vec2::new(56.0, 2.0), Align2::LEFT_TOP, format!("{} — {} [{}]{}, {} ({})", d.comp, field.name(d), unit, if primary { "" } else { " (field map hidden)" }, when, d.plane), FontId::proportional(12.5), tc);
-        painter.text(img_r.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("{} = {} m", ax[d.axes[0]], fmt2(fr.origin[0])), FontId::proportional(11.0), tc);
-        painter.text(img_r.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[0] + d.extent[0])), FontId::proportional(11.0), tc);
-        painter.text(img_r.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("{} = {} m", ax[d.axes[1]], fmt2(fr.origin[1])), FontId::proportional(11.0), tc);
-        painter.text(img_r.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[1] + d.extent[1])), FontId::proportional(11.0), tc);
+        cp.text(img_r.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("{} = {} m", ax[d.axes[0]], fmt2(fr.origin[0])), FontId::proportional(11.0), tc);
+        cp.text(img_r.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[0] + d.extent[0])), FontId::proportional(11.0), tc);
+        cp.text(img_r.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("{} = {} m", ax[d.axes[1]], fmt2(fr.origin[1])), FontId::proportional(11.0), tc);
+        cp.text(img_r.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[1] + d.extent[1])), FontId::proportional(11.0), tc);
         let line_c = if dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(150) };
         match self.overlay {
             Overlay::Arrows if fr.w > 4 && fr.h > 4 => {
@@ -630,12 +727,12 @@ impl CfdView {
                         if v.length() < 1.0 {
                             continue;
                         }
-                        painter.arrow(p0 - v * 0.5, v, stroke);
+                        cp.arrow(p0 - v * 0.5, v, stroke);
                     }
                 }
             }
             Overlay::Streamlines => {
-                let lk = (case, self.domain, fi, pkey);
+                let lk = (case, self.domain, fptr, flen, fi, pkey);
                 if self.lines.as_ref().is_none_or(|(k2, _)| *k2 != lk) {
                     self.lines = Some((lk, streamlines(fr)));
                 }
@@ -643,14 +740,14 @@ impl CfdView {
                     let stroke = Stroke::new(1.1, line_c);
                     for l in ls {
                         let pts: Vec<Pos2> = l.iter().map(|p| px(*p)).collect();
-                        painter.add(egui::Shape::line(pts.clone(), stroke));
+                        cp.add(egui::Shape::line(pts.clone(), stroke));
                         // direction mark in the middle of the line
                         if pts.len() > 12 {
                             let m = pts.len() / 2;
                             let dv = pts[m + 2] - pts[m - 2];
                             if dv.length() > 0.5 {
                                 let u = dv.normalized() * 5.0;
-                                painter.arrow(pts[m] - u * 0.5, u, stroke);
+                                cp.arrow(pts[m] - u * 0.5, u, stroke);
                             }
                         }
                     }
@@ -659,10 +756,26 @@ impl CfdView {
             _ => {}
         }
         if self.probes {
-            for (name, p) in &d.probes {
+            let visible_probes: Vec<(String, [f64; 2])> = if d0.dim3 && !d0.probes3.is_empty() {
+                let (normal, plane_at) = match cut {
+                    Some((a, pos)) => (a, pos * d0.size[a]),
+                    None => (d0.axes[2], d0.plane_at),
+                };
+                let tol = (0.05 * d0.size[normal]).max(2.0 * d0.dx);
+                let [ha, va] = [d.axes[0], d.axes[1]];
+                d0.probes3
+                    .iter()
+                    .filter(|p| (p.rel[normal] - plane_at).abs() <= tol)
+                    .map(|p| (p.comp.clone(), [p.rel[ha], p.rel[va]]))
+                    .collect()
+            } else {
+                d.probes.clone()
+            };
+            let pill_bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 215) };
+            for (name, p) in &visible_probes {
                 let s = to_screen(*p);
                 if img_r.expand(2.0).contains(s) {
-                    painter.circle(s, 4.0, Color32::WHITE, Stroke::new(1.5, Color32::BLACK));
+                    cp.circle(s, 4.0, Color32::WHITE, Stroke::new(1.5, Color32::BLACK));
                     let mut label = name.clone();
                     // probe value of the shown field at its pixel
                     let i = ((p[0] / d.extent[0]) * fr.w as f64).floor().clamp(0.0, fr.w as f64 - 1.0) as usize;
@@ -670,29 +783,35 @@ impl CfdView {
                     if let Some(v) = vals.get(j * fr.w + i) {
                         label += &format!(": {} {}", fmt2(*v as f64), unit);
                     }
-                    painter.text(s + Vec2::new(6.0, -6.0), Align2::LEFT_BOTTOM, label, FontId::proportional(11.0), tc);
+                    let gl = cp.layout_no_wrap(label, FontId::proportional(11.0), tc);
+                    let rr = Align2::LEFT_BOTTOM.anchor_size(s + Vec2::new(6.0, -6.0), gl.size());
+                    cp.rect_filled(rr.expand2(Vec2::new(4.0, 2.0)), CornerRadius::same(4), pill_bg);
+                    cp.galley(rr.min, gl, tc);
                 }
             }
         }
-        // color bar
-        let bar = Rect::from_min_max(Pos2::new(img_r.right() + 14.0, img_r.top()), Pos2::new(img_r.right() + 28.0, img_r.bottom()));
-        let nseg = 64;
+        // color bar pinned to the right edge of `rect` so it never clips or pans off-screen
         if primary {
-        for s in 0..nseg {
-            let t0 = s as f32 / nseg as f32;
-            let c = cmap.eval(t0 as f64 + 0.5 / nseg as f64);
-            let y1 = bar.bottom() - t0 * bar.height();
-            let y0 = bar.bottom() - (t0 + 1.0 / nseg as f32) * bar.height();
-            painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1 + 0.5)), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
-        }
-        painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
-        for (y, v) in [(bar.top(), hi), (bar.center().y, 0.5 * (lo + hi)), (bar.bottom(), lo)] {
-            painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, fmt2(v as f64), FontId::proportional(10.5), tc);
-        }
-        painter.text(Pos2::new(bar.center().x, bar.bottom() + 4.0), Align2::CENTER_TOP, &unit, FontId::proportional(10.5), tc);
+            let bar_h = (rect.height() - 60.0).clamp(60.0, 200.0);
+            let bar = Rect::from_min_size(Pos2::new(rect.right() - 82.0, rect.top() + 26.0), Vec2::new(14.0, bar_h));
+            let bg_bar = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 210) };
+            painter.rect_filled(Rect::from_min_max(bar.min - Vec2::new(6.0, 8.0), Pos2::new(rect.right() - 4.0, bar.bottom() + 22.0)), CornerRadius::same(4), bg_bar);
+            let nseg = 64;
+            for s in 0..nseg {
+                let t0 = s as f32 / nseg as f32;
+                let c = cmap.eval(t0 as f64 + 0.5 / nseg as f64);
+                let y1 = bar.bottom() - t0 * bar.height();
+                let y0 = bar.bottom() - (t0 + 1.0 / nseg as f32) * bar.height();
+                painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1 + 0.5)), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
+            }
+            painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
+            for (y, v) in [(bar.top(), hi), (bar.center().y, 0.5 * (lo + hi)), (bar.bottom(), lo)] {
+                painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, fmt2(v as f64), FontId::proportional(10.5), tc);
+            }
+            painter.text(Pos2::new(bar.center().x, bar.bottom() + 4.0), Align2::CENTER_TOP, &unit, FontId::proportional(10.5), tc);
         }
         // read-out
-        if let Some(p) = resp.hover_pos().filter(|p| img_r.contains(*p)) {
+        if let Some(p) = resp.hover_pos().filter(|p| rect.contains(*p) && img_r.contains(*p)) {
             let i = (((p.x - img_r.left()) / img_r.width()) * fr.w as f32).floor().clamp(0.0, fr.w as f32 - 1.0) as usize;
             let j = (((img_r.bottom() - p.y) / img_r.height()) * fr.h as f32).floor().clamp(0.0, fr.h as f32 - 1.0) as usize;
             let n = j * fr.w + i;
@@ -705,16 +824,21 @@ impl CfdView {
             if fr.solid[n] > 127 {
                 text += "\n(solid)";
             }
-            viewkit::tip(&painter, resp.rect, p, &text, dark);
+            viewkit::tip(&painter, rect, p, &text, dark);
+        }
+        if !bpf_rows.is_empty() && self.plot {
+            ui.add_space(4.0);
+            draw_bpf_bars(ui, &bpf_rows, dark);
         }
         // graphs of the checked quantities
         if self.plot {
-            let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(ci, _)| *ci < d.objects.len()).cloned().collect();
+            let dom_ci = d.objects.len();
+            let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(ci, _)| *ci <= dom_ci).cloned().collect();
             let traces: Vec<Trace> = items
                 .iter()
                 .enumerate()
                 .map(|(n, (ci, key))| {
-                    let comp = &d.objects[*ci];
+                    let comp = if *ci == dom_ci { &d.comp } else { &d.objects[*ci] };
                     let unit = r.channels.iter().find(|c| c.comp == *comp && c.name == *key).map(|c| c.unit.clone()).unwrap_or_default();
                     Trace { label: format!("{comp}: {key}"), unit, pts: series(r, comp, key), color: viewkit::pal(n) }
                 })
@@ -722,4 +846,51 @@ impl CfdView {
             viewkit::trace_plots(ui, &format!("cfd_trace_{case}_{}", self.domain), &traces, ("time", "s"), Some(if mean { t } else { fr.t }), plot_h - 6.0);
         }
     }
+}
+
+/// Collects latest/time-t rotor BPF harmonic SPL and OASPL values for the summary bar strip.
+fn collect_bpf_bars(r: &CaseResult, d: &DomainViz, t: f64) -> Vec<(String, f64)> {
+    let k = r.time.partition_point(|x| *x < t);
+    let mut rows = Vec::new();
+    let comps: Vec<&str> = std::iter::once(d.comp.as_str()).chain(d.objects.iter().map(|s| s.as_str())).collect();
+    for (idx, c) in r.channels.iter().enumerate() {
+        if !comps.contains(&c.comp.as_str()) {
+            continue;
+        }
+        if !(c.name.starts_with("SPL BPF") || c.name.starts_with("tonal OASPL")) {
+            continue;
+        }
+        let Some(vals) = r.data.get(idx) else { continue };
+        let v = vals.get(k.min(vals.len().saturating_sub(1))).copied().filter(|x| x.is_finite()).or_else(|| vals.iter().rev().copied().find(|x| x.is_finite()));
+        if let Some(v) = v {
+            let short_name = if c.comp == d.comp { c.name.clone() } else { format!("{}: {}", c.comp, c.name) };
+            rows.push((short_name, v));
+        }
+    }
+    rows
+}
+
+fn draw_bpf_bars(ui: &mut egui::Ui, rows: &[(String, f64)], dark: bool) {
+    ui.group(|ui| {
+        ui.label(RichText::new("Rotor tonal SPL summary [dB]").small().strong());
+        let vmin = rows.iter().map(|r| r.1).fold(f64::INFINITY, f64::min).min(0.0);
+        let vmax = rows.iter().map(|r| r.1).fold(f64::NEG_INFINITY, f64::max).max(vmin + 10.0);
+        ui.horizontal_wrapped(|ui| {
+            for (i, (label, v)) in rows.iter().enumerate() {
+                let frac = ((*v - vmin) / (vmax - vmin).max(1e-6)).clamp(0.05, 1.0) as f32;
+                let col = if label.contains("OASPL") { Color32::from_rgb(236, 128, 72) } else { viewkit::pal(i) };
+                ui.vertical(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(84.0, 26.0), Sense::hover());
+                    let p = ui.painter_at(rect);
+                    let bg = if dark { Color32::from_gray(42) } else { Color32::from_gray(225) };
+                    p.rect_filled(rect, CornerRadius::same(3), bg);
+                    let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
+                    p.rect_filled(bar, CornerRadius::same(3), col.gamma_multiply(0.8));
+                    let tc = if dark { Color32::from_gray(235) } else { Color32::from_gray(20) };
+                    p.text(rect.center(), Align2::CENTER_CENTER, format!("{} dB", fmt2(*v)), FontId::proportional(11.0), tc);
+                    ui.label(RichText::new(label).small());
+                });
+            }
+        });
+    });
 }

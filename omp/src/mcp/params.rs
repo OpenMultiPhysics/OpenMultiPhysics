@@ -166,7 +166,6 @@ pub fn kind_str(kind: &ParamKind) -> String {
         }
         ParamKind::Func(x, y) => format!("function of {x} -> {y}"),
         ParamKind::Text => "text".into(),
-        ParamKind::Geom2D => "2D geometry (JSON text of the feature list; see the attribute's default)".into(),
         ParamKind::File(d, _) => format!("file path ({d})"),
     }
 }
@@ -366,11 +365,9 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
             }
             parse_func(v).map(Value::Func).map_err(|e| format!("'{key}': {e}"))
         }
-        ParamKind::Text | ParamKind::File(..) | ParamKind::Geom2D => match v {
+        ParamKind::Text | ParamKind::File(..) => match v {
             Json::String(s) => Ok(Value::Text(s.clone())),
             Json::Number(n) => Ok(Value::Text(n.to_string())),
-            // a 2D geometry may be given as the JSON object itself
-            Json::Object(_) if matches!(def.kind, ParamKind::Geom2D) => Ok(Value::Text(v.to_string())),
             _ => Err(bad("text")),
         },
     }

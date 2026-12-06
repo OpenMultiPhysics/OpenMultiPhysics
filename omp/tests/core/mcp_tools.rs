@@ -42,7 +42,7 @@ fn describe_component_lists_channels_and_couplings() {
 fn describe_component_shows_the_full_help_and_description() {
     let l = Local::new();
     // the in-app help of an attribute (docs.rs) reaches the tool
-    let d = ok(&l, "describe_component", json!({"kind": "beam"}));
+    let d = ok(&l, "describe_component", json!({"kind": "fe_line"}));
     assert!(d.contains("Rayleigh"), "{d}");
     // a long description is not cut at 500 characters
     let d = ok(&l, "describe_component", json!({"kind": "ref_compressor"}));
@@ -72,10 +72,10 @@ fn attribute_lookup_suggests_and_accepts_aliases() {
     ok(&l, "add_component", json!({"kind": "body", "name": "B"}));
     let e = call(&l, "set_params", json!({"component": "B", "params": {"masss": 5}})).unwrap_err();
     assert!(e.contains("did you mean mass"), "{e}");
-    // rho is the key of beams and plates, density that of bodies
+    // rho is the key of FE parts, density that of bodies
     let r = ok(&l, "set_params", json!({"component": "B", "params": {"rho": 2700}}));
     assert!(r.contains("density=2700"), "{r}");
-    ok(&l, "add_component", json!({"kind": "beam", "name": "Bm"}));
+    ok(&l, "add_component", json!({"kind": "fe_line", "name": "Bm"}));
     let r = ok(&l, "set_params", json!({"component": "Bm", "params": {"density": 2700}}));
     assert!(r.contains("rho=2700"), "{r}");
     // positions: center / location / origin name the position of a body
@@ -86,15 +86,19 @@ fn attribute_lookup_suggests_and_accepts_aliases() {
 #[test]
 fn numbers_accept_a_unit_suffix() {
     let l = Local::new();
-    ok(&l, "add_component", json!({"kind": "body", "name": "B", "params": {"shape": "Sphere"}}));
-    ok(&l, "set_params", json!({"component": "B", "params": {"radius": "20 mm"}}));
-    let g = ok(&l, "get_component", json!({"component": "B"}));
-    assert!(g.contains("radius = 0.02"), "{g}");
-    ok(&l, "set_params", json!({"component": "B", "params": {"radius": "1.5cm"}}));
-    assert!(ok(&l, "get_component", json!({"component": "B"})).contains("radius = 0.015"));
+    ok(&l, "add_component", json!({"kind": "fe_line", "name": "Bm"}));
+    ok(&l, "set_params", json!({"component": "Bm", "params": {"wy": "20 mm"}}));
+    let g = ok(&l, "get_component", json!({"component": "Bm"}));
+    assert!(g.contains("wy = 0.02"), "{g}");
+    ok(&l, "set_params", json!({"component": "Bm", "params": {"wy": "1.5cm"}}));
+    assert!(ok(&l, "get_component", json!({"component": "Bm"})).contains("wy = 0.015"));
     // a unit of another kind is refused with the expected unit named
-    let e = call(&l, "set_params", json!({"component": "B", "params": {"radius": "5 kg"}})).unwrap_err();
+    let e = call(&l, "set_params", json!({"component": "Bm", "params": {"wy": "5 kg"}})).unwrap_err();
     assert!(e.contains("in m"), "{e}");
+    // geometry preset fields accept unit suffixes too
+    let cg = ok(&l, "create_geometry", json!({"name": "BallGeom", "preset": "Sphere", "params": {"radius": "20 mm"}}));
+    assert!(cg.contains("created geometry asset_id=") && cg.contains("-0.02..0.02"), "{cg}");
+    assert!(ok(&l, "list_geometries", json!({})).contains("BallGeom"));
     // angles and speeds convert too
     ok(&l, "add_component", json!({"kind": "shaft", "name": "S", "params": {"speed0": "60 rpm"}}));
     let g = ok(&l, "get_component", json!({"component": "S"}));
@@ -237,10 +241,11 @@ fn attached_files_are_classified_for_the_models() {
     ok(&l, "new_model", json!({"name": "attached"}));
     ok(&l, "add_component", json!({"kind": "body", "name": "A"}));
     let dir = std::env::temp_dir().join(format!("omp_attach_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.json");
     ok(&l, "save_model", json!({"path": path.display().to_string()}));
-    let a = Attachment::from_path(&path).unwrap();
+    let a = Attachment::from_path_in(&path, &dir).unwrap();
     let Attachment::File(m) = a else { panic!("a model file is a file attachment") };
     assert_eq!(m.kind, FileKind::Model);
     let saved = m.saved_path().expect("models are saved for open_model");
@@ -251,4 +256,163 @@ fn attached_files_are_classified_for_the_models() {
     for p in [omp::mcp::prompt::SYSTEM_PROMPT] {
         assert!(p.contains("attach images") && p.contains("open_model"), "prompt lacks the attachment guidance");
     }
+}
+
+#[test]
+fn prompts_document_design_space_workflow_and_guardrails() {
+    for p in [omp::mcp::prompt::SERVER_INSTRUCTIONS, omp::mcp::prompt::SYSTEM_PROMPT] {
+        for w in [
+            "define_optimization",
+            "run_doe",
+            "train_surrogate",
+            "screen_surrogate",
+            "promote_and_verify",
+            "apply_design",
+            "define_monte_carlo",
+            "run_monte_carlo",
+            "\"verified\": false",
+        ] {
+            assert!(p.contains(w), "prompt lacks design-space keyword '{w}'");
+        }
+    }
+}
+
+#[test]
+fn design_space_tools_registered_and_validate_inputs() {
+    let defs = omp::mcp::tools::tool_defs();
+    for name in [
+        "define_optimization",
+        "define_monte_carlo",
+        "run_doe",
+        "run_optimization",
+        "run_monte_carlo",
+        "train_surrogate",
+        "screen_surrogate",
+        "get_design_space_summary",
+        "promote_and_verify",
+        "apply_design",
+    ] {
+        assert!(defs.iter().any(|d| d.name == name), "missing tool '{name}'");
+    }
+
+    let l = Local::new();
+    ok(&l, "new_model", json!({"name": "opt_check"}));
+    ok(&l, "add_component", json!({"kind": "body", "name": "Mass", "params": {"mass": "[m]"}}));
+
+    // Invalid measurement expression must fail early
+    let bad_expr = call(
+        &l,
+        "define_optimization",
+        json!({
+            "vars": [{"param": "m", "kind": "continuous", "lo": 1.0, "hi": 5.0, "unit": "kg"}],
+            "objectives": [{"name": "bad", "expr": "not_a_func(Mass)"}]
+        }),
+    );
+    assert!(bad_expr.is_err(), "expected invalid expr error");
+
+    // Invalid bounds must fail early
+    let bad_bounds = call(
+        &l,
+        "define_optimization",
+        json!({
+            "vars": [{"param": "m", "kind": "continuous", "lo": 5.0, "hi": 1.0}],
+            "objectives": [{"name": "m_obj", "expr": "m"}]
+        }),
+    );
+    assert!(bad_bounds.is_err(), "expected invalid bounds error");
+
+    // Valid define_monte_carlo creates missing CaseParam and validates copula
+    let mc_raw = ok(
+        &l,
+        "define_monte_carlo",
+        json!({
+            "vars": [{"param": "k", "unit": "N/m", "dist": {"type": "normal", "mean": 100.0, "std": 5.0}}],
+            "outputs": [{"name": "k_out", "expr": "k", "unit": "N/m", "lsl": 80.0, "usl": 120.0}]
+        }),
+    );
+    let mc_j: Value = serde_json::from_str(&mc_raw).expect("valid JSON");
+    assert_eq!(mc_j["created_case_params"], json!(["k"]));
+}
+
+#[test]
+fn agentic_doe_surrogate_screen_verify_and_apply_pipeline() {
+    let l = Local::new();
+    ok(&l, "new_model", json!({"name": "spring_opt"}));
+    ok(&l, "add_component", json!({"kind": "ground", "name": "Gnd"}));
+    ok(&l, "add_component", json!({"kind": "body", "name": "Mass", "params": {"mass_mode": "Point mass", "mass": 1.0, "pos": [0, 0, 0], "vel": [0.1, 0, 0]}}));
+    ok(&l, "add_component", json!({"kind": "tsda", "name": "Spring", "params": {"k": "[stiffness]"}}));
+    ok(&l, "connect", json!({"a": "Spring", "b": "Gnd", "interface_a": "A"}));
+    ok(&l, "connect", json!({"a": "Spring", "b": "Mass", "interface_a": "B"}));
+    ok(&l, "set_study", json!({"kind": "transient", "t_end": 0.2, "dt": 0.01, "out_dt": 0.02}));
+    // Define CaseParam in kN/m so apply_design unit conversion from N/m -> kN/m is exercised
+    ok(&l, "set_case_param", json!({"name": "stiffness", "value": 1.0, "unit": "kN/m"}));
+
+    let def_raw = ok(
+        &l,
+        "define_optimization",
+        json!({
+            "vars": [{"param": "stiffness", "kind": "continuous", "lo": 500.0, "hi": 2000.0, "unit": "N/m"}],
+            "objectives": [{"name": "peak_z", "expr": "max(\"Mass.position z\")", "goal": "minimize", "unit": "m"}],
+            "constraints": [{"name": "min_k", "expr": "stiffness", "op": "ge", "limit": 600.0}],
+            "settings": {"doe_sampler": "sobol", "doe_samples": 5, "surrogate_kind": "gp_matern52"}
+        }),
+    );
+    let def_j: Value = serde_json::from_str(&def_raw).expect("valid JSON");
+    assert_eq!(def_j["ok"], json!(true));
+
+    // Run DOE (KpiOnly)
+    let doe_raw = ok(&l, "run_doe", json!({"doe_samples": 5, "top_k": 3}));
+    let doe_j: Value = serde_json::from_str(&doe_raw).expect("valid JSON");
+    assert_eq!(doe_j["n_evaluated"], json!(5));
+    assert!(!doe_j["top_candidates"].as_array().unwrap().is_empty());
+
+    // Train GP surrogate
+    let train_raw = ok(&l, "train_surrogate", json!({"kind": "gp_matern52"}));
+    let train_j: Value = serde_json::from_str(&train_raw).expect("valid JSON");
+    assert_eq!(train_j["trained"], json!(2));
+
+    // Screen surrogate (ReadOnly -> verified must be false)
+    let scr_raw = ok(&l, "screen_surrogate", json!({"n_candidates": 200, "top_k": 3}));
+    let scr_j: Value = serde_json::from_str(&scr_raw).expect("valid JSON");
+    let screened = scr_j["candidates"].as_array().unwrap();
+    assert!(!screened.is_empty());
+    for c in screened {
+        assert_eq!(c["verified"], json!(false));
+    }
+    let top_params = screened[0]["params"].clone();
+
+    // Guardrail: apply_design must refuse unverified params without allow_unverified=true
+    let blocked = call(&l, "apply_design", json!({"params": top_params}));
+    assert!(blocked.is_err(), "expected unverified apply_design to be refused");
+    assert!(blocked.unwrap_err().contains("promote_and_verify"));
+
+    // Promote and verify top screened design in Full mode
+    let ver_raw = ok(&l, "promote_and_verify", json!({"designs": [top_params], "eval_mode": "full"}));
+    let ver_j: Value = serde_json::from_str(&ver_raw).expect("valid JSON");
+    assert_eq!(ver_j["n_verified"], json!(1));
+    assert_eq!(ver_j["results_updated"], json!(true));
+    let ver_cand = &ver_j["candidates"][0];
+    assert_eq!(ver_cand["verified"], json!(true));
+    let cid = ver_cand["id"].as_u64().unwrap();
+
+    // Apply verified design (converts N/m -> kN/m)
+    let app_raw = ok(&l, "apply_design", json!({"candidate_id": cid, "mode": "update_case", "case": 0}));
+    let app_j: Value = serde_json::from_str(&app_raw).expect("valid JSON");
+    assert_eq!(app_j["verified"], json!(true));
+    assert_eq!(app_j["applied_params"][0]["unit"], json!("kN/m"));
+
+    // Summary & .ompr persistence check
+    let sum_raw = ok(&l, "get_design_space_summary", json!({"limit": 10, "include_log": true}));
+    let sum_j: Value = serde_json::from_str(&sum_raw).expect("valid JSON");
+    assert!(sum_j["design_log"].as_array().unwrap().len() >= 4);
+
+    let dir = std::env::temp_dir().join(format!("omp_opt_mcp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ompr = dir.join("design.ompr");
+    ok(&l, "save_model", json!({"path": ompr.display().to_string(), "with_results": true}));
+    let l2 = Local::new();
+    ok(&l2, "open_model", json!({"path": ompr.display().to_string()}));
+    let sum2: Value = serde_json::from_str(&ok(&l2, "get_design_space_summary", json!({}))).expect("valid JSON");
+    assert_eq!(sum2["has_opt_result"], json!(true));
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,7 +15,7 @@
 //!   colored by their response amplitude, and the panel shows Bode and Nyquist plots (amplitude and phase
 //!   of the channels, optionally as a transfer function against a reference quantity).
 
-use super::viewkit::{self, along, arrow, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, FreqCurve, QSel, Qty, StatRow, Trace};
+use super::viewkit::{self, along, arrow, fmt2, fmt_unit, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, FreqCurve, QSel, Qty, StatRow, Trace, UnitSel};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use omp::mechviz::glyph::{self, Glyph, GlyphKind, Side, Tone};
 use omp::mechviz::teeth;
@@ -43,9 +43,16 @@ enum FTab {
     Nyquist,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PTab {
+    Quantities,
+    Energy,
+}
+
 pub struct MechView {
     qs: QSel,
     ftab: FTab,
+    ptab: PTab,
     /// reference quantity of the frequency-domain transfer functions: (part, channel)
     ref_sel: Option<(usize, String)>,
     pub flows: bool,
@@ -63,7 +70,7 @@ pub struct MechView {
 
 impl Default for MechView {
     fn default() -> Self {
-        MechView { qs: QSel::default(), ftab: FTab::Bode, ref_sel: None, flows: true, dots: true, labels: true, values: true, panel: true, detail: true, sel: None, cam: Cam::default(), cache: None }
+        MechView { qs: QSel::default(), ftab: FTab::Bode, ptab: PTab::Quantities, ref_sel: None, flows: true, dots: true, labels: true, values: true, panel: true, detail: true, sel: None, cam: Cam::default(), cache: None }
     }
 }
 
@@ -82,7 +89,7 @@ pub fn times(r: &CaseResult) -> Vec<f64> {
 
 /// Frequencies of the spectra of the mechanical parts (None: no frequency response of them).
 fn freqs(r: &CaseResult, mv: &MechViz) -> Option<Vec<f64>> {
-    r.spectra.iter().find(|s| mv.layout.comps.iter().any(|g| g.name == s.comp) && s.name.ends_with(" amplitude")).map(|s| s.freq.clone())
+    r.spectra.iter().find(|s| !s.freq.is_empty() && mv.layout.comps.iter().any(|g| g.name == s.comp) && s.name.ends_with(" amplitude")).map(|s| s.freq.clone())
 }
 
 /// Complex response (frequencies, `[re, im]`) of channel `key` of part `g`: from its amplitude and phase spectra.
@@ -109,6 +116,8 @@ impl MechView {
         self.sel = None;
         self.qs.reset();
         self.ref_sel = None;
+        self.ptab = PTab::Quantities;
+        self.cache = None;
     }
 
     pub fn refit_view(&mut self) {
@@ -134,9 +143,9 @@ impl MechView {
             let row: Vec<f32> = (0..nl).map(|l| phase[k - 1][l] + DOT_TRAVEL * 0.5 * (a(f.get(l).copied().unwrap_or(0.0)) + a(mv.flow[k - 1].get(l).copied().unwrap_or(0.0))) * dt / span).collect();
             phase.push(row);
         }
-        let defl_max = mv.layout.comps.iter().map(|g| ch_max(r, g, "deflection").max(ch_max(r, g, "angle")).max(ch_max(r, g, "twist angle"))).collect();
+        let defl_max = mv.layout.comps.iter().map(|g| ch_max(r, g, "deflection").max(ch_max(r, g, "angle")).max(ch_max(r, g, "twist angle")).max(ch_max(r, g, "lift")).max(ch_max(r, g, "compression"))).collect();
         let w_max = mv.layout.comps.iter().map(|g| ch_max(r, g, "speed").max(ch_max(r, g, "speed |v|"))).collect();
-        let f_max = mv.layout.comps.iter().map(|g| ch_max(r, g, "applied force").max(ch_max(r, g, "motor torque")).max(ch_max(r, g, "applied torque")).max(ch_max(r, g, "torque")).max(ch_max(r, g, "force"))).fold(0.0, f32::max).max(1e-9);
+        let f_max = mv.layout.comps.iter().map(|g| ch_max(r, g, "applied force").max(ch_max(r, g, "motor torque")).max(ch_max(r, g, "applied torque")).max(ch_max(r, g, "torque")).max(ch_max(r, g, "force")).max(ch_max(r, g, "contact force"))).fold(0.0, f32::max).max(1e-9);
         // the part exchanging most power is shown until another one is picked (without power flow: the first body or joint)
         if self.sel.is_none() {
             let nc = mv.layout.comps.len();
@@ -187,7 +196,7 @@ impl MechView {
         self.ensure_cache(case, r, mv);
         // frequency response: `k` indexes the swept frequencies and the schematic shows the base state
         let fr = if r.kind == omp::model::StudyKind::Frequency { freqs(r, mv) } else { None };
-        let kf = fr.as_ref().map(|f| k.min(f.len() - 1));
+        let kf = fr.as_ref().and_then(|f| (!f.is_empty()).then(|| k.min(f.len() - 1)));
         let k = if kf.is_some() { 0 } else { k.min(mv.energy.len() - 1) };
         if let Some(ci) = self.sel.filter(|c| *c < mv.layout.comps.len()) {
             self.qs.ensure_defaults(ci, &qtys(r, mv, ci, kf.is_some()));
@@ -201,7 +210,7 @@ impl MechView {
         let dark = ui.visuals().dark_mode;
         let (bg, tc, wall) = theme(dark);
         painter.rect_filled(rect, 0.0, bg);
-        self.cam.handle(ui, &resp, lay.lo, lay.hi, 20.0);
+        self.cam.handle(ui, &resp, lay.lo, lay.hi, if kf.is_some() { 65.0 } else { 20.0 });
         let (zoom, pan, origin) = (self.cam.zoom, self.cam.pan, rect.min);
         let to = move |p: [f32; 2]| -> Pos2 { origin + pan + Vec2::new(p[0], p[1]) * zoom };
         let painter = painter.with_clip_rect(rect);
@@ -211,6 +220,8 @@ impl MechView {
         let mut tips: Vec<(f32, String)> = vec![];
         let flow = mv.flow.get(k).cloned().unwrap_or_default();
         let power = mv.power.get(k).cloned().unwrap_or_default();
+        let ui_ctx = ui.ctx().clone();
+        let p_sel = UnitSel::get(&ui_ctx, "W");
 
         // ------------------------------------------------------------ connections with power flow
         for (li, l) in lay.links.iter().enumerate() {
@@ -243,15 +254,16 @@ impl MechView {
             if d < 6.0 {
                 let (na, nb) = (&lay.comps[l.a.0].name, &lay.comps[l.b.0].name);
                 let (from, tow) = if p >= 0.0 { (na, nb) } else { (nb, na) };
-                tips.push((d + 4.0, format!("{na}.{} – {nb}.{}\npower {} W  {from} → {tow}\n{}", lay.comps[l.a.0].pins[l.a.1].name, lay.comps[l.b.0].pins[l.b.1].name, viewkit::fmt2(p.abs() as f64), if l.shaft { "rotational (shaft) connection" } else { "frame connection" })));
+                tips.push((d + 4.0, format!("{na}.{} – {nb}.{}\npower {}  {from} → {tow}\n{}", lay.comps[l.a.0].pins[l.a.1].name, lay.comps[l.b.0].pins[l.b.1].name, fmt_unit(p_sel.v(p.abs() as f64), &p_sel.shown), if l.shaft { "rotational (shaft) connection" } else { "frame connection" })));
             }
         }
 
         // ------------------------------------------------------------ components
         let ctx = Ctx { p: &painter, zoom, dark, tc, wall, font: font.clone(), small: small.clone() };
+        let angles = lay.comps.iter().any(|g| g.role == "gear").then(|| derive_angles(r, mv, k));
         let mut hit: Option<(usize, f32)> = None;
         for (ci, g) in lay.comps.iter().enumerate() {
-            self.draw_comp(&ctx, r, mv, cache, ci, g, k, &to);
+            self.draw_comp(&ctx, r, mv, cache, ci, g, k, angles.as_deref(), &to);
             let c = to(g.pos);
             let box_ = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1]) * zoom);
             if self.sel == Some(ci) {
@@ -279,7 +291,7 @@ impl MechView {
             if self.labels {
                 let mut t = g.name.clone();
                 if self.values {
-                    t += &value_text(r, g, k);
+                    t += &value_text(&ui_ctx, r, g, k);
                 }
                 let gl = painter.layout_no_wrap(t, small.clone(), tc);
                 let pos = Pos2::new(c.x, box_.top() - 2.0);
@@ -293,17 +305,36 @@ impl MechView {
             let mut s = format!("{}  ({})", g.name, g.kind);
             let pw = power.get(ci).copied().unwrap_or(0.0);
             if !matches!(g.role.as_str(), "ground" | "joint" | "other") || pw != 0.0 {
-                s += &format!("\npower {} W ({})", viewkit::fmt2(pw.abs() as f64), if pw < 0.0 { "delivers" } else { "absorbs" });
+                s += &format!("\npower {} ({})", fmt_unit(p_sel.v(pw.abs() as f64), &p_sel.shown), if pw < 0.0 { "delivers" } else { "absorbs" });
             }
+            let mut base_lines = vec![];
             for (n, i) in g.ch.iter().take(14) {
                 if let Some(v) = r.data.get(*i).and_then(|d| d.get(k)) {
-                    s += &format!("\n{n}: {} {}", viewkit::fmt2(*v), r.channels[*i].unit);
+                    let us = UnitSel::get(&ui_ctx, &r.channels[*i].unit);
+                    base_lines.push(format!("{n}: {}", fmt_unit(us.v(*v), &us.shown)));
                 }
             }
+            if kf.is_some() && !base_lines.is_empty() {
+                s += "\nbase state:";
+            }
+            for line in base_lines {
+                s += &format!("\n  {line}");
+            }
             if let Some(f) = kf {
+                let mut ph_lines = vec![];
                 for (n, _) in g.ch.iter().take(14) {
-                    if let Some((_, z)) = freq_series(r, g, n) {
-                        s += &format!("\n{n}: {}", viewkit::phasor_text([z[f][0] as f32, z[f][1] as f32], &unit_of(r, g, n)));
+                    if let Some((_, z)) = freq_series(r, g, n)
+                        && let Some(zf) = z.get(f)
+                    {
+                        let u = unit_of(r, g, n);
+                        let us = UnitSel::get(&ui_ctx, &u);
+                        ph_lines.push(format!("{n}: {}", viewkit::phasor_text([(zf[0] * us.a) as f32, (zf[1] * us.a) as f32], &us.shown)));
+                    }
+                }
+                if !ph_lines.is_empty() {
+                    s += "\nharmonic phasor:";
+                    for line in ph_lines {
+                        s += &format!("\n  {line}");
                     }
                 }
             }
@@ -314,20 +345,26 @@ impl MechView {
         } else if resp.clicked() && tips.is_empty() {
             self.sel = None;
         }
+        let hz_sel = UnitSel::get(&ui_ctx, "Hz");
         let title = match (r.kind, kf) {
-            (_, Some(f)) => format!("{} · f = {} Hz (base state shown; ring = response amplitude)", r.case_name, viewkit::fmt2(fr.as_ref().map(|x| x[f]).unwrap_or(0.0))),
+            (_, Some(f)) => {
+                let fv = fr.as_ref().and_then(|x| x.get(f).copied()).unwrap_or(0.0);
+                format!("{} · f = {} (base state shown; ring = response amplitude)", r.case_name, fmt_unit(hz_sel.v(fv), &hz_sel.shown))
+            }
             (omp::model::StudyKind::Static, _) => format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "static equilibrium" }),
             (omp::model::StudyKind::Modal, _) => format!("{} · base state (modal study, mode shapes in the Modes tab)", r.case_name),
-            _ => format!("{} · t = {}", r.case_name, viewkit::fmt_time(r.time[k])),
+            _ => format!("{} · t = {}", r.case_name, r.time.get(k).copied().map(viewkit::fmt_time).unwrap_or_default()),
         };
         painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
+        if kf.is_some() {
+            legend(&painter, rect, "norm. |resp|", 0.0, 1.0, tc, &|a| mix(Color32::from_rgb(70, 130, 240), Color32::from_rgb(240, 70, 50), a));
+        }
         // legend of the power marks
         let ly = rect.bottom() - 40.0;
         painter.circle_filled(Pos2::new(rect.left() + 18.0, ly), 5.0, Color32::from_rgb(240, 110, 80));
         painter.text(Pos2::new(rect.left() + 28.0, ly), Align2::LEFT_CENTER, "delivers power (source)", FontId::proportional(11.0), tc);
         painter.circle_filled(Pos2::new(rect.left() + 18.0, ly + 16.0), 5.0, Color32::from_rgb(90, 150, 240));
         painter.text(Pos2::new(rect.left() + 28.0, ly + 16.0), Align2::LEFT_CENTER, "absorbs power (storage / dissipation)", FontId::proportional(11.0), tc);
-        let _ = legend;
         if let (Some(p), Some((_, t))) = (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))) {
             tip(&painter, rect, p, t, dark);
         }
@@ -364,7 +401,7 @@ impl MechView {
     #[allow(clippy::too_many_arguments)]
     fn bottom_panel(&mut self, ui: &mut egui::Ui, r: &CaseResult, mv: &MechViz, k: usize, kf: Option<usize>, fr: Option<&[f64]>, h: f32) {
         let nc = mv.layout.comps.len();
-        let items: Vec<(usize, String)> = self.qs.items_for(self.sel).into_iter().filter(|(c, _)| *c < nc).collect();
+        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
         let info = |ci: usize, key: &str| -> (String, Qty) {
             let q = qtys(r, mv, ci, kf.is_some()).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
             (format!("{}: {}", mv.layout.comps[ci].name, q.name), q)
@@ -406,7 +443,11 @@ impl MechView {
                         l += " / ref";
                         z.iter().zip(rz).map(|(a, b)| {
                             let d = b[0] * b[0] + b[1] * b[1];
-                            [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d]
+                            if d > 1e-300 {
+                                [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d]
+                            } else {
+                                [0.0, 0.0]
+                            }
                         }).collect()
                     }
                     None => z,
@@ -425,6 +466,15 @@ impl MechView {
             }
             return;
         }
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.ptab, PTab::Quantities, "Quantities");
+            ui.selectable_value(&mut self.ptab, PTab::Energy, "System Energy");
+        });
+        let body = (h - 28.0).max(80.0);
+        if self.ptab == PTab::Energy {
+            self.energy_panel(ui, r, mv, k, body);
+            return;
+        }
         match r.kind {
             omp::model::StudyKind::Static | omp::model::StudyKind::Modal | omp::model::StudyKind::Frequency => {
                 let cols: &[&str] = if r.kind == omp::model::StudyKind::Static { &["initial", "equilibrium"] } else { &["base state"] };
@@ -437,25 +487,37 @@ impl MechView {
                     })
                     .collect();
                 if r.kind == omp::model::StudyKind::Modal && !r.modes.is_empty() {
+                    let hz = UnitSel::get(ui.ctx(), "Hz");
+                    let kg = UnitSel::get(ui.ctx(), "kg");
                     ui.horizontal_top(|ui| {
-                        ui.allocate_ui(Vec2::new(ui.available_width() * 0.7, h), |ui| viewkit::static_panel(ui, "mech_static", cols, &rows, h - 8.0));
-                        egui::ScrollArea::vertical().id_salt("mech_modes").max_height(h - 8.0).show(ui, |ui| {
-                            egui::Grid::new("mech_mode_grid").striped(true).show(ui, |ui| {
-                                for hd in ["mode", "f [Hz]", "ζ"] {
+                        ui.allocate_ui(Vec2::new(ui.available_width() * 0.58, body), |ui| viewkit::static_panel(ui, "mech_static", cols, &rows, body - 6.0));
+                        egui::ScrollArea::both().id_salt("mech_modes").max_height(body - 6.0).show(ui, |ui| {
+                            egui::Grid::new("mech_mode_grid").striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                                for hd in [
+                                    "mode".to_string(),
+                                    format!("f [{}]", hz.shown),
+                                    "ζ".to_string(),
+                                    format!("m_eff x [{}]", kg.shown),
+                                    format!("m_eff y [{}]", kg.shown),
+                                    format!("m_eff z [{}]", kg.shown),
+                                ] {
                                     ui.label(RichText::new(hd).strong());
                                 }
                                 ui.end_row();
-                                for (i, m) in r.modes.iter().enumerate().take(30) {
+                                for (i, m) in r.modes.iter().enumerate() {
                                     ui.label(format!("{}", i + 1));
-                                    ui.label(viewkit::fmt2(m.freq));
-                                    ui.label(viewkit::fmt2(m.damping));
+                                    ui.label(fmt2(hz.v(m.freq)));
+                                    ui.label(fmt2(m.damping));
+                                    for c in m.eff_mass {
+                                        ui.label(fmt2(kg.v(c)));
+                                    }
                                     ui.end_row();
                                 }
                             });
                         });
                     });
                 } else {
-                    viewkit::static_panel(ui, "mech_static", cols, &rows, h - 8.0);
+                    viewkit::static_panel(ui, "mech_static", cols, &rows, body - 6.0);
                 }
             }
             _ => {
@@ -467,13 +529,72 @@ impl MechView {
                         Trace { label: l, unit: q.unit, pts: series(r, mv, *ci, key), color: viewkit::pal(n) }
                     })
                     .collect();
-                viewkit::trace_plots(ui, "mech_trace", &traces, ("time", "s"), r.time.get(k).copied(), h - 6.0);
+                viewkit::trace_plots(ui, "mech_trace", &traces, ("time", "s"), r.time.get(k).copied(), body - 4.0);
             }
         }
     }
 
+    /// System Energy sub-panel visualizing [`MechViz::energy`]: body KE, shaft KE, gravitational PE,
+    /// spring elastic energy, cumulative source work, cumulative dissipation, and contact count.
+    fn energy_panel(&self, ui: &mut egui::Ui, r: &CaseResult, mv: &MechViz, k: usize, h: f32) {
+        const LABELS: [(&str, &str); 7] = [
+            ("body kinetic energy", "J"),
+            ("shaft kinetic energy", "J"),
+            ("gravitational potential energy", "J"),
+            ("spring elastic energy", "J"),
+            ("cumulative source work", "J"),
+            ("cumulative dissipation", "J"),
+            ("contact count", "contacts"),
+        ];
+        if let Some(e) = mv.energy.get(k) {
+            let j_sel = UnitSel::get(ui.ctx(), "J");
+            ui.horizontal_wrapped(|ui| {
+                for (idx, ((name, unit), val)) in LABELS.iter().zip(e.iter()).enumerate() {
+                    let txt = if *unit == "J" {
+                        format!("{name}: {}", fmt_unit(j_sel.v(*val as f64), &j_sel.shown))
+                    } else {
+                        format!("{name}: {}", fmt2(*val as f64))
+                    };
+                    ui.label(RichText::new(txt).small().color(viewkit::pal(idx)));
+                    if idx + 1 < LABELS.len() {
+                        ui.label(RichText::new("·").small().weak());
+                    }
+                }
+            });
+        }
+        let body = (h - 24.0).max(70.0);
+        let single = r.kind != omp::model::StudyKind::Transient || mv.energy.len() <= 2 || r.time.len() <= 2;
+        if single {
+            let cols: &[&str] = if r.kind == omp::model::StudyKind::Static && mv.energy.len() >= 2 { &["initial", "equilibrium"] } else { &["base state"] };
+            let rows: Vec<StatRow> = LABELS
+                .iter()
+                .enumerate()
+                .map(|(j, (name, unit))| StatRow {
+                    label: (*name).to_string(),
+                    unit: if *unit == "contacts" { String::new() } else { (*unit).to_string() },
+                    vals: mv.energy.iter().map(|e| e[j] as f64).collect(),
+                    color: viewkit::pal(j),
+                })
+                .collect();
+            viewkit::static_panel(ui, "mech_energy_static", cols, &rows, body);
+        } else {
+            let n = mv.energy.len().min(r.time.len());
+            let traces: Vec<Trace> = LABELS
+                .iter()
+                .enumerate()
+                .map(|(j, (name, unit))| Trace {
+                    label: (*name).to_string(),
+                    unit: (*unit).to_string(),
+                    pts: (0..n).map(|i| [r.time[i], mv.energy[i][j] as f64]).collect(),
+                    color: viewkit::pal(j),
+                })
+                .collect();
+            viewkit::trace_plots(ui, "mech_energy", &traces, ("time", "s"), r.time.get(k).copied(), body);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn draw_comp(&self, ctx: &Ctx, r: &CaseResult, mv: &MechViz, cache: &Cache, ci: usize, g: &MechGeo, k: usize, to: &dyn Fn([f32; 2]) -> Pos2) {
+    fn draw_comp(&self, ctx: &Ctx, r: &CaseResult, mv: &MechViz, cache: &Cache, ci: usize, g: &MechGeo, k: usize, angles: Option<&[Option<f32>]>, to: &dyn Fn([f32; 2]) -> Pos2) {
         let p = ctx.p;
         let z = ctx.zoom;
         let c = to(g.pos);
@@ -600,11 +721,12 @@ impl MechView {
             }
             "gear" => {
                 leads(c, &[]);
-                let ang = derive_angles(r, mv, k);
-                if g.kind == "planetary" {
-                    draw_planetary(ctx, mv, ci, g, &ang, c, stroke, self.detail);
-                } else {
-                    draw_gear_pair(ctx, mv, ci, g, &ang, c, stroke, self.detail);
+                if let Some(ang) = angles {
+                    if g.kind == "planetary" {
+                        draw_planetary(ctx, mv, ci, g, ang, c, stroke, self.detail);
+                    } else {
+                        draw_gear_pair(ctx, mv, ci, g, ang, c, stroke, self.detail);
+                    }
                 }
             }
             "clutch" => {
@@ -718,6 +840,128 @@ impl MechView {
                 // reaction force as a ring that glows with the load
                 p.circle_stroke(c, rad * 1.5, Stroke::new(1.0 + 2.5 * a, Color32::from_rgb(240, 130, 70).gamma_multiply(0.2 + 0.8 * a)));
                 p.text(c + Vec2::new(0.0, rad * 2.6), Align2::CENTER_CENTER, g.kind.as_str(), ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
+            }
+            "vt_cam" => {
+                leads(c, &[]);
+                let rad = 14.0 * z;
+                let th = v("angle").unwrap_or(0.0).to_radians();
+                let f = v("contact force").unwrap_or(0.0);
+                let a = (f.abs() / cache.f_max).clamp(0.0, 1.0);
+                // egg-shaped cam lobe turning with the recorded cam angle
+                let pts: Vec<Pos2> = (0..24)
+                    .map(|i| {
+                        let al = TAU * i as f32 / 24.0;
+                        let nose = al.cos().max(0.0).powi(2);
+                        let rr = rad * (0.68 + 0.55 * nose);
+                        let phi = al + th;
+                        c + Vec2::new(phi.cos(), -phi.sin()) * rr
+                    })
+                    .collect();
+                p.add(Shape::convex_polygon(pts, mix(fill, Color32::from_rgb(255, 160, 60), 0.15 + 0.55 * a), stroke));
+                p.circle_filled(c, rad * 0.18, ctx.tc);
+                p.text(c + Vec2::new(0.0, rad * 1.45), Align2::CENTER_CENTER, "cam", ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
+            }
+            "vt_valve" => {
+                leads(c, &[]);
+                let lift_f = (v("lift").unwrap_or(0.0) / defl_max.max(1e-9)).clamp(0.0, 1.0);
+                let seat = v("seat force").unwrap_or(0.0) > 1.0;
+                let sep = v("cam separation (fraction of the step)").unwrap_or(0.0) > 0.01;
+                let col = if seat {
+                    mix(fill, Color32::from_rgb(235, 90, 70), 0.7)
+                } else if sep {
+                    mix(fill, Color32::from_rgb(255, 180, 50), 0.65)
+                } else {
+                    mix(fill, Color32::from_rgb(90, 160, 240), 0.15 + 0.5 * lift_f)
+                };
+                let dy = lift_f * 6.0 * z;
+                let top = c + Vec2::new(0.0, -12.0 * z + dy);
+                let head_y = c.y + 4.0 * z + dy;
+                p.line_segment([top, Pos2::new(c.x, head_y)], Stroke::new(stroke.width + 0.6, ctx.tc));
+                let head = vec![
+                    Pos2::new(c.x - 13.0 * z, head_y),
+                    Pos2::new(c.x + 13.0 * z, head_y),
+                    Pos2::new(c.x + 8.0 * z, head_y + 6.0 * z),
+                    Pos2::new(c.x - 8.0 * z, head_y + 6.0 * z),
+                ];
+                p.add(Shape::convex_polygon(head, col, stroke));
+                // seat shoulders (stationary)
+                let sy = c.y + 11.0 * z;
+                p.line_segment([Pos2::new(c.x - 16.0 * z, sy), Pos2::new(c.x - 8.0 * z, sy)], Stroke::new(2.0 * z.sqrt(), ctx.wall));
+                p.line_segment([Pos2::new(c.x + 8.0 * z, sy), Pos2::new(c.x + 16.0 * z, sy)], Stroke::new(2.0 * z.sqrt(), ctx.wall));
+            }
+            "vt_spring" => {
+                leads(c, &[]);
+                let comp = (v("compression").unwrap_or(0.0) / defl_max.max(1e-9)).clamp(0.0, 1.0);
+                let f = v("force").unwrap_or(0.0);
+                let fa = (f.abs() / cache.f_max).clamp(0.0, 1.0);
+                let col = mix(ctx.tc, Color32::from_rgb(90, 150, 255), fa);
+                let h_tot = 26.0 * z * (1.0 - 0.35 * comp);
+                let y0 = c.y + 13.0 * z;
+                let y1 = y0 - h_tot;
+                let mut pts = vec![Pos2::new(c.x, y0)];
+                let nn = 7;
+                for j in 0..nn {
+                    let s = (j as f32 + 0.5) / nn as f32;
+                    let sx = if j % 2 == 0 { 7.5 * z } else { -7.5 * z };
+                    pts.push(Pos2::new(c.x + sx, y0 - s * h_tot));
+                }
+                pts.push(Pos2::new(c.x, y1));
+                p.add(Shape::line(pts, Stroke::new(stroke.width, col)));
+                p.line_segment([Pos2::new(c.x - 10.0 * z, y0), Pos2::new(c.x + 10.0 * z, y0)], Stroke::new(1.5, ctx.wall));
+            }
+            "vt_actuator" => {
+                leads(c, &[]);
+                let pmax = ch_max(r, g, "pressure").max(1.0);
+                let pf = (v("pressure").unwrap_or(0.0).abs() / pmax).clamp(0.0, 1.0);
+                let f = v("force").unwrap_or(0.0);
+                let box_r = Rect::from_center_size(c, Vec2::new(20.0 * z, 22.0 * z));
+                p.rect(box_r, CornerRadius::same(3), mix(fill, Color32::from_rgb(240, 130, 70), pf * 0.7), stroke, StrokeKind::Inside);
+                let open = v("spool opening").or(v("command")).unwrap_or(0.0).clamp(0.0, 1.0);
+                let py = box_r.center().y - open * 5.0 * z;
+                p.line_segment([Pos2::new(box_r.left() + 2.0, py), Pos2::new(box_r.right() - 2.0, py)], Stroke::new(2.0, ctx.tc));
+                p.line_segment([Pos2::new(c.x, py), Pos2::new(c.x, box_r.top() - 7.0 * z)], Stroke::new(stroke.width, ctx.tc));
+                if f.abs() > 1e-3 {
+                    let d = if f >= 0.0 { -1.0 } else { 1.0 };
+                    arrow(p, c, c + Vec2::new(0.0, d * 12.0 * z), Color32::from_rgb(255, 170, 70), 2.0, 7.0 * z.sqrt());
+                }
+            }
+            "valvetrain" => {
+                leads(c, &[]);
+                let lift_f = (v("lift").unwrap_or(0.0) / defl_max.max(1e-9)).clamp(0.0, 1.0);
+                match g.kind.as_str() {
+                    "vt_tappet" => {
+                        let dy = -lift_f * 5.0 * z;
+                        let r_ = Rect::from_center_size(c + Vec2::new(0.0, dy), Vec2::new(22.0 * z, 14.0 * z));
+                        p.rect(r_, CornerRadius::same(3), mix(fill, Color32::from_rgb(110, 180, 230), lift_f * 0.5), stroke, StrokeKind::Inside);
+                        p.line_segment([r_.center_bottom(), r_.center_bottom() + Vec2::new(0.0, 8.0 * z)], stroke);
+                    }
+                    "vt_pushrod" => {
+                        let load = v("load to buckling load").unwrap_or(0.0).clamp(0.0, 1.0);
+                        let col = mix(ctx.tc, Color32::from_rgb(235, 90, 70), load);
+                        p.line_segment([c - Vec2::new(14.0 * z, 0.0), c + Vec2::new(14.0 * z, 0.0)], Stroke::new(stroke.width + 1.0, col));
+                        p.circle_filled(c - Vec2::new(14.0 * z, 0.0), 3.0 * z.sqrt(), col);
+                        p.circle_filled(c + Vec2::new(14.0 * z, 0.0), 3.0 * z.sqrt(), col);
+                    }
+                    "vt_rocker" | "vt_desmo" => {
+                        let ang = (lift_f - 0.3) * 0.45;
+                        let arm = Vec2::new(ang.cos(), -ang.sin()) * 16.0 * z;
+                        p.line_segment([c - arm, c + arm], Stroke::new(stroke.width + 1.2, ctx.tc));
+                        p.circle(c, 4.0 * z.sqrt(), fill, stroke);
+                    }
+                    "vt_hydraulic" => {
+                        let pmax = ch_max(r, g, "pressure").max(1.0);
+                        let pf = (v("pressure").unwrap_or(0.0).abs() / pmax).clamp(0.0, 1.0);
+                        let r_ = Rect::from_center_size(c, Vec2::new(24.0 * z, 18.0 * z));
+                        p.rect(r_, CornerRadius::same(3), mix(fill, Color32::from_rgb(90, 160, 240), 0.15 + 0.65 * pf), stroke, StrokeKind::Inside);
+                        let px = c.x + (lift_f - 0.5) * 8.0 * z;
+                        p.line_segment([Pos2::new(px, r_.top() + 2.0), Pos2::new(px, r_.bottom() - 2.0)], Stroke::new(2.0, ctx.tc));
+                    }
+                    _ => {
+                        let r_ = Rect::from_center_size(c, half * 1.4);
+                        p.rect(r_, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
+                    }
+                }
+                p.text(c + Vec2::new(0.0, 16.0 * z), Align2::CENTER_CENTER, g.kind.trim_start_matches("vt_"), ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
             }
             _ => {
                 leads(c, &[]);
@@ -957,17 +1201,97 @@ fn draw_planetary(ctx: &Ctx, mv: &MechViz, ci: usize, g: &MechGeo, ang: &[Option
 }
 
 /// Short value text under a part's name.
-fn value_text(r: &CaseResult, g: &MechGeo, k: usize) -> String {
-    let f = |v: f32| viewkit::fmt2(v as f64);
+fn value_text(ctx: &egui::Context, r: &CaseResult, g: &MechGeo, k: usize) -> String {
+    let f = |name: &str| -> Option<String> {
+        let val = ch(r, g, name, k)? as f64;
+        let u = unit_of(r, g, name);
+        let us = UnitSel::get(ctx, &u);
+        Some(fmt_unit(us.v(val), &us.shown))
+    };
+    let mut parts = vec![];
     match g.role.as_str() {
-        "shaft" => ch(r, g, "speed (rpm)", k).map(|w| format!("\n{} rpm", viewkit::fmt2(w as f64))).unwrap_or_default(),
-        "body" => ch(r, g, "speed |v|", k).map(|s| format!("\n|v| {} m/s", f(s))).unwrap_or_default(),
-        "spring" => format!("\nΔl {} m, F {} N", ch(r, g, "deflection", k).map(f).unwrap_or_default(), ch(r, g, "force", k).map(|x| viewkit::fmt2(x as f64)).unwrap_or_default()),
-        "rspring" => format!("\n{} rad, {} N·m", ch(r, g, "angle", k).or(ch(r, g, "twist angle", k)).map(f).unwrap_or_default(), ch(r, g, "torque", k).map(|x| viewkit::fmt2(x as f64)).unwrap_or_default()),
-        "source" | "load" => ch(r, g, "power", k).map(|p| format!("\ndelivers {} W", viewkit::fmt2(p as f64))).or_else(|| ch(r, g, "applied force", k).map(|p| format!("\n{} N", viewkit::fmt2(p as f64)))).unwrap_or_default(),
-        "clutch" => ch(r, g, "engagement", k).map(|p| format!("\nengaged {}", f(p))).unwrap_or_default(),
-        _ => String::new(),
+        "shaft" => {
+            if let Some(s) = f("speed (rpm)") {
+                parts.push(s);
+            }
+        }
+        "body" => {
+            if let Some(s) = f("speed |v|") {
+                parts.push(format!("|v| {s}"));
+            }
+        }
+        "spring" => {
+            if let Some(d) = f("deflection") {
+                parts.push(format!("Δl {d}"));
+            }
+            if let Some(fv) = f("force") {
+                parts.push(format!("F {fv}"));
+            }
+        }
+        "rspring" => {
+            if let Some(a) = f("angle").or_else(|| f("twist angle")) {
+                parts.push(a);
+            }
+            if let Some(t) = f("torque") {
+                parts.push(t);
+            }
+        }
+        "source" | "load" => {
+            if let Some(p) = f("power") {
+                parts.push(format!("delivers {p}"));
+            } else if let Some(af) = f("applied force") {
+                parts.push(af);
+            }
+        }
+        "clutch" => {
+            if let Some(e) = f("engagement") {
+                parts.push(format!("engaged {e}"));
+            }
+        }
+        "vt_cam" => {
+            if let Some(l) = f("lift") {
+                parts.push(format!("h {l}"));
+            }
+            if let Some(s) = f("speed") {
+                parts.push(s);
+            }
+        }
+        "vt_valve" => {
+            if let Some(l) = f("lift") {
+                parts.push(format!("h {l}"));
+            }
+        }
+        "vt_spring" => {
+            if let Some(c) = f("compression") {
+                parts.push(format!("Δ {c}"));
+            }
+            if let Some(fv) = f("force") {
+                parts.push(format!("F {fv}"));
+            }
+        }
+        "vt_actuator" => {
+            if let Some(fv) = f("force") {
+                parts.push(format!("F {fv}"));
+            }
+            if let Some(p) = f("pressure") {
+                parts.push(p);
+            }
+        }
+        "valvetrain" => {
+            if let Some(l) = f("lift") {
+                parts.push(format!("h {l}"));
+            } else if let Some(c) = f("compression") {
+                parts.push(format!("Δ {c}"));
+            }
+            if let Some(p) = f("pressure") {
+                parts.push(p);
+            } else if let Some(fv) = f("force").or_else(|| f("contact force")) {
+                parts.push(format!("F {fv}"));
+            }
+        }
+        _ => {}
     }
+    if parts.is_empty() { String::new() } else { format!("\n{}", parts.join(", ")) }
 }
 
 fn unit_of(r: &CaseResult, g: &MechGeo, name: &str) -> String {
@@ -985,6 +1309,11 @@ fn preferred(g: &MechGeo) -> &'static [&'static str] {
         "clutch" => &["transmitted torque", "slip speed", "relative speed", "engagement", "dissipated power"],
         "source" | "load" => &["motor torque", "applied torque", "engine torque", "torque", "actuator force", "applied force", "force", "speed", "engine speed", "relative speed", "power", "angle", "position", "relative angle"],
         "gear" => &["torque on input", "torque on output", "torque on carrier", "torque on ring", "torque on sun", "impeller torque", "turbine torque", "speed ratio", "contact force"],
+        "vt_cam" => &["lift", "contact force", "Hertz stress", "load torque on the shaft", "lift velocity", "lift acceleration", "speed", "angle"],
+        "vt_valve" => &["lift", "velocity", "drive force at the tip", "seat force", "seating velocity", "bounces", "spring force", "kinematic lift", "cam separation (fraction of the step)", "closing force", "acceleration"],
+        "vt_spring" => &["force", "compression"],
+        "vt_actuator" => &["force", "pressure", "command", "spool opening"],
+        "valvetrain" => &["lift", "contact force", "force", "compression", "load to buckling load", "pressure", "force on the output piston", "velocity", "acceleration", "clearance", "lash adjuster extension", "spill valve open"],
         _ => &[],
     }
 }
@@ -998,7 +1327,7 @@ fn qtys(r: &CaseResult, mv: &MechViz, ci: usize, freq: bool) -> Vec<Qty> {
     let rest: Vec<&str> = g.ch.iter().map(|c| c.0.as_str()).filter(|n| !names.contains(n)).collect();
     names.extend(rest);
     let mut out: Vec<Qty> = names.into_iter().filter(|n| !freq || freq_series(r, g, n).is_some()).map(|n| Qty::new(n, n, unit_of(r, g, n))).collect();
-    if !freq && matches!(g.role.as_str(), "shaft" | "spring" | "rspring" | "clutch" | "source" | "load" | "gear") {
+    if !freq && matches!(g.role.as_str(), "shaft" | "spring" | "rspring" | "clutch" | "source" | "load" | "gear" | "vt_cam" | "vt_valve" | "vt_spring" | "vt_actuator") {
         let q = Qty::new("@power", "absorbed power", "W");
         out.insert(if g.role == "shaft" { out.len().min(1) } else { out.len() }, q);
     }

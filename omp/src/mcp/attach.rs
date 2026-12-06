@@ -200,6 +200,11 @@ fn looks_like_model(data: &[u8]) -> bool {
 impl File {
     /// A file of any type (at most [`MAX_FILE_BYTES`]).
     pub fn new(name: &str, data: Vec<u8>) -> Result<File, String> {
+        Self::new_in(name, data, &attach_dir())
+    }
+
+    /// Like [`File::new`], saving model attachments inside `dir`.
+    pub fn new_in(name: &str, data: Vec<u8>, dir: &Path) -> Result<File, String> {
         if data.len() as u64 > MAX_FILE_BYTES {
             return Err(format!("{name} is {}, over the {} limit for an attached file", fmt_size(data.len() as u64), fmt_size(MAX_FILE_BYTES)));
         }
@@ -216,7 +221,7 @@ impl File {
         let mime = (if kind == FileKind::Pdf { "application/pdf" } else { mime_of(&ext) }).to_string();
         let f = File { name: name.to_string(), mime, data: Arc::new(data), kind, saved: Arc::new(std::sync::Mutex::new(None)) };
         if kind == FileKind::Model {
-            f.save(&attach_dir())?;
+            f.save(dir)?;
         }
         Ok(f)
     }
@@ -293,14 +298,23 @@ pub enum Attachment {
 impl Attachment {
     /// From a file's name and bytes: PNG and JPEG data become images, the rest files.
     pub fn from_bytes(name: &str, bytes: Vec<u8>) -> Result<Attachment, String> {
+        Self::from_bytes_in(name, bytes, &attach_dir())
+    }
+
+    fn from_bytes_in(name: &str, bytes: Vec<u8>, dir: &Path) -> Result<Attachment, String> {
         if bytes.starts_with(&[0x89, b'P', b'N', b'G']) || bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
             return Image::from_file_bytes(&bytes).map(Attachment::Image).map_err(|e| format!("{name}: {e}"));
         }
-        File::new(name, bytes).map(Attachment::File)
+        File::new_in(name, bytes, dir).map(Attachment::File)
     }
 
     /// From a file on disk; a file over the size limit is refused before it is read.
     pub fn from_path(path: &Path) -> Result<Attachment, String> {
+        Self::from_path_in(path, &attach_dir())
+    }
+
+    /// Like [`Attachment::from_path`], saving model attachments inside `dir`.
+    pub fn from_path_in(path: &Path, dir: &Path) -> Result<Attachment, String> {
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
         let meta = std::fs::metadata(path).map_err(|e| format!("cannot read {name}: {e}"))?;
         if meta.is_dir() {
@@ -312,7 +326,7 @@ impl Attachment {
             return Err(format!("{name} is {}, over the {} limit for an attached file", fmt_size(len), fmt_size(cap)));
         }
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read {name}: {e}"))?;
-        Attachment::from_bytes(&name, bytes)
+        Attachment::from_bytes_in(&name, bytes, dir)
     }
 
     /// Raw size of the bytes sent (bytes).

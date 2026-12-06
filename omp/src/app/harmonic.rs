@@ -5,8 +5,11 @@
 
 use super::fields::Quantity;
 use super::view3d::NodeValues;
+use super::viewkit::{self, UnitSel};
+use eframe::egui;
 use omp::assemble::qmul;
 use omp::run::{CaseResult, Harmonic, Snapshot};
+use wbm::render::Colormap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HField {
@@ -30,6 +33,8 @@ pub struct HarmonicView {
     pub comp: usize,
     pub quantity: Quantity,
     pub animate: bool,
+    /// hold the peak amplitude |X| while animating the deformation
+    pub hold_amp: bool,
     /// animation cycles per second
     pub anim_speed: f32,
     pub phase: f64,
@@ -51,6 +56,7 @@ impl Default for HarmonicView {
             comp: 0,
             quantity: Quantity::Magnitude,
             animate: true,
+            hold_amp: false,
             anim_speed: 0.5,
             phase: 0.0,
             auto_scale: true,
@@ -60,6 +66,47 @@ impl Default for HarmonicView {
             range: (0.0, 1.0),
             auto_cmap: true,
         }
+    }
+}
+
+impl HarmonicView {
+    /// Synchronizes `cmap` with `self.quantity.default_cmap()` when `self.auto_cmap` is active.
+    pub fn sync_cmap(&self, cmap: &mut Option<Colormap>) {
+        if self.auto_cmap {
+            *cmap = Some(self.quantity.default_cmap());
+        }
+    }
+
+    /// Effective colormap: `self.quantity.default_cmap()` when `auto_cmap` is set, else `manual`.
+    pub fn effective_cmap(&self, manual: Option<Colormap>) -> Option<Colormap> {
+        if self.auto_cmap { Some(self.quantity.default_cmap()) } else { manual }
+    }
+
+    /// Whether scalar coloring animates instantaneously (false when holding peak `|X|`).
+    pub fn color_animating(&self) -> bool {
+        self.animate && !self.hold_amp
+    }
+}
+
+/// Frequency selector: slider when `harmonics.len() > 1`, plain frequency label when a single frequency.
+pub fn freq_slider(ui: &mut egui::Ui, h: &mut HarmonicView, harmonics: &[Harmonic]) {
+    let nf = harmonics.len();
+    if nf == 0 {
+        return;
+    }
+    h.freq = h.freq.min(nf - 1);
+    let hz = UnitSel::get(ui.ctx(), "Hz");
+    ui.label("Frequency");
+    if nf > 1 {
+        let mut k = h.freq;
+        ui.spacing_mut().slider_width = (ui.available_width() - 380.0).clamp(120.0, 600.0);
+        ui.add(egui::Slider::new(&mut k, 0..=nf - 1).custom_formatter(|v, _| {
+            let i = (v as usize).min(nf - 1);
+            format!("{} {}", viewkit::fmt2(hz.v(harmonics[i].freq)), hz.shown)
+        }));
+        h.freq = k;
+    } else {
+        ui.label(egui::RichText::new(format!("{} {}", viewkit::fmt2(hz.v(harmonics[0].freq)), hz.shown)).strong());
     }
 }
 
@@ -200,7 +247,7 @@ pub fn arrow_amplitudes(h: &Harmonic) -> Snapshot {
 /// Color values of the selected quantity: per node / element for meshes, per body (body id
 /// order) for rigid bodies. Updates `hv.range` when automatic.
 pub fn values(h: &Harmonic, hv: &mut HarmonicView) -> (NodeValues, Vec<f64>) {
-    let (q, ph, anim, comp) = (hv.quantity, hv.phase, hv.animate, hv.comp);
+    let (q, ph, anim, comp) = (hv.quantity, hv.phase, hv.color_animating(), hv.comp);
     let sc = |v: [f32; 2]| q.value(v, ph, anim);
     let mut nv = NodeValues::default();
     let mut bodies = vec![f64::NAN; h.bodies.len()];
@@ -210,8 +257,9 @@ pub fn values(h: &Harmonic, hv: &mut HarmonicView) -> (NodeValues, Vec<f64>) {
     match hv.field {
         HField::Displacement => {
             for (i, b) in h.bodies.iter().enumerate() {
-                bodies[i] = vec_value(&b[..3], comp, q, ph, anim);
-                amps.push(vec_amp(&b[..3], comp));
+                let src = if vec_amp(&b[..3], comp) > 1e-15 || vec_amp(&b[3..], comp) <= 1e-15 { &b[..3] } else { &b[3..] };
+                bodies[i] = vec_value(src, comp, q, ph, anim);
+                amps.push(vec_amp(src, comp));
             }
             nv.global = h.nodes.iter().map(|n| vec_value(n, comp, q, ph, anim) as f32).collect();
             amps.extend(h.nodes.iter().map(|n| vec_amp(n, comp)));
@@ -242,7 +290,7 @@ pub fn values(h: &Harmonic, hv: &mut HarmonicView) -> (NodeValues, Vec<f64>) {
         let pi = std::f64::consts::PI;
         hv.range = if q == Quantity::Phase {
             (-pi, pi)
-        } else if anim {
+        } else if hv.animate {
             let a = amps.iter().copied().filter(|x| x.is_finite()).fold(0.0, f64::max).max(1e-30);
             if signed { (-a, a) } else { (0.0, a) }
         } else {

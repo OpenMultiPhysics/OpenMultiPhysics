@@ -11,7 +11,7 @@
 
 use super::icons::{self, ui, views};
 use super::view3d::{DrawOpts, View3D};
-use super::viewkit::{fmt2, FieldVis};
+use super::viewkit::{fmt2, FieldVis, UnitSel};
 use eframe::egui::{self, Color32, RichText};
 use omp::run::{CaseResult, Snapshot};
 use omp::wbm_link::FieldResult;
@@ -187,6 +187,8 @@ pub struct FieldView {
     pub auto_range: bool,
     pub range: (f64, f64),
     pub animate: bool,
+    /// hold static amplitude |p| (or RMS SPL) while animating phase
+    pub hold_amp: bool,
     /// animation cycles per second
     pub anim_speed: f32,
     pub phase: f64,
@@ -221,6 +223,7 @@ impl Default for FieldView {
             auto_range: true,
             range: (0.0, 1.0),
             animate: false,
+            hold_amp: false,
             anim_speed: 0.5,
             phase: 0.0,
             planes: true,
@@ -236,6 +239,10 @@ impl Default for FieldView {
             shown: None,
         }
     }
+}
+
+fn is_pressure(f: &FieldResult) -> bool {
+    f.unit.trim() == "Pa"
 }
 
 fn case_fields(results: &[CaseResult], case: usize) -> Vec<(usize, &FieldResult)> {
@@ -283,6 +290,12 @@ impl FieldView {
             self.shown = None;
             self.job = None;
         }
+        if !is_pressure(f) && self.quantity == Quantity::Spl {
+            self.quantity = Quantity::Magnitude;
+            if self.auto_cmap {
+                self.cmap = self.quantity.default_cmap();
+            }
+        }
     }
 
     fn is_3d(&self) -> bool {
@@ -318,15 +331,19 @@ impl FieldView {
         }
         let (ci, f) = fields[self.field];
         self.prepare(ci, f);
+        let us = UnitSel::get(ui.ctx(), &f.unit);
+        let hz = UnitSel::get(ui.ctx(), "Hz");
+        let is_pa = is_pressure(f);
         ui.separator();
         ui.label(RichText::new("Quantity").strong());
         let before = self.quantity;
-        for q in Quantity::ALL {
-            ui.radio_value(&mut self.quantity, q, q.name(&f.unit));
+        for q in Quantity::ALL.into_iter().filter(|q| *q != Quantity::Spl || is_pa) {
+            ui.radio_value(&mut self.quantity, q, q.name(&us.shown));
         }
         if before != self.quantity && self.auto_cmap {
             self.cmap = self.quantity.default_cmap();
         }
+        ui.checkbox(&mut self.hold_amp, "hold static |p| while animating").on_hover_text("Keep the static amplitude |p| (or RMS SPL) while animating phase");
         ui.separator();
         ui.label(RichText::new("Display").strong());
         ui.horizontal(|ui| {
@@ -355,7 +372,7 @@ impl FieldView {
         egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", f.freqs.len())).strong()).id_salt("field_freqs").default_open(false).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("field_freq_list").max_height(220.0).show(ui, |ui| {
                 for (k, fr) in f.freqs.iter().enumerate() {
-                    ui.selectable_value(&mut self.freq, k, format!("{} Hz", fmt2(*fr)));
+                    ui.selectable_value(&mut self.freq, k, format!("{} {}", fmt2(hz.v(*fr)), hz.shown));
                 }
             });
         });
@@ -474,13 +491,15 @@ impl FieldView {
         }
         self.prepare(ci, f);
         self.freq = self.freq.min(f.freqs.len() - 1);
+        let us = UnitSel::get(ui.ctx(), &f.unit);
+        let hz = UnitSel::get(ui.ctx(), "Hz");
         // an export of one cycle steps the phase
         if let Some(fr) = export.cycle_pre(ui.ctx()) {
             self.phase = fr * std::f64::consts::TAU;
         }
         // playback, frequency selection and camera only: everything else is in the tree on the left
         ui.horizontal_wrapped(|ui| {
-            if ui.button(icons::atom(if self.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period: the complex amplitude rotates as p·e^{jωt}; magnitude and SPL show the instantaneous pressure").clicked() {
+            if ui.button(icons::atom(if self.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period: the complex amplitude rotates as p·e^{jωt}; magnitude and SPL show the instantaneous pressure unless static |p| is held").clicked() {
                 self.animate = !self.animate;
             }
             ui.add(egui::Slider::new(&mut self.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s").max_decimals(2));
@@ -489,14 +508,22 @@ impl FieldView {
                 self.phase = deg.to_radians();
                 self.animate = false;
             }
+            if matches!(self.quantity, Quantity::Magnitude | Quantity::Spl) {
+                ui.checkbox(&mut self.hold_amp, "hold |p|").on_hover_text("Hold static amplitude |p| (or RMS SPL) while animating phase");
+            }
             if let Some(fr) = export.cycle_controls(ui, self.phase / std::f64::consts::TAU) {
                 self.phase = fr * std::f64::consts::TAU;
             }
             ui.separator();
             ui.label("Frequency");
-            egui::ComboBox::from_id_salt("field_freq_sel").width(110.0).selected_text(format!("{} Hz", fmt2(f.freqs[self.freq]))).show_ui(ui, |ui| {
+            if f.freqs.len() > 1 {
+                let mut k = self.freq;
+                ui.add(egui::Slider::new(&mut k, 0..=f.freqs.len() - 1).show_value(false));
+                self.freq = k;
+            }
+            egui::ComboBox::from_id_salt("field_freq_sel").width(110.0).selected_text(format!("{} {}", fmt2(hz.v(f.freqs[self.freq])), hz.shown)).show_ui(ui, |ui| {
                 for (k, fr) in f.freqs.iter().enumerate() {
-                    ui.selectable_value(&mut self.freq, k, format!("{} Hz", fmt2(*fr)));
+                    ui.selectable_value(&mut self.freq, k, format!("{} {}", fmt2(hz.v(*fr)), hz.shown));
                 }
             });
             if ui.button("Fit").on_hover_text("Fit the camera to the field").clicked() {
@@ -515,8 +542,10 @@ impl FieldView {
         let pending = live && self.update_slices(ui.ctx(), ci, f);
         let live_shown = if live { self.shown.clone() } else { None };
         let animate = self.animate;
+        let anim_val = animate && !self.hold_amp;
         let mut verts: Vec<[f64; 3]> = f.verts.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
-        let mut vals: Vec<[f32; 2]> = f.values[self.freq].clone();
+        let mut vals: Vec<[f32; 2]> = f.values.get(self.freq).cloned().unwrap_or_default();
+        vals.resize(verts.len(), [f32::NAN; 2]);
         let (mut plane_t, mut surf_t) = (vec![], vec![]);
         for (t, k) in f.tris.iter().zip(&f.kinds) {
             if *k == 0 {
@@ -538,16 +567,19 @@ impl FieldView {
         }
         // values and range
         let q = self.quantity;
-        let sv: Vec<f64> = vals.iter().map(|v| if v[0].is_finite() { q.value(*v, self.phase, animate) } else { f64::NAN }).collect();
+        let scale = if matches!(q, Quantity::Real | Quantity::Imag | Quantity::Magnitude) { us.a } else { 1.0 };
+        let sv: Vec<f64> = vals.iter().map(|v| if v[0].is_finite() { q.value(*v, self.phase, anim_val) * scale } else { f64::NAN }).collect();
         if self.auto_range {
             let mut used = vec![false; verts.len()];
             for t in plane_t.iter().chain(&surf_t) {
                 for i in t {
-                    used[*i as usize] = true;
+                    if let Some(u) = used.get_mut(*i as usize) {
+                        *u = true;
+                    }
                 }
             }
             let mut v: Vec<f64> = sv.iter().zip(&used).filter(|(x, u)| **u && x.is_finite()).map(|(x, _)| *x).collect();
-            if animate {
+            if anim_val {
                 // range fixed over the whole cycle, from the amplitudes (robust 1st–99th percentile)
                 let mut amp: Vec<f64> = vals.iter().zip(&used).filter(|(x, u)| **u && x[0].is_finite()).map(|(x, _)| ((x[0] as f64).powi(2) + (x[1] as f64).powi(2)).sqrt()).collect();
                 if !amp.is_empty() {
@@ -556,8 +588,8 @@ impl FieldView {
                     let a_lo = amp[amp.len() / 100].max(a_hi * 1e-4);
                     let db = |p: f64| 20.0 * (p.max(1e-12) / 2e-5).log10();
                     self.range = match q {
-                        Quantity::Real | Quantity::Imag => (-a_hi, a_hi),
-                        Quantity::Magnitude => (0.0, a_hi),
+                        Quantity::Real | Quantity::Imag => (-a_hi * scale, a_hi * scale),
+                        Quantity::Magnitude => (0.0, a_hi * scale),
                         Quantity::Spl => (db(a_lo), db(a_hi)),
                         Quantity::Phase => (-std::f64::consts::PI, std::f64::consts::PI),
                     };
@@ -602,16 +634,16 @@ impl FieldView {
         }
         let points = f.points.iter().map(|p| (p.map(|x| x as f64), Color32::from_rgb(255, 220, 40), 4.0)).collect();
         let mut overlay = if animate || self.phase != 0.0 {
-            format!("{}: {} · {} Hz · ωt = {}", f.comp, f.name, fmt2(f.freqs[self.freq]), super::viewkit::fmt_deg(self.phase.to_degrees()))
+            format!("{}: {} · {} {} · ωt = {}", f.comp, f.name, fmt2(hz.v(f.freqs[self.freq])), hz.shown, super::viewkit::fmt_deg(self.phase.to_degrees()))
         } else {
-            format!("{}: {} · {} Hz", f.comp, f.name, fmt2(f.freqs[self.freq]))
+            format!("{}: {} · {} {}", f.comp, f.name, fmt2(hz.v(f.freqs[self.freq])), hz.shown)
         };
         if pending {
             overlay.push_str("\nevaluating slices …");
         }
         let o = DrawOpts {
             overlay,
-            legend: Some((q.label(&f.unit, animate), lo as f32, hi as f32)),
+            legend: Some((q.label(&us.shown, anim_val), lo as f32, hi as f32)),
             surfaces: vec![(verts.clone(), plane_t, slice_colors, false), (verts, surf_t, colors, true)],
             lines3d,
             points,

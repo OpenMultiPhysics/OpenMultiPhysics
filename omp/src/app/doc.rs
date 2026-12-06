@@ -2,14 +2,21 @@
 //! run state and results. `OmpApp` holds several of these and shows the active one.
 
 use super::canvas::{Canvas, Selection};
+use super::geom_editor::GeomEditorState;
+use super::realtime_view::RealtimeView;
 use super::results::{self, ResultsView};
 use super::view3d::{self, View3D};
-use super::{BottomTab, FeEditor, View};
+use super::{BottomTab, View};
 use eframe::egui;
 use omp::mcp::bridge::UiJob;
 use omp::model::Project;
+use omp::opt::{McMsg, OptMsg};
+use omp::opt::schema::{DesignLogEntry, MonteCarloResult, OptimizationResult};
+use omp::opt::surrogate::SurrogateModel;
+use omp::realtime::RtAssessment;
 use omp::run::{self, CaseResult, Preview, RunMsg};
 use omp::validate::Issue;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +55,18 @@ pub struct Doc {
     pub progress: Vec<(usize, f32)>,
     /// names of the cases of the run in progress, by case index
     pub run_names: Vec<String>,
+    pub opt_result: Option<OptimizationResult>,
+    pub mc_result: Option<MonteCarloResult>,
+    pub surrogates: BTreeMap<String, SurrogateModel>,
+    pub design_log: Vec<DesignLogEntry>,
+    pub opt_rx: Option<Receiver<OptMsg>>,
+    pub opt_cancel: Arc<AtomicBool>,
+    pub opt_progress: Option<(usize, usize, String)>,
+    opt_err: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    pub mc_rx: Option<Receiver<McMsg>>,
+    pub mc_cancel: Arc<AtomicBool>,
+    pub mc_progress: Option<(usize, usize, String)>,
+    mc_err: Option<Arc<std::sync::Mutex<Option<String>>>>,
     pub messages: Vec<(bool, String)>,
     // model checks and preview
     pub issues: Vec<Issue>,
@@ -55,7 +74,10 @@ pub struct Doc {
     pub preview: Option<Preview>,
     pub preview_rx: Option<Receiver<Preview>>,
     pub preview_view: View3D,
-    pub fe_editor: FeEditor,
+    pub geom_editor: GeomEditorState,
+    /// monotonically bumped whenever the project changes (used by geometry editor caching)
+    pub geom_rev: u64,
+    pub rt: RealtimeView,
     /// a start-up / "New" model nobody has touched yet: opening something replaces this tab
     pub fresh: bool,
 }
@@ -84,22 +106,42 @@ impl Doc {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: vec![],
             run_names: vec![],
+            opt_result: None,
+            mc_result: None,
+            surrogates: BTreeMap::new(),
+            design_log: vec![],
+            opt_rx: None,
+            opt_cancel: Arc::new(AtomicBool::new(false)),
+            opt_progress: None,
+            opt_err: None,
+            mc_rx: None,
+            mc_cancel: Arc::new(AtomicBool::new(false)),
+            mc_progress: None,
+            mc_err: None,
             messages: vec![],
             changed_at: Some(Instant::now() - Duration::from_secs(10)),
             preview: None,
             preview_rx: None,
             preview_view: View3D { field: view3d::Field::None, ..Default::default() },
-            fe_editor: FeEditor { comp: None, view: View3D { field: view3d::Field::None, ..Default::default() }, area: 0, paint: false, radius: 0.02, last: None, job: None, want: None, failed: None },
+            geom_editor: GeomEditorState::default(),
+            geom_rev: 1,
+            rt: RealtimeView::default(),
             fresh: false,
         }
     }
 
     /// A document for a model that was just loaded (migrating old files, with a note in the messages).
     pub fn loaded(mut p: Project, path: Option<PathBuf>) -> Doc {
+        let newer_format = p.format > omp::model::FORMAT;
         let notes = omp::migrate::migrate(&mut p);
         let mut d = Doc::new(p, path);
         for m in notes {
-            d.messages.push((false, format!("upgraded: {m}")));
+            let msg = if newer_format || m.starts_with("warning:") {
+                m
+            } else {
+                format!("upgraded: {m}")
+            };
+            d.messages.push((false, msg));
         }
         d.messages.push((false, format!("loaded '{}'", d.project.name)));
         d
@@ -112,7 +154,50 @@ impl Doc {
     }
 
     pub fn running(&self) -> bool {
-        self.rx.is_some()
+        self.rx.is_some() || self.opt_rx.is_some() || self.mc_rx.is_some()
+    }
+
+    pub fn rt_running(&self) -> bool {
+        self.rt.is_running()
+    }
+
+    /// First active case index of the project (falls back to 0).
+    pub fn active_case(&self) -> usize {
+        self.project.cases.cases.iter().position(|c| c.active).unwrap_or(0)
+    }
+
+    /// Launches a real-time interactive simulation session and switches to the Realtime view.
+    pub fn start_realtime(&mut self, ctx: &egui::Context, assessment: RtAssessment) {
+        if self.running() || self.rt_running() {
+            return;
+        }
+        self.fresh = false;
+        let case = self.active_case();
+        self.rt.start(self.project.clone(), case, assessment, ctx);
+        self.view = View::Realtime;
+        self.messages.push((false, format!("started real-time simulation of '{}' …", self.project.name)));
+    }
+
+    /// Stops the active real-time simulation session.
+    pub fn stop_realtime(&mut self, save_to_results: bool) {
+        self.rt.stop(save_to_results);
+    }
+
+    /// Transfers a real-time `CaseResult` into `View::Results`.
+    fn apply_realtime_result(&mut self, res: Box<omp::run::CaseResult>) {
+        self.results = vec![*res];
+        self.results_name = self.project.name.clone();
+        self.results_project = None;
+        self.rview.reset(&self.results);
+        self.view = View::Results;
+        self.messages.push((false, "saved real-time run to Results".into()));
+    }
+
+    /// Saves the cached recording from a stopped real-time run into `View::Results`.
+    pub fn save_realtime_results(&mut self) {
+        if let Some(res) = self.rt.take_last_result() {
+            self.apply_realtime_result(res);
+        }
     }
 
     pub fn dirty(&self) -> bool {
@@ -122,7 +207,14 @@ impl Doc {
 
     /// Nothing was done in this tab: a model nobody edited, no results, no run.
     pub fn pristine(&self) -> bool {
-        self.fresh && self.rx.is_none() && self.undo.is_empty() && self.results.is_empty() && !self.dirty()
+        self.fresh
+            && !self.running()
+            && !self.rt_running()
+            && self.undo.is_empty()
+            && self.results.is_empty()
+            && self.opt_result.is_none()
+            && self.mc_result.is_none()
+            && !self.dirty()
     }
 
     /// Results exist for exactly this model (so running it again would only repeat them).
@@ -132,12 +224,18 @@ impl Doc {
 
     /// There are finished results of this model that a save can store.
     pub fn has_saveable_results(&self) -> bool {
-        !self.results.is_empty() && !self.running() && self.results_name == self.project.name
+        !self.running()
+            && ((!self.results.is_empty() && self.results_name == self.project.name)
+                || self.opt_result.is_some()
+                || self.mc_result.is_some())
     }
 
     /// Stops the run and the sound; call before the tab goes away.
     pub fn dispose(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.opt_cancel.store(true, Ordering::Relaxed);
+        self.mc_cancel.store(true, Ordering::Relaxed);
+        self.rt.stop(false);
         self.rview.audio.stop();
     }
 
@@ -150,8 +248,27 @@ impl Doc {
         self.rview.reset(&self.results);
     }
 
+    /// Stores optimization and Monte Carlo results loaded from an `.ompr` file.
+    pub fn set_loaded_opt_mc(&mut self, opt: Option<OptimizationResult>, mc: Option<MonteCarloResult>) {
+        if let Some(o) = opt {
+            self.messages.push((false, format!("loaded optimization archive ({} candidates)", o.candidates.len())));
+            self.design_log.extend(o.log.iter().cloned());
+            self.opt_result = Some(o);
+            self.rview.opt_view.sync_opt(self.opt_result.as_ref());
+        }
+        if let Some(m) = mc {
+            self.messages.push((false, format!("loaded Monte Carlo archive ({} samples)", m.samples_x.len())));
+            self.mc_result = Some(m);
+            self.rview.opt_view.sync_mc(self.mc_result.as_ref());
+        }
+        if self.opt_result.is_some() || self.mc_result.is_some() {
+            self.rview.tab = results::RTab::DesignSpace;
+        }
+    }
+
     /// Call after every edit of the project.
     pub fn touch(&mut self) {
+        self.geom_rev = self.geom_rev.wrapping_add(1);
         self.changed_at = Some(Instant::now());
         self.edit_at = Instant::now();
         self.issues = omp::subassembly::validate(&self.project);
@@ -160,7 +277,7 @@ impl Doc {
     /// Records finished edits in the undo history. An edit is finished when no mouse button
     /// is held and no text field is being typed in (or typing paused for a second).
     pub fn track_history(&mut self, ctx: &egui::Context) {
-        if self.project == self.base {
+        if self.project == self.base || self.geom_editor.interacting {
             return;
         }
         let down = ctx.input(|i| i.pointer.any_down());
@@ -214,7 +331,6 @@ impl Doc {
         self.canvas.multi.clear();
         self.canvas.fit_request = true;
         self.canvas.reset_transient();
-        self.fe_editor.comp = None;
     }
 
     fn after_history(&mut self, depth_before: usize) {
@@ -233,9 +349,8 @@ impl Doc {
         if !keep {
             self.canvas.selected = None;
         }
-        if self.fe_editor.comp.map(|id| self.project.comp(id).is_none()).unwrap_or(false) {
-            self.fe_editor.comp = None;
-        }
+        self.geom_editor.reconcile_selection(&self.project);
+        self.geom_editor.fit_requested = true;
         // drags, a bend point and a connection waiting for its interfaces refer to components and
         // connections of the state that was just replaced
         self.canvas.reset_transient();
@@ -244,11 +359,20 @@ impl Doc {
     /// Applies one edit that the assistant or an MCP client queued (it arrives from another
     /// thread and runs here, so it goes through the normal change / undo path).
     pub fn run_job(&mut self, job: UiJob) {
-        let mut c = omp::mcp::tools::Ctx::new(&mut self.project, &mut self.path, &mut self.results, &mut self.results_name);
+        let mut c = omp::mcp::tools::Ctx::new(
+            &mut self.project,
+            &mut self.path,
+            &mut self.results,
+            &mut self.results_name,
+            &mut self.opt_result,
+            &mut self.mc_result,
+            &mut self.surrogates,
+            &mut self.design_log,
+        );
         let depth_before = c.project.nav.len();
         let r = (job.f)(&mut c);
         let depth_after = c.project.nav.len();
-        let (touched, replaced, results_changed, saved_now) = (c.touched, c.replaced, c.results_changed, c.saved_now);
+        let (touched, replaced, results_changed, opt_mc_changed, saved_now) = (c.touched, c.replaced, c.results_changed, c.opt_mc_changed, c.saved_now);
         let _ = job.reply.send(r);
         if touched {
             self.messages.push((false, format!("assistant: {}", job.label)));
@@ -260,6 +384,7 @@ impl Doc {
             self.level_changed();
         }
         if replaced {
+            self.geom_rev = self.geom_rev.wrapping_add(1);
             self.fresh = false;
             self.rview.audio.stop();
             self.canvas.selected = None;
@@ -267,9 +392,15 @@ impl Doc {
             self.canvas.fit_request = true;
             self.preview = None;
             self.preview_view.fitted = false;
-            self.fe_editor.comp = None;
+            self.geom_editor.cancel_jobs();
+            self.geom_editor.selected_asset = None;
+            self.geom_editor.reconcile_selection(&self.project);
+            self.geom_editor.fit_requested = true;
             self.view = View::Map;
             self.changed_at = Some(Instant::now() - Duration::from_secs(10));
+        }
+        if replaced && self.rt_running() {
+            self.rt.stop(false);
         }
         if (results_changed || replaced) && self.running() {
             // results or the whole model were replaced under a run in progress: its streamed samples
@@ -282,6 +413,17 @@ impl Doc {
             self.results_project = if self.results.is_empty() { None } else { Some(self.project.clone()) };
             if !self.results.is_empty() && self.results_name == self.project.name && !replaced {
                 self.view = View::Results;
+            }
+        }
+        if opt_mc_changed {
+            self.rview.opt_view.sync_opt(self.opt_result.as_ref());
+            self.rview.opt_view.sync_mc(self.mc_result.as_ref());
+            if !results_changed {
+                self.rview.reset(&self.results);
+            }
+            if !replaced && (self.opt_result.is_some() || self.mc_result.is_some()) {
+                self.view = View::Results;
+                self.rview.tab = results::RTab::DesignSpace;
             }
         }
         if saved_now {
@@ -299,10 +441,18 @@ impl Doc {
     /// whatever it still sends is dropped with the channel.
     fn detach_run(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.opt_cancel.store(true, Ordering::Relaxed);
+        self.mc_cancel.store(true, Ordering::Relaxed);
         self.rx = None;
+        self.opt_rx = None;
+        self.mc_rx = None;
         self.run_project = None;
         self.results_project = None;
         self.progress.clear();
+        self.opt_progress = None;
+        self.mc_progress = None;
+        self.opt_err = None;
+        self.mc_err = None;
         self.rview.live.clear();
         self.rview.live_progress.clear();
         self.messages.push((true, "the run was stopped: the assistant replaced the model or the results while it was running".into()));
@@ -342,6 +492,286 @@ impl Doc {
         None
     }
 
+    fn validate_for_run(&mut self, what: &str) -> Option<BottomTab> {
+        self.issues = omp::subassembly::validate(&self.project);
+        let errors: Vec<String> = self.issues.iter().filter(|i| i.error).map(|i| i.text(&self.project)).collect();
+        if !errors.is_empty() {
+            self.messages.push((true, format!("cannot run {what}: {} error(s) in the model — see Model check", errors.len())));
+            for e in errors {
+                self.messages.push((true, format!("  • {e}")));
+            }
+            return Some(BottomTab::Checks);
+        }
+        None
+    }
+
+    /// Launches a Design of Experiments (DOE) run in the background.
+    pub fn start_doe(&mut self) -> Option<BottomTab> {
+        if self.running() || self.rt_running() {
+            return None;
+        }
+        if let Some(b) = self.validate_for_run("DOE") {
+            return Some(b);
+        }
+        let Some(opt) = &self.project.opt else {
+            self.messages.push((true, "cannot run DOE: no optimization setup configured".into()));
+            return None;
+        };
+        if opt.vars.is_empty() {
+            self.messages.push((true, "cannot run DOE: add at least one DesignVar".into()));
+            return None;
+        }
+        self.fresh = false;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.opt_cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let err_slot = Arc::new(std::sync::Mutex::new(None));
+        let err_c = err_slot.clone();
+        let p = self.project.clone();
+        let c = self.opt_cancel.clone();
+        let total = opt.settings.doe_samples.max(1).min(opt.settings.max_evals.max(1));
+        self.opt_progress = Some((0, total, "DOE".into()));
+        self.progress = vec![(0, 0.0)];
+        self.opt_err = Some(err_slot);
+        self.opt_rx = Some(rx);
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                if let Err(e) = omp::opt::run_doe(&p, &c, Some(&tx)) {
+                    *err_c.lock().unwrap_or_else(|x| x.into_inner()) = Some(e);
+                }
+            })
+            .ok();
+        self.messages.push((false, format!("running DOE ({total} samples) on '{}' …", self.project.name)));
+        None
+    }
+
+    /// Launches parametric optimization in the background.
+    pub fn start_optimization(&mut self) -> Option<BottomTab> {
+        if self.running() || self.rt_running() {
+            return None;
+        }
+        if let Some(b) = self.validate_for_run("optimization") {
+            return Some(b);
+        }
+        let Some(opt) = &self.project.opt else {
+            self.messages.push((true, "cannot run optimization: no optimization setup configured".into()));
+            return None;
+        };
+        if opt.vars.is_empty() || opt.objectives.is_empty() {
+            self.messages.push((true, "cannot run optimization: add at least one DesignVar and one Objective".into()));
+            return None;
+        }
+        self.fresh = false;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.opt_cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let err_slot = Arc::new(std::sync::Mutex::new(None));
+        let err_c = err_slot.clone();
+        let p = self.project.clone();
+        let c = self.opt_cancel.clone();
+        let total = opt.settings.max_evals.max(1);
+        self.opt_progress = Some((0, total, "Optimization".into()));
+        self.progress = vec![(0, 0.0)];
+        self.opt_err = Some(err_slot);
+        self.opt_rx = Some(rx);
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                if let Err(e) = omp::opt::run_optimization(&p, &c, Some(&tx)) {
+                    *err_c.lock().unwrap_or_else(|x| x.into_inner()) = Some(e);
+                }
+            })
+            .ok();
+        self.messages.push((false, format!("running optimization (budget {total} evals) on '{}' …", self.project.name)));
+        None
+    }
+
+    /// Launches Monte Carlo UQ in the background.
+    pub fn start_monte_carlo(&mut self) -> Option<BottomTab> {
+        if self.running() || self.rt_running() {
+            return None;
+        }
+        if let Some(b) = self.validate_for_run("Monte Carlo") {
+            return Some(b);
+        }
+        let Some(mc) = &self.project.mc else {
+            self.messages.push((true, "cannot run Monte Carlo: no MC setup configured".into()));
+            return None;
+        };
+        if mc.vars.is_empty() {
+            self.messages.push((true, "cannot run Monte Carlo: add at least one UncertainVar".into()));
+            return None;
+        }
+        self.fresh = false;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.mc_cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let err_slot = Arc::new(std::sync::Mutex::new(None));
+        let err_c = err_slot.clone();
+        let p = self.project.clone();
+        let c = self.mc_cancel.clone();
+        let total = mc.settings.n_samples.max(1);
+        self.mc_progress = Some((0, total, "Monte Carlo".into()));
+        self.progress = vec![(0, 0.0)];
+        self.mc_err = Some(err_slot);
+        self.mc_rx = Some(rx);
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                if let Err(e) = omp::opt::run_monte_carlo(&p, &c, Some(&tx)) {
+                    *err_c.lock().unwrap_or_else(|x| x.into_inner()) = Some(e);
+                }
+            })
+            .ok();
+        self.messages.push((false, format!("running Monte Carlo ({total} samples) on '{}' …", self.project.name)));
+        None
+    }
+
+    fn candidate_case_overrides(&self, idx: usize) -> Option<(usize, Vec<(String, f64)>)> {
+        let opt = self.opt_result.as_ref()?;
+        let cand = opt.candidates.get(idx)?;
+        let mut out = Vec::with_capacity(opt.var_names.len());
+        for (j, name) in opt.var_names.iter().enumerate() {
+            let Some(&raw) = cand.params.get(j) else { continue };
+            let src_unit = opt.var_units.get(j).map(|s| s.trim()).unwrap_or("");
+            let converted = if !src_unit.is_empty()
+                && let Ok(uf) = omp::units::parse_unit(src_unit)
+            {
+                if let Some(dst_unit) = self
+                    .project
+                    .cases
+                    .params
+                    .iter()
+                    .find(|p| p.name == *name)
+                    .map(|p| p.unit.trim())
+                    .filter(|u| !u.is_empty())
+                    && let Ok(ut) = omp::units::parse_unit(dst_unit)
+                    && uf.dim == ut.dim
+                    && ut.factor != 0.0
+                {
+                    (raw * uf.factor + uf.offset - ut.offset) / ut.factor
+                } else if self.project.cases.params.iter().find(|p| p.name == *name).is_none_or(|p| p.unit.trim().is_empty()) {
+                    raw * uf.factor + uf.offset
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            };
+            out.push((name.clone(), converted));
+        }
+        Some((cand.id, out))
+    }
+
+    /// Writes candidate `idx`'s design variables into the active Case Setup case (undoable).
+    pub fn apply_candidate(&mut self, idx: usize) {
+        let Some((cand_id, overrides)) = self.candidate_case_overrides(idx) else { return };
+        self.commit();
+        if self.project.cases.cases.is_empty() {
+            self.project.cases.add_case();
+        }
+        let ci = self.active_case().min(self.project.cases.cases.len() - 1);
+        let ncase = self.project.cases.cases.len();
+        let src_units: Vec<String> = self
+            .opt_result
+            .as_ref()
+            .map(|o| o.var_units.clone())
+            .unwrap_or_default();
+        for (j, (name, val)) in overrides.into_iter().enumerate() {
+            if let Some(p) = self.project.cases.params.iter_mut().find(|p| p.name == name) {
+                p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
+                p.values[ci] = val;
+            } else {
+                self.project.cases.add_param(&name, val);
+                if let Some(p) = self.project.cases.params.iter_mut().find(|p| p.name == name)
+                    && let Some(u) = src_units.get(j)
+                    && !u.is_empty()
+                    && omp::units::parse_unit(u).is_ok()
+                {
+                    p.unit = u.clone();
+                }
+            }
+        }
+        self.commit();
+        let cname = self.project.cases.cases[ci].name.clone();
+        self.messages.push((false, format!("applied candidate #{cand_id} to case '{cname}'")));
+    }
+
+    /// Appends a new Case Setup column populated with candidate `idx`'s design variables.
+    pub fn add_candidate_as_case(&mut self, idx: usize) {
+        let Some((cand_id, overrides)) = self.candidate_case_overrides(idx) else { return };
+        self.commit();
+        self.project.cases.add_case();
+        let ci = self.project.cases.cases.len() - 1;
+        let base_name = format!("Opt #{cand_id}");
+        let mut name = base_name.clone();
+        let mut suffix = 2usize;
+        while self.project.cases.cases[..ci].iter().any(|c| c.name == name) {
+            name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+        self.project.cases.cases[ci].name = name.clone();
+        let ncase = self.project.cases.cases.len();
+        let src_units: Vec<String> = self
+            .opt_result
+            .as_ref()
+            .map(|o| o.var_units.clone())
+            .unwrap_or_default();
+        for (j, (pname, val)) in overrides.into_iter().enumerate() {
+            if let Some(p) = self.project.cases.params.iter_mut().find(|p| p.name == pname) {
+                p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
+                p.values[ci] = val;
+            } else {
+                self.project.cases.add_param(&pname, val);
+                if let Some(p) = self.project.cases.params.iter_mut().find(|p| p.name == pname)
+                    && let Some(u) = src_units.get(j)
+                    && !u.is_empty()
+                    && omp::units::parse_unit(u).is_ok()
+                {
+                    p.unit = u.clone();
+                }
+            }
+        }
+        self.commit();
+        self.messages.push((false, format!("added candidate #{cand_id} as case '{name}'")));
+    }
+
+    /// Re-runs candidate `idx` with `EvalMode::Full` and streams full 3D/CFD results into `self.rx`.
+    pub fn inspect_candidate_full(&mut self, idx: usize) {
+        if self.running() || self.rt_running() {
+            return;
+        }
+        let Some((cand_id, overrides)) = self.candidate_case_overrides(idx) else { return };
+        if self.validate_for_run("full candidate inspection").is_some() {
+            return;
+        }
+        let mut proj = self.project.clone();
+        proj.cases = proj.cases.with_overrides(self.active_case(), &overrides);
+        let case_label = format!("Opt #{cand_id}");
+        proj.cases.cases[0].name = case_label.clone();
+        proj.cases.cases[0].active = true;
+
+        self.fresh = false;
+        let (tx, rx) = channel();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let c = self.cancel.clone();
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || run::run_all_live(proj, c, tx, true))
+            .ok();
+        self.rx = Some(rx);
+        self.results.clear();
+        self.results_project = None;
+        self.run_project = None;
+        self.results_name = format!("{} ({case_label})", self.project.name);
+        self.progress = vec![(0, 0.0)];
+        self.run_names = vec![case_label.clone()];
+        self.rview.live.clear();
+        self.rview.live_progress = vec![(case_label, 0.0)];
+        self.messages.push((false, format!("inspecting candidate #{cand_id} in full 3D/CFD mode …")));
+    }
+
     /// Collects the run's messages and the background preview. `active`: the tab is shown
     /// (hidden tabs do not rebuild their preview).
     pub fn poll(&mut self, active: bool) {
@@ -368,7 +798,7 @@ impl Doc {
         // (not while a run is in progress: the run works on its own snapshot of the model, and the
         // preview of an edited / undone model would assemble a second Chrono system next to it;
         // `changed_at` stays set, so the preview follows once the run is done)
-        if active && self.preview_rx.is_none() && self.rx.is_none() && self.view == View::Map
+        if active && self.preview_rx.is_none() && !self.running() && !self.rt_running() && self.view == View::Map
             && let Some(t) = self.changed_at
                 && t.elapsed() > Duration::from_millis(350) {
                     self.changed_at = None;
@@ -382,6 +812,101 @@ impl Doc {
                         .ok();
                     self.preview_rx = Some(rx);
                 }
+        if let Some(res) = self.rt.poll(&mut self.messages) {
+            self.apply_realtime_result(res);
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            self.opt_cancel.store(true, Ordering::Relaxed);
+            self.mc_cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(rx) = &self.opt_rx {
+            let mut opt_done = None;
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(OptMsg::Progress { done, total, stage, .. }) => {
+                        self.opt_progress = Some((done, total, stage));
+                        self.progress = vec![(0, done as f32 / total.max(1) as f32)];
+                    }
+                    Ok(OptMsg::CandidateDone(_)) => {}
+                    Ok(OptMsg::Done(res)) => opt_done = Some(*res),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(res) = opt_done {
+                let n = res.candidates.len();
+                let method = res.method_used.clone();
+                self.design_log.extend(res.log.iter().cloned());
+                self.opt_result = Some(res);
+                self.rview.opt_view.sync_opt(self.opt_result.as_ref());
+                self.opt_rx = None;
+                self.opt_progress = None;
+                self.opt_err = None;
+                self.progress.clear();
+                self.view = View::Results;
+                self.rview.tab = results::RTab::DesignSpace;
+                self.messages.push((false, format!("{method} finished ({n} candidate(s))")));
+            } else if disconnected {
+                self.opt_rx = None;
+                self.opt_progress = None;
+                self.progress.clear();
+                if let Some(slot) = self.opt_err.take()
+                    && let Some(err) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    self.messages.push((true, format!("optimization / DOE failed: {err}")));
+                }
+            }
+        }
+        if let Some(rx) = &self.mc_rx {
+            let mut mc_done = None;
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(McMsg::Progress { done, total, stage }) => {
+                        self.mc_progress = Some((done, total, stage));
+                        self.progress = vec![(0, done as f32 / total.max(1) as f32)];
+                    }
+                    Ok(McMsg::Done(res)) => mc_done = Some(*res),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(res) = mc_done {
+                let n = res.samples_x.len();
+                let pf = res.pf;
+                self.design_log.push(DesignLogEntry {
+                    timestamp: format!("{:.2}s", res.wall_time),
+                    stage: "Monte Carlo".into(),
+                    summary: format!("Evaluated {n} samples (Pf = {:.3}%, β = {:.2})", pf * 100.0, res.reliability_beta),
+                    verified: true,
+                });
+                self.mc_result = Some(res);
+                self.rview.opt_view.sync_mc(self.mc_result.as_ref());
+                self.mc_rx = None;
+                self.mc_progress = None;
+                self.mc_err = None;
+                self.progress.clear();
+                self.view = View::Results;
+                self.rview.tab = results::RTab::DesignSpace;
+                self.messages.push((false, format!("Monte Carlo finished ({n} sample(s), Pf = {:.3}%)", pf * 100.0)));
+            } else if disconnected {
+                self.mc_rx = None;
+                self.mc_progress = None;
+                self.progress.clear();
+                if let Some(slot) = self.mc_err.take()
+                    && let Some(err) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    self.messages.push((true, format!("Monte Carlo failed: {err}")));
+                }
+            }
+        }
         let Some(rx) = &self.rx else { return };
         let mut finished = false;
         loop {
@@ -498,14 +1023,27 @@ impl Doc {
         }
         let ompr = is_ompr(&path);
         // results are only stored if they belong to this model
-        let res = (ompr && self.has_saveable_results()).then_some(&self.results[..]);
+        let res = (ompr && !self.running() && !self.results.is_empty() && self.results_name == self.project.name).then_some(&self.results[..]);
+        let opt_r = if ompr && !self.running() { self.opt_result.as_ref() } else { None };
+        let mc_r = if ompr && !self.running() { self.mc_result.as_ref() } else { None };
         if ompr && res.is_none() && !self.results.is_empty() {
             self.messages.push((true, if self.running() { "the run is still in progress: the partial results were not saved" } else { "the results belong to another model and were not saved" }.into()));
         }
-        match run::save_file(&path, &self.project, if ompr { Some(res.unwrap_or(&[])) } else { None }) {
+        let res_arg = if ompr { Some(res.unwrap_or(&[])) } else { None };
+        match run::save_file_full(&path, &self.project, res_arg, opt_r, mc_r) {
             Ok(()) => {
                 let n = res.map(|r| r.len()).unwrap_or(0);
-                self.messages.push((false, if n > 0 { format!("saved {} with {n} result case(s)", path.display()) } else { format!("saved {}", path.display()) }));
+                let mut parts = Vec::new();
+                if n > 0 {
+                    parts.push(format!("{n} result case(s)"));
+                }
+                if opt_r.is_some() {
+                    parts.push("optimization results".into());
+                }
+                if mc_r.is_some() {
+                    parts.push("Monte Carlo results".into());
+                }
+                self.messages.push((false, if parts.is_empty() { format!("saved {}", path.display()) } else { format!("saved {} with {}", path.display(), parts.join(", ")) }));
                 self.path = Some(path.clone());
                 self.saved = self.project.clone();
                 self.dirty_flag = false;
@@ -521,9 +1059,18 @@ impl Doc {
     /// Waits briefly for the run / preview workers (used when the application quits).
     pub fn shutdown_workers(&mut self) -> bool {
         self.cancel.store(true, Ordering::Relaxed);
+        self.opt_cancel.store(true, Ordering::Relaxed);
+        self.mc_cancel.store(true, Ordering::Relaxed);
         let mut idle = true;
+        idle &= self.rt.shutdown();
         if let Some(rx) = self.rx.take() {
             idle &= super::wait_worker(&rx, |m| matches!(m, RunMsg::Finished), Duration::from_secs(3));
+        }
+        if let Some(rx) = self.opt_rx.take() {
+            idle &= super::wait_worker(&rx, |m| matches!(m, OptMsg::Done(_)), Duration::from_secs(3));
+        }
+        if let Some(rx) = self.mc_rx.take() {
+            idle &= super::wait_worker(&rx, |m| matches!(m, McMsg::Done(_)), Duration::from_secs(3));
         }
         if let Some(rx) = self.preview_rx.take() {
             idle &= super::wait_worker(&rx, |_| true, Duration::from_secs(3));

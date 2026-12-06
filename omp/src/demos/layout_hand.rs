@@ -78,7 +78,7 @@ fn engine(h: &mut Hand, n: usize, banks: usize, ecu: bool) {
         h.at(&format!("Cylinder{s}"), xc, y);
         h.at(&format!("Primary{s}"), xp, y);
         h.at(&format!("Injector{s}"), xi, y - 100.0);
-        h.at(&format!("SparkPlug{s}"), xs + 20.0, y - 100.0);
+        h.at(&format!("SparkPlug{s}"), xc, y - 100.0);
     }
     // exhaust: one collector per bank
     let names: [(&str, &str, &str, &str, &str); 2] = if banks == 2 {
@@ -108,11 +108,13 @@ fn engine(h: &mut Hand, n: usize, banks: usize, ecu: bool) {
     if ecu {
         h.size("ECU", 520.0, 64.0);
         h.at("ECU", (xi + xs) / 2.0 + 20.0, -250.0);
-        // control lines drop along two vertical channels (left of the injectors, right of the spark plugs)
+        // control lines drop along offset vertical channels (left of the injectors, right of the spark plugs)
         for k in 0..n {
             let (s, y) = (k + 1, row_y(k) - 100.0);
-            h.via("ECU", &format!("Injector{s}"), &[(xi - 70.0, -190.0), (xi - 70.0, y)]);
-            h.via("ECU", &format!("SparkPlug{s}"), &[(xs + 100.0, -190.0), (xs + 100.0, y)]);
+            let x_inj = xi - 54.0 - 5.0 * k as f32;
+            let x_spk = xc + 62.0 + 7.0 * k as f32;
+            h.via("ECU", &format!("Injector{s}"), &[(x_inj, y)]);
+            h.via("ECU", &format!("SparkPlug{s}"), &[(x_spk, y)]);
         }
     }
 }
@@ -120,7 +122,7 @@ fn engine(h: &mut Hand, n: usize, banks: usize, ecu: bool) {
 /// Single-cylinder engine with ECU on one gas path row.
 fn single(h: &mut Hand) {
     h.row(&["AirIntake", "AirFilterPipe", "Throttle", "Plenum", "Runner1"], 0.0, 0.0, 150.0);
-    h.at("Cylinder1", 820.0, 0.0).at("Injector1", 700.0, -105.0).at("SparkPlug1", 830.0, -115.0);
+    h.at("Cylinder1", 820.0, 0.0).at("Injector1", 700.0, -115.0).at("SparkPlug1", 820.0, -115.0);
     let mut x = 1020.0;
     for n in ["Primary1", "Downpipe", "Muffler", "Mid1", "Mid2", "Tail", "TailPipe", "Atmosphere"] {
         if h.exists(n) {
@@ -179,11 +181,32 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
                 h.at(&format!("Grid{ph}"), 0.0, y).at(&format!("Lboost{ph}"), 230.0, y);
             }
             h.at("AFE", 480.0, 300.0).at("AFE_Ctrl", 480.0, 60.0);
-            h.at("Cdc", 700.0, 130.0).at("Vlink", 850.0, 130.0).at("GND_grid", 700.0, -30.0);
+            h.at("Cdc", 720.0, 130.0).at("Vlink", 870.0, 130.0).at("GND_grid", 720.0, -30.0);
             h.at("HB1", 720.0, 300.0).at("Lk", 930.0, 300.0).at("HFT", 1130.0, 300.0).at("Lm", 1130.0, 130.0);
             h.at("HB2", 1330.0, 300.0).at("DAB_Ctrl", 1030.0, 50.0);
             h.at("Cout", 1540.0, 300.0).at("Vout", 1540.0, 130.0).at("GND_out", 1540.0, 480.0);
             h.at("Rbat", 1740.0, 300.0).at("Battery", 1940.0, 300.0).at("Load", 1740.0, 300.0);
+        }
+        "opt_ev_charger_dab" => {
+            for (k, ph) in ["A", "B", "C"].iter().enumerate() {
+                let y = 120.0 + 220.0 * k as f32;
+                h.at(&format!("Grid{ph}"), 0.0, y)
+                    .at(&format!("Lgrid{ph}"), 180.0, y)
+                    .at(&format!("Lconv{ph}"), 420.0, y)
+                    .at(&format!("Cfilt{ph}"), 300.0, y + 95.0)
+                    .at(&format!("Rdamp{ph}"), 430.0, y + 95.0);
+            }
+            h.at("AFE", 680.0, 340.0).size("AFE", 120.0, 110.0);
+            h.at("AFE_Ctrl", 680.0, 10.0).size("AFE_Ctrl", 110.0, 64.0);
+            h.at("Cdc", 900.0, 160.0).at("Vlink", 1060.0, 160.0).at("GND_grid", 900.0, -10.0);
+            h.at("HB1", 940.0, 340.0).size("HB1", 110.0, 88.0);
+            h.at("Lk", 1140.0, 340.0);
+            h.at("HFT", 1340.0, 340.0).size("HFT", 104.0, 84.0);
+            h.at("Lm", 1340.0, 160.0).size("Lm", 104.0, 60.0);
+            h.at("HB2", 1540.0, 340.0).size("HB2", 110.0, 88.0);
+            h.at("DAB_Ctrl", 1240.0, 10.0).size("DAB_Ctrl", 110.0, 64.0);
+            h.at("Cout", 1740.0, 340.0).at("Vout", 1740.0, 160.0).at("GND_out", 1740.0, 540.0);
+            h.at("Iout", 1920.0, 340.0).at("Load", 2100.0, 340.0);
         }
         "cfd_drone" => {
             let y = |k: usize| 230.0 * k as f32;
@@ -193,10 +216,8 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
                 let yk = y(k - 1);
                 h.at(&format!("ESC {k}"), 560.0, yk).at(&format!("FOC {k}"), 700.0, yk - 108.0).at(&format!("Motor {k}"), 860.0, yk);
                 h.at(&format!("Rotor {k}"), 1090.0, yk).at(&format!("Prop {k}"), 1320.0, yk).at(&format!("Motor {k} housing"), 1090.0, yk + 112.0);
-                h.via(&format!("ESC {k}"), "GND", &[(490.0, yk), (490.0, 1120.0)]);
-                h.via(&format!("Motor {k}"), "Airframe", &[(1000.0, yk - 64.0), (1460.0, yk - 64.0)]);
-                h.via(&format!("Motor {k} housing"), "Airframe", &[(1460.0, yk + 112.0)]);
-                h.via(&format!("Prop {k}"), "Airframe", &[(1460.0, yk)]);
+                h.via(&format!("ESC {k}"), "GND", &[(490.0 - 8.0 * k as f32, yk), (490.0 - 8.0 * k as f32, 1120.0)]);
+                h.via(&format!("Motor {k}"), "Airframe", &[(860.0, yk - 64.0)]);
             }
             h.at("Airframe", 1520.0, 345.0).size("Airframe", 70.0, 940.0);
             h.at("Air", 1520.0, -420.0).at("Airframe flow", 1520.0, -255.0);
@@ -289,14 +310,14 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("CoilCurrent", 300.0, 150.0).size("CoilCurrent", 70.0, 52.0);
             h.at("Woofer", 520.0, 150.0).size("Woofer", 132.0, 88.0);
             h.at("Impedance", 100.0, 350.0).size("Impedance", 76.0, 56.0);
-            h.at("GND", 310.0, 350.0).size("GND", 64.0, 52.0);
+            h.at("GND", 300.0, 350.0).size("GND", 64.0, 52.0);
         }
         "th_room_thermostat" => {
             // electrical row (mains → thermostat → heater) with ground below, thermal row above: both heat flows meet in the room, then envelope and outdoor
             h.at("Mains", 90.0, 330.0).size("Mains", 92.0, 68.0);
             h.at("Thermostat", 270.0, 330.0).size("Thermostat", 112.0, 70.0);
             h.at("Heater", 470.0, 330.0).size("Heater", 92.0, 64.0);
-            h.at("GND", 280.0, 500.0).size("GND", 64.0, 52.0);
+            h.at("GND", 270.0, 500.0).size("GND", 64.0, 52.0);
             h.at("Room", 370.0, 140.0).size("Room", 124.0, 80.0);
             h.at("Envelope", 590.0, 140.0).size("Envelope", 92.0, 64.0);
             h.at("Outdoor", 760.0, 140.0).size("Outdoor", 84.0, 60.0);
@@ -313,7 +334,7 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("ReturnHose", 960.0, 320.0).size("ReturnHose", 88.0, 64.0);
             h.at("RadiatorCoolant", 840.0, 470.0).size("RadiatorCoolant", 104.0, 72.0);
             h.at("Radiator", 650.0, 470.0).size("Radiator", 92.0, 66.0);
-            h.at("PumpController", 520.0, 330.0).size("PumpController", 112.0, 68.0);
+            h.at("PumpController", 520.0, 320.0).size("PumpController", 112.0, 68.0);
         }
         "el_pv_offgrid" => {
             // module → battery → load in one row, ground below the battery, module mass and wind convection below the module
@@ -395,8 +416,8 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("EnvelopeB", 500.0, 780.0).size("EnvelopeB", 90.0, 62.0);
             h.at("OccupantsB", 910.0, 780.0).size("OccupantsB", 90.0, 62.0);
             h.at("SpeedControllerA", 520.0, 142.0).size("SpeedControllerA", 108.0, 52.0);
-            // the envelope of room B lies below the outdoor box: its line runs level into the envelope, clear of the compressor's label
-            h.via("Outdoor", "EnvelopeB", &[(190.0, 780.0)]);
+            // the envelope of room B lies below the outdoor box: its line drops straight from Outdoor and runs level into the envelope
+            h.via("Outdoor", "EnvelopeB", &[(60.0, 780.0)]);
         }
         "app_wind_turbine" => {
             // grid phases and neutral on the left, generator, then the shaft line to the rotor
@@ -536,10 +557,10 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("PinMinusToConductor", 945.0, 860.0).size("PinMinusToConductor", 100.0, 60.0);
             h.at("PinMinusToVehicle", 1420.0, 860.0).size("PinMinusToVehicle", 88.0, 60.0);
             h.via("ChargerCurrent", "ConductorPlus", &[(40.0, 100.0)]);
-            h.via("ConductorPlus", "PinPlus", &[(810.0, 40.0), (1080.0, 40.0)]);
-            h.via("PinPlus", "VehicleBattery", &[(1290.0, 40.0), (1550.0, 40.0), (1600.0, 100.0)]);
-            h.via("VehicleBattery", "PinMinus", &[(1600.0, 860.0), (1550.0, 920.0), (1290.0, 920.0)]);
-            h.via("PinMinus", "ConductorMinus", &[(1080.0, 920.0), (810.0, 920.0)]);
+            h.via("ConductorPlus", "PinPlus", &[(720.0, 36.0), (1150.0, 36.0)]);
+            h.via("PinPlus", "VehicleBattery", &[(1190.0, 20.0), (1600.0, 20.0)]);
+            h.via("VehicleBattery", "PinMinus", &[(1600.0, 940.0), (1190.0, 940.0)]);
+            h.via("PinMinus", "ConductorMinus", &[(1150.0, 924.0), (720.0, 924.0)]);
             h.via("ConductorMinus", "ChargerCurrent", &[(40.0, 860.0)]);
             h.via("FlowReturnToTank", "Tank", &[(150.0, 540.0)]);
         }

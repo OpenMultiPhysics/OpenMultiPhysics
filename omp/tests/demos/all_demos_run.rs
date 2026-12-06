@@ -10,7 +10,7 @@ fn all_demos_run() {
             continue;
         }
         // CFD examples need the FluidX3D helper and an OpenCL device (GPU) and run for minutes: opt in with OMP_RUN_CFD=1
-        if d.id.starts_with("cfd_") && std::env::var("OMP_RUN_CFD").is_err() {
+        if (d.id.starts_with("cfd_") || p.components.iter().any(|c| c.kind == "cfd_domain")) && std::env::var("OMP_RUN_CFD").is_err() {
             continue;
         }
         for (i, c) in p.cases.cases.iter().enumerate() {

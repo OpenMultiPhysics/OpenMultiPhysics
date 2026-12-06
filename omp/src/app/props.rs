@@ -2,17 +2,23 @@
 //! FE part geometry / connection-area editor, run setup and case setup editors.
 
 use super::icons::{self, ui as ic};
+use super::theme;
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Line, Plot};
-use omp::fe::{Area, BoolOp, FePart, Feature, PartDim, Selector, Shape};
 use omp::expr::{self, Check, Severity, Tok, Verdict};
+use omp::geom::{GeomDim, GeomOp, GeomRef};
 use omp::library::{self, ParamKind};
-use omp::model::{CaseSetup, FnSpec, Integrator, Project, StudyKind, Value};
+use omp::model::{CaseSetup, Component, FnSpec, Integrator, Project, StudyKind, Value};
+use omp::opt::kpi::check_measurement_expr;
+use omp::opt::schema::{
+    CmpOp, Constraint, DesignVar, Distribution, DoeSampler, GradMode, McOutputSpec, McSampler,
+    McSetup, Objective, OptGoal, OptMethod, OptSetup, SurrogateKind, UncertainVar, VarKind,
+};
 use std::collections::BTreeMap;
 
 /// Number editor: drag or type. Typed values may use scientific notation (`1e-6`, `2.5E-8`, `1x10^-6`);
 /// small and large values are shown the same way, so values like 1e-9 are not rounded to 0.
-fn num_edit(ui: &mut egui::Ui, v: &mut f64) -> bool {
+pub(super) fn num_edit(ui: &mut egui::Ui, v: &mut f64) -> bool {
     num_edit_range(ui, v, f64::NEG_INFINITY, f64::INFINITY)
 }
 
@@ -101,8 +107,8 @@ pub fn num_with_unit_speed(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + st
 pub fn vec3_with_unit(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, v: &mut [f64; 3], base_unit: &str, display_unit: &mut String) -> bool {
     let (a, b) = display_affine(base_unit, display_unit);
     let mut c = false;
-    for k in 0..3 {
-        c |= num_edit_aff(ui, &mut v[k], a, b).changed();
+    for val in v {
+        c |= num_edit_aff(ui, val, a, b).changed();
     }
     unit_selector(ui, id_salt, base_unit, display_unit);
     c
@@ -122,11 +128,10 @@ fn num_edit_range(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64) -> bool {
 }
 
 /// Time-step limits for a value edited without a range (e.g. in another display unit): only values of at least
-/// [`omp::model::MIN_TIME_STEP`] (1e-8 s) are accepted, with `allow_zero` 0 stays possible (meaning "automatic");
+/// `min` are accepted, with `allow_zero` 0 stays possible (meaning "automatic");
 /// below the minimum snaps to it (or 0), non-finite / negative values fall back to `before`.
 /// True when the result differs from `before`.
-fn step_snap(v: &mut f64, before: f64, allow_zero: bool) -> bool {
-    let min = omp::model::MIN_TIME_STEP;
+fn step_snap(v: &mut f64, before: f64, allow_zero: bool, min: f64) -> bool {
     if allow_zero && *v > 0.0 && *v < min {
         // between 0 and the minimum: round to the nearer of the two
         *v = if *v < 0.5 * min { 0.0 } else { min };
@@ -140,15 +145,6 @@ fn step_snap(v: &mut f64, before: f64, allow_zero: bool) -> bool {
     *v != before
 }
 
-fn v3_edit(ui: &mut egui::Ui, v: &mut [f64; 3]) -> bool {
-    let mut c = false;
-    ui.horizontal(|ui| {
-        for k in 0..3 {
-            c |= num_edit(ui, &mut v[k]);
-        }
-    });
-    c
-}
 
 fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &[&str]) -> bool {
     let mut changed = false;
@@ -261,7 +257,7 @@ fn expr_help(unit: &str) -> String {
 /// Input field for an attribute expression (`;` separates the components of a vector attribute). The text is
 /// colored by what it is (numbers, parameters, unknown names, functions, units), the outline and the tooltip
 /// by the verdict of the dimension check against `unit`, the attribute's unit. True when the text changed.
-fn expr_edit(ui: &mut egui::Ui, text: &mut String, ex: &ExprCtx, unit: &str, width: f32, hint: &str) -> bool {
+pub(super) fn expr_edit(ui: &mut egui::Ui, text: &mut String, ex: &ExprCtx, unit: &str, width: f32, hint: &str) -> bool {
     let dark = ui.visuals().dark_mode;
     let checks = ex.cases.check_attr(text, ex.case, unit);
     let worst = worst_verdict(&checks);
@@ -326,24 +322,29 @@ fn expr_edit(ui: &mut egui::Ui, text: &mut String, ex: &ExprCtx, unit: &str, wid
     changed
 }
 
-/// Number input that shows `unit` as a suffix (Case Setup values); true when the value changed.
-fn num_edit_unit(ui: &mut egui::Ui, v: &mut f64, unit: &str) -> bool {
+/// Width-filling number input that shows `unit` as a suffix (Case Setup values); true when the value changed.
+fn num_edit_unit_w(ui: &mut egui::Ui, v: &mut f64, unit: &str, width: f32) -> bool {
     let speed = (v.abs() * 0.01).max(1e-4);
     let mut dv = egui::DragValue::new(v).speed(speed).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci);
     if !unit.trim().is_empty() && unit.trim() != "-" {
         dv = dv.suffix(format!(" {}", unit.trim()));
     }
-    ui.add(dv).changed()
+    ui.add_sized(egui::Vec2::new((width - 4.0).max(40.0), 20.0), dv).changed()
 }
 
 /// Unit text of a case parameter: a text field (red when the unit is not recognised) and a picker with the
 /// unit families. True when the unit changed.
 fn unit_edit(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, unit: &mut String) -> bool {
+    unit_edit_w(ui, id, unit, 58.0)
+}
+
+/// Width-customizable variant of [`unit_edit`] for resizable table cells.
+fn unit_edit_w(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, unit: &mut String, text_width: f32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         let bad = !unit.trim().is_empty() && omp::units::parse_unit(unit).is_err();
-        let mut te = egui::TextEdit::singleline(unit).desired_width(58.0).hint_text("unit");
+        let mut te = egui::TextEdit::singleline(unit).desired_width(text_width.max(32.0)).hint_text("unit");
         if bad {
             te = te.text_color(verdict_color(ui.visuals().dark_mode, Verdict::Syntax));
         }
@@ -446,10 +447,83 @@ fn shift_table_exprs(map: &mut BTreeMap<String, String>, base: &str, removed: us
     }
 }
 
+/// Promotion target when turning an attribute into a case parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptPromote {
+    CaseOnly,
+    DesignVar,
+    UncertainVar,
+}
+
 /// Editor for one attribute; returns true when changed.
 /// `disp` is the display unit chosen for this attribute (empty = the definition's unit).
-/// A case parameter to create when an attribute is turned into one: (name, value, unit).
-type NewParam = (String, f64, String);
+/// A case parameter to create when an attribute is turned into one: (name, value, unit, promote).
+type NewParam = (String, f64, String, OptPromote);
+
+fn apply_new_params(project: &mut Project, new_params: Vec<NewParam>) {
+    for (n, v, unit, promote) in new_params {
+        project.cases.add_param(&n, v);
+        let valid_unit = if !unit.is_empty() && omp::units::parse_unit(&unit).is_ok() {
+            unit
+        } else {
+            String::new()
+        };
+        // the new parameter takes the attribute's unit when that is a unit the unit check understands
+        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
+            && p.unit.is_empty()
+            && !valid_unit.is_empty()
+        {
+            p.unit = valid_unit.clone();
+        }
+        let case_unit = project
+            .cases
+            .params
+            .iter()
+            .find(|p| p.name == n)
+            .map(|p| p.unit.clone())
+            .unwrap_or(valid_unit);
+        match promote {
+            OptPromote::CaseOnly => {}
+            OptPromote::DesignVar => {
+                let opt = project.opt.get_or_insert_with(OptSetup::default);
+                if !opt.vars.iter().any(|dv| dv.param == n) {
+                    let (lo, hi) = if v > 0.0 {
+                        (0.5 * v, 1.5 * v)
+                    } else if v < 0.0 {
+                        (1.5 * v, 0.5 * v)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    opt.vars.push(DesignVar {
+                        param: n,
+                        kind: VarKind::Continuous { lo, hi, log_scale: false },
+                        unit: case_unit,
+                        initial: Some(v),
+                    });
+                }
+            }
+            OptPromote::UncertainVar => {
+                let mc = project.mc.get_or_insert_with(McSetup::default);
+                if !mc.vars.iter().any(|uv| uv.param == n) {
+                    mc.vars.push(UncertainVar {
+                        param: n,
+                        unit: case_unit,
+                        dist: Distribution::Normal {
+                            mean: v,
+                            std: (0.05 * v.abs()).max(1e-3),
+                        },
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn is_plain_ident(s: &str) -> bool {
+    let mut cs = s.trim().chars();
+    let Some(first) = cs.next() else { return false };
+    (first.is_alphabetic() || first == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
+}
 
 #[allow(clippy::too_many_arguments)]
 fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<NewParam>, t_end: f64, key: &str, disp: &mut String, ex: &ExprCtx, fn_exprs: &mut BTreeMap<String, String>) -> bool {
@@ -465,27 +539,82 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                         ui.label("]");
                         // expressions without [unit] are in the definition's unit
                         ui.label(RichText::new(*unit).weak());
+                        if is_plain_ident(name) {
+                            let pname = name.trim().to_string();
+                            let cur_val = ex.cases.value(&pname, ex.case).unwrap_or(0.0);
+                            ui.menu_button("▾", |ui| {
+                                if ui.button("Promote to Optimization Variable (DesignVar)").clicked() {
+                                    project_params.push((pname.clone(), cur_val, unit.to_string(), OptPromote::DesignVar));
+                                    changed = true;
+                                    ui.close();
+                                }
+                                if ui.button("Promote to Uncertain Variable (UncertainVar)").clicked() {
+                                    project_params.push((pname.clone(), cur_val, unit.to_string(), OptPromote::UncertainVar));
+                                    changed = true;
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Promote this parameter to Optimization or Monte Carlo");
+                        }
                         if ui.small_button("#").on_hover_text("Use a fixed number").clicked() {
                             *val = Value::Num(0.0);
                             changed = true;
                         }
                     }
                     Value::Num(v) => {
-                        // time steps and sampling times: never negative, at least 1e-8 s (0 = automatic)
+                        // time steps and sampling times: never negative, at least MIN_CIRCUIT_STEP (0 = automatic)
                         let before = *v;
                         let ch = num_with_unit(ui, format!("{id}_unit"), v, unit, disp).changed();
                         if *unit == "s" && matches!(key, "step" | "ts") {
-                            changed |= ch && step_snap(v, before, true);
+                            changed |= ch && step_snap(v, before, true, omp::model::MIN_CIRCUIT_STEP);
                         } else {
                             changed |= ch;
                         }
-                        if ui.small_button("[ ]").on_hover_text("Make this a case-setup parameter").clicked() {
-                            let name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
-                            project_params.push((name.clone(), *v, unit.to_string()));
-                            *val = Value::Param(name);
+                        let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
+                        let cur_val = *v;
+                        let mut promote_pick: Option<OptPromote> = None;
+                        let mut set_fx = false;
+                        let param_btn = ui.small_button("[ ]").on_hover_text("Make this a case-setup parameter (right-click for Opt / MC promotion)");
+                        if param_btn.clicked() {
+                            promote_pick = Some(OptPromote::CaseOnly);
+                        } else {
+                            param_btn.context_menu(|ui| {
+                                for (label, kind) in [
+                                    ("Make Case Parameter", OptPromote::CaseOnly),
+                                    ("Promote to Optimization Variable (DesignVar)", OptPromote::DesignVar),
+                                    ("Promote to Uncertain Variable (UncertainVar)", OptPromote::UncertainVar),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        promote_pick = Some(kind);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        ui.menu_button("▾", |ui| {
+                            for (label, kind) in [
+                                ("Make Case Parameter", OptPromote::CaseOnly),
+                                ("Promote to Optimization Variable (DesignVar)", OptPromote::DesignVar),
+                                ("Promote to Uncertain Variable (UncertainVar)", OptPromote::UncertainVar),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    promote_pick = Some(kind);
+                                    ui.close();
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Case parameter / Optimization / Monte Carlo promotion");
+                        if ui.small_button("fx").on_hover_text("Write an expression of case parameters, e.g. 2*L + 5[mm] (units go in square brackets)").clicked() {
+                            set_fx = true;
+                        }
+                        if let Some(promo) = promote_pick {
+                            project_params.push((base_name.clone(), cur_val, unit.to_string(), promo));
+                            *val = Value::Param(base_name);
                             changed = true;
-                        } else if ui.small_button("fx").on_hover_text("Write an expression of case parameters, e.g. 2*L + 5[mm] (units go in square brackets)").clicked() {
-                            *val = Value::Param(omp::model::fmt_sci(*v));
+                        } else if set_fx {
+                            *val = Value::Param(omp::model::fmt_sci(cur_val));
                             changed = true;
                         }
                     }
@@ -531,12 +660,84 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                 };
                 ui.horizontal(|ui| {
                     changed |= vec3_with_unit(ui, format!("{id}_unit"), &mut v, unit, disp);
-                    if ui.small_button("[ ]").on_hover_text("Give the three components as expressions of case parameters").clicked() {
+                    let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
+                    let btn = ui.small_button("[ ]").on_hover_text("Give the three components as expressions of case parameters (right-click to promote to Opt / MC)");
+                    if btn.clicked() {
                         *val = Value::Param(format!("{}; {}; {}", v[0], v[1], v[2]));
                         changed = true;
-                    } else if changed {
-                        *val = Value::Vec3(v);
+                    } else {
+                        btn.context_menu(|ui| {
+                            if ui.button("Make Case Expression (x; y; z)").clicked() {
+                                *val = Value::Param(format!("{}; {}; {}", v[0], v[1], v[2]));
+                                changed = true;
+                                ui.close();
+                            }
+                            if ui.button("Promote X, Y, Z to Optimization Variables (DesignVar)").clicked() {
+                                let axes = ["x", "y", "z"];
+                                let mut parts = Vec::with_capacity(3);
+                                for (k, ax) in axes.iter().enumerate() {
+                                    let pn = format!("{base_name}_{ax}");
+                                    project_params.push((pn.clone(), v[k], unit.to_string(), OptPromote::DesignVar));
+                                    parts.push(pn);
+                                }
+                                *val = Value::Param(parts.join("; "));
+                                changed = true;
+                                ui.close();
+                            }
+                            if ui.button("Promote X, Y, Z to Uncertain Variables (UncertainVar)").clicked() {
+                                let axes = ["x", "y", "z"];
+                                let mut parts = Vec::with_capacity(3);
+                                for (k, ax) in axes.iter().enumerate() {
+                                    let pn = format!("{base_name}_{ax}");
+                                    project_params.push((pn.clone(), v[k], unit.to_string(), OptPromote::UncertainVar));
+                                    parts.push(pn);
+                                }
+                                *val = Value::Param(parts.join("; "));
+                                changed = true;
+                                ui.close();
+                            }
+                        });
+                        if changed {
+                            *val = Value::Vec3(v);
+                        }
                     }
+                    ui.menu_button("▾", |ui| {
+                        if ui.button("Make Case Expression (x; y; z)").clicked() {
+                            *val = Value::Param(format!("{}; {}; {}", v[0], v[1], v[2]));
+                            changed = true;
+                            ui.close();
+                        }
+                        if ui.button("Promote X, Y, Z to Optimization (DesignVar)").clicked() {
+                            for (k, ax) in ["x", "y", "z"].iter().enumerate() {
+                                project_params.push((format!("{base_name}_{ax}"), v[k], unit.to_string(), OptPromote::DesignVar));
+                            }
+                            *val = Value::Param(format!("{base_name}_x; {base_name}_y; {base_name}_z"));
+                            changed = true;
+                            ui.close();
+                        }
+                        if ui.button("Promote X, Y, Z to Monte Carlo (UncertainVar)").clicked() {
+                            for (k, ax) in ["x", "y", "z"].iter().enumerate() {
+                                project_params.push((format!("{base_name}_{ax}"), v[k], unit.to_string(), OptPromote::UncertainVar));
+                            }
+                            *val = Value::Param(format!("{base_name}_x; {base_name}_y; {base_name}_z"));
+                            changed = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        for (k, ax) in ["x", "y", "z"].iter().enumerate() {
+                            if ui.button(format!("Promote {ax} only to DesignVar")).clicked() {
+                                let pn = format!("{base_name}_{ax}");
+                                project_params.push((pn.clone(), v[k], unit.to_string(), OptPromote::DesignVar));
+                                let mut s = [v[0].to_string(), v[1].to_string(), v[2].to_string()];
+                                s[k] = pn;
+                                *val = Value::Param(s.join("; "));
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Promote vector components to Optimization / Monte Carlo");
                 });
             }
         }
@@ -619,34 +820,6 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                     changed = true;
                 }
             }
-        }
-        ParamKind::Geom2D => {
-            // 2D geometry stored as JSON text; edited in the 2D geometry editor window, which stays open
-            // (state in egui memory) while the component's properties are shown
-            let text = match &*val {
-                Value::Text(s) => s.clone(),
-                _ => String::new(),
-            };
-            let (mut g, bad) = match omp::geom2d::Geom2D::from_json(&text) {
-                Ok(g) => (g, None),
-                Err(e) => (omp::geom2d::Geom2D::default(), Some(e)),
-            };
-            let open_id = egui::Id::unique(("geom2d_editor_open", id));
-            let mut open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-            ui.horizontal(|ui| {
-                match &bad {
-                    Some(e) => ui.label(RichText::new("invalid geometry").color(super::theme::error(ui.visuals().dark_mode))).on_hover_text(e.as_str()),
-                    None => ui.label(format!("{} feature{}", g.features.len(), if g.features.len() == 1 { "" } else { "s" })),
-                };
-                if ui.button("Edit geometry…").on_hover_text("Open the 2D geometry editor").clicked() {
-                    open = true;
-                }
-            });
-            if open && super::geom2d_editor::geom2d_editor_window(ui.ctx(), &format!("2D geometry: {key}"), &mut g, &mut open) {
-                *val = Value::Text(g.to_json());
-                changed = true;
-            }
-            ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
         }
     }
     changed
@@ -888,8 +1061,8 @@ fn fn_edit_x(ui: &mut egui::Ui, id: &str, f: &mut FnSpec, xl: &str, yl: &str, t_
 pub struct EditorCtx<'a> {
     pub resolved: &'a [(u32, String, [f64; 3])],
     pub issues: &'a [omp::validate::Issue],
-    /// set when the user asks for the FE part editor window
-    pub open_fe_editor: &'a mut Option<u32>,
+    /// set with `asset_id` when the user asks to open the Geometry Editor on that asset
+    pub open_geom_editor: &'a mut Option<u32>,
     /// set when the user asks for something that changes the level shown (enter / explode a subassembly instance) or
     /// stores it: done by the app after the panel
     pub sub_action: &'a mut Option<(u32, SubAct)>,
@@ -975,6 +1148,7 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     for (_, what, pos) in ctx.resolved.iter().filter(|r| r.0 == id) {
         ui.label(RichText::new(format!("↳ {what}: ({:.4}, {:.4}, {:.4}) m", pos[0], pos[1], pos[2])).small().color(Color32::from_rgb(120, 200, 255)));
     }
+    changed |= component_geometry_section(ui, project, &mut comp, ctx);
     for group in def.groups() {
         let visible: Vec<&library::ParamDef> = def.params.iter().filter(|p| p.group == group && p.visible_in(&comp, Some(project.study.kind))).collect();
         if visible.is_empty() {
@@ -1014,8 +1188,66 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
             });
         });
     }
-    if comp.fe.is_some() {
-        changed |= fe_geometry_editor(ui, &mut comp, ctx);
+    if matches!(comp.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d") {
+        egui::CollapsingHeader::new(RichText::new("Inline magnetic regions (JSON)").strong())
+            .id_salt(format!("mag_regs_{id}"))
+            .default_open(comp.mag_regions.is_some())
+            .show(ui, |ui| {
+                ui.label(RichText::new("Multi-region shapes & materials (overrides 'Inline regions JSON' when non-empty).").small().weak());
+                let fallback = match comp.params.get("regions") {
+                    Some(Value::Text(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let mut buf = comp.mag_regions.clone().unwrap_or(fallback);
+                let mut edited = false;
+                ui.horizontal(|ui| {
+                    if ui.small_button("Load template").on_hover_text("Insert a valid multi-region JSON template").clicked() {
+                        buf = match comp.kind.as_str() {
+                            "mag_domain_axi" => r#"[
+  { "name": "core", "material": "Silicon steel M19", "features": [{ "Rect": { "min": [0.005, -0.02], "max": [0.015, 0.02] } }] },
+  { "name": "coil", "material": "Copper", "features": [{ "Rect": { "min": [0.017, -0.015], "max": [0.025, 0.015] } }] },
+  { "name": "air",  "material": "Air", "features": [{ "Rect": { "min": [0.0, -0.06], "max": [0.06, 0.06] } }] }
+]"#.into(),
+                            "mag_domain_3d" => r#"[
+  { "name": "core", "material": "Silicon steel M19", "use_total_potential": true, "features": [{ "Box": { "min": [-0.02, -0.02, -0.02], "max": [0.02, 0.02, 0.02] } }] },
+  { "name": "air",  "material": "Air", "use_total_potential": false, "features": [{ "Box": { "min": [-0.08, -0.08, -0.08], "max": [0.08, 0.08, 0.08] } }] }
+]"#.into(),
+                            _ => r#"[
+  { "name": "core", "material": "Silicon steel M19", "features": [{ "Rect": { "min": [-0.02, -0.02], "max": [0.02, 0.02] } }] },
+  { "name": "coil", "material": "Copper", "features": [{ "Rect": { "min": [0.025, -0.015], "max": [0.035, 0.015] } }] },
+  { "name": "air",  "material": "Air", "features": [{ "Rect": { "min": [-0.08, -0.08], "max": [0.08, 0.08] } }] }
+]"#.into(),
+                        };
+                        edited = true;
+                    }
+                    if !buf.trim().is_empty() && ui.small_button("Format").clicked()
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&buf)
+                        && let Ok(pretty) = serde_json::to_string_pretty(&v)
+                    {
+                        buf = pretty;
+                        edited = true;
+                    }
+                    if comp.mag_regions.is_some() && ui.small_button("Clear").clicked() {
+                        comp.mag_regions = None;
+                        changed = true;
+                    }
+                });
+                if !buf.trim().is_empty() {
+                    match serde_json::from_str::<serde_json::Value>(&buf) {
+                        Ok(v) => {
+                            let n = v.as_array().map(|a| a.len()).or_else(|| v.get("regions").and_then(|r| r.as_array()).map(|a| a.len())).unwrap_or(0);
+                            ui.label(RichText::new(format!("Valid JSON ({n} region(s))")).small().color(Color32::from_rgb(80, 195, 120)));
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(format!("JSON error: {e}")).small().color(Color32::from_rgb(235, 90, 80)));
+                        }
+                    }
+                }
+                if ui.add(egui::TextEdit::multiline(&mut buf).code_editor().desired_rows(6).desired_width(f32::INFINITY)).changed() || edited {
+                    comp.mag_regions = if buf.trim().is_empty() { None } else { Some(buf) };
+                    changed = true;
+                }
+            });
     }
     if !project.nav.is_empty() {
         // inside a subassembly: interfaces and attributes can be exposed on its block
@@ -1056,407 +1288,287 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     ui.label("Notes");
     changed |= ui.add(egui::TextEdit::multiline(&mut comp.note).desired_rows(2).desired_width(f32::INFINITY)).changed();
     if changed {
-        // keep connections to renamed connection areas consistent
-        if let (Some(old), Some(new)) = (project.comp(id).and_then(|c| c.fe.clone()), comp.fe.as_ref())
-            && old.areas.len() == new.areas.len() {
-                for (a, b) in old.areas.iter().zip(&new.areas) {
-                    if a.name != b.name {
-                        for c in project.connections.iter_mut() {
-                            for r in [&mut c.a, &mut c.b] {
-                                if r.comp == id && r.interface == a.name {
-                                    r.interface = b.name.clone();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         *project.comp_mut(id).unwrap() = comp;
-        // drop connections to interfaces that no longer exist
+        omp::geom::sync::sync_geometries(project);
+        omp::geom::sync::prune_dangling_geom_connections(project);
+        // drop connections to library interfaces that no longer exist
         let interfaces: Vec<String> = project.interfaces(id).into_iter().map(|p| p.name).collect();
         project.connections.retain(|c| !((c.a.comp == id && !interfaces.contains(&c.a.interface)) || (c.b.comp == id && !interfaces.contains(&c.b.interface))));
     }
-    for (n, v, unit) in new_params {
-        project.cases.add_param(&n, v);
-        // the new parameter takes the attribute's unit when that is a unit the unit check understands
-        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
-            && p.unit.is_empty()
-            && !unit.is_empty()
-            && omp::units::parse_unit(&unit).is_ok() {
-                p.unit = unit;
-            }
-    }
+    apply_new_params(project, new_params);
     changed
 }
 
-fn shape_edit(ui: &mut egui::Ui, s: &mut Shape, id: &str) -> bool {
-    let mut c = false;
-    let mut row = |ui: &mut egui::Ui, l: &str, f: &mut dyn FnMut(&mut egui::Ui) -> bool| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(l).small());
-            c |= f(ui);
-        });
+struct GeomBindingSpec {
+    dims: &'static [GeomDim],
+    optional: bool,
+    show_profile: bool,
+}
+
+fn geom_binding_spec(comp: &Component) -> Option<GeomBindingSpec> {
+    let text_param = |k: &str| -> &str {
+        match comp.params.get(k) {
+            Some(Value::Text(s)) => s.as_str(),
+            _ => "",
+        }
     };
-    match s {
-        Shape::Box { center, size, rot } => {
-            row(ui, "center", &mut |ui| v3_edit(ui, center));
-            row(ui, "size", &mut |ui| v3_edit(ui, size));
-            row(ui, "rotation°", &mut |ui| v3_edit(ui, rot));
-        }
-        Shape::Sphere { center, r } => {
-            row(ui, "center", &mut |ui| v3_edit(ui, center));
-            row(ui, "radius", &mut |ui| num_edit(ui, r));
-        }
-        Shape::Cylinder { a, b, r } => {
-            row(ui, "end A", &mut |ui| v3_edit(ui, a));
-            row(ui, "end B", &mut |ui| v3_edit(ui, b));
-            row(ui, "radius", &mut |ui| num_edit(ui, r));
-        }
-        Shape::Cone { a, b, ra, rb } => {
-            row(ui, "end A", &mut |ui| v3_edit(ui, a));
-            row(ui, "end B", &mut |ui| v3_edit(ui, b));
-            row(ui, "radius A", &mut |ui| num_edit(ui, ra));
-            row(ui, "radius B", &mut |ui| num_edit(ui, rb));
-        }
-        Shape::Torus { center, axis, major, minor } => {
-            row(ui, "center", &mut |ui| v3_edit(ui, center));
-            row(ui, "axis", &mut |ui| v3_edit(ui, axis));
-            row(ui, "major R", &mut |ui| num_edit(ui, major));
-            row(ui, "minor r", &mut |ui| num_edit(ui, minor));
-        }
-        Shape::Ellipsoid { center, semi } => {
-            row(ui, "center", &mut |ui| v3_edit(ui, center));
-            row(ui, "semi-axes", &mut |ui| v3_edit(ui, semi));
-        }
-        Shape::SurfaceMesh { .. } | Shape::VolumeMesh { .. } | Shape::ShellMesh { .. } | Shape::PointsFile { .. } => {
-            let ext: &[&str] = match s {
-                Shape::VolumeMesh { .. } => &["msh", "inp", "node", "ele"],
-                Shape::PointsFile { .. } => &["csv", "txt", "dat"],
-                Shape::SurfaceMesh { .. } => &["stl", "obj", "step", "stp", "iges", "igs", "brep"],
-                _ => &["stl", "obj"],
-            };
-            // re-borrow after the match on `s`
-            let (path, scale, offset) = match s {
-                Shape::SurfaceMesh { path, scale, offset, .. } | Shape::VolumeMesh { path, scale, offset } | Shape::ShellMesh { path, scale, offset } | Shape::PointsFile { path, scale, offset } => (path, scale, offset),
-                _ => unreachable!(),
-            };
-            row(ui, "file", &mut |ui| file_pick(ui, path, "geometry", ext));
-            row(ui, "scale", &mut |ui| num_edit(ui, scale));
-            row(ui, "offset", &mut |ui| v3_edit(ui, offset));
-            // STL / OBJ surfaces are cut into patches at edges sharper than this; CAD files have their faces
-            if let Shape::SurfaceMesh { path, crease, .. } = s
-                && !omp::fe::io::is_cad(path)
-            {
-                row(ui, "patch crease°", &mut |ui| num_edit(ui, crease));
-            }
-        }
-        Shape::Rect { center, size, angle } => {
-            row(ui, "center u,v", &mut |ui| num_edit(ui, &mut center[0]) | num_edit(ui, &mut center[1]));
-            row(ui, "size", &mut |ui| num_edit(ui, &mut size[0]) | num_edit(ui, &mut size[1]));
-            row(ui, "angle°", &mut |ui| num_edit(ui, angle));
-        }
-        Shape::Circle { center, r } => {
-            row(ui, "center u,v", &mut |ui| num_edit(ui, &mut center[0]) | num_edit(ui, &mut center[1]));
-            row(ui, "radius", &mut |ui| num_edit(ui, r));
-        }
-        Shape::Ellipse { center, semi, angle } => {
-            row(ui, "center u,v", &mut |ui| num_edit(ui, &mut center[0]) | num_edit(ui, &mut center[1]));
-            row(ui, "semi-axes", &mut |ui| num_edit(ui, &mut semi[0]) | num_edit(ui, &mut semi[1]));
-            row(ui, "angle°", &mut |ui| num_edit(ui, angle));
-        }
-        Shape::Polygon { pts } => {
-            let mut rm = None;
-            for (k, p) in pts.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("p{k}")).small());
-                    c |= num_edit(ui, &mut p[0]) | num_edit(ui, &mut p[1]);
-                    if ui.small_button("×").clicked() {
-                        rm = Some(k);
-                    }
-                });
-            }
-            if let Some(k) = rm.filter(|_| pts.len() > 3) {
-                pts.remove(k);
-                c = true;
-            }
-            if ui.small_button("+ point").clicked() {
-                let l = *pts.last().unwrap_or(&[0.0, 0.0]);
-                pts.push([l[0] + 0.1, l[1]]);
-                c = true;
-            }
-        }
-        Shape::Line { a, b } => {
-            row(ui, "A", &mut |ui| v3_edit(ui, a));
-            row(ui, "B", &mut |ui| v3_edit(ui, b));
-        }
-        Shape::Arc { center, start, axis, angle } => {
-            row(ui, "center", &mut |ui| v3_edit(ui, center));
-            row(ui, "start", &mut |ui| v3_edit(ui, start));
-            row(ui, "axis", &mut |ui| v3_edit(ui, axis));
-            row(ui, "angle°", &mut |ui| num_edit(ui, angle));
-        }
-        Shape::Polyline { pts } => {
-            let mut rm = None;
-            for (k, p) in pts.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("p{k}")).small());
-                    c |= v3_edit(ui, p);
-                    if ui.small_button("×").clicked() {
-                        rm = Some(k);
-                    }
-                });
-            }
-            if let Some(k) = rm.filter(|_| pts.len() > 2) {
-                pts.remove(k);
-                c = true;
-            }
-            if ui.small_button("+ point").clicked() {
-                let l = *pts.last().unwrap_or(&[0.0; 3]);
-                pts.push([l[0] + 0.1, l[1], l[2]]);
-                c = true;
-            }
-        }
-        Shape::Helix { center, axis, radius, pitch, turns } => {
-            row(ui, "center", &mut |ui| v3_edit(ui, center));
-            row(ui, "axis", &mut |ui| v3_edit(ui, axis));
-            row(ui, "radius", &mut |ui| num_edit(ui, radius));
-            row(ui, "pitch", &mut |ui| num_edit(ui, pitch));
-            row(ui, "turns", &mut |ui| num_edit(ui, turns));
-        }
-    }
-    let _ = id;
-    c
+    let spec = match comp.kind.as_str() {
+        "fe_line" => GeomBindingSpec { dims: &[GeomDim::D1], optional: false, show_profile: false },
+        "fe_shell" | "mag_domain_2d" | "mag_domain_axi" => GeomBindingSpec { dims: &[GeomDim::D2], optional: comp.kind != "fe_shell", show_profile: false },
+        "gas_rocket_nozzle" => GeomBindingSpec { dims: &[GeomDim::D2], optional: false, show_profile: true },
+        "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" => GeomBindingSpec { dims: &[GeomDim::D3], optional: false, show_profile: false },
+        "mag_domain_3d" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false },
+        "body" | "floor" | "vehicle_terrain" | "cfd_rotor" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false },
+        "ac_domain" => GeomBindingSpec {
+            dims: if text_param("adim") == "3D" { &[GeomDim::D3] } else { &[GeomDim::D2] },
+            optional: true,
+            show_profile: false,
+        },
+        "ac_obstacle" | "ac_block" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false },
+        "ac_baffle" | "ac_level" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: true, show_profile: false },
+        "cfd_domain" => GeomBindingSpec {
+            dims: if text_param("dim").starts_with("2D") { &[GeomDim::D2] } else { &[GeomDim::D3] },
+            optional: false,
+            show_profile: false,
+        },
+        "cfd_body" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: true, show_profile: false },
+        "cfd_inlet" => GeomBindingSpec { dims: &[GeomDim::D2, GeomDim::D1], optional: true, show_profile: false },
+        _ if comp.geom.is_some() => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2, GeomDim::D1], optional: true, show_profile: false },
+        _ => return None,
+    };
+    Some(spec)
 }
 
-pub fn selector_edit(ui: &mut egui::Ui, s: &mut Selector) -> bool {
-    let mut c = false;
-    match s {
-        Selector::Paint { pts, radius } => {
-            ui.horizontal(|ui| {
-                ui.label(format!("{} painted points, brush", pts.len()));
-                c |= num_edit(ui, radius);
-                if ui.small_button("clear").clicked() {
-                    pts.clear();
-                    c = true;
-                }
-            });
-        }
-        Selector::Nodes { ids } => {
-            let mut t = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-            if ui.add(egui::TextEdit::singleline(&mut t).hint_text("node numbers, e.g. 1, 5, 7-12").desired_width(220.0)).changed() {
-                let mut v = vec![];
-                for part in t.split([',', ' ', ';']).filter(|x| !x.is_empty()) {
-                    if let Some((a, b)) = part.split_once('-') {
-                        if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
-                            v.extend(a..=b);
-                        }
-                    } else if let Ok(x) = part.trim().parse::<u32>() {
-                        v.push(x);
-                    }
-                }
-                *ids = v;
-                c = true;
-            }
-        }
-        Selector::Box { min, max } => {
-            ui.horizontal(|ui| {
-                ui.label("min");
-                c |= v3_edit(ui, min);
-            });
-            ui.horizontal(|ui| {
-                ui.label("max");
-                c |= v3_edit(ui, max);
-            });
-        }
-        Selector::Sphere { center, r } => {
-            ui.horizontal(|ui| {
-                ui.label("center");
-                c |= v3_edit(ui, center);
-                ui.label("r");
-                c |= num_edit(ui, r);
-            });
-        }
-        Selector::Plane { point, normal, tol } => {
-            ui.horizontal(|ui| {
-                ui.label("point");
-                c |= v3_edit(ui, point);
-            });
-            ui.horizontal(|ui| {
-                ui.label("normal");
-                c |= v3_edit(ui, normal);
-                ui.label("tol");
-                c |= num_edit(ui, tol);
-            });
-        }
-        Selector::Nearest { point } => {
-            ui.horizontal(|ui| {
-                ui.label("point");
-                c |= v3_edit(ui, point);
-            });
-        }
-        Selector::All => {}
-        Selector::Tangent { seed, angle } => {
-            ui.horizontal(|ui| {
-                ui.label("seed");
-                c |= v3_edit(ui, seed);
-                ui.label("angle°");
-                c |= num_edit(ui, angle);
-            });
-        }
-        Selector::TangentEdge { seed, angle, crease } => {
-            ui.horizontal(|ui| {
-                ui.label("seed");
-                c |= v3_edit(ui, seed);
-            });
-            ui.horizontal(|ui| {
-                ui.label("angle°");
-                c |= num_edit(ui, angle);
-                ui.label("crease°");
-                c |= num_edit(ui, crease);
-            });
-        }
-        Selector::CadFace { feature, face } => {
-            ui.horizontal(|ui| {
-                ui.label("feature");
-                c |= ui.add(egui::DragValue::new(feature)).changed();
-                ui.label("patch");
-                c |= ui.add(egui::DragValue::new(face)).changed();
-            });
-        }
-    }
-    c
+#[derive(Clone)]
+struct PendingGeomRebind {
+    next_asset: Option<u32>,
+    label: String,
+    dropped: usize,
 }
 
-fn fe_geometry_editor(ui: &mut egui::Ui, comp: &mut omp::model::Component, ctx: &mut EditorCtx) -> bool {
+fn dropped_geom_connections(project: &Project, comp: &Component, next_asset: Option<u32>) -> usize {
+    let mut sim = comp.clone();
+    sim.geom = next_asset.map(|aid| GeomRef {
+        asset_id: aid,
+        region: None,
+        profile: None,
+        interfaces: Vec::new(),
+    });
+    if let Some(ref mut gr) = sim.geom
+        && let Some(asset) = project.geometry(gr.asset_id)
+    {
+        omp::geom::sync::sync_geom_ref(asset, &sim.kind, &sim.params, gr);
+    }
+    let next_ifaces: std::collections::HashSet<String> = omp::library::interfaces_of(&sim)
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    project
+        .connections
+        .iter()
+        .filter(|cn| {
+            (cn.a.comp == comp.id && !next_ifaces.contains(&cn.a.interface))
+                || (cn.b.comp == comp.id && !next_ifaces.contains(&cn.b.interface))
+        })
+        .count()
+}
+
+fn apply_geom_rebind(comp: &mut Component, next_asset: Option<u32>, changed: &mut bool) {
+    comp.geom = next_asset.map(|aid| GeomRef {
+        asset_id: aid,
+        region: None,
+        profile: None,
+        interfaces: Vec::new(),
+    });
+    *changed = true;
+}
+
+fn try_geom_rebind(
+    ui: &egui::Ui,
+    project: &Project,
+    comp: &mut Component,
+    confirm_id: egui::Id,
+    next_asset: Option<u32>,
+    label: String,
+    changed: &mut bool,
+) {
+    if comp.geom.as_ref().map(|g| g.asset_id) == next_asset {
+        return;
+    }
+    let dropped = dropped_geom_connections(project, comp, next_asset);
+    if dropped >= 1 {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(confirm_id, PendingGeomRebind { next_asset, label, dropped });
+        });
+    } else {
+        apply_geom_rebind(comp, next_asset, changed);
+    }
+}
+
+fn component_geometry_section(ui: &mut egui::Ui, project: &mut Project, comp: &mut Component, ctx: &mut EditorCtx) -> bool {
+    let Some(spec) = geom_binding_spec(comp) else {
+        return false;
+    };
     let mut changed = false;
     let id = comp.id;
-    let fe: &mut FePart = comp.fe.as_mut().unwrap();
+    let dark = ui.visuals().dark_mode;
+    let confirm_id = egui::Id::unique(("props_geom_rebind", id));
+
     egui::CollapsingHeader::new(RichText::new("Geometry").strong()).id_salt(format!("geo_{id}")).default_open(true).show(ui, |ui| {
-        if fe.dim == PartDim::Shell {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("plane origin").small());
-                changed |= v3_edit(ui, &mut fe.plane.origin);
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("plane rotation°").small());
-                changed |= v3_edit(ui, &mut fe.plane.rot);
-            });
-        }
-        let mut remove = None;
-        let mut up = None;
-        let n = fe.features.len();
-        for (k, f) in fe.features.iter_mut().enumerate() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if fe.dim != PartDim::Line {
-                        egui::ComboBox::from_id_salt(format!("op_{id}_{k}")).selected_text(f.op.name()).width(90.0).show_ui(ui, |ui| {
-                            for op in BoolOp::ALL {
-                                changed |= ui.selectable_value(&mut f.op, op, op.name()).changed();
-                            }
-                        });
-                    }
-                    ui.label(RichText::new(f.shape.name()).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(icons::atom_sized(ic::TRASH, 14.0)).small()).clicked() {
-                            remove = Some(k);
-                        }
-                        if k > 0 && ui.add(egui::Button::new(icons::atom_sized(ic::ARROW_UP, 14.0)).small()).clicked() {
-                            up = Some(k);
-                        }
-                    });
-                });
-                changed |= shape_edit(ui, &mut f.shape, &format!("{id}_{k}"));
-            });
-        }
-        if let Some(k) = remove {
-            fe.features.remove(k);
-            changed = true;
-        }
-        if let Some(k) = up {
-            fe.features.swap(k, k - 1);
-            changed = true;
-        }
-        let _ = n;
-        ui.menu_button("+ Add shape / import", |ui| {
-            for t in Shape::templates(fe.dim) {
-                if ui.button(t.name()).clicked() {
-                    fe.features.push(Feature { op: BoolOp::Union, shape: t });
-                    changed = true;
-                    ui.close();
+        let mut candidates: Vec<(u32, String, GeomDim)> = project
+            .geometries
+            .iter()
+            .filter(|a| spec.dims.contains(&a.dim))
+            .map(|a| (a.id, a.name.clone(), a.dim))
+            .collect();
+        candidates.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+
+        let cur_label = match &comp.geom {
+            Some(gr) => project
+                .geometry(gr.asset_id)
+                .map(|a| format!("[{}] {}", theme::dim_badge(a.dim, dark).0, a.name))
+                .unwrap_or_else(|| format!("Missing asset #{}", gr.asset_id)),
+            None => "(none)".to_string(),
+        };
+
+        ui.horizontal(|ui| {
+            ui.label("Asset");
+            egui::ComboBox::from_id_salt(format!("geom_asset_{id}")).selected_text(&cur_label).width(190.0).show_ui(ui, |ui| {
+                if spec.optional && ui.selectable_label(comp.geom.is_none(), "(none / unbound)").clicked() {
+                    try_geom_rebind(ui, project, comp, confirm_id, None, "(none / unbound)".to_string(), &mut changed);
                 }
+                for (aid, aname, adim) in &candidates {
+                    let sel = comp.geom.as_ref().is_some_and(|g| g.asset_id == *aid);
+                    let lbl = format!("[{}] {}", theme::dim_badge(*adim, dark).0, aname);
+                    if ui.selectable_label(sel, &lbl).clicked() {
+                        try_geom_rebind(ui, project, comp, confirm_id, Some(*aid), lbl, &mut changed);
+                    }
+                }
+            });
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("+ New…").on_hover_text("Create a new Geometry Asset and bind it to this component").clicked() {
+                let (mut asset, prof) = omp::geom::convert::default_asset_for(&comp.kind).unwrap_or_else(|| {
+                    let a = match spec.dims[0] {
+                        GeomDim::D1 => omp::geom::convert::line1d("Line", [0.0; 3], [1.0, 0.0, 0.0]),
+                        GeomDim::D2 => omp::geom::convert::rect2d("Sketch2D", [0.0, 0.0], [1.0, 0.5], 0.0),
+                        GeomDim::D3 => omp::geom::convert::box3d("Solid3D", [0.0; 3], [0.2, 0.1, 0.1], [0.0; 3]),
+                    };
+                    (a, None)
+                });
+                asset.name = project.unique_geometry_name(&format!("{} Geometry", comp.name));
+                let aid = project.add_geometry(asset);
+                comp.geom = Some(GeomRef {
+                    asset_id: aid,
+                    region: None,
+                    profile: prof,
+                    interfaces: Vec::new(),
+                });
+                *ctx.open_geom_editor = Some(aid);
+                changed = true;
+            }
+            if let Some(ref gr) = comp.geom
+                && ui.add(icons::button(ic::EDIT, "Edit geometry…")).on_hover_text("Open the Geometry Editor focused on this asset").clicked()
+            {
+                *ctx.open_geom_editor = Some(gr.asset_id);
+            }
+            if spec.optional && comp.geom.is_some() && ui.button("Unbind").clicked() {
+                try_geom_rebind(ui, project, comp, confirm_id, None, "(none / unbound)".to_string(), &mut changed);
             }
         });
-        if fe.dim == PartDim::Solid {
-            ui.label(RichText::new("CAD models: export STEP/IGES to STL or OBJ and import them as a surface (they take part in boolean operations), or import a ready volume mesh (Gmsh .msh, Abaqus .inp, TetGen).").small().weak());
-        }
-    });
-    egui::CollapsingHeader::new(RichText::new("Connection areas").strong()).id_salt(format!("areas_{id}")).default_open(true).show(ui, |ui| {
-        ui.label(RichText::new("Each area is an interface on the model map: wire supports, loads, joints, bodies or other parts to it.").small().weak());
-        let mut remove = None;
-        for (k, a) in fe.areas.iter_mut().enumerate() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+
+        if let Some(gr) = comp.geom.as_mut()
+            && let Some(asset) = project.geometry(gr.asset_id).cloned()
+        {
+            let eff_regs = asset.effective_regions();
+            if eff_regs.len() > 1 || gr.region.is_some() {
                 ui.horizontal(|ui| {
-                    changed |= ui.add(egui::TextEdit::singleline(&mut a.name).desired_width(120.0)).changed();
-                    if fe.dim == PartDim::Solid {
-                        changed |= ui.checkbox(&mut a.surface_only, "surface only").changed();
-                    }
-                    if ui.add(egui::Button::new(icons::atom_sized(ic::TRASH, 14.0)).small()).clicked() {
-                        remove = Some(k);
-                    }
-                });
-                let mut rm_sel = None;
-                for (j, s) in a.sel.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(s.name()).small().strong());
-                        if ui.small_button("×").clicked() {
-                            rm_sel = Some(j);
+                    ui.label("Region");
+                    let cur_r = gr.region.clone().unwrap_or_else(|| "(all regions)".into());
+                    egui::ComboBox::from_id_salt(format!("geom_reg_{id}")).selected_text(cur_r).show_ui(ui, |ui| {
+                        if ui.selectable_label(gr.region.is_none(), "(all regions)").clicked() {
+                            gr.region = None;
+                            changed = true;
+                        }
+                        for (_, rn) in &eff_regs {
+                            if ui.selectable_label(gr.region.as_deref() == Some(rn.as_str()), rn).clicked() {
+                                gr.region = Some(rn.clone());
+                                changed = true;
+                            }
                         }
                     });
-                    changed |= selector_edit(ui, s);
-                }
-                if let Some(j) = rm_sel {
-                    a.sel.remove(j);
-                    changed = true;
-                }
-                ui.menu_button("+ selection", |ui| {
-                    let opts = [
-                        Selector::Paint { pts: vec![], radius: 0.02 },
-                        Selector::Nodes { ids: vec![] },
-                        Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-6 },
-                        Selector::Box { min: [-0.01; 3], max: [0.01; 3] },
-                        Selector::Sphere { center: [0.0; 3], r: 0.01 },
-                        Selector::Nearest { point: [0.0; 3] },
-                        Selector::All,
-                        Selector::Tangent { seed: [0.0; 3], angle: omp::fe::DEFAULT_TANGENT_ANGLE },
-                        Selector::TangentEdge { seed: [0.0; 3], angle: omp::fe::DEFAULT_TANGENT_ANGLE, crease: omp::fe::DEFAULT_CREASE_ANGLE },
-                        Selector::CadFace { feature: 0, face: 0 },
-                    ];
-                    for o in opts {
-                        if ui.button(o.name()).clicked() {
-                            a.sel.push(o);
-                            changed = true;
-                            ui.close();
-                        }
-                    }
                 });
-            });
-        }
-        if let Some(k) = remove {
-            fe.areas.remove(k);
-            changed = true;
-        }
-        if ui.button("+ Add connection area").clicked() {
-            let mut n = fe.areas.len() + 1;
-            while fe.areas.iter().any(|a| a.name == format!("area {n}")) {
-                n += 1;
             }
-            fe.areas.push(Area { name: format!("area {n}"), sel: vec![Selector::Paint { pts: vec![], radius: 0.02 }], surface_only: true });
-            changed = true;
+
+            let open_profiles: Vec<String> = asset
+                .features
+                .iter()
+                .filter(|f| f.enabled && matches!(&f.shape, GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. }))
+                .map(|f| f.name.clone())
+                .collect();
+            if spec.show_profile || gr.profile.is_some() || (!open_profiles.is_empty() && asset.dim == GeomDim::D2) {
+                ui.horizontal(|ui| {
+                    ui.label("Profile");
+                    let cur_p = gr.profile.clone().unwrap_or_else(|| "(auto)".into());
+                    egui::ComboBox::from_id_salt(format!("geom_prof_{id}")).selected_text(cur_p).show_ui(ui, |ui| {
+                        if ui.selectable_label(gr.profile.is_none(), "(auto)").clicked() {
+                            gr.profile = None;
+                            changed = true;
+                        }
+                        for pn in &open_profiles {
+                            if ui.selectable_label(gr.profile.as_deref() == Some(pn.as_str()), pn).clicked() {
+                                gr.profile = Some(pn.clone());
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            }
+
+            let mesh_txt = match &asset.mesh_spec {
+                Some(ms) if ms.enabled => format!("Meshed ({:?}, h={} m)", ms.shape, omp::model::fmt_num(ms.size)),
+                _ => "Unmeshed".to_string(),
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} feature(s) · {} interface(s) · {}",
+                    theme::dim_badge(asset.dim, dark).0,
+                    asset.features.len(),
+                    asset.interfaces.len(),
+                    mesh_txt
+                ))
+                .small()
+                .weak(),
+            );
         }
     });
-    if ui.add(icons::button(ic::CUBE, "Mesh view & paint areas…")).on_hover_text("Open the FE part editor: mesh preview, statistics and painting of connection areas").clicked() {
-        *ctx.open_fe_editor = Some(id);
+
+    if let Some(pending) = ui.ctx().data(|d| d.get_temp::<PendingGeomRebind>(confirm_id)) {
+        let mut clear_pending = false;
+        egui::Modal::new(egui::Id::unique(("props_geom_rebind_modal", id))).show(ui.ctx(), |ui| {
+            ui.set_width(400.0);
+            ui.heading("Confirm geometry change");
+            ui.label(format!(
+                "Changing geometry on '{}' to {} will remove {} connected wire(s) whose interfaces no longer exist. Continue?",
+                comp.name, pending.label, pending.dropped
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Continue").strong()).clicked() {
+                    apply_geom_rebind(comp, pending.next_asset, &mut changed);
+                    clear_pending = true;
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    clear_pending = true;
+                }
+            });
+        });
+        if clear_pending {
+            ui.ctx().data_mut(|d| d.remove::<PendingGeomRebind>(confirm_id));
+        }
     }
+
     changed
 }
 
@@ -1490,12 +1602,12 @@ fn run_num(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, base:
 }
 
 /// Run-setup time-step input (limits of [`step_snap`]) with a time-unit dropdown.
-fn run_step(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, allow_zero: bool) -> bool {
+fn run_step(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, allow_zero: bool, min: f64) -> bool {
     let mut d = unit_get(units, key);
     let before = d.clone();
     let old = *v;
-    let ch = num_with_unit_speed(ui, format!("rs_u_{key}"), v, "s", &mut d, omp::model::MIN_TIME_STEP).changed();
-    let mut c = ch && step_snap(v, old, allow_zero);
+    let ch = num_with_unit_speed(ui, format!("rs_u_{key}"), v, "s", &mut d, min).changed();
+    let mut c = ch && step_snap(v, old, allow_zero, min);
     c |= unit_put(units, key, d, &before);
     c
 }
@@ -1549,6 +1661,23 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
             Err(e) => format!("standard ChSystem: {e}"),
         }
     };
+    let min_dt = omp::scope::min_dt_for(project);
+    let sweep_comps: Vec<(String, String, Vec<String>)> = project
+        .components
+        .iter()
+        .map(|c| {
+            let attrs: Vec<String> = library::def(&c.kind)
+                .map(|d| {
+                    d.params
+                        .iter()
+                        .filter(|p| matches!(p.kind, library::ParamKind::Num(_) | library::ParamKind::Func(_, _)))
+                        .map(|p| p.key.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (c.name.clone(), c.kind.clone(), attrs)
+        })
+        .collect();
     let st = &mut project.study;
     ui.heading("Run Setup");
     ui.label(RichText::new("Analysis type, solver and physics settings shared by all cases. Only the settings of the physics placed on the model map are shown.").weak());
@@ -1558,7 +1687,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
         return changed;
     }
     // families listed in the hint of the study section
-    let families: Vec<&str> = [(scope.mech, "mechanics"), (scope.circuit, "electrical circuit"), (scope.thermal, "heat network"), (scope.gas, "gas dynamics"), (scope.wbm, "acoustics"), (scope.chem, "chemistry")]
+    let families: Vec<&str> = [(scope.mech, "mechanics"), (scope.circuit, "electrical circuit"), (scope.magnetic, "magnetics"), (scope.thermal, "heat network"), (scope.gas, "gas dynamics"), (scope.wbm, "acoustics"), (scope.chem, "chemistry")]
         .into_iter()
         .filter_map(|(on, n)| on.then_some(n))
         .collect();
@@ -1581,16 +1710,16 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             for (l, k, v) in [("End time", "t_end", &mut st.t_end), ("Time step", "dt", &mut st.dt), ("Output interval", "out_dt", &mut st.out_dt)] {
                                 label_info(ui, l, omp::docs::study_help(k));
                                 ui.horizontal(|ui| {
-                                    changed |= run_step(ui, &mut st.units, k, v, false);
+                                    changed |= run_step(ui, &mut st.units, k, v, false, min_dt);
                                 });
                                 ui.end_row();
                             }
                             ui.label("");
-                            ui.label(RichText::new("Scientific notation is accepted (1e-6); the smallest time step is 1e-8 s.").small().weak());
+                            ui.label(RichText::new(format!("Scientific notation is accepted (1e-6); the smallest time step is {} s.", omp::model::fmt_sci(min_dt))).small().weak());
                             ui.end_row();
-                            let n = (st.t_end / st.dt.max(omp::model::MIN_TIME_STEP)).ceil();
+                            let n = (st.t_end / st.dt.max(min_dt)).ceil();
                             ui.label("");
-                            ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(omp::model::MIN_TIME_STEP)).ceil())).weak());
+                            ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(min_dt)).ceil())).weak());
                             ui.end_row();
                         }
                         StudyKind::Static => {
@@ -1637,6 +1766,120 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                                 ui.end_row();
                                 label_info(ui, "Static pre-load", omp::docs::study_help("modal_preload"));
                                 changed |= ui.checkbox(&mut st.modal_preload, "linearize about the static equilibrium (gravity / constant loads)").changed();
+                                ui.end_row();
+                            }
+                        }
+                        StudyKind::DcSweep => {
+                            let ds = &mut st.dc_sweep;
+                            ui.label("Primary component");
+                            ui.horizontal(|ui| {
+                                changed |= ui.add(egui::TextEdit::singleline(&mut ds.primary_comp).desired_width(150.0).hint_text("e.g. Vgs")).changed();
+                                egui::ComboBox::from_id_salt("dc_pri_comp")
+                                    .selected_text("Pick…")
+                                    .width(90.0)
+                                    .show_ui(ui, |ui| {
+                                        for (name, kind, _) in &sweep_comps {
+                                            if kind.starts_with("el_") && ui.selectable_label(ds.primary_comp == *name, name).clicked() {
+                                                ds.primary_comp = name.clone();
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.end_row();
+                            ui.label("Primary attribute");
+                            ui.horizontal(|ui| {
+                                changed |= ui.add(egui::TextEdit::singleline(&mut ds.primary_attr).desired_width(150.0).hint_text("dc")).changed();
+                                if let Some((_, _, attrs)) = sweep_comps.iter().find(|(n, _, _)| *n == ds.primary_comp) && !attrs.is_empty() {
+                                    egui::ComboBox::from_id_salt("dc_pri_attr")
+                                        .selected_text("Attr…")
+                                        .width(90.0)
+                                        .show_ui(ui, |ui| {
+                                            for a in attrs {
+                                                if ui.selectable_label(ds.primary_attr == *a, a).clicked() {
+                                                    ds.primary_attr = a.clone();
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Sweep range (start … stop)");
+                            ui.horizontal(|ui| {
+                                changed |= num_edit(ui, &mut ds.start);
+                                ui.label("…");
+                                changed |= num_edit(ui, &mut ds.stop);
+                            });
+                            ui.end_row();
+                            ui.label("Points & spacing");
+                            ui.horizontal(|ui| {
+                                changed |= ui.add(egui::DragValue::new(&mut ds.steps).range(2..=2000)).changed();
+                                changed |= ui.selectable_value(&mut ds.log, false, "linear").changed();
+                                changed |= ui.selectable_value(&mut ds.log, true, "logarithmic").changed();
+                            });
+                            ui.end_row();
+                            ui.label("Secondary parametric sweep");
+                            changed |= ui.checkbox(&mut ds.secondary_enabled, "Nested family sweep").changed();
+                            ui.end_row();
+                            if ds.secondary_enabled {
+                                ui.label("Secondary component");
+                                ui.horizontal(|ui| {
+                                    changed |= ui.add(egui::TextEdit::singleline(&mut ds.secondary_comp).desired_width(150.0).hint_text("e.g. Vgs")).changed();
+                                    egui::ComboBox::from_id_salt("dc_sec_comp")
+                                        .selected_text("Pick…")
+                                        .width(90.0)
+                                        .show_ui(ui, |ui| {
+                                            for (name, kind, _) in &sweep_comps {
+                                                if kind.starts_with("el_") && ui.selectable_label(ds.secondary_comp == *name, name).clicked() {
+                                                    ds.secondary_comp = name.clone();
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                });
+                                ui.end_row();
+                                ui.label("Secondary attribute");
+                                ui.horizontal(|ui| {
+                                    changed |= ui.add(egui::TextEdit::singleline(&mut ds.secondary_attr).desired_width(150.0).hint_text("dc")).changed();
+                                    if let Some((_, _, attrs)) = sweep_comps.iter().find(|(n, _, _)| *n == ds.secondary_comp) && !attrs.is_empty() {
+                                        egui::ComboBox::from_id_salt("dc_sec_attr")
+                                            .selected_text("Attr…")
+                                            .width(90.0)
+                                            .show_ui(ui, |ui| {
+                                                for a in attrs {
+                                                    if ui.selectable_label(ds.secondary_attr == *a, a).clicked() {
+                                                        ds.secondary_attr = a.clone();
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("Secondary values");
+                                let buf_id = egui::Id::unique("dc_sec_vals_buf");
+                                let mut txt = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| {
+                                    ds.secondary_values.iter().map(|v| omp::model::fmt_num(*v)).collect::<Vec<_>>().join(", ")
+                                });
+                                let resp = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(240.0).hint_text("e.g. 0.6, 0.9, 1.2, 1.5, 1.8"));
+                                if resp.changed() {
+                                    let parsed: Vec<f64> = txt
+                                        .split([',', ';', ' '])
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .filter_map(|s| omp::model::parse_sci(s))
+                                        .filter(|v| v.is_finite())
+                                        .collect();
+                                    if !parsed.is_empty() {
+                                        ds.secondary_values = parsed;
+                                        changed = true;
+                                    }
+                                    ui.data_mut(|d| d.insert_temp(buf_id, txt));
+                                } else if !resp.has_focus() {
+                                    let canonical = ds.secondary_values.iter().map(|v| omp::model::fmt_num(*v)).collect::<Vec<_>>().join(", ");
+                                    ui.data_mut(|d| d.insert_temp(buf_id, canonical));
+                                }
                                 ui.end_row();
                             }
                         }
@@ -1688,7 +1931,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         ui.end_row();
                         label_info(ui, if cs.adaptive { "Initial / nominal step (0 = automatic)" } else { "Circuit time step (0 = automatic)" }, omp::docs::study_help("circuit_step"));
                         ui.horizontal(|ui| {
-                            changed |= run_step(ui, &mut st.units, "circuit_step", &mut cs.step, true);
+                            changed |= run_step(ui, &mut st.units, "circuit_step", &mut cs.step, true, omp::model::MIN_CIRCUIT_STEP);
                         });
                         ui.end_row();
                         if cs.adaptive {
@@ -1700,8 +1943,8 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             ui.end_row();
                             label_info(ui, "Smallest / largest step (0 = auto)", omp::docs::study_help("circuit_limits"));
                             ui.horizontal(|ui| {
-                                changed |= run_step(ui, &mut st.units, "circuit_min_step", &mut cs.min_step, true);
-                                changed |= run_step(ui, &mut st.units, "circuit_max_step", &mut cs.max_step, true);
+                                changed |= run_step(ui, &mut st.units, "circuit_min_step", &mut cs.min_step, true, omp::model::MIN_CIRCUIT_STEP);
+                                changed |= run_step(ui, &mut st.units, "circuit_max_step", &mut cs.max_step, true, omp::model::MIN_CIRCUIT_STEP);
                             });
                             ui.end_row();
                         }
@@ -1727,6 +1970,25 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                     label_info(ui, "Ambient temperature", omp::docs::study_help("t_amb"));
                     ui.horizontal(|ui| {
                         changed |= run_num(ui, &mut st.units, "t_amb", &mut cs.t_amb, "°C");
+                    });
+                    ui.end_row();
+                    ui.label("Sparse LU threshold (unknowns)");
+                    changed |= ui.add(egui::DragValue::new(&mut cs.sparse_threshold).range(0..=10000)).on_hover_text("Use faer sparse LU when MNA unknown count >= threshold (0 = always sparse)").changed();
+                    ui.end_row();
+                    ui.label("DC & transient robustness");
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= ui.checkbox(&mut cs.continuation, "DC continuation (Gmin / PTC)").on_hover_text("Enable Gmin, source-stepping, and pseudo-transient continuation fallback in DC operating point").changed();
+                        changed |= ui.checkbox(&mut cs.step_halving, "Newton step-halving").on_hover_text("Rollback state and halve step on Newton non-convergence in transient runs").changed();
+                    });
+                    ui.end_row();
+                    ui.label("Default logic V_DD [V]");
+                    changed |= num_edit_range(ui, &mut cs.logic_vdd_default, 0.1, 100.0);
+                    ui.end_row();
+                    ui.label("Logic thresholds (V_IL / V_IH frac)");
+                    ui.horizontal(|ui| {
+                        changed |= num_edit_range(ui, &mut cs.logic_vil_frac, 0.05, 0.49);
+                        ui.label("…");
+                        changed |= num_edit_range(ui, &mut cs.logic_vih_frac, 0.51, 0.95);
                     });
                     ui.end_row();
                 });
@@ -1936,14 +2198,132 @@ fn section(ui: &mut egui::Ui, title: &str, hint: &str, body: impl FnOnce(&mut eg
     ui.add_space(6.0);
 }
 
+/// Action emitted from the Cases / Optimization / Monte Carlo setup tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseSetupAction {
+    None,
+    RunDoe,
+    RunOptimization,
+    RunMonteCarlo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CasesSubTab {
+    Cases,
+    Optimization,
+    MonteCarlo,
+}
+
+#[allow(dead_code)]
 pub fn case_setup(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String) -> bool {
+    case_setup_with_actions(ui, project, new_param, false, false, None, None).0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn case_setup_with_actions(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    new_param: &mut String,
+    opt_running: bool,
+    mc_running: bool,
+    opt_progress: Option<(usize, usize, &str)>,
+    mc_progress: Option<(usize, usize, &str)>,
+) -> (bool, CaseSetupAction) {
+    let tab_id = egui::Id::unique("cases_subtab");
+    let mut subtab = ui
+        .data(|d| d.get_temp::<CasesSubTab>(tab_id))
+        .unwrap_or(CasesSubTab::Cases);
+
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut subtab, CasesSubTab::Cases, "Cases");
+        let n_opt = project.opt.as_ref().map(|o| o.vars.len()).unwrap_or(0);
+        let opt_lbl = if n_opt > 0 { format!("Optimization ({n_opt})") } else { "Optimization".into() };
+        ui.selectable_value(&mut subtab, CasesSubTab::Optimization, opt_lbl);
+        let n_mc = project.mc.as_ref().map(|m| m.vars.len()).unwrap_or(0);
+        let mc_lbl = if n_mc > 0 { format!("Monte Carlo ({n_mc})") } else { "Monte Carlo".into() };
+        ui.selectable_value(&mut subtab, CasesSubTab::MonteCarlo, mc_lbl);
+    });
+    ui.data_mut(|d| d.insert_temp(tab_id, subtab));
+    ui.separator();
+
+    match subtab {
+        CasesSubTab::Cases => (case_setup_cases_tab(ui, project, new_param), CaseSetupAction::None),
+        CasesSubTab::Optimization => opt_setup_ui(ui, project, opt_running, mc_running, opt_progress),
+        CasesSubTab::MonteCarlo => mc_setup_ui(ui, project, opt_running, mc_running, mc_progress),
+    }
+}
+
+/// Loads persistent resizable column widths for a table, matching the current column count.
+fn load_col_widths(ui: &egui::Ui, id: egui::Id, defaults: &[f32], mins: &[f32]) -> Vec<f32> {
+    let mut w = ui.data(|d| d.get_temp::<Vec<f32>>(id)).unwrap_or_default();
+    if w.len() < defaults.len() {
+        for &d in &defaults[w.len()..] {
+            w.push(d);
+        }
+    } else if w.len() > defaults.len() {
+        w.truncate(defaults.len());
+    }
+    for (wi, &m) in w.iter_mut().zip(mins.iter()) {
+        *wi = wi.max(m);
+    }
+    w
+}
+
+/// Renders one clipped fixed-width cell inside a resizable table row.
+fn table_cell(ui: &mut egui::Ui, width: f32, row_h: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(width, row_h), egui::Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add(&mut child);
+}
+
+/// Draggable column divider handle (double-click resets column to default width).
+fn col_resize_handle(
+    ui: &mut egui::Ui,
+    width: &mut f32,
+    min_w: f32,
+    default_w: f32,
+    row_h: f32,
+    is_header: bool,
+) {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::new(8.0, row_h), egui::Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if resp.dragged() {
+        *width = (*width + resp.drag_delta().x).max(min_w);
+    }
+    if resp.double_clicked() {
+        *width = default_w;
+    }
+    let active = resp.hovered() || resp.dragged();
+    let col = if active {
+        ui.visuals().selection.stroke.color
+    } else if is_header {
+        ui.visuals().widgets.noninteractive.bg_stroke.color
+    } else {
+        ui.visuals().widgets.noninteractive.bg_stroke.color.gamma_multiply(0.35)
+    };
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [egui::Pos2::new(x, rect.top() + 2.0), egui::Pos2::new(x, rect.bottom() - 2.0)],
+        egui::Stroke::new(if active { 2.0 } else { 1.0 }, col),
+    );
+}
+
+fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String) -> bool {
     let mut changed = false;
+    egui::ScrollArea::vertical().id_salt("cases_page_vscroll").show(ui, |ui| {
     ui.heading("Case Setup");
     ui.label(RichText::new("Each column is a case. Attributes written as [name] on the model map take the value of that parameter for each case; all active cases run in parallel and are overlaid in the results.").weak());
     ui.label(
         RichText::new(
             "Attributes can also be expressions of parameters: 2*L + 0.01, sqrt(k/m), sin(30[deg]). Give every parameter its unit; write units in square brackets after numbers (2.5[N/m^2], L*0.5[m]) \
-             and the dimension of the result is checked against the attribute.",
+             and the dimension of the result is checked against the attribute. Drag column borders to resize (double-click to reset).",
         )
         .small()
         .weak(),
@@ -1953,39 +2333,115 @@ pub fn case_setup(ui: &mut egui::Ui, project: &mut Project, new_param: &mut Stri
     let mut remove_case = None;
     let mut remove_param = None;
     {
+        let mut defaults = vec![130.0, 92.0, 180.0];
+        let mut mins = vec![84.0, 64.0, 80.0];
+        for _ in 0..ncase {
+            defaults.push(132.0);
+            mins.push(88.0);
+        }
+        let widths_id = egui::Id::unique("cases_table_col_widths");
+        let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
+        let row_h = 26.0;
+        let stripe_bg = ui.visuals().faint_bg_color;
+        let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
+        let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+
         let cs = &mut project.cases;
-        egui::ScrollArea::both().show(ui, |ui| {
-            egui::Grid::new("cases").striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label(RichText::new("Parameter").strong());
-                ui.label(RichText::new("Unit").strong()).on_hover_text("The unit the values of the parameter are given in");
-                ui.label(RichText::new("Description").strong());
-                for (i, c) in cs.cases.iter_mut().enumerate() {
+        egui::ScrollArea::horizontal().id_salt("cases_table_scroll").show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + 8.0;
+
+            // Header row
+            egui::Frame::new()
+                .fill(header_bg)
+                .inner_margin(egui::Margin::symmetric(4, 3))
+                .show(ui, |ui| {
+                    ui.set_min_width(total_w);
                     ui.horizontal(|ui| {
-                        changed |= ui.checkbox(&mut c.active, "").on_hover_text("Active").changed();
-                        changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(80.0)).changed();
-                        if ncase > 1 && ui.small_button("×").on_hover_text("Remove case").clicked() {
-                            remove_case = Some(i);
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        table_cell(ui, widths[0], row_h, |ui| {
+                            ui.label(RichText::new("Parameter").strong());
+                        });
+                        col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, true);
+
+                        table_cell(ui, widths[1], row_h, |ui| {
+                            ui.label(RichText::new("Unit").strong()).on_hover_text("The unit the values of the parameter are given in");
+                        });
+                        col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, true);
+
+                        table_cell(ui, widths[2], row_h, |ui| {
+                            ui.label(RichText::new("Description").strong());
+                        });
+                        col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, true);
+
+                        for (i, c) in cs.cases.iter_mut().enumerate() {
+                            let ci = 3 + i;
+                            let cw = widths[ci];
+                            table_cell(ui, cw, row_h, |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                changed |= ui.checkbox(&mut c.active, "").on_hover_text("Active").changed();
+                                let btn_w = if ncase > 1 { 22.0 } else { 0.0 };
+                                let te_w = (cw - 26.0 - btn_w).max(36.0);
+                                changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(te_w)).changed();
+                                if ncase > 1 && ui.small_button("×").on_hover_text("Remove case").clicked() {
+                                    remove_case = Some(i);
+                                }
+                            });
+                            col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
                         }
                     });
-                }
-                ui.end_row();
-                for (pi, p) in cs.params.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("×").clicked() {
-                            remove_param = Some(pi);
-                        }
-                        changed |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(80.0)).changed();
+                });
+
+            // Thin header separator
+            let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+            ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
+
+            // Parameter rows
+            for (pi, p) in cs.params.iter_mut().enumerate() {
+                let fill = if pi % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                egui::Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(4, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(total_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let w0 = widths[0];
+                            table_cell(ui, w0, row_h, |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if ui.small_button("×").on_hover_text("Remove parameter").clicked() {
+                                    remove_param = Some(pi);
+                                }
+                                changed |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width((w0 - 26.0).max(36.0))).changed();
+                            });
+                            col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                            let w1 = widths[1];
+                            table_cell(ui, w1, row_h, |ui| {
+                                changed |= unit_edit_w(ui, ("case_unit", pi), &mut p.unit, (w1 - 28.0).max(32.0));
+                            });
+                            col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                            let w2 = widths[2];
+                            table_cell(ui, w2, row_h, |ui| {
+                                changed |= ui.add(egui::TextEdit::singleline(&mut p.description).desired_width((w2 - 6.0).max(36.0))).changed();
+                            });
+                            col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                            p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
+                            for (i, v) in p.values.iter_mut().enumerate() {
+                                let ci = 3 + i;
+                                let cw = widths[ci];
+                                table_cell(ui, cw, row_h, |ui| {
+                                    changed |= num_edit_unit_w(ui, v, &p.unit, cw);
+                                });
+                                col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, false);
+                            }
+                        });
                     });
-                    changed |= unit_edit(ui, ("case_unit", pi), &mut p.unit);
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.description).desired_width(140.0)).changed();
-                    p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
-                    for v in p.values.iter_mut() {
-                        changed |= num_edit_unit(ui, v, &p.unit);
-                    }
-                    ui.end_row();
-                }
-            });
+            }
         });
+        ui.data_mut(|d| d.insert_temp(widths_id, widths));
     }
     if let Some(i) = remove_case {
         project.cases.remove_case(i);
@@ -2036,58 +2492,1543 @@ pub fn case_setup(ui: &mut egui::Ui, project: &mut Project, new_param: &mut Stri
             changed = true;
         }
     }
-    expression_overview(ui, project);
+    changed |= expression_overview(ui, project, "cases", true);
+    });
     changed
 }
 
+// ---------------------------------------------------------------------------------------------
+// Optimization & Monte Carlo Setup Sub-Tabs
+// ---------------------------------------------------------------------------------------------
+
+fn meas_expr_edit(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    expr: &mut String,
+    width: f32,
+    hint: &str,
+    last_target: &mut Option<usize>,
+    target_idx: usize,
+) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let te = ui.add(
+            egui::TextEdit::singleline(expr)
+                .id(ui.make_persistent_id(id))
+                .desired_width(width)
+                .hint_text(hint),
+        );
+        if te.has_focus() || te.clicked() {
+            *last_target = Some(target_idx);
+        }
+        changed |= te.changed();
+        if expr.trim().is_empty() {
+            ui.label(RichText::new("○").weak()).on_hover_text("Enter a measurement expression, e.g. max(\"Body.z\") or metric(\"Comp\", \"peak\")");
+        } else {
+            match check_measurement_expr(expr) {
+                Ok(()) => {
+                    let ok_col = if dark { Color32::from_rgb(100, 210, 120) } else { Color32::from_rgb(25, 130, 55) };
+                    ui.colored_label(ok_col, "✓").on_hover_text("Measurement expression syntax is valid");
+                }
+                Err(e) => {
+                    ui.colored_label(super::theme::error(dark), "✕").on_hover_text(e);
+                }
+            }
+        }
+    });
+    changed
+}
+
+fn quick_insert_chips(ui: &mut egui::Ui, project: &Project, insert_out: &mut Option<String>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Quick insert:").small().weak());
+        for (lbl, snippet) in [
+            ("max(ch)", "max(\"comp.ch\")"),
+            ("min(ch)", "min(\"comp.ch\")"),
+            ("rms(ch)", "rms(\"comp.ch\")"),
+            ("final(ch)", "final(\"comp.ch\")"),
+            ("mean(ch)", "mean(\"comp.ch\")"),
+            ("peak_freq", "peak_freq(\"comp.ch\")"),
+            ("settling_time", "settling_time(\"comp.ch\", 1.0, 0.02)"),
+            ("overshoot", "overshoot(\"comp.ch\", 1.0)"),
+            ("metric()", "metric(\"comp\", \"name\")"),
+            ("mode_freq(1)", "mode_freq(1)"),
+        ] {
+            if ui.small_button(lbl).on_hover_text(format!("Insert `{snippet}` into the active expression")).clicked() {
+                *insert_out = Some(snippet.to_string());
+            }
+        }
+        if !project.components.is_empty() {
+            ui.menu_button("Components ▾", |ui| {
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for c in &project.components {
+                        if ui.button(format!("max(\"{}.x\")", c.name)).clicked() {
+                            *insert_out = Some(format!("max(\"{}.x\")", c.name));
+                            ui.close();
+                        }
+                        if ui.button(format!("metric(\"{}\", \"\")", c.name)).clicked() {
+                            *insert_out = Some(format!("metric(\"{}\", \"\")", c.name));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
+        if !project.cases.params.is_empty() {
+            ui.menu_button("Params ▾", |ui| {
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for p in &project.cases.params {
+                        if ui.button(&p.name).clicked() {
+                            *insert_out = Some(p.name.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn constraint_table_ui(
+    ui: &mut egui::Ui,
+    salt: &str,
+    constraints: &mut Vec<Constraint>,
+    last_target: &mut Option<usize>,
+    target_offset: usize,
+) -> bool {
+    let mut changed = false;
+    let mut remove_idx = None;
+    if !constraints.is_empty() {
+        let defaults = [110.0, 260.0, 58.0, 88.0, 88.0];
+        let mins = [64.0, 120.0, 50.0, 56.0, 56.0];
+        let widths_id = egui::Id::unique((salt, "con_col_widths"));
+        let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
+        let row_h = 26.0;
+        let del_w = 24.0;
+        let stripe_bg = ui.visuals().faint_bg_color;
+        let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
+        let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
+
+        egui::ScrollArea::horizontal().id_salt((salt, "con_scroll")).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::Frame::new()
+                .fill(header_bg)
+                .inner_margin(egui::Margin::symmetric(4, 3))
+                .show(ui, |ui| {
+                    ui.set_min_width(total_w);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (ci, title) in ["Name", "Expression", "Op", "Limit", "Tol"].iter().enumerate() {
+                            table_cell(ui, widths[ci], row_h, |ui| {
+                                ui.label(RichText::new(*title).strong());
+                            });
+                            col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                        }
+                        table_cell(ui, del_w, row_h, |_| {});
+                    });
+                });
+            let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+            ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
+
+            for (i, con) in constraints.iter_mut().enumerate() {
+                let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                egui::Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(4, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(total_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let w0 = widths[0];
+                            table_cell(ui, w0, row_h, |ui| {
+                                changed |= ui.add(egui::TextEdit::singleline(&mut con.name).desired_width((w0 - 6.0).max(40.0)).hint_text("name")).changed();
+                            });
+                            col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                            let w1 = widths[1];
+                            table_cell(ui, w1, row_h, |ui| {
+                                changed |= meas_expr_edit(ui, (salt, "con_expr", i), &mut con.expr, (w1 - 24.0).max(80.0), "measurement expr", last_target, target_offset + i);
+                            });
+                            col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                            let w2 = widths[2];
+                            table_cell(ui, w2, row_h, |ui| {
+                                let op_lbl = |op: CmpOp| match op {
+                                    CmpOp::Le => "<=",
+                                    CmpOp::Ge => ">=",
+                                    CmpOp::Eq => "==",
+                                };
+                                egui::ComboBox::from_id_salt((salt, "con_op", i)).selected_text(op_lbl(con.op)).width((w2 - 8.0).max(42.0)).show_ui(ui, |ui| {
+                                    for op in [CmpOp::Le, CmpOp::Ge, CmpOp::Eq] {
+                                        changed |= ui.selectable_value(&mut con.op, op, op_lbl(op)).changed();
+                                    }
+                                });
+                            });
+                            col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                            let w3 = widths[3];
+                            table_cell(ui, w3, row_h, |ui| {
+                                changed |= num_edit(ui, &mut con.limit);
+                            });
+                            col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
+
+                            let w4 = widths[4];
+                            table_cell(ui, w4, row_h, |ui| {
+                                changed |= num_edit_range(ui, &mut con.tol, 0.0, 1e9);
+                            });
+                            col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
+
+                            table_cell(ui, del_w, row_h, |ui| {
+                                if ui.small_button("×").on_hover_text("Remove constraint").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        });
+                    });
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(widths_id, widths));
+    }
+    if let Some(i) = remove_idx {
+        constraints.remove(i);
+        changed = true;
+    }
+    if ui.button("+ Add Constraint").clicked() {
+        constraints.push(Constraint {
+            name: format!("g{}", constraints.len() + 1),
+            expr: String::new(),
+            op: CmpOp::Le,
+            limit: 0.0,
+            tol: 1e-4,
+        });
+        *last_target = Some(target_offset + constraints.len() - 1);
+        changed = true;
+    }
+    changed
+}
+
+fn default_bounds_for(v: f64) -> (f64, f64) {
+    if v > 0.0 {
+        (0.5 * v, 1.5 * v)
+    } else if v < 0.0 {
+        (1.5 * v, 0.5 * v)
+    } else {
+        (0.0, 1.0)
+    }
+}
+
+fn opt_setup_ui(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    opt_running: bool,
+    mc_running: bool,
+    opt_progress: Option<(usize, usize, &str)>,
+) -> (bool, CaseSetupAction) {
+    let mut changed = false;
+    let mut expr_changed = false;
+    let mut cleared = false;
+    let mut action = CaseSetupAction::None;
+    let had_opt = project.opt.is_some();
+    let mut opt = project.opt.clone().unwrap_or_default();
+
+    let target_id = egui::Id::unique("opt_last_expr_target");
+    let mut last_target = ui.data(|d| d.get_temp::<Option<usize>>(target_id)).unwrap_or(None);
+
+    egui::ScrollArea::vertical().id_salt("opt_setup_scroll").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading("Optimization & DOE Setup");
+            if had_opt && ui.small_button("Clear setup").on_hover_text("Remove optimization setup from the project").clicked() {
+                cleared = true;
+                changed = true;
+            }
+        });
+        ui.label(RichText::new("Define design variables, scalar measurement objectives, constraints, and solver budget. Drag column borders to resize (double-click to reset).").small().weak());
+        ui.add_space(6.0);
+
+        // Action bar at top for fast access
+        let busy = opt_running || mc_running;
+        let can_doe = !busy && !opt.vars.is_empty();
+        let can_opt = can_doe && !opt.objectives.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            let doe_tip = if busy { "A run is already in progress" } else if opt.vars.is_empty() { "Add at least one DesignVar first" } else { "Sample design space with DOE" };
+            if ui.add_enabled(can_doe, egui::Button::new("Run DOE")).on_hover_text(doe_tip).on_disabled_hover_text(doe_tip).clicked() {
+                action = CaseSetupAction::RunDoe;
+            }
+            let opt_tip = if busy { "A run is already in progress" } else if opt.vars.is_empty() || opt.objectives.is_empty() { "Add at least one DesignVar and one Objective" } else { "Run parametric optimization" };
+            if ui.add_enabled(can_opt, egui::Button::new(RichText::new("Run Optimization").strong())).on_hover_text(opt_tip).on_disabled_hover_text(opt_tip).clicked() {
+                action = CaseSetupAction::RunOptimization;
+            }
+            if opt_running {
+                ui.spinner();
+                if let Some((done, total, stage)) = opt_progress {
+                    let frac = done as f32 / total.max(1) as f32;
+                    ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
+                    ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
+                } else {
+                    ui.label("Running…");
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        // Design Variables
+        section(ui, &format!("Design Variables ({})", opt.vars.len()), "Continuous, integer, or discrete parameters bound to Case Setup.", |ui| {
+            let mut rem = None;
+            if !opt.vars.is_empty() {
+                let defaults = [136.0, 92.0, 100.0, 220.0, 106.0];
+                let mins = [84.0, 64.0, 76.0, 130.0, 72.0];
+                let widths_id = egui::Id::unique("opt_vars_col_widths");
+                let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
+                let row_h = 26.0;
+                let del_w = 24.0;
+                let stripe_bg = ui.visuals().faint_bg_color;
+                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
+                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
+
+                egui::ScrollArea::horizontal().id_salt("opt_vars_scroll").show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::Frame::new()
+                        .fill(header_bg)
+                        .inner_margin(egui::Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (ci, title) in ["Param", "Unit", "Kind", "Bounds / Values", "Initial"].iter().enumerate() {
+                                    table_cell(ui, widths[ci], row_h, |ui| {
+                                        ui.label(RichText::new(*title).strong());
+                                    });
+                                    col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                                }
+                                table_cell(ui, del_w, row_h, |_| {});
+                            });
+                        });
+                    let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+                    ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
+
+                    for (i, dv) in opt.vars.iter_mut().enumerate() {
+                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.set_min_width(total_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let w0 = widths[0];
+                                    table_cell(ui, w0, row_h, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let pick_w = if project.cases.params.is_empty() { 0.0 } else { 26.0 };
+                                        changed |= ui.add(egui::TextEdit::singleline(&mut dv.param).desired_width((w0 - pick_w - 6.0).max(40.0))).changed();
+                                        if !project.cases.params.is_empty() {
+                                            egui::ComboBox::from_id_salt(("opt_dv_pick", i)).selected_text("▾").width(20.0).show_ui(ui, |ui| {
+                                                for cp in &project.cases.params {
+                                                    if ui.selectable_label(dv.param == cp.name, &cp.name).clicked() {
+                                                        dv.param = cp.name.clone();
+                                                        dv.unit = cp.unit.clone();
+                                                        if let Some(&v) = cp.values.first() {
+                                                            let (lo, hi) = default_bounds_for(v);
+                                                            dv.kind = VarKind::Continuous { lo, hi, log_scale: false };
+                                                            dv.initial = Some(v);
+                                                        }
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                                    let w1 = widths[1];
+                                    table_cell(ui, w1, row_h, |ui| {
+                                        changed |= unit_edit_w(ui, ("opt_dv_unit", i), &mut dv.unit, (w1 - 28.0).max(32.0));
+                                    });
+                                    col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                                    let w2 = widths[2];
+                                    table_cell(ui, w2, row_h, |ui| {
+                                        let kind_idx = match &dv.kind {
+                                            VarKind::Continuous { .. } => 0,
+                                            VarKind::Integer { .. } => 1,
+                                            VarKind::Discrete(_) => 2,
+                                        };
+                                        let kind_lbl = ["Continuous", "Integer", "Discrete"];
+                                        let mut new_kind = kind_idx;
+                                        egui::ComboBox::from_id_salt(("opt_dv_kind", i)).selected_text(kind_lbl[kind_idx]).width((w2 - 8.0).max(68.0)).show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut new_kind, 0, "Continuous");
+                                            ui.selectable_value(&mut new_kind, 1, "Integer");
+                                            ui.selectable_value(&mut new_kind, 2, "Discrete");
+                                        });
+                                        if new_kind != kind_idx {
+                                            dv.kind = match new_kind {
+                                                0 => VarKind::Continuous { lo: 0.0, hi: 1.0, log_scale: false },
+                                                1 => VarKind::Integer { lo: 0, hi: 10 },
+                                                _ => VarKind::Discrete(vec![0.0, 1.0]),
+                                            };
+                                            changed = true;
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                                    let w3 = widths[3];
+                                    table_cell(ui, w3, row_h, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        match &mut dv.kind {
+                                            VarKind::Continuous { lo, hi, log_scale } => {
+                                                changed |= num_edit(ui, lo);
+                                                ui.label("..");
+                                                changed |= num_edit(ui, hi);
+                                                if *hi < *lo {
+                                                    *hi = *lo;
+                                                }
+                                                changed |= ui.checkbox(log_scale, "log").changed();
+                                            }
+                                            VarKind::Integer { lo, hi } => {
+                                                changed |= ui.add(egui::DragValue::new(lo)).changed();
+                                                ui.label("..");
+                                                changed |= ui.add(egui::DragValue::new(hi)).changed();
+                                                if *hi < *lo {
+                                                    *hi = *lo;
+                                                }
+                                            }
+                                            VarKind::Discrete(vals) => {
+                                                let buf_id = egui::Id::unique(("opt_disc", i));
+                                                let mut txt = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| {
+                                                    vals.iter().map(|v| omp::model::fmt_sci(*v)).collect::<Vec<_>>().join(", ")
+                                                });
+                                                let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width((w3 - 8.0).max(80.0)).hint_text("e.g. 1, 2, 5"));
+                                                if r.changed() {
+                                                    let parsed: Vec<f64> = txt.split([',', ';', ' ']).filter_map(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).collect();
+                                                    if !parsed.is_empty() {
+                                                        *vals = parsed;
+                                                        changed = true;
+                                                    }
+                                                    ui.data_mut(|d| d.insert_temp(buf_id, txt));
+                                                }
+                                            }
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
+
+                                    let w4 = widths[4];
+                                    table_cell(ui, w4, row_h, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let mut has_init = dv.initial.is_some();
+                                        if ui.checkbox(&mut has_init, "").changed() {
+                                            dv.initial = if has_init {
+                                                Some(match &dv.kind {
+                                                    VarKind::Continuous { lo, hi, .. } => 0.5 * (lo + hi),
+                                                    VarKind::Integer { lo, hi } => ((lo + hi) / 2) as f64,
+                                                    VarKind::Discrete(vs) => vs.first().copied().unwrap_or(0.0),
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            changed = true;
+                                        }
+                                        if let Some(init_v) = &mut dv.initial {
+                                            changed |= num_edit(ui, init_v);
+                                        } else {
+                                            ui.label(RichText::new("auto").small().weak());
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
+
+                                    table_cell(ui, del_w, row_h, |ui| {
+                                        if ui.small_button("×").on_hover_text("Remove design variable").clicked() {
+                                            rem = Some(i);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(widths_id, widths));
+            }
+            if let Some(i) = rem {
+                opt.vars.remove(i);
+                changed = true;
+            }
+            let new_dv_id = egui::Id::unique("opt_new_dv_name");
+            let mut new_dv = ui.data(|d| d.get_temp::<String>(new_dv_id)).unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut new_dv).desired_width(120.0).hint_text("param name"));
+                if !project.cases.params.is_empty() {
+                    egui::ComboBox::from_id_salt("opt_add_dv_combo").selected_text("from Case Setup").show_ui(ui, |ui| {
+                        for cp in &project.cases.params {
+                            if ui.selectable_label(new_dv == cp.name, &cp.name).clicked() {
+                                new_dv = cp.name.clone();
+                            }
+                        }
+                    });
+                }
+                if ui.button("+ Add DesignVar").clicked() {
+                    let pname = if new_dv.trim().is_empty() {
+                        project
+                            .cases
+                            .params
+                            .iter()
+                            .find(|p| !opt.vars.iter().any(|dv| dv.param == p.name))
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("x{}", opt.vars.len() + 1))
+                    } else {
+                        new_dv.trim().to_string()
+                    };
+                    let cp = project.cases.params.iter().find(|p| p.name == pname);
+                    let v0 = cp.and_then(|p| p.values.first().copied()).unwrap_or(1.0);
+                    let (lo, hi) = default_bounds_for(v0);
+                    opt.vars.push(DesignVar {
+                        param: pname,
+                        kind: VarKind::Continuous { lo, hi, log_scale: false },
+                        unit: cp.map(|p| p.unit.clone()).unwrap_or_default(),
+                        initial: Some(v0),
+                    });
+                    new_dv.clear();
+                    changed = true;
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(new_dv_id, new_dv));
+        });
+
+        // Objectives
+        section(ui, &format!("Objectives ({})", opt.objectives.len()), "Scalar KPIs evaluated from simulation outputs via MeasurementExpr.", |ui| {
+            let mut rem = None;
+            if !opt.objectives.is_empty() {
+                let defaults = [110.0, 260.0, 152.0, 80.0, 92.0];
+                let mins = [64.0, 120.0, 92.0, 56.0, 64.0];
+                let widths_id = egui::Id::unique("opt_obj_col_widths");
+                let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
+                let row_h = 26.0;
+                let del_w = 24.0;
+                let stripe_bg = ui.visuals().faint_bg_color;
+                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
+                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
+
+                egui::ScrollArea::horizontal().id_salt("opt_obj_scroll").show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::Frame::new()
+                        .fill(header_bg)
+                        .inner_margin(egui::Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (ci, title) in ["Name", "Measurement Expression", "Goal", "Weight", "Unit"].iter().enumerate() {
+                                    table_cell(ui, widths[ci], row_h, |ui| {
+                                        ui.label(RichText::new(*title).strong());
+                                    });
+                                    col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                                }
+                                table_cell(ui, del_w, row_h, |_| {});
+                            });
+                        });
+                    let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+                    ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
+
+                    for (i, obj) in opt.objectives.iter_mut().enumerate() {
+                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.set_min_width(total_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let w0 = widths[0];
+                                    table_cell(ui, w0, row_h, |ui| {
+                                        changed |= ui.add(egui::TextEdit::singleline(&mut obj.name).desired_width((w0 - 6.0).max(40.0)).hint_text("name")).changed();
+                                    });
+                                    col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                                    let w1 = widths[1];
+                                    table_cell(ui, w1, row_h, |ui| {
+                                        changed |= meas_expr_edit(ui, ("opt_obj_expr", i), &mut obj.expr, (w1 - 24.0).max(80.0), "e.g. max(\"Body.z\")", &mut last_target, i);
+                                    });
+                                    col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                                    let w2 = widths[2];
+                                    table_cell(ui, w2, row_h, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let glbl = match obj.goal {
+                                            OptGoal::Minimize => "Minimize",
+                                            OptGoal::Maximize => "Maximize",
+                                            OptGoal::Target(_) => "Target",
+                                        };
+                                        let mut gi = match obj.goal {
+                                            OptGoal::Minimize => 0,
+                                            OptGoal::Maximize => 1,
+                                            OptGoal::Target(_) => 2,
+                                        };
+                                        egui::ComboBox::from_id_salt(("opt_goal", i)).selected_text(glbl).width(80.0).show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut gi, 0, "Minimize");
+                                            ui.selectable_value(&mut gi, 1, "Maximize");
+                                            ui.selectable_value(&mut gi, 2, "Target");
+                                        });
+                                        if gi != match obj.goal { OptGoal::Minimize => 0, OptGoal::Maximize => 1, OptGoal::Target(_) => 2 } {
+                                            obj.goal = match gi {
+                                                0 => OptGoal::Minimize,
+                                                1 => OptGoal::Maximize,
+                                                _ => OptGoal::Target(0.0),
+                                            };
+                                            changed = true;
+                                        }
+                                        if let OptGoal::Target(t) = &mut obj.goal {
+                                            changed |= num_edit(ui, t);
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                                    let w3 = widths[3];
+                                    table_cell(ui, w3, row_h, |ui| {
+                                        changed |= num_edit_range(ui, &mut obj.weight, 0.0, 1e9);
+                                    });
+                                    col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
+
+                                    let w4 = widths[4];
+                                    table_cell(ui, w4, row_h, |ui| {
+                                        changed |= unit_edit_w(ui, ("opt_obj_unit", i), &mut obj.unit, (w4 - 28.0).max(32.0));
+                                    });
+                                    col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
+
+                                    table_cell(ui, del_w, row_h, |ui| {
+                                        if ui.small_button("×").on_hover_text("Remove objective").clicked() {
+                                            rem = Some(i);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(widths_id, widths));
+            }
+            if let Some(i) = rem {
+                opt.objectives.remove(i);
+                changed = true;
+            }
+            if ui.button("+ Add Objective").clicked() {
+                opt.objectives.push(Objective {
+                    name: format!("f{}", opt.objectives.len() + 1),
+                    expr: String::new(),
+                    goal: OptGoal::Minimize,
+                    weight: 1.0,
+                    unit: String::new(),
+                });
+                last_target = Some(opt.objectives.len() - 1);
+                changed = true;
+            }
+        });
+
+        // Constraints (target indices start at 1000)
+        section(ui, &format!("Constraints ({})", opt.constraints.len()), "Feasible when expression satisfies op limit within tol.", |ui| {
+            changed |= constraint_table_ui(ui, "opt", &mut opt.constraints, &mut last_target, 1000);
+        });
+
+        let mut snippet = None;
+        quick_insert_chips(ui, project, &mut snippet);
+        if let Some(snip) = snippet {
+            match last_target {
+                Some(idx) if idx < 1000 && idx < opt.objectives.len() => {
+                    opt.objectives[idx].expr.push_str(&snip);
+                    changed = true;
+                }
+                Some(idx) if idx >= 1000 && idx - 1000 < opt.constraints.len() => {
+                    opt.constraints[idx - 1000].expr.push_str(&snip);
+                    changed = true;
+                }
+                _ if !opt.objectives.is_empty() => {
+                    opt.objectives[0].expr.push_str(&snip);
+                    changed = true;
+                }
+                _ => {
+                    opt.objectives.push(Objective {
+                        name: "f1".into(),
+                        expr: snip,
+                        goal: OptGoal::Minimize,
+                        weight: 1.0,
+                        unit: String::new(),
+                    });
+                    changed = true;
+                }
+            }
+        }
+        ui.add_space(6.0);
+
+        // Solver & Budget Settings
+        section(ui, "Solver & Budget Settings", "Method selection, DOE sampler, parallelism, gradients, surrogates, and RDO.", |ui| {
+            egui::Grid::new("opt_settings_grid").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Method");
+                egui::ComboBox::from_id_salt("opt_method")
+                    .selected_text(format!("{:?}", opt.settings.method))
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            OptMethod::Auto,
+                            OptMethod::BayesianOpt,
+                            OptMethod::CmaEs,
+                            OptMethod::Nsga2,
+                            OptMethod::Bobyqa,
+                            OptMethod::NelderMead,
+                            OptMethod::LbfgsB,
+                            OptMethod::MultiFidelity,
+                        ] {
+                            changed |= ui.selectable_value(&mut opt.settings.method, m, format!("{m:?}")).changed();
+                        }
+                    });
+                ui.label("DOE sampler");
+                egui::ComboBox::from_id_salt("opt_doe_sampler")
+                    .selected_text(format!("{:?}", opt.settings.doe_sampler))
+                    .show_ui(ui, |ui| {
+                        for s in [DoeSampler::MaximinLhs, DoeSampler::Sobol, DoeSampler::Halton, DoeSampler::Ccd] {
+                            changed |= ui.selectable_value(&mut opt.settings.doe_sampler, s, format!("{s:?}")).changed();
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("DOE samples");
+                changed |= ui.add(egui::DragValue::new(&mut opt.settings.doe_samples).range(1..=10000)).changed();
+                ui.label("Max evals");
+                changed |= ui.add(egui::DragValue::new(&mut opt.settings.max_evals).range(1..=100000)).changed();
+                ui.end_row();
+
+                ui.label("Max wall [s]");
+                changed |= num_edit_range(ui, &mut opt.settings.max_wall_s, 1.0, 1e6);
+                ui.label("Batch size (0=auto)");
+                changed |= ui.add(egui::DragValue::new(&mut opt.settings.batch_size).range(0..=256)).changed();
+                ui.end_row();
+
+                ui.label("Seed");
+                changed |= ui.add(egui::DragValue::new(&mut opt.settings.seed)).changed();
+                ui.label("Gradient mode");
+                egui::ComboBox::from_id_salt("opt_grad_mode")
+                    .selected_text(format!("{:?}", opt.settings.use_gradients))
+                    .show_ui(ui, |ui| {
+                        for g in [GradMode::Auto, GradMode::On, GradMode::Off] {
+                            changed |= ui.selectable_value(&mut opt.settings.use_gradients, g, format!("{g:?}")).changed();
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Surrogate");
+                egui::ComboBox::from_id_salt("opt_surrogate")
+                    .selected_text(format!("{:?}", opt.settings.surrogate.kind))
+                    .show_ui(ui, |ui| {
+                        for k in [
+                            SurrogateKind::GpMatern52,
+                            SurrogateKind::Pce,
+                            SurrogateKind::Rbf,
+                            SurrogateKind::MlpPinn,
+                        ] {
+                            changed |= ui.selectable_value(&mut opt.settings.surrogate.kind, k, format!("{k:?}")).changed();
+                        }
+                    });
+                ui.label("RDO σ weight");
+                ui.horizontal(|ui| {
+                    changed |= num_edit_range(ui, &mut opt.settings.rdo_sigma_weight, 0.0, 20.0);
+                    if opt.settings.rdo_sigma_weight > 0.0 {
+                        ui.label("samples");
+                        changed |= ui.add(egui::DragValue::new(&mut opt.settings.rdo_samples).range(2..=512)).changed();
+                    }
+                });
+                ui.end_row();
+            });
+        });
+        expr_changed |= expression_overview(ui, project, "opt", false);
+    });
+
+    ui.data_mut(|d| d.insert_temp(target_id, last_target));
+    if cleared {
+        project.opt = None;
+    } else if changed {
+        project.opt = Some(opt);
+    }
+    (changed || expr_changed, action)
+}
+
+fn dist_family_name(d: &Distribution) -> &'static str {
+    match d {
+        Distribution::Normal { .. } => "Normal",
+        Distribution::TruncatedNormal { .. } => "TruncatedNormal",
+        Distribution::LogNormal { .. } => "LogNormal",
+        Distribution::Uniform { .. } => "Uniform",
+        Distribution::Triangular { .. } => "Triangular",
+        Distribution::Weibull { .. } => "Weibull",
+        Distribution::Beta { .. } => "Beta",
+        Distribution::Empirical { .. } => "Empirical",
+    }
+}
+
+fn mc_setup_ui(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    opt_running: bool,
+    mc_running: bool,
+    mc_progress: Option<(usize, usize, &str)>,
+) -> (bool, CaseSetupAction) {
+    let mut changed = false;
+    let mut expr_changed = false;
+    let mut cleared = false;
+    let mut action = CaseSetupAction::None;
+    let had_mc = project.mc.is_some();
+    let mut mc = project.mc.clone().unwrap_or_default();
+
+    let target_id = egui::Id::unique("mc_last_expr_target");
+    let mut last_target = ui.data(|d| d.get_temp::<Option<usize>>(target_id)).unwrap_or(None);
+
+    egui::ScrollArea::vertical().id_salt("mc_setup_scroll").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading("Monte Carlo Uncertainty Quantification");
+            if had_mc && ui.small_button("Clear setup").on_hover_text("Remove Monte Carlo setup from the project").clicked() {
+                cleared = true;
+                changed = true;
+            }
+        });
+        ui.label(RichText::new("Specify uncertain input distributions, copula correlations, output KPIs, and reliability settings. Drag column borders to resize (double-click to reset).").small().weak());
+        ui.add_space(6.0);
+
+        let busy = opt_running || mc_running;
+        let can_mc = !busy && !mc.vars.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            let tip = if busy { "A run is already in progress" } else if mc.vars.is_empty() { "Add at least one UncertainVar first" } else { "Run Monte Carlo UQ study" };
+            if ui.add_enabled(can_mc, egui::Button::new(RichText::new("Run Monte Carlo").strong())).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                action = CaseSetupAction::RunMonteCarlo;
+            }
+            if mc_running {
+                ui.spinner();
+                if let Some((done, total, stage)) = mc_progress {
+                    let frac = done as f32 / total.max(1) as f32;
+                    ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
+                    ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
+                } else {
+                    ui.label("Running…");
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        // Uncertain Variables
+        section(ui, &format!("Uncertain Variables ({})", mc.vars.len()), "Marginal probability distributions over Case Setup parameters.", |ui| {
+            let mut rem = None;
+            if !mc.vars.is_empty() {
+                let defaults = [136.0, 92.0, 132.0, 300.0];
+                let mins = [84.0, 64.0, 92.0, 150.0];
+                let widths_id = egui::Id::unique("mc_vars_col_widths");
+                let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
+                let row_h = 26.0;
+                let del_w = 24.0;
+                let stripe_bg = ui.visuals().faint_bg_color;
+                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
+                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
+
+                egui::ScrollArea::horizontal().id_salt("mc_vars_scroll").show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::Frame::new()
+                        .fill(header_bg)
+                        .inner_margin(egui::Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (ci, title) in ["Param", "Unit", "Distribution", "Parameters"].iter().enumerate() {
+                                    table_cell(ui, widths[ci], row_h, |ui| {
+                                        ui.label(RichText::new(*title).strong());
+                                    });
+                                    col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                                }
+                                table_cell(ui, del_w, row_h, |_| {});
+                            });
+                        });
+                    let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+                    ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
+
+                    for (i, uv) in mc.vars.iter_mut().enumerate() {
+                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.set_min_width(total_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let w0 = widths[0];
+                                    table_cell(ui, w0, row_h, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let pick_w = if project.cases.params.is_empty() { 0.0 } else { 26.0 };
+                                        changed |= ui.add(egui::TextEdit::singleline(&mut uv.param).desired_width((w0 - pick_w - 6.0).max(40.0))).changed();
+                                        if !project.cases.params.is_empty() {
+                                            egui::ComboBox::from_id_salt(("mc_uv_pick", i)).selected_text("▾").width(20.0).show_ui(ui, |ui| {
+                                                for cp in &project.cases.params {
+                                                    if ui.selectable_label(uv.param == cp.name, &cp.name).clicked() {
+                                                        uv.param = cp.name.clone();
+                                                        uv.unit = cp.unit.clone();
+                                                        let v = cp.values.first().copied().unwrap_or(1.0);
+                                                        uv.dist = Distribution::Normal { mean: v, std: (0.05 * v.abs()).max(1e-3) };
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                                    let w1 = widths[1];
+                                    table_cell(ui, w1, row_h, |ui| {
+                                        changed |= unit_edit_w(ui, ("mc_uv_unit", i), &mut uv.unit, (w1 - 28.0).max(32.0));
+                                    });
+                                    col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                                    let w2 = widths[2];
+                                    table_cell(ui, w2, row_h, |ui| {
+                                        let cur_fam = dist_family_name(&uv.dist);
+                                        let mut next_fam = cur_fam;
+                                        egui::ComboBox::from_id_salt(("mc_dist_fam", i)).selected_text(cur_fam).width((w2 - 8.0).max(80.0)).show_ui(ui, |ui| {
+                                            for f in ["Normal", "TruncatedNormal", "LogNormal", "Uniform", "Triangular", "Weibull", "Beta", "Empirical"] {
+                                                ui.selectable_value(&mut next_fam, f, f);
+                                            }
+                                        });
+                                        if next_fam != cur_fam {
+                                            uv.dist = match next_fam {
+                                                "Normal" => Distribution::Normal { mean: 1.0, std: 0.1 },
+                                                "TruncatedNormal" => Distribution::TruncatedNormal { mean: 1.0, std: 0.1, lo: 0.5, hi: 1.5 },
+                                                "LogNormal" => Distribution::LogNormal { mu_ln: 0.0, sigma_ln: 0.2 },
+                                                "Uniform" => Distribution::Uniform { lo: 0.0, hi: 1.0 },
+                                                "Triangular" => Distribution::Triangular { lo: 0.0, mode: 0.5, hi: 1.0 },
+                                                "Weibull" => Distribution::Weibull { shape: 2.0, scale: 1.0 },
+                                                "Beta" => Distribution::Beta { alpha: 2.0, beta: 2.0, lo: 0.0, hi: 1.0 },
+                                                _ => Distribution::Empirical { values: vec![0.0, 0.5, 1.0], weights: vec![] },
+                                            };
+                                            changed = true;
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                                    let w3 = widths[3];
+                                    table_cell(ui, w3, row_h, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        match &mut uv.dist {
+                                            Distribution::Normal { mean, std } => {
+                                                ui.label("μ");
+                                                changed |= num_edit(ui, mean);
+                                                ui.label("σ");
+                                                changed |= num_edit_range(ui, std, 1e-12, 1e12);
+                                            }
+                                            Distribution::TruncatedNormal { mean, std, lo, hi } => {
+                                                ui.label("μ");
+                                                changed |= num_edit(ui, mean);
+                                                ui.label("σ");
+                                                changed |= num_edit_range(ui, std, 1e-12, 1e12);
+                                                ui.label("lo");
+                                                changed |= num_edit(ui, lo);
+                                                ui.label("hi");
+                                                changed |= num_edit(ui, hi);
+                                            }
+                                            Distribution::LogNormal { mu_ln, sigma_ln } => {
+                                                ui.label("μ_ln");
+                                                changed |= num_edit(ui, mu_ln);
+                                                ui.label("σ_ln");
+                                                changed |= num_edit_range(ui, sigma_ln, 1e-12, 1e6);
+                                            }
+                                            Distribution::Uniform { lo, hi } => {
+                                                ui.label("lo");
+                                                changed |= num_edit(ui, lo);
+                                                ui.label("hi");
+                                                changed |= num_edit(ui, hi);
+                                            }
+                                            Distribution::Triangular { lo, mode, hi } => {
+                                                ui.label("lo");
+                                                changed |= num_edit(ui, lo);
+                                                ui.label("mode");
+                                                changed |= num_edit(ui, mode);
+                                                ui.label("hi");
+                                                changed |= num_edit(ui, hi);
+                                            }
+                                            Distribution::Weibull { shape, scale } => {
+                                                ui.label("k");
+                                                changed |= num_edit_range(ui, shape, 1e-6, 1e6);
+                                                ui.label("λ");
+                                                changed |= num_edit_range(ui, scale, 1e-12, 1e12);
+                                            }
+                                            Distribution::Beta { alpha, beta, lo, hi } => {
+                                                ui.label("α");
+                                                changed |= num_edit_range(ui, alpha, 1e-6, 1e6);
+                                                ui.label("β");
+                                                changed |= num_edit_range(ui, beta, 1e-6, 1e6);
+                                                ui.label("lo");
+                                                changed |= num_edit(ui, lo);
+                                                ui.label("hi");
+                                                changed |= num_edit(ui, hi);
+                                            }
+                                            Distribution::Empirical { values, weights } => {
+                                                let vid = egui::Id::unique(("mc_emp_v", i));
+                                                let mut vtxt = ui.data(|d| d.get_temp::<String>(vid)).unwrap_or_else(|| {
+                                                    values.iter().map(|v| omp::model::fmt_sci(*v)).collect::<Vec<_>>().join(", ")
+                                                });
+                                                let vw = ((w3 - 76.0) * 0.58).max(60.0);
+                                                let ww = ((w3 - 76.0) * 0.42).max(48.0);
+                                                ui.label("vals");
+                                                if ui.add(egui::TextEdit::singleline(&mut vtxt).desired_width(vw)).changed() {
+                                                    let parsed: Vec<f64> = vtxt.split([',', ';', ' ']).filter_map(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).collect();
+                                                    if !parsed.is_empty() {
+                                                        *values = parsed;
+                                                        changed = true;
+                                                    }
+                                                    ui.data_mut(|d| d.insert_temp(vid, vtxt));
+                                                }
+                                                let wid = egui::Id::unique(("mc_emp_w", i));
+                                                let mut wtxt = ui.data(|d| d.get_temp::<String>(wid)).unwrap_or_else(|| {
+                                                    weights.iter().map(|v| omp::model::fmt_sci(*v)).collect::<Vec<_>>().join(", ")
+                                                });
+                                                ui.label("wts");
+                                                if ui.add(egui::TextEdit::singleline(&mut wtxt).desired_width(ww).hint_text("equal")).changed() {
+                                                    *weights = wtxt.split([',', ';', ' ']).filter_map(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).collect();
+                                                    changed = true;
+                                                    ui.data_mut(|d| d.insert_temp(wid, wtxt));
+                                                }
+                                            }
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
+
+                                    table_cell(ui, del_w, row_h, |ui| {
+                                        if ui.small_button("×").on_hover_text("Remove uncertain variable").clicked() {
+                                            rem = Some(i);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(widths_id, widths));
+            }
+            if let Some(i) = rem {
+                mc.vars.remove(i);
+                changed = true;
+            }
+            let new_uv_id = egui::Id::unique("mc_new_uv_name");
+            let mut new_uv = ui.data(|d| d.get_temp::<String>(new_uv_id)).unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut new_uv).desired_width(120.0).hint_text("param name"));
+                if !project.cases.params.is_empty() {
+                    egui::ComboBox::from_id_salt("mc_add_uv_combo").selected_text("from Case Setup").show_ui(ui, |ui| {
+                        for cp in &project.cases.params {
+                            if ui.selectable_label(new_uv == cp.name, &cp.name).clicked() {
+                                new_uv = cp.name.clone();
+                            }
+                        }
+                    });
+                }
+                if ui.button("+ Add UncertainVar").clicked() {
+                    let pname = if new_uv.trim().is_empty() {
+                        project
+                            .cases
+                            .params
+                            .iter()
+                            .find(|p| !mc.vars.iter().any(|uv| uv.param == p.name))
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("u{}", mc.vars.len() + 1))
+                    } else {
+                        new_uv.trim().to_string()
+                    };
+                    let cp = project.cases.params.iter().find(|p| p.name == pname);
+                    let v0 = cp.and_then(|p| p.values.first().copied()).unwrap_or(1.0);
+                    mc.vars.push(UncertainVar {
+                        param: pname,
+                        unit: cp.map(|p| p.unit.clone()).unwrap_or_default(),
+                        dist: Distribution::Normal { mean: v0, std: (0.05 * v0.abs()).max(1e-3) },
+                    });
+                    new_uv.clear();
+                    changed = true;
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(new_uv_id, new_uv));
+        });
+
+        // Correlations
+        section(ui, &format!("Correlations ({})", mc.correlations.pairs.len()), "Gaussian copula Spearman/rank correlations ρ ∈ [-1, 1] between pairs of uncertain variables.", |ui| {
+            let mut rem = None;
+            let vnames: Vec<String> = mc.vars.iter().map(|v| v.param.clone()).collect();
+            if !mc.correlations.pairs.is_empty() {
+                let defaults = [130.0, 130.0, 170.0];
+                let mins = [76.0, 76.0, 96.0];
+                let widths_id = egui::Id::unique("mc_corr_col_widths");
+                let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
+                let row_h = 26.0;
+                let del_w = 24.0;
+                let stripe_bg = ui.visuals().faint_bg_color;
+                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
+                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
+
+                egui::ScrollArea::horizontal().id_salt("mc_corr_scroll").show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::Frame::new()
+                        .fill(header_bg)
+                        .inner_margin(egui::Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (ci, title) in ["Var A", "Var B", "ρ"].iter().enumerate() {
+                                    table_cell(ui, widths[ci], row_h, |ui| {
+                                        ui.label(RichText::new(*title).strong());
+                                    });
+                                    col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                                }
+                                table_cell(ui, del_w, row_h, |_| {});
+                            });
+                        });
+                    let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+                    ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
+
+                    for (i, (a, b, rho)) in mc.correlations.pairs.iter_mut().enumerate() {
+                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.set_min_width(total_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let w0 = widths[0];
+                                    table_cell(ui, w0, row_h, |ui| {
+                                        egui::ComboBox::from_id_salt(("mc_ca", i)).selected_text(a.as_str()).width((w0 - 8.0).max(60.0)).show_ui(ui, |ui| {
+                                            for vn in &vnames {
+                                                changed |= ui.selectable_value(a, vn.clone(), vn).changed();
+                                            }
+                                        });
+                                    });
+                                    col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                                    let w1 = widths[1];
+                                    table_cell(ui, w1, row_h, |ui| {
+                                        egui::ComboBox::from_id_salt(("mc_cb", i)).selected_text(b.as_str()).width((w1 - 8.0).max(60.0)).show_ui(ui, |ui| {
+                                            for vn in &vnames {
+                                                changed |= ui.selectable_value(b, vn.clone(), vn).changed();
+                                            }
+                                        });
+                                    });
+                                    col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                                    let w2 = widths[2];
+                                    table_cell(ui, w2, row_h, |ui| {
+                                        ui.spacing_mut().slider_width = (w2 - 62.0).max(40.0);
+                                        changed |= ui.add(egui::Slider::new(rho, -0.99..=0.99)).changed();
+                                    });
+                                    col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                                    table_cell(ui, del_w, row_h, |ui| {
+                                        if ui.small_button("×").on_hover_text("Remove correlation").clicked() {
+                                            rem = Some(i);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(widths_id, widths));
+            }
+            if let Some(i) = rem {
+                mc.correlations.pairs.remove(i);
+                changed = true;
+            }
+            let can_corr = mc.vars.len() >= 2;
+            if ui.add_enabled(can_corr, egui::Button::new("+ Add Correlation")).clicked() {
+                mc.correlations.pairs.push((mc.vars[0].param.clone(), mc.vars[1].param.clone(), 0.0));
+                changed = true;
+            }
+        });
+
+        // Output KPIs
+        section(ui, &format!("Output KPIs ({})", mc.outputs.len()), "Scalar outputs with optional LSL/USL capability limits (Cp, Cpk).", |ui| {
+            let mut rem = None;
+            if !mc.outputs.is_empty() {
+                let defaults = [110.0, 260.0, 92.0, 100.0, 100.0];
+                let mins = [64.0, 120.0, 64.0, 68.0, 68.0];
+                let widths_id = egui::Id::unique("mc_out_col_widths");
+                let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
+                let row_h = 26.0;
+                let del_w = 24.0;
+                let stripe_bg = ui.visuals().faint_bg_color;
+                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
+                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
+
+                egui::ScrollArea::horizontal().id_salt("mc_out_scroll").show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::Frame::new()
+                        .fill(header_bg)
+                        .inner_margin(egui::Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (ci, title) in ["Name", "Measurement Expression", "Unit", "LSL", "USL"].iter().enumerate() {
+                                    table_cell(ui, widths[ci], row_h, |ui| {
+                                        ui.label(RichText::new(*title).strong());
+                                    });
+                                    col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                                }
+                                table_cell(ui, del_w, row_h, |_| {});
+                            });
+                        });
+                    let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+                    ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
+
+                    for (i, out) in mc.outputs.iter_mut().enumerate() {
+                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.set_min_width(total_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let w0 = widths[0];
+                                    table_cell(ui, w0, row_h, |ui| {
+                                        changed |= ui.add(egui::TextEdit::singleline(&mut out.name).desired_width((w0 - 6.0).max(40.0))).changed();
+                                    });
+                                    col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                                    let w1 = widths[1];
+                                    table_cell(ui, w1, row_h, |ui| {
+                                        changed |= meas_expr_edit(ui, ("mc_out_expr", i), &mut out.expr, (w1 - 24.0).max(80.0), "e.g. max(\"Body.z\")", &mut last_target, i);
+                                    });
+                                    col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                                    let w2 = widths[2];
+                                    table_cell(ui, w2, row_h, |ui| {
+                                        changed |= unit_edit_w(ui, ("mc_out_unit", i), &mut out.unit, (w2 - 28.0).max(32.0));
+                                    });
+                                    col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                                    let w3 = widths[3];
+                                    table_cell(ui, w3, row_h, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let mut has_lsl = out.lsl.is_some();
+                                        if ui.checkbox(&mut has_lsl, "").changed() {
+                                            out.lsl = has_lsl.then_some(0.0);
+                                            changed = true;
+                                        }
+                                        if let Some(v) = &mut out.lsl {
+                                            changed |= num_edit(ui, v);
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
+
+                                    let w4 = widths[4];
+                                    table_cell(ui, w4, row_h, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let mut has_usl = out.usl.is_some();
+                                        if ui.checkbox(&mut has_usl, "").changed() {
+                                            out.usl = has_usl.then_some(1.0);
+                                            changed = true;
+                                        }
+                                        if let Some(v) = &mut out.usl {
+                                            changed |= num_edit(ui, v);
+                                        }
+                                    });
+                                    col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
+
+                                    table_cell(ui, del_w, row_h, |ui| {
+                                        if ui.small_button("×").on_hover_text("Remove output").clicked() {
+                                            rem = Some(i);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(widths_id, widths));
+            }
+            if let Some(i) = rem {
+                mc.outputs.remove(i);
+                changed = true;
+            }
+            if ui.button("+ Add Output").clicked() {
+                mc.outputs.push(McOutputSpec {
+                    name: format!("y{}", mc.outputs.len() + 1),
+                    expr: String::new(),
+                    unit: String::new(),
+                    lsl: None,
+                    usl: None,
+                });
+                last_target = Some(mc.outputs.len() - 1);
+                changed = true;
+            }
+        });
+
+        // Constraints (target indices start at 1000)
+        section(ui, &format!("Reliability Constraints ({})", mc.constraints.len()), "Samples violating any constraint count toward failure probability Pf.", |ui| {
+            changed |= constraint_table_ui(ui, "mc", &mut mc.constraints, &mut last_target, 1000);
+        });
+
+        let mut snippet = None;
+        quick_insert_chips(ui, project, &mut snippet);
+        if let Some(snip) = snippet {
+            match last_target {
+                Some(idx) if idx < 1000 && idx < mc.outputs.len() => {
+                    mc.outputs[idx].expr.push_str(&snip);
+                    changed = true;
+                }
+                Some(idx) if idx >= 1000 && idx - 1000 < mc.constraints.len() => {
+                    mc.constraints[idx - 1000].expr.push_str(&snip);
+                    changed = true;
+                }
+                _ if !mc.outputs.is_empty() => {
+                    mc.outputs[0].expr.push_str(&snip);
+                    changed = true;
+                }
+                _ => {
+                    mc.outputs.push(McOutputSpec {
+                        name: "y1".into(),
+                        expr: snip,
+                        unit: String::new(),
+                        lsl: None,
+                        usl: None,
+                    });
+                    changed = true;
+                }
+            }
+        }
+        ui.add_space(6.0);
+
+        // MC Settings
+        section(ui, "Sampling & Surrogate Settings", "Sampler, sample count, PCE/GP surrogate acceleration, Sobol sensitivity, and waveform envelopes.", |ui| {
+            egui::Grid::new("mc_settings_grid").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Sampler");
+                egui::ComboBox::from_id_salt("mc_sampler")
+                    .selected_text(format!("{:?}", mc.settings.sampler))
+                    .show_ui(ui, |ui| {
+                        for s in [McSampler::Sobol, McSampler::Lhs, McSampler::Plain] {
+                            changed |= ui.selectable_value(&mut mc.settings.sampler, s, format!("{s:?}")).changed();
+                        }
+                    });
+                ui.label("Samples (N)");
+                changed |= ui.add(egui::DragValue::new(&mut mc.settings.n_samples).range(4..=100000)).changed();
+                ui.end_row();
+
+                ui.label("Seed");
+                changed |= ui.add(egui::DragValue::new(&mut mc.settings.seed)).changed();
+                ui.label("Max wall [s]");
+                changed |= num_edit_range(ui, &mut mc.settings.max_wall_s, 1.0, 1e6);
+                ui.end_row();
+
+                changed |= ui.checkbox(&mut mc.settings.use_surrogate, "Use surrogate").changed();
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(mc.settings.use_surrogate, |ui| {
+                        ui.label("Train N");
+                        changed |= ui.add(egui::DragValue::new(&mut mc.settings.surrogate_train_samples).range(4..=5000)).changed();
+                    });
+                });
+                ui.label("Surrogate kind");
+                ui.add_enabled_ui(mc.settings.use_surrogate, |ui| {
+                    egui::ComboBox::from_id_salt("mc_surr_kind")
+                        .selected_text(format!("{:?}", mc.settings.surrogate_kind))
+                        .show_ui(ui, |ui| {
+                            for k in [SurrogateKind::Pce, SurrogateKind::GpMatern52, SurrogateKind::Rbf, SurrogateKind::MlpPinn] {
+                                changed |= ui.selectable_value(&mut mc.settings.surrogate_kind, k, format!("{k:?}")).changed();
+                            }
+                        });
+                });
+                ui.end_row();
+
+                changed |= ui.checkbox(&mut mc.settings.compute_sobol, "Compute Sobol indices").changed();
+                ui.label("Tracked channels");
+                let ch_id = egui::Id::unique("mc_tracked_ch");
+                let mut ch_txt = ui.data(|d| d.get_temp::<String>(ch_id)).unwrap_or_else(|| mc.settings.tracked_channels.join(", "));
+                if ui.add(egui::TextEdit::singleline(&mut ch_txt).desired_width(220.0).hint_text("e.g. Body.z, Motor.torque")).changed() {
+                    mc.settings.tracked_channels = ch_txt
+                        .split([',', ';'])
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    changed = true;
+                    ui.data_mut(|d| d.insert_temp(ch_id, ch_txt));
+                }
+                ui.label("");
+                ui.end_row();
+            });
+        });
+        expr_changed |= expression_overview(ui, project, "mc", false);
+    });
+
+    ui.data_mut(|d| d.insert_temp(target_id, last_target));
+    if cleared {
+        project.mc = None;
+    } else if changed {
+        project.mc = Some(mc);
+    }
+    (changed || expr_changed, action)
+}
+
 /// The expressions on the model map with their unit check, for the first active case: where each is used,
-/// what it evaluates to and what is wrong with it (the colors are those of the attribute inputs).
-fn expression_overview(ui: &mut egui::Ui, project: &Project) {
+/// an inline syntax-highlighted editor, its unit, and what it evaluates to / what is wrong with it.
+/// Returns `true` when any expression was modified.
+fn expression_overview(ui: &mut egui::Ui, project: &mut Project, salt: &str, default_open: bool) -> bool {
     let sites = project.expr_sites();
     if sites.is_empty() {
-        return;
+        return false;
     }
-    let ex = ExprCtx::new(&project.cases);
+    let cases = project.cases.clone();
+    let ex = ExprCtx::new(&cases);
     let dark = ui.visuals().dark_mode;
+    let mut changed = false;
+
     ui.add_space(8.0);
-    egui::CollapsingHeader::new(RichText::new(format!("Expressions on the model map ({})", sites.len())).strong()).id_salt("case_expr_overview").default_open(true).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for v in [Verdict::Ok, Verdict::Unchecked, Verdict::Unknown, Verdict::Mismatch, Verdict::Syntax] {
-                ui.label(RichText::new(match v {
-                    Verdict::Ok => "valid, units consistent",
-                    Verdict::Unchecked => "valid, units not checked",
-                    Verdict::Unknown => "unknown parameter",
-                    Verdict::Mismatch => "unit mismatch",
-                    _ => "syntax error",
-                }).small().color(verdict_color(dark, v)));
-            }
+    egui::CollapsingHeader::new(RichText::new(format!("Expressions on the model map ({})", sites.len())).strong())
+        .id_salt((salt, "case_expr_overview"))
+        .default_open(default_open)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for v in [Verdict::Ok, Verdict::Unchecked, Verdict::Unknown, Verdict::Mismatch, Verdict::Syntax] {
+                    ui.label(
+                        RichText::new(match v {
+                            Verdict::Ok => "valid, units consistent",
+                            Verdict::Unchecked => "valid, units not checked",
+                            Verdict::Unknown => "unknown parameter",
+                            Verdict::Mismatch => "unit mismatch",
+                            _ => "syntax error",
+                        })
+                        .small()
+                        .color(verdict_color(dark, v)),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+
+            let defaults = [200.0, 260.0, 72.0, 340.0];
+            let mins = [100.0, 120.0, 48.0, 120.0];
+            let widths_id = egui::Id::unique((salt, "case_expr_col_widths"));
+            let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
+            let row_h = 26.0;
+            let stripe_bg = ui.visuals().faint_bg_color;
+            let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
+            let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+            let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + 8.0;
+
+            egui::ScrollArea::horizontal().id_salt((salt, "case_expr_scroll")).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Header row
+                egui::Frame::new()
+                    .fill(header_bg)
+                    .inner_margin(egui::Margin::symmetric(4, 3))
+                    .show(ui, |ui| {
+                        ui.set_min_width(total_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (ci, title) in ["Attribute", "Expression", "Unit", "Evaluation"].iter().enumerate() {
+                                table_cell(ui, widths[ci], row_h, |ui| {
+                                    ui.label(RichText::new(*title).strong());
+                                });
+                                col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                            }
+                        });
+                    });
+
+                let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+                ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
+
+                // Expression rows
+                for (row_i, site) in sites.iter().enumerate() {
+                    let mut text = site.text.clone();
+                    let mut row_edited = false;
+                    let fill = if row_i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+
+                    egui::Frame::new()
+                        .fill(fill)
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                let what = match &site.field {
+                                    Some(f) => format!("{} / {} ({f})", site.comp_name, site.key),
+                                    None => format!("{} / {}", site.comp_name, site.key),
+                                };
+                                let w0 = widths[0];
+                                table_cell(ui, w0, row_h, |ui| {
+                                    ui.label(&what).on_hover_text(&what);
+                                });
+                                col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                                let w1 = widths[1];
+                                table_cell(ui, w1, row_h, |ui| {
+                                    ui.push_id(("case_expr_edit", site.comp, &site.key, &site.field), |ui| {
+                                        if expr_edit(ui, &mut text, &ex, &site.unit, (w1 - 8.0).max(60.0), "expression") {
+                                            row_edited = true;
+                                        }
+                                    });
+                                });
+                                col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                                let checks = ex.cases.check_attr(&text, ex.case, &site.unit);
+                                let worst = worst_verdict(&checks);
+
+                                let w2 = widths[2];
+                                table_cell(ui, w2, row_h, |ui| {
+                                    ui.label(RichText::new(&site.unit).weak());
+                                });
+                                col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                                let msg = checks
+                                    .iter()
+                                    .filter(|c| c.severity() != Severity::None || c.verdict == Verdict::Ok)
+                                    .map(|c| c.message.clone())
+                                    .collect::<Vec<_>>()
+                                    .join("  |  ");
+                                let msg = if msg.is_empty() {
+                                    checks.iter().map(|c| c.message.clone()).collect::<Vec<_>>().join("  |  ")
+                                } else {
+                                    msg
+                                };
+                                let w3 = widths[3];
+                                table_cell(ui, w3, row_h, |ui| {
+                                    ui.label(RichText::new(&msg).small().color(verdict_color(dark, worst))).on_hover_text(&msg);
+                                });
+                                col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
+                            });
+                        });
+
+                    if row_edited {
+                        if let Some(comp) = project.components.iter_mut().find(|c| c.id == site.comp) {
+                            match &site.field {
+                                None => {
+                                    if let Some(Value::Param(t)) = comp.params.get_mut(&site.key) {
+                                        *t = text;
+                                        changed = true;
+                                    }
+                                }
+                                Some(field) => {
+                                    let variant = match comp.params.get(&site.key) {
+                                        Some(Value::Func(f)) => Some(f.variant_key()),
+                                        _ => None,
+                                    };
+                                    if let Some(v) = variant {
+                                        let fn_key = format!("{}.{}.{}", site.key, v, field);
+                                        if let Some(t) = comp.fn_exprs.get_mut(&fn_key) {
+                                            *t = text;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(widths_id, widths));
         });
-        egui::Grid::new("case_expr_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-            for site in &sites {
-                let checks = ex.cases.check_attr(&site.text, ex.case, &site.unit);
-                let worst = worst_verdict(&checks);
-                let what = match &site.field {
-                    Some(f) => format!("{} / {} ({f})", site.comp_name, site.key),
-                    None => format!("{} / {}", site.comp_name, site.key),
-                };
-                ui.label(what);
-                ui.label(RichText::new(format!("[{}]", site.text.trim())).monospace().color(verdict_color(dark, worst)));
-                ui.label(RichText::new(&site.unit).weak());
-                let msg = checks.iter().filter(|c| c.severity() != Severity::None || c.verdict == Verdict::Ok).map(|c| c.message.clone()).collect::<Vec<_>>().join("  |  ");
-                let msg = if msg.is_empty() { checks.iter().map(|c| c.message.clone()).collect::<Vec<_>>().join("  |  ") } else { msg };
-                ui.label(RichText::new(msg).small().color(verdict_color(dark, worst)));
-                ui.end_row();
-            }
-        });
-    });
+    changed
 }
 
 
 // ---------------------------------------------------------------------------------------------
 // subassemblies
 // ---------------------------------------------------------------------------------------------
-
-const SUB_COLOR: Color32 = Color32::from_rgb(150, 110, 215);
 
 /// Text field whose edit is applied when it loses focus (the text is kept between frames under `key`). Returns the new text.
 fn commit_text(ui: &mut egui::Ui, key: impl std::hash::Hash + std::fmt::Debug, current: &str, width: f32) -> Option<String> {
@@ -2118,7 +4059,7 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
         return false;
     };
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Subassembly").strong().color(SUB_COLOR));
+        ui.label(RichText::new("Subassembly").strong().color(theme::subassembly(ui.visuals().dark_mode)));
         ui.label(RichText::new(format!("· instance of '{def_name}' · {n_comp} components, {n_conn} connections inside")).small().weak());
     });
     ui.horizontal(|ui| {
@@ -2205,21 +4146,12 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
             }
         });
     }
-    if changed {
-        if let Some(c) = project.comp_mut(id) {
-            *c = comp;
-        }
+    if changed
+        && let Some(c) = project.comp_mut(id)
+    {
+        *c = comp;
     }
-    for (n, v, unit) in new_params {
-        project.cases.add_param(&n, v);
-        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
-            && p.unit.is_empty()
-            && !unit.is_empty()
-            && omp::units::parse_unit(&unit).is_ok()
-        {
-            p.unit = unit;
-        }
-    }
+    apply_new_params(project, new_params);
     changed
 }
 
@@ -2238,7 +4170,7 @@ fn exposure_section(ui: &mut egui::Ui, project: &mut Project, id: u32) -> bool {
     let interfaces = omp::subassembly::comp_interfaces(project, id);
     let n_exposed = ports.iter().filter(|pt| pt.comp == id).count() + params.iter().flat_map(|sp| sp.targets.iter()).filter(|t| t.comp == id).count();
     let title = if n_exposed > 0 { format!("Subassembly '{def}': ports and parameters ({n_exposed} exposed here)") } else { format!("Subassembly '{def}': ports and parameters") };
-    egui::CollapsingHeader::new(RichText::new(title).strong().color(SUB_COLOR)).id_salt(format!("expose_{id}")).default_open(n_exposed > 0).show(ui, |ui| {
+    egui::CollapsingHeader::new(RichText::new(title).strong().color(theme::subassembly(ui.visuals().dark_mode))).id_salt(format!("expose_{id}")).default_open(n_exposed > 0).show(ui, |ui| {
         ui.label(RichText::new("A port is an interface of this component that the block of the subassembly offers for connections from outside. An exposed parameter is an attribute whose value each instance sets.").small().weak());
         ui.label(RichText::new("Ports").strong());
         for it in &interfaces {
@@ -2317,7 +4249,7 @@ pub fn definition_editor(ui: &mut egui::Ui, project: &mut Project) -> bool {
     let t_end = project.study.t_end;
     let cases = project.cases.clone();
     let ex = ExprCtx::new(&cases);
-    ui.label(RichText::new(format!("Subassembly '{def}'")).strong().color(SUB_COLOR));
+    ui.label(RichText::new(format!("Subassembly '{def}'")).strong().color(theme::subassembly(ui.visuals().dark_mode)));
     ui.label(RichText::new(omp::subassembly::breadcrumb(project).join("  ▸  ")).small().weak());
     ui.label("Description");
     changed |= ui.add(egui::TextEdit::multiline(&mut project.subs[di].description).desired_rows(2).desired_width(f32::INFINITY)).changed();
@@ -2422,16 +4354,7 @@ pub fn definition_editor(ui: &mut egui::Ui, project: &mut Project) -> bool {
         let _ = omp::subassembly::remove_param(project, &def, &n);
         changed = true;
     }
-    for (n, v, unit) in new_params {
-        project.cases.add_param(&n, v);
-        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
-            && p.unit.is_empty()
-            && !unit.is_empty()
-            && omp::units::parse_unit(&unit).is_ok()
-        {
-            p.unit = unit;
-        }
-    }
+    apply_new_params(project, new_params);
     if let Some(e) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique("sub_error"))) {
         ui.colored_label(Color32::from_rgb(235, 90, 80), e);
         if ui.small_button("dismiss").clicked() {

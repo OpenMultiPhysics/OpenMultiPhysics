@@ -68,35 +68,50 @@ pub fn buttons(ui: &mut egui::Ui, d: &mut Doc) -> bool {
     };
     let instance = single.and_then(|(id, is_inst)| is_inst.then_some(id));
     ui.separator();
-    if ui
-        .add_enabled(!group_ids.is_empty(), egui::Button::new("Create subassembly"))
-        .on_hover_text("Group the selected components (shift+click or shift+drag to select several) into one block. The connections that leave the group become its ports. Double-click the block to edit its inside.")
-        .clicked()
-    {
-        changed |= d.canvas.group(&mut d.project, &group_ids);
-    }
-    if ui.add_enabled(instance.is_some(), egui::Button::new("Edit inside")).on_hover_text("Open the selected subassembly on the map (or double-click its block)").clicked()
-        && let Some(id) = instance
-    {
-        changed |= d.canvas.enter_instance(&mut d.project, id);
-    }
-    if ui.add_enabled(instance.is_some(), egui::Button::new("Explode")).on_hover_text("Replace the selected block by the components it contains").clicked()
-        && let Some(id) = instance
-    {
-        match omp::subassembly::explode(&mut d.project, id) {
-            Ok(ids) => {
-                d.canvas.selected = None;
-                d.canvas.multi = if ids.len() >= 2 { ids } else { vec![] };
-                changed = true;
-            }
-            Err(e) => d.canvas.message = Some(e),
+    ui.menu_button("Subassembly ▾", |ui| {
+        ui.set_min_width(185.0);
+        if ui
+            .add_enabled(!group_ids.is_empty(), egui::Button::new("Create subassembly"))
+            .on_hover_text("Group the selected components (shift+click or shift+drag to select several) into one block. The connections that leave the group become its ports. Double-click the block to edit its inside.")
+            .clicked()
+        {
+            changed |= d.canvas.group(&mut d.project, &group_ids);
+            ui.close();
         }
-    }
-    ui.menu_button("Insert subassembly", |ui| {
-        changed |= insert_menu(ui, d);
+        if ui
+            .add_enabled(instance.is_some(), egui::Button::new("Edit inside"))
+            .on_hover_text("Open the selected subassembly on the map (or double-click its block)")
+            .clicked()
+            && let Some(id) = instance
+        {
+            changed |= d.canvas.enter_instance(&mut d.project, id);
+            ui.close();
+        }
+        if ui
+            .add_enabled(instance.is_some(), egui::Button::new("Explode"))
+            .on_hover_text("Replace the selected block by the components it contains")
+            .clicked()
+            && let Some(id) = instance
+        {
+            match omp::subassembly::explode(&mut d.project, id) {
+                Ok(ids) => {
+                    d.canvas.selected = None;
+                    d.canvas.multi = if ids.len() >= 2 { ids } else { vec![] };
+                    changed = true;
+                }
+                Err(e) => d.canvas.message = Some(e),
+            }
+            ui.close();
+        }
+        ui.separator();
+        ui.menu_button("Insert subassembly", |ui| {
+            changed |= insert_menu(ui, d);
+        })
+        .response
+        .on_hover_text("Place an instance of a subassembly of this model, of your library or of a file");
     })
     .response
-    .on_hover_text("Place an instance of a subassembly of this model, of your library or of a file");
+    .on_hover_text("Create, edit, explode, or insert subassemblies");
     if changed {
         // the level may have changed under the selection
         d.canvas.multi.retain(|id| d.project.comp(*id).is_some());

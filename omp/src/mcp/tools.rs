@@ -26,19 +26,49 @@ pub struct Ctx<'a> {
     pub path: &'a mut Option<PathBuf>,
     pub results: &'a mut Vec<CaseResult>,
     pub results_name: &'a mut String,
+    pub opt_result: &'a mut Option<crate::opt::OptimizationResult>,
+    pub mc_result: &'a mut Option<crate::opt::MonteCarloResult>,
+    pub surrogates: &'a mut std::collections::BTreeMap<String, crate::opt::surrogate::SurrogateModel>,
+    pub design_log: &'a mut Vec<crate::opt::DesignLogEntry>,
     /// the model was edited (re-validate, refresh the preview, record an undo step)
     pub touched: bool,
     /// another model was loaded in place of the current one
     pub replaced: bool,
     /// `results` changed
     pub results_changed: bool,
+    /// `opt_result` or `mc_result` changed
+    pub opt_mc_changed: bool,
     /// the model was written to `path` (it is no longer "unsaved")
     pub saved_now: bool,
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(project: &'a mut Project, path: &'a mut Option<PathBuf>, results: &'a mut Vec<CaseResult>, results_name: &'a mut String) -> Self {
-        Ctx { project, path, results, results_name, touched: false, replaced: false, results_changed: false, saved_now: false }
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        project: &'a mut Project,
+        path: &'a mut Option<PathBuf>,
+        results: &'a mut Vec<CaseResult>,
+        results_name: &'a mut String,
+        opt_result: &'a mut Option<crate::opt::OptimizationResult>,
+        mc_result: &'a mut Option<crate::opt::MonteCarloResult>,
+        surrogates: &'a mut std::collections::BTreeMap<String, crate::opt::surrogate::SurrogateModel>,
+        design_log: &'a mut Vec<crate::opt::DesignLogEntry>,
+    ) -> Self {
+        Ctx {
+            project,
+            path,
+            results,
+            results_name,
+            opt_result,
+            mc_result,
+            surrogates,
+            design_log,
+            touched: false,
+            replaced: false,
+            results_changed: false,
+            opt_mc_changed: false,
+            saved_now: false,
+        }
     }
 }
 
@@ -59,11 +89,24 @@ struct LocalState {
     path: Option<PathBuf>,
     results: Vec<CaseResult>,
     results_name: String,
+    opt_result: Option<crate::opt::OptimizationResult>,
+    mc_result: Option<crate::opt::MonteCarloResult>,
+    surrogates: std::collections::BTreeMap<String, crate::opt::surrogate::SurrogateModel>,
+    design_log: Vec<crate::opt::DesignLogEntry>,
 }
 
 impl Local {
     pub fn new() -> Self {
-        Local(Mutex::new(LocalState { project: Project::default(), path: None, results: vec![], results_name: String::new() }))
+        Local(Mutex::new(LocalState {
+            project: Project::default(),
+            path: None,
+            results: vec![],
+            results_name: String::new(),
+            opt_result: None,
+            mc_result: None,
+            surrogates: std::collections::BTreeMap::new(),
+            design_log: vec![],
+        }))
     }
 }
 
@@ -77,7 +120,16 @@ impl Access for Local {
     fn edit(&self, _label: &str, f: EditFn) -> Result<Json, String> {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *g;
-        let mut c = Ctx::new(&mut st.project, &mut st.path, &mut st.results, &mut st.results_name);
+        let mut c = Ctx::new(
+            &mut st.project,
+            &mut st.path,
+            &mut st.results,
+            &mut st.results_name,
+            &mut st.opt_result,
+            &mut st.mc_result,
+            &mut st.surrogates,
+            &mut st.design_log,
+        );
         f(&mut c)
     }
 }
@@ -122,15 +174,37 @@ fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
-/// Time-stepping settings of the circuit engine (a separate object: the `set_study` schema is at the macro recursion limit).
+/// Time-stepping and numerics settings of the circuit engine (separate objects: the `set_study` schema is near the macro recursion limit).
 fn circuit_step_props() -> Json {
     json!({
         "circuit_adaptive": bo("adaptive circuit step with local error control"),
         "circuit_locate_events": bo("land circuit steps on switching instants (PWM edges, diode / comparator crossings)"),
         "circuit_lte_reltol": nu("relative local error tolerance of the adaptive circuit step"),
         "circuit_lte_abstol": nu("absolute local error tolerance of the adaptive circuit step"),
-        "circuit_min_step": nu("smallest adaptive circuit step [s], 0 = automatic"),
-        "circuit_max_step": nu("largest adaptive circuit step [s], 0 = automatic")
+        "circuit_min_step": nu("smallest adaptive circuit step [s], 0 = automatic, else at least 1e-15"),
+        "circuit_max_step": nu("largest adaptive circuit step [s], 0 = automatic"),
+        "circuit_sparse_threshold": int("unknown-count threshold at or above which faer sparse LU replaces dense LU (default 40)"),
+        "circuit_continuation": bo("enable Gmin / source-stepping / pseudo-transient continuation fallback in DC operating point (default true)"),
+        "circuit_step_halving": bo("enable Newton non-convergence rollback and step-halving in transient runs (default true)"),
+        "circuit_logic_vdd_default": nu("default logic rail supply voltage when gates use internal rails [V] (default 1.8)"),
+        "circuit_logic_vil_frac": nu("default normalized low-input logic threshold V_IL / (V_DD - V_SS) in (0, 1) (default 0.3)"),
+        "circuit_logic_vih_frac": nu("default normalized high-input logic threshold V_IH / (V_DD - V_SS) in (0, 1) (default 0.7)")
+    })
+}
+
+/// Settings for `StudyKind::DcSweep` (`set_study` helper keeping `json!` nesting shallow).
+fn dc_sweep_props() -> Json {
+    json!({
+        "dc_sweep_primary_comp": comp_ref("DC sweep primary component name or id (e.g. 'Vin')"),
+        "dc_sweep_primary_attr": st("DC sweep primary attribute key (e.g. 'dc' for el_vsource / el_isource)"),
+        "dc_sweep_start": nu("DC sweep start value [SI unit of primary_attr]"),
+        "dc_sweep_stop": nu("DC sweep stop value [SI unit of primary_attr]"),
+        "dc_sweep_steps": int("DC sweep number of points (>= 2)"),
+        "dc_sweep_log": bo("logarithmic spacing for primary DC sweep (requires positive start and stop)"),
+        "dc_sweep_secondary_enabled": bo("enable nested secondary parameter family sweep (e.g. Vgs curves)"),
+        "dc_sweep_secondary_comp": comp_ref("nested secondary family component name or id"),
+        "dc_sweep_secondary_attr": st("nested secondary family attribute key (e.g. 'dc')"),
+        "dc_sweep_secondary_values": json!({"type": "array", "items": {"type": "number"}, "description": "values of the nested secondary parameter family"})
     })
 }
 
@@ -170,6 +244,17 @@ pub(super) fn obj(props: Json, required: &[&str]) -> Json {
 pub(super) fn comp_ref(d: &str) -> Json {
     json!({"type": ["string", "integer"], "description": d})
 }
+pub(super) fn geom_ref(d: &str) -> Json {
+    json!({"type": ["string", "integer"], "description": d})
+}
+
+fn canonical_tool_name(name: &str) -> &str {
+    match name {
+        "add_geom_feature" => "add_geometry_feature",
+        "define_geom_interface" => "define_geometry_interface",
+        _ => name,
+    }
+}
 
 /// All tools, with their JSON schemas.
 pub fn tool_defs() -> &'static [ToolDef] {
@@ -178,6 +263,7 @@ pub fn tool_defs() -> &'static [ToolDef] {
 }
 
 pub fn tool_def(name: &str) -> Option<&'static ToolDef> {
+    let name = canonical_tool_name(name);
     tool_defs().iter().find(|d| d.name == name)
 }
 
@@ -193,33 +279,37 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({}), &[])),
         t("get_component", ReadOnly, "All attributes (with current values), interfaces and connections of one component.",
             obj(json!({"component": comp_ref("component id or name")}), &["component"])),
-        t("add_component", Edits, "Place a component of a library kind on the model map. Optionally set attributes and connect it to another component in the same call (interfaces are chosen automatically when the pair is obvious). Returns the new id and the interfaces.",
-            obj(json!({"kind": st("component kind id (list_components)"), "name": st("unique name (default: generated)"), "params": json!({"type": "object", "description": "attributes to set, key -> value (see set_params for value formats)"}), "connect_to": comp_ref("existing component to connect to"), "interface": st("interface of the new component for connect_to"), "connect_interface": st("interface of connect_to"), "x": nu("map x of the box centre, canvas units (default: next free slot of a 150 x 120 grid; boxes are 76 x 60; x grows right). arrange_layout replaces it"), "y": nu("map y of the box centre, canvas units (grows down)")}), &["kind"])),
+        t("add_component", Edits, "Place a component of a library kind on the model map. Optionally set attributes and connect it to another component in the same call (interfaces are chosen automatically when the pair is obvious). When x/y are omitted and connect_to is given, places the new component aligned beside or below connect_to so wires start horizontal/vertical. Returns the new id and the interfaces.",
+            obj(json!({"kind": st("component kind id (list_components)"), "name": st("unique name (default: generated)"), "params": json!({"type": "object", "description": "attributes to set, key -> value (see set_params for value formats)"}), "connect_to": comp_ref("existing component to connect to"), "interface": st("interface of the new component for connect_to"), "connect_interface": st("interface of connect_to"), "x": nu("map x of the box centre, canvas units (default: aligned with connect_to if given, else next free grid slot; boxes are 76 x 60; x grows right). arrange_layout replaces it"), "y": nu("map y of the box centre, canvas units (grows down)")}), &["kind"])),
         t("remove_component", Edits, "Delete a component and its connections.",
             obj(json!({"component": comp_ref("component id or name")}), &["component"])),
         t("rename_component", Edits, "Rename a component (names are unique).",
             obj(json!({"component": comp_ref("component id or name"), "name": st("new name")}), &["component", "name"])),
+        t("move_component", Edits, "Move a component box to (x, y) canvas coordinates (box centre; x grows right, y grows down) and optionally resize it (w, h). Use to nudge a component when arrange_layout reports a remaining overlap or line-through-box, to fine-tune alignment, or to match w on vertically stacked facing components / h on horizontally adjacent facing components so parallel wires stay straight vertical or horizontal without short Z-jog segments.",
+            obj(json!({"component": comp_ref("component id or name"), "x": nu("new box centre x [canvas units, grows right]"), "y": nu("new box centre y [canvas units, grows down]"), "w": nu("optional box width [canvas units, default 76, range 30..600]"), "h": nu("optional box height [canvas units, default 60, range 24..500]"), "reset_size": bo("reset box size to default (76 x 60)")}), &["component"])),
         t("set_params", Edits, "Set one or more attributes of a component. Values: numbers (SI units unless the attribute says otherwise), vec3 as [x, y, z], booleans, choice names (case-insensitive), \"[param]\" to reference a case parameter, functions of time as a number (constant), \"sine(amp, freq_hz)\", {\"type\":\"sine\",\"amp\":1,\"freq\":2}, {\"type\":\"step\",\"t0\":0,\"y0\":0,\"t1\":1,\"y1\":5}, {\"type\":\"pulse\",\"t_on\":0,\"t_off\":0.1,\"value\":1}, {\"type\":\"ramp\",\"y0\":0,\"slope\":1}, {\"type\":\"poly\",\"c\":[0,1]} or a table [[x, y], …]. All values are checked before any is applied.",
             obj(json!({"component": comp_ref("component id or name"), "params": json!({"type": "object", "description": "attribute key (or label) -> value"})}), &["component", "params"])),
         t("set_param", Edits, "Set a single attribute (same value formats as set_params).",
             obj(json!({"component": comp_ref("component id or name"), "key": st("attribute key"), "value": any("new value")}), &["component", "key", "value"])),
-        t("connect", Edits, "Wire interfaces together. Interfaces may be omitted when the pair is unambiguous (otherwise the compatible pairs are listed). Only interfaces of the same domain connect; the model rules are checked. Use 'links' for several connections at once.",
-            obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "interface_a": st("interface of a"), "interface_b": st("interface of b"), "links": json!({"type": "array", "description": "several connections: [{a, b, interface_a?, interface_b?}, …]", "items": {"type": "object"}})}), &[])),
+        t("connect", Edits, "Wire interfaces together. Interfaces may be omitted when the pair is unambiguous (otherwise the compatible pairs are listed). Only interfaces of the same domain connect; the model rules are checked. Optionally pass 'points' ([[x, y], ...]) for explicit 90° orthogonal routing. Use 'links' for several connections at once.",
+            obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "interface_a": st("interface of a"), "interface_b": st("interface of b"), "points": json!({"type": "array", "description": "optional bend points [[x, y], ...] in canvas units for 90° orthogonal routing", "items": {"type": "array", "items": {"type": "number"}}}), "links": json!({"type": "array", "description": "several connections: [{a, b, interface_a?, interface_b?, points?}, …]", "items": {"type": "object"}})}), &[])),
         t("disconnect", Edits, "Remove the connections between two components (or, with only 'a', all connections of that component; with interface_a, of that interface).",
             obj(json!({"a": comp_ref("component"), "b": comp_ref("other component (optional)"), "interface_a": st("only connections at this interface of a"), "interface_b": st("only connections at this interface of b")}), &["a"])),
-        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = steady-state frequency-domain / AC sweep), time range and step, output interval, integrator, solver, gravity, modal and frequency-sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*). The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
+        t("set_connection_points", Edits, "Set explicit polyline bend points [[x, y], ...] on an existing connection to route it with clean 90° horizontal/vertical turns around boxes or crossings. Pass an empty list [] to clear bend points back to a direct line.",
+            obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "interface_a": st("interface of a (optional when only one connection joins a and b)"), "interface_b": st("interface of b (optional when only one connection joins a and b)"), "points": json!({"type": "array", "description": "ordered bend points [[x, y], ...] in canvas units from a toward b (empty [] clears bend points)", "items": {"type": "array", "items": {"type": "number"}}})}), &["a", "b", "points"])),
+        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = Steady State / AC sweep / time-harmonic MQS, dc_sweep = DC parametric sweep with optional nested family), time range and step (down to 1e-15 s for pure electrical / thermal / magnetic models without Chrono mechanics, else >= 1e-8 s), output interval, integrator, solver, gravity, modal / frequency / dc_sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*). The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
             obj(json!({
-                "kind": st("transient | static | modal | frequency (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, and the AC sweep of a circuit). Static and modal studies ignore circuits, heat networks and gas networks; CFD runs in transient only"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 (scientific notation such as 1e-6 is fine)"), "out_dt": nu("output interval [s], at least 1e-8"),
+                "kind": st("transient | static | modal | frequency | dc_sweep (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, AC sweep of a circuit, and time-harmonic MQS; static solves equilibrium, steady heat, magnetostatics, and circuit DC operating point; dc_sweep sweeps a circuit source/attribute with optional nested family). Modal ignores circuits, magnetics, heat, gas and refrigerant; Static ignores gas networks; CFD runs in transient only"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 with Chrono mechanics or 1e-15 for pure electrical / thermal / magnetic models (scientific notation such as 1e-12 is fine)"), "out_dt": nu("output interval [s], at least 1e-8 (or 1e-15 without Chrono mechanics)"),
                 "integrator": st("euler_linearized | euler_implicit | hht | newmark"), "solver": st("sparse_qr | sparse_lu | pardiso | mumps | admm | bb | apgd | psor"),
                 "gravity": json!({"type": "array", "items": {"type": "number"}, "description": "[gx, gy, gz] m/s²"}), "max_iters": int("Newton iterations"), "tol": nu("solver tolerance"),
                 "n_modes": int("number of modes (modal)"), "damped_modal": bo("damped modes"), "modal_preload": bo("static pre-load before the modal analysis"), "static_nonlinear": bo("nonlinear static"),
                 "f_min": nu("sweep start [Hz]"), "f_max": nu("sweep end [Hz]"), "n_freq": int("sweep points"), "freq_log": bo("logarithmic spacing"), "loss_factor": nu("structural loss factor η"),
                 "contact_method": st("smc | nsc"), "contact_model": st("hertz | hooke | flores | coulomb"), "multicore": st("auto | on | off"), "threads": int("OpenMP threads (0 = all)"),
                 "collision_envelope": nu("m (0 = automatic: NSC half the smallest half dimension of each body, at most 0.03; SMC none)"), "collision_margin": nu("m (0 = automatic: 2 % of the smallest half dimension of each body, at most 0.01)"), "stiff_contact": bo("SMC contact Jacobians in the implicit integration (stable for stiff contacts at large steps; needs a direct solver; impacts lose restitution through numerical damping at coarse steps)"),
-                "circuit_method": st("tr_bdf2 | trapezoidal | bdf2 | backward_euler (circuit integration rule)"), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-8"), "circuit_sw_points": nu("circuit steps per switching period"),
+                "circuit_method": st("tr_bdf2 | trapezoidal | bdf2 | backward_euler (circuit integration rule)"), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-15"), "circuit_sw_points": nu("circuit steps per switching period"),
                 "circuit_max_iter": int("circuit iterations per step"), "circuit_reltol": nu("circuit relative tolerance"), "circuit_abstol": nu("circuit absolute tolerance"), "circuit_dc_init": bo("start the transient circuit from its DC operating point"), "ambient_temperature": nu("ambient temperature of the circuit self-heating models [°C]"),
                 "chem_rtol": nu("Cantera reactor relative tolerance (0 = default)"), "chem_atol": nu("Cantera reactor absolute tolerance (0 = default)"), "ignition_rise": nu("temperature rise [K] that marks an ignition"),
-                "flame_transport": st("mixture_averaged | multicomponent | unity_lewis"), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[]).with_props(circuit_step_props())),
+                "flame_transport": st("mixture_averaged | multicomponent | unity_lewis"), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[]).with_props(circuit_step_props()).with_props(dc_sweep_props())),
         t("set_model_info", Edits, "Rename the model or change its description.",
             obj(json!({"name": st("model name"), "description": st("description")}), &[])),
         t("set_case_param", Edits, "Create or change a case parameter (a named value with one entry per case). Attributes refer to it as \"[name]\". 'values' with more entries than there are cases adds cases; a single 'value' applies to every case.",
@@ -229,7 +319,7 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"case": int("case index (see model_summary)"), "name": st("new name"), "active": bo("run this case")}), &["case"])),
         t("add_case", Edits, "Add a case (it copies the parameter values of the last case).", obj(json!({"name": st("case name")}), &[])),
         t("remove_case", Edits, "Delete a case.", obj(json!({"case": int("case index (see model_summary)")}), &["case"])),
-        t("arrange_layout", Edits, "Tidy the whole model map so people can follow it: components go into lanes by physics (controllers on top, then electrical, refrigerant, gas, CFD, shaft, 3D mechanics, acoustics, heat at the bottom) with the energy / signal flow left to right, grounds and boundary conditions beside what they act on, box sizes by role (central parts and devices larger, grounds and probes compact), and bend points for lines that would run through a box. Replaces every position and box size, so call it after the last add_component (again after later changes) on models you built, and not on a map the user arranged by hand unless asked. Returns what is left: box overlaps, lines through boxes, line crossings, label collisions (aim for 0 overlaps and 0 lines through boxes, few crossings).", obj(json!({}), &[])),
+        t("arrange_layout", Edits, "Tidy the whole model map so people can follow it: components go into aligned lanes by physics (controllers on top, then electrical, magnetic, refrigerant, gas, CFD, shaft, 3D mechanics, acoustics, heat at the bottom) with the energy / signal flow left to right, grounds and boundary conditions beside what they act on, box sizes by role (central parts and devices larger, grounds and probes compact; matching facing widths/heights where needed so parallel wires stay straight without short Z-jogs), and 90° orthogonal bend points for clean routing around boxes. Replaces every position, box size and bend point, so call it after wiring (and again after structural edits) on models you built, and not on a map the user arranged by hand unless asked. Returns a summary line plus JSON diagnostics (ok, box_overlaps, lines_through_boxes, line_crossings, label_collisions, total_length, overlapping_boxes, lines_through_boxes_detail, components, advice) so you can fix any remaining issue with move_component or set_connection_points.", obj(json!({}), &[])),
         t("validate_model", ReadOnly, "Run the model checks and list errors and warnings (errors block a run).", obj(json!({}), &[])),
         t("run_study", Runs, "Validate and run the study on the active cases (or the given case indices); returns compact results: per channel final / min / max, modes, spectrum peaks, metrics, error and log tail. Can take minutes for large models; the results also open in the app's Results view. Use get_results for more.",
             obj(json!({"cases": json!({"type": "array", "items": {"type": "integer"}, "description": "case indices to run (default: all active cases)"}), "query": st("only report channels / spectra whose component or name contains this text"), "max_channels": int("most channels reported per case (default 24)"), "timeout_s": nu("stop after this many seconds (default 900)")}), &[])),
@@ -241,9 +331,117 @@ fn build_defs() -> Vec<ToolDef> {
         t("new_model", Replaces, "Start an empty model.", obj(json!({"name": st("model name")}), &[])),
         t("open_model", Files, "Open a model file (.json or .ompr, with results if it has any); replaces the open model.", obj(json!({"path": st("file path")}), &["path"])),
         t("save_model", Files, "Save the model to a .json file, or to a .ompr file together with the last results (with_results).", obj(json!({"path": st("file path (default: the file the model came from)"), "with_results": bo("store the results too (.ompr)")}), &[])),
+        t("list_geometries", ReadOnly, "List every shared GeometryAsset in the model (id, name, dimension, feature summary, regions, interfaces, meshing settings, and which components bind each asset). Use get_geometry for all features, selector details, and node IDs.",
+            obj(json!({}), &[])),
+        t("get_geometry", ReadOnly, "Inspect a GeometryAsset in full: every feature (#id, op, name, enabled, region, parameters), regions, interfaces (selectors and node overrides), MeshSpec, bound components, and optional mesh node IDs and [x, y, z] m coordinates (with optional near/radius spatial filter for add_nodes/remove_nodes).",
+            obj(json!({
+                "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                "include_nodes": bo("include mesh node IDs and [x, y, z] m coordinates (default false; automatically true when 'near' is given)"),
+                "near": json!({"type": "array", "items": {"type": "number"}, "description": "optional [x, y, z] m point to filter/sort mesh nodes by distance"}),
+                "radius": nu("optional radius [m] around 'near' to filter nodes"),
+                "max_nodes": int("maximum mesh nodes to return when include_nodes or near is given (default 50, max 200)"),
+                "case": int("case index for evaluating parametric preview/mesh (default 0)")
+            }), &["asset"])),
+        t("create_geometry", Edits, "Create a 1D, 2D, or 3D GeometryAsset (empty or from a parametric preset primitive, or with embedded_b64 import bytes) and return its asset_id. For file-path imports from disk, use import_geometry.",
+            obj(json!({
+                "name": st("unique asset name (default: generated)"),
+                "dim": st("1D | 2D | 3D (default: inferred from preset, else 3D)"),
+                "preset": st("optional initial shape: 3D (Box, Sphere, Cylinder, Cone, Torus, Ellipsoid), 2D (Rect, Circle, Ellipse, Polygon, RegularPolygon, AirfoilNaca), 1D (Line, Arc, Polyline, Helix, Spline)"),
+                "params": json!({"type": "object", "description": "optional preset fields (numbers, unit strings like '20 mm', or '[param]' expressions). 3D: Box {center [m], size [m], rot_deg [deg]}, Sphere {center [m], radius [m]}, Cylinder {a [m], b [m], radius [m]}, Cone {a [m], b [m], ra [m], rb [m]}, Torus {center [m], axis, major [m], minor [m]}, Ellipsoid {center [m], semi [m]}. 2D: Rect {center [m], size [m], angle_deg [deg]}, Circle {center [m], radius [m]}, Ellipse {center [m], semi [m], angle_deg [deg]}, Polygon {pts [[x,y] m]}, RegularPolygon {center [m], radius [m], sides, angle_deg [deg]}, AirfoilNaca {code, chord [m], origin [m], angle_deg [deg], n_pts}. 1D: Line {a [m], b [m]}, Arc {center [m], start [m], axis, angle_deg [deg]}, Polyline {pts [[x,y,z] m], closed}, Helix {center [m], axis, radius [m], pitch [m], turns}, Spline {ctrl [[x,y,z] m], closed, samples}"}),
+                "plane_origin": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane origin [x, y, z] m (default [0, 0, 0])"}),
+                "plane_rot": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane Euler angles [rx, ry, rz] deg (default [0, 0, 0])"})
+            }), &[])),
+        t("import_geometry", Files, "Import a CAD, mesh, or points file from disk into a new GeometryAsset (or append an import feature to an existing asset when 'asset' is given). Supports STEP/IGES/BREP/STL/OBJ (SurfaceImport / ShellMeshImport), .msh/.inp/.vtk (VolumeImport), and .csv (PointsCsv).",
+            obj(json!({
+                "path": st("file path on disk to import (alias: import_path)"),
+                "asset": geom_ref("optional existing geometry asset id or name to append the import feature to (omit to create a new asset)"),
+                "name": st("unique asset name (when creating a new asset) or feature name (when appending to 'asset')"),
+                "dim": st("1D | 2D | 3D (for new asset; default inferred from file extension or import_kind)"),
+                "import_kind": st("optional import kind override: surface | volume | shell | points"),
+                "op": st("boolean op when appending to an existing asset: Union | Subtract | Intersect | Partition (default Union)"),
+                "region": st("optional multi-region tag name when appending to an existing asset"),
+                "scale": nu("import scale factor (default 1)"),
+                "offset": json!({"type": "array", "items": {"type": "number"}, "description": "import offset [x, y, z] m (default [0, 0, 0])"}),
+                "crease": nu("import crease angle [deg] (default 30)"),
+                "embed": bo("embed the imported bytes as base64 in the model so it is portable without the external file (default false)"),
+                "plane_origin": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane origin [x, y, z] m for a new 2D asset (default [0, 0, 0])"}),
+                "plane_rot": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane Euler angles [rx, ry, rz] deg for a new 2D asset (default [0, 0, 0])"})
+            }), &["path"])),
+        t("delete_geometry", Edits, "Delete a GeometryAsset, unbinding any components using it, disabling/clearing Profile references in other assets, and pruning dangling connections.",
+            obj(json!({"asset": geom_ref("geometry asset id or name (list_geometries)")}), &["asset"])),
+        t("rename_geometry", Edits, "Rename a GeometryAsset (names are unique across project geometries).",
+            obj(json!({"asset": geom_ref("geometry asset id or name (list_geometries)"), "name": st("new unique geometry asset name")}), &["asset", "name"])),
+        t("duplicate_geometry", Edits, "Deep-clone an existing GeometryAsset with a new unique name and return its asset_id.",
+            obj(json!({"asset": geom_ref("geometry asset id or name to clone"), "name": st("optional new name (default: '<source name> Copy' made unique)")}), &["asset"])),
+        t("add_geometry_feature", Edits, "Append, update, or remove a GeomFeature on a GeometryAsset (numeric fields support literal values, unit strings like '20 mm', or '[param]' expressions; for file-path imports from disk, use import_geometry) and evaluate preview bounds and mass properties.",
+            obj(json!({
+                "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                "action": st("append | update | remove (default append)"),
+                "feature_id": int("feature id (required for update / remove; optional for append)"),
+                "name": st("feature name"),
+                "enabled": bo("whether feature is enabled (default true)"),
+                "op": st("Union | Subtract | Intersect | Partition | Modify (default Union for shapes, Modify for Transform/Fillet/Chamfer, Partition for CompoundPartition)"),
+                "region": st("optional multi-region tag name"),
+                "shape": json!({"type": "object", "description": "shape/modifier object with 'type' (strictly rejects unknown fields). 1D: Line {a [m], b [m]}, Arc {center [m], start [m], axis, angle_deg [deg]}, Polyline {pts [[x,y,z] m], closed?}, Helix {center [m], axis, radius [m], pitch [m], turns?}, Spline {ctrl [[x,y,z] m], closed?, samples?}, PointsCsv {embedded_b64, path?, sha256?, scale?, offset? [m], crease? [deg]}. 2D: Rect {center [m], size [m], angle_deg? [deg]}, Circle {center [m], radius [m]}, Ellipse {center [m], semi [m], angle_deg? [deg]}, Polygon {pts [[x,y] m]}, RegularPolygon {center [m], radius [m], sides?, angle_deg? [deg]}, AirfoilNaca {code?, chord [m], origin [m], angle_deg? [deg], n_pts?}, Sketch {start [m], segs [{type: Line{to}|Arc{mid,to}|Quad{c,to}|Cubic{c1,c2,to}|Spline{through}}], closed?}, ShellMeshImport {embedded_b64, ...}. 3D: Box {center [m], size [m], rot_deg? [deg]}, Sphere {center [m], radius [m]}, Cylinder {a [m], b [m], radius [m]}, Cone {a [m], b [m], ra [m], rb [m]}, Torus {center [m], axis, major [m], minor [m]}, Ellipsoid {center [m], semi [m]}, Extrude2D {profile ({asset_id, profile?} or {features:[...]}), origin? [m], rot_deg? [deg], dir [m]}, Revolve2D {profile, origin? [m], rot_deg? [deg], axis_origin? [m], axis_dir?, angle_deg? [deg]}, SurfaceImport {embedded_b64, ...}, VolumeImport {embedded_b64, ...}. Modifiers: Transform {translate? [m], rot_deg? [deg], scale?}, Fillet {edge_ids, radius [m]}, Chamfer {edge_ids, dist [m]}, CompoundPartition {targets}"})
+            }), &["asset"])),
+        t("define_geometry_interface", Edits, "Add, update, or remove a named Face/Line/Point/Volume interface on a GeometryAsset via GeomSelector rules and optional NodeOverride node IDs or spatial points, then synchronize component interfaces.",
+            obj(json!({
+                "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                "name": st("interface name (creates or updates by name)"),
+                "remove": bo("remove this named interface (default false)"),
+                "entity_kind": st("Face | Line | Point | Volume (default: Face for 3D, Line for 2D, Point for 1D)"),
+                "selectors": json!({"type": "array", "items": {"type": "object"}, "description": "list of selector objects with 'type' (strictly rejects unknown fields): Plane {point [m], normal, tol? [m]}, Box {min [m], max [m]}, Sphere {center [m], radius [m]}, Nearest {point [m]}, CadFace {feature?, face}, CadEdge {feature?, edge}, CadVertex {feature?, vertex}, Tangent {seed [m], angle_deg? [deg]}, TangentEdge {seed [m], angle_deg? [deg], crease? [deg]}, Region {name}, All {}"}),
+                "selector": json!({"type": "object", "description": "single selector object (same schema as 'selectors' items)"}),
+                "surface_only": bo("restrict selection to boundary surface (default true, false for Volume)"),
+                "frame_axis": json!({"type": "array", "items": {"type": "number"}, "description": "optional [x, y, z] frame axis direction"}),
+                "domain": st("optional default domain: Mech | Heat | Fluid | Acoustic | Electric | Gas | Shaft | Vehicle | Signal | Refrigerant | Valvetrain"),
+                "add_nodes": json!({"type": "array", "items": {"type": "integer"}, "description": "optional mesh node IDs to force-include via NodeOverride (inspect IDs with get_geometry)"}),
+                "remove_nodes": json!({"type": "array", "items": {"type": "integer"}, "description": "optional mesh node IDs to exclude via NodeOverride"}),
+                "add_points": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "optional [[x, y, z], ...] m points snapped to nearest boundary node and added via NodeOverride"}),
+                "remove_points": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "optional [[x, y, z], ...] m points snapped to nearest boundary node and excluded via NodeOverride"})
+            }), &["asset", "name"])),
+        t("mesh_geometry", Edits, "Configure MeshSpec (enabled, shape, preset, size, min_size, growth) on a GeometryAsset and run meshing on a bounded worker thread; defaults shape from bound FE components and rejects mismatched explicit shape; returns node/element counts, MeshQuality metrics, and resolved interface node counts.",
+            obj(json!({
+                "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                "enabled": bo("enable meshing (default true)"),
+                "shape": st("element shape: 1D (Seg2, Seg3), 2D (Tri3, Tri6, Quad4, Quad8), 3D (Tet4, Tet10, Hex8, Hex20); defaults from bound FE component if omitted"),
+                "preset": st("auto-sizing density preset: very_coarse | coarse | medium | fine | very_fine | custom"),
+                "size": nu("target element size [m] (sets preset to custom; cannot be combined with a non-custom 'preset')"),
+                "min_size": nu("minimum element size [m]"),
+                "growth": nu("mesh size growth rate (>= 1.0)"),
+                "auto_refine": bo("automatic curvature/feature refinement and adaptive retry"),
+                "crease_angle": nu("surface crease angle [deg]"),
+                "case": int("case index for evaluating parametric dimensions (default 0)"),
+                "timeout_s": nu("stop meshing after this many seconds (default 60)")
+            }), &["asset"])),
+        t("bind_component_geometry", Edits, "Bind a component to a compatible GeometryAsset (validating component kind/dimension, optional region, and optional 2D open profile), synchronize geometry interfaces, prune dangling connections, and return updated interfaces.",
+            obj(json!({
+                "component": comp_ref("component id or name"),
+                "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                "region": st("optional multi-region tag name on the asset"),
+                "profile": st("optional 2D open profile name on the asset (e.g. 'wall')")
+            }), &["component", "asset"])),
+        t("get_mag_regions", ReadOnly, "Read Component::mag_regions (inline multi-region JSON) on a magnetic domain component (mag_domain_2d, mag_domain_axi, mag_domain_3d).",
+            obj(json!({"component": comp_ref("magnetic domain component id or name")}), &["component"])),
+        t("set_mag_regions", Edits, "Write or clear Component::mag_regions (inline multi-region JSON) on a magnetic domain component (mag_domain_2d, mag_domain_axi, mag_domain_3d). Accepts a JSON array of region objects, {\"regions\": [...]}, a JSON string, or null to clear.",
+            obj(json!({
+                "component": comp_ref("magnetic domain component id or name"),
+                "regions": any("JSON array [{\"name\", \"material\", \"features\": [{\"op\": \"Union|Subtract|Intersect\", \"shape\": {...}}], \"sigma\"?, \"j_src\"?, \"pm_dir\"?, \"bh_points\"?, \"use_total_potential\"?}, ...], {\"regions\": [...]}, JSON string, or null to clear")
+            }), &["component", "regions"])),
+        t("ensure_stdcell", Edits, "Ensure a built-in CMOS standard-cell subassembly definition is loaded into the model (cmos_inv, cmos_nand2, cmos_nor2, cmos_tg, cmos_sram6t, cmos_dff, cmos_ha, cmos_fa), and optionally place an instance on the open level.",
+            obj(json!({
+                "name": st("built-in standard cell name: cmos_inv | cmos_nand2 | cmos_nor2 | cmos_tg | cmos_sram6t | cmos_dff | cmos_ha | cmos_fa"),
+                "place": bo("also place an instance on the open level (default false)"),
+                "instance_name": st("instance name when place is true (default: cell name, made unique)"),
+                "params": json!({"type": "object", "description": "optional exposed parameter overrides when place is true (e.g. wn, wp, l, tp_lh, tp_hl)"}),
+                "x": nu("map x of the placed instance centre"),
+                "y": nu("map y of the placed instance centre")
+            }), &["name"])),
     ];
     // subassemblies (groups of components with exposed ports and parameters)
     v.extend(super::sub::defs());
+    // design-space optimization, surrogates, and Monte Carlo UQ
+    v.extend(super::opt::defs());
     v
 }
 
@@ -258,6 +456,9 @@ pub fn check_args(def: &ToolDef, args: &Json) -> Result<(), String> {
     }
     for (k, v) in a {
         let Some(p) = props.get(k) else {
+            if def.name == "create_geometry" && matches!(k.as_str(), "import_path" | "import_kind") {
+                return Err("create_geometry does not read files from disk; use import_geometry instead".into());
+            }
             let keys: Vec<&String> = props.keys().collect();
             return Err(format!("{}: unknown argument '{k}'; arguments: {}", def.name, keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ")));
         };
@@ -294,8 +495,28 @@ pub fn check_args(def: &ToolDef, args: &Json) -> Result<(), String> {
 /// `channels` (now `query`, as in `get_results`).
 fn former_names(tool: &str, mut args: Json) -> Json {
     const RENAMED: [(&str, &str); 4] = [("port_a", "interface_a"), ("port_b", "interface_b"), ("connect_port", "connect_interface"), ("port", "interface")];
+    const LINK_RENAMED: [(&str, &str); 6] = [("port_a", "interface_a"), ("port_b", "interface_b"), ("connect_port", "connect_interface"), ("port", "interface"), ("pts", "points"), ("bend_points", "points")];
     // (tool, former name, name)
-    const TOOL_RENAMED: [(&str, &str, &str); 3] = [("update_case", "index", "case"), ("remove_case", "index", "case"), ("run_study", "channels", "query")];
+    const TOOL_RENAMED: [(&str, &str, &str); 18] = [
+        ("update_case", "index", "case"),
+        ("remove_case", "index", "case"),
+        ("run_study", "channels", "query"),
+        ("import_geometry", "import_path", "path"),
+        ("get_geometry", "asset_id", "asset"),
+        ("import_geometry", "asset_id", "asset"),
+        ("delete_geometry", "asset_id", "asset"),
+        ("rename_geometry", "asset_id", "asset"),
+        ("duplicate_geometry", "asset_id", "asset"),
+        ("add_geometry_feature", "asset_id", "asset"),
+        ("define_geometry_interface", "asset_id", "asset"),
+        ("mesh_geometry", "asset_id", "asset"),
+        ("bind_component_geometry", "asset_id", "asset"),
+        ("bind_component_geometry", "geometry", "asset"),
+        ("connect", "pts", "points"),
+        ("connect", "bend_points", "points"),
+        ("set_connection_points", "pts", "points"),
+        ("set_connection_points", "bend_points", "points"),
+    ];
     fn rename(o: &mut serde_json::Map<String, Json>, pairs: &[(&str, &str)]) {
         for (old, new) in pairs {
             if let Some(v) = o.remove(*old)
@@ -305,13 +526,14 @@ fn former_names(tool: &str, mut args: Json) -> Json {
             }
         }
     }
-    let own: Vec<(&str, &str)> = TOOL_RENAMED.iter().filter(|(t, _, _)| *t == tool).map(|(_, old, new)| (*old, *new)).collect();
+    let canon = canonical_tool_name(tool);
+    let own: Vec<(&str, &str)> = TOOL_RENAMED.iter().filter(|(t, _, _)| *t == canon).map(|(_, old, new)| (*old, *new)).collect();
     if let Some(o) = args.as_object_mut() {
         rename(o, &RENAMED);
         rename(o, &own);
         for l in o.get_mut("links").and_then(|l| l.as_array_mut()).into_iter().flatten() {
             if let Some(lo) = l.as_object_mut() {
-                rename(lo, &RENAMED);
+                rename(lo, &LINK_RENAMED);
             }
         }
     }
@@ -320,15 +542,25 @@ fn former_names(tool: &str, mut args: Json) -> Json {
 
 /// Runs a tool and returns its text result, or the error text. Model edits go through `acc`.
 pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
-    let def = tool_def(name).ok_or_else(|| format!("unknown tool '{name}'; tools: {}", tool_defs().iter().map(|d| d.name).collect::<Vec<_>>().join(", ")))?;
+    let raw_name = name;
+    let name = canonical_tool_name(raw_name);
+    let def = tool_def(name).ok_or_else(|| format!("unknown tool '{raw_name}'; tools: {}", tool_defs().iter().map(|d| d.name).collect::<Vec<_>>().join(", ")))?;
     let args = if args.is_null() { json!({}) } else { former_names(name, args.clone()) };
     check_args(def, &args)?;
-    let out = if name == "run_study" {
-        run_study(acc, &args, cancel)
-    } else {
-        let (n, a) = (name.to_string(), args.clone());
-        let effect = def.effect;
-        acc.edit(name, Box::new(move |c| edit_tool(c, &n, &a, effect).map(Json::String))).map(|j| j.as_str().unwrap_or("").to_string())
+    let out = match name {
+        "run_study" => run_study(acc, &args, cancel),
+        "mesh_geometry" => geom_tools::mesh_geometry(acc, &args, cancel),
+        "run_doe" => super::opt::run_doe(acc, &args, cancel),
+        "run_optimization" => super::opt::run_optimization(acc, &args, cancel),
+        "run_monte_carlo" => super::opt::run_monte_carlo(acc, &args, cancel),
+        "train_surrogate" => super::opt::train_surrogate(acc, &args, cancel),
+        "screen_surrogate" => super::opt::screen_surrogate(acc, &args, cancel),
+        "promote_and_verify" => super::opt::promote_and_verify(acc, &args, cancel),
+        _ => {
+            let (n, a) = (name.to_string(), args.clone());
+            let effect = def.effect;
+            acc.edit(name, Box::new(move |c| edit_tool(c, &n, &a, effect).map(Json::String))).map(|j| j.as_str().unwrap_or("").to_string())
+        }
     };
     out.map(|s| clip(&s, MAX_OUT)).map_err(|e| clip(&e, 3000))
 }
@@ -355,11 +587,19 @@ fn pos_arg(a: &Json, k: &str) -> Result<Option<f64>, String> {
         o => Ok(o),
     }
 }
-/// A time step / interval argument: finite and at least the smallest supported step (1e-8 s).
-fn step_arg(a: &Json, k: &str) -> Result<Option<f64>, String> {
+/// A time step / interval argument: finite and at least `min_dt` (`1e-15 s` for pure
+/// electrical/thermal/magnetic models, `1e-8 s` when Chrono mechanics are present).
+fn step_arg(a: &Json, k: &str, min_dt: f64) -> Result<Option<f64>, String> {
     match f_arg(a, k)? {
         Some(x) if x < 0.0 => Err(format!("'{k}' must not be negative")),
-        Some(x) if x < crate::model::MIN_TIME_STEP => Err(format!("'{k}' must be at least {} s", fmt_num(crate::model::MIN_TIME_STEP))),
+        Some(x) if !x.is_finite() || x < min_dt => {
+            let hint = if min_dt > crate::model::MIN_CIRCUIT_STEP {
+                " (pure electrical, thermal, or magnetic models without Chrono mechanics allow down to 1e-15 s; add those components before lowering dt)"
+            } else {
+                ""
+            };
+            Err(format!("'{k}' must be at least {} s{hint}", fmt_num(min_dt)))
+        }
         o => Ok(o),
     }
 }
@@ -518,6 +758,7 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
             c.project.rename(id, &new);
             Ok(format!("renamed {old} -> {new}"))
         }
+        "move_component" => move_component(c.project, a),
         "set_params" => {
             let id = find_arg(c.project, a, "component")?;
             let m = arg(a, "params").and_then(|p| p.as_object()).ok_or("'params' must be an object {key: value}")?;
@@ -531,7 +772,8 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         }
         "connect" => connect(c.project, a),
         "disconnect" => disconnect(c.project, a),
-        "set_study" => set_study(&mut c.project.study, a),
+        "set_connection_points" => set_connection_points(c.project, a),
+        "set_study" => set_study(c.project, a),
         "set_model_info" => {
             if let Some(n) = s_arg(a, "name") {
                 c.project.name = n.to_string();
@@ -579,16 +821,7 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
             c.project.cases.remove_case(i);
             Ok(format!("removed case {i}; {} case(s) left", c.project.cases.cases.len()))
         }
-        "arrange_layout" => {
-            *c.project = crate::demos::layout::arrange(c.project.clone());
-            let q = crate::demos::layout_flow::quality(c.project);
-            let n = c.project.components.len();
-            let mut s = format!("model map arranged ({n} components): {} box overlaps, {} lines through boxes, {} line crossings, {} label collisions", q.overlap, q.line_box, q.line_line, q.label);
-            if q.overlap + q.line_box + q.line_line + q.label > 0 {
-                s += "\nto reduce what is left: remove redundant connections, or wire several parts through one common component, then arrange again";
-            }
-            Ok(s)
-        }
+        "arrange_layout" => arrange_layout_tool(c.project),
         "validate_model" => Ok(validate_text(c.project)),
         "get_results" => get_results(c, a),
         "list_examples" => list_examples(a),
@@ -600,13 +833,31 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
             }
             *c.path = None;
             c.results.clear();
+            *c.opt_result = None;
+            *c.mc_result = None;
+            c.surrogates.clear();
+            c.design_log.clear();
             c.results_changed = true;
+            c.opt_mc_changed = true;
             c.replaced = true;
             Ok(format!("new empty model '{}'", c.project.name))
         }
         "open_model" => open_model(c, a),
         "save_model" => save_model(c, a),
-        other => match super::sub::call(c, other, a) {
+        "list_geometries" => Ok(geom_tools::list_geometries(c.project)),
+        "get_geometry" => geom_tools::get_geometry(c.project, a),
+        "create_geometry" => geom_tools::create_geometry(c.project, a),
+        "import_geometry" => geom_tools::import_geometry(c.project, a),
+        "delete_geometry" => geom_tools::delete_geometry(c.project, a),
+        "rename_geometry" => geom_tools::rename_geometry(c.project, a),
+        "duplicate_geometry" => geom_tools::duplicate_geometry(c.project, a),
+        "add_geometry_feature" | "add_geom_feature" => geom_tools::add_geometry_feature(c.project, a),
+        "define_geometry_interface" | "define_geom_interface" => geom_tools::define_geometry_interface(c.project, a),
+        "bind_component_geometry" => geom_tools::bind_component_geometry(c.project, a),
+        "get_mag_regions" => get_mag_regions(c.project, a),
+        "set_mag_regions" => set_mag_regions(c.project, a),
+        "ensure_stdcell" => ensure_stdcell_tool(c.project, a),
+        other => match super::sub::call(c, other, a).or_else(|| super::opt::call(c, other, a)) {
             Some(r) => r,
             None => Err(format!("tool '{other}' is not implemented")),
         },
@@ -722,8 +973,12 @@ fn describe_component(a: &Json) -> Result<String, String> {
     if let Some(c) = couples_line(d) {
         s += &format!("{c}\n");
     }
-    if d.kind.starts_with("fe_") || d.kind == "plate" {
-        s += "(finite element parts also get one owner interface per connection area; geometry and meshing are edited in the app's FE part editor)\n";
+    if d.kind.starts_with("fe_") {
+        s += "(finite element parts also get one owner interface per geometry interface on their bound GeometryAsset; use get_geometry / create_geometry / import_geometry / add_geometry_feature / define_geometry_interface / mesh_geometry / bind_component_geometry)\n";
+    } else if is_mag_domain(d.kind) {
+        s += "(bind a multi-region GeometryAsset via bind_component_geometry or author inline regions via set_mag_regions / get_mag_regions / 'mag_regions')\n";
+    } else if crate::geom::convert::default_asset_for(d.kind).is_some() {
+        s += "(places a default GeometryAsset bound to the component; customize with get_geometry / add_geometry_feature / define_geometry_interface / bind_component_geometry)\n";
     }
     match super::channels::channels_of(d.kind) {
         Some(ch) => s += &format!("result channels (default attributes; each is reported as 'component name | channel'): {}\n", ch.iter().map(|(n, u)| if u.is_empty() || u == "-" { n.clone() } else { format!("{n} [{u}]") }).collect::<Vec<_>>().join(", ")),
@@ -753,6 +1008,26 @@ fn study_str(s: &Study) -> String {
         StudyKind::Static => t += &format!(", {}", if s.static_nonlinear { "nonlinear" } else { "linear" }),
         StudyKind::Modal => t += &format!(", {} modes{}{}", s.n_modes, if s.damped_modal { ", damped" } else { "" }, if s.modal_preload { ", with static pre-load" } else { "" }),
         StudyKind::Frequency => t += &format!(", {}–{} Hz, {} points{}, loss factor {}", fmt_num(s.f_min), fmt_num(s.f_max), s.n_freq, if s.freq_log { " (log)" } else { "" }, fmt_num(s.loss_factor)),
+        StudyKind::DcSweep => {
+            let ds = &s.dc_sweep;
+            t += &format!(
+                ", sweep {}.{} = {}..{} ({} pts{})",
+                if ds.primary_comp.is_empty() { "<unset>" } else { ds.primary_comp.as_str() },
+                ds.primary_attr,
+                fmt_num(ds.start),
+                fmt_num(ds.stop),
+                ds.steps,
+                if ds.log { ", log" } else { "" }
+            );
+            if ds.secondary_enabled {
+                t += &format!(
+                    "; family {}.{} = [{}]",
+                    if ds.secondary_comp.is_empty() { "<unset>" } else { ds.secondary_comp.as_str() },
+                    ds.secondary_attr,
+                    ds.secondary_values.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
     }
     t += &format!("; solver {}; gravity ({}, {}, {})", s.linear_solver().name().split(' ').next().unwrap_or(""), fmt_num(s.gravity[0]), fmt_num(s.gravity[1]), fmt_num(s.gravity[2]));
     t
@@ -777,6 +1052,7 @@ fn model_summary(c: &Ctx) -> String {
     for cp in &p.cases.params {
         s += &format!("  case param {}{}: {}\n", cp.name, if cp.unit.is_empty() { String::new() } else { format!(" [{}]", cp.unit) }, cp.values.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(", "));
     }
+    let folded = summary::folded_default_assets(p);
     s += "components (id name [kind] changed attributes):\n";
     for comp in p.components.iter().take(150) {
         let def = library::def(&comp.kind);
@@ -788,11 +1064,34 @@ fn model_summary(c: &Ctx) -> String {
             .collect();
         let more = ch.len().saturating_sub(10);
         ch.truncate(10);
-        s += &format!("  #{} {} [{}]{}{}\n", comp.id, comp.name, comp.kind, if ch.is_empty() { String::new() } else { format!(" {}", ch.join(", ")) }, if more > 0 { format!(", … +{more}") } else { String::new() });
+        let geom_tag = match &comp.geom {
+            Some(gr) if folded.contains(&gr.asset_id) => format!(" geom=#{} (default)", gr.asset_id),
+            Some(gr) => {
+                let mut g = format!(" geom=#{}", gr.asset_id);
+                if let Some(r) = &gr.region {
+                    g += &format!(":{r}");
+                }
+                if let Some(pr) = &gr.profile {
+                    g += &format!("[{pr}]");
+                }
+                g
+            }
+            None => String::new(),
+        };
+        let mag_tag = if let Some(raw) = comp.mag_regions.as_deref().filter(|s| !s.trim().is_empty()) {
+            match serde_json::from_str::<Vec<crate::mag::link::MagInlineRegion>>(raw) {
+                Ok(v) => format!(" mag_regions({})", v.len()),
+                Err(_) => " mag_regions".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        s += &format!("  #{} {} [{}]{}{}{}{}\n", comp.id, comp.name, comp.kind, geom_tag, mag_tag, if ch.is_empty() { String::new() } else { format!(" {}", ch.join(", ")) }, if more > 0 { format!(", … +{more}") } else { String::new() });
     }
     if p.components.len() > 150 {
         s += &format!("  … {} more\n", p.components.len() - 150);
     }
+    s += &summary::geometries_section(p);
     s += "connections:\n";
     for cn in p.connections.iter().take(200) {
         s += &format!("  {}\n", conn_str(p, cn));
@@ -814,12 +1113,32 @@ fn get_component(c: &Ctx, a: &Json) -> Result<String, String> {
     let id = find_arg(p, a, "component")?;
     let comp = p.comp(id).ok_or("no such component")?;
     let def = library::def(&comp.kind);
-    let mut s = format!("#{} {} [{}] at ({:.0}, {:.0})\n", comp.id, comp.name, comp.kind, comp.pos[0], comp.pos[1]);
+    let [bw, bh] = comp.size.unwrap_or(library::MAP_BOX);
+    let mut s = format!("#{} {} [{}] at ({:.0}, {:.0}), size {:.0}x{:.0}\n", comp.id, comp.name, comp.kind, comp.pos[0], comp.pos[1], bw, bh);
     if let Some(r) = &comp.sub {
         s += &format!("instance of the subassembly '{}' (enter_subassembly opens its inside); the attributes are its exposed parameters\n", r.def);
     }
     if !comp.note.is_empty() {
         s += &format!("note: {}\n", clip(&comp.note, 200));
+    }
+    if let Some(gr) = &comp.geom {
+        let mut extra = String::new();
+        if let Some(r) = &gr.region {
+            extra += &format!(", region='{r}'");
+        }
+        if let Some(pr) = &gr.profile {
+            extra += &format!(", profile='{pr}'");
+        }
+        match p.geometry(gr.asset_id) {
+            Some(a) => s += &format!("geometry: asset #{} '{}' ({}{})\n", a.id, a.name, geom_tools::dim_label(a.dim), extra),
+            None => s += &format!("geometry: missing asset #{}{}\n", gr.asset_id, extra),
+        }
+    }
+    if is_mag_domain(&comp.kind) || comp.mag_regions.is_some() {
+        s += &format!(
+            "mag_regions: {}\n",
+            comp.mag_regions.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or("(none)")
+        );
     }
     s += "attributes:\n";
     if let Some(d) = def {
@@ -856,6 +1175,106 @@ pub(super) fn free_slot(p: &Project) -> [f32; 2] {
     }
 }
 
+/// Whether `kind` is a ground, support, load, boundary condition or probe that naturally sits
+/// directly below/above the component it attaches to.
+fn is_ground_or_bc_kind(k: &str) -> bool {
+    matches!(
+        k,
+        "ground"
+            | "el_ground"
+            | "shaft_ground"
+            | "mag_ground"
+            | "fixed_support"
+            | "force"
+            | "applied_torque"
+            | "torque_source"
+            | "pressure"
+            | "temperature_bc"
+            | "heat_flux_bc"
+            | "convection_bc"
+            | "voltage_bc"
+            | "space_charge"
+            | "surface_charge"
+            | "dielectric_region"
+            | "th_temperature"
+            | "th_heat_source"
+            | "point_probe"
+            | "energy_probe"
+            | "beam_stress"
+            | "el_voltmeter"
+            | "el_ammeter"
+            | "el_zprobe"
+            | "mag_field_probe"
+            | "mag_magnet"
+            | "gas_mic"
+            | "ac_mic"
+            | "cfd_probe"
+            | "ac_plane_wave"
+            | "ac_source"
+            | "gas_source"
+            | "gas_setup"
+            | "vehicle_driver"
+            | "vehicle_terrain"
+            | "vehicle_metrics"
+            | "motor_speed"
+            | "motor_angle"
+            | "prescribed_motion"
+            | "gas_fuel_injector"
+            | "gas_spark_plug"
+    )
+}
+
+fn slot_clear(p: &Project, pos: [f32; 2]) -> bool {
+    let [nw, nh] = library::MAP_BOX;
+    let margin = 24.0;
+    !p.components.iter().any(|c| {
+        let [cw, ch] = c.size.unwrap_or(library::MAP_BOX);
+        (c.pos[0] - pos[0]).abs() < (cw + nw) * 0.5 + margin && (c.pos[1] - pos[1]).abs() < (ch + nh) * 0.5 + margin
+    })
+}
+
+/// Picks an axis-aligned slot near `target_id` so the initial connection is horizontal or vertical
+/// even before `arrange_layout` runs.
+fn smart_pos_near(p: &Project, target_id: u32, kind: &str) -> [f32; 2] {
+    let Some(t) = p.comp(target_id) else {
+        return free_slot(p);
+    };
+    let [tw, th] = t.size.unwrap_or(library::MAP_BOX);
+    let [nw, nh] = library::MAP_BOX;
+    let dx = ((tw + nw) * 0.5 + 80.0).max(160.0);
+    let dy = ((th + nh) * 0.5 + 60.0).max(120.0);
+    let [tx, ty] = t.pos;
+    let candidates: [[f32; 2]; 8] = if is_ground_or_bc_kind(kind) {
+        [
+            [tx, ty + dy],
+            [tx, ty - dy],
+            [tx + dx, ty + dy],
+            [tx - dx, ty + dy],
+            [tx, ty + 2.0 * dy],
+            [tx + dx, ty],
+            [tx - dx, ty],
+            [tx, ty - 2.0 * dy],
+        ]
+    } else {
+        [
+            [tx + dx, ty],
+            [tx + 2.0 * dx, ty],
+            [tx, ty + dy],
+            [tx, ty - dy],
+            [tx - dx, ty],
+            [tx + dx, ty + dy],
+            [tx + dx, ty - dy],
+            [tx + 3.0 * dx, ty],
+        ]
+    };
+    for cand in candidates {
+        if slot_clear(p, cand) {
+            return cand;
+        }
+    }
+    free_slot(p)
+}
+
 /// Stores the `"[expression]"` fields of a function value in `Component::fn_exprs` (replacing the earlier ones of the attribute).
 fn omp_expr_names(text: &str) -> Vec<String> {
     crate::model::expr_params(text)
@@ -882,8 +1301,16 @@ fn add_component(c: &mut Ctx, a: &Json) -> Result<String, String> {
     };
     let mut vals = vec![];
     let mut jsons: Vec<&Json> = vec![];
+    let mut mag_regions_val: Option<Option<String>> = None;
     if let Some(m) = arg(a, "params") {
         for (k, v) in m.as_object().ok_or("'params' must be an object")? {
+            if k == "mag_regions" {
+                if !is_mag_domain(def.kind) {
+                    return Err(format!("'{}' does not support 'mag_regions' (only mag_domain_2d, mag_domain_axi, mag_domain_3d)", def.kind));
+                }
+                mag_regions_val = Some(parse_mag_regions_payload(v)?);
+                continue;
+            }
             let pd = lookup_param(def, k)?;
             vals.push((pd.key, parse_value(pd, v)?));
             jsons.push(v);
@@ -897,26 +1324,109 @@ fn add_component(c: &mut Ctx, a: &Json) -> Result<String, String> {
     }
     let pos = match (f_arg(a, "x")?, f_arg(a, "y")?) {
         (Some(x), Some(y)) => [x as f32, y as f32],
-        (Some(x), None) => [x as f32, free_slot(p)[1]],
-        (None, Some(y)) => [free_slot(p)[0], y as f32],
-        (None, None) => free_slot(p),
+        (Some(x), None) => {
+            let y = target.and_then(|t| p.comp(t).map(|c| c.pos[1])).filter(|&ty| slot_clear(p, [x as f32, ty])).unwrap_or_else(|| free_slot(p)[1]);
+            [x as f32, y]
+        }
+        (None, Some(y)) => {
+            let x = target.and_then(|t| p.comp(t).map(|c| c.pos[0])).filter(|&tx| slot_clear(p, [tx, y as f32])).unwrap_or_else(|| free_slot(p)[0]);
+            [x, y as f32]
+        }
+        (None, None) => match target {
+            Some(t) => smart_pos_near(p, t, def.kind),
+            None => free_slot(p),
+        },
     };
     let id = p.add(def.kind, pos);
     if let Some(n) = name {
         p.rename(id, &n);
     }
+    if let Some(mr) = mag_regions_val
+        && let Some(comp) = p.comp_mut(id)
+    {
+        comp.mag_regions = mr;
+    }
     for ((k, v), j) in vals.into_iter().zip(jsons) {
         store_fn_exprs(p, id, k, j, &v);
         p.set(id, k, v);
     }
-    let mut s = format!("added #{id} '{}' [{}]; interfaces: {}", name_of(p, id), def.kind, interfaces_str(&p.interfaces(id)));
+    let geom_note = match p.comp(id).and_then(|comp| comp.geom.as_ref()) {
+        Some(gr) => match p.geometry(gr.asset_id) {
+            Some(a) => format!("; geometry #{} '{}' ({})", a.id, a.name, geom_tools::dim_label(a.dim)),
+            None => format!("; geometry #{}", gr.asset_id),
+        },
+        None => String::new(),
+    };
+    let mut s = format!("added #{id} '{}' [{}]{geom_note}; interfaces: {}", name_of(p, id), def.kind, interfaces_str(&p.interfaces(id)));
     if let Some(t) = target {
-        match connect_ids(p, t, id, s_arg(a, "connect_interface"), s_arg(a, "interface")) {
+        match connect_ids(p, t, id, s_arg(a, "connect_interface"), s_arg(a, "interface"), None) {
             Ok(m) => s += &format!("\n{m}"),
             Err(e) => s += &format!("\nnot connected: {e}"),
         }
     }
     Ok(s)
+}
+
+fn move_component(p: &mut Project, a: &Json) -> Result<String, String> {
+    let id = find_arg(p, a, "component")?;
+    let x = f_arg(a, "x")?;
+    let y = f_arg(a, "y")?;
+    let w = f_arg(a, "w")?;
+    let h = f_arg(a, "h")?;
+    let reset_size = b_arg(a, "reset_size")?.unwrap_or(false);
+    if x.is_none() && y.is_none() && w.is_none() && h.is_none() && !reset_size {
+        return Err("give at least one of 'x', 'y', 'w', 'h', or 'reset_size'".into());
+    }
+    for (k, v) in [("x", x), ("y", y), ("w", w), ("h", h)] {
+        if let Some(val) = v
+            && !val.is_finite()
+        {
+            return Err(format!("'{k}' must be a finite number"));
+        }
+    }
+    if let Some(wv) = w
+        && !(30.0..=600.0).contains(&wv)
+    {
+        return Err("'w' must be between 30 and 600 canvas units".into());
+    }
+    if let Some(hv) = h
+        && !(24.0..=500.0).contains(&hv)
+    {
+        return Err("'h' must be between 24 and 500 canvas units".into());
+    }
+    let comp = p.comp_mut(id).ok_or("no such component")?;
+    if let Some(xv) = x {
+        comp.pos[0] = xv as f32;
+    }
+    if let Some(yv) = y {
+        comp.pos[1] = yv as f32;
+    }
+    if reset_size {
+        comp.size = None;
+    } else if w.is_some() || h.is_some() {
+        let mut sz = comp.size.unwrap_or(library::MAP_BOX);
+        if let Some(wv) = w {
+            sz[0] = wv as f32;
+        }
+        if let Some(hv) = h {
+            sz[1] = hv as f32;
+        }
+        comp.size = Some(sz);
+    }
+    let [bw, bh] = comp.size.unwrap_or(library::MAP_BOX);
+    Ok(format!("moved '{}' to ({:.0}, {:.0}), size {:.0}x{:.0}", comp.name, comp.pos[0], comp.pos[1], bw, bh))
+}
+
+fn parse_points(v: &Json) -> Result<Vec<[f32; 2]>, String> {
+    let arr = v.as_array().ok_or("'points' must be an array of [x, y] pairs")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let pair = item.as_array().filter(|a| a.len() == 2).ok_or_else(|| format!("points[{i}] must be a [x, y] pair"))?;
+        let x = num_of(&pair[0]).filter(|v| v.is_finite()).ok_or_else(|| format!("points[{i}][0] must be a finite number"))?;
+        let y = num_of(&pair[1]).filter(|v| v.is_finite()).ok_or_else(|| format!("points[{i}][1] must be a finite number"))?;
+        out.push([x as f32, y as f32]);
+    }
+    Ok(out)
 }
 
 fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String, String> {
@@ -930,7 +1440,15 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
     let def = def_of(p, id)?;
     let mut vals = vec![];
     let mut jsons: Vec<&Json> = vec![];
+    let mut mag_regions_val: Option<Option<String>> = None;
     for (k, v) in m {
+        if k == "mag_regions" {
+            if !is_mag_domain(def.kind) {
+                return Err(format!("'{}' does not support 'mag_regions' (only mag_domain_2d, mag_domain_axi, mag_domain_3d)", def.kind));
+            }
+            mag_regions_val = Some(parse_mag_regions_payload(v)?);
+            continue;
+        }
         let pd = lookup_param(def, k)?;
         vals.push((pd, parse_value(pd, v)?));
         jsons.push(v);
@@ -938,6 +1456,11 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
     let kind = p.study.kind;
     let mut notes = vec![];
     let mut undefined: Vec<String> = vec![];
+    if let Some(mr) = &mag_regions_val
+        && let Some(c) = p.comp_mut(id)
+    {
+        c.mag_regions = mr.clone();
+    }
     for ((pd, v), j) in vals.iter().zip(&jsons) {
         // an attribute text can be an expression: every parameter it names must exist
         if let Value::Param(n) = v {
@@ -958,7 +1481,14 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
         p.set(id, pd.key, v.clone());
     }
     let comp = p.comp(id).ok_or("no such component")?;
-    let mut s = format!("{}: set {}", comp.name, vals.iter().map(|(pd, v)| format!("{}={}", pd.key, clip(&show(v), 60))).collect::<Vec<_>>().join(", "));
+    let mut items: Vec<String> = vals.iter().map(|(pd, v)| format!("{}={}", pd.key, clip(&show(v), 60))).collect();
+    if let Some(mr) = &mag_regions_val {
+        items.push(match mr {
+            Some(raw) => format!("mag_regions={}", clip(raw, 60)),
+            None => "mag_regions=(cleared)".to_string(),
+        });
+    }
+    let mut s = format!("{}: set {}", comp.name, items.join(", "));
     for (pd, _) in &vals {
         if !pd.visible_in(comp, Some(kind)) {
             let cond = |d: &Option<(&'static str, &'static [&'static str])>| d.map(|(k, v)| format!("{k} = {}", v.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(" or ")));
@@ -1039,7 +1569,7 @@ fn explain_no_pair(p: &Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
     )
 }
 
-fn connect_ids(p: &mut Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&str>) -> Result<String, String> {
+fn connect_ids(p: &mut Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&str>, pts: Option<Vec<[f32; 2]>>) -> Result<String, String> {
     if ia == ib {
         return Err("a component cannot be connected to itself".into());
     }
@@ -1064,6 +1594,11 @@ fn connect_ids(p: &mut Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
     if !p.connect_auto((ia, &xa), (ib, &xb)) {
         return Err(format!("{}.{xa} — {}.{xb} are connected already", name_of(p, ia), name_of(p, ib)));
     }
+    if let Some(bend) = pts
+        && let Some(cn) = p.connections.last_mut()
+    {
+        cn.pts = bend;
+    }
     Ok(format!("connected {}.{xa} — {}.{xb}", name_of(p, ia), name_of(p, ib)))
 }
 
@@ -1083,7 +1618,8 @@ fn connect(p: &mut Project, a: &Json) -> Result<String, String> {
     for l in &links {
         let r = (|| {
             let (ia, ib) = (find_arg(p, l, "a")?, find_arg(p, l, "b")?);
-            connect_ids(p, ia, ib, s_arg(l, "interface_a"), s_arg(l, "interface_b"))
+            let pts = arg(l, "points").map(parse_points).transpose()?;
+            connect_ids(p, ia, ib, s_arg(l, "interface_a"), s_arg(l, "interface_b"), pts)
         })();
         match r {
             Ok(m) => out.push(m),
@@ -1094,6 +1630,268 @@ fn connect(p: &mut Project, a: &Json) -> Result<String, String> {
         }
     }
     if fails == links.len() { Err(out.join("\n")) } else { Ok(out.join("\n")) }
+}
+
+fn set_connection_points(p: &mut Project, a: &Json) -> Result<String, String> {
+    let ia = find_arg(p, a, "a")?;
+    let ib = find_arg(p, a, "b")?;
+    let pa = s_arg(a, "interface_a").map(|x| interface_of(p, ia, x)).transpose()?;
+    let pb = s_arg(a, "interface_b").map(|x| interface_of(p, ib, x)).transpose()?;
+    let mut pts = parse_points(arg(a, "points").ok_or("missing 'points'")?)?;
+    // (connection index, true if stored as b -> a relative to caller's a -> b)
+    let mut hits: Vec<(usize, bool)> = vec![];
+    for (idx, cn) in p.connections.iter().enumerate() {
+        if cn.a.comp == ia && cn.b.comp == ib && pa.as_ref().is_none_or(|q| &cn.a.interface == q) && pb.as_ref().is_none_or(|q| &cn.b.interface == q) {
+            hits.push((idx, false));
+        } else if cn.a.comp == ib && cn.b.comp == ia && pa.as_ref().is_none_or(|q| &cn.b.interface == q) && pb.as_ref().is_none_or(|q| &cn.a.interface == q) {
+            hits.push((idx, true));
+        }
+    }
+    if hits.is_empty() {
+        return Err(format!("no connection between '{}' and '{}' matching the given interfaces", name_of(p, ia), name_of(p, ib)));
+    }
+    if hits.len() > 1 {
+        let list: Vec<String> = hits.iter().map(|(i, _)| conn_str(p, &p.connections[*i])).collect();
+        return Err(format!("multiple connections between '{}' and '{}'; specify interface_a / interface_b: {}", name_of(p, ia), name_of(p, ib), list.join("; ")));
+    }
+    let (idx, reversed) = hits[0];
+    if reversed {
+        pts.reverse();
+    }
+    let npts = pts.len();
+    p.connections[idx].pts = pts;
+    if p.connections[idx].ends.is_none() {
+        p.connections[idx].auto_sides = true;
+    }
+    let label = conn_str(p, &p.connections[idx]);
+    if npts == 0 {
+        Ok(format!("cleared bend points on {label}"))
+    } else {
+        Ok(format!("set {npts} bend point(s) on {label}"))
+    }
+}
+
+/// Self-contained canvas-geometry diagnostics for `arrange_layout` so actionable details
+/// (`overlapping_boxes`, `lines_through_boxes_detail`, `components`) are independent of internal
+/// layout helper refactors.
+fn arrange_layout_tool(p: &mut Project) -> Result<String, String> {
+    *p = crate::demos::layout::arrange(p.clone());
+    let q = crate::demos::layout_flow::quality(p);
+    let n = p.components.len();
+
+    #[derive(Clone, Copy)]
+    struct BoxR {
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+    }
+    impl BoxR {
+        fn l(self) -> f32 {
+            self.cx - self.w * 0.5
+        }
+        fn r(self) -> f32 {
+            self.cx + self.w * 0.5
+        }
+        fn t(self) -> f32 {
+            self.cy - self.h * 0.5
+        }
+        fn b(self) -> f32 {
+            self.cy + self.h * 0.5
+        }
+        fn overlaps(self, o: BoxR) -> bool {
+            self.l() < o.r() && o.l() < self.r() && self.t() < o.b() && o.t() < self.b()
+        }
+    }
+    fn seg_hits_box(a: [f32; 2], b: [f32; 2], r: BoxR, m: f32) -> bool {
+        let (l, rr, t, bt) = (r.l() + m, r.r() - m, r.t() + m, r.b() - m);
+        if l >= rr || t >= bt {
+            return false;
+        }
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        for (pp, qq) in [(-dx, a[0] - l), (dx, rr - a[0]), (-dy, a[1] - t), (dy, bt - a[1])] {
+            if pp == 0.0 {
+                if qq < 0.0 {
+                    return false;
+                }
+            } else {
+                let tt = qq / pp;
+                if pp < 0.0 {
+                    if tt > t1 {
+                        return false;
+                    }
+                    t0 = t0.max(tt);
+                } else {
+                    if tt < t0 {
+                        return false;
+                    }
+                    t1 = t1.min(tt);
+                }
+            }
+        }
+        t0 < t1 - 1e-6 && (t1 - t0) * (dx * dx + dy * dy).sqrt() > 2.0
+    }
+    fn facing_side(a: BoxR, b: BoxR) -> u8 {
+        let (dx, dy) = (b.cx - a.cx, b.cy - a.cy);
+        if dx.abs() / (a.w + b.w).max(1e-6) >= dy.abs() / (a.h + b.h).max(1e-6) {
+            if dx >= 0.0 { 1 } else { 0 } // R : L
+        } else if dy >= 0.0 {
+            3 // B
+        } else {
+            2 // T
+        }
+    }
+    fn side_point(r: BoxR, s: u8, o: f32) -> [f32; 2] {
+        match s {
+            0 => [r.l(), r.t() + o * r.h],
+            1 => [r.r(), r.t() + o * r.h],
+            2 => [r.l() + o * r.w, r.t()],
+            _ => [r.l() + o * r.w, r.b()],
+        }
+    }
+
+    let rects: Vec<BoxR> = p
+        .components
+        .iter()
+        .map(|c| {
+            let [w, h] = c.size.unwrap_or(library::MAP_BOX);
+            BoxR { cx: c.pos[0], cy: c.pos[1], w, h }
+        })
+        .collect();
+    let labels: Vec<BoxR> = p
+        .components
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let r = rects[i];
+            let lw = 6.3 * c.name.chars().count() as f32 + 4.0;
+            BoxR { cx: r.cx, cy: r.b() + 11.0, w: lw, h: 16.0 }
+        })
+        .collect();
+
+    let mut overlapping_boxes: Vec<[String; 2]> = vec![];
+    for i in 0..rects.len() {
+        for j in i + 1..rects.len() {
+            if rects[i].overlaps(rects[j]) && overlapping_boxes.len() < 20 {
+                overlapping_boxes.push([p.components[i].name.clone(), p.components[j].name.clone()]);
+            }
+        }
+    }
+
+    let rect_map: std::collections::HashMap<u32, BoxR> = p.components.iter().enumerate().map(|(i, c)| (c.id, rects[i])).collect();
+    let nc = p.connections.len();
+    let mut ends: Vec<Option<[[f32; 2]; 2]>> = vec![None; nc];
+    let mut sides: Vec<Option<(u8, u8)>> = vec![None; nc];
+    let mut groups: std::collections::BTreeMap<(u32, u8), Vec<(usize, usize, f32)>> = std::collections::BTreeMap::new();
+    for (i, cn) in p.connections.iter().enumerate() {
+        let (Some(&ra), Some(&rb)) = (rect_map.get(&cn.a.comp), rect_map.get(&cn.b.comp)) else {
+            continue;
+        };
+        let pt_r = |q: &[f32; 2]| BoxR { cx: q[0], cy: q[1], w: 0.0, h: 0.0 };
+        let ta = cn.pts.first().map(pt_r).unwrap_or(rb);
+        let tb = cn.pts.last().map(pt_r).unwrap_or(ra);
+        let sa = facing_side(ra, ta);
+        let sb = facing_side(rb, tb);
+        sides[i] = Some((sa, sb));
+        let key = |s: u8, o: BoxR| if s == 0 || s == 1 { o.cy } else { o.cx };
+        groups.entry((cn.a.comp, sa)).or_default().push((i, 0, key(sa, ta)));
+        groups.entry((cn.b.comp, sb)).or_default().push((i, 1, key(sb, tb)));
+        ends[i] = Some([[ra.cx, ra.cy], [rb.cx, rb.cy]]);
+    }
+    for ((comp, _), mut v) in groups {
+        v.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        let m = v.len();
+        let r = rect_map[&comp];
+        for (k, (i, end, _)) in v.into_iter().enumerate() {
+            let Some((sa, sb)) = sides[i] else { continue };
+            let s = if end == 0 { sa } else { sb };
+            let pt = side_point(r, s, (k as f32 + 1.0) / (m as f32 + 1.0));
+            if let Some(e) = ends[i].as_mut() {
+                e[end] = pt;
+            }
+        }
+    }
+
+    let mut lines_through_boxes_detail: Vec<Json> = vec![];
+    for (k, cn) in p.connections.iter().enumerate() {
+        let Some(e) = ends[k] else { continue };
+        let mut poly = Vec::with_capacity(cn.pts.len() + 2);
+        poly.push(e[0]);
+        poly.extend(cn.pts.iter().copied());
+        poly.push(e[1]);
+        for (j, comp) in p.components.iter().enumerate() {
+            if comp.id == cn.a.comp || comp.id == cn.b.comp {
+                continue;
+            }
+            if poly.windows(2).any(|w| seg_hits_box(w[0], w[1], rects[j], 1.0) || seg_hits_box(w[0], w[1], labels[j], 0.0)) {
+                if lines_through_boxes_detail.len() < 25 {
+                    lines_through_boxes_detail.push(json!({
+                        "from": name_of(p, cn.a.comp),
+                        "to": name_of(p, cn.b.comp),
+                        "hits": comp.name,
+                    }));
+                }
+            }
+        }
+    }
+
+    let r1 = |v: f32| (v * 10.0).round() / 10.0;
+    let components_summary: Vec<Json> = p
+        .components
+        .iter()
+        .take(80)
+        .map(|c| {
+            let [w, h] = c.size.unwrap_or(library::MAP_BOX);
+            json!({
+                "name": c.name,
+                "x": r1(c.pos[0]),
+                "y": r1(c.pos[1]),
+                "w": r1(w),
+                "h": r1(h),
+            })
+        })
+        .collect();
+
+    let ok = q.overlap == 0 && q.line_box == 0 && q.label == 0;
+    let advice = if ok && q.line_line == 0 {
+        "Layout is clean.".to_string()
+    } else if ok {
+        format!(
+            "No overlaps or lines through boxes; {} line crossing(s) remain. Optionally nudge a component with move_component or route a wire with 90° bend points via set_connection_points.",
+            q.line_line
+        )
+    } else {
+        let mut steps = vec![];
+        if q.overlap > 0 {
+            steps.push("separate overlapping_boxes with move_component");
+        }
+        if q.line_box > 0 {
+            steps.push("route lines_through_boxes_detail around hit boxes using set_connection_points (90° bend points) or move_component");
+        }
+        if q.label > 0 {
+            steps.push("increase spacing with move_component or shorten component names to clear label_collisions");
+        }
+        format!("Action needed: {}.", steps.join("; "))
+    };
+
+    let report = json!({
+        "ok": ok,
+        "box_overlaps": q.overlap,
+        "lines_through_boxes": q.line_box,
+        "line_crossings": q.line_line,
+        "label_collisions": q.label,
+        "total_length": r1(q.length),
+        "overlapping_boxes": overlapping_boxes,
+        "lines_through_boxes_detail": lines_through_boxes_detail,
+        "components": components_summary,
+        "advice": advice,
+    });
+    let header = format!(
+        "model map arranged ({n} components): {} box overlaps, {} lines through boxes, {} line crossings, {} label collisions",
+        q.overlap, q.line_box, q.line_line, q.label
+    );
+    Ok(format!("{header}\n{}", serde_json::to_string(&report).unwrap_or_default()))
 }
 
 fn disconnect(p: &mut Project, a: &Json) -> Result<String, String> {
@@ -1127,12 +1925,25 @@ fn disconnect(p: &mut Project, a: &Json) -> Result<String, String> {
     Ok(format!("disconnected {}", removed.join("; ")))
 }
 
-fn set_study(s: &mut Study, a: &Json) -> Result<String, String> {
-    let mut next = s.clone();
+fn resolve_comp_name(p: &Project, v: &Json) -> Result<String, String> {
+    if let Ok(id) = find(p, v) {
+        return Ok(name_of(p, id));
+    }
+    match v {
+        Json::String(s) => Ok(s.trim().to_string()),
+        _ => Err("component reference must be a component name or id".into()),
+    }
+}
+
+fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
+    let min_dt = crate::scope::min_dt_for(p);
+    let mut next = p.study.clone();
     if let Some(k) = s_arg(a, "kind") {
         let n = norm(k);
         next.kind = if n.contains("transient") || n.contains("dynamic") || n.contains("time") {
             StudyKind::Transient
+        } else if n == "dcsweep" || n == "dc" || n == "sweep" || n.contains("dcsweep") {
+            StudyKind::DcSweep
         } else if n.contains("static") {
             StudyKind::Static
         } else if n.contains("modal") || n.contains("modes") || n.contains("eigen") {
@@ -1140,16 +1951,16 @@ fn set_study(s: &mut Study, a: &Json) -> Result<String, String> {
         } else if n.contains("freq") || n.contains("harmonic") || n.contains("steadystate") {
             StudyKind::Frequency
         } else {
-            return Err("kind must be transient, static, modal or frequency".into());
+            return Err("kind must be transient, static, modal, frequency or dc_sweep".into());
         };
     }
     if let Some(v) = pos_arg(a, "t_end")? {
         next.t_end = v;
     }
-    if let Some(v) = step_arg(a, "dt")? {
+    if let Some(v) = step_arg(a, "dt", min_dt)? {
         next.dt = v;
     }
-    if let Some(v) = step_arg(a, "out_dt")? {
+    if let Some(v) = step_arg(a, "out_dt", min_dt)? {
         next.out_dt = v;
     }
     if let Some(v) = s_arg(a, "integrator") {
@@ -1271,14 +2082,23 @@ fn set_study(s: &mut Study, a: &Json) -> Result<String, String> {
         next.circuit.lte_abstol = v;
     }
     if let Some(v) = f_arg(a, "circuit_min_step")? {
-        next.circuit.min_step = v.max(0.0);
+        if v < 0.0 || (v != 0.0 && (!v.is_finite() || v < crate::model::MIN_CIRCUIT_STEP)) {
+            return Err(format!("'circuit_min_step' must be 0 (automatic) or at least {} s", fmt_num(crate::model::MIN_CIRCUIT_STEP)));
+        }
+        next.circuit.min_step = v;
     }
     if let Some(v) = f_arg(a, "circuit_max_step")? {
-        next.circuit.max_step = v.max(0.0);
+        if v < 0.0 {
+            return Err("'circuit_max_step' must not be negative".into());
+        }
+        next.circuit.max_step = v;
+    }
+    if next.circuit.min_step > 0.0 && next.circuit.max_step > 0.0 && next.circuit.max_step < next.circuit.min_step {
+        return Err("'circuit_max_step' must not be below 'circuit_min_step'".into());
     }
     if let Some(v) = f_arg(a, "circuit_step")? {
-        if v != 0.0 && !(v.is_finite() && v >= crate::model::MIN_TIME_STEP) {
-            return Err(format!("'circuit_step' must be 0 (automatic) or at least {} s", fmt_num(crate::model::MIN_TIME_STEP)));
+        if v != 0.0 && !(v.is_finite() && v >= crate::model::MIN_CIRCUIT_STEP) {
+            return Err(format!("'circuit_step' must be 0 (automatic) or at least {} s", fmt_num(crate::model::MIN_CIRCUIT_STEP)));
         }
         next.circuit.step = v;
     }
@@ -1299,6 +2119,71 @@ fn set_study(s: &mut Study, a: &Json) -> Result<String, String> {
     }
     if let Some(v) = f_arg(a, "ambient_temperature")? {
         next.circuit.t_amb = v;
+    }
+    if let Some(v) = u_arg(a, "circuit_sparse_threshold")? {
+        next.circuit.sparse_threshold = v;
+    }
+    if let Some(v) = b_arg(a, "circuit_continuation")? {
+        next.circuit.continuation = v;
+    }
+    if let Some(v) = b_arg(a, "circuit_step_halving")? {
+        next.circuit.step_halving = v;
+    }
+    if let Some(v) = pos_arg(a, "circuit_logic_vdd_default")? {
+        next.circuit.logic_vdd_default = v;
+    }
+    if let Some(v) = f_arg(a, "circuit_logic_vil_frac")? {
+        if !(0.0 < v && v < 1.0) {
+            return Err("'circuit_logic_vil_frac' must be in (0, 1)".into());
+        }
+        next.circuit.logic_vil_frac = v;
+    }
+    if let Some(v) = f_arg(a, "circuit_logic_vih_frac")? {
+        if !(0.0 < v && v < 1.0) {
+            return Err("'circuit_logic_vih_frac' must be in (0, 1)".into());
+        }
+        next.circuit.logic_vih_frac = v;
+    }
+    if next.circuit.logic_vil_frac >= next.circuit.logic_vih_frac {
+        return Err("'circuit_logic_vil_frac' must be smaller than 'circuit_logic_vih_frac'".into());
+    }
+    if let Some(v) = arg(a, "dc_sweep_primary_comp") {
+        next.dc_sweep.primary_comp = resolve_comp_name(p, v)?;
+    }
+    if let Some(v) = s_arg(a, "dc_sweep_primary_attr") {
+        next.dc_sweep.primary_attr = v.trim().to_string();
+    }
+    if let Some(v) = f_arg(a, "dc_sweep_start")? {
+        next.dc_sweep.start = v;
+    }
+    if let Some(v) = f_arg(a, "dc_sweep_stop")? {
+        next.dc_sweep.stop = v;
+    }
+    if let Some(v) = u_arg(a, "dc_sweep_steps")? {
+        if v < 2 {
+            return Err("'dc_sweep_steps' must be at least 2".into());
+        }
+        next.dc_sweep.steps = v;
+    }
+    if let Some(v) = b_arg(a, "dc_sweep_log")? {
+        next.dc_sweep.log = v;
+    }
+    if let Some(v) = b_arg(a, "dc_sweep_secondary_enabled")? {
+        next.dc_sweep.secondary_enabled = v;
+    }
+    if let Some(v) = arg(a, "dc_sweep_secondary_comp") {
+        next.dc_sweep.secondary_comp = resolve_comp_name(p, v)?;
+    }
+    if let Some(v) = s_arg(a, "dc_sweep_secondary_attr") {
+        next.dc_sweep.secondary_attr = v.trim().to_string();
+    }
+    if let Some(v) = arg(a, "dc_sweep_secondary_values") {
+        let arr = v.as_array().ok_or("'dc_sweep_secondary_values' must be a list of numbers")?;
+        let mut vals = Vec::with_capacity(arr.len());
+        for x in arr {
+            vals.push(num_of(x).ok_or("'dc_sweep_secondary_values' entries must be finite numbers")?);
+        }
+        next.dc_sweep.secondary_values = vals;
     }
     if let Some(v) = f_arg(a, "chem_rtol")? {
         next.chem.rtol = v.max(0.0);
@@ -1333,8 +2218,123 @@ fn set_study(s: &mut Study, a: &Json) -> Result<String, String> {
     if next.kind == StudyKind::Transient && next.out_dt < next.dt {
         warn += "\nnote: out_dt is smaller than dt (output is written every step)";
     }
-    *s = next;
-    Ok(format!("{}{warn}", study_str(s)))
+    if next.kind == StudyKind::DcSweep && next.dc_sweep.log && (next.dc_sweep.start <= 0.0 || next.dc_sweep.stop <= 0.0) {
+        warn += "\nnote: logarithmic DC sweep requires positive start and stop values";
+    }
+    p.study = next;
+    Ok(format!("{}{warn}", study_str(&p.study)))
+}
+
+fn is_mag_domain(kind: &str) -> bool {
+    matches!(kind, "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d")
+}
+
+fn parse_mag_regions_payload(v: &Json) -> Result<Option<String>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let parsed: Json = match v {
+        Json::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            serde_json::from_str(t).map_err(|e| format!("invalid mag_regions JSON: {e}"))?
+        }
+        Json::Array(_) | Json::Object(_) => v.clone(),
+        _ => return Err("'regions' must be a JSON array, {\"regions\": [...]}, JSON string, or null".into()),
+    };
+    let arr = if let Some(a) = parsed.as_array() {
+        a.clone()
+    } else if let Some(a) = parsed.get("regions").and_then(|r| r.as_array()) {
+        a.clone()
+    } else {
+        return Err("mag_regions must be a JSON array [...] or object {\"regions\": [...]}".into());
+    };
+    let regs: Vec<crate::mag::link::MagInlineRegion> = serde_json::from_value(Json::Array(arr))
+        .map_err(|e| format!("invalid mag_regions entry: {e}"))?;
+    serde_json::to_string(&regs).map(Some).map_err(|e| e.to_string())
+}
+
+fn get_mag_regions(p: &Project, a: &Json) -> Result<String, String> {
+    let id = find_arg(p, a, "component")?;
+    let comp = p.comp(id).ok_or("no such component")?;
+    if !is_mag_domain(&comp.kind) {
+        return Err(format!("{} [{}] has no mag_regions (only mag_domain_2d, mag_domain_axi, mag_domain_3d)", comp.name, comp.kind));
+    }
+    if let Some(raw) = comp.mag_regions.as_deref().filter(|s| !s.trim().is_empty()) {
+        Ok(format!("{} [{}] mag_regions:\n{raw}", comp.name, comp.kind))
+    } else if let Some(Value::Text(t)) = comp.params.get("regions")
+        && !t.trim().is_empty()
+    {
+        Ok(format!("{} [{}] mag_regions: (none; fallback 'regions' attribute is set):\n{t}", comp.name, comp.kind))
+    } else {
+        Ok(format!("{} [{}] mag_regions: (none)", comp.name, comp.kind))
+    }
+}
+
+fn set_mag_regions(p: &mut Project, a: &Json) -> Result<String, String> {
+    let id = find_arg(p, a, "component")?;
+    let comp = p.comp(id).ok_or("no such component")?;
+    if !is_mag_domain(&comp.kind) {
+        return Err(format!("{} [{}] does not support mag_regions (only mag_domain_2d, mag_domain_axi, mag_domain_3d)", comp.name, comp.kind));
+    }
+    let val = arg(a, "regions").unwrap_or(&Json::Null);
+    let parsed = parse_mag_regions_payload(val)?;
+    let summary = match &parsed {
+        Some(raw) => {
+            let regs: Vec<crate::mag::link::MagInlineRegion> = serde_json::from_str(raw).unwrap_or_default();
+            let names: Vec<String> = regs.iter().map(|r| format!("{} ({})", r.name, r.material)).collect();
+            format!("set mag_regions on {} ({} region(s): {})", comp.name, regs.len(), names.join(", "))
+        }
+        None => format!("cleared mag_regions on {}", comp.name),
+    };
+    if let Some(cm) = p.comp_mut(id) {
+        cm.mag_regions = parsed;
+    }
+    Ok(summary)
+}
+
+fn ensure_stdcell_tool(p: &mut Project, a: &Json) -> Result<String, String> {
+    let raw = s_arg(a, "name").unwrap_or("").trim();
+    let canonical = crate::circuit::stdcells::STDCELL_NAMES
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(raw))
+        .copied()
+        .ok_or_else(|| format!("unknown standard cell '{raw}'; available: {}", crate::circuit::stdcells::STDCELL_NAMES.join(", ")))?;
+    let place = b_arg(a, "place")?.unwrap_or(false);
+    let inst_params = match arg(a, "params") {
+        Some(Json::Object(m)) => Some(m.clone()),
+        Some(_) => return Err("'params' must be an object".into()),
+        None => None,
+    };
+    let pos = if place {
+        let f = free_slot(p);
+        Some([f_arg(a, "x")?.map(|v| v as f32).unwrap_or(f[0]), f_arg(a, "y")?.map(|v| v as f32).unwrap_or(f[1])])
+    } else {
+        None
+    };
+    let cell = crate::circuit::stdcells::ensure_stdcell(p, canonical)?;
+    let (ports_str, params_str) = match crate::subassembly::def(p, &cell) {
+        Some(d) => (
+            d.ports.iter().map(|pt| pt.name.as_str()).collect::<Vec<_>>().join(", "),
+            d.params.iter().map(|sp| sp.name.as_str()).collect::<Vec<_>>().join(", "),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let mut msg = format!("ensured standard cell '{cell}' (ports: {ports_str}; params: {params_str})");
+    if let Some(pos) = pos {
+        let inst_id = crate::subassembly::add_instance(p, &cell, pos, s_arg(a, "instance_name"))?;
+        if let Some(m) = inst_params
+            && !m.is_empty()
+            && let Err(e) = super::sub::set_instance_params(p, inst_id, &m)
+        {
+            p.remove(inst_id);
+            return Err(e);
+        }
+        msg += &format!("; placed instance #{inst_id} '{}' (interfaces: {})", name_of(p, inst_id), interfaces_str(&p.interfaces(inst_id)));
+    }
+    Ok(msg)
 }
 
 fn set_case_param(p: &mut Project, a: &Json) -> Result<String, String> {
@@ -1456,7 +2456,12 @@ fn load_example(c: &mut Ctx, a: &Json) -> Result<String, String> {
     *c.project = (d.build)();
     *c.path = None;
     c.results.clear();
+    *c.opt_result = None;
+    *c.mc_result = None;
+    c.surrogates.clear();
+    c.design_log.clear();
     c.results_changed = true;
+    c.opt_mc_changed = true;
     c.replaced = true;
     Ok(format!("loaded example '{}' ({}): {} components, {} connections, {}", d.id, d.name, c.project.components.len(), c.project.connections.len(), study_str(&c.project.study)))
 }
@@ -1478,15 +2483,43 @@ fn checked_path(a: &Json, default: Option<&PathBuf>, write: bool) -> Result<Path
 
 fn open_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let path = checked_path(a, None, false)?;
-    let (mut p, results) = run::load_file(&path)?;
-    let migrated = crate::migrate::migrate(&mut p).len();
+    let (mut p, results, opt_res, mc_res) = run::load_file_full(&path)?;
+    let newer_format = p.format > crate::model::FORMAT;
+    let migrate_log = crate::migrate::migrate(&mut p);
     *c.project = p;
     *c.path = Some(path.clone());
     *c.results_name = c.project.name.clone();
     *c.results = results;
+    *c.opt_result = opt_res;
+    *c.mc_result = mc_res;
+    c.surrogates.clear();
+    c.design_log.clear();
+    if let Some(o) = c.opt_result.as_ref() {
+        c.design_log.extend(o.log.iter().cloned());
+    }
     c.results_changed = true;
+    c.opt_mc_changed = true;
     c.replaced = true;
-    Ok(format!("opened {}: '{}', {} components, {} connections, {} result case(s){}", path.display(), c.project.name, c.project.components.len(), c.project.connections.len(), c.results.len(), if migrated > 0 { format!("; upgraded {migrated} item(s) from an older version") } else { String::new() }))
+    let mut extras = Vec::new();
+    if let Some(o) = c.opt_result.as_ref() {
+        extras.push(format!("{} opt candidate(s)", o.candidates.len()));
+    }
+    if let Some(m) = c.mc_result.as_ref() {
+        extras.push(format!("{} MC sample(s)", m.samples_x.len()));
+    }
+    let extra_str = if extras.is_empty() { String::new() } else { format!(", {}", extras.join(", ")) };
+    let version_note = if newer_format {
+        if migrate_log.is_empty() {
+            format!("; warning: model format v{} is newer than supported format v{}", c.project.format, crate::model::FORMAT)
+        } else {
+            format!("; {}", migrate_log.join("; "))
+        }
+    } else if !migrate_log.is_empty() {
+        format!("; upgraded {} item(s) from an older version", migrate_log.len())
+    } else {
+        String::new()
+    };
+    Ok(format!("opened {}: '{}', {} components, {} connections, {} result case(s){extra_str}{version_note}", path.display(), c.project.name, c.project.components.len(), c.project.connections.len(), c.results.len()))
 }
 
 fn save_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
@@ -1497,14 +2530,26 @@ fn save_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
     }
     let ompr = path.extension().is_some_and(|e| e == "ompr");
     let res = (ompr && !c.results.is_empty() && *c.results_name == c.project.name).then_some(&c.results[..]);
-    if with && res.is_none() {
+    let opt_r = if ompr { c.opt_result.as_ref() } else { None };
+    let mc_r = if ompr { c.mc_result.as_ref() } else { None };
+    if with && res.is_none() && opt_r.is_none() && mc_r.is_none() {
         return Err("there are no results of this model to store; run_study first".into());
     }
-    run::save_file(&path, c.project, if ompr { Some(res.unwrap_or(&[])) } else { None })?;
+    run::save_file_full(&path, c.project, if ompr { Some(res.unwrap_or(&[])) } else { None }, opt_r, mc_r)?;
     let n = res.map(|r| r.len()).unwrap_or(0);
+    let mut stored = Vec::new();
+    if n > 0 {
+        stored.push(format!("{n} result case(s)"));
+    }
+    if opt_r.is_some() {
+        stored.push("optimization results".into());
+    }
+    if mc_r.is_some() {
+        stored.push("Monte Carlo results".into());
+    }
     *c.path = Some(path.clone());
     c.saved_now = true;
-    Ok(format!("saved {}{}", path.display(), if n > 0 { format!(" with {n} result case(s)") } else { String::new() }))
+    Ok(format!("saved {}{}", path.display(), if stored.is_empty() { String::new() } else { format!(" with {}", stored.join(", ")) }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1607,4 +2652,2142 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
         Ok(Json::Null)
     }));
     Ok(s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// parametric geometry & meshing tools
+// ---------------------------------------------------------------------------------------------
+
+mod geom_tools {
+    use super::super::params;
+    use super::{Access, arg, b_arg, f_arg, find_arg, interfaces_str, name_of, norm, s_arg, u_arg};
+    use crate::fe::{DEFAULT_CREASE_ANGLE, ElemShape, Mesh, Plane, elem_info};
+    use crate::geom::eval::{case_env, eval_asset_cached, eval_preview};
+    use crate::geom::mesh::{
+        ResolvedInterface, compute_mesh_quality, mesh_asset_ready_with_assets,
+        mesh_asset_with_assets, mesh_topology_hash, record_node_override, resolve_interfaces,
+        resolve_mesh_params,
+    };
+    use crate::geom::sync::{allowed_geom_dims, prune_dangling_geom_connections};
+    use crate::geom::{
+        BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef,
+        GeomOp, GeomSelector, GeometryAsset, ImportSource, MeshPreset, MeshQuality, MeshSpec,
+        NodeOverride, ParamNum, ParamV2, ParamV3, PreviewMesh, RegionTag, v2_num, v3_num,
+    };
+    use crate::geom2d::Seg;
+    use crate::library::{self, Domain};
+    use crate::model::{Component, Project, Value, fmt_num};
+    use serde_json::{Map, Value as Json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub(super) fn dim_label(d: GeomDim) -> &'static str {
+        match d {
+            GeomDim::D1 => "1D",
+            GeomDim::D2 => "2D",
+            GeomDim::D3 => "3D",
+        }
+    }
+
+    fn parse_dim(s: &str) -> Result<GeomDim, String> {
+        match norm(s).as_str() {
+            "1d" | "d1" | "1" | "line" | "curve" => Ok(GeomDim::D1),
+            "2d" | "d2" | "2" | "shell" | "sketch" | "planar" => Ok(GeomDim::D2),
+            "3d" | "d3" | "3" | "solid" => Ok(GeomDim::D3),
+            _ => Err(format!("unknown dim '{s}'; use 1D, 2D, or 3D")),
+        }
+    }
+
+    fn infer_dim_from_preset(preset: &str) -> Option<GeomDim> {
+        match norm(preset).as_str() {
+            "line" | "arc" | "polyline" | "helix" | "spline" | "pointscsv" | "pointsfile" => Some(GeomDim::D1),
+            "rect" | "rectangle" | "circle" | "ellipse" | "polygon" | "regularpolygon" | "regpoly"
+            | "airfoil" | "airfoilnaca" | "naca" | "sketch" | "shellmeshimport" | "shellmesh" => Some(GeomDim::D2),
+            "box" | "sphere" | "cylinder" | "cone" | "torus" | "ellipsoid" | "extrude" | "extrude2d"
+            | "revolve" | "revolve2d" | "surfaceimport" | "surfacemesh" | "volumeimport" | "volumemesh" => Some(GeomDim::D3),
+            _ => None,
+        }
+    }
+
+    fn infer_import_kind(path: &str, dim_hint: Option<GeomDim>, kind_override: Option<&str>) -> Result<(GeomDim, &'static str), String> {
+        if let Some(k) = kind_override {
+            return match norm(k).as_str() {
+                "surface" | "surfaceimport" | "cad" => Ok((GeomDim::D3, "SurfaceImport")),
+                "volume" | "volumeimport" | "volumemesh" => Ok((GeomDim::D3, "VolumeImport")),
+                "shell" | "shellmesh" | "shellmeshimport" => Ok((GeomDim::D2, "ShellMeshImport")),
+                "points" | "pointscsv" | "csv" => Ok((GeomDim::D1, "PointsCsv")),
+                _ => Err(format!("unknown import_kind '{k}'; use surface, volume, shell, or points")),
+            };
+        }
+        let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if matches!(ext.as_str(), "msh" | "inp" | "ele" | "node" | "vtk" | "vtu") {
+            return Ok((GeomDim::D3, "VolumeImport"));
+        }
+        if matches!(ext.as_str(), "csv" | "txt" | "pts") || dim_hint == Some(GeomDim::D1) {
+            return Ok((GeomDim::D1, "PointsCsv"));
+        }
+        if dim_hint == Some(GeomDim::D2) {
+            return Ok((GeomDim::D2, "ShellMeshImport"));
+        }
+        Ok((GeomDim::D3, "SurfaceImport"))
+    }
+
+    pub(super) fn find_geometry(p: &Project, v: &Json) -> Result<u32, String> {
+        let miss = |what: String| {
+            let names: Vec<String> = p.geometries.iter().take(14).map(|g| format!("#{} '{}'", g.id, g.name)).collect();
+            format!(
+                "no geometry asset {what}; geometries: {}{}",
+                if names.is_empty() { "(none)".into() } else { names.join(", ") },
+                if p.geometries.len() > 14 { ", …" } else { "" }
+            )
+        };
+        match v {
+            Json::Number(n) => {
+                let id = n.as_u64().unwrap_or(u64::MAX);
+                p.geometries.iter().find(|g| g.id as u64 == id).map(|g| g.id).ok_or_else(|| miss(format!("#{id}")))
+            }
+            Json::String(s) => {
+                let t = s.trim();
+                if let Some(g) = p.geometries.iter().find(|g| g.name == t) {
+                    return Ok(g.id);
+                }
+                let low = t.to_lowercase();
+                let ci: Vec<&GeometryAsset> = p.geometries.iter().filter(|g| g.name.to_lowercase() == low).collect();
+                if ci.len() == 1 {
+                    return Ok(ci[0].id);
+                }
+                if let Ok(id) = t.trim_start_matches('#').parse::<u32>()
+                    && let Some(g) = p.geometry(id)
+                {
+                    return Ok(g.id);
+                }
+                let n = norm(t);
+                let hits: Vec<&GeometryAsset> = p.geometries.iter().filter(|g| norm(&g.name) == n).collect();
+                if hits.len() == 1 {
+                    return Ok(hits[0].id);
+                }
+                Err(miss(format!("'{t}'")))
+            }
+            _ => Err("a geometry asset is given by its id or name".into()),
+        }
+    }
+
+    pub(super) fn find_geometry_arg(p: &Project, a: &Json, k: &str) -> Result<u32, String> {
+        let v = arg(a, k)
+            .or_else(|| if k == "asset" { arg(a, "asset_id") } else { None })
+            .ok_or_else(|| format!("missing '{k}'"))?;
+        find_geometry(p, v)
+    }
+
+    fn reject_unknown_keys(o: &Map<String, Json>, allowed: &[&str], op: &str) -> Result<(), String> {
+        for k in o.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(format!("{op}: unknown field '{k}'; valid fields: {}", allowed.join(", ")));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_param_num(v: &Json, unit: &str, field: &str) -> Result<ParamNum, String> {
+        if let Some(inner) = params::param_ref(v) {
+            if inner.contains(';') {
+                return Err(format!("'{field}': expected a scalar expression, got '{inner}'"));
+            }
+            let text = if !inner.contains(|c: char| "+-*/^(),[]".contains(c)) && inner.contains(char::is_whitespace) {
+                format!("[{inner}]")
+            } else {
+                inner
+            };
+            crate::expr::parse(&text).map_err(|e| format!("'{field}': expression '{text}': {}", e.msg))?;
+            return Ok(ParamNum::Expr(text));
+        }
+        if let Some(x) = params::num_in(v, unit) {
+            return Ok(ParamNum::Num(x));
+        }
+        if let Json::String(s) = v {
+            let t = s.trim();
+            if !t.is_empty() {
+                crate::expr::parse(t).map_err(|e| format!("'{field}': invalid value '{t}' ({})", e.msg))?;
+                return Ok(ParamNum::Expr(t.to_string()));
+            }
+        }
+        Err(format!("'{field}' must be a number{} or a \"[param]\" expression", if unit.is_empty() { String::new() } else { format!(" [{unit}]") }))
+    }
+
+    fn parse_param_v2(v: &Json, unit: &str, field: &str) -> Result<ParamV2, String> {
+        match v {
+            Json::Array(a) if a.len() == 2 => Ok([parse_param_num(&a[0], unit, field)?, parse_param_num(&a[1], unit, field)?]),
+            Json::Object(o) => {
+                let x = o.get("x").or_else(|| o.get("u")).ok_or_else(|| format!("'{field}' object needs 'x' and 'y'"))?;
+                let y = o.get("y").or_else(|| o.get("v")).ok_or_else(|| format!("'{field}' object needs 'x' and 'y'"))?;
+                Ok([parse_param_num(x, unit, field)?, parse_param_num(y, unit, field)?])
+            }
+            Json::String(s) => {
+                let inner = params::param_ref(v).unwrap_or_else(|| s.trim().to_string());
+                if inner.contains(';') {
+                    let parts: Vec<&str> = inner.split(';').map(str::trim).collect();
+                    if parts.len() != 2 {
+                        return Err(format!("'{field}' needs 2 components separated by ';'"));
+                    }
+                    return Ok([parse_param_num(&Json::String(parts[0].into()), unit, field)?, parse_param_num(&Json::String(parts[1].into()), unit, field)?]);
+                }
+                let nums: Vec<f64> = s.split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| x.parse::<f64>()).collect::<Result<_, _>>().map_err(|_| format!("'{field}' must be [x, y]"))?;
+                if nums.len() == 2 && nums.iter().all(|x| x.is_finite()) {
+                    Ok(v2_num([nums[0], nums[1]]))
+                } else {
+                    Err(format!("'{field}' must be [x, y]"))
+                }
+            }
+            _ => Err(format!("'{field}' must be [x, y]")),
+        }
+    }
+
+    fn parse_param_v3(v: &Json, unit: &str, field: &str) -> Result<ParamV3, String> {
+        match v {
+            Json::Array(a) if a.len() == 3 => Ok([parse_param_num(&a[0], unit, field)?, parse_param_num(&a[1], unit, field)?, parse_param_num(&a[2], unit, field)?]),
+            Json::Object(o) => {
+                let x = o.get("x").ok_or_else(|| format!("'{field}' object needs 'x', 'y', 'z'"))?;
+                let y = o.get("y").ok_or_else(|| format!("'{field}' object needs 'x', 'y', 'z'"))?;
+                let z = o.get("z").ok_or_else(|| format!("'{field}' object needs 'x', 'y', 'z'"))?;
+                Ok([parse_param_num(x, unit, field)?, parse_param_num(y, unit, field)?, parse_param_num(z, unit, field)?])
+            }
+            Json::String(s) => {
+                let inner = params::param_ref(v).unwrap_or_else(|| s.trim().to_string());
+                if inner.contains(';') {
+                    let parts: Vec<&str> = inner.split(';').map(str::trim).collect();
+                    if parts.len() != 3 {
+                        return Err(format!("'{field}' needs 3 expressions separated by ';'"));
+                    }
+                    return Ok([parse_param_num(&Json::String(parts[0].into()), unit, field)?, parse_param_num(&Json::String(parts[1].into()), unit, field)?, parse_param_num(&Json::String(parts[2].into()), unit, field)?]);
+                }
+                params::vec3_of(v).map(v3_num).ok_or_else(|| format!("'{field}' must be [x, y, z]"))
+            }
+            _ => Err(format!("'{field}' must be [x, y, z]")),
+        }
+    }
+
+    fn req_field<'a>(o: &'a Map<String, Json>, keys: &[&str], op: &str) -> Result<&'a Json, String> {
+        for k in keys {
+            if let Some(v) = o.get(*k).filter(|v| !v.is_null()) {
+                return Ok(v);
+            }
+        }
+        Err(format!("{op}: missing required field '{}'", keys[0]))
+    }
+
+    fn opt_field<'a>(o: &'a Map<String, Json>, keys: &[&str]) -> Option<&'a Json> {
+        keys.iter().find_map(|k| o.get(*k).filter(|v| !v.is_null()))
+    }
+
+    fn req_num(o: &Map<String, Json>, keys: &[&str], unit: &str, op: &str) -> Result<ParamNum, String> {
+        parse_param_num(req_field(o, keys, op)?, unit, keys[0])
+    }
+
+    fn opt_num(o: &Map<String, Json>, keys: &[&str], unit: &str, default: f64) -> Result<ParamNum, String> {
+        match opt_field(o, keys) {
+            Some(v) => parse_param_num(v, unit, keys[0]),
+            None => Ok(ParamNum::Num(default)),
+        }
+    }
+
+    fn req_v2(o: &Map<String, Json>, keys: &[&str], unit: &str, op: &str) -> Result<ParamV2, String> {
+        parse_param_v2(req_field(o, keys, op)?, unit, keys[0])
+    }
+
+    fn opt_v2(o: &Map<String, Json>, keys: &[&str], unit: &str, default: [f64; 2]) -> Result<ParamV2, String> {
+        match opt_field(o, keys) {
+            Some(v) => parse_param_v2(v, unit, keys[0]),
+            None => Ok(v2_num(default)),
+        }
+    }
+
+    fn req_v3(o: &Map<String, Json>, keys: &[&str], unit: &str, op: &str) -> Result<ParamV3, String> {
+        parse_param_v3(req_field(o, keys, op)?, unit, keys[0])
+    }
+
+    fn opt_v3(o: &Map<String, Json>, keys: &[&str], unit: &str, default: [f64; 3]) -> Result<ParamV3, String> {
+        match opt_field(o, keys) {
+            Some(v) => parse_param_v3(v, unit, keys[0]),
+            None => Ok(v3_num(default)),
+        }
+    }
+
+    fn f64_v2(v: &Json, field: &str) -> Result<[f64; 2], String> {
+        match v {
+            Json::Array(a) if a.len() == 2 => {
+                let x = params::num_in(&a[0], "m").ok_or_else(|| format!("'{field}[0]' must be a number"))?;
+                let y = params::num_in(&a[1], "m").ok_or_else(|| format!("'{field}[1]' must be a number"))?;
+                Ok([x, y])
+            }
+            _ => Err(format!("'{field}' must be [x, y]")),
+        }
+    }
+
+    fn f64_v3(v: &Json, field: &str) -> Result<[f64; 3], String> {
+        params::vec3_of(v).ok_or_else(|| format!("'{field}' must be [x, y, z]"))
+    }
+
+    fn parse_seg(v: &Json) -> Result<Seg, String> {
+        let o = v.as_object().ok_or("each sketch segment must be an object")?;
+        if let Some(ty) = o.get("type").or_else(|| o.get("kind")).and_then(|x| x.as_str()) {
+            return match norm(ty).as_str() {
+                "line" => {
+                    reject_unknown_keys(o, &["type", "kind", "to"], "Sketch.Line")?;
+                    Ok(Seg::Line { to: f64_v2(req_field(o, &["to"], "Line")?, "to")? })
+                }
+                "arc" => {
+                    reject_unknown_keys(o, &["type", "kind", "mid", "to"], "Sketch.Arc")?;
+                    Ok(Seg::Arc {
+                        mid: f64_v2(req_field(o, &["mid"], "Arc")?, "mid")?,
+                        to: f64_v2(req_field(o, &["to"], "Arc")?, "to")?,
+                    })
+                }
+                "quad" | "quadratic" | "quadraticbezier" => {
+                    reject_unknown_keys(o, &["type", "kind", "c", "to"], "Sketch.Quad")?;
+                    Ok(Seg::Quad {
+                        c: f64_v2(req_field(o, &["c"], "Quad")?, "c")?,
+                        to: f64_v2(req_field(o, &["to"], "Quad")?, "to")?,
+                    })
+                }
+                "cubic" | "cubicbezier" => {
+                    reject_unknown_keys(o, &["type", "kind", "c1", "c2", "to"], "Sketch.Cubic")?;
+                    Ok(Seg::Cubic {
+                        c1: f64_v2(req_field(o, &["c1"], "Cubic")?, "c1")?,
+                        c2: f64_v2(req_field(o, &["c2"], "Cubic")?, "c2")?,
+                        to: f64_v2(req_field(o, &["to"], "Cubic")?, "to")?,
+                    })
+                }
+                "spline" => {
+                    reject_unknown_keys(o, &["type", "kind", "through", "pts"], "Sketch.Spline")?;
+                    let arr = req_field(o, &["through", "pts"], "Spline")?.as_array().ok_or("Spline 'through' must be an array of [x, y]")?;
+                    let through = arr.iter().map(|p| f64_v2(p, "through")).collect::<Result<Vec<_>, _>>()?;
+                    Ok(Seg::Spline { through })
+                }
+                _ => Err(format!("unknown sketch segment type '{ty}'; use Line, Arc, Quad, Cubic, or Spline")),
+            };
+        }
+        serde_json::from_value::<Seg>(v.clone())
+            .map_err(|_| "sketch segment needs 'type' (Line, Arc, Quad, Cubic, or Spline)".into())
+    }
+
+    /// Parses embedded base64 import data for `Effect::Edits` tools. Path-only filesystem imports are
+    /// rejected here and redirected to `import_geometry` (`Effect::Files`).
+    fn parse_import_source(o: &Map<String, Json>, op: &str) -> Result<ImportSource, String> {
+        let src_obj = if let Some(src_val) = o.get("src") {
+            reject_unknown_keys(o, &["type", "kind", "src"], op)?;
+            let inner = src_val.as_object().ok_or_else(|| format!("{op}: 'src' must be an object"))?;
+            reject_unknown_keys(inner, &["path", "embedded_b64", "sha256", "scale", "offset", "crease"], op)?;
+            inner
+        } else {
+            reject_unknown_keys(o, &["type", "kind", "path", "embedded_b64", "sha256", "scale", "offset", "crease"], op)?;
+            o
+        };
+        let path = src_obj.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let embedded_b64 = src_obj.get("embedded_b64").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if embedded_b64.is_none() {
+            if path.is_some() {
+                return Err(format!("{op}: path-based file imports cannot run inside Effect::Edits tools; use import_geometry (or pass 'embedded_b64' bytes)"));
+            }
+            return Err(format!("{op}: missing 'embedded_b64' (or use import_geometry to import a file path from disk)"));
+        }
+        let sha256 = src_obj.get("sha256").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let scale = src_obj.get("scale").map(|v| params::num_of(v).ok_or("import 'scale' must be a number")).transpose()?.unwrap_or(1.0);
+        let offset = src_obj.get("offset").map(|v| f64_v3(v, "offset")).transpose()?.unwrap_or([0.0; 3]);
+        let crease = src_obj.get("crease").map(|v| params::num_in(v, "deg").ok_or("import 'crease' must be a number [deg]")).transpose()?.unwrap_or(DEFAULT_CREASE_ANGLE);
+        let src = ImportSource { path: path.unwrap_or_default(), embedded_b64, sha256, scale, offset, crease };
+        let _ = src.embedded_bytes_with_hash()?;
+        Ok(src)
+    }
+
+    fn parse_bool_op(s: &str) -> Result<BoolOpOrMod, String> {
+        match norm(s).as_str() {
+            "union" | "add" | "or" => Ok(BoolOpOrMod::Union),
+            "subtract" | "sub" | "diff" | "difference" | "cut" => Ok(BoolOpOrMod::Subtract),
+            "intersect" | "and" | "common" => Ok(BoolOpOrMod::Intersect),
+            "partition" | "split" => Ok(BoolOpOrMod::Partition),
+            "modify" | "mod" => Ok(BoolOpOrMod::Modify),
+            _ => Err(format!("unknown op '{s}'; use Union, Subtract, Intersect, Partition, or Modify")),
+        }
+    }
+
+    fn parse_extrude_target(p: Option<&Project>, v: &Json, op_name: &str) -> Result<ExtrudeTarget, String> {
+        if let Some(aid) = params::num_of(v).filter(|x| *x >= 0.0 && x.fract() == 0.0) {
+            return Ok(ExtrudeTarget::Profile { asset_id: aid as u32, profile: None });
+        }
+        if let Some(name) = v.as_str()
+            && let Some(proj) = p
+        {
+            let aid = find_geometry(proj, &Json::String(name.to_string()))?;
+            return Ok(ExtrudeTarget::Profile { asset_id: aid, profile: None });
+        }
+        let o = v.as_object().ok_or_else(|| format!("{op_name} 'profile' must be {{asset_id, profile?}} or {{features: [...]}}"))?;
+        let kind = o.get("kind").or_else(|| o.get("type")).and_then(|x| x.as_str()).map(norm);
+        if kind.as_deref() == Some("profile") || o.contains_key("asset_id") || o.contains_key("asset") {
+            reject_unknown_keys(o, &["kind", "type", "asset_id", "asset", "profile"], &format!("{op_name}.Profile"))?;
+            let asset_val = o.get("asset").or_else(|| o.get("asset_id")).ok_or_else(|| format!("{op_name} Profile target needs 'asset_id' (or 'asset')"))?;
+            let aid = if let Some(proj) = p {
+                find_geometry(proj, asset_val)?
+            } else {
+                params::num_of(asset_val)
+                    .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+                    .map(|x| x as u32)
+                    .ok_or_else(|| format!("{op_name} Profile target needs integer 'asset_id'"))?
+            };
+            let profile = o.get("profile").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            return Ok(ExtrudeTarget::Profile { asset_id: aid, profile });
+        }
+        reject_unknown_keys(o, &["kind", "type", "features"], &format!("{op_name}.Inline"))?;
+        let arr = o.get("features").and_then(|x| x.as_array()).ok_or_else(|| format!("{op_name} Inline target needs 'features' array"))?;
+        let mut features = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let fo = item.as_object().ok_or("each inline 2D feature must be an object")?;
+            let shape_val = if fo.contains_key("shape") {
+                reject_unknown_keys(fo, &["shape", "op", "name", "enabled", "id"], &format!("{op_name}.Inline.feature"))?;
+                fo.get("shape").unwrap()
+            } else {
+                item
+            };
+            let (shape, def_op) = parse_geom_op(p, GeomDim::D2, shape_val)?;
+            let op = match fo.get("op").and_then(|x| x.as_str()) {
+                Some(s) => parse_bool_op(s)?,
+                None => def_op,
+            };
+            let name = fo.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let enabled = fo.get("enabled").and_then(params::bool_of).unwrap_or(true);
+            features.push(GeomFeature { id: (i + 1) as u32, name, enabled, op, region: None, shape });
+        }
+        Ok(ExtrudeTarget::Inline { features })
+    }
+
+    fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp, BoolOpOrMod), String> {
+        let o = v.as_object().ok_or("shape must be an object with 'type'")?;
+        let ty = o.get("type").or_else(|| o.get("kind")).and_then(|x| x.as_str()).ok_or("shape object needs 'type'")?;
+        let n = norm(ty);
+        let u32_vec = |key: &str| -> Result<Vec<u32>, String> {
+            let arr = o.get(key).and_then(|x| x.as_array()).ok_or_else(|| format!("{ty}: '{key}' must be an array of integers"))?;
+            arr.iter().map(|x| params::num_of(x).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u32).ok_or_else(|| format!("{ty}: '{key}' entries must be non-negative integers"))).collect()
+        };
+        let (shape, def_op) = match n.as_str() {
+            // ---- 1D
+            "line" => {
+                reject_unknown_keys(o, &["type", "kind", "a", "b"], "Line")?;
+                (
+                    GeomOp::Line { a: opt_v3(o, &["a"], "m", [0.0, 0.0, 0.0])?, b: opt_v3(o, &["b"], "m", [1.0, 0.0, 0.0])? },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "arc" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "start", "axis", "angle_deg", "angle"], "Arc")?;
+                (
+                    GeomOp::Arc {
+                        center: opt_v3(o, &["center"], "m", [0.0; 3])?,
+                        start: req_v3(o, &["start"], "m", "Arc")?,
+                        axis: opt_v3(o, &["axis"], "", [0.0, 0.0, 1.0])?,
+                        angle_deg: req_num(o, &["angle_deg", "angle"], "deg", "Arc")?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "polyline" => {
+                reject_unknown_keys(o, &["type", "kind", "pts", "points", "closed"], "Polyline")?;
+                let arr = req_field(o, &["pts", "points"], "Polyline")?.as_array().ok_or("Polyline 'pts' must be an array")?;
+                let closed = o.get("closed").and_then(params::bool_of).unwrap_or(false);
+                let pts = arr
+                    .iter()
+                    .map(|p| {
+                        if let Ok(v3) = parse_param_v3(p, "m", "pts") {
+                            Ok(v3)
+                        } else {
+                            let v2 = parse_param_v2(p, "m", "pts")?;
+                            Ok([v2[0].clone(), v2[1].clone(), ParamNum::Num(0.0)])
+                        }
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                (GeomOp::Polyline { pts, closed }, BoolOpOrMod::Union)
+            }
+            "helix" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "axis", "radius", "r", "pitch", "turns"], "Helix")?;
+                (
+                    GeomOp::Helix {
+                        center: opt_v3(o, &["center"], "m", [0.0; 3])?,
+                        axis: opt_v3(o, &["axis"], "", [0.0, 0.0, 1.0])?,
+                        radius: req_num(o, &["radius", "r"], "m", "Helix")?,
+                        pitch: req_num(o, &["pitch"], "m", "Helix")?,
+                        turns: opt_num(o, &["turns"], "", 5.0)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "spline" => {
+                reject_unknown_keys(o, &["type", "kind", "ctrl", "pts", "points", "closed", "samples"], "Spline")?;
+                let arr = req_field(o, &["ctrl", "pts", "points"], "Spline")?.as_array().ok_or("Spline 'ctrl' must be an array of [x, y, z]")?;
+                let ctrl = arr.iter().map(|p| parse_param_v3(p, "m", "ctrl")).collect::<Result<Vec<_>, _>>()?;
+                let closed = o.get("closed").and_then(params::bool_of).unwrap_or(false);
+                let samples = o.get("samples").and_then(params::num_of).map(|x| x.max(8.0) as usize).unwrap_or(48);
+                (GeomOp::Spline { ctrl, closed, samples }, BoolOpOrMod::Union)
+            }
+            "pointscsv" | "pointsfile" => (GeomOp::PointsCsv { src: parse_import_source(o, "PointsCsv")? }, BoolOpOrMod::Union),
+
+            // ---- 2D
+            "rect" | "rectangle" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "size", "angle_deg", "angle"], "Rect")?;
+                (
+                    GeomOp::Rect {
+                        center: opt_v2(o, &["center"], "m", [0.0, 0.0])?,
+                        size: opt_v2(o, &["size"], "m", [1.0, 0.5])?,
+                        angle_deg: opt_num(o, &["angle_deg", "angle"], "deg", 0.0)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "circle" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "radius", "r"], "Circle")?;
+                (
+                    GeomOp::Circle {
+                        center: opt_v2(o, &["center"], "m", [0.0, 0.0])?,
+                        radius: opt_num(o, &["radius", "r"], "m", 0.1)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "ellipse" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "semi", "angle_deg", "angle"], "Ellipse")?;
+                (
+                    GeomOp::Ellipse {
+                        center: opt_v2(o, &["center"], "m", [0.0, 0.0])?,
+                        semi: opt_v2(o, &["semi"], "m", [0.2, 0.1])?,
+                        angle_deg: opt_num(o, &["angle_deg", "angle"], "deg", 0.0)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "polygon" => {
+                reject_unknown_keys(o, &["type", "kind", "pts", "points"], "Polygon")?;
+                let arr = req_field(o, &["pts", "points"], "Polygon")?.as_array().ok_or("Polygon 'pts' must be an array of [x, y]")?;
+                let pts = arr.iter().map(|p| parse_param_v2(p, "m", "pts")).collect::<Result<Vec<_>, _>>()?;
+                (GeomOp::Polygon { pts }, BoolOpOrMod::Union)
+            }
+            "regularpolygon" | "regpoly" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "radius", "r", "sides", "angle_deg", "angle"], "RegularPolygon")?;
+                (
+                    GeomOp::RegularPolygon {
+                        center: opt_v2(o, &["center"], "m", [0.0, 0.0])?,
+                        radius: opt_num(o, &["radius", "r"], "m", 0.1)?,
+                        sides: o.get("sides").and_then(params::num_of).map(|x| x.max(3.0) as usize).unwrap_or(6),
+                        angle_deg: opt_num(o, &["angle_deg", "angle"], "deg", 0.0)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "airfoilnaca" | "airfoil" | "naca" => {
+                reject_unknown_keys(o, &["type", "kind", "code", "chord", "origin", "angle_deg", "angle", "n_pts"], "AirfoilNaca")?;
+                let code = o.get("code").and_then(|x| x.as_str()).unwrap_or("0012").trim().to_string();
+                let n_pts = o.get("n_pts").and_then(params::num_of).map(|x| x.max(16.0) as usize).unwrap_or(80);
+                (
+                    GeomOp::AirfoilNaca {
+                        code,
+                        chord: opt_num(o, &["chord"], "m", 1.0)?,
+                        origin: opt_v2(o, &["origin"], "m", [0.0, 0.0])?,
+                        angle_deg: opt_num(o, &["angle_deg", "angle"], "deg", 0.0)?,
+                        n_pts,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "sketch" => {
+                reject_unknown_keys(o, &["type", "kind", "start", "segs", "segments", "closed"], "Sketch")?;
+                let start = req_v2(o, &["start"], "m", "Sketch")?;
+                let arr = req_field(o, &["segs", "segments"], "Sketch")?.as_array().ok_or("Sketch 'segs' must be an array")?;
+                let segs = arr.iter().map(parse_seg).collect::<Result<Vec<_>, _>>()?;
+                let closed = o.get("closed").and_then(params::bool_of).unwrap_or(true);
+                (GeomOp::Sketch { start, segs, closed }, BoolOpOrMod::Union)
+            }
+            "shellmeshimport" | "shellmesh" => (GeomOp::ShellMeshImport { src: parse_import_source(o, "ShellMeshImport")? }, BoolOpOrMod::Union),
+
+            // ---- 3D
+            "box" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "size", "rot_deg", "rot"], "Box")?;
+                (
+                    GeomOp::Box {
+                        center: opt_v3(o, &["center"], "m", [0.0, 0.0, 0.0])?,
+                        size: opt_v3(o, &["size"], "m", [0.2, 0.1, 0.1])?,
+                        rot_deg: opt_v3(o, &["rot_deg", "rot"], "deg", [0.0, 0.0, 0.0])?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "sphere" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "radius", "r"], "Sphere")?;
+                (
+                    GeomOp::Sphere {
+                        center: opt_v3(o, &["center"], "m", [0.0, 0.0, 0.0])?,
+                        radius: opt_num(o, &["radius", "r"], "m", 0.05)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "cylinder" => {
+                reject_unknown_keys(o, &["type", "kind", "a", "b", "radius", "r"], "Cylinder")?;
+                (
+                    GeomOp::Cylinder {
+                        a: opt_v3(o, &["a"], "m", [0.0, 0.0, -0.05])?,
+                        b: opt_v3(o, &["b"], "m", [0.0, 0.0, 0.05])?,
+                        radius: opt_num(o, &["radius", "r"], "m", 0.03)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "cone" => {
+                reject_unknown_keys(o, &["type", "kind", "a", "b", "ra", "r1", "rb", "r2"], "Cone")?;
+                (
+                    GeomOp::Cone {
+                        a: opt_v3(o, &["a"], "m", [0.0, 0.0, 0.0])?,
+                        b: opt_v3(o, &["b"], "m", [0.0, 0.0, 0.1])?,
+                        ra: opt_num(o, &["ra", "r1"], "m", 0.05)?,
+                        rb: opt_num(o, &["rb", "r2"], "m", 0.02)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "torus" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "axis", "major", "minor"], "Torus")?;
+                (
+                    GeomOp::Torus {
+                        center: opt_v3(o, &["center"], "m", [0.0, 0.0, 0.0])?,
+                        axis: opt_v3(o, &["axis"], "", [0.0, 0.0, 1.0])?,
+                        major: opt_num(o, &["major"], "m", 0.1)?,
+                        minor: opt_num(o, &["minor"], "m", 0.02)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "ellipsoid" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "semi"], "Ellipsoid")?;
+                (
+                    GeomOp::Ellipsoid {
+                        center: opt_v3(o, &["center"], "m", [0.0, 0.0, 0.0])?,
+                        semi: opt_v3(o, &["semi"], "m", [0.1, 0.05, 0.03])?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "extrude2d" | "extrude" => {
+                reject_unknown_keys(o, &["type", "kind", "profile", "origin", "rot_deg", "rot", "dir"], "Extrude2D")?;
+                (
+                    GeomOp::Extrude2D {
+                        profile: Box::new(parse_extrude_target(p, req_field(o, &["profile"], "Extrude2D")?, "Extrude2D")?),
+                        origin: opt_v3(o, &["origin"], "m", [0.0, 0.0, 0.0])?,
+                        rot_deg: opt_v3(o, &["rot_deg", "rot"], "deg", [0.0, 0.0, 0.0])?,
+                        dir: req_v3(o, &["dir"], "m", "Extrude2D")?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "revolve2d" | "revolve" => {
+                reject_unknown_keys(o, &["type", "kind", "profile", "origin", "rot_deg", "rot", "axis_origin", "axis_dir", "angle_deg", "angle"], "Revolve2D")?;
+                (
+                    GeomOp::Revolve2D {
+                        profile: Box::new(parse_extrude_target(p, req_field(o, &["profile"], "Revolve2D")?, "Revolve2D")?),
+                        origin: opt_v3(o, &["origin"], "m", [0.0, 0.0, 0.0])?,
+                        rot_deg: opt_v3(o, &["rot_deg", "rot"], "deg", [0.0, 0.0, 0.0])?,
+                        axis_origin: opt_v3(o, &["axis_origin"], "m", [0.0, 0.0, 0.0])?,
+                        axis_dir: opt_v3(o, &["axis_dir"], "", [0.0, 1.0, 0.0])?,
+                        angle_deg: opt_num(o, &["angle_deg", "angle"], "deg", 360.0)?,
+                    },
+                    BoolOpOrMod::Union,
+                )
+            }
+            "surfaceimport" | "surfacemesh" => (GeomOp::SurfaceImport { src: parse_import_source(o, "SurfaceImport")? }, BoolOpOrMod::Union),
+            "volumeimport" | "volumemesh" => (GeomOp::VolumeImport { src: parse_import_source(o, "VolumeImport")? }, BoolOpOrMod::Union),
+            "import" => {
+                let src = parse_import_source(o, "Import")?;
+                match dim {
+                    GeomDim::D1 => (GeomOp::PointsCsv { src }, BoolOpOrMod::Union),
+                    GeomDim::D2 => (GeomOp::ShellMeshImport { src }, BoolOpOrMod::Union),
+                    GeomDim::D3 => {
+                        let (_, k) = infer_import_kind(&src.path, Some(GeomDim::D3), None)?;
+                        if k == "VolumeImport" {
+                            (GeomOp::VolumeImport { src }, BoolOpOrMod::Union)
+                        } else {
+                            (GeomOp::SurfaceImport { src }, BoolOpOrMod::Union)
+                        }
+                    }
+                }
+            }
+
+            // ---- Modifiers
+            "transform" => {
+                reject_unknown_keys(o, &["type", "kind", "translate", "rot_deg", "rot", "scale"], "Transform")?;
+                (
+                    GeomOp::Transform {
+                        translate: opt_v3(o, &["translate"], "m", [0.0, 0.0, 0.0])?,
+                        rot_deg: opt_v3(o, &["rot_deg", "rot"], "deg", [0.0, 0.0, 0.0])?,
+                        scale: opt_num(o, &["scale"], "", 1.0)?,
+                    },
+                    BoolOpOrMod::Modify,
+                )
+            }
+            "fillet" => {
+                reject_unknown_keys(o, &["type", "kind", "edge_ids", "radius", "r"], "Fillet")?;
+                (
+                    GeomOp::Fillet {
+                        edge_ids: u32_vec("edge_ids")?,
+                        radius: req_num(o, &["radius", "r"], "m", "Fillet")?,
+                    },
+                    BoolOpOrMod::Modify,
+                )
+            }
+            "chamfer" => {
+                reject_unknown_keys(o, &["type", "kind", "edge_ids", "dist", "d"], "Chamfer")?;
+                (
+                    GeomOp::Chamfer {
+                        edge_ids: u32_vec("edge_ids")?,
+                        dist: req_num(o, &["dist", "d"], "m", "Chamfer")?,
+                    },
+                    BoolOpOrMod::Modify,
+                )
+            }
+            "compoundpartition" | "partition" => {
+                reject_unknown_keys(o, &["type", "kind", "targets"], "CompoundPartition")?;
+                (GeomOp::CompoundPartition { targets: u32_vec("targets")? }, BoolOpOrMod::Partition)
+            }
+            _ => {
+                let valid = match dim {
+                    GeomDim::D1 => "Line, Arc, Polyline, Helix, Spline, PointsCsv, Transform",
+                    GeomDim::D2 => "Rect, Circle, Ellipse, Polygon, RegularPolygon, AirfoilNaca, Sketch, Polyline, ShellMeshImport, Transform",
+                    GeomDim::D3 => "Box, Sphere, Cylinder, Cone, Torus, Ellipsoid, Extrude2D, Revolve2D, SurfaceImport, VolumeImport, PointsCsv, Transform, Fillet, Chamfer, CompoundPartition",
+                };
+                return Err(format!("unknown shape type '{ty}' for {} geometry; valid types: {valid}", dim_label(dim)));
+            }
+        };
+        if !shape.allowed_in(dim) {
+            return Err(format!("shape '{ty}' is not supported in a {} GeometryAsset", dim_label(dim)));
+        }
+        Ok((shape, def_op))
+    }
+
+    fn fmt_pnum(n: &ParamNum) -> String {
+        match n {
+            ParamNum::Num(v) => fmt_num(*v),
+            ParamNum::Expr(s) => format!("\"{s}\""),
+        }
+    }
+
+    fn fmt_pv2(v: &ParamV2) -> String {
+        format!("[{}, {}]", fmt_pnum(&v[0]), fmt_pnum(&v[1]))
+    }
+
+    fn fmt_pv3(v: &ParamV3) -> String {
+        format!("[{}, {}, {}]", fmt_pnum(&v[0]), fmt_pnum(&v[1]), fmt_pnum(&v[2]))
+    }
+
+    fn fmt_f3(v: [f64; 3]) -> String {
+        format!("[{}, {}, {}]", fmt_num(v[0]), fmt_num(v[1]), fmt_num(v[2]))
+    }
+
+    fn fmt_import_src(src: &ImportSource) -> String {
+        let mut s = format!("path={:?}, scale={}, offset={}, crease={}", src.path, fmt_num(src.scale), fmt_f3(src.offset), fmt_num(src.crease));
+        if src.embedded_b64.is_some() {
+            s += ", embedded=true";
+        }
+        s
+    }
+
+    fn fmt_extrude_target(t: &ExtrudeTarget) -> String {
+        match t {
+            ExtrudeTarget::Inline { features } => format!("Inline({} feature(s))", features.len()),
+            ExtrudeTarget::Profile { asset_id, profile } => match profile {
+                Some(pr) => format!("Profile(asset=#{asset_id}, profile='{pr}')"),
+                None => format!("Profile(asset=#{asset_id})"),
+            },
+        }
+    }
+
+    fn fmt_geom_op(op: &GeomOp) -> String {
+        match op {
+            GeomOp::Line { a, b } => format!("Line {{a={}, b={}}}", fmt_pv3(a), fmt_pv3(b)),
+            GeomOp::Arc { center, start, axis, angle_deg } => format!("Arc {{center={}, start={}, axis={}, angle_deg={}}}", fmt_pv3(center), fmt_pv3(start), fmt_pv3(axis), fmt_pnum(angle_deg)),
+            GeomOp::Polyline { pts, closed } => format!("Polyline {{{} pts, closed={closed}}}", pts.len()),
+            GeomOp::Helix { center, axis, radius, pitch, turns } => format!("Helix {{center={}, axis={}, radius={}, pitch={}, turns={}}}", fmt_pv3(center), fmt_pv3(axis), fmt_pnum(radius), fmt_pnum(pitch), fmt_pnum(turns)),
+            GeomOp::Spline { ctrl, closed, samples } => format!("Spline {{{} ctrl, closed={closed}, samples={samples}}}", ctrl.len()),
+            GeomOp::PointsCsv { src } => format!("PointsCsv {{{}}}", fmt_import_src(src)),
+            GeomOp::Rect { center, size, angle_deg } => format!("Rect {{center={}, size={}, angle_deg={}}}", fmt_pv2(center), fmt_pv2(size), fmt_pnum(angle_deg)),
+            GeomOp::Circle { center, radius } => format!("Circle {{center={}, radius={}}}", fmt_pv2(center), fmt_pnum(radius)),
+            GeomOp::Ellipse { center, semi, angle_deg } => format!("Ellipse {{center={}, semi={}, angle_deg={}}}", fmt_pv2(center), fmt_pv2(semi), fmt_pnum(angle_deg)),
+            GeomOp::Polygon { pts } => format!("Polygon {{{} pts}}", pts.len()),
+            GeomOp::RegularPolygon { center, radius, sides, angle_deg } => format!("RegularPolygon {{center={}, radius={}, sides={sides}, angle_deg={}}}", fmt_pv2(center), fmt_pnum(radius), fmt_pnum(angle_deg)),
+            GeomOp::AirfoilNaca { code, chord, origin, angle_deg, n_pts } => format!("AirfoilNaca {{code='{code}', chord={}, origin={}, angle_deg={}, n_pts={n_pts}}}", fmt_pnum(chord), fmt_pv2(origin), fmt_pnum(angle_deg)),
+            GeomOp::Sketch { start, segs, closed } => format!("Sketch {{start={}, {} segs, closed={closed}}}", fmt_pv2(start), segs.len()),
+            GeomOp::ShellMeshImport { src } => format!("ShellMeshImport {{{}}}", fmt_import_src(src)),
+            GeomOp::Box { center, size, rot_deg } => format!("Box {{center={}, size={}, rot_deg={}}}", fmt_pv3(center), fmt_pv3(size), fmt_pv3(rot_deg)),
+            GeomOp::Sphere { center, radius } => format!("Sphere {{center={}, radius={}}}", fmt_pv3(center), fmt_pnum(radius)),
+            GeomOp::Cylinder { a, b, radius } => format!("Cylinder {{a={}, b={}, radius={}}}", fmt_pv3(a), fmt_pv3(b), fmt_pnum(radius)),
+            GeomOp::Cone { a, b, ra, rb } => format!("Cone {{a={}, b={}, ra={}, rb={}}}", fmt_pv3(a), fmt_pv3(b), fmt_pnum(ra), fmt_pnum(rb)),
+            GeomOp::Torus { center, axis, major, minor } => format!("Torus {{center={}, axis={}, major={}, minor={}}}", fmt_pv3(center), fmt_pv3(axis), fmt_pnum(major), fmt_pnum(minor)),
+            GeomOp::Ellipsoid { center, semi } => format!("Ellipsoid {{center={}, semi={}}}", fmt_pv3(center), fmt_pv3(semi)),
+            GeomOp::Extrude2D { profile, origin, rot_deg, dir } => format!("Extrude2D {{profile={}, origin={}, rot_deg={}, dir={}}}", fmt_extrude_target(profile), fmt_pv3(origin), fmt_pv3(rot_deg), fmt_pv3(dir)),
+            GeomOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => format!("Revolve2D {{profile={}, origin={}, rot_deg={}, axis_origin={}, axis_dir={}, angle_deg={}}}", fmt_extrude_target(profile), fmt_pv3(origin), fmt_pv3(rot_deg), fmt_pv3(axis_origin), fmt_pv3(axis_dir), fmt_pnum(angle_deg)),
+            GeomOp::SurfaceImport { src } => format!("SurfaceImport {{{}}}", fmt_import_src(src)),
+            GeomOp::VolumeImport { src } => format!("VolumeImport {{{}}}", fmt_import_src(src)),
+            GeomOp::Transform { translate, rot_deg, scale } => format!("Transform {{translate={}, rot_deg={}, scale={}}}", fmt_pv3(translate), fmt_pv3(rot_deg), fmt_pnum(scale)),
+            GeomOp::Fillet { edge_ids, radius } => format!("Fillet {{edge_ids={edge_ids:?}, radius={}}}", fmt_pnum(radius)),
+            GeomOp::Chamfer { edge_ids, dist } => format!("Chamfer {{edge_ids={edge_ids:?}, dist={}}}", fmt_pnum(dist)),
+            GeomOp::CompoundPartition { targets } => format!("CompoundPartition {{targets={targets:?}}}"),
+            GeomOp::Unknown => "Unknown {}".into(),
+        }
+    }
+
+    fn fmt_selector(sel: &GeomSelector) -> String {
+        match sel {
+            GeomSelector::CadFace { feature, face } => format!("CadFace {{feature={feature}, face={face}}}"),
+            GeomSelector::CadEdge { feature, edge } => format!("CadEdge {{feature={feature}, edge={edge}}}"),
+            GeomSelector::CadVertex { feature, vertex } => format!("CadVertex {{feature={feature}, vertex={vertex}}}"),
+            GeomSelector::Tangent { seed, angle_deg } => format!("Tangent {{seed={}, angle_deg={}}}", fmt_f3(*seed), fmt_num(*angle_deg)),
+            GeomSelector::TangentEdge { seed, angle_deg, crease } => format!("TangentEdge {{seed={}, angle_deg={}, crease={}}}", fmt_f3(*seed), fmt_num(*angle_deg), fmt_num(*crease)),
+            GeomSelector::Plane { point, normal, tol } => format!("Plane {{point={}, normal={}, tol={}}}", fmt_f3(*point), fmt_f3(*normal), fmt_num(*tol)),
+            GeomSelector::Box { min, max } => format!("Box {{min={}, max={}}}", fmt_f3(*min), fmt_f3(*max)),
+            GeomSelector::Sphere { center, radius } => format!("Sphere {{center={}, radius={}}}", fmt_f3(*center), fmt_num(*radius)),
+            GeomSelector::Paint { pts, radius } => format!("Paint {{{} pts, radius={}}}", pts.len(), fmt_num(*radius)),
+            GeomSelector::Nearest { point } => format!("Nearest {{point={}}}", fmt_f3(*point)),
+            GeomSelector::Region { name } => format!("Region {{name='{name}'}}"),
+            GeomSelector::All => "All {}".into(),
+        }
+    }
+
+    fn preview_bounds(prev: &PreviewMesh) -> Option<([f64; 3], [f64; 3])> {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut any = false;
+        for p in prev.verts.iter().chain(&prev.edge_pts).chain(&prev.vertices) {
+            any = true;
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        any.then_some((lo, hi))
+    }
+
+    fn preview_text(asset: &GeometryAsset, p: &Project) -> String {
+        let env = case_env(&p.cases, 0);
+        match eval_preview(asset, &env, Some(&p.geometries)) {
+            Ok(prev) => {
+                let mut parts = vec![];
+                if let Some((lo, hi)) = preview_bounds(&prev) {
+                    parts.push(format!("bounds=[{}..{}, {}..{}, {}..{}] m", fmt_num(lo[0]), fmt_num(hi[0]), fmt_num(lo[1]), fmt_num(hi[1]), fmt_num(lo[2]), fmt_num(hi[2])));
+                }
+                if prev.props.volume > 0.0 {
+                    parts.push(format!("volume={} m³", fmt_num(prev.props.volume)));
+                }
+                if prev.props.area > 0.0 {
+                    parts.push(format!("area={} m²", fmt_num(prev.props.area)));
+                }
+                if prev.props.volume > 0.0 || prev.props.area > 0.0 {
+                    let c = prev.props.centroid;
+                    parts.push(format!("centroid=({}, {}, {}) m", fmt_num(c[0]), fmt_num(c[1]), fmt_num(c[2])));
+                }
+                if !prev.open_profiles.is_empty() {
+                    let names: Vec<&str> = prev.open_profiles.keys().map(String::as_str).collect();
+                    parts.push(format!("profiles=[{}]", names.join(", ")));
+                }
+                if parts.is_empty() {
+                    "preview: empty".into()
+                } else {
+                    format!("preview: {}", parts.join(", "))
+                }
+            }
+            Err(e) => format!("preview warning: {e}"),
+        }
+    }
+
+    fn parse_entity_kind(s: &str) -> Result<GeomEntityKind, String> {
+        match norm(s).as_str() {
+            "face" | "surface" | "patch" => Ok(GeomEntityKind::Face),
+            "line" | "edge" | "curve" => Ok(GeomEntityKind::Line),
+            "point" | "vertex" | "node" => Ok(GeomEntityKind::Point),
+            "volume" | "region" | "solid" => Ok(GeomEntityKind::Volume),
+            _ => Err(format!("unknown entity_kind '{s}'; use Face, Line, Point, or Volume")),
+        }
+    }
+
+    fn parse_domain(s: &str) -> Result<Domain, String> {
+        match norm(s).as_str() {
+            "mech" | "3d" | "3dmechanical" | "mechanical" => Ok(Domain::Mech),
+            "shaft" | "1dshaft" => Ok(Domain::Shaft),
+            "vehicle" => Ok(Domain::Vehicle),
+            "acoustic" | "acoustics" => Ok(Domain::Acoustic),
+            "electric" | "electrical" | "electricalpin" => Ok(Domain::Electric),
+            "signal" | "control" | "controlsignal" => Ok(Domain::Signal),
+            "heat" | "thermal" => Ok(Domain::Heat),
+            "gas" | "gasflow" => Ok(Domain::Gas),
+            "fluid" | "cfd" | "cfdflow" => Ok(Domain::Fluid),
+            "refrigerant" | "refrig" => Ok(Domain::Refrigerant),
+            "valvetrain" => Ok(Domain::Valvetrain),
+            _ => Err(format!("unknown domain '{s}'; use Mech, Heat, Fluid, Acoustic, Electric, Gas, Shaft, Vehicle, Signal, Refrigerant, or Valvetrain")),
+        }
+    }
+
+    fn parse_selector(v: &Json) -> Result<GeomSelector, String> {
+        let o = v.as_object().ok_or("each selector must be an object with 'type'")?;
+        let ty = o.get("type").or_else(|| o.get("kind")).and_then(|x| x.as_str()).ok_or("selector needs 'type'")?;
+        let u32_f = |k: &str, def: Option<u32>| -> Result<u32, String> {
+            match o.get(k) {
+                Some(val) => params::num_of(val).filter(|x| *x >= 0.0 && x.fract() == 0.0).map(|x| x as u32).ok_or_else(|| format!("{ty}: '{k}' must be a non-negative integer")),
+                None => def.ok_or_else(|| format!("{ty}: missing '{k}'")),
+            }
+        };
+        match norm(ty).as_str() {
+            "plane" => {
+                reject_unknown_keys(o, &["type", "kind", "point", "normal", "tol"], "Plane")?;
+                Ok(GeomSelector::Plane {
+                    point: f64_v3(req_field(o, &["point"], "Plane")?, "point")?,
+                    normal: f64_v3(req_field(o, &["normal"], "Plane")?, "normal")?,
+                    tol: o.get("tol").map(|x| params::num_in(x, "m").ok_or("Plane 'tol' must be a number [m]")).transpose()?.unwrap_or(1e-4),
+                })
+            }
+            "box" => {
+                reject_unknown_keys(o, &["type", "kind", "min", "max"], "Box")?;
+                Ok(GeomSelector::Box {
+                    min: f64_v3(req_field(o, &["min"], "Box")?, "min")?,
+                    max: f64_v3(req_field(o, &["max"], "Box")?, "max")?,
+                })
+            }
+            "sphere" => {
+                reject_unknown_keys(o, &["type", "kind", "center", "radius", "r"], "Sphere")?;
+                Ok(GeomSelector::Sphere {
+                    center: f64_v3(req_field(o, &["center"], "Sphere")?, "center")?,
+                    radius: params::num_in(req_field(o, &["radius", "r"], "Sphere")?, "m").ok_or("Sphere 'radius' must be a number [m]")?,
+                })
+            }
+            "nearest" => {
+                reject_unknown_keys(o, &["type", "kind", "point"], "Nearest")?;
+                Ok(GeomSelector::Nearest {
+                    point: f64_v3(req_field(o, &["point"], "Nearest")?, "point")?,
+                })
+            }
+            "cadface" => {
+                reject_unknown_keys(o, &["type", "kind", "feature", "face"], "CadFace")?;
+                Ok(GeomSelector::CadFace {
+                    feature: u32_f("feature", Some(0))?,
+                    face: u32_f("face", None)?,
+                })
+            }
+            "cadedge" => {
+                reject_unknown_keys(o, &["type", "kind", "feature", "edge"], "CadEdge")?;
+                Ok(GeomSelector::CadEdge {
+                    feature: u32_f("feature", Some(0))?,
+                    edge: u32_f("edge", None)?,
+                })
+            }
+            "cadvertex" => {
+                reject_unknown_keys(o, &["type", "kind", "feature", "vertex"], "CadVertex")?;
+                Ok(GeomSelector::CadVertex {
+                    feature: u32_f("feature", Some(0))?,
+                    vertex: u32_f("vertex", None)?,
+                })
+            }
+            "tangent" => {
+                reject_unknown_keys(o, &["type", "kind", "seed", "angle_deg", "angle"], "Tangent")?;
+                Ok(GeomSelector::Tangent {
+                    seed: f64_v3(req_field(o, &["seed"], "Tangent")?, "seed")?,
+                    angle_deg: o.get("angle_deg").or_else(|| o.get("angle")).map(|x| params::num_in(x, "deg").ok_or("Tangent 'angle_deg' must be a number [deg]")).transpose()?.unwrap_or(30.0),
+                })
+            }
+            "tangentedge" => {
+                reject_unknown_keys(o, &["type", "kind", "seed", "angle_deg", "angle", "crease"], "TangentEdge")?;
+                Ok(GeomSelector::TangentEdge {
+                    seed: f64_v3(req_field(o, &["seed"], "TangentEdge")?, "seed")?,
+                    angle_deg: o.get("angle_deg").or_else(|| o.get("angle")).map(|x| params::num_in(x, "deg").ok_or("TangentEdge 'angle_deg' must be a number [deg]")).transpose()?.unwrap_or(30.0),
+                    crease: o.get("crease").map(|x| params::num_in(x, "deg").ok_or("TangentEdge 'crease' must be a number [deg]")).transpose()?.unwrap_or(DEFAULT_CREASE_ANGLE),
+                })
+            }
+            "region" => {
+                reject_unknown_keys(o, &["type", "kind", "name"], "Region")?;
+                Ok(GeomSelector::Region {
+                    name: req_field(o, &["name"], "Region")?.as_str().ok_or("Region 'name' must be a string")?.to_string(),
+                })
+            }
+            "all" => {
+                reject_unknown_keys(o, &["type", "kind"], "All")?;
+                Ok(GeomSelector::All)
+            }
+            _ => Err(format!("unknown selector type '{ty}'; use Plane, Box, Sphere, Nearest, CadFace, CadEdge, CadVertex, Tangent, TangentEdge, Region, or All")),
+        }
+    }
+
+    fn parse_elem_shape(s: &str, dim: GeomDim) -> Result<ElemShape, String> {
+        let shape = match norm(s).as_str() {
+            "seg2" => ElemShape::Seg2,
+            "seg3" => ElemShape::Seg3,
+            "tri3" => ElemShape::Tri3,
+            "tri6" => ElemShape::Tri6,
+            "quad4" => ElemShape::Quad4,
+            "quad8" => ElemShape::Quad8,
+            "tet4" => ElemShape::Tet4,
+            "tet10" => ElemShape::Tet10,
+            "hex8" => ElemShape::Hex8,
+            "hex20" => ElemShape::Hex20,
+            _ => return Err(format!("unknown element shape '{s}'; use Seg2/Seg3 (1D), Tri3/Tri6/Quad4/Quad8 (2D), or Tet4/Tet10/Hex8/Hex20 (3D)")),
+        };
+        let want = match dim {
+            GeomDim::D1 => 1,
+            GeomDim::D2 => 2,
+            GeomDim::D3 => 3,
+        };
+        if shape.dim() != want {
+            let valid = match dim {
+                GeomDim::D1 => "Seg2, Seg3",
+                GeomDim::D2 => "Tri3, Tri6, Quad4, Quad8",
+                GeomDim::D3 => "Tet4, Tet10, Hex8, Hex20",
+            };
+            return Err(format!("element shape '{s}' is {}D, incompatible with {} GeometryAsset (valid: {valid})", shape.dim(), dim_label(dim)));
+        }
+        Ok(shape)
+    }
+
+    fn asset_missing(p: &Project, id: u32) -> String {
+        let ids: Vec<String> = p.geometries.iter().take(12).map(|g| format!("#{} '{}'", g.id, g.name)).collect();
+        format!("no geometry asset #{id}; geometries: {}", if ids.is_empty() { "(none)".into() } else { ids.join(", ") })
+    }
+
+    fn bound_labels(p: &Project, asset_id: u32) -> Vec<String> {
+        let mut bound: Vec<String> = p
+            .components
+            .iter()
+            .filter_map(|c| {
+                let gr = c.geom.as_ref().filter(|g| g.asset_id == asset_id)?;
+                let mut t = format!("#{} {}", c.id, c.name);
+                if let Some(r) = &gr.region {
+                    t += &format!("(region={r})");
+                }
+                if let Some(pr) = &gr.profile {
+                    t += &format!("[profile={pr}]");
+                }
+                Some(t)
+            })
+            .collect();
+        for f in &p.nav {
+            for c in &f.components {
+                if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+                    bound.push(format!("{}:#{} {}", f.def, c.id, c.name));
+                }
+            }
+        }
+        let open: BTreeSet<&str> = p.nav.iter().map(|f| f.def.as_str()).collect();
+        for sub in &p.subs {
+            if open.contains(sub.name.as_str()) {
+                continue;
+            }
+            for c in &sub.components {
+                if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+                    bound.push(format!("{}:{}", sub.name, c.name));
+                }
+            }
+        }
+        bound
+    }
+
+    fn format_capped_bound(bound: &[String], empty_label: &str) -> String {
+        if bound.is_empty() {
+            return empty_label.to_string();
+        }
+        let shown: Vec<&str> = bound.iter().take(6).map(String::as_str).collect();
+        let more = bound.len().saturating_sub(6);
+        if more > 0 {
+            format!("{}, … +{more}", shown.join(", "))
+        } else {
+            shown.join(", ")
+        }
+    }
+
+    pub(super) fn list_geometries(p: &Project) -> String {
+        if p.geometries.is_empty() {
+            return "(no geometry assets in the model; use create_geometry, import_geometry, or add a geometry-bearing component)".into();
+        }
+        let mut s = format!("{} geometry asset(s):\n", p.geometries.len());
+        for a in &p.geometries {
+            let feats = if a.features.is_empty() {
+                "0 features".into()
+            } else if a.features.len() <= 6 {
+                let list: Vec<String> = a.features.iter().map(|f| format!("#{} {}({})", f.id, f.op.name(), if f.name.is_empty() { "feat" } else { &f.name })).collect();
+                format!("{} feature(s) [{}]", a.features.len(), list.join(", "))
+            } else {
+                format!("{} feature(s) (use get_geometry for all {} features)", a.features.len(), a.features.len())
+            };
+            let regs: Vec<String> = a.effective_regions().into_iter().map(|(i, n)| format!("{i}:{n}")).collect();
+            let ifaces = if a.interfaces.is_empty() {
+                "none".into()
+            } else {
+                a.interfaces.iter().map(|i| format!("{} ({:?}, {} sel)", i.name, i.entity_kind, i.selectors.len())).collect::<Vec<_>>().join(", ")
+            };
+            let mesh = match &a.mesh_spec {
+                Some(ms) => format!("{}, {:?}, size={} m, min={} m, growth={}", if ms.enabled { "enabled" } else { "disabled" }, ms.shape, fmt_num(ms.size), fmt_num(ms.min_size), fmt_num(ms.growth)),
+                None => "none".into(),
+            };
+            let bound = bound_labels(p, a.id);
+            s += &format!(
+                "  #{} '{}' ({}): {feats}\n    regions: {}\n    interfaces: {ifaces}\n    mesh: {mesh}\n    bound: {}\n",
+                a.id,
+                a.name,
+                dim_label(a.dim),
+                regs.join(", "),
+                format_capped_bound(&bound, "(none)")
+            );
+        }
+        s
+    }
+
+    pub(super) fn get_geometry(p: &Project, a: &Json) -> Result<String, String> {
+        let asset_id = find_geometry_arg(p, a, "asset")?;
+        let asset = p.geometry(asset_id).ok_or_else(|| asset_missing(p, asset_id))?;
+        let case_idx = u_arg(a, "case")?.unwrap_or(0);
+        if case_idx >= p.cases.cases.len() {
+            return Err(format!("no case {case_idx} (cases 0..{})", p.cases.cases.len().saturating_sub(1)));
+        }
+        let near = arg(a, "near").map(|v| f64_v3(v, "near")).transpose()?;
+        let radius = f_arg(a, "radius")?;
+        if let Some(r) = radius {
+            if near.is_none() {
+                return Err("'radius' requires 'near'".into());
+            }
+            if !r.is_finite() || r <= 0.0 {
+                return Err("'radius' must be positive".into());
+            }
+        }
+        let include_nodes = b_arg(a, "include_nodes")?.unwrap_or(false) || near.is_some();
+        let max_nodes = u_arg(a, "max_nodes")?.unwrap_or(50).clamp(1, 200);
+
+        let mut s = format!("#{} '{}' ({}, {} feature(s))\n", asset.id, asset.name, dim_label(asset.dim), asset.features.len());
+        if asset.dim == GeomDim::D2 && (asset.plane.origin != [0.0; 3] || asset.plane.rot != [0.0; 3]) {
+            s += &format!("plane: origin={} m, rot={} deg\n", fmt_f3(asset.plane.origin), fmt_f3(asset.plane.rot));
+        }
+
+        s += "features:\n";
+        if asset.features.is_empty() {
+            s += "  (none)\n";
+        } else {
+            for f in &asset.features {
+                let nm = if f.name.is_empty() { "(unnamed)" } else { f.name.as_str() };
+                let state = if f.enabled { "enabled" } else { "disabled" };
+                let reg = f.region.as_deref().map(|r| format!(", region={r}")).unwrap_or_default();
+                s += &format!("  #{} {} '{}' ({state}{reg}) {}\n", f.id, f.op.name(), nm, fmt_geom_op(&f.shape));
+            }
+        }
+
+        let regs: Vec<String> = asset
+            .effective_regions()
+            .into_iter()
+            .map(|(i, n)| {
+                let note = asset.regions.iter().find(|r| r.name.trim() == n && !r.note.trim().is_empty()).map(|r| format!(" ({})", r.note.trim())).unwrap_or_default();
+                format!("{i}:{n}{note}")
+            })
+            .collect();
+        s += &format!("regions: {}\n", regs.join(", "));
+
+        s += "interfaces:\n";
+        if asset.interfaces.is_empty() {
+            s += "  (none)\n";
+        } else {
+            for iface in &asset.interfaces {
+                let mut extras = format!("surface_only={}", iface.surface_only);
+                if let Some(ax) = iface.frame_axis {
+                    extras += &format!(", frame_axis={}", fmt_f3(ax));
+                }
+                if let Some(dom) = iface.default_domain {
+                    extras += &format!(", domain={dom:?}");
+                }
+                let sels: Vec<String> = iface.selectors.iter().map(fmt_selector).collect();
+                s += &format!("  '{}' ({:?}, {extras}): [{}]\n", iface.name, iface.entity_kind, sels.join(", "));
+                if let Some(ov) = asset.node_overrides.iter().find(|o| o.interface_name == iface.name) {
+                    let cap_ids = |ids: &[u32]| -> String {
+                        let shown: Vec<String> = ids.iter().take(20).map(u32::to_string).collect();
+                        let more = ids.len().saturating_sub(20);
+                        if more > 0 { format!("[{}, … +{more}]", shown.join(", ")) } else { format!("[{}]", shown.join(", ")) }
+                    };
+                    s += &format!(
+                        "    node_overrides: +{} nodes {} / -{} nodes {} (+{} pts, -{} pts)\n",
+                        ov.add_nodes.len(),
+                        cap_ids(&ov.add_nodes),
+                        ov.remove_nodes.len(),
+                        cap_ids(&ov.remove_nodes),
+                        ov.add_positions.len(),
+                        ov.remove_positions.len()
+                    );
+                }
+            }
+        }
+
+        let spec = asset.effective_mesh_spec();
+        let preset_str = spec.preset.map(|pr| pr.label()).unwrap_or("Custom");
+        let default_note = if asset.mesh_spec.is_none() { " (default)" } else { "" };
+        s += &format!(
+            "mesh_spec{default_note}: enabled={}, shape={:?}, preset={preset_str}, size={} m, min_size={} m, growth={}, auto_refine={}, crease_angle={}°\n",
+            spec.enabled,
+            spec.shape,
+            fmt_num(spec.size),
+            fmt_num(spec.min_size),
+            fmt_num(spec.growth),
+            spec.auto_refine,
+            fmt_num(spec.crease_angle),
+        );
+
+        let bound = bound_labels(p, asset.id);
+        s += &format!("bound: {}\n", format_capped_bound(&bound, "(none)"));
+        let usage = p.geometry_usage(asset.id);
+        if !usage.profile_assets.is_empty() {
+            let profs: Vec<String> = usage.profile_assets.iter().take(6).map(|(id, nm)| format!("#{id} '{nm}'")).collect();
+            let more = usage.profile_assets.len().saturating_sub(6);
+            s += &format!("referenced as profile by: {}{}\n", profs.join(", "), if more > 0 { format!(", … +{more}") } else { String::new() });
+        }
+
+        if include_nodes {
+            let env = case_env(&p.cases, case_idx);
+            let mesh_opt = mesh_asset_ready_with_assets(asset, &env, Some(&p.geometries)).or_else(|| {
+                if spec.enabled {
+                    mesh_asset_with_assets(asset, &env, Some(&p.geometries), None).ok()
+                } else {
+                    None
+                }
+            });
+            match mesh_opt {
+                None => {
+                    s += "nodes: meshing is disabled or unavailable on this asset (enable with mesh_geometry first)\n";
+                }
+                Some(mesh) => {
+                    let mut rows: Vec<(usize, f64, bool)> = mesh
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, pos)| {
+                            let is_b = mesh.boundary.get(i).copied().unwrap_or(false);
+                            let d = if let Some(tgt) = near {
+                                let dx = pos[0] - tgt[0];
+                                let dy = pos[1] - tgt[1];
+                                let dz = pos[2] - tgt[2];
+                                (dx * dx + dy * dy + dz * dz).sqrt()
+                            } else {
+                                0.0
+                            };
+                            if let Some(rad) = radius
+                                && d > rad
+                            {
+                                return None;
+                            }
+                            Some((i, d, is_b))
+                        })
+                        .collect();
+                    if near.is_some() {
+                        rows.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+                    }
+                    let total_matching = rows.len();
+                    let shown = total_matching.min(max_nodes);
+                    s += &format!(
+                        "nodes (showing {shown} of {total_matching} matching, total {} in mesh, topology_hash={:#x}):\n",
+                        mesh.nodes.len(),
+                        mesh_topology_hash(&mesh)
+                    );
+                    for (i, d, is_b) in rows.into_iter().take(max_nodes) {
+                        let pos = mesh.nodes[i];
+                        let suffix = match (near.is_some(), is_b) {
+                            (true, true) => format!(" (d={} m, boundary)", fmt_num(d)),
+                            (true, false) => format!(" (d={} m)", fmt_num(d)),
+                            (false, true) => " (boundary)".into(),
+                            (false, false) => String::new(),
+                        };
+                        s += &format!("  node #{i}: [{}, {}, {}] m{suffix}\n", fmt_num(pos[0]), fmt_num(pos[1]), fmt_num(pos[2]));
+                    }
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    pub(super) fn create_geometry(p: &mut Project, a: &Json) -> Result<String, String> {
+        if arg(a, "import_path").is_some() || arg(a, "import_kind").is_some() {
+            return Err("create_geometry does not read files from disk; use import_geometry instead".into());
+        }
+        let preset = s_arg(a, "preset").map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("empty"));
+        let explicit_dim = s_arg(a, "dim").map(parse_dim).transpose()?;
+
+        let dim = match (&preset, explicit_dim) {
+            (Some(pr), Some(d)) => {
+                if let Some(pd) = infer_dim_from_preset(pr)
+                    && pd != d
+                {
+                    return Err(format!("preset '{pr}' is {} but dim is {}", dim_label(pd), dim_label(d)));
+                }
+                d
+            }
+            (Some(pr), None) => infer_dim_from_preset(pr).ok_or_else(|| format!("unknown preset '{pr}'"))?,
+            (None, Some(d)) => d,
+            (None, None) => GeomDim::D3,
+        };
+
+        let plane_origin = match arg(a, "plane_origin") {
+            Some(v) => f64_v3(v, "plane_origin")?,
+            None => [0.0; 3],
+        };
+        let plane_rot = match arg(a, "plane_rot") {
+            Some(v) => f64_v3(v, "plane_rot")?,
+            None => [0.0; 3],
+        };
+        let name = s_arg(a, "name").map(str::trim).unwrap_or("").to_string();
+        let mut asset = GeometryAsset {
+            id: 0,
+            name,
+            dim,
+            plane: Plane { origin: plane_origin, rot: plane_rot },
+            ..Default::default()
+        };
+        if let Some(pr) = &preset {
+            let mut obj = match arg(a, "params") {
+                Some(v) => v.as_object().ok_or("'params' must be an object")?.clone(),
+                None => Map::new(),
+            };
+            obj.insert("type".into(), Json::String(pr.clone()));
+            let (shape, op) = parse_geom_op(Some(p), dim, &Json::Object(obj))?;
+            let fid = asset.alloc_feature_id();
+            asset.features.push(GeomFeature { id: fid, name: pr.clone(), enabled: true, op, region: None, shape });
+        }
+
+        let id = p.add_geometry(asset);
+        let stored = p.geometry(id).ok_or("geometry not created")?;
+        let extra = if stored.features.is_empty() {
+            "empty".into()
+        } else {
+            preview_text(stored, p)
+        };
+        Ok(format!("created geometry asset_id={id} '{}' ({}, {} feature(s)); {extra}", stored.name, dim_label(stored.dim), stored.features.len()))
+    }
+
+    pub(super) fn import_geometry(p: &mut Project, a: &Json) -> Result<String, String> {
+        let path = s_arg(a, "path").or_else(|| s_arg(a, "import_path")).map(str::trim).filter(|s| !s.is_empty()).ok_or("missing required 'path'")?;
+        let pth = std::path::Path::new(path);
+        if !pth.is_file() {
+            return Err(format!("import_geometry: file '{}' does not exist", pth.display()));
+        }
+        let import_kind = s_arg(a, "import_kind");
+        let scale = f_arg(a, "scale")?.unwrap_or(1.0);
+        let offset = match arg(a, "offset") {
+            Some(v) => f64_v3(v, "offset")?,
+            None => [0.0; 3],
+        };
+        let crease = f_arg(a, "crease")?.unwrap_or(DEFAULT_CREASE_ANGLE);
+        let embed = b_arg(a, "embed")?.unwrap_or(false);
+        let mut src = ImportSource { path: path.to_string(), scale, offset, crease, ..Default::default() };
+        if embed {
+            let bytes = std::fs::read(pth).map_err(|e| format!("{}: {e}", pth.display()))?;
+            src.embed_bytes(&bytes);
+        }
+
+        let make_shape = |ty: &str, src: ImportSource| -> GeomOp {
+            match ty {
+                "VolumeImport" => GeomOp::VolumeImport { src },
+                "ShellMeshImport" => GeomOp::ShellMeshImport { src },
+                "PointsCsv" => GeomOp::PointsCsv { src },
+                _ => GeomOp::SurfaceImport { src },
+            }
+        };
+
+        if arg(a, "asset").is_some() || arg(a, "asset_id").is_some() {
+            let asset_id = find_geometry_arg(p, a, "asset")?;
+            let mut asset = p.geometry(asset_id).cloned().ok_or_else(|| asset_missing(p, asset_id))?;
+            let (_, ty) = infer_import_kind(path, Some(asset.dim), import_kind)?;
+            let shape = make_shape(ty, src);
+            if !shape.allowed_in(asset.dim) {
+                return Err(format!("import kind '{ty}' is not supported in a {} GeometryAsset", dim_label(asset.dim)));
+            }
+            let op = match s_arg(a, "op") {
+                Some(s) => parse_bool_op(s)?,
+                None => BoolOpOrMod::Union,
+            };
+            let region = s_arg(a, "region").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            if let Some(ref rn) = region
+                && !asset.regions.iter().any(|r| &r.name == rn)
+            {
+                asset.regions.push(RegionTag { name: rn.clone(), ..Default::default() });
+            }
+            let feat_name = s_arg(a, "name").map(str::trim).filter(|s| !s.is_empty()).unwrap_or(ty).to_string();
+            let fid = asset.alloc_feature_id();
+            asset.features.push(GeomFeature { id: fid, name: feat_name, enabled: true, op, region, shape });
+            eval_preview(&asset, &case_env(&p.cases, 0), Some(&p.geometries))?;
+            if let Some(slot) = p.geometry_mut(asset_id) {
+                *slot = asset;
+            }
+            let stored = p.geometry(asset_id).ok_or("geometry missing")?;
+            let prev = preview_text(stored, p);
+            return Ok(format!(
+                "imported '{}' as feature #{fid} ({ty}) into geometry #{asset_id} '{}' ({} feature(s){}); {prev}",
+                path,
+                stored.name,
+                stored.features.len(),
+                if embed { ", embedded" } else { "" }
+            ));
+        }
+
+        let explicit_dim = s_arg(a, "dim").map(parse_dim).transpose()?;
+        let (inferred, ty) = infer_import_kind(path, explicit_dim, import_kind)?;
+        let dim = match explicit_dim {
+            Some(d) if import_kind.is_none() && d != inferred => {
+                return Err(format!("import '{path}' inferred as {}, incompatible with dim {}", dim_label(inferred), dim_label(d)));
+            }
+            Some(d) => d,
+            None => inferred,
+        };
+        let shape = make_shape(ty, src);
+        if !shape.allowed_in(dim) {
+            return Err(format!("import kind '{ty}' is not supported in a {} GeometryAsset", dim_label(dim)));
+        }
+        let plane_origin = match arg(a, "plane_origin") {
+            Some(v) => f64_v3(v, "plane_origin")?,
+            None => [0.0; 3],
+        };
+        let plane_rot = match arg(a, "plane_rot") {
+            Some(v) => f64_v3(v, "plane_rot")?,
+            None => [0.0; 3],
+        };
+        let name = s_arg(a, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                pth.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Imported Geometry")
+                    .to_string()
+            });
+        let mut asset = GeometryAsset {
+            id: 0,
+            name,
+            dim,
+            plane: Plane { origin: plane_origin, rot: plane_rot },
+            ..Default::default()
+        };
+        let fid = asset.alloc_feature_id();
+        asset.features.push(GeomFeature { id: fid, name: ty.into(), enabled: true, op: BoolOpOrMod::Union, region: None, shape });
+        eval_preview(&asset, &case_env(&p.cases, 0), Some(&p.geometries))?;
+        let id = p.add_geometry(asset);
+        let stored = p.geometry(id).ok_or("geometry not created")?;
+        let prev = preview_text(stored, p);
+        Ok(format!(
+            "imported '{}' -> geometry asset_id={id} '{}' ({}, {ty}{}); {prev}",
+            path,
+            stored.name,
+            dim_label(stored.dim),
+            if embed { ", embedded" } else { "" }
+        ))
+    }
+
+    pub(super) fn delete_geometry(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asset_id = find_geometry_arg(p, a, "asset")?;
+        let report = p.remove_geometry(asset_id).ok_or_else(|| asset_missing(p, asset_id))?;
+        Ok(format!(
+            "deleted geometry #{asset_id} '{}': unbound {} component(s), updated {} profile-referencing asset(s), pruned {} dangling connection(s)",
+            report.name, report.unbound_components, report.affected_assets, report.pruned_connections
+        ))
+    }
+
+    pub(super) fn rename_geometry(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asset_id = find_geometry_arg(p, a, "asset")?;
+        let new_name = s_arg(a, "name").unwrap_or("").trim().to_string();
+        if new_name.is_empty() {
+            return Err("'name' must not be empty".into());
+        }
+        let old_name = p.geometry(asset_id).ok_or_else(|| asset_missing(p, asset_id))?.name.clone();
+        if old_name == new_name {
+            return Ok(format!("geometry #{asset_id} is already named '{new_name}'"));
+        }
+        if p.geometries.iter().any(|g| g.id != asset_id && g.name == new_name) {
+            let suggestion = p.unique_geometry_name(&new_name);
+            return Err(format!("a geometry asset named '{new_name}' already exists (try '{suggestion}')"));
+        }
+        if let Some(slot) = p.geometry_mut(asset_id) {
+            slot.name = new_name.clone();
+        }
+        Ok(format!("renamed geometry #{asset_id} '{old_name}' -> '{new_name}'"))
+    }
+
+    pub(super) fn duplicate_geometry(p: &mut Project, a: &Json) -> Result<String, String> {
+        let src_id = find_geometry_arg(p, a, "asset")?;
+        let mut clone = p.geometry(src_id).cloned().ok_or_else(|| asset_missing(p, src_id))?;
+        let src_name = clone.name.clone();
+        let base_name = s_arg(a, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{src_name} Copy"));
+        clone.name = p.unique_geometry_name(&base_name);
+        let new_id = p.add_geometry(clone);
+        let stored = p.geometry(new_id).ok_or("geometry not created")?;
+        Ok(format!(
+            "duplicated geometry #{src_id} '{src_name}' -> asset_id={new_id} '{}' ({}, {} feature(s))",
+            stored.name,
+            dim_label(stored.dim),
+            stored.features.len()
+        ))
+    }
+
+    pub(super) fn add_geometry_feature(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asset_id = find_geometry_arg(p, a, "asset")?;
+        let mut asset = p.geometry(asset_id).cloned().ok_or_else(|| asset_missing(p, asset_id))?;
+        let action = s_arg(a, "action").unwrap_or("append");
+        let msg = match norm(action).as_str() {
+            "remove" | "delete" => {
+                let fid = u_arg(a, "feature_id")?.ok_or("'feature_id' is required for action='remove'")? as u32;
+                let before = asset.features.len();
+                asset.features.retain(|f| f.id != fid);
+                if asset.features.len() == before {
+                    let ids: Vec<String> = asset.features.iter().map(|f| format!("#{}", f.id)).collect();
+                    return Err(format!("geometry #{asset_id} has no feature #{fid}; features: {}", if ids.is_empty() { "(none)".into() } else { ids.join(", ") }));
+                }
+                format!("removed feature #{fid} from geometry #{asset_id} '{}'", asset.name)
+            }
+            "update" => {
+                let fid = u_arg(a, "feature_id")?.ok_or("'feature_id' is required for action='update'")? as u32;
+                let dim = asset.dim;
+                let idx = asset.features.iter().position(|f| f.id == fid).ok_or_else(|| format!("geometry #{asset_id} has no feature #{fid}"))?;
+                let mut f = asset.features[idx].clone();
+                if let Some(sv) = arg(a, "shape") {
+                    let (shape, _) = parse_geom_op(Some(p), dim, sv)?;
+                    f.shape = shape;
+                } else if !f.shape.allowed_in(dim) {
+                    return Err(format!("feature #{fid} shape is not supported in a {} GeometryAsset", dim_label(dim)));
+                }
+                if let Some(op_s) = s_arg(a, "op") {
+                    f.op = parse_bool_op(op_s)?;
+                }
+                if let Some(nm) = s_arg(a, "name") {
+                    f.name = nm.to_string();
+                }
+                if let Some(en) = b_arg(a, "enabled")? {
+                    f.enabled = en;
+                }
+                if let Some(rg) = s_arg(a, "region") {
+                    let t = rg.trim();
+                    f.region = (!t.is_empty()).then(|| t.to_string());
+                    if let Some(ref rn) = f.region
+                        && !asset.regions.iter().any(|r| &r.name == rn)
+                    {
+                        asset.regions.push(RegionTag { name: rn.clone(), ..Default::default() });
+                    }
+                }
+                asset.features[idx] = f;
+                format!("updated feature #{fid} on geometry #{asset_id} '{}'", asset.name)
+            }
+            "append" | "add" => {
+                let sv = arg(a, "shape").ok_or("'shape' is required for action='append'")?;
+                let (shape, def_op) = parse_geom_op(Some(p), asset.dim, sv)?;
+                let op = match s_arg(a, "op") {
+                    Some(s) => parse_bool_op(s)?,
+                    None => def_op,
+                };
+                let fid = match u_arg(a, "feature_id")? {
+                    Some(id) if id > 0 && !asset.features.iter().any(|f| f.id == id as u32) => {
+                        let id = id as u32;
+                        asset.next_feature_id = asset.next_feature_id.max(id.saturating_add(1));
+                        id
+                    }
+                    Some(id) => return Err(format!("feature_id #{id} is invalid or already in use")),
+                    None => asset.alloc_feature_id(),
+                };
+                let name = s_arg(a, "name").unwrap_or("").to_string();
+                let enabled = b_arg(a, "enabled")?.unwrap_or(true);
+                let region = s_arg(a, "region").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                if let Some(ref rn) = region
+                    && !asset.regions.iter().any(|r| &r.name == rn)
+                {
+                    asset.regions.push(RegionTag { name: rn.clone(), ..Default::default() });
+                }
+                let op_name = op.name();
+                asset.features.push(GeomFeature { id: fid, name, enabled, op, region, shape });
+                format!("added feature #{fid} ({op_name}) to geometry #{asset_id} '{}'", asset.name)
+            }
+            other => return Err(format!("unknown action '{other}'; use append, update, or remove")),
+        };
+
+        if let Some(slot) = p.geometry_mut(asset_id) {
+            *slot = asset;
+        }
+        let preview = p.geometry(asset_id).map(|g| preview_text(g, p)).unwrap_or_default();
+        Ok(format!("{msg} ({} feature(s)); {preview}", p.geometry(asset_id).map(|g| g.features.len()).unwrap_or(0)))
+    }
+
+    fn nearest_boundary_node(mesh: &Mesh, pt: [f64; 3]) -> Option<u32> {
+        let mut candidates: Vec<u32> = mesh
+            .boundary
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &is_b)| is_b.then_some(i as u32))
+            .collect();
+        if candidates.is_empty() {
+            let mut seen = BTreeSet::new();
+            for f in mesh.region_boundary_facets() {
+                for &ni in &f.nodes {
+                    if seen.insert(ni) {
+                        candidates.push(ni);
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            candidates.extend(0..mesh.nodes.len() as u32);
+        }
+        candidates
+            .into_iter()
+            .filter_map(|ni| {
+                let p = mesh.nodes.get(ni as usize)?;
+                let dx = p[0] - pt[0];
+                let dy = p[1] - pt[1];
+                let dz = p[2] - pt[2];
+                Some((dx * dx + dy * dy + dz * dz, ni))
+            })
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)))
+            .map(|(_, ni)| ni)
+    }
+
+    pub(super) fn define_geometry_interface(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asset_id = find_geometry_arg(p, a, "asset")?;
+        let name = s_arg(a, "name").unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            return Err("'name' must not be empty".into());
+        }
+        let mut asset = p.geometry(asset_id).cloned().ok_or_else(|| asset_missing(p, asset_id))?;
+        if b_arg(a, "remove")?.unwrap_or(false) {
+            let before = asset.interfaces.len();
+            asset.interfaces.retain(|i| i.name != name);
+            if asset.interfaces.len() == before {
+                return Err(format!("geometry #{asset_id} has no interface '{name}'"));
+            }
+            asset.node_overrides.retain(|o| o.interface_name != name);
+            if let Some(slot) = p.geometry_mut(asset_id) {
+                *slot = asset;
+            }
+            let pruned = prune_dangling_geom_connections(p);
+            let pruned_note = if pruned > 0 { format!("; removed {pruned} dangling connection(s)") } else { String::new() };
+            return Ok(format!("removed interface '{name}' from geometry #{asset_id} and synchronized model connections{pruned_note}"));
+        }
+
+        let existing = asset.interfaces.iter().position(|i| i.name == name);
+        let default_ek = match asset.dim {
+            GeomDim::D1 => GeomEntityKind::Point,
+            GeomDim::D2 => GeomEntityKind::Line,
+            GeomDim::D3 => GeomEntityKind::Face,
+        };
+        let entity_kind = match s_arg(a, "entity_kind") {
+            Some(s) => parse_entity_kind(s)?,
+            None => existing.map(|i| asset.interfaces[i].entity_kind).unwrap_or(default_ek),
+        };
+        let mut selectors = match arg(a, "selectors") {
+            Some(v) => {
+                let arr = v.as_array().ok_or("'selectors' must be an array of selector objects")?;
+                arr.iter().map(parse_selector).collect::<Result<Vec<_>, _>>()?
+            }
+            None => Vec::new(),
+        };
+        if let Some(sel_v) = arg(a, "selector") {
+            selectors.push(parse_selector(sel_v)?);
+        }
+        if selectors.is_empty() {
+            if let Some(idx) = existing {
+                selectors = asset.interfaces[idx].selectors.clone();
+            } else if arg(a, "add_nodes").is_none() && arg(a, "add_points").is_none() {
+                return Err("give 'selectors' (or 'selector') for a new interface".into());
+            }
+        }
+        let surface_only = match b_arg(a, "surface_only")? {
+            Some(b) => b,
+            None => existing.map(|i| asset.interfaces[i].surface_only).unwrap_or(entity_kind != GeomEntityKind::Volume),
+        };
+        let frame_axis = match arg(a, "frame_axis") {
+            Some(v) => Some(f64_v3(v, "frame_axis")?),
+            None => existing.and_then(|i| asset.interfaces[i].frame_axis),
+        };
+        let default_domain = match s_arg(a, "domain") {
+            Some(s) => Some(parse_domain(s)?),
+            None => existing.and_then(|i| asset.interfaces[i].default_domain),
+        };
+        let iface = GeomInterfaceDef { name: name.clone(), entity_kind, selectors, surface_only, frame_axis, default_domain };
+        let sel_count = iface.selectors.len();
+        if let Some(idx) = existing {
+            asset.interfaces[idx] = iface;
+        } else {
+            asset.interfaces.push(iface);
+        }
+
+        let parse_ids = |key: &str| -> Result<Option<Vec<u32>>, String> {
+            match arg(a, key) {
+                None => Ok(None),
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| format!("'{key}' must be an array of node integers"))?;
+                    let ids = arr.iter().map(|x| params::num_of(x).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u32).ok_or_else(|| format!("'{key}' entries must be non-negative integers"))).collect::<Result<Vec<_>, _>>()?;
+                    Ok(Some(ids))
+                }
+            }
+        };
+        let parse_pts = |key: &str| -> Result<Option<Vec<[f64; 3]>>, String> {
+            match arg(a, key) {
+                None => Ok(None),
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| format!("'{key}' must be an array of [x, y, z] m points"))?;
+                    let pts = arr.iter().map(|p| f64_v3(p, key)).collect::<Result<Vec<_>, _>>()?;
+                    Ok(Some(pts))
+                }
+            }
+        };
+        let add_ids = parse_ids("add_nodes")?;
+        let rem_ids = parse_ids("remove_nodes")?;
+        let add_pts = parse_pts("add_points")?;
+        let rem_pts = parse_pts("remove_points")?;
+        let mut ov_note = String::new();
+        if add_ids.is_some() || rem_ids.is_some() || add_pts.is_some() || rem_pts.is_some() {
+            let prev_ov = asset.node_overrides.iter().find(|o| o.interface_name == name).cloned();
+            let mut add_nodes = add_ids.unwrap_or_else(|| prev_ov.as_ref().map(|o| o.add_nodes.clone()).unwrap_or_default());
+            let mut remove_nodes = rem_ids.unwrap_or_else(|| prev_ov.as_ref().map(|o| o.remove_nodes.clone()).unwrap_or_default());
+            let env = case_env(&p.cases, 0);
+            let mesh_opt = mesh_asset_ready_with_assets(&asset, &env, Some(&p.geometries)).or_else(|| {
+                if asset.effective_mesh_spec().enabled {
+                    mesh_asset_with_assets(&asset, &env, Some(&p.geometries), None).ok()
+                } else {
+                    None
+                }
+            });
+            if add_pts.as_ref().is_some_and(|v| !v.is_empty()) || rem_pts.as_ref().is_some_and(|v| !v.is_empty()) {
+                let mesh = mesh_opt.as_ref().ok_or_else(|| {
+                    format!("cannot snap 'add_points'/'remove_points': geometry #{asset_id} '{}' has no mesh (enable meshing or call mesh_geometry first)", asset.name)
+                })?;
+                if let Some(pts) = add_pts {
+                    for pt in pts {
+                        let nid = nearest_boundary_node(mesh, pt).ok_or("mesh has no nodes to snap 'add_points'")?;
+                        if !add_nodes.contains(&nid) {
+                            add_nodes.push(nid);
+                        }
+                    }
+                }
+                if let Some(pts) = rem_pts {
+                    for pt in pts {
+                        let nid = nearest_boundary_node(mesh, pt).ok_or("mesh has no nodes to snap 'remove_points'")?;
+                        if !remove_nodes.contains(&nid) {
+                            remove_nodes.push(nid);
+                        }
+                    }
+                }
+            }
+            if let Some(ref mesh) = mesh_opt {
+                for &nid in add_nodes.iter().chain(&remove_nodes) {
+                    if (nid as usize) >= mesh.nodes.len() {
+                        return Err(format!(
+                            "node #{nid} is out of range (mesh has {} nodes; inspect valid IDs with get_geometry include_nodes=true)",
+                            mesh.nodes.len()
+                        ));
+                    }
+                }
+            }
+            let ov = match mesh_opt {
+                Some(ref mesh) => record_node_override(mesh, &name, add_nodes, remove_nodes),
+                None => NodeOverride { interface_name: name.clone(), add_nodes, remove_nodes, ..Default::default() },
+            };
+            ov_note = format!(", override (+{} / -{} nodes)", ov.add_nodes.len(), ov.remove_nodes.len());
+            asset.node_overrides.retain(|o| o.interface_name != name);
+            if !ov.add_nodes.is_empty() || !ov.remove_nodes.is_empty() {
+                asset.node_overrides.push(ov);
+            }
+        }
+
+        if let Some(slot) = p.geometry_mut(asset_id) {
+            *slot = asset;
+        }
+        let pruned = prune_dangling_geom_connections(p);
+        let pruned_note = if pruned > 0 { format!("; removed {pruned} dangling connection(s)") } else { String::new() };
+
+        let env = case_env(&p.cases, 0);
+        let resolved_note = if let Some(stored) = p.geometry(asset_id)
+            && let Some(mesh) = mesh_asset_ready_with_assets(stored, &env, Some(&p.geometries))
+            && let Ok(res) = resolve_interfaces(&mesh, stored, None)
+            && let Some(r) = res.into_iter().find(|r| r.name == name)
+        {
+            format!("; resolved on cached mesh: {} node(s), {} facet(s)", r.nodes.len(), r.facets.len())
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "{} interface '{name}' ({entity_kind:?}, {sel_count} selector(s){ov_note}) on geometry #{asset_id} and synchronized components{pruned_note}{resolved_note}",
+            if existing.is_some() { "updated" } else { "added" }
+        ))
+    }
+
+    fn comp_choice(comp: &Component, key: &str) -> String {
+        if let Some(v) = comp.params.get(key) {
+            match v {
+                Value::Choice(s) | Value::Text(s) => return s.clone(),
+                _ => {}
+            }
+        }
+        if let Some(def) = library::def(&comp.kind)
+            && let Some(pd) = def.param(key)
+        {
+            match &pd.default {
+                Value::Choice(s) | Value::Text(s) => return s.clone(),
+                _ => {}
+            }
+        }
+        String::new()
+    }
+
+    fn bound_fe_shapes(p: &Project, asset_id: u32) -> Vec<(u32, String, String, ElemShape)> {
+        let mut out = Vec::new();
+        let mut scan = |comps: &[Component]| {
+            for c in comps {
+                if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id)
+                    && matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")
+                {
+                    let label = comp_choice(c, "element");
+                    if let Some(info) = elem_info(&label) {
+                        let mut sh = info.shape;
+                        if c.kind == "fe_solid" {
+                            let physics = comp_choice(c, "physics");
+                            let mp = matches!(
+                                physics.as_str(),
+                                "Thermal (multiphysics)" | "Thermo-elastic (multiphysics)" | "Hyperelastic Neo-Hookean (multiphysics)"
+                            );
+                            if physics.starts_with("Scalar field") {
+                                sh = ElemShape::Tet4;
+                            } else if mp {
+                                sh = sh.linear();
+                            }
+                        }
+                        out.push((c.id, c.name.clone(), label, sh));
+                    }
+                }
+            }
+        };
+        scan(&p.components);
+        for f in &p.nav {
+            scan(&f.components);
+        }
+        let open: BTreeSet<&str> = p.nav.iter().map(|f| f.def.as_str()).collect();
+        for sub in &p.subs {
+            if !open.contains(sub.name.as_str()) {
+                scan(&sub.components);
+            }
+        }
+        out
+    }
+
+    enum MeshPrep {
+        Disabled(String),
+        Ready {
+            asset_id: u32,
+            asset_name: String,
+            stored: GeometryAsset,
+            spec: MeshSpec,
+            env: BTreeMap<String, (f64, String)>,
+            all_assets: Vec<GeometryAsset>,
+            shape_note: String,
+        },
+    }
+
+    fn prepare_mesh_geometry(p: &mut Project, a: &Json) -> Result<MeshPrep, String> {
+        let asset_id = find_geometry_arg(p, a, "asset")?;
+        let case_idx = u_arg(a, "case")?.unwrap_or(0);
+        if case_idx >= p.cases.cases.len() {
+            return Err(format!("no case {case_idx} (cases 0..{})", p.cases.cases.len().saturating_sub(1)));
+        }
+        let mut asset = p.geometry(asset_id).cloned().ok_or_else(|| asset_missing(p, asset_id))?;
+        let fe_shapes = bound_fe_shapes(p, asset_id);
+        let explicit_shape = s_arg(a, "shape").map(|s| parse_elem_shape(s, asset.dim)).transpose()?;
+
+        let mut spec = asset.effective_mesh_spec();
+        let mut shape_note = String::new();
+        if let Some(sh) = explicit_shape {
+            if let Some((cid, cname, label, comp_sh)) = fe_shapes.iter().find(|(_, _, _, cs)| *cs != sh) {
+                return Err(format!(
+                    "requested shape {:?} disagrees with bound FE component #{} '{}' element '{}' ({:?}); omit 'shape' to use the component's element shape or update the component's 'element' attribute with set_params",
+                    sh, cid, cname, label, comp_sh
+                ));
+            }
+            spec.shape = sh;
+        } else if let Some((_, _, _, first_sh)) = fe_shapes.first() {
+            spec.shape = *first_sh;
+            if fe_shapes.iter().any(|(_, _, _, s)| s != first_sh) {
+                let desc: Vec<String> = fe_shapes.iter().map(|(id, nm, _, s)| format!("#{id} '{nm}'={s:?}")).collect();
+                shape_note = format!("; warning: bound FE components use differing element shapes ({}), using {:?}", desc.join(", "), first_sh);
+            }
+        }
+
+        if let Some(en) = b_arg(a, "enabled")? {
+            spec.enabled = en;
+        }
+        let explicit_preset = s_arg(a, "preset");
+        if let Some(pr) = explicit_preset {
+            if norm(pr) == "custom" {
+                spec.preset = None;
+            } else if let Some(level) = MeshPreset::from_str_opt(pr) {
+                spec.preset = Some(level);
+            } else {
+                return Err(format!("unknown preset '{pr}'; use very_coarse, coarse, medium, fine, very_fine, or custom"));
+            }
+        }
+        let mut custom_sizing = false;
+        if let Some(sz) = f_arg(a, "size")? {
+            if !sz.is_finite() || sz <= 0.0 {
+                return Err("'size' must be positive".into());
+            }
+            spec.size = sz;
+            custom_sizing = true;
+        }
+        if let Some(msz) = f_arg(a, "min_size")? {
+            if !msz.is_finite() || msz <= 0.0 {
+                return Err("'min_size' must be positive".into());
+            }
+            spec.min_size = msz;
+            custom_sizing = true;
+        }
+        if let Some(gr) = f_arg(a, "growth")? {
+            if gr < 1.0 {
+                return Err("'growth' must be at least 1.0".into());
+            }
+            spec.growth = gr;
+            custom_sizing = true;
+        }
+        if custom_sizing {
+            if explicit_preset.is_some_and(|p| norm(p) != "custom") {
+                return Err("cannot combine 'preset' with explicit 'size'/'min_size'/'growth'; omit 'preset' or set preset=\"custom\"".into());
+            }
+            spec.preset = None;
+        }
+        if let Some(ar) = b_arg(a, "auto_refine")? {
+            spec.auto_refine = ar;
+        }
+        if let Some(ca) = f_arg(a, "crease_angle")? {
+            spec.crease_angle = ca.clamp(0.0, 180.0);
+        }
+        let env = case_env(&p.cases, case_idx);
+        if spec.preset.is_some()
+            && let Ok(outcome) = eval_asset_cached(&asset, &env, Some(&p.geometries))
+        {
+            let eff = resolve_mesh_params(asset.dim, &outcome, &spec);
+            spec.size = eff.size;
+            spec.min_size = eff.min_size;
+            spec.growth = eff.growth;
+        }
+        asset.mesh_spec = Some(spec.clone());
+        let asset_name = asset.name.clone();
+        if let Some(slot) = p.geometry_mut(asset_id) {
+            *slot = asset;
+        }
+        if !spec.enabled {
+            return Ok(MeshPrep::Disabled(format!("geometry #{asset_id}: meshing disabled ({:?}, size={} m){shape_note}", spec.shape, fmt_num(spec.size))));
+        }
+        let stored = p.geometry(asset_id).ok_or("geometry missing")?.clone();
+        let all_assets = p.geometries.clone();
+        Ok(MeshPrep::Ready { asset_id, asset_name, stored, spec, env, all_assets, shape_note })
+    }
+
+    fn format_mesh_output(
+        stored: &GeometryAsset,
+        spec: &MeshSpec,
+        mesh: &Mesh,
+        qual: &MeshQuality,
+        resolved: Vec<ResolvedInterface>,
+        shape_note: &str,
+    ) -> String {
+        let dih_str = if stored.dim == GeomDim::D3 {
+            format!(", min_dihedral={}°", fmt_num(qual.min_dihedral_deg))
+        } else {
+            String::new()
+        };
+        let preset_str = match spec.preset {
+            Some(pr) => format!(", preset={}", pr.label()),
+            None => String::new(),
+        };
+        let mut s = format!(
+            "meshed geometry #{} '{}' ({:?}{preset_str}, size={} m, min_size={} m, growth={}): {} nodes, {} elements; quality: min_jacobian={}, mean_jacobian={}{}{shape_note}",
+            stored.id,
+            stored.name,
+            mesh.shape,
+            fmt_num(spec.size),
+            fmt_num(spec.min_size),
+            fmt_num(spec.growth),
+            qual.n_nodes,
+            qual.n_elems,
+            fmt_num(qual.min_jacobian),
+            fmt_num(qual.mean_jacobian),
+            dih_str,
+        );
+        if !qual.warnings.is_empty() {
+            s += &format!("\n  quality warnings: {}", qual.warnings.join("; "));
+        }
+        if !resolved.is_empty() {
+            s += "\n  resolved interfaces:";
+            for r in resolved {
+                s += &format!("\n    {}: {} node(s), {} facet(s)", r.name, r.nodes.len(), r.facets.len());
+                if !r.unmapped_overrides.is_empty() {
+                    s += &format!(" [unmapped overrides: {}]", r.unmapped_overrides.join("; "));
+                }
+            }
+        }
+        s
+    }
+
+    pub(super) fn mesh_geometry(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+        let timeout = f_arg(a, "timeout_s")?.unwrap_or(60.0);
+        if !timeout.is_finite() || timeout <= 0.0 {
+            return Err("'timeout_s' must be positive".into());
+        }
+        let prep_slot = Arc::new(Mutex::new(None));
+        let prep_out = prep_slot.clone();
+        let a_clone = a.clone();
+        acc.edit("mesh_geometry", Box::new(move |c| {
+            let prep = prepare_mesh_geometry(c.project, &a_clone)?;
+            c.touched = true;
+            *prep_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(prep);
+            Ok(Json::Null)
+        }))?;
+        let prep = prep_slot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("mesh_geometry: missing prep state")?;
+        let MeshPrep::Ready { asset_id, asset_name, stored, spec, env, all_assets, shape_note } = prep else {
+            return match prep {
+                MeshPrep::Disabled(msg) => Ok(msg),
+                MeshPrep::Ready { .. } => unreachable!(),
+            };
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
+        let jc = job_cancel.clone();
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let res = (|| -> Result<String, String> {
+                    let mesh = mesh_asset_with_assets(&stored, &env, Some(&all_assets), Some(&jc))?;
+                    let qual = compute_mesh_quality(&mesh);
+                    let preview = eval_preview(&stored, &env, Some(&all_assets)).ok();
+                    let resolved = resolve_interfaces(&mesh, &stored, preview.as_ref())?;
+                    Ok(format_mesh_output(&stored, &spec, &mesh, &qual, resolved, &shape_note))
+                })();
+                let _ = tx.send(res);
+            })
+            .map_err(|e| e.to_string())?;
+        let t0 = std::time::Instant::now();
+        let mut timed_out = false;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(res) => {
+                    if timed_out && res.as_ref().is_err_and(|e| e == crate::fe::CANCELLED) {
+                        return Err(format!("meshing geometry #{asset_id} '{asset_name}' timed out after {} s", fmt_num(timeout)));
+                    }
+                    return res;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        job_cancel.store(true, Ordering::Relaxed);
+                    } else if !timed_out && t0.elapsed().as_secs_f64() > timeout {
+                        timed_out = true;
+                        job_cancel.store(true, Ordering::Relaxed);
+                    }
+                    if timed_out && t0.elapsed().as_secs_f64() > timeout + 0.5 {
+                        return Err(format!("meshing geometry #{asset_id} '{asset_name}' timed out after {} s", fmt_num(timeout)));
+                    }
+                }
+                Err(_) => return Err(format!("meshing geometry #{asset_id} '{asset_name}' worker terminated unexpectedly")),
+            }
+        }
+    }
+
+    pub(super) fn bind_component_geometry(p: &mut Project, a: &Json) -> Result<String, String> {
+        let comp_id = find_arg(p, a, "component")?;
+        let asset_id = find_geometry_arg(p, a, "asset")?;
+        let comp = p.comp(comp_id).cloned().ok_or("no such component")?;
+        let asset = p.geometry(asset_id).cloned().ok_or_else(|| asset_missing(p, asset_id))?;
+
+        let Some(allowed_dims) = allowed_geom_dims(&comp) else {
+            return Err(format!(
+                "component #{} '{}' [{}] does not support geometry asset binding",
+                comp.id, comp.name, comp.kind
+            ));
+        };
+        if !allowed_dims.contains(&asset.dim) {
+            let allowed_str: Vec<&str> = allowed_dims.iter().map(|d| dim_label(*d)).collect();
+            return Err(format!(
+                "geometry #{} '{}' is {}, incompatible with component #{} '{}' [{}] (allowed: {})",
+                asset.id,
+                asset.name,
+                dim_label(asset.dim),
+                comp.id,
+                comp.name,
+                comp.kind,
+                allowed_str.join(" or ")
+            ));
+        }
+
+        let region = s_arg(a, "region").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(ref reg) = region {
+            let regs = asset.effective_regions();
+            if !regs.iter().any(|(_, rn)| rn == reg) {
+                let valid: Vec<&str> = regs.iter().map(|(_, n)| n.as_str()).collect();
+                return Err(format!(
+                    "geometry #{} '{}' has no region '{reg}'; valid regions: {}",
+                    asset.id,
+                    asset.name,
+                    valid.join(", ")
+                ));
+            }
+        }
+
+        let profile = s_arg(a, "profile").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(ref prof) = profile {
+            let has_feat_or_iface = asset.features.iter().any(|f| {
+                f.enabled
+                    && f.name == *prof
+                    && matches!(
+                        &f.shape,
+                        GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. }
+                    )
+            }) || asset.interfaces.iter().any(|i| i.name == *prof);
+            let preview_profiles = eval_preview(&asset, &case_env(&p.cases, 0), Some(&p.geometries))
+                .map(|pm| pm.open_profiles)
+                .unwrap_or_default();
+            if !has_feat_or_iface && !preview_profiles.contains_key(prof) {
+                let mut valid: BTreeSet<String> = preview_profiles.keys().cloned().collect();
+                for f in &asset.features {
+                    if f.enabled
+                        && !f.name.trim().is_empty()
+                        && matches!(
+                            &f.shape,
+                            GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. }
+                        )
+                    {
+                        valid.insert(f.name.clone());
+                    }
+                }
+                for i in &asset.interfaces {
+                    valid.insert(i.name.clone());
+                }
+                let valid_str = if valid.is_empty() { "(none)".into() } else { valid.into_iter().collect::<Vec<_>>().join(", ") };
+                return Err(format!(
+                    "geometry #{} '{}' has no open profile '{prof}'; valid profiles: {valid_str}",
+                    asset.id, asset.name
+                ));
+            }
+        }
+
+        p.bind_geometry(comp_id, asset_id, region.clone(), profile.clone());
+        let pruned = prune_dangling_geom_connections(p);
+        let pruned_note = if pruned > 0 { format!("; removed {pruned} dangling connection(s)") } else { String::new() };
+        let asset_info = format!("'{}' ({})", asset.name, dim_label(asset.dim));
+        let scope = match (&region, &profile) {
+            (Some(r), Some(pr)) => format!(" (region='{r}', profile='{pr}')"),
+            (Some(r), None) => format!(" (region='{r}')"),
+            (None, Some(pr)) => format!(" (profile='{pr}')"),
+            (None, None) => String::new(),
+        };
+        Ok(format!(
+            "bound #{} '{}' to geometry #{asset_id} {asset_info}{scope}; interfaces: {}{pruned_note}",
+            comp_id,
+            name_of(p, comp_id),
+            interfaces_str(&p.interfaces(comp_id))
+        ))
+    }
 }

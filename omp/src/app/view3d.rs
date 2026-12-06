@@ -24,6 +24,137 @@ pub enum Field {
     Scalar,
     /// |E| of electrostatics parts, per element
     EField,
+    /// |B| of 3D magnetics domains (`CaseResult::mag_3d`)
+    MagB,
+}
+
+/// Field component displayed for 3D magnetic domains (`CaseResult::mag_3d`).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Mag3dField {
+    #[default]
+    BMag,
+    Bx,
+    By,
+    Bz,
+    JMag,
+    LossDensity,
+    Phi,
+}
+
+impl Mag3dField {
+    pub const ALL: [Mag3dField; 7] = [
+        Mag3dField::BMag,
+        Mag3dField::Bx,
+        Mag3dField::By,
+        Mag3dField::Bz,
+        Mag3dField::JMag,
+        Mag3dField::LossDensity,
+        Mag3dField::Phi,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mag3dField::BMag => "|B| [T]",
+            Mag3dField::Bx => "Bx [T]",
+            Mag3dField::By => "By [T]",
+            Mag3dField::Bz => "Bz [T]",
+            Mag3dField::JMag => "|J| [A/m²]",
+            Mag3dField::LossDensity => "loss density [W/m³]",
+            Mag3dField::Phi => "φ [A]",
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(self, Mag3dField::Bx | Mag3dField::By | Mag3dField::Bz | Mag3dField::Phi)
+    }
+}
+
+/// Display options for 3D magnetic fields (`CaseResult::mag_3d`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Mag3dOpts {
+    pub field: Mag3dField,
+    pub global_range: bool,
+    pub show_surface: bool,
+    pub skip_air_surface: bool,
+    pub show_slice: bool,
+    pub slice_axis: usize,
+    pub slice_pos: f32,
+    pub slice_alpha: f32,
+    pub show_vectors: bool,
+    pub max_vectors: usize,
+}
+
+impl Default for Mag3dOpts {
+    fn default() -> Self {
+        Self {
+            field: Mag3dField::BMag,
+            global_range: true,
+            show_surface: true,
+            skip_air_surface: true,
+            show_slice: true,
+            slice_axis: 2,
+            slice_pos: 0.5,
+            slice_alpha: 0.92,
+            show_vectors: true,
+            max_vectors: 300,
+        }
+    }
+}
+
+/// Sub-entity kind encoded in the top 4 bits of picking IDs (`0` keeps component IDs unchanged).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[repr(u32)]
+pub enum PickEntityKind {
+    Component = 0,
+    Face = 1,
+    Edge = 2,
+    Vertex = 3,
+    Node = 4,
+}
+
+/// Decoded sub-entity pick result (`(kind << 28) | index`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct PickSubId {
+    pub kind: PickEntityKind,
+    pub index: u32,
+}
+
+impl PickSubId {
+    pub const fn new(kind: PickEntityKind, index: u32) -> Self {
+        Self { kind, index }
+    }
+
+    pub const fn pack(self) -> u32 {
+        ((self.kind as u32) << 28) | (self.index & 0x0FFF_FFFF)
+    }
+
+    pub fn unpack(raw: u32) -> Option<Self> {
+        if raw == BG_ID || raw == u32::MAX {
+            return None;
+        }
+        let kind = match raw >> 28 {
+            0 => PickEntityKind::Component,
+            1 => PickEntityKind::Face,
+            2 => PickEntityKind::Edge,
+            3 => PickEntityKind::Vertex,
+            4 => PickEntityKind::Node,
+            _ => return None,
+        };
+        Some(Self { kind, index: raw & 0x0FFF_FFFF })
+    }
+}
+
+/// CAD/1D geometry preview rendered with shaded faces, crisp crease/B-rep edges, and vertices.
+pub struct CadPreview<'a> {
+    pub mesh: &'a omp::geom::PreviewMesh,
+    pub base_color: Color32,
+    pub face_colors: &'a [(u32, Color32)],
+    pub highlight_faces: &'a [u32],
+    pub highlight_edges: &'a [u32],
+    pub highlight_vertices: &'a [u32],
+    pub pick_mode: Option<PickEntityKind>,
+    pub show_edges: bool,
+    pub show_vertices: bool,
 }
 
 /// Component id of pixels without any surface (picking).
@@ -34,6 +165,7 @@ pub struct View3D {
     pub pitch: f64,
     pub dist: f64,
     pub target: [f64; 3],
+    pub ortho: bool,
     pub field: Field,
     pub show_names: bool,
     pub fitted: bool,
@@ -65,6 +197,12 @@ pub struct View3D {
     pub(super) gpu_failed: bool,
     /// time of the last camera motion (software rendering runs at a lower resolution meanwhile)
     pub(super) last_motion: f64,
+    /// start screen position during box-select drag
+    pub(super) box_start: Option<Pos2>,
+    /// true once the user manually panned away from the fitted / orbit center; reset on Fit or double-click
+    pub(super) user_panned: bool,
+    /// display settings for 3D magnetic domains (`CaseResult::mag_3d`)
+    pub mag3d: Mag3dOpts,
 }
 
 impl Default for View3D {
@@ -74,6 +212,7 @@ impl Default for View3D {
             pitch: 0.45,
             dist: 3.0,
             target: [0.0; 3],
+            ortho: false,
             field: Field::Displacement,
             show_names: false,
             fitted: false,
@@ -91,6 +230,9 @@ impl Default for View3D {
             gpu: None,
             gpu_failed: false,
             last_motion: f64::NEG_INFINITY,
+            box_start: None,
+            user_panned: false,
+            mag3d: Mag3dOpts::default(),
         }
     }
 }
@@ -100,11 +242,19 @@ impl Default for View3D {
 pub struct ViewEvents {
     /// component under the cursor when clicked
     pub clicked: Option<u32>,
+    /// sub-entity under the cursor when clicked (`Face`, `Edge`, `Vertex`, `Node`, or `Component`)
+    pub clicked_sub: Option<PickSubId>,
+    /// sub-entity currently hovered
+    pub hovered_sub: Option<PickSubId>,
     pub clicked_empty: bool,
     /// world point under the cursor (on a drawn surface) and whether the primary button is down
     pub hover_point: Option<[f64; 3]>,
     pub dragging_primary: bool,
     pub hovered: bool,
+    /// completed screen-space box selection rectangle (when `DrawOpts::box_select` is true)
+    pub box_selected: Option<Rect>,
+    /// `pick_points` IDs falling inside `box_selected`
+    pub box_selected_ids: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +264,9 @@ pub(super) struct Cam {
     pub(super) u: [f64; 3],
     pub(super) f: [f64; 3],
     pub(super) focal: f64,
+    pub(super) ortho: bool,
+    pub(super) ortho_scale: f64,
+    pub(super) ortho_inv_far: f64,
     /// screen position of the view axis (the center of `view`)
     pub(super) c: Pos2,
     /// the viewport (points)
@@ -150,7 +303,11 @@ impl Cam {
         }
         let x = dot(d, self.r);
         let y = dot(d, self.u);
-        Some((Pos2::new((self.c.x as f64 + x / z * self.focal) as f32, (self.c.y as f64 - y / z * self.focal) as f32), z))
+        if self.ortho {
+            Some((Pos2::new((self.c.x as f64 + x * self.ortho_scale) as f32, (self.c.y as f64 - y * self.ortho_scale) as f32), z))
+        } else {
+            Some((Pos2::new((self.c.x as f64 + x / z * self.focal) as f32, (self.c.y as f64 - y / z * self.focal) as f32), z))
+        }
     }
     /// depth along the view axis
     fn depth(&self, w: [f64; 3]) -> f64 {
@@ -163,6 +320,11 @@ impl Cam {
         if z + rad < NEAR {
             return false;
         }
+        if self.ortho {
+            let hx = (self.view.width() as f64 * 0.5 + 4.0) / self.ortho_scale;
+            let hy = (self.view.height() as f64 * 0.5 + 4.0) / self.ortho_scale;
+            return x.abs() <= hx + rad && y.abs() <= hy + rad;
+        }
         // side planes through the eye (a few pixels of margin)
         let tx = (self.view.width() as f64 * 0.5 + 4.0) / self.focal;
         let ty = (self.view.height() as f64 * 0.5 + 4.0) / self.focal;
@@ -171,6 +333,10 @@ impl Cam {
     }
     /// World point at depth `z` on the view ray through the screen point `p`.
     fn unproject(&self, p: Pos2, z: f64) -> [f64; 3] {
+        if self.ortho {
+            let (x, y) = ((p.x - self.c.x) as f64 / self.ortho_scale, (self.c.y - p.y) as f64 / self.ortho_scale);
+            return add(self.eye, add(scale(self.r, x), add(scale(self.u, y), scale(self.f, z))));
+        }
         let (x, y) = ((p.x - self.c.x) as f64 / self.focal, (self.c.y - p.y) as f64 / self.focal);
         add(self.eye, scale(add(self.f, add(scale(self.r, x), scale(self.u, y))), z))
     }
@@ -234,6 +400,18 @@ impl Sphere {
         let dt = (h / a).sqrt();
         Some((k - dt, [o[0] - dt * x, o[1] - dt * y, o[2] - dt]))
     }
+    /// Nearest intersection with a parallel ray `(x, y, z)` in orthographic mode.
+    #[inline]
+    fn hit_ortho(&self, x: f32, y: f32) -> Option<(f32, [f32; 3])> {
+        let dx = x - self.c[0];
+        let dy = y - self.c[1];
+        let h = self.r * self.r - (dx * dx + dy * dy);
+        if h < 0.0 {
+            return None;
+        }
+        let dt = h.sqrt();
+        Some((self.c[2] - dt, [dx, dy, -dt]))
+    }
 }
 
 /// A depth-tested line segment with round ends (a dot when both ends coincide).
@@ -247,6 +425,8 @@ pub(super) struct Seg {
     pub(super) r: f32,
     /// unmultiplied sRGB color and alpha
     pub(super) rgba: [u8; 4],
+    /// packed pick id (`u32::MAX` when unpickable)
+    pub(super) id: u32,
 }
 
 fn shade_k(n: [f64; 3], light: [f64; 3]) -> f64 {
@@ -414,13 +594,17 @@ impl<'a> Scene<'a> {
         if c[2] - radius < NEAR {
             return false;
         }
-        // exact extent of the projected sphere along one screen axis (tangent planes)
-        let den = c[2] * c[2] - radius * radius;
-        let extent = |v: f64| {
-            let s = radius * (v * v + den).max(0.0).sqrt();
-            ((v * c[2] - s) / den * cam.focal, (v * c[2] + s) / den * cam.focal)
+        let ((x0, x1), (y0, y1)) = if cam.ortho {
+            (((c[0] - radius) * cam.ortho_scale, (c[0] + radius) * cam.ortho_scale), ((c[1] - radius) * cam.ortho_scale, (c[1] + radius) * cam.ortho_scale))
+        } else {
+            // exact extent of the projected sphere along one screen axis (tangent planes)
+            let den = c[2] * c[2] - radius * radius;
+            let extent = |v: f64| {
+                let s = radius * (v * v + den).max(0.0).sqrt();
+                ((v * c[2] - s) / den * cam.focal, (v * c[2] + s) / den * cam.focal)
+            };
+            (extent(c[0]), extent(c[1]))
         };
-        let ((x0, x1), (y0, y1)) = (extent(c[0]), extent(c[1]));
         let bounds = Rect::from_min_max(Pos2::new(cam.c.x + x0 as f32, cam.c.y - y1 as f32), Pos2::new(cam.c.x + x1 as f32, cam.c.y - y0 as f32));
         if !bounds.intersects(cam.view) {
             return true;
@@ -491,16 +675,19 @@ impl<'a> Scene<'a> {
     }
     /// Depth-tested polyline (one point, or two equal ones: a dot of the stroke's width).
     fn line(&mut self, pts: &[[f64; 3]], stroke: Stroke) {
+        self.line_id(pts, stroke, u32::MAX);
+    }
+    fn line_id(&mut self, pts: &[[f64; 3]], stroke: Stroke, id: u32) {
         let rgba = stroke.color.to_srgba_unmultiplied();
         let half = stroke.width * 0.5;
         if pts.len() == 1 {
-            self.seg(pts[0], pts[0], half, rgba);
+            self.seg(pts[0], pts[0], half, rgba, id);
         }
         for w in pts.windows(2) {
-            self.seg(w[0], w[1], half, rgba);
+            self.seg(w[0], w[1], half, rgba, id);
         }
     }
-    fn seg(&mut self, a: [f64; 3], b: [f64; 3], half: f32, rgba: [u8; 4]) {
+    fn seg(&mut self, a: [f64; 3], b: [f64; 3], half: f32, rgba: [u8; 4], id: u32) {
         let cam = self.cam;
         let (za, zb) = (cam.depth(a), cam.depth(b));
         if za < NEAR && zb < NEAR {
@@ -523,7 +710,7 @@ impl<'a> Scene<'a> {
         } else {
             rgba[3]
         };
-        self.segs.push(Seg { a: pa.0, b: pb.0, za: pa.1 as f32, zb: pb.1 as f32, r: half, rgba: [rgba[0], rgba[1], rgba[2], alpha] });
+        self.segs.push(Seg { a: pa.0, b: pb.0, za: pa.1 as f32, zb: pb.1 as f32, r: half, rgba: [rgba[0], rgba[1], rgba[2], alpha], id });
     }
 }
 
@@ -551,10 +738,13 @@ pub fn bbox(visuals: &[Visual], snap: &Snapshot) -> ([f64; 3], [f64; 3]) {
     bbox_iter(visuals.iter(), snap)
 }
 
-fn bbox_iter<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snapshot) -> ([f64; 3], [f64; 3]) {
+fn bbox_iter_opt<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snapshot) -> Option<([f64; 3], [f64; 3])> {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut addp = |p: [f64; 3], r: f64| {
+        if !p.iter().all(|v| v.is_finite()) {
+            return;
+        }
         for k in 0..3 {
             lo[k] = lo[k].min(p[k] - r);
             hi[k] = hi[k].max(p[k] + r);
@@ -562,10 +752,20 @@ fn bbox_iter<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snapshot) -> 
     };
     for v in visuals {
         match v {
-            Visual::Body { id, dims, shape, .. } => {
+            Visual::Body { id, dims, shape, surf, .. } => {
                 if let Some(b) = snap.bodies.get(*id as usize) {
-                    let r = if *shape == 0 || *shape == 3 { dims[0].max(dims[1]).max(dims[2]) * 0.6 } else { dims[0].max(dims[1]) * 0.6 };
-                    addp([b[0], b[1], b[2]], r);
+                    let pos = [b[0], b[1], b[2]];
+                    if let Some(s) = surf
+                        && !s.verts.is_empty()
+                    {
+                        let q = [b[3], b[4], b[5], b[6]];
+                        for p in &s.verts {
+                            addp(add(pos, qrot(q, [p[0] as f64, p[1] as f64, p[2] as f64])), 0.0);
+                        }
+                    } else {
+                        let r = if *shape == 0 || *shape == 3 { dims[0].max(dims[1]).max(dims[2]) * 0.6 } else { dims[0].max(dims[1]) * 0.6 };
+                        addp(pos, r);
+                    }
                 }
             }
             Visual::Mesh { src, nodes, .. } => {
@@ -590,10 +790,11 @@ fn bbox_iter<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snapshot) -> 
             _ => {}
         }
     }
-    if !lo[0].is_finite() {
-        return ([-1.0; 3], [1.0; 3]);
-    }
-    (lo, hi)
+    lo[0].is_finite().then_some((lo, hi))
+}
+
+fn bbox_iter<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snapshot) -> ([f64; 3], [f64; 3]) {
+    bbox_iter_opt(visuals, snap).unwrap_or(([-1.0; 3], [1.0; 3]))
 }
 
 /// Options of one draw call.
@@ -643,6 +844,17 @@ pub struct DrawOpts<'a> {
     pub animating: bool,
     /// rigid bodies colored by a field around them (e.g. the flow on the surface of immersed bodies)
     pub paint: Option<&'a BodyPaint>,
+    /// CAD / 1D geometry preview (shaded faces, B-rep/crease edges, vertices)
+    pub cad_preview: Option<&'a CadPreview<'a>>,
+    /// pickable 3D points (vertices or mesh nodes) with packed `PickSubId`
+    pub pick_points: &'a [([f64; 3], u32)],
+    /// primary drag draws a screen-space box selection rectangle (orbit moves to right-drag)
+    pub box_select: bool,
+    /// preferred orbit pivot (e.g. center of evaluated / imported geometry) used unless manually panned
+    pub orbit_center: Option<[f64; 3]>,
+    /// 3D magnetic domain fields (`CaseResult::mag_3d`) and active frame index
+    pub mag_3d: Option<&'a omp::mag::viz::Mag3dViz>,
+    pub mag_3d_frame: usize,
 }
 
 /// Rigid-body surfaces colored by a field around them, point by point (e.g. the pressure of the fluid on the bodies
@@ -793,20 +1005,62 @@ fn paint_tris(sc: &mut Scene<'_>, tris: &[([[f64; 3]; 3], [[f64; 3]; 3])], paint
     });
 }
 
-/// Bounding box of the visuals and the extra extent of the draw options.
-fn bbox_with(visuals: &[Visual], snap: &Snapshot, extra: Option<([f64; 3], [f64; 3])>) -> ([f64; 3], [f64; 3]) {
-    let has = visuals.iter().any(|v| !matches!(v, Visual::Floor { .. } | Visual::Terrain { .. }));
-    let (mut lo, mut hi) = bbox(visuals, snap);
-    if let Some((a, b)) = extra {
-        if !has {
-            return (a, b);
+fn bbox_opts_valid(visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> Option<([f64; 3], [f64; 3])> {
+    let mut b = o.bounds;
+    if let Some(cad) = o.cad_preview {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in cad.mesh.verts.iter().chain(&cad.mesh.edge_pts).chain(&cad.mesh.vertices) {
+            if !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
         }
-        for k in 0..3 {
-            lo[k] = lo[k].min(a[k]);
-            hi[k] = hi[k].max(b[k]);
+        if lo[0].is_finite() {
+            b = Some(match b {
+                Some((a, c)) => ([a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])], [c[0].max(hi[0]), c[1].max(hi[1]), c[2].max(hi[2])]),
+                None => (lo, hi),
+            });
         }
     }
-    (lo, hi)
+    if let Some(m3d) = o.mag_3d {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for d in &m3d.domains {
+            for p in &d.verts {
+                for k in 0..3 {
+                    let v = p[k] as f64;
+                    if v.is_finite() {
+                        lo[k] = lo[k].min(v);
+                        hi[k] = hi[k].max(v);
+                    }
+                }
+            }
+        }
+        if lo[0].is_finite() {
+            b = Some(match b {
+                Some((a, c)) => ([a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])], [c[0].max(hi[0]), c[1].max(hi[1]), c[2].max(hi[2])]),
+                None => (lo, hi),
+            });
+        }
+    }
+    let vis_b = bbox_iter_opt(visuals.iter(), snap);
+    match (vis_b, b) {
+        (Some((va, vb)), Some((ea, eb))) => Some((
+            [va[0].min(ea[0]), va[1].min(ea[1]), va[2].min(ea[2])],
+            [vb[0].max(eb[0]), vb[1].max(eb[1]), vb[2].max(eb[2])],
+        )),
+        (Some(v), None) => Some(v),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
+
+fn bbox_opts(visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> ([f64; 3], [f64; 3]) {
+    bbox_opts_valid(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3]))
 }
 
 /// Caller-supplied values for mesh coloring (e.g. harmonic amplitudes / phases); NaN or
@@ -1051,6 +1305,77 @@ impl KeyHasher {
 
 const HL_COL: Color32 = Color32::from_rgb(255, 210, 60);
 
+/// Geometric mean of the positive extents of a 3D box (handles thin/2D/1D shapes gracefully).
+fn box_char_size(dx: f64, dy: f64, dz: f64) -> f64 {
+    let mut prod = 1.0;
+    let mut n = 0;
+    for d in [dx.abs(), dy.abs(), dz.abs()] {
+        if d > 1e-9 && d.is_finite() {
+            prod *= d;
+            n += 1;
+        }
+    }
+    match n {
+        0 => 0.0,
+        1 => prod,
+        2 => prod.sqrt(),
+        _ => prod.cbrt(),
+    }
+}
+
+/// Computes a frame-invariant characteristic size [m] for each rigid body visual (and a
+/// frame-invariant fallback size from the median body size or the reference-pose extent).
+fn compute_body_sizes(visuals: &[Visual], reference: &Snapshot) -> (HashMap<i32, f64>, f64) {
+    let mut sizes: HashMap<i32, f64> = HashMap::new();
+    for v in visuals {
+        let Visual::Body { id, shape, dims, surf, .. } = v else { continue };
+        if *id < 0 {
+            continue;
+        }
+        let s = match *shape {
+            0 => box_char_size(dims[0], dims[1], dims[2]),
+            1 => 2.0 * dims[0].abs(),
+            2 => {
+                let d = 2.0 * dims[0].abs();
+                let l = dims[1].abs();
+                if d > 1e-9 && l > 1e-9 { (d * d * l).cbrt() } else { d.max(l) }
+            }
+            3 => 2.0 * box_char_size(dims[0], dims[1], dims[2]),
+            4 => {
+                if let Some(surf) = surf
+                    && !surf.verts.is_empty()
+                {
+                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                    for p in &surf.verts {
+                        for k in 0..3 {
+                            let val = p[k] as f64;
+                            lo[k] = lo[k].min(val);
+                            hi[k] = hi[k].max(val);
+                        }
+                    }
+                    box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+                } else {
+                    box_char_size(dims[0], dims[1], dims[2])
+                }
+            }
+            _ => 0.0,
+        };
+        if s > 1e-9 && s.is_finite() {
+            sizes.entry(*id).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
+        }
+    }
+    let fallback = if !sizes.is_empty() {
+        let mut vals: Vec<f64> = sizes.values().copied().collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        vals[vals.len() / 2]
+    } else {
+        let (lo, hi) = bbox_iter(visuals.iter(), reference);
+        let ref_ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.05);
+        ref_ext * 0.20
+    };
+    (sizes, fallback.max(1e-4))
+}
+
 /// Shared inputs of the scene build (read by the parallel workers).
 struct Ctx<'a> {
     view: &'a View3D,
@@ -1061,8 +1386,10 @@ struct Ctx<'a> {
     o: &'a DrawOpts<'a>,
     dark: bool,
     tc: Color32,
-    /// model extent (joint axis length)
-    ext: f64,
+    /// frame-invariant characteristic size [m] of each rigid body (for joint glyph & axis scaling)
+    body_sizes: HashMap<i32, f64>,
+    /// frame-invariant fallback body size [m] when a joint is not attached to any sized body
+    fallback_body_size: f64,
     dmax: f32,
     smax: f32,
     /// largest |E| of the electrostatics parts
@@ -1089,20 +1416,26 @@ fn facets(px: f64, mult: usize, lo: usize, hi: usize) -> usize {
 
 impl<'a> Ctx<'a> {
     fn cm(&self, t: f32) -> Color32 {
-        match self.view.cmap {
-            Some(c) => {
-                let x = c.eval(t as f64);
-                Color32::from_rgb(x[0], x[1], x[2])
-            }
-            None => colormap(t),
-        }
+        self.view.cm(t)
     }
     fn hl(&self, c: u32) -> bool {
         self.highlight.contains(&c)
     }
 
+    /// Characteristic size [m] of the body/bodies attached to a joint (frame-invariant).
+    fn attached_body_size(&self, a: &Anchor, b: Option<&Anchor>) -> f64 {
+        let lookup = |an: &Anchor| (an.body >= 0).then(|| self.body_sizes.get(&an.body).copied()).flatten().filter(|s| *s > 1e-9);
+        let sa = lookup(a);
+        let sb = b.and_then(lookup);
+        match (sa, sb) {
+            (Some(x), Some(y)) => x.min(y),
+            (Some(x), None) | (None, Some(x)) => x,
+            (None, None) => self.fallback_body_size,
+        }
+    }
+
     /// Joint dot with optional axis arrow and name.
-    fn joint_dot(&self, sc: &mut Scene, at: &Anchor, axis: &[f64; 3], comp: u32, name: &str) {
+    fn joint_dot(&self, sc: &mut Scene, at: &Anchor, first: Option<&Anchor>, axis: &[f64; 3], comp: u32, name: &str) {
         let (cam, snap, reference, view) = (self.cam, self.snap, self.reference, self.view);
         let tc = self.tc;
         let (comp, axis) = (&comp, axis);
@@ -1127,7 +1460,7 @@ impl<'a> Ctx<'a> {
                 } else {
                     *axis
                 };
-                let len = self.ext * 0.08;
+                let len = (self.attached_body_size(at, first) * 0.35).max(1e-6);
                 sc.line(&[p, add(p, scale(norm(ax), len))], Stroke::new(if hc { 3.0 } else { 2.0 }, if hc { HL_COL } else { Color32::from_rgb(240, 120, 120) }));
             }
             if view.show_names || hc {
@@ -1504,8 +1837,8 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
-            Visual::Joint { at, axis, comp, name } => self.joint_dot(sc, at, axis, *comp, name),
-            Visual::Glyph { at, glyph, comp, name, .. } if !view.show_glyphs => self.joint_dot(sc, at, &glyph.axis, *comp, name),
+            Visual::Joint { at, axis, comp, name } => self.joint_dot(sc, at, None, axis, *comp, name),
+            Visual::Glyph { at, first, glyph, comp, name } if !view.show_glyphs => self.joint_dot(sc, at, Some(first), &glyph.axis, *comp, name),
             Visual::Glyph { at, first, glyph, comp, name } => {
                 use omp::mechviz::glyph::{polys, twist_about, Side, Tone};
                 let hc = self.hl(*comp);
@@ -1533,7 +1866,8 @@ impl<'a> Ctx<'a> {
                     qrot(rel(at), glyph.axis)
                 };
                 let side = |p: [f64; 3], a: &Anchor| Side { pos: p, phase: twist_about(rel(a), axis) };
-                for poly in polys(glyph, axis, self.ext * 0.04, side(pa, first), side(pb, at)) {
+                let glyph_size = (self.attached_body_size(first, Some(at)) * 0.20).max(1e-6);
+                for poly in polys(glyph, axis, glyph_size, side(pa, first), side(pb, at)) {
                     let (w, col) = match poly.tone {
                         Tone::Housing => (1.5, Color32::from_rgb(150, 160, 180)),
                         Tone::Moving => (2.0, Color32::from_rgb(95, 160, 215)),
@@ -1626,16 +1960,14 @@ impl View3D {
     /// Fits the camera to a bounding box.
     pub fn fit_box(&mut self, lo: [f64; 3], hi: [f64; 3]) {
         self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
-        self.dist = dot(sub(hi, lo), sub(hi, lo)).sqrt().max(0.2) * 1.6;
+        self.dist = dot(sub(hi, lo), sub(hi, lo)).sqrt().max(1e-4) * 1.6;
         self.fitted = true;
+        self.user_panned = false;
     }
 
     pub fn fit(&mut self, visuals: &[Visual], snap: &Snapshot) {
         let (lo, hi) = bbox(visuals, snap);
-        self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
-        let d = dot(sub(hi, lo), sub(hi, lo)).sqrt().max(0.2);
-        self.dist = d * 1.6;
-        self.fitted = true;
+        self.fit_box(lo, hi);
     }
 
     /// Normals and radius of a rigid surface, computed once (local frame).
@@ -1679,7 +2011,7 @@ impl View3D {
         let tc = if dark { Color32::WHITE } else { Color32::BLACK };
 
         // ground grid
-        let (lo, hi) = bbox_with(visuals, reference, o.bounds);
+        let (lo, hi) = bbox_opts(visuals, reference, o);
         let ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.05);
         let step = 10f64.powf((ext / 4.0).log10().floor());
         let zg = lo[2].min(0.0);
@@ -1750,6 +2082,7 @@ impl View3D {
             Visual::Terrain { dynamic: Some(k), dx, .. } => snap.soil.get(*k).map(|t| (dx * omp::run::TERRAIN_TILE as f64, t.iter().map(|t| (t.i, t.j)).collect())),
             _ => None,
         });
+        let (body_sizes, fallback_body_size) = compute_body_sizes(visuals, reference);
         let ctx = Ctx {
             view: self,
             cam,
@@ -1759,7 +2092,8 @@ impl View3D {
             o,
             dark,
             tc,
-            ext,
+            body_sizes,
+            fallback_body_size,
             dmax,
             smax,
             emax,
@@ -1814,7 +2148,359 @@ impl View3D {
             let (p, c, d) = &o.dots[k];
             sc.line(&[*p, *p], Stroke::new(*d, *c));
         });
+        if let Some(cad) = o.cad_preview {
+            let m = cad.mesh;
+            let pick_faces = matches!(cad.pick_mode, None | Some(PickEntityKind::Face));
+            let pick_edges = matches!(cad.pick_mode, Some(PickEntityKind::Edge));
+            let hl_faces: HashSet<u32> = cad.highlight_faces.iter().copied().collect();
+            let hl_edges: HashSet<u32> = cad.highlight_edges.iter().copied().collect();
+            let hl_verts: HashSet<u32> = cad.highlight_vertices.iter().copied().collect();
+            let face_cols: HashMap<u32, Color32> = cad.face_colors.iter().copied().collect();
+            if !m.tris.is_empty() && !m.verts.is_empty() {
+                let adj = adjacency(m.verts.len(), &m.tris);
+                let fnorm: Vec<[f64; 3]> = m.tris.iter().map(|t| cross(sub(m.verts[t[1] as usize], m.verts[t[0] as usize]), sub(m.verts[t[2] as usize], m.verts[t[0] as usize]))).collect();
+                let funit: Vec<[f64; 3]> = fnorm.iter().map(|n| norm(*n)).collect();
+                for (ti, t) in m.tris.iter().enumerate() {
+                    let fid = m.face_ids.get(ti).copied().unwrap_or(0);
+                    sc.comp = if pick_faces { PickSubId::new(PickEntityKind::Face, fid).pack() } else { u32::MAX };
+                    let col = if hl_faces.contains(&fid) {
+                        HL_COL
+                    } else {
+                        face_cols.get(&fid).copied().unwrap_or(cad.base_color)
+                    };
+                    let ni = funit[ti];
+                    let cn = t.map(|k| {
+                        let mut acc = [0.0; 3];
+                        if let (Some(a), Some(b)) = (adj.start.get(k as usize), adj.start.get(k as usize + 1)) {
+                            for &j in &adj.list[*a as usize..*b as usize] {
+                                let jfid = m.face_ids.get(j as usize).copied().unwrap_or(0);
+                                if jfid == fid && dot(ni, funit[j as usize]) > 0.76 {
+                                    acc = add(acc, fnorm[j as usize]);
+                                }
+                            }
+                        }
+                        if dot(acc, acc) > 0.0 { norm(acc) } else { ni }
+                    });
+                    sc.tri_smooth(t.map(|k| m.verts[k as usize]), cn, [col; 3]);
+                }
+            }
+            sc.comp = u32::MAX;
+            if cad.show_edges && !m.edge_segs.is_empty() {
+                let edge_col = if dark { Color32::from_rgb(220, 226, 236) } else { Color32::from_rgb(35, 40, 50) };
+                let base_w = if m.tris.is_empty() { 2.6 } else { 1.6 };
+                for (si, seg) in m.edge_segs.iter().enumerate() {
+                    let (Some(&a), Some(&b)) = (m.edge_pts.get(seg[0] as usize), m.edge_pts.get(seg[1] as usize)) else { continue };
+                    let eid = m.edge_ids.get(si).copied().unwrap_or(0);
+                    let hl = hl_edges.contains(&eid);
+                    let c = if hl { HL_COL } else if m.tris.is_empty() { cad.base_color } else { edge_col };
+                    let w = if hl { base_w + 1.4 } else { base_w };
+                    let pid = if pick_edges { PickSubId::new(PickEntityKind::Edge, eid).pack() } else { u32::MAX };
+                    sc.line_id(&[a, b], Stroke::new(w, c), pid);
+                }
+            }
+            if cad.show_vertices {
+                let vcol = if dark { Color32::from_rgb(160, 200, 255) } else { Color32::from_rgb(45, 95, 190) };
+                for (vi, &p) in m.vertices.iter().enumerate() {
+                    let hl = hl_verts.contains(&(vi as u32));
+                    let c = if hl { HL_COL } else { vcol };
+                    let w = if hl { 8.0 } else { 5.0 };
+                    sc.line(&[p, p], Stroke::new(w, c));
+                }
+            }
+        }
+        if let Some(m3d) = o.mag_3d && !m3d.domains.is_empty() {
+            let show_mag_surf = self.mag3d.show_surface && (self.field == Field::MagB || visuals.is_empty());
+            if show_mag_surf || self.mag3d.show_slice || self.mag3d.show_vectors {
+                if let Some(ml) = self.append_mag3d(&mut sc, m3d, o.mag_3d_frame, show_mag_surf, dark)
+                    && legend.is_none()
+                {
+                    legend = Some(ml);
+                }
+            }
+        }
         (sc, legend)
+    }
+
+    fn cm(&self, t: f32) -> Color32 {
+        match self.cmap {
+            Some(c) => {
+                let x = c.eval(t as f64);
+                Color32::from_rgb(x[0], x[1], x[2])
+            }
+            None => colormap(t),
+        }
+    }
+
+    fn append_mag3d<'c>(
+        &self,
+        sc: &mut Scene<'c>,
+        m3d: &omp::mag::viz::Mag3dViz,
+        frame_idx: usize,
+        show_surf: bool,
+        _dark: bool,
+    ) -> Option<(&'static str, f32, f32)> {
+        let field = self.mag3d.field;
+        fn qfield_of(fr: &omp::mag::viz::Mag3dFrame, field: Mag3dField) -> &omp::cfd::viz::QField {
+            match field {
+                Mag3dField::BMag => &fr.b_mag,
+                Mag3dField::Bx => &fr.bx,
+                Mag3dField::By => &fr.by,
+                Mag3dField::Bz => &fr.bz,
+                Mag3dField::JMag => &fr.j_mag,
+                Mag3dField::LossDensity => &fr.loss_density,
+                Mag3dField::Phi => &fr.phi,
+            }
+        }
+
+        let mut f_lo = f32::INFINITY;
+        let mut f_hi = f32::NEG_INFINITY;
+        let mut bmax = 0.0f32;
+        for d in &m3d.domains {
+            if self.mag3d.global_range {
+                for fr in &d.frames {
+                    let qf = qfield_of(fr, field);
+                    if !qf.is_empty() {
+                        f_lo = f_lo.min(qf.lo);
+                        f_hi = f_hi.max(qf.hi);
+                    }
+                    bmax = bmax.max(fr.b_mag.hi);
+                }
+            } else if let Some(fr) = d.frames.get(frame_idx).or_else(|| d.frames.last()) {
+                let qf = qfield_of(fr, field);
+                if !qf.is_empty() {
+                    f_lo = f_lo.min(qf.lo);
+                    f_hi = f_hi.max(qf.hi);
+                }
+                bmax = bmax.max(fr.b_mag.hi);
+            }
+        }
+        if !bmax.is_finite() || bmax <= 0.0 {
+            bmax = 1e-6;
+        }
+        let (lo, hi) = if !f_lo.is_finite() || !f_hi.is_finite() {
+            (0.0, 1e-6)
+        } else if field.signed() {
+            let m = f_lo.abs().max(f_hi.abs()).max(1e-12);
+            (-m, m)
+        } else {
+            let lo = f_lo.min(0.0);
+            let hi = f_hi.max(lo + 1e-12);
+            (lo, hi)
+        };
+        let inv_span = 1.0 / (hi - lo).max(1e-12);
+        let cm_a = |v: f32, a: u8| -> Color32 {
+            let t = ((v - lo) * inv_span).clamp(0.0, 1.0);
+            let c = match self.cmap {
+                Some(cmap) => {
+                    let x = cmap.eval(t as f64);
+                    Color32::from_rgb(x[0], x[1], x[2])
+                }
+                None if field.signed() => {
+                    let x = wbm::render::Colormap::Diverging.eval(0.08 + 0.84 * t as f64);
+                    Color32::from_rgb(x[0], x[1], x[2])
+                }
+                None => colormap(t),
+            };
+            let [r, g, b, _] = c.to_srgba_unmultiplied();
+            Color32::from_rgba_unmultiplied(r, g, b, a)
+        };
+
+        sc.comp = u32::MAX;
+        let is_nodal = field == Mag3dField::Phi;
+        for dom in &m3d.domains {
+            let Some(fr) = dom.frames.get(frame_idx).or_else(|| dom.frames.last()) else { continue };
+            if dom.verts.is_empty() || dom.tets.is_empty() {
+                continue;
+            }
+            let qf = qfield_of(fr, field);
+            let vals = if qf.is_empty() {
+                if is_nodal { vec![0.0f32; dom.verts.len()] } else { vec![0.0f32; dom.tets.len()] }
+            } else {
+                qf.decode()
+            };
+            let b_tet = if !fr.b_mag.is_empty() { fr.b_mag.decode() } else { vec![] };
+
+            let mut dlo = [f64::INFINITY; 3];
+            let mut dhi = [f64::NEG_INFINITY; 3];
+            for p in &dom.verts {
+                for ax in 0..3 {
+                    dlo[ax] = dlo[ax].min(p[ax] as f64);
+                    dhi[ax] = dhi[ax].max(p[ax] as f64);
+                }
+            }
+            let ext = (dhi[0] - dlo[0]).max(dhi[1] - dlo[1]).max(dhi[2] - dlo[2]).max(1e-4);
+
+            // 1. Surface heatmap
+            if show_surf && !dom.surf_tris.is_empty() {
+                let mut v_non_air = vec![false; dom.verts.len()];
+                let has_non_air = dom.region_names.iter().any(|n| {
+                    let ln = n.to_ascii_lowercase();
+                    !ln.contains("air") && !ln.contains("vacuum")
+                });
+                let v_val: Vec<f32> = if is_nodal {
+                    for (ti, t) in dom.tets.iter().enumerate() {
+                        let rid = dom.elem_region.get(ti).copied().unwrap_or(0) as usize;
+                        let is_air = dom.region_names.get(rid).is_some_and(|n| {
+                            let ln = n.to_ascii_lowercase();
+                            ln.contains("air") || ln.contains("vacuum")
+                        });
+                        if !is_air {
+                            for &vi in t {
+                                if let Some(slot) = v_non_air.get_mut(vi as usize) {
+                                    *slot = true;
+                                }
+                            }
+                        }
+                    }
+                    vals.clone()
+                } else {
+                    let mut v_sum = vec![0.0f32; dom.verts.len()];
+                    let mut v_cnt = vec![0u32; dom.verts.len()];
+                    for (ti, t) in dom.tets.iter().enumerate() {
+                        let val = vals.get(ti).copied().unwrap_or(0.0);
+                        let rid = dom.elem_region.get(ti).copied().unwrap_or(0) as usize;
+                        let is_air = dom.region_names.get(rid).is_some_and(|n| {
+                            let ln = n.to_ascii_lowercase();
+                            ln.contains("air") || ln.contains("vacuum")
+                        });
+                        for &vi in t {
+                            let idx = vi as usize;
+                            if idx < v_sum.len() {
+                                v_sum[idx] += val;
+                                v_cnt[idx] += 1;
+                                if !is_air {
+                                    v_non_air[idx] = true;
+                                }
+                            }
+                        }
+                    }
+                    v_sum.iter().zip(&v_cnt).map(|(&s, &c)| if c > 0 { s / c as f32 } else { 0.0 }).collect()
+                };
+                let alpha = if self.mag3d.show_slice { 150 } else { 255 };
+                sc.blend = alpha < 255;
+                for st in &dom.surf_tris {
+                    let idx = [st[0] as usize, st[1] as usize, st[2] as usize];
+                    if idx.iter().any(|&i| i >= dom.verts.len() || i >= v_val.len()) {
+                        continue;
+                    }
+                    if self.mag3d.skip_air_surface && has_non_air && !idx.iter().any(|&i| v_non_air[i]) {
+                        continue;
+                    }
+                    let v = idx.map(|i| [dom.verts[i][0] as f64, dom.verts[i][1] as f64, dom.verts[i][2] as f64]);
+                    let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
+                    let cols = idx.map(|i| cm_a(v_val[i], alpha));
+                    sc.tri_smooth(v, [n; 3], cols);
+                }
+            }
+
+            // 2. Axis-aligned cut slice plane across tets
+            if self.mag3d.show_slice {
+                let ax = self.mag3d.slice_axis.min(2);
+                let cut = dlo[ax] + (self.mag3d.slice_pos.clamp(0.01, 0.99) as f64) * (dhi[ax] - dlo[ax]);
+                let alpha = (self.mag3d.slice_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
+                sc.blend = alpha < 255;
+                let mut normal = [0.0f64; 3];
+                normal[ax] = 1.0;
+
+                for (ti, t) in dom.tets.iter().enumerate() {
+                    let pts = [0, 1, 2, 3].map(|k| {
+                        let p = dom.verts[t[k] as usize];
+                        [p[0] as f64, p[1] as f64, p[2] as f64]
+                    });
+                    let ds = pts.map(|p| p[ax] - cut);
+                    let mut neg = [0usize; 4];
+                    let mut pos = [0usize; 4];
+                    let (mut nn, mut np) = (0usize, 0usize);
+                    for (k, &d) in ds.iter().enumerate() {
+                        if d < 0.0 {
+                            neg[nn] = k;
+                            nn += 1;
+                        } else {
+                            pos[np] = k;
+                            np += 1;
+                        }
+                    }
+                    if nn == 0 || np == 0 {
+                        continue;
+                    }
+                    let lerp_edge = |i: usize, j: usize| -> ([f64; 3], Color32) {
+                        let den = ds[j] - ds[i];
+                        let s = if den.abs() > 1e-18 { (-ds[i] / den).clamp(0.0, 1.0) } else { 0.5 };
+                        let pt = add(pts[i], scale(sub(pts[j], pts[i]), s));
+                        let val = if is_nodal {
+                            let vi = vals.get(t[i] as usize).copied().unwrap_or(0.0);
+                            let vj = vals.get(t[j] as usize).copied().unwrap_or(0.0);
+                            vi + (s as f32) * (vj - vi)
+                        } else {
+                            vals.get(ti).copied().unwrap_or(0.0)
+                        };
+                        (pt, cm_a(val, alpha))
+                    };
+                    if nn == 1 && np == 3 {
+                        let a = neg[0];
+                        let e0 = lerp_edge(a, pos[0]);
+                        let e1 = lerp_edge(a, pos[1]);
+                        let e2 = lerp_edge(a, pos[2]);
+                        sc.tri_smooth([e0.0, e1.0, e2.0], [normal; 3], [e0.1, e1.1, e2.1]);
+                    } else if nn == 3 && np == 1 {
+                        let a = pos[0];
+                        let e0 = lerp_edge(a, neg[0]);
+                        let e1 = lerp_edge(a, neg[1]);
+                        let e2 = lerp_edge(a, neg[2]);
+                        sc.tri_smooth([e0.0, e1.0, e2.0], [normal; 3], [e0.1, e1.1, e2.1]);
+                    } else if nn == 2 && np == 2 {
+                        let q0 = lerp_edge(neg[0], pos[0]);
+                        let q1 = lerp_edge(neg[0], pos[1]);
+                        let q2 = lerp_edge(neg[1], pos[1]);
+                        let q3 = lerp_edge(neg[1], pos[0]);
+                        sc.tri_smooth([q0.0, q1.0, q2.0], [normal; 3], [q0.1, q1.1, q2.1]);
+                        sc.tri_smooth([q0.0, q2.0, q3.0], [normal; 3], [q0.1, q2.1, q3.1]);
+                    }
+                }
+            }
+
+            // 3. 3D B vector glyphs
+            if self.mag3d.show_vectors && !fr.bx.is_empty() && !fr.by.is_empty() && !fr.bz.is_empty() && b_tet.len() >= dom.tets.len() {
+                let bx = fr.bx.decode();
+                let by = fr.by.decode();
+                let bz = fr.bz.decode();
+                let step = (dom.tets.len() / self.mag3d.max_vectors.max(1)).max(1);
+                let arrow_len = ext * 0.065;
+                for (ti, t) in dom.tets.iter().enumerate().step_by(step) {
+                    let bm = b_tet[ti];
+                    if bm < 0.02 * bmax {
+                        continue;
+                    }
+                    let mut c = [0.0f64; 3];
+                    for &vi in t {
+                        let p = dom.verts[vi as usize];
+                        c[0] += p[0] as f64 * 0.25;
+                        c[1] += p[1] as f64 * 0.25;
+                        c[2] += p[2] as f64 * 0.25;
+                    }
+                    let dir = [bx[ti] as f64 / bm as f64, by[ti] as f64 / bm as f64, bz[ti] as f64 / bm as f64];
+                    let l = arrow_len * (0.35 + 0.65 * (bm / bmax).sqrt() as f64);
+                    let tip = add(c, scale(dir, l));
+                    let col = if field == Mag3dField::BMag {
+                        cm_a(bm, 235)
+                    } else {
+                        let t = (bm / bmax).clamp(0.0, 1.0);
+                        let c = colormap(t);
+                        let [r, g, b, _] = c.to_srgba_unmultiplied();
+                        Color32::from_rgba_unmultiplied(r, g, b, 235)
+                    };
+                    sc.line(&[c, tip], Stroke::new(1.5, col));
+                    let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                    let ortho = norm(cross(dir, up));
+                    let head_b = sub(tip, scale(dir, l * 0.28));
+                    let w = l * 0.14;
+                    sc.line(&[tip, add(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                    sc.line(&[tip, sub(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                }
+            }
+        }
+        sc.blend = false;
+        Some((field.label(), lo, hi))
     }
 
     /// Hash of everything the image (and the overlay built with it) depends on.
@@ -1826,7 +2512,7 @@ impl View3D {
         }
         k.pod(&self.target);
         k.u64(self.field as u64);
-        k.u64(self.show_names as u64 | (self.show_ground as u64) << 1 | (self.show_axes as u64) << 2 | (dark as u64) << 3 | (gpu as u64) << 4 | (self.show_glyphs as u64) << 5);
+        k.u64(self.show_names as u64 | (self.show_ground as u64) << 1 | (self.show_axes as u64) << 2 | (dark as u64) << 3 | (gpu as u64) << 4 | (self.show_glyphs as u64) << 5 | (self.ortho as u64) << 6);
         k.str(self.cmap.map(|c| c.name()).unwrap_or(""));
         for x in [rect.min.x, rect.min.y, rect.max.x, rect.max.y] {
             k.f32(x);
@@ -1899,18 +2585,71 @@ impl View3D {
             k.color(*c);
             k.f32(*w);
         }
+        if let Some(cad) = o.cad_preview {
+            k.u64(1);
+            k.u64(cad.mesh.verts.len() as u64);
+            k.u64(cad.mesh.tris.len() as u64);
+            k.u64(cad.mesh.edge_segs.len() as u64);
+            k.u64(cad.mesh.vertices.len() as u64);
+            k.pod(&cad.mesh.verts);
+            k.pod(&cad.mesh.tris);
+            k.pod(&cad.mesh.face_ids);
+            k.pod(&cad.mesh.edge_pts);
+            k.pod(&cad.mesh.edge_segs);
+            k.pod(&cad.mesh.edge_ids);
+            k.pod(&cad.mesh.vertices);
+            k.color(cad.base_color);
+            for (fid, col) in cad.face_colors {
+                k.u64(*fid as u64);
+                k.color(*col);
+            }
+            k.pod(cad.highlight_faces);
+            k.pod(cad.highlight_edges);
+            k.pod(cad.highlight_vertices);
+            k.u64(cad.pick_mode.map(|m| m as u64 + 1).unwrap_or(0) | ((cad.show_edges as u64) << 8) | ((cad.show_vertices as u64) << 9));
+        } else {
+            k.u64(0);
+        }
+        if let Some(m3d) = o.mag_3d {
+            k.u64(m3d.domains.as_ptr() as u64);
+            k.u64(m3d.domains.len() as u64);
+            k.u64(o.mag_3d_frame as u64);
+            k.u64(
+                self.mag3d.show_surface as u64
+                    | ((self.mag3d.skip_air_surface as u64) << 1)
+                    | ((self.mag3d.show_slice as u64) << 2)
+                    | ((self.mag3d.show_vectors as u64) << 3)
+                    | ((self.mag3d.global_range as u64) << 4)
+                    | ((self.mag3d.slice_axis as u64) << 8)
+                    | ((self.mag3d.field as u64) << 16),
+            );
+            k.f32(self.mag3d.slice_pos);
+            k.f32(self.mag3d.slice_alpha);
+            k.u64(self.mag3d.max_vectors as u64);
+        } else {
+            k.u64(0);
+        }
         k.h
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> ViewEvents {
         let reference = o.reference.unwrap_or(snap);
-        if !self.fitted {
-            let (lo, hi) = bbox_with(visuals, reference, o.bounds);
+        if !self.fitted
+            && let Some((lo, hi)) = bbox_opts_valid(visuals, reference, o)
+        {
             self.fit_box(lo, hi);
+            if let Some(c) = o.orbit_center {
+                self.target = c;
+            }
+        }
+        if let Some(c) = o.orbit_center
+            && !self.user_panned
+        {
+            self.target = c;
         }
         if self.follow {
             let tracked = |v: &&Visual| matches!(v, Visual::Body { comp, .. } | Visual::Mesh { comp, .. } | Visual::Particles { comp, .. } if Some(*comp) == self.track);
-            let (lo, hi) = if self.track.is_some() && visuals.iter().any(|v| tracked(&v)) { bbox_iter(visuals.iter().filter(tracked), snap) } else { bbox_with(visuals, snap, o.bounds) };
+            let (lo, hi) = if self.track.is_some() && visuals.iter().any(|v| tracked(&v)) { bbox_iter(visuals.iter().filter(tracked), snap) } else { bbox_opts(visuals, snap, o) };
             self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
         }
         let mut ev = ViewEvents::default();
@@ -1921,7 +2660,8 @@ impl View3D {
         let bg = if dark { Color32::from_rgb(24, 26, 31) } else { Color32::from_rgb(236, 238, 242) };
         painter.rect_filled(rect, 0.0, bg);
         let shift = ui.input(|i| i.modifiers.shift);
-        let orbit_btn = if o.paint_mode { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+        let primary_tool = o.paint_mode || o.box_select;
+        let orbit_btn = if primary_tool { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
         let mut moved = false;
         if resp.dragged_by(orbit_btn) && !shift {
             let d = resp.drag_delta();
@@ -1929,13 +2669,16 @@ impl View3D {
             self.pitch = (self.pitch + d.y as f64 * 0.008).clamp(-1.5, 1.5);
             moved |= d != Vec2::ZERO;
         }
-        let (r, u, f, eye) = self.basis();
-        let pan = resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(orbit_btn) && shift) || (!o.paint_mode && resp.dragged_by(egui::PointerButton::Secondary));
+        let (r, u, f, mut eye) = self.basis();
+        let pan = resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(orbit_btn) && shift) || (!primary_tool && resp.dragged_by(egui::PointerButton::Secondary));
         if pan {
             let d = resp.drag_delta();
-            let k = self.dist * 0.0015;
-            self.target = add(self.target, add(scale(r, -d.x as f64 * k), scale(u, d.y as f64 * k)));
-            moved |= d != Vec2::ZERO;
+            if d != Vec2::ZERO {
+                let k = self.dist * 0.0015;
+                self.target = add(self.target, add(scale(r, -d.x as f64 * k), scale(u, d.y as f64 * k)));
+                self.user_panned = true;
+                moved = true;
+            }
         }
         ev.hovered = resp.hovered();
         if resp.hovered() {
@@ -1946,14 +2689,29 @@ impl View3D {
             }
         }
         if resp.double_clicked() {
-            let (lo, hi) = bbox_with(visuals, snap, o.bounds);
-            self.fit_box(lo, hi);
+            if let Some((lo, hi)) = bbox_opts_valid(visuals, snap, o) {
+                self.fit_box(lo, hi);
+            }
+            if let Some(c) = o.orbit_center {
+                self.target = c;
+                self.user_panned = false;
+            }
         }
         let now = ui.input(|i| i.time);
         if moved {
             self.last_motion = now;
         }
-        let cam = Cam { eye, r, u, f, focal: rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan(), c: rect.center(), view: rect };
+        let focal = rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan();
+        let (ortho_scale, ortho_inv_far) = if self.ortho {
+            let (lo, hi) = bbox_opts(visuals, reference, o);
+            let rad = 0.5 * dot(sub(hi, lo), sub(hi, lo)).sqrt().max(1e-4);
+            let eye_dist = self.dist.max(rad * 4.0 + rad.max(1e-3));
+            eye = sub(self.target, scale(f, eye_dist));
+            (focal / self.dist.max(1e-9), 0.5 / eye_dist)
+        } else {
+            (0.0, 0.0)
+        };
+        let cam = Cam { eye, r, u, f, focal, ortho: self.ortho, ortho_scale, ortho_inv_far, c: rect.center(), view: rect };
         let tc = if dark { Color32::WHITE } else { Color32::BLACK };
         let painter = painter.with_clip_rect(rect);
 
@@ -2013,7 +2771,7 @@ impl View3D {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(260));
         }
 
-        // picking: the component and depth of the pixel under the cursor
+        // picking: the component / sub-entity and depth of the pixel under the cursor
         if let Some(pp) = resp.hover_pos() {
             let hit = if fr.on_gpu {
                 let (x, y) = (((pp.x - rect.min.x) * ppp).clamp(0.0, wpx as f32 - 1.0) as u32, ((pp.y - rect.min.y) * ppp).clamp(0.0, hpx as f32 - 1.0) as u32);
@@ -2030,24 +2788,83 @@ impl View3D {
             } else {
                 self.cpu_pick.as_ref().and_then(|p| p.lookup(pp))
             };
-            match hit.filter(|h| h.0 != BG_ID && h.1 > 0.0 && h.1.is_finite()) {
-                Some((comp, z)) => {
-                    ev.hover_point = Some(fr.cam.unproject(pp, z as f64));
-                    if resp.clicked() {
-                        if comp != u32::MAX {
-                            ev.clicked = Some(comp);
-                        } else {
-                            ev.clicked_empty = true;
+            let surf_hit = hit.filter(|h| h.0 != BG_ID && h.1 > 0.0 && h.1.is_finite());
+            // Check explicit pick_points (vertices or mesh nodes) within 9 px first, respecting surface occlusion
+            let mut pt_hit: Option<([f64; 3], u32, f32)> = None;
+            if !o.pick_points.is_empty() {
+                let max_z = surf_hit.map(|h| h.1 as f64 * 1.03).unwrap_or(f64::INFINITY);
+                for &(wp, raw_id) in o.pick_points {
+                    if let Some((sp, z)) = fr.cam.p(wp) {
+                        if z <= max_z {
+                            let d = sp.distance(pp);
+                            if d <= 9.0 && pt_hit.is_none_or(|(_, _, bd)| d < bd) {
+                                pt_hit = Some((wp, raw_id, d));
+                            }
                         }
                     }
                 }
-                None if resp.clicked() => ev.clicked_empty = true,
-                None => {}
+            }
+            if let Some((wp, raw_id, _)) = pt_hit {
+                ev.hover_point = Some(wp);
+                ev.hovered_sub = PickSubId::unpack(raw_id);
+                if resp.clicked() {
+                    ev.clicked_sub = ev.hovered_sub;
+                    ev.clicked = Some(raw_id);
+                }
+            } else {
+                match surf_hit {
+                    Some((comp, z)) => {
+                        ev.hover_point = Some(fr.cam.unproject(pp, z as f64));
+                        ev.hovered_sub = PickSubId::unpack(comp);
+                        if resp.clicked() {
+                            if comp != u32::MAX {
+                                ev.clicked_sub = ev.hovered_sub;
+                                ev.clicked = Some(comp);
+                            } else {
+                                ev.clicked_empty = true;
+                            }
+                        }
+                    }
+                    None if resp.clicked() => ev.clicked_empty = true,
+                    None => {}
+                }
             }
         }
         ev.dragging_primary = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
 
+        let mut active_box: Option<Rect> = None;
+        if o.box_select {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.box_start = resp.interact_pointer_pos();
+            }
+            if let Some(a) = self.box_start {
+                let cur = resp.interact_pointer_pos().or(resp.hover_pos()).unwrap_or(a);
+                let r = Rect::from_two_pos(a, cur);
+                if resp.drag_stopped_by(egui::PointerButton::Primary) || !ui.input(|i| i.pointer.primary_down()) {
+                    self.box_start = None;
+                    if r.width() > 3.0 || r.height() > 3.0 {
+                        ev.box_selected = Some(r);
+                        for &(wp, raw_id) in o.pick_points {
+                            if let Some((sp, _)) = fr.cam.p(wp)
+                                && r.contains(sp)
+                            {
+                                ev.box_selected_ids.push(raw_id);
+                            }
+                        }
+                    }
+                } else {
+                    active_box = Some(r);
+                }
+            }
+        } else {
+            self.box_start = None;
+        }
+
         painter.image(fr.tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        if let Some(r) = active_box {
+            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 165, 255, 45));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::from_rgb(90, 165, 255)), egui::StrokeKind::Inside);
+        }
         // overlay markers (no depth)
         for (pts, s) in &fr.overlay {
             painter.add(Shape::line(pts.clone(), *s));
@@ -2172,7 +2989,7 @@ pub fn render_image(visuals: &[Visual], snap: &Snapshot, w: usize, h: usize, dar
     v.dist *= 0.62;
     let (r, u, f, eye) = v.basis();
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
-    let cam = Cam { eye, r, u, f, focal: rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan(), c: rect.center(), view: rect };
+    let cam = Cam { eye, r, u, f, focal: rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan(), ortho: false, ortho_scale: 0.0, ortho_inv_far: 0.0, c: rect.center(), view: rect };
     let o = DrawOpts::default();
     let (sc, _) = v.build_scene(&cam, visuals, snap, snap, &o, dark);
     let bg = if dark { Color32::from_rgb(24, 26, 31) } else { Color32::from_rgb(236, 238, 242) };
@@ -2189,6 +3006,7 @@ struct SegPx {
     iza: f32,
     izb: f32,
     c: [f32; 4],
+    id: u32,
 }
 
 /// Keeps the part of the interval [*lo, *hi] of u where lo_v ≤ k·u + c ≤ hi_v; false if none.
@@ -2238,6 +3056,8 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
     let (tris, spheres) = (&sc.tris, &sc.spheres);
     // view ray (x, y, 1) of a pixel, and the light in camera coordinates
     let center = sc.cam.c;
+    let ortho = sc.cam.ortho;
+    let ortho_scale = sc.cam.ortho_scale as f32;
     let ifocal = 1.0 / sc.cam.focal as f32;
     let light = [sc.cam.r, sc.cam.u, sc.cam.f].map(|a| dot(a, sc.light) as f32);
     const BAND: usize = 32;
@@ -2272,7 +3092,8 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
         .map(|s| {
             let (a, b) = (px(s.a), px(s.b));
             let c = [s.rgba[0] as f32, s.rgba[1] as f32, s.rgba[2] as f32, s.rgba[3] as f32 / 255.0];
-            SegPx { ax: a.0, ay: a.1, bx: b.0, by: b.1, r: (s.r * scale).max(0.5), iza: 1.0 / s.za.max(1e-9), izb: 1.0 / s.zb.max(1e-9), c }
+            let (iza, izb) = if ortho { (s.za.max(1e-9), s.zb.max(1e-9)) } else { (1.0 / s.za.max(1e-9), 1.0 / s.zb.max(1e-9)) };
+            SegPx { ax: a.0, ay: a.1, bx: b.0, by: b.1, r: (s.r * scale).max(0.5), iza, izb, c, id: s.id }
         })
         .collect();
     let mut lbins: Vec<Vec<u32>> = vec![vec![]; nb];
@@ -2365,7 +3186,11 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                             if w0 < -EPS || w1 < -EPS || w2 < -EPS {
                                 continue;
                             }
-                            let z = w0 * iz[0] + w1 * iz[1] + w2 * iz[2];
+                            let z = if ortho {
+                                1.0 / (w0 * t.d[0] + w1 * t.d[1] + w2 * t.d[2]).max(1e-6)
+                            } else {
+                                w0 * iz[0] + w1 * iz[1] + w2 * iz[2]
+                            };
                             let k = (y - y_base) * w + x;
                             if z > zb[k] {
                                 let c = [0, 1, 2].map(|j| w0 * cs[0][j] + w1 * cs[1][j] + w2 * cs[2][j]);
@@ -2405,7 +3230,12 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                     let ry = (center.y - origin.y - (y as f32 + 0.5) / scale) * ifocal;
                     for x in x0..=x1 {
                         let rx = ((x as f32 + 0.5) / scale + origin.x - center.x) * ifocal;
-                        let Some((depth, n)) = s.hit(rx, ry) else { continue };
+                        let hit = if ortho {
+                            s.hit_ortho(((x as f32 + 0.5) / scale + origin.x - center.x) / ortho_scale, (center.y - origin.y - (y as f32 + 0.5) / scale) / ortho_scale)
+                        } else {
+                            s.hit(rx, ry)
+                        };
+                        let Some((depth, n)) = hit else { continue };
                         let z = 1.0 / depth;
                         let k = (y - y_base) * w + x;
                         if z <= zb[k] {
@@ -2493,7 +3323,11 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                                     if w0 < -EPS || w1 < -EPS || w2 < -EPS {
                                         continue;
                                     }
-                                    let z = w0 * iz[0] + w1 * iz[1] + w2 * iz[2];
+                                    let z = if ortho {
+                                        1.0 / (w0 * t.d[0] + w1 * t.d[1] + w2 * t.d[2]).max(1e-6)
+                                    } else {
+                                        w0 * iz[0] + w1 * iz[1] + w2 * iz[2]
+                                    };
                                     if z > sz[sl as usize][si] {
                                         sz[sl as usize][si] = z;
                                         scol[sl as usize][si] = [0, 1, 2].map(|j| w0 * cs[0][j] + w1 * cs[1][j] + w2 * cs[2][j]);
@@ -2519,9 +3353,14 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                                     continue;
                                 }
                                 for (sj, (ox, oy)) in OFF.iter().enumerate() {
-                                    let ry = (center.y - origin.y - (y as f32 + oy) / scale) * ifocal;
-                                    let rx = ((x as f32 + ox) / scale + origin.x - center.x) * ifocal;
-                                    let Some((depth, n)) = s.hit(rx, ry) else { continue };
+                                    let hit = if ortho {
+                                        s.hit_ortho(((x as f32 + ox) / scale + origin.x - center.x) / ortho_scale, (center.y - origin.y - (y as f32 + oy) / scale) / ortho_scale)
+                                    } else {
+                                        let ry = (center.y - origin.y - (y as f32 + oy) / scale) * ifocal;
+                                        let rx = ((x as f32 + ox) / scale + origin.x - center.x) * ifocal;
+                                        s.hit(rx, ry)
+                                    };
+                                    let Some((depth, n)) = hit else { continue };
                                     let z = 1.0 / depth;
                                     if z > sz[sl as usize][sj] {
                                         sz[sl as usize][sj] = z;
@@ -2575,7 +3414,11 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                         if cov <= 0.0 {
                             continue;
                         }
-                        let iz = s.iza + (s.izb - s.iza) * t;
+                        let iz = if ortho {
+                            1.0 / (s.iza + (s.izb - s.iza) * t).max(1e-6)
+                        } else {
+                            s.iza + (s.izb - s.iza) * t
+                        };
                         let k = (y - y_base) * w + x;
                         if iz * 1.002 >= zb[k] {
                             let a = s.c[3] * cov;
@@ -2584,6 +3427,10 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                             }
                             if a > 0.99 {
                                 zb[k] = zb[k].max(iz);
+                            }
+                            if pick && s.id != u32::MAX && cov > 0.35 && iz * 1.003 >= izc[k] {
+                                idc[k] = s.id;
+                                izc[k] = iz;
                             }
                         }
                     }

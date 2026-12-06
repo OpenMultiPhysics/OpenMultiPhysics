@@ -84,8 +84,18 @@ struct Stats {
     work: f64,
     /// [bar]
     imep: f64,
+    /// [bar]
+    fmep: f64,
+    /// [bar]
+    bmep: f64,
+    /// mean friction torque [N·m]
+    t_fric: f64,
     /// work over the cycle time [W]
     power: f64,
+    /// brake power [W]
+    p_brake: f64,
+    /// mean wall heat loss [W]
+    q_wall: f64,
     /// [bar] and its crank angle [deg]
     pmax: f64,
     pmax_deg: f64,
@@ -95,6 +105,10 @@ struct Stats {
     eta: f64,
     /// angles where 10 / 50 / 90 % of the fuel is burned [deg] (NaN: not reached)
     ca: [f64; 3],
+    /// spark advance [deg BTDC], peak knock integral [-], knock onset angle [deg]
+    spark_adv: f64,
+    knock: f64,
+    knock_onset: f64,
 }
 
 /// One cycle of a cylinder: frames `s..e` are its samples (in crank angle order).
@@ -122,6 +136,11 @@ struct CylData {
     torque: Vec<[f64; 2]>,
     /// indicated efficiency of the last cycle as reported by the solver (fuel heating value basis)
     eta_fuel: Option<f64>,
+    /// fuel energy supplied in the last cycle [J]
+    fuel_supplied: Option<f64>,
+    has_fric: bool,
+    has_spark: bool,
+    has_wall: bool,
     /// displacement [m³]
     vd: f64,
 }
@@ -136,6 +155,9 @@ struct Cache {
     rpm_mean: f64,
     /// indicated torque of all cylinders together
     torque_sum: Vec<[f64; 2]>,
+    has_fric: bool,
+    has_spark: bool,
+    has_wall: bool,
 }
 
 pub struct EngineView {
@@ -155,7 +177,11 @@ pub struct EngineView {
 
 impl Default for EngineView {
     fn default() -> Self {
-        EngineView { sel: vec![], cycle: CycleSel::Last, number: 1, plots: [true; 9], loglog: false, others: false, marks: true, cache: None }
+        let mut plots = [false; 9];
+        for (i, p) in PLOTS.iter().enumerate() {
+            plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque);
+        }
+        EngineView { sel: vec![], cycle: CycleSel::Last, number: 1, plots, loglog: false, others: false, marks: true, cache: None }
     }
 }
 
@@ -227,6 +253,35 @@ fn crossing(xb: &[f32], cyc: &[f32], s: usize, e: usize, x: f32) -> f64 {
     f64::NAN
 }
 
+/// Samples channel `name` of component `comp` at the frame times `t`.
+fn chan_at_times(r: &CaseResult, comp: &str, name: &str, t: &[f64]) -> Option<(Vec<f64>, String)> {
+    let idx = r.channels.iter().position(|c| c.comp == comp && c.name == name)?;
+    let d = r.data.get(idx)?;
+    if d.is_empty() {
+        return None;
+    }
+    let unit = r.channels[idx].unit.clone();
+    if d.len() == t.len() && r.time.len() == t.len() {
+        return Some((d.clone(), unit));
+    }
+    let out = t
+        .iter()
+        .map(|&ti| {
+            let k = r.time.partition_point(|x| *x < ti);
+            if k == 0 {
+                d[0]
+            } else if k >= d.len() {
+                *d.last().unwrap()
+            } else {
+                let (t0, t1) = (r.time[k - 1], r.time[k]);
+                let f = if t1 > t0 { (ti - t0) / (t1 - t0) } else { 0.0 };
+                d[k - 1] + f * (d[k] - d[k - 1])
+            }
+        })
+        .collect();
+    Some((out, unit))
+}
+
 fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
     let l = r.flow.as_ref()?;
     let fr = &r.flow_frames;
@@ -251,18 +306,52 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
         let vm: Vec<f64> = (0..n).map(|i| area * (g.clearance + st(i)[1] as f64)).collect();
         let q: Vec<f64> = (0..n).map(|i| st(i)[5] as f64).collect();
         let xb: Vec<f32> = (0..n).map(|i| st(i)[4]).collect();
-        // crank speed [deg/s] from the neighbouring frames
-        let omega: Vec<f64> = (0..n)
-            .map(|i| {
-                let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
-                let dt = t[b] - t[a];
-                if dt > 0.0 { wrap((cyc[b] - cyc[a]) as f64, period) / dt } else { 0.0 }
-            })
-            .collect();
+        // crank speed [deg/s]: cylinder speed channel when available, else unwrapped crank-angle derivative
+        let speed_ch = ["speed", "crank speed", "engine speed", "engine speed (rpm)", "angular velocity"]
+            .into_iter()
+            .find_map(|nm| chan_at_times(r, &g.comp, nm, &t));
+        let omega: Vec<f64> = if let Some((vals, unit)) = speed_ch {
+            let scale = match unit.trim() {
+                "rpm" => 6.0,
+                "rad/s" => 180.0 / PI,
+                _ => 1.0,
+            };
+            vals.into_iter().map(|v| v * scale).collect()
+        } else {
+            let th_deg: Vec<f64> = (0..n).map(|i| (st(i)[0] as f64).to_degrees()).collect();
+            let th_span = th_deg.iter().copied().fold(f64::NEG_INFINITY, f64::max) - th_deg.iter().copied().fold(f64::INFINITY, f64::min);
+            let mut unwrapped = vec![0.0; n];
+            if th_span.is_finite() && th_span > 1e-3 {
+                unwrapped[0] = th_deg[0];
+                for i in 1..n {
+                    let d = th_deg[i] - th_deg[i - 1];
+                    unwrapped[i] = unwrapped[i - 1] + if d < -180.0 { wrap(d, 360.0) } else { d };
+                }
+            } else {
+                unwrapped[0] = cyc[0] as f64;
+                for i in 1..n {
+                    unwrapped[i] = unwrapped[i - 1] + wrap((cyc[i] - cyc[i - 1]) as f64, period);
+                }
+            }
+            (0..n)
+                .map(|i| {
+                    let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
+                    let dt = t[b] - t[a];
+                    if dt > 0.0 { (unwrapped[b] - unwrapped[a]) / dt } else { 0.0 }
+                })
+                .collect()
+        };
         let hr: Vec<f32> = (0..n).map(|i| if omega[i].abs() > 1.0 { (q[i] / omega[i].abs()) as f32 } else { 0.0 }).collect();
         if pos == 0 {
             rpm = (0..n).map(|i| [t[i], omega[i] / 6.0]).collect();
         }
+        let fric_ch = chan_at_times(r, &g.comp, "friction torque", &t).map(|x| x.0);
+        let wall_ch = chan_at_times(r, &g.comp, "wall heat loss (step mean)", &t).map(|x| x.0);
+        let has_fric = fric_ch.is_some();
+        let has_wall = wall_ch.is_some();
+        let has_spark = fr.iter().any(|f| f.sparks.get(ci).is_some_and(|s| s[3] > 0.5)) || r.channels.iter().any(|c| c.comp == g.comp && c.name == "spark advance");
+        let knock_metric_onset = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "knock onset (integral = 1)").map(|m| m.2);
+        let knock_metric = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "knock integral (last combustion)").map(|m| m.2);
         // cycles: cut where the cycle angle wraps
         let mut starts = vec![0usize];
         for i in 1..n {
@@ -295,23 +384,74 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
                     }
                 }
                 let time = (t[c] - t[s]).max(1e-12);
+                let (fmep, bmep, t_fric, p_brake) = if let Some(tf) = &fric_ch {
+                    let w_fric: f64 = (s..c)
+                        .map(|i| {
+                            let p0 = tf[i].abs() * omega[i].abs().to_radians();
+                            let p1 = tf[i + 1].abs() * omega[i + 1].abs().to_radians();
+                            0.5 * (p0 + p1) * (t[i + 1] - t[i])
+                        })
+                        .sum();
+                    let t_mean: f64 = (s..c).map(|i| 0.5 * (tf[i].abs() + tf[i + 1].abs()) * (t[i + 1] - t[i])).sum::<f64>() / time;
+                    let imep = work / vd.max(1e-12) * 1e-5;
+                    let fmep = w_fric / vd.max(1e-12) * 1e-5;
+                    (fmep, imep - fmep, t_mean, (work - w_fric) / time)
+                } else {
+                    (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+                };
+                let q_wall = if let Some(wl) = &wall_ch {
+                    (s..c).map(|i| 0.5 * (wl[i] + wl[i + 1]) * (t[i + 1] - t[i])).sum::<f64>() / time
+                } else {
+                    f64::NAN
+                };
+                let (spark_adv, knock, knock_onset) = if has_spark {
+                    let adv = (s..e).filter_map(|i| fr[i].sparks.get(ci).filter(|sp| sp[3] > 0.5).map(|sp| sp[0] as f64)).next().unwrap_or(f64::NAN);
+                    let ks: Vec<f32> = (s..e).map(|i| fr[i].sparks.get(ci).map(|sp| sp[2]).unwrap_or(0.0)).collect();
+                    let kmax = ks.iter().copied().fold(0.0f32, f32::max) as f64;
+                    let onset = crossing(&ks, &cyc[s..e], 0, ks.len(), 1.0);
+                    (adv, kmax, onset)
+                } else {
+                    (f64::NAN, f64::NAN, f64::NAN)
+                };
                 Stats {
                     work,
                     imep: work / vd.max(1e-12) * 1e-5,
+                    fmep,
+                    bmep,
+                    t_fric,
                     power: work / time,
+                    p_brake,
+                    q_wall,
                     pmax: pmax * 1e-5,
                     pmax_deg: pdeg,
                     q_rel,
                     eta: if q_rel > 1e-3 { work / q_rel } else { f64::NAN },
                     ca: [0.1, 0.5, 0.9].map(|x| crossing(&xb, &cyc, s, e, x)),
+                    spark_adv,
+                    knock,
+                    knock_onset,
                 }
             });
             cycles.push(Cyc { s, e, st: stats });
+        }
+        // patch last cycle's knock onset / integral from solver metrics if frame crossing missed sub-step onset
+        if let Some(last_i) = cycles.iter().rposition(|y| y.st.is_some())
+            && let Some(st) = cycles[last_i].st.as_mut()
+        {
+            if let Some(km) = knock_metric {
+                st.knock = st.knock.max(km);
+            }
+            if !st.knock_onset.is_finite()
+                && let Some(ko) = knock_metric_onset
+            {
+                st.knock_onset = ko;
+            }
         }
         // indicated torque channel
         let ch = r.channels.iter().position(|c| c.comp == g.comp && c.name == "indicated torque");
         let torque: Vec<[f64; 2]> = ch.map(|c| r.time.iter().zip(&r.data[c]).filter(|(_, v)| v.is_finite()).map(|(t, v)| [*t, *v]).collect()).unwrap_or_default();
         let eta_fuel = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "indicated efficiency").map(|m| m.2);
+        let fuel_supplied = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "fuel energy supplied per cycle").map(|m| m.2);
         cyls.push(CylData {
             name: g.comp.clone(),
             v: vm.iter().map(|v| (v * 1e3) as f32).collect(),
@@ -325,6 +465,10 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
             cycles,
             torque: decimate(torque, MAX_TIME_PTS),
             eta_fuel,
+            fuel_supplied,
+            has_fric,
+            has_spark,
+            has_wall,
             vd,
         });
     }
@@ -336,7 +480,10 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
         vec![]
     };
     let rpm_mean = if n > 1 && t[n - 1] > t[0] { rpm.iter().map(|p| p[1].abs()).sum::<f64>() / n as f64 } else { 0.0 };
-    Some(Cache { key, t, cyls, rpm: decimate(rpm, MAX_TIME_PTS), rpm_mean, torque_sum })
+    let has_fric = cyls.iter().any(|c| c.has_fric);
+    let has_spark = cyls.iter().any(|c| c.has_spark);
+    let has_wall = cyls.iter().any(|c| c.has_wall);
+    Some(Cache { key, t, cyls, rpm: decimate(rpm, MAX_TIME_PTS), rpm_mean, torque_sum, has_fric, has_spark, has_wall })
 }
 
 /// One curve of a plot, in the native units of the plot axes.
@@ -510,7 +657,17 @@ impl EngineView {
         });
         ui.checkbox(&mut self.others, "other cycles faded behind").on_hover_text("Every complete cycle of the shown cylinders as a faint curve: cycle-to-cycle variation and the transient of the run");
         ui.separator();
-        ui.label(RichText::new("Plots").strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Plots").strong());
+            if ui.small_button("primary").clicked() {
+                for (i, p) in PLOTS.iter().enumerate() {
+                    self.plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque);
+                }
+            }
+            if ui.small_button("all").clicked() {
+                self.plots = [true; 9];
+            }
+        });
         for (i, p) in PLOTS.iter().enumerate() {
             ui.checkbox(&mut self.plots[i], p.name());
         }
@@ -591,8 +748,18 @@ impl EngineView {
                                     ui.checkbox(&mut self.loglog, "log–log");
                                 }
                             });
-                            let spec = self.spec(*pl, c, &sel, &cycles, k);
-                            draw_plot(ui, spec, w, h);
+                            if *pl == Pl::PerCycle {
+                                let group = Id::unique("engine_cycles_x");
+                                let imep_spec = self.spec_per_cycle(c, &sel, &cycles, true, group);
+                                let pmax_spec = self.spec_per_cycle(c, &sel, &cycles, false, group);
+                                let half_h = ((h - 6.0_f32) * 0.5).max(100.0);
+                                draw_plot(ui, imep_spec, w, half_h);
+                                ui.add_space(4.0);
+                                draw_plot(ui, pmax_spec, w, half_h);
+                            } else {
+                                let spec = self.spec(*pl, c, &sel, &cycles, k);
+                                draw_plot(ui, spec, w, h);
+                            }
                         });
                     }
                 });
@@ -603,14 +770,55 @@ impl EngineView {
 
     /// Table of the indicators of the shown cycle of every cylinder.
     fn table(&mut self, ui: &mut egui::Ui, c: &Cache, cycles: &[Option<usize>]) {
+        let ctx = ui.ctx();
+        let u_bar = UnitSel::get(ctx, "bar");
+        let u_j = UnitSel::get(ctx, "J");
+        let u_kw = UnitSel::get(ctx, "kW");
+        let u_nm = UnitSel::get(ctx, "N·m");
+        let u_deg = UnitSel::get(ctx, "deg");
         egui::ScrollArea::horizontal().id_salt("engine_table").auto_shrink([false, true]).show(ui, |ui| {
             egui::Grid::new("engine_stats").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
-                for h in ["cylinder", "cycle", "IMEP [bar]", "work [J]", "power [kW]", "η indicated [%]", "η fuel [%]", "p max [bar]", "at [deg]", "CA10 [deg]", "CA50 [deg]", "CA90 [deg]", "10–90 [deg]"] {
+                let mut hdrs = vec![
+                    "cylinder".to_string(),
+                    "cycle".to_string(),
+                    format!("IMEP [{}]", u_bar.shown),
+                ];
+                if c.has_fric {
+                    hdrs.push(format!("FMEP [{}]", u_bar.shown));
+                    hdrs.push(format!("BMEP [{}]", u_bar.shown));
+                    hdrs.push(format!("T fric [{}]", u_nm.shown));
+                }
+                hdrs.push(format!("work [{}]", u_j.shown));
+                hdrs.push(format!("power [{}]", u_kw.shown));
+                if c.has_fric {
+                    hdrs.push(format!("brake power [{}]", u_kw.shown));
+                }
+                if c.has_wall {
+                    hdrs.push(format!("wall loss [{}]", u_kw.shown));
+                }
+                hdrs.extend([
+                    "η indicated [%]".to_string(),
+                    "η fuel [%]".to_string(),
+                    format!("p max [{}]", u_bar.shown),
+                    format!("at [{}]", u_deg.shown),
+                    format!("CA10 [{}]", u_deg.shown),
+                    format!("CA50 [{}]", u_deg.shown),
+                    format!("CA90 [{}]", u_deg.shown),
+                    format!("10–90 [{}]", u_deg.shown),
+                ]);
+                if c.has_spark {
+                    hdrs.push(format!("spark [{} BTDC]", u_deg.shown));
+                    hdrs.push("knock [-]".to_string());
+                    hdrs.push(format!("knock onset [{}]", u_deg.shown));
+                }
+                for h in &hdrs {
                     ui.label(RichText::new(h).strong());
                 }
                 ui.end_row();
                 let num = |v: f64| if v.is_finite() { fmt2(v) } else { "–".into() };
-                let (mut w_sum, mut p_sum, mut q_sum, mut vd_sum, mut nst, mut pmax) = (0.0, 0.0, 0.0, 0.0, 0, f64::NEG_INFINITY);
+                let (mut w_sum, mut wf_sum, mut p_sum, mut pb_sum, mut qw_sum, mut q_sum, mut vd_sum, mut tf_sum, mut nst, mut pmax) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, f64::NEG_INFINITY);
+                let (mut w_fuel_sum, mut fuel_e_sum, mut has_all_fuel) = (0.0, 0.0, true);
+                let mut n_fric = 0usize;
                 for (i, cd) in c.cyls.iter().enumerate() {
                     let on = self.sel.get(i).copied().unwrap_or(false);
                     if ui.selectable_label(on, RichText::new(&cd.name).color(viewkit::pal(i))).on_hover_text("Show / hide this cylinder in the plots").clicked() {
@@ -620,11 +828,47 @@ impl EngineView {
                     ui.label(cy.map_or("–".to_string(), |(j, y)| if y.st.is_some() { format!("{}", j + 1) } else { format!("{} (incomplete)", j + 1) }));
                     match cy.and_then(|(j, y)| y.st.as_ref().map(|s| (j, s))) {
                         Some((j, s)) => {
-                            // the solver reports the efficiency on the fuel heating value for the last complete cycle only
                             let last = cd.cycles.iter().rposition(|y| y.st.is_some()) == Some(j);
-                            let ef = cd.eta_fuel.filter(|_| last).map_or("–".to_string(), |e| num(e * 100.0));
-                            for t in [num(s.imep), num(s.work), num(s.power * 1e-3), num(s.eta * 100.0), ef, num(s.pmax), num(s.pmax_deg), num(s.ca[0]), num(s.ca[1]), num(s.ca[2]), num(s.ca[2] - s.ca[0])] {
-                                ui.label(t);
+                            let ef_val = cd.eta_fuel.filter(|_| last);
+                            if let Some(fe) = cd.fuel_supplied.filter(|_| last).or_else(|| ef_val.and_then(|e| (e > 1e-12).then(|| s.work / e))) {
+                                w_fuel_sum += s.work;
+                                fuel_e_sum += fe;
+                            } else {
+                                has_all_fuel = false;
+                            }
+                            ui.label(num(u_bar.v(s.imep)));
+                            if c.has_fric {
+                                ui.label(num(u_bar.v(s.fmep)));
+                                ui.label(num(u_bar.v(s.bmep)));
+                                ui.label(num(u_nm.v(s.t_fric)));
+                                if s.fmep.is_finite() {
+                                    wf_sum += s.fmep * cd.vd * 1e5;
+                                    pb_sum += s.p_brake;
+                                    tf_sum += s.t_fric;
+                                    n_fric += 1;
+                                }
+                            }
+                            ui.label(num(u_j.v(s.work)));
+                            ui.label(num(u_kw.v(s.power * 1e-3)));
+                            if c.has_fric {
+                                ui.label(num(u_kw.v(s.p_brake * 1e-3)));
+                            }
+                            if c.has_wall {
+                                ui.label(num(u_kw.v(s.q_wall * 1e-3)));
+                                if s.q_wall.is_finite() {
+                                    qw_sum += s.q_wall;
+                                }
+                            }
+                            ui.label(num(s.eta * 100.0));
+                            ui.label(ef_val.map_or("–".to_string(), |e| num(e * 100.0)));
+                            ui.label(num(u_bar.v(s.pmax)));
+                            for ang in [s.pmax_deg, s.ca[0], s.ca[1], s.ca[2], s.ca[2] - s.ca[0]] {
+                                ui.label(num(u_deg.v(ang)));
+                            }
+                            if c.has_spark {
+                                ui.label(num(u_deg.v(s.spark_adv)));
+                                ui.label(num(s.knock));
+                                ui.label(num(u_deg.v(s.knock_onset)));
                             }
                             w_sum += s.work;
                             p_sum += s.power;
@@ -634,7 +878,8 @@ impl EngineView {
                             pmax = pmax.max(s.pmax);
                         }
                         None => {
-                            for _ in 0..11 {
+                            has_all_fuel = false;
+                            for _ in 2..hdrs.len() {
                                 ui.label("–");
                             }
                         }
@@ -644,9 +889,27 @@ impl EngineView {
                 if nst > 1 {
                     ui.label(RichText::new("all cylinders").italics()).on_hover_text("Totals of the shown cycle of every cylinder (with 'cycle under the playback frame' these cycles can differ per cylinder). IMEP = total work over total displacement.");
                     ui.label("");
-                    for t in [num(w_sum / vd_sum.max(1e-12) * 1e-5), num(w_sum), num(p_sum * 1e-3), num(if q_sum > 1e-3 { w_sum / q_sum * 100.0 } else { f64::NAN }), "".into(), num(pmax)] {
-                        ui.label(RichText::new(t).italics());
+                    let imep_tot = w_sum / vd_sum.max(1e-12) * 1e-5;
+                    ui.label(RichText::new(num(u_bar.v(imep_tot))).italics());
+                    if c.has_fric {
+                        let fmep_tot = if n_fric > 0 { wf_sum / vd_sum.max(1e-12) * 1e-5 } else { f64::NAN };
+                        let bmep_tot = if fmep_tot.is_finite() { imep_tot - fmep_tot } else { f64::NAN };
+                        ui.label(RichText::new(num(u_bar.v(fmep_tot))).italics());
+                        ui.label(RichText::new(num(u_bar.v(bmep_tot))).italics());
+                        ui.label(RichText::new(num(if n_fric > 0 { u_nm.v(tf_sum) } else { f64::NAN })).italics());
                     }
+                    ui.label(RichText::new(num(u_j.v(w_sum))).italics());
+                    ui.label(RichText::new(num(u_kw.v(p_sum * 1e-3))).italics());
+                    if c.has_fric {
+                        ui.label(RichText::new(num(if n_fric > 0 { u_kw.v(pb_sum * 1e-3) } else { f64::NAN })).italics());
+                    }
+                    if c.has_wall {
+                        ui.label(RichText::new(num(u_kw.v(qw_sum * 1e-3))).italics());
+                    }
+                    ui.label(RichText::new(num(if q_sum > 1e-3 { w_sum / q_sum * 100.0 } else { f64::NAN })).italics());
+                    let eta_fuel_tot = if has_all_fuel && fuel_e_sum > 1e-3 { w_fuel_sum / fuel_e_sum * 100.0 } else { f64::NAN };
+                    ui.label(RichText::new(num(eta_fuel_tot)).italics());
+                    ui.label(RichText::new(num(u_bar.v(pmax))).italics());
                     ui.end_row();
                 }
             });
@@ -738,7 +1001,13 @@ impl EngineView {
                 let col = |i: usize, ex: bool| if many { viewkit::pal(i) } else if ex { cex } else { cin };
                 cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.li[q] as f64], " intake", &|i| col(i, false), false, true, false);
                 cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.le[q] as f64], " exhaust", &|i| col(i, true), many, true, false);
-                mark(&mut s, &|d| [d.cyc[k] as f64, d.li[k] as f64]);
+                if self.marks {
+                    for &i in sel {
+                        let d = &c.cyls[i];
+                        s.marks.push(([d.cyc[k] as f64, d.li[k] as f64], col(i, false)));
+                        s.marks.push(([d.cyc[k] as f64, d.le[k] as f64], col(i, true)));
+                    }
+                }
             }
             Pl::Torque => {
                 s.salt = "engine_torque";
@@ -779,6 +1048,33 @@ impl EngineView {
                 if self.marks {
                     s.now_x = sel.first().and_then(|i| cycles[*i]).map(|j| (j + 1) as f64);
                 }
+            }
+        }
+        s
+    }
+
+    fn spec_per_cycle(&self, c: &Cache, sel: &[usize], cycles: &[Option<usize>], imep: bool, group: Id) -> PlotSpec {
+        let mut s = PlotSpec {
+            salt: if imep { "engine_cycles_imep" } else { "engine_cycles_pmax" },
+            x: ("cycle", ""),
+            y: (if imep { "IMEP / BMEP" } else { "peak pressure" }, "bar"),
+            log: (false, false),
+            group: Some(group),
+            lines: vec![],
+            marks: vec![],
+            now_x: if self.marks { sel.first().and_then(|i| cycles[*i]).map(|j| (j + 1) as f64) } else { None },
+            loop_tip: false,
+        };
+        for &i in sel {
+            let cd = &c.cyls[i];
+            let done: Vec<(usize, &Stats)> = cd.cycles.iter().enumerate().filter_map(|(j, y)| y.st.as_ref().map(|st| (j + 1, st))).collect();
+            if imep {
+                s.lines.push(PLine { name: format!("{} IMEP", cd.name), color: viewkit::pal(i), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(), track: true });
+                if cd.has_fric {
+                    s.lines.push(PLine { name: format!("{} BMEP", cd.name), color: viewkit::pal(i), width: 1.6, dashed: true, pts: done.iter().filter(|(_, st)| st.bmep.is_finite()).map(|(j, st)| [*j as f64, st.bmep]).collect(), track: true });
+                }
+            } else {
+                s.lines.push(PLine { name: format!("{} peak pressure", cd.name), color: viewkit::pal(i), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(), track: true });
             }
         }
         s

@@ -11,7 +11,7 @@ pub const ALL: &[Icon] = &[
     Icon("speed_motor"), Icon("angle_motor"), Icon("engine_piston"), Icon("planetary"), Icon("torque_converter"), Icon("hydraulic_cylinder"),
     Icon("shaft_body"), Icon("shaft_body_trans"), Icon("shaft_ground"), Icon("torque_source"), Icon("applied_torque"),
     // 1D / 2D parts
-    Icon("beam"), Icon("cable"), Icon("fe_line"), Icon("beam_sleeve"), Icon("slope_clamp"), Icon("beam_stress"), Icon("plate"), Icon("fe_shell"), Icon("pressure"),
+    Icon("fe_line"), Icon("beam_sleeve"), Icon("slope_clamp"), Icon("beam_stress"), Icon("fe_shell"), Icon("pressure"),
     // 3D bodies
     Icon("body"), Icon("particles"), Icon("granular"), Icon("fe_solid"), Icon("peri_solid"),
     // joints and connections
@@ -52,13 +52,10 @@ pub const BY_KIND: &[(&str, Icon)] = &[
     ("shaft_ground", Icon("shaft_ground")),
     ("torque_source", Icon("torque_source")),
     ("applied_torque", Icon("applied_torque")),
-    ("beam", Icon("beam")),
-    ("cable", Icon("cable")),
     ("fe_line", Icon("fe_line")),
     ("beam_sleeve", Icon("beam_sleeve")),
     ("slope_clamp", Icon("slope_clamp")),
     ("beam_stress", Icon("beam_stress")),
-    ("plate", Icon("plate")),
     ("fe_shell", Icon("fe_shell")),
     ("pressure", Icon("pressure")),
     ("body", Icon("body")),
@@ -130,7 +127,6 @@ pub const BY_KIND: &[(&str, Icon)] = &[
     ("ac_block", Icon("ac_domain")),
     ("ac_baffle", Icon("ac_wall")),
     ("ac_level", Icon("ac_obstacle")),
-    ("ac_cutout", Icon("ac_obstacle")),
     ("ac_source", Icon("ac_source")),
     ("ac_plane_wave", Icon("plane_wave")),
     ("ac_mic", Icon("microphone")),
@@ -376,16 +372,6 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
 
         // ----- 1D / 2D parts -----
-        "beam" => {
-            p.rect(2.5, 9.0, 21.5, 15.0, 1.0);
-            p.line([8.5, 9.0], [8.5, 15.0]);
-            p.line([15.5, 9.0], [15.5, 15.0]);
-        }
-        "cable" => {
-            p.quad([4.0, 5.0], [12.0, 24.0], [20.0, 5.0]);
-            p.circle([4.0, 5.0], 1.6);
-            p.circle([20.0, 5.0], 1.6);
-        }
         "fe_line" => {
             p.quad([4.0, 17.5], [12.0, 3.0], [20.0, 17.5]);
             p.dot([4.0, 17.5], 2.0);
@@ -416,11 +402,6 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.closed(&[[18.0, 12.0], [18.0, 19.5], [14.0, 19.5]]);
         }
 
-        "plate" => {
-            p.closed(&[[2.5, 13.0], [7.5, 6.0], [21.5, 6.0], [16.5, 13.0]]);
-            p.poly(&[[2.5, 13.0], [2.5, 17.5], [16.5, 17.5], [16.5, 13.0]]);
-            p.poly(&[[21.5, 6.0], [21.5, 10.5], [16.5, 17.5]]);
-        }
         "fe_shell" => {
             p.poly(&[[3.0, 10.0], [3.0, 18.5]]);
             p.poly(&[[21.0, 10.0], [21.0, 18.5]]);

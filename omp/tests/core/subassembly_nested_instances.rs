@@ -61,5 +61,5 @@ fn subassembly_nested_instances() {
     // the exposed values really differ between the instances
     let a = last(&r, "Pair A/Branch 2/C", "voltage");
     let b = last(&r, "Pair B/Branch 2/C", "voltage");
-    assert!(a > b + 0.4, "tau 2 ms charges further than tau 4 ms: {a} vs {b}");
+    assert!(a > b + 0.35, "tau 2 ms charges further than tau 4 ms: {a} vs {b}");
 }

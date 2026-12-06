@@ -7,16 +7,79 @@
 use eframe::egui::{self, Color32, RichText};
 use super::icons::{self, ui};
 use super::viewkit;
-use egui_plot::{Line, Plot};
+use egui_plot::LineStyle;
 use omp::audio::{self, Clip, Excitation, Settings, Source};
 use omp::run::CaseResult;
+use std::collections::HashMap;
+
+type ClipKey = (usize, String, (usize, usize), Settings);
+
+struct CachedClip {
+    key: ClipKey,
+    clip: Clip,
+    env_hi: Vec<[f64; 2]>,
+    env_lo: Vec<[f64; 2]>,
+    spec_hz: Vec<[f64; 2]>,
+}
+
+impl CachedClip {
+    fn build(key: ClipKey, clip: Clip) -> Self {
+        let n = clip.samples.len();
+        let rate = clip.rate.max(1) as f64;
+        let cols = 1600.min(n.max(1));
+        let mut env_hi = Vec::with_capacity(cols);
+        let mut env_lo = Vec::with_capacity(cols);
+        if n > 0 {
+            for i in 0..cols {
+                let (a, b) = (i * n / cols, ((i + 1) * n / cols).max(i * n / cols + 1).min(n));
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for v in &clip.samples[a..b] {
+                    lo = lo.min(*v);
+                    hi = hi.max(*v);
+                }
+                let t = a as f64 / rate;
+                env_hi.push([t, hi as f64]);
+                env_lo.push([t, lo as f64]);
+            }
+        }
+        // averaged spectrum of the clip (Hann-windowed segments), cached once per rendered clip
+        let mut spec_hz = vec![];
+        if n >= 256 {
+            let seg = 8192.min(n.next_power_of_two() / 2).max(256);
+            let mut acc = vec![0.0f64; seg / 2];
+            let mut count = 0;
+            let mut i = 0;
+            while i + seg <= n && count < 64 {
+                let mut x: Vec<num_complex::Complex64> = (0..seg)
+                    .map(|k| {
+                        let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * k as f64 / seg as f64).cos();
+                        num_complex::Complex64::new(clip.samples[i + k] as f64 * w, 0.0)
+                    })
+                    .collect();
+                audio::fft(&mut x, false);
+                for (k, a) in acc.iter_mut().enumerate() {
+                    *a += x[k].norm_sqr();
+                }
+                count += 1;
+                i += seg / 2;
+            }
+            if count > 0 {
+                let df = rate / seg as f64;
+                spec_hz = acc.iter().enumerate().skip(1).map(|(k, a)| [k as f64 * df, 10.0 * (a / count as f64).max(1e-20).log10()]).collect();
+            }
+        }
+        CachedClip { key, clip, env_hi, env_lo, spec_hz }
+    }
+}
 
 #[derive(Default)]
 pub struct AudioView {
     /// selected source: (case, label)
     pub sel: Option<(usize, String)>,
     pub set: Settings,
-    clip: Option<((usize, String, Settings), Clip)>,
+    per_source: HashMap<(usize, String), Settings>,
+    clip: Option<CachedClip>,
+    failed_key: Option<(usize, String, (usize, usize))>,
     pub error: Option<String>,
     player: Option<std::process::Child>,
     /// restart the player whenever it ends (loop playback, until Stop)
@@ -41,7 +104,37 @@ fn tmp_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("omp_audio_{}.wav", std::process::id()))
 }
 
+fn source_fingerprint(r: &CaseResult, src: &Source) -> (usize, usize) {
+    match src.kind {
+        audio::SourceKind::Track(i) => r.audio.get(i).map(|t| (t.data.as_ptr() as usize, t.data.len())).unwrap_or((0, 0)),
+        audio::SourceKind::Channel(i) => r.data.get(i).map(|d| (d.as_ptr() as usize, d.len())).unwrap_or((0, 0)),
+        audio::SourceKind::Spectrum { amp, .. } => r.spectra.get(amp).map(|s| (s.data.as_ptr() as usize, s.data.len())).unwrap_or((0, 0)),
+    }
+}
+
+fn default_settings_for(s: &Source) -> Settings {
+    let mut set = Settings::default();
+    if s.is_spectrum() {
+        set.excitation = Excitation::WhiteNoise;
+    } else if s.duration > 0.0 {
+        set.seconds = s.duration.min(120.0);
+    }
+    set
+}
+
 impl AudioView {
+    /// Clears cached audio clips, per-source settings, and selection (called when results change).
+    pub fn reset(&mut self) {
+        self.stop();
+        self.sel = None;
+        self.per_source.clear();
+        self.clip = None;
+        self.failed_key = None;
+        self.error = None;
+        self.play_start = None;
+        self.message.clear();
+    }
+
     pub fn stop(&mut self) {
         self.looping = false;
         if let Some(mut c) = self.player.take() {
@@ -84,22 +177,53 @@ impl AudioView {
     /// The clip of the current selection and settings (rendered when needed).
     fn render(&mut self, results: &[CaseResult], case: usize) -> Option<Clip> {
         let (c, r, src) = self.current(results, case)?;
-        let key = (c, src.label(), self.set.clone());
-        if let Some((k, clip)) = &self.clip
-            && *k == key {
-                return Some(clip.clone());
+        let fp = source_fingerprint(r, &src);
+        let key: ClipKey = (c, src.label(), fp, self.set.clone());
+        if let Some(cached) = &self.clip
+            && cached.key == key {
+                return Some(cached.clip.clone());
             }
         match audio::render(r, &src, &self.set) {
             Ok(clip) => {
                 self.error = None;
-                self.clip = Some((key, clip.clone()));
+                self.failed_key = None;
+                self.clip = Some(CachedClip::build(key, clip.clone()));
                 Some(clip)
             }
             Err(e) => {
                 self.error = Some(e);
+                self.failed_key = Some((c, src.label(), fp));
                 None
             }
         }
+    }
+
+    fn select_source(&mut self, case: usize, s: &Source) {
+        if let Some(prev) = self.sel.clone() {
+            self.per_source.insert(prev, self.set.clone());
+        }
+        let next = (case, s.label());
+        self.set = self.per_source.get(&next).cloned().unwrap_or_else(|| {
+            let mut set = self.set.clone();
+            if s.is_spectrum() {
+                if set.seconds <= 0.0 {
+                    set.seconds = 3.0;
+                }
+                if set.excitation == Excitation::Impulse && s.name.contains("transmission loss") {
+                    set.excitation = Excitation::WhiteNoise;
+                }
+            } else {
+                if s.duration > 0.0 {
+                    set.seconds = s.duration.min(120.0);
+                }
+                if set.t_from > s.duration {
+                    set.t_from = 0.0;
+                }
+            }
+            set
+        });
+        self.sel = Some(next);
+        self.failed_key = None;
     }
 
     /// Source list of the shown case.
@@ -109,9 +233,13 @@ impl AudioView {
         if self.sel.as_ref().is_none_or(|(c, l)| *c != case || !srcs.iter().any(|s| &s.label() == l)) {
             // default: a microphone, else the first recorded signal, else the first source
             let pick = srcs.iter().find(|s| s.name.contains("sound pressure") && !s.is_spectrum()).or_else(|| srcs.iter().find(|s| s.name.contains("SPL") || s.name.contains("sound"))).or(srcs.first());
-            self.sel = pick.map(|s| (case, s.label()));
             if let Some(s) = pick {
-                self.set.excitation = if s.is_spectrum() { Excitation::WhiteNoise } else { self.set.excitation };
+                let key = (case, s.label());
+                self.set = self.per_source.get(&key).cloned().unwrap_or_else(|| default_settings_for(s));
+                self.sel = Some(key);
+                self.failed_key = None;
+            } else {
+                self.sel = None;
             }
         }
         if srcs.is_empty() {
@@ -134,10 +262,7 @@ impl AudioView {
                     for s in items {
                         let on = self.sel.as_ref().is_some_and(|(c, l)| *c == case && *l == s.label());
                         if ui.selectable_label(on, s.label()).on_hover_text(s.detail()).clicked() {
-                            self.sel = Some((case, s.label()));
-                            if s.is_spectrum() && self.set.excitation == Excitation::Impulse && s.name.contains("transmission loss") {
-                                self.set.excitation = Excitation::WhiteNoise;
-                            }
+                            self.select_source(case, s);
                         }
                     }
                 });
@@ -146,17 +271,19 @@ impl AudioView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], case: usize) {
-        let Some((_, _, src)) = self.current(results, case) else {
+        let Some((c, r, src)) = self.current(results, case) else {
             ui.label(RichText::new("Select a signal or a frequency response in the tree on the left.").weak());
             return;
         };
+        let fp = source_fingerprint(r, &src);
         let playing = self.playing();
         if playing {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(if self.looping { 50 } else { 200 }));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
         ui.label(RichText::new(src.label()).strong().size(15.0));
         ui.label(RichText::new(src.detail()).weak());
         ui.add_space(4.0);
+        let before_set = self.set.clone();
         let s = &mut self.set;
         egui::Grid::new("audio_settings").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.label("Sample rate");
@@ -244,8 +371,12 @@ impl AudioView {
                 ui.end_row();
             }
         });
-        if let Some(r) = src.resolved {
-            ui.label(RichText::new(format!("The gas grid resolves sound up to ≈ {} kHz (ten cells per wavelength); finer pipe cells give more high-frequency content.", viewkit::fmt2(r * 1e-3))).small().weak());
+        if self.set != before_set {
+            self.per_source.insert((c, src.label()), self.set.clone());
+            self.failed_key = None;
+        }
+        if let Some(res_hz) = src.resolved {
+            ui.label(RichText::new(format!("The gas grid resolves sound up to ≈ {} kHz (ten cells per wavelength); finer pipe cells give more high-frequency content.", viewkit::fmt2(res_hz * 1e-3))).small().weak());
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -282,16 +413,31 @@ impl AudioView {
                         Err(e) => self.error = Some(e),
                     }
                 }
-            if ui.button("Save all…").on_hover_text("Every source of this case as WAV files (these settings) into a folder").clicked()
+            if ui.button("Save all…").on_hover_text("Every source of this case as WAV files (each source's settings, defaulting to current settings) into a folder").clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    let r = &results[case.min(results.len() - 1)];
+                    let r = &results[c];
                     let (mut n, mut errs) = (0, vec![]);
                     for s in audio::sources(r) {
-                        let mut set = self.set.clone();
-                        if s.is_spectrum() && set.seconds <= 0.0 {
-                            set.seconds = 3.0;
-                        }
-                        match audio::render(r, &s, &set).and_then(|c| audio::write_wav(&dir.join(format!("{}.wav", audio::file_stem(&s))), &c)) {
+                        let set = self.per_source.get(&(c, s.label())).cloned().unwrap_or_else(|| {
+                            let mut set = self.set.clone();
+                            if s.is_spectrum() {
+                                if set.seconds <= 0.0 {
+                                    set.seconds = 3.0;
+                                }
+                                if set.excitation == Excitation::Impulse && s.name.contains("transmission loss") {
+                                    set.excitation = Excitation::WhiteNoise;
+                                }
+                            } else {
+                                if s.duration > 0.0 {
+                                    set.seconds = s.duration.min(120.0);
+                                }
+                                if set.t_from > s.duration {
+                                    set.t_from = 0.0;
+                                }
+                            }
+                            set
+                        });
+                        match audio::render(r, &s, &set).and_then(|clip| audio::write_wav(&dir.join(format!("{}.wav", audio::file_stem(&s))), &clip)) {
                             Ok(()) => n += 1,
                             Err(e) => errs.push(format!("{}: {e}", s.label())),
                         }
@@ -300,6 +446,11 @@ impl AudioView {
                     self.error = (!errs.is_empty()).then(|| errs.join("\n"));
                 }
         });
+        // auto-render preview when switching to a source (or when underlying data changes)
+        let need_preview = self.clip.as_ref().is_none_or(|cc| cc.key.0 != c || cc.key.1 != src.label() || cc.key.2 != fp);
+        if need_preview && self.failed_key.as_ref() != Some(&(c, src.label(), fp)) {
+            self.render(results, case);
+        }
         if let Some(e) = &self.error {
             ui.colored_label(Color32::from_rgb(230, 110, 80), e);
         }
@@ -307,14 +458,16 @@ impl AudioView {
             ui.label(RichText::new(&self.message).weak());
         }
         // preview of the last rendered clip of this selection
-        let Some(((c, lab, set), clip)) = &self.clip else {
+        let Some(cached) = &self.clip else {
             ui.label(RichText::new("Press Play or Render to preview the clip.").weak());
             return;
         };
-        if *c != case || *lab != src.label() {
+        if cached.key.0 != c || cached.key.1 != src.label() || cached.key.2 != fp {
             ui.label(RichText::new("Press Play or Render to preview the clip.").weak());
             return;
         }
+        let clip = &cached.clip;
+        let set = &cached.key.3;
         ui.separator();
         let stale = *set != self.set;
         ui.label(RichText::new(format!(
@@ -329,55 +482,40 @@ impl AudioView {
             ui.colored_label(Color32::from_rgb(230, 170, 70), "the calibrated level exceeds full scale: samples are clipped — raise the full scale");
         }
         let h = ((ui.available_height() - 16.0) * 0.5).max(120.0);
-        // waveform envelope (min / max per pixel column)
-        let n = clip.samples.len();
-        let cols = 1600.min(n.max(1));
-        let mut env_hi = Vec::with_capacity(cols);
-        let mut env_lo = Vec::with_capacity(cols);
-        for i in 0..cols {
-            let (a, b) = (i * n / cols, ((i + 1) * n / cols).max(i * n / cols + 1).min(n));
-            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for v in &clip.samples[a..b] {
-                lo = lo.min(*v);
-                hi = hi.max(*v);
-            }
-            let t = a as f64 / clip.rate as f64;
-            env_hi.push([t, hi as f64]);
-            env_lo.push([t, lo as f64]);
-        }
-        viewkit::calm(Plot::new("audio_wave")).height(h).x_axis_label("clip time [s]").y_axis_label("amplitude").include_y(-1.0).include_y(1.0).show(ui, |pu| {
-            viewkit::axis_input(pu, [true, true]);
-            pu.line(Line::new("max", env_hi).color(Color32::from_rgb(86, 156, 236)));
-            pu.line(Line::new("min", env_lo).color(Color32::from_rgb(86, 156, 236)));
+        let t_sel = viewkit::UnitSel::get(ui.ctx(), "s");
+        let wave_id = ("audio_wave", c, src.label(), clip.samples.len(), clip.rate, t_sel.shown.as_str());
+        let env_hi: Vec<[f64; 2]> = cached.env_hi.iter().map(|p| [t_sel.v(p[0]), p[1]]).collect();
+        let env_lo: Vec<[f64; 2]> = cached.env_lo.iter().map(|p| [t_sel.v(p[0]), p[1]]).collect();
+        let w_resp = viewkit::with_legend(ui, viewkit::plot(wave_id).height(h).include_y(-1.0).include_y(1.0)).show(ui, |pu| {
+            let mut hv = viewkit::Hover::begin(pu, None);
+            hv.line(pu, "max", Color32::from_rgb(86, 156, 236), 1.4, LineStyle::Solid, "", env_hi);
+            hv.line(pu, "min", Color32::from_rgb(86, 156, 236), 1.4, LineStyle::Solid, "", env_lo);
+            hv
         });
-        // averaged spectrum of the clip (Hann-windowed segments)
-        let seg = 8192.min(n.next_power_of_two() / 2).max(256);
-        let mut acc = vec![0.0f64; seg / 2];
-        let mut count = 0;
-        let mut i = 0;
-        while i + seg <= n && count < 64 {
-            let mut x: Vec<num_complex::Complex64> = (0..seg).map(|k| {
-                let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * k as f64 / seg as f64).cos();
-                num_complex::Complex64::new(clip.samples[i + k] as f64 * w, 0.0)
-            }).collect();
-            audio::fft(&mut x, false);
-            for (k, a) in acc.iter_mut().enumerate() {
-                *a += x[k].norm_sqr();
-            }
-            count += 1;
-            i += seg / 2;
+        if playing && let Some(t0) = self.play_start {
+            let dur = clip.seconds().max(1e-6);
+            let elapsed = t0.elapsed().as_secs_f64();
+            let cur_t = if self.looping { elapsed % dur } else { elapsed.min(dur) };
+            viewkit::now_line(ui, &w_resp.transform, t_sel.v(cur_t), Color32::from_rgb(255, 210, 60));
         }
-        if count > 0 {
-            let df = clip.rate as f64 / seg as f64;
+        w_resp.inner.paint(ui, &w_resp.transform, "t", &t_sel.shown);
+        viewkit::axis_chips(ui, &w_resp.response, &w_resp.transform, Some(("clip time", "s")), Some(("amplitude", "")));
+
+        if !cached.spec_hz.is_empty() {
             let ord = viewkit::Orders::get(ui.ctx());
-            let xs = ord.x_sel(&viewkit::UnitSel::none("Hz"));
-            let pts: Vec<[f64; 2]> = acc.iter().enumerate().skip(1).map(|(k, a)| [xs.v(k as f64 * df), 10.0 * (a / count as f64).max(1e-20).log10()]).collect();
-            let xlabel = if ord.on_axis() { "order (frequency / fundamental)" } else { "frequency [Hz]" };
-            let resp = viewkit::calm(Plot::new(("audio_spec", ord.on_axis(), ord.f0.to_bits()))).height(h).x_axis_label(xlabel).y_axis_label("level [dB, relative]").show(ui, |pu| {
-                viewkit::axis_input(pu, [true, true]);
-                pu.line(Line::new("clip spectrum", pts).color(Color32::from_rgb(236, 128, 72)));
+            let hz_sel = viewkit::UnitSel::get(ui.ctx(), "Hz");
+            let xs = ord.x_sel(&hz_sel);
+            let pts: Vec<[f64; 2]> = cached.spec_hz.iter().map(|p| [xs.v(p[0]), p[1]]).collect();
+            let x_axis = if ord.on_axis() { ("order (f / f₀)", "order") } else { ("frequency", "Hz") };
+            let spec_id = ("audio_spec", c, src.label(), clip.samples.len(), clip.rate, ord.on_axis(), ord.f0.to_bits(), xs.shown.as_str());
+            let resp = viewkit::with_legend(ui, viewkit::plot(spec_id).height(h)).show(ui, |pu| {
+                let mut hv = viewkit::Hover::begin(pu, None);
+                hv.line(pu, "clip spectrum", Color32::from_rgb(236, 128, 72), 1.6, LineStyle::Solid, "dB", pts);
+                hv
             });
             viewkit::order_lines(ui, &resp.transform, &ord, &xs);
+            resp.inner.paint(ui, &resp.transform, if ord.on_axis() { "order" } else { "f" }, &xs.shown);
+            viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(x_axis), Some(("level (rel.)", "dB")));
         }
     }
 }

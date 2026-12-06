@@ -362,7 +362,10 @@ fn file_uri(p: &std::path::Path) -> String {
 /// saved files sent as resource links, with their paths added to `text`. Models only get a note
 /// with their saved path (for `open_model`).
 fn prompt_blocks(attachments: &[Attachment], image_ok: bool, embedded_ok: bool, text: String) -> Result<Vec<Json>, String> {
-    let dir = attach_dir();
+    prompt_blocks_in(attachments, image_ok, embedded_ok, text, &attach_dir())
+}
+
+fn prompt_blocks_in(attachments: &[Attachment], image_ok: bool, embedded_ok: bool, text: String, dir: &std::path::Path) -> Result<Vec<Json>, String> {
     let mut blocks: Vec<Json> = vec![];
     let mut text = text;
     let mut linked: Vec<String> = vec![];
@@ -371,7 +374,7 @@ fn prompt_blocks(attachments: &[Attachment], image_ok: bool, embedded_ok: bool, 
             Attachment::Image(i) if image_ok => blocks.push(json!({"type": "image", "data": i.base64(), "mimeType": i.mime})),
             Attachment::File(f) if f.kind == FileKind::Model => text += &format!("\n\n{}", f.as_text()),
             Attachment::File(f) if embedded_ok => {
-                let path = f.save(&dir)?;
+                let path = f.save(dir)?;
                 let mut res = json!({"uri": file_uri(&path), "mimeType": f.mime});
                 match f.text() {
                     Some(t) => res["text"] = json!(t),
@@ -380,7 +383,7 @@ fn prompt_blocks(attachments: &[Attachment], image_ok: bool, embedded_ok: bool, 
                 blocks.push(json!({"type": "resource", "resource": res}));
             }
             other => {
-                let path = other.save(&dir)?;
+                let path = other.save(dir)?;
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let mime = match other {
                     Attachment::Image(i) => i.mime.to_string(),
@@ -879,26 +882,29 @@ mod tests {
     #[test]
     fn attachments_inline_embedded_or_as_files() {
         use crate::mcp::attach::{File, Image};
+        let dir = std::env::temp_dir().join(format!("omp_acp_attach_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let img = Attachment::Image(Image::from_rgba(4, 4, vec![255; 64]).unwrap());
-        let b = prompt_blocks(std::slice::from_ref(&img), true, false, "hi".into()).unwrap();
+        let b = prompt_blocks_in(std::slice::from_ref(&img), true, false, "hi".into(), &dir).unwrap();
         assert_eq!(b.len(), 2);
         assert_eq!(b[0]["type"], "image");
         assert_eq!(b[0]["mimeType"], "image/png");
         assert_eq!(b[1]["text"], "hi");
-        assert_eq!(prompt_blocks(&[], false, false, "hi".into()).unwrap().len(), 1);
+        assert_eq!(prompt_blocks_in(&[], false, false, "hi".into(), &dir).unwrap().len(), 1);
         // a text file embedded as a text resource, a binary one as a blob
-        let t = Attachment::File(File::new("a.csv", b"x,y\n".to_vec()).unwrap());
-        let b = prompt_blocks(std::slice::from_ref(&t), false, true, "hi".into()).unwrap();
+        let t = Attachment::File(File::new_in("a.csv", b"x,y\n".to_vec(), &dir).unwrap());
+        let b = prompt_blocks_in(std::slice::from_ref(&t), false, true, "hi".into(), &dir).unwrap();
         assert_eq!(b[0]["type"], "resource");
         assert_eq!(b[0]["resource"]["text"], "x,y\n");
         assert!(b[0]["resource"]["uri"].as_str().unwrap().starts_with("file://"));
-        let bin = Attachment::File(File::new("a.bin", vec![0, 1, 2]).unwrap());
-        let b = prompt_blocks(std::slice::from_ref(&bin), false, true, "hi".into()).unwrap();
+        let bin = Attachment::File(File::new_in("a.bin", vec![0, 1, 2], &dir).unwrap());
+        let b = prompt_blocks_in(std::slice::from_ref(&bin), false, true, "hi".into(), &dir).unwrap();
         assert_eq!(b[0]["resource"]["blob"], "AAEC");
         // without embedded content: a resource link, and its path in the text
-        let b = prompt_blocks(std::slice::from_ref(&bin), false, false, "hi".into()).unwrap();
+        let b = prompt_blocks_in(std::slice::from_ref(&bin), false, false, "hi".into(), &dir).unwrap();
         assert_eq!(b[0]["type"], "resource_link");
         assert!(b[1]["text"].as_str().unwrap().contains("cannot receive inline"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

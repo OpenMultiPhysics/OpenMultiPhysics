@@ -14,6 +14,15 @@ pub const BAR_H: f32 = 38.0;
 pub const MAC: bool = cfg!(target_os = "macos");
 const MAC_PAD: f32 = 76.0;
 
+#[derive(Clone, Copy)]
+enum RunAction {
+    Regular,
+    Realtime,
+    Optimization,
+    MonteCarlo,
+    StopRealtime,
+}
+
 /// App logo: a small model map (three wired components) on a rounded square.
 pub fn paint_logo(p: &Painter, r: Rect) {
     // the application icon (omp/assets/icon.png), uploaded once; the painted mark is the fallback
@@ -262,7 +271,7 @@ impl OmpApp {
                 id: d.id,
                 title: d.title(),
                 dirty: d.dirty_flag,
-                running: d.running(),
+                running: d.running() || d.rt_running(),
                 tip: match (&d.path, d.dirty_flag) {
                     (Some(p), false) => p.display().to_string(),
                     (Some(p), true) => format!("{}\nUnsaved changes", p.display()),
@@ -459,8 +468,9 @@ impl OmpApp {
 
     /// Slim second bar: the four views of the active model and the 3D preview toggle.
     pub(super) fn view_bar(&mut self, ui: &mut egui::Ui) {
-        let tiny = ui.ctx().content_rect().width() < 1180.0;
-        let mut run = false;
+        let ctx = ui.ctx().clone();
+        let tiny = ctx.content_rect().width() < 1180.0;
+        let mut run_action: Option<RunAction> = None;
         let mut open_tab = None;
         egui::Panel::top("viewbar").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -474,10 +484,21 @@ impl OmpApp {
                             d.view = v;
                         }
                     }
+                    if d.rt.has_session() || d.view == View::Realtime {
+                        let sel = d.view == View::Realtime;
+                        let dot_col = if d.rt_running() { Color32::from_rgb(80, 205, 110) } else { ui.visuals().weak_text_color() };
+                        let r = ui.add(egui::Button::selectable(sel, (icons::atom_colored(ic::DOT, 12.0, dot_col), RichText::new("Real-Time").size(14.0))).min_size(vec2(0.0, 24.0)).frame_when_inactive(false));
+                        if r.clicked() {
+                            d.view = View::Realtime;
+                        }
+                    }
                 });
                 ui.separator();
                 if ui.selectable_label(self.show_preview, (icons::atom(ic::CUBE), RichText::new("3D preview").size(14.0))).on_hover_text("Show the assembled model in 3D (parts, joints, boundary conditions) in a window of its own").clicked() {
                     self.show_preview = !self.show_preview;
+                }
+                if ui.selectable_label(self.show_geom_editor, (icons::atom(icons::GEOM), RichText::new("Geometry").size(14.0))).on_hover_text("Open the Geometry Editor window to build, import, partition, and mesh 1D / 2D / 3D geometries").clicked() {
+                    self.show_geom_editor = !self.show_geom_editor;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // right-to-left: the button ends up to the right of the study type
@@ -491,7 +512,7 @@ impl OmpApp {
                     // to the left of the study type: separator, then (right to left) the model check
                     // badge, the messages button, the progress bar and the run / stop button
                     vsep(ui);
-                    Self::run_controls(ui, d, tiny, &mut run, &mut open_tab);
+                    Self::run_controls(ui, d, tiny, &mut run_action, &mut open_tab);
                 });
             });
         });
@@ -503,18 +524,37 @@ impl OmpApp {
                 self.open_msgs(t);
             }
         }
-        if run {
-            self.run_clicked();
+        match run_action {
+            Some(RunAction::Regular) => self.run_clicked(),
+            Some(RunAction::Realtime) => self.realtime_clicked(&ctx),
+            Some(RunAction::Optimization) => {
+                if let Some(t) = self.docs[self.active].start_optimization() {
+                    self.open_msgs(t);
+                }
+            }
+            Some(RunAction::MonteCarlo) => {
+                if let Some(t) = self.docs[self.active].start_monte_carlo() {
+                    self.open_msgs(t);
+                }
+            }
+            Some(RunAction::StopRealtime) => self.docs[self.active].stop_realtime(false),
+            None => {}
         }
     }
 
-    /// Model check badge, messages button, run progress and Run / Stop (laid out right to left).
-    fn run_controls(ui: &mut egui::Ui, d: &mut super::doc::Doc, tiny: bool, run: &mut bool, open_tab: &mut Option<BottomTab>) {
+    /// Model check badge, messages button, run progress and Run dropdown / Stop (laid out right to left).
+    fn run_controls(ui: &mut egui::Ui, d: &mut super::doc::Doc, tiny: bool, run_action: &mut Option<RunAction>, open_tab: &mut Option<BottomTab>) {
         ui.spacing_mut().item_spacing.x = 3.0;
         let nerr = d.issues.iter().filter(|i| i.error).count();
         let nwarn = d.issues.len() - nerr;
-        let (running, stopping) = (d.running(), d.cancel.load(std::sync::atomic::Ordering::Relaxed));
-        let frac = d.progress.iter().map(|p| p.1).sum::<f32>() / d.progress.len().max(1) as f32;
+        let (running, stopping, rt_running) = (d.running(), d.cancel.load(std::sync::atomic::Ordering::Relaxed), d.rt_running());
+        let frac = if let Some((done, total, _)) = d.opt_progress.as_ref().filter(|_| d.opt_rx.is_some()) {
+            *done as f32 / (*total).max(1) as f32
+        } else if let Some((done, total, _)) = d.mc_progress.as_ref().filter(|_| d.mc_rx.is_some()) {
+            *done as f32 / (*total).max(1) as f32
+        } else {
+            d.progress.iter().map(|p| p.1).sum::<f32>() / d.progress.len().max(1) as f32
+        };
         let dark = ui.visuals().dark_mode;
         let col = if nerr > 0 { super::theme::error(dark) } else if nwarn > 0 { super::theme::warn(dark) } else { ui.visuals().weak_text_color() };
         if ui.add(egui::Button::new((icons::atom_colored(ic::ERROR, 15.0, col), RichText::new(format!("{nerr}   ")).color(col), icons::atom_colored(ic::WARNING, 15.0, col), RichText::new(nwarn.to_string()).color(col))).frame_when_inactive(false)).on_hover_text("Model check: errors and warnings (click to show the list in the side panel)").clicked() {
@@ -523,7 +563,13 @@ impl OmpApp {
         if ui.add(egui::Button::new(icons::atom(icons::views::LOG)).frame_when_inactive(false)).on_hover_text("Messages: run log and notices (click to show them in the side panel)").clicked() {
             *open_tab = Some(BottomTab::Messages);
         }
-        if running {
+        if rt_running {
+            if ui.add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, Color32::WHITE), RichText::new("Stop Live").color(Color32::WHITE).strong())).fill(Color32::from_rgb(185, 55, 50))).on_hover_text("Stop the active real-time simulation").clicked() {
+                *run_action = Some(RunAction::StopRealtime);
+            }
+            ui.add_enabled(false, egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, Color32::from_gray(190)), RichText::new("Run ▾").color(Color32::from_gray(190)))))
+                .on_disabled_hover_text("Stop the live real-time simulation before starting another run");
+        } else if running {
             ui.add(egui::ProgressBar::new(frac).desired_width(if tiny { 70.0 } else { 120.0 }).desired_height(14.0).show_percentage());
             if stopping {
                 ui.add_enabled(false, icons::button(ic::BUSY, "Stopping…")).on_disabled_hover_text("Waiting for the running solver step / factorization to return");
@@ -532,10 +578,54 @@ impl OmpApp {
             }
         } else {
             let (txt, fill) = if nerr == 0 { (Color32::WHITE, Color32::from_rgb(40, 130, 75)) } else { (Color32::from_rgb(250, 200, 190), Color32::from_rgb(110, 60, 55)) };
-            let tip = if nerr == 0 { "run all active cases (F5)".to_string() } else { format!("{nerr} error(s) must be fixed first") };
-            if ui.add(egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, txt), RichText::new("Run").color(txt).strong())).fill(fill)).on_hover_text(tip).clicked() {
-                *run = true;
-            }
+            let tip = if nerr == 0 { "Choose a simulation run mode (F5 for Regular Run)".to_string() } else { format!("{nerr} error(s) must be fixed first") };
+            let btn = ui.add(egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, txt), RichText::new("Run ▾").color(txt).strong())).fill(fill)).on_hover_text(tip);
+
+            let opt_ready = d.project.opt.as_ref().is_some_and(|o| !o.vars.is_empty() && !o.objectives.is_empty());
+            let mc_ready = d.project.mc.as_ref().is_some_and(|m| !m.vars.is_empty());
+
+            egui::Popup::menu(&btn).show(|ui| {
+                ui.set_min_width(195.0);
+                let reg_tip = if nerr == 0 { "Run all active cases (F5)".to_string() } else { format!("{nerr} error(s) must be fixed first") };
+                if ui.button((icons::atom(ic::PLAY), "Regular Run")).on_hover_text(reg_tip).clicked() {
+                    *run_action = Some(RunAction::Regular);
+                    ui.close();
+                }
+
+                let rt_tip = if nerr == 0 { "Launch interactive real-time physics simulation".to_string() } else { format!("{nerr} error(s) must be fixed first") };
+                if ui.add_enabled(nerr == 0, egui::Button::new((icons::atom(ic::PLAY), "Real-Time Run"))).on_hover_text(&rt_tip).on_disabled_hover_text(&rt_tip).clicked() {
+                    *run_action = Some(RunAction::Realtime);
+                    ui.close();
+                }
+
+                ui.separator();
+
+                let opt_ok = nerr == 0 && opt_ready;
+                let opt_tip = if nerr > 0 {
+                    format!("{nerr} error(s) must be fixed first")
+                } else if !opt_ready {
+                    "Configure at least one DesignVar and Objective in Case Setup → Optimization".to_string()
+                } else {
+                    "Run parametric optimization".to_string()
+                };
+                if ui.add_enabled(opt_ok, egui::Button::new((icons::atom(ic::PLAY), "Optimization Run"))).on_hover_text(&opt_tip).on_disabled_hover_text(&opt_tip).clicked() {
+                    *run_action = Some(RunAction::Optimization);
+                    ui.close();
+                }
+
+                let mc_ok = nerr == 0 && mc_ready;
+                let mc_tip = if nerr > 0 {
+                    format!("{nerr} error(s) must be fixed first")
+                } else if !mc_ready {
+                    "Configure at least one UncertainVar in Case Setup → Monte Carlo".to_string()
+                } else {
+                    "Run Monte Carlo uncertainty quantification".to_string()
+                };
+                if ui.add_enabled(mc_ok, egui::Button::new((icons::atom(ic::PLAY), "Monte Carlo Run"))).on_hover_text(&mc_tip).on_disabled_hover_text(&mc_tip).clicked() {
+                    *run_action = Some(RunAction::MonteCarlo);
+                    ui.close();
+                }
+            });
         }
     }
 

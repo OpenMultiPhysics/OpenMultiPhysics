@@ -33,7 +33,8 @@ use super::viewkit::{self, fmt2, UnitSel};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{Line, LineStyle, PlotPoint, PlotPoints, PlotTransform, PlotUi, Points};
 use omp::chem::PathGraph;
-use omp::run::{CaseResult, Curve};
+use omp::model::StudyKind;
+use omp::run::{CaseResult, Curve, CurveDomain};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -85,9 +86,12 @@ struct Rx<'a> {
     temp: &'a [f64],
     /// pressure and the factor to bar
     p: Option<(&'a [f64], f64)>,
+    /// density [kg/m³]
+    rho: Option<&'a [f64]>,
     /// heat release rate and its unit
     hrr: Option<(&'a [f64], &'a str)>,
     wall: Option<&'a [f64]>,
+    t_wall: Option<&'a [f64]>,
     sp: Vec<Sp<'a>>,
 }
 
@@ -109,7 +113,7 @@ impl<'a> Rx<'a> {
 }
 
 fn rx<'a>(r: &'a CaseResult, comp: &str) -> Option<Rx<'a>> {
-    let (mut temp, mut p_bar, mut p_pa, mut hrr, mut wall) = (None, None, None, None, None);
+    let (mut temp, mut p_bar, mut p_pa, mut rho, mut hrr, mut wall, mut t_wall) = (None, None, None, None, None, None, None);
     let mut sp: Vec<Sp<'a>> = vec![];
     for (i, c) in r.channels.iter().enumerate() {
         if c.comp != comp {
@@ -123,7 +127,9 @@ fn rx<'a>(r: &'a CaseResult, comp: &str) -> Option<Rx<'a>> {
             "T" | "temperature" if c.unit == "K" => temp = Some(d),
             "p" | "pressure (bar)" if c.unit == "bar" => p_bar = Some(d),
             "p" | "pressure" if c.unit == "Pa" => p_pa = Some(d),
+            "rho" | "density" if c.unit == "kg/m³" => rho = Some(d),
             "wall heat flow" => wall = Some(d),
+            "wall temperature" if c.unit == "K" => t_wall = Some(d),
             n if n.starts_with("heat release rate") => hrr = Some((d, c.unit.as_str())),
             n => {
                 if let Some((mass, s)) = species_name(n) {
@@ -145,13 +151,61 @@ fn rx<'a>(r: &'a CaseResult, comp: &str) -> Option<Rx<'a>> {
     }
     // Pa channels (shown in bar); results saved earlier stored bar
     let p = p_pa.map(|d| (d, 1e-5)).or(p_bar.map(|d| (d, 1.0)));
-    Some(Rx { time: &r.time, temp: temp?, p, hrr, wall, sp }).filter(|x| !x.sp.is_empty() && x.time.len() >= 2)
+    Some(Rx { time: &r.time, temp: temp?, p, rho, hrr, wall, t_wall, sp }).filter(|x| !x.sp.is_empty() && x.time.len() >= 2)
 }
 
-/// A reactor: temperature and species, and a heat release rate or several species (not a pipe or a plenum that
-/// happens to record one species).
+fn species_varies(x: &Rx) -> bool {
+    (0..x.sp.len()).any(|k| {
+        let Some(v) = x.vals(k, true).or_else(|| x.vals(k, false)) else { return false };
+        let lo = finite_min(v);
+        let hi = finite_max(v);
+        lo.is_finite() && hi.is_finite() && (hi - lo) > 1e-8
+    })
+}
+
+/// A reactor: temperature and species, and a non-trivial heat release rate or varying mass-fraction species
+/// (cold / motored non-reacting gas volumes or cylinders do not trigger Chemistry).
 fn is_reactor(x: &Rx) -> bool {
-    x.hrr.is_some() || x.sp.len() >= 2
+    x.hrr.is_some_and(|(d, u)| u == "W/m³" || d.iter().any(|v| v.is_finite() && *v != 0.0)) || (x.sp.len() >= 2 && x.has_mass() && species_varies(x))
+}
+
+/// Whether `c` is a chemistry sweep / property curve (never Circuit, Refrig, Nozzle or Valvetrain).
+pub fn is_chem_curve(r: &CaseResult, c: &Curve) -> bool {
+    match c.domain {
+        CurveDomain::Chemistry => true,
+        CurveDomain::Other => {
+            if r.kind == StudyKind::DcSweep {
+                return false;
+            }
+            is_species_curve(c)
+                || matches!(c.x_name.as_str(), "φ" | "1000 / T" | "1000/T")
+                || matches!(
+                    c.name.as_str(),
+                    "T" | "T_eq"
+                        | "p_eq"
+                        | "ρ"
+                        | "cp"
+                        | "cp (equilibrium)"
+                        | "cp (frozen composition)"
+                        | "cv (frozen composition)"
+                        | "h"
+                        | "s"
+                        | "W (mean molar mass)"
+                        | "γ (frozen)"
+                        | "a (frozen sound speed)"
+                        | "μ (viscosity)"
+                        | "λ (thermal conductivity)"
+                        | "Pr"
+                        | "ν = μ/ρ (kinematic viscosity)"
+                        | "α = λ/(ρ·cp) (thermal diffusivity)"
+                        | "τ_ign"
+                        | "S_L"
+                        | "T_ad"
+                )
+                || ((c.name.starts_with("D_") || c.name.starts_with("Le_")) && c.x_name == "T")
+        }
+        _ => false,
+    }
 }
 
 /// Names of the reactor components of the results, in order of appearance.
@@ -171,9 +225,9 @@ fn reactors(results: &[CaseResult]) -> Vec<String> {
     v
 }
 
-/// Whether the results have anything the chemistry view shows: reactor histories or sweep curves.
+/// Whether the results have anything the chemistry view shows: reactor histories, pathways or sweep curves.
 pub fn has_data(results: &[CaseResult]) -> bool {
-    results.iter().any(|r| !r.curves.is_empty() || !r.pathways.is_empty()) || !reactors(results).is_empty()
+    results.iter().any(|r| r.curves.iter().any(|c| is_chem_curve(r, c)) || !r.pathways.is_empty()) || !reactors(results).is_empty()
 }
 
 /// Cases that are switched on (and have no error), with their index.
@@ -319,6 +373,7 @@ pub struct ChemView {
     path_t: Option<f64>,
     path_thr: f64,
     path_labels: bool,
+    path_cam: viewkit::Cam,
 }
 
 impl Default for ChemView {
@@ -346,6 +401,7 @@ impl Default for ChemView {
             path_t: None,
             path_thr: 0.02,
             path_labels: true,
+            path_cam: viewkit::Cam::default(),
         }
     }
 }
@@ -460,15 +516,18 @@ impl Tip {
         let frame = *tr.frame();
         let painter = ui.painter_at(frame);
         let px = tr.position_from_point_x(x);
-        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, Color32::from_white_alpha(80)));
+        let dark = ui.visuals().dark_mode;
+        let line_c = if dark { Color32::from_white_alpha(95) } else { Color32::from_black_alpha(95) };
+        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, line_c));
         if self.rows.is_empty() {
             return;
         }
         let mut rows: Vec<&(String, Color32, f64, String)> = self.rows.iter().collect();
         rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(Ordering::Equal));
+        let halo = if dark { Color32::from_black_alpha(200) } else { Color32::from_white_alpha(220) };
         for (_, col, y, _) in &rows {
             let c = tr.position_from_point(&PlotPoint::new(x, *y));
-            painter.circle_filled(c, 5.0, Color32::from_black_alpha(200));
+            painter.circle_filled(c, 5.0, halo);
             painter.circle_filled(c, 3.2, *col);
         }
         let mut text = format!("{head} = {} {x_unit}", fmt2(show_x(x))).trim_end().to_string();
@@ -500,8 +559,12 @@ fn line_plot(ui: &mut egui::Ui, salt: &str, h: f32, w: Option<f32>, series: &[Se
         plot = plot.link_axis(id, [true, false]);
     }
     let spacer = |i: egui_plot::GridInput| if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] };
-    plot = if lx { plot.x_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).x_axis_formatter(|m, _| log_label(m.value)) } else { plot.x_axis_formatter(|m, _| fmt2(m.value)) };
-    plot = if ly { plot.y_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).y_axis_formatter(|m, _| log_label(m.value)) } else { plot.y_axis_formatter(|m, _| fmt2(m.value)) };
+    if lx {
+        plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).x_axis_formatter(|m, _| log_label(m.value));
+    }
+    if ly {
+        plot = plot.y_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).y_axis_formatter(|m, _| log_label(m.value));
+    }
     let (xfloor, yfloor) = (0.0, ya.floor);
     let resp = plot.show(ui, |pu| {
         let mut tip = Tip::begin(pu, [!lx, !ly]);
@@ -509,9 +572,8 @@ fn line_plot(ui: &mut egui::Ui, salt: &str, h: f32, w: Option<f32>, series: &[Se
             let pts: Vec<[f64; 2]> = s
                 .pts
                 .iter()
-                .filter(|p| p[0].is_finite() && p[1].is_finite())
                 .map(|p| [xs.v(p[0]), ys.v(p[1])])
-                .filter(|p| (!lx || p[0] > xfloor) && (!ly || p[1] > yfloor.max(0.0)))
+                .filter(|p| p[0].is_finite() && p[1].is_finite() && (!lx || p[0] > xfloor) && (!ly || p[1] > yfloor.max(0.0)))
                 .map(|p| [tx(p[0]), ty(p[1])])
                 .collect();
             if pts.is_empty() {
@@ -543,14 +605,14 @@ fn line_plot(ui: &mut egui::Ui, salt: &str, h: f32, w: Option<f32>, series: &[Se
     }
     for pk in peaks {
         let (xv, yv) = (xs.v(pk.x), ys.v(pk.y));
-        if !xv.is_finite() || !yv.is_finite() || (lx && xv <= 0.0) || (ly && yv <= 0.0) {
+        if !xv.is_finite() || !yv.is_finite() || (lx && xv <= xfloor) || (ly && yv <= yfloor.max(0.0)) {
             continue;
         }
         let c = resp.transform.position_from_point(&PlotPoint::new(tx(xv), ty(yv)));
         if !frame.contains(c) {
             continue;
         }
-        painter.circle_filled(c, 5.0, Color32::from_black_alpha(200));
+        painter.circle_filled(c, 5.0, if dark { Color32::from_black_alpha(200) } else { Color32::from_white_alpha(220) });
         painter.circle_filled(c, 3.4, pk.color);
         let (anchor, dx) = if c.x > frame.center().x { (Align2::RIGHT_BOTTOM, -7.0) } else { (Align2::LEFT_BOTTOM, 7.0) };
         let tc = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
@@ -599,7 +661,7 @@ fn bar_block(ui: &mut egui::Ui, title: &str, rows: &[BarRow], log: bool, signed:
         let y0 = area.top() + rh * i as f32;
         let row = Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y0 + rh));
         if hover.is_some_and(|p| row.contains(p)) {
-            painter.rect_filled(row, CornerRadius::same(2), Color32::from_white_alpha(if dark { 18 } else { 40 }));
+            painter.rect_filled(row, CornerRadius::same(2), if dark { Color32::from_white_alpha(20) } else { Color32::from_black_alpha(18) });
         }
         painter.text(Pos2::new(rect.left() + label_w - 6.0, y0 + 0.5 * rh), Align2::RIGHT_CENTER, &r.name, FontId::proportional(12.0), tc);
         let frac = if signed {
@@ -639,17 +701,30 @@ impl ChemView {
         if !comps.contains(&self.comp) {
             self.comp = comps.first().cloned().unwrap_or_default();
         }
-        let curves = results.iter().any(|r| !r.curves.is_empty());
+        let curves = results.iter().any(|r| r.curves.iter().any(|c| is_chem_curve(r, c)));
+        let paths = results.iter().any(|r| !r.pathways.is_empty());
         let ok = match self.sub {
             Sub::Hist | Sub::Comp => !comps.is_empty(),
-            Sub::Path => results.iter().any(|r| !r.pathways.is_empty()),
+            Sub::Path => paths,
             Sub::Sweep => curves,
             Sub::Over => true,
         };
         if !ok {
-            self.sub = if !comps.is_empty() { Sub::Hist } else { Sub::Sweep };
+            self.sub = if !comps.is_empty() {
+                Sub::Hist
+            } else if paths {
+                Sub::Path
+            } else {
+                Sub::Sweep
+            };
         }
         self.sweep_at.clear();
+        self.path_t = None;
+        self.path_cam.fitted = false;
+    }
+
+    pub fn reset_views(&mut self) {
+        self.path_cam.fitted = false;
     }
 
     /// The species to draw out of `peaks` (name, largest value; sorted by it, largest first): the `top_n` that match
@@ -690,7 +765,7 @@ impl ChemView {
     fn peaks_sweep(&self, results: &[CaseResult], on: &[bool], comp: Option<&str>) -> Vec<(String, f64)> {
         let mut m: BTreeMap<String, f64> = BTreeMap::new();
         for (_, r) in enabled(results, on) {
-            for c in r.curves.iter().filter(|c| comp.is_none_or(|k| c.comp == k) && is_species_curve(c)) {
+            for c in r.curves.iter().filter(|c| is_chem_curve(r, c) && comp.is_none_or(|k| c.comp == k) && is_species_curve(c)) {
                 if let Some((_, s)) = species_name(&c.name) {
                     let e = m.entry(s.to_string()).or_insert(f64::NEG_INFINITY);
                     *e = e.max(finite_max(&c.y));
@@ -782,9 +857,9 @@ fn is_species_curve(c: &Curve) -> bool {
 impl ChemView {
     pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool]) {
         let comps = reactors(results);
-        let has_curves = results.iter().any(|r| !r.curves.is_empty());
+        let has_curves = results.iter().any(|r| r.curves.iter().any(|c| is_chem_curve(r, c)));
         let has_paths = results.iter().any(|r| !r.pathways.is_empty());
-        if comps.is_empty() && !has_curves {
+        if comps.is_empty() && !has_curves && !has_paths {
             ui.label(RichText::new("No chemistry results: run a chem_* study or a gas network with Cantera kinetics and species channels.").weak());
             return;
         }
@@ -792,15 +867,21 @@ impl ChemView {
             self.comp = comps.first().cloned().unwrap_or_default();
         }
         if (matches!(self.sub, Sub::Hist | Sub::Comp) && comps.is_empty()) || (self.sub == Sub::Sweep && !has_curves) || (self.sub == Sub::Path && !has_paths) {
-            self.sub = if comps.is_empty() { Sub::Sweep } else { Sub::Hist };
+            self.sub = if !comps.is_empty() {
+                Sub::Hist
+            } else if has_paths {
+                Sub::Path
+            } else {
+                Sub::Sweep
+            };
         }
         ui.horizontal_wrapped(|ui| {
             if !comps.is_empty() {
                 ui.selectable_value(&mut self.sub, Sub::Hist, "Histories");
                 ui.selectable_value(&mut self.sub, Sub::Comp, "Composition");
-                if has_paths {
-                    ui.selectable_value(&mut self.sub, Sub::Path, "Pathways");
-                }
+            }
+            if has_paths {
+                ui.selectable_value(&mut self.sub, Sub::Path, "Pathways");
             }
             if has_curves {
                 ui.selectable_value(&mut self.sub, Sub::Sweep, "Sweeps");
@@ -912,42 +993,66 @@ impl ChemView {
             ui.label(RichText::new(format!("values below {} are not drawn", fmt2(FLOOR))).small().weak());
         }
         ui.add_space(6.0);
-        // temperature, pressure, heat release
-        let have_p = cases.iter().any(|(_, _, x)| x.p.is_some());
-        let have_q = cases.iter().any(|(_, _, x)| x.hrr.is_some());
-        let nplots = 1 + have_p as usize + have_q as usize;
-        let gap = ui.spacing().item_spacing.x;
-        let w = ((ui.available_width() - gap * (nplots as f32 - 1.0) - 6.0) / nplots as f32).max(200.0);
-        let link = Some(egui::Id::unique(("chem_time_link", &comp)));
-        let tlog = self.log_t;
-        ui.horizontal(|ui| {
-            let mut temp: Vec<Series> = vec![];
-            let mut pres: Vec<Series> = vec![];
-            let mut heat: Vec<Series> = vec![];
-            let mut q_unit = "W";
-            for (ci, (_, r, x)) in cases.iter().enumerate() {
-                let name = |base: &str| if n > 1 { format!("{base} — {}", r.case_name) } else { base.to_string() };
-                temp.push(Series { label: name("T"), color: Self::case_color(ci, n, Color32::from_rgb(236, 128, 72)), width: 2.0, style: 0, pts: x.time.iter().zip(x.temp).map(|(t, v)| [*t, *v]).collect() });
-                if let Some((p, f)) = x.p {
-                    pres.push(Series { label: name("p"), color: Self::case_color(ci, n, Color32::from_rgb(86, 156, 236)), width: 2.0, style: 0, pts: x.time.iter().zip(p).map(|(t, v)| [*t, *v * f]).collect() });
-                }
-                if let Some((q, u)) = x.hrr {
-                    q_unit = u;
-                    heat.push(Series { label: name("heat release"), color: Self::case_color(ci, n, Color32::from_rgb(110, 200, 110)), width: 2.0, style: 0, pts: x.time.iter().zip(q).map(|(t, v)| [*t, *v]).collect() });
-                    if let (Some(wl), "W") = (x.wall, u) {
+        // temperature, pressure, heat release, wall heat flow, density
+        let mut temp: Vec<Series> = vec![];
+        let mut pres: Vec<Series> = vec![];
+        let mut heat: Vec<Series> = vec![];
+        let mut wall_heat: Vec<Series> = vec![];
+        let mut dens: Vec<Series> = vec![];
+        let mut q_unit = "W";
+        for (ci, (_, r, x)) in cases.iter().enumerate() {
+            let name = |base: &str| if n > 1 { format!("{base} — {}", r.case_name) } else { base.to_string() };
+            temp.push(Series { label: name("T"), color: Self::case_color(ci, n, Color32::from_rgb(236, 128, 72)), width: 2.0, style: 0, pts: x.time.iter().zip(x.temp).map(|(t, v)| [*t, *v]).collect() });
+            if let Some(tw) = x.t_wall {
+                temp.push(Series { label: name("wall temperature"), color: Self::case_color(ci, n, Color32::from_rgb(200, 160, 90)), width: 1.6, style: 1, pts: x.time.iter().zip(tw).map(|(t, v)| [*t, *v]).collect() });
+            }
+            if let Some((p, f)) = x.p {
+                pres.push(Series { label: name("p"), color: Self::case_color(ci, n, Color32::from_rgb(86, 156, 236)), width: 2.0, style: 0, pts: x.time.iter().zip(p).map(|(t, v)| [*t, *v * f]).collect() });
+            }
+            if let Some((q, u)) = x.hrr {
+                q_unit = u;
+                heat.push(Series { label: name("heat release"), color: Self::case_color(ci, n, Color32::from_rgb(110, 200, 110)), width: 2.0, style: 0, pts: x.time.iter().zip(q).map(|(t, v)| [*t, *v]).collect() });
+                if let Some(wl) = x.wall {
+                    if u == "W" {
                         heat.push(Series { label: name("wall heat flow"), color: Self::case_color(ci, n, Color32::from_rgb(214, 100, 200)), width: 1.6, style: 1, pts: x.time.iter().zip(wl).map(|(t, v)| [*t, *v]).collect() });
+                    } else {
+                        wall_heat.push(Series { label: name("wall heat flow"), color: Self::case_color(ci, n, Color32::from_rgb(214, 100, 200)), width: 1.8, style: 0, pts: x.time.iter().zip(wl).map(|(t, v)| [*t, *v]).collect() });
                     }
                 }
+            } else if let Some(wl) = x.wall {
+                wall_heat.push(Series { label: name("wall heat flow"), color: Self::case_color(ci, n, Color32::from_rgb(214, 100, 200)), width: 1.8, style: 0, pts: x.time.iter().zip(wl).map(|(t, v)| [*t, *v]).collect() });
             }
-            let xa = Axis { name: "t", unit: "s", log: tlog, floor: 0.0 };
-            line_plot(ui, &format!("chem_T_{comp}"), 200.0, Some(w), &temp, &xa, &Axis { name: "temperature", unit: "K", log: false, floor: 0.0 }, &marks, &[], link);
-            if have_p {
-                line_plot(ui, &format!("chem_p_{comp}"), 200.0, Some(w), &pres, &xa, &Axis { name: "pressure", unit: "bar", log: false, floor: 0.0 }, &marks, &[], link);
+            if let Some(rho) = x.rho {
+                dens.push(Series { label: name("ρ"), color: Self::case_color(ci, n, Color32::from_rgb(150, 130, 225)), width: 2.0, style: 0, pts: x.time.iter().zip(rho).map(|(t, v)| [*t, *v]).collect() });
             }
-            if have_q {
-                line_plot(ui, &format!("chem_q_{comp}"), 200.0, Some(w), &heat, &xa, &Axis { name: "heat release rate", unit: q_unit, log: false, floor: 0.0 }, &marks, &[], link);
-            }
-        });
+        }
+        let mut secs: Vec<(String, &str, &str, Vec<Series>)> = vec![(format!("chem_T_{comp}"), "temperature", "K", temp)];
+        if !pres.is_empty() {
+            secs.push((format!("chem_p_{comp}"), "pressure", "bar", pres));
+        }
+        if !heat.is_empty() {
+            secs.push((format!("chem_q_{comp}"), "heat release rate", q_unit, heat));
+        }
+        if !wall_heat.is_empty() {
+            secs.push((format!("chem_qw_{comp}"), "wall heat flow", "W", wall_heat));
+        }
+        if !dens.is_empty() {
+            secs.push((format!("chem_rho_{comp}"), "density", "kg/m³", dens));
+        }
+        let avail = (ui.available_width() - 6.0).max(200.0);
+        let cols = ((avail / 270.0).floor() as usize).clamp(1, secs.len());
+        let gap = ui.spacing().item_spacing.x;
+        let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+        let link = Some(egui::Id::unique(("chem_time_link", &comp)));
+        let xa = Axis { name: "t", unit: "s", log: self.log_t, floor: 0.0 };
+        for row in secs.chunks(cols) {
+            ui.horizontal(|ui| {
+                for (salt, yname, yunit, s) in row {
+                    line_plot(ui, salt, 200.0, Some(w), s, &xa, &Axis { name: yname, unit: yunit, log: false, floor: 0.0 }, &marks, &[], link);
+                }
+            });
+            ui.add_space(4.0);
+        }
         if marks.is_empty() {
             ui.label(RichText::new("No ignition: the temperature rises by less than 100 K (or the chosen criterion has no channel).").small().weak());
         }
@@ -1024,7 +1129,7 @@ impl ChemView {
         let cases = enabled(results, on);
         let mut comps: Vec<String> = vec![];
         for (_, r) in &cases {
-            for c in &r.curves {
+            for c in r.curves.iter().filter(|c| is_chem_curve(r, c)) {
                 if !comps.contains(&c.comp) {
                     comps.push(c.comp.clone());
                 }
@@ -1039,7 +1144,7 @@ impl ChemView {
         let plotted = self.select(&peaks);
         for comp in comps {
             // curves of this component: (case index, case, curve)
-            let curves: Vec<(usize, &CaseResult, &Curve)> = cases.iter().flat_map(|(i, r)| r.curves.iter().filter(|c| c.comp == comp).map(move |c| (*i, *r, c))).collect();
+            let curves: Vec<(usize, &CaseResult, &Curve)> = cases.iter().flat_map(|(i, r)| r.curves.iter().filter(|c| is_chem_curve(r, c) && c.comp == comp).map(move |c| (*i, *r, c))).collect();
             egui::CollapsingHeader::new(RichText::new(&comp).strong()).id_salt(("chem_sweep", &comp)).default_open(true).show(ui, |ui| {
                 // plots: (x name, x unit, y unit, species?) in order of appearance
                 let mut groups: Vec<(String, String, String, bool)> = vec![];
@@ -1203,7 +1308,7 @@ impl ChemView {
         let mut rows: Vec<(String, String, String, f64, String)> = vec![];
         for (_, r) in &cases {
             for (c, n, v, u) in &r.metrics {
-                if r.curves.iter().any(|k| &k.comp == c) || comps.contains(c) {
+                if r.curves.iter().any(|k| is_chem_curve(r, k) && &k.comp == c) || comps.contains(c) {
                     rows.push((r.case_name.clone(), c.clone(), n.clone(), *v, u.clone()));
                 }
             }
@@ -1386,7 +1491,7 @@ fn bezier(p: [Pos2; 4], n: usize) -> Vec<Pos2> {
 /// Draws one reaction-path graph: nodes (species) in columns from the fuel to the products, sized by the flux through
 /// them and filled by their mole fraction (logarithmic), edges as curves whose width and colour follow the flux. The
 /// pointer highlights a species with its edges or one edge, with the numbers in a box.
-fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: &str) {
+fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: &str, cam: &mut viewkit::Cam) {
     let edges = visible_edges(g, thr);
     if edges.is_empty() {
         ui.label(RichText::new("No edge carries this element above the threshold.").weak());
@@ -1404,22 +1509,27 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
     let nl = pl.rows.len().max(1);
     let kmax = pl.rows.iter().map(|r| r.len()).max().unwrap_or(1);
     let (w, h) = ((ui.available_width() - 8.0).max(480.0), (kmax as f32 * 44.0 + 70.0).clamp(340.0, 780.0));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let (lay_w, lay_h) = ((nl as f32 * 135.0).max(w), (kmax as f32 * 44.0 + 70.0).max(340.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
+    cam.handle(ui, &resp, [0.0, 0.0], [lay_w, lay_h], 0.0);
+    let (zoom, pan, origin) = (cam.zoom, cam.pan, rect.min);
+    let to = |p: Pos2| origin + pan + p.to_vec2() * zoom;
+    let zs = zoom.sqrt();
     let painter = ui.painter_at(rect);
     let (bg, tc, outline) = viewkit::theme(ui.visuals().dark_mode);
     let dark = ui.visuals().dark_mode;
     painter.rect_filled(rect, CornerRadius::same(4), bg);
-    // node rectangles: the size follows the flux through the node
+    // node rectangles in screen coordinates via `cam`
     let sq = |v: usize| (weight[v] / wmax).sqrt() as f32;
     let mut rects: Vec<Option<Rect>> = vec![None; n];
-    let col_w = (rect.width() - 40.0) / nl as f32;
+    let col_w = (lay_w - 40.0) / nl as f32;
     for (l, row) in pl.rows.iter().enumerate() {
-        let x = rect.left() + 20.0 + (l as f32 + 0.5) * col_w;
+        let x = 20.0 + (l as f32 + 0.5) * col_w;
         for (i, v) in row.iter().enumerate() {
-            let y = rect.top() + 28.0 + (i as f32 + 0.5) * (h - 56.0) / row.len() as f32;
+            let y = 28.0 + (i as f32 + 0.5) * (lay_h - 56.0) / row.len() as f32;
             let s = sq(*v);
-            let gl = painter.layout_no_wrap(g.nodes[*v].name.clone(), FontId::proportional(11.5 + 3.5 * s), tc);
-            rects[*v] = Some(Rect::from_center_size(Pos2::new(x, y), gl.size() + Vec2::new(14.0, 8.0 + 6.0 * s)));
+            let gl = painter.layout_no_wrap(g.nodes[*v].name.clone(), FontId::proportional((11.5 + 3.5 * s) * zs), tc);
+            rects[*v] = Some(Rect::from_center_size(to(Pos2::new(x, y)), gl.size() + Vec2::new(14.0, 8.0 + 6.0 * s) * zs));
         }
     }
     // the geometry of every edge
@@ -1431,18 +1541,18 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
         };
         let pts = if !pl.back[j] {
             let (a, b) = (ra.right_center(), rb.left_center());
-            let dx = ((b.x - a.x) * 0.5).max(24.0);
+            let dx = ((b.x - a.x) * 0.5).max(24.0 * zoom);
             bezier([a, a + Vec2::new(dx, 0.0), b - Vec2::new(dx, 0.0), b], 24)
         } else if pl.layer[e.0] == pl.layer[e.1] {
             // inside one column: an arc on the right
             let (a, b) = (ra.right_center(), rb.right_center());
-            let out = 36.0 + 8.0 * (j % 3) as f32;
+            let out = (36.0 + 8.0 * (j % 3) as f32) * zoom;
             bezier([a, a + Vec2::new(out, 0.0), b + Vec2::new(out, 0.0), b], 24)
         } else {
             // against the flow of the layout: an arc over (even) or under (odd) the nodes
             let up = j % 2 == 0;
             let (a, b) = if up { (ra.center_top(), rb.center_top()) } else { (ra.center_bottom(), rb.center_bottom()) };
-            let lift = (if up { -1.0 } else { 1.0 }) * (30.0 + 0.12 * (a.x - b.x).abs());
+            let lift = (if up { -1.0 } else { 1.0 }) * (30.0 * zoom + 0.12 * (a.x - b.x).abs());
             bezier([a, a + Vec2::new(0.0, lift), b + Vec2::new(0.0, lift), b], 24)
         };
         curves.push(pts);
@@ -1474,7 +1584,7 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
             continue;
         }
         let f = (edges[j].2 / fmax) as f32;
-        let wd = 1.0 + 7.0 * f.sqrt();
+        let wd = (1.0 + 7.0 * f.sqrt()) * zs;
         let mut col = viewkit::mix(cool, hot, f.powf(0.4));
         if !lit(j) {
             col = col.gamma_multiply(0.22);
@@ -1482,7 +1592,7 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
         painter.add(egui::Shape::line(pts.clone(), Stroke::new(wd, col)));
         let tip_pt = pts[pts.len() - 1];
         let u = (tip_pt - pts[pts.len() - 3]).normalized();
-        let hd = 7.0 + 1.3 * wd;
+        let hd = 7.0 * zs + 1.3 * wd;
         painter.add(egui::Shape::convex_polygon(vec![tip_pt, tip_pt - u * hd + viewkit::rot(u) * hd * 0.45, tip_pt - u * hd - viewkit::rot(u) * hd * 0.45], col, Stroke::NONE));
     }
     // flux labels of the strong edges and of the hovered one
@@ -1492,7 +1602,7 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
                 continue;
             }
             let mid = curves[j][curves[j].len() / 2];
-            let gl = painter.layout_no_wrap(fmt2(edges[j].2), FontId::proportional(10.5), tc);
+            let gl = painter.layout_no_wrap(fmt2(edges[j].2), FontId::proportional(10.5 * zs), tc);
             let r = Rect::from_center_size(mid, gl.size() + Vec2::new(6.0, 2.0));
             painter.rect_filled(r, CornerRadius::same(3), bg.gamma_multiply(0.85));
             painter.galley(r.min + Vec2::new(3.0, 1.0), gl, tc);
@@ -1518,7 +1628,7 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
         }
         painter.rect_filled(r, CornerRadius::same(6), fill);
         painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0 + 1.5 * s + if marked { 1.5 } else { 0.0 }, border), egui::StrokeKind::Inside);
-        let gl = painter.layout_no_wrap(g.nodes[v].name.clone(), FontId::proportional(11.5 + 3.5 * s), text);
+        let gl = painter.layout_no_wrap(g.nodes[v].name.clone(), FontId::proportional((11.5 + 3.5 * s) * zs), text);
         painter.galley(r.center() - gl.size() * 0.5, gl, text);
     }
     // numbers of the species or the edge under the pointer
@@ -1539,7 +1649,7 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
             viewkit::tip(&painter, rect, p, &t, dark);
         }
     }
-    ui.label(RichText::new(format!("{} of {} edges shown; edge width and colour follow the flux, node size the flux through it, node colour the mole fraction (logarithmic); arcs above or below run against the layout", edges.len(), g.n_edges_total.max(g.edges.len()))).small().weak());
+    ui.label(RichText::new(format!("{} of {} edges shown; drag to pan, scroll to zoom, double-click to fit; edge width and colour follow the flux, node size the flux through it, node colour the mole fraction (logarithmic)", edges.len(), g.n_edges_total.max(g.edges.len()))).small().weak());
     // the largest fluxes as a list
     ui.add_space(4.0);
     ui.label(RichText::new("largest fluxes").strong());
@@ -1551,8 +1661,21 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
 impl ChemView {
     /// Reaction-path diagrams of the shown reactor: element and instant selectors, flux threshold, the graph.
     fn pathways(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool]) {
-        let comp = self.comp.clone();
-        let cases: Vec<(usize, &CaseResult)> = enabled(results, on).into_iter().filter(|(_, r)| r.pathways.iter().any(|g| g.comp == comp)).collect();
+        let enabled_cases = enabled(results, on);
+        let mut path_comps: Vec<String> = vec![];
+        for (_, r) in &enabled_cases {
+            for g in &r.pathways {
+                if !path_comps.contains(&g.comp) {
+                    path_comps.push(g.comp.clone());
+                }
+            }
+        }
+        let comp = if !self.comp.is_empty() && path_comps.contains(&self.comp) {
+            self.comp.clone()
+        } else {
+            path_comps.first().cloned().unwrap_or_default()
+        };
+        let cases: Vec<(usize, &CaseResult)> = enabled_cases.into_iter().filter(|(_, r)| r.pathways.iter().any(|g| g.comp == comp)).collect();
         if cases.is_empty() {
             ui.label(RichText::new("No reaction-path diagrams for this reactor: they are computed for a Reactor Time History (Cantera) at the ignition, the peak of the heat release and the end of the run.").weak());
             return;
@@ -1582,6 +1705,16 @@ impl ChemView {
             Some(t) => (0..snaps.len()).min_by(|a, b| (snaps[*a].time - t).abs().partial_cmp(&(snaps[*b].time - t).abs()).unwrap_or(Ordering::Equal)).unwrap_or(0),
             None => snaps.iter().position(|g| g.label.contains("ignition")).unwrap_or(snaps.len() - 1),
         };
+        if path_comps.len() > 1 && reactors(results).is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("reactor");
+                egui::ComboBox::from_id_salt("chem_path_comp").selected_text(comp.clone()).show_ui(ui, |ui| {
+                    for c in &path_comps {
+                        ui.selectable_value(&mut self.comp, c.clone(), c);
+                    }
+                });
+            });
+        }
         if cases.len() > 1 {
             ui.horizontal(|ui| {
                 ui.label("case");
@@ -1613,11 +1746,14 @@ impl ChemView {
             ui.label(format!("{} of the largest flux", fmt2(self.path_thr)));
             ui.separator();
             ui.checkbox(&mut self.path_labels, "flux labels").on_hover_text("Print the flux on the strong edges (kmol of atoms per m³ and s)");
+            if ui.small_button("Fit").on_hover_text("Reset zoom and center the reaction-path graph").clicked() {
+                self.path_cam.fitted = false;
+            }
         });
         ui.add_space(4.0);
         let g = snaps[cur];
         ui.label(RichText::new(format!("{comp}: flux of {} atoms at {}, t = {} s, T = {} K, p = {} bar", g.element, g.label, fmt2(g.time), fmt2(g.temperature), fmt2(g.pressure * 1e-5))).strong());
-        draw_graph(ui, g, self.path_thr, self.path_labels, &self.search);
+        draw_graph(ui, g, self.path_thr, self.path_labels, &self.search, &mut self.path_cam);
     }
 }
 

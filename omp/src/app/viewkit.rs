@@ -639,14 +639,23 @@ pub fn axis_chips(ui: &mut egui::Ui, resp: &egui::Response, tr: &PlotTransform, 
     let frame = *tr.frame();
     let (_, tc, wall) = theme(ui.visuals().dark_mode);
     let dark = ui.visuals().dark_mode;
-    let chip = |ui: &mut egui::Ui, which: &str, name: &str, native: &str, right: bool| {
+    let chip = |ui: &mut egui::Ui, which: &str, name: &str, native: &str, right: bool, x_rect: Option<Rect>| -> Rect {
         let sel = UnitSel::get(&ctx, native);
         let text = axis_text(name, &sel.shown);
         let editable = !omp::units::alternatives(native).is_empty();
         let painter = ui.painter_at(frame.expand(2.0));
         let g = painter.layout_no_wrap(text, FontId::proportional(11.0), tc);
         let size = g.size() + Vec2::new(if editable { 21.0 } else { 10.0 }, 4.0);
-        let pos = if right { Pos2::new(frame.right() - size.x - 4.0, frame.bottom() - size.y - 4.0) } else { Pos2::new(frame.left() + 4.0, frame.top() + 3.0) };
+        let pos = if right {
+            Pos2::new(frame.right() - size.x - 4.0, frame.bottom() - size.y - 4.0)
+        } else {
+            let y_base = frame.bottom() - size.y - 4.0;
+            let y = match x_rect {
+                Some(xr) if frame.left() + 4.0 + size.x + 6.0 > xr.left() => (xr.top() - size.y - 4.0).max(frame.top() + 3.0),
+                _ => y_base,
+            };
+            Pos2::new(frame.left() + 4.0, y)
+        };
         let r = Rect::from_min_size(pos, size);
         let id = resp.id.with(("axis_chip", which));
         let cr = ui.interact(r, id, if editable { egui::Sense::click() } else { egui::Sense::hover() });
@@ -660,12 +669,11 @@ pub fn axis_chips(ui: &mut egui::Ui, resp: &egui::Response, tr: &PlotTransform, 
             let cr = cr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to change the unit");
             egui::Popup::menu(&cr).show(|ui| unit_rows(ui, &sel));
         }
+        r
     };
-    if let Some((n, u)) = x {
-        chip(ui, "x", n, u, true);
-    }
+    let x_rect = x.map(|(n, u)| chip(ui, "x", n, u, true, None));
     if let Some((n, u)) = y {
-        chip(ui, "y", n, u, false);
+        chip(ui, "y", n, u, false, x_rect);
     }
     resp.context_menu(|ui| {
         let mut on = legend_on(ui.ctx());
@@ -828,7 +836,8 @@ impl Hover {
         let frame = *tr.frame();
         let painter = ui.painter_at(frame);
         let px = tr.position_from_point_x(x);
-        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, Color32::from_white_alpha(80)));
+        let line_col = if dark { Color32::from_white_alpha(80) } else { Color32::from_black_alpha(70) };
+        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, line_col));
         for (_, col, y, _) in &self.rows {
             let c = tr.position_from_point(&PlotPoint::new(x, *y));
             painter.circle_filled(c, 5.5, Color32::from_black_alpha(200));
@@ -840,11 +849,14 @@ impl Hover {
         let font = FontId::proportional(11.5);
         let head = painter.layout_no_wrap(format!("{x_name} = {}", fmt_unit(show(x), x_unit)).trim_end().to_string(), FontId::proportional(11.5), tc.gamma_multiply(0.8));
         let gal: Vec<_> = self.rows.iter().take(12).map(|(n, _, y, u)| painter.layout_no_wrap(format!("{n}: {}", fmt_unit(show_y(*y), u)).trim_end().to_string(), font.clone(), tc)).collect();
+        let more = (self.rows.len() > 12).then(|| painter.layout_no_wrap(format!("+{} more", self.rows.len() - 12), FontId::proportional(11.0), tc.gamma_multiply(0.7)));
         let lh = gal.iter().map(|g| g.size().y).fold(0.0, f32::max).max(13.0) + 2.0;
-        let w = gal.iter().map(|g| g.size().x + 14.0).fold(head.size().x, f32::max) + 12.0;
-        let h = head.size().y + lh * gal.len() as f32 + 12.0;
+        let w = gal.iter().map(|g| g.size().x + 14.0).fold(head.size().x, f32::max).max(more.as_ref().map(|m| m.size().x).unwrap_or(0.0)) + 12.0;
+        let more_h = more.as_ref().map(|m| m.size().y + 2.0).unwrap_or(0.0);
+        let h = head.size().y + lh * gal.len() as f32 + more_h + 12.0;
         let left = if px + 10.0 + w <= frame.right() { px + 10.0 } else { (px - 10.0 - w).max(frame.left() + 2.0) };
-        let r = Rect::from_min_size(Pos2::new(left, frame.top() + 26.0), Vec2::new(w, h));
+        let top = (frame.top() + 26.0).min(frame.bottom() - h - 2.0).max(frame.top() + 2.0);
+        let r = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, h));
         painter.rect_filled(r, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 225) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 230) });
         painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, wall.gamma_multiply(0.7)), StrokeKind::Inside);
         let mut y = r.top() + 6.0;
@@ -854,6 +866,9 @@ impl Hover {
             painter.circle_filled(Pos2::new(r.left() + 11.0, y + lh * 0.5 - 1.0), 3.5, row.1);
             painter.galley(Pos2::new(r.left() + 20.0, y), g, tc);
             y += lh;
+        }
+        if let Some(m) = more {
+            painter.galley(Pos2::new(r.left() + 6.0, y + 1.0), m, tc);
         }
     }
 }
@@ -1029,25 +1044,33 @@ pub fn trace_plots(ui: &mut egui::Ui, salt: &str, traces: &[Trace], x: (&str, &s
     let ctx = ui.ctx().clone();
     let xs = UnitSel::get(&ctx, x.1);
     let gap = ui.spacing().item_spacing.x;
-    let w = ((ui.available_width() - gap * (units.len() as f32 - 1.0)) / units.len() as f32).max(150.0);
+    let min_w = if units.len() >= 4 { 200.0 } else { 150.0 };
+    let w = ((ui.available_width() - gap * (units.len() as f32 - 1.0)) / units.len() as f32).max(min_w);
     let axis = egui::Id::unique((salt, "trace_axis", &xs.shown));
-    ui.horizontal(|ui| {
-        for unit in &units {
-            let ys = UnitSel::get(&ctx, unit);
-            let resp = with_legend(ui, plot((salt, "trace", *unit, &xs.shown, &ys.shown)).width(w).height(h).link_axis(axis, [true, false])).show(ui, |pu| {
-                let mut hv = Hover::begin(pu, Some(axis));
-                for t in traces.iter().filter(|t| t.unit == *unit) {
-                    hv.line(pu, t.label.clone(), t.color, 1.8, LineStyle::Solid, &ys.shown, ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))));
+    let draw_row = |ui: &mut egui::Ui| {
+        ui.horizontal(|ui| {
+            for unit in &units {
+                let ys = UnitSel::get(&ctx, unit);
+                let resp = with_legend(ui, plot((salt, "trace", *unit, &xs.shown, &ys.shown)).width(w).height(h).link_axis(axis, [true, false])).show(ui, |pu| {
+                    let mut hv = Hover::begin(pu, Some(axis));
+                    for t in traces.iter().filter(|t| t.unit == *unit) {
+                        hv.line(pu, t.label.clone(), t.color, 1.8, LineStyle::Solid, &ys.shown, ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))));
+                    }
+                    hv
+                });
+                if let Some(t) = now {
+                    now_line(ui, &resp.transform, xs.v(t), Color32::from_rgba_unmultiplied(255, 210, 60, 120));
                 }
-                hv
-            });
-            if let Some(t) = now {
-                now_line(ui, &resp.transform, xs.v(t), Color32::from_rgba_unmultiplied(255, 210, 60, 120));
+                resp.inner.paint(ui, &resp.transform, x.0, &xs.shown);
+                axis_chips(ui, &resp.response, &resp.transform, Some((x.0, x.1)), Some(("", unit)));
             }
-            resp.inner.paint(ui, &resp.transform, "t", &xs.shown);
-            axis_chips(ui, &resp.response, &resp.transform, Some((x.0, x.1)), Some(("", unit)));
-        }
-    });
+        });
+    };
+    if units.len() >= 4 {
+        egui::ScrollArea::horizontal().id_salt((salt, "trace_scroll")).show(ui, draw_row);
+    } else {
+        draw_row(ui);
+    }
 }
 
 /// A row of the value table of a single state: one value per column.
@@ -1087,8 +1110,11 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
                     for r in rows {
                         let ys = UnitSel::get(&ctx, &r.unit);
                         ui.label(egui::RichText::new(&r.label).color(r.color));
-                        for v in &r.vals {
-                            ui.label(fmt2(ys.v(*v)));
+                        for ci in 0..cols.len() {
+                            match r.vals.get(ci) {
+                                Some(v) => ui.label(fmt2(ys.v(*v))),
+                                None => ui.label("–"),
+                            };
                         }
                         ui.label(egui::RichText::new(&ys.shown).weak());
                         ui.end_row();
@@ -1097,23 +1123,47 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
             });
         });
         let gap = ui.spacing().item_spacing.x;
-        let w = ((ui.available_width() - gap * (units.len() as f32 - 1.0)) / units.len() as f32).max(150.0);
-        for unit in &units {
-            let ys = UnitSel::get(&ctx, unit);
-            let items: Vec<&StatRow> = rows.iter().filter(|r| r.unit == *unit).collect();
-            let labels: Vec<String> = items.iter().map(|r| r.label.clone()).collect();
-            let bars: Vec<Bar> = items.iter().enumerate().map(|(j, r)| Bar::new(j as f64, ys.v(r.vals.last().copied().unwrap_or(0.0))).name(&r.label).fill(r.color).width(0.6)).collect();
-            let n = items.len();
-            let resp = plot(("static_bars", salt, *unit, &ys.shown))
-                .width(w)
-                .height(h)
-                .x_axis_formatter(move |m, _| {
-                    let i = m.value.round();
-                    if (m.value - i).abs() < 1e-6 && i >= 0.0 { labels.get(i as usize).map(|l| if l.chars().count() > 14 { format!("{}…", l.chars().take(13).collect::<String>()) } else { l.clone() }).unwrap_or_default() } else { String::new() }
-                })
-                .x_grid_spacer(move |_| (0..n).map(|i| GridMark { value: i as f64, step_size: 1.0 }).collect())
-                .show(ui, |pu| pu.bar_chart(BarChart::new("", bars)));
-            axis_chips(ui, &resp.response, &resp.transform, None, Some((cols.last().copied().unwrap_or(""), unit)));
+        let min_w = if units.len() >= 4 { 200.0 } else { 150.0 };
+        let w = ((ui.available_width() - gap * (units.len() as f32 - 1.0)) / units.len() as f32).max(min_w);
+        let draw_bars = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                for unit in &units {
+                    let ys = UnitSel::get(&ctx, unit);
+                    let items: Vec<&StatRow> = rows.iter().filter(|r| r.unit == *unit).collect();
+                    let labels: Vec<String> = items.iter().map(|r| r.label.clone()).collect();
+                    let vals: Vec<f64> = items.iter().map(|r| ys.v(r.vals.last().copied().unwrap_or(0.0))).collect();
+                    let bars: Vec<Bar> = items.iter().zip(&vals).enumerate().map(|(j, (r, v))| Bar::new(j as f64, *v).name(&r.label).fill(r.color).width(0.6)).collect();
+                    let n = items.len();
+                    let resp = plot(("static_bars", salt, *unit, &ys.shown))
+                        .width(w)
+                        .height(h)
+                        .x_axis_formatter(move |m, _| {
+                            let i = m.value.round();
+                            if (m.value - i).abs() < 1e-6 && i >= 0.0 { labels.get(i as usize).map(|l| if l.chars().count() > 14 { format!("{}…", l.chars().take(13).collect::<String>()) } else { l.clone() }).unwrap_or_default() } else { String::new() }
+                        })
+                        .x_grid_spacer(move |_| (0..n).map(|i| GridMark { value: i as f64, step_size: 1.0 }).collect())
+                        .show(ui, |pu| {
+                            axis_input(pu, [true, true]);
+                            pu.bar_chart(BarChart::new("", bars).allow_hover(false));
+                        });
+                    let frame = *resp.transform.frame();
+                    if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| frame.contains(*p)) {
+                        let pv = resp.transform.value_from_position(p);
+                        let j = pv.x.round() as isize;
+                        if j >= 0 && (j as usize) < items.len() && (pv.x - j as f64).abs() <= 0.4 {
+                            let idx = j as usize;
+                            let txt = format!("{}: {}", items[idx].label, fmt_unit(vals[idx], &ys.shown));
+                            tip(&ui.painter_at(frame), frame, p, &txt, ui.visuals().dark_mode);
+                        }
+                    }
+                    axis_chips(ui, &resp.response, &resp.transform, None, Some((cols.last().copied().unwrap_or(""), unit)));
+                }
+            });
+        };
+        if units.len() >= 4 {
+            egui::ScrollArea::horizontal().id_salt((salt, "static_bars_scroll")).show(ui, draw_bars);
+        } else {
+            draw_bars(ui);
         }
     });
 }
@@ -1210,9 +1260,11 @@ pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, 
     }
     let ctx = ui.ctx().clone();
     let ys = UnitSel::get(&ctx, unit);
+    let fs = UnitSel::get(&ctx, "Hz");
     let conv = |c: &FreqCurve| -> Vec<[f64; 2]> { c.z.iter().map(|z| [ys.v(z[0]), ys.v(z[1])]).collect() };
     let data: Vec<Vec<[f64; 2]>> = curves.iter().map(conv).collect();
-    let resp = with_legend(ui, plot((salt, "nyquist", &ys.shown)).width(w).height(h).data_aspect(1.0).allow_axis_zoom_drag(true)).show(ui, |pu| {
+    let resp = with_legend(ui, plot((salt, "nyquist", &ys.shown)).width(w).height(h).data_aspect(1.0)).show(ui, |pu| {
+        axis_input(pu, [true, true]);
         for (c, d) in curves.iter().zip(&data) {
             pu.line(Line::new(c.label.clone(), PlotPoints::from(d.clone())).color(c.color).width(1.8));
             pu.line(Line::new("", PlotPoints::from(d.iter().map(|p| [p[0], -p[1]]).collect::<Vec<_>>())).color(c.color.gamma_multiply(0.45)).style(LineStyle::dashed_dense()).allow_hover(false));
@@ -1241,10 +1293,15 @@ pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, 
             let (c, q) = (&curves[ci], data[ci][k]);
             let s = tr.position_from_point(&PlotPoint::new(q[0], q[1]));
             let painter = ui.painter_at(*tr.frame());
-            painter.circle_stroke(s, 6.0, Stroke::new(1.5, Color32::WHITE));
+            let dark = ui.visuals().dark_mode;
+            let ring_col = if dark { Color32::WHITE } else { Color32::from_gray(30) };
+            painter.circle_stroke(s, 6.0, Stroke::new(1.5, ring_col));
             let mag = q[0].hypot(q[1]);
-            let un = &ys.shown;
-            tip(&painter, *tr.frame(), p, &format!("{}\nf = {} Hz\nRe = {} {un}\nIm = {} {un}\n|z| = {} {un}  ∠ {}°", c.label, fmt2(c.f[k]), fmt2(q[0]), fmt2(q[1]), fmt2(mag), fmt2(q[1].atan2(q[0]).to_degrees())), ui.visuals().dark_mode);
+            let f_txt = fmt_unit(fs.v(c.f[k]), &fs.shown);
+            let re_txt = fmt_unit(q[0], &ys.shown);
+            let im_txt = fmt_unit(q[1], &ys.shown);
+            let mag_txt = fmt_unit(mag, &ys.shown);
+            tip(&painter, *tr.frame(), p, &format!("{}\nf = {f_txt}\nRe = {re_txt}\nIm = {im_txt}\n|z| = {mag_txt}  ∠ {}°", c.label, fmt2(q[1].atan2(q[0]).to_degrees())), dark);
         }
     }
     axis_chips(ui, &resp.response, &resp.transform, Some(("real part", unit)), Some(("imaginary part", unit)));
@@ -1544,11 +1601,17 @@ pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
                     ui.end_row();
                     continue;
                 };
-                // a shown unit with an offset (°C) only shifts the mean and the extremes
+                // an offset unit (°C) shifts mean and extremes; total RMS is sqrt(mean_shown^2 + (a * ac_rms)^2)
                 let d = |x: f64| fmt2(ys.a * x);
+                let ac_rms = s.ac_rms();
+                let rms_shown = if ys.b != 0.0 {
+                    (ys.v(s.mean).powi(2) + (ys.a * ac_rms).powi(2)).sqrt()
+                } else {
+                    ys.a * s.rms
+                };
                 ui.label(fmt2(ys.v(s.mean)));
-                ui.label(d(s.rms));
-                ui.label(d(s.ac_rms()));
+                ui.label(fmt2(rms_shown));
+                ui.label(fmt2(ys.a * ac_rms));
                 ui.label(d(s.pk_pk()));
                 ui.label(s.ripple_pct().map(|p| fmt_pct(p)).unwrap_or("–".into()));
                 ui.label(s.f0.map(fmt2).unwrap_or("–".into()));

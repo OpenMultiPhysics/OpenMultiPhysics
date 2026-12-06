@@ -113,7 +113,9 @@ fn header_define(file: &Path, name: &str) -> Option<String> {
 /// Version of FluidX3D (the CFD helpers are built from `fluidx3d/`), from the banner in its `info.cpp`.
 fn fluidx3d_version(root: &Path) -> Option<String> {
     let path = root.join("fluidx3d/src/info.cpp");
-    println!("cargo:rerun-if-changed={}", path.display());
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     let text = std::fs::read_to_string(path).ok()?;
     let key = "FluidX3D Version ";
     let i = text.find(key)? + key.len();
@@ -157,7 +159,10 @@ fn chrono_ref(root: &Path) -> Option<String> {
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
     };
     if let Some(p) = git(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={}", dir.join(p).display());
+        let full = dir.join(p);
+        if full.exists() {
+            println!("cargo:rerun-if-changed={}", full.display());
+        }
     }
     match git(&["rev-parse", "--abbrev-ref", "HEAD"])?.as_str() {
         "HEAD" => git(&["describe", "--tags", "--exact-match"]).or_else(|| git(&["rev-parse", "--short", "HEAD"])),
@@ -178,10 +183,14 @@ fn omp_version(manifest: &Path) -> String {
         let out = Command::new("git").arg("-C").arg(manifest).args(args).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    // rebuild when HEAD or the tags move (the file paths differ in a worktree, so ask git)
+    // rebuild when HEAD or the tags move (the file paths differ in a worktree, so ask git).
+    // Only watch paths that exist: a missing path like `packed-refs` in a fresh clone causes Cargo to treat the build script as permanently dirty.
     for p in ["HEAD", "packed-refs", "refs/tags"] {
         if let Some(path) = git(&["rev-parse", "--git-path", p]) {
-            println!("cargo:rerun-if-changed={}", manifest.join(path).display());
+            let full = manifest.join(path);
+            if full.exists() {
+                println!("cargo:rerun-if-changed={}", full.display());
+            }
         }
     }
     let tags_at_head = |pattern: &str| -> Vec<String> {
@@ -218,8 +227,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     let require_cantera = env_flag("OMP_REQUIRE_CANTERA");
-    for f in ["bridge/omp_cantera.cpp", "../cantera/data/gri30.yaml", "../cantera/data/h2o2.yaml", "bridge/omp_chrono.cpp", "bridge/omp_vehicle.cpp", "bridge/omp_cad.cpp", "bridge/omp_peri.cpp", "bridge/omp_accel.cpp", "bridge/omp_internal.h", "bridge/omp_chrono.h", "bridge/CMakeLists.txt"] {
+    for f in ["bridge/omp_cantera.cpp", "bridge/omp_chrono.cpp", "bridge/omp_vehicle.cpp", "bridge/omp_cad.cpp", "bridge/omp_peri.cpp", "bridge/omp_accel.cpp", "bridge/omp_internal.h", "bridge/omp_chrono.h", "bridge/CMakeLists.txt"] {
         println!("cargo:rerun-if-changed={f}");
+    }
+    for f in ["../cantera/data/gri30.yaml", "../cantera/data/h2o2.yaml"] {
+        if manifest.join(f).exists() {
+            println!("cargo:rerun-if-changed={f}");
+        }
     }
     let chrono_dir = env::var("OMP_CHRONO_DIR").map(PathBuf::from).unwrap_or_else(|_| root.join("build/chrono"));
     let Some(cfg) = find_config(&chrono_dir) else {

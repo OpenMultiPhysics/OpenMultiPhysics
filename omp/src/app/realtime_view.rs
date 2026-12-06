@@ -86,10 +86,15 @@ pub struct RealtimeView {
     ctrl_inputs: Vec<ControlInputState>,
     active_control: usize,
     pub view3d: View3D,
+    mag3d_overlay: super::mag3d::MagOverlay3d,
+    live_mag: Option<omp::mag::viz::MagViz>,
+    live_mag_3d: Option<omp::mag::viz::Mag3dViz>,
     selected_channels: Vec<usize>,
     channel_filter: String,
     history: VecDeque<(f64, Vec<f64>)>,
     window_s: f64,
+    default_window_s: f64,
+    split_by_unit: bool,
     show_plots: bool,
     show_hud: bool,
     /// When true, the `CaseResult` returned on stop is forwarded straight into `View::Results`.
@@ -117,10 +122,15 @@ impl Default for RealtimeView {
             ctrl_inputs: Vec::new(),
             active_control: 0,
             view3d: View3D { field: Field::None, ..Default::default() },
+            mag3d_overlay: super::mag3d::MagOverlay3d::default(),
+            live_mag: None,
+            live_mag_3d: None,
             selected_channels: Vec::new(),
             channel_filter: String::new(),
             history: VecDeque::new(),
             window_s: 10.0,
+            default_window_s: 10.0,
+            split_by_unit: true,
             show_plots: true,
             show_hud: true,
             save_on_stop: false,
@@ -148,6 +158,9 @@ impl RealtimeView {
         self.error = None;
         self.paused = false;
         self.speed = 1.0;
+        self.window_s = 10.0;
+        self.default_window_s = 10.0;
+        self.split_by_unit = true;
         self.show_warnings_detail = false;
         self.save_on_stop = false;
         self.last_result = None;
@@ -160,6 +173,9 @@ impl RealtimeView {
         self.view3d.fitted = false;
         self.view3d.follow = false;
         self.view3d.track = None;
+        self.mag3d_overlay.reset();
+        self.live_mag = None;
+        self.live_mag_3d = None;
 
         let wake_ctx = ctx.clone();
         let wake: Box<dyn Fn() + Send> = Box::new(move || wake_ctx.request_repaint());
@@ -233,15 +249,36 @@ impl RealtimeView {
                     if self.reference_snap.is_none() {
                         self.reference_snap = Some(frame.snap.clone());
                     }
-                    if self.history.back().is_some_and(|(t, _)| frame.sim_time + 1e-9 < *t) {
+                    if self.history.back().is_some_and(|(t, _)| frame.sim_time + 1e-15 < *t) {
                         self.history.clear();
                     }
-                    let duplicate = self.history.back().is_some_and(|(t, _)| (frame.sim_time - *t).abs() < 1e-12);
+                    let duplicate = self.history.back().is_some_and(|(t, _)| frame.sim_time <= *t);
                     if !frame.paused && !duplicate {
-                        let keep_span = self.window_s.max(30.0) + 2.0;
+                        let keep_span = (self.window_s * 3.5).max(self.default_window_s * 3.5).max(1e-12);
                         self.history.push_back((frame.sim_time, frame.sample.clone()));
                         while self.history.len() > 4000 || self.history.front().is_some_and(|(t, _)| frame.sim_time - *t > keep_span) {
                             self.history.pop_front();
+                        }
+                    }
+                    // Update live 2D/axi/device and 3D magnetics payloads for live 3D rendering
+                    if !frame.mag_2d_frames.is_empty()
+                        && let Some(mv) = self.live_mag.as_mut()
+                    {
+                        for (dom, fr) in mv.domains.iter_mut().zip(frame.mag_2d_frames.iter()) {
+                            dom.frames.clear();
+                            dom.frames.push(fr.clone());
+                        }
+                    }
+                    if let Some(dev_mv) = &frame.mag_devices {
+                        let mv = self.live_mag.get_or_insert_with(Default::default);
+                        mv.devices = dev_mv.devices.clone();
+                    }
+                    if !frame.mag_3d_frames.is_empty()
+                        && let Some(m3) = self.live_mag_3d.as_mut()
+                    {
+                        for (dom, fr) in m3.domains.iter_mut().zip(frame.mag_3d_frames.iter()) {
+                            dom.frames.clear();
+                            dom.frames.push(fr.clone());
                         }
                     }
                     self.frame = Some(*frame);
@@ -297,10 +334,21 @@ impl RealtimeView {
             })
             .collect();
         self.active_control = 0;
+        self.default_window_s = init.default_window_s;
+        self.live_mag = init.mag_static.clone();
+        self.live_mag_3d = init.mag_3d_static.clone();
+        self.mag3d_overlay.reset();
+        if init.mag_3d_static.is_some() {
+            self.view3d.field = Field::MagB;
+        } else {
+            self.view3d.field = Field::None;
+        }
         if self.init.is_some() {
             let n = init.channels.len();
             self.selected_channels.retain(|&i| i < n);
         } else {
+            self.speed = init.default_speed;
+            self.window_s = init.default_window_s;
             self.selected_channels = auto_select_channels(&init);
         }
         if let Some(v) = init.vehicles.first() {
@@ -331,7 +379,7 @@ impl RealtimeView {
                     ui.add_space(ui.available_height() * 0.25);
                     ui.heading("Real-Time Interactive Simulation");
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Drive vehicles, joints, motors and actuators interactively in real time with live 3D graphics and rolling telemetry plots.").weak());
+                    ui.label(RichText::new("Interactively drive vehicles, actuators, circuits, thermal networks, gas loops, refrigeration, magnetics, and PID controllers in real time with live telemetry plots and 3D graphics.").weak());
                     if let Some(err) = &self.error {
                         ui.add_space(10.0);
                         ui.colored_label(theme::error(ui.visuals().dark_mode), format!("Last session error: {err}"));
@@ -359,37 +407,46 @@ impl RealtimeView {
             }
         }
 
+        let has_3d = self.init.as_ref().is_none_or(|i| i.has_3d);
+
         // 1. Top Control & Telemetry Bar + Complexity / Slowdown Banner
         egui::Panel::top("rt_toolbar").show(ui, |ui| {
             action = self.top_bar(ui);
             self.warning_banner(ui);
         });
 
-        // 2. Left Interactive Drive Panel
+        // 2. Left Interactive Controls & Channels Panel
         egui::Panel::left("rt_controls")
-            .default_size(280.0)
+            .default_size(if has_3d { 280.0 } else { 315.0 })
             .min_size(220.0)
-            .max_size(420.0)
+            .max_size(440.0)
             .resizable(true)
             .show(ui, |ui| {
                 self.left_panel(ui);
             });
 
-        // 3. Bottom Dynamic Live Outputs Drawer (resizable / collapsible)
-        if self.show_plots {
-            egui::Panel::bottom("rt_plots")
-                .default_size(220.0)
-                .min_size(120.0)
-                .resizable(true)
-                .show(ui, |ui| {
-                    self.bottom_plots_drawer(ui);
-                });
-        }
+        if has_3d {
+            // 3. Bottom Dynamic Live Outputs Drawer (resizable / collapsible)
+            if self.show_plots {
+                egui::Panel::bottom("rt_plots")
+                    .default_size(220.0)
+                    .min_size(120.0)
+                    .resizable(true)
+                    .show(ui, |ui| {
+                        self.live_outputs_panel(ui, false);
+                    });
+            }
 
-        // 4. Center 3D Viewport + Game-Style HUD Overlay
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.center_viewport(ui);
-        });
+            // 4. Center 3D Viewport + Game-Style HUD Overlay
+            egui::CentralPanel::default().show(ui, |ui| {
+                self.center_viewport(ui);
+            });
+        } else {
+            // Non-mechanical model: replace the empty 3D viewport with a status banner and expanded live telemetry plots.
+            egui::CentralPanel::default().show(ui, |ui| {
+                self.non_mech_center(ui);
+            });
+        }
 
         action
     }
@@ -572,6 +629,14 @@ impl RealtimeView {
         let running = self.is_running();
         let dark = ui.visuals().dark_mode;
 
+        let has_3d = self.init.as_ref().is_none_or(|i| i.has_3d);
+        let base_speed = self.init.as_ref().map(|i| i.default_speed).unwrap_or(1.0);
+        let speed_presets: [f64; 4] = if (base_speed - 1.0).abs() < 1e-9 {
+            [0.25, 0.5, 1.0, 2.0]
+        } else {
+            [0.25 * base_speed, 0.5 * base_speed, base_speed, 2.0 * base_speed]
+        };
+
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -592,10 +657,11 @@ impl RealtimeView {
                 }
                 ui.separator();
                 ui.label(RichText::new("Speed").small().weak());
-                for &sp in &[0.25, 0.5, 1.0, 2.0] {
-                    let sel = (self.speed - sp).abs() < 1e-3;
-                    let txt = if sp == 1.0 { "1×".to_string() } else if sp == 2.0 { "2×".to_string() } else { format!("{sp}×") };
-                    if ui.selectable_label(sel, txt).clicked() {
+                for sp in speed_presets {
+                    let sel = (self.speed - sp).abs() <= sp.abs() * 1e-3;
+                    let txt = fmt_speed(sp);
+                    let tip = format!("Target simulation pace: {} per real second", fmt_span(sp));
+                    if ui.selectable_label(sel, txt).on_hover_text(tip).clicked() {
                         self.speed = sp;
                         self.send_cmd(RtCmd::SetSpeed(sp));
                     }
@@ -608,9 +674,14 @@ impl RealtimeView {
                 {
                     action = RtUiAction::StopRequested { save: false };
                 }
+                let save_tip = if has_3d {
+                    "Stop and transfer recorded time-series and 3D animation frames into the Results view"
+                } else {
+                    "Stop and transfer recorded time-series channels into the Results view"
+                };
                 if ui
                     .add(egui::Button::new((icons::atom_colored(ic::SAVE, 14.0, Color32::WHITE), RichText::new("Stop & Save Results").color(Color32::WHITE))).fill(Color32::from_rgb(40, 130, 75)))
-                    .on_hover_text("Stop and transfer recorded time-series and 3D animation frames into the Results view")
+                    .on_hover_text(save_tip)
                     .clicked()
                 {
                     action = RtUiAction::StopRequested { save: true };
@@ -622,18 +693,25 @@ impl RealtimeView {
                 {
                     action = RtUiAction::LaunchRequested;
                 }
+                let save_tip = if has_3d {
+                    "Transfer the stopped real-time recording (time-series and 3D animation frames) into the Results view"
+                } else {
+                    "Transfer the stopped real-time recording (time-series channels) into the Results view"
+                };
                 if self.last_result.is_some()
                     && ui
                         .add(egui::Button::new((icons::atom_colored(ic::SAVE, 14.0, Color32::WHITE), RichText::new("Save Results").color(Color32::WHITE))).fill(Color32::from_rgb(40, 130, 75)))
-                        .on_hover_text("Transfer the stopped real-time recording (time-series and 3D animation frames) into the Results view")
+                        .on_hover_text(save_tip)
                         .clicked()
                 {
                     action = RtUiAction::SaveResults;
                 }
             }
 
-            ui.separator();
-            ui.toggle_value(&mut self.show_plots, (icons::atom(ic::CHART), "Live Plots")).on_hover_text("Toggle the rolling live-plots drawer");
+            if has_3d {
+                ui.separator();
+                ui.toggle_value(&mut self.show_plots, (icons::atom(ic::CHART), "Live Plots")).on_hover_text("Toggle the rolling live-plots drawer");
+            }
             if self.init.as_ref().is_some_and(|i| !i.vehicles.is_empty()) {
                 ui.toggle_value(&mut self.show_hud, (icons::atom(ic::VEHICLE), "HUD")).on_hover_text("Toggle the vehicle telemetry HUD overlay");
             }
@@ -642,20 +720,31 @@ impl RealtimeView {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if let Some(init) = &self.init {
-                    status_chip(ui, &format!("{} bodies · {} DOFs", init.body_count, init.dof_count), ui.visuals().weak_text_color(), dark);
+                    if init.has_3d {
+                        status_chip(ui, &format!("{} bodies · {} DOFs", init.body_count, init.dof_count), ui.visuals().weak_text_color(), dark);
+                    } else {
+                        let dom_lbl = if init.domains.is_empty() {
+                            "Non-mechanical".to_string()
+                        } else {
+                            init.domains.join(" · ")
+                        };
+                        status_chip(ui, &format!("{dom_lbl} · {} ch", init.channels.len()), ui.visuals().weak_text_color(), dark);
+                    }
                 }
                 if let Some(fr) = &self.frame {
+                    let dt_hint = self.init.as_ref().map(|i| i.dt).unwrap_or(1e-3);
                     status_chip(ui, &format!("{:.0} FPS", fr.fps), ui.visuals().text_color(), dark);
                     status_chip(ui, &format!("step: {:.2} ms", fr.step_ms), ui.visuals().text_color(), dark);
-                    let rtf_col = if fr.rtf >= 0.9 {
+                    let ratio = if fr.target_speed > 0.0 { fr.rtf / fr.target_speed } else { 1.0 };
+                    let rtf_col = if ratio >= 0.9 {
                         if dark { Color32::from_rgb(100, 215, 125) } else { Color32::from_rgb(20, 130, 50) }
-                    } else if fr.rtf >= 0.6 {
+                    } else if ratio >= 0.6 {
                         theme::warn(dark)
                     } else {
                         theme::error(dark)
                     };
-                    status_chip(ui, &format!("RTF: {:.2}×", fr.rtf), rtf_col, dark);
-                    status_chip(ui, &format!("t = {:.2} s", fr.sim_time), ui.visuals().strong_text_color(), dark);
+                    status_chip(ui, &format!("RTF: {}", fmt_speed(fr.rtf)), rtf_col, dark);
+                    status_chip(ui, &format!("t = {}", fmt_sim_time(fr.sim_time, dt_hint)), ui.visuals().strong_text_color(), dark);
                 }
             });
         });
@@ -690,8 +779,16 @@ impl RealtimeView {
                 ui.horizontal_wrapped(|ui| {
                     icons::show(ui, ic::WARNING, 15.0, accent);
                     if slow {
-                        let rtf = self.frame.as_ref().map(|f| f.rtf).unwrap_or(0.0);
-                        ui.label(RichText::new(format!("Running slower than real time ({rtf:.2}×) — try lowering target speed or simplifying the model.")).color(accent).strong());
+                        let (rtf, tgt) = self.frame.as_ref().map(|f| (f.rtf, f.target_speed)).unwrap_or((0.0, 1.0));
+                        ui.label(
+                            RichText::new(format!(
+                                "Running slower than target speed ({} vs {}) — try lowering target speed or simplifying the model.",
+                                fmt_speed(rtf),
+                                fmt_speed(tgt),
+                            ))
+                            .color(accent)
+                            .strong(),
+                        );
                     } else if let Some(a) = &self.assessment {
                         ui.label(RichText::new(&a.summary).color(accent).strong());
                     }
@@ -735,7 +832,15 @@ impl RealtimeView {
 
         // Snapshot metadata so we can mutate `self.veh_inputs`, `self.ctrl_inputs`, `self.view3d` freely
         let vehicles: Vec<(usize, u32, String, bool)> = init.vehicles.iter().map(|v| (v.index, v.comp_id, v.comp_name.clone(), v.is_tracked)).collect();
-        let controls: Vec<(usize, String, String, String, f64)> = init.controls.iter().map(|c| (c.id, c.comp_name.clone(), c.label.clone(), c.unit.clone(), c.initial)).collect();
+        let controls: Vec<(usize, String, String, String, f64, bool)> = init
+            .controls
+            .iter()
+            .map(|c| {
+                let low = c.label.to_lowercase();
+                let is_switch = c.min == 0.0 && c.max == 1.0 && (low.contains("enable") || low.contains("switch"));
+                (c.id, c.comp_name.clone(), c.label.clone(), c.unit.clone(), c.initial, is_switch)
+            })
+            .collect();
         let channels: Vec<(String, String, String)> = init.channels.clone();
 
         egui::ScrollArea::vertical().id_salt("rt_left_scroll").show(ui, |ui| {
@@ -890,7 +995,7 @@ impl RealtimeView {
                 }
                 ui.add_space(4.0);
 
-                for (ci, (ctrl_id, comp_name, label, unit, initial)) in controls.iter().enumerate() {
+                for (ci, (ctrl_id, comp_name, label, unit, initial, is_switch)) in controls.iter().enumerate() {
                     let mut cmd_to_send: Option<RtCmd> = None;
                     if let Some(cst) = self.ctrl_inputs.get_mut(ci) {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -904,50 +1009,85 @@ impl RealtimeView {
                                     ui.label(RichText::new(format!("{comp_name}: {label}")).strong());
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(fmt_unit(cst.value, unit)).monospace().small());
-                                });
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
-                                    cst.manual = true;
-                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                                }
-                                if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
-                                    cst.manual = false;
-                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
-                                }
-                                if ui.small_button("0").on_hover_text("Set to zero").clicked() {
-                                    cst.value = 0.0_f64.clamp(cst.min, cst.max);
-                                    cst.manual = true;
-                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                                }
-                                if cst.min == 0.0 && cst.max == 1.0 && ui.small_button("1").on_hover_text("Set to 1 (full / enabled)").clicked() {
-                                    cst.value = 1.0;
-                                    cst.manual = true;
-                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
-                                }
-                                if ui.small_button("Reset").on_hover_text("Reset to initial value").clicked() {
-                                    cst.value = *initial;
-                                    cst.manual = true;
-                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                                }
-                                ui.toggle_value(&mut cst.show_range, "±").on_hover_text("Edit slider min / max range");
-                            });
-                            if ui.add(egui::Slider::new(&mut cst.value, cst.min..=cst.max).max_decimals(3)).changed() {
-                                cst.manual = true;
-                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                            }
-                            if cst.show_range {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("min").small().weak());
-                                    ui.add(egui::DragValue::new(&mut cst.min).speed(0.1));
-                                    ui.label(RichText::new("max").small().weak());
-                                    ui.add(egui::DragValue::new(&mut cst.max).speed(0.1));
-                                    if cst.max <= cst.min {
-                                        cst.max = cst.min + 1e-3;
+                                    if *is_switch {
+                                        let on = cst.value >= 0.5;
+                                        let col = if on {
+                                            if ui.visuals().dark_mode { Color32::from_rgb(100, 215, 125) } else { Color32::from_rgb(20, 130, 50) }
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        };
+                                        ui.label(RichText::new(if on { "ON" } else { "OFF" }).monospace().small().strong().color(col));
+                                    } else {
+                                        ui.label(RichText::new(fmt_unit(cst.value, unit)).monospace().small());
                                     }
-                                    cst.value = cst.value.clamp(cst.min, cst.max);
                                 });
+                            });
+                            if *is_switch {
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
+                                        cst.manual = true;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                    }
+                                    if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
+                                        cst.manual = false;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
+                                    }
+                                    ui.separator();
+                                    let is_on = cst.value >= 0.5;
+                                    if ui.selectable_label(!is_on, "OFF").clicked() {
+                                        cst.value = 0.0;
+                                        cst.manual = true;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 0.0 });
+                                    }
+                                    if ui.selectable_label(is_on, RichText::new("ON").strong()).clicked() {
+                                        cst.value = 1.0;
+                                        cst.manual = true;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
+                                    }
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
+                                        cst.manual = true;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                    }
+                                    if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
+                                        cst.manual = false;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
+                                    }
+                                    if ui.small_button("0").on_hover_text("Set to zero").clicked() {
+                                        cst.value = 0.0_f64.clamp(cst.min, cst.max);
+                                        cst.manual = true;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                    }
+                                    if cst.min == 0.0 && cst.max == 1.0 && ui.small_button("1").on_hover_text("Set to 1 (full / enabled)").clicked() {
+                                        cst.value = 1.0;
+                                        cst.manual = true;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
+                                    }
+                                    if ui.small_button("Reset").on_hover_text("Reset to initial value").clicked() {
+                                        cst.value = *initial;
+                                        cst.manual = true;
+                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                    }
+                                    ui.toggle_value(&mut cst.show_range, "±").on_hover_text("Edit slider min / max range");
+                                });
+                                if ui.add(egui::Slider::new(&mut cst.value, cst.min..=cst.max).max_decimals(3)).changed() {
+                                    cst.manual = true;
+                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                }
+                                if cst.show_range {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("min").small().weak());
+                                        ui.add(egui::DragValue::new(&mut cst.min).speed(0.1));
+                                        ui.label(RichText::new("max").small().weak());
+                                        ui.add(egui::DragValue::new(&mut cst.max).speed(0.1));
+                                        if cst.max <= cst.min {
+                                            cst.max = cst.min + 1e-3;
+                                        }
+                                        cst.value = cst.value.clamp(cst.min, cst.max);
+                                    });
+                                }
                             }
                         });
                     }
@@ -1007,37 +1147,132 @@ impl RealtimeView {
         });
     }
 
-    fn bottom_plots_drawer(&mut self, ui: &mut egui::Ui) {
+    /// Central workspace for pure non-mechanical models (electrical, thermal, gas, refrigeration,
+    /// magnetics, control): shows a clean domain status banner and full-height live telemetry plots
+    /// in place of an empty 3D mechanical viewport.
+    fn non_mech_center(&mut self, ui: &mut egui::Ui) {
+        let Some(init) = self.init.as_ref() else {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.35);
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Initializing real-time solver…").weak());
+                });
+            });
+            return;
+        };
+
+        let dark = ui.visuals().dark_mode;
+        let accent = theme::accent(dark);
+        let banner_bg = if dark {
+            Color32::from_rgba_unmultiplied(32, 46, 64, 140)
+        } else {
+            Color32::from_rgba_unmultiplied(232, 241, 250, 210)
+        };
+        let dom_lbl = if init.domains.is_empty() {
+            "Non-Mechanical Live Simulation".to_string()
+        } else {
+            format!("{} Live Simulation", init.domains.join(" + "))
+        };
+        let n_ctrl = init.controls.len();
+        let dt_str = fmt_span(init.dt);
+        let speed_str = fmt_span(self.speed);
+        let ctrl_str = if n_ctrl == 0 {
+            "no live controls".to_string()
+        } else if n_ctrl == 1 {
+            "1 live control".to_string()
+        } else {
+            format!("{n_ctrl} live controls")
+        };
+
+        egui::Frame::new()
+            .fill(banner_bg)
+            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, ic::CHART, 16.0, accent);
+                    ui.label(RichText::new(dom_lbl).strong().color(accent));
+                    ui.separator();
+                    ui.label(RichText::new(format!("dt = {dt_str} · pace = {speed_str}/s · {ctrl_str}")).monospace().small());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let tip = if n_ctrl > 0 {
+                            "A/D or ←/→: nudge control · P: pause · R: reset"
+                        } else {
+                            "P: pause · R: reset"
+                        };
+                        ui.label(RichText::new(tip).small().weak());
+                    });
+                });
+            });
+        ui.add_space(6.0);
+        self.live_outputs_panel(ui, true);
+    }
+
+    fn live_outputs_panel(&mut self, ui: &mut egui::Ui, expanded: bool) {
         let Some(init) = &self.init else {
             ui.label(RichText::new("Waiting for simulation data…").weak());
             return;
         };
 
+        let base_w = self.default_window_s.max(1e-12);
+        let win_presets = [0.5 * base_w, base_w, 2.0 * base_w, 3.0 * base_w];
+
+        // Count distinct units among selected channels so we know whether splitting is useful.
+        let mut unit_groups: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+        for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
+            let Some((_, _, unit)) = init.channels.get(ch_idx) else { continue };
+            if let Some(grp) = unit_groups.iter_mut().find(|(u, _)| u == unit) {
+                grp.1.push((trace_i, ch_idx));
+            } else if unit_groups.len() < 3 {
+                unit_groups.push((unit.clone(), vec![(trace_i, ch_idx)]));
+            } else if let Some(last) = unit_groups.last_mut() {
+                if !last.0.contains(unit.as_str()) && !unit.is_empty() {
+                    if !last.0.is_empty() {
+                        last.0.push_str(" / ");
+                    }
+                    last.0.push_str(unit);
+                }
+                last.1.push((trace_i, ch_idx));
+            }
+        }
+        let multi_unit = unit_groups.len() > 1;
+
         // Header bar
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Live Outputs").strong());
             ui.separator();
             ui.label(RichText::new("Window:").small().weak());
-            for &w in &[5.0, 10.0, 20.0, 30.0] {
-                if ui.selectable_label((self.window_s - w).abs() < 0.1, format!("{w:.0}s")).clicked() {
+            for w in win_presets {
+                let sel = (self.window_s - w).abs() <= w * 0.05;
+                if ui.selectable_label(sel, fmt_span(w)).clicked() {
                     self.window_s = w;
                 }
             }
             if ui.small_button("Clear history").clicked() {
                 self.history.clear();
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Hide live plots drawer").clicked() {
-                    self.show_plots = false;
-                }
-            });
+            if expanded && multi_unit {
+                ui.separator();
+                ui.toggle_value(&mut self.split_by_unit, "Split by unit")
+                    .on_hover_text("Plot channels with different physical units on separate stacked axes");
+            }
+            if !expanded {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Hide live plots drawer").clicked() {
+                        self.show_plots = false;
+                    }
+                });
+            }
         });
 
         // Live Numeric Readouts strip
         if !self.selected_channels.is_empty() {
             let latest = self.frame.as_ref().map(|f| f.sample.as_slice());
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                 for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
                     let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
                     let col = viewkit::pal(trace_i);
@@ -1047,17 +1282,37 @@ impl RealtimeView {
                         .unwrap_or_else(|| "–".into());
                     egui::Frame::new()
                         .fill(ui.visuals().extreme_bg_color)
+                        .stroke(Stroke::new(1.0, col.gamma_multiply(0.35)))
                         .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .inner_margin(egui::Margin::symmetric(if expanded { 8 } else { 6 }, if expanded { 4 } else { 2 }))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().item_spacing.x = 5.0;
                                 let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                                 ui.painter().circle_filled(dot_r.center(), 3.5, col);
                                 ui.label(RichText::new(format!("{comp}: {name}")).small().weak());
-                                ui.label(RichText::new(val_txt).monospace().small().strong());
+                                let val_rt = RichText::new(val_txt).monospace().strong();
+                                ui.label(if expanded { val_rt } else { val_rt.small() });
                             });
                         });
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        if let Some(mt) = self.frame.as_ref().and_then(|f| f.mag_telemetry.as_ref())
+            && !init.has_3d
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Magnetics:").small().strong());
+                ui.label(RichText::new(format!("|B|_pk = {}", fmt_unit(mt.peak_b_t, "T"))).monospace().small());
+                ui.label(RichText::new(format!("W_m = {}", fmt_unit(mt.stored_energy_j, "J"))).monospace().small());
+                let p_loss = mt.core_loss_w + mt.eddy_loss_w + mt.copper_loss_w;
+                if p_loss > 1e-9 {
+                    ui.label(RichText::new(format!("P_loss = {}", fmt_unit(p_loss, "W"))).monospace().small());
+                }
+                if mt.max_em_force_or_torque > 1e-9 {
+                    ui.label(RichText::new(format!("F/T_em = {}", fmt2(mt.max_em_force_or_torque))).monospace().small());
                 }
             });
             ui.add_space(2.0);
@@ -1073,31 +1328,71 @@ impl RealtimeView {
         let t_now = self.frame.as_ref().map(|f| f.sim_time).unwrap_or(0.0);
         let t_lo = (t_now - self.window_s).max(0.0);
         let t_hi = t_lo + self.window_s;
+        let (t_scale, x_label) = time_axis_scale(self.window_s);
+        let t_margin = 0.05 * self.window_s;
 
-        Plot::new("rt_live_plot")
-            .legend(Legend::default())
-            .allow_scroll(false)
-            .allow_drag(false)
-            .allow_zoom(false)
-            .x_axis_label("t [s]")
-            .show(ui, |pu| {
-                pu.set_plot_bounds_x(t_lo..=t_hi);
-                for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
-                    let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
-                    let label = if unit.is_empty() {
-                        format!("{comp}: {name}")
-                    } else {
-                        format!("{comp}: {name} [{unit}]")
-                    };
-                    let pts: Vec<[f64; 2]> = self
-                        .history
-                        .iter()
-                        .filter(|(t, _)| *t >= t_lo - 0.1)
-                        .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t, v]))
-                        .collect();
-                    pu.line(Line::new(label, PlotPoints::from(pts)).color(viewkit::pal(trace_i)).width(1.8));
+        if expanded && self.split_by_unit && multi_unit {
+            let n_groups = unit_groups.len();
+            let avail_h = ui.available_height();
+            let each_h = ((avail_h - (n_groups as f32) * 24.0) / n_groups as f32).max(110.0);
+            for (gi, (unit_lbl, traces)) in unit_groups.iter().enumerate() {
+                if !unit_lbl.is_empty() {
+                    ui.label(RichText::new(format!("[{unit_lbl}]")).small().weak().strong());
                 }
-            });
+                let mut plot = Plot::new(("rt_live_plot_grp", gi, unit_lbl.as_str()))
+                    .legend(Legend::default())
+                    .height(each_h)
+                    .allow_scroll(false)
+                    .allow_drag(false)
+                    .allow_zoom(false);
+                if gi + 1 == n_groups {
+                    plot = plot.x_axis_label(x_label);
+                }
+                plot.show(ui, |pu| {
+                    pu.set_plot_bounds_x((t_lo * t_scale)..=(t_hi * t_scale));
+                    for &(trace_i, ch_idx) in traces {
+                        let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                        let label = if unit.is_empty() {
+                            format!("{comp}: {name}")
+                        } else {
+                            format!("{comp}: {name} [{unit}]")
+                        };
+                        let pts: Vec<[f64; 2]> = self
+                            .history
+                            .iter()
+                            .filter(|(t, _)| *t >= t_lo - t_margin)
+                            .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t * t_scale, v]))
+                            .collect();
+                        pu.line(Line::new(label, PlotPoints::from(pts)).color(viewkit::pal(trace_i)).width(1.8));
+                    }
+                });
+            }
+        } else {
+            Plot::new("rt_live_plot")
+                .legend(Legend::default())
+                .allow_scroll(false)
+                .allow_drag(false)
+                .allow_zoom(false)
+                .x_axis_label(x_label)
+                .show(ui, |pu| {
+                    pu.set_plot_bounds_x((t_lo * t_scale)..=(t_hi * t_scale));
+                    for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
+                        let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                        let label = if unit.is_empty() {
+                            format!("{comp}: {name}")
+                        } else {
+                            format!("{comp}: {name} [{unit}]")
+                        };
+                        let pts: Vec<[f64; 2]> = self
+                            .history
+                            .iter()
+                            .filter(|(t, _)| *t >= t_lo - t_margin)
+                            .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t * t_scale, v]))
+                            .collect();
+                        pu.line(Line::new(label, PlotPoints::from(pts)).color(viewkit::pal(trace_i)).width(1.8));
+                    }
+                });
+        }
     }
 
     fn center_viewport(&mut self, ui: &mut egui::Ui) {
@@ -1114,11 +1409,23 @@ impl RealtimeView {
         };
 
         // Compact 3D viewport toolbar
+        let has_live_m3d = omp::mag::viz::has_mag3d_frames(&self.live_mag_3d);
+        let has_live_mag_ov = super::mag3d::MagOverlay3d::has_data(self.live_mag.as_ref(), self.live_mag_3d.as_ref());
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.view3d.show_ground, "ground");
             ui.checkbox(&mut self.view3d.show_names, "labels");
             ui.checkbox(&mut self.view3d.show_axes, "axes");
             ui.checkbox(&mut self.view3d.show_glyphs, "glyphs");
+            if has_live_m3d || has_live_mag_ov {
+                ui.menu_button("Magnetics", |ui| {
+                    self.mag3d_overlay.tree_with_3d(
+                        ui,
+                        self.live_mag.as_ref(),
+                        self.live_mag_3d.as_ref(),
+                        &mut self.view3d.mag3d,
+                    );
+                });
+            }
             self.view3d.follow_menu(ui, "rt_follow", &init.visuals);
             if ui.small_button("Fit").clicked() {
                 self.view3d.fitted = false;
@@ -1126,6 +1433,32 @@ impl RealtimeView {
         });
 
         let vp_rect = ui.available_rect_before_wrap();
+        let dark = ui.visuals().dark_mode;
+        let ui_time = ui.input(|i| i.time);
+        let cmap = self.view3d.cmap;
+        let cm = move |t: f32| -> Color32 {
+            match cmap {
+                Some(c) => {
+                    let x = c.eval(t as f64);
+                    Color32::from_rgb(x[0], x[1], x[2])
+                }
+                None => super::view3d::colormap(t),
+            }
+        };
+        let mag_out = if has_live_mag_ov {
+            self.mag3d_overlay.frame(
+                self.live_mag.as_ref(),
+                self.live_mag_3d.as_ref(),
+                0,
+                &init.visuals,
+                &frame.snap,
+                &cm,
+                dark,
+                ui_time,
+            )
+        } else {
+            Default::default()
+        };
         let opts = DrawOpts {
             reference: self.reference_snap.as_ref(),
             animating: !self.paused,
@@ -1135,9 +1468,26 @@ impl RealtimeView {
             } else {
                 Some(String::new())
             },
+            surfaces: mag_out.surfaces,
+            meshes: mag_out.meshes,
+            lines3d: mag_out.lines3d,
+            polylines: mag_out.polylines,
+            dots: mag_out.dots,
+            arrows: mag_out.arrows,
+            legend: mag_out.legend,
+            bounds: mag_out.bounds,
+            mag_3d: self.mag3d_overlay.enabled.then_some(self.live_mag_3d.as_ref()).flatten(),
+            mag_3d_frame: 0,
             ..Default::default()
         };
-        self.view3d.show(ui, &init.visuals, &frame.snap, &opts);
+        let ev = self.view3d.show(ui, &init.visuals, &frame.snap, &opts);
+        if (has_live_m3d || has_live_mag_ov)
+            && let (Some(p), Some(pos)) = (ev.hover_point, ui.input(|i| i.pointer.hover_pos()))
+            && vp_rect.contains(pos)
+            && let Some(text) = self.mag3d_overlay.readout(self.live_mag.as_ref(), self.live_mag_3d.as_ref(), 0, p, ui_time)
+        {
+            super::viewkit::tip(&ui.painter().with_clip_rect(vp_rect), vp_rect, pos, &text, dark);
+        }
         // Clicking the 3D viewport clears keyboard focus from side-panel widgets so driving keys
         // (WASD / Arrows / Space / X) always go straight to the vehicle.
         if ui.input(|i| i.pointer.primary_pressed()) && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| vp_rect.contains(p))) {
@@ -1152,6 +1502,8 @@ impl RealtimeView {
             let telem = &frame.vehicles[vi];
             let drive_mode = self.veh_inputs.get(vi).map(|s| s.drive_mode).unwrap_or(0);
             paint_vehicle_hud(ui, vp_rect, telem, drive_mode);
+        } else if self.show_hud && let Some(mt) = &frame.mag_telemetry {
+            paint_mag_hud(ui, vp_rect, mt, dark);
         }
     }
 }
@@ -1189,9 +1541,111 @@ fn status_chip(ui: &mut egui::Ui, text: &str, color: Color32, dark: bool) {
         });
 }
 
+/// Formats a simulation speed multiplier or RTF compactly across picosecond-to-hour scales.
+fn fmt_speed(sp: f64) -> String {
+    if !sp.is_finite() || sp <= 0.0 {
+        return "0×".into();
+    }
+    if (sp - 1.0).abs() < 1e-6 {
+        "1×".into()
+    } else if sp >= 1000.0 {
+        if (sp / 1000.0 - (sp / 1000.0).round()).abs() < 1e-3 {
+            format!("{}k×", (sp / 1000.0).round() as i64)
+        } else {
+            format!("{:.1}k×", sp / 1000.0)
+        }
+    } else if sp >= 10.0 {
+        if (sp - sp.round()).abs() < 1e-3 {
+            format!("{}×", sp.round() as i64)
+        } else {
+            format!("{sp:.1}×")
+        }
+    } else if sp >= 0.1 {
+        if (sp - sp.round()).abs() < 1e-3 {
+            format!("{}×", sp.round() as i64)
+        } else {
+            format!("{}×", format!("{sp:.2}").trim_end_matches('0').trim_end_matches('.'))
+        }
+    } else {
+        format!("{sp:.1e}×")
+    }
+}
+
+/// Formats a simulated time span (window duration, dt, or speed rate) with engineering time units.
+fn fmt_span(secs: f64) -> String {
+    let a = secs.abs();
+    if a == 0.0 {
+        "0 s".into()
+    } else if a < 1e-9 {
+        fmt_compact_unit(secs * 1e12, "ps")
+    } else if a < 1e-6 {
+        fmt_compact_unit(secs * 1e9, "ns")
+    } else if a < 1e-3 {
+        fmt_compact_unit(secs * 1e6, "µs")
+    } else if a < 1.0 {
+        fmt_compact_unit(secs * 1e3, "ms")
+    } else if a >= 7200.0 {
+        fmt_compact_unit(secs / 3600.0, "h")
+    } else if a >= 300.0 {
+        fmt_compact_unit(secs / 60.0, "min")
+    } else {
+        fmt_compact_unit(secs, "s")
+    }
+}
+
+fn fmt_compact_unit(v: f64, unit: &str) -> String {
+    if (v - v.round()).abs() < 1e-3 && v.abs() >= 1.0 {
+        format!("{} {unit}", v.round() as i64)
+    } else if v.abs() >= 10.0 {
+        format!("{v:.1} {unit}")
+    } else {
+        format!("{v:.2} {unit}")
+    }
+}
+
+/// Formats the live simulation clock `t` at a resolution appropriate for `dt`.
+fn fmt_sim_time(t: f64, dt: f64) -> String {
+    if dt < 1e-9 {
+        format!("{:.2} ns", t * 1e9)
+    } else if dt < 1e-6 {
+        format!("{:.2} µs", t * 1e6)
+    } else if dt < 1e-4 && t < 1.0 {
+        format!("{:.2} ms", t * 1e3)
+    } else if t >= 3600.0 {
+        let h = (t / 3600.0).floor() as i64;
+        let m = ((t % 3600.0) / 60.0).floor() as i64;
+        format!("{h}h {m:02}m")
+    } else if dt < 1e-3 {
+        format!("{t:.3} s")
+    } else {
+        format!("{t:.2} s")
+    }
+}
+
+/// Returns `(scale, x_axis_label)` for rolling plots covering `window_s` simulated seconds.
+fn time_axis_scale(window_s: f64) -> (f64, &'static str) {
+    if window_s < 1e-6 {
+        (1e9, "t [ns]")
+    } else if window_s < 1e-3 {
+        (1e6, "t [µs]")
+    } else if window_s < 1.0 {
+        (1e3, "t [ms]")
+    } else if window_s >= 7200.0 {
+        (1.0 / 3600.0, "t [h]")
+    } else if window_s >= 300.0 {
+        (1.0 / 60.0, "t [min]")
+    } else {
+        (1.0, "t [s]")
+    }
+}
+
 /// Auto-selects up to 4 informative output channels when a real-time session becomes ready.
 fn auto_select_channels(init: &RtInit) -> Vec<usize> {
     let mut picked = Vec::new();
+    let is_noisy = |name: &str| {
+        let low = name.to_lowercase();
+        low.contains("wall time") || low.contains("violation") || low.contains("iterations")
+    };
     let mut pick_matching = |needle: &str| {
         if picked.len() >= 4 {
             return;
@@ -1212,12 +1666,30 @@ fn auto_select_channels(init: &RtInit) -> Vec<usize> {
         }
     } else {
         let mut seen_comps: HashSet<&str> = HashSet::new();
-        // 1. Prefer primary feedback channels of live-controllable components (e.g. Motor: speed)
+        // 1. Prefer primary feedback channels of live-controllable components (e.g. Motor: speed, V1: voltage)
         for ctrl in &init.controls {
             if picked.len() >= 2 {
                 break;
             }
-            for kw in ["speed", "speed reference", "angle", "position", "torque", "force", "output", "temperature", "pressure", "voltage"] {
+            for kw in [
+                "speed",
+                "speed reference",
+                "angle",
+                "position",
+                "torque",
+                "force",
+                "output",
+                "setpoint",
+                "measurement",
+                "temperature",
+                "pressure",
+                "mass flow",
+                "voltage",
+                "current",
+                "flux density",
+                "flux",
+                "power",
+            ] {
                 if let Some(idx) = init.channels.iter().enumerate().position(|(i, (comp, name, _))| {
                     !picked.contains(&i)
                         && comp == &ctrl.comp_name
@@ -1229,15 +1701,35 @@ fn auto_select_channels(init: &RtInit) -> Vec<usize> {
                 }
             }
         }
-        // 2. Prefer magnitude / rotational speed channels across distinct components (avoids
-        //    picking 3 zero linear velocities of a spinning gear/wheel before its angular speed)
-        for kw in ["angular speed", "speed |v|", "speed", "omega", "angle", "torque", "force", "position"] {
+        // 2. Prefer domain-informative channels across distinct components
+        let distinct_kws: &[&str] = if init.has_3d {
+            &["angular speed", "speed |v|", "speed", "omega", "angle", "torque", "force", "position"]
+        } else {
+            &[
+                "voltage",
+                "temperature",
+                "pressure",
+                "flux density",
+                "current",
+                "mass flow",
+                "flux",
+                "power",
+                "heat",
+                "output",
+                "setpoint",
+                "speed",
+                "cop",
+                "soc",
+            ]
+        };
+        for kw in distinct_kws {
             for (idx, (comp, name, _)) in init.channels.iter().enumerate() {
                 if picked.len() >= 4 {
                     break;
                 }
                 if !picked.contains(&idx)
                     && !seen_comps.contains(comp.as_str())
+                    && !is_noisy(name)
                     && name.to_lowercase().contains(kw)
                 {
                     picked.push(idx);
@@ -1245,24 +1737,29 @@ fn auto_select_channels(init: &RtInit) -> Vec<usize> {
                 }
             }
         }
-        // 3. Fallback across all components for any remaining velocity/motion channels
-        for kw in ["angular speed", "speed", "omega", "velocity", "angle", "position", "torque", "force"] {
+        // 3. Fallback across all components for any remaining primary channels
+        let fallback_kws: &[&str] = if init.has_3d {
+            &["angular speed", "speed", "omega", "velocity", "angle", "position", "torque", "force"]
+        } else {
+            &["voltage", "current", "temperature", "pressure", "mass flow", "flux", "power", "output", "speed"]
+        };
+        for kw in fallback_kws {
             for (idx, (_, name, _)) in init.channels.iter().enumerate() {
                 if picked.len() >= 4 {
                     break;
                 }
-                if !picked.contains(&idx) && name.to_lowercase().contains(kw) {
+                if !picked.contains(&idx) && !is_noisy(name) && name.to_lowercase().contains(kw) {
                     picked.push(idx);
                 }
             }
         }
     }
 
-    for idx in 0..init.channels.len() {
+    for (idx, (_, name, _)) in init.channels.iter().enumerate() {
         if picked.len() >= 4 {
             break;
         }
-        if !picked.contains(&idx) {
+        if !picked.contains(&idx) && !is_noisy(name) {
             picked.push(idx);
         }
     }
@@ -1385,5 +1882,51 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
             painter.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, border), StrokeKind::Inside);
             painter.galley(pill.center() - g.size() * 0.5, g, weak);
         }
+    }
+}
+
+fn paint_mag_hud(ui: &egui::Ui, rect: Rect, mt: &omp::realtime::RtMagTelemetry, dark: bool) {
+    if rect.width() < 260.0 || rect.height() < 160.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let bg = if dark {
+        Color32::from_rgba_unmultiplied(16, 20, 26, 210)
+    } else {
+        Color32::from_rgba_unmultiplied(248, 250, 254, 222)
+    };
+    let border = if dark { Color32::from_rgba_unmultiplied(90, 150, 220, 120) } else { Color32::from_rgba_unmultiplied(60, 110, 175, 130) };
+    let text = if dark { Color32::from_gray(236) } else { Color32::from_gray(26) };
+    let weak = if dark { Color32::from_gray(160) } else { Color32::from_gray(95) };
+    let accent = theme::accent(dark);
+
+    let p_loss = mt.core_loss_w + mt.eddy_loss_w + mt.copper_loss_w;
+    let mut lines: Vec<(&str, String)> = vec![
+        ("Peak |B|", fmt_unit(mt.peak_b_t, "T")),
+        ("Energy W_m", fmt_unit(mt.stored_energy_j, "J")),
+    ];
+    if p_loss > 1e-9 {
+        lines.push(("Losses", fmt_unit(p_loss, "W")));
+    }
+    if mt.max_em_force_or_torque > 1e-9 {
+        lines.push(("EM Force/Torque", fmt2(mt.max_em_force_or_torque)));
+    }
+    let pad = 12.0;
+    let w = 188.0;
+    let h = 24.0 + lines.len() as f32 * 16.0 + 6.0;
+    let box_r = Rect::from_min_size(Pos2::new(rect.left() + pad, rect.bottom() - pad - h), Vec2::new(w, h));
+    painter.rect_filled(box_r, CornerRadius::same(8), bg);
+    painter.rect_stroke(box_r, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.text(
+        Pos2::new(box_r.left() + 10.0, box_r.top() + 7.0),
+        Align2::LEFT_TOP,
+        "MAGNETICS LIVE",
+        FontId::proportional(10.0),
+        accent,
+    );
+    for (i, (k, v)) in lines.iter().enumerate() {
+        let y = box_r.top() + 24.0 + i as f32 * 16.0;
+        painter.text(Pos2::new(box_r.left() + 10.0, y), Align2::LEFT_TOP, *k, FontId::proportional(11.0), weak);
+        painter.text(Pos2::new(box_r.right() - 10.0, y), Align2::RIGHT_TOP, v, FontId::monospace(11.5), text);
     }
 }

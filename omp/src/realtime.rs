@@ -9,7 +9,7 @@
 //!   overrides, pause/speed/reset/stop).
 
 use crate::assemble::{self, Built, P, Visual};
-use crate::model::{Integrator, LinearSolver, Project, StudyKind};
+use crate::model::{FnSpec, Integrator, LinearSolver, Project, StudyKind};
 use crate::run::{CaseResult, ChannelMeta, Snapshot};
 use crate::vehicle::VehicleViz;
 use std::sync::Arc;
@@ -83,6 +83,8 @@ pub enum ControlTarget {
     Valvetrain { comp: String },
     /// CFD domain / rotor / inlet (`cfd_domain`, `cfd_rotor`, `cfd_inlet`).
     Cfd { comp: String, key: String },
+    /// Magnetics open-circuit winding / MMF source (`mag_mmf`, `mag_winding`).
+    Mag { comp: String, key: String },
 }
 
 /// An actuator, motor, drive controller, source, load, brake, clutch, PID setpoint, or coupled domain input registered for live override.
@@ -116,6 +118,20 @@ pub struct VehicleTelemetry {
     pub a_lat: f64,
 }
 
+/// Per-frame live electromagnetic summary telemetry for real-time HUD / Magnetics readout.
+///
+/// Units: `peak_b_t` [T], `stored_energy_j` [J], `core_loss_w` [W], `eddy_loss_w` [W],
+/// `copper_loss_w` [W], `max_em_force_or_torque` [N or N·m].
+#[derive(Clone, Debug, Default)]
+pub struct RtMagTelemetry {
+    pub peak_b_t: f64,
+    pub stored_energy_j: f64,
+    pub core_loss_w: f64,
+    pub eddy_loss_w: f64,
+    pub copper_loss_w: f64,
+    pub max_em_force_or_torque: f64,
+}
+
 /// Initial scene and metadata sent once the interactive system is assembled and initialized.
 #[derive(Clone, Debug)]
 pub struct RtInit {
@@ -129,6 +145,18 @@ pub struct RtInit {
     pub vehicles: Vec<LiveVehicle>,
     pub controls: Vec<LiveControl>,
     pub vehicle_viz: Vec<VehicleViz>,
+    /// Whether the assembled model contains 3D visual entities (rigid/FE bodies, vehicles, particles, terrain, or 2D/3D magnetic FE domains).
+    pub has_3d: bool,
+    /// Active physics domain labels (e.g. "Electrical", "Thermal", "Gas", "Refrigeration", "Magnetics", "Control").
+    pub domains: Vec<String>,
+    /// Recommended initial simulation speed multiplier [sim s / wall s] (`1.0` for mechanical / standard timescales).
+    pub default_speed: f64,
+    /// Recommended rolling live-plot window span [sim s] (`10.0` for standard timescales).
+    pub default_window_s: f64,
+    /// Static 0D/2D/axisymmetric magnetics mesh, layout, and B-H curve templates (empty frame vectors).
+    pub mag_static: Option<crate::mag::viz::MagViz>,
+    /// Static 3D magnetics mesh, probe, and coil templates (empty frame vectors).
+    pub mag_3d_static: Option<crate::mag::viz::Mag3dViz>,
 }
 
 /// One real-time visual + telemetry frame streamed from the worker to the UI.
@@ -148,6 +176,14 @@ pub struct RtFrame {
     pub vehicles: Vec<VehicleTelemetry>,
     pub paused: bool,
     pub slow_warning: bool,
+    /// Live 2D planar / sliding-band / axisymmetric magnetic field frames matching `RtInit::mag_static`.
+    pub mag_2d_frames: Vec<crate::mag::viz::MagFrame>,
+    /// Live 3D magnetic field frames matching `RtInit::mag_3d_static`.
+    pub mag_3d_frames: Vec<crate::mag::viz::Mag3dFrame>,
+    /// Live single-frame snapshot of circuit-native magnetic devices (solenoids, saturable inductors, transformers, actuators).
+    pub mag_devices: Option<crate::mag::viz::MagViz>,
+    /// Combined live electromagnetic summary telemetry when `b.mag` or dedicated circuit-native magnetic devices are present.
+    pub mag_telemetry: Option<RtMagTelemetry>,
 }
 
 /// Commands sent from the UI to the real-time worker thread.
@@ -251,6 +287,9 @@ fn is_controllable_kind(kind: &str) -> bool {
             | "ref_valve"
             | "ref_evaporator"
             | "ref_condenser"
+            // Magnetics (open-circuit windings / MMF sources)
+            | "mag_mmf"
+            | "mag_winding"
             // Valvetrain
             | "vt_cam"
             | "vt_actuator"
@@ -261,12 +300,127 @@ fn is_controllable_kind(kind: &str) -> bool {
     )
 }
 
+/// Returns `true` when the project contains Chrono mechanical / multibody / FEA / vehicle components
+/// (as opposed to pure Rust domain solvers such as circuits, thermal networks, gas dynamics,
+/// refrigeration loops, magnetics, control blocks, valvetrains, or CFD).
+fn has_chrono_mechanics(proj: &Project) -> bool {
+    proj.components.iter().any(|c| {
+        let k = c.kind.as_str();
+        !crate::circuit::is_circuit(k)
+            && !crate::mag::is_magnetic(k)
+            && !crate::thermal_net::is_thermal(k)
+            && !crate::gas::is_gas(k)
+            && !crate::chem::is_chem(k)
+            && !crate::wbm_link::is_wbm(k)
+            && !crate::wbm_link::is_acoustic(k)
+            && !crate::refrig::is_refrig(k)
+            && !crate::control::is_control(k)
+            && !crate::cfd::is_cfd(k)
+            && !crate::valvetrain::is_vt(k)
+    })
+}
+
+/// Returns human-readable labels for the active physics domains in `proj`.
+fn active_domains(proj: &Project, has_chrono_mech: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if has_chrono_mech {
+        out.push("Mechanics".into());
+    }
+    if proj.components.iter().any(|c| crate::circuit::is_circuit(&c.kind)) {
+        out.push("Electrical".into());
+    }
+    if proj.components.iter().any(|c| crate::thermal_net::is_thermal(&c.kind)) {
+        out.push("Thermal".into());
+    }
+    if proj.components.iter().any(|c| crate::gas::is_gas(&c.kind)) {
+        out.push("Gas".into());
+    }
+    if proj.components.iter().any(|c| crate::refrig::is_refrig(&c.kind)) {
+        out.push("Refrigeration".into());
+    }
+    if proj.components.iter().any(|c| crate::mag::is_magnetic(&c.kind)) {
+        out.push("Magnetics".into());
+    }
+    if proj.components.iter().any(|c| crate::control::is_control(&c.kind)) {
+        out.push("Control".into());
+    }
+    if proj.components.iter().any(|c| crate::valvetrain::is_vt(&c.kind)) {
+        out.push("Valvetrain".into());
+    }
+    if proj.components.iter().any(|c| crate::cfd::is_cfd(&c.kind)) {
+        out.push("CFD".into());
+    }
+    out
+}
+
+/// Snaps a positive finite value to the nearest 1–2–5 decade number (`{1, 2, 5} × 10^k`).
+fn snap_125(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return 1.0;
+    }
+    let exp = x.log10().floor();
+    let base = 10.0_f64.powf(exp);
+    let m = x / base;
+    let snapped = if m < 1.5 {
+        1.0
+    } else if m < 3.5 {
+        2.0
+    } else if m < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    snapped * base
+}
+
+/// Picks a comfortable default simulation speed multiplier [sim s / wall s] for interactive stepping.
+///
+/// Mechanical / standard-timescale models always start at `1.0×` real time. Pure non-mechanical
+/// models with microsecond/nanosecond steps (e.g. switching converters, RC/CMOS circuits) start in
+/// calibrated slow motion so transients unfold smoothly at 60 Hz, while multi-hour thermal /
+/// refrigeration models start accelerated so slow responses update every frame.
+fn recommended_speed(dt: f64, t_end: f64, has_chrono_mech: bool) -> f64 {
+    if has_chrono_mech {
+        return 1.0;
+    }
+    let dt = dt.max(1e-15);
+    let t_span = if t_end.is_finite() && t_end > 0.0 { t_end } else { 10.0 };
+    if (5e-4..=0.1).contains(&dt) && (0.5..=180.0).contains(&t_span) {
+        return 1.0;
+    }
+    if dt < 5e-4 || t_span < 0.5 {
+        let lo = (30.0 * dt).min(1.0);
+        let hi = (600.0 * dt).min(1.0).max(lo);
+        snap_125((t_span / 10.0).clamp(lo, hi)).clamp(1e-12, 1.0)
+    } else {
+        let lo = (30.0 * dt).max(1.0);
+        let hi = if dt >= 0.25 {
+            (120.0 * dt).max(lo)
+        } else {
+            (600.0 * dt).max(lo)
+        };
+        snap_125((t_span / 30.0).clamp(lo, hi)).clamp(1.0, 1e6)
+    }
+}
+
+/// Picks a rolling plot window span [sim s] matching `default_speed` (~10 wall seconds wide).
+fn recommended_window_s(default_speed: f64) -> f64 {
+    if (default_speed - 1.0).abs() < 1e-9 {
+        10.0
+    } else {
+        snap_125(10.0 * default_speed)
+    }
+}
+
 /// Assesses the computational complexity and compatibility of `project` for interactive real-time simulation.
 pub fn assess_realtime(project: &Project, case: usize) -> RtAssessment {
     let flat_owned = crate::subassembly::flatten_for_run(project).ok().flatten();
-    let proj = flat_owned.as_ref().unwrap_or(project);
+    let resolved = flat_owned.as_ref().unwrap_or(project).resolve_choice_params(case);
+    let proj = resolved.as_ref();
     let scope = crate::scope::RunScope::of(proj);
-    let dt = proj.study.dt.max(1e-9);
+    let dt = proj.study.dt.max(crate::scope::min_dt_for(proj));
+    let has_chrono_mech = has_chrono_mechanics(proj);
+    let has_steppable = scope.mech || scope.circuit || scope.thermal || scope.gas || scope.magnetic;
 
     let mut warnings: Vec<RtWarning> = Vec::new();
     let mut push = |level: RtRisk, title: &str, detail: String| {
@@ -284,27 +438,59 @@ pub fn assess_realtime(project: &Project, case: usize) -> RtAssessment {
         push(
             RtRisk::Unsupported,
             "Empty model",
-            "Add mechanical or vehicle components before starting real-time mode.".into(),
+            "Add components before starting real-time mode.".into(),
         );
-    } else if crate::chem::has_chem(proj) && !scope.mech {
+    } else if crate::chem::has_chem(proj) {
         push(
             RtRisk::Unsupported,
-            "Chemistry-only model",
-            "Chemistry studies do not have a mechanical system to step interactively.".into(),
+            "Chemistry study",
+            "Cantera chemistry studies run standalone sweeps or batch reactors and cannot step interactively.".into(),
         );
-    } else if !scope.mech {
+    } else if scope.wbm && !has_steppable {
         push(
             RtRisk::Unsupported,
-            "No mechanical system",
-            "Real-time interactive mode requires a mechanical, multibody, or vehicle system.".into(),
+            "Acoustics-only model",
+            "Wave-Based Method (WBM) acoustic models are solved in the frequency domain and cannot step interactively.".into(),
+        );
+    } else if !has_steppable {
+        push(
+            RtRisk::Unsupported,
+            "No transient physics",
+            "Real-time interactive mode requires at least one time-stepping physics domain (mechanics, electrical, thermal, gas, refrigeration, or magnetics).".into(),
+        );
+    } else if proj.study.kind != StudyKind::Transient {
+        push(
+            RtRisk::Unsupported,
+            "Non-transient study",
+            format!(
+                "Study type is '{}' — switch Study Type to Transient (time domain) in Run Setup to run interactively in real time.",
+                proj.study.kind.name()
+            ),
         );
     } else {
-        // ---- High-risk features
+        // ---- High-risk features across domains
         if proj.components.iter().any(|c| c.kind == "cfd_domain") {
             push(
                 RtRisk::High,
                 "omp-lbm CFD domain",
                 "Lattice-Boltzmann CFD co-simulation is much slower than real time.".into(),
+            );
+        }
+        if proj.components.iter().any(|c| c.kind == "mag_domain_3d") {
+            push(
+                RtRisk::High,
+                "3D magnetic FE domain",
+                "3D finite-element electromagnetic solves are typically slower than real time.".into(),
+            );
+        } else if proj
+            .components
+            .iter()
+            .any(|c| matches!(c.kind.as_str(), "mag_domain_2d" | "mag_domain_axi"))
+        {
+            push(
+                RtRisk::Moderate,
+                "2D/axisymmetric magnetic FE domain",
+                "Per-step magnetic finite-element solves may reduce real-time headroom.".into(),
             );
         }
         if proj.components.iter().any(|c| c.kind == "vehicle_tracked") {
@@ -425,80 +611,86 @@ pub fn assess_realtime(project: &Project, case: usize) -> RtAssessment {
             );
         }
 
-        // Time step
-        if dt < 5e-4 {
-            push(
-                RtRisk::High,
-                "Very small time step",
-                format!("dt = {:.2e} s requires > 2000 steps per simulated second.", dt),
-            );
-        } else if dt < 2e-3 {
-            push(
-                RtRisk::Moderate,
-                "Small time step",
-                format!("dt = {:.2e} s requires {:.0} steps per simulated second.", dt, 1.0 / dt),
-            );
-        }
+        // Chrono-mechanics-specific step, integrator, coupling, and linear-solver heuristics
+        if has_chrono_mech {
+            // Time step
+            if dt < 5e-4 {
+                push(
+                    RtRisk::High,
+                    "Very small time step",
+                    format!("dt = {:.2e} s requires > 2000 steps per simulated second.", dt),
+                );
+            } else if dt < 2e-3 {
+                push(
+                    RtRisk::Moderate,
+                    "Small time step",
+                    format!("dt = {:.2e} s requires {:.0} steps per simulated second.", dt, 1.0 / dt),
+                );
+            }
 
-        // Integrator & stiff contact
-        let one_sided = crate::assemble::needs_linearized_euler(proj);
-        let integrator = if one_sided.is_some() {
-            Integrator::EulerImplicitLinearized
-        } else {
-            proj.study.integrator
-        };
-        if proj.study.stiff_contact
-            && matches!(integrator, Integrator::Hht | Integrator::Newmark | Integrator::EulerImplicit)
-        {
-            push(
-                RtRisk::High,
-                "Stiff implicit contact",
-                "Stiff contact Jacobians with an implicit Newton integrator are expensive per step.".into(),
-            );
-        } else if matches!(integrator, Integrator::Hht | Integrator::Newmark) {
-            push(
-                RtRisk::Moderate,
-                "Implicit Newton integrator",
-                format!("{} runs multiple Newton iterations per step.", integrator.name()),
-            );
-        }
+            // Integrator & stiff contact
+            let one_sided = crate::assemble::needs_linearized_euler(proj);
+            let integrator = if one_sided.is_some() {
+                Integrator::EulerImplicitLinearized
+            } else {
+                proj.study.integrator
+            };
+            if proj.study.stiff_contact
+                && matches!(integrator, Integrator::Hht | Integrator::Newmark | Integrator::EulerImplicit)
+            {
+                push(
+                    RtRisk::High,
+                    "Stiff implicit contact",
+                    "Stiff contact Jacobians with an implicit Newton integrator are expensive per step.".into(),
+                );
+            } else if matches!(integrator, Integrator::Hht | Integrator::Newmark) {
+                push(
+                    RtRisk::Moderate,
+                    "Implicit Newton integrator",
+                    format!("{} runs multiple Newton iterations per step.", integrator.name()),
+                );
+            }
 
-        // Coupled non-mechanical domains
-        let has_refrig = proj.components.iter().any(|c| crate::refrig::is_refrig(&c.kind));
-        let has_vt = proj.components.iter().any(|c| c.kind.starts_with("vt_"));
-        let mut coupled = Vec::new();
-        if scope.gas {
-            coupled.push("gas");
-        }
-        if has_refrig {
-            coupled.push("refrigeration");
-        }
-        if scope.circuit {
-            coupled.push("circuit");
-        }
-        if scope.thermal {
-            coupled.push("thermal");
-        }
-        if has_vt {
-            coupled.push("valvetrain");
-        }
-        if !coupled.is_empty() {
-            push(
-                RtRisk::Moderate,
-                "Coupled multiphysics domains",
-                format!("Co-simulating {} alongside mechanics adds per-step overhead.", coupled.join(", ")),
-            );
-        }
+            // Coupled non-mechanical domains alongside mechanics
+            let has_refrig = proj.components.iter().any(|c| crate::refrig::is_refrig(&c.kind));
+            let has_vt = proj.components.iter().any(|c| crate::valvetrain::is_vt(&c.kind));
+            let mut coupled = Vec::new();
+            if scope.gas {
+                coupled.push("gas");
+            }
+            if has_refrig {
+                coupled.push("refrigeration");
+            }
+            if scope.circuit {
+                coupled.push("circuit");
+            }
+            if scope.thermal {
+                coupled.push("thermal");
+            }
+            if scope.magnetic {
+                coupled.push("magnetics");
+            }
+            if has_vt {
+                coupled.push("valvetrain");
+            }
+            if !coupled.is_empty() {
+                push(
+                    RtRisk::Moderate,
+                    "Coupled multiphysics domains",
+                    format!("Co-simulating {} alongside mechanics adds per-step overhead.", coupled.join(", ")),
+                );
+            }
 
-        // Direct sparse solver warning only for larger systems so simple models stay Low risk
-        let solver = proj.study.effective_solver();
-        let total_bodies = proj.components.iter().filter(|c| c.kind == "body").count();
-        if matches!(solver, LinearSolver::SparseQR | LinearSolver::SparseLU) && (total_bodies >= 10 || !fe_parts.is_empty()) {
-            push(
-                RtRisk::Moderate,
-                "Direct sparse linear solver",
-                format!("{} factorizes the system matrix each step; an iterative solver may be faster for larger models.", solver.name()),
-            );
+            // Direct sparse solver warning only for larger systems so simple models stay Low risk
+            let solver = proj.study.effective_solver();
+            let total_bodies = proj.components.iter().filter(|c| c.kind == "body").count();
+            if matches!(solver, LinearSolver::SparseQR | LinearSolver::SparseLU) && (total_bodies >= 10 || !fe_parts.is_empty()) {
+                push(
+                    RtRisk::Moderate,
+                    "Direct sparse linear solver",
+                    format!("{} factorizes the system matrix each step; an iterative solver may be faster for larger models.", solver.name()),
+                );
+            }
         }
     }
 
@@ -542,6 +734,10 @@ struct ControlState {
     last_deriv: f64,
     is_position: bool,
     target: ControlTarget,
+    /// Original `FnSpec` for targets (such as magnetics `set_input`) that do not keep a saved copy internally.
+    orig_fn: Option<FnSpec>,
+    /// True once the user has manually overridden this control at least once since launch/reset.
+    ever_overridden: bool,
 }
 
 pub(crate) fn apply_live_control(b: &mut Built, target: &ControlTarget, manual: bool, value: f64, deriv: f64) {
@@ -605,6 +801,11 @@ pub(crate) fn apply_live_control(b: &mut Built, target: &ControlTarget, manual: 
                 cfd.set_live(comp, key, opt);
             }
         }
+        ControlTarget::Mag { comp, key } => {
+            if manual && let Some(m) = b.mag.as_mut() {
+                m.set_input(comp, key, value);
+            }
+        }
     }
 }
 
@@ -644,6 +845,8 @@ struct RecBuffer {
     time: Vec<f64>,
     data: Vec<Vec<f64>>,
     frames: Vec<Snapshot>,
+    flow_frames: Vec<crate::gas::viz::FlowFrame>,
+    energy: Vec<[f64; 4]>,
     sample_stride: usize,
     frame_stride: usize,
     sample_counter: usize,
@@ -656,6 +859,8 @@ impl RecBuffer {
             time: Vec::new(),
             data: vec![Vec::new(); n_channels],
             frames: Vec::new(),
+            flow_frames: Vec::new(),
+            energy: Vec::new(),
             sample_stride: 1,
             frame_stride: 1,
             sample_counter: 0,
@@ -663,7 +868,18 @@ impl RecBuffer {
         }
     }
 
-    fn push(&mut self, t: f64, sample: &[f64], snap: &Snapshot) {
+    /// Appends one sample/frame point, decimating by 2x when bounded capacity is reached.
+    /// Returns `(pushed_sample, compacted_samples)` so side-recorders can stay aligned with `time`.
+    fn push(
+        &mut self,
+        t: f64,
+        sample: &[f64],
+        snap: &Snapshot,
+        flow_frame: Option<crate::gas::viz::FlowFrame>,
+        energy_sample: [f64; 4],
+    ) -> (bool, bool) {
+        let mut pushed_sample = false;
+        let mut compacted_samples = false;
         if self.sample_counter % self.sample_stride == 0 {
             if self.time.len() >= MAX_REC_SAMPLES {
                 // Decimate existing history by 2x to stay bounded while preserving full time span.
@@ -671,12 +887,22 @@ impl RecBuffer {
                 for col in &mut self.data {
                     *col = col.iter().step_by(2).copied().collect();
                 }
+                if !self.flow_frames.is_empty() {
+                    self.flow_frames = self.flow_frames.iter().step_by(2).cloned().collect();
+                }
+                self.energy = self.energy.iter().step_by(2).copied().collect();
                 self.sample_stride *= 2;
+                compacted_samples = true;
             }
             self.time.push(t);
             for (col, &v) in self.data.iter_mut().zip(sample.iter()) {
                 col.push(v);
             }
+            if let Some(ff) = flow_frame {
+                self.flow_frames.push(ff);
+            }
+            self.energy.push(energy_sample);
+            pushed_sample = true;
         }
         self.sample_counter += 1;
 
@@ -688,7 +914,84 @@ impl RecBuffer {
             self.frames.push(snap.clone());
         }
         self.frame_counter += 1;
+        (pushed_sample, compacted_samples)
     }
+}
+
+type LiveMagPayload = (
+    Vec<crate::mag::viz::MagFrame>,
+    Vec<crate::mag::viz::Mag3dFrame>,
+    Option<crate::mag::viz::MagViz>,
+    Option<RtMagTelemetry>,
+);
+
+/// Captures live 2D/3D magnetic field frames, circuit-native magnetic device snapshots, and
+/// combined electromagnetic summary telemetry at `sim_time`.
+fn capture_live_mag(
+    b: &Built,
+    cmag: Option<&crate::circuit::link::CircuitMagRecorder>,
+    sim_time: f64,
+) -> LiveMagPayload {
+    let (mag_2d_frames, mag_3d_frames, mag_summary) = match b.mag.as_ref() {
+        Some(m) => {
+            let (f2, f3, summary) = m.capture_live_frames(sim_time);
+            (f2, f3, Some(summary))
+        }
+        None => (Vec::new(), Vec::new(), None),
+    };
+
+    let mag_devices = match (cmag, b.circuit.as_ref()) {
+        (Some(cm), Some(rt)) if cm.has_devices() => cm.snapshot_latest(rt, sim_time),
+        _ => None,
+    };
+
+    let has_dedicated_device = mag_devices
+        .as_ref()
+        .is_some_and(|mv| mv.devices.iter().any(|d| d.dedicated));
+
+    let mag_telemetry = if mag_summary.is_some() || has_dedicated_device {
+        let mut tel = if let Some(s) = mag_summary {
+            RtMagTelemetry {
+                peak_b_t: s[0],
+                stored_energy_j: s[1],
+                core_loss_w: s[2],
+                eddy_loss_w: s[3],
+                copper_loss_w: s[4],
+                max_em_force_or_torque: s[5],
+            }
+        } else {
+            RtMagTelemetry::default()
+        };
+
+        if let Some(mv) = mag_devices.as_ref() {
+            for dev in &mv.devices {
+                if let Some(f) = dev.frames.last() {
+                    if f.b_t.is_finite() {
+                        tel.peak_b_t = tel.peak_b_t.max(f.b_t.abs());
+                    }
+                    if f.energy_j.is_finite() {
+                        tel.stored_energy_j += f.energy_j.max(0.0);
+                    }
+                    if f.core_loss_w.is_finite() {
+                        tel.core_loss_w += f.core_loss_w.max(0.0);
+                    }
+                    if f.copper_loss_w.is_finite() {
+                        tel.copper_loss_w += f.copper_loss_w.max(0.0);
+                    }
+                    let em = f.force_n.abs().max(f.torque_nm.abs());
+                    if em.is_finite() {
+                        tel.max_em_force_or_torque = tel.max_em_force_or_torque.max(em);
+                    }
+                }
+            }
+        }
+
+        Some(tel)
+    } else {
+        None
+    };
+
+    (mag_2d_frames, mag_3d_frames, mag_devices, mag_telemetry)
 }
 
 fn read_vehicle_telemetry(b: &mut Built, vstates: &mut [VehicleTrackState], sim_time: f64) -> Vec<VehicleTelemetry> {
@@ -744,13 +1047,89 @@ fn read_vehicle_telemetry(b: &mut Built, vstates: &mut [VehicleTrackState], sim_
     out
 }
 
+/// Estimates `(initial, min, max)` slider bounds for a `FnSpec` over `[0, t_end]`,
+/// falling back to `[dmin, dmax]` when the function is zero or flat.
+fn fn_spec_bounds(f: &FnSpec, t_end: f64, dmin: f64, dmax: f64) -> (f64, f64, f64) {
+    let span = if t_end.is_finite() && t_end > 0.0 { t_end } else { 1.0 };
+    let init = f.eval(0.0);
+    let mut lo = init;
+    let mut hi = init;
+    for i in 1..=32 {
+        let v = f.eval(span * i as f64 / 32.0);
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    let peak = lo.abs().max(hi.abs());
+    let (min, mut max) = if peak > 1e-12 {
+        let pad = (peak * 2.0).max(1.0);
+        (lo.min(-pad).min(dmin), hi.max(pad).max(dmax))
+    } else {
+        (dmin, dmax)
+    };
+    if max <= min {
+        max = min + 1.0;
+    }
+    (init.clamp(min, max), min, max)
+}
+
+/// Appends live controls for open-circuit magnetics windings / MMF sources (`mag_mmf`, `mag_winding`)
+/// and returns a parallel vector of saved `FnSpec`s (indexed by `LiveControl::id`) for Auto restore.
+fn register_mag_live_controls(b: &mut Built, proj: &Project, case: usize) -> Vec<Option<FnSpec>> {
+    let mut orig_fns: Vec<Option<FnSpec>> = vec![None; b.live_controls.len()];
+    if b.mag.is_none() {
+        return orig_fns;
+    }
+    let t_end = proj.study.t_end;
+    for c in &proj.components {
+        if !matches!(c.kind.as_str(), "mag_mmf" | "mag_winding") {
+            continue;
+        }
+        // Only register when p/n are NOT wired to an electrical circuit (wired coils are driven by circuit sources).
+        let elec_wired = proj.connections.iter().any(|cn| {
+            (cn.a.comp == c.id && matches!(cn.a.interface.as_str(), "p" | "n"))
+                || (cn.b.comp == c.id && matches!(cn.b.interface.as_str(), "p" | "n"))
+        });
+        if elec_wired {
+            continue;
+        }
+        let p = P { comp: c, project: proj, case };
+        let (key, label, unit, fn_spec, dmin, dmax) = if c.kind == "mag_mmf" && p.choice("mode") == "Imposed MMF" {
+            ("mmf", "Imposed MMF", "A·turns", p.func("mmf"), -500.0, 500.0)
+        } else {
+            ("i_src", "Winding current", "A", p.func("i_src"), -20.0, 20.0)
+        };
+        let (initial, min, max) = fn_spec_bounds(&fn_spec, t_end, dmin, dmax);
+        let id = b.live_controls.len();
+        b.live_controls.push(LiveControl {
+            id,
+            comp_id: c.id,
+            comp_name: c.name.clone(),
+            comp_kind: c.kind.clone(),
+            label: label.into(),
+            unit: unit.into(),
+            min,
+            max,
+            initial,
+            target: ControlTarget::Mag {
+                comp: c.name.clone(),
+                key: key.into(),
+            },
+            is_position: false,
+        });
+        orig_fns.push(Some(fn_spec));
+    }
+    orig_fns
+}
+
 fn build_and_init(
     proj: &Project,
     case: usize,
     cancel: &AtomicBool,
     log_lines: &mut Vec<String>,
     emit_log: &mut dyn FnMut(String),
-) -> Result<(Built, RtInit), String> {
+) -> Result<(Built, RtInit, Vec<Option<FnSpec>>), String> {
     let issues = crate::validate::validate(proj);
     let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(proj)).collect();
     if !errors.is_empty() {
@@ -767,8 +1146,22 @@ fn build_and_init(
         emit_log(l);
     });
     b.sim.initialize()?;
+    let orig_fns = register_mag_live_controls(&mut b, proj, case);
     let n_coords = b.sim.num_coords().unwrap_or((0, 0, 0));
-    let dt = proj.study.dt.max(1e-9);
+    let dt = proj.study.dt.max(crate::scope::min_dt_for(proj));
+    let has_chrono_mech = has_chrono_mechanics(proj);
+    let (mag_static, mag_3d_static) = b
+        .mag
+        .as_ref()
+        .map(|m| m.viz_static_templates())
+        .unwrap_or((None, None));
+    let has_3d = !b.visuals.is_empty()
+        || b.mag
+            .as_ref()
+            .is_some_and(|m| m.has_3d_domains() || m.has_2d_or_axi_domains());
+    let domains = active_domains(proj, has_chrono_mech);
+    let default_speed = recommended_speed(dt, proj.study.t_end, has_chrono_mech);
+    let default_window_s = recommended_window_s(default_speed);
     let init = RtInit {
         visuals: b.visuals.clone(),
         channels: b
@@ -783,8 +1176,14 @@ fn build_and_init(
         vehicles: b.live_vehicles.clone(),
         controls: b.live_controls.clone(),
         vehicle_viz: b.vehicle_viz.clone(),
+        has_3d,
+        domains,
+        default_speed,
+        default_window_s,
+        mag_static,
+        mag_3d_static,
     };
-    Ok((b, init))
+    Ok((b, init, orig_fns))
 }
 
 /// Spawns the real-time interactive simulation worker thread.
@@ -825,7 +1224,7 @@ fn realtime_worker(
         wake();
     };
 
-    let mut proj = match crate::subassembly::flatten_for_run(&project) {
+    let flat_proj = match crate::subassembly::flatten_for_run(&project) {
         Ok(Some(flat)) => flat,
         Ok(None) => project,
         Err(e) => {
@@ -833,15 +1232,21 @@ fn realtime_worker(
             return;
         }
     };
-    // Always assemble for transient time stepping even if the project was saved with Frequency/Static/Modal.
-    proj.study.kind = StudyKind::Transient;
+    let proj = flat_proj.resolve_choice_params(case).into_owned();
+    if proj.study.kind != StudyKind::Transient {
+        send(RtEvent::Error(format!(
+            "Real-time mode requires a Transient study (current study is '{}').",
+            proj.study.kind.name()
+        )));
+        return;
+    }
 
     let mut log_lines: Vec<String> = Vec::new();
-    let (mut b, init) = match build_and_init(&proj, case, &cancel, &mut log_lines, &mut |l| {
+    let (mut b, init, orig_fns) = match build_and_init(&proj, case, &cancel, &mut log_lines, &mut |l| {
         let _ = evt_tx.send(RtEvent::Log(l));
         wake();
     }) {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
         Err(e) => {
             send(RtEvent::Error(e));
             return;
@@ -849,16 +1254,20 @@ fn realtime_worker(
     };
 
     let dt = init.dt;
+    let default_speed = init.default_speed;
     let mut cstates: Vec<ControlState> = b
         .live_controls
         .iter()
-        .map(|c| ControlState {
+        .zip(orig_fns)
+        .map(|(c, orig_fn)| ControlState {
             manual: false,
             target_val: c.initial,
             current: c.initial,
             last_deriv: 0.0,
             is_position: c.is_position,
             target: c.target.clone(),
+            orig_fn,
+            ever_overridden: false,
         })
         .collect();
     let mut vstates: Vec<VehicleTrackState> = (0..b.live_vehicles.len())
@@ -868,17 +1277,42 @@ fn realtime_worker(
     send(RtEvent::Ready(Box::new(init)));
 
     // Initial frame at t = 0
+    let mut cmag = b
+        .circuit
+        .as_ref()
+        .map(|rt| crate::circuit::link::CircuitMagRecorder::new(&proj, rt, case));
+    let mut crec = b
+        .circuit
+        .as_ref()
+        .map(|rt| crate::circuit::viz::Recorder::new(&proj, rt, case));
     let _ = crate::control::sample(&mut b, 0.0);
     let init_sample = crate::run::record_sample(&mut b);
     let init_snap = crate::run::snapshot(&mut b, 0.0);
+    let init_flow = b.gas.as_ref().map(|g| g.net.flow_frame());
+    let init_energy = b.sim.energy();
     let init_veh = read_vehicle_telemetry(&mut b, &mut vstates, 0.0);
+    if let Some(m) = b.mag.as_mut() {
+        m.collect_viz_frame(0.0);
+        m.downsample_viz_frames(MAX_REC_FRAMES);
+    }
+    if let (Some(cm), Some(rt)) = (cmag.as_mut(), b.circuit.as_ref()) {
+        cm.sample(rt, 0.0, None);
+        cm.downsample(MAX_REC_FRAMES);
+    }
     let mut rec = RecBuffer::new(b.channels.len());
-    rec.push(0.0, &init_sample, &init_snap);
+    let (pushed, compacted) = rec.push(0.0, &init_sample, &init_snap, init_flow, init_energy);
+    if compacted {
+        crec = None;
+    } else if pushed && let (Some(cr), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
+        cr.sample(rt);
+    }
+    let (mag_2d_frames, mag_3d_frames, mag_devices, mag_telemetry) =
+        capture_live_mag(&b, cmag.as_ref(), 0.0);
     send(RtEvent::Frame(Box::new(RtFrame {
         sim_time: 0.0,
         wall_time: 0.0,
-        rtf: 1.0,
-        target_speed: 1.0,
+        rtf: default_speed,
+        target_speed: default_speed,
         step_ms: 0.0,
         fps: 60.0,
         snap: init_snap,
@@ -886,16 +1320,21 @@ fn realtime_worker(
         vehicles: init_veh,
         paused: false,
         slow_warning: false,
+        mag_2d_frames,
+        mag_3d_frames,
+        mag_devices,
+        mag_telemetry,
     })));
 
     let mut paused = false;
     let mut pause_frame_sent = false;
-    let mut target_speed = 1.0f64;
+    let mut target_speed = default_speed;
     let mut sim_time = 0.0f64;
     let mut wall_start = Instant::now();
     let mut last_tick = Instant::now();
     let mut sim_accum = 0.0f64;
-    let mut ema_rtf = 1.0f64;
+    let mut wall_since_step = 0.0f64;
+    let mut ema_rtf = target_speed;
     let mut ema_step_ms = 0.0f64;
     let mut ema_fps = 60.0f64;
     let mut slow_since: Option<Instant> = None;
@@ -947,9 +1386,18 @@ fn realtime_worker(
                         }
                         cs.manual = manual;
                         cs.target_val = value;
+                        if manual {
+                            cs.ever_overridden = true;
+                        }
                         if !manual {
                             cs.last_deriv = 0.0;
                             apply_live_control(&mut b, &cs.target, false, 0.0, 0.0);
+                            if cs.ever_overridden
+                                && let (ControlTarget::Mag { comp, key }, Some(f)) = (&cs.target, &cs.orig_fn)
+                                && let Some(m) = b.mag.as_mut()
+                            {
+                                m.set_input(comp, key, f.eval(sim_time));
+                            }
                         } else if !cs.is_position {
                             cs.current = value;
                             cs.last_deriv = 0.0;
@@ -966,19 +1414,30 @@ fn realtime_worker(
                         pause_frame_sent = false;
                     }
                     sim_accum = 0.0;
+                    wall_since_step = 0.0;
                     if paused {
                         slow_since = None;
                     }
                     last_tick = Instant::now();
                 }
                 Ok(RtCmd::SetSpeed(s)) => {
-                    target_speed = s.clamp(0.05, 4.0);
+                    target_speed = s.clamp(1e-12, 1e6);
+                    ema_rtf = target_speed;
+                    slow_since = None;
                 }
                 Ok(RtCmd::Reset) => {
                     do_reset = true;
                 }
                 Ok(RtCmd::Stop { save_to_results }) => {
                     let out = if save_to_results {
+                        let RecBuffer {
+                            time,
+                            data,
+                            frames,
+                            flow_frames,
+                            energy,
+                            ..
+                        } = rec;
                         let mut res = crate::run::empty_result(&proj, case);
                         res.kind = StudyKind::Transient;
                         res.channels = b
@@ -990,16 +1449,55 @@ fn realtime_worker(
                                 unit: c.unit.clone(),
                             })
                             .collect();
-                        res.time = rec.time;
-                        res.data = rec.data;
-                        res.frames = rec.frames;
+                        res.time = time;
+                        res.data = data;
+                        res.frames = frames;
+                        res.flow_frames = flow_frames;
                         res.visuals = b.visuals.clone();
                         res.arrows = b.arrows.clone();
                         res.vehicles = b.vehicle_viz.clone();
+                        res.flow = b.gas.as_ref().map(|g| g.layout.clone());
                         res.size = b.size;
                         res.wall_time = wall_start.elapsed().as_secs_f64();
                         res.n_coords = b.sim.num_coords().unwrap_or((0, 0, 0));
                         res.log = log_lines;
+                        if let Some(cr) = crec {
+                            let cv = cr.finish();
+                            if cv.frames.len() == res.time.len() {
+                                res.circ = Some(cv);
+                            }
+                        }
+                        let (mv, mv3) = b
+                            .mag
+                            .as_ref()
+                            .map(|m| m.finish_viz())
+                            .unwrap_or((None, None));
+                        let cm_fin = cmag.and_then(|c| c.finish());
+                        res.mag = crate::mag::viz::merge_mag_viz(mv, cm_fin);
+                        res.mag_3d = mv3;
+                        res.mech = crate::mechviz::build(&proj, &res, &energy);
+                        res.therm = crate::thermviz::build(&proj, &res);
+                        if let Some(m) = &b.mag {
+                            m.metrics(&mut res.metrics);
+                        }
+                        if let Some(rt) = &b.circuit {
+                            rt.metrics(&mut res.metrics);
+                        }
+                        if let Some(th) = &b.thermal {
+                            th.metrics(&mut res.metrics);
+                        }
+                        if let Some(g) = &b.gas {
+                            g.net.metrics(&mut res.metrics);
+                        }
+                        if let Some(r) = &b.refrig {
+                            r.metrics(&mut res.metrics);
+                        }
+                        if let Some(c) = &b.cfd {
+                            c.metrics(&mut res.metrics);
+                        }
+                        if let Some(v) = &b.valvetrain {
+                            v.metrics(&mut res.metrics);
+                        }
                         Some(Box::new(res))
                     } else {
                         None
@@ -1021,18 +1519,21 @@ fn realtime_worker(
                 let _ = evt_tx.send(RtEvent::Log(l));
                 wake();
             }) {
-                Ok((new_b, new_init)) => {
+                Ok((new_b, new_init, new_orig_fns)) => {
                     b = new_b;
                     cstates = b
                         .live_controls
                         .iter()
-                        .map(|c| ControlState {
+                        .zip(new_orig_fns)
+                        .map(|(c, orig_fn)| ControlState {
                             manual: false,
                             target_val: c.initial,
                             current: c.initial,
                             last_deriv: 0.0,
                             is_position: c.is_position,
                             target: c.target.clone(),
+                            orig_fn,
+                            ever_overridden: false,
                         })
                         .collect();
                     vstates = (0..b.live_vehicles.len())
@@ -1040,6 +1541,7 @@ fn realtime_worker(
                         .collect();
                     sim_time = 0.0;
                     sim_accum = 0.0;
+                    wall_since_step = 0.0;
                     wall_start = Instant::now();
                     last_tick = Instant::now();
                     ema_rtf = target_speed;
@@ -1049,16 +1551,42 @@ fn realtime_worker(
                     pause_frame_sent = paused;
                     send(RtEvent::Ready(Box::new(new_init)));
 
+                    cmag = b
+                        .circuit
+                        .as_ref()
+                        .map(|rt| crate::circuit::link::CircuitMagRecorder::new(&proj, rt, case));
+                    crec = b
+                        .circuit
+                        .as_ref()
+                        .map(|rt| crate::circuit::viz::Recorder::new(&proj, rt, case));
                     let _ = crate::control::sample(&mut b, 0.0);
                     let sample = crate::run::record_sample(&mut b);
                     let snap = crate::run::snapshot(&mut b, 0.0);
+                    let flow_frame = b.gas.as_ref().map(|g| g.net.flow_frame());
+                    let energy_sample = b.sim.energy();
                     let vehicles = read_vehicle_telemetry(&mut b, &mut vstates, 0.0);
+                    if let Some(m) = b.mag.as_mut() {
+                        m.clear_viz_frames();
+                        m.collect_viz_frame(0.0);
+                        m.downsample_viz_frames(MAX_REC_FRAMES);
+                    }
+                    if let (Some(cm), Some(rt)) = (cmag.as_mut(), b.circuit.as_ref()) {
+                        cm.sample(rt, 0.0, None);
+                        cm.downsample(MAX_REC_FRAMES);
+                    }
                     rec = RecBuffer::new(b.channels.len());
-                    rec.push(0.0, &sample, &snap);
+                    let (pushed, compacted) = rec.push(0.0, &sample, &snap, flow_frame, energy_sample);
+                    if compacted {
+                        crec = None;
+                    } else if pushed && let (Some(cr), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
+                        cr.sample(rt);
+                    }
+                    let (mag_2d_frames, mag_3d_frames, mag_devices, mag_telemetry) =
+                        capture_live_mag(&b, cmag.as_ref(), 0.0);
                     send(RtEvent::Frame(Box::new(RtFrame {
                         sim_time: 0.0,
                         wall_time: 0.0,
-                        rtf: 0.0,
+                        rtf: if paused { 0.0 } else { target_speed },
                         target_speed,
                         step_ms: 0.0,
                         fps: 60.0,
@@ -1067,6 +1595,10 @@ fn realtime_worker(
                         vehicles,
                         paused,
                         slow_warning: false,
+                        mag_2d_frames,
+                        mag_3d_frames,
+                        mag_devices,
+                        mag_telemetry,
                     })));
                     continue;
                 }
@@ -1085,7 +1617,8 @@ fn realtime_worker(
         let mut step_wall_total = 0.0f64;
 
         if !paused {
-            sim_accum = (sim_accum + wall_dt * target_speed).min((MAX_SIM_CATCHUP * target_speed.max(1.0)).max(dt));
+            wall_since_step += wall_dt;
+            sim_accum = (sim_accum + wall_dt * target_speed).min((MAX_SIM_CATCHUP * target_speed).max(dt));
             let slew_alpha = 1.0 - (-dt / POSITION_SLEW_TAU).exp();
 
             while sim_accum >= dt && frame_start.elapsed() < MAX_STEP_BUDGET {
@@ -1093,7 +1626,9 @@ fn realtime_worker(
                     send(RtEvent::Stopped(None));
                     return;
                 }
-                // Smoothly slew position/angle controls toward their target each step with consistent velocity derivative.
+                // Smoothly slew position/angle controls toward their target each step with consistent velocity derivative,
+                // and replay original FnSpec waveforms for magnetics controls returned to Auto.
+                let t_next = b.sim.time() + dt;
                 for cs in &mut cstates {
                     if cs.manual && cs.is_position {
                         if (cs.target_val - cs.current).abs() > 1e-9 {
@@ -1112,6 +1647,12 @@ fn realtime_worker(
                             cs.last_deriv = 0.0;
                             apply_live_control(&mut b, &cs.target, true, cs.current, 0.0);
                         }
+                    } else if !cs.manual
+                        && cs.ever_overridden
+                        && let (ControlTarget::Mag { comp, key }, Some(f)) = (&cs.target, &cs.orig_fn)
+                        && let Some(m) = b.mag.as_mut()
+                    {
+                        m.set_input(comp, key, f.eval(t_next));
                     }
                 }
                 let t_step = Instant::now();
@@ -1138,9 +1679,10 @@ fn realtime_worker(
             } else {
                 0.85 * ema_step_ms + 0.15 * inst_step_ms
             };
-            if wall_dt > 1e-6 {
-                let inst_rtf = (steps_done as f64 * dt) / wall_dt;
+            if wall_since_step > 1e-6 {
+                let inst_rtf = (steps_done as f64 * dt) / wall_since_step;
                 ema_rtf = 0.85 * ema_rtf + 0.15 * inst_rtf;
+                wall_since_step = 0.0;
             }
         } else if paused {
             ema_rtf = 0.0;
@@ -1164,8 +1706,25 @@ fn realtime_worker(
             let snap = crate::run::snapshot(&mut b, sim_time);
             let vehicles = read_vehicle_telemetry(&mut b, &mut vstates, sim_time);
             if steps_done > 0 {
-                rec.push(sim_time, &sample, &snap);
+                let flow_frame = b.gas.as_ref().map(|g| g.net.flow_frame());
+                let energy_sample = b.sim.energy();
+                let (pushed, compacted) = rec.push(sim_time, &sample, &snap, flow_frame, energy_sample);
+                if compacted {
+                    crec = None;
+                } else if pushed && let (Some(cr), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
+                    cr.sample(rt);
+                }
+                if let Some(m) = b.mag.as_mut() {
+                    m.collect_viz_frame(sim_time);
+                    m.downsample_viz_frames(MAX_REC_FRAMES);
+                }
+                if let (Some(cm), Some(rt)) = (cmag.as_mut(), b.circuit.as_ref()) {
+                    cm.sample(rt, sim_time, None);
+                    cm.downsample(MAX_REC_FRAMES);
+                }
             }
+            let (mag_2d_frames, mag_3d_frames, mag_devices, mag_telemetry) =
+                capture_live_mag(&b, cmag.as_ref(), sim_time);
             send(RtEvent::Frame(Box::new(RtFrame {
                 sim_time,
                 wall_time: wall_start.elapsed().as_secs_f64(),
@@ -1178,6 +1737,10 @@ fn realtime_worker(
                 vehicles,
                 paused,
                 slow_warning,
+                mag_2d_frames,
+                mag_3d_frames,
+                mag_devices,
+                mag_telemetry,
             })));
         }
 
@@ -1206,7 +1769,7 @@ mod tests {
             .build)();
         let cancel = AtomicBool::new(false);
         let mut logs = Vec::new();
-        let (mut b, init) = build_and_init(&proj, 0, &cancel, &mut logs, &mut |_| {}).unwrap();
+        let (mut b, init, _) = build_and_init(&proj, 0, &cancel, &mut logs, &mut |_| {}).unwrap();
         assert_eq!(init.controls.len(), 1, "expected 1 live motor control");
         let ctrl = &init.controls[0];
 
@@ -1251,7 +1814,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let mut logs = Vec::new();
-        let (mut b, init) = build_and_init(&proj, 0, &cancel, &mut logs, &mut |_| {}).unwrap();
+        let (mut b, init, _) = build_and_init(&proj, 0, &cancel, &mut logs, &mut |_| {}).unwrap();
 
         let foc_ref = init
             .controls
@@ -1375,6 +1938,8 @@ mod tests {
             "ref_valve",
             "ref_evaporator",
             "ref_condenser",
+            "mag_mmf",
+            "mag_winding",
             "vt_cam",
             "vt_actuator",
             "cfd_domain",
@@ -1383,5 +1948,126 @@ mod tests {
         ] {
             assert!(is_controllable_kind(kind), "expected {kind} to be classified as controllable");
         }
+    }
+
+    #[test]
+    fn non_mechanical_domains_are_supported_and_unsupported_studies_rejected() {
+        let demos = crate::demos::demos();
+        let build = |id: &str| {
+            (demos
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap_or_else(|| panic!("demo '{id}' missing"))
+                .build)()
+        };
+
+        // Pure non-mechanical transient domains should all be supported at Low risk with live controls.
+        for id in [
+            "el_rc_step",
+            "th_room_thermostat",
+            "gas_blowdown",
+            "ref_heat_pump_pid",
+            "mag_c_core_reluctance",
+            "ctl_pump_flow_cooling",
+        ] {
+            let proj = build(id);
+            let a = assess_realtime(&proj, 0);
+            assert_eq!(a.risk, RtRisk::Low, "{id} should be Low risk, got {:?}: {:?}", a.risk, a.warnings);
+            assert!(a.has_controls, "{id} should expose interactive live controls");
+        }
+
+        // Non-transient studies and chemistry-only studies must remain Unsupported.
+        for id in [
+            "el_bjt_diff_pair",
+            "mag_helmholtz_3d",
+            "gas_muffler_tl",
+            "chem_ignition_arrhenius",
+        ] {
+            let proj = build(id);
+            let a = assess_realtime(&proj, 0);
+            assert_eq!(a.risk, RtRisk::Unsupported, "{id} should be Unsupported, got {:?}", a.risk);
+        }
+    }
+
+    #[test]
+    fn pure_circuit_realtime_steps_and_tracks_live_voltage_override() {
+        let proj = (crate::demos::demos()
+            .into_iter()
+            .find(|d| d.id == "el_rc_step")
+            .expect("el_rc_step demo missing")
+            .build)();
+        let cancel = AtomicBool::new(false);
+        let mut logs = Vec::new();
+        let (mut b, init, _) = build_and_init(&proj, 0, &cancel, &mut logs, &mut |_| {}).unwrap();
+        assert!(!init.has_3d, "pure RC circuit should have no 3D mechanical visuals");
+        assert!(init.domains.iter().any(|d| d == "Electrical"));
+        assert!(init.default_speed < 1.0, "fast RC circuit should start scaled below 1x, got {}", init.default_speed);
+
+        let v1_ctrl = init
+            .controls
+            .iter()
+            .find(|c| c.comp_name == "V1" && matches!(c.target, ControlTarget::CircuitSource { .. }))
+            .expect("V1 voltage source control missing");
+        let vc_idx = init
+            .channels
+            .iter()
+            .position(|(comp, name, _)| comp == "C1" && name == "voltage")
+            .expect("C1 voltage channel missing");
+
+        // Override V1 to 10 V and step 3*tau = 3 ms (300 steps at dt = 10 us): v_C -> 10*(1 - e^-3) ≈ 9.50 V
+        apply_live_control(&mut b, &v1_ctrl.target, true, 10.0, 0.0);
+        for _ in 0..300 {
+            b.step(init.dt).unwrap();
+        }
+        let s1 = crate::run::record_sample(&mut b);
+        assert!(s1[vc_idx] > 9.0 && s1[vc_idx] < 10.0, "C1 should charge toward 10 V live override, got {}", s1[vc_idx]);
+
+        // Override V1 to 0 V and step 2*tau = 2 ms: C1 should discharge toward 0 V (~1.3 V)
+        apply_live_control(&mut b, &v1_ctrl.target, true, 0.0, 0.0);
+        for _ in 0..200 {
+            b.step(init.dt).unwrap();
+        }
+        let s2 = crate::run::record_sample(&mut b);
+        assert!(s2[vc_idx] < 2.0, "C1 should discharge when V1 is overridden to 0 V, got {}", s2[vc_idx]);
+    }
+
+    #[test]
+    fn pure_gas_and_magnetics_realtime_step_cleanly() {
+        let demos = crate::demos::demos();
+        let build = |id: &str| (demos.iter().find(|d| d.id == id).expect(id).build)();
+        let cancel = AtomicBool::new(false);
+
+        // Gas blowdown: closing the orifice live should keep tank pressure higher than open discharge
+        let gas_proj = build("gas_blowdown");
+        let mut logs = Vec::new();
+        let (mut b, init, _) = build_and_init(&gas_proj, 0, &cancel, &mut logs, &mut |_| {}).unwrap();
+        assert!(!init.has_3d);
+        let ori_ctrl = init
+            .controls
+            .iter()
+            .find(|c| c.comp_name == "Orifice" && matches!(c.target, ControlTarget::Gas { .. }))
+            .expect("Orifice opening control missing");
+        let p_idx = init
+            .channels
+            .iter()
+            .position(|(comp, name, _)| comp == "Tank" && name == "pressure")
+            .expect("Tank pressure channel missing");
+        apply_live_control(&mut b, &ori_ctrl.target, true, 0.0, 0.0);
+        for _ in 0..40 {
+            b.step(init.dt).unwrap();
+        }
+        let p_closed = crate::run::record_sample(&mut b)[p_idx];
+        assert!(p_closed > 9.9e5, "closed orifice should hold tank near 10 bar, got {p_closed} Pa");
+
+        // 0D Magnetics C-core reluctance network: steps cleanly with Electrical + Magnetics domains
+        let mag_proj = build("mag_c_core_reluctance");
+        logs.clear();
+        let (mut bm, minit, _) = build_and_init(&mag_proj, 0, &cancel, &mut logs, &mut |_| {}).unwrap();
+        assert!(!minit.has_3d);
+        assert!(minit.domains.iter().any(|d| d == "Magnetics"));
+        for _ in 0..20 {
+            bm.step(minit.dt).unwrap();
+        }
+        assert!(bm.sim.time() > 0.0);
     }
 }

@@ -1,0 +1,117 @@
+name: LBM engine CI
+
+on:
+  push:
+    branches: ["feat/lbm-engine"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "lbm/**"
+      - ".github/workflows/lbm-ci.yml"
+  pull_request:
+    branches: ["feat/lbm-engine"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "lbm/**"
+      - ".github/workflows/lbm-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: lbm-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lbm:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64,   os: ubuntu-24.04 }
+          - { name: windows-x86_64, os: windows-2022 }
+          - { name: macos-arm64,    os: macos-latest }
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan lavapipe ICD (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          ls -la /usr/share/vulkan/icd.d/
+          ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1 || {
+            echo "::error::lavapipe Vulkan ICD (lvp_icd*.json) not found"
+            exit 1
+          }
+          vulkaninfo --summary | tee /tmp/vulkaninfo.txt
+          grep -qiE 'llvmpipe|lvp' /tmp/vulkaninfo.txt || {
+            echo "::error::lavapipe/llvmpipe adapter not reported by vulkaninfo"
+            exit 1
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build omp-lbm
+        run: |
+          start=$(date +%s)
+          cargo build --release -p lbm
+          echo "Build finished in $(( $(date +%s) - start ))s"
+
+      - name: Smoke test HELLO / DEVICES / QUIT
+        id: probe
+        run: |
+          BIN=./target/release/omp-lbm
+          [ -f "${BIN}.exe" ] && BIN="${BIN}.exe"
+          [ -x "$BIN" ] || { echo "::error::missing $BIN"; exit 1; }
+
+          OUT="$(printf 'HELLO\nDEVICES\nQUIT\n' | "$BIN")"
+          rc=$?
+          printf '%s\n' "$OUT"
+          [ "$rc" -eq 0 ] || { echo "::error::omp-lbm exited with status $rc"; exit "$rc"; }
+
+          printf '%s\n' "$OUT" | grep -qE '^@@OMP HELLO proto=3( |$)' || {
+            echo "::error::missing @@OMP HELLO proto=3 line"
+            exit 1
+          }
+          printf '%s\n' "$OUT" | grep -qE '^@@OMP DEVICES [0-9]+' || {
+            echo "::error::missing @@OMP DEVICES line"
+            exit 1
+          }
+          printf '%s\n' "$OUT" | grep -qE '^@@OMP END$' || {
+            echo "::error::missing @@OMP END line"
+            exit 1
+          }
+
+          DEV_COUNT="$(printf '%s\n' "$OUT" | awk '/^@@OMP DEVICES /{print $3; exit}' | tr -d '\r')"
+          echo "Detected devices: $DEV_COUNT"
+          echo "device_count=$DEV_COUNT" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ runner.os }}" != "macOS" ] && [ "${DEV_COUNT:-0}" -eq 0 ]; then
+            echo "::error::expected at least 1 compute device (lavapipe on Linux, WARP on Windows)"
+            exit 1
+          fi
+          if [ "${{ runner.os }}" = "macOS" ] && [ "${DEV_COUNT:-0}" -eq 0 ]; then
+            echo "::notice::No Metal GPU adapter exposed on headless macOS runner (DEVICES 0); skipping --selftest"
+          fi
+
+      - name: Run omp-lbm --selftest
+        if: runner.os != 'macOS' || steps.probe.outputs.device_count != '0'
+        run: |
+          BIN=./target/release/omp-lbm
+          [ -f "${BIN}.exe" ] && BIN="${BIN}.exe"
+          "$BIN" --selftest

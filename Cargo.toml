@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wbm", "omp"]
+members = ["wbm", "omp", "lbm"]
 default-members = ["omp"]
 
 # thin LTO: cross-crate inlining (egui, rayon, the 3D viewer's inner loops) for a modest link-time cost

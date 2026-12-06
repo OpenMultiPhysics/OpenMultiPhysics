@@ -96,6 +96,12 @@ pub fn vec3_of(v: &Json) -> Option<[f64; 3]> {
         Json::Array(a) if a.len() == 3 => Some([num_of(&a[0])?, num_of(&a[1])?, num_of(&a[2])?]),
         Json::Object(o) => Some([num_of(o.get("x")?)?, num_of(o.get("y")?)?, num_of(o.get("z")?)?]),
         Json::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{')
+                && let Ok(Json::Object(o)) = serde_json::from_str::<Json>(t)
+            {
+                return Some([num_of(o.get("x")?)?, num_of(o.get("y")?)?, num_of(o.get("z")?)?]);
+            }
             let parts: Vec<f64> = s.split(|c: char| c == ',' || c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| x.parse::<f64>()).collect::<Result<_, _>>().ok()?;
             (parts.len() == 3 && parts.iter().all(|x| x.is_finite())).then(|| [parts[0], parts[1], parts[2]])
         }
@@ -189,6 +195,17 @@ fn fnum(o: &serde_json::Map<String, Json>, keys: &[&str], default: Option<f64>) 
 /// built from `v` (`attr` is the attribute key). Table points and polynomial coefficients are covered too
 /// (`"pts": [[0, "[a]"], ...]`, `"c": ["[k]", 1]`). Replace all entries of the attribute with these.
 pub fn fn_expr_entries(attr: &str, v: &Json, f: &FnSpec) -> Vec<(String, String)> {
+    let parsed;
+    let v = match v {
+        Json::String(s) if s.trim().starts_with('{') => match serde_json::from_str::<Json>(s.trim()) {
+            Ok(j @ Json::Object(_)) => {
+                parsed = j;
+                &parsed
+            }
+            _ => v,
+        },
+        _ => v,
+    };
     let Json::Object(o) = v else { return vec![] };
     let mut out: Vec<(String, String)> = vec![];
     let base = format!("{attr}.{}.", f.variant_key());
@@ -256,6 +273,12 @@ pub fn parse_func(v: &Json) -> Result<FnSpec, String> {
             let t = s.trim();
             if let Ok(x) = t.parse::<f64>() {
                 return Ok(FnSpec::Const { v: x });
+            }
+            if (t.starts_with('{') || t.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Json>(t)
+                && (parsed.is_object() || parsed.is_array())
+            {
+                return parse_func(&parsed);
             }
             let (name, rest) = t.split_once('(').ok_or_else(|| format!("cannot read '{s}' as a function; use a number, an object like {{\"type\":\"sine\",\"amp\":1,\"freq\":2}} or text like \"sine(1, 2)\""))?;
             let args: Vec<f64> = rest.trim_end_matches(')').split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).map(|x| x.parse::<f64>().map_err(|_| format!("'{x}' is not a number"))).collect::<Result<_, _>>()?;
@@ -344,6 +367,9 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
                     check_param_syntax(&p).map_err(|e| format!("'{key}': {e}"))?;
                     return Ok(Value::Param(p));
                 }
+                if let Some(vec) = vec3_of(v) {
+                    return Ok(Value::Vec3(vec));
+                }
                 return Err(bad("three expressions separated by ';' inside one \"[a; b; c]\""));
             }
             vec3_of(v).map(Value::Vec3).ok_or_else(|| bad(&format!("a vector [x, y, z]{} or \"[a; b; c]\" with expressions of case parameters", if u.is_empty() { String::new() } else { format!(" in {u}") })))
@@ -360,6 +386,13 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
             match_choice(&opts, &s).map(Value::Choice).map_err(|e| format!("'{key}': {e}"))
         }
         ParamKind::Func(..) => {
+            if let Json::String(s) = v
+                && s.trim().starts_with('[')
+                && let Ok(parsed @ Json::Array(_)) = serde_json::from_str::<Json>(s.trim())
+                && let Ok(f) = parse_func(&parsed)
+            {
+                return Ok(Value::Func(f));
+            }
             if let Some(p) = param_ref(v) {
                 return Ok(Value::Param(p));
             }

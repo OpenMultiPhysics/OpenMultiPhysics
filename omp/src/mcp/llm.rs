@@ -340,8 +340,12 @@ fn parse_openai(v: &Json) -> Result<Reply, String> {
     }
     let mut r = Reply { text: m["content"].as_str().unwrap_or("").to_string(), calls: vec![], blocks: vec![] };
     for (i, c) in m["tool_calls"].as_array().into_iter().flatten().enumerate() {
-        let raw = c["function"]["arguments"].as_str().unwrap_or("{}");
-        let args = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(raw).unwrap_or_else(|_| Json::String(raw.to_string())) };
+        let args = match &c["function"]["arguments"] {
+            Json::Object(_) => c["function"]["arguments"].clone(),
+            Json::String(raw) if raw.trim().is_empty() => json!({}),
+            Json::String(raw) => serde_json::from_str(raw).unwrap_or_else(|_| Json::String(raw.to_string())),
+            _ => json!({}),
+        };
         let id = c["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("call_{i}"));
         r.calls.push(ToolCall { id, name: c["function"]["name"].as_str().unwrap_or("").into(), args });
     }
@@ -518,5 +522,29 @@ mod tests {
         assert_eq!(c[2]["type"], "text");
         assert!(c[2]["text"].as_str().unwrap().contains("PDF"));
         assert!(c[1]["text"].as_str().unwrap().starts_with("<file name="));
+    }
+
+    #[test]
+    fn parse_openai_tool_call_argument_shapes() {
+        let reply = parse_openai(&json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "set_params", "arguments": "{\"component\":\"AirFilterPipe\",\"params\":\"{\\\"dx\\\": 0.02}\"}"}},
+                        {"id": "c2", "function": {"name": "set_params", "arguments": {"component": "AirFilterPipe", "params": {"dx": 0.03}}}},
+                        {"id": "c3", "function": {"name": "model_summary", "arguments": ""}},
+                        {"id": "", "function": {"name": "set_params", "arguments": "\"{\\\"component\\\":\\\"AirFilterPipe\\\",\\\"params\\\":{\\\"dx\\\":0.04}}\""}}
+                    ]
+                }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(reply.calls.len(), 4);
+        assert_eq!(reply.calls[0].args, json!({"component": "AirFilterPipe", "params": "{\"dx\": 0.02}"}));
+        assert_eq!(reply.calls[1].args, json!({"component": "AirFilterPipe", "params": {"dx": 0.03}}));
+        assert_eq!(reply.calls[2].args, json!({}));
+        assert_eq!(reply.calls[3].id, "call_3");
+        assert!(reply.calls[3].args.is_string());
     }
 }

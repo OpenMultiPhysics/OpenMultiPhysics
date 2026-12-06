@@ -445,6 +445,63 @@ fn build_defs() -> Vec<ToolDef> {
     v
 }
 
+/// Unwraps a JSON-encoded string (up to 2 levels for double-encoded tool arguments)
+/// when the parsed value satisfies `pred`.
+fn parse_json_str(s: &str, pred: impl Fn(&Json) -> bool) -> Option<Json> {
+    let parsed: Json = serde_json::from_str(s.trim()).ok()?;
+    if pred(&parsed) {
+        return Some(parsed);
+    }
+    if let Json::String(inner) = parsed {
+        let p2: Json = serde_json::from_str(inner.trim()).ok()?;
+        if pred(&p2) {
+            return Some(p2);
+        }
+    }
+    None
+}
+
+/// Models sometimes send object or array tool arguments as JSON-encoded strings
+/// (for example `"params": "{\"dx\": 0.02}"` or `"points": "[[0, 0], [10, 10]]"`).
+/// Decode those strings according to the tool's JSON schema before validation and dispatch.
+fn coerce_args(schema: &Json, v: &mut Json) {
+    if let Json::String(s) = v {
+        let types: Vec<&str> = match &schema["type"] {
+            Json::String(t) => vec![t.as_str()],
+            Json::Array(a) => a.iter().filter_map(|t| t.as_str()).collect(),
+            _ => vec![],
+        };
+        if !types.contains(&"string") {
+            let want_obj = types.contains(&"object");
+            let want_arr = types.contains(&"array");
+            if (want_obj || want_arr)
+                && let Some(parsed) = parse_json_str(s, |j| (want_obj && j.is_object()) || (want_arr && j.is_array()))
+            {
+                *v = parsed;
+            }
+        }
+    }
+    match v {
+        Json::Object(map) => {
+            if let Some(props) = schema["properties"].as_object() {
+                for (k, val) in map.iter_mut() {
+                    if let Some(ps) = props.get(k) {
+                        coerce_args(ps, val);
+                    }
+                }
+            }
+        }
+        Json::Array(arr) => {
+            if schema["items"].is_object() {
+                for item in arr.iter_mut() {
+                    coerce_args(&schema["items"], item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Checks `args` against a tool's schema: object, required keys, no unknown keys, types, enums.
 pub fn check_args(def: &ToolDef, args: &Json) -> Result<(), String> {
     let Some(a) = args.as_object() else { return Err(format!("arguments of {} must be an object", def.name)) };
@@ -545,7 +602,15 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
     let raw_name = name;
     let name = canonical_tool_name(raw_name);
     let def = tool_def(name).ok_or_else(|| format!("unknown tool '{raw_name}'; tools: {}", tool_defs().iter().map(|d| d.name).collect::<Vec<_>>().join(", ")))?;
-    let args = if args.is_null() { json!({}) } else { former_names(name, args.clone()) };
+    let mut args = if args.is_null() { json!({}) } else { args.clone() };
+    if let Json::String(s) = &args
+        && let Some(obj) = parse_json_str(s, |v| v.is_object())
+    {
+        args = obj;
+    }
+    let mut args = former_names(name, args);
+    coerce_args(&def.schema, &mut args);
+    let args = former_names(name, args);
     check_args(def, &args)?;
     let out = match name {
         "run_study" => run_study(acc, &args, cancel),

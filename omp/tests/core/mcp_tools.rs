@@ -416,3 +416,155 @@ fn agentic_doe_surrogate_screen_verify_and_apply_pipeline() {
     assert_eq!(sum2["has_opt_result"], json!(true));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stringified_object_args_are_accepted_by_tools() {
+    let l = Local::new();
+    ok(&l, "new_model", json!({"name": "coercion"}));
+    ok(&l, "add_component", json!({"kind": "gas_pipe", "name": "AirFilterPipe"}));
+
+    // Exact regression case: LLM sends `params` as a JSON-encoded string
+    let r = ok(&l, "set_params", json!({"component": "AirFilterPipe", "params": "{\"dx\": 0.02}"}));
+    assert!(r.contains("dx=0.02"), "{r}");
+    assert!(ok(&l, "get_component", json!({"component": "AirFilterPipe"})).contains("dx = 0.02"));
+
+    // Double-encoded JSON string for `params`
+    let r = ok(&l, "set_params", json!({"component": "AirFilterPipe", "params": "\"{\\\"dx\\\": 0.015}\""}));
+    assert!(r.contains("dx=0.015"), "{r}");
+
+    // Entire top-level tool arguments passed as a JSON-encoded string
+    let top_level = Value::String("{\"component\": \"AirFilterPipe\", \"params\": \"{\\\"dx\\\": 0.025}\"}".into());
+    let r = ok(&l, "set_params", top_level);
+    assert!(r.contains("dx=0.025"), "{r}");
+
+    // Stringified `params` in `add_component`
+    let r = ok(&l, "add_component", json!({"kind": "body", "name": "B", "params": "{\"mass\": 5, \"pos\": [1, 2, 3]}"}));
+    assert!(r.contains("B"), "{r}");
+    let g = ok(&l, "get_component", json!({"component": "B"}));
+    assert!(g.contains("mass = 5") && g.contains("pos = [1, 2, 3]"), "{g}");
+
+    // Stringified `params` in `create_geometry`
+    let cg = ok(&l, "create_geometry", json!({"name": "Ball", "preset": "Sphere", "params": "{\"radius\": \"20 mm\"}"}));
+    assert!(cg.contains("created geometry asset_id=") && cg.contains("-0.02..0.02"), "{cg}");
+
+    // Stringified `components` array and `params` object in subassembly tools
+    ok(&l, "create_subassembly", json!({"name": "PipeSub", "components": "[\"AirFilterPipe\"]"}));
+    ok(&l, "enter_subassembly", json!({"instance": "PipeSub"}));
+    ok(&l, "expose_param", json!({"component": "AirFilterPipe", "key": "dx", "name": "cell_dx"}));
+    ok(&l, "exit_subassembly", json!({}));
+    let r = ok(&l, "add_subassembly_instance", json!({"subassembly": "PipeSub", "name": "PipeSub2", "params": "{\"cell_dx\": 0.04}"}));
+    assert!(r.contains("PipeSub2"), "{r}");
+    assert!(ok(&l, "get_component", json!({"component": "PipeSub2"})).contains("cell_dx = 0.04"));
+}
+
+#[test]
+fn stringified_array_args_and_nested_items_are_accepted() {
+    let l = Local::new();
+    ok(&l, "new_model", json!({"name": "array_coercion"}));
+    ok(&l, "add_component", json!({"kind": "ground", "name": "Gnd"}));
+    ok(&l, "add_component", json!({"kind": "body", "name": "B1"}));
+    ok(&l, "add_component", json!({"kind": "body", "name": "B2"}));
+    ok(&l, "add_component", json!({"kind": "tsda", "name": "S1"}));
+    ok(&l, "add_component", json!({"kind": "tsda", "name": "S2"}));
+
+    // Stringified `gravity` array in `set_study`
+    let r = ok(&l, "set_study", json!({"kind": "transient", "gravity": "[0, -9.81, 0]"}));
+    assert!(r.contains("transient"), "{r}");
+
+    // Stringified `links` array containing former key names (`port_a`)
+    let r = ok(&l, "connect", json!({"links": "[{\"a\": \"S1\", \"b\": \"Gnd\", \"port_a\": \"A\"}, {\"a\": \"S1\", \"b\": \"B1\", \"port_a\": \"B\"}]"}));
+    assert!(r.contains("S1") && r.contains("B1"), "{r}");
+
+    // Array of stringified link objects
+    let r = ok(&l, "connect", json!({"links": ["{\"a\": \"S2\", \"b\": \"Gnd\", \"interface_a\": \"A\"}", "{\"a\": \"S2\", \"b\": \"B2\", \"interface_a\": \"B\"}"]}));
+    assert!(r.contains("S2") && r.contains("B2"), "{r}");
+
+    // Stringified `points` and legacy `bend_points`
+    ok(&l, "set_connection_points", json!({"a": "S1", "b": "B1", "points": "[[10, 20], [30, 40]]"}));
+    ok(&l, "set_connection_points", json!({"a": "S2", "b": "B2", "bend_points": "[[15, 25]]"}));
+
+    // Stringified arrays and settings object in `define_optimization`
+    ok(&l, "set_case_param", json!({"name": "m", "value": 2.0, "unit": "kg"}));
+    ok(&l, "set_params", json!({"component": "B1", "params": {"mass": "[m]"}}));
+    let def_raw = ok(
+        &l,
+        "define_optimization",
+        json!({
+            "vars": "[{\"param\": \"m\", \"kind\": \"continuous\", \"lo\": 1.0, \"hi\": 5.0, \"unit\": \"kg\"}]",
+            "objectives": "[{\"name\": \"m_obj\", \"expr\": \"m\", \"goal\": \"minimize\"}]",
+            "settings": "{\"doe_sampler\": \"sobol\", \"doe_samples\": 4}"
+        }),
+    );
+    let def_j: Value = serde_json::from_str(&def_raw).expect("valid JSON");
+    assert_eq!(def_j["ok"], json!(true));
+}
+
+#[test]
+fn stringified_param_values_for_vec3_and_functions_are_accepted() {
+    let l = Local::new();
+    ok(&l, "new_model", json!({"name": "param_coercion"}));
+    ok(&l, "add_component", json!({"kind": "body", "name": "B"}));
+    ok(&l, "add_component", json!({"kind": "applied_torque", "name": "T"}));
+    ok(&l, "set_case_param", json!({"name": "a", "value": 1.5}));
+    ok(&l, "set_case_param", json!({"name": "b", "value": 2.5}));
+    ok(&l, "set_case_param", json!({"name": "c", "value": 3.5}));
+
+    // Vec3 as stringified JSON array or JSON object
+    ok(&l, "set_params", json!({"component": "B", "params": {"pos": "[1, 2, 3]"}}));
+    assert!(ok(&l, "get_component", json!({"component": "B"})).contains("pos = [1, 2, 3]"));
+    ok(&l, "set_param", json!({"component": "B", "key": "pos", "value": "{\"x\": 4, \"y\": 5, \"z\": 6}"}));
+    assert!(ok(&l, "get_component", json!({"component": "B"})).contains("pos = [4, 5, 6]"));
+
+    // Vec3 case parameter expression "[a; b; c]" still works, while "[a]" is still rejected
+    ok(&l, "set_params", json!({"component": "B", "params": {"pos": "[a; b; c]"}}));
+    assert!(ok(&l, "get_component", json!({"component": "B"})).contains("pos = [a; b; c]"));
+    let e = call(&l, "set_params", json!({"component": "B", "params": {"pos": "[a]"}})).unwrap_err();
+    assert!(e.contains("';'"), "{e}");
+
+    // Function as stringified JSON object and stringified table array
+    ok(&l, "set_params", json!({"component": "T", "params": {"torque": "{\"type\": \"sine\", \"amp\": 2, \"freq\": 5}"}}));
+    let g = ok(&l, "get_component", json!({"component": "T"}));
+    assert!(g.contains("sine(amp=2, freq=5 Hz"), "{g}");
+
+    ok(&l, "set_param", json!({"component": "T", "key": "torque", "value": "[[0, 0], [1, 10]]"}));
+    let g = ok(&l, "get_component", json!({"component": "T"}));
+    assert!(g.contains("table (0, 0) (1, 10)"), "{g}");
+
+    // Function as stringified object with a case parameter expression inside
+    ok(&l, "set_params", json!({"component": "T", "params": {"torque": "{\"type\": \"sine\", \"amp\": \"[a]\", \"freq\": 2}"}}));
+    let g = ok(&l, "get_component", json!({"component": "T"}));
+    assert!(g.contains("sine("), "{g}");
+
+    // Function as case parameter reference still works
+    ok(&l, "set_params", json!({"component": "T", "params": {"torque": "[a]"}}));
+    assert!(ok(&l, "get_component", json!({"component": "T"})).contains("torque = [a]"));
+}
+
+#[test]
+fn invalid_stringified_args_are_still_rejected_and_text_is_preserved() {
+    let l = Local::new();
+    ok(&l, "new_model", json!({"name": "strict_checks"}));
+    ok(&l, "add_component", json!({"kind": "gas_pipe", "name": "AirFilterPipe"}));
+
+    // Malformed JSON string for object argument is still rejected cleanly
+    let e = call(&l, "set_params", json!({"component": "AirFilterPipe", "params": "{\"dx\": 0.02"})).unwrap_err();
+    assert!(e.contains("must be of type object"), "{e}");
+
+    // JSON array string where an object is required is still rejected
+    let e = call(&l, "set_params", json!({"component": "AirFilterPipe", "params": "[1, 2, 3]"})).unwrap_err();
+    assert!(e.contains("must be of type object"), "{e}");
+
+    // JSON object string where an array is required is still rejected
+    let e = call(&l, "set_study", json!({"gravity": "{\"x\": 1}"})).unwrap_err();
+    assert!(e.contains("must be of type array"), "{e}");
+
+    // String arguments that happen to look like JSON stay plain strings
+    let r = ok(&l, "set_model_info", json!({"description": "{\"note\": 1}"}));
+    assert!(r.contains("strict_checks"), "{r}");
+
+    // Missing required argument and unknown argument checks remain intact
+    let e = call(&l, "set_params", json!({"component": "AirFilterPipe"})).unwrap_err();
+    assert!(e.contains("missing required argument 'params'"), "{e}");
+    let e = call(&l, "set_params", json!({"component": "AirFilterPipe", "params": "{\"dx\": 0.02}", "bogus": 1})).unwrap_err();
+    assert!(e.contains("unknown argument 'bogus'"), "{e}");
+}

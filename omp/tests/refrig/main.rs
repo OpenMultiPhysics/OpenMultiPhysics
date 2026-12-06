@@ -3,14 +3,21 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod refrig_accumulator_valve_closure;
+mod refrig_capillary_orifice_flow_isenthalpic;
+mod refrig_co2_transcritical_component_balances;
+mod refrig_condenser_heat_to_thermal_node;
 mod refrig_cycle_energy_balance;
 mod refrig_dynamic_charge;
 mod refrig_dynamic_node_energy_balance;
 mod refrig_fridge_cycle_points;
 mod refrig_ideal_cycle_cengel;
 mod refrig_ihx_dynamic_converges;
+mod refrig_ihx_effectiveness_balance;
 mod refrig_pid_room_balance;
+mod refrig_receiver_txv_refrigerant_side_balance;
 mod refrig_saturation_properties;
+mod refrig_shaft_flywheel_energy;
 mod refrig_shaft_power;
 mod refrig_spin_up_ramp_is_continuous;
 mod refrigerator_pulldown_balance;

@@ -10,4 +10,8 @@ mod electrostatics_mw_port_step;
 mod electrostatics_parallel_plate;
 mod electrostatics_plate_capacitance;
 mod electrostatics_rc_circuit;
+mod electrostatics_series_dielectrics_capacitance;
+mod electrostatics_space_charge_slab_gauss;
+mod electrostatics_space_charge_superposition;
+mod electrostatics_surface_charge_gauss;
 mod electrostatics_two_material_relaxation;

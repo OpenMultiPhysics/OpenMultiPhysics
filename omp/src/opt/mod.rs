@@ -106,6 +106,7 @@
 //! ```
 
 pub mod ad;
+pub(crate) mod adjoint_dispatch;
 pub mod bo;
 pub mod cmaes;
 pub mod copula;

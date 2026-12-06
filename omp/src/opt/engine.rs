@@ -4,6 +4,7 @@
 
 use crate::model::Project;
 use crate::opt::ad::GradProvider;
+use crate::opt::adjoint_dispatch::{self, AdjointEvalError, AdjointEvaluator};
 use crate::opt::bo::{self, log_ei};
 use crate::opt::cmaes::CmaEsState;
 use crate::opt::copula::{mean as dist_mean, norm_cdf, GaussianCopula};
@@ -1249,7 +1250,25 @@ pub fn run_optimization_with_setup(
     };
     let use_rdo = rdo_setup.is_some();
 
-    let (candidates, surrogate_diag, rdo_sims, stopped_reason) = with_wall_watchdog(
+    struct LbfgsbGradDiag {
+        adjoint_domain: Option<&'static str>,
+        adjoint_evals: usize,
+        fd_evals: usize,
+        fallback_reason: Option<String>,
+    }
+
+    let (adjoint_ev, initial_fallback): (Option<AdjointEvaluator>, Option<String>) =
+        if matches!(method, OptMethod::LbfgsB) {
+            match adjoint_dispatch::try_prepare_adjoint(project, setup, &codec, use_rdo) {
+                Ok(ev) => (Some(ev), None),
+                Err(reason) => (None, Some(reason)),
+            }
+        } else {
+            (None, None)
+        };
+    let adjoint_domain_label = adjoint_ev.as_ref().map(|ev| ev.domain_label());
+
+    let (candidates, surrogate_diag, rdo_sims, stopped_reason, lbfgsb_diag) = with_wall_watchdog(
         cancel,
         setup.settings.max_wall_s,
         t0,
@@ -1257,6 +1276,7 @@ pub fn run_optimization_with_setup(
             let mut candidates: Vec<Candidate> = Vec::new();
             let mut surrogate_diag: Vec<SurrogateDiagnostics> = Vec::new();
             let mut eval_state = OptEvalState::default();
+            let mut lbfgsb_diag: Option<LbfgsbGradDiag> = None;
 
             let batch_ctx = BatchEvalCtx {
                 project,
@@ -2013,12 +2033,39 @@ pub fn run_optimization_with_setup(
                         candidates: Vec<Candidate>,
                         eval_state: OptEvalState,
                         seen: SeenObjRange,
+                        fg_cache: HashMap<EvalKey, (f64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>)>,
+                        adjoint_active: bool,
+                        adjoint_evals: usize,
+                        fd_evals: usize,
+                        fallback_reason: Option<String>,
                     }
                     let shared = RefCell::new(LbfgsbRunState {
                         candidates: std::mem::take(&mut candidates),
                         eval_state: std::mem::take(&mut eval_state),
                         seen: SeenObjRange::new(),
+                        fg_cache: HashMap::new(),
+                        adjoint_active: adjoint_ev.is_some(),
+                        adjoint_evals: 0,
+                        fd_evals: 0,
+                        fallback_reason: initial_fallback.clone(),
                     });
+
+                    let emit_progress = |candidates: &[Candidate]| {
+                        let best_feas = candidates
+                            .iter()
+                            .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                            .map(|c| scalarize_min(&setup.objectives, &c.objectives))
+                            .reduce(f64::min);
+                        send_opt(
+                            tx,
+                            OptMsg::Progress {
+                                done: candidates.len(),
+                                total: max_evals,
+                                best: best_feas,
+                                stage: "L-BFGS-B".into(),
+                            },
+                        );
+                    };
 
                     let mut eval_f = |u: &[f64]| -> (f64, Vec<f64>) {
                         let mut st = shared.borrow_mut();
@@ -2027,6 +2074,77 @@ pub fn run_optimization_with_setup(
                             || t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s
                         {
                             return (f64::NAN, vec![f64::NAN; k_con]);
+                        }
+                        if st.adjoint_active
+                            && let Some(ev) = adjoint_ev.as_ref()
+                        {
+                            let ov = design_overrides(project, &codec, &codec.decode(u));
+                            let key = overrides_cache_key(&ov);
+                            if let Some(cached) = st.eval_state.cache.get(&key).cloned() {
+                                let mut hit = cached;
+                                hit.id = st.eval_state.next_id;
+                                st.eval_state.next_id += 1;
+                                hit.wall_time = 0.0;
+                                send_opt(tx, OptMsg::CandidateDone(Box::new(hit.clone())));
+                                let out = if matches!(hit.status, EvalStatus::Ok) {
+                                    let s = scalarize_min(&setup.objectives, &hit.objectives);
+                                    st.seen.observe(s);
+                                    (s, hit.constraints.clone())
+                                } else {
+                                    (st.seen.impute_fail_f(), vec![1e6; k_con])
+                                };
+                                st.candidates.push(hit);
+                                emit_progress(&st.candidates);
+                                return out;
+                            }
+                            match ev.evaluate(u, false) {
+                                Ok(mut out_ev) => {
+                                    out_ev.candidate.id = st.eval_state.next_id;
+                                    st.eval_state.next_id += 1;
+                                    st.seen.observe(out_ev.f_scalar);
+                                    st.eval_state
+                                        .cache
+                                        .insert(key, out_ev.candidate.clone());
+                                    send_opt(
+                                        tx,
+                                        OptMsg::CandidateDone(Box::new(out_ev.candidate.clone())),
+                                    );
+                                    let res_pair =
+                                        (out_ev.f_scalar, out_ev.candidate.constraints.clone());
+                                    st.candidates.push(out_ev.candidate);
+                                    emit_progress(&st.candidates);
+                                    return res_pair;
+                                }
+                                Err(AdjointEvalError::Failed(msg)) => {
+                                    let fail_cand = Candidate {
+                                        id: st.eval_state.next_id,
+                                        params: codec.decode(u),
+                                        objectives: vec![0.0; setup.objectives.len()],
+                                        constraints: vec![1e6; k_con],
+                                        feasible: false,
+                                        max_violation: 1e6,
+                                        status: EvalStatus::Failed(msg),
+                                        verified: true,
+                                        wall_time: 0.0,
+                                        pred_std: vec![],
+                                    };
+                                    st.eval_state.next_id += 1;
+                                    st.eval_state.cache.insert(key, fail_cand.clone());
+                                    send_opt(
+                                        tx,
+                                        OptMsg::CandidateDone(Box::new(fail_cand.clone())),
+                                    );
+                                    st.candidates.push(fail_cand);
+                                    emit_progress(&st.candidates);
+                                    return (st.seen.impute_fail_f(), vec![1e6; k_con]);
+                                }
+                                Err(AdjointEvalError::Unsupported(reason)) => {
+                                    st.adjoint_active = false;
+                                    if st.fallback_reason.is_none() {
+                                        st.fallback_reason = Some(reason);
+                                    }
+                                }
+                            }
                         }
                         let mut res =
                             eval_batch_units(&batch_ctx, &mut st.eval_state, &[u.to_vec()]);
@@ -2041,21 +2159,7 @@ pub fn run_optimization_with_setup(
                             (st.seen.impute_fail_f(), vec![1e6; k_con])
                         };
                         st.candidates.push(cand);
-                        let best_feas = st
-                            .candidates
-                            .iter()
-                            .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                            .map(|c| scalarize_min(&setup.objectives, &c.objectives))
-                            .reduce(f64::min);
-                        send_opt(
-                            tx,
-                            OptMsg::Progress {
-                                done: st.candidates.len(),
-                                total: max_evals,
-                                best: best_feas,
-                                stage: "L-BFGS-B".into(),
-                            },
-                        );
+                        emit_progress(&st.candidates);
                         out
                     };
 
@@ -2074,6 +2178,84 @@ pub fn run_optimization_with_setup(
                         }
                         let base_ov = design_overrides(project, &codec, &codec.decode(u));
                         let base_key = overrides_cache_key(&base_ov);
+                        if let Some(hit) = st.fg_cache.get(&base_key).cloned() {
+                            return hit;
+                        }
+
+                        if st.adjoint_active
+                            && let Some(ev) = adjoint_ev.as_ref()
+                        {
+                            let already_cached = st.eval_state.cache.contains_key(&base_key);
+                            match ev.evaluate(u, true) {
+                                Ok(mut out_ev) => {
+                                    if !already_cached {
+                                        out_ev.candidate.id = st.eval_state.next_id;
+                                        st.eval_state.next_id += 1;
+                                        st.seen.observe(out_ev.f_scalar);
+                                        st.eval_state
+                                            .cache
+                                            .insert(base_key.clone(), out_ev.candidate.clone());
+                                        send_opt(
+                                            tx,
+                                            OptMsg::CandidateDone(Box::new(
+                                                out_ev.candidate.clone(),
+                                            )),
+                                        );
+                                        st.candidates.push(out_ev.candidate.clone());
+                                    }
+                                    st.adjoint_evals += 1;
+                                    let res_tuple = (
+                                        out_ev.f_scalar,
+                                        out_ev.grad_f_u,
+                                        out_ev.candidate.constraints,
+                                        out_ev.jac_cons_u,
+                                    );
+                                    st.fg_cache.insert(base_key, res_tuple.clone());
+                                    emit_progress(&st.candidates);
+                                    return res_tuple;
+                                }
+                                Err(AdjointEvalError::Failed(msg)) => {
+                                    if !already_cached {
+                                        let fail_cand = Candidate {
+                                            id: st.eval_state.next_id,
+                                            params: codec.decode(u),
+                                            objectives: vec![0.0; setup.objectives.len()],
+                                            constraints: vec![1e6; k_con],
+                                            feasible: false,
+                                            max_violation: 1e6,
+                                            status: EvalStatus::Failed(msg),
+                                            verified: true,
+                                            wall_time: 0.0,
+                                            pred_std: vec![],
+                                        };
+                                        st.eval_state.next_id += 1;
+                                        st.eval_state
+                                            .cache
+                                            .insert(base_key, fail_cand.clone());
+                                        send_opt(
+                                            tx,
+                                            OptMsg::CandidateDone(Box::new(fail_cand.clone())),
+                                        );
+                                        st.candidates.push(fail_cand);
+                                    }
+                                    emit_progress(&st.candidates);
+                                    return (
+                                        st.seen.impute_fail_f(),
+                                        vec![0.0; d],
+                                        vec![1e6; k_con],
+                                        vec![vec![0.0; d]; k_con],
+                                    );
+                                }
+                                Err(AdjointEvalError::Unsupported(reason)) => {
+                                    st.adjoint_active = false;
+                                    if st.fallback_reason.is_none() {
+                                        st.fallback_reason = Some(reason);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Finite-difference fallback (centered on interior points, one-sided at boundaries or low budget)
                         let c0 = if let Some(cached) = st.eval_state.cache.get(&base_key) {
                             cached.clone()
                         } else {
@@ -2096,21 +2278,7 @@ pub fn run_optimization_with_setup(
                         };
 
                         if !matches!(c0.status, EvalStatus::Ok) {
-                            let best_feas = st
-                                .candidates
-                                .iter()
-                                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                                .map(|c| scalarize_min(&setup.objectives, &c.objectives))
-                                .reduce(f64::min);
-                            send_opt(
-                                tx,
-                                OptMsg::Progress {
-                                    done: st.candidates.len(),
-                                    total: max_evals,
-                                    best: best_feas,
-                                    stage: "L-BFGS-B".into(),
-                                },
-                            );
+                            emit_progress(&st.candidates);
                             return (
                                 st.seen.impute_fail_f(),
                                 vec![0.0; d],
@@ -2122,11 +2290,40 @@ pub fn run_optimization_with_setup(
                         let f0 = scalarize_min(&setup.objectives, &c0.objectives);
                         let g0 = c0.constraints.clone();
                         let rem = max_evals.saturating_sub(st.candidates.len());
-                        let mut pts = Vec::with_capacity(d.min(rem));
-                        let mut pert_info = Vec::with_capacity(d.min(rem));
+                        enum FdSlot {
+                            Centered {
+                                j: usize,
+                                p_idx: usize,
+                                m_idx: usize,
+                            },
+                            OneSided {
+                                j: usize,
+                                idx: usize,
+                            },
+                        }
+                        let mut pts: Vec<Vec<f64>> = Vec::with_capacity((2 * d).min(rem));
+                        let mut fd_slots: Vec<FdSlot> = Vec::with_capacity(d);
                         for j in 0..d {
-                            if pts.len() >= rem {
+                            let left = rem.saturating_sub(pts.len());
+                            if left == 0 {
                                 break;
+                            }
+                            if left >= 2 && u[j] > 1e-6 && u[j] < 1.0 - 1e-6 {
+                                let h = fd_step.min(u[j]).min(1.0 - u[j]);
+                                if h > 1e-12 {
+                                    let mut pp = u.to_vec();
+                                    let mut pm = u.to_vec();
+                                    pp[j] = (u[j] + h).clamp(0.0, 1.0);
+                                    pm[j] = (u[j] - h).clamp(0.0, 1.0);
+                                    if pp[j] - pm[j] > 1e-12 {
+                                        let p_idx = pts.len();
+                                        pts.push(pp);
+                                        let m_idx = pts.len();
+                                        pts.push(pm);
+                                        fd_slots.push(FdSlot::Centered { j, p_idx, m_idx });
+                                        continue;
+                                    }
+                                }
                             }
                             let mut p = u.to_vec();
                             let h = if p[j] + fd_step <= 1.0 {
@@ -2135,47 +2332,93 @@ pub fn run_optimization_with_setup(
                                 -fd_step
                             };
                             p[j] = (p[j] + h).clamp(0.0, 1.0);
-                            let dx = p[j] - u[j];
-                            if dx.abs() > 1e-12 {
+                            if (p[j] - u[j]).abs() > 1e-12 {
+                                let idx = pts.len();
                                 pts.push(p);
-                                pert_info.push((j, dx));
+                                fd_slots.push(FdSlot::OneSided { j, idx });
                             }
                         }
+
                         let mut gf = vec![0.0; d];
                         let mut jg = vec![vec![0.0; d]; k_con];
                         if !pts.is_empty() {
                             let res = eval_batch_units(&batch_ctx, &mut st.eval_state, &pts);
+                            let mut by_slot: Vec<Option<Candidate>> = vec![None; pts.len()];
                             for (u_ret, cj) in res {
-                                if let Some(pos) = pts.iter().position(|p| *p == u_ret) {
-                                    let (j, dx) = pert_info[pos];
-                                    if matches!(cj.status, EvalStatus::Ok) {
-                                        let fj = scalarize_min(&setup.objectives, &cj.objectives);
-                                        st.seen.observe(fj);
-                                        gf[j] = (fj - f0) / dx;
-                                        for m in 0..k_con {
-                                            jg[m][j] = (cj.constraints[m] - g0[m]) / dx;
-                                        }
-                                    }
+                                if let Some(pos) = pts
+                                    .iter()
+                                    .enumerate()
+                                    .position(|(i, p)| by_slot[i].is_none() && *p == u_ret)
+                                {
+                                    by_slot[pos] = Some(cj.clone());
                                 }
                                 st.candidates.push(cj);
                             }
+                            for slot in fd_slots {
+                                match slot {
+                                    FdSlot::Centered { j, p_idx, m_idx } => {
+                                        let cp = by_slot[p_idx].as_ref();
+                                        let cm = by_slot[m_idx].as_ref();
+                                        match (
+                                            cp.filter(|c| matches!(c.status, EvalStatus::Ok)),
+                                            cm.filter(|c| matches!(c.status, EvalStatus::Ok)),
+                                        ) {
+                                            (Some(cp), Some(cm)) => {
+                                                let fp = scalarize_min(&setup.objectives, &cp.objectives);
+                                                let fm = scalarize_min(&setup.objectives, &cm.objectives);
+                                                st.seen.observe(fp);
+                                                st.seen.observe(fm);
+                                                let denom = pts[p_idx][j] - pts[m_idx][j];
+                                                gf[j] = (fp - fm) / denom;
+                                                for m in 0..k_con {
+                                                    jg[m][j] =
+                                                        (cp.constraints[m] - cm.constraints[m]) / denom;
+                                                }
+                                            }
+                                            (Some(cp), None) => {
+                                                let fp = scalarize_min(&setup.objectives, &cp.objectives);
+                                                st.seen.observe(fp);
+                                                let dx = pts[p_idx][j] - u[j];
+                                                gf[j] = (fp - f0) / dx;
+                                                for m in 0..k_con {
+                                                    jg[m][j] = (cp.constraints[m] - g0[m]) / dx;
+                                                }
+                                            }
+                                            (None, Some(cm)) => {
+                                                let fm = scalarize_min(&setup.objectives, &cm.objectives);
+                                                st.seen.observe(fm);
+                                                let dx = pts[m_idx][j] - u[j];
+                                                gf[j] = (fm - f0) / dx;
+                                                for m in 0..k_con {
+                                                    jg[m][j] = (cm.constraints[m] - g0[m]) / dx;
+                                                }
+                                            }
+                                            (None, None) => {}
+                                        }
+                                    }
+                                    FdSlot::OneSided { j, idx } => {
+                                        if let Some(cj) =
+                                            by_slot[idx].as_ref().filter(|c| matches!(c.status, EvalStatus::Ok))
+                                        {
+                                            let fj = scalarize_min(&setup.objectives, &cj.objectives);
+                                            st.seen.observe(fj);
+                                            let dx = pts[idx][j] - u[j];
+                                            gf[j] = (fj - f0) / dx;
+                                            for m in 0..k_con {
+                                                jg[m][j] = (cj.constraints[m] - g0[m]) / dx;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            st.fd_evals += 1;
+                        } else {
+                            st.fd_evals += 1;
                         }
-                        let best_feas = st
-                            .candidates
-                            .iter()
-                            .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                            .map(|c| scalarize_min(&setup.objectives, &c.objectives))
-                            .reduce(f64::min);
-                        send_opt(
-                            tx,
-                            OptMsg::Progress {
-                                done: st.candidates.len(),
-                                total: max_evals,
-                                best: best_feas,
-                                stage: "L-BFGS-B".into(),
-                            },
-                        );
-                        (f0, gf, g0, jg)
+                        let res_tuple = (f0, gf, g0, jg);
+                        st.fg_cache.insert(base_key, res_tuple.clone());
+                        emit_progress(&st.candidates);
+                        res_tuple
                     };
 
                     if k_con == 0 {
@@ -2197,6 +2440,12 @@ pub fn run_optimization_with_setup(
                     let unpacked = shared.into_inner();
                     candidates = unpacked.candidates;
                     eval_state = unpacked.eval_state;
+                    lbfgsb_diag = Some(LbfgsbGradDiag {
+                        adjoint_domain: adjoint_domain_label,
+                        adjoint_evals: unpacked.adjoint_evals,
+                        fd_evals: unpacked.fd_evals,
+                        fallback_reason: unpacked.fallback_reason,
+                    });
                 }
             }
 
@@ -2210,7 +2459,7 @@ pub fn run_optimization_with_setup(
             } else {
                 None
             };
-            (candidates, surrogate_diag, eval_state.rdo_sims, stopped_reason)
+            (candidates, surrogate_diag, eval_state.rdo_sims, stopped_reason, lbfgsb_diag)
         },
     );
 
@@ -2227,6 +2476,47 @@ pub fn run_optimization_with_setup(
             verified: true,
         });
         format!("{method:?} (RDO {n_rdo}x, {rdo_sims} sims)")
+    } else if let Some(diag) = lbfgsb_diag {
+        let ts = format!("{:.2}s", t0.elapsed().as_secs_f64());
+        if diag.adjoint_evals > 0 && diag.fd_evals == 0 {
+            let dom = diag.adjoint_domain.unwrap_or("Tier-A");
+            log.push(DesignLogEntry {
+                timestamp: ts,
+                stage: "L-BFGS-B".into(),
+                summary: format!(
+                    "Exact Tier-A discrete adjoint gradients used ({dom}): {} gradient evaluation(s)",
+                    diag.adjoint_evals
+                ),
+                verified: true,
+            });
+            format!("LbfgsB (Adjoint: {dom})")
+        } else if diag.adjoint_evals > 0 && diag.fd_evals > 0 {
+            let dom = diag.adjoint_domain.unwrap_or("Tier-A");
+            log.push(DesignLogEntry {
+                timestamp: ts,
+                stage: "L-BFGS-B".into(),
+                summary: format!(
+                    "Tier-A discrete adjoint gradients ({dom}: {} eval(s)) fell back to centered FD ({} eval(s)): {}",
+                    diag.adjoint_evals,
+                    diag.fd_evals,
+                    diag.fallback_reason.as_deref().unwrap_or("runtime unsupported construct"),
+                ),
+                verified: true,
+            });
+            format!("LbfgsB (Adjoint: {dom} + FD fallback)")
+        } else {
+            log.push(DesignLogEntry {
+                timestamp: ts,
+                stage: "L-BFGS-B".into(),
+                summary: format!(
+                    "Centered finite-difference gradients used (fd_step = 1e-3, {} evaluation(s)); {}",
+                    diag.fd_evals,
+                    diag.fallback_reason.as_deref().unwrap_or("adjoint not active"),
+                ),
+                verified: true,
+            });
+            "LbfgsB (FD)".into()
+        }
     } else {
         format!("{method:?}")
     };

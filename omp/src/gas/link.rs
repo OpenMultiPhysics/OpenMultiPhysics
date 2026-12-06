@@ -187,12 +187,12 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 pub struct GasRt {
     pub net: Runtime,
     /// termination kind of every ambient volume (frequency-domain study)
-    terms: HashMap<usize, String>,
+    pub(crate) terms: HashMap<usize, String>,
     /// acoustic sources: (flow index, amplitude, anechoic, area)
-    sources: Vec<(usize, f64, bool, f64)>,
-    mic_defs: Vec<(String, u32, f64, bool)>,
+    pub(crate) sources: Vec<(usize, f64, bool, f64)>,
+    pub(crate) mic_defs: Vec<(String, u32, f64, bool)>,
     /// mic → ambient volume of its node
-    mic_vol: Vec<Option<usize>>,
+    pub(crate) mic_vol: Vec<Option<usize>>,
     pub pure: bool,
     /// geometry of the network on the model map (Flow view)
     pub layout: super::viz::FlowLayout,

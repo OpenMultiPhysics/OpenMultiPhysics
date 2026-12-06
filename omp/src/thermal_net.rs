@@ -251,7 +251,7 @@ pub fn notes(kind: &str) -> &'static str {
 
 /// One end of a heat path or the place a source acts.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum End {
+pub(crate) enum End {
     Node(usize),
     Surf(usize),
     /// open interface: the fluid / environment temperature function of the component
@@ -259,15 +259,15 @@ enum End {
 }
 
 #[derive(Clone, Debug)]
-struct Node {
+pub(crate) struct Node {
     t: f64,
     c: f64,
-    fixed: Option<FnSpec>,
+    pub(crate) fixed: Option<FnSpec>,
 }
 
 /// A painted surface of a thermal FE part.
 #[derive(Clone, Debug)]
-struct Surf {
+pub(crate) struct Surf {
     mp: i32,
     /// node lists and areas of the faces
     faces: Vec<(Vec<i32>, f64)>,
@@ -278,7 +278,7 @@ struct Surf {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Path {
+pub(crate) enum Path {
     /// conductance [W/K] (conduction and convection)
     Lin(f64),
     /// ε·F·σ·A [W/K⁴]
@@ -288,24 +288,24 @@ enum Path {
 }
 
 #[derive(Clone, Debug)]
-struct Link {
-    comp: String,
+pub(crate) struct Link {
+    pub(crate) comp: String,
     kind: &'static str,
-    path: Path,
-    a: End,
-    b: End,
+    pub(crate) path: Path,
+    pub(crate) a: End,
+    pub(crate) b: End,
     /// temperature of an open end
-    free: FnSpec,
+    pub(crate) free: FnSpec,
     /// settable fluid / environment temperature of the FE face loads on end a / b (-1: none)
     fn_a: i32,
     fn_b: i32,
     /// heat flow a → b [W] and its integral [J]
-    q: f64,
-    e: f64,
+    pub(crate) q: f64,
+    pub(crate) e: f64,
     rad: bool,
     /// coolant stream: speed fraction of time, flow rate at full speed [L/min] and heat added to
     /// the fluid [W]
-    speed: FnSpec,
+    pub(crate) speed: FnSpec,
     lpm: f64,
     heat: f64,
     /// coolant stream: the pump (Coolant Flow) whose flow this section follows ('Same flow as'), else empty
@@ -317,15 +317,15 @@ struct Link {
 }
 
 #[derive(Clone, Debug)]
-struct Source {
-    comp: String,
-    at: End,
-    p: FnSpec,
+pub(crate) struct Source {
+    pub(crate) comp: String,
+    pub(crate) at: End,
+    pub(crate) p: FnSpec,
     /// settable heat flux of the FE face load (-1: lumped)
     fn_q: i32,
     q: f64,
     /// Arrhenius kinetics of an exothermic reaction (else the heat flow is p(t))
-    rx: Option<Rx>,
+    pub(crate) rx: Option<Rx>,
 }
 
 /// Exothermic reaction of a source: dX/dt = k(T)·(1 − X)ⁿ with k = a·exp(−ea/(R·T)), heat q_total·dX/dt.
@@ -336,7 +336,7 @@ struct Source {
 /// The end temperature is an unknown of the network Newton iteration (lumped nodes, implicit) or an
 /// extrapolation of the FE surface temperature (FE surfaces).
 #[derive(Clone, Debug)]
-struct Rx {
+pub(crate) struct Rx {
     q_total: f64,
     a: f64,
     /// activation temperature E_a/R [K]
@@ -419,15 +419,15 @@ impl Rx {
 }
 
 #[derive(Clone, Debug)]
-struct Fixed {
-    comp: String,
-    at: End,
+pub(crate) struct Fixed {
+    pub(crate) comp: String,
+    pub(crate) at: End,
     q: f64,
 }
 
 /// A circuit component on the network.
 #[derive(Clone, Debug)]
-struct Attach {
+pub(crate) struct Attach {
     elem: usize,
     at: End,
     fn_q: i32,
@@ -440,14 +440,14 @@ struct Attach {
 /// The thermal network of a model.
 #[derive(Clone)]
 pub struct Runtime {
-    nodes: Vec<Node>,
-    surfs: Vec<Surf>,
-    links: Vec<Link>,
-    sources: Vec<Source>,
-    fixed: Vec<Fixed>,
-    attach: Vec<Attach>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) surfs: Vec<Surf>,
+    pub(crate) links: Vec<Link>,
+    pub(crate) sources: Vec<Source>,
+    pub(crate) fixed: Vec<Fixed>,
+    pub(crate) attach: Vec<Attach>,
     /// masses: (component, node) for channels / metrics, peak temperature
-    masses: Vec<(String, usize, f64)>,
+    pub(crate) masses: Vec<(String, usize, f64)>,
     pub out: Vec<f64>,
     pub t: f64,
     iterations: usize,
@@ -460,11 +460,11 @@ pub struct Runtime {
     /// node / surface of every heat interface of the model (external couplings attach through it)
     ends: HashMap<(u32, String), End>,
     /// heat exchanged with other solvers (CFD bodies): heat leaving the node = g·(T − t_f) + q
-    ext: Vec<Ext>,
+    pub(crate) ext: Vec<Ext>,
     /// heat pipes: their link and operating data
-    hp: Vec<HeatPipe>,
+    pub(crate) hp: Vec<HeatPipe>,
     /// shaft-driven pumps / fans of coolant streams
-    pumps: Vec<Pump>,
+    pub(crate) pumps: Vec<Pump>,
     /// convections between lumped ends that an external input may drive: (component, link, area [m²])
     conv: Vec<(String, usize, f64)>,
     saved_fn: HashMap<(String, String), FnSpec>,
@@ -474,7 +474,7 @@ pub struct Runtime {
 
 /// A shaft-driven pump or fan (affinity laws): flow ∝ n, shaft power ∝ n³, load torque P/ω on its shaft.
 #[derive(Clone, Debug)]
-struct Pump {
+pub(crate) struct Pump {
     link: usize,
     comp: String,
     shaft: i32,
@@ -498,13 +498,13 @@ struct Pump {
 /// |q| ≤ q_max on the plateau. The operating state (inside the temperature range or not) is taken from the
 /// temperatures at the start of the step (Static: iterated to a fixed point).
 #[derive(Clone, Debug)]
-struct HeatPipe {
-    link: usize,
-    g: f64,
+pub(crate) struct HeatPipe {
+    pub(crate) link: usize,
+    pub(crate) g: f64,
     g_off: f64,
-    q_max: f64,
-    t_min: f64,
-    t_max: f64,
+    pub(crate) q_max: f64,
+    pub(crate) t_min: f64,
+    pub(crate) t_max: f64,
     limited: bool,
     /// conductance of the operating state of the present step
     g_op: f64,
@@ -568,7 +568,7 @@ pub struct ThermalGrads {
 /// Heat exchange of a node with an external solver (a CFD body): the heat flow leaving the node
 /// is `g·(T − t_f) + q` (conductance to a fluid temperature, solved implicitly, plus an explicit flow).
 #[derive(Clone, Debug)]
-struct Ext {
+pub(crate) struct Ext {
     at: End,
     g: f64,
     t_f: f64,
@@ -1257,7 +1257,7 @@ impl Runtime {
     }
 
     /// Temperature [K] at an end (open ends: the function of the given link, room temperature here).
-    fn temp(&self, e: End, _t: f64) -> f64 {
+    pub(crate) fn temp(&self, e: End, _t: f64) -> f64 {
         match e {
             End::Node(i) => self.nodes[i].t,
             End::Surf(s) => self.surfs[s].t,
@@ -1899,7 +1899,7 @@ impl Runtime {
     /// Backward Euler step of length `dt` to `t1` (None: steady state). The nonlinear terms (radiation T⁴,
     /// reactions, the capillary limit of heat pipes) are solved by Newton iteration with backtracking line
     /// search on the residual of the heat balance; a step that does not converge is an error.
-    fn solve(&mut self, t1: f64, dt: Option<f64>) -> Result<(), String> {
+    pub(crate) fn solve(&mut self, t1: f64, dt: Option<f64>) -> Result<(), String> {
         let n = self.nodes.len();
         for nd in self.nodes.iter_mut() {
             if let Some(f) = &nd.fixed {
@@ -2089,7 +2089,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn labels(&self) -> Vec<(String, String, String)> {
+    pub(crate) fn labels(&self) -> Vec<(String, String, String)> {
         let mut v = vec![];
         let lab = |v: &mut Vec<(String, String, String)>, c: &str, n: &str, u: &str| v.push((c.to_string(), n.to_string(), u.to_string()));
         for (c, _, _) in &self.masses {
@@ -2137,7 +2137,7 @@ impl Runtime {
         v
     }
 
-    fn outputs(&mut self) {
+    pub(crate) fn outputs(&mut self) {
         let t = self.t;
         let mut o = vec![];
         for (_, i, _) in &self.masses {

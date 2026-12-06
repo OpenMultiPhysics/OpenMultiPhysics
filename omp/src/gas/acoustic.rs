@@ -156,12 +156,12 @@ const FLOAT_Y: f64 = 1.0e-15;
 /// Minimum lumped impedance magnitude [Pa s/m^3].
 const Z_MIN: f64 = 1.0e-3;
 /// Lowest frequency evaluated [Hz].
-const F_MIN: f64 = 1.0e-3;
+pub(crate) const F_MIN: f64 = 1.0e-3;
 
 /// One output sample: (component, channel, unit, value).
-type Entry = (String, &'static str, &'static str, f64);
+pub(crate) type Entry = (String, &'static str, &'static str, f64);
 
-fn spl(p_amp: f64) -> f64 {
+pub(crate) fn spl(p_amp: f64) -> f64 {
     20.0 * (p_amp.max(1.0e-30) / std::f64::consts::SQRT_2 / P_REF).log10()
 }
 
@@ -176,7 +176,7 @@ fn inv_floor(z: C) -> C {
 }
 
 /// Admittance of an open end to p = 0.
-fn term_admittance(kind: &TermKind, area: f64, m: &Medium, w: f64) -> C {
+pub(crate) fn term_admittance(kind: &TermKind, area: f64, m: &Medium, w: f64) -> C {
     let z0 = m.rho * m.c / area;
     let ka = w / m.c * (area / std::f64::consts::PI).sqrt();
     match kind {
@@ -203,7 +203,7 @@ fn mat_mul(a: [C; 4], b: [C; 4]) -> [C; 4] {
 }
 
 /// Total plane-wave transfer matrix `[A, B, C, D]` of a duct, `[p; Q]_a = T [p; Q]_b`.
-fn duct_abcd(segs: &[(f64, f64)], m: &Medium, losses: bool, w: f64) -> [C; 4] {
+pub(crate) fn duct_abcd(segs: &[(f64, f64)], m: &Medium, losses: bool, w: f64) -> [C; 4] {
     let mut t = [ONE, ZERO, ZERO, ONE];
     for &(area, len) in segs {
         let l = len.max(L_MIN);
@@ -386,7 +386,7 @@ fn validate(net: &AcNet) -> Result<(), String> {
 }
 
 /// Index of the single anechoic source, if the net is a TL rig.
-fn tl_source(net: &AcNet) -> Option<usize> {
+pub(crate) fn tl_source(net: &AcNet) -> Option<usize> {
     let has_anechoic_term = net
         .elems
         .iter()
@@ -656,7 +656,7 @@ pub fn solve_freq_adjoint(
 }
 
 /// Computes all output samples for one frequency. The set/order of entries is independent of `w`.
-fn outputs(net: &AcNet, p: &[C], w: f64, tl_src: Option<usize>) -> Vec<Entry> {
+pub(crate) fn outputs(net: &AcNet, p: &[C], w: f64, tl_src: Option<usize>) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for (idx, e) in net.elems.iter().enumerate() {
         match e {

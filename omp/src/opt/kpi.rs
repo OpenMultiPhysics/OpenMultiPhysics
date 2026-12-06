@@ -465,12 +465,118 @@ enum DimInfo {
     Known(Dim),
 }
 
+/// Leaf input referenced by an exact KPI derivative.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KpiLeaf {
+    Var(String),
+    ChannelSample { ch_idx: usize, sample_idx: usize },
+    Metric { comp: String, name: String },
+    SpectrumSample { spec_idx: usize, freq_idx: usize },
+}
+
+/// Scalar KPI value plus exact partial derivatives `∂value / ∂leaf`.
+#[derive(Clone, Debug)]
+pub(crate) struct EvaluatedMeasurement {
+    pub value: f64,
+    pub leaf_grads: Vec<(KpiLeaf, f64)>,
+}
+
+#[derive(Default)]
+struct KpiTape {
+    /// Entry 0 is reserved as constant zero-derivative dummy; nodes are 1-based (`node_idx = vec_idx + 1`).
+    edges: Vec<Vec<(usize, f64)>>,
+    leaves: Vec<(usize, KpiLeaf)>,
+}
+
+impl KpiTape {
+    fn leaf(&mut self, leaf: KpiLeaf) -> usize {
+        self.edges.push(Vec::new());
+        let id = self.edges.len();
+        self.leaves.push((id, leaf));
+        id
+    }
+
+    fn unary(&mut self, a: usize, da: f64) -> usize {
+        if a == 0 || da == 0.0 {
+            return 0;
+        }
+        self.edges.push(vec![(a, da)]);
+        self.edges.len()
+    }
+
+    fn binary(&mut self, a: usize, da: f64, b: usize, db: f64) -> usize {
+        let mut e = Vec::new();
+        if a != 0 && da != 0.0 {
+            e.push((a, da));
+        }
+        if b != 0 && db != 0.0 {
+            e.push((b, db));
+        }
+        if e.is_empty() {
+            return 0;
+        }
+        self.edges.push(e);
+        self.edges.len()
+    }
+
+    fn multi(&mut self, mut edges: Vec<(usize, f64)>) -> usize {
+        edges.retain(|&(id, w)| id != 0 && w != 0.0);
+        if edges.is_empty() {
+            return 0;
+        }
+        self.edges.push(edges);
+        self.edges.len()
+    }
+
+    fn has_deriv(id: usize) -> bool {
+        id != 0
+    }
+
+    fn backprop(&self, root: usize, root_scale: f64) -> Vec<(KpiLeaf, f64)> {
+        if root == 0 || root_scale == 0.0 {
+            return Vec::new();
+        }
+        let mut adj = vec![0.0f64; self.edges.len() + 1];
+        adj[root] = root_scale;
+        for id in (1..=self.edges.len()).rev() {
+            let a = adj[id];
+            if a == 0.0 {
+                continue;
+            }
+            for &(child, w) in &self.edges[id - 1] {
+                if child != 0 {
+                    adj[child] += a * w;
+                }
+            }
+        }
+        let mut out: Vec<(KpiLeaf, f64)> = Vec::new();
+        for (id, leaf) in &self.leaves {
+            let g = adj[*id];
+            if g == 0.0 {
+                continue;
+            }
+            if let Some(existing) = out.iter_mut().find(|(l, _)| l == leaf) {
+                existing.1 += g;
+            } else {
+                out.push((leaf.clone(), g));
+            }
+        }
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Q {
     v: f64,
     si: Option<f64>,
     d: DimInfo,
     unit: Option<UnitVal>,
+    tv: usize,
+    tsi: usize,
+}
+
+fn q_plain(v: f64, si: Option<f64>, d: DimInfo, unit: Option<UnitVal>) -> Q {
+    Q { v, si, d, unit, tv: 0, tsi: 0 }
 }
 
 fn same_unit(a: UnitVal, b: UnitVal) -> bool {
@@ -483,27 +589,46 @@ fn si_unit(dim: Dim) -> UnitVal {
     UnitVal { dim, factor: 1.0, offset: 0.0 }
 }
 
-fn from_unit(raw: f64, unit: &str, strict: bool) -> Q {
+fn from_unit_with_tape(raw: f64, unit: &str, strict: bool, tape: Option<&mut KpiTape>, leaf: Option<KpiLeaf>) -> Q {
     let ut = unit.trim();
+    let base_id = match (tape, leaf) {
+        (Some(t), Some(lf)) => {
+            let id = t.leaf(lf);
+            (Some(t), id)
+        }
+        _ => (None, 0),
+    };
     if ut.is_empty() || ut == "-" || ut == "1" {
         let u = si_unit(Dim::NONE);
         return if ut.is_empty() && !strict {
-            Q { v: raw, si: Some(raw), d: DimInfo::Any, unit: None }
+            Q { v: raw, si: Some(raw), d: DimInfo::Any, unit: None, tv: base_id.1, tsi: base_id.1 }
         } else {
-            Q { v: raw, si: Some(raw), d: DimInfo::Known(Dim::NONE), unit: Some(u) }
+            Q { v: raw, si: Some(raw), d: DimInfo::Known(Dim::NONE), unit: Some(u), tv: base_id.1, tsi: base_id.1 }
         };
     }
     match units::parse_unit(ut) {
         Ok(u) => {
             let v_si = raw * u.factor + u.offset;
             if strict {
-                Q { v: v_si, si: Some(v_si), d: DimInfo::Known(u.dim), unit: Some(si_unit(u.dim)) }
+                let id = match base_id.0 {
+                    Some(t) => t.unary(base_id.1, u.factor),
+                    None => 0,
+                };
+                Q { v: v_si, si: Some(v_si), d: DimInfo::Known(u.dim), unit: Some(si_unit(u.dim)), tv: id, tsi: id }
             } else {
-                Q { v: raw, si: Some(v_si), d: DimInfo::Known(u.dim), unit: Some(u) }
+                let si_id = match base_id.0 {
+                    Some(t) => t.unary(base_id.1, u.factor),
+                    None => 0,
+                };
+                Q { v: raw, si: Some(v_si), d: DimInfo::Known(u.dim), unit: Some(u), tv: base_id.1, tsi: si_id }
             }
         }
-        Err(_) => Q { v: raw, si: None, d: DimInfo::Any, unit: None },
+        Err(_) => Q { v: raw, si: None, d: DimInfo::Any, unit: None, tv: base_id.1, tsi: 0 },
     }
+}
+
+fn from_unit(raw: f64, unit: &str, strict: bool) -> Q {
+    from_unit_with_tape(raw, unit, strict, None, None)
 }
 
 fn apply_op(op: MeasOp, a: f64, b: f64) -> f64 {
@@ -682,15 +807,15 @@ fn resolve_named<T>(
     Err(format!("{kind} '{q}' not found"))
 }
 
-fn resolve_channel<'a>(res: &'a CaseResult, query: &str) -> Result<(usize, &'a ChannelMeta, &'a [f64]), String> {
+pub(crate) fn resolve_channel<'a>(res: &'a CaseResult, query: &str) -> Result<(usize, &'a ChannelMeta, &'a [f64]), String> {
     let idx = resolve_named(&res.channels, |c| &c.comp, |c| &c.name, query, "channel")?;
     let vals = res.data.get(idx).ok_or_else(|| format!("channel '{query}' has no data array"))?;
     Ok((idx, &res.channels[idx], vals.as_slice()))
 }
 
-fn resolve_spectrum<'a>(res: &'a CaseResult, query: &str) -> Result<&'a Spectrum, String> {
+pub(crate) fn resolve_spectrum<'a>(res: &'a CaseResult, query: &str) -> Result<(usize, &'a Spectrum), String> {
     let idx = resolve_named(&res.spectra, |s| &s.comp, |s| &s.name, query, "spectrum")?;
-    Ok(&res.spectra[idx])
+    Ok((idx, &res.spectra[idx]))
 }
 
 fn finite_values(vals: &[f64], label: &str) -> Result<Vec<f64>, String> {
@@ -718,35 +843,65 @@ fn finite_pairs(xs: &[f64], ys: &[f64], label: &str) -> Result<Vec<(f64, f64)>, 
     Ok(out)
 }
 
-fn interp_xy(pts: &[(f64, f64)], x: f64) -> f64 {
+fn interp_xy_weights(pts: &[(f64, f64)], x: f64) -> (f64, usize, f64, usize, f64) {
     if x <= pts[0].0 {
-        return pts[0].1;
+        return (pts[0].1, 0, 1.0, 0, 0.0);
     }
-    let last = pts[pts.len() - 1];
-    if x >= last.0 {
-        return last.1;
+    let last = pts.len() - 1;
+    if x >= pts[last].0 {
+        return (pts[last].1, last, 1.0, last, 0.0);
     }
     let hi = pts.partition_point(|p| p.0 < x);
-    let (x0, y0) = pts[hi - 1];
-    let (x1, y1) = pts[hi];
-    let dx = x1 - x0;
+    let lo = hi - 1;
+    let dx = pts[hi].0 - pts[lo].0;
     if dx <= 0.0 {
-        y0
+        (pts[lo].1, lo, 1.0, hi, 0.0)
     } else {
-        y0 + (y1 - y0) * ((x - x0) / dx)
+        let a = (x - pts[lo].0) / dx;
+        let y = pts[lo].1 + (pts[hi].1 - pts[lo].1) * a;
+        (y, lo, 1.0 - a, hi, a)
     }
 }
 
-fn clip_time_window(pts: &[(f64, f64)], t_a: f64, t_b: f64) -> Vec<(f64, f64)> {
+fn interp_xy(pts: &[(f64, f64)], x: f64) -> f64 {
+    interp_xy_weights(pts, x).0
+}
+
+fn clip_time_window_indexed(pts: &[(f64, f64)], t_a: f64, t_b: f64) -> Vec<(f64, usize, f64, usize, f64, f64)> {
+    let interp_w = |x: f64| -> (usize, f64, usize, f64, f64) {
+        if x <= pts[0].0 {
+            return (0, 1.0, 0, 0.0, pts[0].1);
+        }
+        let last = pts.len() - 1;
+        if x >= pts[last].0 {
+            return (last, 1.0, last, 0.0, pts[last].1);
+        }
+        let hi = pts.partition_point(|p| p.0 < x);
+        let lo = hi - 1;
+        let dx = pts[hi].0 - pts[lo].0;
+        if dx <= 0.0 {
+            (lo, 1.0, hi, 0.0, pts[lo].1)
+        } else {
+            let a = (x - pts[lo].0) / dx;
+            let y = pts[lo].1 + (pts[hi].1 - pts[lo].1) * a;
+            (lo, 1.0 - a, hi, a, y)
+        }
+    };
     let mut seg = Vec::with_capacity(pts.len() + 2);
-    seg.push((t_a, interp_xy(pts, t_a)));
-    for &(t, y) in pts {
+    let (i0, w0, i1, w1, y0) = interp_w(t_a);
+    seg.push((t_a, i0, w0, i1, w1, y0));
+    for (idx, &(t, y)) in pts.iter().enumerate() {
         if t > t_a && t < t_b {
-            seg.push((t, y));
+            seg.push((t, idx, 1.0, idx, 0.0, y));
         }
     }
-    seg.push((t_b, interp_xy(pts, t_b)));
+    let (i0, w0, i1, w1, y1) = interp_w(t_b);
+    seg.push((t_b, i0, w0, i1, w1, y1));
     seg
+}
+
+fn clip_time_window(pts: &[(f64, f64)], t_a: f64, t_b: f64) -> Vec<(f64, f64)> {
+    clip_time_window_indexed(pts, t_a, t_b).into_iter().map(|(t, _, _, _, _, y)| (t, y)).collect()
 }
 
 fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
@@ -937,15 +1092,6 @@ fn time_series_peak(pts: &[(f64, f64)], ch: &str) -> Result<(f64, f64), String> 
     Ok((f_peak, amp))
 }
 
-fn spectrum_peak(spec: &Spectrum, label: &str) -> Result<(f64, f64), String> {
-    let pts = finite_pairs(&spec.freq, &spec.data, label)?;
-    let (f, a) = pts
-        .into_iter()
-        .max_by(|x, y| x.1.total_cmp(&y.1))
-        .ok_or_else(|| format!("spectrum '{label}' is empty"))?;
-    Ok((f, a))
-}
-
 // ----------------------------------------------------------------------------- AST evaluator
 
 struct Ev<'a> {
@@ -953,9 +1099,76 @@ struct Ev<'a> {
     params: &'a [(String, f64)],
     strict: bool,
     problems: Vec<String>,
+    tape: Option<KpiTape>,
 }
 
 impl Ev<'_> {
+    fn tape_leaf(&mut self, leaf: KpiLeaf) -> usize {
+        self.tape.as_mut().map_or(0, |t| t.leaf(leaf))
+    }
+
+    fn tape_unary(&mut self, a: usize, da: f64) -> usize {
+        self.tape.as_mut().map_or(0, |t| t.unary(a, da))
+    }
+
+    fn tape_binary(&mut self, a: usize, da: f64, b: usize, db: f64) -> usize {
+        self.tape.as_mut().map_or(0, |t| t.binary(a, da, b, db))
+    }
+
+    fn tape_multi(&mut self, edges: Vec<(usize, f64)>) -> usize {
+        self.tape.as_mut().map_or(0, |t| t.multi(edges))
+    }
+
+    fn check_no_deriv(&self, q: Q, what: &str) -> Result<(), String> {
+        if self.tape.is_some() && (KpiTape::has_deriv(q.tv) || KpiTape::has_deriv(q.tsi)) {
+            Err(format!("{what} is not differentiable wrt active leaves for analytical adjoint"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn leaf_from_unit(&mut self, raw: f64, unit: &str, leaf: KpiLeaf) -> Q {
+        from_unit_with_tape(raw, unit, self.strict, self.tape.as_mut(), Some(leaf))
+    }
+
+    fn weighted_from_unit(&mut self, raw: f64, unit: &str, weighted: Vec<(KpiLeaf, f64)>) -> Q {
+        if let Some(t) = self.tape.as_mut() {
+            let mut edges = Vec::with_capacity(weighted.len());
+            for (lf, w) in weighted {
+                if w != 0.0 {
+                    let lid = t.leaf(lf);
+                    edges.push((lid, w));
+                }
+            }
+            let sum_id = t.multi(edges);
+            let mut q = from_unit(raw, unit, self.strict);
+            if sum_id == 0 {
+                return q;
+            }
+            let factor = match units::parse_unit(unit.trim()) {
+                Ok(u) if !unit.trim().is_empty() && unit.trim() != "-" && unit.trim() != "1" => Some(u.factor),
+                _ => None,
+            };
+            match factor {
+                Some(fac) if self.strict => {
+                    let s = t.unary(sum_id, fac);
+                    q.tv = s;
+                    q.tsi = s;
+                }
+                Some(fac) => {
+                    q.tv = sum_id;
+                    q.tsi = t.unary(sum_id, fac);
+                }
+                None => {
+                    q.tv = sum_id;
+                    q.tsi = if q.si.is_some() { sum_id } else { 0 };
+                }
+            }
+            q
+        } else {
+            from_unit(raw, unit, self.strict)
+        }
+    }
     fn same(&mut self, a: DimInfo, b: DimInfo, what: &str) -> DimInfo {
         match (a, b) {
             (DimInfo::Any, x) | (x, DimInfo::Any) => x,
@@ -1034,7 +1247,8 @@ impl Ev<'_> {
             if !m.2.is_finite() {
                 return Err(format!("metric '{comp}.{name}' is not finite"));
             }
-            Ok(from_unit(m.2, &m.3, self.strict))
+            let (mc, mn, mv, mu) = (m.0.clone(), m.1.clone(), m.2, m.3.clone());
+            Ok(self.leaf_from_unit(mv, &mu, KpiLeaf::Metric { comp: mc, name: mn }))
         } else {
             let spec = Self::str_arg(args, 0, "metric")?;
             let idx = resolve_named(&self.res.metrics, |m| &m.0, |m| &m.1, spec, "metric")?;
@@ -1042,7 +1256,8 @@ impl Ev<'_> {
             if !m.2.is_finite() {
                 return Err(format!("metric '{spec}' is not finite"));
             }
-            Ok(from_unit(m.2, &m.3, self.strict))
+            let (mc, mn, mv, mu) = (m.0.clone(), m.1.clone(), m.2, m.3.clone());
+            Ok(self.leaf_from_unit(mv, &mu, KpiLeaf::Metric { comp: mc, name: mn }))
         }
     }
 
@@ -1070,18 +1285,18 @@ impl Ev<'_> {
 
     fn ev(&mut self, n: &MeasNode) -> Result<Q, String> {
         match n {
-            MeasNode::Num(v) => Ok(Q {
-                v: *v,
-                si: if self.strict { Some(*v) } else { None },
-                d: if self.strict { DimInfo::Known(Dim::NONE) } else { DimInfo::Any },
-                unit: if self.strict { Some(si_unit(Dim::NONE)) } else { None },
-            }),
-            MeasNode::Const(v) => Ok(Q {
-                v: *v,
-                si: Some(*v),
-                d: DimInfo::Known(Dim::NONE),
-                unit: Some(si_unit(Dim::NONE)),
-            }),
+            MeasNode::Num(v) => Ok(q_plain(
+                *v,
+                if self.strict { Some(*v) } else { None },
+                if self.strict { DimInfo::Known(Dim::NONE) } else { DimInfo::Any },
+                if self.strict { Some(si_unit(Dim::NONE)) } else { None },
+            )),
+            MeasNode::Const(v) => Ok(q_plain(
+                *v,
+                Some(*v),
+                DimInfo::Known(Dim::NONE),
+                Some(si_unit(Dim::NONE)),
+            )),
             MeasNode::Str(_) => Err("unexpected string literal outside reduction function".into()),
             MeasNode::Var(name) => {
                 let Some((_, v)) = self.params.iter().rev().find(|(k, _)| k == name) else {
@@ -1090,7 +1305,8 @@ impl Ev<'_> {
                 if !v.is_finite() {
                     return Err(format!("parameter '{name}' is not finite"));
                 }
-                Ok(Q { v: *v, si: None, d: DimInfo::Any, unit: None })
+                let tv = self.tape_leaf(KpiLeaf::Var(name.clone()));
+                Ok(Q { v: *v, si: None, d: DimInfo::Any, unit: None, tv, tsi: 0 })
             }
             MeasNode::Neg(a) => {
                 let q = self.ev(a)?;
@@ -1101,7 +1317,9 @@ impl Ev<'_> {
                         u
                     }
                 });
-                Ok(Q { v: -q.v, si: q.si.map(|s| -s), d: q.d, unit })
+                let tv = self.tape_unary(q.tv, -1.0);
+                let tsi = self.tape_unary(q.tsi, -1.0);
+                Ok(Q { v: -q.v, si: q.si.map(|s| -s), d: q.d, unit, tv, tsi })
             }
             MeasNode::Unit(a, u, text) => {
                 let q = self.ev(a)?;
@@ -1111,27 +1329,50 @@ impl Ev<'_> {
                     self.problems.push(format!("[{text}] is written after a value that already has dimension {}", d.describe()));
                 }
                 let v_si = q.v * u.factor + u.offset;
-                Ok(Q { v: v_si, si: Some(v_si), d: DimInfo::Known(u.dim), unit: Some(si_unit(u.dim)) })
+                let tv = self.tape_unary(q.tv, u.factor);
+                Ok(Q { v: v_si, si: Some(v_si), d: DimInfo::Known(u.dim), unit: Some(si_unit(u.dim)), tv, tsi: tv })
             }
             MeasNode::Bin(op, a, b) => {
                 let qa = self.ev(a)?;
                 let qb = self.ev(b)?;
-                let si = match (qa.si, qb.si) {
-                    (Some(sa), Some(sb)) => Some(apply_op(*op, sa, sb)),
-                    _ => None,
+                let (si, tsi) = match (qa.si, qb.si) {
+                    (Some(sa), Some(sb)) => {
+                        let s_val = apply_op(*op, sa, sb);
+                        let t_si = match op {
+                            MeasOp::Add => self.tape_binary(qa.tsi, 1.0, qb.tsi, 1.0),
+                            MeasOp::Sub => self.tape_binary(qa.tsi, 1.0, qb.tsi, -1.0),
+                            MeasOp::Mul => self.tape_binary(qa.tsi, sb, qb.tsi, sa),
+                            MeasOp::Div => self.tape_binary(qa.tsi, 1.0 / sb, qb.tsi, -sa / (sb * sb)),
+                            MeasOp::Pow => {
+                                let d_a = if sb == 0.0 { 0.0 } else { sb * sa.powf(sb - 1.0) };
+                                let d_b = if KpiTape::has_deriv(qb.tsi) {
+                                    if sa > 0.0 { sa.powf(sb) * sa.ln() } else { 0.0 }
+                                } else {
+                                    0.0
+                                };
+                                self.tape_binary(qa.tsi, d_a, qb.tsi, d_b)
+                            }
+                        };
+                        (Some(s_val), t_si)
+                    }
+                    _ => (None, 0),
                 };
                 match op {
                     MeasOp::Add | MeasOp::Sub => {
                         let what = if *op == MeasOp::Add { "add" } else { "subtract" };
-                        let (va, vb, d, mut unit, _) = self.combine_same(qa, qb, what);
+                        let (va, vb, d, mut unit, norm) = self.combine_same(qa, qb, what);
                         let v = apply_op(*op, va, vb);
+                        let ta = if norm && qa.si.is_some() { qa.tsi } else { qa.tv };
+                        let tb = if norm && qb.si.is_some() { qb.tsi } else { qb.tv };
+                        let sgn = if *op == MeasOp::Sub { -1.0 } else { 1.0 };
+                        let tv = self.tape_binary(ta, 1.0, tb, sgn);
                         if *op == MeasOp::Sub
                             && let Some(u) = unit
                             && u.offset != 0.0
                         {
                             unit = Some(UnitVal { dim: u.dim, factor: u.factor, offset: 0.0 });
                         }
-                        Ok(Q { v, si, d, unit })
+                        Ok(Q { v, si, d, unit, tv, tsi })
                     }
                     MeasOp::Mul => {
                         let d = match (qa.d, qb.d) {
@@ -1141,19 +1382,23 @@ impl Ev<'_> {
                         match (d, qa.si, qb.si) {
                             (DimInfo::Known(kd), Some(sa), Some(sb)) => {
                                 let v_si = sa * sb;
-                                let (v, unit) = if !self.strict
+                                let (v, unit, ta, va, tb, vb) = if !self.strict
                                     && let (Some(ua), Some(ub)) = (qa.unit, qb.unit)
                                     && !kd.is_none()
                                     && ua.offset == 0.0
                                     && ub.offset == 0.0
                                 {
-                                    (qa.v * qb.v, Some(UnitVal { dim: kd, factor: ua.factor * ub.factor, offset: 0.0 }))
+                                    (qa.v * qb.v, Some(UnitVal { dim: kd, factor: ua.factor * ub.factor, offset: 0.0 }), qa.tv, qa.v, qb.tv, qb.v)
                                 } else {
-                                    (v_si, Some(si_unit(kd)))
+                                    (v_si, Some(si_unit(kd)), qa.tsi, sa, qb.tsi, sb)
                                 };
-                                Ok(Q { v, si: Some(v_si), d, unit })
+                                let tv = self.tape_binary(ta, vb, tb, va);
+                                Ok(Q { v, si: Some(v_si), d, unit, tv, tsi })
                             }
-                            _ => Ok(Q { v: qa.v * qb.v, si, d, unit: None }),
+                            _ => {
+                                let tv = self.tape_binary(qa.tv, qb.v, qb.tv, qa.v);
+                                Ok(Q { v: qa.v * qb.v, si, d, unit: None, tv, tsi })
+                            }
                         }
                     }
                     MeasOp::Div => {
@@ -1164,25 +1409,43 @@ impl Ev<'_> {
                         match (d, qa.si, qb.si) {
                             (DimInfo::Known(kd), Some(sa), Some(sb)) => {
                                 let v_si = sa / sb;
-                                let (v, unit) = if !self.strict
+                                let (v, unit, ta, va, tb, vb) = if !self.strict
                                     && let (Some(ua), Some(ub)) = (qa.unit, qb.unit)
                                     && !kd.is_none()
                                     && ua.offset == 0.0
                                     && ub.offset == 0.0
                                 {
-                                    (qa.v / qb.v, Some(UnitVal { dim: kd, factor: ua.factor / ub.factor, offset: 0.0 }))
+                                    (qa.v / qb.v, Some(UnitVal { dim: kd, factor: ua.factor / ub.factor, offset: 0.0 }), qa.tv, qa.v, qb.tv, qb.v)
                                 } else {
-                                    (v_si, Some(si_unit(kd)))
+                                    (v_si, Some(si_unit(kd)), qa.tsi, sa, qb.tsi, sb)
                                 };
-                                Ok(Q { v, si: Some(v_si), d, unit })
+                                let tv = self.tape_binary(ta, 1.0 / vb, tb, -va / (vb * vb));
+                                Ok(Q { v, si: Some(v_si), d, unit, tv, tsi })
                             }
-                            _ => Ok(Q { v: qa.v / qb.v, si, d, unit: None }),
+                            _ => {
+                                let tv = self.tape_binary(qa.tv, 1.0 / qb.v, qb.tv, -qa.v / (qb.v * qb.v));
+                                Ok(Q { v: qa.v / qb.v, si, d, unit: None, tv, tsi })
+                            }
                         }
                     }
                     MeasOp::Pow => {
                         let exp = const_eval(b);
                         let d = self.pow_dim(qa.d, qb.d, exp);
                         let v = qa.v.powf(qb.v);
+                        let d_a = if qb.v == 0.0 { 0.0 } else { qb.v * qa.v.powf(qb.v - 1.0) };
+                        let d_b = if self.tape.is_some() && KpiTape::has_deriv(qb.tv) {
+                            if qa.v > 0.0 {
+                                v * qa.v.ln()
+                            } else {
+                                return Err("pow() with non-positive base and active exponent parameter is not differentiable".into());
+                            }
+                        } else {
+                            0.0
+                        };
+                        if self.tape.is_some() && KpiTape::has_deriv(qa.tv) && !d_a.is_finite() {
+                            return Err("pow() derivative is non-finite".into());
+                        }
+                        let tv = self.tape_binary(qa.tv, d_a, qb.tv, d_b);
                         let unit = match (d, qa.unit, exp) {
                             (DimInfo::Known(kd), Some(ua), Some(e)) if !kd.is_none() && ua.offset == 0.0 => {
                                 Some(UnitVal { dim: kd, factor: ua.factor.powf(e), offset: 0.0 })
@@ -1190,7 +1453,7 @@ impl Ev<'_> {
                             (DimInfo::Known(kd), _, _) if kd.is_none() => Some(si_unit(Dim::NONE)),
                             _ => None,
                         };
-                        Ok(Q { v, si, d, unit })
+                        Ok(Q { v, si, d, unit, tv, tsi })
                     }
                 }
             }
@@ -1235,29 +1498,42 @@ impl Ev<'_> {
             "metric" => self.eval_metric(args),
             "min" if args.len() == 1 => {
                 let ch = Self::str_arg(args, 0, "min")?;
-                let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                 let fv = finite_values(vals, ch)?;
-                let v = fv.into_iter().fold(f64::INFINITY, f64::min);
-                Ok(from_unit(v, &meta.unit, self.strict))
+                let (best_idx, v) = fv
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .fold((0usize, f64::INFINITY), |acc, (i, y)| if y < acc.1 { (i, y) } else { acc });
+                let unit = meta.unit.clone();
+                Ok(self.leaf_from_unit(v, &unit, KpiLeaf::ChannelSample { ch_idx, sample_idx: best_idx }))
             }
             "max" if args.len() == 1 => {
                 let ch = Self::str_arg(args, 0, "max")?;
-                let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                 let fv = finite_values(vals, ch)?;
-                let v = fv.into_iter().fold(f64::NEG_INFINITY, f64::max);
-                Ok(from_unit(v, &meta.unit, self.strict))
+                let (best_idx, v) = fv
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .fold((0usize, f64::NEG_INFINITY), |acc, (i, y)| if y > acc.1 { (i, y) } else { acc });
+                let unit = meta.unit.clone();
+                Ok(self.leaf_from_unit(v, &unit, KpiLeaf::ChannelSample { ch_idx, sample_idx: best_idx }))
             }
             "initial" => {
                 let ch = Self::str_arg(args, 0, "initial")?;
-                let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                 let fv = finite_values(vals, ch)?;
-                Ok(from_unit(fv[0], &meta.unit, self.strict))
+                let unit = meta.unit.clone();
+                Ok(self.leaf_from_unit(fv[0], &unit, KpiLeaf::ChannelSample { ch_idx, sample_idx: 0 }))
             }
             "final" => {
                 let ch = Self::str_arg(args, 0, "final")?;
-                let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                 let fv = finite_values(vals, ch)?;
-                Ok(from_unit(*fv.last().unwrap(), &meta.unit, self.strict))
+                let last = fv.len() - 1;
+                let unit = meta.unit.clone();
+                Ok(self.leaf_from_unit(fv[last], &unit, KpiLeaf::ChannelSample { ch_idx, sample_idx: last }))
             }
             "mean" => {
                 let ch = Self::str_arg(args, 0, "mean")?;
@@ -1265,32 +1541,102 @@ impl Ev<'_> {
                     return Err("mean() takes 1 or 3 arguments, not 2".into());
                 }
                 if args.len() == 1 {
-                    let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                    let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                     let fv = finite_values(vals, ch)?;
+                    let unit = meta.unit.clone();
+                    let mut weighted = vec![];
                     let v = if self.res.time.len() == vals.len() && vals.len() >= 2 {
                         let pts = finite_pairs(&self.res.time, vals, ch)?;
                         let span = pts[pts.len() - 1].0 - pts[0].0;
                         if pts.len() >= 2 && span > 0.0 {
-                            let area: f64 = pts.windows(2).map(|w| 0.5 * (w[0].1 + w[1].1) * (w[1].0 - w[0].0)).sum();
+                            let mut wts = vec![0.0; pts.len()];
+                            let mut area = 0.0;
+                            for i in 0..pts.len() - 1 {
+                                let dt = pts[i + 1].0 - pts[i].0;
+                                area += 0.5 * (pts[i].1 + pts[i + 1].1) * dt;
+                                wts[i] += 0.5 * dt / span;
+                                wts[i + 1] += 0.5 * dt / span;
+                            }
+                            if self.tape.is_some() {
+                                weighted = wts
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, w)| (KpiLeaf::ChannelSample { ch_idx, sample_idx: i }, w))
+                                    .collect();
+                            }
                             area / span
                         } else {
-                            fv.iter().sum::<f64>() / fv.len() as f64
+                            let inv = 1.0 / fv.len() as f64;
+                            if self.tape.is_some() {
+                                weighted = (0..fv.len())
+                                    .map(|i| (KpiLeaf::ChannelSample { ch_idx, sample_idx: i }, inv))
+                                    .collect();
+                            }
+                            fv.iter().sum::<f64>() * inv
                         }
                     } else {
-                        fv.iter().sum::<f64>() / fv.len() as f64
+                        let inv = 1.0 / fv.len() as f64;
+                        if self.tape.is_some() {
+                            weighted = (0..fv.len())
+                                .map(|i| (KpiLeaf::ChannelSample { ch_idx, sample_idx: i }, inv))
+                                .collect();
+                        }
+                        fv.iter().sum::<f64>() * inv
                     };
-                    Ok(from_unit(v, &meta.unit, self.strict))
+                    Ok(self.weighted_from_unit(v, &unit, weighted))
                 } else {
-                    let t0 = self.time_arg(&args[1], "mean")?;
-                    let t1 = self.time_arg(&args[2], "mean")?;
+                    let q1 = self.ev(&args[1])?;
+                    self.check_no_deriv(q1, "mean() start time")?;
+                    let q2 = self.ev(&args[2])?;
+                    self.check_no_deriv(q2, "mean() end time")?;
+                    let t0 = match (q1.d, q1.si) {
+                        (DimInfo::Known(d), _) if d != TIME_DIM && !d.is_none() => {
+                            self.problems.push(format!("mean() time argument must be a time, got {}", d.describe()));
+                            q1.v
+                        }
+                        (DimInfo::Known(d), Some(si)) if d == TIME_DIM => si,
+                        _ => q1.v,
+                    };
+                    let t1 = match (q2.d, q2.si) {
+                        (DimInfo::Known(d), _) if d != TIME_DIM && !d.is_none() => {
+                            self.problems.push(format!("mean() time argument must be a time, got {}", d.describe()));
+                            q2.v
+                        }
+                        (DimInfo::Known(d), Some(si)) if d == TIME_DIM => si,
+                        _ => q2.v,
+                    };
+                    if !t0.is_finite() || !t1.is_finite() {
+                        return Err("mean() time argument is not finite".into());
+                    }
                     if t1 <= t0 {
                         return Err(format!("mean() requires t1 > t0, got [{t0}, {t1}]"));
                     }
-                    let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                    let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
+                    let unit = meta.unit.clone();
                     let pts = finite_pairs(&self.res.time, vals, ch)?;
-                    let seg = clip_time_window(&pts, t0, t1);
-                    let area: f64 = seg.windows(2).map(|w| 0.5 * (w[0].1 + w[1].1) * (w[1].0 - w[0].0)).sum();
-                    Ok(from_unit(area / (t1 - t0), &meta.unit, self.strict))
+                    let seg = clip_time_window_indexed(&pts, t0, t1);
+                    let span = t1 - t0;
+                    let mut wts = vec![0.0; pts.len()];
+                    let mut area = 0.0;
+                    for w in seg.windows(2) {
+                        let dt = w[1].0 - w[0].0;
+                        area += 0.5 * (w[0].5 + w[1].5) * dt;
+                        let fac = 0.5 * dt / span;
+                        wts[w[0].1] += fac * w[0].2;
+                        wts[w[0].3] += fac * w[0].4;
+                        wts[w[1].1] += fac * w[1].2;
+                        wts[w[1].3] += fac * w[1].4;
+                    }
+                    let weighted = if self.tape.is_some() {
+                        wts.into_iter()
+                            .enumerate()
+                            .filter(|(_, w)| *w != 0.0)
+                            .map(|(i, w)| (KpiLeaf::ChannelSample { ch_idx, sample_idx: i }, w))
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    Ok(self.weighted_from_unit(area / span, &unit, weighted))
                 }
             }
             "rms" => {
@@ -1299,44 +1645,122 @@ impl Ev<'_> {
                     return Err("rms() takes 1 or 3 arguments, not 2".into());
                 }
                 if args.len() == 1 {
-                    let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                    let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                     let fv = finite_values(vals, ch)?;
+                    let unit = meta.unit.clone();
+                    let mut wts = vec![0.0; fv.len()];
                     let v = if self.res.time.len() == vals.len() && vals.len() >= 2 {
                         let pts = finite_pairs(&self.res.time, vals, ch)?;
                         let span = pts[pts.len() - 1].0 - pts[0].0;
                         if pts.len() >= 2 && span > 0.0 {
-                            let sq_int: f64 = pts
-                                .windows(2)
-                                .map(|w| {
-                                    (w[0].1 * w[0].1 + w[0].1 * w[1].1 + w[1].1 * w[1].1) / 3.0
-                                        * (w[1].0 - w[0].0)
-                                })
-                                .sum();
+                            let mut sq_int = 0.0;
+                            for i in 0..pts.len() - 1 {
+                                let dt = pts[i + 1].0 - pts[i].0;
+                                let (y0, y1) = (pts[i].1, pts[i + 1].1);
+                                sq_int += (y0 * y0 + y0 * y1 + y1 * y1) / 3.0 * dt;
+                                if self.tape.is_some() {
+                                    wts[i] += (2.0 * y0 + y1) / 3.0 * dt / span;
+                                    wts[i + 1] += (y0 + 2.0 * y1) / 3.0 * dt / span;
+                                }
+                            }
                             (sq_int / span).max(0.0).sqrt()
                         } else {
-                            (fv.iter().map(|x| x * x).sum::<f64>() / fv.len() as f64).sqrt()
+                            let inv = 1.0 / fv.len() as f64;
+                            if self.tape.is_some() {
+                                for (i, &y) in fv.iter().enumerate() {
+                                    wts[i] = 2.0 * y * inv;
+                                }
+                            }
+                            (fv.iter().map(|x| x * x).sum::<f64>() * inv).sqrt()
                         }
                     } else {
-                        (fv.iter().map(|x| x * x).sum::<f64>() / fv.len() as f64).sqrt()
+                        let inv = 1.0 / fv.len() as f64;
+                        if self.tape.is_some() {
+                            for (i, &y) in fv.iter().enumerate() {
+                                wts[i] = 2.0 * y * inv;
+                            }
+                        }
+                        (fv.iter().map(|x| x * x).sum::<f64>() * inv).sqrt()
                     };
-                    Ok(from_unit(v, &meta.unit, self.strict))
+                    let weighted = if self.tape.is_some() {
+                        if v <= 1e-30 {
+                            return Err("rms() derivative at zero amplitude is not differentiable".into());
+                        }
+                        wts.into_iter()
+                            .enumerate()
+                            .map(|(i, d_sq)| (KpiLeaf::ChannelSample { ch_idx, sample_idx: i }, d_sq / (2.0 * v)))
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    Ok(self.weighted_from_unit(v, &unit, weighted))
                 } else {
-                    let t0 = self.time_arg(&args[1], "rms")?;
-                    let t1 = self.time_arg(&args[2], "rms")?;
+                    let q1 = self.ev(&args[1])?;
+                    self.check_no_deriv(q1, "rms() start time")?;
+                    let q2 = self.ev(&args[2])?;
+                    self.check_no_deriv(q2, "rms() end time")?;
+                    let t0 = match (q1.d, q1.si) {
+                        (DimInfo::Known(d), _) if d != TIME_DIM && !d.is_none() => {
+                            self.problems.push(format!("rms() time argument must be a time, got {}", d.describe()));
+                            q1.v
+                        }
+                        (DimInfo::Known(d), Some(si)) if d == TIME_DIM => si,
+                        _ => q1.v,
+                    };
+                    let t1 = match (q2.d, q2.si) {
+                        (DimInfo::Known(d), _) if d != TIME_DIM && !d.is_none() => {
+                            self.problems.push(format!("rms() time argument must be a time, got {}", d.describe()));
+                            q2.v
+                        }
+                        (DimInfo::Known(d), Some(si)) if d == TIME_DIM => si,
+                        _ => q2.v,
+                    };
+                    if !t0.is_finite() || !t1.is_finite() {
+                        return Err("rms() time argument is not finite".into());
+                    }
                     if t1 <= t0 {
                         return Err(format!("rms() requires t1 > t0, got [{t0}, {t1}]"));
                     }
-                    let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                    let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
+                    let unit = meta.unit.clone();
                     let pts = finite_pairs(&self.res.time, vals, ch)?;
-                    let seg = clip_time_window(&pts, t0, t1);
-                    let sq_int: f64 = seg
-                        .windows(2)
-                        .map(|w| (w[0].1 * w[0].1 + w[0].1 * w[1].1 + w[1].1 * w[1].1) / 3.0 * (w[1].0 - w[0].0))
-                        .sum();
-                    Ok(from_unit((sq_int / (t1 - t0)).max(0.0).sqrt(), &meta.unit, self.strict))
+                    let seg = clip_time_window_indexed(&pts, t0, t1);
+                    let span = t1 - t0;
+                    let mut wts = vec![0.0; pts.len()];
+                    let mut sq_int = 0.0;
+                    for w in seg.windows(2) {
+                        let dt = w[1].0 - w[0].0;
+                        let (y0, y1) = (w[0].5, w[1].5);
+                        sq_int += (y0 * y0 + y0 * y1 + y1 * y1) / 3.0 * dt;
+                        if self.tape.is_some() {
+                            let dy0 = (2.0 * y0 + y1) / 3.0 * dt / span;
+                            let dy1 = (y0 + 2.0 * y1) / 3.0 * dt / span;
+                            wts[w[0].1] += dy0 * w[0].2;
+                            wts[w[0].3] += dy0 * w[0].4;
+                            wts[w[1].1] += dy1 * w[1].2;
+                            wts[w[1].3] += dy1 * w[1].4;
+                        }
+                    }
+                    let v = (sq_int / span).max(0.0).sqrt();
+                    let weighted = if self.tape.is_some() {
+                        if v <= 1e-30 {
+                            return Err("rms() derivative at zero amplitude is not differentiable".into());
+                        }
+                        wts.into_iter()
+                            .enumerate()
+                            .filter(|(_, d)| *d != 0.0)
+                            .map(|(i, d_sq)| (KpiLeaf::ChannelSample { ch_idx, sample_idx: i }, d_sq / (2.0 * v)))
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    Ok(self.weighted_from_unit(v, &unit, weighted))
                 }
             }
             "thd" => {
+                if self.tape.is_some() {
+                    return Err("thd() is not supported by analytical adjoint".into());
+                }
                 let ch = Self::str_arg(args, 0, "thd")?;
                 let f0 = self.freq_arg(&args[1], "thd")?;
                 let t_start = if args.len() == 3 {
@@ -1384,21 +1808,38 @@ impl Ev<'_> {
                     return Err("thd(): fundamental component is zero".into());
                 }
                 let thd = ((y_ac_sq - y1_rms_sq).max(0.0) / y1_rms_sq).sqrt();
-                Ok(Q { v: thd, si: Some(thd), d: DimInfo::Known(Dim::NONE), unit: Some(si_unit(Dim::NONE)) })
+                Ok(q_plain(thd, Some(thd), DimInfo::Known(Dim::NONE), Some(si_unit(Dim::NONE))))
             }
             "integral" => {
                 let ch = Self::str_arg(args, 0, "integral")?;
-                let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                 let pts = finite_pairs(&self.res.time, vals, ch)?;
                 if pts.len() < 2 {
-                    return Ok(Q { v: 0.0, si: Some(0.0), d: DimInfo::Any, unit: None });
+                    return Ok(q_plain(0.0, Some(0.0), DimInfo::Any, None));
                 }
                 let unit_parsed = if meta.unit.trim().is_empty() {
                     self.strict.then_some(si_unit(Dim::NONE))
                 } else {
                     units::parse_unit(meta.unit.trim()).ok()
                 };
-                let sum_raw: f64 = pts.windows(2).map(|w| 0.5 * (w[0].1 + w[1].1) * (w[1].0 - w[0].0)).sum();
+                let mut sum_raw = 0.0;
+                let mut raw_wts = vec![0.0; pts.len()];
+                for i in 0..pts.len() - 1 {
+                    let dt = pts[i + 1].0 - pts[i].0;
+                    sum_raw += 0.5 * (pts[i].1 + pts[i + 1].1) * dt;
+                    raw_wts[i] += 0.5 * dt;
+                    raw_wts[i + 1] += 0.5 * dt;
+                }
+                let raw_edges: Vec<(usize, f64)> = if let Some(t) = self.tape.as_mut() {
+                    raw_wts
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, w)| *w != 0.0)
+                        .map(|(i, w)| (t.leaf(KpiLeaf::ChannelSample { ch_idx, sample_idx: i }), w))
+                        .collect()
+                } else {
+                    vec![]
+                };
                 if let Some(u) = unit_parsed {
                     let dim_k = u.dim.mul(TIME_DIM);
                     let dim = DimInfo::Known(dim_k);
@@ -1410,12 +1851,16 @@ impl Ev<'_> {
                             0.5 * (y0 + y1) * (w[1].0 - w[0].0)
                         })
                         .sum();
+                    let raw_id = self.tape_multi(raw_edges);
+                    let si_id = self.tape_unary(raw_id, u.factor);
                     if self.strict || u.offset != 0.0 {
                         Ok(Q {
                             v: sum_si,
                             si: Some(sum_si),
                             d: dim,
                             unit: Some(si_unit(dim_k)),
+                            tv: si_id,
+                            tsi: si_id,
                         })
                     } else {
                         Ok(Q {
@@ -1423,20 +1868,26 @@ impl Ev<'_> {
                             si: Some(sum_si),
                             d: dim,
                             unit: Some(UnitVal { dim: dim_k, factor: u.factor, offset: 0.0 }),
+                            tv: raw_id,
+                            tsi: si_id,
                         })
                     }
                 } else {
+                    let raw_id = self.tape_multi(raw_edges);
                     Ok(Q {
                         v: sum_raw,
                         si: None,
                         d: DimInfo::Any,
                         unit: None,
+                        tv: raw_id,
+                        tsi: 0,
                     })
                 }
             }
             "at_time" => {
                 let ch = Self::str_arg(args, 0, "at_time")?;
                 let tq = self.ev(&args[1])?;
+                self.check_no_deriv(tq, "at_time() time")?;
                 let t = match (tq.d, tq.si) {
                     (DimInfo::Known(d), _) if d != TIME_DIM && !d.is_none() => {
                         self.problems.push(format!("at_time() time argument must be a time, got {}", d.describe()));
@@ -1445,7 +1896,8 @@ impl Ev<'_> {
                     (DimInfo::Known(d), Some(si)) if d == TIME_DIM => si,
                     _ => tq.v,
                 };
-                let (_, meta, vals) = resolve_channel(self.res, ch)?;
+                let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
+                let unit = meta.unit.clone();
                 let pts = finite_pairs(&self.res.time, vals, ch)?;
                 let x_lo = pts[0].0;
                 let x_hi = pts[pts.len() - 1].0;
@@ -1453,10 +1905,22 @@ impl Ev<'_> {
                 if !t.is_finite() || t < x_lo - tol || t > x_hi + tol {
                     return Err(format!("at_time(): time {t} is outside channel '{ch}' range [{x_lo}, {x_hi}]"));
                 }
-                let val = interp_xy(&pts, t);
-                Ok(from_unit(val, &meta.unit, self.strict))
+                let (val, i0, w0, i1, w1) = interp_xy_weights(&pts, t);
+                let mut weighted = vec![];
+                if self.tape.is_some() {
+                    if w0 != 0.0 {
+                        weighted.push((KpiLeaf::ChannelSample { ch_idx, sample_idx: i0 }, w0));
+                    }
+                    if w1 != 0.0 {
+                        weighted.push((KpiLeaf::ChannelSample { ch_idx, sample_idx: i1 }, w1));
+                    }
+                }
+                Ok(self.weighted_from_unit(val, &unit, weighted))
             }
             "settling_time" => {
+                if self.tape.is_some() {
+                    return Err("settling_time() is not supported by analytical adjoint".into());
+                }
                 let ch = Self::str_arg(args, 0, "settling_time")?;
                 let target_q = self.ev(&args[1])?;
                 let band_q = self.ev(&args[2])?;
@@ -1525,6 +1989,9 @@ impl Ev<'_> {
                 Ok(from_unit(settled, "s", self.strict))
             }
             "overshoot" => {
+                if self.tape.is_some() {
+                    return Err("overshoot() is not supported by analytical adjoint".into());
+                }
                 let ch = Self::str_arg(args, 0, "overshoot")?;
                 let target_q = self.ev(&args[1])?;
                 let (_, meta, vals) = resolve_channel(self.res, ch)?;
@@ -1564,25 +2031,41 @@ impl Ev<'_> {
                     fv.iter().map(|&y| to_cmp(y)).fold(0.0f64, |acc, y| acc.max(target - y))
                 };
                 let os = peak / denom;
-                Ok(Q { v: os, si: Some(os), d: DimInfo::Known(Dim::NONE), unit: Some(si_unit(Dim::NONE)) })
+                Ok(q_plain(os, Some(os), DimInfo::Known(Dim::NONE), Some(si_unit(Dim::NONE))))
             }
             "peak_freq" | "peak_amp" => {
+                if f == "peak_freq" && self.tape.is_some() {
+                    return Err("peak_freq() is not supported by analytical adjoint".into());
+                }
                 let ch = Self::str_arg(args, 0, f)?;
-                let (freq, amp, unit_str) = if let Ok(spec) = resolve_spectrum(self.res, ch) {
-                    let (pf, pa) = spectrum_peak(spec, ch)?;
-                    (pf, pa, spec.unit.as_str())
+                let (freq, amp, unit_str, spec_leaf) = if let Ok((spec_idx, spec)) = resolve_spectrum(self.res, ch) {
+                    let pts = finite_pairs(&spec.freq, &spec.data, ch)?;
+                    let (best_fi, &(pf, pa)) = pts
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, x), (_, y)| x.1.total_cmp(&y.1))
+                        .ok_or_else(|| format!("spectrum '{ch}' is empty"))?;
+                    (pf, pa, spec.unit.clone(), Some(KpiLeaf::SpectrumSample { spec_idx, freq_idx: best_fi }))
                 } else {
                     let (_, meta, vals) = resolve_channel(self.res, ch)?;
                     if self.res.time.len() >= 2 && !vals.is_empty() {
+                        if self.tape.is_some() {
+                            return Err("time-series peak_amp() is not supported by analytical adjoint".into());
+                        }
                         let pts = finite_pairs(&self.res.time, vals, ch)?;
                         let (pf, pa) = time_series_peak(&pts, ch)?;
-                        let u = if f == "peak_amp" { meta.unit.as_str() } else { "Hz" };
-                        (pf, pa, u)
+                        let u = if f == "peak_amp" { meta.unit.clone() } else { "Hz".into() };
+                        (pf, pa, u, None)
                     } else {
                         let amp_name = format!("{} amplitude", meta.name);
-                        if let Some(spec) = self.res.spectra.iter().find(|s| s.comp == meta.comp && s.name == amp_name) {
-                            let (pf, pa) = spectrum_peak(spec, ch)?;
-                            (pf, pa, spec.unit.as_str())
+                        if let Some((spec_idx, spec)) = self.res.spectra.iter().enumerate().find(|(_, s)| s.comp == meta.comp && s.name == amp_name) {
+                            let pts = finite_pairs(&spec.freq, &spec.data, ch)?;
+                            let (best_fi, &(pf, pa)) = pts
+                                .iter()
+                                .enumerate()
+                                .max_by(|(_, x), (_, y)| x.1.total_cmp(&y.1))
+                                .ok_or_else(|| format!("spectrum '{ch}' is empty"))?;
+                            (pf, pa, spec.unit.clone(), Some(KpiLeaf::SpectrumSample { spec_idx, freq_idx: best_fi }))
                         } else {
                             return Err(format!("channel '{ch}' has no time-series or spectrum samples"));
                         }
@@ -1590,11 +2073,16 @@ impl Ev<'_> {
                 };
                 if f == "peak_freq" {
                     Ok(from_unit(freq, "Hz", self.strict))
+                } else if let Some(leaf) = spec_leaf {
+                    Ok(self.leaf_from_unit(amp, &unit_str, leaf))
                 } else {
-                    Ok(from_unit(amp, unit_str, self.strict))
+                    Ok(from_unit(amp, &unit_str, self.strict))
                 }
             }
             "mode_freq" | "mode_damping" => {
+                if self.tape.is_some() {
+                    return Err(format!("{f}() is not supported by analytical adjoint"));
+                }
                 let idx_q = self.ev(&args[0])?;
                 self.dimless(f, idx_q);
                 if !idx_q.v.is_finite() || idx_q.v < 0.5 {
@@ -1614,18 +2102,20 @@ impl Ev<'_> {
             }
             "spectrum_max" | "spectrum_min" => {
                 let ch = Self::str_arg(args, 0, f)?;
-                let spec = resolve_spectrum(self.res, ch)?;
+                let (spec_idx, spec) = resolve_spectrum(self.res, ch)?;
                 let fv = finite_values(&spec.data, ch)?;
-                let v = if f == "spectrum_max" {
-                    fv.into_iter().fold(f64::NEG_INFINITY, f64::max)
+                let unit = spec.unit.clone();
+                let (best_fi, v) = if f == "spectrum_max" {
+                    fv.iter().copied().enumerate().fold((0usize, f64::NEG_INFINITY), |acc, (i, y)| if y > acc.1 { (i, y) } else { acc })
                 } else {
-                    fv.into_iter().fold(f64::INFINITY, f64::min)
+                    fv.iter().copied().enumerate().fold((0usize, f64::INFINITY), |acc, (i, y)| if y < acc.1 { (i, y) } else { acc })
                 };
-                Ok(from_unit(v, &spec.unit, self.strict))
+                Ok(self.leaf_from_unit(v, &unit, KpiLeaf::SpectrumSample { spec_idx, freq_idx: best_fi }))
             }
             "spectrum_at" => {
                 let ch = Self::str_arg(args, 0, "spectrum_at")?;
                 let fq = self.ev(&args[1])?;
+                self.check_no_deriv(fq, "spectrum_at() frequency")?;
                 let freq = match (fq.d, fq.si) {
                     (DimInfo::Known(d), _) if d != FREQ_DIM && !d.is_none() => {
                         self.problems.push(format!("spectrum_at() frequency argument must be a frequency, got {}", d.describe()));
@@ -1634,7 +2124,8 @@ impl Ev<'_> {
                     (DimInfo::Known(d), Some(si)) if d == FREQ_DIM => si,
                     _ => fq.v,
                 };
-                let spec = resolve_spectrum(self.res, ch)?;
+                let (spec_idx, spec) = resolve_spectrum(self.res, ch)?;
+                let unit = spec.unit.clone();
                 let pts = finite_pairs(&spec.freq, &spec.data, ch)?;
                 let x_lo = pts[0].0;
                 let x_hi = pts[pts.len() - 1].0;
@@ -1642,8 +2133,17 @@ impl Ev<'_> {
                 if !freq.is_finite() || freq < x_lo - tol || freq > x_hi + tol {
                     return Err(format!("spectrum_at(): frequency {freq} is outside spectrum '{ch}' range [{x_lo}, {x_hi}]"));
                 }
-                let v = interp_xy(&pts, freq);
-                Ok(from_unit(v, &spec.unit, self.strict))
+                let (v, i0, w0, i1, w1) = interp_xy_weights(&pts, freq);
+                let mut weighted = vec![];
+                if self.tape.is_some() {
+                    if w0 != 0.0 {
+                        weighted.push((KpiLeaf::SpectrumSample { spec_idx, freq_idx: i0 }, w0));
+                    }
+                    if w1 != 0.0 {
+                        weighted.push((KpiLeaf::SpectrumSample { spec_idx, freq_idx: i1 }, w1));
+                    }
+                }
+                Ok(self.weighted_from_unit(v, &unit, weighted))
             }
             _ => {
                 let mut qs = Vec::with_capacity(args.len());
@@ -1749,7 +2249,154 @@ impl Ev<'_> {
                     _ => DimInfo::Any,
                 };
                 let v = apply_scalar_fn(f, &vs);
-                Ok(Q { v, si, d, unit: out_unit })
+                let (tv, tsi) = if self.tape.is_some() {
+                    let mut v_taps: Vec<usize> = qs.iter().map(|q| q.tv).collect();
+                    let mut use_si_for_v = false;
+                    match f {
+                        "floor" | "ceil" | "round" | "sign" | "eq" | "ne" | "lt" | "gt" | "le" | "ge" => {
+                            for &q in &qs {
+                                self.check_no_deriv(q, &format!("{f}()"))?;
+                            }
+                        }
+                        "if" => {
+                            self.check_no_deriv(qs[0], "if() condition")?;
+                            let (_, _, _, _, norm) = self.combine_same(qs[1], qs[2], "choose between");
+                            if norm {
+                                v_taps[1] = if qs[1].si.is_some() { qs[1].tsi } else { qs[1].tv };
+                                v_taps[2] = if qs[2].si.is_some() { qs[2].tsi } else { qs[2].tv };
+                            }
+                        }
+                        "atan2" => {
+                            let (_, _, _, _, norm) = self.combine_same(qs[0], qs[1], "combine");
+                            if norm {
+                                v_taps[0] = if qs[0].si.is_some() { qs[0].tsi } else { qs[0].tv };
+                                v_taps[1] = if qs[1].si.is_some() { qs[1].tsi } else { qs[1].tv };
+                            }
+                        }
+                        "hypot" => {
+                            let (_, _, _, _, norm) = self.combine_same(qs[0], qs[1], "add");
+                            if norm {
+                                v_taps[0] = if qs[0].si.is_some() { qs[0].tsi } else { qs[0].tv };
+                                v_taps[1] = if qs[1].si.is_some() { qs[1].tsi } else { qs[1].tv };
+                            }
+                        }
+                        "min" | "max" => {
+                            let all_known = qs.iter().all(|q| matches!(q.d, DimInfo::Known(_)));
+                            if all_known {
+                                let same_u = qs[0].unit.filter(|u0| {
+                                    !self.strict && qs.iter().all(|q| q.unit.is_some_and(|u| same_unit(*u0, u)))
+                                });
+                                if same_u.is_none() {
+                                    use_si_for_v = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let scalar_part = |name: &str, vals: &[f64], taps: &[usize], tape: &mut KpiTape| -> Result<usize, String> {
+                        let any_active = taps.iter().any(|&id| KpiTape::has_deriv(id));
+                        if !any_active {
+                            return Ok(0);
+                        }
+                        match name {
+                            "sqrt" => {
+                                if vals[0] <= 0.0 {
+                                    return Err("sqrt() at <= 0 is not differentiable".into());
+                                }
+                                Ok(tape.unary(taps[0], 0.5 / vals[0].sqrt()))
+                            }
+                            "abs" => Ok(tape.unary(taps[0], if vals[0] > 0.0 { 1.0 } else if vals[0] < 0.0 { -1.0 } else { 0.0 })),
+                            "sin" => Ok(tape.unary(taps[0], vals[0].cos())),
+                            "cos" => Ok(tape.unary(taps[0], -vals[0].sin())),
+                            "tan" => {
+                                let c = vals[0].cos();
+                                Ok(tape.unary(taps[0], 1.0 / (c * c)))
+                            }
+                            "asin" => Ok(tape.unary(taps[0], 1.0 / (1.0 - vals[0] * vals[0]).sqrt())),
+                            "acos" => Ok(tape.unary(taps[0], -1.0 / (1.0 - vals[0] * vals[0]).sqrt())),
+                            "atan" => Ok(tape.unary(taps[0], 1.0 / (1.0 + vals[0] * vals[0]))),
+                            "sinh" => Ok(tape.unary(taps[0], vals[0].cosh())),
+                            "cosh" => Ok(tape.unary(taps[0], vals[0].sinh())),
+                            "tanh" => {
+                                let c = vals[0].cosh();
+                                Ok(tape.unary(taps[0], 1.0 / (c * c)))
+                            }
+                            "exp" => Ok(tape.unary(taps[0], vals[0].exp())),
+                            "ln" => Ok(tape.unary(taps[0], 1.0 / vals[0])),
+                            "log10" => Ok(tape.unary(taps[0], 1.0 / (vals[0] * std::f64::consts::LN_10))),
+                            "atan2" => {
+                                let r2 = vals[0] * vals[0] + vals[1] * vals[1];
+                                Ok(tape.binary(taps[0], vals[1] / r2, taps[1], -vals[0] / r2))
+                            }
+                            "hypot" => {
+                                let h = vals[0].hypot(vals[1]);
+                                if h <= 0.0 {
+                                    Ok(0)
+                                } else {
+                                    Ok(tape.binary(taps[0], vals[0] / h, taps[1], vals[1] / h))
+                                }
+                            }
+                            "pow" => {
+                                let val = vals[0].powf(vals[1]);
+                                let da = if vals[1] == 0.0 { 0.0 } else { vals[1] * vals[0].powf(vals[1] - 1.0) };
+                                let db = if KpiTape::has_deriv(taps[1]) {
+                                    if vals[0] > 0.0 { val * vals[0].ln() } else { return Err("pow() base <= 0 wrt active exponent is not differentiable".into()); }
+                                } else {
+                                    0.0
+                                };
+                                Ok(tape.binary(taps[0], da, taps[1], db))
+                            }
+                            "min" => {
+                                let idx = vals
+                                    .iter()
+                                    .enumerate()
+                                    .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                Ok(taps[idx])
+                            }
+                            "max" => {
+                                let idx = vals
+                                    .iter()
+                                    .enumerate()
+                                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                Ok(taps[idx])
+                            }
+                            "if" => {
+                                let idx = if vals[0] != 0.0 { 1 } else { 2 };
+                                Ok(taps[idx])
+                            }
+                            _ => Ok(0),
+                        }
+                    };
+                    if use_si_for_v {
+                        for i in 0..qs.len() {
+                            v_taps[i] = if qs[i].si.is_some() { qs[i].tsi } else { qs[i].tv };
+                        }
+                    }
+                    let tv = if let Some(t) = self.tape.as_mut() {
+                        scalar_part(f, &vs, &v_taps, t)?
+                    } else {
+                        0
+                    };
+                    let tsi = if qs.iter().all(|q| q.si.is_some()) {
+                        let sis: Vec<f64> = qs.iter().map(|q| q.si.unwrap()).collect();
+                        let si_taps: Vec<usize> = qs.iter().map(|q| q.tsi).collect();
+                        if let Some(t) = self.tape.as_mut() {
+                            scalar_part(f, &sis, &si_taps, t).unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    (tv, tsi)
+                } else {
+                    (0, 0)
+                };
+                Ok(Q { v, si, d, unit: out_unit, tv, tsi })
             }
         }
     }
@@ -1761,6 +2408,25 @@ pub fn eval_measurement(
     params: &[(String, f64)],
     target_unit: &str,
 ) -> Result<f64, String> {
+    eval_measurement_core(text, res, params, target_unit, false).map(|e| e.value)
+}
+
+pub(crate) fn eval_measurement_diff(
+    text: &str,
+    res: &CaseResult,
+    params: &[(String, f64)],
+    target_unit: &str,
+) -> Result<EvaluatedMeasurement, String> {
+    eval_measurement_core(text, res, params, target_unit, true)
+}
+
+fn eval_measurement_core(
+    text: &str,
+    res: &CaseResult,
+    params: &[(String, f64)],
+    target_unit: &str,
+    with_grads: bool,
+) -> Result<EvaluatedMeasurement, String> {
     let node = parse_measurement(text)?;
     check_node(&node)?;
     let strict = has_units(&node);
@@ -1769,6 +2435,7 @@ pub fn eval_measurement(
         params,
         strict,
         problems: vec![],
+        tape: with_grads.then(KpiTape::default),
     };
     let q = ev.ev(&node)?;
     if !ev.problems.is_empty() {
@@ -1780,6 +2447,8 @@ pub fn eval_measurement(
         units::parse_unit(target_unit).ok()
     };
     let mut value = q.v;
+    let mut root_id = q.tv;
+    let mut root_scale = 1.0;
     match (target, q.d) {
         (Some(t), DimInfo::Known(d)) if d != t.dim => {
             return Err(format!(
@@ -1791,10 +2460,14 @@ pub fn eval_measurement(
         }
         (Some(t), _) if strict => {
             value = (q.v - t.offset) / t.factor;
+            root_id = q.tv;
+            root_scale = 1.0 / t.factor;
         }
         (Some(t), DimInfo::Known(_)) => {
             if let Some(v_si) = q.si {
                 value = (v_si - t.offset) / t.factor;
+                root_id = q.tsi;
+                root_scale = 1.0 / t.factor;
             }
         }
         _ => {}
@@ -1802,7 +2475,11 @@ pub fn eval_measurement(
     if !value.is_finite() {
         return Err("measurement expression evaluated to a non-finite number".into());
     }
-    Ok(value)
+    let leaf_grads = ev
+        .tape
+        .map(|tape| tape.backprop(root_id, root_scale))
+        .unwrap_or_default();
+    Ok(EvaluatedMeasurement { value, leaf_grads })
 }
 
 pub fn eval_objective_raw(

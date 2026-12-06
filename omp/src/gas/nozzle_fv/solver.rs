@@ -781,6 +781,15 @@ pub struct Solver {
     pub prec: Prec,
     /// scaled-integer state (`Prec::fixed`), made at the first step
     fix: Option<Box<Fixed>>,
+    /// thread pool scoped to the case's thread budget when smaller than the global rayon pool
+    pool: Option<Arc<rayon::ThreadPool>>,
+}
+
+fn with_pool<R: Send>(pool: Option<&Arc<rayon::ThreadPool>>, f: impl FnOnce() -> R + Send) -> R {
+    match pool {
+        Some(p) if rayon::current_num_threads() > p.current_num_threads() => p.install(f),
+        _ => f(),
+    }
 }
 
 impl Solver {
@@ -792,6 +801,12 @@ impl Solver {
         let nc = g.nc;
         let nf = g.f_own.len();
         let nb = g.b_own.len();
+        let budget = crate::run::thread_budget();
+        let pool = if budget < rayon::current_num_threads() {
+            rayon::ThreadPoolBuilder::new().num_threads(budget).build().ok().map(Arc::new)
+        } else {
+            None
+        };
         let mut s = Solver {
             ns,
             nv,
@@ -843,6 +858,7 @@ impl Solver {
             capped: 0,
             prec: Prec::from_env(),
             fix: None,
+            pool,
             g,
             mech,
         };
@@ -872,6 +888,11 @@ impl Solver {
     /// Primitive variables from the conserved ones (and the Courant limit of every cell); the number of cells with
     /// a non-physical state.
     pub fn prim(&mut self) -> usize {
+        let pool = self.pool.clone();
+        with_pool(pool.as_ref(), || self.prim_inner())
+    }
+
+    fn prim_inner(&mut self) -> usize {
         let (ns, nv, nq) = (self.ns, self.nv, self.nq);
         let bad = std::sync::atomic::AtomicUsize::new(0);
         let floored = std::sync::atomic::AtomicUsize::new(0);
@@ -1332,7 +1353,7 @@ impl Solver {
                                     let w = l.c * (1.0 + 0.5 * (gm + 1.0) / gm * (pi - 1.0)).sqrt();
                                     let rho2 = l.rho * ((gm + 1.0) * pi + gm - 1.0) / ((gm - 1.0) * pi + gm + 1.0);
                                     let un2 = (un - (pb - l.p) / (l.rho * w)).max(0.0);
-                                    yr.copy_from_slice(yl);
+                                    yr.copy_from_slice(if un2 == 0.0 { &amb.y } else { yl });
                                     let (e, cs, _, _) = thermo_rp(&this.mech, yr, rho2, pb);
                                     let v2 = [l.v[0] + (un2 - un) * nn[0], l.v[1] + (un2 - un) * nn[1], l.v[2] + (un2 - un) * nn[2]];
                                     let r = St { rho: rho2, v: v2, p: pb, e, c: cs };
@@ -1463,6 +1484,11 @@ impl Solver {
     /// the primitive variables of the new composition, in one pass; the number of cells with a non-physical state
     /// and the number of cells that stayed frozen (outside the table).
     pub fn equilibrate(&mut self, tab: &super::eqtab::EqTable) -> (usize, usize) {
+        let pool = self.pool.clone();
+        with_pool(pool.as_ref(), || self.equilibrate_inner(tab))
+    }
+
+    fn equilibrate_inner(&mut self, tab: &super::eqtab::EqTable) -> (usize, usize) {
         let (ns, nv, nq) = (self.ns, self.nv, self.nq);
         let bad = std::sync::atomic::AtomicUsize::new(0);
         let floored = std::sync::atomic::AtomicUsize::new(0);
@@ -1625,6 +1651,11 @@ impl Solver {
 
     /// Advances by dt (one step, repeated at first order in sub-steps if it fails).
     pub fn step(&mut self, dt: f64, inflow: &Inflow, amb: &Ambient, acc: &mut Acc) -> Result<(), String> {
+        let pool = self.pool.clone();
+        with_pool(pool.as_ref(), || self.step_inner(dt, inflow, amb, acc))
+    }
+
+    fn step_inner(&mut self, dt: f64, inflow: &Inflow, amb: &Ambient, acc: &mut Acc) -> Result<(), String> {
         self.acc_save.assign_from(acc);
         self.t_save.clone_from(&self.t);
         if self.rk2(dt, inflow, amb, acc) {
@@ -1637,7 +1668,7 @@ impl Solver {
         self.t.clone_from(&self.t_save);
         acc.assign_from(&self.acc_save);
         acc.retries += 1;
-        let _ = self.prim();
+        let _ = self.prim_inner();
         self.fix_pull_all();
         self.first_order = true;
         let n = 4;
@@ -1962,6 +1993,11 @@ impl Solver {
     /// Re-derives the conserved species densities after the composition of cells changed (ρ, momentum and
     /// energy unchanged), then the primitive state.
     pub fn set_composition(&mut self, y: &[f64]) -> usize {
+        let pool = self.pool.clone();
+        with_pool(pool.as_ref(), || self.set_composition_inner(y))
+    }
+
+    fn set_composition_inner(&mut self, y: &[f64]) -> usize {
         let (ns, nv) = (self.ns, self.nv);
         let q = self.prec.work;
         self.u.par_chunks_mut(nv).zip(y.par_chunks(ns)).zip(self.rho.par_iter()).for_each(|((u, y), r)| {
@@ -1972,7 +2008,7 @@ impl Solver {
                 u[k] = r * y[k] / sy;
             }
         });
-        let bad = self.prim();
+        let bad = self.prim_inner();
         self.fix_pull_all();
         bad
     }

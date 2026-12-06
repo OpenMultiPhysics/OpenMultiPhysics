@@ -393,6 +393,8 @@ pub struct Runtime {
     pub log: Vec<String>,
     pending_torque: Vec<(usize, f64)>,
     last_dt: f64,
+    saved_live: std::collections::HashMap<(String, String), FnSpec>,
+    live_locked: std::collections::HashSet<(String, String)>,
 }
 
 // ------------------------------------------------------------------------------------------ physics helpers
@@ -418,12 +420,21 @@ fn orifice_psi(pr: f64, g: f64) -> (f64, f64) {
 fn nozzle_psi(pr: f64, g: f64, ar: f64) -> (f64, f64) {
     let f = |r: f64| (2.0 * g / (g - 1.0) * (r.powf(2.0 / g) - r.powf((g + 1.0) / g))).max(0.0).sqrt();
     let crit = (2.0 / (g + 1.0)).powf(g / (g - 1.0));
-    const LIN: f64 = 0.98;
-    let slope = f(LIN) / (1.0 - LIN);
+    let psi_c = f(crit);
     let ar = ar.max(1.0);
+    // Lower bound on (1 - p_sub / p0): since f(1 - d) <= sqrt(2*d), ar * f(p_sub / p0) = psi_c
+    // implies 1 - p_sub / p0 >= 0.5 * (psi_c / ar)^2. Scaling the regularization width to 10 %
+    // of this margin ensures the linear chord near pr = 1 never masks p_sub / p0 for any ar >= 1.
+    let dr_sub_lb = 0.5 * (psi_c / ar).powi(2);
+    let lin = (1.0 - (0.1 * dr_sub_lb).min(0.02)).clamp(crit, 1.0 - 1e-12);
+    let slope = f(lin) / (1.0 - lin);
     let pr = pr.clamp(crit, 1.0);
-    let open = if pr > LIN { slope * (1.0 - pr) } else { f(pr) };
-    ((ar * open).min(f(crit)), ar * slope)
+    let open = if pr > lin { slope * (1.0 - pr) } else { f(pr) };
+    if ar * open >= psi_c {
+        (psi_c, 0.0)
+    } else {
+        (ar * open, ar * slope)
+    }
 }
 
 /// Area–Mach relation A/A* of isentropic flow.
@@ -596,13 +607,16 @@ impl Cyl {
 impl Runtime {
     pub fn new(mech: Arc<Mech>, chem: Chem) -> Runtime {
         let ns = mech.n();
-        Runtime { mech, chem, ns, cfl: 0.8, chem_tmin: 700.0, fuel_y: None, vols: vec![], pipes: vec![], flows: vec![], cyls: vec![], lifts: vec![], shafts: vec![], mics: vec![], ecus: vec![], x: vec![], r: vec![], t: 0.0, substeps: 0, out: vec![], labels: vec![], report_species: vec![], pure: false, log: vec![], pending_torque: vec![], last_dt: 1.0 }
+        Runtime { mech, chem, ns, cfl: 0.8, chem_tmin: 700.0, fuel_y: None, vols: vec![], pipes: vec![], flows: vec![], cyls: vec![], lifts: vec![], shafts: vec![], mics: vec![], ecus: vec![], x: vec![], r: vec![], t: 0.0, substeps: 0, out: vec![], labels: vec![], report_species: vec![], pure: false, log: vec![], pending_torque: vec![], last_dt: 1.0, saved_live: std::collections::HashMap::new(), live_locked: std::collections::HashSet::new() }
     }
 
     /// Sets the opening of flow element `comp` from outside (control blocks): the fraction `open` of an orifice, the
     /// fraction `f` of a valve opened by a time function, the position `pos` [%] of a throttle that follows a time
     /// function. The value replaces the time function. False when no such element takes the value.
     pub fn set_input(&mut self, comp: &str, key: &str, v: f64) -> bool {
+        if self.live_locked.contains(&(comp.to_string(), key.to_string())) {
+            return true;
+        }
         let mut ok = false;
         for f in self.flows.iter_mut().filter(|f| f.comp == comp) {
             match (&mut f.kind, key) {
@@ -622,6 +636,102 @@ impl Runtime {
             }
         }
         ok
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a gas network element (`gas_ecu` `"pedal"`,
+    /// `gas_throttle` `"pos"`, `gas_valve` `"f"`, `gas_orifice` `"open"`, `gas_injector` `"flow"`, `gas_source` `"q"`).
+    pub fn set_live(&mut self, comp: &str, key: &str, val: Option<f64>) {
+        let lk = (comp.to_string(), key.to_string());
+        if key == "pedal" {
+            for e in self.ecus.iter_mut().filter(|e| e.comp == comp) {
+                match val {
+                    Some(v) => {
+                        self.saved_live.entry(lk.clone()).or_insert_with(|| e.pedal.clone());
+                        e.pedal = FnSpec::Const { v: v.clamp(0.0, 100.0) };
+                        self.live_locked.insert(lk.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&lk);
+                        if let Some(orig) = self.saved_live.remove(&lk) {
+                            e.pedal = orig;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for f in self.flows.iter_mut().filter(|f| f.comp == comp) {
+            match (&mut f.kind, key) {
+                (FlowKind::Orifice { open, .. }, "open") => match val {
+                    Some(v) => {
+                        self.saved_live.entry(lk.clone()).or_insert_with(|| open.clone());
+                        *open = FnSpec::Const { v: v.clamp(0.0, 1.0) };
+                        self.live_locked.insert(lk.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&lk);
+                        if let Some(orig) = self.saved_live.remove(&lk) {
+                            *open = orig;
+                        }
+                    }
+                },
+                (FlowKind::Valve { f: fr, cam: None, .. }, "f") => match val {
+                    Some(v) => {
+                        self.saved_live.entry(lk.clone()).or_insert_with(|| fr.clone());
+                        *fr = FnSpec::Const { v: v.clamp(0.0, 1.0) };
+                        self.live_locked.insert(lk.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&lk);
+                        if let Some(orig) = self.saved_live.remove(&lk) {
+                            *fr = orig;
+                        }
+                    }
+                },
+                (FlowKind::Throttle(th), "pos") if th.pos.is_some() => match val {
+                    Some(v) => {
+                        if let Some(orig) = th.pos.clone() {
+                            self.saved_live.entry(lk.clone()).or_insert(orig);
+                        }
+                        th.pos = Some(FnSpec::Const { v: v.clamp(0.0, 100.0) });
+                        self.live_locked.insert(lk.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&lk);
+                        if let Some(orig) = self.saved_live.remove(&lk) {
+                            th.pos = Some(orig);
+                        }
+                    }
+                },
+                (FlowKind::Injector { flow, .. }, "flow") => match val {
+                    Some(v) => {
+                        self.saved_live.entry(lk.clone()).or_insert_with(|| flow.clone());
+                        *flow = FnSpec::Const { v: v.max(0.0) };
+                        self.live_locked.insert(lk.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&lk);
+                        if let Some(orig) = self.saved_live.remove(&lk) {
+                            *flow = orig;
+                        }
+                    }
+                },
+                (FlowKind::Source { q }, "q") => match val {
+                    Some(v) => {
+                        self.saved_live.entry(lk.clone()).or_insert_with(|| q.clone());
+                        *q = FnSpec::Const { v };
+                        self.live_locked.insert(lk.clone());
+                    }
+                    None => {
+                        self.live_locked.remove(&lk);
+                        if let Some(orig) = self.saved_live.remove(&lk) {
+                            *q = orig;
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
     }
 
     // --------------------------------------------------------------------------------- set-up
@@ -1010,9 +1120,11 @@ impl Runtime {
                     Friction::None => 0.0,
                     Friction::Darcy(f) => f,
                     Friction::Blasius => {
-                        // laminar 64/Re below Re = 2300, Blasius above 4000, linear blend in between (transition)
+                        // laminar 64/Re below Re = 2300 (capped at Re = 1 to keep drag continuous at low Re),
+                        // Blasius above 4000, linear blend in between (transition)
+                        let re_eff = re.max(1.0);
                         let w = ((re - 2300.0) / 1700.0).clamp(0.0, 1.0);
-                        if re < 1.0 { 0.0 } else { (1.0 - w) * 64.0 / re + w * 0.316 * re.powf(-0.25) }
+                        (1.0 - w) * 64.0 / re_eff + w * 0.316 * re_eff.powf(-0.25)
                     }
                 };
                 let kk = fd / d + p.k_len;
@@ -1288,7 +1400,7 @@ impl Runtime {
                         // adiabatic flow behind the shock keeps T0; mass conservation at the exit plane,
                         // ṁ sqrt(R T0) / (A_e pb sqrt γ) = M (1 + (γ−1)/2 M²)^½, is a quadratic in M²
                         let psi_c = (2.0 * g / (g - 1.0) * (crit.powf(2.0 / g) - crit.powf((g + 1.0) / g))).max(0.0).sqrt();
-                        let phi = at * psi_c * up.p0 / (ae * pb * g.sqrt());
+                        let phi = cd * at * psi_c * up.p0 / (ae * pb * g.sqrt());
                         let m2 = ((1.0 + 4.0 * a_h * phi * phi).sqrt() - 1.0) / (2.0 * a_h);
                         (m2.max(0.0).sqrt(), pb, ae)
                     } else {
@@ -1375,7 +1487,7 @@ impl Runtime {
                     NodeRef::Vol(i) => self.vols[i].mix.unwrap(),
                     NodeRef::End(pi, e) => self.pipes[pi].mixes[if e == 0 { 0 } else { self.pipes[pi].n - 1 }],
                 };
-                let pr_c = ((ua.p0 + dp_c.max(0.0)) / ua.p0).max(1.0);
+                let pr_c = ((ua.p0 + dp.max(0.0)) / ua.p0).max(1.0);
                 let eta = if s.is_finite() { (eta_max * (1.0 - ((phi - phi_opt) / phi_w).powi(2))).clamp(0.3, eta_max) } else { 0.3 };
                 let tis = mix.t_isentropic(ua.t0, ua.p0, ua.p0 * pr_c);
                 let dh_req = (mix.h(tis) - mix.h(ua.t0)).max(0.0) / eta;
@@ -1925,10 +2037,14 @@ impl Runtime {
         // volumes (and cylinders with kinetics)
         for vi in 0..self.vols.len() {
             let v = &self.vols[vi];
-            if v.fixed.is_some() || v.chem == ChemKind::None || t1 < v.chem_t0 {
+            if v.fixed.is_some() || v.chem == ChemKind::None {
                 continue;
             }
-            if v.chem != ChemKind::Equilibrium && v.t < tmin {
+            if t1 < v.chem_t0 || (v.chem != ChemKind::Equilibrium && v.t < tmin) {
+                self.vols[vi].hrr = 0.0;
+                if let Some(ci) = self.vols[vi].cyl {
+                    self.cyls[ci].q_rate = 0.0;
+                }
                 continue;
             }
             let (t, rho, m) = (v.t, v.rho, v.m);
@@ -2242,6 +2358,27 @@ impl Runtime {
             }
         }
         if total > 0.0 { acc.iter().map(|a| a / total).collect() } else { self.vols[vi].y.clone() }
+    }
+
+    /// Evaluates instantaneous `t = 0` rates and seeds step-mean output fields without advancing
+    /// time or calling `accumulate` / `engine_control`.
+    pub fn init_outputs(&mut self) -> Result<(), String> {
+        self.rates(0.0)?;
+        self.pending_torque.clear();
+        self.r.fill(0.0);
+        for f in self.flows.iter_mut() {
+            f.mdot_mean = f.mdot;
+        }
+        for v in self.vols.iter_mut() {
+            v.mdot_mean = v.mdot_acc;
+            v.hdot_mean = v.hdot_acc;
+            v.q_mean = v.q_wall;
+        }
+        for p in self.pipes.iter_mut() {
+            p.mdot_mean = p.mdot_end;
+            p.q_mean = p.q_now;
+        }
+        Ok(())
     }
 
     pub fn outputs(&mut self) {

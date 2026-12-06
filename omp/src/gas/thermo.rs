@@ -348,8 +348,23 @@ impl Mech {
     pub fn phi(&self, y: &[f64]) -> f64 {
         let e = self.elements(y);
         let g = |k: &str| e.get(k).copied().unwrap_or(0.0);
-        let o_fuel: f64 = (0..self.n()).filter(|k| self.is_fuel(*k)).map(|k| y[k] * self.inv_w[k] * self.species[k].atoms("O")).sum();
+        // Only count explicitly known unburned oxygenated fuels (alcohols, ethers) as fuel-bound
+        // oxygen so combustion products and radicals (CO, OH, HO2, H2O2, CH2O, HCO, ...) are not
+        // miscounted as fuel oxygen. For burned gas of oxygenated fuels, use [`Mech::phi_stream`].
+        let o_fuel: f64 = (0..self.n()).filter(|k| self.is_oxygenated_fuel(*k)).map(|k| y[k] * self.inv_w[k] * self.species[k].atoms("O")).sum();
         Self::phi_from(2.0 * g("C") + 0.5 * g("H"), g("O"), o_fuel)
+    }
+    /// Whether species `k` is a known unburned oxygenated fuel (alcohol / ether) whose bound oxygen
+    /// belongs to the fuel molecule rather than the oxidizer or a combustion product/radical.
+    fn is_oxygenated_fuel(&self, k: usize) -> bool {
+        let s = &self.species[k];
+        if s.atoms("O") <= 0.0 {
+            return false;
+        }
+        matches!(
+            s.name.to_ascii_uppercase().as_str(),
+            "CH3OH" | "C2H5OH" | "CH3CH2OH" | "C3H7OH" | "C4H9OH" | "CH3OCH3" | "C2H5OC2H5" | "DME" | "MTBE" | "ETBE"
+        )
     }
     /// Equivalence ratio of burned or unburned gas whose fuel has the composition `fuel` (mass fractions of the
     /// fuel stream): the fuel amount follows from the carbon (hydrogen for a carbon-free fuel) of the gas and the

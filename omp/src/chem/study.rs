@@ -6,7 +6,7 @@ use crate::assemble::P;
 use crate::gas::cantera::{self, Gas};
 use crate::gas::thermo::{self, Mech};
 use crate::model::Component;
-use crate::run::{CaseResult, Curve, STOPPED};
+use crate::run::{CaseResult, Curve, CurveDomain, STOPPED};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -185,14 +185,69 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
     if comps.is_empty() {
         return;
     }
-    let mut err = |id: Option<u32>, m: String| out.push(crate::validate::Issue { error: true, comp: id, conn: None, msg: m });
+    let err = |out: &mut Vec<crate::validate::Issue>, id: Option<u32>, m: String| out.push(crate::validate::Issue { error: true, comp: id, conn: None, msg: m });
+    let warn = |out: &mut Vec<crate::validate::Issue>, id: Option<u32>, m: String| out.push(crate::validate::Issue { error: false, comp: id, conn: None, msg: m });
     // heat transfer components may accompany the reactor: its 'heat' interface wires to a node of the thermal network
     if let Some(c) = project.components.iter().find(|c| !is_chem(&c.kind) && !crate::thermal_net::is_thermal(&c.kind)) {
-        err(Some(c.id), "chemistry components (chem_*) can only be combined with heat transfer components (th_*), wired to the 'heat' interface of the Reactor Time History, in one model".into());
+        err(out, Some(c.id), "chemistry components (chem_*) can only be combined with heat transfer components (th_*), wired to the 'heat' interface of the Reactor Time History, in one model".into());
     }
     if comps.iter().filter(|c| c.kind == "chem_reactor").count() > 1 {
-        err(comps.iter().filter(|c| c.kind == "chem_reactor").nth(1).map(|c| c.id), "only one Reactor Time History per model (its time histories are the model's channels)".into());
+        err(out, comps.iter().filter(|c| c.kind == "chem_reactor").nth(1).map(|c| c.id), "only one Reactor Time History per model (its time histories are the model's channels)".into());
     }
+
+    let cs = &project.study.chem;
+    let has_kinetics = comps.iter().any(|c| matches!(c.kind.as_str(), "chem_ignition" | "chem_reactor"));
+    if has_kinetics {
+        if cs.rtol > 1e-5 || cs.atol > 1e-10 {
+            let r_str = if cs.rtol > 0.0 { crate::model::fmt_sci(cs.rtol) } else { "default (1e-9)".to_string() };
+            let a_str = if cs.atol > 0.0 { crate::model::fmt_sci(cs.atol) } else { "default (1e-15)".to_string() };
+            warn(
+                out,
+                None,
+                format!(
+                    "Run Setup → Chemistry: loose ODE tolerances (rtol = {r_str}, atol = {a_str}) corrupt trace radical mass fractions during stiff induction and shift ignition delay / species histories; use 0 (defaults: rtol = 1e-9, atol = 1e-15) or tighten to rtol ≤ 1e-6 and atol ≤ 1e-12"
+                ),
+            );
+        }
+        if cs.rtol > 0.0 && cs.rtol < 1e-13 {
+            warn(
+                out,
+                None,
+                format!(
+                    "Run Setup → Chemistry: rtol = {} is near IEEE-754 double precision (~2.2e-16), which stalls CVODES error control or forces excessive Jacobian factorizations; use 0 (default 1e-9) or ≥ 1e-12",
+                    crate::model::fmt_sci(cs.rtol)
+                ),
+            );
+        }
+    }
+    if comps.iter().any(|c| c.kind == "chem_flame") {
+        let ratio = if cs.flame_ratio > 0.0 { cs.flame_ratio } else { 10.0 };
+        let slope = if cs.flame_slope > 0.0 { cs.flame_slope } else { 0.08 };
+        let curve = if cs.flame_curve > 0.0 { cs.flame_curve } else { 0.1 };
+        if ratio > 20.0 || slope > 0.25 || curve > 0.30 {
+            warn(
+                out,
+                None,
+                format!(
+                    "Run Setup → Chemistry: coarse 1D flame grid-refinement criteria (ratio = {}, slope = {}, curve = {}) under-resolve the thin reaction zone, introducing numerical diffusion that biases laminar flame speed S_L; keep ratio ≤ 10, slope ≤ 0.10 and curve ≤ 0.15 (defaults: 10 / 0.08 / 0.1)",
+                    crate::model::fmt_num(ratio),
+                    crate::model::fmt_num(slope),
+                    crate::model::fmt_num(curve)
+                ),
+            );
+        }
+    }
+    if comps.iter().any(|c| c.kind == "chem_ignition") && cs.ign_rise > 0.0 && cs.ign_rise < 50.0 {
+        warn(
+            out,
+            None,
+            format!(
+                "Run Setup → Chemistry: ignition temperature-rise threshold {} K is very small: numerical noise or low-temperature cool-flame bumps can prematurely trigger the ignition detector; use 200–500 K (default 400 K)",
+                crate::model::fmt_num(cs.ign_rise)
+            ),
+        );
+    }
+
     for c in comps {
         let p = P { comp: c, project, case: 0 };
         let r = match c.kind.as_str() {
@@ -202,15 +257,52 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
             "chem_ignition" => Ignition::parse(&p).map(|_| ()),
             "chem_flame" => Flame::parse(&p).map(|_| ()),
             "chem_reactor" => {
-                if heat_wired(project, c.id) && project.study.kind != crate::model::StudyKind::Transient {
-                    err(Some(c.id), "the 'heat' interface is wired: the reactor is stepped together with the thermal network, which needs the Transient study".into());
+                let wired = heat_wired(project, c.id);
+                if wired && project.study.kind != crate::model::StudyKind::Transient {
+                    err(out, Some(c.id), "the 'heat' interface is wired: the reactor is stepped together with the thermal network, which needs the Transient study".into());
                 }
-                Reactor::parse(&p).map(|_| ())
+                Reactor::parse(&p).map(|rx| {
+                    if !wired && rx.n < 50 {
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "only {} output points for the reactor time history: sharp ignition fronts can fall between samples, biasing peak heat-release rate and reaction-path snapshots; use at least 200 points (default 500)",
+                                rx.n
+                            ),
+                        );
+                    }
+                    if wired
+                        && project.study.kind == crate::model::StudyKind::Transient
+                        && project.study.dt > 0.0
+                        && rx.ua_wired > 0.0
+                        && let Ok(y) = rx.m.y(rx.m.phi)
+                    {
+                        let w = rx.m.mech.mean_w(&y);
+                        let r_sp = 8314.462618 / w.max(1e-6);
+                        let rho = rx.m.p / (r_sp * rx.m.t);
+                        let mass = rho * rx.volume;
+                        let cp = rx.m.mech.mix(&y).cp(rx.m.t);
+                        let tau_wall = mass * cp / rx.ua_wired;
+                        if tau_wall.is_finite() && tau_wall > 0.0 && project.study.dt > 0.2 * tau_wall {
+                            warn(
+                                out,
+                                Some(c.id),
+                                format!(
+                                    "coupled reactor–wall step dt = {} s exceeds 20 % of the gas wall-cooling time constant m·c_p/(h·A) ≈ {} s: holding wall temperature constant across the step introduces first-order operator-splitting lag and temperature overshoot; use dt ≤ {} s",
+                                    crate::model::fmt_sci(project.study.dt),
+                                    crate::model::fmt_sci(tau_wall),
+                                    crate::model::fmt_sci(0.2 * tau_wall)
+                                ),
+                            );
+                        }
+                    }
+                })
             }
             k => Err(format!("unknown chemistry component '{k}'")),
         };
         if let Err(e) = r {
-            err(Some(c.id), e.strip_prefix(&format!("{}: ", c.name)).unwrap_or(&e).to_string());
+            err(out, Some(c.id), e.strip_prefix(&format!("{}: ", c.name)).unwrap_or(&e).to_string());
         }
     }
 }
@@ -264,7 +356,7 @@ pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &Atomic
 }
 
 fn curve(res: &mut CaseResult, comp: &str, name: &str, x_name: &str, x_unit: &str, unit: &str, x: Vec<f64>, y: Vec<f64>, log_y: bool) {
-    res.curves.push(Curve { comp: comp.into(), name: name.into(), x_name: x_name.into(), x_unit: x_unit.into(), unit: unit.into(), x, y, log_x: false, log_y });
+    res.curves.push(Curve { comp: comp.into(), name: name.into(), x_name: x_name.into(), x_unit: x_unit.into(), unit: unit.into(), x, y, log_x: false, log_y, domain: CurveDomain::Chemistry });
 }
 
 pub(super) fn metric(res: &mut CaseResult, comp: &str, name: &str, v: f64, unit: &str) {

@@ -290,6 +290,33 @@ void AutoCollisionSize(OmpSys* s, ChBody& b, double hmin) {
         cm->SetEnvelope((float)std::min((double)cm->GetEnvelope(), std::max(0.5 * hmin, 1e-3)));
 }
 
+class OmpLiveFunction : public ChFunction {
+  public:
+    std::shared_ptr<ChFunction> base;
+    bool override_on = false;
+    double value = 0.0;
+    double deriv = 0.0;
+
+    explicit OmpLiveFunction(std::shared_ptr<ChFunction> b) : base(std::move(b)) {}
+    OmpLiveFunction(const OmpLiveFunction& other)
+        : ChFunction(other), base(other.base), override_on(other.override_on), value(other.value), deriv(other.deriv) {}
+
+    ChFunction* Clone() const override { return new OmpLiveFunction(*this); }
+
+    double GetVal(double x) const override {
+        return override_on ? value : (base ? base->GetVal(x) : 0.0);
+    }
+    double GetDer(double x) const override {
+        return override_on ? deriv : (base ? base->GetDer(x) : 0.0);
+    }
+    double GetDer2(double x) const override {
+        return override_on ? 0.0 : (base ? base->GetDer2(x) : 0.0);
+    }
+    double GetDer3(double x) const override {
+        return override_on ? 0.0 : (base ? base->GetDer3(x) : 0.0);
+    }
+};
+
 }  // namespace
 
 // ---------------------------------------------------------------------------- OmpSys
@@ -583,11 +610,14 @@ void omp_set_gravity(OmpSys* s, const double g[3]) {
 }
 
 void omp_set_data_path(const char* path) {
-    std::string p(path);
-    if (!p.empty() && p.back() != '/')
-        p += '/';
-    SetChronoDataPath(p);
-    chrono::vehicle::SetVehicleDataPath(p + "vehicle/");
+    try {
+        std::string p(path ? path : "");
+        if (!p.empty() && p.back() != '/')
+            p += '/';
+        SetChronoDataPath(p);
+        chrono::vehicle::SetVehicleDataPath(p + "vehicle/");
+    } catch (...) {
+    }
 }
 
 // ---------------------------------------------------------------------------- functions
@@ -645,15 +675,31 @@ int omp_function(OmpSys* s, int kind, const double* p, int np) {
 }
 
 double omp_function_eval(OmpSys* s, int fn, double t) {
-    if (fn < 0 || fn >= (int)s->funcs.size())
+    if (!s || fn < 0 || fn >= (int)s->funcs.size())
         return 1.0;
-    return s->funcs[fn]->GetVal(t);
+    try {
+        return s->funcs[fn]->GetVal(t);
+    } catch (const std::exception& e) {
+        s->err = e.what();
+        return 0.0;
+    } catch (...) {
+        s->err = "unknown error in omp_function_eval";
+        return 0.0;
+    }
 }
 
 double omp_function_der(OmpSys* s, int fn, double t) {
-    if (fn < 0 || fn >= (int)s->funcs.size())
+    if (!s || fn < 0 || fn >= (int)s->funcs.size())
         return 0.0;
-    return s->funcs[fn]->GetDer(t);
+    try {
+        return s->funcs[fn]->GetDer(t);
+    } catch (const std::exception& e) {
+        s->err = e.what();
+        return 0.0;
+    } catch (...) {
+        s->err = "unknown error in omp_function_der";
+        return 0.0;
+    }
 }
 
 void omp_function_set_const(OmpSys* s, int fn, double v) {
@@ -661,6 +707,29 @@ void omp_function_set_const(OmpSys* s, int fn, double v) {
         return;
     if (auto c = std::dynamic_pointer_cast<ChFunctionConst>(s->funcs[fn]))
         c->SetConstant(v);
+}
+
+int omp_function_wrap_live(OmpSys* s, int base_fn) {
+    OMP_TRY
+    std::shared_ptr<ChFunction> base;
+    if (base_fn >= 0 && base_fn < (int)s->funcs.size())
+        base = s->funcs[base_fn];
+    else
+        base = chrono_types::make_shared<ChFunctionConst>(0.0);
+    auto f = chrono_types::make_shared<OmpLiveFunction>(std::move(base));
+    s->funcs.push_back(f);
+    return (int)s->funcs.size() - 1;
+    OMP_CATCH(-1)
+}
+
+void omp_function_set_override(OmpSys* s, int fn, int enable, double v, double dv) {
+    if (fn < 0 || fn >= (int)s->funcs.size())
+        return;
+    if (auto live = std::dynamic_pointer_cast<OmpLiveFunction>(s->funcs[fn])) {
+        live->override_on = (enable != 0);
+        live->value = v;
+        live->deriv = dv;
+    }
 }
 
 // ---------------------------------------------------------------------------- bodies
@@ -806,33 +875,35 @@ void omp_set_collision_split(OmpSys* s, int boxes) {
 
 void omp_body_get(OmpSys* s, int body, double out[16]) {
     std::fill(out, out + 16, 0.0);
-    std::shared_ptr<ChBody> b;
+    if (!s)
+        return;
     try {
-        b = s->Body(body);
+        auto b = s->Body(body);
+        ChVector3d p;
+        ChQuaterniond q;
+        if (auto ar = std::dynamic_pointer_cast<ChBodyAuxRef>(b)) {
+            p = ar->GetFrameRefToAbs().GetPos();
+            q = ar->GetFrameRefToAbs().GetRot();
+        } else {
+            p = b->GetPos();
+            q = b->GetRot();
+        }
+        auto v = b->GetPosDt();
+        auto w = b->GetAngVelParent();
+        auto a = b->GetPosDt2();
+        if (auto ar = std::dynamic_pointer_cast<ChBodyAuxRef>(b)) {
+            // velocity and acceleration of the reference point (the reported position), not of the COM
+            v = ar->GetFrameRefToAbs().GetPosDt();
+            a = ar->GetFrameRefToAbs().GetPosDt2();
+        }
+        double vals[16] = {p.x(), p.y(), p.z(), q.e0(), q.e1(), q.e2(), q.e3(), v.x(),
+                           v.y(), v.z(), w.x(), w.y(), w.z(), a.x(), a.y(), a.z()};
+        std::memcpy(out, vals, sizeof(vals));
     } catch (const std::exception& e) {
         s->err = e.what();  // no exception may cross the C interface; the outputs stay 0
-        return;
+    } catch (...) {
+        s->err = "unknown error in omp_body_get";
     }
-    ChVector3d p;
-    ChQuaterniond q;
-    if (auto ar = std::dynamic_pointer_cast<ChBodyAuxRef>(b)) {
-        p = ar->GetFrameRefToAbs().GetPos();
-        q = ar->GetFrameRefToAbs().GetRot();
-    } else {
-        p = b->GetPos();
-        q = b->GetRot();
-    }
-    auto v = b->GetPosDt();
-    auto w = b->GetAngVelParent();
-    auto a = b->GetPosDt2();
-    if (auto ar = std::dynamic_pointer_cast<ChBodyAuxRef>(b)) {
-        // velocity and acceleration of the reference point (the reported position), not of the COM
-        v = ar->GetFrameRefToAbs().GetPosDt();
-        a = ar->GetFrameRefToAbs().GetPosDt2();
-    }
-    double vals[16] = {p.x(), p.y(), p.z(), q.e0(), q.e1(), q.e2(), q.e3(), v.x(),
-                       v.y(), v.z(), w.x(), w.y(), w.z(), a.x(), a.y(), a.z()};
-    std::memcpy(out, vals, sizeof(vals));
 }
 
 // Mesh bodies are ChBodyAuxRef: moves the center of mass to `com` (reference frame, no rotation)
@@ -877,30 +948,32 @@ static bool MulticoreContactsReady(OmpSys* s, ChBody* b) {
 
 void omp_body_get_ext(OmpSys* s, int body, double out[12]) {
     std::fill(out, out + 12, 0.0);
-    std::shared_ptr<ChBody> b;
+    if (!s)
+        return;
     try {
-        b = s->Body(body);
+        auto b = s->Body(body);
+        auto al = b->GetAngAccParent();
+        ChVector3d cf(0), ct(0);
+        bool contacts_ready = true;
+#ifdef OMP_HAVE_MULTICORE
+        if (s->multicore)
+            contacts_ready = MulticoreContactsReady(s, b.get());
+#endif
+        if (auto cc = s->sys.GetContactContainer(); cc && contacts_ready) {
+            cf = cc->GetContactableForce(b.get());
+            ct = cc->GetContactableTorque(b.get());
+        }
+        auto v = b->GetPosDt();
+        auto wl = b->GetAngVelLocal();
+        double ke = 0.5 * b->GetMass() * v.Length2() + 0.5 * wl.eigen().dot((b->GetInertia() * wl).eigen());
+        double pe = -b->GetMass() * s->sys.GetGravitationalAcceleration().Dot(b->GetPos());
+        double vals[12] = {al.x(), al.y(), al.z(), cf.x(), cf.y(), cf.z(), ct.x(), ct.y(), ct.z(), ke, b->GetMass(), pe};
+        std::memcpy(out, vals, sizeof(vals));
     } catch (const std::exception& e) {
         s->err = e.what();  // no exception may cross the C interface; the outputs stay 0
-        return;
+    } catch (...) {
+        s->err = "unknown error in omp_body_get_ext";
     }
-    auto al = b->GetAngAccParent();
-    ChVector3d cf(0), ct(0);
-    bool contacts_ready = true;
-#ifdef OMP_HAVE_MULTICORE
-    if (s->multicore)
-        contacts_ready = MulticoreContactsReady(s, b.get());
-#endif
-    if (auto cc = s->sys.GetContactContainer(); cc && contacts_ready) {
-        cf = cc->GetContactableForce(b.get());
-        ct = cc->GetContactableTorque(b.get());
-    }
-    auto v = b->GetPosDt();
-    auto wl = b->GetAngVelLocal();
-    double ke = 0.5 * b->GetMass() * v.Length2() + 0.5 * wl.eigen().dot((b->GetInertia() * wl).eigen());
-    double pe = -b->GetMass() * s->sys.GetGravitationalAcceleration().Dot(b->GetPos());
-    double vals[12] = {al.x(), al.y(), al.z(), cf.x(), cf.y(), cf.z(), ct.x(), ct.y(), ct.z(), ke, b->GetMass(), pe};
-    std::memcpy(out, vals, sizeof(vals));
 }
 
 int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], const double dir[3], int local, int fn) {
@@ -1170,7 +1243,13 @@ int omp_joint_add(OmpSys* s, int type, int ka, int ia, int kb, int ib, const dou
         }
         case 7: mate(chrono_types::make_shared<ChLinkMatePlanar>()); break;
         case 8: mate(chrono_types::make_shared<ChLinkMateParallel>()); break;
-        case 9: mate(chrono_types::make_shared<ChLinkMateOrthogonal>()); break;
+        case 9: {
+            auto l = chrono_types::make_shared<ChLinkMateOrthogonal>();
+            auto R = fr.GetRotMat();
+            l->Initialize(fa, fb, false, fr.GetPos(), fr.GetPos(), R.GetAxisZ(), R.GetAxisX());
+            link = l;
+            break;
+        }
         case 10: {
             auto l = chrono_types::make_shared<ChLinkMateDistanceZ>();
             l->Initialize(fa, fb, fr);
@@ -1567,16 +1646,18 @@ int omp_shaft_add(OmpSys* s, double inertia, double pos0, double speed0, int fix
 
 void omp_shaft_get(OmpSys* s, int shaft, double out[3]) {
     std::fill(out, out + 3, 0.0);
-    std::shared_ptr<ChShaft> sh;
+    if (!s)
+        return;
     try {
-        sh = s->Shaft(shaft);
+        auto sh = s->Shaft(shaft);
+        out[0] = sh->GetPos();
+        out[1] = sh->GetPosDt();
+        out[2] = sh->GetPosDt2();
     } catch (const std::exception& e) {
         s->err = e.what();  // no exception may cross the C interface; the outputs stay 0
-        return;
+    } catch (...) {
+        s->err = "unknown error in omp_shaft_get";
     }
-    out[0] = sh->GetPos();
-    out[1] = sh->GetPosDt();
-    out[2] = sh->GetPosDt2();
 }
 
 int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const double* p, int np, int fn1, int fn2) {
@@ -1922,7 +2003,8 @@ int omp_item_get(OmpSys* s, int item, double* out, int max) {
                         v = {c->GetReaction1(), c->GetRelativePosDt()};
                         break;
                     }
-                    case 11: {
+                    case 11:
+                    case 12: {
                         auto c = std::static_pointer_cast<ChShaftsAppliedTorque>(it.obj);
                         v = {c->GetTorque()};
                         break;
@@ -1986,7 +2068,7 @@ int omp_mesh_add_modal(OmpSys* s, int auto_gravity, int nmodes, int method, doub
     mm.boundary->SetAutomaticGravity(auto_gravity != 0);
     mm.assembly->AddInternalMesh(mm.internal);
     mm.assembly->AddMesh(mm.boundary);
-    mm.nmodes = std::max(1, nmodes);
+    mm.nmodes = std::max(method == 1 ? 6 : 1, nmodes);
     mm.method = method;
     mm.alpha = alpha;
     mm.beta = beta;
@@ -2003,6 +2085,19 @@ static std::shared_ptr<ChMesh> GetMesh(OmpSys* s, int mesh) {
     return s->meshes[mesh];
 }
 
+// Section 'up' direction of a beam with axis `tangent`: the requested one, or a global axis when it is
+// (nearly) parallel to the beam axis, which would leave the section frame undefined. Nodes and elements
+// must use the same rule.
+static ChVector3d BeamYDir(const ChVector3d& tangent, const ChVector3d& ydir) {
+    ChVector3d t = tangent.GetNormalized();
+    for (const ChVector3d& c : {ydir, ChVector3d(0, 0, 1), ChVector3d(0, 1, 0), ChVector3d(1, 0, 0)}) {
+        double n = c.Length();
+        if (n > 0 && std::abs(t.Dot(c) / n) <= 0.999)
+            return c;
+    }
+    return ChVector3d(0, 0, 1);
+}
+
 int omp_beam_add(OmpSys* s, int mesh, int nel, const double a[3], const double b[3], const double ydir[3],
                  const double mat[8], int* first_node) {
     OMP_TRY
@@ -2016,13 +2111,16 @@ int omp_beam_add(OmpSys* s, int mesh, int nel, const double a[3], const double b
         sec->SetAsRectangularSection(mat[4], mat[5]);
     sec->SetRayleighDampingAlpha(mat[6]);
     sec->SetRayleighDampingBeta(mat[7]);
+    ChVector3d pa = V(a), pb = V(b);
+    auto m = GetMesh(s, mesh);
     ChBuilderBeamEuler builder;
-    builder.BuildBeam(GetMesh(s, mesh), sec, std::max(nel, 1), V(a), V(b), V(ydir));
+    builder.BuildBeam(m, sec, std::max(nel, 1), pa, pb, BeamYDir(pb - pa, V(ydir)));
     *first_node = (int)s->nodes.size();
     for (auto& n : builder.GetLastBeamNodes())
         s->nodes.push_back(n);
     FePart part;  // registered for the section-force outputs (omp_part_count() - 1)
     part.code = 0;
+    part.mesh = m;
     for (auto& e : builder.GetLastBeamElements())
         part.elems.push_back(e);
     s->parts.push_back(part);
@@ -2033,18 +2131,20 @@ int omp_beam_add(OmpSys* s, int mesh, int nel, const double a[3], const double b
 int omp_cable_add(OmpSys* s, int mesh, int nel, const double a[3], const double b[3], const double mat[4],
                   int* first_node) {
     OMP_TRY
+    auto m = GetMesh(s, mesh);
     auto sec = chrono_types::make_shared<ChBeamSectionCableANCF>();
     sec->SetYoungModulus(mat[0]);
     sec->SetDensity(mat[1]);
     sec->SetDiameter(mat[2]);
     sec->SetRayleighDamping(mat[3]);
     ChBuilderCableANCF builder;
-    builder.BuildBeam(GetMesh(s, mesh), sec, std::max(nel, 1), V(a), V(b));
+    builder.BuildBeam(m, sec, std::max(nel, 1), V(a), V(b));
     *first_node = (int)s->nodes.size();
     for (auto& n : builder.GetLastBeamNodes())
         s->nodes.push_back(n);
     FePart part;  // registered for the section-force outputs (omp_part_count() - 1)
     part.code = 6;
+    part.mesh = m;
     for (auto& e : builder.GetLastBeamElements())
         part.elems.push_back(e);
     s->parts.push_back(part);
@@ -2079,6 +2179,7 @@ int omp_plate_add(OmpSys* s, int mesh, const double origin[3], double lx, double
     auto at = [&](int i, int j) { return grid[i * (ny + 1) + j]; };
     FePart part;
     part.code = 20;
+    part.mesh = m;
     for (int i = 1; i <= nx; i++) {
         for (int j = 1; j <= ny; j++) {
             auto el = chrono_types::make_shared<ChElementShellReissner4>();
@@ -2108,19 +2209,6 @@ static std::shared_ptr<ChMaterialShellReissner> ReissnerMat(const double* m) {
     return mat;
 }
 
-// Section 'up' direction of a beam with axis `tangent`: the requested one, or a global axis when it is
-// (nearly) parallel to the beam axis, which would leave the section frame undefined. Nodes and elements
-// must use the same rule.
-static ChVector3d BeamYDir(const ChVector3d& tangent, const ChVector3d& ydir) {
-    ChVector3d t = tangent.GetNormalized();
-    for (const ChVector3d& c : {ydir, ChVector3d(0, 0, 1), ChVector3d(0, 1, 0), ChVector3d(1, 0, 0)}) {
-        double n = c.Length();
-        if (n > 0 && std::abs(t.Dot(c) / n) <= 0.999)
-            return c;
-    }
-    return ChVector3d(0, 0, 1);
-}
-
 int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes, const double* dirs,
                     const int* boundary, const int* conn, int nelem, int npe, const double* mat, int nmat,
                     int* first_node, int* part_id) {
@@ -2141,6 +2229,7 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
     *first_node = (int)s->nodes.size();
     FePart part;
     part.code = code;
+    part.mesh = m;
     auto C = [&](int e, int k) { return conn[e * npe + k]; };
     if (code <= 8) {
         // ---------------------------------------------------------------- 1D elements
@@ -2201,7 +2290,14 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
             // into the boundary mesh (one control point per input point) and the rest, with the
             // elements, into the internal mesh
             auto target = mi >= 0 ? chrono_types::make_shared<ChMesh>() : m;
-            builder.BuildBeam(target, sec, spline, ydir);
+            ChVector3d tangent(1, 0, 0);
+            for (size_t i = 1; i < pts.size(); ++i) {
+                if ((pts[i] - pts[0]).Length2() > 0) {
+                    tangent = pts[i] - pts[0];
+                    break;
+                }
+            }
+            builder.BuildBeam(target, sec, spline, BeamYDir(tangent, ydir));
             if (mi >= 0) {
                 int i = 0;
                 for (auto& n : builder.GetLastBeamNodes()) {
@@ -2820,7 +2916,7 @@ void RefreshInternalForces(const std::shared_ptr<ChElementBase>& e) {
 // rotation × load. While s->lin.on, the read-outs of element forces (reaction monitors, section resultants)
 // evaluate `eval` (n values) as the linear force f(x0) + K(x0)·Δ, Δ = x1 − x0, by central difference about x0:
 //   out = f(x0) + [f(x0 + ε·Δ) − f(x0 − ε·Δ)] / (2ε).
-// Rotational nodes are interpolated through their quaternion coordinates, aligned in sign and renormalized.
+// Rotational nodes and bodies are interpolated on SO(3) via q0 * exp(e * dtheta), aligned in sign.
 // The system is put back to x1 afterwards and the cached element results are refreshed there.
 void LinearEval(OmpSys* s, int n, double* out, const std::function<void(double*)>& eval) {
     if (!s->lin.on) {
@@ -2830,26 +2926,41 @@ void LinearEval(OmpSys* s, int n, double* out, const std::function<void(double*)
     auto& L = s->lin;
     const double eps = 1e-3;
     const Eigen::Index nx = L.x0.size();
-    ChVectorDynamic<double> x1 = L.x1;
-    std::vector<ChNodeFEAxyzrot*> rot;
+    struct RotDof {
+        Eigen::Index off;
+        ChQuaternion<> q0;
+        ChVector3d dth;
+    };
+    std::vector<RotDof> rots;
+    auto push_rot = [&](Eigen::Index o) {
+        if (o + 4 > nx)
+            return;
+        ChQuaternion<> q0(L.x0(o), L.x0(o + 1), L.x0(o + 2), L.x0(o + 3));
+        ChQuaternion<> q1(L.x1(o), L.x1(o + 1), L.x1(o + 2), L.x1(o + 3));
+        if (q0.e0() * q1.e0() + q0.e1() * q1.e1() + q0.e2() * q1.e2() + q0.e3() * q1.e3() < 0)
+            q1 = -q1;
+        ChVector3d dth = (q0.GetConjugate() * q1).GetRotVec();
+        rots.push_back({o, q0, dth});
+    };
     for (auto& nb : s->nodes)
         if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb))
-            if (!nr->IsFixed() && (Eigen::Index)nr->NodeGetOffsetPosLevel() + 7 <= nx)
-                rot.push_back(nr.get());
-    for (auto nr : rot) {
-        Eigen::Index o = (Eigen::Index)nr->NodeGetOffsetPosLevel() + 3;
-        if (L.x0.segment(o, 4).dot(x1.segment(o, 4)) < 0)
-            x1.segment(o, 4) *= -1.0;
-    }
+            if (!nr->IsFixed())
+                push_rot((Eigen::Index)nr->NodeGetOffsetPosLevel() + 3);
+    for (auto& b : s->bodies)
+        if (b && !b->IsFixed())
+            push_rot((Eigen::Index)b->GetOffset_x() + 3);
     auto at = [&](double e, std::vector<double>& f) {
         ChVectorDynamic<double> xe(nx);
         for (Eigen::Index i = 0; i < nx; i++)
-            xe(i) = L.x0(i) + e * (x1(i) - L.x0(i));
-        for (auto nr : rot) {
-            Eigen::Index o = (Eigen::Index)nr->NodeGetOffsetPosLevel() + 3;
-            double q = xe.segment(o, 4).norm();
-            if (q > 0)
-                xe.segment(o, 4) /= q;
+            xe(i) = L.x0(i) + e * (L.x1(i) - L.x0(i));
+        for (const auto& r : rots) {
+            ChQuaternion<> qinc;
+            qinc.SetFromRotVec(e * r.dth);
+            ChQuaternion<> qe = r.q0 * qinc;
+            xe(r.off + 0) = qe.e0();
+            xe(r.off + 1) = qe.e1();
+            xe(r.off + 2) = qe.e2();
+            xe(r.off + 3) = qe.e3();
         }
         ChState xs(xe, &s->sys);
         s->sys.StateScatter(xs, L.v, L.t, UpdateFlags::UPDATE_ALL_NO_VISUAL);
@@ -2997,107 +3108,184 @@ int omp_fe_part_stress(OmpSys* s, int part, double* out, int max) {
 // After a linear static solve the resultants are those of the linear solution (LinearEval): the forces of the
 // undeformed configuration, so that they balance the applied loads; at the displaced state the corotational
 // frames would add a spurious axial force of (shear × rotation).
-static void FePartSection(OmpSys* s, int part, double out[7]);
+// IGA (Cosserat) beams: the Gauss-point resultants oscillate and EvaluateSectionForceTorque is not
+// implemented. Section resultants are recovered by nodal equilibrium: assembled internal forces on
+// control points 0..k give what the rest of the beam exerts just past point k (reduced to point k
+// and expressed in its frame, x along the beam), plus the final end cut (-F_end, -T_end) at k = n-1.
+// Under a linear static solve (s->lin.on), the smooth nodal force vector is linearized via LinearEval
+// before taking section cuts in the undeformed reference frame.
+static void IgaSectionCuts(OmpSys* s,
+                           const std::vector<std::shared_ptr<ChElementBeamIGA>>& igas,
+                           const std::function<void(const ChVector3d&, const ChVector3d&)>& on_cut) {
+    if (igas.empty())
+        return;
+    std::vector<std::shared_ptr<ChNodeFEAxyzrot>> nodes;
+    std::unordered_map<ChNodeFEAbase*, int> idx;
+    for (auto& b : igas) {
+        int nn = (int)b->GetNumNodes();
+        for (int i = 0; i < nn; i++) {
+            auto nd = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(b->GetNode(i));
+            if (!nd)
+                continue;
+            if (idx.find(nd.get()) == idx.end()) {
+                idx[nd.get()] = (int)nodes.size();
+                nodes.push_back(nd);
+            }
+        }
+    }
+    int n = (int)nodes.size();
+    if (n == 0)
+        return;
+    std::vector<ChVector3d> x_ref(n);
+    std::vector<ChMatrix33<>> R_ref(n);
+    bool have_ref = false;
+    std::vector<double> ft(6 * n, 0.0);
+    LinearEval(s, 6 * n, ft.data(), [&](double* out) {
+        if (!have_ref) {
+            for (int k = 0; k < n; k++) {
+                x_ref[k] = nodes[k]->GetPos();
+                R_ref[k] = nodes[k]->GetRotMat();
+            }
+            have_ref = true;
+        }
+        std::fill(out, out + 6 * n, 0.0);
+        for (auto& b : igas) {
+            int nn = (int)b->GetNumNodes();
+            ChVectorDynamic<> Fi(6 * nn);
+            Fi.setZero();
+            b->ComputeInternalForces(Fi);
+            for (int i = 0; i < nn; i++) {
+                auto nd = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(b->GetNode(i));
+                if (!nd)
+                    continue;
+                int id = idx[nd.get()];
+                ChVector3d fi(Fi.segment(6 * i, 3));
+                ChVector3d ti = nd->GetRot().Rotate(ChVector3d(Fi.segment(6 * i + 3, 3)));
+                out[6 * id + 0] += fi.x();
+                out[6 * id + 1] += fi.y();
+                out[6 * id + 2] += fi.z();
+                out[6 * id + 3] += ti.x();
+                out[6 * id + 4] += ti.y();
+                out[6 * id + 5] += ti.z();
+            }
+        }
+    });
+    ChVector3d Fs(0), Mo(0);
+    for (int k = 0; k < n; k++) {
+        ChVector3d fk(ft[6 * k + 0], ft[6 * k + 1], ft[6 * k + 2]);
+        ChVector3d tk(ft[6 * k + 3], ft[6 * k + 4], ft[6 * k + 5]);
+        ChVector3d fl, ml;
+        if (k + 1 < n) {
+            Fs += fk;
+            Mo += Vcross(x_ref[k], fk) + tk;
+            ChVector3d Mk = Mo - Vcross(x_ref[k], Fs);
+            fl = R_ref[k].transpose() * Fs;
+            ml = R_ref[k].transpose() * Mk;
+        } else {
+            fl = R_ref[k].transpose() * (-fk);
+            ml = R_ref[k].transpose() * (-tk);
+        }
+        on_cut(fl, ml);
+    }
+}
 
 int omp_fe_part_section(OmpSys* s, int part, double out[7]) {
     for (int k = 0; k < 7; k++)
         out[k] = 0;
     if (part < 0 || part >= (int)s->parts.size())
         return 0;
-    LinearEval(s, 7, out, [&](double* res) { FePartSection(s, part, res); });
-    return 7;
-}
-
-static void FePartSection(OmpSys* s, int part, double out[7]) {
-    for (int k = 0; k < 7; k++)
-        out[k] = 0;
     auto put = [&](int k, double v) {
         if (std::abs(v) > std::abs(out[k]))
             out[k] = v;
     };
+    std::vector<std::shared_ptr<ChElementBar>> bars;
+    std::vector<std::shared_ptr<ChElementSpring>> springs;
     std::vector<std::shared_ptr<ChElementBeamIGA>> igas;
     std::vector<std::shared_ptr<ChElementBase>> ancfs;
+    std::vector<std::shared_ptr<ChElementBeam>> beams;
     try {
         for (auto& e : s->parts[part].elems) {
-            if (auto bar = std::dynamic_pointer_cast<ChElementBar>(e)) {
-                double sg = bar->GetStress();
-                put(0, sg * bar->GetArea());
-                put(6, sg);
-            } else if (auto sp = std::dynamic_pointer_cast<ChElementSpring>(e)) {
-                put(0, sp->GetCurrentForce());
-            } else if (auto iga = std::dynamic_pointer_cast<ChElementBeamIGA>(e)) {
+            if (auto bar = std::dynamic_pointer_cast<ChElementBar>(e))
+                bars.push_back(bar);
+            else if (auto sp = std::dynamic_pointer_cast<ChElementSpring>(e))
+                springs.push_back(sp);
+            else if (auto iga = std::dynamic_pointer_cast<ChElementBeamIGA>(e))
                 igas.push_back(iga);
-            } else if (std::dynamic_pointer_cast<ChElementBeamANCF_3243>(e) || std::dynamic_pointer_cast<ChElementBeamANCF_3333>(e)) {
+            else if (std::dynamic_pointer_cast<ChElementBeamANCF_3243>(e) || std::dynamic_pointer_cast<ChElementBeamANCF_3333>(e))
                 ancfs.push_back(e);
-            } else if (auto bm = std::dynamic_pointer_cast<ChElementBeam>(e)) {
-                for (double eta : {-1.0, 0.0, 1.0}) {
-                    ChVector3d F(0), M(0);
-                    bm->EvaluateSectionForceTorque(eta, F, M);
-                    put(0, F.x());
-                    put(1, F.y());
-                    put(2, F.z());
-                    put(3, M.x());
-                    put(4, M.y());
-                    put(5, M.z());
+            else if (auto bm = std::dynamic_pointer_cast<ChElementBeam>(e))
+                beams.push_back(bm);
+        }
+        if (!bars.empty()) {
+            std::vector<double> buf(2 * bars.size(), 0.0);
+            LinearEval(s, (int)buf.size(), buf.data(), [&](double* res) {
+                for (size_t i = 0; i < bars.size(); i++) {
+                    double sg = bars[i]->GetStress();
+                    res[2 * i + 0] = sg * bars[i]->GetArea();
+                    res[2 * i + 1] = sg;
                 }
+            });
+            for (size_t i = 0; i < bars.size(); i++) {
+                put(0, buf[2 * i + 0]);
+                put(6, buf[2 * i + 1]);
+            }
+        }
+        if (!springs.empty()) {
+            std::vector<double> buf(springs.size(), 0.0);
+            LinearEval(s, (int)buf.size(), buf.data(), [&](double* res) {
+                for (size_t i = 0; i < springs.size(); i++)
+                    res[i] = springs[i]->GetCurrentForce();
+            });
+            for (double v : buf)
+                put(0, v);
+        }
+        if (!beams.empty()) {
+            std::vector<double> buf(18 * beams.size(), 0.0);
+            LinearEval(s, (int)buf.size(), buf.data(), [&](double* res) {
+                const double etas[3] = {-1.0, 0.0, 1.0};
+                for (size_t i = 0; i < beams.size(); i++) {
+                    for (int j = 0; j < 3; j++) {
+                        ChVector3d F(0), M(0);
+                        beams[i]->EvaluateSectionForceTorque(etas[j], F, M);
+                        size_t o = 18 * i + 6 * j;
+                        res[o + 0] = F.x();
+                        res[o + 1] = F.y();
+                        res[o + 2] = F.z();
+                        res[o + 3] = M.x();
+                        res[o + 4] = M.y();
+                        res[o + 5] = M.z();
+                    }
+                }
+            });
+            for (size_t i = 0; i < 3 * beams.size(); i++) {
+                for (int k = 0; k < 6; k++)
+                    put(k, buf[6 * i + k]);
             }
         }
         if (!igas.empty()) {
-            // IGA (Cosserat) beams: the Gauss-point resultants oscillate (the shear by far more than its
-            // value, see the IGA cantilever of fe_section_forces), and EvaluateSectionForceTorque is not
-            // implemented. Section resultants by equilibrium instead: the elastic forces of the elements
-            // on the control points 0..k (assembled internal forces; elements entirely on that side are
-            // self-equilibrated) are what the rest of the beam exerts on that side, just past point k.
-            // Reduced to point k and expressed in its frame (x along the beam). Exact at the end points.
-            std::vector<std::shared_ptr<ChNodeFEAxyzrot>> nodes;
-            std::unordered_map<ChNodeFEAbase*, int> idx;
-            std::vector<ChVector3d> F, T;
-            for (auto& b : igas) {
-                int nn = (int)b->GetNumNodes();
-                ChVectorDynamic<> Fi(6 * nn);
-                Fi.setZero();
-                b->ComputeInternalForces(Fi);
-                for (int i = 0; i < nn; i++) {
-                    auto nd = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(b->GetNode(i));
-                    if (!nd)
-                        continue;
-                    auto it = idx.find(nd.get());
-                    int id;
-                    if (it == idx.end()) {
-                        id = (int)nodes.size();
-                        idx[nd.get()] = id;
-                        nodes.push_back(nd);
-                        F.push_back(VNULL);
-                        T.push_back(VNULL);
-                    } else {
-                        id = it->second;
-                    }
-                    F[id] += ChVector3d(Fi.segment(6 * i, 3));
-                    T[id] += nd->GetRot().Rotate(ChVector3d(Fi.segment(6 * i + 3, 3)));  // torques are in the node frame
-                }
-            }
-            ChVector3d Fs(0), Mo(0);  // sums, moment about the origin
-            for (int k = 0; k + 1 < (int)nodes.size(); k++) {
-                ChVector3d x = nodes[k]->GetPos();
-                Fs += F[k];
-                Mo += Vcross(x, F[k]) + T[k];
-                ChVector3d Mk = Mo - Vcross(x, Fs);
-                auto R = nodes[k]->GetRotMat();
-                ChVector3d fl = R.transpose() * Fs, ml = R.transpose() * Mk;
+            IgaSectionCuts(s, igas, [&](const ChVector3d& fl, const ChVector3d& ml) {
                 put(0, fl.x());
                 put(1, fl.y());
                 put(2, fl.z());
                 put(3, ml.x());
                 put(4, ml.y());
                 put(5, ml.z());
-            }
+            });
         }
         if (!ancfs.empty()) {
             // ANCF beams (EvaluateSectionForceTorque returns zeros): the same equilibrium recovery, cut at the
             // element boundaries (just past the shared node; the first cut just past the free end node).
-            // Node loads from the internal force vector: force on the position, moment Σ G × f_G of the
-            // generalized forces on the gradient vectors G (virtual work of a rigid rotation, δG = δθ × G).
-            std::unordered_map<ChNodeFEAbase*, std::pair<ChVector3d, ChVector3d>> load;  // force, moment (absolute)
+            std::vector<std::shared_ptr<ChNodeFEAbase>> nodes;
+            std::unordered_map<ChNodeFEAbase*, int> idx;
+            for (auto& el : ancfs) {
+                for (unsigned int k = 0; k < el->GetNumNodes(); k++) {
+                    auto nb = el->GetNode(k);
+                    if (idx.find(nb.get()) == idx.end()) {
+                        idx[nb.get()] = (int)nodes.size();
+                        nodes.push_back(nb);
+                    }
+                }
+            }
             auto slopes = [](const std::shared_ptr<ChNodeFEAbase>& nb, std::vector<ChVector3d>& g) {
                 g.clear();
                 if (auto n3 = std::dynamic_pointer_cast<ChNodeFEAxyzDDD>(nb))
@@ -3105,25 +3293,9 @@ static void FePartSection(OmpSys* s, int part, double out[7]) {
                 else if (auto n2 = std::dynamic_pointer_cast<ChNodeFEAxyzDD>(nb))
                     g = {n2->GetSlope1(), n2->GetSlope2()};
             };
-            std::vector<ChVector3d> g;
-            for (auto& el : ancfs) {
-                ChVectorDynamic<> Fi(el->GetNumCoordsPosLevel());
-                Fi.setZero();
-                el->ComputeInternalForces(Fi);
-                int off = 0;
-                for (unsigned int k = 0; k < el->GetNumNodes(); k++) {
-                    auto nb = el->GetNode(k);
-                    auto& l = load[nb.get()];
-                    l.first += ChVector3d(Fi.segment(off, 3));
-                    slopes(nb, g);
-                    for (size_t j = 0; j < g.size(); j++)
-                        l.second += Vcross(g[j], ChVector3d(Fi.segment(off + 3 + 3 * (int)j, 3)));
-                    off += (int)el->GetNodeNumCoordsPosLevel(k);
-                }
-            }
             auto posof = [](const std::shared_ptr<ChNodeFEAbase>& nb) { return std::static_pointer_cast<ChNodeFEAxyz>(nb)->GetPos(); };
-            // section frame at a node: x along the beam, y / z the cross-section gradients
             auto frame = [&](const std::shared_ptr<ChNodeFEAbase>& nb) {
+                std::vector<ChVector3d> g;
                 slopes(nb, g);
                 ChVector3d x, y;
                 if (g.size() == 3) {
@@ -3139,20 +3311,59 @@ static void FePartSection(OmpSys* s, int part, double out[7]) {
                 R.SetFromDirectionAxes(x, y, Vcross(x, y));
                 return R;
             };
+            int n = (int)nodes.size();
+            std::vector<ChVector3d> x_ref(n);
+            std::vector<ChMatrix33<>> R_ref(n);
+            bool have_ref = false;
+            std::vector<double> ft(6 * n, 0.0);
+            LinearEval(s, 6 * n, ft.data(), [&](double* res) {
+                if (!have_ref) {
+                    for (int k = 0; k < n; k++) {
+                        x_ref[k] = posof(nodes[k]);
+                        R_ref[k] = frame(nodes[k]);
+                    }
+                    have_ref = true;
+                }
+                std::fill(res, res + 6 * n, 0.0);
+                std::vector<ChVector3d> g;
+                for (auto& el : ancfs) {
+                    ChVectorDynamic<> Fi(el->GetNumCoordsPosLevel());
+                    Fi.setZero();
+                    el->ComputeInternalForces(Fi);
+                    int off = 0;
+                    for (unsigned int k = 0; k < el->GetNumNodes(); k++) {
+                        auto nb = el->GetNode(k);
+                        int id = idx[nb.get()];
+                        ChVector3d fi(Fi.segment(off, 3));
+                        ChVector3d mi(0);
+                        slopes(nb, g);
+                        for (size_t j = 0; j < g.size(); j++)
+                            mi += Vcross(g[j], ChVector3d(Fi.segment(off + 3 + 3 * (int)j, 3)));
+                        res[6 * id + 0] += fi.x();
+                        res[6 * id + 1] += fi.y();
+                        res[6 * id + 2] += fi.z();
+                        res[6 * id + 3] += mi.x();
+                        res[6 * id + 4] += mi.y();
+                        res[6 * id + 5] += mi.z();
+                        off += (int)el->GetNodeNumCoordsPosLevel(k);
+                    }
+                }
+            });
             ChVector3d Fs(0), Mo(0);
             std::set<ChNodeFEAbase*> left;
             auto add = [&](const std::shared_ptr<ChNodeFEAbase>& nb) {
                 if (!left.insert(nb.get()).second)
                     return;
-                auto& l = load[nb.get()];
-                Fs += l.first;
-                Mo += Vcross(posof(nb), l.first) + l.second;
+                int id = idx[nb.get()];
+                ChVector3d fk(ft[6 * id + 0], ft[6 * id + 1], ft[6 * id + 2]);
+                ChVector3d mk(ft[6 * id + 3], ft[6 * id + 4], ft[6 * id + 5]);
+                Fs += fk;
+                Mo += Vcross(x_ref[id], fk) + mk;
             };
             auto cut = [&](const std::shared_ptr<ChNodeFEAbase>& nb) {
-                ChVector3d x = posof(nb);
-                ChVector3d Mk = Mo - Vcross(x, Fs);
-                auto R = frame(nb);
-                ChVector3d fl = R.transpose() * Fs, ml = R.transpose() * Mk;
+                int id = idx[nb.get()];
+                ChVector3d Mk = Mo - Vcross(x_ref[id], Fs);
+                ChVector3d fl = R_ref[id].transpose() * Fs, ml = R_ref[id].transpose() * Mk;
                 put(0, fl.x());
                 put(1, fl.y());
                 put(2, fl.z());
@@ -3160,13 +3371,12 @@ static void FePartSection(OmpSys* s, int part, double out[7]) {
                 put(4, ml.y());
                 put(5, ml.z());
             };
-            auto shares = [](const std::shared_ptr<ChElementBase>& a, ChNodeFEAbase* n) {
+            auto shares = [](const std::shared_ptr<ChElementBase>& a, ChNodeFEAbase* nd) {
                 for (unsigned int k = 0; k < a->GetNumNodes(); k++)
-                    if (a->GetNode(k).get() == n)
+                    if (a->GetNode(k).get() == nd)
                         return true;
                 return false;
             };
-            // the free end of the first element: its end node (A or B) not in the second element
             auto e0 = ancfs[0];
             auto start = e0->GetNode(0);
             if (ancfs.size() > 1 && shares(ancfs[1], start.get()))
@@ -3176,13 +3386,28 @@ static void FePartSection(OmpSys* s, int part, double out[7]) {
             for (size_t e = 0; e + 1 < ancfs.size(); e++) {
                 for (unsigned int k = 0; k < ancfs[e]->GetNumNodes(); k++)
                     add(ancfs[e]->GetNode(k));
-                for (unsigned int k = 0; k < 2; k++)  // end nodes A, B
+                for (unsigned int k = 0; k < 2; k++)
                     if (shares(ancfs[e + 1], ancfs[e]->GetNode(k).get()))
                         cut(ancfs[e]->GetNode(k));
             }
+            auto elast = ancfs.back();
+            auto end = elast->GetNode(1);
+            if (ancfs.size() > 1 && shares(ancfs[ancfs.size() - 2], end.get()))
+                end = elast->GetNode(0);
+            int eid = idx[end.get()];
+            ChVector3d fend(ft[6 * eid + 0], ft[6 * eid + 1], ft[6 * eid + 2]);
+            ChVector3d mend(ft[6 * eid + 3], ft[6 * eid + 4], ft[6 * eid + 5]);
+            ChVector3d fl = R_ref[eid].transpose() * (-fend), ml = R_ref[eid].transpose() * (-mend);
+            put(0, fl.x());
+            put(1, fl.y());
+            put(2, fl.z());
+            put(3, ml.x());
+            put(4, ml.y());
+            put(5, ml.z());
         }
     } catch (...) {
     }
+    return 7;
 }
 
 int omp_part_count(OmpSys* s) {
@@ -3209,22 +3434,28 @@ void omp_node_kin(OmpSys* s, int node, double out[6]) {
 }
 
 // Peak stress of an IGA beam part from the cut force N (x) and the moment about the section z
-// axis at the first Gauss point of every element: max |N/A ± Mz c/I|.
+// axis over all nodal equilibrium section cuts: max |N/A ± Mz c/I|.
 double omp_beam_stress(OmpSys* s, int part, double c, double area, double inertia) {
     if (part < 0 || part >= (int)s->parts.size())
         return std::nan("");
-    double mx = 0;
-    bool any = false;
+    std::vector<std::shared_ptr<ChElementBeamIGA>> igas;
     for (auto& e : s->parts[part].elems) {
-        auto b = std::dynamic_pointer_cast<ChElementBeamIGA>(e);
-        if (!b || b->GetStressN().empty() || b->GetStressM().empty())
-            continue;
-        any = true;
-        double sn = b->GetStressN()[0].x() / area;
-        double sb = b->GetStressM()[0].z() * c / inertia;
-        mx = std::max(mx, std::max(std::abs(sn + sb), std::abs(sn - sb)));
+        if (auto b = std::dynamic_pointer_cast<ChElementBeamIGA>(e))
+            igas.push_back(b);
     }
-    return any ? mx : std::nan("");
+    if (igas.empty())
+        return std::nan("");
+    double mx = 0;
+    try {
+        IgaSectionCuts(s, igas, [&](const ChVector3d& fl, const ChVector3d& ml) {
+            double sn = fl.x() / area;
+            double sb = ml.z() * c / inertia;
+            mx = std::max(mx, std::max(std::abs(sn + sb), std::abs(sn - sb)));
+        });
+    } catch (...) {
+        return std::nan("");
+    }
+    return mx;
 }
 
 int omp_node_count(OmpSys* s) {
@@ -4063,6 +4294,7 @@ int omp_monitor_add(OmpSys* s, int kind, int id, const int* nodes, int n) {
                         loc.push_back((int)k);
                 if (!loc.empty()) {
                     mon.el.push_back(el);
+                    mon.el_mesh.push_back(part.mesh);
                     mon.loc.push_back(loc);
                 }
             }
@@ -4134,9 +4366,11 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max) {
                 // reaction force (sum over the fixed nodes of minus the element forces on them) and,
                 // for rotational nodes, the reaction moment about the centroid of the fixed nodes
                 std::map<ChNodeFEAbase*, ChVector3d> pts;  // the distinct monitored nodes and their positions
+                std::map<ChNodeFEAbase*, bool> pt_grav;    // true when attached mesh applies automatic gravity
                 bool rot = false;
                 for (size_t e = 0; e < m.el.size(); e++) {
                     auto& el = m.el[e];
+                    bool has_grav = e < m.el_mesh.size() && m.el_mesh[e] && m.el_mesh[e]->GetAutomaticGravity();
                     unsigned int total = 0;
                     std::vector<unsigned int> off(el->GetNumNodes() + 1, 0);
                     for (unsigned int k = 0; k < el->GetNumNodes(); k++)
@@ -4155,6 +4389,8 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max) {
                             p = nx->GetPos();
                         }
                         pts[node.get()] = p;
+                        if (has_grav)
+                            pt_grav[node.get()] = true;
                     }
                 }
                 ChVector3d c(0, 0, 0);
@@ -4217,6 +4453,59 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max) {
                         M += Vcross(q.second - c, -f);
                     }
                 }
+                // gravity forces on fixed FE nodes are skipped by Chrono's residual assembly and carried
+                // directly by the support (both element-distributed and lumped nodal mass contributions)
+                if (s->sys.IsInitialized()) {
+                    ChVector3d G = s->sys.GetGravitationalAcceleration();
+                    if (G.Length2() > 0) {
+                        ChVectorDynamic<> Fg;
+                        for (size_t e = 0; e < m.el.size(); e++) {
+                            if (e >= m.el_mesh.size() || !m.el_mesh[e] || !m.el_mesh[e]->GetAutomaticGravity())
+                                continue;
+                            auto& el = m.el[e];
+                            std::vector<unsigned int> off(el->GetNumNodes() + 1, 0);
+                            for (unsigned int k = 0; k < el->GetNumNodes(); k++)
+                                off[k + 1] = off[k] + el->GetNodeNumCoordsPosLevel(k);
+                            bool any_fixed = false;
+                            for (int k : m.loc[e]) {
+                                if (off[k] + 2 < off.back() && el->GetNode(k)->IsFixed()) {
+                                    any_fixed = true;
+                                    break;
+                                }
+                            }
+                            if (!any_fixed)
+                                continue;
+                            Fg.setZero(el->GetNumCoordsPosLevel());
+                            el->ComputeGravityForces(Fg, G);
+                            for (int k : m.loc[e]) {
+                                int o = (int)off[k];
+                                if (o + 2 >= Fg.size())
+                                    continue;
+                                auto node = el->GetNode(k);
+                                if (!node->IsFixed())
+                                    continue;
+                                ChVector3d fg(Fg(o), Fg(o + 1), Fg(o + 2));
+                                ChVector3d p = pts[node.get()];
+                                F -= fg;
+                                M += Vcross(p - c, -fg);
+                            }
+                        }
+                        for (auto& q : pts) {
+                            if (!q.first->IsFixed() || !pt_grav[q.first])
+                                continue;
+                            double nm = 0;
+                            if (auto nr = dynamic_cast<ChNodeFEAxyzrot*>(q.first))
+                                nm = nr->GetMass();
+                            else if (auto nx = dynamic_cast<ChNodeFEAxyz*>(q.first))
+                                nm = nx->GetMass();
+                            if (nm != 0) {
+                                ChVector3d fg = nm * G;
+                                F -= fg;
+                                M += Vcross(q.second - c, -fg);
+                            }
+                        }
+                    }
+                }
                 out[0] = F.x();
                 out[1] = F.y();
                 out[2] = F.z();
@@ -4265,25 +4554,36 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max) {
 // ---------------------------------------------------------------------------- analysis
 
 void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol) {
-    if (s->multicore)
-        return;  // ChSystemMulticore: its own half-implicit time stepping
-    switch (type) {
-        case 1: s->sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT); break;
-        case 2: s->sys.SetTimestepperType(ChTimestepper::Type::HHT); break;
-        case 3: s->sys.SetTimestepperType(ChTimestepper::Type::NEWMARK); break;
-        default: s->sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT_LINEARIZED); break;
-    }
-    if (auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper())) {
-        if (max_iters > 0)
-            ti->SetMaxIters(max_iters);
-        // one tolerance for states and multipliers: the residual |R| and the multipliers are both forces
-        // (N, N·m), so the force-level tolerance of the study applies to both (as in Chrono's default)
-        if (abs_tol > 0)
-            ti->SetAbsTolerances(abs_tol);
-        ti->SetStepControl(false);
-    }
-    if (auto hht = std::dynamic_pointer_cast<ChTimestepperHHT>(s->sys.GetTimestepper())) {
-        hht->SetAlpha(-0.2);
+    if (!s)
+        return;
+    try {
+        if (s->multicore)
+            return;  // ChSystemMulticore: its own half-implicit time stepping
+        switch (type) {
+            case 1: s->sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT); break;
+            case 2: s->sys.SetTimestepperType(ChTimestepper::Type::HHT); break;
+            case 3: s->sys.SetTimestepperType(ChTimestepper::Type::NEWMARK); break;
+            default: s->sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT_LINEARIZED); break;
+        }
+        if (auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper())) {
+            if (max_iters > 0)
+                ti->SetMaxIters(max_iters);
+            // one tolerance for states and multipliers: the residual |R| and the multipliers are both forces
+            // (N, N·m), so the force-level tolerance of the study applies to both (as in Chrono's default)
+            if (abs_tol > 0)
+                ti->SetAbsTolerances(abs_tol);
+            ti->SetStepControl(false);
+        }
+        if (auto hht = std::dynamic_pointer_cast<ChTimestepperHHT>(s->sys.GetTimestepper())) {
+            hht->SetAlpha(-0.2);
+        }
+        if (auto nw = std::dynamic_pointer_cast<ChTimestepperNewmark>(s->sys.GetTimestepper())) {
+            nw->SetGammaBeta(0.5, 0.25);
+        }
+    } catch (const std::exception& e) {
+        s->err = e.what();
+    } catch (...) {
+        s->err = "unknown error in omp_set_integrator";
     }
 }
 
@@ -5299,13 +5599,48 @@ static void ReduceModal(OmpSys* s) {
     for (auto& mm : s->modal) {
         if (mm.reduced)
             continue;
+        const bool herting = mm.method == 1;
+        const int n_int = (int)mm.assembly->GetNumCoordinatesVelInternal();
+        const int n_bou = (int)mm.assembly->GetNumCoordinatesVelBoundary();
+        // Craig-Bampton solves on internal DOFs (M_II, K_II); Herting solves on full DOFs (boundary + internal).
+        // Krylov-Schur requires 2 * nmodes < n_eig - 1.
+        const int n_eig = herting ? (n_bou + n_int) : n_int;
+        const int max_modes = (n_eig - 2) / 2;
+        if (n_int <= 0 || max_modes < (herting ? 6 : 1)) {
+            throw std::runtime_error(
+                herting ? "Herting modal reduction needs at least 14 active DOFs (6 rigid-body modes) and internal nodes"
+                        : "modal reduction needs at least 4 internal DOFs (refine the mesh or reduce boundary nodes)");
+        }
+        int nmodes = std::min(mm.nmodes, max_modes);
+        nmodes = std::max(herting ? 6 : 1, nmodes);
+
+        double base_freq = 1e-5;
+        ChSparseMatrix full_K, full_M, full_Cq;
+        mm.assembly->GetSubassemblyMatrices(&full_K, nullptr, &full_M, &full_Cq);
+        if (herting) {
+            // Free-free Herting has 6 zero-frequency rigid-body modes: a hardcoded 1e-5 Hz shift
+            // is lost in roundoff against stiff K and makes ShiftInvertOperator factorization singular.
+            // Scale the shift from the stiffness and mass diagonals (as in UndampedSolve).
+            double k_diag = 0.0, m_diag = 0.0;
+            for (int k = 0; k < full_K.outerSize(); ++k)
+                for (ChSparseMatrix::InnerIterator it(full_K, k); it; ++it)
+                    if (it.row() == it.col())
+                        k_diag += it.value();
+            for (int k = 0; k < full_M.outerSize(); ++k)
+                for (ChSparseMatrix::InnerIterator it(full_M, k); it; ++it)
+                    if (it.row() == it.col())
+                        m_diag += it.value();
+            const double scale = m_diag > 0.0 ? std::sqrt(std::abs(k_diag) / m_diag) : 0.0;
+            base_freq = std::max(1e-5, 1e-5 * scale / CH_2PI);
+        }
+
         auto eig = chrono_types::make_shared<ChGeneralizedEigenSolverKrylovSchur>();
-        ChModalAnalysisUndamped<ChGeneralizedEigenSolverKrylovSchur> solver(mm.nmodes, 1e-5, true, false, eig);
+        ChModalAnalysisUndamped<ChGeneralizedEigenSolverKrylovSchur> solver(nmodes, base_freq, true, false, eig);
         ChCmsDampingRayleigh damping(mm.alpha, mm.beta);
         // the static modes solve [K_II Cq_IIᵀ; Cq_II 0]: Chrono's default, an unscaled ChSolverSparseQR, drops
         // the constraint columns of stiff parts and is slow on large ones
         mm.assembly->SetModalSolver(chrono_types::make_shared<OmpSolverSparseQR>());
-        mm.assembly->DoModalReduction(solver, damping);
+        mm.assembly->DoModalReduction(full_M, full_K, full_Cq, solver, damping);
         mm.reduced = true;
     }
 }
@@ -6578,6 +6913,8 @@ int omp_motor_driveline_add(OmpSys* s, int linear, int ka, int ia, int kb, int i
     if (!linear) {
         auto m = chrono_types::make_shared<ChLinkMotorRotationDriveline>();
         m->Initialize(s->Frame(ka, ia), s->Frame(kb, ib), fr);
+        m->GetInnerShaft1()->SetInertia(1e-9);
+        m->GetInnerShaft2()->SetInertia(1e-9);
         s->sys.Add(m);
         tie(m->GetInnerShaft1(), s1);
         tie(m->GetInnerShaft2(), s2);
@@ -6585,6 +6922,9 @@ int omp_motor_driveline_add(OmpSys* s, int linear, int ka, int ia, int kb, int i
     }
     auto m = chrono_types::make_shared<ChLinkMotorLinearDriveline>();
     m->Initialize(s->Frame(ka, ia), s->Frame(kb, ib), fr);
+    m->GetInnerShaft1Lin()->SetInertia(1e-9);
+    m->GetInnerShaft2Lin()->SetInertia(1e-9);
+    m->GetInnerShaft2Rot()->SetInertia(1e-9);
     s->sys.Add(m);
     tie(m->GetInnerShaft1Lin(), s1);
     tie(m->GetInnerShaft2Lin(), s2);

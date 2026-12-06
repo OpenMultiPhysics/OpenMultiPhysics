@@ -580,10 +580,13 @@ int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport
 
     vector<double> locs{0.0, 0.3, 0.7, 1.0};
     double uout = mdot / rho_out;
-    flow->setProfile("velocity", locs, vector<double>{uin, uin, uout, uout});
-    flow->setProfile("T", locs, vector<double>{T, T, Tad, Tad});
-    for (size_t i = 0; i < nsp; ++i)
-      flow->setProfile(gas->speciesName(i), locs, vector<double>{yin[i], yin[i], yout[i], yout[i]});
+    auto reset_profiles = [&]() {
+      flow->setProfile("velocity", locs, vector<double>{uin, uin, uout, uout});
+      flow->setProfile("T", locs, vector<double>{T, T, Tad, Tad});
+      for (size_t i = 0; i < nsp; ++i)
+        flow->setProfile(gas->speciesName(i), locs, vector<double>{yin[i], yin[i], yout[i], yout[i]});
+    };
+    reset_profiles();
 
     flow->setRefineCriteria(ratio > 0 ? ratio : 10.0, slope > 0 ? slope : 0.08, curve > 0 ? curve : 0.1);
     flame.setFixedTemperature(0.5 * (T + Tad));
@@ -593,17 +596,33 @@ int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport
     // computed speed depends on the domain. As in Cantera's FreeFlame.solve(auto=True), the solution is accepted only
     // when both end gradients are below 2 % of the mean gradient; otherwise the domain width is doubled (the profiles
     // stretch with the grid points) and the flame solved again, up to 7 doublings (3 cm -> 3.84 m).
+    // If an early solve throws on a too-narrow domain, reset onto a doubled domain and retry.
     for (int attempt = 0;; ++attempt) {
-      flame.solve(0, true);
+      try {
+        flame.solve(0, true);
+      } catch (const std::exception&) {
+        if (attempt >= 7) throw;
+        double width = lz * std::pow(2.0, attempt + 1);
+        vector<double> wide(nz);
+        for (int i = 0; i < nz; ++i) wide[i] = width * i / (nz - 1);
+        flow->setupGrid(wide.size(), wide.data());
+        reset_profiles();
+        continue;
+      }
       const auto& xg = flow->grid();
       auto Tg = flow->values("T");
       const size_t np = xg.size();
       bool narrow = false;
       if (np >= 4 && Tg.size() >= np) {
-        double mRef = (Tg[np - 1] - Tg[0]) / (xg[np - 1] - xg[0]);
-        double mLeft = (Tg[1] - Tg[0]) / (xg[1] - xg[0]) / mRef;
-        double mRight = (Tg[np - 3] - Tg[np - 1]) / (xg[np - 3] - xg[np - 1]) / mRef;
-        narrow = mLeft > 0.02 || mRight > 0.02;
+        double dx = xg[np - 1] - xg[0];
+        double mRef = dx > 0.0 ? (Tg[np - 1] - Tg[0]) / dx : 0.0;
+        if (std::abs(mRef) > 1e-12) {
+          double dxl = xg[1] - xg[0];
+          double dxr = xg[np - 3] - xg[np - 1];
+          double mLeft = dxl != 0.0 ? (Tg[1] - Tg[0]) / dxl / mRef : 0.0;
+          double mRight = dxr != 0.0 ? (Tg[np - 3] - Tg[np - 1]) / dxr / mRef : 0.0;
+          narrow = mLeft > 0.02 || mRight > 0.02;
+        }
       }
       if (!narrow || attempt >= 7) break;
       vector<double> wide(xg);

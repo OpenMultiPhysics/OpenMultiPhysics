@@ -1,8 +1,8 @@
 //! Rocket nozzle on an axisymmetric wall contour r(x) (`gas_rocket_nozzle`).
 //!
-//! The wall comes from the profile named "wall" of a 2D geometry attribute ([`crate::geom2d::Geom2D`],
-//! points (x, r) in metres) or from the built-in contour builder: a Rao thrust-optimized parabolic (TOP)
-//! bell or a cone with circular throat arcs ([`BellSpec`]).
+//! The wall comes from the profile named "wall" of a bound 2D [`crate::geom::GeometryAsset`]
+//! (open profile points (x, r) in metres) or from the built-in contour builder: a Rao
+//! thrust-optimized parabolic (TOP) bell or a cone with circular throat arcs ([`BellSpec`]).
 //!
 //! Two models share the contour:
 //!
@@ -33,10 +33,9 @@ use super::equil::{Equil, Warm};
 use super::net::{End, Runtime};
 use super::thermo::{self, Mech, Mix, P_REF, RU};
 use crate::assemble::P;
-use crate::geom2d::{BoolOp, Feature, Geom2D, Seg, Shape};
-use crate::library::{boolean, choice, geom2d, int, num, interface, vec3, Cat, CompDef, Dim, Domain, Side};
+use crate::library::{boolean, choice, int, num, interface, vec3, Cat, CompDef, Dim, Domain, Side};
 use crate::model::{Component, Project, Value};
-use crate::run::Curve;
+use crate::run::{Curve, CurveDomain};
 use crate::validate::Issue;
 use std::f64::consts::PI;
 
@@ -48,7 +47,6 @@ pub const SRC_BUILTIN: &str = "Built-in bell or cone";
 pub const SRC_GEOM: &str = "2D geometry (profile 'wall')";
 pub const GEOM_SRC: &[&str] = &[SRC_BUILTIN, SRC_GEOM];
 const ONLY_BUILTIN: &[&str] = &[SRC_BUILTIN];
-const ONLY_GEOM: &[&str] = &[SRC_GEOM];
 pub const SHAPE_BELL: &str = "Rao thrust-optimized parabolic bell";
 pub const SHAPE_CONE: &str = "Conical";
 pub const SHAPES: &[&str] = &[SHAPE_BELL, SHAPE_CONE];
@@ -84,8 +82,7 @@ const ONLY_EXT: &[&str] = &[DOMAIN_EXT];
 pub fn def() -> CompDef {
     let g = "Geometry";
     let mut params = vec![
-        choice("geom_src", "Wall contour from", g, GEOM_SRC, SRC_BUILTIN).help("Built-in: a Rao bell or a cone from the throat radius, expansion and contraction ratios. 2D geometry: the open profile named 'wall' of the geometry below, points (x, r) in metres with x along the axis (the flow goes towards increasing x) and r the wall radius; lines, arcs, Bézier curves and splines are sampled finely."),
-        geom2d("geom", "Wall geometry (profile 'wall': x, r)", g, &bell_geom(&BellSpec::default()).map(|g| g.to_json()).unwrap_or_default()).when("geom_src", ONLY_GEOM),
+        choice("geom_src", "Wall contour from", g, GEOM_SRC, SRC_BUILTIN).help("Built-in: a Rao bell or a cone from the throat radius, expansion and contraction ratios. 2D geometry: the open profile named 'wall' (or selected profile) of the bound 2D Geometry Asset, points (x, r) in metres with x along the axis (the flow goes towards increasing x) and r the wall radius; lines, arcs, Bézier curves and splines are sampled finely."),
         choice("shape", "Contour", g, SHAPES, SHAPE_BELL).when("geom_src", ONLY_BUILTIN),
         num("r_t", "Throat radius", g, "m", 0.025).when("geom_src", ONLY_BUILTIN),
         num("eps", "Expansion ratio A_e/A_t", g, "-", 40.0).when("geom_src", ONLY_BUILTIN),
@@ -271,7 +268,8 @@ impl Default for BellSpec {
 }
 
 /// The built-in contour as a 2D geometry with one open sketch named "wall".
-pub fn bell_geom(s: &BellSpec) -> Result<Geom2D, String> {
+pub fn bell_geom(s: &BellSpec) -> Result<crate::geom2d::Geom2D, String> {
+    use crate::geom2d::{BoolOp, Feature, Geom2D, Seg, Shape};
     if s.rt <= 0.0 || s.eps <= 1.0 || s.cr <= 1.0 {
         return Err("the throat radius must be positive and the expansion and contraction ratios above 1".into());
     }
@@ -327,7 +325,7 @@ pub fn bell_geom(s: &BellSpec) -> Result<Geom2D, String> {
 }
 
 /// Sampled wall of a geometry: the profile "wall", resampled finely relative to its smallest radius.
-pub fn wall_of(g: &Geom2D) -> Result<Contour, String> {
+pub fn wall_of(g: &crate::geom2d::Geom2D) -> Result<Contour, String> {
     let pts = g.profile("wall").ok_or_else(|| {
         let names = g.profile_names();
         if names.is_empty() { "the geometry has no open profile: draw the wall as an open sketch or polyline named 'wall'".to_string() } else { format!("the geometry has no open profile named 'wall' (open profiles: {})", names.join(", ")) }
@@ -353,11 +351,42 @@ pub fn spec_of(p: &P) -> Result<BellSpec, String> {
     })
 }
 
-/// Wall contour of a component (2D geometry or built-in).
+/// Wall contour of a component (bound 2D Geometry Asset or built-in).
 pub fn contour_of(p: &P) -> Result<Contour, String> {
     let name = &p.comp.name;
     let r = if p.choice("geom_src") == SRC_GEOM {
-        Geom2D::from_json(&p.text("geom")).map_err(|e| format!("wall geometry: {e}")).and_then(|g| wall_of(&g))
+        let gr = p
+            .comp
+            .geom
+            .as_ref()
+            .ok_or_else(|| "bind a 2D Geometry Asset with an open profile named 'wall'".to_string())?;
+        let asset = p
+            .project
+            .geometry(gr.asset_id)
+            .ok_or_else(|| format!("geometry asset #{} not found", gr.asset_id))?;
+        let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+        let out = crate::geom::eval::eval_asset(asset, &env, Some(&p.project.geometries))?;
+        let pname = gr.profile.as_deref().filter(|s| !s.is_empty()).unwrap_or("wall");
+        if let Some(pts3) = out.preview.open_profiles.get(pname) {
+            if asset.plane == crate::fe::Plane::default()
+                && let Some(ref g2) = out.geom2d
+                && let Some(pts) = g2.profile(pname)
+            {
+                let rmin = pts.iter().map(|q| q[1].abs()).filter(|r| *r > 0.0).fold(f64::INFINITY, f64::min);
+                let pts = if rmin.is_finite() { g2.profile_tol(pname, (2e-3 * rmin).max(1e-7)).unwrap_or(pts) } else { pts };
+                Contour::new(&pts)
+            } else {
+                let pts2: Vec<[f64; 2]> = pts3.iter().map(|q| [q[0], q[1]]).collect();
+                Contour::new(&pts2)
+            }
+        } else {
+            let names: Vec<&str> = out.preview.open_profiles.keys().map(String::as_str).collect();
+            Err(if names.is_empty() {
+                "the bound geometry has no open profile: draw the wall as an open sketch or polyline named 'wall'".to_string()
+            } else {
+                format!("the bound geometry has no open profile named '{pname}' (open profiles: {})", names.join(", "))
+            })
+        }
     } else {
         spec_of(p).and_then(|s| bell_geom(&s)).and_then(|g| wall_of(&g))
     };
@@ -448,7 +477,7 @@ impl Eq {
             }
         }
     }
-    fn from_ct(&self, yc: &[f64]) -> Vec<f64> {
+    fn unmap_ct(&self, yc: &[f64]) -> Vec<f64> {
         match &self.map {
             None => yc.to_vec(),
             Some(m) => m.iter().map(|ck| yc[*ck]).collect(),
@@ -476,13 +505,13 @@ impl Eq {
     }
     fn equil(&self, mode: &str, t: f64, p: f64, y: &[f64]) -> Result<(f64, Vec<f64>), String> {
         let (te, yc) = self.gas.equilibrate(mode, t, p, &self.to_ct(y))?;
-        Ok((te, self.from_ct(&yc)))
+        Ok((te, self.unmap_ct(&yc)))
     }
     /// Adiabatic constant-volume reaction for dt; updates y, returns T.
     fn react(&mut self, t: f64, rho: f64, y: &mut Vec<f64>, dt: f64) -> Result<f64, String> {
         let mut yc = self.to_ct(y);
         let te = self.gas.react_uv(t, rho, &mut yc, dt, 0.0, 0.0)?;
-        let mut v = self.from_ct(&yc);
+        let mut v = self.unmap_ct(&yc);
         let s: f64 = v.iter().map(|x| x.max(0.0)).sum();
         if s > 0.0 {
             v.iter_mut().for_each(|x| *x = x.max(0.0) / s);
@@ -1437,6 +1466,7 @@ impl NozzleRt {
             y,
             log_x: false,
             log_y,
+            domain: CurveDomain::Nozzle,
         };
         curves.push(curve(&name, "wall radius", "m", &self.wall.x[..], self.wall.r.clone(), false));
         // ideal rocket with the frozen γ and R of the chamber gas
@@ -1676,7 +1706,7 @@ mod tests {
         // 80 % of the 15° cone length from the throat
         let le = 0.8 * (40f64.sqrt() - 1.0) * 0.025 / 15f64.to_radians().tan();
         assert!((c.x1() - le).abs() < 1e-9);
-        let back = Geom2D::from_json(&g.to_json()).unwrap();
+        let back = crate::geom2d::Geom2D::from_json(&g.to_json()).unwrap();
         assert_eq!(back, g);
     }
 

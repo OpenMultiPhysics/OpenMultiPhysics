@@ -287,6 +287,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     // fuel injector of the combustor
                     let yf = mech.y_of_x(&p.text("fuel_in")).map_err(ctx)?;
                     let h = mech.mix(&yf).h(p.num("fuel_T")?);
+                    if rt.fuel_y.is_none() {
+                        rt.fuel_y = Some(yf.clone());
+                    }
                     rt.add_flow(&name, NodeRef::Vol(vi), None, 1.0, FlowKind::Injector { flow: p.func("fuel_flow"), y: yf, h, total: 0.0 });
                     let fi = rt.flows.len() - 1;
                     rt.flows[fi].comp = name.clone();
@@ -712,6 +715,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let a = node(&mut rt, c.id, "node", &mut amb);
                 let y = mech.y_of_x(&p.text("species")).map_err(ctx)?;
                 let h = mech.mix(&y).h(p.num("T")?);
+                if rt.fuel_y.is_none() && (0..mech.n()).any(|k| y[k] > 0.0 && mech.is_fuel(k)) {
+                    rt.fuel_y = Some(y.clone());
+                }
                 rt.add_flow(&name, a, None, 1.0, FlowKind::Injector { flow: p.func("flow"), y, h, total: 0.0 });
             }
             "gas_source" => {
@@ -804,6 +810,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let di = if p.choice("fueling") == "Direct injection" {
                     let y = mech.y_of_x(&p.text("inj_fuel")).map_err(ctx)?;
                     let h = mech.mix(&y).h(p.num("inj_T")?);
+                    if rt.fuel_y.is_none() {
+                        rt.fuel_y = Some(y.clone());
+                    }
                     Some((y, p.num("inj_mass")?, p.num("soi")?, p.num("inj_dur")?.max(0.1), h))
                 } else {
                     None
@@ -829,13 +838,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 cy.friction = p.choice("friction").starts_with("Chen").then(|| p.num("fric_mult")).transpose()?;
                 let ci = rt.cyls.len();
                 rt.cyls.push(cy);
-                // initial angle, volume and cycle angle
-                let (th, _) = match &rt.cyls[ci].kin {
-                    Kin::Crank(si) => (rt.shafts[*si].th0 + phase, 0.0),
-                    Kin::Piston { th_prev, .. } => (*th_prev, 0.0),
+                // initial angle, speed, volume and cycle angle
+                let (th, w) = match &rt.cyls[ci].kin {
+                    Kin::Crank(si) => (rt.shafts[*si].th0 + phase, rt.shafts[*si].w0),
+                    Kin::Piston { shaft: Some(si), th_prev, .. } => (*th_prev, rt.shafts[*si].w0),
+                    Kin::Piston { shaft: None, th_prev, w_est, .. } => (*th_prev, *w_est),
                 };
                 let (x, _) = rt.cyls[ci].kinematics(th);
                 rt.cyls[ci].theta = th;
+                rt.cyls[ci].omega = w;
                 rt.cyls[ci].phi_prev = rt.cyls[ci].cycle_deg(th);
                 rt.cyls[ci].x = x;
                 let v = rt.cyls[ci].vc + area * x;
@@ -904,6 +915,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let a = if direct { NodeRef::Vol(rt.cyls[cyl].vol) } else { node(&mut rt, c.id, "node", &mut amb) };
                 let y = mech.y_of_x(&p.text("species")).map_err(ctx)?;
                 let h = mech.mix(&y).h(p.num("T")?);
+                if rt.fuel_y.is_none() {
+                    rt.fuel_y = Some(y.clone());
+                }
                 let inj = super::engine::Injector {
                     cyl,
                     y,
@@ -990,6 +1004,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         if map.is_none() {
             cx.log.push(format!("warning: {name}: 'map' is not wired: the fueling assumes ambient manifold pressure"));
         }
+        let (map_p, map_t) = map.map(|n| { let u = rt.up(n); (u.p, u.t0) }).unwrap_or((su.p_amb, su.t_amb));
         rt.ecus.push(super::engine::Ecu {
             comp: name.clone(),
             map,
@@ -1001,7 +1016,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             map_rate: 0.0,
             rpm_lp: 0.0,
             cl_hold: 0.0,
-            map_slow: 0.0,
+            map_slow: map_p,
             idle_kp: p.num("idle_kp")?,
             idle_ki: p.num("idle_ki")?,
             thr_min: p.num("thr_min")?,
@@ -1030,8 +1045,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             rev_cut: false,
             decel_cut: false,
             rpm: 0.0,
-            map_p: su.p_amb,
-            map_t: su.t_amb,
+            map_p,
+            map_t,
             lambda_meas: f64::NAN,
             throttle_cmd: 0.0,
             advance: 0.0,
@@ -1094,6 +1109,10 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         f.update(&rt);
         f.labels(&rt.mech, &mut rt.labels);
     }
+    if let Some(th) = thermal.as_ref() {
+        set_wall_temps(&mut rt, &heat, th);
+    }
+    rt.init_outputs()?;
     rt.outputs();
     for nz in &nozzles {
         nz.outputs(&mut rt.out);
@@ -1133,11 +1152,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
         }
     }
-    let mut g = GasRt { net: rt, terms, sources, mic_defs, mic_vol, pure, layout, heat, nozzles, fv: fvs };
-    if let Some(th) = thermal.as_ref() {
-        g.wall_temps(th);
-    }
-    Ok(Some(g))
+    Ok(Some(GasRt { net: rt, terms, sources, mic_defs, mic_vol, pure, layout, heat, nozzles, fv: fvs }))
 }
 
 /// Gas element whose wall exchanges heat with a thermal network node.
@@ -1213,24 +1228,27 @@ impl Cyl {
 
 // ----------------------------------------------------------------------------------- co-simulation
 
+fn set_wall_temps(rt: &mut Runtime, heat: &[HeatLink], th: &crate::thermal_net::Runtime) {
+    for h in heat {
+        let tw = th.ext_temp(h.ext);
+        match h.target {
+            HeatOf::Vol(vi) => {
+                if let Some(w) = rt.vols[vi].wall.as_mut() {
+                    w.1 = tw;
+                }
+            }
+            HeatOf::Pipe(pi) => rt.pipes[pi].t_wall = Some(tw),
+            HeatOf::Cyl(ci) => rt.cyls[ci].ht.1 = tw,
+        }
+    }
+}
+
 impl GasRt {
     /// One study step: shaft and piston states from Chrono, the network over the step, the mean
     /// torques and forces of the step applied to Chrono (which then steps).
     /// Wall temperatures of the heat interfaces from their thermal nodes.
     fn wall_temps(&mut self, th: &crate::thermal_net::Runtime) {
-        let rt = &mut self.net;
-        for h in &self.heat {
-            let tw = th.ext_temp(h.ext);
-            match h.target {
-                HeatOf::Vol(vi) => {
-                    if let Some(w) = rt.vols[vi].wall.as_mut() {
-                        w.1 = tw;
-                    }
-                }
-                HeatOf::Pipe(pi) => rt.pipes[pi].t_wall = Some(tw),
-                HeatOf::Cyl(ci) => rt.cyls[ci].ht.1 = tw,
-            }
-        }
+        set_wall_temps(&mut self.net, &self.heat, th);
     }
 
     /// Heat flows of the last step to the thermal nodes: implicit in the node temperature (conductance of
@@ -1286,10 +1304,20 @@ impl GasRt {
                 if let Some(bk) = block {
                     let g = sim.body_get(*bk);
                     ax = quat_rot([g[3], g[4], g[5], g[6]], *axis);
+                    let w = [g[10], g[11], g[12]];
                     for k in 0..3 {
                         pos[k] -= g[k];
                         vel[k] -= g[7 + k];
                         acc[k] -= g[13 + k];
+                    }
+                    // subtract block rotational velocity ω_blk × (r_piston − r_blk) at the offset bore point
+                    let wxr = [
+                        w[1] * pos[2] - w[2] * pos[1],
+                        w[2] * pos[0] - w[0] * pos[2],
+                        w[0] * pos[1] - w[1] * pos[0],
+                    ];
+                    for k in 0..3 {
+                        vel[k] -= wxr[k];
                     }
                 }
                 *s0 = dot(pos, ax);

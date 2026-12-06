@@ -220,7 +220,7 @@ impl EqTable {
                 fb = f(b);
             }
         }
-        let mut t = a - fa * (b - a) / (fb - fa);
+        let mut t = if (fb - fa).abs() < 1e-30 { 0.5 * (a + b) } else { a - fa * (b - a) / (fb - fa) };
         for _ in 0..3 {
             let ft = f(t);
             if ft.abs() < 1e-9 * e.abs().max(1e3) {
@@ -233,7 +233,7 @@ impl EqTable {
                 a = t;
                 fa = ft;
             }
-            t = a - fa * (b - a) / (fb - fa);
+            t = if (fb - fa).abs() < 1e-30 { 0.5 * (a + b) } else { a - fa * (b - a) / (fb - fa) };
         }
         let (i, w) = self.at(t, l);
         let n = self.tab.len();

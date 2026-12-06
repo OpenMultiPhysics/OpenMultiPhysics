@@ -80,6 +80,7 @@ struct MpSolid {
 
 struct FePart {
     int code = 0;
+    std::shared_ptr<ChMesh> mesh;
     std::vector<std::shared_ptr<ChElementBase>> elems;
 };
 
@@ -99,6 +100,7 @@ struct Monitor {
     int solid = -1;  // mp part (kinds 0, 1) or shaft id (kind 3)
     std::vector<std::shared_ptr<ChFieldElement>> fel;
     std::vector<std::shared_ptr<ChElementBase>> el;
+    std::vector<std::shared_ptr<ChMesh>> el_mesh;  // mesh containing each element in el (kind 2)
     std::vector<std::vector<int>> loc;  // per element: local indices of the monitored nodes
 };
 

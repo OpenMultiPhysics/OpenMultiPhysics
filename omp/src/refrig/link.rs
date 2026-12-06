@@ -8,7 +8,7 @@ use super::dynamic::{DynSpec, Dynamic, ElemSpec};
 use super::{fluid, topology, Role};
 use crate::assemble::{Ctx, Probe, P};
 use crate::model::{FnSpec, Project, StudyKind};
-use crate::run::{CaseResult, Curve};
+use crate::run::{CaseResult, Curve, CurveDomain};
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -80,6 +80,8 @@ pub struct RefRt {
     warnings: Vec<String>,
     n_warn: usize,
     solves: usize,
+    saved_fn: HashMap<(String, String), FnSpec>,
+    live_locked: std::collections::HashSet<(String, String)>,
 }
 
 fn ctxe(name: &str) -> impl Fn(String) -> String + '_ {
@@ -284,6 +286,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             charge: 0.0,
             comp_path: vec![],
         };
+        lp.check_closures().map_err(&ce)?;
         // gravity of the Run Setup on the refrigerant (static head between the elevations)
         let g = if p.boolean("gravity") { project.study.gravity.iter().map(|g| g * g).sum::<f64>().sqrt() } else { 0.0 };
         let z_comp = p.num("elevation").map_err(&ce)?;
@@ -331,7 +334,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         });
     }
     let pure = project.components.iter().all(|c| super::is_refrig(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::control::is_control(&c.kind));
-    let mut rt = RefRt { loops, out: vec![], pure, warnings: vec![], n_warn: 0, solves: 0 };
+    let mut rt = RefRt { loops, out: vec![], pure, warnings: vec![], n_warn: 0, solves: 0, saved_fn: HashMap::new(), live_locked: std::collections::HashSet::new() };
     // initial state
     let transient = project.study.kind == StudyKind::Transient;
     for l in rt.loops.iter_mut() {
@@ -496,6 +499,9 @@ impl RefRt {
     /// Sets the speed command [rpm] of the compressor `comp` (control blocks; 'Speed over time' drive, the
     /// start-up lag 'tau' still applies). False when it is not a compressor of the model or not speed driven.
     pub fn set_speed(&mut self, comp: &str, rpm: f64) -> bool {
+        if self.live_locked.contains(&(comp.to_string(), "rpm".to_string())) {
+            return true;
+        }
         let mut ok = false;
         for l in self.loops.iter_mut().filter(|l| l.lp.comp.comp == comp && l.drive == Drive::Speed) {
             l.rpm = FnSpec::Const { v: rpm.max(0.0) };
@@ -508,6 +514,9 @@ impl RefRt {
     /// valve then follows this command instead of its own superheat / pressure controller, with its actuator lag.
     /// False when it is not a controlled valve of a dynamic loop of the model.
     pub fn set_opening(&mut self, comp: &str, opening: f64) -> bool {
+        if self.live_locked.contains(&(comp.to_string(), "opening".to_string())) {
+            return true;
+        }
         let mut ok = false;
         for l in self.loops.iter_mut().filter(|l| l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_))) {
             if let Some(d) = l.dynamic.as_mut() {
@@ -516,6 +525,76 @@ impl RefRt {
             }
         }
         ok
+    }
+
+    /// Whether a refrigerant component has a live-controllable input `key`.
+    pub(crate) fn has_live_input(&self, comp: &str, key: &str) -> bool {
+        match key {
+            "rpm" => self.loops.iter().any(|l| l.lp.comp.comp == comp && l.drive == Drive::Speed),
+            "opening" => self.loops.iter().any(|l| l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_)) && l.dynamic.is_some()),
+            "fan" => self.loops.iter().any(|l| l.lp.hxs.iter().any(|h| h.comp == comp)),
+            _ => false,
+        }
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a refrigerant loop element.
+    pub fn set_live(&mut self, comp: &str, key: &str, val: Option<f64>) {
+        let lk = (comp.to_string(), key.to_string());
+        match key {
+            "rpm" => {
+                for l in self.loops.iter_mut().filter(|l| l.lp.comp.comp == comp && l.drive == Drive::Speed) {
+                    match val {
+                        Some(v) => {
+                            self.saved_fn.entry(lk.clone()).or_insert_with(|| l.rpm.clone());
+                            l.rpm = FnSpec::Const { v: v.max(0.0) };
+                            self.live_locked.insert(lk.clone());
+                        }
+                        None => {
+                            self.live_locked.remove(&lk);
+                            if let Some(orig) = self.saved_fn.remove(&lk) {
+                                l.rpm = orig;
+                            }
+                        }
+                    }
+                }
+            }
+            "opening" => {
+                for l in self.loops.iter_mut().filter(|l| l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_))) {
+                    if let Some(d) = l.dynamic.as_mut() {
+                        match val {
+                            Some(v) => {
+                                d.ext = Some(v.clamp(0.0, 5.0));
+                                self.live_locked.insert(lk.clone());
+                            }
+                            None => {
+                                self.live_locked.remove(&lk);
+                                d.ext = None;
+                            }
+                        }
+                    }
+                }
+            }
+            "fan" => {
+                for l in self.loops.iter_mut() {
+                    for hx in l.lp.hxs.iter_mut().filter(|h| h.comp == comp) {
+                        match val {
+                            Some(v) => {
+                                self.saved_fn.entry(lk.clone()).or_insert_with(|| hx.fan.clone());
+                                hx.fan = FnSpec::Const { v: v.clamp(0.0, 1.0) };
+                                self.live_locked.insert(lk.clone());
+                            }
+                            None => {
+                                self.live_locked.remove(&lk);
+                                if let Some(orig) = self.saved_fn.remove(&lk) {
+                                    hx.fan = orig;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Inputs at time `t` (secondary temperatures, speeds, setpoints), cycle solve or dynamic step,
@@ -650,6 +729,10 @@ impl RefRt {
             let Some(th) = thermal.as_deref_mut() else { break };
             th.steady()?;
             let now: Vec<f64> = self.loops.iter().flat_map(|l| l.lp.hxs.iter().filter_map(|h| h.ext.map(|i| th.ext_temp(i)))).collect();
+            if now.is_empty() {
+                converged = true;
+                break;
+            }
             dev = now.iter().zip(&last).map(|(a, b)| (a - b).abs()).fold(if last.is_empty() { f64::INFINITY } else { 0.0 }, f64::max);
             last = now;
             converged = dev < 1e-5;
@@ -911,7 +994,7 @@ impl RefRt {
             dt.extend(dome.iter().rev().skip(1).map(|d| d.4));
             let states: Vec<_> = l.diagram.iter().map(|(p, h)| f.state(*p, *h)).collect();
             let mut push = |name: &str, xn: &str, xu: &str, u: &str, x: Vec<f64>, y: Vec<f64>, log_y: bool| {
-                res.curves.push(Curve { comp: c.clone(), name: name.into(), x_name: xn.into(), x_unit: xu.into(), unit: u.into(), x, y, log_x: false, log_y });
+                res.curves.push(Curve { comp: c.clone(), name: name.into(), x_name: xn.into(), x_unit: xu.into(), unit: u.into(), x, y, log_x: false, log_y, domain: CurveDomain::Refrig });
             };
             push("p–h cycle", "specific enthalpy", "kJ/kg", "Pa", l.diagram.iter().map(|d| d.1 / 1e3).collect(), l.diagram.iter().map(|d| d.0).collect(), true);
             push("p–h saturation dome", "specific enthalpy", "kJ/kg", "Pa", dh, dp, true);

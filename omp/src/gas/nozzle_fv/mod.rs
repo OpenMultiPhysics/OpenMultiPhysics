@@ -31,7 +31,7 @@ pub mod solver;
 use super::nozzle::{self, Chamber, Contour, G0};
 use super::thermo::Mech;
 use crate::cfd::viz::QField;
-use crate::run::Curve;
+use crate::run::{Curve, CurveDomain};
 use grid::{add, cross, dot, norm, scale, sub, Bc, Grid, V3};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -656,7 +656,21 @@ impl FvRt {
             };
             if need && *builds < 20 {
                 let t0 = std::time::Instant::now();
-                if let Some(t) = eqtab::EqTable::build(mech, &inflow.y) {
+                let built = match &self.pool {
+                    Some(p) => p.install(|| eqtab::EqTable::build(mech, &inflow.y)),
+                    None => {
+                        let budget = crate::run::thread_budget();
+                        if budget < rayon::current_num_threads() {
+                            match rayon::ThreadPoolBuilder::new().num_threads(budget).build() {
+                                Ok(p) => p.install(|| eqtab::EqTable::build(mech, &inflow.y)),
+                                Err(_) => eqtab::EqTable::build(mech, &inflow.y),
+                            }
+                        } else {
+                            eqtab::EqTable::build(mech, &inflow.y)
+                        }
+                    }
+                };
+                if let Some(t) = built {
                     *builds += 1;
                     log(format!(
                         "{comp}: shifting-equilibrium table for the elements {} of the chamber gas: {} states (T 200–6000 K, partial density 1e-5–1e3 kg/m³), built in {:.2} s",
@@ -975,7 +989,7 @@ impl FvRt {
         let s = &self.s;
         let x0 = self.wall.x0();
         let xs: Vec<f64> = (1..g.ni).map(|i| g.xs[i] - x0).collect();
-        let curve = |comp: &str, nm: &str, unit: &str, x: &[f64], y: Vec<f64>, log_y: bool| Curve { comp: comp.into(), name: nm.into(), x_name: "x from nozzle inlet".into(), x_unit: "m".into(), unit: unit.into(), x: x.to_vec(), y, log_x: false, log_y };
+        let curve = |comp: &str, nm: &str, unit: &str, x: &[f64], y: Vec<f64>, log_y: bool| Curve { comp: comp.into(), name: nm.into(), x_name: "x from nozzle inlet".into(), x_unit: "m".into(), unit: unit.into(), x: x.to_vec(), y, log_x: false, log_y, domain: CurveDomain::Nozzle };
         let mach = |c: usize| norm(s.vel[c]) / s.c[c];
         let comp_fv = format!("{name} ({})", if g.wedge { "2D axisymmetric" } else { "3D" });
         curves.push(curve(&comp_fv, "Mach number", "-", &xs, (1..g.ni).map(|i| self.station_mean(i, mach)).collect(), false));

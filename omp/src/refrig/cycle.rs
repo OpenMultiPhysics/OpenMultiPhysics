@@ -398,6 +398,26 @@ impl Compressor {
 }
 
 impl Loop {
+    /// Verifies that the loop's low-side and high-side pressure closures are uniquely specified
+    /// (so no residual equation is dropped or overwritten in [`Loop::eval`]).
+    pub fn check_closures(&self) -> Result<(), String> {
+        let low_closures = self.accums.len() + usize::from(!matches!(self.valve.mode, VMode::HighP(_)));
+        if low_closures != 1 {
+            return Err(if !self.accums.is_empty() && !matches!(self.valve.mode, VMode::HighP(_)) {
+                "a thermostatic / orifice valve and a suction accumulator both fix the low pressure: remove one (or use a high-pressure control valve)".into()
+            } else if self.accums.len() > 1 {
+                "multiple suction accumulators fix the low pressure twice: keep one".into()
+            } else {
+                "a high-pressure control valve needs a suction accumulator to fix the low pressure".into()
+            });
+        }
+        let high_closures = self.receivers.len() + usize::from(matches!(self.valve.mode, VMode::HighP(_)));
+        if high_closures > 1 {
+            return Err("the high pressure is fixed twice (receivers / high-pressure control valve): keep one".into());
+        }
+        Ok(())
+    }
+
     /// Whether the compressor runs (solvable cycle).
     pub fn running(&self) -> bool {
         self.comp.n > 1.0 && self.comp.disp > 0.0
@@ -482,10 +502,14 @@ impl Loop {
                     let st = f.state(p, h);
                     match &self.valve.mode {
                         VMode::Orifice(cda) => {
+                            debug_assert!(r_low.is_nan(), "low-side closure equation overwritten by orifice");
                             let m_v = cda * (2.0 * st.rho() * (ph - pl).max(0.0)).sqrt();
                             r_low = (m_v - mdot) / mdot.max(1e-6);
                         }
-                        VMode::HighP(_) => r_high = (ph - self.valve.p_set) / self.valve.p_set,
+                        VMode::HighP(_) => {
+                            debug_assert!(r_high.is_nan(), "high-side closure equation overwritten by high-pressure valve");
+                            r_high = (ph - self.valve.p_set) / self.valve.p_set;
+                        }
                         VMode::Txv(_) => {}
                     }
                     if rec {
@@ -496,6 +520,7 @@ impl Loop {
                     p = pl;
                 }
                 Elem::Receiver(k) => {
+                    debug_assert!(r_high.is_nan(), "high-side closure equation overwritten by receiver");
                     let sat = f.sat(p);
                     r_high = (h - sat.hl) / HS * 10.0;
                     h = sat.hl;
@@ -504,6 +529,7 @@ impl Loop {
                     }
                 }
                 Elem::Accum(k) => {
+                    debug_assert!(r_low.is_nan(), "low-side closure equation overwritten by accumulator");
                     let sat = f.sat(p);
                     r_low = (h - sat.hv) / HS * 10.0;
                     h = sat.hv;
@@ -524,6 +550,7 @@ impl Loop {
         let r_loop = (h - hs) / HS * 10.0;
         if let VMode::Txv(sh) = self.valve.mode
             && let Some(b) = self.bulb {
+                debug_assert!(r_low.is_nan(), "low-side closure equation overwritten by TXV");
                 let hb = self.hxs[b].h_out;
                 r_low = (self.hxs[b].superheat(&f, pl, hb) - sh) / 10.0;
             }

@@ -47,17 +47,17 @@ pub(super) fn heat_wired(project: &Project, id: u32) -> bool {
 
 pub(super) struct Reactor {
     name: String,
-    m: Mixture,
+    pub(super) m: Mixture,
     constant_p: bool,
     t_end: f64,
-    n: usize,
+    pub(super) n: usize,
     sp: Vec<(String, usize)>,
     /// volume at the start [m³]
-    volume: f64,
+    pub(super) volume: f64,
     /// wall conductance h·A [W/K] when the wall exchanges heat with a fixed temperature (0: adiabatic)
     ua_fixed: f64,
     /// wall conductance h·A [W/K] when the heat interface is wired (the wall then always exchanges heat)
-    ua_wired: f64,
+    pub(super) ua_wired: f64,
     /// wall temperature with the heat interface open [K]
     t_wall: f64,
 }

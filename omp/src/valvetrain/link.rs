@@ -9,7 +9,7 @@ use super::engine::{Act, CamRt, Ch, Hla, Hyd, Law, Link, Node, Runtime, Shaft, S
 use crate::assemble::{Ctx, Probe, P};
 use crate::chrono::Sim;
 use crate::model::{Component, FnSpec, Project, StudyKind};
-use crate::run::Curve;
+use crate::run::{Curve, CurveDomain};
 use crate::validate::Issue;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 
 /// How a camshaft (or the crankshaft of an actuator) is turned.
 struct Drive {
+    /// component name owning this drive
+    comp: String,
     /// cam revolutions per revolution of the wired shaft
     ratio: f64,
     /// angle offset [rad]
@@ -53,6 +55,7 @@ pub struct VtRt {
     springs: Vec<(String, usize)>,
     /// largest force of every pushrod link relative to its buckling load: (component, link)
     rods: Vec<(String, usize)>,
+    saved_rpm: HashMap<String, FnSpec>,
 }
 
 struct CamInfo {
@@ -242,7 +245,7 @@ impl<'a> B<'a> {
             return Err(e("the ratio of cam to shaft revolutions must be positive".into()));
         }
         let angle0 = p.num("angle0").unwrap_or(0.0).to_radians();
-        let mut d = Drive { ratio, angle0, sid: None, couple: None, rpm: None, angle: angle0 };
+        let mut d = Drive { comp: c.name.clone(), ratio, angle0, sid: None, couple: None, rpm: None, angle: angle0 };
         if from_shaft {
             let sid = match shaft_interfaces.get(&(c.id, interface.to_string())) {
                 Some(&s) if Some(s) != self.gs => s,
@@ -852,7 +855,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         }
     }
     rt.chans = chans;
-    let mut vt = VtRt { rt, drives, couples, buf: Arc::new(Mutex::new(vec![])), gas: vec![], valve_of, cam_info, springs, rods: rod_link.iter().filter_map(|(id, li)| project.comp(*id).map(|c| (c.name.clone(), *li))).collect() };
+    let mut vt = VtRt { rt, drives, couples, buf: Arc::new(Mutex::new(vec![])), gas: vec![], valve_of, cam_info, springs, rods: rod_link.iter().filter_map(|(id, li)| project.comp(*id).map(|c| (c.name.clone(), *li))).collect(), saved_rpm: HashMap::new() };
     vt.rt.prepare();
     vt.feed(&mut cx.sim, 1e-3);
     vt.rt.init_state();
@@ -876,6 +879,30 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
 }
 
 impl VtRt {
+    /// Whether `comp` owns an unwired speed-function valvetrain drive.
+    pub(crate) fn has_live_rpm(&self, comp: &str) -> bool {
+        self.drives.iter().any(|d| d.comp == comp && d.sid.is_none() && d.rpm.is_some())
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a speed-function valvetrain drive [rpm].
+    pub fn set_live_rpm(&mut self, comp: &str, val: Option<f64>) {
+        for d in self.drives.iter_mut().filter(|d| d.comp == comp && d.sid.is_none() && d.rpm.is_some()) {
+            match val {
+                Some(v) => {
+                    if let Some(orig) = d.rpm.clone() {
+                        self.saved_rpm.entry(comp.to_string()).or_insert(orig);
+                    }
+                    d.rpm = Some(FnSpec::Const { v: v.max(0.0) });
+                }
+                None => {
+                    if let Some(orig) = self.saved_rpm.remove(comp) {
+                        d.rpm = Some(orig);
+                    }
+                }
+            }
+        }
+    }
+
     /// Sets the shaft states of the engine from the Chrono shafts (or the speed functions).
     fn feed(&mut self, sim: &mut Sim, dt: f64) {
         let t = self.rt.t;
@@ -1006,7 +1033,7 @@ impl VtRt {
     /// x-y curves: cam profile (lift, velocity, acceleration, jerk over the cam angle), valve lift and forces over the cam angle.
     pub fn curves(&self, out: &mut Vec<Curve>) {
         let rt = &self.rt;
-        let mut push = |comp: &str, name: &str, xn: &str, xu: &str, u: &str, x: Vec<f64>, y: Vec<f64>| out.push(Curve { comp: comp.to_string(), name: name.to_string(), x_name: xn.to_string(), x_unit: xu.to_string(), unit: u.to_string(), x, y, log_x: false, log_y: false });
+        let mut push = |comp: &str, name: &str, xn: &str, xu: &str, u: &str, x: Vec<f64>, y: Vec<f64>| out.push(Curve { comp: comp.to_string(), name: name.to_string(), x_name: xn.to_string(), x_unit: xu.to_string(), unit: u.to_string(), x, y, log_x: false, log_y: false, domain: CurveDomain::Valvetrain });
         for (ci, cam) in rt.cams.iter().enumerate() {
             if !self.cam_info.get(ci).is_some_and(|i| i.plot) {
                 continue;

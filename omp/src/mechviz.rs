@@ -73,6 +73,35 @@ pub struct MechLink {
     pub shaft: bool,
 }
 
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit3(v: [f64; 3]) -> [f64; 3] {
+    let n = dot3(v, v).sqrt();
+    if n > 1e-12 { [v[0] / n, v[1] / n, v[2] / n] } else { [0.0; 3] }
+}
+
+fn rot_quat(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let qv = [q[1], q[2], q[3]];
+    let t = cross3(qv, v);
+    let t2 = [2.0 * t[0], 2.0 * t[1], 2.0 * t[2]];
+    let ct = cross3(qv, t2);
+    [v[0] + q[0] * t2[0] + ct[0], v[1] + q[0] * t2[1] + ct[1], v[2] + q[0] * t2[2] + ct[2]]
+}
+
 fn role_of(kind: &str) -> &'static str {
     match kind {
         "shaft" => "shaft",
@@ -85,6 +114,11 @@ fn role_of(kind: &str) -> &'static str {
         "motor_speed" | "motor_angle" | "torque_source" | "applied_torque" | "engine" | "motor_rot" | "motor_lin" | "motor_driveline" | "motor_driveline_lin" | "lin_actuator" | "hydraulic_actuator" | "prescribed_motion" => "source",
         "force" | "pressure" => "load",
         "revolute" | "spherical" | "prismatic" | "cylindrical" | "universal" | "fixed_joint" | "planar" | "rev_sph" | "rev_trans" | "oldham" | "rev_prismatic" => "joint",
+        "vt_cam" => "vt_cam",
+        "vt_valve" => "vt_valve",
+        "vt_spring" => "vt_spring",
+        "vt_actuator" => "vt_actuator",
+        "vt_tappet" | "vt_pushrod" | "vt_rocker" | "vt_desmo" | "vt_hydraulic" => "valvetrain",
         _ => "other",
     }
 }
@@ -97,7 +131,7 @@ fn is_mech(c: &crate::model::Component) -> bool {
         return false;
     }
     match library::def(&c.kind) {
-        Some(d) => d.cat != Cat::Electric && d.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)),
+        Some(d) => d.cat != Cat::Electric && d.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Valvetrain)),
         None => false,
     }
 }
@@ -114,12 +148,23 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
     let mut lo = [f32::INFINITY; 2];
     let mut hi = [f32::NEG_INFINITY; 2];
     let mut interface_geo: HashMap<(u32, String), (usize, usize, [f32; 2], [f32; 2])> = HashMap::new();
+    struct CompMeta {
+        dir: [f64; 3],
+        point: [f64; 3],
+        local: bool,
+        axis: [f64; 3],
+        pa: [f64; 3],
+        pb: [f64; 3],
+        mass_kg: f64,
+        shaft_wired: bool,
+    }
+    let mut meta: Vec<CompMeta> = vec![];
     for c in project.components.iter().filter(|c| is_mech(c)) {
         let ci = layout.comps.len();
         let size = library::map_size(c);
         let mut pins = vec![];
         for (pd, pos, dir) in library::interface_points(c) {
-            if !matches!(pd.domain, Domain::Mech | Domain::Shaft) {
+            if !matches!(pd.domain, Domain::Mech | Domain::Shaft | Domain::Valvetrain) {
                 continue;
             }
             interface_geo.insert((c.id, pd.name.clone()), (ci, pins.len(), pos, dir));
@@ -135,12 +180,22 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         let ch: Vec<(String, usize)> = res.channels.iter().enumerate().filter(|(_, m)| m.comp == c.name).map(|(i, m)| (m.name.clone(), i)).collect();
         let p = crate::assemble::P { comp: c, project, case: res.case };
         let mut par = vec![];
-        for k in ["k", "c", "inertia", "ratio", "tmax", "ra", "rb", "t0", "epicyclic", "internal", "teeth_a", "teeth_b", "teeth_in", "teeth_out", "teeth_sun", "teeth_ring"] {
+        for k in ["k", "c", "inertia", "ratio", "tmax", "ra", "rb", "t0", "epicyclic", "internal", "teeth_a", "teeth_b", "teeth_in", "teeth_out", "teeth_sun", "teeth_ring", "rate", "damping"] {
             if let Ok(v) = p.num(k)
                 && library::def(&c.kind).is_some_and(|d| d.param(k).is_some()) {
                     par.push((k.to_string(), v));
                 }
         }
+        meta.push(CompMeta {
+            dir: unit3(p.vec3("dir").unwrap_or([0.0, 0.0, 1.0])),
+            point: p.vec3("point").unwrap_or([0.0; 3]),
+            local: matches!(c.params.get("local"), Some(crate::model::Value::Bool(true))),
+            axis: unit3(p.vec3("axis").unwrap_or([0.0, 0.0, 1.0])),
+            pa: p.vec3("pa").unwrap_or([0.0; 3]),
+            pb: p.vec3("pb").unwrap_or([0.5, 0.0, 0.0]),
+            mass_kg: if c.kind == "vt_valve" { p.num("mass").unwrap_or(0.0) * 1e-3 } else { 0.0 },
+            shaft_wired: false,
+        });
         index.insert(c.id, ci);
         layout.comps.push(MechGeo { name: c.name.clone(), kind: c.kind.clone(), role: role_of(&c.kind).into(), pos: c.pos, size, pins, ch, par });
     }
@@ -166,6 +221,14 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
             hi[1] = hi[1].max(q[1]);
         }
         let shaft = layout.comps[ca].pins[ia].shaft && layout.comps[cb].pins[ib].shaft;
+        if shaft {
+            if layout.comps[ca].pins[ia].name == "shaft" {
+                meta[ca].shaft_wired = true;
+            }
+            if layout.comps[cb].pins[ib].name == "shaft" {
+                meta[cb].shaft_wired = true;
+            }
+        }
         layout.links.push(MechLink { a: (ca, ia), b: (cb, ib), pts, shaft });
     }
     layout.lo = [lo[0] - 30.0, lo[1] - 30.0];
@@ -223,7 +286,70 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
     let par = |c: &MechGeo, n: &str| c.par.iter().find(|x| x.0 == n).map(|x| x.1).unwrap_or(0.0);
     let bodies: Vec<usize> = (0..nc).filter(|c| layout.comps[*c].role == "body").collect();
     let grounds: Vec<usize> = (0..nc).filter(|c| layout.comps[*c].role == "ground").collect();
-    let sinks: Vec<usize> = if bodies.is_empty() { grounds } else { bodies };
+    let vt_valves: Vec<usize> = (0..nc).filter(|c| layout.comps[*c].role == "vt_valve").collect();
+    let sinks: Vec<usize> = if !bodies.is_empty() {
+        bodies
+    } else if !grounds.is_empty() {
+        grounds
+    } else {
+        vt_valves
+    };
+
+    let peer_of = |ci: usize, pin: &str| -> Option<(usize, String)> {
+        let pi = layout.comps[ci].pins.iter().position(|p| p.name == pin)?;
+        layout.links.iter().find_map(|l| {
+            if l.a == (ci, pi) {
+                Some((l.b.0, layout.comps[l.b.0].pins[l.b.1].name.clone()))
+            } else if l.b == (ci, pi) {
+                Some((l.a.0, layout.comps[l.a.0].pins[l.a.1].name.clone()))
+            } else {
+                None
+            }
+        })
+    };
+    let comp_vel = |ci: usize, pin_iface: &str, k: usize, dt: f64| -> [f64; 3] {
+        let g = &layout.comps[ci];
+        if g.role == "ground" {
+            return [0.0; 3];
+        }
+        if ch(g, "velocity x").is_some() {
+            return [val(ch(g, "velocity x"), k), val(ch(g, "velocity y"), k), val(ch(g, "velocity z"), k)];
+        }
+        if k > 0 && dt > 0.0 {
+            let disp = |ax: &str, k_idx: usize| -> f64 {
+                ch(g, &format!("{pin_iface} mean displacement {ax}"))
+                    .or_else(|| ch(g, &format!("part mean displacement {ax}")))
+                    .map(|ci_ch| val(Some(ci_ch), k_idx))
+                    .unwrap_or(0.0)
+            };
+            return [
+                (disp("x", k) - disp("x", k - 1)) / dt,
+                (disp("y", k) - disp("y", k - 1)) / dt,
+                (disp("z", k) - disp("z", k - 1)) / dt,
+            ];
+        }
+        [0.0; 3]
+    };
+    let comp_omega = |ci: usize, k: usize| -> [f64; 3] {
+        let g = &layout.comps[ci];
+        if g.role == "ground" || ch(g, "angular velocity x").is_none() {
+            return [0.0; 3];
+        }
+        [val(ch(g, "angular velocity x"), k), val(ch(g, "angular velocity y"), k), val(ch(g, "angular velocity z"), k)]
+    };
+    let comp_pos = |ci: usize, k: usize| -> Option<[f64; 3]> {
+        let g = &layout.comps[ci];
+        ch(g, "position x").map(|_| [val(ch(g, "position x"), k), val(ch(g, "position y"), k), val(ch(g, "position z"), k)])
+    };
+    let comp_quat = |ci: usize, k: usize| -> Option<[f64; 4]> {
+        let g = &layout.comps[ci];
+        let w = val(ch(g, "quaternion w"), k);
+        let x = val(ch(g, "quaternion x"), k);
+        let y = val(ch(g, "quaternion y"), k);
+        let z = val(ch(g, "quaternion z"), k);
+        let n = (w * w + x * x + y * y + z * z).sqrt();
+        (n > 1e-12 && ch(g, "quaternion w").is_some()).then_some([w / n, x / n, y / n, z / n])
+    };
 
     let mut viz = MechViz { layout: layout.clone(), ..Default::default() };
     let (mut w_in, mut e_diss) = (0.0f64, 0.0f64);
@@ -260,13 +386,131 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                     p_dis += d;
                 }
                 "source" => {
-                    // channels report the power delivered into the system
+                    // channels report the power delivered into the system, or compute F·v / T·ω
                     let p = ch(c, "power").map(|x| val(Some(x), k)).unwrap_or_else(|| match c.kind.as_str() {
-                        "applied_torque" => 0.0,
+                        "motor_driveline" => val(ch(c, "torque"), k) * val(ch(c, "speed"), k),
+                        "motor_driveline_lin" => val(ch(c, "force"), k) * val(ch(c, "speed"), k),
+                        "applied_torque" => val(ch(c, "applied torque"), k) * val(ch(c, "shaft speed"), k),
+                        "prescribed_motion" => {
+                            let f = [val(ch(c, "reaction Fx"), k), val(ch(c, "reaction Fy"), k), val(ch(c, "reaction Fz"), k)];
+                            let t = [val(ch(c, "reaction Tx"), k), val(ch(c, "reaction Ty"), k), val(ch(c, "reaction Tz"), k)];
+                            let v = [val(ch(c, "imposed velocity x"), k), val(ch(c, "imposed velocity y"), k), val(ch(c, "imposed velocity z"), k)];
+                            let w = val(ch(c, "imposed angular velocity"), k);
+                            // GetReaction2 is on ground; force/torque on body is -reaction
+                            -(dot3(f, v) + dot3(t, meta[i].axis) * w)
+                        }
+                        "lin_actuator" => {
+                            let f = [val(ch(c, "reaction Fx"), k), val(ch(c, "reaction Fy"), k), val(ch(c, "reaction Fz"), k)];
+                            let t = [val(ch(c, "reaction Tx"), k), val(ch(c, "reaction Ty"), k), val(ch(c, "reaction Tz"), k)];
+                            let va = peer_of(i, "A").map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
+                            let vb = peer_of(i, "B").map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
+                            let wa = peer_of(i, "A").map(|(pi, _)| comp_omega(pi, k)).unwrap_or([0.0; 3]);
+                            let wb = peer_of(i, "B").map(|(pi, _)| comp_omega(pi, k)).unwrap_or([0.0; 3]);
+                            dot3(f, sub3(vb, va)) + dot3(t, sub3(wb, wa))
+                        }
+                        "hydraulic_actuator" => {
+                            let f_act = val(ch(c, "actuator force"), k);
+                            let pa_peer = peer_of(i, "A");
+                            let pb_peer = peer_of(i, "B");
+                            let pos_a = pa_peer.as_ref().and_then(|(pi, _)| comp_pos(*pi, k)).unwrap_or(meta[i].pa);
+                            let pos_b = pb_peer.as_ref().and_then(|(pi, _)| comp_pos(*pi, k)).unwrap_or(meta[i].pb);
+                            let u = unit3(sub3(pos_b, pos_a));
+                            let va = pa_peer.map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
+                            let vb = pb_peer.map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
+                            f_act * dot3(sub3(vb, va), u)
+                        }
                         _ => 0.0,
                     });
                     p_abs[i] = -p;
                     p_src += p;
+                }
+                "load" => {
+                    let p = match c.kind.as_str() {
+                        "force" => {
+                            if let Some((pi, iface)) = peer_of(i, "to") {
+                                let is_moment = ch(c, "applied moment").is_some()
+                                    || ch(c, "applied moment x").is_some()
+                                    || ch(c, "applied moment y").is_some()
+                                    || ch(c, "applied moment z").is_some()
+                                    || ch(c, "applied moment x (body frame)").is_some();
+                                let base = if is_moment { "applied moment" } else { "applied force" };
+                                let sfx = if meta[i].local { " (body frame)" } else { "" };
+                                let vec_local_or_world = if ch(c, &format!("{base} x{sfx}")).is_some()
+                                    || ch(c, &format!("{base} y{sfx}")).is_some()
+                                    || ch(c, &format!("{base} z{sfx}")).is_some()
+                                    || ch(c, &format!("{base} x")).is_some()
+                                    || ch(c, &format!("{base} y")).is_some()
+                                    || ch(c, &format!("{base} z")).is_some()
+                                {
+                                    let get_ax = |ax: &str| {
+                                        ch(c, &format!("{base} {ax}{sfx}"))
+                                            .or_else(|| ch(c, &format!("{base} {ax}")))
+                                            .map(|ci_ch| val(Some(ci_ch), k))
+                                            .unwrap_or(0.0)
+                                    };
+                                    [get_ax("x"), get_ax("y"), get_ax("z")]
+                                } else {
+                                    let mag = val(ch(c, base), k);
+                                    [mag * meta[i].dir[0], mag * meta[i].dir[1], mag * meta[i].dir[2]]
+                                };
+                                let q = comp_quat(pi, k);
+                                let w_vec = if meta[i].local {
+                                    q.map(|qq| rot_quat(qq, vec_local_or_world)).unwrap_or(vec_local_or_world)
+                                } else {
+                                    vec_local_or_world
+                                };
+                                let omega = comp_omega(pi, k);
+                                if is_moment {
+                                    dot3(w_vec, omega)
+                                } else {
+                                    let v_cm = comp_vel(pi, &iface, k, dt);
+                                    let r_arm = if meta[i].local {
+                                        q.map(|qq| rot_quat(qq, meta[i].point)).unwrap_or(meta[i].point)
+                                    } else if let Some(pos_cm) = comp_pos(pi, k) {
+                                        sub3(meta[i].point, pos_cm)
+                                    } else {
+                                        [0.0; 3]
+                                    };
+                                    let v_pt = add3(v_cm, cross3(omega, r_arm));
+                                    dot3(w_vec, v_pt)
+                                }
+                            } else {
+                                0.0
+                            }
+                        }
+                        "pressure" => {
+                            let f = [val(ch(c, "resultant force x"), k), val(ch(c, "resultant force y"), k), val(ch(c, "resultant force z"), k)];
+                            let v = peer_of(i, "surface").map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
+                            dot3(f, v)
+                        }
+                        _ => 0.0,
+                    };
+                    p_abs[i] = -p;
+                    p_src += p;
+                }
+                "vt_cam" => {
+                    if !meta[i].shaft_wired {
+                        let p = val(ch(c, "contact force"), k) * val(ch(c, "lift velocity"), k);
+                        p_abs[i] = -p;
+                        p_src += p;
+                    }
+                }
+                "vt_actuator" => {
+                    let v = peer_of(i, "valve").map(|(vi, _)| val(ch(&layout.comps[vi], "velocity"), k)).unwrap_or(0.0);
+                    let p = val(ch(c, "force"), k) * v;
+                    p_abs[i] = -p;
+                    p_src += p;
+                }
+                "vt_spring" => {
+                    let v = peer_of(i, "valve").map(|(vi, _)| val(ch(&layout.comps[vi], "velocity"), k)).unwrap_or(0.0);
+                    p_abs[i] = val(ch(c, "force"), k) * v;
+                    let d_m = val(ch(c, "compression"), k) * 1e-3;
+                    let k_nm = par(c, "rate") * 1e3;
+                    e_el += 0.5 * k_nm * d_m * d_m;
+                    p_dis += par(c, "damping") * v * v;
+                }
+                "vt_valve" => {
+                    p_abs[i] = meta[i].mass_kg * val(ch(c, "velocity"), k) * val(ch(c, "acceleration"), k);
                 }
                 _ => {}
             }

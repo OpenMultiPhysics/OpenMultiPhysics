@@ -1,0 +1,4997 @@
+//! Glue between the OpenMultiPhysics model map and the magnetics solvers (`mag_*` components).
+//!
+//! Covers all three magnetics tiers and all study types:
+//! * **Tier 0 (`ReluctanceNetwork`):** Connected 0D reluctance islands (`mag_ground`, `mag_mmf`,
+//!   `mag_reluctance`, `mag_core`, `mag_pm`, `mag_flux_probe`) with implicit Thevenin companion
+//!   coupling into electrical MNA (`Circuit`), mechanical air-gap modulation + virtual-work forces
+//!   on Chrono rigid bodies / shafts, and Steinmetz/Bertotti/Jiles–Atherton core losses to `thermal_net`.
+//! * **Tier 1 (`Fem2dModel`, `AxiModel`, `SlidingModel`):** 2D planar $A_z$ and 2D axisymmetric
+//!   $u = r A_\phi$ FE domains (`Tri3`/`Tri6`) from bound `GeometryAsset` or inline `regions` JSON,
+//!   stranded/solid `mag_winding`, uniform/radial/Halbach `mag_magnet`, circular/linear sliding-band
+//!   mortar coupling, Arkkio/MST/virtual-work forces/torques + nodal FE loads (`omp_nodes_ext_force`),
+//!   spatial `mag_field_probe` signals, and `MagViz` + harmonic `FieldResult` outputs.
+//! * **Tier 2 (`fem3d_scalar`, `fem3d_edge`):** 3D multi-region `Tet4`/`Tet10` domains dispatching
+//!   between scalar potential ($\phi_m / \phi_r$ + `BiotSavartField`) and $H(\text{curl})$ $\mathbf{A}$–$V$
+//!   edge elements with tree-cotree gauge and solenoidal coil currents, exporting `Mag3dViz` and
+//!   harmonic `FieldResult`.
+//!
+//! All quantities use SI units: $\mathbf{B}$ [T], $\mathbf{H}$ [A/m], $\Phi$ [Wb], $\Psi$ [Wb],
+//! $\mathcal{F}$ [A·turns], $\mathcal{R}$ [1/H], $\sigma$ [S/m], energy [J], power [W], force [N],
+//! torque [N·m], temperatures in K internally (converted to °C for magnetic material laws).
+
+use super::axi::{AxiModel, AxiSolution, BcAxi, RegionPropAxi, WindingAxi};
+use super::biotsavart::{
+    BiotSavartField, BiotSavartSource, CircularLoop, CoaxialSolenoid, RectCoilLoop,
+};
+use super::fem2d::{
+    Bc2D, Fem2dModel, Fem2dSolution, HarmonicExcitation, RegionProp2D, TransientExcitation,
+    Winding2D,
+};
+use super::fem3d_edge::{
+    EdgeDirichletBc, EdgeDirichletComplexBc, EdgeGauge, EdgeHarmonicConfig, EdgeRegionSpec,
+    EdgeStaticConfig, EdgeTransientSolver, EdgeTransientStepConfig, force_mst_edge,
+    force_virtual_work_edge, lorentz_force_and_torque, recover_node_b_tet4, solve_edge_harmonic,
+    solve_edge_static,
+};
+use super::fem3d_scalar::{
+    ScalarDirichletBc, ScalarFormulation, ScalarRegionSpec, ScalarResult, ScalarSolveConfig,
+    force_mst_scalar, force_virtual_work_scalar, solve_scalar_3d,
+};
+use super::force::{
+    EmLoad, arkkio_torque_2d, inductance_matrix_2d, inductance_matrix_axi, mst_circle_2d,
+    nodal_forces_2d, nodal_forces_axi, virtual_work_2d, virtual_work_axi_fz,
+};
+use super::gauge::{EdgeMesh, solve_solenoidal_coil_cut, solve_solenoidal_coil_terminals};
+use super::loss::{CoreLossModel, JilesAthertonParams, JilesAthertonState};
+use super::materials::{BhCurve, MagMaterial, PmSpec};
+use super::reluctance::{
+    AcMmfExcitation, CoreBranch, FluxProbeBranch, FringingModel, MagBranch,
+    MmfBranch, PmBranch, ReluctanceBranch, ReluctanceNetwork, ReluctanceSolution,
+    TransientMmfExcitation,
+};
+use super::sliding::{SlidingGeometry, SlidingInterface, SlidingModel2D};
+use super::viz::{
+    CoreBhViz, Mag3dDomainViz, Mag3dFrame, Mag3dViz, MagDomainViz, MagFrame, MagIslandViz,
+    MagProbeViz, MagRegionKind, MagViz, ReluctanceBranchViz, ReluctanceFrameViz,
+    build_harmonic_field_result, build_harmonic_field_result_2d,
+};
+use super::{MU0, is_magnetic};
+use crate::assemble::{Built, Ctx, NodeSet, Probe, P};
+use crate::chrono::FrameRef;
+use crate::circuit::engine::{Circuit, Coef, Kind};
+use crate::circuit::waveform::Waveform;
+use crate::fe::geom::{Region, Solid};
+use crate::fe::mesh2d::mesh_multiregion_2d;
+use crate::fe::mesh3d::mesh_multiregion_3d;
+use crate::fe::{ElemShape, Feature, Mesh, MeshParams};
+use crate::library::{self, Domain};
+use crate::model::{FnSpec, Project, Study, StudyKind};
+use crate::validate::Issue;
+use crate::wbm_link::{FieldResult, Spectrum};
+use num_complex::Complex64 as C64;
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+const K0: f64 = 273.15;
+
+/// Electrical circuit port created by `circuit::link::build` for each `mag_mmf` / `mag_winding`
+/// wired to `Domain::Electric`.
+///
+/// Represents the Thevenin branch $V_p - V_n = R_{\text{th}}\, i + V_{\text{hist}}$ via a
+/// series resistor `r_elem` (`p -> mid`) and voltage source `v_elem` (`mid -> n`).
+#[derive(Clone, Debug)]
+pub struct MagCircuitPort {
+    pub comp_id: u32,
+    pub comp_name: String,
+    pub r_elem: usize,
+    pub v_elem: usize,
+    pub p: usize,
+    pub n: usize,
+}
+
+/// Thermal energy accumulator and temperature feedback hook for `Domain::Heat` coupling.
+///
+/// Matches `omp/src/circuit/thermal.rs` / `thermal_net.rs`:
+/// * Accumulates electromagnetic losses (`loss_j` [J]) over each step,
+/// * Feeds mean power $P = \Delta E / \Delta t$ into the attached `thermal_net` external node
+///   (with energy-debt bookkeeping so staggered exchanges conserve energy),
+/// * Receives updated temperatures via [`MagHeatHook::set_temp_k`].
+#[derive(Clone, Debug)]
+pub struct MagHeatHook {
+    pub comp_id: u32,
+    pub comp_name: String,
+    pub ext_idx: Option<usize>,
+    /// Accumulated electromagnetic loss energy over the current step [J].
+    pub loss_j: f64,
+    /// Last instantaneous loss power [W].
+    pub power_w: f64,
+    /// Present temperature [K].
+    pub temp_k: f64,
+    /// Peak temperature observed [K].
+    pub t_max_k: f64,
+    /// Running energy debt settled against `thermal_net` [J].
+    debt_j: f64,
+    last_q_sent: f64,
+    last_dt: f64,
+}
+
+impl MagHeatHook {
+    pub fn new(comp_id: u32, comp_name: String, ext_idx: Option<usize>, t0_k: f64) -> Self {
+        Self {
+            comp_id,
+            comp_name,
+            ext_idx,
+            loss_j: 0.0,
+            power_w: 0.0,
+            temp_k: t0_k,
+            t_max_k: t0_k,
+            debt_j: 0.0,
+            last_q_sent: 0.0,
+            last_dt: 0.0,
+        }
+    }
+
+    pub fn add_loss_power(&mut self, power_w: f64, dt: f64) {
+        self.power_w = power_w.max(0.0);
+        if dt > 0.0 {
+            self.loss_j += self.power_w * dt;
+        }
+    }
+
+    pub fn take_loss_j(&mut self) -> f64 {
+        std::mem::take(&mut self.loss_j)
+    }
+
+    pub fn set_temp_k(&mut self, t_k: f64) {
+        if t_k.is_finite() && t_k > 0.0 {
+            self.temp_k = t_k;
+            self.t_max_k = self.t_max_k.max(t_k);
+        }
+    }
+
+    pub fn temp_c(&self) -> f64 {
+        self.temp_k - K0
+    }
+}
+
+/// Inline JSON region specification for multi-region 2D/Axi/3D FE domains when no `GeometryAsset`
+/// is bound (or to supply material overrides by region name/id).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MagInlineRegion {
+    #[serde(default)]
+    pub id: Option<u32>,
+    pub name: String,
+    #[serde(default = "default_air_name")]
+    pub material: String,
+    #[serde(default)]
+    pub features: Vec<Feature>,
+    #[serde(default)]
+    pub sigma: Option<f64>,
+    #[serde(default)]
+    pub j_src: Option<f64>,
+    #[serde(default)]
+    pub pm_dir: Option<[f64; 3]>,
+    #[serde(default)]
+    pub bh_points: Option<Vec<[f64; 2]>>,
+    #[serde(default)]
+    pub use_total_potential: Option<bool>,
+}
+
+fn default_air_name() -> String {
+    "Air".into()
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum RegionsJsonInput {
+    List(Vec<MagInlineRegion>),
+    Obj {
+        regions: Vec<MagInlineRegion>,
+    },
+}
+
+/// Exported flux-linkage and torque look-up tables $\Psi_d(i_d, i_q, \theta), \Psi_q(i_d, i_q, \theta), T(i_d, i_q, \theta)$
+/// for coupling Tier 1 FEA characterization into `el_pmsm` / `el_srm` / `el_bldc` drive simulations.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MachineLut {
+    pub domain: String,
+    pub pole_pairs: i32,
+    pub angles_rad: Vec<f64>,
+    pub id_grid: Vec<f64>,
+    pub iq_grid: Vec<f64>,
+    pub psi_d: Vec<Vec<Vec<f64>>>,
+    pub psi_q: Vec<Vec<Vec<f64>>>,
+    pub torque: Vec<Vec<Vec<f64>>>,
+}
+
+/// Read-only field summary returned by `MagRuntime::summary` (used by MCP `get_mag_field_summary`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct MagFieldSummary {
+    pub domains: Vec<MagDomainSummary>,
+    pub total_stored_energy_j: f64,
+    pub total_coenergy_j: f64,
+    pub peak_b_t: f64,
+    pub total_core_loss_w: f64,
+    pub total_eddy_loss_w: f64,
+    pub total_copper_loss_w: f64,
+    pub min_demag_margin_pct: f64,
+    pub demagnetized: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct MagDomainSummary {
+    pub comp: String,
+    pub kind: String,
+    pub stored_energy_j: f64,
+    pub coenergy_j: f64,
+    pub peak_b_t: f64,
+    pub core_loss_w: f64,
+    pub eddy_loss_w: f64,
+    pub copper_loss_w: f64,
+    pub forces_n: Vec<(String, [f64; 3])>,
+    pub torques_nm: Vec<(String, [f64; 3])>,
+    pub inductance_h: Vec<Vec<f64>>,
+    pub min_demag_margin_pct: f64,
+    pub demagnetized: bool,
+}
+
+// ===================================================================================================
+// Internal Runtime State Structures
+// ===================================================================================================
+
+#[derive(Clone, Debug)]
+enum MotionTarget {
+    None,
+    Shaft { sid: i32, item: i32, theta0: f64 },
+    Body { bid: i32, pos0: [f64; 3], fns: [i32; 6] },
+    #[allow(dead_code)]
+    FePart { set: Arc<NodeSet> },
+}
+
+#[derive(Clone, Debug)]
+struct ReluctanceGapLink {
+    branch_idx: usize,
+    #[allow(dead_code)]
+    comp_id: u32,
+    comp_name: String,
+    axis: [f64; 3],
+    target: MotionTarget,
+    last_disp: f64,
+    last_force: f64,
+    out_base: usize,
+}
+
+#[derive(Clone, Debug)]
+struct MmfBinding {
+    branch_idx: usize,
+    #[allow(dead_code)]
+    mmf_idx: usize,
+    comp_id: u32,
+    comp_name: String,
+    imposed: bool,
+    i_src: FnSpec,
+    ac_mag: f64,
+    ac_phase_deg: f64,
+    elec_wired: bool,
+    heat_idx: Option<usize>,
+    out_base: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CoreBinding {
+    branch_idx: usize,
+    #[allow(dead_code)]
+    comp_id: u32,
+    comp_name: String,
+    heat_idx: Option<usize>,
+    viz_idx: usize,
+    out_base: usize,
+    t_hist: Vec<f64>,
+    b_hist: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct PmBinding {
+    branch_idx: usize,
+    #[allow(dead_code)]
+    comp_id: u32,
+    comp_name: String,
+    heat_idx: Option<usize>,
+    out_base: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Probe0dBinding {
+    branch_idx: usize,
+    #[allow(dead_code)]
+    comp_id: u32,
+    comp_name: String,
+    out_base: usize,
+}
+
+struct Island0D {
+    name: String,
+    net: ReluctanceNetwork,
+    mmfs: Vec<MmfBinding>,
+    gaps: Vec<ReluctanceGapLink>,
+    cores: Vec<CoreBinding>,
+    pms: Vec<PmBinding>,
+    probes: Vec<Probe0dBinding>,
+    last_sol: ReluctanceSolution,
+    core_viz: Vec<CoreBhViz>,
+    viz_frames: Vec<ReluctanceFrameViz>,
+}
+
+#[derive(Clone, Debug)]
+struct FeWindingMeta {
+    comp_id: u32,
+    comp_name: String,
+    winding_idx: usize,
+    on_rotor: bool,
+    turns: f64,
+    polarity: f64,
+    r_dc: f64,
+    r_end: f64,
+    l_end: f64,
+    sigma: f64,
+    alpha_r: f64,
+    t_ref: f64,
+    temp_c: f64,
+    solid: bool,
+    elec_wired: bool,
+    i_src: FnSpec,
+    ac_mag: f64,
+    ac_phase_deg: f64,
+    heat_idx: Option<usize>,
+    regions: Vec<u32>,
+    return_regions: Vec<u32>,
+    coil_shape: String,
+    center: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    r_outer: f64,
+    coil_len: f64,
+    /// Unit-current solenoidal J_s [A/m² per A·turn] for 3D edge elements.
+    edge_js_unit: Option<Vec<[f64; 3]>>,
+    last_i: f64,
+    prev_i: f64,
+    last_psi: f64,
+    prev_psi: f64,
+    has_prev: bool,
+    out_base: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FeMagnetMeta {
+    #[allow(dead_code)]
+    comp_id: u32,
+    #[allow(dead_code)]
+    comp_name: String,
+    region_ids: Vec<u32>,
+    #[allow(dead_code)]
+    spec: PmSpec,
+    dir_mode: String,
+    dir: [f64; 3],
+    pole_pairs: i32,
+    origin: [f64; 3],
+    heat_idx: Option<usize>,
+    temp_c: f64,
+    out_base: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FeMotionMeta {
+    comp_name: String,
+    region_ids: Vec<u32>,
+    air_region_ids: Vec<u32>,
+    rotational: bool,
+    axis: [f64; 3],
+    origin: [f64; 3],
+    sym_mult: f64,
+    virtual_work: bool,
+    map_fe_loads: bool,
+    target_shaft: Option<(i32, i32, f64)>,
+    target_body: Option<(i32, [f64; 3], [i32; 6])>,
+    target_fe: Option<Arc<NodeSet>>,
+    /// Precomputed mapping from magnetic node indices to structural FE target indices & weights.
+    fe_node_map: Vec<(usize, Vec<(usize, f64)>)>,
+    last_load: EmLoad,
+    last_disp: f64,
+    last_vel: f64,
+    out_base: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FeProbeMeta {
+    comp_name: String,
+    pos: [f64; 3],
+    component: String,
+    #[allow(dead_code)]
+    radius: f64,
+    out_base: usize,
+}
+
+enum DomainSolver {
+    Planar {
+        model: Fem2dModel,
+        last_sol: Fem2dSolution,
+        frames: Vec<MagFrame>,
+    },
+    PlanarSliding {
+        model: SlidingModel2D,
+        last_stator: Fem2dSolution,
+        last_rotor: Fem2dSolution,
+        stator_frames: Vec<MagFrame>,
+        rotor_frames: Vec<MagFrame>,
+        stator_region_names: Vec<String>,
+        stator_region_kinds: Vec<MagRegionKind>,
+        rotor_region_names: Vec<String>,
+        rotor_region_kinds: Vec<MagRegionKind>,
+        shift: f64,
+    },
+    Axi {
+        model: AxiModel,
+        last_sol: AxiSolution,
+        frames: Vec<MagFrame>,
+    },
+    Scalar3D {
+        mesh: Mesh,
+        materials: Vec<MagMaterial>,
+        region_specs: Vec<ScalarRegionSpec>,
+        dirichlet: Vec<ScalarDirichletBc>,
+        formulation: ScalarFormulation,
+        last_sol: ScalarResult,
+        frames: Vec<Mag3dFrame>,
+    },
+    Edge3D {
+        mesh: Mesh,
+        edge_mesh: EdgeMesh,
+        materials: Vec<MagMaterial>,
+        region_specs: Vec<EdgeRegionSpec>,
+        gauge: EdgeGauge,
+        dirichlet_a: Vec<EdgeDirichletBc>,
+        transient: EdgeTransientSolver,
+        last_b: Vec<[f64; 3]>,
+        last_h: Vec<[f64; 3]>,
+        last_je: Vec<[f64; 3]>,
+        last_loss: Vec<f64>,
+        last_energy: f64,
+        last_coenergy: f64,
+        last_eddy_loss: f64,
+        last_max_b: f64,
+        frames: Vec<Mag3dFrame>,
+    },
+}
+
+struct FeDomain {
+    #[allow(dead_code)]
+    comp_id: u32,
+    comp_name: String,
+    kind: String,
+    formulation: String,
+    #[allow(dead_code)]
+    harmonic_freq_hz: f64,
+    region_names: Vec<String>,
+    region_kinds: Vec<MagRegionKind>,
+    #[allow(dead_code)]
+    region_id_by_name: HashMap<String, u32>,
+    solver: DomainSolver,
+    windings: Vec<FeWindingMeta>,
+    magnets: Vec<FeMagnetMeta>,
+    motions: Vec<FeMotionMeta>,
+    probes: Vec<FeProbeMeta>,
+    heat_idx: Option<usize>,
+    last_core_loss_w: f64,
+    last_inductance: Vec<Vec<f64>>,
+    out_base: usize,
+}
+
+/// Complete magnetics runtime attached to `Built::mag`.
+pub struct MagRuntime {
+    islands: Vec<Island0D>,
+    domains: Vec<FeDomain>,
+    heat_hooks: Vec<MagHeatHook>,
+    circuit_ports: HashMap<u32, MagCircuitPort>,
+    /// Shared output vector indexed by `Probe::Mag(idx)`.
+    pub out: Vec<f64>,
+    /// True when the model contains no Chrono mechanical/FE parts (`pure` magnetic + circuit + thermal).
+    pub pure: bool,
+    /// Map from `mag_field_probe` / `mag_flux_probe` component name to its signal channel index in `out`.
+    pub signal_channels: HashMap<String, usize>,
+    last_t: f64,
+}
+
+// ===================================================================================================
+// Utility & Parsing Helpers
+// ===================================================================================================
+
+fn norm3(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+fn unit3(a: [f64; 3]) -> [f64; 3] {
+    let n = norm3(a);
+    if n > 1e-18 {
+        [a[0] / n, a[1] / n, a[2] / n]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn parse_bh_fn(spec: &FnSpec) -> Result<BhCurve, String> {
+    let pts = match spec {
+        FnSpec::Table { pts } | FnSpec::File { pts, .. } => pts.clone(),
+        _ => {
+            return Err("custom B-H curve must be a Table or File of (H, B) points".into());
+        }
+    };
+    BhCurve::from_table(pts)
+}
+
+fn parse_pm_spec(p: &P) -> Result<PmSpec, String> {
+    let grade = p.choice("grade");
+    let mut spec = if grade == "Custom" {
+        PmSpec {
+            br0: p.num("Br")?,
+            mu_rec: p.num("mu_rec")?,
+            hcj0: p.num("Hcj")?,
+            alpha_br: p.num("alpha_Br")?,
+            alpha_hcj: p.num("alpha_Hcj")?,
+            t_ref: p.num("T_ref")?,
+        }
+    } else {
+        let mut s = PmSpec::preset(&grade);
+        if let Ok(abr) = p.num("alpha_Br") {
+            s.alpha_br = abr;
+        }
+        if let Ok(ah) = p.num("alpha_Hcj") {
+            s.alpha_hcj = ah;
+        }
+        if let Ok(tr) = p.num("T_ref") {
+            s.t_ref = tr;
+        }
+        s
+    };
+    spec.mu_rec = spec.mu_rec.max(1e-3);
+    Ok(spec)
+}
+
+fn parse_regions_json(comp: &crate::model::Component, p: &P) -> Result<Vec<MagInlineRegion>, String> {
+    let raw = if let Some(s) = comp.mag_regions.as_deref()
+        && !s.trim().is_empty()
+    {
+        s.to_string()
+    } else {
+        p.text("regions")
+    };
+    if raw.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let parsed: RegionsJsonInput = serde_json::from_str(&raw)
+        .map_err(|e| format!("{}: invalid regions JSON: {e}", comp.name))?;
+    Ok(match parsed {
+        RegionsJsonInput::List(v) => v,
+        RegionsJsonInput::Obj { regions } => regions,
+    })
+}
+
+fn classify_region_kind(mat: &MagMaterial, name: &str, has_winding: bool) -> MagRegionKind {
+    if mat.pm.is_some() {
+        return MagRegionKind::Magnet;
+    }
+    if has_winding {
+        return MagRegionKind::Winding;
+    }
+    let l = name.to_ascii_lowercase();
+    if !mat.bh.is_linear() || l.contains("core") || l.contains("iron") || l.contains("steel") || l.contains("rotor") || l.contains("stator") {
+        if mat.bh.is_linear() && mat.sigma > 1e4 {
+            return MagRegionKind::Conductor;
+        }
+        if !mat.bh.is_linear() {
+            return MagRegionKind::Core;
+        }
+    }
+    if mat.sigma > 1e3 {
+        return MagRegionKind::Conductor;
+    }
+    MagRegionKind::Air
+}
+
+fn material_from_inline(r: &MagInlineRegion) -> Result<MagMaterial, String> {
+    let mut mat = MagMaterial::preset(&r.material);
+    if let Some(pts) = &r.bh_points {
+        mat.bh = BhCurve::from_table(pts.clone())?;
+        mat.name = r.name.clone();
+    }
+    if let Some(s) = r.sigma {
+        mat.sigma = s.max(0.0);
+    }
+    Ok(mat)
+}
+
+fn resolve_region_list(spec_text: &str, by_name: &HashMap<String, u32>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for tok in spec_text.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(&rid) = by_name.get(&tok.to_ascii_lowercase()) {
+            out.push(rid);
+        } else if let Ok(id) = tok.parse::<u32>() {
+            out.push(id);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn compute_pm_dir_2d(mode: &str, base: [f64; 3], pole_pairs: i32, origin: [f64; 3], centroid: [f64; 2]) -> [f64; 2] {
+    match mode {
+        "Radial" => {
+            let rx = centroid[0] - origin[0];
+            let ry = centroid[1] - origin[1];
+            let r = rx.hypot(ry).max(1e-12);
+            let theta = ry.atan2(rx);
+            let sgn = if pole_pairs > 0 {
+                let sector = (theta.rem_euclid(2.0 * PI) / (PI / pole_pairs as f64)).floor() as i32;
+                if sector % 2 == 0 { 1.0 } else { -1.0 }
+            } else {
+                1.0
+            };
+            [sgn * rx / r, sgn * ry / r]
+        }
+        "Halbach" => {
+            let rx = centroid[0] - origin[0];
+            let ry = centroid[1] - origin[1];
+            let theta = ry.atan2(rx);
+            let p = pole_pairs.max(1) as f64;
+            let ang = (p + 1.0) * theta;
+            [ang.cos(), ang.sin()]
+        }
+        _ => {
+            let l = base[0].hypot(base[1]).max(1e-12);
+            [base[0] / l, base[1] / l]
+        }
+    }
+}
+
+fn compute_pm_dir_3d(mode: &str, base: [f64; 3], pole_pairs: i32, origin: [f64; 3], centroid: [f64; 3]) -> [f64; 3] {
+    match mode {
+        "Radial" => {
+            let d = sub3(centroid, origin);
+            let r = d[0].hypot(d[1]).max(1e-12);
+            let theta = d[1].atan2(d[0]);
+            let sgn = if pole_pairs > 0 {
+                let sector = (theta.rem_euclid(2.0 * PI) / (PI / pole_pairs as f64)).floor() as i32;
+                if sector % 2 == 0 { 1.0 } else { -1.0 }
+            } else {
+                1.0
+            };
+            [sgn * d[0] / r, sgn * d[1] / r, 0.0]
+        }
+        "Halbach" => {
+            let d = sub3(centroid, origin);
+            let theta = d[1].atan2(d[0]);
+            let p = pole_pairs.max(1) as f64;
+            let ang = (p + 1.0) * theta;
+            [ang.cos(), ang.sin(), 0.0]
+        }
+        _ => unit3(base),
+    }
+}
+
+fn outer_boundary_edges_2d(mesh: &Mesh) -> Vec<[u32; 3]> {
+    let is_tri6 = mesh.shape == ElemShape::Tri6;
+    mesh.bfaces
+        .iter()
+        .map(|bf| {
+            let n0 = bf.nodes[0];
+            let n1 = bf.nodes[1];
+            let mid = if is_tri6 && bf.nodes.len() >= 3 { bf.nodes[2] } else { u32::MAX };
+            [n0, n1, mid]
+        })
+        .collect()
+}
+
+fn outer_boundary_nodes(mesh: &Mesh) -> Vec<u32> {
+    mesh.boundary
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| b.then_some(i as u32))
+        .collect()
+}
+
+/// Splits a conforming multi-region 2D mesh into stator and rotor sub-meshes for sliding-band
+/// mortar coupling, returning `(stator_mesh, rotor_mesh, stator_edges, rotor_edges, s_map, r_map)`.
+#[allow(clippy::type_complexity)]
+fn split_sliding_meshes(
+    mesh: &Mesh,
+    rotor_regions: &[u32],
+) -> Result<(Mesh, Mesh, Vec<[u32; 3]>, Vec<[u32; 3]>, HashMap<u32, u32>, HashMap<u32, u32>), String> {
+    let rotor_set: HashSet<u32> = rotor_regions.iter().copied().collect();
+    let is_tri6 = mesh.shape == ElemShape::Tri6;
+
+    // Group elements into rotor vs stator
+    let mut stator_elems = Vec::new();
+    let mut stator_regs = Vec::new();
+    let mut rotor_elems = Vec::new();
+    let mut rotor_regs = Vec::new();
+
+    // Map sorted corner pair -> (side: 0=stator/1=rotor, edge nodes)
+    let mut edge_sides: HashMap<[u32; 2], (bool, bool, [u32; 3])> = HashMap::new();
+    let lin_edges = [[0usize, 1], [1, 2], [2, 0]];
+
+    for (ei, elem) in mesh.elems.iter().enumerate() {
+        let rid = mesh.elem_region_of(ei);
+        let is_rot = rotor_set.contains(&rid);
+        if is_rot {
+            rotor_elems.push(elem.clone());
+            rotor_regs.push(rid);
+        } else {
+            stator_elems.push(elem.clone());
+            stator_regs.push(rid);
+        }
+        for (li, &[a, b]) in lin_edges.iter().enumerate() {
+            let na = elem[a];
+            let nb = elem[b];
+            let mid = if is_tri6 { elem[3 + li] } else { u32::MAX };
+            let key = if na < nb { [na, nb] } else { [nb, na] };
+            let ent = edge_sides.entry(key).or_insert((false, false, [na, nb, mid]));
+            if is_rot {
+                ent.1 = true;
+            } else {
+                ent.0 = true;
+            }
+        }
+    }
+    if rotor_elems.is_empty() || stator_elems.is_empty() {
+        return Err("sliding-band split requires both non-empty rotor and stator regions".into());
+    }
+
+    let build_sub = |elems: Vec<Vec<u32>>, regs: Vec<u32>| -> (Mesh, HashMap<u32, u32>) {
+        let mut old_to_new: HashMap<u32, u32> = HashMap::new();
+        let mut nodes = Vec::new();
+        let mut mapped_elems = Vec::with_capacity(elems.len());
+        for e in elems {
+            let mut ne = Vec::with_capacity(e.len());
+            for nd in e {
+                let nid = *old_to_new.entry(nd).or_insert_with(|| {
+                    let id = nodes.len() as u32;
+                    nodes.push(mesh.nodes[nd as usize]);
+                    id
+                });
+                ne.push(nid);
+            }
+            mapped_elems.push(ne);
+        }
+        let mut m = Mesh {
+            nodes,
+            elems: mapped_elems,
+            shape: mesh.shape,
+            elem_region: regs,
+            ..Default::default()
+        };
+        m.finalize();
+        (m, old_to_new)
+    };
+
+    let (stator_mesh, s_map) = build_sub(stator_elems, stator_regs);
+    let (rotor_mesh, r_map) = build_sub(rotor_elems, rotor_regs);
+
+    let mut stator_edges = Vec::new();
+    let mut rotor_edges = Vec::new();
+    for (_, (has_s, has_r, ed)) in edge_sides {
+        if has_s && has_r {
+            let mid_s = if ed[2] == u32::MAX { u32::MAX } else { s_map[&ed[2]] };
+            let mid_r = if ed[2] == u32::MAX { u32::MAX } else { r_map[&ed[2]] };
+            stator_edges.push([s_map[&ed[0]], s_map[&ed[1]], mid_s]);
+            rotor_edges.push([r_map[&ed[0]], r_map[&ed[1]], mid_r]);
+        }
+    }
+    if stator_edges.is_empty() {
+        return Err("no shared air-gap interface edges found between stator and rotor regions".into());
+    }
+    Ok((stator_mesh, rotor_mesh, stator_edges, rotor_edges, s_map, r_map))
+}
+
+/// Builds a 2D/Axi/3D multi-region mesh from either `Component::geom` (`GeometryAsset`) or
+/// inline `regions` JSON.
+#[allow(clippy::type_complexity)]
+fn build_domain_mesh(
+    comp: &crate::model::Component,
+    p: &P,
+    dim: u8,
+    shape: ElemShape,
+    size: f64,
+    inline_regs: &[MagInlineRegion],
+) -> Result<(Mesh, Vec<String>, Vec<MagMaterial>, Vec<bool>), String> {
+    if let Some(gr) = &comp.geom {
+        let asset = p
+            .project
+            .geometry(gr.asset_id)
+            .ok_or_else(|| format!("{}: referenced GeometryAsset {} not found", comp.name, gr.asset_id))?;
+        let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+        let mut spec = asset.mesh_spec.clone().unwrap_or_default();
+        spec.enabled = true;
+        spec.shape = shape;
+        if size > 0.0 {
+            spec.size = size;
+            spec.min_size = (0.25 * size).min(spec.min_size.max(1e-7));
+        }
+        let mesh = crate::geom::mesh::mesh_asset_with_spec(
+            asset,
+            &spec,
+            &env,
+            Some(&p.project.geometries),
+            None,
+        )?;
+        let mut names = Vec::new();
+        let mut mats = Vec::new();
+        let mut use_total = Vec::new();
+        if asset.regions.is_empty() {
+            names.push("air".into());
+            mats.push(MagMaterial::air());
+            use_total.push(false);
+        } else {
+            for (idx, tag) in asset.regions.iter().enumerate() {
+                let rname = if tag.name.trim().is_empty() {
+                    format!("region_{idx}")
+                } else {
+                    tag.name.clone()
+                };
+                if let Some(ov) = inline_regs
+                    .iter()
+                    .find(|ir| ir.id == Some(idx as u32) || ir.name.eq_ignore_ascii_case(&rname))
+                {
+                    let mat = material_from_inline(ov)?;
+                    let tot = ov.use_total_potential.unwrap_or_else(|| !mat.bh.is_linear() || mat.pm.is_some());
+                    names.push(rname);
+                    mats.push(mat);
+                    use_total.push(tot);
+                } else {
+                    let mat = MagMaterial::preset(&rname);
+                    let tot = !mat.bh.is_linear() || mat.pm.is_some();
+                    names.push(rname);
+                    mats.push(mat);
+                    use_total.push(tot);
+                }
+            }
+        }
+        return Ok(((*mesh).clone(), names, mats, use_total));
+    }
+
+    if inline_regs.is_empty() {
+        return Err(format!(
+            "{}: bind a GeometryAsset or provide inline 'regions' JSON",
+            comp.name
+        ));
+    }
+
+    let mp = MeshParams {
+        shape,
+        size: size.max(1e-5),
+        min_size: (0.25 * size).max(1e-6),
+        growth: 1.35,
+    };
+    let mut names = Vec::with_capacity(inline_regs.len());
+    let mut mats = Vec::with_capacity(inline_regs.len());
+    let mut use_total = Vec::with_capacity(inline_regs.len());
+
+    if dim == 2 {
+        let mut regs2 = Vec::with_capacity(inline_regs.len());
+        for (idx, ir) in inline_regs.iter().enumerate() {
+            let rid = ir.id.unwrap_or(idx as u32);
+            let r = Region::new(&ir.features)
+                .map_err(|e| format!("{}: region '{}': {e}", comp.name, ir.name))?;
+            let mat = material_from_inline(ir)?;
+            let tot = ir.use_total_potential.unwrap_or_else(|| !mat.bh.is_linear() || mat.pm.is_some());
+            regs2.push((rid, r));
+            names.push(ir.name.clone());
+            mats.push(mat);
+            use_total.push(tot);
+        }
+        let mesh = mesh_multiregion_2d(&regs2, &mp, None)?;
+        Ok((mesh, names, mats, use_total))
+    } else {
+        let mut regs3 = Vec::with_capacity(inline_regs.len());
+        for (idx, ir) in inline_regs.iter().enumerate() {
+            let rid = ir.id.unwrap_or(idx as u32);
+            let s = Solid::new(&ir.features)
+                .map_err(|e| format!("{}: region '{}': {e}", comp.name, ir.name))?;
+            let mat = material_from_inline(ir)?;
+            let tot = ir.use_total_potential.unwrap_or_else(|| !mat.bh.is_linear() || mat.pm.is_some());
+            regs3.push((rid, s));
+            names.push(ir.name.clone());
+            mats.push(mat);
+            use_total.push(tot);
+        }
+        let mesh = mesh_multiregion_3d(&regs3, &mp, None)?;
+        Ok((mesh, names, mats, use_total))
+    }
+}
+
+fn build_solenoidal_coil_for_3d_region(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    region_ids: &[u32],
+    axis: [f64; 3],
+    center: [f64; 3],
+    turns: f64,
+    polarity: f64,
+) -> Option<Vec<[f64; 3]>> {
+    let reg_set: HashSet<u32> = region_ids.iter().copied().collect();
+    let coil_elems: Vec<usize> = (0..mesh.elems.len())
+        .filter(|&ei| reg_set.contains(&mesh.elem_region_of(ei)))
+        .collect();
+    if coil_elems.is_empty() {
+        return None;
+    }
+    let ax = unit3(axis);
+    let hint = if ax[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let u = unit3(cross3(hint, ax));
+    let v = cross3(ax, u);
+    let gate = |cen: [f64; 3]| dot3(sub3(cen, center), u) > 0.0;
+    if let Ok(res) = solve_solenoidal_coil_cut(
+        mesh,
+        edge_mesh,
+        &coil_elems,
+        1.0,
+        center,
+        v,
+        Some(&gate),
+        turns * polarity,
+    ) {
+        return Some(res.elem_js);
+    }
+
+    // Fallback: open-terminal Laplace solve along `ax` between extreme coil nodes
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut active_nodes = HashSet::new();
+    for &ei in &coil_elems {
+        for &nd in &mesh.elems[ei] {
+            active_nodes.insert(nd);
+            let s = dot3(sub3(mesh.nodes[nd as usize], center), ax);
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+    }
+    let span = (hi - lo).max(1e-9);
+    let inlet: Vec<u32> = active_nodes
+        .iter()
+        .copied()
+        .filter(|&nd| dot3(sub3(mesh.nodes[nd as usize], center), ax) <= lo + 0.05 * span)
+        .collect();
+    let outlet: Vec<u32> = active_nodes
+        .iter()
+        .copied()
+        .filter(|&nd| dot3(sub3(mesh.nodes[nd as usize], center), ax) >= hi - 0.05 * span)
+        .collect();
+    if !inlet.is_empty()
+        && !outlet.is_empty()
+        && let Ok(res) = solve_solenoidal_coil_terminals(
+            mesh,
+            edge_mesh,
+            &coil_elems,
+            1.0,
+            &inlet,
+            &outlet,
+            turns * polarity,
+        )
+    {
+        return Some(res.elem_js);
+    }
+    None
+}
+
+// ===================================================================================================
+// Build Phase (assemble)
+// ===================================================================================================
+
+fn find_uf(p: &mut [usize], mut i: usize) -> usize {
+    while p[i] != i {
+        p[i] = p[p[i]];
+        i = p[i];
+    }
+    i
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    shaft_interfaces: &HashMap<(u32, String), i32>,
+    mech_interfaces: &HashMap<(u32, String), FrameRef>,
+    set_interfaces: &HashMap<(u32, String), Arc<NodeSet>>,
+    thermal: &mut Option<crate::thermal_net::Runtime>,
+    circuit: &Option<crate::circuit::link::Runtime>,
+    circuit_ports_list: &[MagCircuitPort],
+) -> Result<Option<MagRuntime>, String> {
+    let mag_comps: Vec<&crate::model::Component> = project
+        .components
+        .iter()
+        .filter(|c| is_magnetic(&c.kind))
+        .collect();
+    if mag_comps.is_empty() {
+        return Ok(None);
+    }
+
+    let mut circuit_ports = HashMap::new();
+    for port in circuit_ports_list {
+        circuit_ports.insert(port.comp_id, port.clone());
+    }
+    let _ = circuit;
+
+    let mut keys: Vec<(u32, String)> = Vec::new();
+    for c in &mag_comps {
+        for iface in library::interfaces_of(c) {
+            if iface.domain == Domain::Magnetic {
+                keys.push((c.id, iface.name.clone()));
+            }
+        }
+    }
+    let key_idx: HashMap<(u32, String), usize> =
+        keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+    let mut parent: Vec<usize> = (0..keys.len()).collect();
+    for con in &project.connections {
+        if let (Some(&ia), Some(&ib)) = (
+            key_idx.get(&(con.a.comp, con.a.interface.clone())),
+            key_idx.get(&(con.b.comp, con.b.interface.clone())),
+        ) {
+            let ra = find_uf(&mut parent, ia);
+            let rb = find_uf(&mut parent, ib);
+            parent[ra] = rb;
+        }
+    }
+
+    // Group magnetic nets and component-level connected islands
+    let mut net_root: HashMap<usize, usize> = HashMap::new();
+    let mut net_of: HashMap<(u32, String), usize> = HashMap::new();
+    let mut net_members: Vec<Vec<(u32, String)>> = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let r = find_uf(&mut parent, i);
+        let nid = *net_root.entry(r).or_insert_with(|| {
+            net_members.push(vec![]);
+            net_members.len() - 1
+        });
+        net_members[nid].push(k.clone());
+        net_of.insert(k.clone(), nid);
+    }
+
+    // Connected islands across 0D components (merging nodes connected by 2-pin 0D branches)
+    let tier0_comps: Vec<&crate::model::Component> = mag_comps
+        .iter()
+        .copied()
+        .filter(|c| {
+            matches!(
+                c.kind.as_str(),
+                "mag_ground" | "mag_mmf" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_flux_probe"
+            )
+        })
+        .collect();
+    let mut net_parent: Vec<usize> = (0..net_members.len()).collect();
+    for c in &tier0_comps {
+        if c.kind == "mag_ground" {
+            continue;
+        }
+        if let (Some(&na), Some(&nb)) = (
+            net_of.get(&(c.id, "a".into())),
+            net_of.get(&(c.id, "b".into())),
+        ) {
+            let ra = find_uf(&mut net_parent, na);
+            let rb = find_uf(&mut net_parent, nb);
+            net_parent[ra] = rb;
+        }
+    }
+
+    let mut island_roots: HashMap<usize, usize> = HashMap::new();
+    let mut island_nets: Vec<Vec<usize>> = Vec::new();
+    for (nid, members) in net_members.iter().enumerate() {
+        let is_tier0 = members.iter().any(|(cid, _)| {
+            tier0_comps.iter().any(|c| c.id == *cid)
+        });
+        if !is_tier0 {
+            continue;
+        }
+        let r = find_uf(&mut net_parent, nid);
+        let ii = *island_roots.entry(r).or_insert_with(|| {
+            island_nets.push(vec![]);
+            island_nets.len() - 1
+        });
+        island_nets[ii].push(nid);
+    }
+
+    let mut out = Vec::<f64>::new();
+    let mut heat_hooks = Vec::<MagHeatHook>::new();
+    let mut signal_channels = HashMap::new();
+    let t0_amb_k = project.study.circuit.t_amb + K0;
+
+    let mut attach_heat = |comp: &crate::model::Component| -> Result<Option<(usize, f64)>, String> {
+        let wired = project.connections.iter().any(|con| {
+            (con.a.comp == comp.id && con.a.interface == "heat")
+                || (con.b.comp == comp.id && con.b.interface == "heat")
+        });
+        if !wired {
+            return Ok(None);
+        }
+        let ext_idx = if let Some(th) = thermal.as_mut() {
+            th.ext_attach(comp.id, "heat")?
+        } else {
+            None
+        };
+        let t_k = if let (Some(th), Some(ei)) = (thermal.as_ref(), ext_idx) {
+            th.ext_temp(ei)
+        } else {
+            t0_amb_k
+        };
+        let idx = heat_hooks.len();
+        heat_hooks.push(MagHeatHook::new(comp.id, comp.name.clone(), ext_idx, t_k));
+        Ok(Some((idx, t_k - K0)))
+    };
+
+    // ----------------------------------------------------------------- Build 0D Islands
+    let mut islands = Vec::new();
+    for (isl_idx, nets_in_isl) in island_nets.iter().enumerate() {
+        let mut ground_nets = HashSet::new();
+        let mut isl_comps = Vec::new();
+        let mut seen_c = HashSet::new();
+        for &nid in nets_in_isl {
+            for (cid, _) in &net_members[nid] {
+                if let Some(c) = tier0_comps.iter().copied().find(|x| x.id == *cid) {
+                    if c.kind == "mag_ground" {
+                        ground_nets.insert(nid);
+                    }
+                    if seen_c.insert(*cid) {
+                        isl_comps.push(c);
+                    }
+                }
+            }
+        }
+        if ground_nets.is_empty() {
+            let names: Vec<String> = isl_comps.iter().map(|c| c.name.clone()).collect();
+            return Err(format!(
+                "magnetic reluctance island ({}) has no Magnetic Reference (mag_ground)",
+                names.join(", ")
+            ));
+        }
+
+        let mut node_map: HashMap<usize, usize> = HashMap::new();
+        for &gn in &ground_nets {
+            node_map.insert(gn, 0);
+        }
+        let mut next_node = 1usize;
+        for &nid in nets_in_isl {
+            node_map.entry(nid).or_insert_with(|| {
+                let id = next_node;
+                next_node += 1;
+                id
+            });
+        }
+
+        let mut net = ReluctanceNetwork::new(next_node);
+        let mut mmfs = Vec::new();
+        let mut gaps = Vec::new();
+        let mut cores = Vec::new();
+        let mut pms = Vec::new();
+        let mut probes = Vec::new();
+        let mut core_viz = Vec::new();
+
+        for c in isl_comps {
+            if c.kind == "mag_ground" {
+                continue;
+            }
+            let p = P { comp: c, project, case };
+            let ua = node_map[&net_of[&(c.id, "a".into())]];
+            let ub = node_map[&net_of[&(c.id, "b".into())]];
+            let (h_idx, temp_c) = match attach_heat(c)? {
+                Some((i, tc)) => (Some(i), tc),
+                None => (None, project.study.circuit.t_amb),
+            };
+
+            match c.kind.as_str() {
+                "mag_reluctance" => {
+                    let direct = p.choice("model") == "Direct reluctance";
+                    let br = if direct {
+                        ReluctanceBranch::new_direct(ua, ub, p.num("R_mag")?)
+                    } else {
+                        let fringing = if p.boolean("fringing") {
+                            match p.choice("fringing_model").as_str() {
+                                "McLyman" => FringingModel::McLyman { window_len: p.num("window_len")?.max(1e-6) },
+                                "Carter" => FringingModel::Carter {
+                                    slot_pitch: p.num("slot_pitch")?.max(1e-6),
+                                    slot_opening: p.num("slot_opening")?.max(0.0),
+                                },
+                                _ => FringingModel::SquarePole,
+                            }
+                        } else {
+                            FringingModel::None
+                        };
+                        let mut rb = ReluctanceBranch::new_geometry(
+                            ua,
+                            ub,
+                            p.num("area")?,
+                            p.num("gap")?,
+                            fringing,
+                        );
+                        rb.stroke_scale = p.num("stroke_scale")?;
+                        rb.gap_min = p.num("gap_min")?.max(1e-9);
+                        rb
+                    };
+                    let axis = unit3(p.vec3("axis").unwrap_or([0.0, 0.0, 1.0]));
+                    let mut target = MotionTarget::None;
+                    if let Some(&sid) = shaft_interfaces.get(&(c.id, "shaft".into())) {
+                        let gs = cx.ground_shaft()?;
+                        let item = cx.sim.shaft_couple_add(12, sid, gs, -1, &[], -1, -1)?;
+                        let theta0 = cx.sim.shaft_get(sid)[0];
+                        target = MotionTarget::Shaft { sid, item, theta0 };
+                    } else if let Some(FrameRef::Body(bid)) = mech_interfaces.get(&(c.id, "mech".into())).copied() {
+                        let s = cx.sim.body_get(bid);
+                        let pos0 = [s[0], s[1], s[2]];
+                        let mut fns = [-1i32; 6];
+                        for k in 0..6 {
+                            let fid = cx.sim.function(0, &[0.0])?;
+                            let mut e = [0.0; 3];
+                            e[k % 3] = 1.0;
+                            cx.sim.body_load(bid, k >= 3, [0.0; 3], e, false, fid)?;
+                            fns[k] = fid;
+                        }
+                        target = MotionTarget::Body { bid, pos0, fns };
+                    }
+                    let branch_idx = net.add_branch(MagBranch::Reluctance(br));
+                    let out_base = out.len();
+                    for (lbl, unit) in [
+                        ("flux", "Wb"),
+                        ("flux density", "T"),
+                        ("MMF drop", "A·turns"),
+                        ("reluctance", "1/H"),
+                        ("gap", "m"),
+                        (if matches!(target, MotionTarget::Shaft { .. }) { "torque" } else { "force" },
+                         if matches!(target, MotionTarget::Shaft { .. }) { "N·m" } else { "N" }),
+                        ("energy", "J"),
+                    ] {
+                        let idx = out.len();
+                        out.push(0.0);
+                        cx.add_channel(&c.name, lbl, unit, Probe::Mag(idx));
+                    }
+                    gaps.push(ReluctanceGapLink {
+                        branch_idx,
+                        comp_id: c.id,
+                        comp_name: c.name.clone(),
+                        axis,
+                        target,
+                        last_disp: 0.0,
+                        last_force: 0.0,
+                        out_base,
+                    });
+                }
+                "mag_core" => {
+                    let bh = if p.choice("material") == "Custom" {
+                        parse_bh_fn(&p.func("bh_curve"))?
+                    } else {
+                        BhCurve::preset(&p.choice("material"))
+                    };
+                    let mut cb = CoreBranch::new(
+                        ua,
+                        ub,
+                        p.num("length")?,
+                        p.num("area")?,
+                        p.num("k_stack")?,
+                        bh.clone(),
+                    );
+                    cb.temp_c = temp_c;
+                    match p.choice("loss_model").as_str() {
+                        "Steinmetz" => {
+                            cb.loss_model = CoreLossModel::Steinmetz {
+                                ks: p.num("ks")?,
+                                alpha: p.num("alpha")?,
+                                beta: p.num("beta")?,
+                            };
+                        }
+                        "Bertotti" => {
+                            cb.loss_model = CoreLossModel::Bertotti {
+                                kh: p.num("kh")?,
+                                kc: p.num("kc")?,
+                                ke: p.num("ke")?,
+                                alpha: p.num("alpha")?,
+                            };
+                        }
+                        "Jiles-Atherton" => {
+                            let ja = JilesAthertonParams {
+                                ms: p.num("Ms")?,
+                                a: p.num("a")?,
+                                alpha: p.num("alpha_ja")?,
+                                k: p.num("k_ja")?,
+                                c: p.num("c_ja")?,
+                            };
+                            cb.ja = Some((ja, JilesAthertonState::new()));
+                        }
+                        _ => {}
+                    }
+                    let branch_idx = net.add_branch(MagBranch::Core(cb));
+                    let viz_idx = core_viz.len();
+                    core_viz.push(CoreBhViz::from_bh_curve(&c.name, &bh, 2e4, 121));
+                    let out_base = out.len();
+                    for (lbl, unit) in [
+                        ("flux", "Wb"),
+                        ("flux density", "T"),
+                        ("field", "A/m"),
+                        ("rel permeability", "-"),
+                        ("core loss", "W"),
+                        ("temperature", "K"),
+                    ] {
+                        let idx = out.len();
+                        out.push(0.0);
+                        cx.add_channel(&c.name, lbl, unit, Probe::Mag(idx));
+                    }
+                    cores.push(CoreBinding {
+                        branch_idx,
+                        comp_id: c.id,
+                        comp_name: c.name.clone(),
+                        heat_idx: h_idx,
+                        viz_idx,
+                        out_base,
+                        t_hist: Vec::new(),
+                        b_hist: Vec::new(),
+                    });
+                }
+                "mag_pm" => {
+                    let spec = parse_pm_spec(&p)?;
+                    let pb = PmBranch {
+                        u: ua,
+                        v: ub,
+                        length: p.num("length")?.max(1e-6),
+                        area: p.num("area")?.max(1e-12),
+                        spec,
+                        temp_c,
+                    };
+                    let branch_idx = net.add_branch(MagBranch::Pm(pb));
+                    let out_base = out.len();
+                    for (lbl, unit) in [
+                        ("flux", "Wb"),
+                        ("flux density", "T"),
+                        ("field", "A/m"),
+                        ("demagnetized", "-"),
+                    ] {
+                        let idx = out.len();
+                        out.push(0.0);
+                        cx.add_channel(&c.name, lbl, unit, Probe::Mag(idx));
+                    }
+                    pms.push(PmBinding {
+                        branch_idx,
+                        comp_id: c.id,
+                        comp_name: c.name.clone(),
+                        heat_idx: h_idx,
+                        out_base,
+                    });
+                }
+                "mag_mmf" => {
+                    let imposed = p.choice("mode") == "Imposed MMF";
+                    let mmf_idx = net.mmf_branch_indices().len();
+                    let mb = if imposed {
+                        MmfBranch::new_imposed(ua, ub, p.func("mmf").eval(0.0))
+                    } else {
+                        let mut m = MmfBranch::new_winding(
+                            ua,
+                            ub,
+                            p.num("N")?.max(1e-6),
+                            p.num("r")?.max(0.0),
+                            p.num("l_end")?.max(0.0),
+                        );
+                        m.alpha_r = p.num("alpha_r")?;
+                        m.t_ref = p.num("T_ref")?;
+                        m.temp_c = temp_c;
+                        m
+                    };
+                    let branch_idx = net.add_branch(MagBranch::Mmf(mb));
+                    let elec_wired = !imposed && circuit_ports.contains_key(&c.id);
+                    let out_base = out.len();
+                    for (lbl, unit) in [
+                        ("flux", "Wb"),
+                        ("MMF", "A·turns"),
+                        ("current", "A"),
+                        ("voltage", "V"),
+                        ("back-EMF", "V"),
+                        ("copper loss", "W"),
+                    ] {
+                        let idx = out.len();
+                        out.push(0.0);
+                        cx.add_channel(&c.name, lbl, unit, Probe::Mag(idx));
+                    }
+                    mmfs.push(MmfBinding {
+                        branch_idx,
+                        mmf_idx,
+                        comp_id: c.id,
+                        comp_name: c.name.clone(),
+                        imposed,
+                        i_src: p.func("i_src"),
+                        ac_mag: p.num("ac_mag").unwrap_or(1.0),
+                        ac_phase_deg: p.num("ac_phase").unwrap_or(0.0),
+                        elec_wired,
+                        heat_idx: h_idx,
+                        out_base,
+                    });
+                    if imposed {
+                        // Also keep mmf FnSpec in i_src slot for time evaluation
+                        mmfs.last_mut().unwrap().i_src = p.func("mmf");
+                    }
+                }
+                "mag_flux_probe" => {
+                    let area = p.num("area")?.max(1e-12);
+                    let branch_idx = net.add_branch(MagBranch::Probe(FluxProbeBranch {
+                        u: ua,
+                        v: ub,
+                        area,
+                    }));
+                    let out_base = out.len();
+                    for (lbl, unit) in [("flux", "Wb"), ("flux density", "T"), ("dΦ/dt", "V")] {
+                        let idx = out.len();
+                        out.push(0.0);
+                        cx.add_channel(&c.name, lbl, unit, Probe::Mag(idx));
+                    }
+                    signal_channels.insert(c.name.clone(), out_base);
+                    probes.push(Probe0dBinding {
+                        branch_idx,
+                        comp_id: c.id,
+                        comp_name: c.name.clone(),
+                        out_base,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        islands.push(Island0D {
+            name: format!("reluctance_island_{isl_idx}"),
+            net,
+            mmfs,
+            gaps,
+            cores,
+            pms,
+            probes,
+            last_sol: ReluctanceSolution::default(),
+            core_viz,
+            viz_frames: Vec::new(),
+        });
+    }
+
+    // ----------------------------------------------------------------- Build FE Domains (2D/Axi/3D)
+    let mut domains = Vec::new();
+    for dom_comp in mag_comps
+        .iter()
+        .copied()
+        .filter(|c| matches!(c.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d"))
+    {
+        let p = P { comp: dom_comp, project, case };
+        let dom_net = net_of
+            .get(&(dom_comp.id, "domain".into()))
+            .copied()
+            .unwrap_or(usize::MAX);
+        // Find all child components wired to this domain
+        let mut child_ids = HashSet::new();
+        if dom_net != usize::MAX {
+            for (cid, _) in &net_members[dom_net] {
+                if *cid != dom_comp.id {
+                    child_ids.insert(*cid);
+                }
+            }
+        }
+        let children: Vec<&crate::model::Component> = mag_comps
+            .iter()
+            .copied()
+            .filter(|c| child_ids.contains(&c.id))
+            .collect();
+
+        let inline_regs = parse_regions_json(dom_comp, &p)?;
+        let is_3d = dom_comp.kind == "mag_domain_3d";
+        let is_axi = dom_comp.kind == "mag_domain_axi";
+        let elem_choice = p.choice("elem");
+        let shape = if is_3d {
+            if elem_choice == "Tet10" { ElemShape::Tet10 } else { ElemShape::Tet4 }
+        } else if elem_choice == "Tri6" {
+            ElemShape::Tri6
+        } else {
+            ElemShape::Tri3
+        };
+        let size = p.num("size")?.max(1e-5);
+        let formulation = p.choice("formulation");
+        let harmonic_freq_hz = p.num("freq").unwrap_or(50.0);
+
+        let (mesh, region_names, mut materials, use_total_flags) = build_domain_mesh(
+            dom_comp,
+            &p,
+            if is_3d { 3 } else { 2 },
+            shape,
+            size,
+            &inline_regs,
+        )?;
+        let mut region_id_by_name: HashMap<String, u32> = HashMap::new();
+        for (i, nm) in region_names.iter().enumerate() {
+            region_id_by_name.insert(nm.to_ascii_lowercase(), i as u32);
+        }
+
+        // Attach domain-level heat if wired
+        let dom_heat = attach_heat(dom_comp)?.map(|(hi, _)| hi);
+
+        let mut windings = Vec::new();
+        let mut magnets = Vec::new();
+        let mut motions = Vec::new();
+        let mut probes = Vec::new();
+        let mut winding_region_ids = HashSet::new();
+
+        // Parse child magnets first so materials know PmSpec
+        for ch in children.iter().copied().filter(|c| c.kind == "mag_magnet") {
+            let cp = P { comp: ch, project, case };
+            let rids = resolve_region_list(&cp.text("region"), &region_id_by_name);
+            let spec = parse_pm_spec(&cp)?;
+            let dir_mode = cp.choice("dir_mode");
+            let dir = cp.vec3("dir").unwrap_or([0.0, 1.0, 0.0]);
+            let pole_pairs = cp.int("pole_pairs").unwrap_or(4);
+            let origin = cp.vec3("origin").unwrap_or([0.0; 3]);
+            let (h_idx, temp_c) = match attach_heat(ch)? {
+                Some((i, tc)) => (Some(i), tc),
+                None => (None, project.study.circuit.t_amb),
+            };
+            for &rid in &rids {
+                if let Some(m) = materials.get_mut(rid as usize) {
+                    m.bh = BhCurve::linear(spec.mu_rec);
+                    m.pm = Some(spec.clone());
+                }
+            }
+            let out_base = out.len();
+            for (lbl, unit) in [
+                ("mean B", "T"),
+                ("min H_parallel", "A/m"),
+                ("eddy loss", "W"),
+                ("demag margin", "%"),
+            ] {
+                let idx = out.len();
+                out.push(0.0);
+                cx.add_channel(&ch.name, lbl, unit, Probe::Mag(idx));
+            }
+            magnets.push(FeMagnetMeta {
+                comp_id: ch.id,
+                comp_name: ch.name.clone(),
+                region_ids: rids,
+                spec,
+                dir_mode,
+                dir,
+                pole_pairs,
+                origin,
+                heat_idx: h_idx,
+                temp_c,
+                out_base,
+            });
+        }
+
+        for ch in children.iter().copied().filter(|c| c.kind == "mag_winding") {
+            let cp = P { comp: ch, project, case };
+            let rids = resolve_region_list(&cp.text("region"), &region_id_by_name);
+            let ret_rids = resolve_region_list(&cp.text("return_region"), &region_id_by_name);
+            for &rid in rids.iter().chain(ret_rids.iter()) {
+                winding_region_ids.insert(rid);
+            }
+            let solid = cp.choice("type") == "Solid conductor";
+            let turns = cp.num("turns")?.max(1.0);
+            let polarity = if cp.int("polarity").unwrap_or(1) >= 0 { 1.0 } else { -1.0 };
+            let r_dc = cp.num("r_dc")?.max(0.0);
+            let r_end = cp.num("r_end")?.max(0.0);
+            let l_end = cp.num("l_end")?.max(0.0);
+            let sigma = cp.num("sigma")?.max(0.0);
+            let alpha_r = cp.num("alpha_r")?;
+            let t_ref = cp.num("T_ref")?;
+            let (h_idx, temp_c) = match attach_heat(ch)? {
+                Some((i, tc)) => (Some(i), tc),
+                None => (None, project.study.circuit.t_amb),
+            };
+            let elec_wired = circuit_ports.contains_key(&ch.id);
+            let out_base = out.len();
+            for (lbl, unit) in [
+                ("current", "A"),
+                ("voltage", "V"),
+                ("flux linkage Ψ", "Wb"),
+                ("inductance L", "H"),
+                ("back-EMF", "V"),
+                ("copper loss", "W"),
+                ("eddy loss", "W"),
+            ] {
+                let idx = out.len();
+                out.push(0.0);
+                cx.add_channel(&ch.name, lbl, unit, Probe::Mag(idx));
+            }
+            windings.push(FeWindingMeta {
+                comp_id: ch.id,
+                comp_name: ch.name.clone(),
+                winding_idx: windings.len(),
+                on_rotor: false,
+                turns,
+                polarity,
+                r_dc,
+                r_end,
+                l_end,
+                sigma,
+                alpha_r,
+                t_ref,
+                temp_c,
+                solid,
+                elec_wired,
+                i_src: cp.func("i_src"),
+                ac_mag: cp.num("ac_mag").unwrap_or(1.0),
+                ac_phase_deg: cp.num("ac_phase").unwrap_or(0.0),
+                heat_idx: h_idx,
+                regions: rids,
+                return_regions: ret_rids,
+                coil_shape: cp.choice("coil_shape"),
+                center: cp.vec3("center").unwrap_or([0.0; 3]),
+                axis: cp.vec3("axis").unwrap_or([0.0, 0.0, 1.0]),
+                radius: cp.num("radius").unwrap_or(0.05),
+                r_outer: cp.num("r_outer").unwrap_or(0.06),
+                coil_len: cp.num("coil_len").unwrap_or(0.02),
+                edge_js_unit: None,
+                last_i: 0.0,
+                prev_i: 0.0,
+                last_psi: 0.0,
+                prev_psi: 0.0,
+                has_prev: false,
+                out_base,
+            });
+        }
+
+        let region_kinds: Vec<MagRegionKind> = region_names
+            .iter()
+            .enumerate()
+            .map(|(i, nm)| classify_region_kind(&materials[i], nm, winding_region_ids.contains(&(i as u32))))
+            .collect();
+
+        for ch in children.iter().copied().filter(|c| c.kind == "mag_motion_link") {
+            let cp = P { comp: ch, project, case };
+            let rids = resolve_region_list(&cp.text("region"), &region_id_by_name);
+            let mut air_rids = resolve_region_list(&cp.text("air_regions"), &region_id_by_name);
+            if air_rids.is_empty() {
+                for (i, k) in region_kinds.iter().enumerate() {
+                    if *k == MagRegionKind::Air {
+                        air_rids.push(i as u32);
+                    }
+                }
+            }
+            let rotational = cp.choice("motion") == "Rotation";
+            let axis = unit3(cp.vec3("axis").unwrap_or([0.0, 0.0, 1.0]));
+            let origin = cp.vec3("origin").unwrap_or([0.0; 3]);
+            let sym_mult = cp.num("sym_mult").unwrap_or(1.0).max(1.0);
+            let virtual_work = cp.choice("force_method") == "Virtual work";
+            let map_fe_loads = cp.boolean("map_fe_loads");
+
+            let target_shaft = if let Some(&sid) = shaft_interfaces.get(&(ch.id, "shaft".into())) {
+                let gs = cx.ground_shaft()?;
+                let item = cx.sim.shaft_couple_add(12, sid, gs, -1, &[], -1, -1)?;
+                let th0 = cx.sim.shaft_get(sid)[0];
+                Some((sid, item, th0))
+            } else {
+                None
+            };
+            let target_body = if let Some(FrameRef::Body(bid)) = mech_interfaces.get(&(ch.id, "body".into())).copied() {
+                let s = cx.sim.body_get(bid);
+                let pos0 = [s[0], s[1], s[2]];
+                let mut fns = [-1i32; 6];
+                for k in 0..6 {
+                    let fid = cx.sim.function(0, &[0.0])?;
+                    let mut e = [0.0; 3];
+                    e[k % 3] = 1.0;
+                    cx.sim.body_load(bid, k >= 3, [0.0; 3], e, false, fid)?;
+                    fns[k] = fid;
+                }
+                Some((bid, pos0, fns))
+            } else {
+                None
+            };
+            let target_fe = set_interfaces.get(&(ch.id, "fe_part".into())).cloned();
+            let mut fe_node_map = Vec::new();
+            if map_fe_loads && let Some(set) = &target_fe && !set.nodes.is_empty() {
+                let reg_set: HashSet<u32> = rids.iter().copied().collect();
+                let mut mag_nodes = HashSet::new();
+                for (ei, e) in mesh.elems.iter().enumerate() {
+                    if reg_set.contains(&mesh.elem_region_of(ei)) {
+                        for &nd in e {
+                            mag_nodes.insert(nd as usize);
+                        }
+                    }
+                }
+                for m_idx in mag_nodes {
+                    let mp = mesh.nodes[m_idx];
+                    let mut best_j = 0usize;
+                    let mut best_d2 = f64::INFINITY;
+                    for (j, sp) in set.pos.iter().enumerate() {
+                        let d2 = if is_3d {
+                            (mp[0] - sp[0]).powi(2) + (mp[1] - sp[1]).powi(2) + (mp[2] - sp[2]).powi(2)
+                        } else {
+                            (mp[0] - sp[0]).powi(2) + (mp[1] - sp[1]).powi(2)
+                        };
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_j = j;
+                        }
+                    }
+                    fe_node_map.push((m_idx, vec![(best_j, 1.0)]));
+                }
+            }
+
+            let out_base = out.len();
+            for (lbl, unit) in [
+                ("force x", "N"),
+                ("force y", "N"),
+                ("force z", "N"),
+                ("force |F|", "N"),
+                ("torque x", "N·m"),
+                ("torque y", "N·m"),
+                ("torque z", "N·m"),
+                ("displacement", if rotational { "rad" } else { "m" }),
+                ("velocity", if rotational { "rad/s" } else { "m/s" }),
+            ] {
+                let idx = out.len();
+                out.push(0.0);
+                cx.add_channel(&ch.name, lbl, unit, Probe::Mag(idx));
+            }
+            motions.push(FeMotionMeta {
+                comp_name: ch.name.clone(),
+                region_ids: rids,
+                air_region_ids: air_rids,
+                rotational,
+                axis,
+                origin,
+                sym_mult,
+                virtual_work,
+                map_fe_loads,
+                target_shaft,
+                target_body,
+                target_fe,
+                fe_node_map,
+                last_load: EmLoad::default(),
+                last_disp: 0.0,
+                last_vel: 0.0,
+                out_base,
+            });
+        }
+
+        for ch in children.iter().copied().filter(|c| c.kind == "mag_field_probe") {
+            let cp = P { comp: ch, project, case };
+            let out_base = out.len();
+            for (lbl, unit) in [
+                ("Bx", "T"),
+                ("By", "T"),
+                ("Bz", "T"),
+                ("|B|", "T"),
+                ("|H|", "A/m"),
+                ("Jz", "A/m²"),
+                ("signal", "-"),
+            ] {
+                let idx = out.len();
+                out.push(0.0);
+                cx.add_channel(&ch.name, lbl, unit, Probe::Mag(idx));
+            }
+            signal_channels.insert(ch.name.clone(), out_base + 6);
+            probes.push(FeProbeMeta {
+                comp_name: ch.name.clone(),
+                pos: cp.vec3("pos").unwrap_or([0.0; 3]),
+                component: cp.choice("component"),
+                radius: cp.num("radius").unwrap_or(0.0).max(0.0),
+                out_base,
+            });
+        }
+
+        // Domain summary output channels
+        let dom_out_base = out.len();
+        for (lbl, unit) in [
+            ("stored energy", "J"),
+            ("co-energy", "J"),
+            ("max |B|", "T"),
+            ("total eddy loss", "W"),
+            ("total core loss", "W"),
+        ] {
+            let idx = out.len();
+            out.push(0.0);
+            cx.add_channel(&dom_comp.name, lbl, unit, Probe::Mag(idx));
+        }
+
+        // Construct tier-specific solver
+        let solver = if is_axi {
+            let mut axi = AxiModel::new(mesh.clone())?;
+            for (i, mat) in materials.iter().enumerate() {
+                let mut rp = RegionPropAxi {
+                    mat: mat.clone(),
+                    sigma_override: inline_regs.get(i).and_then(|ir| ir.sigma),
+                    temp_c: project.study.circuit.t_amb,
+                    pm_dir: inline_regs.get(i).and_then(|ir| ir.pm_dir).map(|d| [d[0], d[1]]),
+                    j_src: inline_regs.get(i).and_then(|ir| ir.j_src).unwrap_or(0.0),
+                };
+                for m in &magnets {
+                    if m.region_ids.contains(&(i as u32)) {
+                        rp.temp_c = m.temp_c;
+                    }
+                }
+                axi.set_region(i as u32, rp);
+            }
+            // Per-element PM directions for non-uniform patterns
+            let mut elem_pm_dirs = vec![None; axi.elems.len()];
+            for (ei, elem) in axi.elems.iter().enumerate() {
+                let rid = axi.mesh.elem_region_of(ei);
+                if let Some(pm) = magnets.iter().find(|m| m.region_ids.contains(&rid)) {
+                    let cx_p = (axi.nodes[elem[0]][0] + axi.nodes[elem[1]][0] + axi.nodes[elem[2]][0]) / 3.0;
+                    let cy_p = (axi.nodes[elem[0]][1] + axi.nodes[elem[1]][1] + axi.nodes[elem[2]][1]) / 3.0;
+                    elem_pm_dirs[ei] = Some(compute_pm_dir_2d(
+                        &pm.dir_mode,
+                        pm.dir,
+                        pm.pole_pairs,
+                        pm.origin,
+                        [cx_p, cy_p],
+                    ));
+                }
+            }
+            axi.set_elem_pm_dirs(elem_pm_dirs)?;
+
+            // Outer boundary condition (skip axis r = 0 which AxiModel pins automatically)
+            let edges: Vec<[u32; 3]> = outer_boundary_edges_2d(&axi.mesh)
+                .into_iter()
+                .filter(|&ed| {
+                    let r0 = axi.nodes[ed[0] as usize][0];
+                    let r1 = axi.nodes[ed[1] as usize][0];
+                    r0 > 1e-9 || r1 > 1e-9
+                })
+                .collect();
+            if p.choice("air_bc") == "Kelvin far-field" && !edges.is_empty() {
+                axi.add_bc(BcAxi::KelvinRobin { edges, z_center: 0.0, radius: None });
+            } else {
+                let nodes: Vec<u32> = outer_boundary_nodes(&axi.mesh)
+                    .into_iter()
+                    .filter(|&n| axi.nodes[n as usize][0] > 1e-9)
+                    .collect();
+                let nlen = nodes.len();
+                axi.add_bc(BcAxi::Dirichlet { nodes, values: vec![0.0; nlen] });
+            }
+
+            for (wi, w) in windings.iter_mut().enumerate() {
+                let mut arms: Vec<(u32, f64)> = w.regions.iter().map(|&r| (r, w.polarity)).collect();
+                arms.extend(w.return_regions.iter().map(|&r| (r, -w.polarity)));
+                let wa = WindingAxi {
+                    name: w.comp_name.clone(),
+                    arms,
+                    turns: w.turns,
+                    solid: w.solid,
+                    sigma: w.sigma,
+                    r_dc: w.r_dc,
+                    r_end: w.r_end,
+                    l_end: w.l_end,
+                    alpha_r: w.alpha_r,
+                    t_ref: w.t_ref,
+                    temp_c: w.temp_c,
+                };
+                w.winding_idx = axi.add_winding(wa);
+                let _ = wi;
+            }
+            axi.prepare()?;
+            DomainSolver::Axi {
+                model: axi,
+                last_sol: AxiSolution::default(),
+                frames: Vec::new(),
+            }
+        } else if !is_3d {
+            // 2D Planar (standard Fem2dModel or SlidingModel)
+            let depth = p.num("depth")?.max(1e-6);
+            let sliding_link = children
+                .iter()
+                .copied()
+                .find(|c| c.kind == "mag_motion_link" && P { comp: c, project, case }.boolean("sliding_band"));
+
+            if let Some(sl_comp) = sliding_link {
+                let sp = P { comp: sl_comp, project, case };
+                let r_rids = {
+                    let t = sp.text("rotor_region");
+                    let v = resolve_region_list(&t, &region_id_by_name);
+                    if v.is_empty() {
+                        resolve_region_list(&sp.text("region"), &region_id_by_name)
+                    } else {
+                        v
+                    }
+                };
+                let (stator_mesh, rotor_mesh, stator_edges, rotor_edges, s_map, r_map) =
+                    split_sliding_meshes(&mesh, &r_rids)?;
+                // Remap `fe_node_map` from unsplit domain mesh node indices into the compacted sub-mesh indices.
+                let r_set_map: HashSet<u32> = r_rids.iter().copied().collect();
+                for mot in &mut motions {
+                    if mot.fe_node_map.is_empty() {
+                        continue;
+                    }
+                    let on_rotor = mot.region_ids.iter().any(|rid| r_set_map.contains(rid));
+                    let nmap = if on_rotor { &r_map } else { &s_map };
+                    mot.fe_node_map = std::mem::take(&mut mot.fe_node_map)
+                        .into_iter()
+                        .filter_map(|(old_idx, targets)| {
+                            nmap.get(&(old_idx as u32)).map(|&ni| (ni as usize, targets))
+                        })
+                        .collect();
+                }
+                let mut stator = Fem2dModel::new(stator_mesh, depth)?;
+                let mut rotor = Fem2dModel::new(rotor_mesh, depth)?;
+
+                for (i, mat) in materials.iter().enumerate() {
+                    let mut rp = RegionProp2D {
+                        mat: mat.clone(),
+                        sigma_override: inline_regs.get(i).and_then(|ir| ir.sigma),
+                        temp_c: project.study.circuit.t_amb,
+                        pm_dir: inline_regs.get(i).and_then(|ir| ir.pm_dir).map(|d| [d[0], d[1]]),
+                        j_src: inline_regs.get(i).and_then(|ir| ir.j_src).unwrap_or(0.0),
+                    };
+                    for m in &magnets {
+                        if m.region_ids.contains(&(i as u32)) {
+                            rp.temp_c = m.temp_c;
+                        }
+                    }
+                    stator.set_region(i as u32, rp.clone());
+                    rotor.set_region(i as u32, rp);
+                }
+
+                // Set element PM dirs on both sub-meshes
+                let fill_pm_dirs = |m: &mut Fem2dModel| -> Result<(), String> {
+                    let mut dirs = vec![None; m.elems.len()];
+                    for (ei, elem) in m.elems.iter().enumerate() {
+                        let rid = m.mesh.elem_region_of(ei);
+                        if let Some(pm) = magnets.iter().find(|pm| pm.region_ids.contains(&rid)) {
+                            let cx_p = (m.nodes[elem[0]][0] + m.nodes[elem[1]][0] + m.nodes[elem[2]][0]) / 3.0;
+                            let cy_p = (m.nodes[elem[0]][1] + m.nodes[elem[1]][1] + m.nodes[elem[2]][1]) / 3.0;
+                            dirs[ei] = Some(compute_pm_dir_2d(
+                                &pm.dir_mode,
+                                pm.dir,
+                                pm.pole_pairs,
+                                pm.origin,
+                                [cx_p, cy_p],
+                            ));
+                        }
+                    }
+                    m.set_elem_pm_dirs(dirs)
+                };
+                fill_pm_dirs(&mut stator)?;
+                fill_pm_dirs(&mut rotor)?;
+
+                // Outer boundary on stator only (excluding shared sliding edges)
+                let shared_s_nodes: HashSet<u32> =
+                    stator_edges.iter().flat_map(|e| [e[0], e[1]]).collect();
+                let outer_s_nodes: Vec<u32> = outer_boundary_nodes(&stator.mesh)
+                    .into_iter()
+                    .filter(|n| !shared_s_nodes.contains(n))
+                    .collect();
+                let nlen = outer_s_nodes.len();
+                if nlen > 0 {
+                    stator.add_bc(Bc2D::Dirichlet { nodes: outer_s_nodes, values: vec![0.0; nlen] });
+                }
+
+                // Assign windings to stator or rotor
+                let r_set: HashSet<u32> = r_rids.iter().copied().collect();
+                for w in windings.iter_mut() {
+                    let on_rot = w.regions.iter().any(|r| r_set.contains(r));
+                    w.on_rotor = on_rot;
+                    let mut arms: Vec<(u32, f64)> = w.regions.iter().map(|&r| (r, w.polarity)).collect();
+                    arms.extend(w.return_regions.iter().map(|&r| (r, -w.polarity)));
+                    let w2 = Winding2D {
+                        name: w.comp_name.clone(),
+                        arms,
+                        turns: w.turns,
+                        solid: w.solid,
+                        sigma: w.sigma,
+                        r_dc: w.r_dc,
+                        r_end: w.r_end,
+                        l_end: w.l_end,
+                        alpha_r: w.alpha_r,
+                        t_ref: w.t_ref,
+                        temp_c: w.temp_c,
+                    };
+                    w.winding_idx = if on_rot { rotor.add_winding(w2) } else { stator.add_winding(w2) };
+                }
+
+                let origin = sp.vec3("origin").unwrap_or([0.0; 3]);
+                let sym_mult = sp.num("sym_mult").unwrap_or(1.0).max(1.0);
+                let geom = if sp.choice("motion") == "Rotation" {
+                    SlidingGeometry::Circular {
+                        center: [origin[0], origin[1]],
+                        radius: sp.num("gap_radius")?.max(1e-6),
+                        period_rad: 2.0 * PI / sym_mult,
+                        anti_periodic: false,
+                    }
+                } else {
+                    let ax = unit3(sp.vec3("axis").unwrap_or([1.0, 0.0, 0.0]));
+                    SlidingGeometry::Linear {
+                        origin: [origin[0], origin[1]],
+                        tangent: [ax[0], ax[1]],
+                        period_len: None,
+                        anti_periodic: false,
+                    }
+                };
+                let mut sm = SlidingModel2D::new(
+                    stator,
+                    rotor,
+                    SlidingInterface { geom, stator_edges, rotor_edges },
+                );
+                sm.prepare()?;
+                let s_reg_names: Vec<String> = region_names.clone();
+                let s_reg_kinds: Vec<MagRegionKind> = region_kinds.clone();
+                DomainSolver::PlanarSliding {
+                    model: sm,
+                    last_stator: Fem2dSolution::default(),
+                    last_rotor: Fem2dSolution::default(),
+                    stator_frames: Vec::new(),
+                    rotor_frames: Vec::new(),
+                    stator_region_names: s_reg_names.clone(),
+                    stator_region_kinds: s_reg_kinds.clone(),
+                    rotor_region_names: s_reg_names,
+                    rotor_region_kinds: s_reg_kinds,
+                    shift: 0.0,
+                }
+            } else {
+                let mut fem = Fem2dModel::new(mesh.clone(), depth)?;
+                for (i, mat) in materials.iter().enumerate() {
+                    let mut rp = RegionProp2D {
+                        mat: mat.clone(),
+                        sigma_override: inline_regs.get(i).and_then(|ir| ir.sigma),
+                        temp_c: project.study.circuit.t_amb,
+                        pm_dir: inline_regs.get(i).and_then(|ir| ir.pm_dir).map(|d| [d[0], d[1]]),
+                        j_src: inline_regs.get(i).and_then(|ir| ir.j_src).unwrap_or(0.0),
+                    };
+                    for m in &magnets {
+                        if m.region_ids.contains(&(i as u32)) {
+                            rp.temp_c = m.temp_c;
+                        }
+                    }
+                    fem.set_region(i as u32, rp);
+                }
+                let mut elem_pm_dirs = vec![None; fem.elems.len()];
+                for (ei, elem) in fem.elems.iter().enumerate() {
+                    let rid = fem.mesh.elem_region_of(ei);
+                    if let Some(pm) = magnets.iter().find(|m| m.region_ids.contains(&rid)) {
+                        let cx_p = (fem.nodes[elem[0]][0] + fem.nodes[elem[1]][0] + fem.nodes[elem[2]][0]) / 3.0;
+                        let cy_p = (fem.nodes[elem[0]][1] + fem.nodes[elem[1]][1] + fem.nodes[elem[2]][1]) / 3.0;
+                        elem_pm_dirs[ei] = Some(compute_pm_dir_2d(
+                            &pm.dir_mode,
+                            pm.dir,
+                            pm.pole_pairs,
+                            pm.origin,
+                            [cx_p, cy_p],
+                        ));
+                    }
+                }
+                fem.set_elem_pm_dirs(elem_pm_dirs)?;
+
+                if p.choice("air_bc") == "Kelvin far-field" {
+                    let edges = outer_boundary_edges_2d(&fem.mesh);
+                    fem.add_bc(Bc2D::KelvinRobin { edges, center: [0.0, 0.0], radius: None });
+                } else {
+                    let nodes = outer_boundary_nodes(&fem.mesh);
+                    let nlen = nodes.len();
+                    fem.add_bc(Bc2D::Dirichlet { nodes, values: vec![0.0; nlen] });
+                }
+                for w in windings.iter_mut() {
+                    let mut arms: Vec<(u32, f64)> = w.regions.iter().map(|&r| (r, w.polarity)).collect();
+                    arms.extend(w.return_regions.iter().map(|&r| (r, -w.polarity)));
+                    let w2 = Winding2D {
+                        name: w.comp_name.clone(),
+                        arms,
+                        turns: w.turns,
+                        solid: w.solid,
+                        sigma: w.sigma,
+                        r_dc: w.r_dc,
+                        r_end: w.r_end,
+                        l_end: w.l_end,
+                        alpha_r: w.alpha_r,
+                        t_ref: w.t_ref,
+                        temp_c: w.temp_c,
+                    };
+                    w.winding_idx = fem.add_winding(w2);
+                }
+                fem.prepare()?;
+                DomainSolver::Planar {
+                    model: fem,
+                    last_sol: Fem2dSolution::default(),
+                    frames: Vec::new(),
+                }
+            }
+        } else {
+            // 3D Domain: Scalar potential (Tier 2a) vs Edge elements H(curl) (Tier 2b)
+            let use_edge = p.choice("solver").starts_with("Edge");
+            if !use_edge {
+                let mut region_specs = Vec::with_capacity(materials.len());
+                for (i, _mat) in materials.iter().enumerate() {
+                    let mut spec = ScalarRegionSpec {
+                        material_idx: i,
+                        temp_c: project.study.circuit.t_amb,
+                        pm_dir: inline_regs.get(i).and_then(|ir| ir.pm_dir).unwrap_or([0.0, 0.0, 1.0]),
+                        use_total_potential: use_total_flags.get(i).copied().unwrap_or(false),
+                    };
+                    for m in &magnets {
+                        if m.region_ids.contains(&(i as u32)) {
+                            spec.temp_c = m.temp_c;
+                            spec.pm_dir = m.dir;
+                            spec.use_total_potential = true;
+                        }
+                    }
+                    region_specs.push(spec);
+                }
+                let has_iron_or_pm = region_specs.iter().any(|s| s.use_total_potential);
+                let has_coils = !windings.is_empty();
+                let formulation_3d = match (has_iron_or_pm, has_coils) {
+                    (true, true) => ScalarFormulation::TwoPotential,
+                    (false, true) => ScalarFormulation::ReducedPhiR,
+                    _ => ScalarFormulation::TotalPhiM,
+                };
+                let dirichlet = if p.choice("air_bc").starts_with("Dirichlet") {
+                    outer_boundary_nodes(&mesh)
+                        .into_iter()
+                        .map(|node| ScalarDirichletBc { node, value: 0.0 })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                DomainSolver::Scalar3D {
+                    mesh,
+                    materials,
+                    region_specs,
+                    dirichlet,
+                    formulation: formulation_3d,
+                    last_sol: ScalarResult {
+                        phi: vec![],
+                        interface_psi: vec![],
+                        elem_h: vec![],
+                        elem_b: vec![],
+                        node_h: vec![],
+                        node_b: vec![],
+                        energy: 0.0,
+                        coenergy: 0.0,
+                        max_b: 0.0,
+                        newton_iters: 0,
+                        residual_norm: 0.0,
+                        interface_loop_residual: 0.0,
+                    },
+                    frames: Vec::new(),
+                }
+            } else {
+                if mesh.shape != ElemShape::Tet4 {
+                    return Err(format!(
+                        "{}: 3D H(curl) edge elements require Tet4 meshes (choose Tet4 in Element order)",
+                        dom_comp.name
+                    ));
+                }
+                let edge_mesh = EdgeMesh::from_tet4_mesh(&mesh)?;
+                let mut region_specs = Vec::with_capacity(materials.len());
+                for (i, _) in materials.iter().enumerate() {
+                    let mut spec = EdgeRegionSpec {
+                        material_idx: i,
+                        temp_c: project.study.circuit.t_amb,
+                        pm_dir: inline_regs.get(i).and_then(|ir| ir.pm_dir).unwrap_or([0.0, 0.0, 1.0]),
+                    };
+                    for m in &magnets {
+                        if m.region_ids.contains(&(i as u32)) {
+                            spec.temp_c = m.temp_c;
+                            spec.pm_dir = m.dir;
+                        }
+                    }
+                    region_specs.push(spec);
+                }
+                let gauge = match p.choice("gauge").as_str() {
+                    "Regularized" => EdgeGauge::Regularized { eps_rel: 1e-6 },
+                    "Tree-cotree + reg" => EdgeGauge::TreeCotreePlusReg { eps_rel: 1e-6 },
+                    _ => EdgeGauge::TreeCotree,
+                };
+                let dirichlet_a = if p.choice("air_bc").starts_with("Dirichlet") {
+                    edge_mesh
+                        .boundary_edges
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ei, &is_b)| is_b.then_some(EdgeDirichletBc { edge: ei, value: 0.0 }))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                for w in windings.iter_mut() {
+                    let mut all_r = w.regions.clone();
+                    all_r.extend_from_slice(&w.return_regions);
+                    w.edge_js_unit = build_solenoidal_coil_for_3d_region(
+                        &mesh,
+                        &edge_mesh,
+                        &all_r,
+                        w.axis,
+                        w.center,
+                        w.turns,
+                        w.polarity,
+                    );
+                }
+                let transient = EdgeTransientSolver::new(edge_mesh.n_edges(), mesh.nodes.len());
+                DomainSolver::Edge3D {
+                    mesh,
+                    edge_mesh,
+                    materials,
+                    region_specs,
+                    gauge,
+                    dirichlet_a,
+                    transient,
+                    last_b: vec![],
+                    last_h: vec![],
+                    last_je: vec![],
+                    last_loss: vec![],
+                    last_energy: 0.0,
+                    last_coenergy: 0.0,
+                    last_eddy_loss: 0.0,
+                    last_max_b: 0.0,
+                    frames: Vec::new(),
+                }
+            }
+        };
+
+        domains.push(FeDomain {
+            comp_id: dom_comp.id,
+            comp_name: dom_comp.name.clone(),
+            kind: dom_comp.kind.clone(),
+            formulation,
+            harmonic_freq_hz,
+            region_names,
+            region_kinds,
+            region_id_by_name,
+            solver,
+            windings,
+            magnets,
+            motions,
+            probes,
+            heat_idx: dom_heat,
+            last_core_loss_w: 0.0,
+            last_inductance: vec![],
+            out_base: dom_out_base,
+        });
+    }
+
+    let pure = project.components.iter().all(|c| {
+        is_magnetic(&c.kind)
+            || crate::circuit::is_circuit(&c.kind)
+            || crate::thermal_net::is_thermal(&c.kind)
+            || crate::control::is_control(&c.kind)
+    });
+
+    cx.log.push(format!(
+        "magnetics: {} 0D reluctance island(s), {} FE domain(s), {} output channel(s)",
+        islands.len(),
+        domains.len(),
+        out.len()
+    ));
+
+    let mut rt = MagRuntime {
+        islands,
+        domains,
+        heat_hooks,
+        circuit_ports,
+        out,
+        pure,
+        signal_channels,
+        last_t: 0.0,
+    };
+
+    // Solve initial t = 0 magnetostatic operating point so t = 0 channels & frames are populated
+    rt.solve_static(0.0)?;
+    rt.collect_channels();
+
+    Ok(Some(rt))
+}
+
+// ===================================================================================================
+// Solving, Co-Simulation Stepping, Channels, Visualization, Metrics & LUT Extraction
+// ===================================================================================================
+
+impl MagRuntime {
+    /// Reads displacement `disp` [m or rad] for each 0D `mag_reluctance` motion link from Chrono.
+    fn sync_0d_motion(&mut self, sim: &mut crate::chrono::Sim) {
+        for isl in &mut self.islands {
+            for g in &mut isl.gaps {
+                match &g.target {
+                    MotionTarget::Shaft { sid, theta0, .. } => {
+                        let s = sim.shaft_get(*sid);
+                        g.last_disp = s[0] - *theta0;
+                    }
+                    MotionTarget::Body { bid, pos0, .. } => {
+                        let b = sim.body_get(*bid);
+                        let dx = [b[0] - pos0[0], b[1] - pos0[1], b[2] - pos0[2]];
+                        g.last_disp = dot3(dx, g.axis);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn branch_disps_for(isl: &Island0D) -> Vec<f64> {
+        let mut disps = vec![0.0; isl.net.branches.len()];
+        for g in &isl.gaps {
+            disps[g.branch_idx] = g.last_disp;
+        }
+        disps
+    }
+
+    /// Reads winding port currents from the electrical `Circuit` (or falls back to `i_src(t)`).
+    fn port_current(circuit: Option<&Circuit>, port: &MagCircuitPort) -> f64 {
+        let Some(c) = circuit else { return 0.0 };
+        let br = c.n_nodes - 1 + c.elems[port.v_elem].br;
+        c.x.get(br).copied().unwrap_or(0.0)
+    }
+
+    fn port_voltage(circuit: Option<&Circuit>, port: &MagCircuitPort) -> f64 {
+        let Some(c) = circuit else { return 0.0 };
+        let vp = if port.p == 0 { 0.0 } else { c.x.get(port.p - 1).copied().unwrap_or(0.0) };
+        let vn = if port.n == 0 { 0.0 } else { c.x.get(port.n - 1).copied().unwrap_or(0.0) };
+        vp - vn
+    }
+
+    /// Stamps implicit Thevenin companion $(Z_{\text{th}}, V_{\text{hist}})$ into `circuit` before
+    /// `circuit.advance(dt)` so switching power electronics and magnetic windings converge without
+    /// algebraic-loop lag.
+    pub fn prepare_circuit_ports(
+        &mut self,
+        t0: f64,
+        dt: f64,
+        circuit: &mut Circuit,
+        sim: &mut crate::chrono::Sim,
+    ) -> Result<(), String> {
+        self.sync_0d_motion(sim);
+        let cf = Coef::be(dt.max(1e-12));
+
+        // Tier 0 islands: exact incremental companion port matrix
+        for isl in &mut self.islands {
+            let disps = Self::branch_disps_for(isl);
+            let mut cur_all = Vec::with_capacity(isl.mmfs.len());
+            let mut wired_ports = Vec::new();
+            for m in &isl.mmfs {
+                if m.imposed {
+                    cur_all.push(0.0);
+                } else if m.elec_wired && let Some(port) = self.circuit_ports.get(&m.comp_id) {
+                    let i_val = Self::port_current(Some(circuit), port);
+                    cur_all.push(i_val);
+                    wired_ports.push((m.comp_id, i_val));
+                } else {
+                    cur_all.push(m.i_src.eval(t0));
+                }
+            }
+            if wired_ports.is_empty() {
+                continue;
+            }
+            let comp = isl.net.eval_companion_port(cf, dt, &disps, &cur_all)?;
+            for (j, &(cid, _)) in wired_ports.iter().enumerate() {
+                let port = &self.circuit_ports[&cid];
+                let r_diag = comp.z_th[j][j].max(1e-6);
+                let mut v_off = comp.v_hist[j];
+                for (k, &(_, ik)) in wired_ports.iter().enumerate() {
+                    if k != j {
+                        v_off += comp.z_th[j][k] * ik;
+                    }
+                }
+                if let Kind::R { r, r0, .. } = &mut circuit.elems[port.r_elem].kind {
+                    *r = r_diag;
+                    *r0 = r_diag;
+                }
+                if let Kind::V(src) = &mut circuit.elems[port.v_elem].kind {
+                    src.wave = Waveform::Dc(v_off);
+                    src.last = v_off;
+                }
+            }
+        }
+
+        // Tier 1/2 FE domains: L_diff companion + PM/motional back-EMF or R(T) + a0*L_end
+        for dom in &mut self.domains {
+            let lmat = &dom.last_inductance;
+            let mut wired_indices = Vec::new();
+            for (wi, w) in dom.windings.iter().enumerate() {
+                if w.elec_wired && let Some(port) = self.circuit_ports.get(&w.comp_id) {
+                    wired_indices.push((wi, w.comp_id, Self::port_current(Some(circuit), port)));
+                }
+            }
+            for &(wi, cid, i_now) in &wired_indices {
+                let w = &dom.windings[wi];
+                let port = &self.circuit_ports[&cid];
+                let r_base = if w.solid { w.r_end } else { w.r_dc + w.r_end };
+                let r_t = (r_base * (1.0 + w.alpha_r * (w.temp_c - w.t_ref)).max(0.05)).max(1e-6);
+                let l_self = if w.on_rotor {
+                    w.l_end
+                } else {
+                    lmat.get(w.winding_idx)
+                        .and_then(|row| row.get(w.winding_idx))
+                        .copied()
+                        .unwrap_or(w.l_end)
+                };
+                let z_diag = r_t + cf.a0 * l_self;
+                // Residual back-EMF from PM/motion/saturation beyond L_self * di/dt
+                let v_emf_rem = if w.has_prev && dt > 0.0 {
+                    (w.last_psi - w.prev_psi) / dt - l_self * (w.last_i - w.prev_i) / dt
+                } else {
+                    0.0
+                };
+                let mut v_hist = -cf.a0 * l_self * i_now + v_emf_rem;
+                // Add mutual dPsi/dt back-EMF estimate from other windings
+                if !w.on_rotor && let Some(row) = lmat.get(w.winding_idx) {
+                    for &(wj, _, ij) in &wired_indices {
+                        if wj != wi && !dom.windings[wj].on_rotor {
+                            let l_mut = row.get(dom.windings[wj].winding_idx).copied().unwrap_or(0.0);
+                            let i_prev = if dom.windings[wj].has_prev {
+                                dom.windings[wj].prev_i
+                            } else {
+                                ij
+                            };
+                            v_hist += l_mut * (ij - i_prev) / dt.max(1e-12);
+                        }
+                    }
+                }
+                if let Kind::R { r, r0, .. } = &mut circuit.elems[port.r_elem].kind {
+                    *r = z_diag;
+                    *r0 = z_diag;
+                }
+                if let Kind::V(src) = &mut circuit.elems[port.v_elem].kind {
+                    src.wave = Waveform::Dc(v_hist);
+                    src.last = v_hist;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Solves magnetostatic equilibrium at time `t` (used at t = 0 and in `Built::do_static`).
+    pub fn solve_static(&mut self, t: f64) -> Result<(), String> {
+        self.last_t = t;
+        for isl in &mut self.islands {
+            let disps = Self::branch_disps_for(isl);
+            let mut currents = Vec::with_capacity(isl.mmfs.len());
+            for m in &isl.mmfs {
+                if m.imposed {
+                    if let MagBranch::Mmf(mb) = &mut isl.net.branches[m.branch_idx] {
+                        mb.imposed_mmf = Some(m.i_src.eval(t));
+                    }
+                    currents.push(0.0);
+                } else {
+                    currents.push(m.i_src.eval(t));
+                }
+            }
+            isl.last_sol = isl.net.solve_static(&disps, &currents)?;
+        }
+
+        for dom in &mut self.domains {
+            let mut w_cur = vec![0.0; dom.windings.len()];
+            for (wi, w) in dom.windings.iter().enumerate() {
+                if !w.elec_wired {
+                    w_cur[wi] = w.i_src.eval(t);
+                }
+            }
+            Self::solve_domain_static(dom, &w_cur)?;
+        }
+        Ok(())
+    }
+
+    /// Coupled static solve with electrical `Circuit` DC operating point currents.
+    pub fn solve_static_with_circuit(&mut self, circuit: &Circuit, sim: &mut crate::chrono::Sim) -> Result<(), String> {
+        self.sync_0d_motion(sim);
+        for isl in &mut self.islands {
+            let disps = Self::branch_disps_for(isl);
+            let mut currents = Vec::with_capacity(isl.mmfs.len());
+            for m in &isl.mmfs {
+                if m.imposed {
+                    if let MagBranch::Mmf(mb) = &mut isl.net.branches[m.branch_idx] {
+                        mb.imposed_mmf = Some(m.i_src.eval(0.0));
+                    }
+                    currents.push(0.0);
+                } else if m.elec_wired && let Some(port) = self.circuit_ports.get(&m.comp_id) {
+                    currents.push(Self::port_current(Some(circuit), port));
+                } else {
+                    currents.push(m.i_src.eval(0.0));
+                }
+            }
+            isl.last_sol = isl.net.solve_static(&disps, &currents)?;
+        }
+        for dom in &mut self.domains {
+            let mut w_cur = vec![0.0; dom.windings.len()];
+            for (wi, w) in dom.windings.iter().enumerate() {
+                if w.elec_wired && let Some(port) = self.circuit_ports.get(&w.comp_id) {
+                    w_cur[wi] = Self::port_current(Some(circuit), port);
+                } else {
+                    w_cur[wi] = w.i_src.eval(0.0);
+                }
+            }
+            Self::solve_domain_static(dom, &w_cur)?;
+        }
+        self.push_forces_to_chrono(sim)?;
+        self.collect_channels();
+        Ok(())
+    }
+
+    fn solve_domain_static(dom: &mut FeDomain, w_cur: &[f64]) -> Result<(), String> {
+        // Sync temperatures into solver materials/windings
+        for w in &dom.windings {
+            match &mut dom.solver {
+                DomainSolver::Planar { model, .. } => {
+                    if let Some(mw) = model.windings.get_mut(w.winding_idx) {
+                        mw.temp_c = w.temp_c;
+                    }
+                }
+                DomainSolver::PlanarSliding { model, .. } => {
+                    let mw = if w.on_rotor {
+                        model.rotor.windings.get_mut(w.winding_idx)
+                    } else {
+                        model.stator.windings.get_mut(w.winding_idx)
+                    };
+                    if let Some(mw) = mw {
+                        mw.temp_c = w.temp_c;
+                    }
+                }
+                DomainSolver::Axi { model, .. } => {
+                    if let Some(mw) = model.windings.get_mut(w.winding_idx) {
+                        mw.temp_c = w.temp_c;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for m in &dom.magnets {
+            match &mut dom.solver {
+                DomainSolver::Planar { model, .. } => {
+                    for &rid in &m.region_ids {
+                        if let Some(rp) = model.regions.get_mut(&rid) {
+                            rp.temp_c = m.temp_c;
+                        }
+                    }
+                }
+                DomainSolver::PlanarSliding { model, .. } => {
+                    for &rid in &m.region_ids {
+                        if let Some(rp) = model.stator.regions.get_mut(&rid) {
+                            rp.temp_c = m.temp_c;
+                        }
+                        if let Some(rp) = model.rotor.regions.get_mut(&rid) {
+                            rp.temp_c = m.temp_c;
+                        }
+                    }
+                }
+                DomainSolver::Axi { model, .. } => {
+                    for &rid in &m.region_ids {
+                        if let Some(rp) = model.regions.get_mut(&rid) {
+                            rp.temp_c = m.temp_c;
+                        }
+                    }
+                }
+                DomainSolver::Scalar3D { region_specs, .. } => {
+                    for &rid in &m.region_ids {
+                        if let Some(rs) = region_specs.get_mut(rid as usize) {
+                            rs.temp_c = m.temp_c;
+                        }
+                    }
+                }
+                DomainSolver::Edge3D { region_specs, .. } => {
+                    for &rid in &m.region_ids {
+                        if let Some(rs) = region_specs.get_mut(rid as usize) {
+                            rs.temp_c = m.temp_c;
+                        }
+                    }
+                }
+            }
+        }
+
+        match &mut dom.solver {
+            DomainSolver::Planar { model, last_sol, .. } => {
+                let mut currents = vec![0.0; model.windings.len()];
+                for (wi, w) in dom.windings.iter().enumerate() {
+                    currents[w.winding_idx] = w_cur.get(wi).copied().unwrap_or(0.0);
+                }
+                let sol = model.solve_static(&currents)?;
+                if let Ok(lmat) = inductance_matrix_2d(model, &sol, true) {
+                    dom.last_inductance = lmat;
+                }
+                *last_sol = sol;
+            }
+            DomainSolver::PlanarSliding { model, last_stator, last_rotor, shift, .. } => {
+                let mut sc = vec![0.0; model.stator.windings.len()];
+                let mut rc = vec![0.0; model.rotor.windings.len()];
+                for (wi, w) in dom.windings.iter().enumerate() {
+                    let v = w_cur.get(wi).copied().unwrap_or(0.0);
+                    if w.on_rotor {
+                        rc[w.winding_idx] = v;
+                    } else {
+                        sc[w.winding_idx] = v;
+                    }
+                }
+                let sol = model.solve_static(*shift, &sc, &rc)?;
+                if !model.stator.windings.is_empty()
+                    && let Ok(lmat) = inductance_matrix_2d(&mut model.stator, &sol.stator, true)
+                {
+                    dom.last_inductance = lmat;
+                }
+                *last_stator = sol.stator;
+                *last_rotor = sol.rotor;
+            }
+            DomainSolver::Axi { model, last_sol, .. } => {
+                let mut currents = vec![0.0; model.windings.len()];
+                for (wi, w) in dom.windings.iter().enumerate() {
+                    currents[w.winding_idx] = w_cur.get(wi).copied().unwrap_or(0.0);
+                }
+                let sol = model.solve_static(&currents)?;
+                if let Ok(lmat) = inductance_matrix_axi(model, &sol, true) {
+                    dom.last_inductance = lmat;
+                }
+                *last_sol = sol;
+            }
+            DomainSolver::Scalar3D { mesh, materials, region_specs, dirichlet, formulation, last_sol, .. } => {
+                let mut bs = BiotSavartField::new();
+                for (wi, w) in dom.windings.iter().enumerate() {
+                    let cur = w_cur.get(wi).copied().unwrap_or(0.0);
+                    match w.coil_shape.as_str() {
+                        "Circular loop" => {
+                            bs.push(BiotSavartSource::Loop(CircularLoop {
+                                center: w.center,
+                                axis: unit3(w.axis),
+                                radius: w.radius.max(1e-6),
+                                current: cur * w.turns * w.polarity,
+                                core_radius: 1e-4,
+                            }));
+                        }
+                        "Coaxial solenoid" => {
+                            if let Ok(sol) = CoaxialSolenoid::thick(
+                                w.center,
+                                unit3(w.axis),
+                                w.radius.max(1e-6),
+                                w.r_outer.max(w.radius),
+                                w.coil_len.max(1e-6),
+                                w.turns,
+                                cur * w.polarity,
+                                2,
+                                8,
+                            ) {
+                                bs.push(BiotSavartSource::Solenoid(sol));
+                            }
+                        }
+                        "Rect loop" => {
+                            let ax = unit3(w.axis);
+                            let hint = if ax[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                            if let Ok(rl) = RectCoilLoop::new(
+                                w.center,
+                                ax,
+                                hint,
+                                2.0 * w.radius.max(1e-5),
+                                2.0 * w.r_outer.max(1e-5),
+                                w.coil_len.max(1e-4),
+                                w.coil_len.max(1e-4),
+                                cur * w.turns * w.polarity,
+                                2,
+                                2,
+                            ) {
+                                bs.push(BiotSavartSource::RectLoop(rl));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut cfg = ScalarSolveConfig::new(*formulation, region_specs);
+                cfg.dirichlet = dirichlet;
+                if !bs.is_empty() {
+                    cfg.source = Some(&bs);
+                }
+                let magnets_clone = dom.magnets.clone();
+                let pm_cb = |reg: u32, cen: [f64; 3]| -> [f64; 3] {
+                    if let Some(m) = magnets_clone.iter().find(|m| m.region_ids.contains(&reg)) {
+                        compute_pm_dir_3d(&m.dir_mode, m.dir, m.pole_pairs, m.origin, cen)
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    }
+                };
+                if !magnets_clone.is_empty() {
+                    cfg.pm_dir_fn = Some(&pm_cb);
+                }
+                *last_sol = solve_scalar_3d(mesh, materials, &cfg)?;
+            }
+            DomainSolver::Edge3D {
+                mesh,
+                edge_mesh,
+                materials,
+                region_specs,
+                gauge,
+                dirichlet_a,
+                last_b,
+                last_h,
+                last_je,
+                last_loss,
+                last_energy,
+                last_coenergy,
+                last_max_b,
+                ..
+            } => {
+                let mut elem_js = vec![[0.0; 3]; mesh.elems.len()];
+                for (wi, w) in dom.windings.iter().enumerate() {
+                    let cur = w_cur.get(wi).copied().unwrap_or(0.0);
+                    if let Some(unit_js) = &w.edge_js_unit {
+                        for (ei, j) in unit_js.iter().enumerate() {
+                            elem_js[ei][0] += j[0] * cur;
+                            elem_js[ei][1] += j[1] * cur;
+                            elem_js[ei][2] += j[2] * cur;
+                        }
+                    }
+                }
+                let mut cfg = EdgeStaticConfig::new(region_specs);
+                cfg.gauge = *gauge;
+                cfg.dirichlet_a = dirichlet_a;
+                cfg.elem_js = Some(&elem_js);
+                let res = solve_edge_static(mesh, edge_mesh, materials, &cfg)?;
+                *last_b = res.elem_b;
+                *last_h = res.elem_h;
+                *last_je = elem_js;
+                *last_loss = vec![0.0; mesh.elems.len()];
+                *last_energy = res.energy;
+                *last_coenergy = res.coenergy;
+                *last_max_b = res.max_b;
+            }
+        }
+        Self::update_domain_motions(dom);
+        Self::update_domain_winding_states(dom);
+        Ok(())
+    }
+
+    fn update_domain_winding_states(dom: &mut FeDomain) {
+        let mut cur_psi = Vec::with_capacity(dom.windings.len());
+        for w in &dom.windings {
+            let (cur, psi) = match &dom.solver {
+                DomainSolver::Planar { last_sol, .. } => (
+                    last_sol.winding_currents.get(w.winding_idx).copied().unwrap_or(0.0),
+                    last_sol.winding_flux_linkage.get(w.winding_idx).copied().unwrap_or(0.0),
+                ),
+                DomainSolver::PlanarSliding { last_stator, last_rotor, .. } => {
+                    let s = if w.on_rotor { last_rotor } else { last_stator };
+                    (
+                        s.winding_currents.get(w.winding_idx).copied().unwrap_or(0.0),
+                        s.winding_flux_linkage.get(w.winding_idx).copied().unwrap_or(0.0),
+                    )
+                }
+                DomainSolver::Axi { last_sol, .. } => (
+                    last_sol.winding_currents.get(w.winding_idx).copied().unwrap_or(0.0),
+                    last_sol.winding_flux_linkage.get(w.winding_idx).copied().unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            cur_psi.push((cur, psi));
+        }
+        for (w, (cur, psi)) in dom.windings.iter_mut().zip(cur_psi) {
+            if w.has_prev {
+                w.prev_i = w.last_i;
+                w.prev_psi = w.last_psi;
+            } else {
+                w.prev_i = cur;
+                w.prev_psi = psi;
+                w.has_prev = true;
+            }
+            w.last_i = cur;
+            w.last_psi = psi;
+        }
+    }
+
+    fn update_domain_motions(dom: &mut FeDomain) {
+        let mut computed = Vec::with_capacity(dom.motions.len());
+        for mot in &dom.motions {
+            let load = match &dom.solver {
+                DomainSolver::Planar { model, last_sol, .. } => {
+                    if mot.virtual_work && !mot.region_ids.is_empty() {
+                        virtual_work_2d(model, last_sol, &mot.region_ids, [mot.origin[0], mot.origin[1]])
+                            .unwrap_or_default()
+                    } else if mot.rotational {
+                        let (r_in, r_out) = infer_airgap_radii(model, &mot.air_region_ids, [mot.origin[0], mot.origin[1]]);
+                        let tz = arkkio_torque_2d(
+                            model,
+                            last_sol,
+                            [mot.origin[0], mot.origin[1]],
+                            r_in,
+                            r_out,
+                            (!mot.air_region_ids.is_empty()).then_some(mot.air_region_ids.as_slice()),
+                            mot.sym_mult,
+                        )
+                        .unwrap_or(0.0);
+                        EmLoad { force: [0.0; 3], torque: [0.0, 0.0, tz] }
+                    } else if !mot.region_ids.is_empty() {
+                        virtual_work_2d(model, last_sol, &mot.region_ids, [mot.origin[0], mot.origin[1]])
+                            .unwrap_or_default()
+                    } else {
+                        mst_circle_2d(model, last_sol, [mot.origin[0], mot.origin[1]], 0.05, 64).unwrap_or_default()
+                    }
+                }
+                DomainSolver::PlanarSliding { model, last_stator, last_rotor, shift, .. } => {
+                    match &model.interface.geom {
+                        SlidingGeometry::Circular { center, radius, .. } => {
+                            let r_mid = *radius;
+                            let air_set: HashSet<u32> = mot.air_region_ids.iter().copied().collect();
+                            let elem_c_r = |m: &Fem2dModel, ei: usize| {
+                                let e = &m.elems[ei];
+                                let cx = (m.nodes[e[0]][0] + m.nodes[e[1]][0] + m.nodes[e[2]][0]) / 3.0;
+                                let cy = (m.nodes[e[0]][1] + m.nodes[e[1]][1] + m.nodes[e[2]][1]) / 3.0;
+                                (cx - center[0]).hypot(cy - center[1])
+                            };
+                            let is_air = |m: &Fem2dModel, rid: u32| -> bool {
+                                if !air_set.is_empty() {
+                                    air_set.contains(&rid)
+                                } else {
+                                    m.regions.get(&rid).is_some_and(|rp| {
+                                        rp.mat.pm.is_none()
+                                            && rp.j_src == 0.0
+                                            && rp.mat.name.eq_ignore_ascii_case("Air")
+                                    })
+                                }
+                            };
+                            let mut r_in = 0.0f64;
+                            for ei in 0..model.rotor.elems.len() {
+                                let rid = model.rotor.mesh.elem_region_of(ei);
+                                if !is_air(&model.rotor, rid) {
+                                    let rc = elem_c_r(&model.rotor, ei);
+                                    if rc < r_mid - 1e-6 {
+                                        r_in = r_in.max(rc);
+                                    }
+                                }
+                            }
+                            if r_in <= 0.0 || r_in >= r_mid - 1e-5 {
+                                r_in = 0.95 * r_mid;
+                            }
+                            let mut r_out = f64::INFINITY;
+                            for ei in 0..model.stator.elems.len() {
+                                let rid = model.stator.mesh.elem_region_of(ei);
+                                if !is_air(&model.stator, rid) {
+                                    let rc = elem_c_r(&model.stator, ei);
+                                    if rc > r_mid + 1e-6 {
+                                        r_out = r_out.min(rc);
+                                    }
+                                }
+                            }
+                            if !r_out.is_finite() || r_out <= r_mid + 1e-5 {
+                                r_out = 1.05 * r_mid;
+                            }
+                            let air_opt = (!mot.air_region_ids.is_empty()).then_some(mot.air_region_ids.as_slice());
+                            let mut wsum = 0.0;
+                            let mut tsum = 0.0;
+                            let dr_r = r_mid - r_in;
+                            if dr_r > 1e-6
+                                && let Ok(tr) = arkkio_torque_2d(
+                                    &model.rotor,
+                                    last_rotor,
+                                    *center,
+                                    r_in,
+                                    r_mid,
+                                    air_opt,
+                                    mot.sym_mult,
+                                )
+                            {
+                                wsum += dr_r;
+                                tsum += tr * dr_r;
+                            }
+                            let dr_s = r_out - r_mid;
+                            if dr_s > 1e-6
+                                && let Ok(ts) = arkkio_torque_2d(
+                                    &model.stator,
+                                    last_stator,
+                                    *center,
+                                    r_mid,
+                                    r_out,
+                                    air_opt,
+                                    mot.sym_mult,
+                                )
+                            {
+                                wsum += dr_s;
+                                tsum += ts * dr_s;
+                            }
+                            let tz = if wsum > 0.0 {
+                                tsum / wsum
+                            } else {
+                                mst_circle_2d(&model.stator, last_stator, *center, r_mid * 1.005, 96)
+                                    .map(|l| l.torque[2])
+                                    .unwrap_or(0.0)
+                            };
+                            let _ = shift;
+                            EmLoad { force: [0.0; 3], torque: [0.0, 0.0, tz] }
+                        }
+                        SlidingGeometry::Linear { .. } => {
+                            if !mot.region_ids.is_empty() {
+                                virtual_work_2d(&model.stator, last_stator, &mot.region_ids, [mot.origin[0], mot.origin[1]])
+                                    .unwrap_or_default()
+                            } else {
+                                EmLoad::default()
+                            }
+                        }
+                    }
+                }
+                DomainSolver::Axi { model, last_sol, .. } => {
+                    let fz = if !mot.region_ids.is_empty() {
+                        virtual_work_axi_fz(model, last_sol, &mot.region_ids).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    EmLoad { force: [0.0, 0.0, fz], torque: [0.0; 3] }
+                }
+                DomainSolver::Scalar3D { mesh, last_sol, .. } => {
+                    let (f, t) = if mot.virtual_work {
+                        force_virtual_work_scalar(mesh, last_sol, &mot.region_ids, &mot.air_region_ids, mot.origin)
+                    } else {
+                        force_mst_scalar(mesh, last_sol, &mot.region_ids, &mot.air_region_ids, mot.origin)
+                    };
+                    EmLoad { force: f, torque: t }
+                }
+                DomainSolver::Edge3D { mesh, last_b, last_je, .. } => {
+                    let (f_mst, t_mst) = if mot.virtual_work {
+                        force_virtual_work_edge(mesh, last_b, &mot.region_ids, &mot.air_region_ids, mot.origin)
+                    } else {
+                        force_mst_edge(mesh, last_b, &mot.region_ids, &mot.air_region_ids, mot.origin)
+                    };
+                    let (f_lor, t_lor) = lorentz_force_and_torque(mesh, last_je, last_b, &mot.region_ids, mot.origin);
+                    EmLoad {
+                        force: [f_mst[0] + f_lor[0], f_mst[1] + f_lor[1], f_mst[2] + f_lor[2]],
+                        torque: [t_mst[0] + t_lor[0], t_mst[1] + t_lor[1], t_mst[2] + t_lor[2]],
+                    }
+                }
+            };
+            computed.push(load);
+        }
+        for (mot, load) in dom.motions.iter_mut().zip(computed) {
+            mot.last_load = load;
+        }
+    }
+
+    /// Advances one magnetics transient step over `[t0, t0 + dt]`.
+    pub fn step_transient(
+        &mut self,
+        t0: f64,
+        dt: f64,
+        sim: &mut crate::chrono::Sim,
+        circuit: Option<&Circuit>,
+    ) -> Result<(), String> {
+        let t1 = t0 + dt;
+        self.last_t = t1;
+        self.sync_0d_motion(sim);
+        let cf = Coef::be(dt.max(1e-12));
+
+        // 1. Sync FE motion link displacements & velocities from Chrono
+        for dom in &mut self.domains {
+            for mot in &mut dom.motions {
+                if let Some((sid, _, th0)) = mot.target_shaft {
+                    let s = sim.shaft_get(sid);
+                    mot.last_disp = s[0] - th0;
+                    mot.last_vel = s[1];
+                } else if let Some((bid, pos0, _)) = mot.target_body {
+                    let b = sim.body_get(bid);
+                    let dx = [b[0] - pos0[0], b[1] - pos0[1], b[2] - pos0[2]];
+                    if mot.rotational {
+                        // Extract small/cumulative rotation angle around `mot.axis` from body quaternion
+                        let q = [b[3], b[4], b[5], b[6]];
+                        let ang = 2.0 * dot3([q[1], q[2], q[3]], mot.axis).atan2(q[0]);
+                        mot.last_disp = ang;
+                        mot.last_vel = dot3([b[10], b[11], b[12]], mot.axis);
+                    } else {
+                        mot.last_disp = dot3(dx, mot.axis);
+                        mot.last_vel = dot3([b[7], b[8], b[9]], mot.axis);
+                    }
+                }
+            }
+            if let DomainSolver::PlanarSliding { shift, .. } = &mut dom.solver
+                && let Some(mot) = dom.motions.first()
+            {
+                *shift = mot.last_disp;
+            }
+        }
+
+        {
+            let Self {
+                islands,
+                domains,
+                heat_hooks,
+                circuit_ports,
+                ..
+            } = self;
+
+            // 2. Step 0D reluctance islands
+            for isl in islands.iter_mut() {
+                let disps = Self::branch_disps_for(isl);
+                let mut exc = Vec::with_capacity(isl.mmfs.len());
+                for m in &isl.mmfs {
+                    if m.imposed {
+                        exc.push(TransientMmfExcitation::ImposedMmf(m.i_src.eval(t1)));
+                    } else if m.elec_wired && let Some(port) = circuit_ports.get(&m.comp_id) {
+                        exc.push(TransientMmfExcitation::Voltage(Self::port_voltage(circuit, port)));
+                    } else {
+                        exc.push(TransientMmfExcitation::Current(m.i_src.eval(t1)));
+                    }
+                }
+                let sol = isl.net.step_transient(cf, dt, &disps, &exc)?;
+                for g in &mut isl.gaps {
+                    g.last_force = sol.branches.get(g.branch_idx).map(|r| r.force).unwrap_or(0.0);
+                }
+                for cb in &mut isl.cores {
+                    if let Some(br) = sol.branches.get(cb.branch_idx) {
+                        cb.t_hist.push(t1);
+                        cb.b_hist.push(br.b);
+                        if let Some(hi) = cb.heat_idx {
+                            heat_hooks[hi].add_loss_power(br.core_loss, dt);
+                        }
+                    }
+                }
+                for mb in &isl.mmfs {
+                    if let Some(hi) = mb.heat_idx
+                        && let Some(br) = sol.branches.get(mb.branch_idx)
+                    {
+                        heat_hooks[hi].add_loss_power(br.copper_loss, dt);
+                    }
+                }
+                isl.last_sol = sol;
+            }
+
+            // 3. Step FE domains
+            for dom in domains.iter_mut() {
+                let is_stat = dom.formulation == "Magnetostatic";
+                let mut w_cur = vec![0.0; dom.windings.len()];
+                let mut w_exc = Vec::with_capacity(dom.windings.len());
+                for (wi, w) in dom.windings.iter().enumerate() {
+                    if w.elec_wired && let Some(port) = circuit_ports.get(&w.comp_id) {
+                        w_cur[wi] = Self::port_current(circuit, port);
+                        w_exc.push(TransientExcitation::Voltage(Self::port_voltage(circuit, port)));
+                    } else {
+                        let i_val = w.i_src.eval(t1);
+                        w_cur[wi] = i_val;
+                        w_exc.push(TransientExcitation::Current(i_val));
+                    }
+                }
+
+                if is_stat {
+                    Self::solve_domain_static(dom, &w_cur)?;
+                } else {
+                    match &mut dom.solver {
+                        DomainSolver::Planar { model, last_sol, .. } => {
+                            let mut exc = vec![TransientExcitation::Current(0.0); model.windings.len()];
+                            for (wi, w) in dom.windings.iter().enumerate() {
+                                exc[w.winding_idx] = w_exc[wi];
+                            }
+                            *last_sol = model.step_transient(cf, &exc)?;
+                        }
+                        DomainSolver::PlanarSliding { model, last_stator, last_rotor, shift, .. } => {
+                            let mut s_exc = vec![TransientExcitation::Current(0.0); model.stator.windings.len()];
+                            let mut r_exc = vec![TransientExcitation::Current(0.0); model.rotor.windings.len()];
+                            for (wi, w) in dom.windings.iter().enumerate() {
+                                if w.on_rotor {
+                                    r_exc[w.winding_idx] = w_exc[wi];
+                                } else {
+                                    s_exc[w.winding_idx] = w_exc[wi];
+                                }
+                            }
+                            let sol = model.step_transient(cf, *shift, &s_exc, &r_exc)?;
+                            *last_stator = sol.stator;
+                            *last_rotor = sol.rotor;
+                        }
+                        DomainSolver::Axi { model, last_sol, .. } => {
+                            let mut exc = vec![TransientExcitation::Current(0.0); model.windings.len()];
+                            for (wi, w) in dom.windings.iter().enumerate() {
+                                exc[w.winding_idx] = w_exc[wi];
+                            }
+                            *last_sol = model.step_transient(cf, &exc)?;
+                        }
+                        DomainSolver::Scalar3D { .. } => {
+                            Self::solve_domain_static(dom, &w_cur)?;
+                        }
+                        DomainSolver::Edge3D {
+                            mesh,
+                            edge_mesh,
+                            materials,
+                            region_specs,
+                            gauge,
+                            dirichlet_a,
+                            transient,
+                            last_b,
+                            last_h,
+                            last_je,
+                            last_loss,
+                            last_energy,
+                            last_max_b,
+                            last_eddy_loss,
+                            ..
+                        } => {
+                            let mut elem_js = vec![[0.0; 3]; mesh.elems.len()];
+                            for (wi, w) in dom.windings.iter().enumerate() {
+                                let cur = w_cur[wi];
+                                if let Some(unit_js) = &w.edge_js_unit {
+                                    for (ei, j) in unit_js.iter().enumerate() {
+                                        elem_js[ei][0] += j[0] * cur;
+                                        elem_js[ei][1] += j[1] * cur;
+                                        elem_js[ei][2] += j[2] * cur;
+                                    }
+                                }
+                            }
+                            let mut cfg = EdgeTransientStepConfig::new(dt, region_specs);
+                            cfg.gauge = *gauge;
+                            cfg.dirichlet_a = dirichlet_a;
+                            cfg.elem_js = Some(&elem_js);
+                            let st = transient.step(mesh, edge_mesh, materials, &cfg)?;
+                            *last_b = st.elem_b;
+                            *last_h = st.elem_h;
+                            *last_je = st.elem_je;
+                            *last_loss = st.elem_loss_density;
+                            *last_energy = st.energy;
+                            *last_max_b = st.max_b;
+                            *last_eddy_loss = st.total_eddy_loss;
+                        }
+                    }
+                    Self::update_domain_motions(dom);
+                    if dom.windings.iter().any(|w| w.elec_wired) {
+                        match &mut dom.solver {
+                            DomainSolver::Planar { model, last_sol, .. } if !model.windings.is_empty() => {
+                                if let Ok(lmat) = inductance_matrix_2d(model, last_sol, true) {
+                                    dom.last_inductance = lmat;
+                                }
+                            }
+                            DomainSolver::PlanarSliding { model, last_stator, .. } if !model.stator.windings.is_empty() => {
+                                if let Ok(lmat) = inductance_matrix_2d(&mut model.stator, last_stator, true) {
+                                    dom.last_inductance = lmat;
+                                }
+                            }
+                            DomainSolver::Axi { model, last_sol, .. } if !model.windings.is_empty() => {
+                                if let Ok(lmat) = inductance_matrix_axi(model, last_sol, true) {
+                                    dom.last_inductance = lmat;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Self::update_domain_winding_states(dom);
+                }
+
+                // Accumulate winding copper + eddy losses and domain-level losses to heat hooks
+                if let Some(hi) = dom.heat_idx {
+                    let dom_loss = dom.last_core_loss_w
+                        + match &dom.solver {
+                            DomainSolver::Planar { last_sol, .. } => last_sol.total_eddy_loss,
+                            DomainSolver::PlanarSliding { last_stator, last_rotor, .. } => {
+                                last_stator.total_eddy_loss + last_rotor.total_eddy_loss
+                            }
+                            DomainSolver::Axi { last_sol, .. } => last_sol.total_eddy_loss,
+                            DomainSolver::Edge3D { last_eddy_loss, .. } => *last_eddy_loss,
+                            _ => 0.0,
+                        };
+                    heat_hooks[hi].add_loss_power(dom_loss, dt);
+                }
+                for w in &dom.windings {
+                    if let Some(hi) = w.heat_idx {
+                        let cu = match &dom.solver {
+                            DomainSolver::Planar { last_sol, .. } => last_sol.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0),
+                            DomainSolver::PlanarSliding { last_stator, last_rotor, .. } => {
+                                if w.on_rotor {
+                                    last_rotor.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0)
+                                } else {
+                                    last_stator.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0)
+                                }
+                            }
+                            DomainSolver::Axi { last_sol, .. } => last_sol.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0),
+                            _ => 0.0,
+                        };
+                        heat_hooks[hi].add_loss_power(cu, dt);
+                    }
+                }
+            }
+        }
+
+        self.push_forces_to_chrono(sim)?;
+        self.collect_channels();
+        Ok(())
+    }
+
+    /// Commits accepted step history for `ReluctanceNetwork`, `Fem2dModel`, `AxiModel`, `SlidingModel`.
+    pub fn commit_step(&mut self, dt: f64) {
+        let cf = Coef::be(dt.max(1e-12));
+        for isl in &mut self.islands {
+            isl.net.commit_step(dt, cf);
+        }
+        for dom in &mut self.domains {
+            match &mut dom.solver {
+                DomainSolver::Planar { model, .. } => model.commit_step(cf),
+                DomainSolver::PlanarSliding { model, .. } => model.commit_step(cf),
+                DomainSolver::Axi { model, .. } => model.commit_step(cf),
+                DomainSolver::Scalar3D { .. } | DomainSolver::Edge3D { .. } => {}
+            }
+        }
+    }
+
+    /// Pushes computed electromagnetic forces and torques to Chrono shafts, rigid bodies, and FE parts.
+    pub fn push_forces_to_chrono(&self, sim: &mut crate::chrono::Sim) -> Result<(), String> {
+        for isl in &self.islands {
+            for g in &isl.gaps {
+                match &g.target {
+                    MotionTarget::Shaft { item, .. } => {
+                        sim.shaft_torque_set(*item, g.last_force);
+                    }
+                    MotionTarget::Body { fns, .. } => {
+                        for k in 0..3 {
+                            sim.function_set_const(fns[k], g.last_force * g.axis[k]);
+                            sim.function_set_const(fns[3 + k], 0.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for dom in &self.domains {
+            for mot in &dom.motions {
+                let load = mot.last_load;
+                if let Some((_, item, _)) = mot.target_shaft {
+                    let tau = dot3(load.torque, mot.axis);
+                    sim.shaft_torque_set(item, tau);
+                }
+                if let Some((bid, _, fns)) = mot.target_body {
+                    let st = sim.body_get(bid);
+                    let r_arm = sub3(mot.origin, [st[0], st[1], st[2]]);
+                    let extra_t = cross3(r_arm, load.force);
+                    for k in 0..3 {
+                        sim.function_set_const(fns[k], load.force[k]);
+                        sim.function_set_const(fns[3 + k], load.torque[k] + extra_t[k]);
+                    }
+                }
+                if mot.map_fe_loads && let Some(set) = &mot.target_fe && !mot.fe_node_map.is_empty() {
+                    let nodal_mag = match &dom.solver {
+                        DomainSolver::Planar { model, last_sol, .. } => {
+                            nodal_forces_2d(model, last_sol, &mot.region_ids).ok()
+                        }
+                        DomainSolver::PlanarSliding { model, last_stator, .. } => {
+                            nodal_forces_2d(&model.stator, last_stator, &mot.region_ids).ok()
+                        }
+                        DomainSolver::Axi { model, last_sol, .. } => {
+                            nodal_forces_axi(model, last_sol, &mot.region_ids).ok()
+                        }
+                        _ => None,
+                    };
+                    if let Some(fm) = nodal_mag {
+                        let mut f_struct = vec![[0.0; 3]; set.nodes.len()];
+                        for (m_idx, targets) in &mot.fe_node_map {
+                            if let Some(&fvec) = fm.get(*m_idx) {
+                                for &(sj, w) in targets {
+                                    f_struct[sj][0] += w * fvec[0];
+                                    f_struct[sj][1] += w * fvec[1];
+                                    f_struct[sj][2] += w * fvec[2];
+                                }
+                            }
+                        }
+                        sim.nodes_ext_force(&set.nodes, &f_struct)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes accumulated losses from the last step into `thermal_net` (before `thermal.before`).
+    pub fn push_heat_to_thermal(&mut self, th: &mut crate::thermal_net::Runtime, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        for hk in &mut self.heat_hooks {
+            let Some(ei) = hk.ext_idx else { continue };
+            let e_j = hk.take_loss_j();
+            let p_mean = e_j / dt;
+            let t_k = th.ext_temp(ei);
+            // In thermal_net::Runtime, `e.q` is heat LEAVING the node, so `-p_mean` injects heat.
+            let extra = hk.debt_j / dt;
+            th.ext_set(ei, 0.0, t_k, -p_mean - extra);
+            hk.last_q_sent = p_mean;
+            hk.last_dt = dt;
+        }
+    }
+
+    /// Pulls updated node temperatures from `thermal_net` (after `thermal.after`) and pushes them
+    /// into windings ($R(T), \sigma(T)$) and magnets ($B_r(T), H_{cJ}(T)$).
+    pub fn pull_temp_from_thermal(&mut self, th: &crate::thermal_net::Runtime) {
+        for hk in &mut self.heat_hooks {
+            let Some(ei) = hk.ext_idx else { continue };
+            if hk.last_dt > 0.0 {
+                // `ext_heat` is heat leaving the node -> `-ext_heat` entered the node
+                let q_absorbed = -th.ext_heat(ei);
+                hk.debt_j += (hk.last_q_sent - q_absorbed) * hk.last_dt;
+                hk.last_dt = 0.0;
+            }
+            hk.set_temp_k(th.ext_temp(ei));
+        }
+
+        for isl in &mut self.islands {
+            for m in &isl.mmfs {
+                if let Some(hi) = m.heat_idx
+                    && let MagBranch::Mmf(mb) = &mut isl.net.branches[m.branch_idx]
+                {
+                    mb.temp_c = self.heat_hooks[hi].temp_c();
+                }
+            }
+            for c in &isl.cores {
+                if let Some(hi) = c.heat_idx
+                    && let MagBranch::Core(cb) = &mut isl.net.branches[c.branch_idx]
+                {
+                    cb.temp_c = self.heat_hooks[hi].temp_c();
+                }
+            }
+            for p in &isl.pms {
+                if let Some(hi) = p.heat_idx
+                    && let MagBranch::Pm(pb) = &mut isl.net.branches[p.branch_idx]
+                {
+                    pb.temp_c = self.heat_hooks[hi].temp_c();
+                }
+            }
+        }
+        for dom in &mut self.domains {
+            for w in &mut dom.windings {
+                if let Some(hi) = w.heat_idx {
+                    w.temp_c = self.heat_hooks[hi].temp_c();
+                }
+            }
+            for m in &mut dom.magnets {
+                if let Some(hi) = m.heat_idx {
+                    m.temp_c = self.heat_hooks[hi].temp_c();
+                }
+            }
+        }
+    }
+
+    /// Updates all output channels in `self.out`.
+    pub fn collect_channels(&mut self) {
+        for isl in &self.islands {
+            let sol = &isl.last_sol;
+            for g in &isl.gaps {
+                if let Some(r) = sol.branches.get(g.branch_idx) {
+                    self.out[g.out_base] = r.flux;
+                    self.out[g.out_base + 1] = r.b;
+                    self.out[g.out_base + 2] = r.mmf_drop;
+                    self.out[g.out_base + 3] = r.reluctance;
+                    let gap_val = if let MagBranch::Reluctance(rb) = &isl.net.branches[g.branch_idx] {
+                        rb.effective_gap(g.last_disp)
+                    } else {
+                        0.0
+                    };
+                    self.out[g.out_base + 4] = gap_val;
+                    self.out[g.out_base + 5] = r.force;
+                    self.out[g.out_base + 6] = r.energy;
+                }
+            }
+            for c in &isl.cores {
+                if let Some(r) = sol.branches.get(c.branch_idx) {
+                    let mu_r = if r.h.abs() > 1e-12 { (r.b / (MU0 * r.h)).abs() } else { 1.0 };
+                    let t_k = c.heat_idx.map(|i| self.heat_hooks[i].temp_k).unwrap_or(298.15);
+                    self.out[c.out_base] = r.flux;
+                    self.out[c.out_base + 1] = r.b;
+                    self.out[c.out_base + 2] = r.h;
+                    self.out[c.out_base + 3] = mu_r;
+                    self.out[c.out_base + 4] = r.core_loss;
+                    self.out[c.out_base + 5] = t_k;
+                }
+            }
+            for p in &isl.pms {
+                if let Some(r) = sol.branches.get(p.branch_idx) {
+                    self.out[p.out_base] = r.flux;
+                    self.out[p.out_base + 1] = r.b;
+                    self.out[p.out_base + 2] = r.h;
+                    self.out[p.out_base + 3] = if r.demagnetized { 1.0 } else { 0.0 };
+                }
+            }
+            for m in &isl.mmfs {
+                if let Some(r) = sol.branches.get(m.branch_idx) {
+                    let mmf_val = if let MagBranch::Mmf(mb) = &isl.net.branches[m.branch_idx] {
+                        mb.turns * r.current
+                    } else {
+                        r.mmf_drop
+                    };
+                    self.out[m.out_base] = r.flux;
+                    self.out[m.out_base + 1] = mmf_val;
+                    self.out[m.out_base + 2] = r.current;
+                    self.out[m.out_base + 3] = r.voltage;
+                    self.out[m.out_base + 4] = r.back_emf;
+                    self.out[m.out_base + 5] = r.copper_loss;
+                }
+            }
+            for pr in &isl.probes {
+                if let Some(r) = sol.branches.get(pr.branch_idx) {
+                    self.out[pr.out_base] = r.flux;
+                    self.out[pr.out_base + 1] = r.b;
+                    self.out[pr.out_base + 2] = r.dflux_dt;
+                }
+            }
+        }
+
+        for dom in &self.domains {
+            let (e_st, ce_st, max_b, eddy_w) = match &dom.solver {
+                DomainSolver::Planar { last_sol, .. } => (
+                    last_sol.total_energy,
+                    last_sol.total_coenergy,
+                    last_sol.max_b,
+                    last_sol.total_eddy_loss,
+                ),
+                DomainSolver::PlanarSliding { last_stator, last_rotor, .. } => (
+                    last_stator.total_energy + last_rotor.total_energy,
+                    last_stator.total_coenergy + last_rotor.total_coenergy,
+                    last_stator.max_b.max(last_rotor.max_b),
+                    last_stator.total_eddy_loss + last_rotor.total_eddy_loss,
+                ),
+                DomainSolver::Axi { last_sol, .. } => (
+                    last_sol.total_energy,
+                    last_sol.total_coenergy,
+                    last_sol.max_b,
+                    last_sol.total_eddy_loss,
+                ),
+                DomainSolver::Scalar3D { last_sol, .. } => (
+                    last_sol.energy,
+                    last_sol.coenergy,
+                    last_sol.max_b,
+                    0.0,
+                ),
+                DomainSolver::Edge3D { last_energy, last_coenergy, last_max_b, last_eddy_loss, .. } => (
+                    *last_energy,
+                    *last_coenergy,
+                    *last_max_b,
+                    *last_eddy_loss,
+                ),
+            };
+            self.out[dom.out_base] = e_st;
+            self.out[dom.out_base + 1] = ce_st;
+            self.out[dom.out_base + 2] = max_b;
+            self.out[dom.out_base + 3] = eddy_w;
+            self.out[dom.out_base + 4] = dom.last_core_loss_w;
+
+            for w in &dom.windings {
+                let (cur, volt, psi, cu) = match &dom.solver {
+                    DomainSolver::Planar { last_sol, .. } => (
+                        last_sol.winding_currents.get(w.winding_idx).copied().unwrap_or(0.0),
+                        last_sol.winding_voltages.get(w.winding_idx).copied().unwrap_or(0.0),
+                        last_sol.winding_flux_linkage.get(w.winding_idx).copied().unwrap_or(0.0),
+                        last_sol.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0),
+                    ),
+                    DomainSolver::PlanarSliding { last_stator, last_rotor, .. } => {
+                        let s = if w.on_rotor { last_rotor } else { last_stator };
+                        (
+                            s.winding_currents.get(w.winding_idx).copied().unwrap_or(0.0),
+                            s.winding_voltages.get(w.winding_idx).copied().unwrap_or(0.0),
+                            s.winding_flux_linkage.get(w.winding_idx).copied().unwrap_or(0.0),
+                            s.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0),
+                        )
+                    }
+                    DomainSolver::Axi { last_sol, .. } => (
+                        last_sol.winding_currents.get(w.winding_idx).copied().unwrap_or(0.0),
+                        last_sol.winding_voltages.get(w.winding_idx).copied().unwrap_or(0.0),
+                        last_sol.winding_flux_linkage.get(w.winding_idx).copied().unwrap_or(0.0),
+                        last_sol.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0),
+                    ),
+                    _ => (0.0, 0.0, 0.0, 0.0),
+                };
+                let l_self = dom
+                    .last_inductance
+                    .get(w.winding_idx)
+                    .and_then(|r| r.get(w.winding_idx))
+                    .copied()
+                    .unwrap_or(w.l_end);
+                let r_base = if w.solid { w.r_end } else { w.r_dc + w.r_end };
+                let r_eff = (r_base * (1.0 + w.alpha_r * (w.temp_c - w.t_ref)).max(0.05)).max(1e-6);
+                self.out[w.out_base] = cur;
+                self.out[w.out_base + 1] = volt;
+                self.out[w.out_base + 2] = psi;
+                self.out[w.out_base + 3] = l_self;
+                self.out[w.out_base + 4] = volt - r_eff * cur;
+                self.out[w.out_base + 5] = cu;
+                self.out[w.out_base + 6] = 0.0;
+            }
+
+            for m in &dom.magnets {
+                let r_set: HashSet<u32> = m.region_ids.iter().copied().collect();
+                let mut sum_vol = 0.0;
+                let mut sum_b_vol = 0.0;
+                let mut sum_eddy = 0.0;
+                let mut min_h_par = f64::INFINITY;
+                let mut scan_2d = |mesh: &Mesh, sol: &Fem2dSolution, depth: f64| {
+                    for (ei, e) in mesh.elems.iter().enumerate() {
+                        if !r_set.contains(&mesh.elem_region_of(ei)) {
+                            continue;
+                        }
+                        let p0 = mesh.nodes[e[0] as usize];
+                        let p1 = mesh.nodes[e[1] as usize];
+                        let p2 = mesh.nodes[e[2] as usize];
+                        let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+                        let vol = area * depth;
+                        let bv = sol.elem_b.get(ei).copied().unwrap_or([0.0, 0.0]);
+                        let hv = sol.elem_h.get(ei).copied().unwrap_or([0.0, 0.0]);
+                        let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+                        let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
+                        let dir = compute_pm_dir_2d(&m.dir_mode, m.dir, m.pole_pairs, m.origin, [cx, cy]);
+                        let h_par = hv[0] * dir[0] + hv[1] * dir[1];
+                        sum_vol += vol;
+                        sum_b_vol += vol * bv[0].hypot(bv[1]);
+                        sum_eddy += vol * sol.elem_eddy_loss.get(ei).copied().unwrap_or(0.0);
+                        min_h_par = min_h_par.min(h_par);
+                    }
+                };
+                let (margin, _demag) = match &dom.solver {
+                    DomainSolver::Planar { model, last_sol, .. } => {
+                        scan_2d(&model.mesh, last_sol, model.depth);
+                        (last_sol.pm_min_demag_margin_pct, last_sol.pm_demagnetized)
+                    }
+                    DomainSolver::PlanarSliding { model, last_stator, last_rotor, .. } => {
+                        scan_2d(&model.stator.mesh, last_stator, model.stator.depth);
+                        scan_2d(&model.rotor.mesh, last_rotor, model.rotor.depth);
+                        (
+                            last_stator.pm_min_demag_margin_pct.min(last_rotor.pm_min_demag_margin_pct),
+                            last_stator.pm_demagnetized || last_rotor.pm_demagnetized,
+                        )
+                    }
+                    DomainSolver::Axi { model, last_sol, .. } => {
+                        for (ei, e) in model.elems.iter().enumerate() {
+                            if !r_set.contains(&model.mesh.elem_region_of(ei)) {
+                                continue;
+                            }
+                            let p0 = model.nodes[e[0]];
+                            let p1 = model.nodes[e[1]];
+                            let p2 = model.nodes[e[2]];
+                            let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+                            let rc = ((p0[0] + p1[0] + p2[0]) / 3.0).max(0.0);
+                            let vol = 2.0 * PI * rc * area;
+                            let bv = last_sol.elem_b.get(ei).copied().unwrap_or([0.0, 0.0]);
+                            let hv = last_sol.elem_h.get(ei).copied().unwrap_or([0.0, 0.0]);
+                            let zc = (p0[1] + p1[1] + p2[1]) / 3.0;
+                            let dir = compute_pm_dir_2d(&m.dir_mode, m.dir, m.pole_pairs, m.origin, [rc, zc]);
+                            sum_vol += vol;
+                            sum_b_vol += vol * bv[0].hypot(bv[1]);
+                            sum_eddy += vol * last_sol.elem_eddy_loss.get(ei).copied().unwrap_or(0.0);
+                            min_h_par = min_h_par.min(hv[0] * dir[0] + hv[1] * dir[1]);
+                        }
+                        (last_sol.pm_min_demag_margin_pct, last_sol.pm_demagnetized)
+                    }
+                    _ => (100.0, false),
+                };
+                self.out[m.out_base] = if sum_vol > 0.0 { sum_b_vol / sum_vol } else { max_b };
+                self.out[m.out_base + 1] = if min_h_par.is_finite() { min_h_par } else { 0.0 };
+                self.out[m.out_base + 2] = sum_eddy;
+                self.out[m.out_base + 3] = margin;
+            }
+
+            for mot in &dom.motions {
+                let f = mot.last_load.force;
+                let tr = mot.last_load.torque;
+                let fmag = norm3(f);
+                self.out[mot.out_base] = f[0];
+                self.out[mot.out_base + 1] = f[1];
+                self.out[mot.out_base + 2] = f[2];
+                self.out[mot.out_base + 3] = fmag;
+                self.out[mot.out_base + 4] = tr[0];
+                self.out[mot.out_base + 5] = tr[1];
+                self.out[mot.out_base + 6] = tr[2];
+                self.out[mot.out_base + 7] = mot.last_disp;
+                self.out[mot.out_base + 8] = mot.last_vel;
+            }
+
+            for pr in &dom.probes {
+                let (b, h_mag, jz) = sample_domain_probe(&dom.solver, pr);
+                let b_mag = norm3(b);
+                let sig_val = match pr.component.as_str() {
+                    "Bx" => b[0],
+                    "By" => b[1],
+                    "Bz" => b[2],
+                    "|H|" => h_mag,
+                    "Jz" => jz,
+                    _ => b_mag,
+                };
+                self.out[pr.out_base] = b[0];
+                self.out[pr.out_base + 1] = b[1];
+                self.out[pr.out_base + 2] = b[2];
+                self.out[pr.out_base + 3] = b_mag;
+                self.out[pr.out_base + 4] = h_mag;
+                self.out[pr.out_base + 5] = jz;
+                self.out[pr.out_base + 6] = sig_val;
+            }
+        }
+    }
+
+    /// Captures one time frame for 0D (`MagIslandViz`/`CoreBhViz`), 2D (`MagViz`), and 3D (`Mag3dViz`) visualization viewers.
+    pub fn collect_viz_frame(&mut self, t: f64) {
+        for isl in &mut self.islands {
+            for cb in &isl.cores {
+                if let Some(br) = isl.last_sol.branches.get(cb.branch_idx)
+                    && let Some(cv) = isl.core_viz.get_mut(cb.viz_idx)
+                {
+                    cv.push_sample(t, br.h, br.b);
+                }
+            }
+            isl.viz_frames.push(Self::build_island_frame(isl, t, None, None));
+        }
+        for dom in &mut self.domains {
+            let mot_disp = dom.motions.first().map(|m| m.last_disp).unwrap_or(0.0);
+            let mot_rot = dom.motions.first().is_some_and(|m| m.rotational);
+            match &mut dom.solver {
+                DomainSolver::Planar { last_sol, frames, .. } => {
+                    frames.push(MagFrame::from_fem2d(
+                        t,
+                        last_sol,
+                        if mot_rot { mot_disp } else { 0.0 },
+                        if !mot_rot { mot_disp } else { 0.0 },
+                    ));
+                }
+                DomainSolver::PlanarSliding {
+                    last_stator,
+                    last_rotor,
+                    stator_frames,
+                    rotor_frames,
+                    shift,
+                    ..
+                } => {
+                    stator_frames.push(MagFrame::from_fem2d(t, last_stator, 0.0, 0.0));
+                    rotor_frames.push(MagFrame::from_fem2d(
+                        t,
+                        last_rotor,
+                        if mot_rot { *shift } else { 0.0 },
+                        if !mot_rot { *shift } else { 0.0 },
+                    ));
+                }
+                DomainSolver::Axi { last_sol, frames, .. } => {
+                    frames.push(MagFrame::from_axi(t, last_sol));
+                }
+                DomainSolver::Scalar3D { last_sol, frames, .. } => {
+                    let phi: Vec<f32> = last_sol.phi.iter().map(|&v| v as f32).collect();
+                    let bx: Vec<f32> = last_sol.elem_b.iter().map(|b| b[0] as f32).collect();
+                    let by: Vec<f32> = last_sol.elem_b.iter().map(|b| b[1] as f32).collect();
+                    let bz: Vec<f32> = last_sol.elem_b.iter().map(|b| b[2] as f32).collect();
+                    frames.push(Mag3dFrame::from_slices(t, None, &phi, &bx, &by, &bz, &[], &[]));
+                }
+                DomainSolver::Edge3D { last_b, last_je, last_loss, frames, .. } => {
+                    let bx: Vec<f32> = last_b.iter().map(|b| b[0] as f32).collect();
+                    let by: Vec<f32> = last_b.iter().map(|b| b[1] as f32).collect();
+                    let bz: Vec<f32> = last_b.iter().map(|b| b[2] as f32).collect();
+                    let jm: Vec<f32> = last_je.iter().map(|j| norm3(*j) as f32).collect();
+                    let ld: Vec<f32> = last_loss.iter().map(|&p| p as f32).collect();
+                    frames.push(Mag3dFrame::from_slices(t, None, &[], &bx, &by, &bz, &jm, &ld));
+                }
+            }
+        }
+    }
+
+    /// Builds a 0D reluctance visualization frame from `isl.last_sol` (or AC phasor `ac` when given).
+    fn build_island_frame(
+        isl: &Island0D,
+        t: f64,
+        freq: Option<f64>,
+        ac: Option<&super::reluctance::ReluctanceAcSolution>,
+    ) -> ReluctanceFrameViz {
+        let sol = &isl.last_sol;
+        let mut meta: Vec<(usize, &str, &str)> = Vec::new();
+        for m in &isl.mmfs {
+            meta.push((m.branch_idx, m.comp_name.as_str(), "mag_mmf"));
+        }
+        for c in &isl.cores {
+            meta.push((c.branch_idx, c.comp_name.as_str(), "mag_core"));
+        }
+        for p in &isl.pms {
+            meta.push((p.branch_idx, p.comp_name.as_str(), "mag_pm"));
+        }
+        for g in &isl.gaps {
+            meta.push((g.branch_idx, g.comp_name.as_str(), "mag_reluctance"));
+        }
+        for pr in &isl.probes {
+            meta.push((pr.branch_idx, pr.comp_name.as_str(), "mag_flux_probe"));
+        }
+        meta.sort_by_key(|x| x.0);
+
+        let mut branches = Vec::with_capacity(meta.len());
+        let mut peak_b = 0.0f64;
+        let mut min_margin = 100.0f64;
+        let mut demag = false;
+        for (bi, comp, kind) in meta {
+            let dc = sol.branches.get(bi);
+            let (mut flux_wb, mut flux_im_wb, mut b_t, h_am, force_n, energy_j, margin, is_demag) = match dc {
+                Some(r) => (
+                    r.flux,
+                    0.0,
+                    r.b,
+                    r.h,
+                    r.force,
+                    r.energy,
+                    r.demag_margin_pct,
+                    r.demagnetized,
+                ),
+                None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, false),
+            };
+            if let Some(ac_sol) = ac
+                && let Some(&phi) = ac_sol.branch_flux.get(bi)
+            {
+                flux_wb = phi.re;
+                flux_im_wb = phi.im;
+                let area = match isl.net.branches.get(bi) {
+                    Some(MagBranch::Core(c)) => c.effective_area(),
+                    Some(MagBranch::Pm(p)) => p.area,
+                    Some(MagBranch::Reluctance(r)) => r.area,
+                    _ => 0.0,
+                };
+                if area > 1e-18 {
+                    b_t = phi.norm() / area;
+                }
+            }
+            peak_b = peak_b.max(b_t.abs());
+            if is_demag {
+                demag = true;
+            }
+            if kind == "mag_pm" {
+                min_margin = min_margin.min(margin);
+            }
+            branches.push(ReluctanceBranchViz {
+                comp: comp.to_string(),
+                kind: kind.to_string(),
+                flux_wb,
+                flux_im_wb,
+                b_t,
+                h_am,
+                force_n,
+                energy_j,
+                demag_margin_pct: margin,
+                demagnetized: is_demag,
+            });
+        }
+        ReluctanceFrameViz {
+            t,
+            freq,
+            stored_energy_j: sol.total_energy,
+            core_loss_w: ac.map(|a| a.total_core_loss).unwrap_or(sol.total_core_loss),
+            copper_loss_w: sol.total_copper_loss,
+            peak_b_t: peak_b,
+            min_demag_margin_pct: min_margin,
+            demagnetized: demag,
+            branches,
+        }
+    }
+
+    /// Exports 0D/2D (`MagViz`) and 3D (`Mag3dViz`) visualization payloads at the end of a run.
+    pub fn finish_viz(&self) -> (Option<MagViz>, Option<Mag3dViz>) {
+        let mut mv = MagViz::default();
+        let mut mv3 = Mag3dViz::default();
+
+        for isl in &self.islands {
+            for c in &isl.core_viz {
+                if !c.history.is_empty() {
+                    mv.cores.push(c.clone());
+                }
+            }
+            if !isl.viz_frames.is_empty() {
+                mv.islands.push(MagIslandViz {
+                    name: isl.name.clone(),
+                    frames: isl.viz_frames.clone(),
+                });
+            }
+        }
+        for dom in &self.domains {
+            let probes_2d: Vec<MagProbeViz> = dom
+                .probes
+                .iter()
+                .map(|p| MagProbeViz { name: p.comp_name.clone(), pos: [p.pos[0], p.pos[1]] })
+                .collect();
+            match &dom.solver {
+                DomainSolver::Planar { model, frames, .. } => {
+                    let mut dv = MagDomainViz::from_fem2d(
+                        &dom.comp_name,
+                        model,
+                        dom.region_names.clone(),
+                        dom.region_kinds.clone(),
+                        probes_2d,
+                    );
+                    dv.frames = frames.clone();
+                    mv.domains.push(dv);
+                }
+                DomainSolver::PlanarSliding {
+                    model,
+                    stator_frames,
+                    rotor_frames,
+                    stator_region_names,
+                    stator_region_kinds,
+                    rotor_region_names,
+                    rotor_region_kinds,
+                    ..
+                } => {
+                    let mut ds = MagDomainViz::from_fem2d(
+                        format!("{} (stator)", dom.comp_name),
+                        &model.stator,
+                        stator_region_names.clone(),
+                        stator_region_kinds.clone(),
+                        probes_2d.clone(),
+                    );
+                    ds.frames = stator_frames.clone();
+                    mv.domains.push(ds);
+                    let mut dr = MagDomainViz::from_fem2d(
+                        format!("{} (rotor)", dom.comp_name),
+                        &model.rotor,
+                        rotor_region_names.clone(),
+                        rotor_region_kinds.clone(),
+                        probes_2d,
+                    );
+                    dr.frames = rotor_frames.clone();
+                    mv.domains.push(dr);
+                }
+                DomainSolver::Axi { model, frames, .. } => {
+                    let mut dv = MagDomainViz::from_axi(
+                        &dom.comp_name,
+                        model,
+                        dom.region_names.clone(),
+                        dom.region_kinds.clone(),
+                        probes_2d,
+                    );
+                    dv.frames = frames.clone();
+                    mv.domains.push(dv);
+                }
+                DomainSolver::Scalar3D { mesh, frames, .. } | DomainSolver::Edge3D { mesh, frames, .. } => {
+                    let verts: Vec<[f32; 3]> = mesh.nodes.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+                    let tets: Vec<[u32; 4]> = mesh.elems.iter().map(|e| [e[0], e[1], e[2], e[3]]).collect();
+                    let elem_region: Vec<u32> = (0..mesh.elems.len()).map(|ei| mesh.elem_region_of(ei)).collect();
+                    mv3.domains.push(Mag3dDomainViz {
+                        comp: dom.comp_name.clone(),
+                        verts,
+                        surf_tris: mesh.tris.clone(),
+                        tets,
+                        elem_region,
+                        region_names: dom.region_names.clone(),
+                        frames: frames.clone(),
+                    });
+                }
+            }
+        }
+        (
+            (!mv.domains.is_empty() || !mv.cores.is_empty() || !mv.islands.is_empty()).then_some(mv),
+            (!mv3.domains.is_empty()).then_some(mv3),
+        )
+    }
+
+    /// Frequency-domain MQS & 0D AC small-signal sweep over `freqs` [Hz].
+    ///
+    /// Returns `(fields_for_3d_viewer, spectra)` for `CaseResult::fields` and `CaseResult::spectra`.
+    pub fn solve_frequency(&mut self, freqs: &[f64]) -> Result<(Vec<FieldResult>, Vec<Spectrum>), String> {
+        let mut fields = Vec::new();
+        let mut spectra = Vec::new();
+        if freqs.is_empty() {
+            return Ok((fields, spectra));
+        }
+
+        // Ensure DC operating point exists for 0D reluctance small-signal linearization
+        self.solve_static(0.0)?;
+
+        for isl in &mut self.islands {
+            isl.viz_frames.clear();
+            for c in &mut isl.core_viz {
+                c.history.clear();
+            }
+            let disps = Self::branch_disps_for(isl);
+            let mut flux_amps: Vec<Vec<f64>> = vec![Vec::with_capacity(freqs.len()); isl.mmfs.len()];
+            let mut z_mags: Vec<Vec<f64>> = vec![Vec::with_capacity(freqs.len()); isl.mmfs.len()];
+            let mut closs: Vec<f64> = Vec::with_capacity(freqs.len());
+
+            for &f in freqs {
+                let omega = 2.0 * PI * f;
+                let mut ac_exc = Vec::with_capacity(isl.mmfs.len());
+                for m in &isl.mmfs {
+                    let ph = C64::from_polar(m.ac_mag, m.ac_phase_deg.to_radians());
+                    if m.imposed {
+                        ac_exc.push(AcMmfExcitation::ImposedMmf(ph));
+                    } else {
+                        ac_exc.push(AcMmfExcitation::Current(ph));
+                    }
+                }
+                let ac = isl.net.solve_ac(omega, &isl.last_sol, &disps, &ac_exc)?;
+                closs.push(ac.total_core_loss);
+                for (wi, m) in isl.mmfs.iter().enumerate() {
+                    flux_amps[wi].push(ac.branch_flux[m.branch_idx].norm());
+                    let i_c = ac.winding_currents[wi];
+                    let v_c = ac.winding_voltages[wi];
+                    z_mags[wi].push(if i_c.norm() > 1e-18 { (v_c / i_c).norm() } else { 0.0 });
+                }
+                for cb in &isl.cores {
+                    if let Some(dc) = isl.last_sol.branches.get(cb.branch_idx)
+                        && let Some(cv) = isl.core_viz.get_mut(cb.viz_idx)
+                    {
+                        cv.push_sample(0.0, dc.h, dc.b);
+                    }
+                }
+                isl.viz_frames.push(Self::build_island_frame(isl, 0.0, Some(f), Some(&ac)));
+            }
+            for (wi, m) in isl.mmfs.iter().enumerate() {
+                spectra.push(Spectrum {
+                    comp: m.comp_name.clone(),
+                    name: "flux amplitude".into(),
+                    unit: "Wb".into(),
+                    freq: freqs.to_vec(),
+                    data: flux_amps[wi].clone(),
+                });
+                if !m.imposed {
+                    spectra.push(Spectrum {
+                        comp: m.comp_name.clone(),
+                        name: "|Z|".into(),
+                        unit: "Ω".into(),
+                        freq: freqs.to_vec(),
+                        data: z_mags[wi].clone(),
+                    });
+                }
+            }
+            for c in &isl.cores {
+                spectra.push(Spectrum {
+                    comp: c.comp_name.clone(),
+                    name: "core loss".into(),
+                    unit: "W".into(),
+                    freq: freqs.to_vec(),
+                    data: closs.clone(),
+                });
+            }
+        }
+
+        for dom in &mut self.domains {
+            let probes_2d: Vec<[f64; 2]> = dom.probes.iter().map(|p| [p.pos[0], p.pos[1]]).collect();
+            let exc: Vec<HarmonicExcitation> = dom
+                .windings
+                .iter()
+                .map(|w| HarmonicExcitation::Current(C64::from_polar(w.ac_mag, w.ac_phase_deg.to_radians())))
+                .collect();
+
+            match &mut dom.solver {
+                DomainSolver::Planar { model, frames, .. } => {
+                    let mut sols = Vec::with_capacity(freqs.len());
+                    let mut eddy_loss = Vec::with_capacity(freqs.len());
+                    let mut max_b = Vec::with_capacity(freqs.len());
+                    for &f in freqs {
+                        let mut m_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.windings.len()];
+                        for (wi, w) in dom.windings.iter().enumerate() {
+                            m_exc[w.winding_idx] = exc[wi];
+                        }
+                        let s = model.solve_harmonic(2.0 * PI * f, &m_exc, 6)?;
+                        eddy_loss.push(s.total_eddy_loss);
+                        max_b.push(s.max_b);
+                        frames.push(MagFrame::from_fem2d_harmonic(f, &s));
+                        sols.push(s);
+                    }
+                    fields.push(build_harmonic_field_result_2d(
+                        &dom.comp_name,
+                        model,
+                        freqs,
+                        &sols,
+                        &probes_2d,
+                    ));
+                    spectra.push(Spectrum {
+                        comp: dom.comp_name.clone(),
+                        name: "eddy loss".into(),
+                        unit: "W".into(),
+                        freq: freqs.to_vec(),
+                        data: eddy_loss,
+                    });
+                    spectra.push(Spectrum {
+                        comp: dom.comp_name.clone(),
+                        name: "max |B|".into(),
+                        unit: "T".into(),
+                        freq: freqs.to_vec(),
+                        data: max_b,
+                    });
+                }
+                DomainSolver::PlanarSliding { model, stator_frames, rotor_frames, shift, .. } => {
+                    let mut eddy_loss = Vec::with_capacity(freqs.len());
+                    let mut max_b = Vec::with_capacity(freqs.len());
+                    for &f in freqs {
+                        let mut s_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.stator.windings.len()];
+                        let mut r_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.rotor.windings.len()];
+                        for (wi, w) in dom.windings.iter().enumerate() {
+                            if w.on_rotor {
+                                r_exc[w.winding_idx] = exc[wi];
+                            } else {
+                                s_exc[w.winding_idx] = exc[wi];
+                            }
+                        }
+                        let s = model.solve_harmonic(2.0 * PI * f, *shift, &s_exc, &r_exc)?;
+                        eddy_loss.push(s.stator.total_eddy_loss + s.rotor.total_eddy_loss);
+                        max_b.push(s.stator.max_b.max(s.rotor.max_b));
+                        stator_frames.push(MagFrame::from_fem2d_harmonic(f, &s.stator));
+                        rotor_frames.push(MagFrame::from_fem2d_harmonic(f, &s.rotor));
+                    }
+                    spectra.push(Spectrum {
+                        comp: dom.comp_name.clone(),
+                        name: "eddy loss".into(),
+                        unit: "W".into(),
+                        freq: freqs.to_vec(),
+                        data: eddy_loss,
+                    });
+                    spectra.push(Spectrum {
+                        comp: dom.comp_name.clone(),
+                        name: "max |B|".into(),
+                        unit: "T".into(),
+                        freq: freqs.to_vec(),
+                        data: max_b,
+                    });
+                }
+                DomainSolver::Axi { model, frames, .. } => {
+                    let mut eddy_loss = Vec::with_capacity(freqs.len());
+                    let mut max_b = Vec::with_capacity(freqs.len());
+                    let mut values = Vec::with_capacity(freqs.len());
+                    for &f in freqs {
+                        let mut m_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.windings.len()];
+                        for (wi, w) in dom.windings.iter().enumerate() {
+                            m_exc[w.winding_idx] = exc[wi];
+                        }
+                        let s = model.solve_harmonic(2.0 * PI * f, &m_exc, 6)?;
+                        eddy_loss.push(s.total_eddy_loss);
+                        max_b.push(s.max_b);
+                        values.push(s.u.iter().map(|v| [v.re as f32, v.im as f32]).collect());
+                        frames.push(MagFrame::from_axi_harmonic(f, &s));
+                    }
+                    let verts: Vec<[f32; 3]> = model.nodes.iter().map(|p| [p[0] as f32, p[1] as f32, 0.0]).collect();
+                    let tris: Vec<[u32; 3]> = model.elems.iter().map(|e| [e[0] as u32, e[1] as u32, e[2] as u32]).collect();
+                    let kinds = vec![0u8; tris.len()];
+                    fields.push(build_harmonic_field_result(
+                        &dom.comp_name,
+                        "Modified flux r*A_phi",
+                        "Wb",
+                        freqs.to_vec(),
+                        verts,
+                        tris,
+                        kinds,
+                        vec![],
+                        probes_2d.iter().map(|p| [p[0] as f32, p[1] as f32, 0.0]).collect(),
+                        values,
+                    ));
+                    spectra.push(Spectrum {
+                        comp: dom.comp_name.clone(),
+                        name: "eddy loss".into(),
+                        unit: "W".into(),
+                        freq: freqs.to_vec(),
+                        data: eddy_loss,
+                    });
+                    spectra.push(Spectrum {
+                        comp: dom.comp_name.clone(),
+                        name: "max |B|".into(),
+                        unit: "T".into(),
+                        freq: freqs.to_vec(),
+                        data: max_b,
+                    });
+                }
+                DomainSolver::Edge3D {
+                    mesh,
+                    edge_mesh,
+                    materials,
+                    region_specs,
+                    gauge,
+                    frames,
+                    ..
+                } => {
+                    let mut eddy_loss = Vec::with_capacity(freqs.len());
+                    let mut max_b = Vec::with_capacity(freqs.len());
+                    let mut values = Vec::with_capacity(freqs.len());
+                    let dirichlet_a: Vec<EdgeDirichletComplexBc> = if true {
+                        edge_mesh
+                            .boundary_edges
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ei, &b)| b.then_some(EdgeDirichletComplexBc { edge: ei, value: C64::new(0.0, 0.0) }))
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    for &f in freqs {
+                        let mut elem_js = vec![[C64::new(0.0, 0.0); 3]; mesh.elems.len()];
+                        for w in &dom.windings {
+                            let i_ac = C64::from_polar(w.ac_mag, w.ac_phase_deg.to_radians());
+                            if let Some(unit_js) = &w.edge_js_unit {
+                                for (ei, j) in unit_js.iter().enumerate() {
+                                    elem_js[ei][0] += i_ac * j[0];
+                                    elem_js[ei][1] += i_ac * j[1];
+                                    elem_js[ei][2] += i_ac * j[2];
+                                }
+                            }
+                        }
+                        let mut cfg = EdgeHarmonicConfig::new(f, region_specs);
+                        cfg.gauge = *gauge;
+                        cfg.dirichlet_a = &dirichlet_a;
+                        cfg.elem_js = Some(&elem_js);
+                        let res = solve_edge_harmonic(mesh, edge_mesh, materials, &cfg)?;
+                        eddy_loss.push(res.total_eddy_loss);
+                        max_b.push(res.max_b);
+                        let b_re: Vec<[f64; 3]> = res.elem_b.iter().map(|b| [b[0].re, b[1].re, b[2].re]).collect();
+                        let b_im: Vec<[f64; 3]> = res.elem_b.iter().map(|b| [b[0].im, b[1].im, b[2].im]).collect();
+                        let nb_re = recover_node_b_tet4(mesh, &b_re);
+                        let nb_im = recover_node_b_tet4(mesh, &b_im);
+                        values.push(
+                            nb_re
+                                .iter()
+                                .zip(&nb_im)
+                                .map(|(r, i)| [(norm3(*r)) as f32, (norm3(*i)) as f32])
+                                .collect(),
+                        );
+                        let bx_re: Vec<f32> = res.elem_b.iter().map(|b| b[0].re as f32).collect();
+                        let by_re: Vec<f32> = res.elem_b.iter().map(|b| b[1].re as f32).collect();
+                        let bz_re: Vec<f32> = res.elem_b.iter().map(|b| b[2].re as f32).collect();
+                        let bx_im: Vec<f32> = res.elem_b.iter().map(|b| b[0].im as f32).collect();
+                        let by_im: Vec<f32> = res.elem_b.iter().map(|b| b[1].im as f32).collect();
+                        let bz_im: Vec<f32> = res.elem_b.iter().map(|b| b[2].im as f32).collect();
+                        let jm: Vec<f32> = res.elem_je.iter().map(|j| (j[0].norm_sqr() + j[1].norm_sqr() + j[2].norm_sqr()).sqrt() as f32).collect();
+                        let ld: Vec<f32> = res.elem_loss_density.iter().map(|&p| p as f32).collect();
+                        frames.push(Mag3dFrame::from_harmonic_slices(
+                            0.0,
+                            Some(f),
+                            &[],
+                            &bx_re,
+                            &by_re,
+                            &bz_re,
+                            &bx_im,
+                            &by_im,
+                            &bz_im,
+                            &jm,
+                            &ld,
+                        ));
+                    }
+                    let verts: Vec<[f32; 3]> = mesh.nodes.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+                    let tris = mesh.tris.clone();
+                    let kinds = vec![0u8; tris.len()];
+                    fields.push(build_harmonic_field_result(
+                        &dom.comp_name,
+                        "|B| (3D MQS)",
+                        "T",
+                        freqs.to_vec(),
+                        verts,
+                        tris,
+                        kinds,
+                        vec![],
+                        dom.probes.iter().map(|p| [p.pos[0] as f32, p.pos[1] as f32, p.pos[2] as f32]).collect(),
+                        values,
+                    ));
+                    spectra.push(Spectrum {
+                        comp: dom.comp_name.clone(),
+                        name: "eddy loss".into(),
+                        unit: "W".into(),
+                        freq: freqs.to_vec(),
+                        data: eddy_loss,
+                    });
+                    spectra.push(Spectrum {
+                        comp: dom.comp_name.clone(),
+                        name: "max |B|".into(),
+                        unit: "T".into(),
+                        freq: freqs.to_vec(),
+                        data: max_b,
+                    });
+                }
+                DomainSolver::Scalar3D { .. } => {}
+            }
+        }
+        Ok((fields, spectra))
+    }
+
+    /// Exports flux-linkage $\Psi_d(i_d, i_q, \theta), \Psi_q(i_d, i_q, \theta)$ and torque $T(i_d, i_q, \theta)$
+    /// lookup tables from a 2D planar or sliding-band machine domain (`mag_domain_2d`).
+    pub fn extract_machine_lut(
+        &mut self,
+        domain_name: Option<&str>,
+        pole_pairs: i32,
+        angles_rad: &[f64],
+        id_grid: &[f64],
+        iq_grid: &[f64],
+    ) -> Result<MachineLut, String> {
+        let dom = match domain_name {
+            Some(nm) => self.domains.iter_mut().find(|d| d.comp_name == nm),
+            None => self.domains.first_mut(),
+        }
+        .ok_or_else(|| "no matching 2D magnetic domain found for LUT extraction".to_string())?;
+
+        let pp = pole_pairs.max(1) as f64;
+        let n_w = dom.windings.len();
+        if n_w == 0 {
+            return Err(format!("{}: domain has no mag_winding children for LUT extraction", dom.comp_name));
+        }
+
+        let mut psi_d = vec![vec![vec![0.0; angles_rad.len()]; iq_grid.len()]; id_grid.len()];
+        let mut psi_q = vec![vec![vec![0.0; angles_rad.len()]; iq_grid.len()]; id_grid.len()];
+        let mut torque = vec![vec![vec![0.0; angles_rad.len()]; iq_grid.len()]; id_grid.len()];
+
+        for (ii, &id) in id_grid.iter().enumerate() {
+            for (jj, &iq) in iq_grid.iter().enumerate() {
+                for (kk, &th_mech) in angles_rad.iter().enumerate() {
+                    let th_e = pp * th_mech;
+                    let (s, c) = th_e.sin_cos();
+                    // Amplitude-invariant Park -> phase currents (1, 2, or 3+ phases)
+                    let mut w_cur = vec![0.0; n_w];
+                    if n_w == 1 {
+                        w_cur[0] = id * c - iq * s;
+                    } else if n_w == 2 {
+                        w_cur[0] = id * c - iq * s;
+                        w_cur[1] = id * s + iq * c;
+                    } else {
+                        for m in 0..3 {
+                            let ang = th_e - (m as f64) * (2.0 * PI / 3.0);
+                            w_cur[m] = id * ang.cos() - iq * ang.sin();
+                        }
+                    }
+                    if let DomainSolver::PlanarSliding { shift, .. } = &mut dom.solver {
+                        *shift = th_mech;
+                    }
+                    Self::solve_domain_static(dom, &w_cur)?;
+
+                    let psi_vec: Vec<f64> = match &dom.solver {
+                        DomainSolver::Planar { last_sol, .. } => last_sol.winding_flux_linkage.clone(),
+                        DomainSolver::PlanarSliding { last_stator, .. } => last_stator.winding_flux_linkage.clone(),
+                        _ => vec![0.0; n_w],
+                    };
+                    let (pd, pq) = if n_w >= 3 {
+                        let pa = psi_vec.first().copied().unwrap_or(0.0);
+                        let pb = psi_vec.get(1).copied().unwrap_or(0.0);
+                        let pc = psi_vec.get(2).copied().unwrap_or(0.0);
+                        let alpha = (2.0 / 3.0) * (pa - 0.5 * pb - 0.5 * pc);
+                        let beta = (2.0 / 3.0) * (0.5 * 3.0f64.sqrt() * (pb - pc));
+                        (alpha * c + beta * s, -alpha * s + beta * c)
+                    } else if n_w == 2 {
+                        let pa = psi_vec[0];
+                        let pb = psi_vec[1];
+                        (pa * c + pb * s, -pa * s + pb * c)
+                    } else {
+                        (psi_vec.first().copied().unwrap_or(0.0), 0.0)
+                    };
+                    psi_d[ii][jj][kk] = pd;
+                    psi_q[ii][jj][kk] = pq;
+                    torque[ii][jj][kk] = dom.motions.first().map(|m| m.last_load.torque[2]).unwrap_or(0.0);
+                }
+            }
+        }
+
+        Ok(MachineLut {
+            domain: dom.comp_name.clone(),
+            pole_pairs,
+            angles_rad: angles_rad.to_vec(),
+            id_grid: id_grid.to_vec(),
+            iq_grid: iq_grid.to_vec(),
+            psi_d,
+            psi_q,
+            torque,
+        })
+    }
+
+    /// Structured summary for MCP `get_mag_field_summary`.
+    pub fn summary(&self) -> MagFieldSummary {
+        let mut out = MagFieldSummary {
+            min_demag_margin_pct: 100.0,
+            ..Default::default()
+        };
+        for isl in &self.islands {
+            let sol = &isl.last_sol;
+            let mut max_b = 0.0f64;
+            let mut min_margin = 100.0f64;
+            let mut demag = false;
+            for r in &sol.branches {
+                max_b = max_b.max(r.b.abs());
+                if r.demagnetized {
+                    demag = true;
+                }
+                if r.demag_margin_pct != 0.0 {
+                    min_margin = min_margin.min(r.demag_margin_pct);
+                }
+            }
+            out.total_stored_energy_j += sol.total_energy;
+            out.peak_b_t = out.peak_b_t.max(max_b);
+            out.total_core_loss_w += sol.total_core_loss;
+            out.total_copper_loss_w += sol.total_copper_loss;
+            out.min_demag_margin_pct = out.min_demag_margin_pct.min(min_margin);
+            out.demagnetized |= demag;
+            out.domains.push(MagDomainSummary {
+                comp: isl.name.clone(),
+                kind: "0D reluctance network".into(),
+                stored_energy_j: sol.total_energy,
+                coenergy_j: sol.total_energy,
+                peak_b_t: max_b,
+                core_loss_w: sol.total_core_loss,
+                eddy_loss_w: 0.0,
+                copper_loss_w: sol.total_copper_loss,
+                forces_n: isl.gaps.iter().map(|g| (g.comp_name.clone(), [g.last_force, 0.0, 0.0])).collect(),
+                torques_nm: vec![],
+                inductance_h: vec![],
+                min_demag_margin_pct: min_margin,
+                demagnetized: demag,
+            });
+        }
+        for dom in &self.domains {
+            let (w, wp, max_b, eddy, cu, min_m, demag) = match &dom.solver {
+                DomainSolver::Planar { last_sol, .. } => (
+                    last_sol.total_energy,
+                    last_sol.total_coenergy,
+                    last_sol.max_b,
+                    last_sol.total_eddy_loss,
+                    last_sol.winding_copper_loss.iter().sum(),
+                    last_sol.pm_min_demag_margin_pct,
+                    last_sol.pm_demagnetized,
+                ),
+                DomainSolver::PlanarSliding { last_stator, last_rotor, .. } => (
+                    last_stator.total_energy + last_rotor.total_energy,
+                    last_stator.total_coenergy + last_rotor.total_coenergy,
+                    last_stator.max_b.max(last_rotor.max_b),
+                    last_stator.total_eddy_loss + last_rotor.total_eddy_loss,
+                    last_stator.winding_copper_loss.iter().sum::<f64>()
+                        + last_rotor.winding_copper_loss.iter().sum::<f64>(),
+                    last_stator.pm_min_demag_margin_pct.min(last_rotor.pm_min_demag_margin_pct),
+                    last_stator.pm_demagnetized || last_rotor.pm_demagnetized,
+                ),
+                DomainSolver::Axi { last_sol, .. } => (
+                    last_sol.total_energy,
+                    last_sol.total_coenergy,
+                    last_sol.max_b,
+                    last_sol.total_eddy_loss,
+                    last_sol.winding_copper_loss.iter().sum(),
+                    last_sol.pm_min_demag_margin_pct,
+                    last_sol.pm_demagnetized,
+                ),
+                DomainSolver::Scalar3D { last_sol, .. } => (
+                    last_sol.energy,
+                    last_sol.coenergy,
+                    last_sol.max_b,
+                    0.0,
+                    0.0,
+                    100.0,
+                    false,
+                ),
+                DomainSolver::Edge3D { last_energy, last_coenergy, last_max_b, last_eddy_loss, .. } => (
+                    *last_energy,
+                    *last_coenergy,
+                    *last_max_b,
+                    *last_eddy_loss,
+                    0.0,
+                    100.0,
+                    false,
+                ),
+            };
+            out.total_stored_energy_j += w;
+            out.total_coenergy_j += wp;
+            out.peak_b_t = out.peak_b_t.max(max_b);
+            out.total_core_loss_w += dom.last_core_loss_w;
+            out.total_eddy_loss_w += eddy;
+            out.total_copper_loss_w += cu;
+            out.min_demag_margin_pct = out.min_demag_margin_pct.min(min_m);
+            out.demagnetized |= demag;
+            out.domains.push(MagDomainSummary {
+                comp: dom.comp_name.clone(),
+                kind: dom.kind.clone(),
+                stored_energy_j: w,
+                coenergy_j: wp,
+                peak_b_t: max_b,
+                core_loss_w: dom.last_core_loss_w,
+                eddy_loss_w: eddy,
+                copper_loss_w: cu,
+                forces_n: dom.motions.iter().map(|m| (m.comp_name.clone(), m.last_load.force)).collect(),
+                torques_nm: dom.motions.iter().map(|m| (m.comp_name.clone(), m.last_load.torque)).collect(),
+                inductance_h: dom.last_inductance.clone(),
+                min_demag_margin_pct: min_m,
+                demagnetized: demag,
+            });
+        }
+        out
+    }
+
+    pub fn summary_text(&self) -> String {
+        let s = self.summary();
+        format!(
+            "magnetics: {} island(s), {} FE domain(s), peak |B| {:.3} T, stored energy {:.4e} J, core/eddy/copper loss {:.3}/{:.3}/{:.3} W{}",
+            self.islands.len(),
+            self.domains.len(),
+            s.peak_b_t,
+            s.total_stored_energy_j,
+            s.total_core_loss_w,
+            s.total_eddy_loss_w,
+            s.total_copper_loss_w,
+            if s.demagnetized { " [DEMAGNETIZED]" } else { "" }
+        )
+    }
+
+    /// Emits scalar metrics into `CaseResult::metrics`.
+    pub fn metrics(&self, out: &mut Vec<(String, String, f64, String)>) {
+        let s = self.summary();
+        let mut has_pm: Vec<bool> = self.islands.iter().map(|isl| !isl.pms.is_empty()).collect();
+        has_pm.extend(self.domains.iter().map(|dom| !dom.magnets.is_empty()));
+        for (di, d) in s.domains.iter().enumerate() {
+            out.push((d.comp.clone(), "peak |B|".into(), d.peak_b_t, "T".into()));
+            out.push((d.comp.clone(), "stored energy".into(), d.stored_energy_j, "J".into()));
+            if d.eddy_loss_w > 0.0 {
+                out.push((d.comp.clone(), "eddy loss".into(), d.eddy_loss_w, "W".into()));
+            }
+            if d.core_loss_w > 0.0 {
+                out.push((d.comp.clone(), "core loss".into(), d.core_loss_w, "W".into()));
+            }
+            if d.copper_loss_w > 0.0 {
+                out.push((d.comp.clone(), "copper loss".into(), d.copper_loss_w, "W".into()));
+            }
+            for (i, row) in d.inductance_h.iter().enumerate() {
+                for (j, &val) in row.iter().enumerate().skip(i) {
+                    if !val.is_finite() {
+                        continue;
+                    }
+                    let lbl = if i == j {
+                        if i < 9 {
+                            format!("inductance L_{}{}", i + 1, i + 1)
+                        } else {
+                            format!("inductance L_{}_{}", i + 1, i + 1)
+                        }
+                    } else if i < 9 && j < 9 {
+                        format!("mutual inductance M_{}{}", i + 1, j + 1)
+                    } else {
+                        format!("mutual inductance M_{}_{}", i + 1, j + 1)
+                    };
+                    out.push((d.comp.clone(), lbl, val, "H".into()));
+                }
+            }
+            if (has_pm.get(di).copied().unwrap_or(false) || d.demagnetized || d.min_demag_margin_pct < 100.0)
+                && d.min_demag_margin_pct.is_finite()
+            {
+                out.push((d.comp.clone(), "min demag margin".into(), d.min_demag_margin_pct, "%".into()));
+            }
+            for (mn, f) in &d.forces_n {
+                let fm = norm3(*f);
+                if fm > 0.0 {
+                    out.push((mn.clone(), "electromagnetic force |F|".into(), fm, "N".into()));
+                }
+            }
+            for (mn, tr) in &d.torques_nm {
+                let tm = norm3(*tr);
+                if tm > 0.0 {
+                    out.push((mn.clone(), "electromagnetic torque |T|".into(), tm, "N·m".into()));
+                }
+            }
+        }
+    }
+
+    /// Drives an external input (`i_src` or `mmf`) from a `ctl_pid` controller.
+    pub fn set_input(&mut self, comp: &str, key: &str, val: f64) -> bool {
+        if !matches!(key, "i_src" | "mmf") {
+            return false;
+        }
+        let mut hit = false;
+        for isl in &mut self.islands {
+            for m in &mut isl.mmfs {
+                if m.comp_name == comp && !m.elec_wired {
+                    if (m.imposed && key == "mmf") || (!m.imposed && key == "i_src") {
+                        m.i_src = FnSpec::Const { v: val };
+                        hit = true;
+                    }
+                }
+            }
+        }
+        for dom in &mut self.domains {
+            for w in &mut dom.windings {
+                if w.comp_name == comp && !w.elec_wired && key == "i_src" {
+                    w.i_src = FnSpec::Const { v: val };
+                    hit = true;
+                }
+            }
+        }
+        hit
+    }
+}
+
+fn infer_airgap_radii(model: &Fem2dModel, air_rids: &[u32], center: [f64; 2]) -> (f64, f64) {
+    let reg_set: HashSet<u32> = air_rids.iter().copied().collect();
+    let mut r_min = f64::INFINITY;
+    let mut r_max = 0.0f64;
+    for (ei, e) in model.elems.iter().enumerate() {
+        if !reg_set.is_empty() && !reg_set.contains(&model.mesh.elem_region_of(ei)) {
+            continue;
+        }
+        for &n in &e[..3] {
+            let r = (model.nodes[n][0] - center[0]).hypot(model.nodes[n][1] - center[1]);
+            r_min = r_min.min(r);
+            r_max = r_max.max(r);
+        }
+    }
+    if r_min.is_finite() && r_max > r_min + 1e-9 {
+        (r_min, r_max)
+    } else {
+        (0.01, 0.05)
+    }
+}
+
+fn sample_domain_probe(solver: &DomainSolver, pr: &FeProbeMeta) -> ([f64; 3], f64, f64) {
+    match solver {
+        DomainSolver::Planar { model, last_sol, .. } => {
+            if let Some(s) = model.eval_field_at(last_sol, [pr.pos[0], pr.pos[1]]) {
+                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz)
+            } else {
+                ([0.0; 3], 0.0, 0.0)
+            }
+        }
+        DomainSolver::PlanarSliding { model, last_stator, last_rotor, .. } => {
+            if let Some(s) = model.stator.eval_field_at(last_stator, [pr.pos[0], pr.pos[1]]) {
+                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz)
+            } else if let Some(s) = model.rotor.eval_field_at(last_rotor, [pr.pos[0], pr.pos[1]]) {
+                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz)
+            } else {
+                ([0.0; 3], 0.0, 0.0)
+            }
+        }
+        DomainSolver::Axi { model, last_sol, .. } => {
+            if let Some(s) = model.eval_field_at(last_sol, [pr.pos[0], pr.pos[1]]) {
+                ([s.b[0], 0.0, s.b[1]], s.h[0].hypot(s.h[1]), s.j_phi)
+            } else {
+                ([0.0; 3], 0.0, 0.0)
+            }
+        }
+        DomainSolver::Scalar3D { mesh, last_sol, .. } => {
+            let mut best_ei = None;
+            let mut best_d2 = f64::INFINITY;
+            for (ei, e) in mesh.elems.iter().enumerate() {
+                let mut cen = [0.0; 3];
+                for &nd in &e[..4] {
+                    let p = mesh.nodes[nd as usize];
+                    cen[0] += 0.25 * p[0];
+                    cen[1] += 0.25 * p[1];
+                    cen[2] += 0.25 * p[2];
+                }
+                let d2 = (cen[0] - pr.pos[0]).powi(2) + (cen[1] - pr.pos[1]).powi(2) + (cen[2] - pr.pos[2]).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_ei = Some(ei);
+                }
+            }
+            if let Some(ei) = best_ei {
+                let b = last_sol.elem_b.get(ei).copied().unwrap_or([0.0; 3]);
+                let h = last_sol.elem_h.get(ei).copied().unwrap_or([0.0; 3]);
+                (b, norm3(h), 0.0)
+            } else {
+                ([0.0; 3], 0.0, 0.0)
+            }
+        }
+        DomainSolver::Edge3D { mesh, last_b, last_h, last_je, .. } => {
+            let mut best_ei = None;
+            let mut best_d2 = f64::INFINITY;
+            for (ei, e) in mesh.elems.iter().enumerate() {
+                let mut cen = [0.0; 3];
+                for &nd in &e[..4] {
+                    let p = mesh.nodes[nd as usize];
+                    cen[0] += 0.25 * p[0];
+                    cen[1] += 0.25 * p[1];
+                    cen[2] += 0.25 * p[2];
+                }
+                let d2 = (cen[0] - pr.pos[0]).powi(2) + (cen[1] - pr.pos[1]).powi(2) + (cen[2] - pr.pos[2]).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_ei = Some(ei);
+                }
+            }
+            if let Some(ei) = best_ei {
+                let b = last_b.get(ei).copied().unwrap_or([0.0; 3]);
+                let h = last_h.get(ei).copied().unwrap_or([0.0; 3]);
+                let j = last_je.get(ei).copied().unwrap_or([0.0; 3]);
+                (b, norm3(h), j[2])
+            } else {
+                ([0.0; 3], 0.0, 0.0)
+            }
+        }
+    }
+}
+
+// ===================================================================================================
+// Standalone Frequency-Domain Helper (for Built::run_freq in run.rs)
+// ===================================================================================================
+
+pub fn run_freq(
+    b: &mut Built,
+    st: &Study,
+    res: &mut crate::run::CaseResult,
+    say: &mut dyn FnMut(String),
+) -> Result<bool, String> {
+    let Some(mag) = b.mag.as_mut() else { return Ok(false) };
+    let freqs = crate::model::sweep_freqs(st.f_min, st.f_max, st.n_freq, st.freq_log);
+    say(format!(
+        "magnetics frequency sweep: {} frequencies {}–{} Hz",
+        freqs.len(),
+        crate::model::fmt_num(freqs[0]),
+        crate::model::fmt_num(*freqs.last().unwrap())
+    ));
+    let (fields, specs) = mag.solve_frequency(&freqs)?;
+    res.fields.extend(fields);
+    res.spectra.extend(specs);
+    let (mv, mv3) = mag.finish_viz();
+    res.mag = mv;
+    res.mag_3d = mv3;
+    Ok(mag.pure)
+}
+
+// ===================================================================================================
+// Validation Checks (called from validate.rs)
+// ===================================================================================================
+
+pub fn validate(p: &Project, out: &mut Vec<Issue>) {
+    let comps: Vec<&crate::model::Component> = p.components.iter().filter(|c| is_magnetic(&c.kind)).collect();
+    if comps.is_empty() {
+        return;
+    }
+    let err = |out: &mut Vec<Issue>, c: Option<u32>, msg: String| {
+        out.push(Issue { error: true, comp: c, conn: None, msg });
+    };
+    let warn = |out: &mut Vec<Issue>, c: Option<u32>, msg: String| {
+        out.push(Issue { error: false, comp: c, conn: None, msg });
+    };
+
+    // Build magnetic net connectivity
+    let mut keys = Vec::new();
+    for c in &comps {
+        for iface in library::interfaces_of(c) {
+            if iface.domain == Domain::Magnetic {
+                keys.push((c.id, iface.name.clone()));
+            }
+        }
+    }
+    let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+    let mut parent: Vec<usize> = (0..keys.len()).collect();
+    for con in &p.connections {
+        if let (Some(&ia), Some(&ib)) = (
+            idx.get(&(con.a.comp, con.a.interface.clone())),
+            idx.get(&(con.b.comp, con.b.interface.clone())),
+        ) {
+            let ra = find_uf(&mut parent, ia);
+            let rb = find_uf(&mut parent, ib);
+            parent[ra] = rb;
+        }
+    }
+    let mut net_members: HashMap<usize, Vec<(u32, String)>> = HashMap::new();
+    let mut net_of: HashMap<(u32, String), usize> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        let r = find_uf(&mut parent, i);
+        net_members.entry(r).or_default().push(k.clone());
+        net_of.insert(k.clone(), r);
+    }
+
+    // Disallow mixing 0D reluctance components and FE domain pins on the same magnetic node
+    for members in net_members.values() {
+        let has_fe_dom = members.iter().any(|(cid, _)| {
+            p.comp(*cid).is_some_and(|c| matches!(c.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d" | "mag_winding" | "mag_magnet" | "mag_motion_link" | "mag_field_probe"))
+        });
+        let has_0d = members.iter().any(|(cid, _)| {
+            p.comp(*cid).is_some_and(|c| matches!(c.kind.as_str(), "mag_ground" | "mag_mmf" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_flux_probe"))
+        });
+        if has_fe_dom && has_0d {
+            err(
+                out,
+                Some(members[0].0),
+                "cannot mix 0D reluctance network pins and 2D/3D FE domain pins on the same Magnetic node".into(),
+            );
+        }
+    }
+
+    // Check every 0D island has at least one mag_ground
+    let tier0: Vec<&crate::model::Component> = comps
+        .iter()
+        .copied()
+        .filter(|c| matches!(c.kind.as_str(), "mag_ground" | "mag_mmf" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_flux_probe"))
+        .collect();
+    if !tier0.is_empty() {
+        let mut net_ids: Vec<usize> = net_members.keys().copied().collect();
+        net_ids.sort_unstable();
+        let net_pos: HashMap<usize, usize> = net_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let mut isl_p: Vec<usize> = (0..net_ids.len()).collect();
+        for c in &tier0 {
+            if c.kind != "mag_ground"
+                && let (Some(&na), Some(&nb)) = (net_of.get(&(c.id, "a".into())), net_of.get(&(c.id, "b".into())))
+            {
+                let ra = find_uf(&mut isl_p, net_pos[&na]);
+                let rb = find_uf(&mut isl_p, net_pos[&nb]);
+                isl_p[ra] = rb;
+            }
+        }
+        let mut has_ground: HashMap<usize, bool> = HashMap::new();
+        let mut rep_comp: HashMap<usize, u32> = HashMap::new();
+        for c in &tier0 {
+            let iface = if c.kind == "mag_ground" { "m" } else { "a" };
+            if let Some(&nid) = net_of.get(&(c.id, iface.into())) {
+                let r = find_uf(&mut isl_p, net_pos[&nid]);
+                rep_comp.entry(r).or_insert(c.id);
+                if c.kind == "mag_ground" {
+                    has_ground.insert(r, true);
+                }
+            }
+        }
+        for (r, cid) in rep_comp {
+            if !has_ground.get(&r).copied().unwrap_or(false) {
+                err(
+                    out,
+                    Some(cid),
+                    "0D reluctance island has no Magnetic Reference (mag_ground)".into(),
+                );
+            }
+        }
+    }
+
+    // Domain -> connected child components (windings, motion links, probes)
+    let mut dom_children: HashMap<u32, Vec<&crate::model::Component>> = HashMap::new();
+    for c in &comps {
+        if matches!(c.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d")
+            && let Some(&nid) = net_of.get(&(c.id, "domain".into()))
+            && let Some(members) = net_members.get(&nid)
+        {
+            let kids = members
+                .iter()
+                .filter(|(cid, _)| *cid != c.id)
+                .filter_map(|(cid, _)| p.comp(*cid))
+                .collect();
+            dom_children.insert(c.id, kids);
+        }
+    }
+
+    // Per-component physical parameter and numerical-artifact checks
+    for c in &comps {
+        let q = P { comp: c, project: p, case: 0 };
+        match c.kind.as_str() {
+            "mag_core" => {
+                if q.num("length").unwrap_or(0.0) <= 0.0 || q.num("area").unwrap_or(0.0) <= 0.0 {
+                    err(out, Some(c.id), "core length and area must be positive".into());
+                }
+                if let Ok(ks) = q.num("k_stack") && (ks <= 0.0 || ks > 1.0) {
+                    err(out, Some(c.id), "stacking factor k_stack must lie in (0, 1]".into());
+                }
+                if q.choice("material") == "Custom" {
+                    let bh_spec = q.func("bh_curve");
+                    if let Err(e) = parse_bh_fn(&bh_spec) {
+                        err(out, Some(c.id), format!("invalid B-H curve: {e}"));
+                    } else if let FnSpec::Table { pts } | FnSpec::File { pts, .. } = &bh_spec {
+                        let mut spts: Vec<[f64; 2]> = pts
+                            .iter()
+                            .copied()
+                            .filter(|[h, b]| h.is_finite() && b.is_finite() && *h >= 0.0 && *b >= 0.0)
+                            .collect();
+                        spts.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+                        if spts.len() >= 2 {
+                            let [h0, b0] = spts[spts.len() - 2];
+                            let [h1, b1] = spts[spts.len() - 1];
+                            if h1 > h0 {
+                                let mu_r_end = ((b1 - b0) / (h1 - h0)) / MU0;
+                                if mu_r_end > 50.0 {
+                                    warn(
+                                        out,
+                                        Some(c.id),
+                                        format!(
+                                            "custom B-H table ends at H = {} A/m, B = {} T while still unsaturated (end slope μ_r ≈ {:.0}): a linear vacuum tail (slope μ₀) is appended above H_max, creating an artificial saturation knee; extend the table into saturation (e.g. H ≥ 50–100 kA/m)",
+                                            crate::model::fmt_num(h1),
+                                            crate::model::fmt_num(b1),
+                                            mu_r_end
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if q.choice("loss_model") == "Jiles-Atherton" {
+                    let ms = q.num("Ms").unwrap_or(0.0);
+                    let a = q.num("a").unwrap_or(0.0);
+                    let alpha_ja = q.num("alpha_ja").unwrap_or(0.0);
+                    let c_ja = q.num("c_ja").unwrap_or(0.2);
+                    if ms > 0.0 && a > 0.0 && alpha_ja > 0.0 {
+                        let crit = alpha_ja * ms / (3.0 * a);
+                        if crit >= 0.95 {
+                            warn(
+                                out,
+                                Some(c.id),
+                                format!(
+                                    "Jiles–Atherton mean-field ratio α·M_s/(3a) = {:.2} ≥ 0.95 approaches or exceeds the singularity limit 1, making the anhysteretic curve multi-valued and causing clamped dM/dH jumps or solver divergence; lower α or M_s, or increase a",
+                                    crit
+                                ),
+                            );
+                        }
+                    }
+                    if !(0.0..1.0).contains(&c_ja) {
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "Jiles–Atherton reversibility c = {} is outside [0, 1) (clamped internally to [0, 0.9999]), distorting the reversible/irreversible magnetization split",
+                                crate::model::fmt_num(c_ja)
+                            ),
+                        );
+                    }
+                }
+            }
+            "mag_reluctance" => {
+                if q.choice("model") == "Direct reluctance" {
+                    if q.num("R_mag").unwrap_or(0.0) <= 0.0 {
+                        err(out, Some(c.id), "reluctance R_mag must be positive".into());
+                    }
+                } else if q.num("gap").unwrap_or(0.0) <= 0.0 || q.num("area").unwrap_or(0.0) <= 0.0 {
+                    err(out, Some(c.id), "air gap and pole area must be positive".into());
+                }
+            }
+            "mag_winding" => {
+                if q.num("turns").unwrap_or(0.0) <= 0.0 {
+                    err(out, Some(c.id), "winding turns must be positive".into());
+                }
+                if q.choice("type") == "Solid conductor" && q.num("sigma").unwrap_or(0.0) <= 0.0 {
+                    err(out, Some(c.id), "solid conductor winding requires positive conductivity σ > 0".into());
+                }
+            }
+            "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d" => {
+                let kids = dom_children.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
+                let inline_regs = parse_regions_json(c, &q).ok();
+                if c.kind == "mag_domain_axi"
+                    && let Some(regs) = &inline_regs
+                {
+                    for ir in regs {
+                        if let Ok(reg) = Region::new(&ir.features) {
+                            let (lo, _) = reg.bbox();
+                            if lo[0] < -1e-9 {
+                                err(
+                                    out,
+                                    Some(c.id),
+                                    format!("axisymmetric region '{}' has coordinates r = {:.4e} < 0", ir.name, lo[0]),
+                                );
+                            }
+                        }
+                    }
+                }
+                let solver_choice = q.choice("solver");
+                let elem = q.choice("elem");
+                let formulation = q.choice("formulation");
+                if c.kind == "mag_domain_3d" {
+                    if solver_choice.starts_with("Edge") && elem == "Tet10" {
+                        err(
+                            out,
+                            Some(c.id),
+                            "3D H(curl) edge elements currently require Tet4 elements (Tet10 is supported by Scalar potential)".into(),
+                        );
+                    }
+                    if p.study.kind == StudyKind::Frequency && !solver_choice.starts_with("Edge") {
+                        warn(
+                            out,
+                            Some(c.id),
+                            "3D time-harmonic MQS requires solver \"Edge (A-V, H(curl))\"; Scalar potential domains are skipped in Frequency studies".into(),
+                        );
+                    }
+                    if !solver_choice.starts_with("Edge")
+                        && (p.study.kind == StudyKind::Transient || formulation == "Transient (MQS)")
+                    {
+                        let has_conductor = inline_regs.as_ref().is_some_and(|regs| {
+                            regs.iter().any(|ir| {
+                                let mat = MagMaterial::preset(&ir.material);
+                                ir.sigma.unwrap_or(mat.sigma) > 1.0
+                            })
+                        }) || kids.iter().any(|k| {
+                            k.kind == "mag_winding" && P { comp: k, project: p, case: 0 }.choice("type") == "Solid conductor"
+                        });
+                        if has_conductor {
+                            warn(
+                                out,
+                                Some(c.id),
+                                "3D Scalar potential (φ_m/φ_r) is magnetostatic and omits σ·∂A/∂t eddy currents in conducting regions during Transient MQS; switch '3D solver' to 'Edge elements (H(curl) A-V)'".into(),
+                            );
+                        }
+                    }
+                    if solver_choice.starts_with("Edge")
+                        && q.choice("gauge") == "Regularized"
+                        && (p.study.kind == StudyKind::Static || formulation == "Magnetostatic")
+                    {
+                        warn(
+                            out,
+                            Some(c.id),
+                            "pure 'Regularized' edge gauge without tree-cotree elimination adds an artificial Lorentz mass penalty ε_reg·ν₀·h⁻²·A that slightly perturbs static fields and worsens matrix conditioning; prefer 'Tree-cotree' (or 'Tree-cotree + reg' for disconnected non-conducting islands)".into(),
+                        );
+                    }
+                }
+
+                // Electromagnetic skin-depth resolution check (2D planar, 2D axi, 3D edge)
+                let f_check = if p.study.kind == StudyKind::Frequency {
+                    (c.kind != "mag_domain_3d" || solver_choice.starts_with("Edge"))
+                        .then_some(p.study.f_max)
+                        .filter(|f| *f > 0.0)
+                } else if formulation == "Time-harmonic (MQS)" {
+                    q.num("freq").ok().filter(|f| *f > 0.0)
+                } else if p.study.kind == StudyKind::Transient && formulation == "Transient (MQS)" {
+                    kids.iter()
+                        .filter(|k| k.kind == "mag_winding")
+                        .filter_map(|k| match (P { comp: k, project: p, case: 0 }).func("i_src") {
+                            FnSpec::Sine { freq, amp, .. } if freq > 0.0 && amp.abs() > 0.0 => Some(freq),
+                            _ => None,
+                        })
+                        .fold(None, |a: Option<f64>, f| Some(a.map_or(f, |x| x.max(f))))
+                } else {
+                    None
+                };
+                if let (Some(freq), Ok(h)) = (f_check, q.num("size"))
+                    && h > 0.0
+                {
+                    let is_quad = matches!(elem.as_str(), "Tri6" | "Tet10");
+                    let factor_lim = if is_quad { 1.5 } else { 1.0 };
+                    let mut worst: Option<(f64, String, f64, f64, f64)> = None;
+                    let mut check_reg = |rname: String, sigma: f64, mu_r: f64| {
+                        if sigma <= 1.0 || mu_r <= 0.0 {
+                            return;
+                        }
+                        let delta = (1.0 / (std::f64::consts::PI * freq * MU0 * mu_r * sigma)).sqrt();
+                        if h > factor_lim * delta {
+                            let ratio = h / delta;
+                            if worst.as_ref().is_none_or(|w| ratio > w.0) {
+                                worst = Some((ratio, rname, delta, sigma, mu_r));
+                            }
+                        }
+                    };
+                    if let Some(regs) = &inline_regs {
+                        for ir in regs {
+                            let mat = MagMaterial::preset(&ir.material);
+                            let sigma = ir.sigma.unwrap_or(mat.sigma);
+                            let mu_r = mat.bh.mu_r_init().max(1.0);
+                            check_reg(ir.name.clone(), sigma, mu_r);
+                        }
+                    }
+                    for k in kids.iter().filter(|k| k.kind == "mag_winding") {
+                        let wq = P { comp: k, project: p, case: 0 };
+                        if wq.choice("type") == "Solid conductor"
+                            && let Ok(sigma) = wq.num("sigma")
+                        {
+                            check_reg(k.name.clone(), sigma, 1.0);
+                        }
+                    }
+                    if let Some((_, rname, delta, sigma, mu_r)) = worst {
+                        let quad_hint = if !is_quad && c.kind != "mag_domain_3d" {
+                            ", or switch to quadratic 'Tri6' elements"
+                        } else {
+                            ""
+                        };
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "electromagnetic skin depth in '{}' is δ ≈ {} m at {} Hz (σ = {} S/m, μ_r ≈ {:.0}), smaller than target element size {} m ({elem}): under-resolved eddy-current skin layers cause spatial oscillations and biased eddy-loss / AC impedance results. Reduce 'Target element size' to ≤ {} m (≥ 2 elements per skin depth){quad_hint}",
+                                rname,
+                                crate::model::fmt_sci(delta),
+                                crate::model::fmt_num(freq),
+                                crate::model::fmt_sci(sigma),
+                                mu_r,
+                                crate::model::fmt_num(h),
+                                crate::model::fmt_sci(0.5 * delta)
+                            ),
+                        );
+                    }
+                }
+
+                // 2D axisymmetric Tri3 on-axis probe accuracy
+                if c.kind == "mag_domain_axi" && elem == "Tri3" && let Ok(h) = q.num("size") && h > 0.0 {
+                    for k in kids.iter().filter(|k| k.kind == "mag_field_probe") {
+                        let pq = P { comp: k, project: p, case: 0 };
+                        if let Ok(pos) = pq.vec3("pos") && pos[0].abs() < h {
+                            warn(
+                                out,
+                                Some(k.id),
+                                "probe lies on or within one element of the symmetry axis r = 0 on a linear Tri3 axisymmetric domain: linear Tri3 cannot evaluate L'Hôpital's rule ∂²u/∂r²|_{r=0} and falls back to extrapolation for on-axis B_z. Switch the axisymmetric domain to quadratic 'Tri6' (or refine 'Target element size')".into(),
+                            );
+                        }
+                    }
+                }
+
+                // 2D sliding-band circumferential resolution
+                if c.kind == "mag_domain_2d" && let Ok(h) = q.num("size") && h > 0.0 {
+                    for k in kids.iter().filter(|k| k.kind == "mag_motion_link") {
+                        let mq = P { comp: k, project: p, case: 0 };
+                        if mq.boolean("sliding_band")
+                            && let Ok(r_gap) = mq.num("gap_radius")
+                            && r_gap > 0.0
+                        {
+                            let n_circ = std::f64::consts::TAU * r_gap / h;
+                            if n_circ < 36.0 {
+                                let dtheta = 360.0 / n_circ;
+                                warn(
+                                    out,
+                                    Some(k.id),
+                                    format!(
+                                        "sliding-band mortar interface has only ~{:.0} elements around the air-gap circumference (2π·r_gap / size, angular step {:.1}°), causing artificial cogging-torque ripple and mortar interpolation error; reduce the domain 'Target element size' to ≤ {} m (≥ 60 elements around the gap) or use 'Tri6'",
+                                        n_circ,
+                                        dtheta,
+                                        crate::model::fmt_sci(std::f64::consts::TAU * r_gap / 60.0)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if p.study.kind == StudyKind::Modal {
+        warn(
+            out,
+            None,
+            "Modal study skips magnetics solves (except pre-stressed static Maxwell loads when pre-load is enabled)".into(),
+        );
+    }
+}

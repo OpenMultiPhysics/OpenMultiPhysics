@@ -1,0 +1,631 @@
+//! Visualization data structures and compact serializers for Tier 0/1/2 Magnetics results:
+//!
+//! * [`MagViz`] — 2D planar & axisymmetric meshes, quantized/packed field frames ($A_z$/$u$,
+//!   $\mathbf{B}$, $\mathbf{H}$, $|\mathbf{J}|$, loss/energy density), probes, and $B(H)$ hysteresis
+//!   operating-point histories for the `Magnetics` tab (`mag_view.rs`).
+//! * [`Mag3dViz`] — 3D surface/tet meshes with `QField` 16-bit delta-coded frames for `View3D`.
+//! * Harmonic [`FieldResult`] builders (`omp/src/wbm/link.rs`) for the interactive 3D `Fields` tab.
+
+use super::axi::{AxiHarmonicSolution, AxiModel, AxiSolution};
+use super::fem2d::{Fem2dHarmonicSolution, Fem2dModel, Fem2dSolution};
+use super::materials::BhCurve;
+use crate::cfd::viz::{QField, packed};
+use crate::wbm_link::FieldResult;
+use serde::{Deserialize, Serialize};
+
+/// Category of a magnetic sub-domain region for display styling and material outlines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MagRegionKind {
+    #[default]
+    Air,
+    Core,
+    Magnet,
+    Winding,
+    Conductor,
+}
+
+/// Spatial probe marker inside a 2D / axisymmetric magnetic domain.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagProbeViz {
+    pub name: String,
+    pub pos: [f64; 2],
+}
+
+/// Time-history operating point `(t, H, B)` for a `mag_core` or FE core region B-H curve inset.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BhOperatingSample {
+    #[serde(default)]
+    pub t: f64,
+    pub h: f64,
+    pub b: f64,
+}
+
+/// B-H curve and animated operating-point trajectory for the B-H sub-panel.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CoreBhViz {
+    pub comp: String,
+    /// Reference curve samples `[H [A/m], B [T]]` (symmetric `-H..+H` or `0..H`).
+    pub curve: Vec<[f32; 2]>,
+    pub history: Vec<BhOperatingSample>,
+}
+
+impl CoreBhViz {
+    /// Samples `n_pts` points along `bh` from `-h_max` to `+h_max` (or table extent).
+    pub fn from_bh_curve(comp: impl Into<String>, bh: &BhCurve, h_max: f64, n_pts: usize) -> Self {
+        let h_lim = h_max.max(
+            bh.points()
+                .last()
+                .map(|p| p[0])
+                .unwrap_or(1e4)
+                .max(100.0),
+        );
+        let n = n_pts.max(21);
+        let mut curve = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = 2.0 * (i as f64 / (n - 1) as f64) - 1.0;
+            // Cluster samples softly near H = 0 to resolve the knee accurately
+            let h = h_lim * s * s.abs();
+            let b = bh.b_of_h(h);
+            curve.push([h as f32, b as f32]);
+        }
+        Self {
+            comp: comp.into(),
+            curve,
+            history: Vec::new(),
+        }
+    }
+
+    pub fn push_sample(&mut self, t: f64, h: f64, b: f64) {
+        self.history.push(BhOperatingSample { t, h, b });
+    }
+}
+
+/// One time or frequency frame of a 2D / axisymmetric magnetic domain.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagFrame {
+    pub t: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq: Option<f64>,
+    /// Nodal potential $A_z$ [Wb/m] (planar) or $u = r A_\phi$ [Wb/(2π)] (axi); real part if harmonic.
+    #[serde(with = "packed")]
+    pub potential: Vec<f32>,
+    /// Imaginary part of nodal potential for harmonic MQS frames.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub potential_im: Vec<f32>,
+    /// Element centroid $B_x$ or $B_r$ [T] (real part if harmonic).
+    #[serde(with = "packed")]
+    pub bx: Vec<f32>,
+    /// Element centroid $B_y$ or $B_z$ [T] (real part if harmonic).
+    #[serde(with = "packed")]
+    pub by: Vec<f32>,
+    /// Imaginary part of $B_x$ or $B_r$ [T] for harmonic MQS frames.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub bx_im: Vec<f32>,
+    /// Imaginary part of $B_y$ or $B_z$ [T] for harmonic MQS frames.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub by_im: Vec<f32>,
+    /// True complex magnitude $|B| = \sqrt{|B_x|^2 + |B_y|^2}$ [T] for harmonic MQS frames.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub b_mag: Vec<f32>,
+    /// Element centroid $H_x$ or $H_r$ [A/m] (real part if harmonic).
+    #[serde(with = "packed")]
+    pub hx: Vec<f32>,
+    /// Element centroid $H_y$ or $H_z$ [A/m] (real part if harmonic).
+    #[serde(with = "packed")]
+    pub hy: Vec<f32>,
+    /// Imaginary part of $H_x$ or $H_r$ [A/m] for harmonic MQS frames.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub hx_im: Vec<f32>,
+    /// Imaginary part of $H_y$ or $H_z$ [A/m] for harmonic MQS frames.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub hy_im: Vec<f32>,
+    /// Element centroid $|J_z|$ or $|J_\phi|$ [A/m²].
+    #[serde(with = "packed")]
+    pub j_mag: Vec<f32>,
+    /// Element volumetric loss density [W/m³].
+    #[serde(with = "packed")]
+    pub loss_density: Vec<f32>,
+    /// Element magnetic energy density [J/m³].
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub energy_density: Vec<f32>,
+    /// Sliding-band rotor rotation angle [rad] for moving rotor display.
+    #[serde(default)]
+    pub rotor_angle: f64,
+    /// Sliding-band linear displacement [m] for moving mover display.
+    #[serde(default)]
+    pub translation: f64,
+}
+
+impl MagFrame {
+    pub fn from_fem2d(
+        t: f64,
+        sol: &Fem2dSolution,
+        rotor_angle: f64,
+        translation: f64,
+    ) -> Self {
+        Self {
+            t,
+            freq: None,
+            potential: sol.az.iter().map(|&v| v as f32).collect(),
+            potential_im: Vec::new(),
+            bx: sol.elem_b.iter().map(|b| b[0] as f32).collect(),
+            by: sol.elem_b.iter().map(|b| b[1] as f32).collect(),
+            hx: sol.elem_h.iter().map(|h| h[0] as f32).collect(),
+            hy: sol.elem_h.iter().map(|h| h[1] as f32).collect(),
+            j_mag: sol.elem_jz.iter().map(|j| j.abs() as f32).collect(),
+            loss_density: sol.elem_eddy_loss.iter().map(|&p| p as f32).collect(),
+            energy_density: sol
+                .elem_b
+                .iter()
+                .zip(&sol.elem_h)
+                .map(|(b, h)| (0.5 * (b[0] * h[0] + b[1] * h[1])) as f32)
+                .collect(),
+            rotor_angle,
+            translation,
+            ..Default::default()
+        }
+    }
+
+    pub fn from_fem2d_harmonic(freq_hz: f64, sol: &Fem2dHarmonicSolution) -> Self {
+        Self {
+            t: 0.0,
+            freq: Some(freq_hz),
+            potential: sol.az.iter().map(|v| v.re as f32).collect(),
+            potential_im: sol.az.iter().map(|v| v.im as f32).collect(),
+            bx: sol.elem_b.iter().map(|b| b[0].re as f32).collect(),
+            by: sol.elem_b.iter().map(|b| b[1].re as f32).collect(),
+            bx_im: sol.elem_b.iter().map(|b| b[0].im as f32).collect(),
+            by_im: sol.elem_b.iter().map(|b| b[1].im as f32).collect(),
+            b_mag: sol
+                .elem_b
+                .iter()
+                .map(|b| (b[0].norm_sqr() + b[1].norm_sqr()).sqrt() as f32)
+                .collect(),
+            hx: sol.elem_h.iter().map(|h| h[0].re as f32).collect(),
+            hy: sol.elem_h.iter().map(|h| h[1].re as f32).collect(),
+            hx_im: sol.elem_h.iter().map(|h| h[0].im as f32).collect(),
+            hy_im: sol.elem_h.iter().map(|h| h[1].im as f32).collect(),
+            j_mag: sol.elem_jz.iter().map(|j| j.norm() as f32).collect(),
+            loss_density: sol.elem_eddy_loss.iter().map(|&p| p as f32).collect(),
+            energy_density: Vec::new(),
+            rotor_angle: 0.0,
+            translation: 0.0,
+        }
+    }
+
+    pub fn from_axi(t: f64, sol: &AxiSolution) -> Self {
+        Self {
+            t,
+            freq: None,
+            potential: sol.u.iter().map(|&v| v as f32).collect(),
+            potential_im: Vec::new(),
+            bx: sol.elem_b.iter().map(|b| b[0] as f32).collect(),
+            by: sol.elem_b.iter().map(|b| b[1] as f32).collect(),
+            hx: sol.elem_h.iter().map(|h| h[0] as f32).collect(),
+            hy: sol.elem_h.iter().map(|h| h[1] as f32).collect(),
+            j_mag: sol.elem_jphi.iter().map(|j| j.abs() as f32).collect(),
+            loss_density: sol.elem_eddy_loss.iter().map(|&p| p as f32).collect(),
+            energy_density: sol
+                .elem_b
+                .iter()
+                .zip(&sol.elem_h)
+                .map(|(b, h)| (0.5 * (b[0] * h[0] + b[1] * h[1])) as f32)
+                .collect(),
+            rotor_angle: 0.0,
+            translation: 0.0,
+            ..Default::default()
+        }
+    }
+
+    pub fn from_axi_harmonic(freq_hz: f64, sol: &AxiHarmonicSolution) -> Self {
+        Self {
+            t: 0.0,
+            freq: Some(freq_hz),
+            potential: sol.u.iter().map(|v| v.re as f32).collect(),
+            potential_im: sol.u.iter().map(|v| v.im as f32).collect(),
+            bx: sol.elem_b.iter().map(|b| b[0].re as f32).collect(),
+            by: sol.elem_b.iter().map(|b| b[1].re as f32).collect(),
+            bx_im: sol.elem_b.iter().map(|b| b[0].im as f32).collect(),
+            by_im: sol.elem_b.iter().map(|b| b[1].im as f32).collect(),
+            b_mag: sol
+                .elem_b
+                .iter()
+                .map(|b| (b[0].norm_sqr() + b[1].norm_sqr()).sqrt() as f32)
+                .collect(),
+            hx: sol.elem_h.iter().map(|h| h[0].re as f32).collect(),
+            hy: sol.elem_h.iter().map(|h| h[1].re as f32).collect(),
+            hx_im: sol.elem_h.iter().map(|h| h[0].im as f32).collect(),
+            hy_im: sol.elem_h.iter().map(|h| h[1].im as f32).collect(),
+            j_mag: sol.elem_jphi.iter().map(|j| j.norm() as f32).collect(),
+            loss_density: sol.elem_eddy_loss.iter().map(|&p| p as f32).collect(),
+            energy_density: Vec::new(),
+            rotor_angle: 0.0,
+            translation: 0.0,
+        }
+    }
+}
+
+/// One 2D planar or 2D axisymmetric domain mesh and its field frames.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagDomainViz {
+    pub comp: String,
+    pub axisymmetric: bool,
+    pub depth: f64,
+    /// Node coordinates `[x, y]` or `[r, z]` [m].
+    pub nodes: Vec<[f32; 2]>,
+    /// Corner triangles `[n0, n1, n2]` (one per element, matching `elem_region`).
+    pub tris: Vec<[u32; 3]>,
+    pub elem_region: Vec<u32>,
+    pub region_names: Vec<String>,
+    pub region_kinds: Vec<MagRegionKind>,
+    /// Material interface and outer domain boundary segments for crisp outline rendering.
+    pub boundary_edges: Vec<[[f32; 2]; 2]>,
+    pub probes: Vec<MagProbeViz>,
+    pub frames: Vec<MagFrame>,
+}
+
+impl MagDomainViz {
+    pub fn from_fem2d(
+        comp: impl Into<String>,
+        model: &Fem2dModel,
+        region_names: Vec<String>,
+        region_kinds: Vec<MagRegionKind>,
+        probes: Vec<MagProbeViz>,
+    ) -> Self {
+        let nodes: Vec<[f32; 2]> = model
+            .nodes
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32])
+            .collect();
+        let tris: Vec<[u32; 3]> = model
+            .elems
+            .iter()
+            .map(|e| [e[0] as u32, e[1] as u32, e[2] as u32])
+            .collect();
+        let elem_region: Vec<u32> = (0..model.elems.len())
+            .map(|ei| model.mesh.elem_region_of(ei))
+            .collect();
+        let boundary_edges = model
+            .mesh
+            .region_boundary_facets()
+            .into_iter()
+            .filter_map(|bf| {
+                if bf.nodes.len() >= 2 {
+                    Some([nodes[bf.nodes[0] as usize], nodes[bf.nodes[1] as usize]])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Self {
+            comp: comp.into(),
+            axisymmetric: false,
+            depth: model.depth,
+            nodes,
+            tris,
+            elem_region,
+            region_names,
+            region_kinds,
+            boundary_edges,
+            probes,
+            frames: Vec::new(),
+        }
+    }
+
+    pub fn from_axi(
+        comp: impl Into<String>,
+        model: &AxiModel,
+        region_names: Vec<String>,
+        region_kinds: Vec<MagRegionKind>,
+        probes: Vec<MagProbeViz>,
+    ) -> Self {
+        let nodes: Vec<[f32; 2]> = model
+            .nodes
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32])
+            .collect();
+        let tris: Vec<[u32; 3]> = model
+            .elems
+            .iter()
+            .map(|e| [e[0] as u32, e[1] as u32, e[2] as u32])
+            .collect();
+        let elem_region: Vec<u32> = (0..model.elems.len())
+            .map(|ei| model.mesh.elem_region_of(ei))
+            .collect();
+        let boundary_edges = model
+            .mesh
+            .region_boundary_facets()
+            .into_iter()
+            .filter_map(|bf| {
+                if bf.nodes.len() >= 2 {
+                    Some([nodes[bf.nodes[0] as usize], nodes[bf.nodes[1] as usize]])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Self {
+            comp: comp.into(),
+            axisymmetric: true,
+            depth: 1.0,
+            nodes,
+            tris,
+            elem_region,
+            region_names,
+            region_kinds,
+            boundary_edges,
+            probes,
+            frames: Vec::new(),
+        }
+    }
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Operating point or AC phasor state of one branch in a 0D reluctance island.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReluctanceBranchViz {
+    pub comp: String,
+    pub kind: String,
+    pub flux_wb: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub flux_im_wb: f64,
+    pub b_t: f64,
+    pub h_am: f64,
+    pub force_n: f64,
+    pub energy_j: f64,
+    pub demag_margin_pct: f64,
+    pub demagnetized: bool,
+}
+
+/// One time or frequency frame of a 0D reluctance island.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReluctanceFrameViz {
+    pub t: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq: Option<f64>,
+    pub stored_energy_j: f64,
+    pub core_loss_w: f64,
+    pub copper_loss_w: f64,
+    pub peak_b_t: f64,
+    pub min_demag_margin_pct: f64,
+    pub demagnetized: bool,
+    pub branches: Vec<ReluctanceBranchViz>,
+}
+
+/// 0D reluctance network summary & operating-point frames.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagIslandViz {
+    pub name: String,
+    pub frames: Vec<ReluctanceFrameViz>,
+}
+
+/// All 0D/2D/axisymmetric magnetics visualization payloads of a case.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MagViz {
+    pub domains: Vec<MagDomainViz>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cores: Vec<CoreBhViz>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub islands: Vec<MagIslandViz>,
+}
+
+/// One 3D field frame stored compactly via 16-bit delta-coded `QField`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Mag3dFrame {
+    pub t: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq: Option<f64>,
+    pub phi: QField,
+    pub bx: QField,
+    pub by: QField,
+    pub bz: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub bx_im: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub by_im: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub bz_im: QField,
+    pub b_mag: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub j_mag: QField,
+    #[serde(default, skip_serializing_if = "QField::is_empty")]
+    pub loss_density: QField,
+}
+
+impl Mag3dFrame {
+    pub fn from_slices(
+        t: f64,
+        freq: Option<f64>,
+        phi: &[f32],
+        bx: &[f32],
+        by: &[f32],
+        bz: &[f32],
+        j_mag: &[f32],
+        loss_density: &[f32],
+    ) -> Self {
+        let b_mag: Vec<f32> = bx
+            .iter()
+            .zip(by)
+            .zip(bz)
+            .map(|((&x, &y), &z)| (x * x + y * y + z * z).sqrt())
+            .collect();
+        Self {
+            t,
+            freq,
+            phi: QField::new(phi),
+            bx: QField::new(bx),
+            by: QField::new(by),
+            bz: QField::new(bz),
+            b_mag: QField::new(&b_mag),
+            j_mag: if j_mag.is_empty() {
+                QField::default()
+            } else {
+                QField::new(j_mag)
+            },
+            loss_density: if loss_density.is_empty() {
+                QField::default()
+            } else {
+                QField::new(loss_density)
+            },
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_harmonic_slices(
+        t: f64,
+        freq: Option<f64>,
+        phi: &[f32],
+        bx_re: &[f32],
+        by_re: &[f32],
+        bz_re: &[f32],
+        bx_im: &[f32],
+        by_im: &[f32],
+        bz_im: &[f32],
+        j_mag: &[f32],
+        loss_density: &[f32],
+    ) -> Self {
+        let b_mag: Vec<f32> = (0..bx_re.len())
+            .map(|i| {
+                let xr = bx_re[i];
+                let yr = by_re.get(i).copied().unwrap_or(0.0);
+                let zr = bz_re.get(i).copied().unwrap_or(0.0);
+                let xi = bx_im.get(i).copied().unwrap_or(0.0);
+                let yi = by_im.get(i).copied().unwrap_or(0.0);
+                let zi = bz_im.get(i).copied().unwrap_or(0.0);
+                (xr * xr + xi * xi + yr * yr + yi * yi + zr * zr + zi * zi).sqrt()
+            })
+            .collect();
+        Self {
+            t,
+            freq,
+            phi: QField::new(phi),
+            bx: QField::new(bx_re),
+            by: QField::new(by_re),
+            bz: QField::new(bz_re),
+            bx_im: if bx_im.is_empty() { QField::default() } else { QField::new(bx_im) },
+            by_im: if by_im.is_empty() { QField::default() } else { QField::new(by_im) },
+            bz_im: if bz_im.is_empty() { QField::default() } else { QField::new(bz_im) },
+            b_mag: QField::new(&b_mag),
+            j_mag: if j_mag.is_empty() { QField::default() } else { QField::new(j_mag) },
+            loss_density: if loss_density.is_empty() { QField::default() } else { QField::new(loss_density) },
+        }
+    }
+}
+
+/// 3D magnetic domain mesh and compact quantized field frames for `View3D`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Mag3dDomainViz {
+    pub comp: String,
+    pub verts: Vec<[f32; 3]>,
+    pub surf_tris: Vec<[u32; 3]>,
+    pub tets: Vec<[u32; 4]>,
+    pub elem_region: Vec<u32>,
+    pub region_names: Vec<String>,
+    pub frames: Vec<Mag3dFrame>,
+}
+
+/// All 3D magnetics visualization domains of a case.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Mag3dViz {
+    pub domains: Vec<Mag3dDomainViz>,
+}
+
+pub fn has_mag_frames(v: &Option<MagViz>) -> bool {
+    v.as_ref().is_some_and(|m| {
+        m.domains.iter().any(|d| !d.frames.is_empty())
+            || m.cores.iter().any(|c| !c.history.is_empty())
+            || m.islands.iter().any(|isl| !isl.frames.is_empty())
+    })
+}
+
+pub fn has_mag3d_frames(v: &Option<Mag3dViz>) -> bool {
+    v.as_ref()
+        .is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()))
+}
+
+/// Builds a generic complex [`FieldResult`] for the `Fields` tab from harmonic magnetic solutions.
+#[allow(clippy::too_many_arguments)]
+pub fn build_harmonic_field_result(
+    comp: impl Into<String>,
+    name: impl Into<String>,
+    unit: impl Into<String>,
+    freqs: Vec<f64>,
+    verts: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    kinds: Vec<u8>,
+    lines: Vec<[[f32; 3]; 2]>,
+    points: Vec<[f32; 3]>,
+    values: Vec<Vec<[f32; 2]>>,
+) -> FieldResult {
+    FieldResult {
+        comp: comp.into(),
+        name: name.into(),
+        unit: unit.into(),
+        freqs,
+        verts,
+        tris,
+        kinds,
+        lines,
+        points,
+        values,
+        ..Default::default()
+    }
+}
+
+/// Builds a [`FieldResult`] for a 2D planar (or meridional axisymmetric) harmonic magnetic sweep,
+/// placing the mesh on the $z = 0$ plane with potential $A_z$ (or $u$) values per frequency.
+pub fn build_harmonic_field_result_2d(
+    comp: impl Into<String>,
+    model: &Fem2dModel,
+    freqs: &[f64],
+    sols: &[Fem2dHarmonicSolution],
+    probes: &[[f64; 2]],
+) -> FieldResult {
+    let verts: Vec<[f32; 3]> = model
+        .nodes
+        .iter()
+        .map(|p| [p[0] as f32, p[1] as f32, 0.0])
+        .collect();
+    let tris: Vec<[u32; 3]> = model
+        .elems
+        .iter()
+        .map(|e| [e[0] as u32, e[1] as u32, e[2] as u32])
+        .collect();
+    let kinds = vec![0u8; tris.len()];
+    let lines: Vec<[[f32; 3]; 2]> = model
+        .mesh
+        .region_boundary_facets()
+        .into_iter()
+        .filter_map(|bf| {
+            if bf.nodes.len() >= 2 {
+                Some([verts[bf.nodes[0] as usize], verts[bf.nodes[1] as usize]])
+            } else {
+                None
+            }
+        })
+        .collect();
+    let points: Vec<[f32; 3]> = probes
+        .iter()
+        .map(|p| [p[0] as f32, p[1] as f32, 0.0])
+        .collect();
+    let values: Vec<Vec<[f32; 2]>> = sols
+        .iter()
+        .map(|s| s.az.iter().map(|v| [v.re as f32, v.im as f32]).collect())
+        .collect();
+    build_harmonic_field_result(
+        comp,
+        "Vector potential Az",
+        "Wb/m",
+        freqs.to_vec(),
+        verts,
+        tris,
+        kinds,
+        lines,
+        points,
+        values,
+    )
+}

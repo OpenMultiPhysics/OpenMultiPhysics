@@ -6,7 +6,7 @@
 //! and the MCP tools ask it what applies.
 
 use crate::library::{Cat, Domain};
-use crate::model::{Component, Project, StudyKind};
+use crate::model::{Component, MIN_CIRCUIT_STEP, MIN_TIME_STEP, Project, StudyKind};
 
 /// Physics families present in a model and the study settings that follow from them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub struct RunScope {
     /// no components at all
     pub empty: bool,
     /// Chrono system parts: bodies, FE parts, joints, shafts, loads, vehicles … (everything that is
-    /// not a circuit, heat network, gas, chemistry or acoustics component)
+    /// not a circuit, heat network, gas, chemistry, magnetics or acoustics component)
     pub mech: bool,
     /// bodies with mass that gravity acts on (rigid / flexible bodies and vehicles; not bare shafts)
     pub bodies: bool,
@@ -22,6 +22,8 @@ pub struct RunScope {
     pub contact: bool,
     /// electrical circuit components (`el_*`)
     pub circuit: bool,
+    /// magnetics components (`mag_*`)
+    pub magnetic: bool,
     /// lumped heat network components (`th_*`)
     pub thermal: bool,
     /// gas dynamics components (`gas_*`)
@@ -56,6 +58,8 @@ impl RunScope {
             let k = c.kind.as_str();
             if crate::circuit::is_circuit(k) {
                 s.circuit = true;
+            } else if k.starts_with("mag_") {
+                s.magnetic = true;
             } else if crate::thermal_net::is_thermal(k) {
                 s.thermal = true;
             } else if crate::gas::is_gas(k) {
@@ -79,10 +83,10 @@ impl RunScope {
         s
     }
 
-    /// Whether the study (time / frequency / modal) of the Run Setup applies at all: chemistry
+    /// Whether the study (time / frequency / modal / DC sweep) of the Run Setup applies at all: chemistry
     /// components carry their own sweeps and reactors and ignore it.
     pub fn has_study(&self) -> bool {
-        self.empty || self.mech || self.circuit || self.thermal || self.gas || self.wbm
+        self.empty || self.mech || self.circuit || self.magnetic || self.thermal || self.gas || self.wbm
     }
 
     /// Whether the study kind makes sense for the physics in the model (the union over its families).
@@ -91,13 +95,15 @@ impl RunScope {
             return true;
         }
         match k {
-            StudyKind::Transient => self.mech || self.circuit || self.thermal || self.gas || self.wbm,
-            // equilibrium / DC operating point / steady heat balance; gas dynamics have no static state
-            StudyKind::Static => self.mech || self.circuit || self.thermal || self.wbm,
+            StudyKind::Transient => self.mech || self.circuit || self.magnetic || self.thermal || self.gas || self.wbm,
+            // equilibrium / DC operating point / steady heat balance / magnetostatics; gas dynamics have no static state
+            StudyKind::Static => self.mech || self.circuit || self.magnetic || self.thermal || self.wbm,
             // natural frequencies of the Chrono system
             StudyKind::Modal => self.mech,
-            // harmonic response: structures, circuit AC sweep, gas acoustics, acoustic analyses
-            StudyKind::Frequency => self.mech || self.circuit || self.gas || self.wbm,
+            // harmonic response: structures, circuit AC sweep, time-harmonic MQS, gas acoustics, acoustic analyses
+            StudyKind::Frequency => self.mech || self.circuit || self.magnetic || self.gas || self.wbm,
+            // DC parametric sweep of electrical circuits
+            StudyKind::DcSweep => self.circuit,
         }
     }
 
@@ -109,10 +115,21 @@ impl RunScope {
     /// Whether the frequency sweep (range, number, spacing) is used by the study `k`.
     pub fn sweep(&self, k: StudyKind) -> bool {
         match k {
-            StudyKind::Frequency => self.mech || self.circuit || self.gas || self.wbm,
+            StudyKind::Frequency => self.mech || self.circuit || self.magnetic || self.gas || self.wbm,
             // acoustic analyses run over the sweep after a static / modal study
             StudyKind::Static | StudyKind::Modal => self.wbm,
-            StudyKind::Transient => false,
+            StudyKind::Transient | StudyKind::DcSweep => false,
         }
+    }
+}
+
+/// Minimum study time step (`dt`, `out_dt`) allowed for `p`: `1e-15 s` for pure non-mechanical
+/// electrical/thermal/magnetic models, and `1e-8 s` whenever Chrono mechanics are present.
+pub fn min_dt_for(p: &Project) -> f64 {
+    let s = RunScope::of(p);
+    if !s.mech && (s.circuit || s.thermal || s.magnetic) {
+        MIN_CIRCUIT_STEP
+    } else {
+        MIN_TIME_STEP
     }
 }

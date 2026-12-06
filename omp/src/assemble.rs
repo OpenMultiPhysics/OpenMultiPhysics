@@ -19,6 +19,7 @@ use crate::library::{self, Domain};
 use crate::model::{FnSpec, Project, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Source of an output channel.
 #[derive(Clone, Debug)]
@@ -1347,19 +1348,31 @@ fn curved_contacts(project: &Project, case: usize) -> bool {
 
 /// Builds the Chrono system for case `case` of the project.
 pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
-    assemble_impl(project, case, false)
+    assemble_impl(project, case, false, None)
+}
+
+/// Builds the Chrono system for case `case`, polling `cancel` during meshing and assembly so
+/// stopping a study interrupts long FE meshing or multi-case assembly promptly.
+pub fn assemble_with_cancel(project: &Project, case: usize, cancel: Option<&AtomicBool>) -> Result<Built, String> {
+    assemble_impl(project, case, false, cancel)
 }
 
 /// Builds the Chrono system with live-overridable controls and vehicle inputs for real-time simulation.
 pub fn assemble_interactive(project: &Project, case: usize) -> Result<Built, String> {
-    assemble_impl(project, case, true)
+    assemble_impl(project, case, true, None)
 }
 
-fn assemble_impl(project: &Project, case: usize, interactive: bool) -> Result<Built, String> {
+fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Option<&AtomicBool>) -> Result<Built, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(crate::run::STOPPED.into());
+    }
     // One assembly at a time (see run::assembly_lock): Chrono keeps the default collision envelope and margin as
     // process-wide values that every system constructor resets and every new collision shape reads, so two models
     // assembled at the same time (cases or tests running in parallel threads) could take each other's settings.
     let _one_at_a_time = crate::run::assembly_lock::enter();
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(crate::run::STOPPED.into());
+    }
     let nsc = project.study.contact_method == crate::model::ContactMethod::Nsc;
     let multicore = use_multicore(project);
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -1428,6 +1441,9 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool) -> Result<Bu
 
     // ------------------------------------------------------------------ pass 1: owners
     for comp in &project.components {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(crate::run::STOPPED.into());
+        }
         let Some(def) = library::def(&comp.kind) else {
             return Err(format!("{}: unknown component type '{}'", comp.name, comp.kind));
         };
@@ -2027,7 +2043,9 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool) -> Result<Bu
                 cx.body_channels(name, id);
             }
             "fe_line" | "fe_shell" | "fe_solid" => {
-                out = fe_part(&mut cx, comp, &p).map_err(|e| format!("{name}: {e}"))?;
+                out = fe_part(&mut cx, comp, &p, cancel).map_err(|e| {
+                    if e == crate::run::STOPPED { e } else { format!("{name}: {e}") }
+                })?;
             }
             k if crate::vehicle::is_vehicle(k) => {
                 out = crate::vehicle::build_vehicle(&mut cx, comp, &p).map_err(|e| format!("{name}: {e}"))?;
@@ -2040,6 +2058,9 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool) -> Result<Bu
     }
 
     // ------------------------------------------------------------------ resolve network
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(crate::run::STOPPED.into());
+    }
     let mut all_interfaces: Vec<(u32, String, Domain)> = vec![];
     for c in &project.components {
         for p in library::interfaces_of(c) {
@@ -2399,7 +2420,7 @@ fn section_channels(cx: &mut Ctx, name: &str, pid: i32, code: i32) {
     }
 }
 
-fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(String, Target)>, String> {
+fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&AtomicBool>) -> Result<Vec<(String, Target)>, String> {
     let name = comp.name.as_str();
     let gr = comp.geom.as_ref().ok_or("the part has no bound Geometry Asset")?;
     let asset = p
@@ -2459,25 +2480,48 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
     }
     spec.shape = target_shape;
 
-    let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&p.project.geometries))?;
-    let full_mesh = crate::geom::mesh::mesh_asset_with_spec(
-        asset,
-        &spec,
-        &env,
-        Some(&p.project.geometries),
-        None,
-    )?;
-    // hexahedra that are invalid at a Gauss point (det J ≤ 0) would give a wrong stiffness and mass: stop (the model check reports
-    // the same from the latest mesh)
-    if let Some(w) = full_mesh.warnings.iter().find(|w| w.starts_with("invalid hexahedra")) {
-        return Err(format!("{name}: mesh: {w}"));
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(crate::run::STOPPED.into());
     }
-
-    let mut resolved = crate::geom::mesh::resolve_interfaces(
-        &full_mesh,
-        asset,
-        Some(&outcome.preview),
-    )?;
+    // Geometry evaluation and FE meshing create no Chrono collision shapes: release `assembly_lock`
+    // so parallel cases mesh concurrently and cannot stall each other behind a slow mesher.
+    let (full_mesh, mut resolved) = {
+        let _assembly_open = crate::run::assembly_lock::release();
+        let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&p.project.geometries))?;
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(crate::run::STOPPED.into());
+        }
+        let full_mesh = crate::geom::mesh::mesh_asset_with_spec_cancel(
+            asset,
+            &spec,
+            &env,
+            Some(&p.project.geometries),
+            cancel,
+        )
+        .map_err(|e| if e == fe::CANCELLED { crate::run::STOPPED.into() } else { e })?;
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(crate::run::STOPPED.into());
+        }
+        // hexahedra that are invalid at a Gauss point (det J ≤ 0) would give a wrong stiffness and mass: stop (the model check reports
+        // the same from the latest mesh)
+        if let Some(w) = full_mesh.warnings.iter().find(|w| w.starts_with("invalid hexahedra")) {
+            return Err(format!("{name}: mesh: {w}"));
+        }
+        let resolved = crate::geom::mesh::resolve_interfaces(
+            &full_mesh,
+            asset,
+            Some(&outcome.preview),
+        )?;
+        (full_mesh, resolved)
+    };
+    // Restore this study's Chrono global collision defaults after re-acquiring `assembly_lock`.
+    crate::chrono::set_collision_envelope(
+        p.project.study.collision_envelope,
+        p.project.study.collision_margin,
+    );
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(crate::run::STOPPED.into());
+    }
 
     let mut mesh = full_mesh;
     if let Some(ref reg_name) = gr.region

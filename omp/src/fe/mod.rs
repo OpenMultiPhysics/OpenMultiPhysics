@@ -1108,11 +1108,39 @@ pub fn mesh_ready(part: &FePart, p: &MeshParams) -> Option<Arc<Mesh>> {
 thread_local! {
     /// Cancel flag of the meshing running on this thread (see [`mesh_cancellable`]).
     static CANCEL: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    /// Scoped borrowed cancel flag pointer for [`mesh_with_cancel`]; always restored on drop
+    /// before the borrowed `&AtomicBool` can end.
+    static CANCEL_PTR: std::cell::Cell<Option<*const std::sync::atomic::AtomicBool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Has the meshing running on this thread been cancelled? The meshers ask between their passes.
 pub(crate) fn cancelled() -> bool {
-    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)))
+    if CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))) {
+        return true;
+    }
+    CANCEL_PTR.with(|p| {
+        p.get().is_some_and(|ptr| {
+            // SAFETY: `CANCEL_PTR` is set only by [`mesh_with_cancel`] for the synchronous extent
+            // of `mesh(...)` and restored by its RAII drop guard before the borrow ends.
+            unsafe { (&*ptr).load(std::sync::atomic::Ordering::Relaxed) }
+        })
+    })
+}
+
+/// Runs `f` with the active thread-local cancel flag (if any) so scoped worker threads
+/// (e.g. `par_map` in `mesh3d`) can poll cancellation without touching thread-local storage.
+pub(crate) fn with_cancel<R>(f: impl FnOnce(Option<&std::sync::atomic::AtomicBool>) -> R) -> R {
+    let arc = CANCEL.with(|c| c.borrow().clone());
+    if let Some(ref flag) = arc {
+        return f(Some(flag.as_ref()));
+    }
+    let ptr = CANCEL_PTR.with(|p| p.get());
+    match ptr {
+        // SAFETY: `ptr` comes from an active [`mesh_with_cancel`] frame on this thread and
+        // outlives `f` (which is synchronous and completes before the drop guard runs).
+        Some(p) => f(Some(unsafe { &*p })),
+        None => f(None),
+    }
 }
 
 /// The error of a cancelled meshing (never kept by the mesh cache).
@@ -1121,14 +1149,35 @@ pub const CANCELLED: &str = "meshing cancelled";
 /// [`mesh`] that stops with the error [`CANCELLED`] soon after `cancel` is set (the meshers check it
 /// between passes and attempts; results are unchanged when it is not set).
 pub fn mesh_cancellable(part: &FePart, p: &MeshParams, cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<Arc<Mesh>, String> {
-    struct Reset;
+    struct Reset(Option<Arc<std::sync::atomic::AtomicBool>>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            CANCEL.with(|c| *c.borrow_mut() = None);
+            CANCEL.with(|c| *c.borrow_mut() = self.0.take());
         }
     }
-    CANCEL.with(|c| *c.borrow_mut() = Some(cancel.clone()));
-    let _reset = Reset;
+    let prev = CANCEL.with(|c| c.borrow_mut().replace(cancel.clone()));
+    let _reset = Reset(prev);
+    mesh(part, p)
+}
+
+/// [`mesh`] that accepts an optional borrowed [`AtomicBool`] cancel flag (used by study runs and
+/// assembly, which carry `&AtomicBool` rather than `Arc<AtomicBool>`).
+pub fn mesh_with_cancel(
+    part: &FePart,
+    p: &MeshParams,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Arc<Mesh>, String> {
+    let Some(flag) = cancel else {
+        return mesh(part, p);
+    };
+    struct Reset(Option<*const std::sync::atomic::AtomicBool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CANCEL_PTR.with(|p| p.set(self.0));
+        }
+    }
+    let prev = CANCEL_PTR.with(|p| p.replace(Some(flag as *const std::sync::atomic::AtomicBool)));
+    let _reset = Reset(prev);
     mesh(part, p)
 }
 

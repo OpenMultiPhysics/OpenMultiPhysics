@@ -909,6 +909,14 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
     let mut lg = Logger { t0, live, lines: vec![] };
     let st = &project.study;
     let mut res = empty_result(project, case);
+    if cancel.load(Ordering::Relaxed) {
+        lg.say(format!("run {STOPPED}"));
+        res.error = Some(STOPPED.to_string());
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(format!("stopped after {:.2} s", res.wall_time));
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
     lg.say(format!("{}: {} study of '{}' started", res.case_name, st.kind.name(), project.name));
     if !skip_validate {
         lg.say(format!("checking the model ({} components, {} connections) …", project.components.len(), project.connections.len()));
@@ -925,6 +933,14 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
         for w in issues.iter().filter(|i| !i.error) {
             lg.say(format!("warning: {}", w.text(project)));
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        lg.say(format!("run {STOPPED}"));
+        res.error = Some(STOPPED.to_string());
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(format!("stopped after {:.2} s", res.wall_time));
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
     }
     // resolve any parameterized dropdown (choice) attributes for this case so every downstream solver
     // and helper sees the concrete Value::Choice selected for `case`
@@ -968,17 +984,34 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
     }
     lg.say("assembling the Chrono system (meshing, joints, loads, contacts) …".into());
     let t_asm = Instant::now();
-    let mut b = match assemble::assemble(project, case) {
+    let mut b = match assemble::assemble_with_cancel(project, case, Some(cancel)) {
         Ok(b) => b,
         Err(e) => {
-            lg.say(format!("assembly failed: {e}"));
-            res.error = Some(e);
+            let stopped = e == STOPPED || cancel.load(Ordering::Relaxed);
+            res.wall_time = t0.elapsed().as_secs_f64();
+            if stopped {
+                lg.say(format!("run {STOPPED}"));
+                lg.say(format!("stopped after {:.2} s", res.wall_time));
+                res.error = Some(STOPPED.to_string());
+            } else {
+                lg.say(format!("assembly failed: {e}"));
+                lg.say(format!("failed after {:.2} s", res.wall_time));
+                res.error = Some(e);
+            }
             res.log = std::mem::take(&mut lg.lines);
             return res;
         }
     };
     for l in std::mem::take(&mut b.log) {
         lg.say(l);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(format!("run {STOPPED}"));
+        lg.say(format!("stopped after {:.2} s", res.wall_time));
+        res.error = Some(STOPPED.to_string());
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
     }
     // path-follower drivers: the path is lengthened to what the run needs (no model-check warning: this is automatic)
     for c in project.components.iter().filter(|c| c.kind == "vehicle_driver") {
@@ -1318,6 +1351,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                     }
                     base_energy.push(b.sim.energy());
                 }
+                stop()?;
                 lg.say(format!("solving the {} static equilibrium …", if st.static_nonlinear { "nonlinear" } else { "linear" }));
                 let t_s = Instant::now();
                 let solved = b.do_static(st.static_nonlinear);
@@ -1933,8 +1967,8 @@ impl DeviceLedger {
     /// Books `auto` bytes on the least loaded device for free-choice domains and reserves every
     /// pool device named in `explicit`. Waits cleanly if any explicitly requested device (e.g.
     /// multi-GPU `devices = "0,1"` or intra-GPU `devices = "0,0"`) overlaps an active reservation,
-    /// while disjoint device sets proceed concurrently.
-    fn lease(&self, devices: &[(i32, f64)], auto: f64, explicit: &[(i32, f64)]) -> DeviceLease<'_> {
+    /// while disjoint device sets proceed concurrently. Returns `None` if `cancel` is set while waiting.
+    fn lease(&self, devices: &[(i32, f64)], auto: f64, explicit: &[(i32, f64)], cancel: &AtomicBool) -> Option<DeviceLease<'_>> {
         let mut req_explicit: Vec<(usize, f64)> = vec![];
         for (id, bytes) in explicit {
             if let Some(k) = devices.iter().position(|d| d.0 == *id) {
@@ -1949,6 +1983,9 @@ impl DeviceLedger {
         let mut charges = vec![];
         let mut device = None;
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let explicit_free = req_explicit
                 .iter()
                 .all(|&(k, _)| st.explicit_active[k] == 0 && st.auto_active[k] == 0);
@@ -1977,9 +2014,13 @@ impl DeviceLedger {
                     charges.push((k, auto, false));
                     device = Some(devices[k].0);
                 }
-                return DeviceLease { ledger: self, charges, device };
+                return Some(DeviceLease { ledger: self, charges, device });
             }
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .cv
+                .wait_timeout(st, std::time::Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
         }
     }
 }
@@ -2208,10 +2249,21 @@ fn case_worker(project: &Project, cases: &[usize], next: &std::sync::atomic::Ato
                 });
             };
             // the compute device of the case's CFD domains that name none, booked until the case ends
-            let lease = (!plan.devices.is_empty()).then(|| {
+            let lease = if !plan.devices.is_empty() {
                 let (auto, explicit) = crate::cfd::link::lattice_demand(project, ci);
-                ledger.lease(&plan.devices, auto, &explicit)
-            });
+                match ledger.lease(&plan.devices, auto, &explicit, cancel) {
+                    Some(l) => Some(l),
+                    None => {
+                        let mut r = empty_result(project, ci);
+                        r.error = Some(STOPPED.to_string());
+                        r.log = vec![format!("[{}] run {STOPPED} while waiting for a compute device", wall_clock())];
+                        let _ = tx.send(RunMsg::Done(Box::new(r)));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             crate::cfd::link::set_case_device(lease.as_ref().and_then(|l| l.device));
             // a panic of one case must not take the waiting cases down with it
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case_live(project, ci, cancel, &mut prog, &mut live, if stream { Some(&mut sink) } else { None }))).unwrap_or_else(|e| {
@@ -2305,10 +2357,15 @@ fn eval_one(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut eval_proj = project.clone();
             eval_proj.cases = eval_proj.cases.with_overrides(0, &req.overrides);
-            let lease = (!plan.devices.is_empty()).then(|| {
+            let lease = if !plan.devices.is_empty() {
                 let (auto, explicit) = crate::cfd::link::lattice_demand(&eval_proj, 0);
-                ledger.lease(&plan.devices, auto, &explicit)
-            });
+                match ledger.lease(&plan.devices, auto, &explicit, cancel) {
+                    Some(l) => Some(l),
+                    None => return stopped_eval_result(project),
+                }
+            } else {
+                None
+            };
             crate::cfd::link::set_case_device(lease.as_ref().and_then(|l| l.device));
             let _dev_guard = CaseDeviceGuard { _lease: lease };
             let mut prog = |f: f32| {
@@ -2559,7 +2616,10 @@ pub fn run_eval_async_map<T: Send>(
                                     st.in_flight += 1;
                                     break req;
                                 }
-                                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                                let (guard, _) = cv
+                                    .wait_timeout(st, std::time::Duration::from_millis(50))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st = guard;
                             }
                         };
                         let mut flight = InFlightGuard { mu, cv, armed: true };

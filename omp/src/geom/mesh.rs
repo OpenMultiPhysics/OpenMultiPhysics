@@ -336,6 +336,16 @@ pub fn mesh_asset_with_spec(
     all_assets: Option<&[GeometryAsset]>,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Arc<Mesh>, String> {
+    mesh_asset_with_spec_cancel(asset, spec, env, all_assets, cancel.map(|c| c.as_ref()))
+}
+
+pub fn mesh_asset_with_spec_cancel(
+    asset: &GeometryAsset,
+    spec: &MeshSpec,
+    env: &ParamEnv,
+    all_assets: Option<&[GeometryAsset]>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Arc<Mesh>, String> {
     let key = cache_key(asset, spec, env, all_assets)?;
     for attempt in 0..8 {
         let res = geom_mesh_cache().try_get(&key, || {
@@ -346,6 +356,9 @@ pub fn mesh_asset_with_spec(
                 return Err(fe::CANCELLED.into());
             }
             let outcome = eval_asset_cached(asset, env, all_assets)?;
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(fe::CANCELLED.into());
+            }
             let params = resolve_mesh_params(asset.dim, &outcome, spec);
             build_mesh_from_outcome(asset, &outcome, &params, env, spec, cancel)
         });
@@ -400,8 +413,11 @@ fn build_mesh_from_outcome(
     params: &MeshParams,
     env: &ParamEnv,
     spec: &MeshSpec,
-    cancel: Option<&Arc<AtomicBool>>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Arc<Mesh>, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(fe::CANCELLED.into());
+    }
     let first = build_mesh_once(asset, outcome, params, env, spec, cancel);
     let mut best_fallback: Option<Arc<Mesh>> = None;
     let first_err: String;
@@ -538,15 +554,11 @@ fn build_mesh_once(
     params: &MeshParams,
     env: &ParamEnv,
     spec: &MeshSpec,
-    cancel: Option<&Arc<AtomicBool>>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Arc<Mesh>, String> {
     let run_fe = |part: &FePart| -> Result<Arc<Mesh>, String> {
         for attempt in 0..8 {
-            let res = if let Some(c) = cancel {
-                fe::mesh_cancellable(part, params, c)
-            } else {
-                fe::mesh(part, params)
-            };
+            let res = fe::mesh_with_cancel(part, params, cancel);
             match res {
                 Err(ref e)
                     if e == fe::CANCELLED
@@ -637,8 +649,7 @@ fn build_mesh_once(
                 let rid = outcome.regions_2d.first().map(|r| r.0).unwrap_or(0);
                 return Ok(attach_region_and_warnings(run_fe(&part)?, rid, &outcome.warnings));
             }
-            let cflag = cancel.map(|c| c.as_ref());
-            let mut m = mesh_multiregion_2d(&outcome.regions_2d, params, cflag)?;
+            let mut m = mesh_multiregion_2d(&outcome.regions_2d, params, cancel)?;
             for n in m.nodes.iter_mut() {
                 *n = asset.plane.to_world([n[0], n[1]]);
             }
@@ -665,8 +676,7 @@ fn build_mesh_once(
                 return Ok(attach_region_and_warnings(run_fe(&part)?, 0, &outcome.warnings));
             }
             if outcome.regions_3d.len() > 1 {
-                let cflag = cancel.map(|c| c.as_ref());
-                let mut m = mesh_multiregion_3d(&outcome.regions_3d, params, cflag)?;
+                let mut m = mesh_multiregion_3d(&outcome.regions_3d, params, cancel)?;
                 m.warnings.extend(outcome.warnings.clone());
                 return Ok(Arc::new(m));
             }

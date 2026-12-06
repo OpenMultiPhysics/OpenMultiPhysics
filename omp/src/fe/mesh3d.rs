@@ -50,8 +50,17 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     let solid = if hex { Solid::with_import_patches(&part.features, p.size)? } else { Solid::new(&part.features)? };
     let build = |p: &MeshParams| -> Result<Mesh, String> {
         let mut m = if hex { hex_mesh(&solid, p)? } else { tet_mesh(&solid, p)? };
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         m.to_quadratic(p.shape, &|_| None);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         place_mid_nodes(&mut m, &solid);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         m.finalize();
         Ok(m)
     };
@@ -61,7 +70,13 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     // within an element budget); what remains jagged is reported with a suggested size.
     let mut pp = *p;
     let mut m = build(&pp)?;
+    if super::cancelled() {
+        return Err(super::CANCELLED.into());
+    }
     let mut q = jaggedness(&m, &solid);
+    if super::cancelled() {
+        return Err(super::CANCELLED.into());
+    }
     // each refinement multiplies the elements, and the time, by about 8: another pass is tried
     // only if it can be expected to stay below about 200 000 elements (minutes of meshing)
     let mut last = m.elems.len();
@@ -78,7 +93,14 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         }
         trial.min_size = trial.min_size.min(trial.size) * 0.5;
         // too many elements: keep the best mesh so far (reported below if still jagged)
-        let Ok(m2) = build(&trial) else { break };
+        let m2 = match build(&trial) {
+            Ok(m2) => m2,
+            Err(e) if e == super::CANCELLED => return Err(e),
+            Err(_) => break,
+        };
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         let q2 = jaggedness(&m2, &solid);
         last = m2.elems.len();
         if std::env::var("OMP_MESH_VERBOSE").is_ok() {
@@ -628,7 +650,10 @@ fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
             if todo.is_empty() {
                 break;
             }
-            for e in todo {
+            for (ei, e) in todo.into_iter().enumerate() {
+                if ei & 255 == 0 && super::cancelled() {
+                    return Err(super::CANCELLED.into());
+                }
                 tm.refine_edge(e);
             }
             if tm.t.len() > 4_000_000 {
@@ -661,11 +686,29 @@ fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
     let tets = if exact.is_some() {
         cand
     } else {
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         let mut tets = stuff(&mut verts, &cand, &mut phi, solid);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         conform_features(&mut verts, &tets, solid);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         split_feature_edges(&mut verts, &mut tets, solid);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         collapse_short_edges(&verts, &mut tets, solid);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         smooth(&mut verts, &tets, solid);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         tets
     };
     let keep: Vec<Vec<u32>> = tets.iter().map(|t| t.to_vec()).collect();
@@ -1636,7 +1679,13 @@ fn smooth(verts: &mut [V3], tets: &[[u32; 4]], solid: &Solid) {
         on.insert(*v, bpatches(solid, verts[*v as usize], hl(verts, *v)));
     }
     for _sweep in 0..4 {
-        for &v in &ids {
+        if super::cancelled() {
+            return;
+        }
+        for (vi, &v) in ids.iter().enumerate() {
+            if vi & 127 == 0 && super::cancelled() {
+                return;
+            }
             let x0 = verts[v as usize];
             let target = if let Some(pv) = on.get(&v) {
                 // boundary: corners stay, edge and face vertices slide within their patches
@@ -1677,6 +1726,9 @@ fn place_mid_nodes(m: &mut Mesh, solid: &Solid) {
     let mut on: HashMap<u32, Vec<u16>> = HashMap::new();
     let mut done = vec![false; m.nodes.len()];
     for ei in 0..m.elems.len() {
+        if ei & 255 == 0 && super::cancelled() {
+            return;
+        }
         for (mi, me) in mids.iter().enumerate() {
             let e = &m.elems[ei];
             let (a, b, c) = (e[me[0]], e[me[1]], e[nc + mi]);
@@ -1717,8 +1769,14 @@ fn place_mid_nodes(m: &mut Mesh, solid: &Solid) {
     }
     let mut straight = 0;
     for _ in 0..4 {
+        if super::cancelled() {
+            return;
+        }
         let mut any = false;
-        for e in &m.elems {
+        for (ei, e) in m.elems.iter().enumerate() {
+            if ei & 127 == 0 && super::cancelled() {
+                return;
+            }
             let x: Vec<V3> = e.iter().map(|k| m.nodes[*k as usize]).collect();
             if quad_min_jacobian(&x) > 0.02 {
                 continue;
@@ -1905,23 +1963,36 @@ fn hex_gauss27_jacobian(p: &[V3]) -> f64 {
 /// Evaluates `f(i)` for `i` in `0..n` on all cores; every result lands at its own index, so the
 /// output does not depend on the number of threads.
 fn par_map<T: Send + Clone + Default, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(1).min(16);
-    if threads <= 1 || n < 2048 {
-        return (0..n).map(f).collect();
-    }
-    let mut out = vec![T::default(); n];
-    let chunk = n.div_ceil(threads);
-    std::thread::scope(|s| {
-        for (ci, part) in out.chunks_mut(chunk).enumerate() {
-            let f = &f;
-            s.spawn(move || {
-                for (k, o) in part.iter_mut().enumerate() {
-                    *o = f(ci * chunk + k);
+    super::with_cancel(|cancel| {
+        let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(1).min(16);
+        if threads <= 1 || n < 2048 {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                if i & 63 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    out.resize(n, T::default());
+                    return out;
                 }
-            });
+                out.push(f(i));
+            }
+            return out;
         }
-    });
-    out
+        let mut out = vec![T::default(); n];
+        let chunk = n.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (ci, part) in out.chunks_mut(chunk).enumerate() {
+                let f = &f;
+                s.spawn(move || {
+                    for (k, o) in part.iter_mut().enumerate() {
+                        if k & 63 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return;
+                        }
+                        *o = f(ci * chunk + k);
+                    }
+                });
+            }
+        });
+        out
+    })
 }
 
 /// Compressed adjacency lists: `row(i)` lists the values paired with key `i`, in input order.
@@ -2424,6 +2495,9 @@ fn fix_labels(b: &mut HexBuild, solid: &Solid, h: f64) -> usize {
     let mut flips = vec![0u8; b.outer.len()];
     let lim = 4u8;
     for _it in 0..40 {
+        if super::cancelled() {
+            return conflicts;
+        }
         let mut changed = false;
         for qi in 0..b.outer.len() {
             let nb = quad_neighbours(b, &eq, qi);
@@ -2448,7 +2522,10 @@ fn fix_labels(b: &mut HexBuild, solid: &Solid, h: f64) -> usize {
             }
         }
         conflicts = 0;
-        for &v in &sv {
+        for (vi, &v) in sv.iter().enumerate() {
+            if vi & 63 == 0 && super::cancelled() {
+                return conflicts;
+            }
             let np = node_patches(b, &nq, &eq, solid, h, v);
             let ng = np.groups.len();
             if ng < 2 {
@@ -3011,11 +3088,17 @@ fn hex_pillow(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
         let [i, j, k] = g.vijk(v);
         solid.sdf(g.at(i, j, k))
     });
+    if super::cancelled() {
+        return Err(super::CANCELLED.into());
+    }
     let ncell = n[0] * n[1] * n[2];
     let csdf: Vec<f64> = par_map(ncell, |c| {
         let [i, j, k] = g.cijk(c);
         solid.sdf(add(g.at(i, j, k), scale(d, 0.5)))
     });
+    if super::cancelled() {
+        return Err(super::CANCELLED.into());
+    }
     let deep: Vec<bool> = (0..ncell)
         .map(|c| {
             let [i, j, k] = g.cijk(c);
@@ -3043,25 +3126,40 @@ fn hex_pillow(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
             return Err(format!("the part is too thin for hexahedra of size {}: no grid cell lies deeper than 0.4 element sizes inside it. Reduce the element size or use tetrahedra.", crate::model::fmt_num(h)));
         }
         let (mut b, grid_of, ncore) = pillow_layer(&g, &core, solid, h);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         tick("pillow layer");
         let mut conflicts = 0;
         let mut done: Vec<u16> = vec![];
         let (ent, unresolved) = if free {
             let mut ent = vec![Ent::Free; b.nodes.len()];
-            for v in b.surface_nodes() {
+            for (vi, v) in b.surface_nodes().into_iter().enumerate() {
+                if vi & 63 == 0 && super::cancelled() {
+                    return Err(super::CANCELLED.into());
+                }
                 b.nodes[v as usize] = solid.project(b.nodes[v as usize], h);
                 ent[v as usize] = Ent::Surf(vec![]);
             }
             (ent, 0)
         } else {
             conflicts = fix_labels(&mut b, solid, h);
+            if super::cancelled() {
+                return Err(super::CANCELLED.into());
+            }
             tick("labels");
             for _ in 0..2 {
+                if super::cancelled() {
+                    return Err(super::CANCELLED.into());
+                }
                 let def: Vec<u16> = deficient_labels(&b, solid, h).into_iter().filter(|l| !done.contains(l)).collect();
                 if def.is_empty() {
                     break;
                 }
                 for l in def {
+                    if super::cancelled() {
+                        return Err(super::CANCELLED.into());
+                    }
                     insert_sheet(&mut b, l);
                     done.push(l);
                 }
@@ -3069,8 +3167,14 @@ fn hex_pillow(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
             tick("sheets");
             surface_entities(&mut b, solid, h)
         };
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         tick("surface nodes");
         relax_layer(&mut b, solid, h, ncore, &ent);
+        if super::cancelled() {
+            return Err(super::CANCELLED.into());
+        }
         tick("relaxation");
         let q: Vec<f64> = par_map(b.elems.len(), |e| hex_quality(&b.elem_x(e)));
         let bad: Vec<usize> = (0..b.elems.len()).filter(|e| q[*e] <= 0.0).collect();
@@ -3273,7 +3377,13 @@ fn surface_entities(b: &mut HexBuild, solid: &Solid, h: f64) -> (Vec<Ent>, usize
     // off the true surface (past the end of an edge, beyond the rim of a face) is tried again
     // from points towards its neighbours
     for pass in 0..3 {
-        for &v in &sv {
+        if super::cancelled() {
+            return (ent, failed);
+        }
+        for (vi, &v) in sv.iter().enumerate() {
+            if vi & 63 == 0 && super::cancelled() {
+                return (ent, failed);
+            }
             let rank = match &ent[v as usize] {
                 Ent::Fixed => 0,
                 Ent::Curve(..) => 1,
@@ -3330,7 +3440,13 @@ fn relax_layer(b: &mut HexBuild, solid: &Solid, h: f64, ncore: usize, ent: &[Ent
     // sweeps over the nodes of the elements still below a good quality (most of the layer on
     // flat faces is boxes already, and the core is cubes)
     for _sweep in 0..12 {
+        if super::cancelled() {
+            return;
+        }
         let q: Vec<f64> = par_map(rx.elems.len(), |e| hex_quality(&rx.elems[e].map(|k| nodes[k as usize])));
+        if super::cancelled() {
+            return;
+        }
         let mut mark = vec![false; nodes.len()];
         for (e, el) in rx.elems.iter().enumerate() {
             if q[e] < RELAX_BELOW {
@@ -3341,6 +3457,9 @@ fn relax_layer(b: &mut HexBuild, solid: &Solid, h: f64, ncore: usize, ent: &[Ent
         }
         let mut moved = 0;
         for v in 0..nodes.len() as u32 {
+            if v & 63 == 0 && super::cancelled() {
+                return;
+            }
             if mark[v as usize] && rx.step(nodes, v, &ent[v as usize], solid, h) {
                 moved += 1;
             }
@@ -3351,11 +3470,17 @@ fn relax_layer(b: &mut HexBuild, solid: &Solid, h: f64, ncore: usize, ent: &[Ent
     }
     // the poor elements: more sweeps on their nodes
     for _round in 0..20 {
+        if super::cancelled() {
+            return;
+        }
         let mut poor: Vec<u32> = (0..rx.elems.len()).filter(|e| hex_quality(&rx.elems[*e].map(|k| nodes[k as usize])) < 0.2).flat_map(|e| rx.elems[e]).collect();
         poor.sort_unstable();
         poor.dedup();
         let mut moved = 0;
-        for &v in &poor {
+        for (pi, &v) in poor.iter().enumerate() {
+            if pi & 31 == 0 && super::cancelled() {
+                return;
+            }
             for _ in 0..3 {
                 if rx.step(nodes, v, &ent[v as usize], solid, h) {
                     moved += 1;
@@ -3372,11 +3497,17 @@ fn relax_layer(b: &mut HexBuild, solid: &Solid, h: f64, ncore: usize, ent: &[Ent
     // each (the shape measure above favours the average)
     let star_q = |nodes: &[V3], v: u32| rx.ne.row(v as usize).iter().map(|e| hex_quality(&rx.elems[*e as usize].map(|k| nodes[k as usize]))).fold(f64::INFINITY, f64::min);
     for _round in 0..10 {
+        if super::cancelled() {
+            return;
+        }
         let mut poor: Vec<u32> = (0..rx.elems.len()).filter(|e| hex_quality(&rx.elems[*e].map(|k| nodes[k as usize])) < 0.15).flat_map(|e| rx.elems[e]).collect();
         poor.sort_unstable();
         poor.dedup();
         let mut improved = 0;
-        for &v in &poor {
+        for (pi, &v) in poor.iter().enumerate() {
+            if pi & 15 == 0 && super::cancelled() {
+                return;
+            }
             let e = &ent[v as usize];
             let x0 = nodes[v as usize];
             let basis = ent_basis(solid, h, e, x0);
@@ -4325,7 +4456,13 @@ fn smooth_multiregion_3d(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usize], do
     };
     let ids: Vec<u32> = (0..nv as u32).filter(|&v| !nb[v as usize].is_empty()).collect();
     for _sweep in 0..4 {
-        for &v in &ids {
+        if super::cancelled() {
+            return;
+        }
+        for (vi, &v) in ids.iter().enumerate() {
+            if vi & 127 == 0 && super::cancelled() {
+                return;
+            }
             let vu = v as usize;
             let rv = &v_regs[vu];
             let x0 = verts[vu];
@@ -4678,7 +4815,10 @@ pub fn mesh_multiregion_3d(
                 break;
             }
             start = end;
-            for e in todo {
+            for (ei, e) in todo.into_iter().enumerate() {
+                if ei & 255 == 0 && check_cancel() {
+                    return Err(super::CANCELLED.into());
+                }
                 tm.refine_edge(e);
             }
         }
@@ -4750,7 +4890,10 @@ pub fn mesh_multiregion_3d(
             if todo.is_empty() {
                 break;
             }
-            for e in todo {
+            for (ei, e) in todo.into_iter().enumerate() {
+                if ei & 255 == 0 && check_cancel() {
+                    return Err(super::CANCELLED.into());
+                }
                 tm.refine_edge(e);
             }
         }

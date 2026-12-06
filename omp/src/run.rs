@@ -2691,6 +2691,8 @@ pub fn preview(project: &Project) -> Preview {
         Ok(None) => project,
         Err(e) => return Preview { visuals: vec![], snap: Snapshot::default(), resolved: vec![], error: Some(format!("subassembly: {e}")), log: vec![], size: 1.0, cfd: Default::default() },
     };
+    let resolved = project.resolve_choice_params(0);
+    let project = resolved.as_ref();
     match crate::cfd::link::without_helper(|| assemble::assemble(project, 0)) {
         Ok(mut b) => {
             let mut snap = snapshot(&mut b, 0.0);

@@ -11,14 +11,14 @@
 //!   mass: H2 mass flow out of the box (net) = −H2 burned; H2O out = 8.936 × H2 burned (18.015 / 2.016).
 //! Tolerances: 0.004 on the conversions (measured − reference: −0.0015 / −0.0008, the means over the last 0.5 s are
 //! steady to 10⁻⁵), 2 % on the mass balances, 1 % on the heat balances (measured 2·10⁻⁵ and 0.07 %).
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn hydrogen_burns_in_the_lattice_like_a_plug_flow_reactor() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Plug-flow reactor in the lattice", "");

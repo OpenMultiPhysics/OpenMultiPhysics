@@ -1,4 +1,4 @@
-//! CFD (FluidX3D) and fluid-structure interaction integration tests.
+//! CFD (`omp-lbm`) and fluid-structure interaction integration tests.
 
 #[path = "../common/mod.rs"]
 mod common;

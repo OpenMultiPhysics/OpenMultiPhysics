@@ -10,8 +10,8 @@ computed by [Project Chrono](https://projectchrono.org); steady-state acoustics 
 the wave based method (WBM) crate in this repository; circuits, drives and heat networks are
 solved by a pure-Rust engine co-simulated with Chrono; magnetics (0D reluctance networks and 2D/3D FEM) by a pure-Rust solver using `faer` sparse direct algebra; gas dynamics, engines and exhaust
 acoustics by a pure-Rust finite-volume network with chemistry, thermodynamics and transport from
-[Cantera](https://cantera.org); vapor-compression refrigeration cycles by a dynamic finite-volume solver (and a quasi-steady cycle solver) on Cantera's real-fluid equations of state; 2D / 3D fluid flow by the lattice Boltzmann solver
-[FluidX3D](https://github.com/ProjectPhysX/FluidX3D) on the GPU, co-simulated with the mechanics and heat transfer.
+[Cantera](https://cantera.org); vapor-compression refrigeration cycles by a dynamic finite-volume solver (and a quasi-steady cycle solver) on Cantera's real-fluid equations of state; 2D / 3D fluid flow by the pure-Rust lattice Boltzmann engine
+[`omp-lbm`](lbm/PROTOCOL.md) on the GPU (CubeCL `wgpu` on Metal/Vulkan/DX12 and optional CUDA driver runtime), co-simulated with the mechanics and heat transfer.
 
 It is written in Rust (egui GUI, headless CLI, MCP server) on top of a thin C++ bridge to
 Chrono, can be driven by a language model (built-in assistant or any MCP client), and is
@@ -31,7 +31,7 @@ packaged as self-contained archives for Linux, Windows and macOS.
 | **Vehicles** | 19 predefined Chrono::Vehicle models, JSON vehicles, vehicles assembled from subsystem templates, tracked vehicles, rigid and SCM terrains, drivers and vehicle performance metrics. |
 | **Gas dynamics & combustion** | Cantera mechanisms (thermodynamics, equilibrium, detailed kinetics, flame speeds) or calibrated global chemistry; 0D volumes, plenums and combustors; quasi-1D shock-capturing pipes (tapered, conical, horn, tabulated), mufflers, Helmholtz / quarter-wave resonators; valves, orifices, nozzles with thrust, turbo compressors (surge) and turbines; **engine cylinders** (Wiebe or Cantera kinetics, direct injection, Woschni / Hohenberg) driving Chrono crank shafts or 3D pistons; reactive annuli for rotating detonation engines; exhaust noise at microphones and plane-wave transmission loss in the frequency domain. Stand-alone **chemistry** studies (equilibrium, properties, transport, ignition delay, flame speed) and a reactor time history whose wall can exchange heat with a thermal network, with reaction-path diagrams of the results. |
 | **Refrigeration & heat pumps** | Vapor-compression loops with phase change in R-134a, R-744 (CO2, sub- and transcritical), R-718 (water), R-50 (methane) and the cryogens nitrogen, oxygen and hydrogen, properties tabulated from Cantera's pure-fluid equations of state; compressors (volumetric / isentropic efficiency; speed, thermostat or Chrono-shaft drive), segmented ε-NTU condensers / gas coolers and evaporators (air or water streams in cross / counter / parallel flow, or walls), thermostatic, capillary / orifice and high-pressure control valves, receivers, suction accumulators, internal heat exchangers; subcooling or refrigerant-charge closures; dynamic transients with refrigerant mass and energy storage, pressure drops, pressure equalization and refrigerant migration while a compressor stands (or quasi-steady); coupled to the thermal network (cold rooms, cabinets, cascade exchangers) and to motors; p–h and T–s diagrams. |
-| **CFD (lattice Boltzmann)** | [FluidX3D](https://github.com/ProjectPhysX/FluidX3D) on any OpenCL device (GPU or CPU runtime): 2D (D2Q9) and 3D (D3Q19, FP16 storage, Smagorinsky–Lilly LES) fluid domains with far-field / periodic / wall faces an optional temperature field with buoyancy or a passive one, and transported gas species; **gas inlets** that feed the exhaust of a gas network (mass, enthalpy, composition conserved) into the box; **immersed bodies** that move with Chrono bodies (fluid force and torque back on them) and exchange heat with the thermal network (convection correlation from the local flow, or the resolved temperature field); **propellers and fans** (actuator disks with blade element theory, or resolved blades) spun by Chrono shafts (aerodynamic torque on the shaft, thrust on the mount, C_T / C_P / figure of merit, tonal rotor noise as the source of a wave based acoustic model); flow probes; domains that follow a flying body; a CFD result view of the flow field. |
+| **CFD (lattice Boltzmann)** | Pure-Rust GPU engine [`omp-lbm`](lbm/PROTOCOL.md) (CubeCL `wgpu` on Metal / Vulkan / DX12 + optional CUDA driver runtime): 2D (`D2Q9`) and 3D (`D3Q19` / `D3Q27`, `FP32` or `FP16S` storage, Smagorinsky–Lilly LES, multi-GPU and intra-GPU sub-domains) fluid domains with far-field / periodic / wall faces, single-phase VOF free surface (`cfd_liquid`), Lagrangian point particles (`cfd_particles`), an optional temperature field with buoyancy or a passive one, and transported gas species; **gas inlets** that feed the exhaust of a gas network (mass, enthalpy, composition conserved) into the box; **immersed bodies** that move with Chrono bodies (fluid force and torque back on them) and exchange heat with the thermal network (convection correlation from the local flow, or the resolved temperature field); **propellers and fans** (actuator disks with blade element theory, or resolved blades) spun by Chrono shafts (aerodynamic torque on the shaft, thrust on the mount, C_T / C_P / figure of merit, tonal rotor noise as the source of a wave based acoustic model); flow probes; domains that follow a flying body; a CFD result view of the flow field. |
 | **Acoustics** | WBM acoustics as an additional analysis: sound radiated by a vibrating rigid body *or flexible FE Solid Part* (from a transient or a frequency-domain study), acoustic models built on the map (fluid domains, obstacles, walls, sources, plane waves, microphone arrays), or any model of the WBM application; CFD rotors act as tonal sources of a wave based model. Hybrid FE–wave based solver with native sparse solvers (Apple Accelerate, Intel oneMKL Pardiso) and parallel frequency sweeps. |
 | **Optimization, surrogates & UQ** | Pure-Rust `omp/src/opt/` subsystem: DOE (`MaximinLhs`, `Sobol`, `Halton`, `Ccd`), `BayesianOpt` (Matérn-5/2 ARD GP), active IPOP-`CmaEs`, `Nsga2`, `Bobyqa`, `NelderMead`, `LbfgsB` (`slsqp_penalty`), `MultiFidelity` (`CoKriging` & surrogate screening), pure-Rust `MlpPinn` / `Rbf` / `Pce` surrogates, forward AD (`Dual64`, `DualC64`) + Tier-A discrete adjoints, and correlated `GaussianCopula` Monte Carlo UQ (Sobol indices, $P_f$, $\beta$, $C_p/C_{pk}$). |
 | **AI assistant & MCP** | A built-in chat **assistant** (signed-in ACP agents — Claude Code, Codex, Antigravity — or Anthropic / OpenAI-compatible APIs including local Ollama / LM Studio) and an **MCP server** (`omp-mcp`) for Claude Desktop, Claude Code, Antigravity, Cursor and other MCP clients: both build, edit, run and inspect models through the same tool layer, working live in the open window with undo. Screenshots and files can be attached to a chat message ([details](omp/README.md#ai-assistant-and-mcp)). |
@@ -44,7 +44,7 @@ packaged as self-contained archives for Linux, Windows and macOS.
 | [`omp/`](omp/README.md) | **OpenMultiPhysics** application: GUI (`omp`), CLI (`omp-cli`), MCP server (`omp-mcp`), model, assembly, studies, component library, circuit engine (`src/circuit`), magnetics (`src/mag`), lumped thermal network (`src/thermal_net.rs`), optimization / surrogates / PINNs / UQ (`src/opt`), AI assistant and MCP tool layer (`src/mcp`), examples (`src/demos`, WBM examples in `src/demos/wbm`), the Chrono bridge (`bridge/`, C++), integration tests (`tests/`, one test per file). Full user documentation: [`omp/README.md`](omp/README.md). |
 | [`wbm/`](wbm/README.md) | **WBM acoustics** crate: wave based method solver for 2D / 3D steady-state acoustics (Pluymers 2006, Bergen 2010) with hybrid FE–WB, its own GUI (`wbm`) and CLI (`wbm-cli`), validation tests and models. Documentation: [`wbm/README.md`](wbm/README.md). |
 | `cantera/` | [Cantera](https://github.com/Cantera/cantera) v3.2.0 sources (git submodule), optional chemistry of the gas dynamics network: `scripts/fetch_cantera.sh` downloads the prebuilt conda-forge package into `build/cantera` (used by CI), `scripts/build_cantera.sh` builds these sources there instead. |
-| `fluidx3d/` | [FluidX3D](https://github.com/ProjectPhysX/FluidX3D) v3.9 sources (git submodule, pinned at the latest release), built by `scripts/build_fluidx3d.sh` into the `omp-fluidx3d-{2d,3d}[-thermal]` helper programs (`omp/cfd/`: driver, CMake project, protocol) that run the CFD domains. FluidX3D has its own license (non-commercial use only, see below). |
+| [`lbm/`](lbm/PROTOCOL.md) | **Lattice Boltzmann CFD engine** (`omp-lbm`, MIT license): pure-Rust GPU solver on CubeCL (`wgpu` for Metal/Vulkan/DX12 + optional CUDA driver runtime), supporting `D2Q9` / `D3Q19` / `D3Q27`, `FP32` / `FP16S`, Smagorinsky–Lilly LES, thermal advection–diffusion (`D2Q5` / `D3Q7`), transported species and Arrhenius reactions, moving solids and immersed-boundary coupling, VOF free surface, Lagrangian particles, and multi-GPU / intra-GPU sub-domains. Protocol specification: [`lbm/PROTOCOL.md`](lbm/PROTOCOL.md). |
 | `chrono/` | Project Chrono sources (git submodule, `keonjoe/chrono` `develop`), with a few fixes marked "OpenMultiPhysics fix". Its own CI builds the prebuilt release packages that OpenMultiPhysics consumes. |
 | `scripts/` | `fetch_cantera.sh` (prebuilt Cantera), `build_cantera.sh` (Cantera from source), `build_chrono.sh` (local Chrono build, with the Chrono unit tests unless `OMP_CHRONO_TESTS=OFF`; run them with `ctest --test-dir build/chrono -R <name>`), `fetch_chrono.sh` (prebuilt Chrono packages), `fetch_thrust.sh` (Thrust headers for Chrono::Multicore), `fetch_occt_windows.sh`, `import_tdb.py` (optional standalone stdlib converter from local `transistordatabase` JSON to `omp-device/v1`), `package.sh` (portable archive). |
 | `.github/workflows/` | Cross-platform build and packaging of OpenMultiPhysics. |
@@ -59,7 +59,7 @@ validate.rs (model rules) · fe/ (geometry, meshing, areas) · assemble.rs (inte
         │  C ABI
         ▼
 bridge/*.cpp ──► Chrono::Core / FEA / Modal / Multicore / Vehicle / Peridynamics (+ PardisoMKL, MUMPS)
-cfd/ ──pipe──► omp-fluidx3d-* (FluidX3D lattice Boltzmann on OpenCL devices)
+cfd/ ──pipe──► omp-lbm (pure-Rust CubeCL lattice Boltzmann on wgpu / CUDA)
         │
         ▼
 run.rs: transient · static · modal · frequency-domain · DC sweep study ──► additional analyses (wbm crate: acoustics)
@@ -82,9 +82,12 @@ cd OpenMultiPhysics
 scripts/fetch_chrono.sh        # prebuilt Chrono package for this platform (or:)
 scripts/build_chrono.sh        # build the bundled Chrono (core, modal, vehicle, peridynamics, multicore)
 scripts/fetch_cantera.sh       # optional: prebuilt Cantera chemistry (or scripts/build_cantera.sh: from source, needs Boost headers)
-scripts/build_fluidx3d.sh      # optional: FluidX3D CFD helpers (needs an OpenCL device at run time: GPU driver or PoCL)
-cargo run --release -p omp                         # GUI
+cargo build --release -p lbm --bin omp-lbm             # pure-Rust GPU CFD engine (wgpu + optional CUDA driver runtime)
+cargo run --release -p lbm --bin omp-lbm -- --selftest # optional: run GPU kernel self-tests on all compute devices
+cargo run --release -p omp                             # GUI
 cargo run --release -p omp --bin omp-cli -- list   # examples
+cargo run --release -p omp --bin omp-cli -- info --require-lbm   # verify omp-lbm availability
+cargo run --release -p omp --bin omp-cli -- cfd-devices          # list wgpu / CUDA devices for CFD
 cargo run --release -p omp --bin omp-cli -- run slider_crank
 cargo run --release -p omp --bin omp-cli -- opt opt_spring_mass_tuning --out opt.ompr
 cargo run --release -p omp --bin omp-cli -- mc  mc_tolerance_stackup_circuit_thermal --out mc.ompr
@@ -138,7 +141,7 @@ without a working Cantera is an error: CI sets `OMP_REQUIRE_CANTERA=1`); tags `v
 
 ## License
 
-OpenMultiPhysics (the code of this repository, `omp/`, `wbm/`, `scripts/`) is released under the
+OpenMultiPhysics (the code of this repository, `omp/`, `lbm/`, `wbm/`, `scripts/`) is released under the
 [MIT License](LICENSE), a permissive, non-copyleft license.
 
 The libraries it builds on keep their own licenses: see
@@ -147,23 +150,18 @@ The libraries it builds on keep their own licenses: see
 | Component | License |
 |---|---|
 | Project Chrono, Cantera, SUNDIALS | BSD 3-Clause |
-| Rust crates (egui and others), yaml-cpp, fmt | mostly MIT / Apache 2.0 |
+| Rust crates (`omp`, `lbm` / CubeCL, `wbm`, egui and others), yaml-cpp, fmt | mostly MIT / Apache 2.0 |
 | Eigen, Spectra | MPL 2.0 (file-level copyleft: applies to their files only) |
 | Open CASCADE (CAD import), FFmpeg in its Windows build | LGPL 2.1, linked as replaceable shared libraries |
 | `ffmpeg` program (MP4 export, `lib/ffmpeg`) | LGPL 2.1 / 3 build without GPL or nonfree parts, run as a separate, replaceable program (source: `lib/ffmpeg/SOURCE.txt`) |
 | Intel oneMKL (Linux / Windows packages) | Intel Simplified Software License (binary redistribution) |
-| **FluidX3D** (CFD helper programs) | **own license: no commercial or military use**, no AI training on its source |
 
 Parts that are not covered by the MIT license alone:
 
-* `fluidx3d/` and everything derived from it, including the FluidX3D code quoted and replaced in
-  `omp/cfd/CMakeLists.txt`, the altered sources it generates and the `omp-fluidx3d-*` programs, stay
-  under the [FluidX3D license](licenses/fluidx3d/LICENSE.md). The helpers are separate programs: remove
-  `lib/fluidx3d/` from a package (or do not build them) to use OpenMultiPhysics without these terms.
-* `chrono/`, `cantera/` and `fluidx3d/` are git submodules with their own license files.
+* `chrono/` and `cantera/` are git submodules with their own license files.
 
-`scripts/package.sh` puts `LICENSE`, the notices, every license text, the licenses of all Rust crates,
-an inventory of the bundled libraries and the FluidX3D alterations into each package, and stops if a
+`scripts/package.sh` puts `LICENSE`, the notices, every license text, the licenses of all Rust crates, and
+an inventory of the bundled libraries into each package, and stops if a
 GPL library would be shipped (release builds also stop if a library has no license text). The same
 information is in the application (**? → Licenses and acknowledgements**, `omp-cli licenses`).
 
@@ -173,14 +171,12 @@ Unless stated otherwise, contributions to this repository are made under the MIT
 
 * Project Chrono: <https://projectchrono.org>, A. Tasora et al., *Chrono: An open source
   multi-physics dynamics engine*, 2016.
-* FluidX3D: M. Lehmann, <https://github.com/ProjectPhysX/FluidX3D> (v3.9), and the articles listed there (e.g. M. Lehmann et al.,
+* Lattice Boltzmann CFD (`omp-lbm`, MIT License): pure-Rust CubeCL solver using Esoteric Pull in-place streaming
+  and FP16S shifted 16-bit storage after M. Lehmann et al.,
   *Accuracy and performance of the lattice Boltzmann method with 64-bit, 32-bit, and customized 16-bit number formats*,
-  Phys. Rev. E 106, 015308, 2022). **License:** FluidX3D is free for public research, education and personal use only:
-  no commercial or military use, altered sources of published binaries must be published (the generated
-  `defines.hpp` build configurations and the altered `kernel.cpp` / `lbm.cpp` copies are such alterations; they are produced by
-  `omp/cfd/CMakeLists.txt` in this repository).
-  OpenMultiPhysics packages that contain the FluidX3D helpers (`lib/fluidx3d/`, `LICENSE-fluidx3d.md`) are bound by
-  these terms; the rest of OpenMultiPhysics is not. Rotor noise follows L. Gutin (1936) / M. E. Goldstein,
+  Phys. Rev. E 106, 015308, 2022, and M. Lehmann, *Esoteric Pull and Esoteric Push: Two Simple In-Place Streaming Schemes
+  for the Lattice Boltzmann Method on GPUs*, Computation 10(6), 92, 2022.
+  Rotor noise follows L. Gutin (1936) / M. E. Goldstein,
   *Aeroacoustics* (1976); convection correlations Churchill & Bernstein (1977), Ranz & Marshall (1952), Churchill & Chu (1975);
   moving-boundary forces after Wen et al., *J. Comput. Phys.* 266 (2014); battery decomposition kinetics after
   Hatchard et al., *J. Electrochem. Soc.* 148 (2001).

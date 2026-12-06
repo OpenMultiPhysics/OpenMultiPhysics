@@ -29,7 +29,7 @@ STATIC = os.path.join(ROOT, "licenses")
 # lower-case file name -> folders of licenses/ that cover it (first match wins)
 KNOWN = [
     (r"(lib)?omp_(chrono|cantera)\.", []),  # OpenMultiPhysics itself
-    (r"omp-fluidx3d-", ["fluidx3d", "lodepng", "opencl-headers"]),
+    (r"omp-lbm(\.exe)?$", []),  # OpenMultiPhysics itself (Rust crates in licenses/rust/)
     (r"ffmpeg(\.exe)?$", ["ffmpeg"]),  # stand-alone LGPL ffmpeg of lib/ffmpeg (MP4 export)
     (r"(lib)?chrono", ["chrono", "chrono-third-party", "eigen", "spectra", "thrust", "yaml-cpp"]),
     (r"(lib)?yaml-cpp", ["yaml-cpp"]),
@@ -235,8 +235,8 @@ def rust_licenses(out, all_platforms):
     meta = json.loads(text)
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-    # normal dependencies of the omp crate: what ends up in the executables
-    todo = [i for i, p in packages.items() if p["name"] == "omp" and i in meta["workspace_members"]]
+    # normal dependencies of the omp and lbm crates: what ends up in the executables
+    todo = [i for i, p in packages.items() if p["name"] in ("omp", "lbm") and i in meta["workspace_members"]]
     seen = set()
     while todo:
         i = todo.pop()

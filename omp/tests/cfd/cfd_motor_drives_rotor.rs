@@ -1,7 +1,7 @@
 //! A DC motor on a 7 V source spins an actuator-disk propeller (3D lattice, 48³ cells) through a Chrono shaft: at the
 //! steady speed the motor torque balances the aerodynamic torque, k·i = Q(ω) with i = (V − k·ω)/R, and the electric
 //! power splits into shaft power and copper loss, V·i = Q·ω + R·i² (circuit ↔ Chrono ↔ CFD coupling and its signs).
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -11,8 +11,8 @@ const R: f64 = 0.1;
 
 #[test]
 fn motor_drives_rotor_to_torque_balance() {
-    if omp::cfd::helper::locate("omp-fluidx3d-3d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Motor drives rotor", "");

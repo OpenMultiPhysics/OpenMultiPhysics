@@ -12,7 +12,7 @@
 //! * [`circuit`] — electrical circuits, power electronics and electric drives (`el_*` components)
 //! * [`wbm_link`] — WBM acoustics as an additional analysis
 //! * [`gas`] — gas dynamics, combustion and engines (`gas_*` components, Cantera)
-//! * [`cfd`] — computational fluid dynamics (`cfd_*` components, FluidX3D lattice Boltzmann helper process)
+//! * [`cfd`] — computational fluid dynamics (`cfd_*` components, `omp-lbm` lattice Boltzmann helper process)
 //! * [`refrig`] — refrigeration and heat pump cycles with real refrigerants (`ref_*` components, Cantera pure fluids)
 //! * [`chem`] — chemistry, mixture thermodynamics and transport studies (`chem_*` components, Cantera)
 //! * [`audio`] — audio clips (WAV) from the acoustic results of a run

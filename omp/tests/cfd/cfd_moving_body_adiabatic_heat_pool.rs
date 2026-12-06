@@ -6,7 +6,7 @@
 //! the temperature must stay between the fluid's 1 and the wall's 1.5 (measured 0.98 … 1.11). Without the moving-wall
 //! term of the temperature DDFs the temperature field of a body moving through fluid at a uniform temperature grew
 //! without bound. Tolerances: pool change < 0.05 (margin over the measured 0.003), fluid heat change < 2 % (measured
-//! 0.4 %), temperature within 0.95 … 1.5. Skipped without the FluidX3D thermal helper or an OpenCL device.
+//! 0.4 %), temperature within 0.95 … 1.5. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 use omp::cfd::helper::{self, Helper};
@@ -16,13 +16,12 @@ const T: Duration = Duration::from_secs(60);
 
 #[test]
 fn adiabatic_moving_body_keeps_the_heat_in_a_closed_box() {
-    if helper::locate("omp-fluidx3d-2d-thermal").is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let (nx, ny, r, u) = (200u32, 128u32, 8.0f64, 0.1f64);
-    let mut h = Helper::spawn("omp-fluidx3d-2d-thermal").unwrap();
-    h.call("HELLO", None, T).unwrap();
+    let (mut h, _) = Helper::spawn_lbm().unwrap();
     h.call(&format!("INIT {nx} {ny} 1 4e-2 0 0 0 0.2 0 -1"), None, T).unwrap();
     h.call(&format!("SLICE z 0 {nx} {ny}"), None, T).unwrap();
     let poly: Vec<f32> = (0..96)

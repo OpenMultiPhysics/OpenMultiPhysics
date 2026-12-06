@@ -290,7 +290,7 @@ pub fn resolve(
         return Some(("first phase".into(), "Automatic: selects the first phase defined in the mechanism file.".into()));
     }
 
-    // ------------------------------------------------------------------ 5. CFD (FluidX3D)
+    // ------------------------------------------------------------------ 5. CFD (omp-lbm)
     if kind == "cfd_domain" {
         match key {
             "t_span" if num_v.is_some_and(|v| v <= 0.0) => {
@@ -344,7 +344,7 @@ pub fn resolve(
                 return Some((s.clone(), format!("Automatic reference speed (from U∞, rotors, bodies; fallback 1 m/s): {s}")));
             }
             "device" if int_v.is_some_and(|i| i < 0) => {
-                return Some(("fastest GPU".into(), "Automatic: FluidX3D selects the fastest available OpenCL device.".into()));
+                return Some(("fastest GPU".into(), "Automatic: omp-lbm selects the fastest available compute device (preferring CUDA when present, else wgpu).".into()));
             }
             "devices" if text_v.is_some_and(|s| s.trim().is_empty()) => {
                 let dev = match comp.params.get("device") {
@@ -352,9 +352,9 @@ pub fn resolve(
                     _ => -1,
                 };
                 if dev < 0 {
-                    return Some(("single (fastest GPU)".into(), "Empty: runs on a single device using the 'OpenCL device' setting (fastest GPU).".into()));
+                    return Some(("single (fastest GPU)".into(), "Empty: runs on a single device using the 'Compute device' setting (fastest GPU).".into()));
                 }
-                return Some((format!("single (device #{dev})"), format!("Empty: runs on a single device using 'OpenCL device' = {dev}.")));
+                return Some((format!("single (device #{dev})"), format!("Empty: runs on a single device using 'Compute device' = {dev}.")));
             }
             "lattice" if text_v.is_some_and(|s| s.starts_with("Automatic")) => {
                 let dim3 = choice_str(comp, "dim").contains("3D") || eval_num(comp, "nz", ex, 1.0) > 1.0;

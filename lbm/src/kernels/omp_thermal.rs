@@ -1,4 +1,4 @@
-//! Clean-room CubeCL implementations of all six thermal OpenMultiPhysics (`omp_ibm.cl`)
+//! CubeCL implementations of the six thermal OpenMultiPhysics moving-body and thermal-shell kernels
 //! moving-body and thermal-shell kernels for both `D2Q5` and `D3Q7` lattices:
 //!
 //! 1. [`launch_shell_step`] (`omp_shell_step`): Kahan-compensated per-step heat flux accumulator and
@@ -33,7 +33,7 @@ use crate::kernels::thermal::{
 use crate::lattice::{ThermalLatticeKind, opposite};
 
 /// Accumulates Kahan-compensated Dirichlet shell heat flux `(Tw - 1) - sum(g_in)` and assigns
-/// `t_buf[c] = Tw` for fixed-temperature object shell cells (`omp_ibm.cl::omp_shell_step`).
+/// `t_buf[c] = Tw` for fixed-temperature object shell cells (`omp_shell_step`).
 #[cube(launch_unchecked)]
 pub fn shell_step_kernel(
     gi: &[f32],
@@ -80,7 +80,7 @@ pub fn shell_step_kernel(
     }
 }
 
-/// Computes conservative thermal pool energy (`omp_ibm.cl::omp_tpool`) per cell in `cells[0..n]`.
+/// Computes conservative thermal pool energy (`omp_tpool`) per cell in `cells[0..n]`.
 #[cube(launch_unchecked)]
 pub fn pool_thermal_kernel(
     gi: &[f32],
@@ -153,7 +153,7 @@ pub fn pool_thermal_kernel(
 }
 
 /// Computes per-step excess moving-wall heat `(T[cn] - 1) \sum (c_T · u_s)` over non-fixed fluid
-/// cells (`omp_ibm.cl::omp_moving_heat`) for OMP Alteration 3 conservative booking across `revox`.
+/// cells (`omp_moving_heat`) for conservative booking across `revox` steps.
 #[cube(launch_unchecked)]
 pub fn moving_heat_kernel(
     u: &[f32],
@@ -203,7 +203,7 @@ pub fn moving_heat_kernel(
 }
 
 /// Adjusts incoming/outgoing thermal DDFs crossing persistent `TYPE_S` cells after wall velocity
-/// step `du_xyz = u_new - u_old` (`omp_ibm.cl::omp_wall_dv_g`).
+/// step `du_xyz = u_new - u_old` (`omp_wall_dv_g`).
 #[cube(launch_unchecked)]
 pub fn wall_dv_thermal_kernel(
     gi: &mut [f32],
@@ -270,7 +270,7 @@ pub fn wall_dv_thermal_kernel(
 }
 
 /// Refills newly uncovered fluid cells with thermal equilibrium at supplied `refill_t[k]` and
-/// existing `u[cn]` (`u_old`, `omp_ibm.cl::omp_trefill`), updating `t_buf[cn]` as well as
+/// existing `u[cn]` (`u_old`, `omp_trefill`), updating `t_buf[cn]` as well as
 /// outgoing slots (`store_ddf`) and still-solid incoming bounce-back slots (`store_in_ddf`).
 #[cube(launch_unchecked)]
 pub fn trefill_kernel(
@@ -331,7 +331,7 @@ pub fn trefill_kernel(
 }
 
 /// Adds rest-equilibrium heat `dt[k]` into incoming thermal DDF slots of fluid cells
-/// (`CELL_FLUID` / `TYPE_MS`, skipping solids/far-field; `omp_ibm.cl::omp_add_heat`).
+/// (`CELL_FLUID` / `TYPE_MS`, skipping solids/far-field; `omp_add_heat`).
 #[cube(launch_unchecked)]
 pub fn add_heat_kernel(
     gi: &mut [f32],

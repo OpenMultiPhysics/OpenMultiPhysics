@@ -249,10 +249,10 @@ pub fn bst_square_plate(a: f64, q: f64, clamped: bool) -> CaseResult {
     run(&p, 0)
 }
 
-// ---- CFD moving body (FluidX3D helper protocol) helpers ----
+// ---- CFD moving body (`omp-lbm` helper protocol) helpers ----
 
-/// BUDGET reply of a running FluidX3D helper: fluid mass and momentum, the lattice pool's mass and momentum, and (thermal
-/// helper) the heat; fails when the helper is too old to report the pool.
+/// BUDGET reply of a running `omp-lbm` helper: fluid mass and momentum, the lattice pool's mass and momentum, and
+/// (thermal) the heat.
 pub fn cfd_budget(h: &mut omp::cfd::helper::Helper) -> Vec<f64> {
     let r = h.call("BUDGET", None, std::time::Duration::from_secs(60)).unwrap();
     let b = r.first("BUDGET").expect("BUDGET reply");

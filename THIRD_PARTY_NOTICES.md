@@ -7,15 +7,6 @@ from the exact libraries it ships (licenses/bundled/), the licenses of all Rust 
 (licenses/rust/) and an inventory of its libraries with their sources and versions
 (licenses/INVENTORY.txt). Which libraries a package contains depends on the platform.
 
-## Important: the CFD component is not free for every use
-
-The programs lib/fluidx3d/omp-fluidx3d-* (the CFD components) contain FluidX3D, which is NOT open
-source in the usual sense. Its license forbids commercial use, military use and training AI models on
-its source code, and requires published binaries of altered versions to come with their source.
-These terms apply to the helper programs and to anyone who uses them, in addition to the MIT license
-of OpenMultiPhysics. For commercial or other excluded use, delete the folder lib/fluidx3d (the
-application then runs without the CFD components) or obtain permission from the FluidX3D author.
-
 ## Simulation engines
 
 * Project Chrono — multibody, finite element, vehicle, modal, peridynamics and multicore simulation.
@@ -31,13 +22,11 @@ application then runs without the CFD components) or obtain permission from the 
   mechanisms are named in the mechanism files. https://cantera.org
   Cite: D. G. Goodwin, H. K. Moffat, I. Schoegl, R. L. Speth, B. W. Weber, "Cantera: An
   object-oriented software toolkit for chemical kinetics, thermodynamics, and transport processes".
-* FluidX3D — lattice Boltzmann CFD. Copyright (c) 2022-2026 Dr. Moritz Lehmann. FluidX3D license:
-  non-commercial and non-military use only (licenses/fluidx3d/LICENSE.md). The shipped helpers are an
-  ALTERED version and are not the original FluidX3D software; their alterations are in omp/cfd/ of the
-  OpenMultiPhysics repository (in a package: source/fluidx3d/).
-  https://github.com/ProjectPhysX/FluidX3D — publications using it should cite the articles listed
-  there. The helpers include LodePNG (zlib license, licenses/lodepng/) and are built with the Khronos
-  OpenCL headers (Apache License 2.0, licenses/opencl-headers/).
+* `omp-lbm` / CubeCL — lattice Boltzmann CFD (`lbm/`). `omp-lbm` is part of OpenMultiPhysics (MIT
+  License) and executes GPU kernels through CubeCL (https://github.com/tracel-ai/cubecl, MIT OR
+  Apache-2.0) on `wgpu` (Vulkan, Metal, DirectX 12; MIT OR Apache-2.0) and optional CUDA via
+  `cudarc` (MIT OR Apache-2.0). Exact crate versions and license texts are listed in
+  licenses/rust/RUST_CRATES.txt.
 
 ## Components compiled into Project Chrono and Cantera
 
@@ -91,7 +80,8 @@ Libraries that OpenCASCADE depends on (present as far as the platform's OpenCASC
   Linux packages (license files in licenses/bundled/)
 * Microsoft Visual C++ runtime (Windows packages) — redistributable files of Microsoft Visual Studio,
   Copyright (c) Microsoft Corporation (licenses/msvc-runtime/)
-* OpenCL ICD loader (Linux packages; license in licenses/bundled/). OpenCL drivers are not shipped.
+* GPU compute drivers (Vulkan, Metal, DirectX 12, or NVIDIA CUDA) are provided by the host operating
+  system / GPU driver and are not shipped.
 * Other system libraries of a Linux or macOS package: see licenses/INVENTORY.txt.
 
 The libraries under the LGPL are separate shared libraries and may be replaced. Their source code is
@@ -104,12 +94,13 @@ project's issue tracker.
 The executables are built from open source Rust crates under permissive licenses (mostly MIT or
 Apache License 2.0), among them egui / eframe, egui_plot, rfd, serde, serde_json, image, rayon, faer
 (MIT License — used for sparse linear algebra in circuit MNA and magnetics FEM/MMNA), flate2,
-num-complex (MIT License — used for complex AC and time-harmonic phasor solvers) and ureq.
+num-complex (MIT License — used for complex AC and time-harmonic phasor solvers), ureq, CubeCL,
+wgpu and cudarc.
 `licenses/rust/` in a package lists every crate with its license text; in the repository run:
 `python3 scripts/collect_licenses.py --rust-only --out <folder>`.
 
 Zero GPLv3 or other copyleft source code or data is bundled in `omp` or its executables (`omp`,
-`omp-cli`, `omp-mcp`):
+`omp-cli`, `omp-mcp`, `omp-lbm`):
 
 * All built-in power semiconductor (`el_mosfet`, `el_igbt`, `el_diode`), logic/analog MOSFET
   (`el_nmos`, `el_pmos`), BJT (`el_npn`, `el_pnp`), and magnetic core / permanent-magnet presets are

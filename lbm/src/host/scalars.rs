@@ -1,6 +1,5 @@
 //! Transported scalars (`SCALARS`, `SPINIT`, `SPFACE`, `SOURCE`, `QWALL`, `SCALBUDGET`, `SCAL`,
-//! `SCALIN`) host state, source map packing, and finite-volume substep control matching
-//! `omp/cfd/omp_fluidx3d.cpp` and `omp/cfd/omp_ibm.cl`.
+//! `SCALIN`) host state, source map packing, and finite-volume substep control.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -113,7 +112,7 @@ impl ScalarsState {
         }
     }
 
-    /// Applies `SCALARS ns nt Dy Dt` (`omp/cfd/omp_fluidx3d.cpp:2715-2737`,
+    /// Applies `SCALARS ns nt Dy Dt` (`lbm/PROTOCOL.md`,
     /// `docs/design/lbm_engine.md` §12). Returns reported `device bytes per cell`.
     pub fn configure(
         &mut self,
@@ -161,7 +160,7 @@ impl ScalarsState {
         Ok(self.device_bytes_per_cell())
     }
 
-    /// Sets `SPINIT Y1 ... Yns` (`omp/cfd/omp_fluidx3d.cpp:2740-2746`).
+    /// Sets `SPINIT Y1 ... Yns` (`lbm/PROTOCOL.md`).
     pub fn set_spinit(&mut self, args: &[&str], started: bool) -> Result<(), String> {
         if started {
             return Err("SPINIT is only allowed before START".to_string());
@@ -177,7 +176,7 @@ impl ScalarsState {
         Ok(())
     }
 
-    /// Sets `SPFACE face Y1 ... Yns` (`omp/cfd/omp_fluidx3d.cpp:2749-2758`).
+    /// Sets `SPFACE face Y1 ... Yns` (`lbm/PROTOCOL.md`).
     /// Returns the face index `0..6`.
     pub fn set_spface(&mut self, face_name: &str, y_tokens: &[&str]) -> Result<usize, String> {
         let face_idx = FACE_NAMES
@@ -203,7 +202,7 @@ impl ScalarsState {
         }
     }
 
-    /// Registers, updates, or removes (`n == 0`) a `SOURCE` entry (`omp/cfd/omp_fluidx3d.cpp:2806-2839`).
+    /// Registers, updates, or removes (`n == 0`) a `SOURCE` entry (`lbm/PROTOCOL.md`).
     /// Returns `Some(cell_count)` when added/updated, or `None` when removed (`n == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn set_source(
@@ -280,7 +279,7 @@ impl ScalarsState {
         Ok(Some(entry.cells.len()))
     }
 
-    /// Registers, updates, or removes (`h == 0`) a `QWALL` entry (`omp/cfd/omp_fluidx3d.cpp:2844-2866`).
+    /// Registers, updates, or removes (`h == 0`) a `QWALL` entry (`lbm/PROTOCOL.md`).
     /// Returns `Some(cell_count)` when active or `None` when removed (`h == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn set_qwall(
@@ -337,7 +336,7 @@ impl ScalarsState {
         Ok(Some(nc))
     }
 
-    /// Recomputes `QWALL` adjacent fluid cells for objects that moved (`omp/cfd/omp_fluidx3d.cpp:1639-1656`).
+    /// Recomputes `QWALL` adjacent fluid cells for objects that moved.
     pub fn refresh_qwall_sources(
         &mut self,
         faces: &[FaceConfig; 6],
@@ -388,7 +387,7 @@ impl ScalarsState {
     }
 
     /// Allocates and initializes the host scalar SoA plane buffer `(ns + nt) * n_cells`
-    /// (`omp/cfd/omp_fluidx3d.cpp:1791-1812`).
+    /// with `SPINIT` values and `SPFACE` far-field compositions.
     pub fn build_initial_host_buffer(
         &self,
         faces: &[FaceConfig; 6],
@@ -433,7 +432,7 @@ impl ScalarsState {
     }
 
     /// Finds fluid cells adjacent to `TYPE_E` far-field cells across periodic/domain neighbors
-    /// for boundary flux accounting (`omp/cfd/omp_fluidx3d.cpp:1761-1776`).
+    /// for boundary flux accounting.
     pub fn rebuild_boundary_cells(&mut self, nx: u32, ny: u32, nz: u32, flags: &[u32]) {
         self.bcells.clear();
         let dim = if nz == 1 { 2 } else { 3 };
@@ -468,7 +467,7 @@ impl ScalarsState {
     }
 
     /// Builds `sid` (`n_cells`, 1-based source slot or 0) and `tab` (`3 + ns` floats per active
-    /// source) matching `omp/cfd/omp_fluidx3d.cpp:1721-1750`.
+    /// source) for `SOURCE` and `QWALL` entries.
     pub fn build_source_map(&mut self, n_cells: usize) -> SourceMapData {
         self.map_dirty = false;
         self.sid_dirty = false;
@@ -499,8 +498,8 @@ impl ScalarsState {
         SourceMapData { sid, tab }
     }
 
-    /// Clears `pending_steps` and computes `(nsub, dt_sub, ceil_sub_per_step)` from positivity
-    /// limit `cmax` (`omp/cfd/omp_fluidx3d.cpp:1881-1884`).
+    /// Clears `pending_steps` and computes `(nsub, dt_sub, ceil_sub_per_step)` from the positivity
+    /// Courant limit `cmax`.
     pub fn take_substep_plan(&mut self, cmax: f32) -> Option<(u64, u32, f32)> {
         let k = self.pending_steps;
         self.pending_steps = 0;
@@ -515,7 +514,7 @@ impl ScalarsState {
         Some((k, nsub, dt_sub))
     }
 
-    /// Computes `SCALBUDGET` inventories $\sum_{\text{fluid}} \rho \cdot Y_k$ (`omp/cfd/omp_fluidx3d.cpp:2306-2307`).
+    /// Computes `SCALBUDGET` inventories $\sum_{\text{fluid}} \rho \cdot Y_k$.
     pub fn compute_budget_inventories(
         &self,
         n_cells: usize,
@@ -538,7 +537,7 @@ impl ScalarsState {
     }
 
     /// Reduces `bacc` (`nb * 2 * nsc` floats) into `(net_flux, inflow_flux)` vectors for
-    /// `@@OMP SCAL` and `@@OMP SCALIN` (`omp/cfd/omp_fluidx3d.cpp:3078-3086`).
+    /// `@@OMP SCAL` and `@@OMP SCALIN`.
     pub fn reduce_boundary_fluxes(&self, bacc: &[f32]) -> (Vec<f64>, Vec<f64>) {
         let nsc = self.total_scalars() as usize;
         let mut fl = vec![0.0_f64; nsc];
@@ -554,7 +553,7 @@ impl ScalarsState {
     }
 }
 
-/// Parses `ns` mass fractions in `[0, 1]` whose sum is `<= 1 + 1e-4` (`omp/cfd/omp_fluidx3d.cpp:2700-2711`).
+/// Parses `ns` mass fractions in `[0, 1]` whose sum is `<= 1 + 1e-4`.
 pub fn parse_composition(cmd: &str, tokens: &[&str], ns: u32) -> Result<Vec<f32>, String> {
     if tokens.len() != ns as usize {
         return Err(format!("{cmd}: expected {ns} mass fractions"));

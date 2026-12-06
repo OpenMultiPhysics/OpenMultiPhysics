@@ -6,15 +6,15 @@
 //! for an oscillating cylinder (1851) at the Stokes number β = D²f/ν ≈ 6 gives C_m = 1.91 and a damping coefficient
 //! 1.09 (force −ρπR²·(C_m·a + 1.09·ω·v)): f = 2.5·√(0.3/(0.3 + C_m)) = 0.92 Hz, ζ ≈ 1.09/(2·2.21) = 0.25, damped
 //! f_d ≈ 0.89 Hz. The diffuse immersed boundary at 16 cells across adds about 16 % to C_m (forced oscillation through
-//! the helper: 2.28 against 1.96 at β = 5.6): f_d ≈ 0.83 Hz (measured 0.81 Hz). Skipped without the FluidX3D helper
-//! or an OpenCL device.
+//! the helper: 2.28 against 1.96 at β = 5.6): f_d ≈ 0.83 Hz (measured 0.81 Hz). Skipped without `omp-lbm`
+//! or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn light_cylinder_is_stable_with_strong_coupling() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut p = demo_id("cfd_viv_2d");

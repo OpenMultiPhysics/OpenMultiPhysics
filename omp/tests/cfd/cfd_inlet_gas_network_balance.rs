@@ -16,7 +16,7 @@
 //! opening modulate the orifice flow around the injector's value), 0.1 % on the composition (pure transport through
 //! the network), 2 % on what leaves the box (the unsteady jet in the cross-flow; `cfd_species_inlet_balance` measures
 //! 3·10⁻⁵ of the scalar balance with the same lattice).
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 use omp::geom::convert::box_face_interfaces;
@@ -24,8 +24,8 @@ use omp::library::Domain;
 
 #[test]
 fn inlet_gas_network_mass_enthalpy_and_species_arrive_in_the_box() {
-    if omp::cfd::helper::locate("omp-fluidx3d-3d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let (mdot_in, t_gas, t0) = (2e-4f64, 600.0f64, 293.15f64);

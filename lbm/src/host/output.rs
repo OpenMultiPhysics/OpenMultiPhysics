@@ -56,7 +56,7 @@ fn plane_velocity(axis: char, n: usize, n_cells: usize, u: &[f32]) -> (f32, f32,
 }
 
 /// Builds the 6-plane `FIELD` payload (`u_a, u_b, u_n, rho, T, solid`), each plane `w * h`
-/// row-major (`j * w + i`), box-filtered identically to `omp/cfd/omp_fluidx3d.cpp:1972`.
+/// row-major (`j * w + i`), box-filtered over non-solid cells.
 pub fn build_field_payload(
     slice: &SliceConfig,
     nx: u32,
@@ -189,7 +189,7 @@ pub fn build_field_payload_with_phi(
 }
 
 /// Builds the 6-volume `VOLUME` payload (`u_x, u_y, u_z, rho, T, solid`), each volume `w * h * d`
-/// (`x` fastest, then `y`, then `z`), box-filtered identically to `omp/cfd/omp_fluidx3d.cpp:2038`.
+/// (`x` fastest, then `y`, then `z`), box-filtered over non-solid cells.
 pub fn build_volume_payload(
     vol: &VolumeConfig,
     nx: u32,

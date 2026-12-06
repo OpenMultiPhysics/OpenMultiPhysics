@@ -1,5 +1,5 @@
-//! Five moving bodies in one closed periodic box (2D lattice, FluidX3D helper driven directly over its protocol);
-//! bodies 1 and 5 share a marker (FluidX3D's voxelizer keeps 4 markers apart and releases the cells of the marker whose
+//! Five moving bodies in one closed periodic box (2D lattice, `omp-lbm` helper driven directly over its protocol);
+//! bodies 1 and 5 share a marker (the voxelizer keeps 4 markers apart and releases the cells of the marker whose
 //! velocity matches) and a velocity, and their bounding boxes overlap (centers 12 cells apart in x and y, the circles do
 //! not touch). The helper owns every solid cell per object, so no body releases or counts another one's cells: the solid
 //! cells equal, at every sample, the staircase of the five circles at their current positions (cells whose center is
@@ -8,7 +8,7 @@
 //! Before: 24 cells missing at the start (the second body released corner cells of the first) and a +61 % momentum
 //! residual (the overlapping bodies counted each other's boundary cells). Tolerances: at most 2 cells off the
 //! staircase, pool mass change < 0.02 and pool momentum residual < 1e-3 of the impulse (margins over the measured
-//! values). Skipped without the FluidX3D helper or an OpenCL device.
+//! values). Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 use omp::cfd::helper::{self, Helper};
@@ -18,13 +18,12 @@ const T: Duration = Duration::from_secs(60);
 
 #[test]
 fn five_moving_bodies_sharing_a_marker_keep_their_cells() {
-    if helper::locate("omp-fluidx3d-2d").is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let (nx, ny, r) = (480u32, 256u32, 8.0f64);
-    let mut h = Helper::spawn("omp-fluidx3d-2d").unwrap();
-    h.call("HELLO", None, T).unwrap();
+    let (mut h, _) = Helper::spawn_lbm().unwrap();
     h.call(&format!("INIT {nx} {ny} 1 4e-2 0 0 0 0 0 -1"), None, T).unwrap();
     h.call(&format!("SLICE z 0 {nx} {ny}"), None, T).unwrap();
     let poly: Vec<f32> = (0..96)

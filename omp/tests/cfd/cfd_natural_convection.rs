@@ -4,15 +4,15 @@
 //! 10² < Ra < 10⁴), and the plume must rise. At Ra ≈ 3100 the two correlations differ by 15 % (Churchill–Chu: h ≈ 8.6,
 //! Morgan: 9.9 W/(m²·K)). The resolved value converges from above, first order in the cell size: 11.38 (20 cells per D)
 //! and 10.39 (40 cells per D), extrapolated ≈ 9.4. The band is one-sided for that reason: a value below Morgan at 20
-//! cells, or more than 20 % above it, means the wall heat sum or the buoyancy is wrong. Skipped without the FluidX3D
-//! helper or an OpenCL device.
+//! cells, or more than 20 % above it, means the wall heat sum or the buoyancy is wrong. Skipped without `omp-lbm`
+//! or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn natural_convection_matches_churchill_chu() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d-thermal").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut p = demo_id("cfd_natural_convection_2d");

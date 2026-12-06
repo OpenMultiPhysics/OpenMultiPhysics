@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 /// Maps protocol cell coordinates `(x, y, z)` (cell `i` spans `[i, i+1)`) to the nearest
-/// clamped cell index `(cz * ny + cy) * nx + cx` (`omp/cfd/omp_fluidx3d.cpp:1535`).
+/// clamped cell index `(cz * ny + cy) * nx + cx`.
 #[inline]
 pub fn nearest_cell(x: f32, y: f32, z: f32, nx: u32, ny: u32, nz: u32) -> usize {
     let clamp_axis = |v: f32, limit: u32| -> usize {

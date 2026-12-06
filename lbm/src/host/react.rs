@@ -1,6 +1,5 @@
 //! Arrhenius global one-step reactions (`REACT`, `CHEM`) host state, validation, packed table
-//! construction (`omp_ch_react`), and CPU reference evaluator matching `omp/cfd/omp_fluidx3d.cpp`
-//! and `omp/cfd/omp_ibm.cl`.
+//! construction (`omp_ch_react`), and CPU reference evaluator.
 
 pub const CH_MAX_REACTIONS: u32 = 4;
 pub const CH_NT: usize = 64;
@@ -19,7 +18,7 @@ pub struct ReactState {
     pub th_hi: f32,
     pub winv_rest: f32,
     pub smax: u32,
-    /// Packed GPU table matching `omp_ibm.cl:754-756`:
+    /// Packed GPU table layout (`omp_ch_react`):
     /// `[0] nr, [1] p, [2] dt_sec, [3] cap, [4] th_lo, [5] th_hi, [6] winv_rest, [7] smax,`
     /// `[8..72) T(theta), [72..72+ns) 1/W_k, then nr rows of (10 + ns) floats`.
     pub packed_table: Vec<f32>,
@@ -55,8 +54,7 @@ impl ReactState {
         self.sub_max = 0.0;
     }
 
-    /// Validates and installs a `REACT` command + float32 payload
-    /// (`omp/cfd/omp_fluidx3d.cpp:2767-2801`).
+    /// Validates and installs a `REACT` command + float32 payload (`lbm/PROTOCOL.md`).
     #[allow(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
@@ -178,7 +176,7 @@ impl ReactState {
     }
 
     /// Accumulates per-reaction burned fuel masses and max substep count from device reduction
-    /// buffers (`omp/cfd/omp_fluidx3d.cpp:1851-1865`).
+    /// buffers.
     pub fn collect_device_sums(&mut self, acc: &[f32], smax_bits: i32) {
         self.ran = false;
         if self.burned.len() < self.nr as usize {
@@ -196,8 +194,7 @@ impl ReactState {
     }
 }
 
-/// Linearly interpolates physical temperature $T(\theta)$ [K] from `tab[8..72]`
-/// (`omp/cfd/omp_ibm.cl:757-762`).
+/// Linearly interpolates physical temperature $T(\theta)$ [K] from `tab[8..72]`.
 #[inline]
 pub fn table_temperature_k(theta: f32, tab: &[f32]) -> f32 {
     let u = ((theta - tab[4]) / (tab[5] - tab[4]) * 63.0).clamp(0.0, 62.999);
@@ -206,8 +203,7 @@ pub fn table_temperature_k(theta: f32, tab: &[f32]) -> f32 {
     tab[8 + i] * (1.0 - f) + tab[9 + i] * f
 }
 
-/// Computes ideal-gas density $\rho_g = p / (R \cdot T \cdot \sum_k Y_k / W_k)$ [kg/m^3]
-/// (`omp/cfd/omp_ibm.cl:763-768`).
+/// Computes ideal-gas density $\rho_g = p / (R \cdot T \cdot \sum_k Y_k / W_k)$ [kg/m^3].
 #[inline]
 pub fn ideal_gas_density(y: &[f32], ns: usize, temp_k: f32, tab: &[f32]) -> f32 {
     let mut rest = 1.0_f32;
@@ -278,9 +274,9 @@ fn apply_burns(
     *theta += dth;
 }
 
-/// CPU reference implementation of single-cell Westbrook-Dryer + midpoint exponential substepping
-/// (`omp/cfd/omp_ibm.cl:803-835`). Adds burned fuel mass fractions per reaction into `burned_out`
-/// and returns the number of substeps taken.
+/// CPU reference implementation of single-cell Westbrook-Dryer + midpoint exponential substepping.
+/// Adds burned fuel mass fractions per reaction into `burned_out` and returns the number of
+/// substeps taken.
 pub fn cpu_react_cell(
     y: &mut [f32],
     theta: &mut f32,

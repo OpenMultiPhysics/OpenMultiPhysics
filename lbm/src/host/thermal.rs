@@ -1,5 +1,5 @@
 //! Host thermal orchestration (`TWALL`, `HEAT`, `TRANGE`, moving-wall thermal reconciliation,
-//! and object shell discovery) matching `omp/cfd/omp_fluidx3d.cpp` and `docs/design/lbm_engine.md` §6.3.
+//! and object shell discovery) (`lbm/PROTOCOL.md`, `docs/design/lbm_engine.md` §6.3).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +17,7 @@ pub struct TwallCommand {
 }
 
 impl TwallCommand {
-    /// Parses `TWALL id T [T1]` or `TWALL id off` (`omp/cfd/omp_fluidx3d.cpp:2386-2396`).
+    /// Parses `TWALL id T [T1]` or `TWALL id off` (`lbm/PROTOCOL.md`).
     ///
     /// Protocol v1 compatibility: a single negative temperature (`TWALL id -1`) disables the shell,
     /// whereas providing a ramp endpoint (`TWALL id T T1`) treats any finite temperature as active.
@@ -156,8 +156,8 @@ impl ThermalState {
     }
 }
 
-/// Evaluates the midpoint-ramped `TWALL` shell temperature before LBM step `s` of a `STEP n` call
-/// (`omp/cfd/omp_fluidx3d.cpp:711`): `T(s) = twall + (twall1 - twall) * (s + 0.5) / max(n, 1)`.
+/// Evaluates the linear temperature ramp across the `n` steps of the current `STEP` call:
+/// `T(s) = twall + (twall1 - twall) * (s + 0.5) / max(n, 1)`.
 #[inline]
 pub fn shell_ramp_temperature(twall: f32, twall1: f32, step_idx: u64, total_steps: u64) -> f32 {
     let denom = total_steps.max(1) as f64;
@@ -166,7 +166,7 @@ pub fn shell_ramp_temperature(twall: f32, twall1: f32, step_idx: u64, total_step
 }
 
 /// Folds the GPU per-cell `(sum, compensation)` Kahan accumulator buffer (`2 * ns` floats) into a
-/// double-precision heat total (`omp/cfd/omp_fluidx3d.cpp:683`).
+/// double-precision heat total.
 pub fn kahan_fold_pairs(acc_pairs: &[f32]) -> f64 {
     let mut total = 0.0_f64;
     for pair in acc_pairs.chunks_exact(2) {
@@ -176,8 +176,8 @@ pub fn kahan_fold_pairs(acc_pairs: &[f32]) -> f64 {
 }
 
 /// Finds all unique fluid cells in the 6-neighborhood of `obj_cells` (`is_fluid_or_ms` and not
-/// already `TYPE_T`), wrapping across periodic boundaries (`omp/cfd/omp_fluidx3d.cpp:747-755`,
-/// `1605-1622`). Used both for `TWALL` shells and `QWALL` adjacent heat cells.
+/// already `TYPE_T`), wrapping across periodic boundaries. Used both for `TWALL` shells and
+/// `QWALL` adjacent heat cells.
 pub fn find_object_shell_cells(
     faces: &[FaceConfig; 6],
     nx: u32,
@@ -234,8 +234,8 @@ pub fn clear_shell_on_host(shell_cells: &[u32], flags: &mut [u32]) {
     }
 }
 
-/// Computes `HEAT` (`sum(T - 1)` over fluid / non-`TYPE_S`, non-`TYPE_E` cells) and `TRANGE`
-/// (`min(T)`, `max(T)` over all non-solid cells) matching `omp/cfd/omp_fluidx3d.cpp:3061-3075`.
+/// Computes `HEAT` ($\sum (T - 1)$ over fluid / non-`TYPE_S`, non-`TYPE_E` cells) and `TRANGE`
+/// (`min(T)`, `max(T)` over all non-solid cells).
 pub fn compute_heat_and_trange(
     flags: &[u32],
     temp: &[f32],
@@ -286,8 +286,8 @@ pub fn compute_heat_and_trange(
     )
 }
 
-/// Computes the per-cell thermal pool settlement targets `eh` for `move_object` in thermal mode
-/// (`omp/cfd/omp_fluidx3d.cpp:1336-1346`).
+/// Computes the per-cell thermal pool settlement targets `eh` for `move_object` in thermal mode,
+/// reconciling thermal pool change against `HEAT` before/after re-voxelization.
 ///
 /// Covered fluid cells (`covered_mask[k] == true`) target baseline heat `1.0`, newly uncovered
 /// refilled cells target `-1.0`, and excess block moving-wall heat `*hmv` is taken back so the
@@ -338,8 +338,7 @@ pub fn reconcile_moving_heat_errors(
     eh
 }
 
-/// Computes adjusted thermal pool `tp = sum(raw_tpool) - sum(o.hmv)` for `BUDGET`
-/// (`omp/cfd/omp_fluidx3d.cpp:2293-2296`).
+/// Computes adjusted thermal pool `tp = sum(raw_tpool) - sum(o.hmv)` for `BUDGET`.
 pub fn budget_thermal_pool_adjusted(raw_tpool: &[f32], thermal: &ThermalState) -> f64 {
     let sum: f64 = raw_tpool.iter().map(|&v| v as f64).sum();
     sum - thermal.total_hmv()
@@ -360,7 +359,7 @@ mod tests {
         let off_v2 = TwallCommand::parse(&["TWALL", "2", "off"], true).unwrap();
         assert!(!off_v2.enable);
 
-        // Ramp with negative endpoint is active (`omp_fluidx3d.cpp:2393`).
+        // Ramp with negative endpoint is active.
         let ramp = TwallCommand::parse(&["TWALL", "1", "-0.5", "2.5"], true).unwrap();
         assert!(ramp.enable);
         assert!((ramp.t_start - (-0.5)).abs() < 1e-6);

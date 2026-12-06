@@ -7,7 +7,7 @@
 //! (α = 1e-3 m²/s), so that the steady state comes within seconds.
 //! Tolerance 8 %: the circle is 20 cells across, and its staircase wall conducts like a slightly larger circle (half a
 //! cell more in radius gives ln(5.4) / ln(5.14) = +3 %); the measured heat flow is +4.8 % above the shape factor.
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -18,8 +18,8 @@ const DT: f64 = 10.0;
 
 #[test]
 fn conduction_from_a_cylinder_in_a_square() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d-thermal").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Conduction shape factor", "");

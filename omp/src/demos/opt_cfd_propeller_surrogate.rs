@@ -6,11 +6,11 @@ use crate::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, Op
 
 /// Propeller blade and RPM optimization using Bayesian Optimization with a GP Matern-5/2 surrogate.
 /// Reference check: at nominal 6000 rpm (D = 0.254 m, pitch = 0.114 m, chord = 0.025 m),
-/// BET + FluidX3D yields thrust ~ 2.81 N, figure of merit FM ~ 0.66, and FW-H tonal OASPL ~ 58.5 dB.
+/// BET + `omp-lbm` yields thrust ~ 2.81 N, figure of merit FM ~ 0.66, and FW-H tonal OASPL ~ 58.5 dB.
 pub fn build() -> Project {
     let mut b = B::new(
         "Propeller blade and RPM optimization: GP surrogate screening",
-        "A 10 in two-blade propeller (D = 0.254 m) in a 3D FluidX3D actuator-disk lattice driven by a Chrono speed-controlled motor on a spring load cell. Bayesian optimization with a Matérn-5/2 Gaussian Process surrogate explores rotor speed [rpm] in [4000, 8000] rpm, geometric pitch [pitch] in [0.07, 0.18] m, and root chord [chord] in [0.015, 0.045] m to maximize static thrust and figure of merit subject to FW-H tonal OASPL ≤ 65 dB at 1 m. Reference check: nominal (6000 rpm, 0.114 m pitch, 0.025 m root chord) yields T ≈ 2.81 N, Q ≈ 0.0324 N·m, FM = T^1.5/(P·√(2ρA)) ≈ 0.66, and tonal OASPL ≈ 58.5 dB.",
+        "A 10 in two-blade propeller (D = 0.254 m) in a 3D `omp-lbm` actuator-disk lattice driven by a Chrono speed-controlled motor on a spring load cell. Bayesian optimization with a Matérn-5/2 Gaussian Process surrogate explores rotor speed [rpm] in [4000, 8000] rpm, geometric pitch [pitch] in [0.07, 0.18] m, and root chord [chord] in [0.015, 0.045] m to maximize static thrust and figure of merit subject to FW-H tonal OASPL ≤ 65 dB at 1 m. Reference check: nominal (6000 rpm, 0.114 m pitch, 0.025 m root chord) yields T ≈ 2.81 N, Q ≈ 0.0324 N·m, FM = T^1.5/(P·√(2ρA)) ≈ 0.66, and tonal OASPL ≈ 58.5 dB.",
     );
     let gnd = b.add("ground", "Ground", 80.0, 420.0, &[]);
     let stand = b.add("body", "Stand", 380.0, 260.0, &[("mass", n(0.6)), ("pos", v3(0.35, 0.0, 0.0))]);

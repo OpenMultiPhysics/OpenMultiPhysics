@@ -441,7 +441,7 @@ pub fn force_cells_kernel<F: Float>(
     }
 }
 
-/// Conservative cell-pool kernel (`omp_ibm.cl::omp_pool`) computing `(mass, px, py, pz)`
+/// Conservative cell-pool kernel (`omp_pool`) computing `(mass, px, py, pz)`
 /// per listed cell into `out_pool` (`4 * n_cells`).
 #[cube(launch_unchecked)]
 pub fn pool_cells_kernel<F: Float>(
@@ -537,7 +537,7 @@ pub fn pool_cells_kernel<F: Float>(
     }
 }
 
-/// Velocity-change DDF adjustment (`omp_ibm.cl::omp_wall_dv`) for persistent `TYPE_S` cells
+/// Velocity-change DDF adjustment (`omp_wall_dv`) for persistent `TYPE_S` cells
 /// whose wall velocity shifted by `du = u_new - u_old` (`du_xyz`).
 #[cube(launch_unchecked)]
 pub fn wall_dv_kernel<F: Float>(
@@ -606,7 +606,7 @@ pub fn wall_dv_kernel<F: Float>(
     }
 }
 
-/// Refills newly uncovered fluid cells (`omp_ibm.cl::omp_refill`): sets `rho[cn] = refill_rho[k]`,
+/// Refills newly uncovered fluid cells (`omp_refill`): sets `rho[cn] = refill_rho[k]`,
 /// `u[cn] = u_old`, and writes shifted equilibrium at outgoing slots (`store_ddf(..., t)`) and
 /// `TYPE_S`-adjacent incoming slots (`store_in_ddf(..., t)`).
 #[cube(launch_unchecked)]
@@ -674,7 +674,7 @@ pub fn refill_apply_kernel<F: Float>(
     }
 }
 
-/// Rest-equilibrium mass addition (`omp_ibm.cl::omp_add_mass`) into incoming slots at step `t`.
+/// Rest-equilibrium mass addition (`omp_add_mass`) into incoming slots at step `t`.
 #[cube(launch_unchecked)]
 pub fn add_mass_kernel<F: Float>(
     fi: &mut [F],
@@ -715,7 +715,7 @@ pub fn add_mass_kernel<F: Float>(
     }
 }
 
-/// Scatter-writes SoA velocity `u` for a cell index list (`omp_ibm.cl::omp_set_u`).
+/// Scatter-writes SoA velocity `u` for a cell index list (`omp_set_u`).
 #[cube(launch_unchecked)]
 pub fn set_u_cells_kernel(
     u: &mut [f32],

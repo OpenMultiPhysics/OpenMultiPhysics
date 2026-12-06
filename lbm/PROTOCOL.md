@@ -1,17 +1,17 @@
 # `omp-lbm` helper protocol (version 3)
 
-OpenMultiPhysics runs its lattice Boltzmann engine (`omp-lbm`, Rust + CubeCL `0.11.4`, MIT license) as a separate helper executable driven step by step over binary-safe pipes. A single `omp-lbm` executable replaces the four compile-time FluidX3D variant binaries of Protocol v2 (`omp/cfd/PROTOCOL.md`): the lattice (`D2Q9`, `D3Q19`, `D3Q27`), precision (`FP32`, `FP16S`), thermal lattice (`D2Q5`/`D3Q7`), LES subgrid model, free surface, particles, runtime (`wgpu` / `cuda`), and multi-GPU / intra-GPU domain decomposition are configured dynamically at `INIT`.
+OpenMultiPhysics runs its pure-Rust lattice Boltzmann engine (`omp-lbm`, Rust + CubeCL `0.11.4`, MIT license) as a standalone helper executable driven step by step over binary-safe pipes. A single `omp-lbm` executable configures the lattice (`D2Q9`, `D3Q19`, `D3Q27`), precision (`FP32`, `FP16S`), thermal lattice (`D2Q5`/`D3Q7`), Smagorinsky–Lilly LES subgrid model, free surface, Lagrangian particles, compute runtime (`wgpu` / `cuda`), and multi-GPU / intra-GPU domain decomposition dynamically at `INIT`.
 
-Protocol v3 is a **strict backward-compatible superset of Protocol v2**: every v2 command, argument order, unit convention, and reply payload works identically, so unmodified v2 clients (`omp/src/cfd/*.rs`) operate unchanged until Phase 8 exposes v3 features.
+Protocol v3 preserves backward-compatible command syntax, argument ordering, lattice-unit conventions, and `@@OMP` reply framing for all core flow, solid, scalar, reaction, IBM, and checkpointing commands while adding dynamic `INIT` options, VOF free surface (`fs=1`), Lagrangian particles (`part=1`), and multi-GPU domain reporting (`mgpu=1`).
 
-All quantities use the SRT collision operator (TRT was evaluated across every CFD validation model and rejected; see the v2 evaluation notes in `omp/cfd/PROTOCOL.md`: at $\tau \approx 0.93$, TRT moved natural convection from $+6\%$ to $+9\%$ above Morgan's correlation and fan thrust from $-0.6\%$ to $-5.9\%$, with identical stability and conduction). The client warns in the run log above $\tau = 1.2$.
+All quantities use the SRT collision operator (TRT was evaluated across every CFD validation model and rejected: at $\tau \approx 0.93$, TRT moved natural convection from $+6\%$ to $+9\%$ above Morgan's correlation and fan thrust from $-0.6\%$ to $-5.9\%$, with identical stability and conduction). The client warns in the run log above $\tau = 1.2$.
 
-**OMP Physics Conventions and Alterations (preserved from v2):**
-1. **Galilean-invariant momentum exchange** (Wen et al., *JCP* 266, 2014): summed over links of solid cells (`TYPE_S`) to fluid/equilibrium cells with the moving-wall term $\mathbf{c}_i(2\tilde{f}_i^{\text{in}} - d_i) - \mathbf{u}_w d_i$.
+**Physics and Numerical Conventions:**
+1. **Galilean-invariant momentum exchange** (Wen et al., *J. Comput. Phys.* 266, 2014): summed over links of solid cells (`TYPE_S`) to fluid/equilibrium cells with the moving-wall term $\mathbf{c}_i(2\tilde{f}_i^{\text{in}} - d_i) - \mathbf{u}_w d_i$.
 2. **Pure Boussinesq buoyancy**: thermal runs apply $-\mathbf{f} \cdot \beta \cdot (T - 1)$ only (without the $\mathbf{f} \cdot 1$ hydrostatic weight that would drain fluid through open far-field faces).
 3. **Thermal moving-wall bounce-back**: fluid cells loading temperature DDFs from a moving solid add $T_w (\mathbf{c}_i \cdot \mathbf{u}_w)$, where $T_w$ is the receiving fluid cell's temperature as of the last field update (`update_fields()` before each re-voxelization block).
 4. **DDF access and cache invalidation**: `RESTORE` resets time step parities and invalidates any cached macroscopic field state across all sub-domains.
-5. **Factor-of-2 thermal diffusivity convention**: D2Q5 and D3Q7 temperature lattices have speed of sound squared $c_{s,T}^2 = \frac{1}{4}$ and relax with $\tau_T = 2\,\alpha_{\text{arg}} + \frac{1}{2}$, so their effective diffusivity is $\alpha_{\text{eff}} = c_{s,T}^2(\tau_T - \frac{1}{2}) = \alpha_{\text{arg}}/2$. Clients therefore pass `alpha = 2 * alpha_lat` to `INIT`, matching Protocol v2 (`omp/src/cfd/link.rs:1561`).
+5. **Factor-of-2 thermal diffusivity convention**: D2Q5 and D3Q7 temperature lattices have speed of sound squared $c_{s,T}^2 = \frac{1}{4}$ and relax with $\tau_T = 2\,\alpha_{\text{arg}} + \frac{1}{2}$, so their effective diffusivity is $\alpha_{\text{eff}} = c_{s,T}^2(\tau_T - \frac{1}{2}) = \alpha_{\text{arg}}/2$. Clients therefore pass `alpha = 2 * alpha_lat` to `INIT`.
 
 ---
 
@@ -28,7 +28,7 @@ All quantities use the SRT collision operator (TRT was evaluated across every CF
 ## Commands
 
 ### `HELLO`
-Reports engine identity, protocol version, compiled/available runtimes, supported lattices/precisions, and all capability flags (strict superset of v2):
+Reports engine identity, protocol version, compiled/available runtimes, supported lattices/precisions, and all capability flags:
 ```
 @@OMP HELLO proto=3 engine=omp-lbm/<version> runtimes=<wgpu[,cuda]> lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1
 @@OMP END
@@ -37,7 +37,7 @@ Reports engine identity, protocol version, compiled/available runtimes, supporte
 * `fs=1`: free-surface VOF commands (`FILL`, `SURFTENS`, `FS` reply, `phi` plane in `FIELD`/`VOLUME`). (`CONTACT` is not included in v3.0.)
 * `part=1`: Lagrangian particle commands (`PSEED`, `PREMOVE`, `PART` reply).
 * `mgpu=1`: multi-GPU and intra-GPU sub-domain decomposition (`devices=`, `split=`, `DOMAINS`/`DOMAIN` lines on `START`).
-* All v2 flags (`volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1`) retain their exact v2 semantics.
+* Capability flags `volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1` indicate support for 3D volume output, multi-direct-forcing IBM (`IBMCFG`), dynamic body force (`GFORCE`), finite-volume species (`SCALARS`), one-step Arrhenius reactions (`REACT`), Robin/ramp wall heat (`TWALL`), enclosed-fluid reporting (`IBMP`), and strong-coupling checkpoints (`SAVE`/`RESTORE`).
 
 ---
 
@@ -49,15 +49,14 @@ Enumerates compute devices across all available runtimes without allocating latt
 ...
 @@OMP END
 ```
-* **v2 compatibility:** Fields `0..3` (`<id>`, `<memory MB>`, `<compute units>`, `<is_gpu>`) and field `4..` (`<name...>`) match v2 token positions exactly, so v2 parsers (`omp/src/cfd/helper.rs:318`) treat the trailing `runtime=` and `backend=` tokens as part of the name suffix without error, while v3 parsers extract them explicitly.
-* **Device ordering & multi-runtime deduplication:** NVIDIA devices discovered under `cuda` appear first with `runtime=cuda` (default choice for `-1` when CUDA is available), followed by `wgpu` adapters (`metal`, `vulkan`, `dx12`, software `cpu` such as lavapipe/WARP). Compute units report `0` when a backend exposes no SM/CU count. On Linux/Windows NVIDIA systems, the same physical GPU is listed once under `runtime=cuda` (`is_gpu=1`) and once under `runtime=wgpu` (`is_gpu=1`) so explicit `device=<id>` or runtime-agreement runs can target either backend; host auto-schedulers (`omp/src/run.rs` `cfd_devices` when `OMP_CFD_DEVICES` is unset) must deduplicate physical GPUs across runtimes (preferring `runtime=cuda` over `runtime=wgpu` whenever `cuda` devices exist) rather than treating one physical GPU as two independent devices.
+* **Device ordering & multi-runtime deduplication:** NVIDIA devices discovered under `cuda` appear first with `runtime=cuda` (default choice for `-1` when CUDA is available), followed by `wgpu` adapters (`metal`, `vulkan`, `dx12`, software `cpu` such as lavapipe/WARP). Compute units report `0` when a backend exposes no SM/CU count. On Linux/Windows NVIDIA systems, the same physical GPU is listed once under `runtime=cuda` (`is_gpu=1`) and once under `runtime=wgpu` (`is_gpu=1`) so explicit `device=<id>` or runtime-agreement runs can target either backend; host auto-schedulers (`omp/src/run.rs` `cfd_devices` when `OMP_CFD_DEVICES` is unset) deduplicate physical GPUs across runtimes (preferring `runtime=cuda` over `runtime=wgpu` whenever `cuda` devices exist) rather than treating one physical GPU as two independent devices.
 
 ---
 
 ### `INIT Nx Ny Nz nu fx fy fz alpha beta device [key=value ...]`
 Creates the lattice (and any intra-/inter-GPU sub-domains).
 
-* **Positional arguments (v2 compatible):**
+* **Positional arguments:**
   - `Nx Ny Nz`: global cell dimensions ($\ge 1$, $\le 65536$ per axis; total cells constrained by available device VRAM).
   - `nu`: kinematic lattice viscosity ($> 0$, $\tau_0 = 3\nu + \frac{1}{2}$).
   - `fx fy fz`: uniform volume force (non-thermal) or gravity vector for Boussinesq buoyancy $-\mathbf{f}\beta(T - 1)$ (thermal). In 2D, `fz` must be `0`.
@@ -81,29 +80,30 @@ Reply:
 
 ---
 
-### v2 Flow, Solid, Scalar, Reaction, IBM, and Output Commands (Unchanged)
+### Flow, Boundary, Solid, Scalar, Reaction, IBM, and Output Commands
 
-The following commands keep their exact Protocol v2 syntax, semantics, payloads, and reply lines (`omp/cfd/PROTOCOL.md`):
-* `BOUNDARY face type ux uy uz rho T` (`periodic | wall | farfield | twall`)
-* `INITFLOW ux uy uz T` (before `START`)
-* `FARFIELD ux uy uz`
-* `GFORCE fx fy fz` (non-thermal only; `ERR` when `thermal=1`)
-* `BUDGET` (`@@OMP BUDGET ...` + optional `@@OMP SCALBUDGET ...`; when `fs=1`, `m` sums $\sum_{\text{FS\_FLUID}} \rho + \sum_{\text{FS\_INTERFACE}} m$ and excludes `FS_GAS`)
-* `OBJECT id kind marker` (`mesh` + `MESH <ntri>` + `ntri × 9 f32`; `poly` + `POLY <nvert>` + `nvert × 2 f32`)
-* `POSE id cx cy cz qw qx qy qz vx vy vz wx wy wz` (`ERR` if nonzero `v`/`w` before or after `START` when `fs=1`)
-* `TWALL id T [T1]`, `TWALL id off` (`thermal=1` only)
-* `SCALARS ns nt Dy Dt`, `SPINIT Y1 … Yns`, `SPFACE face Y1 … Yns` (`SCALARS` returns `ERR` when `fs=1`)
-* `SOURCE id n m h T Y1 … Yns` + `n × 3 f32` (`ERR` when `fs=1`)
-* `QWALL id h` (`ERR` when `fs=1`)
-* `REACT nr p dt cap th_lo th_hi winv_rest smax` + `(64 + ns + nr*(10 + ns)) f32`
-* `PROBES n` + `n × 3 f32`
-* `VFORCE id n` + `n × 6 f32`
-* `IBM id n cx cy cz vx vy vz wx wy wz mode` + `n × 10 f32` (`ERR` when `fs=1`)
-* `IBMCFG iters h`
-* `SLICE axis index w h`
-* `VOLUME w h d`
-* `SAVE`, `RESTORE` (`ERR` when `fs=1`, moving solids, `TWALL`, `SOURCE`, `QWALL`, `SCALARS`, or `REACT`; snapshots, checks id/count parity on `RESTORE`, and restores all active `PSEED` particle sets alongside `IBM` sets)
-* `QUIT`
+* `BOUNDARY face type ux uy uz rho T`: sets domain face `face` (`x0 | x1 | y0 | y1 | z0 | z1`) to `periodic | wall | farfield | twall` with lattice velocity `(ux, uy, uz)`, density `rho > 0`, and temperature `T` (`twall` requires `thermal=1`; in 2D `uz` is forced to `0`). May be called before or after `START`.
+* `INITFLOW ux uy uz T` (before `START`): sets uniform initial velocity and temperature across fluid cells.
+* `FARFIELD ux uy uz`: updates `(ux, uy, uz)` on all `farfield` faces (before or after `START`).
+* `GFORCE fx fy fz`: updates the uniform volume force on non-thermal lattices (`ERR` when `thermal=1`).
+* `OBJECT id kind marker` followed by `MESH <ntri>` + `ntri × 9` little-endian `f32` (`p0, p1, p2` in cell coordinates; 3D only) or `POLY <nvert>` + `nvert × 2` little-endian `f32` (`x, y`; 2D only): registers or updates solid object `id` (`0..255`) with `marker` (`0..3`). Modifying voxelized objects after `START` returns `ERR` when `fs=1`.
+* `POSE id cx cy cz qw qx qy qz vx vy vz wx wy wz`: sets object center `(cx, cy, cz)`, unit quaternion `(qw, qx, qy, qz)`, linear velocity `(vx, vy, vz)`, and angular velocity `(wx, wy, wz)`. Nonzero `v`/`w` or post-`START` relocation returns `ERR` when `fs=1`.
+* `TWALL id T [T1]` or `TWALL id off` (`thermal=1` only): enables a constant (`T`) or per-step linearly ramped (`T` to `T1`) Dirichlet wall temperature shell around object `id`, or disables it (`off`, or single-argument `T < 0`). When already `START`ed and placed, replies with `@@OMP TWALL <id> <cells>` before `@@OMP END`.
+* `SCALARS ns nt Dy Dt` (`ERR` when `fs=1`): enables `ns` (`0..16`) transported chemical mass fractions and `nt` (`0 | 1`) passive temperature scalar with lattice diffusivities `Dy` and `Dt`. Must be called before `START`; replies with `@@OMP SCALARS <ns> <nt> <bytes_per_cell>` before `@@OMP END`. Resets any active `REACT` table.
+* `SPINIT Y1 … Yns`: sets initial domain species mass fractions (before `START`).
+* `SPFACE face Y1 … Yns`: sets `farfield` face species mass fractions (`x0 | x1 | y0 | y1 | z0 | z1`).
+* `SOURCE id n m h T Y1 … Yns` followed by `n × 3` little-endian `f32` `(x, y, z)` cell centers (`ERR` when `fs=1`): registers, updates, or removes (`n = 0`) volumetric mass/enthalpy/species source `id` (`0..65534`). When `START`ed, replies with `@@OMP SOURCE <id> <cells>` before `@@OMP END`.
+* `QWALL id h` (`ERR` when `fs=1`, requires `thermal=0` or passive scalar temperature): registers, updates, or removes (`h = 0`) heat transfer into fluid cells adjacent to object `id`. When `START`ed, replies with `@@OMP QWALL <id> <cells>` before `@@OMP END`.
+* `REACT nr p dt cap th_lo th_hi winv_rest smax` + binary payload of `64 + ns + nr * (10 + ns)` `f32` values (empty payload when `nr = 0`; `ERR` when `fs=1` or `nr > 4`): installs up to 4 global one-step Arrhenius reactions with temperature lookup table `T(theta)` (`64` floats over `[th_lo, th_hi]`), inverse molar masses `1/W_k` (`ns` floats), and per-reaction parameters + stoichiometry rows.
+* `IBMCFG iters h`: sets multi-direct-forcing iteration count (`1..8`, default `1`) and two-sided pressure probe offset `h` (`0.5..8` cells, default `2.0`).
+* `IBM id n cx cy cz vx vy vz wx wy wz mode` + `n × 10` `f32` (`x, y, z, vx, vy, vz, area, nx, ny, nz`; `ERR` when `fs=1`): registers, updates, or removes (`n = 0`) immersed-boundary marker set `id` (`0..255`). `mode` bitmask: `1` = log-law wall model, `2` = two-sided pressure probes, `4` = closed body (`IBMP` enclosed-fluid momentum reporting).
+* `PROBES n` + `n × 3` `f32` `(x, y, z)`: sets flow probe positions in global cell coordinates.
+* `VFORCE id n` + `n × 6` `f32` `(x, y, z, fx, fy, fz)`: registers, updates, or removes (`n = 0`) volume force field set `id`.
+* `SLICE axis index w h`: configures 2D `FIELD` plane output along `axis` (`x | y | z`) at slice `index`, box-filtered to `w × h` pixels (2D forces `axis=z`, `index=0`).
+* `VOLUME w h d`: configures 3D `VOLUME` output box-filtered to `w × h × d` blocks (`0 0 0` disables; 3D only).
+* `SAVE` / `RESTORE`: takes zero arguments. `SAVE` snapshots the lattice state, `IBM` sets, `PSEED` particle sets, and `VFORCE` sets in memory and replies with `@@OMP SAVED <bytes>` before `@@OMP END`. Returns `ERR` when `fs=1`, moving voxelized objects, `TWALL`, `SOURCE`, `QWALL`, `SCALARS`, or `REACT` are active. `RESTORE` verifies matching lattice configuration plus `IBM`/`PSEED` set parity and restores the snapshot.
+* `BUDGET`: takes zero arguments (requires `START`). Replies with `@@OMP BUDGET <m> <px> <py> <pz> <m_pool> <px_pool> <py_pool> <pz_pool> [<th_excess> <th_pool>]` (when `fs=1`, `m` sums $\sum_{\text{FS\_FLUID}} \rho + \sum_{\text{FS\_INTERFACE}} m$ and excludes `FS_GAS`) plus `@@OMP SCALBUDGET <S_1> … <S_{ns+nt}>` when `SCALARS` is active, followed by `@@OMP END`.
+* `QUIT`: exits cleanly with status `0` (no reply). EOF on `stdin` also exits cleanly.
 
 ---
 
@@ -155,8 +155,7 @@ Applies boundaries, initial flow, initial liquid `FILL` (if `fs=1`, establishing
 ...
 @@OMP END
 ```
-* A v2 client sees `STARTED <memory MB>` and waits for `END` (ignoring `DOMAINS`/`DOMAIN`).
-* A v3 client reads the sub-domain layout: sub-domain `sub_id` owns interior global cell box `[x0, x0+nx) × [y0, y0+ny) × [z0, z0+nz)` on `device_id` (`runtime` ∈ `{wgpu, cuda}`).
+* Clients read the sub-domain layout from `DOMAINS`/`DOMAIN`: sub-domain `sub_id` owns interior global cell box `[x0, x0+nx) × [y0, y0+ny) × [z0, z0+nz)` on `device_id` (`runtime` ∈ `{wgpu, cuda}`).
 
 ---
 
@@ -189,10 +188,10 @@ Advances the lattice by `n` LBM time steps (re-voxelizing moving objects every `
 * **`PART`** (emitted per active `PSEED` set):
   - `n_out`: number of active particles emitted after applying `stride` (`0` if empty or all exited).
   - `bytes`: `n_out * 6 * 4`. When `bytes > 0`, immediately followed by `n_out × 6` little-endian `float32`: `(x, y, z, vx, vy, vz)` per emitted particle in global cell coordinates and lattice velocity units.
-  - *Phase 8 client note:* `omp/src/cfd/helper.rs` must route `PART` binary payloads into a dedicated `Reply` field (mirroring `IBMF` $\to$ `Reply.ibm`) rather than `Reply.payload` / `Reply.more` so `PART` payloads do not displace `FIELD` or `VOLUME`.
+  - `PART` binary payloads are routed by `omp/src/cfd/helper.rs` into a dedicated `Reply` field (`Reply.part`, mirroring `IBMF` $\to$ `Reply.ibm`) so `PART` payloads do not displace `FIELD` or `VOLUME`.
 * **`FIELD` and `VOLUME` payloads when `fs=1`:**
   - The 6 standard flow planes/volumes (`u_a, u_b, u_n, rho, T, solid` for `FIELD`; `u_x, u_y, u_z, rho, T, solid` for `VOLUME`) are followed immediately by **1 additional plane/volume `phi`** (`w × h` or `w × h × d` `float32`): box-filtered mean liquid fill fraction $\varphi \in [0, 1]$ over non-solid cells of the block (`0.0` in blocks that are all solid).
-  - With `SCALARS` (`fs=0`), species planes follow `solid` exactly as in v2.
+  - With `SCALARS` (`fs=0`), species planes follow `solid` directly.
 
 ---
 
@@ -204,4 +203,4 @@ Exits cleanly with status `0` (no reply). EOF on `stdin` also exits cleanly.
 ## Errors
 
 * `@@OMP ERR <message>` is emitted for any invalid command, out-of-range parameter, unknown `id`, incompatible feature combination (Section 12 of `docs/design/lbm_engine.md`), GPU initialization/allocation failure, or shader compilation failure.
-* Unlike FluidX3D (which called `exit()` inside domain construction or OpenCL failures), `omp-lbm` **never terminates on protocol or domain errors**; the process keeps running so the client can read `@@OMP ERR` cleanly without scraping `stderr`. Only an unrecoverable binary payload framing error (`FramingError`, stdin stream desynchronized) emits `@@OMP ERR ...` and exits with non-zero status.
+* `omp-lbm` **never terminates on protocol or domain errors**; the process keeps running so the client can read `@@OMP ERR` cleanly without scraping `stderr`. Only an unrecoverable binary payload framing error (`FramingError`, stdin stream desynchronized) emits `@@OMP ERR ...` and exits with non-zero status.

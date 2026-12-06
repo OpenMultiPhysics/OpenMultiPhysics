@@ -1,4 +1,4 @@
-//! Vortex-induced vibration of an elastically mounted cylinder (the `cfd_viv_2d` example: 2D lattice, FluidX3D, Re = 100,
+//! Vortex-induced vibration of an elastically mounted cylinder (the `cfd_viv_2d` example: 2D lattice, `omp-lbm`, Re = 100,
 //! mass ratio m* = 10, damping ratio ζ = 0.01, natural frequency 2.5 Hz, reduced velocity U* = U∞/(f_n·D) = 6, inside the
 //! lock-in range): the cylinder locks in, oscillating at its natural frequency (f/f_n ≈ 1) with a large amplitude.
 //! 2D laminar computations at Re ≈ 100 with m* = O(10) and low damping give peak amplitudes of about A/D ≈ 0.5–0.6 and
@@ -8,14 +8,14 @@
 //! m*·ζ = 0.1 here. Measured (16 cells across, 6 % blockage): A/D = 0.464,
 //! f/f_n = 0.998, mean C_d = 2.2 (fixed cylinder 1.45). Before the moving-body re-placements were made conservative the
 //! amplitude was 0.38 D (a spurious damping of the momentum the fluid got without the body paying for it). Bands: A/D
-//! 0.40–0.62, f/f_n within 5 %, the mean drag amplified above 1.8. Skipped without the FluidX3D helper or an OpenCL device.
+//! 0.40–0.62, f/f_n within 5 %, the mean drag amplified above 1.8. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn spring_mounted_cylinder_locks_in() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let r = run(&demo_id("cfd_viv_2d"), 0);

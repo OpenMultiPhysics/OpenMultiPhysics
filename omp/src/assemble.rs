@@ -256,7 +256,7 @@ pub struct Built {
     pub thermal: Option<crate::thermal_net::Runtime>,
     /// gas dynamics network (`gas_*` components), coupled to Chrono shafts and bodies
     pub gas: Option<crate::gas::link::GasRt>,
-    /// CFD domains (`cfd_*` components, FluidX3D helper processes), coupled to bodies, shafts and the thermal network
+    /// CFD domains (`cfd_*` components, `omp-lbm` helper process), coupled to bodies, shafts and the thermal network
     pub cfd: Option<crate::cfd::link::CfdRt>,
     /// refrigerant loops (`ref_*` components), coupled to the thermal network and Chrono shafts
     pub refrig: Option<crate::refrig::link::RefRt>,
@@ -2260,7 +2260,7 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool) -> Result<Bu
     if let (Some(v), Some(g)) = (valvetrain.as_mut(), gas.as_mut()) {
         v.link_gas(g, project)?;
     }
-    // CFD domains (FluidX3D), coupled to the bodies and shafts of their interfaces and to the thermal network
+    // CFD domains (omp-lbm), coupled to the bodies and shafts of their interfaces and to the thermal network
     let set_interfaces: HashMap<(u32, String), Arc<NodeSet>> = refs.iter().filter_map(|(k, r)| if let Ref::Set(s) = r { Some((k.clone(), s.clone())) } else { None }).collect();
     let cfd = crate::cfd::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &set_interfaces, &mut thermal)?;
     // refrigerant loops, coupled to the thermal network (heat exchanger and sensor interfaces) and the compressor shafts

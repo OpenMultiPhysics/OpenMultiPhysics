@@ -303,7 +303,7 @@ pub fn assess_realtime(project: &Project, case: usize) -> RtAssessment {
         if proj.components.iter().any(|c| c.kind == "cfd_domain") {
             push(
                 RtRisk::High,
-                "FluidX3D CFD domain",
+                "omp-lbm CFD domain",
                 "Lattice-Boltzmann CFD co-simulation is much slower than real time.".into(),
             );
         }

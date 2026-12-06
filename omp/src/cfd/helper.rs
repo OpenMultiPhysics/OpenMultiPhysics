@@ -1,9 +1,9 @@
-//! Client of the FluidX3D helper process (`omp-fluidx3d-<variant>`, protocol in `omp/cfd/PROTOCOL.md`):
+//! Client of the `omp-lbm` Protocol v3 helper process (`lbm/PROTOCOL.md`):
 //! locating the executable, starting it, sending commands and reading the reply blocks.
 //!
-//! The helper prints FluidX3D's own output on stderr; a thread keeps its last lines for error messages.
-//! A second thread reads stdout, so a helper that dies (FluidX3D calls `exit()` on errors) or stops
-//! answering ends a wait with an error instead of blocking the run.
+//! The helper prints engine diagnostics on stderr; a thread keeps its last lines for error messages.
+//! A second thread reads stdout, so a helper that exits or stops answering ends a wait with an
+//! error instead of blocking the run.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -11,39 +11,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-/// Executable variants (lattice × temperature field).
-pub fn variant(dim3: bool, thermal: bool) -> &'static str {
-    match (dim3, thermal) {
-        (false, false) => "omp-fluidx3d-2d",
-        (false, true) => "omp-fluidx3d-2d-thermal",
-        (true, false) => "omp-fluidx3d-3d",
-        (true, true) => "omp-fluidx3d-3d-thermal",
-    }
-}
-
-pub const VARIANTS: [&str; 4] = ["omp-fluidx3d-2d", "omp-fluidx3d-2d-thermal", "omp-fluidx3d-3d", "omp-fluidx3d-3d-thermal"];
-
-/// Folders searched for the helper executables: `OMP_FLUIDX3D_DIR`, `lib/fluidx3d` of the package (and the
-/// package root), and `build/fluidx3d/bin` of the source tree (development builds, `scripts/build_fluidx3d.sh`).
-pub fn search_dirs() -> Vec<PathBuf> {
-    let mut v = vec![];
-    if let Some(d) = std::env::var_os("OMP_FLUIDX3D_DIR") {
-        v.push(PathBuf::from(d));
-    }
-    for r in crate::platform::roots() {
-        v.push(r.join("lib").join("fluidx3d"));
-        v.push(r.clone());
-    }
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../build/fluidx3d/bin")));
-    v
-}
-
-/// Path of a helper executable, if installed.
-pub fn locate(name: &str) -> Option<PathBuf> {
-    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-    search_dirs().into_iter().map(|d| d.join(&file)).find(|p| p.is_file())
-}
 
 /// Folders searched for the unified `omp-lbm` helper (`OMP_LBM_DIR`, `lib/lbm`, package roots,
 /// and workspace `target/{release,debug}`).
@@ -65,11 +32,6 @@ pub fn lbm_search_dirs() -> Vec<PathBuf> {
 pub fn locate_lbm() -> Option<PathBuf> {
     let file = if cfg!(windows) { "omp-lbm.exe" } else { "omp-lbm" };
     lbm_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
-}
-
-/// Installed helper variants and their paths.
-pub fn available() -> Vec<(&'static str, PathBuf)> {
-    VARIANTS.iter().filter_map(|v| locate(v).map(|p| (*v, p))).collect()
 }
 
 enum Msg {
@@ -121,7 +83,7 @@ pub struct Helper {
     dead: bool,
 }
 
-/// Strips ANSI escapes and carriage returns of a FluidX3D console line.
+/// Strips ANSI escapes and carriage returns of an `omp-lbm` console line.
 fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
@@ -148,43 +110,20 @@ fn clean(s: &str) -> String {
 }
 
 impl Helper {
-    /// Starts helper `name` (see [`variant`]).
-    pub fn spawn(name: &'static str) -> Result<Helper, String> {
-        let path = locate(name).ok_or_else(|| {
-            let dirs: Vec<String> = search_dirs().iter().map(|d| d.display().to_string()).collect();
-            format!("the FluidX3D CFD helper '{name}' was not found (build it with scripts/build_fluidx3d.sh, or set OMP_FLUIDX3D_DIR). Searched: {}", dirs.join("; "))
-        })?;
-        Self::spawn_path(name, &path)
-    }
-
-    /// Starts the appropriate CFD helper (`omp-lbm` when available, honoring `OMP_FLUIDX3D_DIR` override
-    /// for legacy v2 runs when `!needs_v3`, falling back to FluidX3D when `!needs_v3`) and issues `HELLO`.
-    pub fn spawn_for(dim3: bool, thermal: bool, needs_v3: bool) -> Result<(Helper, String), String> {
-        let fx_name = variant(dim3, thermal);
-        let fx_override = std::env::var_os("OMP_FLUIDX3D_DIR")
-            .filter(|d| !d.is_empty())
-            .and_then(|d| {
-                let file = if cfg!(windows) { format!("{fx_name}.exe") } else { fx_name.to_string() };
-                let p = PathBuf::from(d).join(file);
-                p.is_file().then_some(p)
-            });
-        let mut h = if !needs_v3 && let Some(p) = fx_override {
-            Self::spawn_path(fx_name, &p)?
-        } else if let Some(p) = locate_lbm() {
-            Self::spawn_path("omp-lbm", &p)?
-        } else if !needs_v3 {
-            Self::spawn(fx_name)?
-        } else {
+    /// Starts `omp-lbm`, issues `HELLO`, verifies Protocol v3, and returns `(helper, hello_line)`.
+    pub fn spawn_lbm() -> Result<(Helper, String), String> {
+        let path = locate_lbm().ok_or_else(|| {
             let dirs: Vec<String> = lbm_search_dirs().iter().map(|d| d.display().to_string()).collect();
-            return Err(format!(
-                "the omp-lbm CFD helper (Protocol v3) was not found (build it with cargo build --release -p lbm, or set OMP_LBM_DIR). Searched: {}",
+            format!(
+                "the omp-lbm CFD helper was not found (build it with cargo build --release -p lbm --bin omp-lbm, or set OMP_LBM_DIR). Searched: {}",
                 dirs.join("; ")
-            ));
-        };
+            )
+        })?;
+        let mut h = Self::spawn_path("omp-lbm", &path)?;
         let hello = h.call("HELLO", None, Duration::from_secs(60))?;
         let ver = hello.first("HELLO").map(|f| f.join(" ")).unwrap_or_default();
-        if needs_v3 && !ver.contains("proto=3") {
-            return Err(format!("the CFD helper '{}' does not support Protocol v3 ({ver})", h.name));
+        if !ver.contains("proto=3") {
+            return Err(format!("the omp-lbm CFD helper does not report Protocol v3 ({ver})"));
         }
         Ok((h, ver))
     }
@@ -204,7 +143,7 @@ impl Helper {
         let stderr = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = stderr.clone();
         std::thread::Builder::new()
-            .name("fluidx3d-stderr".into())
+            .name("omp-lbm-stderr".into())
             .spawn(move || {
                 let r = BufReader::new(err);
                 for line in r.split(b'\n').map_while(Result::ok) {
@@ -223,7 +162,7 @@ impl Helper {
             .map_err(|e| e.to_string())?;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
-            .name("fluidx3d-stdout".into())
+            .name("omp-lbm-stdout".into())
             .spawn(move || {
                 let mut buf = Vec::new();
                 loop {
@@ -277,12 +216,12 @@ impl Helper {
         Ok(Helper { name, child, stdin, rx, stderr, dead: false })
     }
 
-    /// The last lines FluidX3D printed (stderr of the helper).
+    /// The last lines `omp-lbm` printed (stderr of the helper).
     pub fn console_tail(&self, n: usize) -> Vec<String> {
         self.stderr.lock().map(|v| v[v.len().saturating_sub(n)..].to_vec()).unwrap_or_default()
     }
 
-    /// Takes the FluidX3D console lines printed so far (for the run log).
+    /// Takes the `omp-lbm` console lines printed so far (for the run log).
     pub fn take_console(&self) -> Vec<String> {
         self.stderr.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
     }
@@ -295,13 +234,13 @@ impl Helper {
         let tail = self.console_tail(12);
         let errs: Vec<&String> = tail.iter().filter(|l| l.contains("Error") || l.contains("error")).collect();
         let detail = if errs.is_empty() { tail.join(" | ") } else { errs.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | ") };
-        format!("FluidX3D ({}) {what}{}", self.name, if detail.is_empty() { String::new() } else { format!(": {detail}") })
+        format!("{} {what}{}", self.name, if detail.is_empty() { String::new() } else { format!(": {detail}") })
     }
 
     /// Sends a command line (and an optional float32 payload).
     pub fn send(&mut self, line: &str, payload: Option<&[f32]>) -> Result<(), String> {
         if self.dead {
-            return Err(format!("FluidX3D ({}) is not running", self.name));
+            return Err(format!("{} is not running", self.name));
         }
         let mut ok = writeln!(self.stdin, "{line}").is_ok();
         if let Some(p) = payload {
@@ -330,7 +269,7 @@ impl Helper {
                         return Ok(r);
                     }
                     if let Some(e) = l.strip_prefix("ERR ") {
-                        return Err(format!("FluidX3D ({}): {e}", self.name));
+                        return Err(format!("{}: {e}", self.name));
                     }
                     r.lines.push(l);
                 }
@@ -375,7 +314,7 @@ impl Drop for Helper {
     }
 }
 
-/// Parsed entry of `@@OMP DEVICE` from `omp-lbm` (with `runtime`/`backend`) or legacy FluidX3D.
+/// Parsed entry of `@@OMP DEVICE` from `omp-lbm` (with `runtime`/`backend` metadata).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub id: i32,
@@ -467,28 +406,16 @@ pub fn deduplicate_gpus(infos: &[DeviceInfo]) -> Vec<(i32, u64)> {
     out
 }
 
-/// Compute devices seen by an installed CFD helper with parsed `runtime`/`backend` metadata.
+/// Compute devices seen by `omp-lbm` with parsed `runtime`/`backend` metadata.
 pub fn device_infos() -> Result<Vec<DeviceInfo>, String> {
-    let fx_override = std::env::var_os("OMP_FLUIDX3D_DIR")
-        .filter(|d| !d.is_empty())
-        .and_then(|d| {
-            VARIANTS.iter().find_map(|v| {
-                let file = if cfg!(windows) { format!("{v}.exe") } else { (*v).to_string() };
-                let p = PathBuf::from(&d).join(file);
-                p.is_file().then_some((*v, p))
-            })
-        });
-    let mut h = if let Some((name, p)) = fx_override {
-        Helper::spawn_path(name, &p)?
-    } else if let Some(p) = locate_lbm() {
-        Helper::spawn_path("omp-lbm", &p)?
-    } else {
-        let name = VARIANTS
-            .iter()
-            .find(|v| locate(v).is_some())
-            .ok_or("no CFD helper installed (omp-lbm or FluidX3D, scripts/build_fluidx3d.sh)")?;
-        Helper::spawn(name)?
-    };
+    let path = locate_lbm().ok_or_else(|| {
+        let dirs: Vec<String> = lbm_search_dirs().iter().map(|d| d.display().to_string()).collect();
+        format!(
+            "the omp-lbm CFD helper was not found (build it with cargo build --release -p lbm --bin omp-lbm, or set OMP_LBM_DIR). Searched: {}",
+            dirs.join("; ")
+        )
+    })?;
+    let mut h = Helper::spawn_path("omp-lbm", &path)?;
     let r = h.call("DEVICES", None, Duration::from_secs(60))?;
     Ok(r.all("DEVICE").into_iter().filter_map(|f| parse_device_line(&f)).collect())
 }

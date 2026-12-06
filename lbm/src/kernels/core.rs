@@ -1551,7 +1551,7 @@ fn decode_fi_host(fi_bytes: &[u8], idx: usize, fp16s: bool) -> f64 {
     }
 }
 
-/// Exact `f64` host diagnostic sum for `BUDGET` (`lbm/PROTOCOL.md`, `omp_ibm.cl::omp_pool`):
+/// Exact `f64` host diagnostic sum for `BUDGET` (`lbm/PROTOCOL.md`, cell pool conservation):
 /// returns `[fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz]`.
 ///
 /// Assumes `rho` and `u` already hold the current Guo-corrected macroscopic fields from

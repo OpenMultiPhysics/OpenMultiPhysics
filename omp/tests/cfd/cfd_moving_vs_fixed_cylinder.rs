@@ -1,4 +1,4 @@
-//! Galilean invariance of the fluid forces on moving bodies (2D lattice, FluidX3D, Re = 40, steady wake): the mean drag
+//! Galilean invariance of the fluid forces on moving bodies (2D lattice, `omp-lbm`, Re = 40, steady wake): the mean drag
 //! of a fixed cylinder in a stream U equals that of the same cylinder moving at −U through still air (moving boundary
 //! re-voxelized every 4 LBM steps, momentum exchange with the wall velocity, conservative re-placements whose momentum
 //! goes into the force, loads applied as the lattice impulse of each step), and that of a moving cylinder in a lattice
@@ -7,7 +7,7 @@
 //! high-pressure front, a released cell gave less in the wake) the moving drag was −7.9 % (−15 … −19 % with 'revox' 1).
 //! Reference: C_d ≈ 1.5–1.6 at Re = 40 (Tritton 1959; Dennis & Chang 1970), a little higher with the 6 % blockage of
 //! the box.
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -16,8 +16,8 @@ const D: f64 = 0.01;
 
 #[test]
 fn moving_and_fixed_cylinders_have_the_same_drag() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Moving vs fixed cylinder", "");

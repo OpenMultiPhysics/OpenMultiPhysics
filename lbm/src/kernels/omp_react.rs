@@ -2,7 +2,7 @@
 //! non-thermal (`thermal = false`, isothermal or passive scalar `theta`) and active thermal
 //! lattice (`thermal = true`, `D2Q5`/`D3Q7` `gi`) modes via `#[comptime] thermal: bool`.
 //!
-//! Table layout (`tab: &[f32]`, `omp/cfd/omp_ibm.cl`):
+//! Table layout (`tab: &[f32]`, `lbm/PROTOCOL.md`):
 //! - `[0] nr` (`1..=4`), `[1] p [Pa]`, `[2] dt_s [s/step]`, `[3] theta_cap`,
 //!   `[4] theta_lo`, `[5] theta_hi`, `[6] 1/W_rest`, `[7] smax` (max substeps).
 //! - `[8..72)`: 64-entry `T(theta) [K]` lookup table over `[theta_lo, theta_hi]`.

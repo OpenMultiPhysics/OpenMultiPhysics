@@ -1,14 +1,14 @@
-//! 2D lattice Boltzmann flow past a circular cylinder at Re = 100 (FluidX3D, D2Q9): Strouhal number of the
+//! 2D lattice Boltzmann flow past a circular cylinder at Re = 100 (`omp-lbm`, D2Q9): Strouhal number of the
 //! vortex shedding St = f·D/U∞ ≈ 0.165 and mean drag coefficient C_d ≈ 1.35 (Williamson 1996; 2D
 //! simulations give St 0.16–0.17, C_d 1.32–1.40; this lattice is coarse, so the bands are wide).
-//! Skipped when the FluidX3D helper (scripts/build_fluidx3d.sh) is not installed or finds no OpenCL device.
+//! Skipped when `omp-lbm` is not installed or finds no compute device.
 
 use crate::common::*;
 
 #[test]
 fn cylinder_shedding_strouhal_and_drag() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut p = demo_id("cfd_cylinder_2d");

@@ -1777,7 +1777,7 @@ pub fn run_all_live(project: Project, cancel: Arc<AtomicBool>, tx: std::sync::mp
 /// Without it, as many cases run at once as there are cores for their OpenMP threads (see [`CasePlan`]).
 pub const MAX_PARALLEL_CASES_ENV: &str = "OMP_MAX_PARALLEL_CASES";
 
-/// Fraction of the memory of an OpenCL device that the lattices of the cases sharing it may fill.
+/// Fraction of the memory of a compute device that the lattices of the cases sharing it may fill.
 const DEVICE_FILL: f64 = 0.8;
 
 /// How a set of cases shares the machine: `workers` cases run at the same time, each Chrono system with
@@ -1788,29 +1788,29 @@ pub struct CasePlan {
     pub threads: Option<usize>,
     /// Cores of the machine the plan was made for.
     pub cores: usize,
-    /// OpenCL devices (id, memory in bytes) that cases with CFD domains are assigned to, the least loaded one
+    /// Compute devices (id, memory in bytes) that cases with CFD domains are assigned to, the least loaded one
     /// first (see [`DeviceLedger`]); empty: not planned, the helper picks its device itself.
     pub devices: Vec<(i32, f64)>,
-    /// The model has CFD domains but the cases run one after the other: they share a single OpenCL device.
+    /// The model has CFD domains but the cases run one after the other: they share a single compute device.
     pub cfd_serial: bool,
 }
 
 impl CasePlan {
-    /// The plan for `ncases` cases of `project` on `cores` cores with one OpenCL device (or none known);
+    /// The plan for `ncases` cases of `project` on `cores` cores with one compute device (or none known);
     /// `max_parallel` is the user limit ([`MAX_PARALLEL_CASES_ENV`]). See [`CasePlan::with_devices`].
     pub fn new(project: &Project, ncases: usize, cores: usize, max_parallel: Option<usize>) -> CasePlan {
         CasePlan::with_devices(project, ncases, cores, max_parallel, &[])
     }
 
-    /// The plan for `ncases` cases of `project` on `cores` cores and the OpenCL devices `devices` (id, memory in MB,
-    /// as listed by the CFD helper, GPUs only); `max_parallel` is the user limit ([`MAX_PARALLEL_CASES_ENV`]).
+    /// The plan for `ncases` cases of `project` on `cores` cores and the compute devices `devices` (id, memory in MB,
+    /// as listed by `omp-lbm`, GPUs only); `max_parallel` is the user limit ([`MAX_PARALLEL_CASES_ENV`]).
     ///
     /// * One OpenMP team of the study's thread count (`Study::threads`, else all cores) per running case, so the
     ///   number of cases at a time is the number of cores divided by it, and an automatic thread count is divided
     ///   among the running cases (same rule as `assemble::assemble`: all cores, or 2..8 for Chrono::Multicore,
     ///   but never more than the share of the cores).
     /// * Cases of a model with CFD domains run one after the other unless the limit says otherwise: they share
-    ///   the OpenCL device, and the lattices of several helpers may not fit its memory together. With two or more
+    ///   the compute device, and the lattices of several helpers may not fit its memory together. With two or more
     ///   devices (and domains that leave the device to the program: attribute -1), the cases run at the same time,
     ///   as many as the devices hold lattices ([`DEVICE_FILL`] of each device's memory over the largest lattice
     ///   of the cases, at least one per device), and each is assigned to the least loaded device when it starts.
@@ -1828,11 +1828,12 @@ impl CasePlan {
             let demands: Vec<(f64, Vec<(i32, f64)>)> = (0..project.cases.cases.len().max(1))
                 .map(|c| crate::cfd::link::lattice_demand(project, c))
                 .collect();
-            let largest = demands
-                .iter()
-                .map(|(a, ex)| a.max(ex.iter().map(|x| x.1).fold(0.0, f64::max)))
-                .fold(0.0, f64::max);
-            if largest > 0.0 {
+            let auto_largest = demands.iter().map(|(a, _)| *a).fold(0.0, f64::max);
+            if auto_largest > 0.0 {
+                let largest = demands
+                    .iter()
+                    .map(|(a, ex)| a.max(ex.iter().map(|x| x.1).fold(0.0, f64::max)))
+                    .fold(0.0, f64::max);
                 pool = devices.iter().map(|d| (d.0, d.1 as f64 * 1048576.0)).collect();
                 slots = pool.iter().map(|d| ((DEVICE_FILL * d.1 / largest).floor() as usize).max(1)).sum();
                 // If every static case's explicit device set covers all pool devices, concurrent cases would
@@ -1883,9 +1884,9 @@ impl CasePlan {
         };
         if !self.devices.is_empty() {
             let list: Vec<String> = self.devices.iter().map(|d| format!("{} ({} MB)", d.0, (d.1 / 1048576.0).round())).collect();
-            s += &format!(", CFD lattices spread over the OpenCL devices {}", list.join(", "));
+            s += &format!(", CFD lattices spread over the compute devices {}", list.join(", "));
         } else if self.cfd_serial {
-            s += ", one after the other because the CFD domains share one OpenCL device";
+            s += ", one after the other because the CFD domains share one compute device";
         }
         if let Some(n) = limit {
             s += &format!(" ({MAX_PARALLEL_CASES_ENV} = {n})");
@@ -2105,7 +2106,7 @@ fn cfd_devices(project: &Project) -> Vec<(i32, u64)> {
     }
 }
 
-/// Environment variable with the ids of the OpenCL devices (comma separated, ids as listed by `omp-cli cfd-devices`)
+/// Environment variable with the ids of the compute devices (comma separated, ids as listed by `omp-cli cfd-devices`)
 /// that cases with CFD domains are spread over, see [`CasePlan`].
 pub const CFD_DEVICES_ENV: &str = "OMP_CFD_DEVICES";
 
@@ -2206,7 +2207,7 @@ fn case_worker(project: &Project, cases: &[usize], next: &std::sync::atomic::Ato
                     LiveMsg::Update(u) => RunMsg::Update { case: ci, upd: Box::new(u) },
                 });
             };
-            // the OpenCL device of the case's CFD domains that name none, booked until the case ends
+            // the compute device of the case's CFD domains that name none, booked until the case ends
             let lease = (!plan.devices.is_empty()).then(|| {
                 let (auto, explicit) = crate::cfd::link::lattice_demand(project, ci);
                 ledger.lease(&plan.devices, auto, &explicit)

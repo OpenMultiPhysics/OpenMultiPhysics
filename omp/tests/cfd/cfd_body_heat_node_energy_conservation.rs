@@ -15,14 +15,14 @@
 //! sampled at the step, the heat content at the frame of the same step, and the coupling lags by up to one study step
 //! of the node, 0.01 s ≈ 0.4 J at the initial power), 4 % for the time integral of the heat flow (trapezoid on 0.02 s
 //! samples of a power that decays over ≈ 1 s).
-//! Skipped without the FluidX3D thermal helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn heat_link_conserves_energy_between_node_and_fluid() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d-thermal").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let (c_node, t_node0) = (100.0f64, 310.0f64);

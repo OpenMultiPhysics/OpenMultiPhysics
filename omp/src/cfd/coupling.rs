@@ -10,7 +10,7 @@
 //!   k_imp = ρ·(β·Δx·A_w + min(c_s·Δt·A_p, C·m_a/ρ) + A_w·√(ν·Δt)),
 //! with A_w the wetted area (sheets and lines: both faces), A_p = ∮(n·e)² dA the projected wetted area along the motion
 //! e, c_s = Δx/(√3·Δt_LBM), m_a the added mass along e. κ is the part of that impulse that acts as the one-exchange
-//! feedback of the scheme. β, C and κ are measured on the FluidX3D helper (design note 4.2, `k0_impulse.py`).
+//! feedback of the scheme. β, C and κ are calibrated against the LBM helper (`omp-lbm`, design note 4.2, `k0_impulse.py`).
 
 use super::geom::{add, cross, dot, norm, scale, sub, Tri, V3};
 use std::f64::consts::PI;

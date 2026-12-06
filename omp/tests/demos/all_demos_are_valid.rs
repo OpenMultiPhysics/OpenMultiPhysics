@@ -58,7 +58,7 @@ fn all_demos_are_valid() {
             .iter()
             .filter(|i| !i.error)
             .map(|i| i.text(&p))
-            .filter(|t| !t.contains("no OpenCL device found") && !t.contains("FluidX3D CFD helper"))
+            .filter(|t| !t.contains("no compute device found") && !t.contains("omp-lbm CFD helper"))
             .filter(|t| !EXPECTED_WARNINGS.iter().any(|(id, part)| *id == d.id && t.contains(part)))
             .collect();
         if !unexpected.is_empty() {

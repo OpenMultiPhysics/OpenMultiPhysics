@@ -4,14 +4,14 @@
 //! ω·(1 + k₀/m_s) ≥ 1.6. A spring-mounted cylinder of D = 10 mm in air (Δx = 1.25 mm, Δt = 4 ms, k_imp ≈ 7.7e-5 kg per
 //! metre): at mass ratio 0.3 (k₀/m_s ≈ 1.9) the warning names strong coupling; at mass ratio 10 (the example,
 //! k₀/m_s ≈ 0.06) there is none; with 'Coupling iterations' 8 the light one gets a note instead.
-//! Only the first step runs. Skipped without the FluidX3D helper or an OpenCL device.
+//! Only the first step runs. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn added_mass_warning_follows_the_lattice_estimate() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let base = || {

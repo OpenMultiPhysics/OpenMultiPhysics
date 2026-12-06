@@ -2,11 +2,11 @@
 use super::*;
 use crate::model::{FnSpec, Project, StudyKind, Value};
 
-/// Laminar vortex shedding behind a circular cylinder at Re = 100 (2D lattice Boltzmann, FluidX3D).
+/// Laminar vortex shedding behind a circular cylinder at Re = 100 (2D lattice Boltzmann, `omp-lbm`).
 pub fn build() -> Project {
     let mut b = B::new(
         "Kármán vortex street behind a cylinder (2D CFD, Re = 100)",
-        "Air at U∞ = 0.15 m/s past a fixed cylinder of D = 10 mm (Re = U∞·D/ν ≈ 100) in a 40 D × 16 D box, simulated with the FluidX3D lattice Boltzmann solver on the GPU (D2Q9, 640 × 256 cells, 16 cells across the cylinder; far-field faces). The wake becomes unsteady and sheds alternating vortices: the lift oscillates at the Strouhal frequency f = St·U∞/D with St ≈ 0.16–0.17 (≈ 2.5 Hz), the drag coefficient settles near C_d ≈ 1.45 (measured 1.450 over the second half; St 0.167) and oscillates at twice that frequency (an unconfined cylinder at Re = 100 has C_d ≈ 1.33–1.35; the tunnel blocks D/H = 1/16 of its height, which raises the drag, and the bounce-back wall with 16 cells across adds its own few per cent). The cylinder sits 0.05 D off the center line to trigger the shedding early. CFD view: speed, vorticity and pressure of the wake; Plots: lift and drag of the cylinder, the velocity at a wake probe (FFT for the Strouhal frequency). Forces are for a 1 m span (z size of the box).",
+        "Air at U∞ = 0.15 m/s past a fixed cylinder of D = 10 mm (Re = U∞·D/ν ≈ 100) in a 40 D × 16 D box, simulated with the `omp-lbm` lattice Boltzmann solver on the GPU (D2Q9, 640 × 256 cells, 16 cells across the cylinder; far-field faces). The wake becomes unsteady and sheds alternating vortices: the lift oscillates at the Strouhal frequency f = St·U∞/D with St ≈ 0.16–0.17 (≈ 2.5 Hz), the drag coefficient settles near C_d ≈ 1.45 (measured 1.450 over the second half; St 0.167) and oscillates at twice that frequency (an unconfined cylinder at Re = 100 has C_d ≈ 1.33–1.35; the tunnel blocks D/H = 1/16 of its height, which raises the drag, and the bounce-back wall with 16 cells across adds its own few per cent). The cylinder sits 0.05 D off the center line to trigger the shedding early. CFD view: speed, vorticity and pressure of the wake; Plots: lift and drag of the cylinder, the velocity at a wake probe (FFT for the Strouhal frequency). Forces are for a 1 m span (z size of the box).",
     );
     let dom = b.add(
         "cfd_domain",

@@ -1,4 +1,4 @@
-//! Momentum of a free immersed-boundary body and the fluid outside it in a closed box (2D lattice, FluidX3D helper
+//! Momentum of a free immersed-boundary body and the fluid outside it in a closed box (2D lattice, `omp-lbm` helper
 //! driven directly over its protocol, design note docs/design/cfd_fsi_implicit.md 4.1): a neutrally buoyant cylinder
 //! (R = 6 cells, closed marker set, mode 4) starts at 0.05 cells per LBM step in fluid at rest (ν = 0.02) in a 96 × 96
 //! box that is periodic on all faces, coupled with the loads of the CFD domain: the structure gets the marker force
@@ -21,7 +21,7 @@
 //! the interior one translated by a whole box length on part of its stencil, so the same values are expected.
 //! Tolerances: 1e-4 on Π (ten times the round-off, half the smallest error before); the enclosed volume varies by less
 //! than 1 cell over the run and stays within 111 … 114 cells (the diffuse inside fraction changes it by 0.3 as the
-//! markers move across the cells). Skipped without the FluidX3D helper or an OpenCL device.
+//! markers move across the cells). Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 use omp::cfd::coupling::enclosed_impulse;
@@ -52,8 +52,7 @@ fn nums(f: &[&str]) -> Vec<f64> {
 /// coupling iterations; the body starts at `c0` and moves along axis `ax` (0: x, 1: y).
 fn drift(dts: f64, kmax: usize, calls: usize, c0: [f64; 2], ax: usize) -> (f64, f64, f64) {
     let (nl, r, nu, v0) = (96u32, 6.0f64, 0.02f64, 0.05f64);
-    let mut h = Helper::spawn("omp-fluidx3d-2d").unwrap();
-    h.call("HELLO", None, T).unwrap();
+    let (mut h, _) = Helper::spawn_lbm().unwrap();
     h.call(&format!("INIT {nl} {nl} 1 {nu:e} 0 0 0 0 0 -1"), None, T).unwrap();
     h.call("IBMCFG 2 2", None, T).unwrap();
     h.call("START", None, T).unwrap();
@@ -112,8 +111,8 @@ fn drift(dts: f64, kmax: usize, calls: usize, c0: [f64; 2], ax: usize) -> (f64, 
 
 #[test]
 fn enclosed_fluid_body_and_outer_fluid_keep_their_momentum() {
-    if helper::locate("omp-fluidx3d-2d").is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mid = [48.0, 48.0];

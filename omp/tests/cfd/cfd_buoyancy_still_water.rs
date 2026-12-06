@@ -1,4 +1,4 @@
-//! Bodies in still water (2D lattice, FluidX3D): a fixed cylinder gets exactly the buoyancy ρ·g·V and no flow force, two
+//! Bodies in still water (2D lattice, `omp-lbm`): a fixed cylinder gets exactly the buoyancy ρ·g·V and no flow force, two
 //! probes 0.2 m apart report the hydrostatic pressure difference ρ·g·Δh
 //! (the lattice holds no hydrostatic pressure, so a spurious one would show up here); a cylinder of twice the water's
 //! density released from rest on a vertical rail starts to sink with a = (m − ρV)·g / (m + m_a), the added mass of a
@@ -13,7 +13,7 @@
 //! v(t1) = (g/3)·t1·(1 − (2/9)·h(t1)) = −4.1 %. Measured with 20 cells across the radius: −3.9 % (following box −3.1 %);
 //! with 10 cells −6.5 % (the bounce-back wall of a coarse body carries some fluid with it, now that the re-placements give
 //! the body all the momentum they give the fluid; before, it read −0.2 %, with that momentum missing). Asserted: within
-//! 5 % of (g/3)·t1 and not faster than it. Skipped without the FluidX3D helper or an OpenCL device.
+//! 5 % of (g/3)·t1 and not faster than it. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -75,8 +75,8 @@ fn model(follow: bool) -> Project {
 
 #[test]
 fn buoyancy_and_added_mass_in_still_water() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let v = std::f64::consts::PI * R * R;

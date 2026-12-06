@@ -11,7 +11,7 @@
 //! shows up at once as v_x = 0 or v_x < 0.
 //! Tolerance 3 % on the impulse: the load of a step acts on the body during the next one (0.25 % of the run by the
 //! shifted sampling over 400 outputs, the force of a re-voxelized body jumps by a few percent from step to step, so every
-//! step is sampled) and the trapezoid sum. Skipped without the FluidX3D helper or an OpenCL device.
+//! step is sampled) and the trapezoid sum. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -21,8 +21,8 @@ const M: f64 = 0.05;
 
 #[test]
 fn body_force_impulse_equals_body_momentum() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Body force impulse", "");

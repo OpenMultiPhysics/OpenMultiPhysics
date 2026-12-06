@@ -19,7 +19,7 @@ shaft interface (the motor's own rotor inertia is ignored once a shaft is wired)
 Rules that stop a run or give a wrong one: every circuit needs an el_ground; every 0D magnetic reluctance island needs at least one mag_ground and must not mix 0D reluctance pins with FE mag_domain_* pins on the same magnetic node; \
 a refrigerant loop is a closed ring compressor - condenser - valve - evaporator - compressor; \
 a Static heat network needs a th_temperature (or convection / radiation to a fixed ambient); CFD runs in the Transient study only and needs a GPU / compute \
-device (omp-lbm via CubeCL wgpu/cuda, or OpenCL for legacy v2 runs). A Modal study ignores circuits, magnetics, heat, gas and refrigerant components; a Static study ignores gas networks (circuits solve their DC operating point and steady heat balance; magnetics solve magnetostatics); \
+device (omp-lbm via CubeCL wgpu or CUDA). A Modal study ignores circuits, magnetics, heat, gas and refrigerant components; a Static study ignores gas networks (circuits solve their DC operating point and steady heat balance; magnetics solve magnetostatics); \
 a Frequency study solves mechanical harmonic response, circuit AC sweep, and time-harmonic MQS; dc_sweep (StudyKind::DcSweep) sweeps a circuit component attribute (primary_comp, primary_attr, start, stop, steps, log) with optional nested secondary family (secondary_enabled, secondary_comp, secondary_attr, secondary_values) and writes curves. \
 Time steps dt and out_dt allow down to 1e-15 s for pure electrical / thermal / magnetic models (no Chrono mechanics), and at least 1e-8 s when Chrono mechanics are present; circuit_step and circuit_min_step go down to 1e-15 s.\n\
 Reading results: channels are named 'component | channel [unit]'. Temperatures are K in heat, gas, refrigerant, magnetics and CFD components and degrees C in \
@@ -100,7 +100,7 @@ mesh_geometry sets MeshSpec (enabled, shape, size, min_size, growth) and runs th
 /// CFD solver (`omp-lbm` Protocol v3), free surface, particles and compatibility rules: shared by both prompts.
 macro_rules! cfd_text {
     () => {
-        "CFD (lattice Boltzmann, omp-lbm Protocol v3; FluidX3D OpenCL for legacy v2 runs; Transient study only):\n\
+        "CFD (lattice Boltzmann, omp-lbm Protocol v3 via CubeCL wgpu or CUDA; Transient study only):\n\
 - cfd_domain parameters: lattice ('Automatic (D2Q9 in 2D, D3Q19 in 3D)', 'D3Q19', 'D3Q27' in 3D for higher isotropy at higher memory; D3Q27 requires 3D dim), \
 precision ('Automatic (FP32 in 2D, FP16S in 3D)', 'FP32', 'FP16S'), devices (comma-separated device IDs e.g. '0,1' multi-GPU or '0,0' intra-GPU sub-domains from one compute runtime; empty uses single 'device'), \
 free_surface (bool 'Free surface (VOF)': 1-phase PLIC/VOF liquid-gas interface φ), surface_tension (σ [N/m], active when free_surface = true). \
@@ -133,7 +133,7 @@ OpenMultiPhysics builds multibody / multiphysics models (physics by Project Chro
 beams, shells, solids, shafts, hydraulics, vehicles, modal and frequency-domain studies, WBM acoustics; circuits, heat networks, gas dynamics and Cantera chemistry; \
 refrigeration and heat pump cycles with real refrigerants (ref_compressor loops through condensers / gas coolers, an expansion valve and evaporators; \
 R-134a, CO2, water, methane; heat interfaces to thermal nodes, compressor shafts to motors; Transient runs are dynamic with pressure drops and equalization by default, compressor attribute model selects quasi-steady); \
-CFD with lattice Boltzmann (omp-lbm Protocol v3; FluidX3D OpenCL for legacy v2 runs): cfd_domain boxes with wired cfd_body / cfd_rotor / cfd_inlet / cfd_probe / cfd_liquid / cfd_particles components \
+CFD with lattice Boltzmann (omp-lbm Protocol v3 via CubeCL wgpu or CUDA): cfd_domain boxes with wired cfd_body / cfd_rotor / cfd_inlet / cfd_probe / cfd_liquid / cfd_particles components \
 (a cfd_body follows a rigid body or a flexible FE part wired to its body interface; coupling simplified (voxelized rigid shape) or detailed \
 (immersed boundary, element-wise loads on FE nodes); cfd_domain fsi switches all objects), Transient study only, \
 needs a GPU / compute device) on a 2D \"model map\": \

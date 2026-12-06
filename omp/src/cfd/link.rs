@@ -1,4 +1,4 @@
-//! Glue between the model map and the FluidX3D helper: building the lattice of every CFD Fluid Domain
+//! Glue between the model map and the `omp-lbm` Protocol v3 helper: building the lattice of every CFD Fluid Domain
 //! from its wired objects, the staggered co-simulation with Chrono (bodies, rotor shafts, mount bodies)
 //! and the thermal network (heat interfaces of immersed bodies), probes, rotor noise, field frames and checks.
 //!
@@ -34,13 +34,13 @@ const LATTICE_SOUND_SPEED: f64 = 0.577_350_269_189_625_8;
 
 thread_local! {
     static NO_HELPER: Cell<bool> = const { Cell::new(false) };
-    /// OpenCL device that domains leaving the choice to the program (attribute −1) get in the case running on this thread.
+    /// Compute device that domains leaving the choice to the program (attribute −1) get in the case running on this thread.
     static CASE_DEVICE: Cell<Option<i32>> = const { Cell::new(None) };
 }
 
-/// Sets the OpenCL device (id as listed by `omp-cli cfd-devices`) that the CFD domains of the cases assembled on the
+/// Sets the compute device (id as listed by `omp-cli cfd-devices`) that the CFD domains of the cases assembled on the
 /// calling thread get when they do not name one themselves (parallel cases spread over several devices, see
-/// `run::CasePlan`); None: the helper chooses (the fastest).
+/// `run::CasePlan`); None: `omp-lbm` chooses (the fastest GPU).
 pub fn set_case_device(device: Option<i32>) {
     CASE_DEVICE.with(|c| c.set(device));
 }
@@ -1587,7 +1587,7 @@ pub(crate) fn build(
         cx.log.push("CFD: the fluid domains take part in the Transient study only (ignored)".into());
         return Ok(None);
     }
-    // Starting a helper (process, OpenCL compilation, lattice allocation, voxelization) takes seconds and creates no Chrono
+    // Starting `omp-lbm` (process, shader/kernel compilation, lattice allocation, voxelization) takes seconds and creates no Chrono
     // collision shape: the other cases may assemble meanwhile. The rest of this function only reads and loads bodies, shafts and
     // nodes of this case's own system.
     let _assembly_open = crate::run::assembly_lock::release();
@@ -1665,17 +1665,9 @@ pub(crate) fn build(
         let dir = if dim3 { dir } else { unit([dir[0], dir[1], 0.0]) };
         // objects wired to this domain
         let members: Vec<&crate::model::Component> = project.components.iter().filter(|c| is_cfd(&c.kind) && c.kind != "cfd_domain" && connected_domain(project, c.id).contains(&d.id)).collect();
-        let has_particles = members.iter().any(|c| c.kind == PARTICLES);
-        let has_liquid = members.iter().any(|c| c.kind == LIQUID);
         let any_coupled_particles = members.iter().any(|c| {
             c.kind == PARTICLES && P { comp: c, project, case }.choice("mode") == PARTICLE_MODES[1]
         });
-        let needs_v3 = (dim3 && lattice_choice != LATTICES[0])
-            || precision_choice != PRECISIONS[0]
-            || free_surface
-            || !dev_ids.is_empty()
-            || has_particles
-            || has_liquid;
         // temperature scale of the thermal lattice (lattice temperature θ = 1 + (T − T0)/t_span): the 3D lattice stores
         // its temperature DDFs in FP16, whose rest population overflows at |θ − 1| = 8; the largest difference to T0
         // known before the run sizes it (heat interfaces wired to the network are re-attached below)
@@ -1798,8 +1790,8 @@ pub(crate) fn build(
         let tau = 3.0 * nu_lat + 0.5;
         let alpha = k / (rho * cp);
         let (alpha_lat, beta_lat) = if thermal_on { (alpha * dt / (dx * dx), beta * t_span) } else { (0.0, 0.0) };
-        // FluidX3D relaxes its D3Q7 temperature DDFs with τ_T = 2·α + 1/2, but its lattice speed of sound is
-        // c_s² = 1/4, so the diffusivity is c_s²·(τ_T − 1/2) = α/2: it gets twice the diffusivity (τ_T = 4·α_lat + 1/2)
+        // `omp-lbm` relaxes its D2Q5/D3Q7 temperature DDFs with τ_T = 2·α + 1/2, where c_s² = 1/4 gives
+        // diffusivity c_s²·(τ_T − 1/2) = α/2: pass twice the diffusivity (τ_T = 4·α_lat + 1/2)
         let alpha_fx = 2.0 * alpha_lat;
         let g_confined = gravity_confined(&dp, dim3, g_dom);
         let need_vol_g = buoy
@@ -1814,7 +1806,7 @@ pub(crate) fn build(
         let f_lat = if dim3 { f_lat } else { [f_lat[0], f_lat[1], 0.0] };
         // stability of the single-relaxation-time lattice: the 2D lattice has no subgrid model, so τ close to 0.5
         // (a cell Reynolds number u_lat/ν_lat above ~30) makes it diverge; the temperature field has no subgrid
-        // diffusivity in 3D either (τ_T = 2·α_lat + 1/2, FluidX3D's D3Q7)
+        // diffusivity in 3D either (τ_T = 2·α_lat + 1/2, D2Q5/D3Q7)
         // the bounce-back walls of the single-relaxation-time lattice sit half-way between the nodes only near τ ≈ 0.93;
         // with a larger τ (slow, viscous flows) the effective wall moves into the fluid (Stokes drag of a sphere with 8
         // cells across: +1 % at τ = 0.7, −4 % at 0.93, −13 % at 1.5)
@@ -1841,41 +1833,44 @@ pub(crate) fn build(
         };
         let lo = sub(center, scale([n[0] as f64 * dx, n[1] as f64 * dx, n[2] as f64 * dx], 0.5));
         // ---- helper and lattice
-        let (mut h, ver) = Helper::spawn_for(dim3, thermal_on, needs_v3).map_err(ctx)?;
-        let is_v3 = ver.contains("proto=3");
+        let (mut h, ver) = Helper::spawn_lbm().map_err(ctx)?;
         if lattice_opt == "D3Q27" && !ver.contains("D3Q27") {
-            return Err(ctx(format!("the CFD helper '{}' does not support D3Q27 ({ver})", h.name)));
+            return Err(ctx(format!("omp-lbm does not support D3Q27 ({ver})")));
         }
         if free_surface && !ver.contains("fs=1") {
-            return Err(ctx(format!("the CFD helper '{}' does not support free-surface VOF (fs=1) ({ver})", h.name)));
+            return Err(ctx(format!("omp-lbm does not support free-surface VOF (fs=1) ({ver})")));
         }
-        if has_particles && !ver.contains("part=1") {
-            return Err(ctx(format!("the CFD helper '{}' does not support Lagrangian particles (part=1) ({ver})", h.name)));
+        if members.iter().any(|c| c.kind == PARTICLES) && !ver.contains("part=1") {
+            return Err(ctx(format!("omp-lbm does not support Lagrangian particles (part=1) ({ver})")));
         }
         if dev_ids.len() > 1 && !ver.contains("mgpu=1") {
-            return Err(ctx(format!("the CFD helper '{}' does not support multi-GPU / sub-domain splitting (mgpu=1) ({ver})", h.name)));
+            return Err(ctx(format!("omp-lbm does not support multi-GPU / sub-domain splitting (mgpu=1) ({ver})")));
         }
-        // a device named in the domain wins; otherwise the one assigned to this case (parallel cases), else the helper's choice
+        // a device named in the domain wins; otherwise the one assigned to this case (parallel cases), else omp-lbm's choice
         let device = match dp.int("device")? {
             d if d >= 0 => d,
             d => CASE_DEVICE.with(|c| c.get()).unwrap_or(d),
         };
         let mut init_cmd = format!(
-            "INIT {} {} {} {:e} {:e} {:e} {:e} {:e} {:e} {}",
-            n[0], n[1], n[2], nu_lat, f_lat[0], f_lat[1], f_lat[2], alpha_fx, beta_lat, device
+            "INIT {} {} {} {:e} {:e} {:e} {:e} {:e} {:e} {} lattice={lattice_opt} fp={fp_opt} thermal={}",
+            n[0],
+            n[1],
+            n[2],
+            nu_lat,
+            f_lat[0],
+            f_lat[1],
+            f_lat[2],
+            alpha_fx,
+            beta_lat,
+            device,
+            usize::from(thermal_on)
         );
-        if is_v3 {
-            init_cmd.push_str(&format!(
-                " lattice={lattice_opt} fp={fp_opt} thermal={}",
-                usize::from(thermal_on)
-            ));
-            if free_surface {
-                init_cmd.push_str(" fs=1");
-            }
-            if !dev_ids.is_empty() {
-                let s = dev_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-                init_cmd.push_str(&format!(" devices={s}"));
-            }
+        if free_surface {
+            init_cmd.push_str(" fs=1");
+        }
+        if !dev_ids.is_empty() {
+            let s = dev_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+            init_cmd.push_str(&format!(" devices={s}"));
         }
         let init = h.call(&init_cmd, None, T_INIT).map_err(ctx)?;
         let ok = init.first("OK").map(|f| f.join(" ")).unwrap_or_default();
@@ -1887,21 +1882,21 @@ pub(crate) fn build(
                 _ => false,
             }
         });
-        // the helper measures the fluid enclosed by closed marker surfaces (IBMP) and saves / restores its lattice
+        // omp-lbm measures the fluid enclosed by closed marker surfaces (IBMP) and saves / restores its lattice
         // (strong coupling)
         let ibmp = ver.contains("ibmp=1");
         let can_save = ver.contains("save=1");
         // strong coupling: sub-iterations of the fluid and the structure per study step (1: staggered)
         if fsi_iter > 1 && !can_save {
-            return Err(ctx(format!("'Coupling iterations' > 1 needs a FluidX3D helper ({}) that saves and restores its lattice: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+            return Err(ctx("'Coupling iterations' > 1 requires omp-lbm with lattice SAVE/RESTORE support (save=1)".into()));
         }
         if any_ibm && !ver.contains("ibm=2") {
-            return Err(ctx(format!("the FluidX3D helper ({}) has no (or an older) immersed boundary method for the detailed coupling: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+            return Err(ctx("omp-lbm does not report immersed boundary support (ibm=2)".into()));
         }
         // resolved heat transfer: the heat of the thermal shells summed over every LBM step, the ramp of the wall temperature
         let any_resolved = members.iter().any(|m| m.kind == "cfd_body" && P { comp: m, project, case }.choice("heat") == HEAT_MODES[2]);
         if any_resolved && thermal_on && !ver.contains("heat=2") {
-            return Err(ctx(format!("the FluidX3D helper ({}) has an older resolved heat transfer (the heat of the walls sampled once per re-voxelization): rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+            return Err(ctx("omp-lbm does not report resolved thermal boundary support (heat=2)".into()));
         }
         if any_ibm {
             let iters = dp.int("ibm_iters")?.clamp(1, 8);
@@ -1912,8 +1907,7 @@ pub(crate) fn build(
         let okf: Vec<&str> = ok.split_whitespace().collect();
         let dev_name = if okf.len() > 7 { okf[7..].join(" ") } else { "?".into() };
         cx.log.push(format!(
-            "{name}: {} {lattice_opt} ({fp_opt}) lattice {}×{}×{} = {} cells, Δx = {} m, LBM Δt = {} s (reference speed {} m/s {why}, lattice velocity {}), τ = {}, Re per cell = {}, device {} ({})",
-            if is_v3 { "omp-lbm" } else { "FluidX3D" },
+            "{name}: omp-lbm {lattice_opt} ({fp_opt}) lattice {}×{}×{} = {} cells, Δx = {} m, LBM Δt = {} s (reference speed {} m/s {why}, lattice velocity {}), τ = {}, Re per cell = {}, device {} ({})",
             n[0],
             n[1],
             n[2],
@@ -1978,7 +1972,7 @@ pub(crate) fn build(
             return Err(ctx(format!("at most 16 transported species ({n_sp} given)")));
         }
         if (n_sp > 0 || passive || has_inlets) && !ver.contains("species=1") {
-            return Err(ctx(format!("the FluidX3D helper ({}) has no transported species, passive temperature or gas inlets: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+            return Err(ctx("omp-lbm does not report transported species support (species=1)".into()));
         }
         if n_sp > 0 || passive {
             // diffusivities: the species ν/Sc, the temperature k/(ρ·c_p) (lattice units)
@@ -2005,7 +1999,7 @@ pub(crate) fn build(
         let mut reacting: Option<Reacting> = None;
         if react_on {
             if !ver.contains("react=1") {
-                return Err(ctx(format!("the FluidX3D helper ({}) has no reactions of the transported species: rebuild it with scripts/build_fluidx3d.sh", helper::variant(dim3, thermal_on))));
+                return Err(ctx("omp-lbm does not report reaction chemistry support (react=1)".into()));
             }
             let s = sp.as_ref().ok_or_else(|| ctx("reactions in the flow need transported species".into()))?;
             let su = crate::gas::link::setup(project, case).map_err(ctx)?;
@@ -2117,7 +2111,7 @@ pub(crate) fn build(
             } else if ver.contains("gforce=1") {
                 dom.gforce = true;
             } else {
-                cx.log.push(format!("{name}: warning: the FluidX3D helper has no GFORCE command (rebuild it with scripts/build_fluidx3d.sh): the fluid does not get the fictitious force of the box's acceleration"));
+                cx.log.push(format!("{name}: warning: omp-lbm has no GFORCE command: the fluid does not get the fictitious force of the box's acceleration"));
             }
         }
         // ---- objects (and their geometry for the 3D view of the results, in the order of `dom.objs`)
@@ -2945,7 +2939,7 @@ pub(crate) fn build(
                                 && rho * v > 0.8 * ms
                             {
                                 cx.log.push(format!(
-                                    "{mname}: warning: the fluid it encloses ({} kg) is {} times its mass, and the FluidX3D helper is older (no measured enclosed fluid): its momentum is estimated from the body's acceleration, which makes the coupling unstable for bodies this light; rebuild the helper with scripts/build_fluidx3d.sh",
+                                    "{mname}: warning: the fluid it encloses ({} kg) is {} times its mass, and omp-lbm reported no measured enclosed fluid (ibmp=1): its momentum is estimated from the body's acceleration",
                                     fmt(rho * v),
                                     fmt(rho * v / ms)
                                 ));
@@ -3149,7 +3143,7 @@ pub(crate) fn build(
                 dom.vol = Some(vn);
                 cx.log.push(format!("{name}: volume output {}×{}×{} blocks ({} cells each) per result frame", vn[0], vn[1], vn[2], fmt((n[0] * n[1] * n[2]) as f64 / (vn[0] * vn[1] * vn[2]) as f64)));
             } else {
-                cx.log.push(format!("{name}: the FluidX3D helper has no volume output (rebuild it with scripts/build_fluidx3d.sh): output plane only"));
+                cx.log.push(format!("{name}: omp-lbm reported no volume output support (volume=1): output plane only"));
             }
         }
         let plane_desc = if dim3 {
@@ -5333,7 +5327,7 @@ impl CfdRt {
         }
     }
 
-    /// FluidX3D console lines printed since the last call (run log).
+    /// Engine console lines printed since the last call (run log).
     pub fn take_console(&mut self) -> Vec<String> {
         let mut v: Vec<String> = self.domains.iter_mut().flat_map(|d| std::mem::take(&mut d.warnings)).collect();
         v.extend(self.domains.iter().flat_map(|d| d.helper.take_console().into_iter().map(move |l| format!("{}: {l}", d.comp))));
@@ -5509,7 +5503,6 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             let thermal = get(c, "thermal") == "true";
             let free_surface = get(c, "free_surface") == "true";
             let lattice_choice = get(c, "lattice");
-            let precision_choice = get(c, "precision");
             if !dim3 && lattice_choice == LATTICES[2] {
                 err(out, c.id, "D3Q27 is a 3D velocity set: select '3D (D3Q19)' or 'Automatic'".into());
             }
@@ -5540,35 +5533,19 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, c.id, "'Free surface (VOF)' cannot be combined with 'Detailed for every object' (immersed boundary markers)".into());
                 }
             }
-            let members_chk: Vec<&crate::model::Component> = comps
-                .iter()
-                .copied()
-                .filter(|m| m.kind != "cfd_domain" && connected_domain(p, m.id).contains(&c.id))
-                .collect();
-            let needs_v3 = (dim3 && lattice_choice != LATTICES[0])
-                || precision_choice != PRECISIONS[0]
-                || free_surface
-                || !dev_ids.is_empty()
-                || members_chk.iter().any(|m| matches!(m.kind.as_str(), "cfd_liquid" | "cfd_particles"));
-            let has_helper = if needs_v3 {
-                helper::locate_lbm().is_some()
-            } else {
-                helper::locate_lbm().is_some() || helper::locate(helper::variant(dim3, thermal)).is_some()
-            };
-            if !has_helper {
-                let msg = if needs_v3 {
-                    "the omp-lbm CFD helper (FluidX3D CFD helper replacement for Protocol v3 features) is not installed; the run will fail".to_string()
-                } else {
-                    format!("the FluidX3D CFD helper '{}' (or omp-lbm) is not installed (scripts/build_fluidx3d.sh); the run will fail", helper::variant(dim3, thermal))
-                };
-                warn(out, c.id, msg);
+            if helper::locate_lbm().is_none() {
+                warn(
+                    out,
+                    c.id,
+                    "the omp-lbm CFD helper is not installed (cargo build --release -p lbm --bin omp-lbm); the run will fail".into(),
+                );
             } else if p.study.kind == StudyKind::Transient {
                 match device_info_list() {
                     None => {}
                     Some(devs) if devs.is_empty() => warn(
                         out,
                         c.id,
-                        "no OpenCL device found: the CFD run will fail. Install the GPU driver (NVIDIA / AMD / Intel), or a CPU OpenCL runtime (PoCL, Intel CPU runtime); 'omp-cli cfd-devices' lists what the helper finds".into(),
+                        "no compute device found: the CFD run will fail. Install a GPU driver (CUDA / Vulkan / Metal / DX12), or a CPU runtime (lavapipe / WARP); 'omp-cli cfd-devices' lists what omp-lbm finds".into(),
                     ),
                     Some(devs) => {
                         if !dev_ids.is_empty() {

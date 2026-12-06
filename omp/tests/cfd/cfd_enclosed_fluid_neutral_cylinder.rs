@@ -11,14 +11,14 @@
 //! (2.58 at 8), so the lattice's f_d ≈ 1.41 Hz (measured 1.35 Hz). The 'enclosed fluid force' channel is not compared
 //! with ρπR²·a: the air inside rings acoustically after the start (its momentum oscillates far above the body's
 //! frequency, cancelled by the same share of the marker forces), so only the sum is smooth. Skipped without the
-//! FluidX3D helper or an OpenCL device.
+//! `omp-lbm` helper or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn neutrally_buoyant_cylinder_is_stable_with_measured_enclosed_fluid() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut p = demo_id("cfd_viv_2d");

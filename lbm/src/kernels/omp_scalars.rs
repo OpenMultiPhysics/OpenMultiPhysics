@@ -2,7 +2,7 @@
 //! (`sc_step`, `sc_bflux`, `sc_mass`, `sc_set`) coupled conservatively to Esoteric Pull LBM
 //! mass fluxes.
 //!
-//! Buffer layouts (`lbm/PROTOCOL.md`, `omp/cfd/omp_ibm.cl`):
+//! Buffer layouts (`lbm/PROTOCOL.md`):
 //! - `y`, `yn`: `(ns + nt) * N` `f32` SoA scalar planes (`ns <= 16` species mass fractions `Y_k`,
 //!   optional passive temperature deviation `theta = T - 1` at plane `ns` when `nt == 1`).
 //! - `sid`: `N` `u32` per-cell 1-based source row index (`0` = no source).

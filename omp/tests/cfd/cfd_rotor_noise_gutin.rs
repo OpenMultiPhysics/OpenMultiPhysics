@@ -3,14 +3,14 @@
 //! FW-H model (loading + thickness, near field, rigid floor) must stay within a few dB of it at the first blade passing
 //! harmonic (prototype: +0.7 dB free field, +0.9 dB with the floor 1 m below), fall steeply with the harmonic number
 //! (tip Mach 0.23) and the static measures must be consistent: propulsive efficiency 0 at J = 0, power loading T/P.
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn rotor_noise_matches_gutin() {
-    if omp::cfd::helper::locate("omp-fluidx3d-3d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut p = demo_id("cfd_propeller");

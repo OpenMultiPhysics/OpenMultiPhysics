@@ -154,7 +154,7 @@ fn set_study_schema_explains_frequency() {
 #[test]
 fn prompts_name_every_domain_and_the_bridges() {
     for p in [omp::mcp::prompt::SERVER_INSTRUCTIONS, omp::mcp::prompt::SYSTEM_PROMPT] {
-        for w in ["control signal", "refrigerant line", "shaft_body", "el_ground", "OpenCL", "heat interface also"] {
+        for w in ["control signal", "refrigerant line", "shaft_body", "el_ground", "omp-lbm", "heat interface also"] {
             assert!(p.contains(w), "prompt lacks '{w}'");
         }
     }

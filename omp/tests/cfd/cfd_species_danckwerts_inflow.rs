@@ -14,14 +14,14 @@
 //! 0.5250), with the same conversion = burned / fed. Replica of the Danckwerts link: 4.1333·10⁻⁸ kg/s, 0.6532, 0.7919.
 //! Tolerances: 1.5 % on the burned hydrogen, 0.01 on the conversions (the lattice and the replica of the old scheme
 //! agreed to 0.1 % / 0.004; the means over the last second are steady to 3·10⁻⁴).
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn species_inflow_face_supplies_the_convected_flux_only() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Axial-dispersion reactor in the lattice (Danckwerts inflow)", "");

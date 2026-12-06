@@ -4,15 +4,15 @@
 //! frequency as the staggered run (within 2 %). The decay differs by a known amount: the staggered load answers the
 //! velocity of the previous step, a lag Δt of the added-mass force −m_a·a(t − Δt) ≈ −m_a·a − m_a·Δt·ω²·v, i.e. an
 //! extra damping rate σ = m_a·Δt·ω²/(2·(m_s + m_a)) (0.077 1/s here, with m_a from the measured frequency; measured
-//! 0.750 against 0.672 1/s, a difference of 0.078 1/s). The strong run has no such lag. Skipped without the FluidX3D
-//! helper or an OpenCL device.
+//! 0.750 against 0.672 1/s, a difference of 0.078 1/s). The strong run has no such lag. Skipped without `omp-lbm`
+//! or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn strong_coupling_matches_staggered_on_heavy_cylinder() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut p = demo_id("cfd_viv_2d");

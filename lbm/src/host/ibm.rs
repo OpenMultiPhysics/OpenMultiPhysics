@@ -1,6 +1,5 @@
 //! Immersed boundary method (`IBM`, `IBMCFG`, `IBMT`, `IBMP`, `IBMF`) host state,
-//! Rodrigues kinematics, enclosed-fluid bounding-box layout, and reply formatting matching
-//! `omp/cfd/omp_fluidx3d.cpp` and `omp/cfd/omp_ibm.cl`.
+//! Rodrigues kinematics, enclosed-fluid bounding-box layout, and reply formatting.
 
 use std::collections::BTreeMap;
 
@@ -111,7 +110,7 @@ impl IbmState {
         self.sets.values().any(|s| s.allocated)
     }
 
-    /// Parses `IBMCFG iters h` (`omp/cfd/omp_fluidx3d.cpp:2523-2533`).
+    /// Parses `IBMCFG iters h` (`lbm/PROTOCOL.md`).
     pub fn configure(&mut self, iters: i64, h: f32) -> Result<(), String> {
         if !(1..=8).contains(&iters) {
             return Err("IBMCFG: iters must be 1 ... 8".to_string());
@@ -125,7 +124,7 @@ impl IbmState {
     }
 
     /// Parses/validates `IBM id n cx cy cz vx vy vz wx wy wz mode` + `n * 10 f32` payload
-    /// (`omp/cfd/omp_fluidx3d.cpp:2472-2519`, `docs/design/lbm_engine.md` §12).
+    /// (`lbm/PROTOCOL.md`, `docs/design/lbm_engine.md` §12).
     #[allow(clippy::too_many_arguments)]
     pub fn upsert(
         &mut self,
@@ -222,7 +221,7 @@ impl IbmState {
     }
 }
 
-/// Rodrigues vector rotation (`omp/cfd/omp_fluidx3d.cpp:887-893`, `omp/cfd/omp_ibm.cl:30-36`).
+/// Rodrigues vector rotation for axis-angle vector `a` applied to `v`.
 #[inline]
 pub fn ibm_rotate(a: [f32; 3], v: [f32; 3]) -> [f32; 3] {
     let th2 = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
@@ -245,7 +244,7 @@ pub fn ibm_rotate(a: [f32; 3], v: [f32; 3]) -> [f32; 3] {
 }
 
 /// Evaluates marker `i` world position `X`, velocity `V`, and area-weighted outward normal `a*n`
-/// at step offset `k = (t - t0) as f32` (`omp/cfd/omp_ibm.cl:37-46`, `omp_fluidx3d.cpp:905-913`).
+/// at step offset `k = (t - t0) as f32`.
 #[inline]
 pub fn marker_pose_and_area_normal(
     markers: &[f32],
@@ -287,7 +286,7 @@ pub fn marker_pose_and_area_normal(
 }
 
 /// Builds the `6 * n` enclosed-fluid point payload `(X, a * n)` and bounding box `[b0, bn]`
-/// (`omp/cfd/omp_fluidx3d.cpp:900-931`) for a closed marker set (`mode & IBM_MODE_CLOSED != 0`).
+/// for a closed marker set (`mode & IBM_MODE_CLOSED != 0`).
 pub fn enclosed_points_and_box(
     set: &IbmSet,
     faces: &[FaceConfig; 6],
@@ -344,7 +343,7 @@ pub fn enclosed_points_and_box(
 }
 
 /// Folds device `dms` (`5 * n`) and `dtot` (`6`) accumulators into `set.mean`, `set.force`,
-/// `set.torque` and resets `set.nsum = 0` (`omp/cfd/omp_fluidx3d.cpp:867-882`).
+/// `set.torque` and resets `set.nsum = 0`.
 pub fn collect_set_averages(set: &mut IbmSet, dms: &[f32], dtot: &[f32]) {
     if !set.allocated || set.nsum == 0 {
         return;
@@ -362,7 +361,7 @@ pub fn collect_set_averages(set: &mut IbmSet, dms: &[f32], dtot: &[f32]) {
     set.nsum = 0;
 }
 
-/// Formats the `@@OMP IBMT` reply line (`omp/cfd/omp_fluidx3d.cpp:3115`).
+/// Formats the `@@OMP IBMT` reply line.
 pub fn format_ibmt_line(set: &IbmSet) -> String {
     format!(
         "@@OMP IBMT {} {:.9} {:.9} {:.9} {:.9} {:.9} {:.9}",
@@ -376,7 +375,7 @@ pub fn format_ibmt_line(set: &IbmSet) -> String {
     )
 }
 
-/// Formats the `@@OMP IBMP` reply line (`omp/cfd/omp_fluidx3d.cpp:3119-3120`).
+/// Formats the `@@OMP IBMP` reply line.
 pub fn format_ibmp_line(set: &IbmSet) -> String {
     let e = &set.enclosed;
     format!(

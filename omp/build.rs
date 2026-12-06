@@ -110,17 +110,47 @@ fn header_define(file: &Path, name: &str) -> Option<String> {
     })
 }
 
-/// Version of FluidX3D (the CFD helpers are built from `fluidx3d/`), from the banner in its `info.cpp`.
-fn fluidx3d_version(root: &Path) -> Option<String> {
-    let path = root.join("fluidx3d/src/info.cpp");
-    if path.exists() {
-        println!("cargo:rerun-if-changed={}", path.display());
+/// Versions of `lbm` (`[package].version`) and `cubecl` (`[dependencies].cubecl`) from `lbm/Cargo.toml`.
+fn lbm_versions(root: &Path) -> (Option<String>, Option<String>) {
+    let path = root.join("lbm/Cargo.toml");
+    println!("cargo:rerun-if-changed=../lbm/Cargo.toml");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut section = String::new();
+    let mut lbm_ver = None;
+    let mut cubecl_ver = None;
+    let extract_quoted = |s: &str| -> Option<String> {
+        let q = s.split('"').nth(1)?;
+        let v = q.trim().trim_start_matches('=');
+        (!v.is_empty()).then(|| v.to_string())
+    };
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.to_string();
+            continue;
+        }
+        if section == "[package]"
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "version"
+        {
+            lbm_ver = extract_quoted(v);
+        } else if section == "[dependencies]"
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "cubecl"
+        {
+            if let Some(idx) = v.find("version") {
+                cubecl_ver = extract_quoted(&v[idx..]);
+            } else {
+                cubecl_ver = extract_quoted(v);
+            }
+        }
     }
-    let text = std::fs::read_to_string(path).ok()?;
-    let key = "FluidX3D Version ";
-    let i = text.find(key)? + key.len();
-    let v: String = text[i..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    (!v.is_empty()).then_some(v)
+    (lbm_ver, cubecl_ver)
 }
 
 /// Intel oneMKL version from `$MKLROOT/include/mkl_version.h`, when the build links MKL (same conditions as `mkl_rt_dll`).
@@ -217,7 +247,8 @@ fn main() {
     println!("cargo:rustc-env=OMP_VERSION={version}");
     println!("cargo:rustc-env=OMP_CHRONO_REF={}", chrono_ref(&root).unwrap_or_default());
     // versions of the other bundled libraries (empty when the build does not use them), see omp::versions
-    for (name, v) in [("OMP_FLUIDX3D_VERSION", fluidx3d_version(&root)), ("OMP_MKL_VERSION", mkl_version()), ("OMP_OCCT_VERSION", occt_version())] {
+    let (lbm_ver, cubecl_ver) = lbm_versions(&root);
+    for (name, v) in [("OMP_LBM_VERSION", lbm_ver), ("OMP_CUBECL_VERSION", cubecl_ver), ("OMP_MKL_VERSION", mkl_version()), ("OMP_OCCT_VERSION", occt_version())] {
         println!("cargo:rustc-env={name}={}", v.unwrap_or_default());
     }
     println!("cargo:rerun-if-env-changed=OMP_CHRONO_DIR");

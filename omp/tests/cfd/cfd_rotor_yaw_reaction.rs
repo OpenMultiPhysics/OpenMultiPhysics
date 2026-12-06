@@ -1,7 +1,7 @@
 //! Yaw reaction of a propeller on its mount (3D lattice, actuator disk at a prescribed 3000 rpm, no shaft): the drive
 //! is taken to sit on the mount, so the body takes the aerodynamic torque Q about the axis and spins up the other way,
 //! I_zz·dω_z/dt = −Q (a frame on a yaw bearing, no gravity). Before the housing / mount reaction the spin moment was
-//! dropped and the frame did not turn. Skipped without the FluidX3D helper or an OpenCL device.
+//! dropped and the frame did not turn. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -9,8 +9,8 @@ const I: f64 = 0.01;
 
 #[test]
 fn rotor_torque_yaws_its_mount() {
-    if omp::cfd::helper::locate("omp-fluidx3d-3d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Rotor yaw reaction", "");

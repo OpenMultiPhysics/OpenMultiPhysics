@@ -1,7 +1,7 @@
 //! Reactions of the transported species in a CFD lattice: global one-step kinetics, one irreversible step per fuel
 //! (F + ν O2 → a CO2 + b H2O + c N2 at the rate of Westbrook & Dryer 1981, or calibrated to Cantera ignition delays),
-//! evaluated in every fluid cell by the FluidX3D helper (kernel `omp_ch_react`, command `REACT`, see
-//! `omp/cfd/PROTOCOL.md`) after each transport update of the scalars, over the same LBM steps (operator splitting).
+//! evaluated in every fluid cell by the `omp-lbm` helper (kernel `omp_ch_react`, command `REACT`, see
+//! `lbm/PROTOCOL.md`) after each transport update of the scalars, over the same LBM steps (operator splitting).
 //!
 //! Model (design note `docs/design/cfd_reactions.md`):
 //! * rates ω = A·exp(−Ta/T)·c_F^m·c_O^n [kmol/(m³·s)] with the concentrations c = ρ_g·Y/W of the ideal gas at the

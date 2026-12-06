@@ -9,13 +9,13 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 /// `f_osc ~ 1 MHz`) dissipate `P_dyn ~ 5 * C_L * V_DD^2 * f_osc ~ 15.6 W` into the painted `hotspot`
 /// face of a `1.0 x 1.0 x 0.1 mm` silicon `fe_solid` die (`rho = 2330 kg/m^3`, `k = 148 W/(m*K)`,
 /// `cp = 700 J/(kg*K)`, `C_die = 1.63e-4 J/K`). Heat conducts through a `2.0 K/W` TIM (`th_conduction`)
-/// into a `1e-4 J/K` heatsink mass cooled by `5 m/s` 3D FluidX3D airflow (`cfd_body` correlation,
+/// into a `1e-4 J/K` heatsink mass cooled by `5 m/s` 3D `omp-lbm` airflow (`cfd_body` correlation,
 /// `h*A ~ 1.4 W/K`). As `T_j` rises by `Delta T_j = P * R_th ~ 40 K`, carrier mobility drops as
 /// `mu(T) ~ T^(-1.5)` (`k_mu = 1.5`), measurably slowing `f_osc(T_j)` relative to the `t = 0` isothermal start.
 pub fn build() -> Project {
     let mut b = B::new(
         "CMOS ring oscillator on 3D FE silicon die with CFD heatsink cooling",
-        "Electro-thermal-fluid co-simulation: a 5-stage 180 nm CMOS ring oscillator (W_n = 10 µm, W_p = 30 µm, C_L = 500 pF, V_DD = 2.5 V, f_osc ≈ 1 MHz, P ≈ 15.6 W) injects switching losses via all 10 MOSFET heat interfaces into the painted hotspot face of a 1.0 × 1.0 × 0.1 mm 3D FE silicon die (Hexa 8, k = 148 W/(m·K)). Heat conducts through a 2 K/W interface (TIM) to a micro-heatsink cooled by 5 m/s 3D FluidX3D airflow (h·A ≈ 1.4 W/K). Analytic check: ΔT_j ≈ P·R_th ≈ 40 K lowers carrier mobility μ(T) ∝ T^(−1.5), measurably reducing f_osc(T_j) compared to the t = 0 cold baseline.",
+        "Electro-thermal-fluid co-simulation: a 5-stage 180 nm CMOS ring oscillator (W_n = 10 µm, W_p = 30 µm, C_L = 500 pF, V_DD = 2.5 V, f_osc ≈ 1 MHz, P ≈ 15.6 W) injects switching losses via all 10 MOSFET heat interfaces into the painted hotspot face of a 1.0 × 1.0 × 0.1 mm 3D FE silicon die (Hexa 8, k = 148 W/(m·K)). Heat conducts through a 2 K/W interface (TIM) to a micro-heatsink cooled by 5 m/s 3D `omp-lbm` airflow (h·A ≈ 1.4 W/K). Analytic check: ΔT_j ≈ P·R_th ≈ 40 K lowers carrier mobility μ(T) ∝ T^(−1.5), measurably reducing f_osc(T_j) compared to the t = 0 cold baseline.",
     );
 
     let vdd = b.add("el_vsource", "Vdd", 80.0, 60.0, &[("wave", ch("DC")), ("dc", n(2.5))]);

@@ -21,8 +21,8 @@
 //!   "The Lattice Boltzmann Method: Principles and Practice," Springer, 2017 (Ch. 8).
 //! - M. Lehmann, "Esoteric Pull and Esoteric Push: Two Simple In-Place Streaming Schemes for the
 //!   Lattice Boltzmann Method on GPUs," Computation 10(6), 92, 2022.
-//! - OpenMultiPhysics `omp/cfd/PROTOCOL.md` & `docs/design/lbm_engine.md` §6 (factor-of-2
-//!   diffusivity convention and OMP Alterations 2–3).
+//! - OpenMultiPhysics `lbm/PROTOCOL.md` & `docs/design/lbm_engine.md` §6 (factor-of-2
+//!   diffusivity convention and thermal boundary conventions).
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -1268,7 +1268,7 @@ pub fn launch_stream_collide_thermal(
     );
 }
 
-/// Computes `HEAT`, `BUDGET`, and `TRANGE` thermal diagnostics on the host (`omp_fluidx3d.cpp:3059-3075`).
+/// Computes `HEAT`, `BUDGET`, and `TRANGE` thermal diagnostics on the host.
 pub fn compute_heat_and_trange_host(t_buf: &[f32], flags: &[u32]) -> ThermalStats {
     let n_cells = flags.len().min(t_buf.len());
     let mut heat_excess = 0.0_f64;

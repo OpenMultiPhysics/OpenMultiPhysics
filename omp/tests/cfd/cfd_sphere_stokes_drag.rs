@@ -1,4 +1,4 @@
-//! Creeping flow (Re = 0.03) past a fixed sphere in a cubic 3D lattice box of 8 D with far-field faces (FluidX3D,
+//! Creeping flow (Re = 0.03) past a fixed sphere in a cubic 3D lattice box of 8 D with far-field faces (`omp-lbm`,
 //! D3Q19, 12 cells across the sphere, lattice velocity 0.00036 so that τ ≈ 0.93, where SRT bounce-back puts the wall
 //! half-way between the nodes): F = 3π·μ·D·U·(1 + 3Re/16)·K with Oseen's correction (0.6 %) and the wall factor of a
 //! sphere in a container K = (1 − λ⁵)/(1 − 9/4·λ + 5/2·λ³ − 9/4·λ⁵ + λ⁶) (Haberman & Sayre 1958), λ = D over the
@@ -13,14 +13,14 @@
 //! staircase sphere, whose hydrodynamic radius is a little smaller than its radius: −3.7 % with 8 cells across, −1.9 %
 //! with 12 (a periodic array driven by a volume force, against Hasimoto / Sangani–Acrivos, gives −4 % with 8 cells).
 //! FP16 storage and the subgrid model change the drag by < 0.1 %. One viscous diffusion time of the box (L²/ν) with
-//! the flow started uniform is steady to 0.02 %. Skipped without the FluidX3D helper or an OpenCL device.
+//! the flow started uniform is steady to 0.02 %. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn sphere_stokes_drag() {
-    if omp::cfd::helper::locate("omp-fluidx3d-3d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let (re, d, nu, rho) = (0.03, 0.01, 1.516e-5, 1.204);

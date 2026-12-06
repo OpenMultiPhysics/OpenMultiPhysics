@@ -1,10 +1,10 @@
-//! The plan that decides how many transient cases of a model with CFD domains run at once follows the OpenCL devices
+//! The plan that decides how many transient cases of a model with CFD domains run at once follows the compute devices
 //! (`CasePlan::with_devices`).
 //!
 //! A CFD model runs its cases one after the other with no or one device, and at the same time with two (as many as the
 //! devices hold lattices: huge devices hold all, tiny ones one each). The user limit stays in charge, and a domain that
 //! names its device keeps the old behaviour (nothing to spread). Plain integer arithmetic on a device list given to the
-//! plan, no tolerance and no OpenCL device needed.
+//! plan, no tolerance and no compute device needed.
 
 use crate::common::*;
 use omp::run::CasePlan;

@@ -1,7 +1,7 @@
 //! Fluid–structure interaction of CFD bodies with flexible (finite element) structures, and the immersed boundary
 //! markers of the detailed (element-wise) coupling.
 //!
-//! * [`Markers`]: Lagrangian points on a structure surface for the immersed boundary method of the FluidX3D helper
+//! * [`Markers`]: Lagrangian points on a structure surface for the immersed boundary method of the `omp-lbm` helper
 //!   (`IBM` command). A marker is tied to a rigid object (object-local point), to a surface triangle of an FE part
 //!   (corner nodes and barycentric weights) or to the section of a line element (end nodes, position along it and
 //!   an offset in the section). Every marker stands for an area of the surface (2D lattices: a length); its force

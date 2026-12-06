@@ -5,8 +5,8 @@
 //! (k ≈ 10³ 1/s), methane slowly (k ≈ 1.5 1/s), so the O2 is used up near the inlet, where both reactions want more of
 //! it within a chemistry substep than the cell holds.
 //!
-//! Two channels in one run differ only in the order of the fuels ('CH4, H2' and 'H2, CH4'). The kernel shares a reactant
-//! that several reactions demand in proportion to their demand (`omp_ch_apply` in omp/cfd/omp_ibm.cl), so the result does
+//! Two channels in one run differ only in the order of the fuels ('CH4, H2' and 'H2, CH4'). The reaction kernel shares a reactant
+//! that several reactions demand in proportion to their demand (`omp_ch_react` in `lbm`), so the result does
 //! not depend on that order: the burned CH4 and H2 of the two channels agree to round-off (tolerance 0.2 %: the device may
 //! contract the sums differently, and the work-group sums of the burned fuel are float atomics). The former sequential
 //! update gave the O2 to whichever fuel came first (kernel replica: the burned CH4 differed by a factor of 1.1 to 9).
@@ -18,14 +18,14 @@
 //!     Dirichlet link, diffusion D·ΔY/Δx (D = ν/Sc = 2.14·10⁻⁴ m²/s) added 13.4 % to the supply;
 //!   mass: net O2 out of the box = −(3.989·CH4 + 7.936·H2 burned); H2O out = 2.246·CH4 + 8.936·H2 burned;
 //!     CO2 out = 2.743·CH4 burned (3 %: a small flow).
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn competing_fuels_share_the_oxygen_independent_of_their_order() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Two fuels competing for O2 in the lattice", "");

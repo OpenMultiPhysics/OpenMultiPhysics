@@ -15,7 +15,7 @@
 //! applied to the shaft one study step after it is computed (0.05 % of the run); 3 % on the steady torque balance (as
 //! in `cfd_motor_drives_rotor`, the lattice's torque fluctuates at the percent level), 1e-6 on P = Q ω using the
 //! rotor's own speed channel (evaluated at the same pre-Chrono step instant as torque and power).
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -24,8 +24,8 @@ const J: f64 = 1e-5;
 
 #[test]
 fn rotor_shaft_torque_balance() {
-    if omp::cfd::helper::locate("omp-fluidx3d-3d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Rotor shaft torque balance", "");

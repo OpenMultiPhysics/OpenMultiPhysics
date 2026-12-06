@@ -6,7 +6,7 @@
 //! The scalar transport uses the lattice's own link mass fluxes, so both balances close to the lattice's density
 //! fluctuations (scratch-build checks of the helper: 3·10⁻⁵); 2 % covers the unsteady jet in the cross-flow (mean over the
 //! last 0.4 s, ≈ 2 flow-through times). The mass fractions stay within 0 … 1 at the probe.
-//! Skipped without the FluidX3D helper or an OpenCL device.
+//! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 use omp::geom::convert::box_face_interfaces;
@@ -14,8 +14,8 @@ use omp::library::Domain;
 
 #[test]
 fn inlet_species_and_heat_leave_the_duct() {
-    if omp::cfd::helper::locate("omp-fluidx3d-3d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut b = B::new("Gas inlet balance", "");

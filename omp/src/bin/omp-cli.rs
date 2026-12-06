@@ -2,7 +2,7 @@
 //! `omp-cli doe <model.json|demo_id> [--out <file.ompr>] [--json]`,
 //! `omp-cli opt <model.json|demo_id> [--out <file.ompr>] [--json]`,
 //! `omp-cli mc <model.json|demo_id> [--out <file.ompr>] [--json]`,
-//! `omp-cli info [--require-cantera] [--require-fluidx3d]` (library versions), `omp-cli cfd-devices` (OpenCL devices of the CFD helper), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
+//! `omp-cli info [--require-cantera] [--require-lbm]` (library versions), `omp-cli cfd-devices` (compute devices of `omp-lbm`), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
 //! `run … --save out.ompr` writes the model together with its results; `omp-cli show out.ompr`
 //! summarizes a saved model with results.
 //! `omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S]
@@ -95,9 +95,9 @@ const USAGE: &str = "\
 usage: omp-cli <command> [arguments]
 
   list [physics]                         the built-in examples (physics: %PHYSICS%)
-  info [--require-cantera] [--require-fluidx3d]   versions and data folders of the loaded libraries
+  info [--require-cantera] [--require-lbm]   versions and data folders of the loaded libraries
   licenses                               license of OpenMultiPhysics, third-party notices and acknowledgements
-  cfd-devices                            OpenCL devices the CFD helper sees
+  cfd-devices                            compute devices omp-lbm sees (CUDA / wgpu)
   check <example | model.json>           model check: errors and warnings (exit code 2 on errors)
   run <example | model.json> [--case N] [--save out.ompr]   run the active cases and print the results
   doe <model.json|demo_id> [--out <file.ompr>] [--json]     run Design of Experiments sampling
@@ -406,29 +406,34 @@ fn main() {
             if ct {
                 println!("Cantera mechanisms: {}", omp::gas::cantera::data_dir());
             }
-            let cfd = omp::cfd::helper::available();
-            if cfd.is_empty() {
-                println!("FluidX3D CFD helpers: not installed (scripts/build_fluidx3d.sh)");
-            } else {
-                for (v, path) in &cfd {
-                    println!("FluidX3D CFD helper {v}: {}", path.display());
-                }
+            let lbm = omp::cfd::helper::locate_lbm();
+            match &lbm {
+                None => println!("omp-lbm CFD helper: not found (cargo build --release -p lbm --bin omp-lbm)"),
+                Some(path) => println!("omp-lbm CFD helper: {}", path.display()),
             }
             if args.iter().any(|a| a == "--require-cantera") && !ct {
                 eprintln!("error: --require-cantera: the Cantera library is not available in this build");
                 std::process::exit(3);
             }
-            if args.iter().any(|a| a == "--require-fluidx3d") && cfd.len() < omp::cfd::helper::VARIANTS.len() {
-                eprintln!("error: --require-fluidx3d: not every FluidX3D CFD helper is installed");
+            if args.iter().any(|a| a == "--require-lbm") && lbm.is_none() {
+                eprintln!("error: --require-lbm: the omp-lbm CFD helper is not installed");
                 std::process::exit(4);
             }
         }
-        // `cfd-devices`: OpenCL devices the FluidX3D helper sees (ids for the CFD domain's device attribute)
-        Some("cfd-devices") => match omp::cfd::helper::devices() {
-            Ok(v) if v.is_empty() => println!("no OpenCL device found (install a GPU driver, or a CPU OpenCL runtime such as PoCL)"),
+        // `cfd-devices`: compute devices `omp-lbm` sees (ids for the CFD domain's `device` / `devices` attributes)
+        Some("cfd-devices") => match omp::cfd::helper::device_infos() {
+            Ok(v) if v.is_empty() => println!("no compute device found (install a GPU driver for CUDA/Vulkan/Metal/DX12, or a CPU runtime)"),
             Ok(v) => {
-                for (id, mb, gpu, name) in v {
-                    println!("{id}: {name} ({} MB, {})", mb, if gpu { "GPU" } else { "CPU / other" });
+                for d in v {
+                    println!(
+                        "{}: {} ({} MB, {}, runtime={}, backend={})",
+                        d.id,
+                        d.name,
+                        d.mem_mb,
+                        if d.is_gpu { "GPU" } else { "CPU / other" },
+                        if d.runtime.is_empty() { "?" } else { &d.runtime },
+                        if d.backend.is_empty() { "?" } else { &d.backend },
+                    );
                 }
             }
             Err(e) => {
@@ -501,7 +506,7 @@ fn main() {
             println!("== {} ({:?})", p.name, p.study.kind);
             let mut failed = false;
             // cases run at the same time as the application's (same plan and environment variables: OMP_MAX_PARALLEL_CASES limits
-            // it, OMP_CFD_DEVICES picks the OpenCL devices CFD cases are spread over); the first case's log starts with the plan
+            // it, OMP_CFD_DEVICES picks the compute devices CFD cases are spread over); the first case's log starts with the plan
             let all = run_cases_collect(&p, &cases, |case, l| {
                 if cases.len() > 1 {
                     println!("   log [{}]: {l}", p.cases.cases.get(case).map(|c| c.name.as_str()).unwrap_or("?"));

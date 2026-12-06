@@ -13,11 +13,13 @@ pub fn lines() -> Vec<String> {
         crate::chrono::chrono_library_version()
     ));
     out.push(line("Cantera", Some(crate::gas::cantera::version()).filter(|v| !v.is_empty()), "not in this build"));
-    let cfd = crate::cfd::helper::available();
-    out.push(if cfd.is_empty() {
-        "FluidX3D: CFD helpers not installed".to_string()
+    let lbm = crate::cfd::helper::locate_lbm().is_some();
+    out.push(if !lbm {
+        "omp-lbm: CFD helper not installed".to_string()
     } else {
-        format!("FluidX3D {} (CFD helpers)", option_env!("OMP_FLUIDX3D_VERSION").filter(|v| !v.is_empty()).unwrap_or("?"))
+        let v = option_env!("OMP_LBM_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
+        let cubecl = option_env!("OMP_CUBECL_VERSION").filter(|v| !v.is_empty()).unwrap_or("0.11");
+        format!("omp-lbm {v} (CubeCL {cubecl})")
     });
     out.push(line("Intel oneMKL", option_env!("OMP_MKL_VERSION").filter(|v| !v.is_empty()).map(str::to_string), "not in this build"));
     out.push(line("Apple Accelerate", accelerate_version(), "not in this build"));

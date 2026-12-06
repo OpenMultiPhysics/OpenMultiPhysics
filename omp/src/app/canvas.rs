@@ -77,7 +77,7 @@ pub enum MapColorMode {
     /// Color by engineering role / part type (Body, Flexible/FE, Connection, Drive/Source, Boundary, Analysis/Probe).
     #[default]
     PartType,
-    /// Color by underlying physics solver / engine (Chrono, Cantera, FluidX3D, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM).
+    /// Color by underlying physics solver / engine (Chrono, Cantera, omp-lbm, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM).
     Solver,
     /// Color by validation & model status (Error, Warning, Parameterized, Disconnected, Valid).
     Status,
@@ -107,7 +107,7 @@ impl MapColorMode {
             Self::Physics => "Color components by primary physics domain (Mechanics, Electrical, Thermal, Fluids, CFD, Chemistry, Acoustics, Control)",
             Self::Dimensionality => "Color components by spatial dimensionality (0D, 1D, 2D, 3D)",
             Self::PartType => "Color components by role (Rigid body, Flexible/FE, Connection/joint, Drive/source, Boundary condition, Analysis/probe)",
-            Self::Solver => "Color components by underlying solver or library (Chrono, Cantera, FluidX3D, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM)",
+            Self::Solver => "Color components by underlying solver or library (Chrono, Cantera, omp-lbm, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM)",
             Self::Status => "Color components by model check status (Error, Warning, Parameterized, Unwired, OK)",
         }
     }
@@ -269,7 +269,7 @@ pub fn comp_color_and_tag(
         }
         MapColorMode::Solver => match d.physics_lib() {
             "Cantera" => (Color32::from_rgb(58, 168, 108), "CANTERA", "Cantera"),
-            "FluidX3D" | "omp-lbm" => (Color32::from_rgb(52, 126, 226), "FLUIDX3D", "FluidX3D"),
+            "omp-lbm" => (Color32::from_rgb(52, 126, 226), "OMP-LBM", "omp-lbm"),
             "Circuit engine" => (Color32::from_rgb(220, 84, 82), "CIRCUIT", "Circuit engine"),
             "Thermal network" => (Color32::from_rgb(230, 120, 44), "THERMAL", "Thermal network"),
             "Gas network" => (Color32::from_rgb(46, 176, 188), "GAS", "Gas network"),

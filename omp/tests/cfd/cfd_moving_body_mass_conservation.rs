@@ -1,4 +1,4 @@
-//! Mass and momentum balance of a re-voxelized moving body in a closed box (2D lattice, FluidX3D helper driven
+//! Mass and momentum balance of a re-voxelized moving body in a closed box (2D lattice, `omp-lbm` helper driven
 //! directly over its protocol): a cylinder of 16 cells across moves at 0.1 cells per LBM step (Re = 40) through fluid
 //! at rest in a box that is periodic on all faces, re-voxelized every 1 and every 4 steps, over 18.75 diameters; and the
 //! same cylinder crossing the periodic x faces of a smaller box 1.5 times (it is placed as its periodic images).
@@ -12,7 +12,7 @@
 //! 15 %); a body crossing a periodic face was cut off by the face and gained +1.3 mass per cell travelled.
 //! Tolerances: pool mass 0.02 and pool momentum 1e-3 of the impulse (margins over the measured 0.002 and 2e-5), fluid
 //! mass 0.01 per cell travelled and fluid momentum 1 % of the impulse (margins over the DDFs inside the solid cells,
-//! measured 0.002 and 0.7 %). Skipped without the FluidX3D helper or an OpenCL device.
+//! measured 0.002 and 0.7 %). Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 use omp::cfd::helper::{self, Helper};
@@ -34,8 +34,7 @@ struct Balance {
 fn balance(nx: u32, ny: u32, x0: f64, revox: u32, calls: u32) -> Balance {
     let (r, u) = (8.0f64, 0.1f64);
     let nu = u * 2.0 * r / (0.06 * 0.01 / 1.516e-5);
-    let mut h = Helper::spawn("omp-fluidx3d-2d").unwrap();
-    h.call("HELLO", None, T).unwrap();
+    let (mut h, _) = Helper::spawn_lbm().unwrap();
     h.call(&format!("INIT {nx} {ny} 1 {nu:e} 0 0 0 0 0 -1"), None, T).unwrap();
     let poly: Vec<f32> = (0..96)
         .flat_map(|i| {
@@ -67,8 +66,8 @@ fn balance(nx: u32, ny: u32, x0: f64, revox: u32, calls: u32) -> Balance {
 
 #[test]
 fn moving_body_keeps_mass_and_momentum_in_a_closed_box() {
-    if helper::locate("omp-fluidx3d-2d").is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     // (label, nx, ny, start x, revox, STEP calls of 8 LBM steps)

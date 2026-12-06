@@ -1,7 +1,7 @@
 //! Strong-coupling state checkpointing (`SAVE`, `RESTORE`, `docs/design/lbm_engine.md` §12).
 //!
-//! Protocol v2/v3 `SAVE` and `RESTORE` take zero arguments (`omp/cfd/PROTOCOL.md:359`,
-//! `lbm/PROTOCOL.md:105`): `SAVE` snapshots the live lattice buffers, time step `t`, `t_eval`,
+//! Protocol v3 `SAVE` and `RESTORE` take zero arguments (`lbm/PROTOCOL.md`):
+//! `SAVE` snapshots the live lattice buffers, time step `t`, `t_eval`,
 //! `VFORCE` sets, `IBM` marker sets, and `PSEED` particle sets in memory and replies with
 //! `@@OMP SAVED <bytes>`. `RESTORE` validates matching compatibility constraints plus `IBM` and
 //! `PSEED` set ids/counts and restores the lattice and structure-coupling state.
@@ -23,7 +23,7 @@ const SAVE_MAGIC: &[u8; 8] = b"OMPLBMSV";
 const SAVE_FORMAT_VERSION: u32 = 1;
 
 /// Validates whether strong-coupling `SAVE` / `RESTORE` is permitted for the active simulation
-/// configuration (`omp/cfd/omp_fluidx3d.cpp:2566-2575`, `docs/design/lbm_engine.md` §12).
+/// configuration (`lbm/PROTOCOL.md`, `docs/design/lbm_engine.md` §12).
 ///
 /// Returns `Some(reason)` when refused, where callers format:
 /// - on `SAVE`: `"SAVE: {reason}: the strong coupling supports immersed boundaries and resting objects only"`
@@ -57,7 +57,7 @@ pub fn save_refusal(
     None
 }
 
-/// Snapshot of one `IBM` marker set at `SAVE` time (`omp/cfd/omp_fluidx3d.cpp:2552`).
+/// Snapshot of one `IBM` marker set at `SAVE` time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedIbmSet {
     pub n: u32,
@@ -197,8 +197,7 @@ pub struct SavedState {
 
 impl SavedState {
     /// Verifies lattice geometry/mode compatibility and checks that active `IBM` and `PSEED`
-    /// set ids, counts, and allocation flags match the snapshot (`lbm/PROTOCOL.md:105`,
-    /// `omp/cfd/omp_fluidx3d.cpp:2626-2630`).
+    /// set ids, counts, and allocation flags match the snapshot (`lbm/PROTOCOL.md`).
     #[allow(clippy::too_many_arguments)]
     pub fn validate_restore_parity<'a, I, P>(
         &self,

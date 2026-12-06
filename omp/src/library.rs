@@ -63,7 +63,7 @@ pub enum Cat {
     Gas,
     /// chemistry, mixture thermodynamics and transport studies (`chem_*`, Cantera)
     Chemistry,
-    /// computational fluid dynamics: lattice Boltzmann flow domains, immersed bodies, rotors (`cfd_*`, FluidX3D)
+    /// computational fluid dynamics: lattice Boltzmann flow domains, immersed bodies, rotors (`cfd_*`, `omp-lbm`)
     Cfd,
     /// refrigeration and heat pump cycles with real refrigerants (`ref_*`, Cantera pure fluids)
     Refrigeration,
@@ -88,7 +88,7 @@ impl Cat {
             Cat::Thermal => "Heat transfer (lumped thermal network)",
             Cat::Gas => "Gas dynamics, combustion & engines (Cantera)",
             Cat::Chemistry => "Chemistry (Cantera)",
-            Cat::Cfd => "CFD (Lattice Boltzmann, FluidX3D)",
+            Cat::Cfd => "CFD (Lattice Boltzmann, omp-lbm)",
             Cat::Refrigeration => "Refrigeration & heat pumps (real refrigerants, Cantera)",
             Cat::Valvetrain => "Valvetrain (cams, followers, springs, hydraulic and camless actuation)",
         }
@@ -1904,7 +1904,7 @@ pub fn interface_points(c: &Component) -> Vec<(InterfaceDef, [f32; 2], [f32; 2])
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Physics {
     Acoustics,
-    /// computational fluid dynamics with the lattice Boltzmann method (FluidX3D, `cfd_*`)
+    /// computational fluid dynamics with the lattice Boltzmann method (`omp-lbm`, `cfd_*`)
     Cfd,
     Chemistry,
     Electric,
@@ -1957,7 +1957,7 @@ const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_b
 /// Physics libraries other than Chrono that compute components. The `chrono` text of such a
 /// component starts with "<library>: " followed by the primary object of that library
 /// (e.g. "Cantera: IdealGasReactor"); a text without such a prefix names a Chrono object.
-pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "FluidX3D", "omp-lbm", "Gas network", "Magnetics solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
+pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "omp-lbm", "Gas network", "Magnetics solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
 
 /// Splits a `chrono` text into (library, object).
 pub fn split_physics_ref(text: &'static str) -> (&'static str, &'static str) {

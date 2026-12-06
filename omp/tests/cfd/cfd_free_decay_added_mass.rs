@@ -1,14 +1,14 @@
 //! Forces on a moving body: a spring-mounted cylinder (D = 10 mm, mass ratio 10) oscillating across still air in the
-//! 2D lattice (FluidX3D). The fluid adds the displaced mass m_a = ρ·π·D²/4 per unit span, so the frequency drops from
+//! 2D lattice (`omp-lbm`). The fluid adds the displaced mass m_a = ρ·π·D²/4 per unit span, so the frequency drops from
 //! f_n = 2.5 Hz to f_n·√(m/(m + m_a)) ≈ 2.38 Hz, and the fluid damps the motion. A sign error or a missing term
-//! in the moving-boundary force makes the motion grow instead. Skipped without the FluidX3D helper or an OpenCL device.
+//! in the moving-boundary force makes the motion grow instead. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
 #[test]
 fn cylinder_free_decay_in_still_air() {
-    if omp::cfd::helper::locate("omp-fluidx3d-2d").is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no FluidX3D helper or no OpenCL device");
+    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
+        eprintln!("skipped: no omp-lbm helper or no compute device");
         return;
     }
     let mut p = demo_id("cfd_viv_2d");

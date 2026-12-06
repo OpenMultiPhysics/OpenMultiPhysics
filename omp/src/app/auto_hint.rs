@@ -346,6 +346,29 @@ pub fn resolve(
             "device" if int_v.is_some_and(|i| i < 0) => {
                 return Some(("fastest GPU".into(), "Automatic: FluidX3D selects the fastest available OpenCL device.".into()));
             }
+            "devices" if text_v.is_some_and(|s| s.trim().is_empty()) => {
+                let dev = match comp.params.get("device") {
+                    Some(Value::Int(i)) => *i,
+                    _ => -1,
+                };
+                if dev < 0 {
+                    return Some(("single (fastest GPU)".into(), "Empty: runs on a single device using the 'OpenCL device' setting (fastest GPU).".into()));
+                }
+                return Some((format!("single (device #{dev})"), format!("Empty: runs on a single device using 'OpenCL device' = {dev}.")));
+            }
+            "lattice" if text_v.is_some_and(|s| s.starts_with("Automatic")) => {
+                let dim3 = choice_str(comp, "dim").contains("3D") || eval_num(comp, "nz", ex, 1.0) > 1.0;
+                let lat = if dim3 { "D3Q19" } else { "D2Q9" };
+                return Some((lat.into(), format!("Automatic: selects {lat} based on domain dimension.")));
+            }
+            "precision" if text_v.is_some_and(|s| s.starts_with("Automatic")) => {
+                let dim3 = choice_str(comp, "dim").contains("3D") || eval_num(comp, "nz", ex, 1.0) > 1.0;
+                let prec = if dim3 { "FP16S" } else { "FP32" };
+                return Some((prec.into(), format!("Automatic: selects {prec} based on domain dimension.")));
+            }
+            "vol_cells" if int_v.is_some_and(|i| i <= 0) => {
+                return Some(("plane only".into(), "0 disables volume output; only the stored output plane is saved.".into()));
+            }
             "y_amb" if text_v.is_some_and(|s| s.trim().is_empty()) => {
                 let ox = project
                     .components

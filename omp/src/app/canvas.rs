@@ -269,7 +269,7 @@ pub fn comp_color_and_tag(
         }
         MapColorMode::Solver => match d.physics_lib() {
             "Cantera" => (Color32::from_rgb(58, 168, 108), "CANTERA", "Cantera"),
-            "FluidX3D" => (Color32::from_rgb(52, 126, 226), "FLUIDX3D", "FluidX3D"),
+            "FluidX3D" | "omp-lbm" => (Color32::from_rgb(52, 126, 226), "FLUIDX3D", "FluidX3D"),
             "Circuit engine" => (Color32::from_rgb(220, 84, 82), "CIRCUIT", "Circuit engine"),
             "Thermal network" => (Color32::from_rgb(230, 120, 44), "THERMAL", "Thermal network"),
             "Gas network" => (Color32::from_rgb(46, 176, 188), "GAS", "Gas network"),

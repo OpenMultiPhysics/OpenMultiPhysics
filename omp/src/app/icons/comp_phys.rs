@@ -39,7 +39,7 @@ kinds! {
     // chemistry
     "chem_equilibrium", "chem_properties", "chem_transport", "chem_ignition", "chem_flame", "chem_reactor",
     // computational fluid dynamics
-    "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe", "cfd_inlet",
+    "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe", "cfd_inlet", "cfd_liquid", "cfd_particles",
     // refrigeration and heat pumps
     "ref_compressor", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
     // valvetrains
@@ -725,6 +725,30 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.arrow([2.5, 12.0], [14.5, 12.0], 3.2);
             p.line([11.0, 8.5], [20.5, 5.5]);
             p.line([11.0, 15.5], [20.5, 18.5]);
+        }
+        "cfd_liquid" => {
+            // tank/region with a wavy VOF free surface and subtle liquid lines below
+            p.rect(3.0, 4.0, 21.0, 20.0, 1.5);
+            p.wave(3.0, 21.0, 11.0, 1.5, 2.0);
+            p.thin(|p| {
+                p.line([5.5, 15.0], [18.5, 15.0]);
+                p.line([7.0, 17.8], [17.0, 17.8]);
+            });
+        }
+        "cfd_particles" => {
+            // Lagrangian point particles with short motion trails
+            p.dot([6.5, 7.0], 1.5);
+            p.dot([16.0, 6.0], 1.4);
+            p.dot([12.0, 12.0], 1.6);
+            p.dot([18.5, 14.0], 1.4);
+            p.dot([7.5, 17.5], 1.5);
+            p.dot([16.0, 18.5], 1.4);
+            p.thin(|p| {
+                p.line([3.0, 8.0], [5.0, 7.3]);
+                p.line([8.0, 13.0], [10.3, 12.3]);
+                p.line([3.5, 18.5], [5.8, 17.8]);
+                p.line([12.8, 19.2], [14.5, 18.7]);
+            });
         }
 
         // ---------------------------------------------------------------- refrigeration (ISO 1219-style cycle symbols)

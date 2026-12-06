@@ -99,6 +99,14 @@ pub struct CfdView {
     pub plane: Option<usize>,
     /// position of the cut plane across the box (0: lower face, 1: upper face)
     pub plane_pos: f64,
+    /// draw φ = 0.5 VOF free-surface contour over the field map when available
+    pub free_surface: bool,
+    /// draw projected Lagrangian particles (`FieldFrame::particles`)
+    pub particles: bool,
+    /// color Lagrangian particles by speed (false: by particle set)
+    pub part_by_speed: bool,
+    /// draw Cartesian sub-domain partition boxes and labels
+    pub subdomains: bool,
     /// the field map can be hidden (streamlines, arrows, probes and solids stay)
     pub vis: FieldVis,
     cam: Cam,
@@ -113,6 +121,8 @@ pub struct CfdView {
     avg: Option<((usize, usize, usize, usize, PlaneKey), FieldFrame)>,
     /// (case, domain, frames ptr, frames len, frame or usize::MAX for the mean, plane) → streamlines
     lines: Option<((usize, usize, usize, usize, usize, PlaneKey), Lines)>,
+    /// (case, domain, frames ptr, frames len, frame or usize::MAX for the mean, plane) → φ = 0.5 contour segments
+    contour: Option<((usize, usize, usize, usize, usize, PlaneKey), Vec<([f32; 2], [f32; 2])>)>,
 }
 
 impl Default for CfdView {
@@ -128,6 +138,10 @@ impl Default for CfdView {
             plot: true,
             plane: None,
             plane_pos: 0.5,
+            free_surface: true,
+            particles: true,
+            part_by_speed: true,
+            subdomains: false,
             vis: FieldVis::default(),
             cam: Cam::default(),
             qs: QSel::default(),
@@ -137,6 +151,7 @@ impl Default for CfdView {
             range: None,
             avg: None,
             lines: None,
+            contour: None,
         }
     }
 }
@@ -310,7 +325,68 @@ fn mean_frame(d: &DomainViz, cut: Option<(usize, f64)>) -> Option<FieldFrame> {
         surf_p: last.surf_p.clone(),
         vol: None,
         extra: extra.into_iter().map(|v| omp::cfd::viz::ExtraPlane { v: mean(v) }).collect(),
+        particles: last.particles.clone(),
     })
+}
+
+/// Marching-squares contour segments of `phi = 0.5` in pixel coordinates (skipping solid cells).
+fn phi_contour(fr: &FieldFrame, phi: &[f32]) -> Vec<([f32; 2], [f32; 2])> {
+    let (w, h) = (fr.w, fr.h);
+    if w < 2 || h < 2 || phi.len() != w * h || fr.solid.len() != w * h {
+        return vec![];
+    }
+    let lerp = |pa: [f32; 2], pb: [f32; 2], va: f32, vb: f32| -> [f32; 2] {
+        let t = if (vb - va).abs() > 1e-12 { ((0.5 - va) / (vb - va)).clamp(0.0, 1.0) } else { 0.5 };
+        [pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1])]
+    };
+    let mut segs = Vec::new();
+    for j in 0..h - 1 {
+        for i in 0..w - 1 {
+            let n00 = j * w + i;
+            let n10 = n00 + 1;
+            let n11 = n00 + w + 1;
+            let n01 = n00 + w;
+            if fr.solid[n00] > 127 || fr.solid[n10] > 127 || fr.solid[n11] > 127 || fr.solid[n01] > 127 {
+                continue;
+            }
+            let (v0, v1, v2, v3) = (phi[n00], phi[n10], phi[n11], phi[n01]);
+            if !(v0.is_finite() && v1.is_finite() && v2.is_finite() && v3.is_finite()) {
+                continue;
+            }
+            let case = (v0 >= 0.5) as u8 | (((v1 >= 0.5) as u8) << 1) | (((v2 >= 0.5) as u8) << 2) | (((v3 >= 0.5) as u8) << 3);
+            if case == 0 || case == 15 {
+                continue;
+            }
+            let (x0, y0) = (i as f32, j as f32);
+            let p0 = [x0, y0];
+            let p1 = [x0 + 1.0, y0];
+            let p2 = [x0 + 1.0, y0 + 1.0];
+            let p3 = [x0, y0 + 1.0];
+            let edge = |e: u8| -> [f32; 2] {
+                match e {
+                    0 => lerp(p0, p1, v0, v1),
+                    1 => lerp(p1, p2, v1, v2),
+                    2 => lerp(p3, p2, v3, v2),
+                    _ => lerp(p0, p3, v0, v3),
+                }
+            };
+            let pairs: &[(u8, u8)] = match case {
+                1 | 14 => &[(3, 0)],
+                2 | 13 => &[(0, 1)],
+                3 | 12 => &[(3, 1)],
+                4 | 11 => &[(1, 2)],
+                6 | 9 => &[(0, 2)],
+                7 | 8 => &[(3, 2)],
+                5 => if 0.25 * (v0 + v1 + v2 + v3) >= 0.5 { &[(3, 2), (0, 1)] } else { &[(3, 0), (1, 2)] },
+                10 => if 0.25 * (v0 + v1 + v2 + v3) >= 0.5 { &[(3, 0), (1, 2)] } else { &[(3, 2), (0, 1)] },
+                _ => &[],
+            };
+            for &(a, b) in pairs {
+                segs.push((edge(a), edge(b)));
+            }
+        }
+    }
+    segs
 }
 
 /// Evenly spread streamlines of the in-plane velocity (pixel coordinates, RK2 both ways from seeds on a
@@ -433,6 +509,7 @@ impl CfdView {
         self.range = None;
         self.avg = None;
         self.lines = None;
+        self.contour = None;
         self.qs.reset();
         self.sel = None;
         self.cam.fitted = false;
@@ -450,6 +527,7 @@ impl CfdView {
         self.qs.reset();
         self.sel = None;
         self.cam.fitted = false;
+        self.subdomains = d.subdomains.len() > 1;
         if d.thermal {
             self.field = CField::Temperature;
         }
@@ -483,6 +561,7 @@ impl CfdView {
             if ui.radio(self.domain == i, &d.comp).on_hover_text(format!("{}×{}×{} cells, Δx = {} m, LBM Δt = {}, reference speed {} m/s, {} frames", d.cells[0], d.cells[1], d.cells[2], fmt2(d.dx), viewkit::fmt_time(d.dt), fmt2(d.u_ref), d.frames.len())).clicked() {
                 self.domain = i;
                 self.tex = None;
+                self.contour = None;
                 self.cam.fitted = false;
             }
         }
@@ -554,6 +633,25 @@ impl CfdView {
             ui.selectable_value(&mut self.overlay, Overlay::Streamlines, "streamlines");
         });
         ui.checkbox(&mut self.probes, "Probes (with their values)");
+        let has_phi = d.free_surface || d.extras.iter().any(|m| m.name == "fill fraction φ");
+        if has_phi {
+            ui.checkbox(&mut self.free_surface, "Free surface (φ = 0.5)");
+        }
+        let has_parts = !d.part_sets.is_empty() || d.frames.iter().any(|f| !f.particles.is_empty());
+        if has_parts {
+            ui.checkbox(&mut self.particles, "Lagrangian particles");
+            if self.particles {
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label("Color");
+                    ui.selectable_value(&mut self.part_by_speed, true, "by speed");
+                    ui.selectable_value(&mut self.part_by_speed, false, "by set");
+                });
+            }
+        }
+        if !d.subdomains.is_empty() {
+            ui.checkbox(&mut self.subdomains, "Sub-domains");
+        }
         ui.checkbox(&mut self.plot, "Graphs of the checked quantities");
         ui.separator();
         ui.label(RichText::new("Objects & Domain").strong());
@@ -754,6 +852,100 @@ impl CfdView {
                 }
             }
             _ => {}
+        }
+        if self.free_surface
+            && let Some(phi_idx) = d.extras.iter().position(|m| m.name == "fill fraction φ")
+            && fr.extra.get(phi_idx).is_some_and(|e| e.v.len() == fr.w * fr.h)
+        {
+            let ck = (case, self.domain, fptr, flen, fi, pkey);
+            if self.contour.as_ref().is_none_or(|(k2, _)| *k2 != ck) {
+                self.contour = Some((ck, phi_contour(fr, &fr.extra[phi_idx].v)));
+            }
+            if let Some((_, segs)) = &self.contour {
+                let halo = Stroke::new(2.6, Color32::from_black_alpha(135));
+                let stroke = Stroke::new(1.5, Color32::from_rgb(235, 250, 255));
+                for &(a, b) in segs {
+                    let (pa, pb) = (px(a), px(b));
+                    cp.line_segment([pa, pb], halo);
+                    cp.line_segment([pa, pb], stroke);
+                }
+            }
+        }
+        if self.subdomains && !d.subdomains.is_empty() {
+            let na = d.axes[2];
+            let plane_w = fr.lo(d.axes)[na] + d.plane_at;
+            let pill_bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 215) };
+            for (si, sd) in d.subdomains.iter().enumerate() {
+                if d0.dim3 && (plane_w < sd.lo[na] - 1e-6 || plane_w > sd.hi[na] + 1e-6) {
+                    continue;
+                }
+                let a0 = sd.lo[d.axes[0]] - fr.origin[0];
+                let a1 = sd.hi[d.axes[0]] - fr.origin[0];
+                let b0 = sd.lo[d.axes[1]] - fr.origin[1];
+                let b1 = sd.hi[d.axes[1]] - fr.origin[1];
+                if a1 <= a0 || b1 <= b0 {
+                    continue;
+                }
+                let sr = Rect::from_two_pos(to_screen([a0, b0]), to_screen([a1, b1]));
+                let col = viewkit::pal(si);
+                cp.rect_stroke(sr, 0.0, Stroke::new(1.4, col.gamma_multiply(0.85)), StrokeKind::Inside);
+                let lbl = if sd.device_id >= 0 {
+                    format!("S{} · GPU {}", sd.sid, sd.device_id)
+                } else {
+                    format!("S{}", sd.sid)
+                };
+                let gl = cp.layout_no_wrap(lbl, FontId::proportional(10.5), col);
+                let rr = Align2::LEFT_TOP.anchor_size(sr.left_top() + Vec2::new(5.0, 4.0), gl.size());
+                if img_r.expand(4.0).intersects(rr) {
+                    cp.rect_filled(rr.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(3), pill_bg);
+                    cp.galley(rr.min, gl, col);
+                }
+            }
+        }
+        if self.particles && !fr.particles.is_empty() {
+            let part_cmap = self.cmap.unwrap_or(Colormap::Turbo);
+            let v_max = if self.part_by_speed {
+                fr.particles
+                    .iter()
+                    .flat_map(|pf| pf.vel.iter())
+                    .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+                    .fold(0.0_f32, f32::max)
+                    .max(1e-6)
+            } else {
+                1.0
+            };
+            let outline = Stroke::new(0.8, Color32::from_black_alpha(180));
+            for (idx, pf) in fr.particles.iter().enumerate() {
+                let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
+                let set_col = match set_meta {
+                    Some(s) if d.part_sets.len() <= 2 => {
+                        if s.coupled { Color32::from_rgb(245, 195, 65) } else { Color32::from_rgb(80, 210, 175) }
+                    }
+                    _ => viewkit::pal(idx),
+                };
+                for (k, pos) in pf.pos.iter().enumerate() {
+                    if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+                        continue;
+                    }
+                    let pa = pos[d.axes[0]] as f64 - fr.origin[0];
+                    let pb = pos[d.axes[1]] as f64 - fr.origin[1];
+                    let s = to_screen([pa, pb]);
+                    if !img_r.expand(4.0).contains(s) {
+                        continue;
+                    }
+                    let col = if self.part_by_speed
+                        && let Some(v) = pf.vel.get(k)
+                    {
+                        let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                        let c = part_cmap.eval((sp / v_max).clamp(0.0, 1.0) as f64);
+                        Color32::from_rgb(c[0], c[1], c[2])
+                    } else {
+                        set_col
+                    };
+                    cp.circle_filled(s, 3.0, col);
+                    cp.circle_stroke(s, 3.0, outline);
+                }
+            }
         }
         if self.probes {
             let visible_probes: Vec<(String, [f64; 2])> = if d0.dim3 && !d0.probes3.is_empty() {

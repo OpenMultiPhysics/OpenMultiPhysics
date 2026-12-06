@@ -52,9 +52,44 @@ pub struct DomainViz {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surfs: Vec<SurfViz>,
     /// scalar fields beyond the flow quantities (chemistry: species mass / mole fractions, heat release rate, mixture
-    /// temperature, ...): name and unit of every field, in the order of `FieldFrame::extra` / `VolFrame::extra`
+    /// temperature, VOF fill fraction φ, ...): name and unit of every field, in the order of `FieldFrame::extra` / `VolFrame::extra`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<ExtraMeta>,
+    /// whether free-surface VOF tracking (`fs=1`) was active on this domain
+    #[serde(default)]
+    pub free_surface: bool,
+    /// Cartesian sub-domains emitted on `START` (world-meter bounds `[lo, hi]`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subdomains: Vec<SubdomainViz>,
+    /// Lagrangian particle sets attached to this domain
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_sets: Vec<PartSetViz>,
+}
+
+/// One sub-domain partition reported on `START` (bounds in world meters from `dom.lo + offset * dx`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SubdomainViz {
+    pub sid: u32,
+    pub device_id: i32,
+    pub runtime: String,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+}
+
+/// Metadata of one Lagrangian particle set of a domain.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PartSetViz {
+    pub comp: String,
+    pub id: u16,
+    pub coupled: bool,
+}
+
+/// Active particle positions [m, world] and velocities [m/s, world] of one set at a [`FieldFrame`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PartFrame {
+    pub set_id: u16,
+    pub pos: Vec<[f32; 3]>,
+    pub vel: Vec<[f32; 3]>,
 }
 
 /// Name, unit and grouping of an extra scalar field of a domain (see [`DomainViz::extras`]).
@@ -205,6 +240,9 @@ pub struct FieldFrame {
     /// extra scalar planes, one per entry of `DomainViz::extras` (empty without them)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<ExtraPlane>,
+    /// active particle states per `PartSetViz` at this frame
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub particles: Vec<PartFrame>,
 }
 
 /// The fluid box of a frame box-filtered to `n` blocks (index (k·n[1] + j)·n[0] + i, block centers at
@@ -410,6 +448,9 @@ impl DomainViz {
             size: self.size,
             plane_at: at,
             extras: self.extras.clone(),
+            free_surface: self.free_surface,
+            subdomains: self.subdomains.clone(),
+            part_sets: self.part_sets.clone(),
             ..Default::default()
         }
     }
@@ -439,7 +480,7 @@ impl FieldFrame {
         let temp = if vol.temp.len() == nb { vol.temp.decode() } else { vec![] };
         let solid: Vec<f32> = vol.solid.iter().map(|s| *s as f32).collect();
         let extra: Vec<Vec<f32>> = vol.extra.iter().map(|q| if q.len() == nb { q.decode() } else { vec![] }).collect();
-        let mut o = FieldFrame { t: self.t, w, h, origin: [lo[ha], lo[va]], lo_n: lo[normal], poses: self.poses.clone(), surf_p: self.surf_p.clone(), ..Default::default() };
+        let mut o = FieldFrame { t: self.t, w, h, origin: [lo[ha], lo[va]], lo_n: lo[normal], poses: self.poses.clone(), surf_p: self.surf_p.clone(), particles: self.particles.clone(), ..Default::default() };
         for f in [&mut o.ua, &mut o.ub, &mut o.un, &mut o.p] {
             f.reserve(w * h);
         }
@@ -609,7 +650,7 @@ mod tests {
     #[test]
     fn packed_planes_roundtrip() {
         let ua: Vec<f32> = (0..500).map(|i| ((i as f32) * 0.37).sin() * 3.0 - 1.0).collect();
-        let fr = FieldFrame { t: 1.5, w: 25, h: 20, origin: [0.1, -0.2], ua: ua.clone(), ub: vec![0.25; 500], un: vec![], p: ua.iter().map(|x| x * 100.0).collect(), temp: vec![], solid: (0..500).map(|i| (i % 256) as u8).collect(), lo_n: 0.0, poses: vec![], surf_p: vec![], vol: None, extra: vec![] };
+        let fr = FieldFrame { t: 1.5, w: 25, h: 20, origin: [0.1, -0.2], ua: ua.clone(), ub: vec![0.25; 500], un: vec![], p: ua.iter().map(|x| x * 100.0).collect(), temp: vec![], solid: (0..500).map(|i| (i % 256) as u8).collect(), lo_n: 0.0, poses: vec![], surf_p: vec![], vol: None, extra: vec![], particles: vec![] };
         let js = serde_json::to_string(&fr).unwrap();
         let back: FieldFrame = serde_json::from_str(&js).unwrap();
         let span = 6.0;

@@ -1282,7 +1282,7 @@ pub fn role_size(c: &Component) -> [f32; 2] {
         "vehicle_wheeled" | "vehicle_tracked" | "vehicle_json" | "vehicle_custom" | "veh_chassis" => [144.0, 100.0],
         "fe_line" | "fe_shell" | "fe_solid" | "peri_solid" | "granular" | "particle_cloud" => [112.0, 72.0],
         "cfd_domain" | "wbm_acoustics" | "ac_domain" | "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d" => [140.0, 96.0],
-        "cfd_rotor" | "cfd_body" => [92.0, 68.0],
+        "cfd_rotor" | "cfd_body" | "cfd_liquid" | "cfd_particles" => [92.0, 68.0],
         "gas_cylinder" => [104.0, 80.0],
         "el_foc" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" | "el_vhz" | "el_thermostat" | "ctl_pid" | "gas_ecu" => [104.0, 64.0],
         "el_inverter3" | "el_hbridge" | "el_pmsm" | "el_induction" | "el_dc_motor" | "el_battery" | "el_saturable_inductor" | "el_solenoid" | "mag_core" | "mag_winding" | "ref_compressor" | "ref_condenser" | "ref_evaporator" | "gas_combustor" | "gas_compressor" | "gas_turbine" | "engine" | "gearbox" | "planetary" | "clutch" | "hydraulic_actuator" | "chem_reactor" | "chem_flame" | "veh_engine" | "veh_driveline" | "veh_transmission" => [96.0, 72.0],

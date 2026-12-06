@@ -10,12 +10,12 @@
 
 use super::acoustic;
 use super::coupling;
-use super::defs::{detailed, fluid_props, is_cfd, BCS, BODY_SOURCES, COUPLINGS, DIMS, FACES, FSI_MODES, HEAT_MODES, INLET, OPENINGS, ROTOR_MODELS};
+use super::defs::{detailed, fluid_props, is_cfd, BCS, BODY_SOURCES, COUPLINGS, DIMS, FACES, FSI_MODES, HEAT_MODES, INLET, LATTICES, LIQUID, LIQUID_SOURCES, OPENINGS, PARTICLES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS, ROTOR_MODELS};
 use super::fsi::{self, mass_props, Anchor, Flex, FlexKind, Markers};
 use super::geom::{self, add, cross, dot, norm, qaxis, qconj, qmul, qrot, scale, sub, unit, Tri, V3};
-use super::helper::{self, Helper, Reply};
+use super::helper::{self, DeviceInfo, Helper, Reply};
 use super::react::{self, REACTIONS};
-use super::viz::{CfdViz, DomainViz, ExtraMeta, ExtraPlane, FieldFrame, ObjKind, ObjViz, ProbeViz, QField, SurfFrame, SurfViz, VolFrame};
+use super::viz::{CfdViz, DomainViz, ExtraMeta, ExtraPlane, FieldFrame, ObjKind, ObjViz, PartFrame, PartSetViz, ProbeViz, QField, SubdomainViz, SurfFrame, SurfViz, VolFrame};
 use crate::assemble::{euler_quat, Ctx, NodeSet, Probe, P};
 use crate::chrono::{FrameRef, Sim};
 use crate::model::{FnSpec, Project, StudyKind};
@@ -434,6 +434,27 @@ struct Dom {
     cpl_iters: f64,
     cpl_res: f64,
     saved: Option<DomSaved>,
+    /// free-surface VOF mode (`fs=1`) and last step metrics (`liquid mass` [kg], `liquid volume` [m³], `interface cells` [-])
+    free_surface: bool,
+    fs_mass: f64,
+    fs_vol: f64,
+    fs_iface: f64,
+    /// Lagrangian particle sets attached to this domain
+    part_sets: Vec<PartSet>,
+}
+
+/// One Lagrangian particle set (`PSEED` id `0..=255`) and its last-step statistics.
+#[derive(Clone)]
+struct PartSet {
+    comp: String,
+    id: u16,
+    m_p: f64,
+    active_count: f64,
+    mean_pos: [f64; 3],
+    mean_vel: [f64; 3],
+    mean_speed: f64,
+    max_speed: f64,
+    kinetic_energy: f64,
 }
 
 /// Per-object state mutated during a strong-FSI sub-iteration.
@@ -469,6 +490,8 @@ struct DomSaved {
     last_gf: V3,
     /// per-object coupling, thermal, resting-pose and rotor state at the save (in the order of `objs`)
     objs: Vec<ObjSaved>,
+    fs_metrics: (f64, f64, f64),
+    part_sets: Vec<PartSet>,
 }
 
 /// Reactions of the transported species in a lattice and what they did in the last step.
@@ -634,6 +657,187 @@ fn connected_comp_iface(project: &Project, comp: u32, iface: &str) -> Option<(u3
             None
         }
     })
+}
+
+/// Deterministic SplitMix64 generator returning uniform values in `[0, 1)`.
+fn next_u01(state: &mut u64) -> f64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn point_in_poly_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n.saturating_sub(1);
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        let intersect = ((yi > p[1]) != (yj > p[1]))
+            && (p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn ray_x_hits_tri(p: V3, t: &Tri) -> bool {
+    let (v0, v1, v2) = (t[0], t[1], t[2]);
+    let e1 = sub(v1, v0);
+    let e2 = sub(v2, v0);
+    // ray direction d = (1, 0, 0) => d x e2 = (0, -e2_z, e2_y)
+    let h = [0.0, -e2[2], e2[1]];
+    let a = dot(e1, h);
+    if a.abs() < 1e-14 {
+        return false;
+    }
+    let f = 1.0 / a;
+    let s = sub(p, v0);
+    let u = f * dot(s, h);
+    if !(0.0..=1.0).contains(&u) {
+        return false;
+    }
+    let q = cross(s, e1);
+    let v = f * q[0];
+    if v < 0.0 || u + v > 1.0 {
+        return false;
+    }
+    let dist = f * dot(e2, q);
+    dist > 1e-12
+}
+
+fn point_in_mesh_3d(p: V3, mesh: &[Tri]) -> bool {
+    let mut hits = 0usize;
+    for t in mesh {
+        if ray_x_hits_tri(p, t) {
+            hits += 1;
+        }
+    }
+    hits % 2 == 1
+}
+
+/// Generates deterministic world-meter initial positions `[x, y, z]` for a `cfd_particles` component.
+/// `limit`: optional cap (used by 3D scene preview for large particle counts).
+pub(super) fn seed_particle_positions(
+    project: &Project,
+    case: usize,
+    comp: &crate::model::Component,
+    dim3: bool,
+    z_plane: f64,
+    limit: Option<usize>,
+) -> Result<Vec<V3>, String> {
+    let mp = P { comp, project, case };
+    let total = mp.int("count")?;
+    if total <= 0 {
+        return Err(format!("{}: particle count must be positive ({total})", comp.name));
+    }
+    let total = total as usize;
+    let n = limit.map_or(total, |cap| total.min(cap));
+    let mut rng = (mp.int("seed")? as u64) ^ 0xA076_1D64_78BD_642F;
+    let region = mp.choice("region");
+    if region == PARTICLE_REGIONS[1] {
+        let mut c = mp.vec3("center")?;
+        if !dim3 {
+            c[2] = z_plane;
+        }
+        return Ok(vec![c; n]);
+    }
+    if region == PARTICLE_REGIONS[0] {
+        let c = mp.vec3("center")?;
+        let sz = mp.vec3("size")?;
+        if sz[0] < 0.0 || sz[1] < 0.0 || (dim3 && sz[2] < 0.0) {
+            return Err(format!("{}: seed box size must be non-negative", comp.name));
+        }
+        let mut pts = Vec::with_capacity(n);
+        for _ in 0..n {
+            let x = c[0] + (next_u01(&mut rng) - 0.5) * sz[0];
+            let y = c[1] + (next_u01(&mut rng) - 0.5) * sz[1];
+            let z = if dim3 { c[2] + (next_u01(&mut rng) - 0.5) * sz[2] } else { z_plane };
+            pts.push([x, y, z]);
+        }
+        return Ok(pts);
+    }
+    // Geometry asset
+    let Some(gr) = &comp.geom else {
+        return Err(format!("{}: bind a Geometry Asset for seed region '{}'", comp.name, PARTICLE_REGIONS[2]));
+    };
+    let asset = project
+        .geometry(gr.asset_id)
+        .ok_or_else(|| format!("{}: Geometry Asset #{} not found", comp.name, gr.asset_id))?;
+    let (mesh, poly, _) = asset_to_cfd_geom(project, case, asset, dim3, None)?;
+    if dim3 {
+        if mesh.is_empty() {
+            return Err(format!("{}: bound Geometry Asset produced an empty 3D mesh", comp.name));
+        }
+        let (lo, hi) = geom::bounds(&mesh);
+        let mut pts = Vec::with_capacity(n);
+        let max_tries = (n * 500).max(10_000);
+        let mut tries = 0usize;
+        while pts.len() < n && tries < max_tries {
+            tries += 1;
+            let p = [
+                lo[0] + next_u01(&mut rng) * (hi[0] - lo[0]),
+                lo[1] + next_u01(&mut rng) * (hi[1] - lo[1]),
+                lo[2] + next_u01(&mut rng) * (hi[2] - lo[2]),
+            ];
+            if point_in_mesh_3d(p, &mesh) {
+                pts.push(p);
+            }
+        }
+        if pts.len() < n {
+            return Err(format!("{}: bound Geometry Asset has zero or degenerate interior volume for particle seeding", comp.name));
+        }
+        Ok(pts)
+    } else {
+        if poly.len() < 3 {
+            return Err(format!("{}: bound Geometry Asset produced an empty 2D polygon", comp.name));
+        }
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in &poly {
+            lo[0] = lo[0].min(p[0]);
+            lo[1] = lo[1].min(p[1]);
+            hi[0] = hi[0].max(p[0]);
+            hi[1] = hi[1].max(p[1]);
+        }
+        let mut pts = Vec::with_capacity(n);
+        let max_tries = (n * 500).max(10_000);
+        let mut tries = 0usize;
+        while pts.len() < n && tries < max_tries {
+            tries += 1;
+            let x = lo[0] + next_u01(&mut rng) * (hi[0] - lo[0]);
+            let y = lo[1] + next_u01(&mut rng) * (hi[1] - lo[1]);
+            if point_in_poly_2d([x, y], &poly) {
+                pts.push([x, y, z_plane]);
+            }
+        }
+        if pts.len() < n {
+            return Err(format!("{}: bound Geometry Asset has zero or degenerate 2D area for particle seeding", comp.name));
+        }
+        Ok(pts)
+    }
+}
+
+/// Parses comma-separated non-negative device ids (empty string -> empty Vec).
+fn parse_device_ids(raw: &str) -> Result<Vec<i32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut ids = Vec::new();
+    for tok in trimmed.split(',') {
+        let t = tok.trim();
+        let id = t.parse::<i32>().map_err(|_| format!("invalid device id '{t}' in devices list '{raw}' (expected comma-separated non-negative integers)"))?;
+        if id < 0 {
+            return Err(format!("device id {id} in '{raw}' must be >= 0"));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 /// Center and extent `[dx, dy, dz]` of a `cfd_domain` from its bound `GeometryAsset`
@@ -1426,6 +1630,30 @@ pub(crate) fn build(
             return Err(ctx("density and viscosity must be positive".into()));
         }
         let thermal_on = dp.boolean("thermal");
+        let free_surface = dp.boolean("free_surface");
+        let sigma_phys = if free_surface { dp.num("surface_tension")?.max(0.0) } else { 0.0 };
+        let lattice_choice = dp.choice("lattice");
+        let precision_choice = dp.choice("precision");
+        let dev_ids = parse_device_ids(&dp.text("devices")).map_err(ctx)?;
+        if !dim3 && lattice_choice == LATTICES[2] {
+            return Err(ctx("D3Q27 is only supported in 3D domains".into()));
+        }
+        let lattice_opt = if !dim3 {
+            "D2Q9"
+        } else if lattice_choice == LATTICES[2] {
+            "D3Q27"
+        } else {
+            "D3Q19"
+        };
+        let fp_opt = if precision_choice == PRECISIONS[1] {
+            "FP32"
+        } else if precision_choice == PRECISIONS[2] {
+            "FP16S"
+        } else if dim3 {
+            "FP16S"
+        } else {
+            "FP32"
+        };
         // passive temperature (a transported scalar of the helper): lattice temperature 1 + (T − T0) / 1 K
         let passive = !thermal_on && dp.boolean("passive_t");
         let t0 = dp.num("T0")?;
@@ -1437,6 +1665,17 @@ pub(crate) fn build(
         let dir = if dim3 { dir } else { unit([dir[0], dir[1], 0.0]) };
         // objects wired to this domain
         let members: Vec<&crate::model::Component> = project.components.iter().filter(|c| is_cfd(&c.kind) && c.kind != "cfd_domain" && connected_domain(project, c.id).contains(&d.id)).collect();
+        let has_particles = members.iter().any(|c| c.kind == PARTICLES);
+        let has_liquid = members.iter().any(|c| c.kind == LIQUID);
+        let any_coupled_particles = members.iter().any(|c| {
+            c.kind == PARTICLES && P { comp: c, project, case }.choice("mode") == PARTICLE_MODES[1]
+        });
+        let needs_v3 = (dim3 && lattice_choice != LATTICES[0])
+            || precision_choice != PRECISIONS[0]
+            || free_surface
+            || !dev_ids.is_empty()
+            || has_particles
+            || has_liquid;
         // temperature scale of the thermal lattice (lattice temperature θ = 1 + (T − T0)/t_span): the 3D lattice stores
         // its temperature DDFs in FP16, whose rest population overflows at |θ − 1| = 8; the largest difference to T0
         // known before the run sizes it (heat interfaces wired to the network are re-attached below)
@@ -1545,6 +1784,9 @@ pub(crate) fn build(
             if buoy {
                 u_ref = u_ref.max((norm(g_dom) * beta * dt_buoy * longest).sqrt());
             }
+            if free_surface && norm(g_dom) > 0.0 {
+                u_ref = u_ref.max((norm(g_dom) * longest).sqrt());
+            }
             if u_ref <= 0.0 {
                 u_ref = 1.0;
                 cx.log.push(format!("{name}: no free stream, rotor, inlet or buoyancy sets the flow speed: reference speed 1 m/s (set 'Reference speed' for the flow you expect)"));
@@ -1559,7 +1801,16 @@ pub(crate) fn build(
         // FluidX3D relaxes its D3Q7 temperature DDFs with τ_T = 2·α + 1/2, but its lattice speed of sound is
         // c_s² = 1/4, so the diffusivity is c_s²·(τ_T − 1/2) = α/2: it gets twice the diffusivity (τ_T = 4·α_lat + 1/2)
         let alpha_fx = 2.0 * alpha_lat;
-        let f_lat = if buoy { scale(g_dom, dt * dt / dx) } else { [0.0; 3] };
+        let g_confined = gravity_confined(&dp, dim3, g_dom);
+        let need_vol_g = buoy
+            || (free_surface && norm(g_dom) > 0.0)
+            || (!free_surface && !thermal_on && g_confined && any_coupled_particles && norm(g_dom) > 0.0);
+        if !free_surface && !thermal_on && any_coupled_particles && norm(g_dom) > 0.0 && !g_confined {
+            cx.log.push(format!(
+                "{name}: warning: coupled particles have gravity along an open/periodic axis: fluid body gravity is suppressed so the open domain does not drain (particle settling weight omitted unless bounded by 'No-slip walls' along gravity)"
+            ));
+        }
+        let f_lat = if need_vol_g { scale(g_dom, dt * dt / dx) } else { [0.0; 3] };
         let f_lat = if dim3 { f_lat } else { [f_lat[0], f_lat[1], 0.0] };
         // stability of the single-relaxation-time lattice: the 2D lattice has no subgrid model, so τ close to 0.5
         // (a cell Reynolds number u_lat/ν_lat above ~30) makes it diverge; the temperature field has no subgrid
@@ -1590,17 +1841,43 @@ pub(crate) fn build(
         };
         let lo = sub(center, scale([n[0] as f64 * dx, n[1] as f64 * dx, n[2] as f64 * dx], 0.5));
         // ---- helper and lattice
-        let mut h = Helper::spawn(helper::variant(dim3, thermal_on)).map_err(ctx)?;
-        let hello = h.call("HELLO", None, T_CMD).map_err(ctx)?;
-        let ver = hello.first("HELLO").map(|f| f.join(" ")).unwrap_or_default();
+        let (mut h, ver) = Helper::spawn_for(dim3, thermal_on, needs_v3).map_err(ctx)?;
+        let is_v3 = ver.contains("proto=3");
+        if lattice_opt == "D3Q27" && !ver.contains("D3Q27") {
+            return Err(ctx(format!("the CFD helper '{}' does not support D3Q27 ({ver})", h.name)));
+        }
+        if free_surface && !ver.contains("fs=1") {
+            return Err(ctx(format!("the CFD helper '{}' does not support free-surface VOF (fs=1) ({ver})", h.name)));
+        }
+        if has_particles && !ver.contains("part=1") {
+            return Err(ctx(format!("the CFD helper '{}' does not support Lagrangian particles (part=1) ({ver})", h.name)));
+        }
+        if dev_ids.len() > 1 && !ver.contains("mgpu=1") {
+            return Err(ctx(format!("the CFD helper '{}' does not support multi-GPU / sub-domain splitting (mgpu=1) ({ver})", h.name)));
+        }
         // a device named in the domain wins; otherwise the one assigned to this case (parallel cases), else the helper's choice
         let device = match dp.int("device")? {
             d if d >= 0 => d,
             d => CASE_DEVICE.with(|c| c.get()).unwrap_or(d),
         };
-        let init = h
-            .call(&format!("INIT {} {} {} {:e} {:e} {:e} {:e} {:e} {:e} {}", n[0], n[1], n[2], nu_lat, f_lat[0], f_lat[1], f_lat[2], alpha_fx, beta_lat, device), None, T_INIT)
-            .map_err(ctx)?;
+        let mut init_cmd = format!(
+            "INIT {} {} {} {:e} {:e} {:e} {:e} {:e} {:e} {}",
+            n[0], n[1], n[2], nu_lat, f_lat[0], f_lat[1], f_lat[2], alpha_fx, beta_lat, device
+        );
+        if is_v3 {
+            init_cmd.push_str(&format!(
+                " lattice={lattice_opt} fp={fp_opt} thermal={}",
+                usize::from(thermal_on)
+            ));
+            if free_surface {
+                init_cmd.push_str(" fs=1");
+            }
+            if !dev_ids.is_empty() {
+                let s = dev_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+                init_cmd.push_str(&format!(" devices={s}"));
+            }
+        }
+        let init = h.call(&init_cmd, None, T_INIT).map_err(ctx)?;
         let ok = init.first("OK").map(|f| f.join(" ")).unwrap_or_default();
         let any_ibm = members.iter().any(|m| {
             let mp = P { comp: m, project, case };
@@ -1635,8 +1912,8 @@ pub(crate) fn build(
         let okf: Vec<&str> = ok.split_whitespace().collect();
         let dev_name = if okf.len() > 7 { okf[7..].join(" ") } else { "?".into() };
         cx.log.push(format!(
-            "{name}: FluidX3D {} lattice {}×{}×{} = {} cells, Δx = {} m, LBM Δt = {} s (reference speed {} m/s {why}, lattice velocity {}), τ = {}, Re per cell = {}, device {} ({})",
-            if dim3 { "D3Q19" } else { "D2Q9" },
+            "{name}: {} {lattice_opt} ({fp_opt}) lattice {}×{}×{} = {} cells, Δx = {} m, LBM Δt = {} s (reference speed {} m/s {why}, lattice velocity {}), τ = {}, Re per cell = {}, device {} ({})",
+            if is_v3 { "omp-lbm" } else { "FluidX3D" },
             n[0],
             n[1],
             n[2],
@@ -1828,6 +2105,11 @@ pub(crate) fn build(
             cpl_iters: 0.0,
             cpl_res: 0.0,
             saved: None,
+            free_surface,
+            fs_mass: 0.0,
+            fs_vol: 0.0,
+            fs_iface: 0.0,
+            part_sets: vec![],
         };
         if follow.is_some() {
             if thermal_on {
@@ -1840,14 +2122,191 @@ pub(crate) fn build(
         }
         // ---- objects (and their geometry for the 3D view of the results, in the order of `dom.objs`)
         let mut next_id: u8 = 0;
+        let mut next_part_id: u16 = 0;
         let mut shapes: Vec<ObjViz> = vec![];
         let mut probes3: Vec<ProbeViz> = vec![];
         let mut surfs: Vec<SurfViz> = vec![];
+        let mut part_set_viz: Vec<PartSetViz> = vec![];
+        if free_surface {
+            let sigma_lat = sigma_phys * dt * dt / (rho * dx * dx * dx);
+            dom.helper
+                .call(&format!("SURFTENS {:e}", sigma_lat), None, T_CMD)
+                .map_err(ctx)?;
+            cx.log.push(format!(
+                "{name}: free-surface VOF enabled (σ = {} N/m, lattice σ_lat = {:e}{})",
+                fmt(sigma_phys),
+                sigma_lat,
+                if norm(g_dom) > 0.0 { format!(", g_lat = {:e}", norm(f_lat)) } else { String::new() }
+            ));
+        }
         for m in &members {
             let mp = P { comp: m, project, case };
             let mname = m.name.clone();
             let mctx = |e: String| if e.starts_with(&mname) { e } else { format!("{mname}: {e}") };
             match m.kind.as_str() {
+                k if k == LIQUID => {
+                    if !free_surface {
+                        return Err(mctx(format!("'{}' requires 'Free surface (VOF)' enabled on {name}", mname)));
+                    }
+                    let src = mp.choice("source");
+                    if src == LIQUID_SOURCES[0] {
+                        let c = mp.vec3("center")?;
+                        let sz = mp.vec3("size")?;
+                        if sz[0] <= 0.0 || sz[1] <= 0.0 || (dim3 && sz[2] <= 0.0) {
+                            return Err(mctx("liquid box size must be positive".into()));
+                        }
+                        let lo_w = sub(c, scale(sz, 0.5));
+                        let hi_w = add(c, scale(sz, 0.5));
+                        let x0 = (lo_w[0] - dom.lo[0]) / dx;
+                        let y0 = (lo_w[1] - dom.lo[1]) / dx;
+                        let z0 = if dim3 { (lo_w[2] - dom.lo[2]) / dx } else { 0.0 };
+                        let x1 = (hi_w[0] - dom.lo[0]) / dx;
+                        let y1 = (hi_w[1] - dom.lo[1]) / dx;
+                        let z1 = if dim3 { (hi_w[2] - dom.lo[2]) / dx } else { 1.0 };
+                        dom.helper
+                            .call(&format!("FILL box {x0:e} {y0:e} {z0:e} {x1:e} {y1:e} {z1:e}"), None, T_CMD)
+                            .map_err(mctx)?;
+                        cx.log.push(format!("{mname}: VOF liquid box [{:.3}..{:.3}]×[{:.3}..{:.3}]×[{:.3}..{:.3}] m", lo_w[0], hi_w[0], lo_w[1], hi_w[1], lo_w[2], hi_w[2]));
+                    } else if src == LIQUID_SOURCES[1] {
+                        let c = mp.vec3("center")?;
+                        let rad = mp.num("radius")?;
+                        if rad <= 0.0 {
+                            return Err(mctx("liquid sphere/circle radius must be positive".into()));
+                        }
+                        if dim3 {
+                            let mesh = geom::sphere_mesh(rad, 24);
+                            let flat: Vec<f32> = mesh
+                                .iter()
+                                .flat_map(|t| {
+                                    t.iter().flat_map(|p| {
+                                        let w = add(c, *p);
+                                        let cl = scale(sub(w, dom.lo), 1.0 / dx);
+                                        [cl[0] as f32, cl[1] as f32, cl[2] as f32]
+                                    })
+                                })
+                                .collect();
+                            dom.helper.send("FILL mesh", None).map_err(mctx)?;
+                            dom.helper.call(&format!("MESH {}", mesh.len()), Some(&flat), T_CMD).map_err(mctx)?;
+                        } else {
+                            let poly = geom::circle(rad, 96);
+                            let flat: Vec<f32> = poly
+                                .iter()
+                                .flat_map(|p| {
+                                    [((c[0] + p[0] - dom.lo[0]) / dx) as f32, ((c[1] + p[1] - dom.lo[1]) / dx) as f32]
+                                })
+                                .collect();
+                            dom.helper.send("FILL poly", None).map_err(mctx)?;
+                            dom.helper.call(&format!("POLY {}", poly.len()), Some(&flat), T_CMD).map_err(mctx)?;
+                        }
+                        cx.log.push(format!("{mname}: VOF liquid {} at ({}, {}, {}) m, R = {} m", if dim3 { "sphere" } else { "circle" }, fmt(c[0]), fmt(c[1]), fmt(c[2]), fmt(rad)));
+                    } else {
+                        let Some(gr) = &m.geom else {
+                            return Err(mctx("bind a Geometry Asset to define the liquid region".into()));
+                        };
+                        let asset = project
+                            .geometry(gr.asset_id)
+                            .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
+                        let (mesh, poly, _) = asset_to_cfd_geom(project, case, asset, dim3, None).map_err(mctx)?;
+                        if dim3 {
+                            if mesh.is_empty() {
+                                return Err(mctx("liquid Geometry Asset produced an empty mesh".into()));
+                            }
+                            let flat: Vec<f32> = mesh
+                                .iter()
+                                .flat_map(|t| {
+                                    t.iter().flat_map(|p| {
+                                        let cl = scale(sub(*p, dom.lo), 1.0 / dx);
+                                        [cl[0] as f32, cl[1] as f32, cl[2] as f32]
+                                    })
+                                })
+                                .collect();
+                            dom.helper.send("FILL mesh", None).map_err(mctx)?;
+                            dom.helper.call(&format!("MESH {}", mesh.len()), Some(&flat), T_CMD).map_err(mctx)?;
+                            cx.log.push(format!("{mname}: VOF liquid mesh ({} triangles)", mesh.len()));
+                        } else {
+                            if poly.len() < 3 {
+                                return Err(mctx("liquid Geometry Asset produced an empty 2D polygon".into()));
+                            }
+                            let flat: Vec<f32> = poly
+                                .iter()
+                                .flat_map(|p| [((p[0] - dom.lo[0]) / dx) as f32, ((p[1] - dom.lo[1]) / dx) as f32])
+                                .collect();
+                            dom.helper.send("FILL poly", None).map_err(mctx)?;
+                            dom.helper.call(&format!("POLY {}", poly.len()), Some(&flat), T_CMD).map_err(mctx)?;
+                            cx.log.push(format!("{mname}: VOF liquid polygon ({} vertices)", poly.len()));
+                        }
+                    }
+                }
+                k if k == PARTICLES => {
+                    if next_part_id > 255 {
+                        return Err(mctx("too many particle sets in one CFD domain (256)".into()));
+                    }
+                    let id = next_part_id;
+                    next_part_id += 1;
+                    let coupled = mp.choice("mode") == PARTICLE_MODES[1];
+                    if coupled && free_surface {
+                        return Err(mctx(format!("two-way coupled particles are not supported with 'Free surface (VOF)' on {name}; use '{}'", PARTICLE_MODES[0])));
+                    }
+                    let rho_p_phys = mp.num("rho_p")?;
+                    let d_phys = mp.num("diameter")?;
+                    if rho_p_phys <= 0.0 || d_phys <= 0.0 {
+                        return Err(mctx("particle density and diameter must be positive".into()));
+                    }
+                    let rest = mp.num("restitution")?.clamp(0.0, 1.0);
+                    let stride = mp.int("stride")?.max(1) as usize;
+                    let mut v0 = mp.vec3("v0")?;
+                    if !dim3 {
+                        v0[2] = 0.0;
+                    }
+                    let pts_w = seed_particle_positions(project, case, m, dim3, center[2], None).map_err(mctx)?;
+                    let count = pts_w.len();
+                    let mut pay = Vec::with_capacity(3 * count);
+                    for p in &pts_w {
+                        let cl = dom.to_lat(*p);
+                        pay.extend_from_slice(&[cl[0] as f32, cl[1] as f32, cl[2] as f32]);
+                    }
+                    let rho_p_lat = rho_p_phys / rho;
+                    let d_lat = d_phys / dx;
+                    let mut u0 = scale(sub(v0, v_frame), dt / dx);
+                    if !dim3 {
+                        u0[2] = 0.0;
+                    }
+                    let mode_tok = if coupled { "coupled" } else { "passive" };
+                    let cmd = format!(
+                        "PSEED {id} {count} {mode_tok} {:e} d={:e} vx={:e} vy={:e} vz={:e} e={:e} stride={stride}",
+                        rho_p_lat, d_lat, u0[0], u0[1], u0[2], rest
+                    );
+                    dom.helper.call(&cmd, Some(&pay), T_CMD).map_err(mctx)?;
+                    if coupled && d_lat > 0.5 {
+                        cx.log.push(format!("{mname}: warning: particle diameter d = {} m ({} cells > 0.5 cells): point-particle drag accuracy degrades above ~0.5 cells; consider CFD Immersed Body for large particles", fmt(d_phys), fmt(d_lat)));
+                    }
+                    let m_p = rho_p_phys * (PI / 6.0) * d_phys.powi(3);
+                    let mut sum_pos = [0.0; 3];
+                    for pt in &pts_w {
+                        for a in 0..3 {
+                            sum_pos[a] += pt[a];
+                        }
+                    }
+                    let mean_pos = scale(sum_pos, 1.0 / count as f64);
+                    let v2_0 = dot(v0, v0);
+                    let spd0 = v2_0.sqrt();
+                    cx.log.push(format!(
+                        "{mname}: seeded {count} {mode_tok} particles (id {id}, ρ_p = {} kg/m³, d = {} m = {} cells, e = {}, stride = {stride})",
+                        fmt(rho_p_phys), fmt(d_phys), fmt(d_lat), fmt(rest)
+                    ));
+                    dom.part_sets.push(PartSet {
+                        comp: mname.clone(),
+                        id,
+                        m_p,
+                        active_count: count as f64,
+                        mean_pos,
+                        mean_vel: v0,
+                        mean_speed: spd0,
+                        max_speed: spd0,
+                        kinetic_energy: 0.5 * m_p * v2_0 * (count as f64),
+                    });
+                    part_set_viz.push(PartSetViz { comp: mname, id, coupled });
+                }
                 k if k == INLET => {
                     // the opening: cells of the face inside the shape, `depth` layers of source cells behind it
                     // evaluate in unshifted domain-asset coordinates (undoing `follow` body shift)
@@ -2728,10 +3187,51 @@ pub(crate) fn build(
         dom.place(&mut cx.sim, thermal.as_ref(), 0.0).map_err(ctx)?;
         let mem = dom.helper.call("START", None, T_INIT).map_err(ctx)?;
         let mem_mb = mem.first("STARTED").and_then(|f| f.first().and_then(|x| x.parse::<f64>().ok())).unwrap_or(0.0);
+        let subdomains: Vec<SubdomainViz> = mem
+            .all("DOMAIN")
+            .into_iter()
+            .filter_map(|f| {
+                if f.len() < 10 {
+                    return None;
+                }
+                let sid = f[0].parse().ok()?;
+                let device_id = f[1].parse().ok()?;
+                let runtime = f[2].to_string();
+                let (ox, oy, oz): (f64, f64, f64) = (f[3].parse().ok()?, f[4].parse().ok()?, f[5].parse().ok()?);
+                let (snx, sny, snz): (f64, f64, f64) = (f[6].parse().ok()?, f[7].parse().ok()?, f[8].parse().ok()?);
+                Some(SubdomainViz {
+                    sid,
+                    device_id,
+                    runtime,
+                    lo: [dom.lo[0] + ox * dx, dom.lo[1] + oy * dx, dom.lo[2] + oz * dx],
+                    hi: [dom.lo[0] + (ox + snx) * dx, dom.lo[1] + (oy + sny) * dx, dom.lo[2] + (oz + snz) * dx],
+                })
+            })
+            .collect();
+        if let Some(df) = mem.first("DOMAINS")
+            && subdomains.len() > 1
+        {
+            cx.log.push(format!(
+                "{name}: domain decomposed into {} sub-domains ({}×{}×{})",
+                subdomains.len(),
+                df.get(1).copied().unwrap_or("?"),
+                df.get(2).copied().unwrap_or("?"),
+                df.get(3).copied().unwrap_or("?")
+            ));
+        }
         for l in dom.helper.take_console().into_iter().filter(|l| l.contains("Device") || l.contains("Memory") || l.contains("|") && l.contains("MB")).take(8) {
             cx.log.push(format!("{name}: {l}"));
         }
         cx.log.push(format!("{name}: lattice initialized ({} MB on the device), {} object(s), {} probe(s)", fmt(mem_mb), dom.objs.len(), dom.probes.len()));
+        let mut extras = dom.sp.as_ref().filter(|s| !s.names.is_empty()).map(|s| s.metas()).unwrap_or_default();
+        if free_surface {
+            extras.push(ExtraMeta {
+                name: "fill fraction φ".into(),
+                unit: "-".into(),
+                group: "Free surface".into(),
+                signed: false,
+            });
+        }
         dom.viz = DomainViz {
             comp: name.clone(),
             dim3,
@@ -2754,7 +3254,10 @@ pub(crate) fn build(
             probes3,
             shapes,
             surfs,
-            extras: dom.sp.as_ref().filter(|s| !s.names.is_empty()).map(|s| s.metas()).unwrap_or_default(),
+            extras,
+            free_surface,
+            subdomains,
+            part_sets: part_set_viz,
         };
         rt.domains.push(dom);
     }
@@ -2836,6 +3339,8 @@ impl Dom {
                     rotor: o.rotor.as_ref().map(|r| (r.angle, r.omega)),
                 })
                 .collect(),
+            fs_metrics: (self.fs_mass, self.fs_vol, self.fs_iface),
+            part_sets: self.part_sets.clone(),
         });
         Ok(())
     }
@@ -2848,6 +3353,8 @@ impl Dom {
             self.viz.frames.truncate(s.frames);
             self.last_ff = s.last_ff;
             self.last_gf = s.last_gf;
+            (self.fs_mass, self.fs_vol, self.fs_iface) = s.fs_metrics;
+            self.part_sets.clone_from(&s.part_sets);
             for (p, m) in self.probes.iter_mut().zip(&s.p_mean) {
                 p.p_mean = *m;
             }
@@ -3526,7 +4033,8 @@ impl Dom {
         // nothing non-finite may reach Chrono or the thermal network
         let bad = |tag: &str| r.all(tag).iter().any(|f| f.iter().skip(1).any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
         let bad_trange = r.all("TRANGE").iter().any(|f| f.iter().any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
-        if bad("F") || bad("IBMT") || bad("IBMP") || bad("P") || bad_trange {
+        let bad_fs = r.all("FS").iter().any(|f| f.iter().any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
+        if bad("F") || bad("IBMT") || bad("IBMP") || bad("P") || bad_trange || bad_fs {
             return Err(ctx(format!("the lattice diverged at t = {} s (non-finite loads or probe values): use more cells, a smaller lattice velocity, a smaller Run Setup step or the strong coupling ('Coupling iterations' > 1 on the domain) for light bodies", fmt(t0 + dt))));
         }
         // scales
@@ -3542,6 +4050,17 @@ impl Dom {
         // heat content of the fluid relative to T0 (thermal lattice, field frames)
         if let Some(v) = r.first("HEAT").and_then(|f| f.first().and_then(|x| x.parse::<f64>().ok())) {
             self.heat_fluid = Some(v * self.units().1);
+        }
+        if self.free_surface
+            && let Some(f) = r.first("FS")
+        {
+            let vol_lat = f.first().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            let mass_lat = f.get(1).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            let area_lat = f.get(2).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            let m_unit = self.units().0;
+            self.fs_vol = vol_lat * (m_unit / self.rho);
+            self.fs_mass = mass_lat * m_unit;
+            self.fs_iface = area_lat;
         }
         let us = dx / dtl;
         let ps = rho * us * us / 3.0;
@@ -4082,6 +4601,77 @@ impl Dom {
                 self.probes[i].diff = [a[4] - b[4] + self.probes[i].dp_hydro, a[6] - b[6]];
             }
         }
+        // particles: convert lattice coords -> world [m] and lattice velocity -> [m/s]
+        let mut part_frames: Vec<PartFrame> = Vec::new();
+        if !self.part_sets.is_empty() {
+            let mut pmap: HashMap<u16, (usize, usize, Vec<f32>)> = HashMap::new();
+            for (fields, bytes) in &r.part {
+                let Some(id) = fields.first().and_then(|s| s.parse::<u16>().ok()) else { continue };
+                let n_out = fields.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                let stride = fields.get(3).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
+                let vals = helper::f32s(bytes);
+                if vals.iter().any(|x| !x.is_finite()) {
+                    return Err(ctx(format!("the particles diverged at t = {} s (non-finite position or velocity)", fmt(t0 + dt))));
+                }
+                pmap.insert(id, (n_out, stride, vals));
+            }
+            for ps_set in self.part_sets.iter_mut() {
+                if let Some((n_out, stride, vals)) = pmap.get(&ps_set.id) {
+                    let count_in = (*n_out).min(vals.len() / 6);
+                    ps_set.active_count = (count_in * *stride) as f64;
+                    if count_in == 0 {
+                        ps_set.mean_pos = [0.0; 3];
+                        ps_set.mean_vel = [0.0; 3];
+                        ps_set.mean_speed = 0.0;
+                        ps_set.max_speed = 0.0;
+                        ps_set.kinetic_energy = 0.0;
+                        if field {
+                            part_frames.push(PartFrame { set_id: ps_set.id, pos: vec![], vel: vec![] });
+                        }
+                    } else {
+                        let (mut sp_pos, mut sp_vel) = ([0.0; 3], [0.0; 3]);
+                        let (mut sum_spd, mut max_spd, mut sum_v2) = (0.0, 0.0f64, 0.0);
+                        let mut f_pos = if field { Vec::with_capacity(count_in) } else { Vec::new() };
+                        let mut f_vel = if field { Vec::with_capacity(count_in) } else { Vec::new() };
+                        for k in 0..count_in {
+                            let b = 6 * k;
+                            let pw = [
+                                self.lo[0] + vals[b] as f64 * dx,
+                                self.lo[1] + vals[b + 1] as f64 * dx,
+                                self.lo[2] + vals[b + 2] as f64 * dx,
+                            ];
+                            let vw = [
+                                vals[b + 3] as f64 * us + self.v_frame[0],
+                                vals[b + 4] as f64 * us + self.v_frame[1],
+                                vals[b + 5] as f64 * us + self.v_frame[2],
+                            ];
+                            for a in 0..3 {
+                                sp_pos[a] += pw[a];
+                                sp_vel[a] += vw[a];
+                            }
+                            let v2 = vw[0] * vw[0] + vw[1] * vw[1] + vw[2] * vw[2];
+                            let spd = v2.sqrt();
+                            sum_spd += spd;
+                            max_spd = max_spd.max(spd);
+                            sum_v2 += v2;
+                            if field {
+                                f_pos.push([pw[0] as f32, pw[1] as f32, pw[2] as f32]);
+                                f_vel.push([vw[0] as f32, vw[1] as f32, vw[2] as f32]);
+                            }
+                        }
+                        let inv = 1.0 / count_in as f64;
+                        ps_set.mean_pos = scale(sp_pos, inv);
+                        ps_set.mean_vel = scale(sp_vel, inv);
+                        ps_set.mean_speed = sum_spd * inv;
+                        ps_set.max_speed = max_spd;
+                        ps_set.kinetic_energy = 0.5 * ps_set.m_p * sum_v2 * (*stride as f64);
+                        if field {
+                            part_frames.push(PartFrame { set_id: ps_set.id, pos: f_pos, vel: f_vel });
+                        }
+                    }
+                }
+            }
+        }
         // field frame
         if let Some(b) = r.payload.as_ref() {
             let v = helper::f32s(b);
@@ -4093,6 +4683,16 @@ impl Dom {
                 let vf = self.v_frame;
                 let usf = us as f32;
                 let plane = |k: usize| &v[k * np..(k + 1) * np];
+                let mut frame_extra: Vec<ExtraPlane> = match self.sp.as_ref().filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * np) {
+                    Some(s) => {
+                        let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| plane(6 + k)).collect();
+                        s.extras(&ys, np).into_iter().map(|v| ExtraPlane { v }).collect()
+                    }
+                    None => vec![],
+                };
+                if self.free_surface && v.len() >= 7 * np {
+                    frame_extra.push(ExtraPlane { v: plane(6).to_vec() });
+                }
                 let frame = FieldFrame {
                     t: t0 + dt,
                     w,
@@ -4116,6 +4716,16 @@ impl Dom {
                         }
                         let ch = |k: usize| &v[k * nv..(k + 1) * nv];
                         let vel = |k: usize| QField::new(&ch(k).iter().map(|x| x * usf + vf[k] as f32).collect::<Vec<f32>>());
+                        let mut vol_extra: Vec<QField> = match self.sp.as_ref().filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * nv) {
+                            Some(s) => {
+                                let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| ch(6 + k)).collect();
+                                s.extras(&ys, nv).iter().map(|e| QField::new(e)).collect()
+                            }
+                            None => vec![],
+                        };
+                        if self.free_surface && v.len() >= 7 * nv {
+                            vol_extra.push(QField::new(ch(6)));
+                        }
                         Some(Box::new(VolFrame {
                             n: vn,
                             ux: vel(0),
@@ -4124,23 +4734,12 @@ impl Dom {
                             p: QField::new(&ch(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect::<Vec<f32>>()),
                             temp: if self.has_t() { QField::new(&ch(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect::<Vec<f32>>()) } else { QField::default() },
                             solid: ch(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
-                            // species planes follow the six flow volumes
-                            extra: match self.sp.as_ref().filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * nv) {
-                                Some(s) => {
-                                    let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| ch(6 + k)).collect();
-                                    s.extras(&ys, nv).iter().map(|e| QField::new(e)).collect()
-                                }
-                                None => vec![],
-                            },
+                            // species or VOF fill-fraction planes follow the six flow volumes
+                            extra: vol_extra,
                         }))
                     }),
-                    extra: match self.sp.as_ref().filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * np) {
-                        Some(s) => {
-                            let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| plane(6 + k)).collect();
-                            s.extras(&ys, np).into_iter().map(|v| ExtraPlane { v }).collect()
-                        }
-                        None => vec![],
-                    },
+                    extra: frame_extra,
+                    particles: part_frames,
                     surf_p: self.objs.iter().filter_map(|o| o.ibm.as_ref().filter(|ib| ib.viz.is_some())).map(|ib| SurfFrame { p: ib.press.iter().map(|x| if x.is_finite() { *x as f32 } else { 0.0 }).collect() }).collect(),
                     poses: self
                         .objs
@@ -4267,6 +4866,23 @@ impl CfdRt {
             // heat content of the thermal lattice relative to T0 (updated at the result frames)
             if d.thermal {
                 put(&d.comp, "heat content of the fluid", "J", d.heat_fluid.unwrap_or(0.0));
+            }
+            if d.free_surface {
+                put(&d.comp, "liquid mass", "kg", d.fs_mass);
+                put(&d.comp, "liquid volume", "m³", d.fs_vol);
+                put(&d.comp, "interface cells", "-", d.fs_iface);
+            }
+            for ps in &d.part_sets {
+                put(&ps.comp, "active count", "-", ps.active_count);
+                put(&ps.comp, "mean x", "m", ps.mean_pos[0]);
+                put(&ps.comp, "mean y", "m", ps.mean_pos[1]);
+                put(&ps.comp, "mean z", "m", ps.mean_pos[2]);
+                put(&ps.comp, "mean speed", "m/s", ps.mean_speed);
+                put(&ps.comp, "mean vx", "m/s", ps.mean_vel[0]);
+                put(&ps.comp, "mean vy", "m/s", ps.mean_vel[1]);
+                put(&ps.comp, "mean vz", "m/s", ps.mean_vel[2]);
+                put(&ps.comp, "max speed", "m/s", ps.max_speed);
+                put(&ps.comp, "kinetic energy", "J", ps.kinetic_energy);
             }
             if d.has_t() && (!d.inlets.is_empty() || d.objs.iter().any(|o| o.heat == HeatMode::Corr)) {
                 let q: f64 = d.inlets.iter().map(|i| i.q_sens).sum::<f64>() + d.objs.iter().filter(|o| o.heat == HeatMode::Corr).map(|o| o.q_fluid).sum::<f64>();
@@ -4755,15 +5371,47 @@ impl crate::assemble::Built {
 
 // ----------------------------------------------------------------------------------- model checks
 
-/// OpenCL devices the FluidX3D helper finds (asked once per process; None: no helper or it failed).
-pub(crate) fn device_list() -> &'static Option<Vec<(i32, u64, bool, String)>> {
-    static DEVICES: std::sync::OnceLock<Option<Vec<(i32, u64, bool, String)>>> = std::sync::OnceLock::new();
-    DEVICES.get_or_init(|| helper::devices().ok())
+/// Compute devices seen by an installed CFD helper with runtime/backend metadata (asked once per process).
+pub(crate) fn device_info_list() -> &'static Option<Vec<DeviceInfo>> {
+    static INFOS: std::sync::OnceLock<Option<Vec<DeviceInfo>>> = std::sync::OnceLock::new();
+    INFOS.get_or_init(|| helper::device_infos().ok())
+}
+
+fn gravity_confined(dp: &P, dim3: bool, g_dom: V3) -> bool {
+    (g_dom[0].abs() <= 1e-12 || dp.choice("bc_x") == BCS[2])
+        && (g_dom[1].abs() <= 1e-12 || dp.choice("bc_y") == BCS[2])
+        && (!dim3 || g_dom[2].abs() <= 1e-12 || dp.choice("bc_z") == BCS[2])
+}
+
+/// Device bytes per cell estimate of `cfd_domain` `dp`, accounting for lattice (`D2Q9`/`D3Q19`/`D3Q27`),
+/// DDF precision (`FP32`/`FP16S`), thermal lattice, free-surface VOF, and transported scalars.
+fn domain_bytes_per_cell(dp: &P, dim3: bool) -> f64 {
+    let q = if !dim3 {
+        9.0
+    } else if dp.choice("lattice") == LATTICES[2] {
+        27.0
+    } else {
+        19.0
+    };
+    let bpe = match dp.choice("precision").as_str() {
+        p if p == PRECISIONS[1] => 4.0,
+        p if p == PRECISIONS[2] => 2.0,
+        _ => if dim3 { 2.0 } else { 4.0 },
+    };
+    let thermal = dp.boolean("thermal");
+    let fs = dp.boolean("free_surface");
+    // 29 B/cell base overhead (flags, rho, u, f_field) preserves 65 B (2D D2Q9 FP32) and 67 B (3D D3Q19 FP16S)
+    29.0
+        + q * bpe
+        + if thermal { 32.0 } else { 0.0 }
+        + if fs { 28.0 } else { 0.0 }
+        + scalar_bytes(dp)
 }
 
 /// Device memory in bytes that the lattices of the CFD domains of case `case` need (the estimate of the model check):
-/// the total of the domains that leave the OpenCL device to the program (attribute −1), and (device id, bytes) of the
-/// domains that name their device. Used to spread parallel cases over several devices (`run::CasePlan`).
+/// the total of the domains that leave the device to the program (attribute −1 and empty `devices`), and `(device id, bytes)`
+/// for domains that name `device` or multi-GPU `devices` (bytes split evenly across unique device ids in `devices`).
+/// Used to spread parallel cases over several devices (`run::CasePlan`).
 pub(crate) fn lattice_demand(project: &Project, case: usize) -> (f64, Vec<(i32, f64)>) {
     // strong coupling (any domain): every lattice keeps a saved copy
     let any_strong = project.components.iter().any(|c| c.kind == "cfd_domain" && P { comp: c, project, case }.int("fsi_iter").unwrap_or(1) > 1);
@@ -4778,8 +5426,19 @@ pub(crate) fn lattice_demand(project: &Project, case: usize) -> (f64, Vec<(i32, 
         let n = |s: f64| (s / dx).round().max(4.0);
         let count = n(size[0]) * n(size[1]) * if dim3 { n(size[2]) } else { 1.0 };
         let copies = if any_strong { 2.0 } else { 1.0 };
-        let bytes = copies * count * (if dim3 { 67.0 } else { 65.0 } + if dp.boolean("thermal") { 32.0 } else { 0.0 } + scalar_bytes(&dp));
+        let bytes = copies * count * domain_bytes_per_cell(&dp, dim3);
         if !bytes.is_finite() {
+            continue;
+        }
+        if let Ok(mut dev_ids) = parse_device_ids(&dp.text("devices"))
+            && !dev_ids.is_empty()
+        {
+            dev_ids.sort_unstable();
+            dev_ids.dedup();
+            let per_dev = bytes / dev_ids.len() as f64;
+            for id in dev_ids {
+                explicit.push((id, per_dev));
+            }
             continue;
         }
         match dp.int("device") {
@@ -4848,10 +5507,63 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             let dim3 = get(c, "dim") == DIMS[1];
             let thermal = get(c, "thermal") == "true";
-            if helper::locate(helper::variant(dim3, thermal)).is_none() {
-                warn(out, c.id, format!("the FluidX3D CFD helper '{}' is not installed (scripts/build_fluidx3d.sh); the run will fail", helper::variant(dim3, thermal)));
+            let free_surface = get(c, "free_surface") == "true";
+            let lattice_choice = get(c, "lattice");
+            let precision_choice = get(c, "precision");
+            if !dim3 && lattice_choice == LATTICES[2] {
+                err(out, c.id, "D3Q27 is a 3D velocity set: select '3D (D3Q19)' or 'Automatic'".into());
+            }
+            let dev_ids = match parse_device_ids(&get(c, "devices")) {
+                Ok(v) => v,
+                Err(e) => {
+                    err(out, c.id, e);
+                    vec![]
+                }
+            };
+            if free_surface {
+                if thermal {
+                    err(out, c.id, "'Free surface (VOF)' cannot be combined with 'Heat transfer and buoyancy' (thermal=1)".into());
+                }
+                if get(c, "passive_t") == "true" {
+                    err(out, c.id, "'Free surface (VOF)' cannot be combined with 'Passive temperature field'".into());
+                }
+                if !get(c, "species").trim().is_empty() {
+                    err(out, c.id, "'Free surface (VOF)' cannot be combined with 'Transported species'".into());
+                }
+                if get(c, "reaction") != REACTIONS[0] {
+                    err(out, c.id, "'Free surface (VOF)' cannot be combined with 'Reactions in the flow'".into());
+                }
+                if (P { comp: c, project: p, case: 0 }).int("fsi_iter").unwrap_or(1) > 1 {
+                    err(out, c.id, "'Free surface (VOF)' cannot be combined with strong fluid–structure coupling ('Coupling iterations' > 1)".into());
+                }
+                if get(c, "fsi") == FSI_MODES[2] {
+                    err(out, c.id, "'Free surface (VOF)' cannot be combined with 'Detailed for every object' (immersed boundary markers)".into());
+                }
+            }
+            let members_chk: Vec<&crate::model::Component> = comps
+                .iter()
+                .copied()
+                .filter(|m| m.kind != "cfd_domain" && connected_domain(p, m.id).contains(&c.id))
+                .collect();
+            let needs_v3 = (dim3 && lattice_choice != LATTICES[0])
+                || precision_choice != PRECISIONS[0]
+                || free_surface
+                || !dev_ids.is_empty()
+                || members_chk.iter().any(|m| matches!(m.kind.as_str(), "cfd_liquid" | "cfd_particles"));
+            let has_helper = if needs_v3 {
+                helper::locate_lbm().is_some()
+            } else {
+                helper::locate_lbm().is_some() || helper::locate(helper::variant(dim3, thermal)).is_some()
+            };
+            if !has_helper {
+                let msg = if needs_v3 {
+                    "the omp-lbm CFD helper (FluidX3D CFD helper replacement for Protocol v3 features) is not installed; the run will fail".to_string()
+                } else {
+                    format!("the FluidX3D CFD helper '{}' (or omp-lbm) is not installed (scripts/build_fluidx3d.sh); the run will fail", helper::variant(dim3, thermal))
+                };
+                warn(out, c.id, msg);
             } else if p.study.kind == StudyKind::Transient {
-                match device_list() {
+                match device_info_list() {
                     None => {}
                     Some(devs) if devs.is_empty() => warn(
                         out,
@@ -4859,7 +5571,22 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         "no OpenCL device found: the CFD run will fail. Install the GPU driver (NVIDIA / AMD / Intel), or a CPU OpenCL runtime (PoCL, Intel CPU runtime); 'omp-cli cfd-devices' lists what the helper finds".into(),
                     ),
                     Some(devs) => {
-                        // lattice memory: DDFs, density, velocity, flags and force field (+ temperature DDFs and field)
+                        if !dev_ids.is_empty() {
+                            let mut runtimes: Vec<&str> = Vec::new();
+                            for &did in &dev_ids {
+                                match devs.iter().find(|d| d.id == did) {
+                                    Some(di) if !di.runtime.is_empty() => runtimes.push(di.runtime.as_str()),
+                                    None => warn(out, c.id, format!("device id {did} in 'Devices' was not found in 'omp-cli cfd-devices'")),
+                                    _ => {}
+                                }
+                            }
+                            runtimes.sort_unstable();
+                            runtimes.dedup();
+                            if runtimes.len() > 1 {
+                                err(out, c.id, format!("'Devices' mixes compute runtimes ({}): all sub-domains of a domain must use one runtime", runtimes.join(", ")));
+                            }
+                        }
+                        // lattice memory: DDFs, density, velocity, flags and force field (+ temperature, free surface, scalars)
                         let dp = P { comp: c, project: p, case: 0 };
                         if let (Ok((_, size)), Ok(cells)) = (domain_bounds(p, 0, c, dim3), dp.int("cells")) {
                             let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
@@ -4868,23 +5595,48 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                             let count = n(size[0]) * n(size[1]) * if dim3 { n(size[2]) } else { 1.0 };
                             // strong coupling keeps a second copy of the lattice on the device
                             let copies = if any_strong { 2.0 } else { 1.0 };
-                            let bytes = copies * count * (if dim3 { 67.0 } else { 65.0 } + if thermal { 32.0 } else { 0.0 } + scalar_bytes(&dp));
-                            let want = dp.int("device").unwrap_or(-1);
-                            let dev = devs.iter().find(|d| d.0 == want as i32).or_else(|| devs.iter().max_by_key(|d| d.1));
-                            if let Some(d) = dev
-                                && bytes > 0.9 * d.1 as f64 * 1048576.0
-                            {
-                                warn(
-                                    out,
-                                    c.id,
-                                    format!(
-                                        "the lattice of {} M cells needs about {} MB, more than the {} MB of '{}': reduce 'Cells along the longest side' (memory grows with its cube in 3D) or the box size (strong coupling, 'Coupling iterations' > 1, doubles it)",
-                                        fmt(count / 1e6),
-                                        fmt((bytes / 1048576.0).round()),
-                                        d.1,
-                                        d.3
-                                    ),
-                                );
+                            let bytes = copies * count * domain_bytes_per_cell(&dp, dim3);
+                            if !dev_ids.is_empty() {
+                                let mut uniq = dev_ids.clone();
+                                uniq.sort_unstable();
+                                uniq.dedup();
+                                let per_dev = bytes / uniq.len() as f64;
+                                for did in uniq {
+                                    if let Some(d) = devs.iter().find(|d| d.id == did)
+                                        && per_dev > 0.9 * d.mem_mb as f64 * 1048576.0
+                                    {
+                                        warn(
+                                            out,
+                                            c.id,
+                                            format!(
+                                                "the sub-domains on device {} ({}) need about {} MB of {} M cells total, more than its {} MB VRAM",
+                                                d.id,
+                                                d.name,
+                                                fmt((per_dev / 1048576.0).round()),
+                                                fmt(count / 1e6),
+                                                d.mem_mb
+                                            ),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let want = dp.int("device").unwrap_or(-1);
+                                let dev = devs.iter().find(|d| d.id == want as i32).or_else(|| devs.iter().max_by_key(|d| d.mem_mb));
+                                if let Some(d) = dev
+                                    && bytes > 0.9 * d.mem_mb as f64 * 1048576.0
+                                {
+                                    warn(
+                                        out,
+                                        c.id,
+                                        format!(
+                                            "the lattice of {} M cells needs about {} MB, more than the {} MB of '{}': reduce 'Cells along the longest side' (memory grows with its cube in 3D) or the box size (strong coupling, 'Coupling iterations' > 1, doubles it)",
+                                            fmt(count / 1e6),
+                                            fmt((bytes / 1048576.0).round()),
+                                            d.mem_mb,
+                                            d.name
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -5065,8 +5817,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         }
         let Some(d) = p.comp(doms[0]) else { continue };
         let dim3 = get(d, "dim") == DIMS[1];
+        let domain_fs = get(d, "free_surface") == "true";
         match c.kind.as_str() {
             k if k == INLET => {
+                if domain_fs {
+                    err(out, c.id, format!("{} has 'Free surface (VOF)' enabled, which does not support gas inlets", d.name));
+                }
                 if let Ok((center, size)) = domain_bounds(p, 0, d, dim3) {
                     let lo = sub(center, scale(size, 0.5));
                     if let Ok(sp) = inlet_spec(p, 0, d, c, lo, size, dim3) {
@@ -5083,6 +5839,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             "cfd_rotor" if !dim3 => err(out, c.id, "a rotor needs a 3D CFD domain".into()),
             "cfd_rotor" => {
+                if domain_fs {
+                    err(out, c.id, format!("{} has 'Free surface (VOF)' enabled, which does not support rotors", d.name));
+                }
                 // re-voxelized (staircase) blades: meaningless loads on coarse lattices (the propeller example with 30 cells
                 // across the diameter: torque ≈ 20× the actuator-disk / blade-element value)
                 if get(c, "model") == ROTOR_MODELS[1] && get(d, "fsi") != FSI_MODES[2] {
@@ -5174,6 +5933,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     }
                 }
                 let det = detailed(&get(d, "fsi"), get(c, "coupling") == COUPLINGS[1]);
+                if domain_fs && det {
+                    err(out, c.id, format!("{} has 'Free surface (VOF)' enabled, which does not support the detailed immersed-boundary coupling", d.name));
+                }
                 if det && get(c, "wall_model") == "true" && peers_are_shell(p, c.id) {
                     warn(out, c.id, "the log-law wall model needs a closed surface: it is not applied to shells".into());
                 }
@@ -5196,6 +5958,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     .filter_map(|id| p.comp(id))
                     .collect();
                 for fe in peers.iter().filter(|x| matches!(x.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")) {
+                    if domain_fs {
+                        err(out, c.id, format!("{} has 'Free surface (VOF)' enabled, which does not support flexible FE parts ({})", d.name, fe.name));
+                    }
                     if !dim3 && matches!(fe.kind.as_str(), "fe_shell" | "fe_solid") {
                         warn(out, c.id, format!("2D CFD domain: {} is coupled through its cross-section with the plane z = box center z (it must cross that plane)", fe.name));
                     }
@@ -5207,6 +5972,85 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     }
                     if !det {
                         warn(out, c.id, format!("{} is coupled with the simplified coupling (rigid voxelized shape, resultant loads): choose the detailed coupling for element-wise fluid loads", fe.name));
+                    }
+                }
+                if domain_fs {
+                    for b in peers.iter().filter(|x| x.kind == "body") {
+                        if get(b, "fixed") != "true" {
+                            err(out, c.id, format!("{} has 'Free surface (VOF)' enabled, which does not support moving solids: mark {} as 'Fixed' (or disconnect its 'body' interface)", d.name, b.name));
+                        }
+                    }
+                }
+            }
+            k if k == LIQUID => {
+                if !domain_fs {
+                    err(out, c.id, format!("{} does not have 'Free surface (VOF)' switched on", d.name));
+                }
+                let mp = P { comp: c, project: p, case: 0 };
+                let src = get(c, "source");
+                if src == LIQUID_SOURCES[0] {
+                    if let Ok(sz) = mp.vec3("size")
+                        && (sz[0] <= 0.0 || sz[1] <= 0.0 || (dim3 && sz[2] <= 0.0))
+                    {
+                        err(out, c.id, "liquid box size must be positive along every active axis".into());
+                    }
+                } else if src == LIQUID_SOURCES[1] {
+                    if mp.num("radius").unwrap_or(0.0) <= 0.0 {
+                        err(out, c.id, "liquid sphere / circle radius must be positive".into());
+                    }
+                } else if c.geom.is_none() {
+                    err(out, c.id, "'Geometry asset' needs a Geometry Asset bound to this component".into());
+                }
+            }
+            k if k == PARTICLES => {
+                let mp = P { comp: c, project: p, case: 0 };
+                let coupled = get(c, "mode") == PARTICLE_MODES[1];
+                if domain_fs && coupled {
+                    err(out, c.id, format!("two-way coupled particles are not supported with 'Free surface (VOF)' on {}: use '{}'", d.name, PARTICLE_MODES[0]));
+                }
+                if mp.int("count").unwrap_or(0) <= 0 {
+                    err(out, c.id, "particle count must be positive".into());
+                }
+                if mp.num("rho_p").unwrap_or(0.0) <= 0.0 {
+                    err(out, c.id, "particle density ρ_p must be positive".into());
+                }
+                let d_phys = mp.num("diameter").unwrap_or(0.0);
+                if d_phys <= 0.0 {
+                    err(out, c.id, "particle diameter must be positive".into());
+                }
+                let rest = mp.num("restitution").unwrap_or(0.8);
+                if !(0.0..=1.0).contains(&rest) {
+                    err(out, c.id, "wall restitution e must lie in [0, 1]".into());
+                }
+                if mp.int("stride").unwrap_or(1) < 1 {
+                    err(out, c.id, "output decimation stride must be >= 1".into());
+                }
+                let reg = get(c, "region");
+                if reg == PARTICLE_REGIONS[0] {
+                    if let Ok(sz) = mp.vec3("size")
+                        && (sz[0] < 0.0 || sz[1] < 0.0 || (dim3 && sz[2] < 0.0))
+                    {
+                        err(out, c.id, "particle box size must be non-negative".into());
+                    }
+                } else if reg == PARTICLE_REGIONS[2] && c.geom.is_none() {
+                    err(out, c.id, "'Geometry asset' needs a Geometry Asset bound to this component".into());
+                }
+                if coupled {
+                    let dp = P { comp: d, project: p, case: 0 };
+                    if d_phys > 0.0
+                        && let (Ok((_, size)), Ok(cells)) = (domain_bounds(p, 0, d, dim3), dp.int("cells"))
+                    {
+                        let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
+                        let dx = longest / cells.max(8) as f64;
+                        if dx > 0.0 && d_phys / dx > 0.5 {
+                            warn(out, c.id, format!("particle diameter ({} m = {} cells) exceeds 0.5 cells: point-particle Schiller–Naumann drag accuracy degrades; consider 'CFD Immersed Body' for resolved particles", fmt(d_phys), fmt(d_phys / dx)));
+                        }
+                    }
+                    if !domain_fs && get(d, "thermal") != "true" && get(d, "gravity") == "true" {
+                        let g_dom = p.study.gravity;
+                        if norm(g_dom) > 0.0 && !gravity_confined(&dp, dim3, g_dom) {
+                            warn(out, c.id, format!("{} has gravity along an open or periodic face: two-way coupled particle weight/buoyancy is suppressed so the open domain does not drain (set 'No-slip walls' along the gravity axis, or disable gravity)", d.name));
+                        }
                     }
                 }
             }

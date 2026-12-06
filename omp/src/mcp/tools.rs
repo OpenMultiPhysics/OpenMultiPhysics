@@ -1047,8 +1047,13 @@ fn describe_component(a: &Json) -> Result<String, String> {
         s += "(finite element parts also get one owner interface per geometry interface on their bound GeometryAsset; use get_geometry / create_geometry / import_geometry / add_geometry_feature / define_geometry_interface / mesh_geometry / bind_component_geometry)\n";
     } else if is_mag_domain(d.kind) {
         s += "(bind a multi-region GeometryAsset via bind_component_geometry or author inline regions via set_mag_regions / get_mag_regions / 'mag_regions')\n";
+    } else if matches!(d.kind, "cfd_liquid" | "cfd_particles") {
+        s += "(supports optional 2D/3D GeometryAsset binding via bind_component_geometry when using 'Geometry asset')\n";
     } else if crate::geom::convert::default_asset_for(d.kind).is_some() {
         s += "(places a default GeometryAsset bound to the component; customize with get_geometry / add_geometry_feature / define_geometry_interface / bind_component_geometry)\n";
+        if d.kind == "cfd_domain" {
+            s += "(free_surface = true adds 'liquid mass' [kg], 'liquid volume' [m³], 'interface cells' [-], and extra field 'fill fraction φ'; incompatible with thermal, passive_t, species, reactions, cfd_inlet, cfd_rotor, fsi_iter > 1, detailed IBM / FE parts, moving cfd_body, and two-way coupled cfd_particles)\n";
+        }
     }
     match super::channels::channels_of(d.kind) {
         Some(ch) => s += &format!("result channels (default attributes; each is reported as 'component name | channel'): {}\n", ch.iter().map(|(n, u)| if u.is_empty() || u == "-" { n.clone() } else { format!("{n} [{u}]") }).collect::<Vec<_>>().join(", ")),
@@ -1282,6 +1287,8 @@ fn is_ground_or_bc_kind(k: &str) -> bool {
             | "gas_mic"
             | "ac_mic"
             | "cfd_probe"
+            | "cfd_liquid"
+            | "cfd_particles"
             | "ac_plane_wave"
             | "ac_source"
             | "gas_source"

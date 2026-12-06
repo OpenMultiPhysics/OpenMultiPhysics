@@ -45,6 +45,28 @@ pub fn locate(name: &str) -> Option<PathBuf> {
     search_dirs().into_iter().map(|d| d.join(&file)).find(|p| p.is_file())
 }
 
+/// Folders searched for the unified `omp-lbm` helper (`OMP_LBM_DIR`, `lib/lbm`, package roots,
+/// and workspace `target/{release,debug}`).
+pub fn lbm_search_dirs() -> Vec<PathBuf> {
+    let mut v = vec![];
+    if let Some(d) = std::env::var_os("OMP_LBM_DIR") {
+        v.push(PathBuf::from(d));
+    }
+    for r in crate::platform::roots() {
+        v.push(r.join("lib").join("lbm"));
+        v.push(r.clone());
+    }
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
+    v
+}
+
+/// Path of the unified `omp-lbm` Protocol v3 helper executable, if installed.
+pub fn locate_lbm() -> Option<PathBuf> {
+    let file = if cfg!(windows) { "omp-lbm.exe" } else { "omp-lbm" };
+    lbm_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+}
+
 /// Installed helper variants and their paths.
 pub fn available() -> Vec<(&'static str, PathBuf)> {
     VARIANTS.iter().filter_map(|v| locate(v).map(|p| (*v, p))).collect()
@@ -66,6 +88,8 @@ pub struct Reply {
     pub more: Vec<Vec<u8>>,
     /// payloads of the immersed boundary marker sets: (fields of the IBMF line after the tag, bytes)
     pub ibm: Vec<(Vec<String>, Vec<u8>)>,
+    /// payloads of the Lagrangian particle sets: (fields of the PART line after the tag, bytes)
+    pub part: Vec<(Vec<String>, Vec<u8>)>,
 }
 
 impl Reply {
@@ -130,7 +154,43 @@ impl Helper {
             let dirs: Vec<String> = search_dirs().iter().map(|d| d.display().to_string()).collect();
             format!("the FluidX3D CFD helper '{name}' was not found (build it with scripts/build_fluidx3d.sh, or set OMP_FLUIDX3D_DIR). Searched: {}", dirs.join("; "))
         })?;
-        let mut cmd = Command::new(&path);
+        Self::spawn_path(name, &path)
+    }
+
+    /// Starts the appropriate CFD helper (`omp-lbm` when available, honoring `OMP_FLUIDX3D_DIR` override
+    /// for legacy v2 runs when `!needs_v3`, falling back to FluidX3D when `!needs_v3`) and issues `HELLO`.
+    pub fn spawn_for(dim3: bool, thermal: bool, needs_v3: bool) -> Result<(Helper, String), String> {
+        let fx_name = variant(dim3, thermal);
+        let fx_override = std::env::var_os("OMP_FLUIDX3D_DIR")
+            .filter(|d| !d.is_empty())
+            .and_then(|d| {
+                let file = if cfg!(windows) { format!("{fx_name}.exe") } else { fx_name.to_string() };
+                let p = PathBuf::from(d).join(file);
+                p.is_file().then_some(p)
+            });
+        let mut h = if !needs_v3 && let Some(p) = fx_override {
+            Self::spawn_path(fx_name, &p)?
+        } else if let Some(p) = locate_lbm() {
+            Self::spawn_path("omp-lbm", &p)?
+        } else if !needs_v3 {
+            Self::spawn(fx_name)?
+        } else {
+            let dirs: Vec<String> = lbm_search_dirs().iter().map(|d| d.display().to_string()).collect();
+            return Err(format!(
+                "the omp-lbm CFD helper (Protocol v3) was not found (build it with cargo build --release -p lbm, or set OMP_LBM_DIR). Searched: {}",
+                dirs.join("; ")
+            ));
+        };
+        let hello = h.call("HELLO", None, Duration::from_secs(60))?;
+        let ver = hello.first("HELLO").map(|f| f.join(" ")).unwrap_or_default();
+        if needs_v3 && !ver.contains("proto=3") {
+            return Err(format!("the CFD helper '{}' does not support Protocol v3 ({ver})", h.name));
+        }
+        Ok((h, ver))
+    }
+
+    fn spawn_path(name: &'static str, path: &std::path::Path) -> Result<Helper, String> {
+        let mut cmd = Command::new(path);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -178,10 +238,16 @@ impl Helper {
                     let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
                     let Some(rest) = line.find("@@OMP ").map(|i| line[i + 6..].to_string()) else { continue };
                     // lines followed by a payload, with the token that gives its size
-                    let at = if rest.starts_with("FIELD ") || rest.starts_with("IBMF ") { Some(3) } else if rest.starts_with("VOLUME ") { Some(4) } else { None };
+                    let at = if rest.starts_with("FIELD ") || rest.starts_with("IBMF ") || rest.starts_with("PART ") {
+                        Some(3)
+                    } else if rest.starts_with("VOLUME ") {
+                        Some(4)
+                    } else {
+                        None
+                    };
                     let bytes: usize = at.and_then(|k| rest.split_whitespace().nth(k).and_then(|b| b.parse().ok())).unwrap_or(0);
-                    if rest.starts_with("IBMF ") {
-                        // marker forces: the line goes with its payload (also an empty one)
+                    if rest.starts_with("IBMF ") || rest.starts_with("PART ") {
+                        // marker forces / particle state: the line goes with its payload (also an empty one)
                         let mut data = vec![0u8; bytes];
                         if bytes > 0 && out.read_exact(&mut data).is_err() {
                             let _ = tx.send(Msg::Eof);
@@ -271,6 +337,8 @@ impl Helper {
                 Ok(Msg::Bin(tag, b)) => {
                     if tag.starts_with("IBMF ") {
                         r.ibm.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
+                    } else if tag.starts_with("PART ") {
+                        r.part.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
                     } else if r.payload.is_none() {
                         r.payload = Some(b);
                     } else {
@@ -307,15 +375,129 @@ impl Drop for Helper {
     }
 }
 
-/// OpenCL devices seen by an installed helper: (id, memory MB, is GPU, name).
-pub fn devices() -> Result<Vec<(i32, u64, bool, String)>, String> {
-    let name = VARIANTS.iter().find(|v| locate(v).is_some()).ok_or("no FluidX3D CFD helper installed (scripts/build_fluidx3d.sh)")?;
-    let mut h = Helper::spawn(name)?;
+/// Parsed entry of `@@OMP DEVICE` from `omp-lbm` (with `runtime`/`backend`) or legacy FluidX3D.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub id: i32,
+    pub mem_mb: u64,
+    pub compute_units: u32,
+    pub is_gpu: bool,
+    pub name: String,
+    pub runtime: String,
+    pub backend: String,
+}
+
+fn parse_device_line(f: &[&str]) -> Option<DeviceInfo> {
+    if f.len() < 5 {
+        return None;
+    }
+    let id = f[0].parse().unwrap_or(-1);
+    let mem_mb = f[1].parse().unwrap_or(0);
+    let compute_units = f[2].parse().unwrap_or(0);
+    let is_gpu = f[3] == "1";
+    let mut runtime = String::new();
+    let mut backend = String::new();
+    let mut name_parts = Vec::new();
+    for &tok in &f[4..] {
+        if let Some(v) = tok.strip_prefix("runtime=") {
+            runtime = v.to_string();
+        } else if let Some(v) = tok.strip_prefix("backend=") {
+            backend = v.to_string();
+        } else {
+            name_parts.push(tok);
+        }
+    }
+    Some(DeviceInfo {
+        id,
+        mem_mb,
+        compute_units,
+        is_gpu,
+        name: name_parts.join(" "),
+        runtime,
+        backend,
+    })
+}
+
+fn norm_dev_name(s: &str) -> String {
+    let low = s.trim().to_ascii_lowercase();
+    match low.rfind(" (") {
+        Some(i) if low.ends_with(')') => low[..i].trim().to_string(),
+        _ => low,
+    }
+}
+
+/// Deduplicates physical GPUs reported under multiple runtimes/backends (e.g. `cuda` and `wgpu` aliases
+/// on NVIDIA, or `vulkan` and `dx12` on Windows), preferring `cuda` over `wgpu` while keeping distinct
+/// physical cards that share a backend.
+pub fn deduplicate_gpus(infos: &[DeviceInfo]) -> Vec<(i32, u64)> {
+    let gpus: Vec<&DeviceInfo> = infos.iter().filter(|d| d.is_gpu).collect();
+    if gpus.is_empty() {
+        return vec![];
+    }
+    let cuda_names: Vec<String> = gpus
+        .iter()
+        .filter(|d| d.runtime == "cuda")
+        .map(|d| norm_dev_name(&d.name))
+        .collect();
+    let mut out: Vec<(i32, u64)> = vec![];
+    // Track (normalized_name, runtime_or_backend) so two physical identical GPUs under one backend
+    // are both kept while another backend's alias of the same physical card is dropped.
+    let mut seen: Vec<(String, String)> = vec![];
+    for d in &gpus {
+        if d.runtime.is_empty() {
+            out.push((d.id, d.mem_mb));
+            continue;
+        }
+        let nn = norm_dev_name(&d.name);
+        if d.runtime == "cuda" {
+            seen.push((nn, "cuda".to_string()));
+            out.push((d.id, d.mem_mb));
+            continue;
+        }
+        if cuda_names.iter().any(|cn| cn == &nn || cn.contains(&nn) || nn.contains(cn)) {
+            continue;
+        }
+        let bk = if d.backend.is_empty() { d.runtime.clone() } else { d.backend.clone() };
+        if seen.iter().any(|(sn, sb)| sn == &nn && sb != &bk) {
+            continue;
+        }
+        seen.push((nn, bk));
+        out.push((d.id, d.mem_mb));
+    }
+    out
+}
+
+/// Compute devices seen by an installed CFD helper with parsed `runtime`/`backend` metadata.
+pub fn device_infos() -> Result<Vec<DeviceInfo>, String> {
+    let fx_override = std::env::var_os("OMP_FLUIDX3D_DIR")
+        .filter(|d| !d.is_empty())
+        .and_then(|d| {
+            VARIANTS.iter().find_map(|v| {
+                let file = if cfg!(windows) { format!("{v}.exe") } else { (*v).to_string() };
+                let p = PathBuf::from(&d).join(file);
+                p.is_file().then_some((*v, p))
+            })
+        });
+    let mut h = if let Some((name, p)) = fx_override {
+        Helper::spawn_path(name, &p)?
+    } else if let Some(p) = locate_lbm() {
+        Helper::spawn_path("omp-lbm", &p)?
+    } else {
+        let name = VARIANTS
+            .iter()
+            .find(|v| locate(v).is_some())
+            .ok_or("no CFD helper installed (omp-lbm or FluidX3D, scripts/build_fluidx3d.sh)")?;
+        Helper::spawn(name)?
+    };
     let r = h.call("DEVICES", None, Duration::from_secs(60))?;
-    Ok(r.all("DEVICE")
+    Ok(r.all("DEVICE").into_iter().filter_map(|f| parse_device_line(&f)).collect())
+}
+
+/// Compute devices seen by an installed helper: `(id, memory MB, is GPU, name)`.
+pub fn devices() -> Result<Vec<(i32, u64, bool, String)>, String> {
+    Ok(device_infos()?
         .into_iter()
-        .filter(|f| f.len() >= 5)
-        .map(|f| (f[0].parse().unwrap_or(-1), f[1].parse().unwrap_or(0), f[3] == "1", f[4..].join(" ")))
+        .map(|d| (d.id, d.mem_mb, d.is_gpu, d.name))
         .collect())
 }
 

@@ -168,6 +168,12 @@ pub enum Seed {
 pub struct Cfg {
     /// domain outlines, bodies, rotors and probes
     pub show: bool,
+    /// Cartesian sub-domain partition bounding boxes
+    pub subdomains: bool,
+    /// Lagrangian particles from `FieldFrame::particles`
+    pub lag_particles: bool,
+    pub lag_part_size: f32,
+    pub lag_part_by_speed: bool,
     pub slices: Vec<SliceCfg>,
     /// nodes along the longer side of a slice
     pub res: usize,
@@ -210,6 +216,10 @@ impl Default for Cfg {
     fn default() -> Self {
         Cfg {
             show: true,
+            subdomains: false,
+            lag_particles: true,
+            lag_part_size: 5.0,
+            lag_part_by_speed: true,
             slices: vec![SliceCfg { on: true, axis: SliceAxis::Plane, pos: 0.5, field: VField::Speed }],
             res: 200,
             fixed: true,
@@ -1113,6 +1123,9 @@ impl Cfd3d {
         ui.separator();
         ui.label(RichText::new("CFD domains").strong());
         ui.checkbox(&mut c.show, "boxes, bodies, rotors and probes").on_hover_text("Outline of every fluid domain with its immersed bodies, rotors and probes");
+        if ds.iter().any(|d| !d.subdomains.is_empty()) {
+            ui.checkbox(&mut c.subdomains, "sub-domain partitions").on_hover_text("Wireframe bounding boxes of the multi-GPU / intra-GPU sub-domains");
+        }
         c.vis.controls(ui, "volume field and body surfaces", true);
         if ds.iter().any(|d| d.shapes.iter().any(|s| s.kind != ObjKind::Disk)) {
             ui.horizontal(|ui| {
@@ -1193,6 +1206,19 @@ impl Cfd3d {
                 ui.selectable_value(&mut c.overlay, Overlay::Streamlines, "streamlines");
             });
         });
+        if ds.iter().any(|d| !d.part_sets.is_empty() || d.frames.iter().any(|f| !f.particles.is_empty())) {
+            egui::CollapsingHeader::new(RichText::new("Lagrangian particles").strong()).id_salt("cfd3d_lag_parts").default_open(true).show(ui, |ui| {
+                ui.checkbox(&mut c.lag_particles, "show particles");
+                if c.lag_particles {
+                    ui.add(egui::Slider::new(&mut c.lag_part_size, 2.0..=14.0).text("size"));
+                    ui.horizontal(|ui| {
+                        ui.label("Color");
+                        ui.selectable_value(&mut c.lag_part_by_speed, true, "by speed");
+                        ui.selectable_value(&mut c.lag_part_by_speed, false, "by set");
+                    });
+                }
+            });
+        }
         if !any_vol {
             ui.label(RichText::new("The volume (slices across the box, isosurfaces, flow lines and particles throughout it) needs the domain's 'Volume output' (3D domains; run again).").small().weak());
             return;
@@ -1282,9 +1308,23 @@ impl Cfd3d {
         }
         let ds = domains(r);
         self.extras = collect_extras(ds);
-        if new_case && ds.iter().any(|d| d.thermal) {
-            for s in self.cfg.slices.iter_mut().filter(|s| s.field == VField::Speed) {
-                s.field = VField::Temperature;
+        if new_case {
+            self.cfg.subdomains = ds.iter().any(|d| d.subdomains.len() > 1);
+            if ds.iter().any(|d| d.thermal) {
+                for s in self.cfg.slices.iter_mut().filter(|s| s.field == VField::Speed) {
+                    s.field = VField::Temperature;
+                }
+            }
+            if ds.iter().any(|d| d.free_surface && d.dim3 && has_volume(d))
+                && let Some(phi_i) = self.extras.iter().position(|m| m.name == "fill fraction φ")
+            {
+                self.cfg.vol_mode = VolMode::Iso;
+                self.cfg.vol_field = VField::Extra(phi_i as u16);
+                self.cfg.iso_level = 0.5;
+            } else if !ds.iter().any(|d| self.cfg.vol_field.available(d, &self.extras)) {
+                self.cfg.vol_mode = VolMode::None;
+                self.cfg.vol_field = VField::Vorticity;
+                self.cfg.iso_level = 0.3;
             }
         }
         // the default slice is the stored output plane: when it misses the immersed bodies (a body on the ground in a
@@ -1656,9 +1696,63 @@ impl Cfd3d {
         };
         let res = self.cfg.res.max(8);
         let vis = self.cfg.vis;
+        let lag_vmax = if self.cfg.lag_particles && self.cfg.lag_part_by_speed {
+            let mut mx = 0.0_f32;
+            for (di, fi) in &shown {
+                for pf in &ds[*di].frames[*fi].particles {
+                    for v in &pf.vel {
+                        mx = mx.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                    }
+                }
+            }
+            (mx > 0.0).then_some(mx)
+        } else {
+            None
+        };
+        let mut any_lag_drawn = false;
         for (di, fi) in shown.clone() {
             let d = &ds[di];
             let fr = &d.frames[fi];
+            if self.cfg.subdomains {
+                for (si, sd) in d.subdomains.iter().enumerate() {
+                    let sz = [sd.hi[0] - sd.lo[0], sd.hi[1] - sd.lo[1], sd.hi[2] - sd.lo[2]];
+                    if sz[0] <= 0.0 || sz[1] <= 0.0 || sz[2] <= 0.0 {
+                        continue;
+                    }
+                    let c = super::viewkit::pal(si);
+                    let col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 210);
+                    for (a, b) in box_edges(sd.lo, sz) {
+                        out.lines.push((a, b, col));
+                    }
+                }
+            }
+            if self.cfg.lag_particles && !fr.particles.is_empty() {
+                let vmax = lag_vmax.unwrap_or(1.0).max(1e-6);
+                for (idx, pf) in fr.particles.iter().enumerate() {
+                    let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
+                    let set_col = match set_meta {
+                        Some(s) if d.part_sets.len() <= 2 => {
+                            if s.coupled { Color32::from_rgb(245, 195, 65) } else { Color32::from_rgb(105, 225, 175) }
+                        }
+                        _ => super::viewkit::pal(idx),
+                    };
+                    for (k, pos) in pf.pos.iter().enumerate() {
+                        if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+                            continue;
+                        }
+                        let col = if self.cfg.lag_part_by_speed
+                            && let Some(v) = pf.vel.get(k)
+                        {
+                            let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                            cm((sp / vmax).clamp(0.0, 1.0))
+                        } else {
+                            set_col
+                        };
+                        out.dots.push(([pos[0] as f64, pos[1] as f64, pos[2] as f64], col, self.cfg.lag_part_size));
+                        any_lag_drawn = true;
+                    }
+                }
+            }
             let grid = self.grid(d, di, fi);
             // ---- slices
             for s in self.cfg.slices.clone().iter().filter(|s| s.on && s.field.available(d, &extras)) {
@@ -1731,14 +1825,20 @@ impl Cfd3d {
             if vf.available(d, &extras) && vis.primary {
                 match self.cfg.vol_mode {
                     VolMode::Iso => {
+                        let is_phi = matches!(vf, VField::Extra(i) if extras.get(i as usize).is_some_and(|m| m.name == "fill fraction φ"));
                         let rg = ranges[&vf];
-                        let level = rg.0 + self.cfg.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0);
+                        let level = if is_phi { self.cfg.iso_level.clamp(0.0, 1.0) } else { rg.0 + self.cfg.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0) };
                         let key = (di, fi, vf, level.to_bits());
                         let mesh = self.cache.iso.entry(key).or_insert_with(|| {
                             // no surface in the layers next to the bodies and the box faces: there the boundary layers
-                            // (the highest vorticity) would hide the wake as shells and sheets
-                            let v = away_from_walls(&g, g.values(vf, &extras), if vf.signed(&extras) { 0.0 } else { rg.0 });
-                            Rc::new(isosurface(&g, &v, level))
+                            // (the highest vorticity) would hide the wake as shells and sheets; keep full volume for VOF φ
+                            let vals = g.values(vf, &extras);
+                            if is_phi {
+                                Rc::new(isosurface(&g, vals, level))
+                            } else {
+                                let v = away_from_walls(&g, vals, if vf.signed(&extras) { 0.0 } else { rg.0 });
+                                Rc::new(isosurface(&g, &v, level))
+                            }
                         }).clone();
                         if self.cache.iso.len() > 8 {
                             self.cache.iso.retain(|k, _| k.1 == fi);
@@ -1750,7 +1850,10 @@ impl Cfd3d {
                                 let v = g.values(cf, &extras);
                                 verts.iter().map(|p| g.locate(*p).map(|l| cm(norm_in(g.at(v, l), crg))).unwrap_or(Color32::GRAY)).collect()
                             }
-                            None => vec![cm(self.cfg.iso_level); verts.len()],
+                            None => {
+                                let c = if is_phi { Color32::from_rgb(65, 165, 245) } else { cm(self.cfg.iso_level) };
+                                vec![c; verts.len()]
+                            }
                         };
                         out.meshes.push((verts.clone(), tris.clone(), cols, nrm.clone()));
                     }
@@ -1883,6 +1986,9 @@ impl Cfd3d {
         }
         // legends
         let mut legends: Vec<(String, f32, f32)> = used.iter().filter(|f| ranges.contains_key(f)).map(|f| (f.label(&self.extras), ranges[f].0, ranges[f].1)).collect();
+        if any_lag_drawn && let Some(vmax) = lag_vmax {
+            legends.push(("particle speed [m/s]".into(), 0.0, vmax));
+        }
         if let Some(f) = self.cfg.surf_field.filter(|_| vis.primary) {
             self.surface_colors(r, f, &shown, snap, cm, &mut legends, &mut out);
         }

@@ -1957,7 +1957,7 @@ const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_b
 /// Physics libraries other than Chrono that compute components. The `chrono` text of such a
 /// component starts with "<library>: " followed by the primary object of that library
 /// (e.g. "Cantera: IdealGasReactor"); a text without such a prefix names a Chrono object.
-pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "FluidX3D", "Gas network", "Magnetics solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
+pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "FluidX3D", "omp-lbm", "Gas network", "Magnetics solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
 
 /// Splits a `chrono` text into (library, object).
 pub fn split_physics_ref(text: &'static str) -> (&'static str, &'static str) {

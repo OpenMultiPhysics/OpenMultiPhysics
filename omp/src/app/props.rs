@@ -1449,7 +1449,7 @@ fn geom_binding_spec(comp: &Component) -> Option<GeomBindingSpec> {
             optional: false,
             show_profile: false,
         },
-        "cfd_body" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: true, show_profile: false },
+        "cfd_body" | "cfd_liquid" | "cfd_particles" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: true, show_profile: false },
         "cfd_inlet" => GeomBindingSpec { dims: &[GeomDim::D2, GeomDim::D1], optional: true, show_profile: false },
         _ if comp.geom.is_some() => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2, GeomDim::D1], optional: true, show_profile: false },
         _ => return None,

@@ -1820,15 +1820,26 @@ impl CasePlan {
         let fixed = project.study.threads;
         let by_cores = if fixed > 0 { (cores / fixed).max(1) } else { cores };
         let has_cfd = project.components.iter().any(|c| c.kind == "cfd_domain");
-        // the devices of the pool: with several, the domains that do not name a device are spread over them
+        // the devices of the pool: with several, domains leaving the device to the program spread across them,
+        // while domains naming explicit `device` or `devices` reserve their device set cleanly.
         let mut pool: Vec<(i32, f64)> = vec![];
         let mut slots = 0usize;
         if has_cfd && devices.len() >= 2 {
-            let demand: Vec<f64> = (0..project.cases.cases.len().max(1)).map(|c| crate::cfd::link::lattice_demand(project, c).0).collect();
-            let largest = demand.iter().copied().fold(0.0, f64::max);
+            let demands: Vec<(f64, Vec<(i32, f64)>)> = (0..project.cases.cases.len().max(1))
+                .map(|c| crate::cfd::link::lattice_demand(project, c))
+                .collect();
+            let largest = demands
+                .iter()
+                .map(|(a, ex)| a.max(ex.iter().map(|x| x.1).fold(0.0, f64::max)))
+                .fold(0.0, f64::max);
             if largest > 0.0 {
                 pool = devices.iter().map(|d| (d.0, d.1 as f64 * 1048576.0)).collect();
                 slots = pool.iter().map(|d| ((DEVICE_FILL * d.1 / largest).floor() as usize).max(1)).sum();
+                // If every static case's explicit device set covers all pool devices, concurrent cases would
+                // serialize on the overlapping GPU set anyway (even if `auto > 0.0`).
+                if demands.iter().all(|(_, ex)| !ex.is_empty() && pool.iter().all(|d| ex.iter().any(|e| e.0 == d.0))) {
+                    slots = 1;
+                }
             }
         }
         let cfd_serial = has_cfd && pool.is_empty();
@@ -1886,58 +1897,104 @@ impl CasePlan {
 /// Device memory booked by the cases that are running: [`CasePlan::devices`] decides which device a case with
 /// CFD domains gets, the one with the smallest share of its memory taken once the case's lattices are on it
 /// (a device where they fit comes first). Cases that named a device themselves are booked there.
+struct LedgerState {
+    used: Vec<f64>,
+    explicit_active: Vec<usize>,
+    auto_active: Vec<usize>,
+}
+
+/// Device memory and exclusive explicit/multi-GPU device-set reservations booked by running cases.
 struct DeviceLedger {
-    used: std::sync::Mutex<Vec<f64>>,
+    state: std::sync::Mutex<LedgerState>,
+    cv: std::sync::Condvar,
 }
 
 /// The booking of one running case, returned when the case ends.
 struct DeviceLease<'a> {
     ledger: &'a DeviceLedger,
-    charges: Vec<(usize, f64)>,
+    charges: Vec<(usize, f64, bool)>,
     /// Device for the domains of the case that leave the choice to the program (None: no such domain).
     device: Option<i32>,
 }
 
 impl DeviceLedger {
     fn new(devices: &[(i32, f64)]) -> DeviceLedger {
-        DeviceLedger { used: std::sync::Mutex::new(vec![0.0; devices.len()]) }
+        DeviceLedger {
+            state: std::sync::Mutex::new(LedgerState {
+                used: vec![0.0; devices.len()],
+                explicit_active: vec![0; devices.len()],
+                auto_active: vec![0; devices.len()],
+            }),
+            cv: std::sync::Condvar::new(),
+        }
     }
 
-    /// Books `auto` bytes on the least loaded device for the free-choice domains and `explicit` (device id, bytes)
-    /// where the case's other domains name their device.
+    /// Books `auto` bytes on the least loaded device for free-choice domains and reserves every
+    /// pool device named in `explicit`. Waits cleanly if any explicitly requested device (e.g.
+    /// multi-GPU `devices = "0,1"` or intra-GPU `devices = "0,0"`) overlaps an active reservation,
+    /// while disjoint device sets proceed concurrently.
     fn lease(&self, devices: &[(i32, f64)], auto: f64, explicit: &[(i32, f64)]) -> DeviceLease<'_> {
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        let mut charges = vec![];
+        let mut req_explicit: Vec<(usize, f64)> = vec![];
         for (id, bytes) in explicit {
             if let Some(k) = devices.iter().position(|d| d.0 == *id) {
-                used[k] += bytes;
-                charges.push((k, *bytes));
+                if let Some(entry) = req_explicit.iter_mut().find(|(ek, _)| *ek == k) {
+                    entry.1 += *bytes;
+                } else {
+                    req_explicit.push((k, *bytes));
+                }
             }
         }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut charges = vec![];
         let mut device = None;
-        if auto > 0.0 {
-            // (does not fit, share of the memory taken): ties go to the first device, so the choice follows the loads only
-            let key = |k: usize| {
-                let after = used[k] + auto;
-                (u8::from(after > DEVICE_FILL * devices[k].1), after / devices[k].1)
+        loop {
+            let explicit_free = req_explicit
+                .iter()
+                .all(|&(k, _)| st.explicit_active[k] == 0 && st.auto_active[k] == 0);
+            let auto_k = if auto > 0.0 {
+                let req_bytes = |k: usize| req_explicit.iter().find(|(ek, _)| *ek == k).map_or(0.0, |x| x.1);
+                let in_req = |k: usize| req_explicit.iter().any(|(ek, _)| *ek == k);
+                let key = |k: usize| {
+                    let after = st.used[k] + req_bytes(k) + auto;
+                    (u8::from(after > DEVICE_FILL * devices[k].1), u8::from(in_req(k)), after / devices[k].1)
+                };
+                (0..devices.len())
+                    .filter(|&k| st.explicit_active[k] == 0)
+                    .min_by(|a, b| key(*a).partial_cmp(&key(*b)).unwrap_or(std::cmp::Ordering::Equal))
+            } else {
+                None
             };
-            let best = (0..devices.len()).min_by(|a, b| key(*a).partial_cmp(&key(*b)).unwrap_or(std::cmp::Ordering::Equal));
-            if let Some(k) = best {
-                used[k] += auto;
-                charges.push((k, auto));
-                device = Some(devices[k].0);
+            if explicit_free && (auto <= 0.0 || auto_k.is_some()) {
+                for &(k, bytes) in &req_explicit {
+                    st.used[k] += bytes;
+                    st.explicit_active[k] += 1;
+                    charges.push((k, bytes, true));
+                }
+                if let Some(k) = auto_k {
+                    st.used[k] += auto;
+                    st.auto_active[k] += 1;
+                    charges.push((k, auto, false));
+                    device = Some(devices[k].0);
+                }
+                return DeviceLease { ledger: self, charges, device };
             }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        DeviceLease { ledger: self, charges, device }
     }
 }
 
 impl Drop for DeviceLease<'_> {
     fn drop(&mut self) {
-        let mut used = self.ledger.used.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, bytes) in &self.charges {
-            used[*k] = (used[*k] - bytes).max(0.0);
+        let mut st = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+        for &(k, bytes, is_explicit) in &self.charges {
+            st.used[k] = (st.used[k] - bytes).max(0.0);
+            if is_explicit {
+                st.explicit_active[k] = st.explicit_active[k].saturating_sub(1);
+            } else {
+                st.auto_active[k] = st.auto_active[k].saturating_sub(1);
+            }
         }
+        self.ledger.cv.notify_all();
     }
 }
 
@@ -2032,16 +2089,20 @@ fn cfd_devices(project: &Project) -> Vec<(i32, u64)> {
     if project.study.kind != StudyKind::Transient || !project.components.iter().any(|c| c.kind == "cfd_domain") {
         return vec![];
     }
-    let Some(all) = crate::cfd::link::device_list() else { return vec![] };
-    let mut gpus: Vec<(i32, u64)> = all.iter().filter(|d| d.2).map(|d| (d.0, d.1)).collect();
+    let Some(all) = crate::cfd::link::device_info_list() else { return vec![] };
     match std::env::var(CFD_DEVICES_ENV).ok().map(|v| v.split(',').filter_map(|x| x.trim().parse::<i32>().ok()).collect::<Vec<_>>()) {
-        Some(ids) if !ids.is_empty() => gpus.retain(|d| ids.contains(&d.0)),
+        Some(ids) if !ids.is_empty() => all
+            .iter()
+            .filter(|d| d.is_gpu && ids.contains(&d.id))
+            .map(|d| (d.id, d.mem_mb))
+            .collect(),
         _ => {
+            let mut gpus = crate::cfd::helper::deduplicate_gpus(all);
             let big = gpus.iter().map(|d| d.1).max().unwrap_or(0);
             gpus.retain(|d| d.1 * 2 >= big);
+            gpus
         }
     }
-    gpus
 }
 
 /// Environment variable with the ids of the OpenCL devices (comma separated, ids as listed by `omp-cli cfd-devices`)

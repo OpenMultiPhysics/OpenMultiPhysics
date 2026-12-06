@@ -2,9 +2,9 @@
 //! preview while editing draws it at the initial poses, the 3D animation of the results (`app/cfd3d.rs`) uses the same
 //! colors and line sets for the box outline and the actuator disks, so that preview and animation look alike.
 
-use super::defs::{BCS, BODY_SOURCES, ROTOR_MODELS};
+use super::defs::{BCS, BODY_SOURCES, LIQUID, LIQUID_SOURCES, PARTICLES, PARTICLE_MODES, ROTOR_MODELS};
 use super::geom::{self, add, cross, norm, qaxis, qmul, qrot, scale, sub, unit, Tri, V3};
-use super::link::{asset_to_cfd_geom, domain_bounds, inlet_spec, InletOpening};
+use super::link::{asset_to_cfd_geom, domain_bounds, inlet_spec, seed_particle_positions, InletOpening};
 use super::viz::{weld, ObjKind};
 use crate::assemble::{TriSurf, P};
 use crate::model::Project;
@@ -472,6 +472,74 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                 if kind == ObjKind::Disk {
                     for (a, b, blade) in disk_lines(c, q, reach_r.0, reach_r.1, reach_r.2) {
                         out.lines.push((a, b, disk_rgba(blade)));
+                    }
+                }
+            }
+            k if k == LIQUID => {
+                let src = mp.choice("source");
+                let m3: Vec<Tri> = if src == LIQUID_SOURCES[0] {
+                    let (Ok(c), Ok(sz)) = (mp.vec3("center"), mp.vec3("size")) else { continue };
+                    if sz[0] <= 0.0 || sz[1] <= 0.0 || (dim3 && sz[2] <= 0.0) {
+                        continue;
+                    }
+                    let c = if dim3 { c } else { [c[0], c[1], lo[2] + 0.5 * dx] };
+                    let sz = if dim3 { sz } else { [sz[0], sz[1], 0.08 * size[0].min(size[1])] };
+                    geom::box_mesh(sz).into_iter().map(|t| t.map(|p| add(p, c))).collect()
+                } else if src == LIQUID_SOURCES[1] {
+                    let (Ok(c), Ok(rad)) = (mp.vec3("center"), mp.num("radius")) else { continue };
+                    if rad <= 0.0 {
+                        continue;
+                    }
+                    if dim3 {
+                        geom::sphere_mesh(rad, 16).into_iter().map(|t| t.map(|p| add(p, c))).collect()
+                    } else {
+                        let poly: Vec<[f64; 2]> = geom::circle(rad, 32).into_iter().map(|p| [c[0] + p[0], c[1] + p[1]]).collect();
+                        let cz = lo[2] + 0.5 * dx;
+                        geom::extrude(&poly, 0.08 * size[0].min(size[1]))
+                            .into_iter()
+                            .map(|t| t.map(|p| [p[0], p[1], p[2] + cz]))
+                            .collect()
+                    }
+                } else {
+                    let Some(gr) = &m.geom else { continue };
+                    let Some(asset) = project.geometry(gr.asset_id) else { continue };
+                    let Ok((m3, poly, _)) = asset_to_cfd_geom(project, case, asset, dim3, None) else { continue };
+                    if dim3 {
+                        m3
+                    } else if poly.len() >= 3 {
+                        let cz = lo[2] + 0.5 * dx;
+                        geom::extrude(&poly, 0.08 * size[0].min(size[1]))
+                            .into_iter()
+                            .map(|t| t.map(|p| [p[0], p[1], p[2] + cz]))
+                            .collect()
+                    } else {
+                        vec![]
+                    }
+                };
+                if m3.is_empty() {
+                    continue;
+                }
+                if src == LIQUID_SOURCES[0] {
+                    let (blo, bhi) = geom::bounds(&m3);
+                    for (a, b) in box_edges(blo, sub(bhi, blo)) {
+                        out.lines.push((a, b, [70, 165, 250, 185]));
+                    }
+                }
+                let surf = weld(&drawn(m3));
+                let verts: Vec<V3> = surf.verts.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
+                let cols = vec![[55, 145, 235, 72]; verts.len()];
+                out.faces.push((verts, surf.tris, cols));
+            }
+            k if k == PARTICLES => {
+                let Ok(pts) = seed_particle_positions(project, case, m, dim3, lo[2] + 0.5 * dx, Some(400)) else { continue };
+                let coupled = mp.choice("mode") == PARTICLE_MODES[1];
+                let col = if coupled { [245, 195, 65, 225] } else { [105, 225, 175, 225] };
+                let r = 0.008 * longest;
+                for p in pts {
+                    out.lines.push(([p[0] - r, p[1], p[2]], [p[0] + r, p[1], p[2]], col));
+                    out.lines.push(([p[0], p[1] - r, p[2]], [p[0], p[1] + r, p[2]], col));
+                    if dim3 {
+                        out.lines.push(([p[0], p[1], p[2] - r], [p[0], p[1], p[2] + r], col));
                     }
                 }
             }

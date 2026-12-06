@@ -18,8 +18,8 @@ Motor driving a body: source - inverter / H-bridge - el_pmsm or el_dc_motor (+ c
 shaft interface (the motor's own rotor inertia is ignored once a shaft is wired), a gear if needed, shaft_body, body, joint to ground.\n\
 Rules that stop a run or give a wrong one: every circuit needs an el_ground; every 0D magnetic reluctance island needs at least one mag_ground and must not mix 0D reluctance pins with FE mag_domain_* pins on the same magnetic node; \
 a refrigerant loop is a closed ring compressor - condenser - valve - evaporator - compressor; \
-a Static heat network needs a th_temperature (or convection / radiation to a fixed ambient); CFD runs in the Transient study only and needs an OpenCL \
-device. A Modal study ignores circuits, magnetics, heat, gas and refrigerant components; a Static study ignores gas networks (circuits solve their DC operating point and steady heat balance; magnetics solve magnetostatics); \
+a Static heat network needs a th_temperature (or convection / radiation to a fixed ambient); CFD runs in the Transient study only and needs a GPU / compute \
+device (omp-lbm via CubeCL wgpu/cuda, or OpenCL for legacy v2 runs). A Modal study ignores circuits, magnetics, heat, gas and refrigerant components; a Static study ignores gas networks (circuits solve their DC operating point and steady heat balance; magnetics solve magnetostatics); \
 a Frequency study solves mechanical harmonic response, circuit AC sweep, and time-harmonic MQS; dc_sweep (StudyKind::DcSweep) sweeps a circuit component attribute (primary_comp, primary_attr, start, stop, steps, log) with optional nested secondary family (secondary_enabled, secondary_comp, secondary_attr, secondary_values) and writes curves. \
 Time steps dt and out_dt allow down to 1e-15 s for pure electrical / thermal / magnetic models (no Chrono mechanics), and at least 1e-8 s when Chrono mechanics are present; circuit_step and circuit_min_step go down to 1e-15 s.\n\
 Reading results: channels are named 'component | channel [unit]'. Temperatures are K in heat, gas, refrigerant, magnetics and CFD components and degrees C in \
@@ -97,6 +97,26 @@ mesh_geometry sets MeshSpec (enabled, shape, size, min_size, growth) and runs th
     };
 }
 
+/// CFD solver (`omp-lbm` Protocol v3), free surface, particles and compatibility rules: shared by both prompts.
+macro_rules! cfd_text {
+    () => {
+        "CFD (lattice Boltzmann, omp-lbm Protocol v3; FluidX3D OpenCL for legacy v2 runs; Transient study only):\n\
+- cfd_domain parameters: lattice ('Automatic (D2Q9 in 2D, D3Q19 in 3D)', 'D3Q19', 'D3Q27' in 3D for higher isotropy at higher memory; D3Q27 requires 3D dim), \
+precision ('Automatic (FP32 in 2D, FP16S in 3D)', 'FP32', 'FP16S'), devices (comma-separated device IDs e.g. '0,1' multi-GPU or '0,0' intra-GPU sub-domains from one compute runtime; empty uses single 'device'), \
+free_surface (bool 'Free surface (VOF)': 1-phase PLIC/VOF liquid-gas interface φ), surface_tension (σ [N/m], active when free_surface = true). \
+When free_surface = true, cfd_domain adds channels 'liquid mass' [kg], 'liquid volume' [m³], 'interface cells' [-], plus extra scalar field 'fill fraction φ'.\n\
+- cfd_liquid ('CFD Liquid Region'): wire domain (Domain::Fluid) to cfd_domain.objects (multiple regions unite via max(φ)). Requires free_surface = true on the wired cfd_domain. \
+Params: source ('Box / rectangle', 'Sphere / circle', 'Geometry asset'), center (vec3 [m]), size (vec3 [m]), radius (num [m]), or optional bound 2D/3D Geometry Asset (bind_component_geometry). Produces no own channels (liquid metrics report on cfd_domain).\n\
+- cfd_particles ('CFD Particle Set'): wire domain (Domain::Fluid) to cfd_domain.objects. \
+Params: mode ('Passive tracers (one-way)', 'Two-way coupled (Schiller–Naumann drag)'), count (int), rho_p (num [kg/m³]), diameter (num [m]; two-way point-particle valid for d <= 0.5*Δx), v0 (vec3 [m/s]), restitution (num [-]), seed (int), \
+region ('Box / rectangle', 'Point / single particle', 'Geometry asset'), center (vec3 [m]), size (vec3 [m]), stride (int), or optional bound 2D/3D Geometry Asset. \
+Channels: 'active count' [-], 'mean x', 'mean y', 'mean z' [m], 'mean speed', 'mean vx', 'mean vy', 'mean vz' [m/s], 'max speed' [m/s], 'kinetic energy' [J].\n\
+- Free-surface compatibility rules (free_surface = true): CANNOT be combined with thermal = true, passive_t = true, non-empty species, reaction != 'None', cfd_inlet, fsi_iter > 1 (strong FSI), \
+detailed IBM coupling (cfd_body detailed, cfd_domain.fsi = 'Detailed for every object', or flexible FE parts), moving cfd_body (any wired rigid body must have fixed = true, or leave body unwired), cfd_rotor, or 'Two-way coupled (Schiller–Naumann drag)' cfd_particles. \
+Static cfd_body (unwired or wired to a fixed = true rigid body with simplified coupling), cfd_probe, cfd_liquid, and 'Passive tracers (one-way)' cfd_particles work with free_surface = true.\n"
+    };
+}
+
 /// Design-space optimization, surrogates and Monte Carlo UQ: shared by both prompts.
 macro_rules! design_space_text {
     () => {
@@ -113,10 +133,10 @@ OpenMultiPhysics builds multibody / multiphysics models (physics by Project Chro
 beams, shells, solids, shafts, hydraulics, vehicles, modal and frequency-domain studies, WBM acoustics; circuits, heat networks, gas dynamics and Cantera chemistry; \
 refrigeration and heat pump cycles with real refrigerants (ref_compressor loops through condensers / gas coolers, an expansion valve and evaporators; \
 R-134a, CO2, water, methane; heat interfaces to thermal nodes, compressor shafts to motors; Transient runs are dynamic with pressure drops and equalization by default, compressor attribute model selects quasi-steady); \
-CFD with FluidX3D lattice Boltzmann: cfd_domain boxes with immersed cfd_body / cfd_rotor / cfd_probe components \
+CFD with lattice Boltzmann (omp-lbm Protocol v3; FluidX3D OpenCL for legacy v2 runs): cfd_domain boxes with wired cfd_body / cfd_rotor / cfd_inlet / cfd_probe / cfd_liquid / cfd_particles components \
 (a cfd_body follows a rigid body or a flexible FE part wired to its body interface; coupling simplified (voxelized rigid shape) or detailed \
 (immersed boundary, element-wise loads on FE nodes); cfd_domain fsi switches all objects), Transient study only, \
-needs an OpenCL device) on a 2D \"model map\": \
+needs a GPU / compute device) on a 2D \"model map\": \
 components (from a library of kinds) are wired interface to interface, attributes set, a study chosen, then run.\n\
 \n\
 Workflow:\n\
@@ -132,6 +152,8 @@ After wiring the model (and after structural edits), call arrange_layout, inspec
 get_results gives more detail or time series. If a run fails, read the error and log, fix the model, and run again.\n\
 \n",
     domains_text!(),
+    "\n",
+    cfd_text!(),
     "\n",
     magnetics_text!(),
     "\n",
@@ -167,6 +189,8 @@ Functions of time: a number, \"sine(amp, freq_hz)\", {\"type\":\"step\",\"t0\":0
 {\"type\":\"ramp\",\"y0\":0,\"slope\":1} or a table [[t, y], …]. Case parameters (set_case_param) are referenced as \"[name]\".\n\
 \n",
     domains_text!(),
+    "\n",
+    cfd_text!(),
     "\n",
     magnetics_text!(),
     "\n",

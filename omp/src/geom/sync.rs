@@ -150,7 +150,7 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
                 Some(&[GeomDim::D2])
             }
         }
-        "ac_obstacle" | "ac_block" | "ac_baffle" | "ac_level" | "cfd_body" => {
+        "ac_obstacle" | "ac_block" | "ac_baffle" | "ac_level" | "cfd_body" | "cfd_liquid" | "cfd_particles" => {
             Some(&[GeomDim::D3, GeomDim::D2])
         }
         "cfd_domain" => {

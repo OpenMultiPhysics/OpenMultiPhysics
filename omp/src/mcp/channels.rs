@@ -12,8 +12,17 @@ use std::sync::{Mutex, OnceLock};
 /// Kinds that are not assembled for a probe, with the text shown instead.
 fn skipped(kind: &str) -> Option<&'static str> {
     const FE: &[&str] = &["fe_line", "fe_shell", "fe_solid", "peri_solid"];
+    if kind == "cfd_domain" {
+        return Some("channels depend on enabled features (with free_surface = true: liquid mass [kg], liquid volume [m³], interface cells [-], plus extra scalar field 'fill fraction φ'; with thermal: heat content of the fluid [J], heat into the fluid [W]; with reactions: heat release rate [W], <fuel> burned [kg/s], <fuel> conversion [-], chemistry substeps; with multiple rotors: combined rotor acoustics); see component notes");
+    }
+    if kind == "cfd_liquid" {
+        return Some("initial VOF liquid fill region (φ = 1); produces no result channels of its own (liquid mass [kg], liquid volume [m³], interface cells [-], and fill fraction φ appear on the wired cfd_domain)");
+    }
+    if kind == "cfd_particles" {
+        return Some("channels exist after a run: active count [-], mean x/y/z [m], mean speed [m/s], mean vx/vy/vz [m/s], max speed [m/s], kinetic energy [J]");
+    }
     if kind.starts_with("cfd_") {
-        return Some("channels are created per domain and object when the run starts (forces, torques, loads, probe values); see the manual");
+        return Some("channels are created per domain and object when the run starts (forces, torques, loads, heat flow, rotor thrust/torque/noise, inlet mass/enthalpy, probe values); see the manual");
     }
     if FE.contains(&kind) {
         return Some("channels (displacements, stresses, temperatures per geometry interface) exist after a run and depend on the mesh");
@@ -41,6 +50,24 @@ fn skipped(kind: &str) -> Option<&'static str> {
 
 type ChannelMap = HashMap<String, Option<Vec<(String, String)>>>;
 
+fn fixed_channels(kind: &str) -> Option<Vec<(String, String)>> {
+    match kind {
+        "cfd_particles" => Some(collapse(vec![
+            ("active count".into(), "-".into()),
+            ("mean x".into(), "m".into()),
+            ("mean y".into(), "m".into()),
+            ("mean z".into(), "m".into()),
+            ("mean speed".into(), "m/s".into()),
+            ("mean vx".into(), "m/s".into()),
+            ("mean vy".into(), "m/s".into()),
+            ("mean vz".into(), "m/s".into()),
+            ("max speed".into(), "m/s".into()),
+            ("kinetic energy".into(), "J".into()),
+        ])),
+        _ => None,
+    }
+}
+
 /// Result channels of `kind` as (name, unit), x / y / z variants collapsed, or `None` when the
 /// kind cannot be probed (see [`note`]). Cached.
 pub fn channels_of(kind: &str) -> Option<Vec<(String, String)>> {
@@ -49,7 +76,9 @@ pub fn channels_of(kind: &str) -> Option<Vec<(String, String)>> {
     if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(kind) {
         return v.clone();
     }
-    let v = if skipped(kind).is_some() || library::def(kind).is_none() {
+    let v = if let Some(ch) = fixed_channels(kind) {
+        Some(ch)
+    } else if skipped(kind).is_some() || library::def(kind).is_none() {
         None
     } else {
         // assembling can fail or even panic for an odd lone component: that only means "no list"

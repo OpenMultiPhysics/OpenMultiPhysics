@@ -22,7 +22,8 @@ pub fn build() -> Project {
     );
     let s1 = b.add("shaft", "MotorShaft", 600.0, 40.0, &[("inertia", n(0.002))]);
     let sb = b.add("shaft_body", "ShaftToFlywheel", 740.0, 120.0, &[("axis", v3(0.0, 0.0, 1.0))]);
-    let fw = b.add("body", "Flywheel", 880.0, 40.0, &[("shape", ch("Cylinder")), ("radius", n(0.1)), ("length", n(0.04)), ("density", n(7800.0)), ("pos", v3(0.0, 0.0, 0.0))]);
+    let fw = b.add("body", "Flywheel", 880.0, 40.0, &[("density", n(7800.0)), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(fw, cyl_asset("Flywheel", [0.0, 0.0, -0.02], [0.0, 0.0, 0.02], 0.1));
     let gnd = b.add("ground", "Frame", 1020.0, 200.0, &[]);
     let rev = b.add("revolute", "Bearing", 880.0, 200.0, &[("axis", v3(0.0, 0.0, 1.0))]);
     b.con(vdc, "p", inv, "dcp");

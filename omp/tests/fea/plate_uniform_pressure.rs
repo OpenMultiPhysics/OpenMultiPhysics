@@ -8,7 +8,14 @@ use crate::common::*;
 fn plate_uniform_pressure() {
     let (a, h, e, nu, q) = (0.5f64, 0.002f64, 2.1e11f64, 0.3f64, 200.0f64);
     let mut bld = B::new("plate", "");
-    let pl = bld.add("plate", "Panel", 300.0, 200.0, &[("lx", n(a)), ("ly", n(a)), ("nx", i(16)), ("ny", i(16)), ("t", n(h)), ("E", n(e)), ("nu", n(nu)), ("rho", n(7800.0))]);
+    let pl = bld.add("fe_shell", "Panel", 300.0, 200.0, &[("element", ch("Reissner shell (4-node)")), ("t", n(h)), ("E", n(e)), ("nu", n(nu)), ("rho", n(7800.0))]);
+    let mut ifaces = omp::geom::convert::rect_edge_interfaces([0.5 * a, 0.5 * a], [a, a], 0.0, ["edge x0", "edge x1", "edge y0", "edge y1"], Some(omp::library::Domain::Mech));
+    ifaces.push(near_iface("center", [0.5 * a, 0.5 * a, 0.0]));
+    ifaces.push(geom_iface("surface", GeomEntityKind::Face, GeomSelector::All));
+    bld.set_geom(
+        pl,
+        shell_asset(vec![geom_union(GeomOp::Rect { center: omp::demos::pv2([0.5 * a, 0.5 * a]), size: omp::demos::pv2([a, a]), angle_deg: omp::demos::pnum(0.0) })], ifaces, a / 16.0),
+    );
     for (k, edge) in ["edge x0", "edge x1", "edge y0", "edge y1"].iter().enumerate() {
         bld.fix(pl, edge, 100.0, 60.0 + 80.0 * k as f32);
     }

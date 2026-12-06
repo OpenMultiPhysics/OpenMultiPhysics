@@ -15,7 +15,8 @@ fn bushing_damping_decay() {
     for integ in [Integrator::EulerImplicitLinearized, Integrator::Hht] {
         let mut bld = B::new("mount", "");
         let gnd = bld.add("ground", "Ground", 80.0, 300.0, &[]);
-        let bx = bld.add("body", "Box", 300.0, 100.0, &[("size", v3(0.1, 0.1, 0.1)), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("vel", v3(0.0, 0.0, 0.1))]);
+        let bx = bld.add("body", "Box", 300.0, 100.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("vel", v3(0.0, 0.0, 0.1))]);
+        bld.set_geom(bx, box_asset("Box", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
         let bu = bld.add("bushing", "Mount", 200.0, 200.0, &[("type", ch("Spherical (translations only)")), ("kt", v3(k, k, k)), ("ct", v3(c, c, c))]);
         bld.con(bu, "A", bx, "frame");
         bld.con(bu, "B", gnd, "frame");

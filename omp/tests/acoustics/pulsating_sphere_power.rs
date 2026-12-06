@@ -14,7 +14,20 @@ fn pulsating_sphere_power() {
         }).unwrap_or(default)
     };
     let (c0, rho0) = (num("ac_domain", "c", 340.0), num("ac_domain", "rho", 1.225));
-    let (a, v) = (num("ac_obstacle", "radius", 0.2), num("ac_obstacle", "vn", 1e-3));
+    let a = p
+        .components
+        .iter()
+        .find(|c| c.kind == "ac_obstacle")
+        .and_then(|c| c.geom.as_ref())
+        .and_then(|g| p.geometry(g.asset_id))
+        .and_then(|asset| {
+            asset.features.iter().find_map(|f| match &f.shape {
+                GeomOp::Sphere { radius: omp::geom::ParamNum::Num(r), .. } => Some(*r),
+                _ => None,
+            })
+        })
+        .expect("ac_obstacle sphere radius from GeometryAsset");
+    let v = num("ac_obstacle", "vn", 1e-3);
     let r = run(&p, 0);
     let pw = r.spectra.iter().find(|s| s.name == "radiated power").expect("radiated power spectrum");
     let lw = r.spectra.iter().find(|s| s.name == "sound power level").expect("sound power level spectrum");

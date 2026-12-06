@@ -2,10 +2,11 @@
 //! preview while editing draws it at the initial poses, the 3D animation of the results (`app/cfd3d.rs`) uses the same
 //! colors and line sets for the box outline and the actuator disks, so that preview and animation look alike.
 
-use super::defs::{BCS, FACES, OPENINGS, ROTOR_MODELS, SHAPES};
+use super::defs::{BCS, BODY_SOURCES, ROTOR_MODELS};
 use super::geom::{self, add, cross, norm, qaxis, qmul, qrot, scale, sub, unit, Tri, V3};
+use super::link::{asset_to_cfd_geom, domain_bounds, inlet_spec, InletOpening};
 use super::viz::{weld, ObjKind};
-use crate::assemble::{euler_quat, TriSurf, P};
+use crate::assemble::{TriSurf, P};
 use crate::model::Project;
 use std::sync::Arc;
 
@@ -243,7 +244,7 @@ fn nozzle(project: &Project, case: usize, c: &crate::model::Component, body_pose
 fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>, out: &mut Scene) -> Result<(), String> {
     let dp = P { comp: d, project, case };
     let dim3 = dp.choice("dim") == super::defs::DIMS[1];
-    let size = dp.vec3("size")?;
+    let (mut center, size) = domain_bounds(project, case, d, dim3)?;
     if size[0] <= 0.0 || size[1] <= 0.0 || (dim3 && size[2] <= 0.0) {
         return Ok(());
     }
@@ -252,7 +253,6 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
     let dx = longest / cells;
     let n = [(size[0] / dx).round().max(4.0), (size[1] / dx).round().max(4.0), if dim3 { (size[2] / dx).round().max(4.0) } else { 1.0 }];
     let bsize = [n[0] * dx, n[1] * dx, n[2] * dx];
-    let mut center = dp.vec3("center")?;
     if let Some((p, _)) = connected(project, d.id, "follow").into_iter().find_map(|c| body_pose(c)) {
         center = add(p, center);
     }
@@ -312,47 +312,97 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                 }
             }
             super::defs::INLET => {
-                let fi = FACES.iter().position(|f| *f == mp.choice("face")).unwrap_or(2);
-                let a = fi / 2;
+                let Ok(spec) = inlet_spec(project, case, d, m, lo, bsize, dim3) else { continue };
+                let a = spec.fi / 2;
                 if !dim3 && a == 2 {
                     continue;
                 }
-                let (Ok(pos), Ok(w), Ok(h), Ok(dia)) = (mp.vec3("pos"), mp.num("width"), mp.num("height"), mp.num("diameter")) else { continue };
                 let (b0, b1) = match a {
                     0 => (1, 2),
                     1 => (0, 2),
                     _ => (0, 1),
                 };
-                let mut c = pos;
-                c[a] = if fi % 2 == 1 { hi[a] } else { lo[a] };
-                if !dim3 {
-                    c[2] = center[2];
-                }
+                let face_coord = if spec.fi % 2 == 1 { hi[a] } else { lo[a] };
+                let z_mid = if dim3 { 0.0 } else { center[2] };
                 let col = [235, 140, 60, 230];
-                let at = |u: f64, v: f64| {
-                    let mut p = c;
-                    p[b0] += u;
-                    p[b1] += v;
+                let to_3d = |u: f64, v: f64| {
+                    let mut p = [0.0; 3];
+                    p[a] = face_coord;
+                    p[b0] = u;
+                    p[b1] = if dim3 { v } else { z_mid };
                     p
                 };
-                if mp.choice("shape") == OPENINGS[1] {
-                    let r = 0.5 * dia;
-                    if dim3 {
-                        for k in 0..32 {
-                            let (t0, t1) = (std::f64::consts::TAU * k as f64 / 32.0, std::f64::consts::TAU * (k + 1) as f64 / 32.0);
-                            out.lines.push((at(r * t0.cos(), r * t0.sin()), at(r * t1.cos(), r * t1.sin()), col));
+                match &spec.opening {
+                    InletOpening::Circle { u, v, r } => {
+                        if dim3 {
+                            for k in 0..32 {
+                                let (t0, t1) = (std::f64::consts::TAU * k as f64 / 32.0, std::f64::consts::TAU * (k + 1) as f64 / 32.0);
+                                out.lines.push((to_3d(u + r * t0.cos(), v + r * t0.sin()), to_3d(u + r * t1.cos(), v + r * t1.sin()), col));
+                            }
+                        } else {
+                            out.lines.push((to_3d(u - r, 0.0), to_3d(u + r, 0.0), col));
                         }
-                    } else {
-                        out.lines.push((at(-r, 0.0), at(r, 0.0), col));
                     }
-                } else if dim3 {
-                    let (hw, hh) = (0.5 * w, 0.5 * h);
-                    let q = [at(-hw, -hh), at(hw, -hh), at(hw, hh), at(-hw, hh)];
-                    for k in 0..4 {
-                        out.lines.push((q[k], q[(k + 1) % 4], col));
+                    InletOpening::Rect { u, v, hw, hh } => {
+                        if dim3 {
+                            let q = [to_3d(u - hw, v - hh), to_3d(u + hw, v - hh), to_3d(u + hw, v + hh), to_3d(u - hw, v + hh)];
+                            for k in 0..4 {
+                                out.lines.push((q[k], q[(k + 1) % 4], col));
+                            }
+                        } else {
+                            out.lines.push((to_3d(u - hw, 0.0), to_3d(u + hw, 0.0), col));
+                        }
                     }
-                } else {
-                    out.lines.push((at(-0.5 * w, 0.0), at(0.5 * w, 0.0), col));
+                    InletOpening::Polys { rings } => {
+                        for ring in rings {
+                            if dim3 {
+                                for k in 0..ring.len() {
+                                    let p0 = ring[k];
+                                    let p1 = ring[(k + 1) % ring.len()];
+                                    out.lines.push((to_3d(p0[0], p0[1]), to_3d(p1[0], p1[1]), col));
+                                }
+                            } else {
+                                let (mut u0, mut u1) = (f64::INFINITY, f64::NEG_INFINITY);
+                                for p in ring {
+                                    u0 = u0.min(p[0]);
+                                    u1 = u1.max(p[0]);
+                                }
+                                if u0.is_finite() {
+                                    out.lines.push((to_3d(u0, 0.0), to_3d(u1, 0.0), col));
+                                }
+                            }
+                        }
+                    }
+                    InletOpening::Box3D { lo: blo, hi: bhi } => {
+                        if dim3 {
+                            let q = [
+                                to_3d(blo[b0], blo[b1]),
+                                to_3d(bhi[b0], blo[b1]),
+                                to_3d(bhi[b0], bhi[b1]),
+                                to_3d(blo[b0], bhi[b1]),
+                            ];
+                            for k in 0..4 {
+                                out.lines.push((q[k], q[(k + 1) % 4], col));
+                            }
+                        } else {
+                            out.lines.push((to_3d(blo[b0], 0.0), to_3d(bhi[b0], 0.0), col));
+                        }
+                    }
+                    InletOpening::AllFace | InletOpening::Selectors { .. } => {
+                        if dim3 {
+                            let q = [
+                                to_3d(lo[b0], lo[b1]),
+                                to_3d(hi[b0], lo[b1]),
+                                to_3d(hi[b0], hi[b1]),
+                                to_3d(lo[b0], hi[b1]),
+                            ];
+                            for k in 0..4 {
+                                out.lines.push((q[k], q[(k + 1) % 4], col));
+                            }
+                        } else {
+                            out.lines.push((to_3d(lo[b0], 0.0), to_3d(hi[b0], 0.0), col));
+                        }
+                    }
                 }
             }
             "cfd_body" | "cfd_rotor" => {
@@ -362,7 +412,7 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                 // an FE part (or any other wired part that is not a rigid body): its own surface is drawn
                 let flex = body.is_none() && !wired.is_empty();
                 let (bp, bq) = body.unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
-                let Ok(off) = mp.vec3("pos") else { continue };
+                let off = if rotor { mp.vec3("pos").unwrap_or([0.0; 3]) } else { [0.0; 3] };
                 let (surf, kind, q_off, reach_r) = if rotor {
                     if !dim3 {
                         continue;
@@ -378,6 +428,12 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                     if model == ROTOR_MODELS[0] {
                         let s = hub_surf(hub, 0.5 * hub);
                         (Some(s), ObjKind::Disk, q_off, (0.5 * dia, hub, blades))
+                    } else if let Some(gr) = &m.geom
+                        && let Some(asset) = project.geometry(gr.asset_id)
+                        && let Ok((m3, _, _)) = asset_to_cfd_geom(project, case, asset, true, None)
+                        && !m3.is_empty()
+                    {
+                        (Some(weld(&drawn(m3))), ObjKind::Rotor, q_off, (0.5 * dia, hub, blades))
                     } else {
                         let (Ok(cr), Ok(ct), Ok(pitch), Ok(tc)) = (mp.num("chord_root"), mp.num("chord_tip"), mp.num("pitch"), mp.num("tc")) else { continue };
                         let ccw = mp.choice("sense") == super::defs::SENSES[0];
@@ -386,50 +442,25 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                         (Some(weld(&drawn(m3))), ObjKind::Rotor, q_off, (0.5 * dia, hub, blades))
                     }
                 } else {
-                    let shape = mp.choice("shape");
-                    if shape == SHAPES[0] || flex {
+                    let use_own_geom = mp.choice("source") == BODY_SOURCES[1]
+                        || (!m.params.contains_key("source") && m.geom.is_some());
+                    if !use_own_geom || flex {
                         continue;
                     }
-                    let q_off = euler_quat(mp.vec3("rot").unwrap_or([0.0; 3]));
-                    let m3: Result<Vec<Tri>, String> = (|| {
-                        Ok(match shape.as_str() {
-                            s if s == SHAPES[1] => {
-                                let sz = mp.vec3("size")?;
-                                if dim3 { geom::box_mesh(sz) } else { geom::extrude(&geom::rect(sz[0], sz[1]), 0.08 * size[0].min(size[1])) }
-                            }
-                            s if s == SHAPES[2] => {
-                                let r = mp.num("radius")?;
-                                if dim3 { geom::sphere_mesh(r, 24) } else { geom::extrude(&geom::circle(r, 96), 0.08 * size[0].min(size[1])) }
-                            }
-                            s if s == SHAPES[3] => {
-                                let r = mp.num("radius")?;
-                                if dim3 { geom::cylinder_mesh(r, mp.num("length")?, 48) } else { geom::extrude(&geom::circle(r, 96), 0.08 * size[0].min(size[1])) }
-                            }
-                            s if s == SHAPES[4] => {
-                                let p = geom::naca4(&mp.text("naca"), mp.num("chord")?, 60)?;
-                                geom::extrude(&p, if dim3 { mp.num("span")? } else { 0.08 * size[0].min(size[1]) })
-                            }
-                            s if s == SHAPES[5] => {
-                                let path = mp.text("file");
-                                let m3 = geom::read_stl(&path, mp.num("scale")?)?;
-                                if dim3 {
-                                    m3
-                                } else {
-                                    let hull = geom::convex_hull(m3.iter().flat_map(|t| t.iter().map(|p| [p[0], p[1]])).collect());
-                                    geom::extrude(&hull, 0.08 * size[0].min(size[1]))
-                                }
-                            }
-                            _ => {
-                                let p = geom::parse_poly(&mp.text("points"))?;
-                                geom::extrude(&p, if dim3 { size[2] + 4.0 * dx } else { 0.08 * size[0].min(size[1]) })
-                            }
-                        })
-                    })();
-                    let Ok(m3) = m3 else { continue };
+                    let Some(gr) = &m.geom else { continue };
+                    let Some(asset) = project.geometry(gr.asset_id) else { continue };
+                    let Ok((m3, poly, _)) = asset_to_cfd_geom(project, case, asset, dim3, None) else { continue };
+                    let m3 = if dim3 {
+                        m3
+                    } else if poly.len() >= 3 {
+                        geom::extrude(&poly, 0.08 * size[0].min(size[1]))
+                    } else {
+                        vec![]
+                    };
                     if m3.is_empty() {
                         continue;
                     }
-                    (Some(weld(&drawn(m3))), ObjKind::Body, q_off, (0.0, 0.0, 0))
+                    (Some(weld(&drawn(m3))), ObjKind::Body, [1.0, 0.0, 0.0, 0.0], (0.0, 0.0, 0))
                 };
                 let c = add(bp, qrot(bq, off));
                 let q = qmul(bq, q_off);

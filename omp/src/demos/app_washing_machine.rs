@@ -40,10 +40,13 @@ pub fn build() -> Project {
     let sb = b.add("shaft_body", "DirectDrive", 660.0, 60.0, &[("axis", v3(0.0, 1.0, 0.0))]);
     // 3D mechanical row
     let cab = b.add("ground", "Cabinet", 510.0, 420.0, &[]);
-    let tub = b.add("body", "Tub", 660.0, 300.0, &[("shape", ch("Cylinder")), ("radius", n(0.3)), ("length", n(0.35)), ("cyl_axis", ch("Y")), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(28.0))]);
+    let tub = b.add("body", "Tub", 660.0, 300.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(28.0))]);
+    b.set_geom(tub, cyl_asset("Tub", [0.0, -0.175, 0.0], [0.0, 0.175, 0.0], 0.3));
     // drum body = 8 kg drum + 5.5 kg of evenly spread laundry; inertia of a ring-like drum (see the sizing above)
-    let drum = b.add("body", "Drum", 810.0, 180.0, &[("shape", ch("Cylinder")), ("radius", n(0.25)), ("length", n(0.3)), ("cyl_axis", ch("Y")), ("mass_mode", ch("Given mass and inertia")), ("mass", n(13.5)), ("inertia", v3(0.35, 0.74, 0.35))]);
-    let lump = b.add("body", "Laundry", 960.0, 180.0, &[("shape", ch("Sphere")), ("radius", n(0.07)), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(1.5)), ("pos", v3(0.18, 0.0, 0.0))]);
+    let drum = b.add("body", "Drum", 810.0, 180.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(13.5)), ("inertia", v3(0.35, 0.74, 0.35))]);
+    b.set_geom(drum, cyl_asset("Drum", [0.0, -0.15, 0.0], [0.0, 0.15, 0.0], 0.25));
+    let lump = b.add("body", "Laundry", 960.0, 180.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(1.5)), ("pos", v3(0.18, 0.0, 0.0))]);
+    b.set_geom(lump, sphere_asset("Laundry", [0.0; 3], 0.07));
     let weld = b.add("fixed_joint", "LaundryOnDrum", 960.0, 300.0, &[("loc_mode", ch("Relative to A"))]);
     let hinge = b.add("revolute", "DrumBearing", 810.0, 300.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     // the tub translates in the drum plane without rocking: with the springs and dampers pointing at the

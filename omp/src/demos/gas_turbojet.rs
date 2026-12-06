@@ -29,7 +29,8 @@ pub fn build() -> Project {
     let out = b.add("gas_ambient", "Exhaust", 1080.0, 200.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     let spool = b.add("shaft", "Spool", 470.0, 40.0, &[("inertia", n(1.5e-4))]);
     let starter = b.add("applied_torque", "Starter", 300.0, 40.0, &[("torque", f(FnSpec::Table { pts: vec![[0.0, 2.0], [0.6, 2.0], [0.7, 0.0], [5.0, 0.0]] }))]);
-    let eng = b.add("body", "Engine", 920.0, 340.0, &[("shape", ch("Box")), ("size", v3(0.3, 0.1, 0.1)), ("mass", n(1.5)), ("pos", v3(0.0, 0.0, 0.0))]);
+    let eng = b.add("body", "Engine", 920.0, 340.0, &[("mass", n(1.5)), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(eng, box_asset("Engine", [0.0; 3], [0.3, 0.1, 0.1], [0.0; 3]));
     let pr = b.add("prismatic", "Rail", 760.0, 340.0, &[("axis", v3(1.0, 0.0, 0.0))]);
     let sp = b.add("tsda", "LoadCell", 760.0, 440.0, &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(-0.1, 0.0, 0.0)), ("k", n(2.0e4)), ("c", n(200.0)), ("l0", n(0.1))]);
     let gnd = b.add("ground", "Stand", 600.0, 340.0, &[]);

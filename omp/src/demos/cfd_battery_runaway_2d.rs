@@ -16,7 +16,7 @@ pub fn build() -> Project {
         480.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.16, 0.06, 0.065)),
+            ("depth", n(0.065)),
             ("cells", i(107)),
             // 1.5 mm cells at lattice velocity 0.15: τ = 0.515 as with 1 mm cells at 0.1, but 2.25 × fewer LBM steps
             ("u_lat", n(0.15)),
@@ -29,11 +29,19 @@ pub fn build() -> Project {
             ("frame_px", i(240)),
         ],
     );
+    b.set_geom(dom, rect_asset("Cooling channel", [0.0, 0.0], [0.16, 0.06], 0.0));
     let mut masses = vec![];
     for k in 0..3 {
         let col = 120.0 + 300.0 * k as f32;
         let x = -0.04 + 0.022 * k as f64;
-        let cell = b.add("cfd_body", &format!("Cell {}", k + 1), col, 120.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.009)), ("pos", v3(x, 0.0, 0.0)), ("heat", ch("Forced convection correlation (local flow speed)"))]);
+        let cell = b.add(
+            "cfd_body",
+            &format!("Cell {}", k + 1),
+            col,
+            120.0,
+            &[("source", ch("Geometry asset")), ("heat", ch("Forced convection correlation (local flow speed)"))],
+        );
+        b.set_geom(cell, circle_asset(&format!("Cell {}", k + 1), [x, 0.0], 0.009));
         let m = b.add("th_mass", &format!("Cell {} heat capacity", k + 1), col, 300.0, &[("c", n(42.0)), ("T0", n(298.15))]);
         let joule = b.add("th_heat_source", &format!("Cell {} discharge loss", k + 1), col - 80.0, 420.0, &[("P", f(FnSpec::Const { v: 0.5 }))]);
         let sei = b.add("th_reaction", &format!("Cell {} SEI decomposition", k + 1), col + 60.0, 420.0, &[("q_total", n(400.0)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);

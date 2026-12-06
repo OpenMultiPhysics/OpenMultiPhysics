@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset, ImportSource, ParamNum};
 use crate::model::{Case, CaseParam, FnSpec, Integrator, Project, StudyKind, Value};
 
 // Nami Burn-E scooter over a bump: interface of keonjoe/Nami-Simulator (nami_stem.cpp, "beam" column).
@@ -92,17 +93,14 @@ pub fn build() -> Project {
     let st_mesh = mesh("body_8_1.obj", include_bytes!("../../assets/nami_shapes/body_8_1.obj"));
     let fa_mesh = mesh("body_4_1.obj", include_bytes!("../../assets/nami_shapes/body_4_1.obj"));
     let ra_mesh = mesh("body_3_1.obj", include_bytes!("../../assets/nami_shapes/body_3_1.obj"));
-    let wh_mesh = mesh("body_2_1.obj", include_bytes!("../../assets/nami_shapes/body_2_1.obj"));
     let fwd = || Value::Param(format!("{V}; 0; 0"));
     let mesh_body = |b: &mut B, name: &str, x: f32, y: f32, file: &str, mass: f64, com: f64, i3: [f64; 3], i6: [f64; 3], pos: [f64; 3], q: [f64; 4]| {
-        b.add(
+        let id = b.add(
             "body",
             name,
             x,
             y,
             &[
-                ("shape", ch("Mesh (OBJ)")),
-                ("file", Value::Text(file.into())),
                 ("mass_mode", ch("Given mass, COM and inertia")),
                 ("mass", n(mass)),
                 ("com", v3(com, com, com)),
@@ -112,7 +110,17 @@ pub fn build() -> Project {
                 ("rot", rot(q)),
                 ("vel", fwd()),
             ],
-        )
+        );
+        b.set_geom(
+            id,
+            GeometryAsset {
+                name: name.into(),
+                dim: GeomDim::D3,
+                features: vec![geom_union(GeomOp::SurfaceImport { src: ImportSource::from_path(file) })],
+                ..Default::default()
+            },
+        );
+        id
     };
     let chassis = mesh_body(
         &mut b,
@@ -167,17 +175,12 @@ pub fn build() -> Project {
         [-7.611333537688e-18, 0.0718605555926285, 0.997414688356813, 6.07574444692394e-17],
     );
     let wheel = |b: &mut B, name: &str, x: f32, y: f32, pos: [f64; 3], q: [f64; 4], i6: [f64; 3]| {
-        b.add(
+        let id = b.add(
             "body",
             name,
             x,
             y,
             &[
-                ("shape", ch("Cylinder")),
-                ("radius", n(0.14)),
-                ("length", n(0.076)),
-                ("cyl_axis", ch("Z")),
-                ("vis_file", Value::Text(wh_mesh.clone())),
                 ("mass_mode", ch("Given mass and inertia")),
                 ("mass", n(4.2062566150557)),
                 ("inertia", v3(0.0243908244677193, 0.0243908244677193, 0.044549951549361)),
@@ -191,7 +194,9 @@ pub fn build() -> Project {
                 ("restitution", n(0.5)),
                 ("young", n(1e6)),
             ],
-        )
+        );
+        b.set_geom(id, cyl_asset(name, [0.0, 0.0, -0.038], [0.0, 0.0, 0.038], 0.14));
+        id
     };
     // wheel-4 is the rear wheel (x = +0.54 in the original), wheel-5 the front wheel
     let wheel_r = wheel(&mut b, "WheelRear", 700.0, 440.0, [0.543529533816521, 0.0884153213366514, -0.000809687736752623], [0.966918087669092, 1.11542102956911e-32, 3.95704827193645e-17, -0.255087066975857], [0.000649249945254573, -0.000338930230322529, 0.000158608401534427]);
@@ -203,20 +208,17 @@ pub fn build() -> Project {
         400.0,
         60.0,
         &[
-            ("shape", ch("Cylinder")),
-            ("radius", n(0.2)),
-            ("length", n(0.75)),
-            ("cyl_axis", ch("Z")),
             ("mass_mode", ch("Given mass (scaled inertia)")),
             ("mass", Value::Param("rider_kg".into())),
             ("pos", mv(0.0, 0.132 + 0.105 + 0.375, z0)),
             ("vel", fwd()),
         ],
     );
+    b.set_geom(rider, cyl_asset("Rider", [0.0, 0.0, -0.375], [0.0, 0.0, 0.375], 0.2));
     // accelerometer (1 g, unit inertia) welded to the steerer; like every moving body it starts with the scooter's speed
     // (a body at rest welded to a body that moves at 11 m/s makes the first steps jump)
     let point = |b: &mut B, name: &str, x: f32, y: f32, p: [f64; 3]| {
-        b.add("body", name, x, y, &[("shape", ch("Point mass")), ("mass_mode", ch("Given mass and inertia")), ("mass", n(1e-3)), ("inertia", v3(1.0, 1.0, 1.0)), ("pos", mv(p[0], p[1], p[2])), ("vel", fwd())])
+        b.add("body", name, x, y, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1e-3)), ("inertia", v3(1.0, 1.0, 1.0)), ("pos", mv(p[0], p[1], p[2])), ("vel", fwd())])
     };
     let accel = point(&mut b, "Accelerometer", 200.0, 20.0, [-0.50238, 0.37442, z0]);
     let acc_fix = b.add("fixed_joint", "AccelerometerMount", 200.0, 60.0, &[("pos", mv(-0.50238, 0.37442, z0))]);
@@ -224,7 +226,7 @@ pub fn build() -> Project {
     b.con(acc_fix, "B", accel, "frame");
 
     // ------------------------------------------------------------------ road (floor) and bump (fixed bodies)
-    let road = |b: &mut B, name: &str, x: f32, y: f32, size: &str, pos: &str, rot_: Option<&str>, shape: &[(&str, Value)]| {
+    let road = |b: &mut B, name: &str, x: f32, y: f32, pos: &str, rot_: Option<&str>, shape: GeomOp| {
         let mut p: Vec<(&str, Value)> = vec![
             ("fixed", Value::Bool(true)),
             ("collide", Value::Bool(true)),
@@ -235,14 +237,25 @@ pub fn build() -> Project {
             ("density", n(100.0)),
             ("pos", Value::Param(pos.into())),
         ];
-        if !size.is_empty() {
-            p.push(("size", Value::Param(size.into())));
-        }
         if let Some(r) = rot_ {
             p.push(("rot", Value::Param(r.into())));
         }
-        p.extend(shape.iter().cloned());
-        b.add("body", name, x, y, &p)
+        let id = b.add("body", name, x, y, &p);
+        b.set_geom(
+            id,
+            GeometryAsset {
+                name: name.into(),
+                dim: GeomDim::D3,
+                features: vec![geom_union(shape)],
+                ..Default::default()
+            },
+        );
+        id
+    };
+    let box_op = |sx: String, sy: String, sz: String| GeomOp::Box {
+        center: pv3([0.0; 3]),
+        size: [ParamNum::expr(sx), ParamNum::expr(sy), ParamNum::expr(sz)],
+        rot_deg: pv3([0.0; 3]),
     };
     let l = "bump_len";
     let h = "bump_h";
@@ -250,15 +263,30 @@ pub fn build() -> Project {
     // the road: one contact floor at z = 0, wide enough for 3 s of travel; for a pothole (square type,
     // negative height) it is lowered to the bottom of the hole and two raised slabs form the rims
     let pothole = format!("{}*lt({h}, 0)", on(1));
-    b.add(
-        "floor",
-        "Road",
-        900.0,
-        100.0,
-        &[("height", Value::Param(format!("if({pothole}, {h}, 0)"))), ("size", Value::Param(format!("3*{V}+3"))), ("friction", n(0.6)), ("restitution", n(0.2)), ("young", n(1e8))],
+    let road_floor = b.add("floor", "Road", 900.0, 100.0, &[("friction", n(0.6)), ("restitution", n(0.2)), ("young", n(1e8))]);
+    b.set_geom(
+        road_floor,
+        GeometryAsset {
+            name: "Road".into(),
+            dim: GeomDim::D3,
+            features: vec![geom_union(GeomOp::Box {
+                center: [pnum(0.0), pnum(0.0), ParamNum::expr(format!("if({pothole}, {h}, 0) - 0.1"))],
+                size: [ParamNum::expr(format!("2*(3*{V}+3)")), ParamNum::expr(format!("2*(3*{V}+3)")), pnum(0.2)],
+                rot_deg: pv3([0.0; 3]),
+            })],
+            ..Default::default()
+        },
     );
     for (name, y, cx) in [("PotholeRimBefore", 160.0, format!("-0.5*{l}")), ("PotholeRimAfter", 220.0, format!("2*{V}+0.5*{l}"))] {
-        road(&mut b, name, 900.0, y, &format!("if({pothole}, 2*{V}, 0.01); if({pothole}, 5, 0.01); if({pothole}, 2, 0.01)"), &format!("if({pothole}, {cx}, 0); 0; if({pothole}, -1, -1.5)"), None, &[]);
+        road(
+            &mut b,
+            name,
+            900.0,
+            y,
+            &format!("if({pothole}, {cx}, 0); 0; if({pothole}, -1, -1.5)"),
+            None,
+            box_op(format!("if({pothole}, 2*{V}, 0.01)"), format!("if({pothole}, 5, 0.01)"), format!("if({pothole}, 2, 0.01)")),
+        );
     }
     // square bump (a 1 m long box; negative heights are the pothole above)
     let sq = format!("{}*gt({h}, 0)", on(1));
@@ -267,23 +295,43 @@ pub fn build() -> Project {
         "BumpSquare",
         900.0,
         280.0,
-        &format!("if({sq}, 1, 0.01); if({sq}, 5, 0.01); if({sq}, 2, 0.01)"),
         &format!("if({sq}, {V}, 0); 0; if({sq}, {h}-1, -1.5)"),
         None,
-        &[("shape", ch("Box"))],
+        box_op(format!("if({sq}, 1, 0.01)"), format!("if({sq}, 5, 0.01)"), format!("if({sq}, 2, 0.01)")),
     );
     // round bump: a 5 m long cylinder (axis along the lateral direction) of radius R
     let rr = format!("(0.125/max(abs({h}),0.0001)*{l}^2+0.5*{h}^2)");
-    {
-        let id = road(&mut b, "BumpRound", 900.0, 340.0, "", &format!("if({}, {V}, 0); 0; if({0}, -{rr}+abs({h}), -1.5)", on(0)), None, &[("shape", ch("Cylinder")), ("cyl_axis", ch("Y")), ("length", n(5.0))]);
-        b.p.set(id, "radius", Value::Param(format!("if({}, {rr}, 0.01)", on(0))));
-    }
+    road(
+        &mut b,
+        "BumpRound",
+        900.0,
+        340.0,
+        &format!("if({}, {V}, 0); 0; if({0}, -{rr}+abs({h}), -1.5)", on(0)),
+        None,
+        GeomOp::Cylinder { a: pv3([0.0, -2.5, 0.0]), b: pv3([0.0, 2.5, 0.0]), radius: ParamNum::expr(format!("if({}, {rr}, 0.01)", on(0))) },
+    );
     // triangle bump: two 0.1 m thick boards tilted by +-atan(2 h / L)
     let tl = format!("sqrt({h}^2+0.25*{l}^2)");
     let ang = format!("atan(2*{h}/{l})*57.29577951");
     let ty = format!("0.05*sin(atan(2*{h}/{l}))+0.5*{h}-0.05");
-    road(&mut b, "BumpTriangleUp", 900.0, 400.0, &format!("if({}, {tl}, 0.01); if({0}, 5, 0.01); if({0}, 0.1, 0.01)", on(2)), &format!("if({}, {V}+0.25*{l}, 0); 0; if({0}, {ty}, -1.5)", on(2)), Some(&format!("0; if({}, {ang}, 0); 0", on(2))), &[("shape", ch("Box"))]);
-    road(&mut b, "BumpTriangleDown", 900.0, 460.0, &format!("if({}, {tl}, 0.01); if({0}, 5, 0.01); if({0}, 0.1, 0.01)", on(2)), &format!("if({}, {V}-0.25*{l}, 0); 0; if({0}, {ty}, -1.5)", on(2)), Some(&format!("0; if({}, -{ang}, 0); 0", on(2))), &[("shape", ch("Box"))]);
+    road(
+        &mut b,
+        "BumpTriangleUp",
+        900.0,
+        400.0,
+        &format!("if({}, {V}+0.25*{l}, 0); 0; if({0}, {ty}, -1.5)", on(2)),
+        Some(&format!("0; if({}, {ang}, 0); 0", on(2))),
+        box_op(format!("if({}, {tl}, 0.01)", on(2)), format!("if({}, 5, 0.01)", on(2)), format!("if({}, 0.1, 0.01)", on(2))),
+    );
+    road(
+        &mut b,
+        "BumpTriangleDown",
+        900.0,
+        460.0,
+        &format!("if({}, {V}-0.25*{l}, 0); 0; if({0}, {ty}, -1.5)", on(2)),
+        Some(&format!("0; if({}, -{ang}, 0); 0", on(2))),
+        box_op(format!("if({}, {tl}, 0.01)", on(2)), format!("if({}, 5, 0.01)", on(2)), format!("if({}, 0.1, 0.01)", on(2))),
+    );
 
     // ------------------------------------------------------------------ joints, drive, suspension
     let gnd = b.add("ground", "Ground", 400.0, 480.0, &[]);
@@ -359,11 +407,11 @@ pub fn build() -> Project {
         let h = (s1 - s0) / (nel - 0.01);
         let mut areas = vec![];
         if k == 1 {
-            areas.push(near_area("mid S", at(s0 + (s1 - s0) * 5.0 / 9.0)));
+            areas.push(near_iface("mid S", at(s0 + (s1 - s0) * 5.0 / 9.0)));
         }
         if k == 2 {
-            areas.push(near_area("mid L", at(s0 + (s1 - s0) * 4.0 / 6.0)));
-            areas.push(near_area("mid U", at(s0 + (s1 - s0) * 4.0 / 6.0)));
+            areas.push(near_iface("mid L", at(s0 + (s1 - s0) * 4.0 / 6.0)));
+            areas.push(near_iface("mid U", at(s0 + (s1 - s0) * 4.0 / 6.0)));
         }
         let id = b.add(
             "fe_line",
@@ -373,8 +421,6 @@ pub fn build() -> Project {
             &[
                 ("element", ch("IGA beam (Cosserat rod)")),
                 ("order", i(3)),
-                ("size", n(h)),
-                ("min_size", n(h)),
                 ("section", ch("Circular")),
                 ("wy", n(2.0 * r)),
                 ("ydir", v3(perp[0], perp[1], perp[2])),
@@ -389,7 +435,7 @@ pub fn build() -> Project {
             ],
         );
         let (p0, p1) = (at(*s0), at(*s1));
-        b.set_fe(id, line(vec![p0, p1], areas));
+        b.set_geom(id, line_asset(vec![p0, p1], areas, h));
         col.push(id);
     }
     for k in 0..6 {

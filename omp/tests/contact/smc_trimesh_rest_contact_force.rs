@@ -33,14 +33,24 @@ fn rest(floor_pos: [f64; 3], floor_rot: f64, local: [f64; 2]) -> (f64, f64, f64)
     let world = [floor_pos[0] + c * local[0] - s * local[1], floor_pos[1] + s * local[0] + c * local[1]];
     let (r, rho, g) = (0.1f64, 1000.0f64, 9.81f64);
     let mut bld = B::new("sphere on a mesh slab", "");
-    bld.add(
+    let slab = bld.add(
         "body",
         "Slab",
         0.0,
         0.0,
-        &[("shape", ch("Mesh (OBJ)")), ("file", Value::Text(path.display().to_string())), ("density", n(rho)), ("fixed", b(true)), ("collide", b(true)), ("pos", v3(floor_pos[0], floor_pos[1], floor_pos[2])), ("rot", v3(0.0, 0.0, floor_rot))],
+        &[("density", n(rho)), ("fixed", b(true)), ("collide", b(true)), ("pos", v3(floor_pos[0], floor_pos[1], floor_pos[2])), ("rot", v3(0.0, 0.0, floor_rot))],
     );
-    bld.add("body", "Ball", 100.0, 0.0, &[("shape", ch("Sphere")), ("radius", n(r)), ("density", n(rho)), ("pos", v3(world[0], world[1], floor_pos[2] + r)), ("collide", b(true))]);
+    bld.set_geom(
+        slab,
+        GeometryAsset {
+            name: "Slab".into(),
+            dim: GeomDim::D3,
+            features: vec![geom_union(GeomOp::SurfaceImport { src: omp::geom::ImportSource::from_path(path.display().to_string()) })],
+            ..Default::default()
+        },
+    );
+    let ball = bld.add("body", "Ball", 100.0, 0.0, &[("density", n(rho)), ("pos", v3(world[0], world[1], floor_pos[2] + r)), ("collide", b(true))]);
+    bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], r));
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;
     p.study.gravity = [0.0, 0.0, -g];

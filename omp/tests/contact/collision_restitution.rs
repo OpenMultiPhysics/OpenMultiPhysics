@@ -11,7 +11,9 @@ fn collision_restitution() {
         let (r1, rho, v1, v2) = (0.1, 1000.0, 1.0, -0.5);
         let mut bld = B::new("collision", "");
         let mk = |bld: &mut B, name: &str, r: f64, x: f64, v: f64| {
-            bld.add("body", name, 0.0, 0.0, &[("shape", ch("Sphere")), ("radius", n(r)), ("density", n(rho)), ("pos", v3(x, 0.0, 0.0)), ("vel", v3(v, 0.0, 0.0)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))]);
+            let id = bld.add("body", name, 0.0, 0.0, &[("density", n(rho)), ("pos", v3(x, 0.0, 0.0)), ("vel", v3(v, 0.0, 0.0)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))]);
+            bld.set_geom(id, sphere_asset(name, [0.0; 3], r));
+            id
         };
         mk(&mut bld, "A", r1, -0.3, v1);
         mk(&mut bld, "B", r2, r2 + 0.05, v2);
@@ -36,7 +38,8 @@ fn collision_restitution() {
     let (e, h) = (0.5, 1.0);
     let mut bld = B::new("drop", "");
     bld.add("floor", "Floor", 0.0, 0.0, &[("restitution", n(1.0)), ("friction", n(0.0))]);
-    bld.add("body", "Ball", 100.0, 0.0, &[("shape", ch("Sphere")), ("radius", n(0.1)), ("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1 + h)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))]);
+    let ball = bld.add("body", "Ball", 100.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1 + h)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))]);
+    bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], 0.1));
     let mut p = bld.p;
     p.study.contact_method = ContactMethod::Nsc;
     p.study.solver = Some(LinearSolver::Psor);

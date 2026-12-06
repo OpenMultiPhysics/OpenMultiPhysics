@@ -19,7 +19,9 @@ fn gear_pulley_rotated_body_b() {
             let mut bld = B::new("rotated shaft", "");
             let gnd = bld.add("ground", "Truss", 0.0, 0.0, &[]);
             let sphere = |bld: &mut B, name: &str, x: f64, w: f64, rot: [f64; 3]| {
-                bld.add("body", name, 0.0, 0.0, &[("shape", ch("Sphere")), ("radius", n(0.05)), ("density", n(1000.0)), ("pos", v3(x, 0.0, 0.0)), ("rot", v3(rot[0], rot[1], rot[2])), ("angvel", v3(0.0, 0.0, w))])
+                let id = bld.add("body", name, 0.0, 0.0, &[("density", n(1000.0)), ("pos", v3(x, 0.0, 0.0)), ("rot", v3(rot[0], rot[1], rot[2])), ("angvel", v3(0.0, 0.0, w))]);
+                bld.set_geom(id, sphere_asset(name, [0.0; 3], 0.05));
+                id
             };
             let a = sphere(&mut bld, "GearA", 0.0, wa, [0.0; 3]);
             let bb = sphere(&mut bld, "GearB", ra + rb, wb, rot);

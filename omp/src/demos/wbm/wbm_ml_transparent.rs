@@ -8,7 +8,7 @@ pub fn build() -> Project {
     // rigid-cylinder solution must not change
     let mut dom = super::ac_dom2(0.0);
     dom.push(("levels", ch("One level per obstacle (multi-level WBM)")));
-    let level = ("ac_level", "Transparent level".to_string(), vec![("center", v3(1.5, 0.0, 0.0)), ("radius", n(0.4))]);
+    let level = super::ac_part("ac_level", "Transparent level", vec![("center", v3(1.5, 0.0, 0.0)), ("radius", n(0.4))]);
     let t = 30f64.to_radians();
-    super::wbm_map("ml_transparent", dom, vec![super::ac_circle("Cylinder", [0.0; 3], 0.5, "Rigid"), level, super::ac_wave([t.cos(), t.sin(), 0.0])])
+    super::wbm_map("ml_transparent", dom, vec![super::ac_circle2("Cylinder", [0.0, 0.0], 0.5, "Rigid"), level, super::ac_wave([t.cos(), t.sin(), 0.0])])
 }

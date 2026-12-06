@@ -4,5 +4,5 @@ use super::*;
 use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    super::wbm_map("cyl_soft", super::ac_dom2(0.0), vec![super::ac_circle("Cylinder", [0.0; 3], 0.5, "Sound-soft (p = 0)"), super::ac_wave([1.0, 0.0, 0.0])])
+    super::wbm_map("cyl_soft", super::ac_dom2(0.0), vec![super::ac_circle2("Cylinder", [0.0, 0.0], 0.5, "Sound-soft (p = 0)"), super::ac_wave([1.0, 0.0, 0.0])])
 }

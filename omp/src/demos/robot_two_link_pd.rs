@@ -23,8 +23,10 @@ pub fn build() -> Project {
     let (q1d, q2d) = (60.0_f64.to_radians(), (-45.0_f64).to_radians());
     let (g1, g2) = gravity(q1d, q2d);
     let base = b.add("ground", "Base", 80.0, 260.0, &[]);
-    let link1 = b.add("body", "Link1", 360.0, 260.0, &[("shape", ch("Box")), ("size", v3(l1, 0.06, 0.06)), ("mass", n(m1)), ("pos", v3(l1 / 2.0, 0.0, 0.0))]);
-    let link2 = b.add("body", "Link2", 640.0, 260.0, &[("shape", ch("Box")), ("size", v3(l2, 0.05, 0.05)), ("mass", n(m2)), ("pos", v3(l1 + l2 / 2.0, 0.0, 0.0))]);
+    let link1 = b.add("body", "Link1", 360.0, 260.0, &[("mass", n(m1)), ("pos", v3(l1 / 2.0, 0.0, 0.0))]);
+    b.set_geom(link1, box_asset("Link1", [0.0; 3], [l1, 0.06, 0.06], [0.0; 3]));
+    let link2 = b.add("body", "Link2", 640.0, 260.0, &[("mass", n(m2)), ("pos", v3(l1 + l2 / 2.0, 0.0, 0.0))]);
+    b.set_geom(link2, box_asset("Link2", [0.0; 3], [l2, 0.05, 0.05], [0.0; 3]));
     // axis -Y: a positive angle swings the arm up from +X
     let shoulder = b.add("motor_rot", "Shoulder", 220.0, 260.0, &[("mode", ch("Torque")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, -1.0, 0.0)), ("fn", f(FnSpec::Const { v: 0.0 }))]);
     let elbow = b.add("motor_rot", "Elbow", 500.0, 260.0, &[("mode", ch("Torque")), ("pos", v3(l1, 0.0, 0.0)), ("axis", v3(0.0, -1.0, 0.0)), ("fn", f(FnSpec::Const { v: 0.0 }))]);

@@ -16,7 +16,6 @@ pub fn build() -> Project {
         300.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.3, 0.3, 1.0)),
             ("cells", i(600)),
             ("u_inf", f(FnSpec::Const { v: 0.0 })),
             ("init_flow", Value::Bool(false)),
@@ -27,21 +26,24 @@ pub fn build() -> Project {
             ("frame_px", i(300)),
         ],
     );
+    b.set_geom(dom, rect_asset("Still air", [0.0, 0.0], [0.3, 0.3], 0.0));
     let wall = FnSpec::Const { v: 323.15 };
     let r1 = b.add(
         "cfd_body",
         "Cylinder resolved",
         120.0,
         120.0,
-        &[("shape", ch("Sphere / circle")), ("radius", n(0.005)), ("pos", v3(-0.07, -0.08, 0.0)), ("heat", ch("Resolved (LBM temperature field)")), ("T_wall", f(wall.clone()))],
+        &[("source", ch("Geometry asset")), ("heat", ch("Resolved (LBM temperature field)")), ("T_wall", f(wall.clone()))],
     );
+    b.set_geom(r1, circle_asset("Cylinder resolved", [-0.07, -0.08], 0.005));
     let r2 = b.add(
         "cfd_body",
         "Cylinder correlation",
         600.0,
         120.0,
-        &[("shape", ch("Sphere / circle")), ("radius", n(0.005)), ("pos", v3(0.07, -0.08, 0.0)), ("heat", ch("Forced convection correlation (local flow speed)")), ("T_wall", f(wall))],
+        &[("source", ch("Geometry asset")), ("heat", ch("Forced convection correlation (local flow speed)")), ("T_wall", f(wall))],
     );
+    b.set_geom(r2, circle_asset("Cylinder correlation", [0.07, -0.08], 0.005));
     let probe = b.add("cfd_probe", "Plume probe", 360.0, 120.0, &[("pos", v3(-0.07, -0.01, 0.0))]);
     for c in [r1, r2, probe] {
         b.con(c, "domain", dom, "objects");

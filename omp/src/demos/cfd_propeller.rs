@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset, ParamNum};
 use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Propeller on a thrust stand: 3D CFD rotor driven by a Chrono shaft, load cell, tonal rotor noise at a microphone
@@ -24,7 +25,8 @@ pub fn build() -> Project {
         "A 10 × 4.5 in two-blade propeller (D = 0.254 m, constant geometric pitch, NACA 0010 sections) in a 3D FluidX3D lattice (D3Q19 with LES, ≈ 30 cells across the diameter) as an actuator disk: every annulus of the disk gets the thrust and swirl force of blade element theory from the inflow the lattice computes at the disk, and the air gets the opposite force, so the slipstream, the induced inflow and the recirculation of the test cell are part of the flow solution. A speed-controlled motor (ChShaftsMotorSpeed) spins the propeller shaft up to 6000 rpm; the aerodynamic torque loads the shaft (motor torque channel), and the thrust pushes the stand body against a stiff spring load cell on a rail (spring force = thrust). Expected for this blade geometry: thrust ≈ 2.8 N (the load cell force), torque ≈ 0.032 N·m (≈ 20 W), C_T ≈ 0.055, C_P ≈ 0.016, a disk inflow of ≈ 4.4 m/s (momentum theory √(T/(2ρA)) = 4.8 m/s) and a slipstream of ≈ 10 m/s behind the disk; a commercial 10 × 4.5 in propeller with its wider, twisted blades gives about twice the thrust. On a stand the air does not move towards the rotor (advance ratio J = 0), so the propulsive efficiency T·V/P is zero by definition; the static measures are the figure of merit T^1.5/(P·√(2ρA)) ≈ 0.66 (momentum theory: 1 for an ideal rotor) and the power loading T/P ≈ 0.14 N/W.\n\nRotor noise: the tones of a propeller are aerodynamic, not structural: the blade loads and the displaced volume of the blades, turning with the rotor, radiate at the blade passing frequency B·n = 200 Hz and its harmonics. The rotor computes them at a microphone 1 m from the hub, 100° from the thrust axis at hub height, with the floor 1 m below the hub as a rigid reflecting plane: every annulus of each blade is a compact source of the Ffowcs Williams–Hawkings equation (loading and thickness noise, near field included). Check against Gutin's far-field formula, p_m = m·B·Ω/(2√2·π·c·r)·|−T·cos θ + Q·c/(Ω·R_e²)|·J_mB(m·B·Ω·R_e·sin θ/c) with R_e = 0.8 R: with T = 2.81 N, Q = 0.0324 N·m, Ω = 628 rad/s it gives 0.0151 Pa at BPF1, 57.6 dB (channel 'SPL BPF1 Gutin'), and 36.5 dB at BPF2. The blade element model is 0.5 to 1 dB above it at BPF1: the load sits inboard of 0.8 R (−0.5 dB), the near field adds 10 % at 1 m (kr = 3.7), the thickness noise adds about 0.3 dB, and the floor reflection changes the level by a few tenths of a dB at BPF1 (several dB at the higher harmonics). The tip Mach number is only 0.23, so the steady tones are weak and fall by about 20 dB per harmonic; a real propeller on a stand is louder, from unsteady loading (stand blockage, inflow turbulence) and broadband noise, which this model does not include. Wave based acoustics with a scatterer: the rotor's 'acoustic' interface is wired to an Acoustic Fluid Domain with a rigid floor (Acoustic Baffle at z = −1 m, the plane of the rotor's own floor) and a rigid dome (a hemisphere on the floor, radius from the case parameter a_dome) at the reflection point of the floor path to the observer. At the end of the CFD run every blade passing harmonic (200, 400, 600 and 800 Hz, all inside the analysis band 100 to 1000 Hz) becomes a set of equivalent point sources, built from the Ffowcs Williams–Hawkings model with the loads and speed averaged over the second half of the run (so the amplitudes are those of the model, not of the 2 ms output samples, which cannot hold 400 to 800 Hz): per annulus a ring of monopoles for the thickness noise and of monopole pairs for the blade force, with the azimuthal phase e^(−i·m·B·φ) of the rotating source (about 500 to 1000 sources). The wave based model is solved at those four frequencies only, with the speed of sound and density of the acoustic domain (343 m/s, 1.204 kg/m³: the same as the CFD), and reports the SPL at the observers per tone ('SPL at …, rotor tones'), the level of the rotor alone from the Ffowcs Williams–Hawkings model with the floor as a mirror plane for comparison ('FW-H direct SPL at …') and the pressure field per tone (Fields tab). The hub is at x = 0.30 m (the rotor's position −0.05 m is an offset in the frame of the Stand at x = 0.35 m). Observer A is the rotor's own microphone (1 m from the hub, 100° from the thrust axis, on the +y side: the side of z × thrust axis), (0.126, 0.985, 0) m; observer B is its mirror image on the −y side. Case 2 shrinks the dome to 0.03 m, which leaves the floor alone: its wave based levels at A equal the rotor's own channels 'SPL BPF1…4' (58.5 / 32.2 / 17.0 / −5.6 dB, steady to 0.02 dB over the second half of the run; a free-field cross-check of the whole chain, expected within 0.1 dB). Expected levels for BPF1 to BPF4 (an independent numpy model of the same equivalent sources, mirror sources and the exact rigid-sphere series, with a load distribution fitted to the run's channels, so ±0.5 dB, ±1 dB with the dome): floor only (case 2) A 58.5 / 32.2 / 17.0 / −5.6 dB, B 61.4 / 38.6 / 17.3 / −3.7 dB; with the dome (case 1) A 57.6 / 36.0 / 17.4 / −6.6 dB, B 62.1 / 37.4 / 17.2 / −3.5 dB (the dome changes the second tone at A by about 4 dB). The two sides differ because the floor image of a rotating source adds to the direct sound with a phase that depends on the azimuth of the observer. Tones 2 to 4 are 26 to 64 dB below tone 1 and depend on the radial distribution of the blade loads (changing it between plausible shapes moves them by about 1 dB, tone 1 by 0.3 dB): treat them as ±1 dB, and as steady loading and thickness tones only. Audio: the Audio tab lists the tonal sound pressure at the rotor's microphone, synthesized at 48 kHz from the harmonic amplitudes and phases of the model (the phase integrated over the run, so the spin-up sweeps the tones): steady loading and thickness noise only, without the broadband and unsteady-load noise of a real propeller. Switch the rotor to 'Resolved blades' to voxelize the turning propeller instead (needs a much finer lattice).",
     );
     let gnd = b.add("ground", "Ground", 80.0, 420.0, &[]);
-    let stand = b.add("body", "Stand", 380.0, 260.0, &[("size", v3(0.08, 0.06, 0.06)), ("mass", n(0.6)), ("pos", v3(0.35, 0.0, 0.0))]);
+    let stand = b.add("body", "Stand", 380.0, 260.0, &[("mass", n(0.6)), ("pos", v3(0.35, 0.0, 0.0))]);
+    b.set_geom(stand, box_asset("Stand", [0.0; 3], [0.08, 0.06, 0.06], [0.0; 3]));
     let rail = b.add("prismatic", "Rail", 240.0, 420.0, &[("pos", v3(0.35, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
     let cell = b.add("tsda", "Load cell", 520.0, 420.0, &[("pa", v3(0.35, 0.0, 0.0)), ("pb", v3(0.45, 0.0, 0.0)), ("k", n(2.0e4)), ("c", n(150.0))]);
     let sh = b.add("shaft", "Prop shaft", 120.0, 100.0, &[("inertia", n(2.0e-4))]);
@@ -36,13 +38,12 @@ pub fn build() -> Project {
         260.0,
         &[
             ("dim", ch("3D (D3Q19)")),
-            ("center", v3(-0.2, 0.0, 0.0)),
-            ("size", v3(1.6, 0.6, 0.6)),
             ("cells", i(192)),
             ("u_inf", f(FnSpec::Const { v: 0.0 })),
             ("u_ref", n(0.0)),
         ],
     );
+    b.set_geom(dom, box_asset("Test cell", [-0.2, 0.0, 0.0], [1.6, 0.6, 0.6], [0.0; 3]));
     let prop = b.add(
         "cfd_rotor",
         "Prop",
@@ -69,10 +70,23 @@ pub fn build() -> Project {
     // the rotor's own microphone (1 m, 100° from the thrust axis, +y side) is observer A; B is its mirror image in y
     let obs = format!("{ax:.5} {ay:.5} 0; {ax:.5} {:.5} 0", -ay);
     // the dome stands at the reflection point of the floor path to A
-    let dome_c = v3(0.5 * (hub[0] + ax), 0.5 * ay, -1.0);
-    let air = b.add("ac_domain", "Air (acoustic)", 900.0, 260.0, &[("adim", ch("3D")), ("center", dome_c.clone()), ("c", n(343.0)), ("rho", n(1.204))]);
+    let dome_pos = [0.5 * (hub[0] + ax), 0.5 * ay, -1.0];
+    let dome_c = v3(dome_pos[0], dome_pos[1], dome_pos[2]);
+    let air = b.add("ac_domain", "Air (acoustic)", 900.0, 260.0, &[("adim", ch("3D")), ("center", dome_c), ("c", n(343.0)), ("rho", n(1.204))]);
     let floor = b.add("ac_baffle", "Floor", 900.0, 400.0, &[("offset", n(-1.0))]);
-    let dome = b.add("ac_obstacle", "Dome", 1060.0, 400.0, &[("shape", ch("Circle / sphere")), ("center", dome_c), ("radius", Value::Param("a_dome".into()))]);
+    let dome = b.add("ac_obstacle", "Dome", 1060.0, 400.0, &[]);
+    b.set_geom(
+        dome,
+        GeometryAsset {
+            name: "Dome".into(),
+            dim: GeomDim::D3,
+            features: vec![geom_union(GeomOp::Sphere {
+                center: pv3(dome_pos),
+                radius: ParamNum::Expr("a_dome".into()),
+            })],
+            ..Default::default()
+        },
+    );
     let mics = b.add("ac_mic", "Observers", 760.0, 400.0, &[("layout", ch("Point list")), ("points", Value::Text(obs))]);
     let wbm = b.add("wbm_acoustics", "Rotor acoustics", 1060.0, 260.0, &[("mode", ch("Acoustic model built on the map")), ("f_min", n(100.0)), ("f_max", n(1000.0)), ("n_trunc", n(2.0)), ("field_res", i(60))]);
     b.con(prop, "acoustic", air, "boundaries");

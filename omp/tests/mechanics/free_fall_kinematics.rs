@@ -6,7 +6,8 @@ use crate::common::*;
 #[test]
 fn free_fall_kinematics() {
     let mut bld = B::new("free fall", "");
-    bld.add("body", "Ball", 100.0, 100.0, &[("shape", ch("Sphere")), ("radius", n(0.1)), ("pos", v3(0.0, 0.0, 10.0)), ("vel", v3(2.0, 0.0, 0.0))]);
+    let ball = bld.add("body", "Ball", 100.0, 100.0, &[("pos", v3(0.0, 0.0, 10.0)), ("vel", v3(2.0, 0.0, 0.0))]);
+    bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], 0.1));
     let mut p = bld.p;
     p.study.t_end = 1.0;
     p.study.dt = 1e-4;

@@ -17,21 +17,24 @@ pub fn build() -> Project {
         "Spinning top",
         "A steel disc top (r = 4 cm, 0.39 kg, center of mass 4 cm above a 3 mm ball tip) spun at 120 rad/s and tilted 15° on a floor with friction (smooth SMC contact). It precesses at 4.2 → 5.5 rad/s while air drag slows the spin from 110 to 90 rad/s, within 5 % of Ω = m·g·l/(I3·ω3) (nutation-averaged); once the spin drops below the sleeping limit √(4·I1·m·g·l)/I3 = 70 rad/s (about 5 s) the tilt grows and the top falls over.",
     );
-    b.add("floor", "Floor", 300.0, 420.0, &[("size", n(1.0)), ("friction", n(0.3)), ("restitution", n(0.0))]);
+    let floor = b.add("floor", "Floor", 300.0, 420.0, &[("friction", n(0.3)), ("restitution", n(0.0))]);
+    b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.1], [2.0, 2.0, 0.2], [0.0; 3]));
     let disc = b.add(
         "body",
         "Top",
         300.0,
         160.0,
-        &[("shape", ch("Cylinder")), ("radius", n(0.04)), ("length", n(0.01)), ("density", n(7800.0)), ("pos", v3(l * ax[0], l * ax[1], rt + l * ax[2])), ("rot", v3(15.0, 0.0, 0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
+        &[("density", n(7800.0)), ("pos", v3(l * ax[0], l * ax[1], rt + l * ax[2])), ("rot", v3(15.0, 0.0, 0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
     );
+    b.set_geom(disc, cyl_asset("Top", [0.0, 0.0, -0.005], [0.0, 0.0, 0.005], 0.04));
     let tip = b.add(
         "body",
         "Tip",
         150.0,
         160.0,
-        &[("shape", ch("Sphere")), ("radius", n(rt)), ("density", n(7800.0)), ("pos", v3(0.0, 0.0, rt)), ("collide", Value::Bool(true)), ("friction", n(0.3)), ("restitution", n(0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
+        &[("density", n(7800.0)), ("pos", v3(0.0, 0.0, rt)), ("collide", Value::Bool(true)), ("friction", n(0.3)), ("restitution", n(0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
     );
+    b.set_geom(tip, sphere_asset("Tip", [0.0; 3], rt));
     let stem = b.add("fixed_joint", "Stem", 225.0, 280.0, &[("loc_mode", ch("Relative to A"))]);
     b.con(stem, "A", tip, "frame");
     b.con(stem, "B", disc, "frame");

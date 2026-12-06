@@ -12,7 +12,8 @@ use crate::common::*;
 #[test]
 fn fea_contact_no_energy_gain() {
     let mut bld = B::new("FE contact energy", "");
-    bld.add("floor", "Floor", 100.0, 300.0, &[("height", n(0.0)), ("size", n(2.0)), ("friction", n(0.3)), ("restitution", n(0.5)), ("young", n(1e7))]);
+    let fl = bld.add("floor", "Floor", 100.0, 300.0, &[("friction", n(0.3)), ("restitution", n(0.5)), ("young", n(1e7))]);
+    bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [4.0, 4.0, 0.2], [0.0; 3]));
     let h0 = 0.25;
     let lo = [-0.15, -0.04, h0];
     let hi = [0.15, 0.04, h0 + 0.08];

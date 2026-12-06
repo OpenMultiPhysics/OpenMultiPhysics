@@ -2,6 +2,9 @@
 //! additional analysis or rebuilt on the model map from acoustic components.
 
 use super::*;
+use crate::geom::convert::{box_face_interfaces, rect_edge_interfaces};
+use crate::geom::{GeomEntityKind, GeomInterfaceDef, GeomSelector, GeometryAsset};
+use crate::library::Domain;
 
 pub mod wbm_radiation;
 pub mod wbm_example;
@@ -68,45 +71,72 @@ pub fn wbm_demo(id: &str) -> Project {
     b.p
 }
 
-/// One component of a map-built acoustic model: (kind, name, attributes).
-pub type AcPart = (&'static str, String, Vec<(&'static str, Value)>);
+/// One component of a map-built acoustic model: kind, name, attributes, and optional geometry asset.
+pub struct AcPart {
+    pub kind: &'static str,
+    pub name: String,
+    pub params: Vec<(&'static str, Value)>,
+    pub geom: Option<GeometryAsset>,
+}
+
+pub fn ac_part(kind: &'static str, name: &str, params: Vec<(&'static str, Value)>) -> AcPart {
+    AcPart { kind, name: name.into(), params, geom: None }
+}
+
+pub fn ac_part_geom(kind: &'static str, name: &str, params: Vec<(&'static str, Value)>, geom: GeometryAsset) -> AcPart {
+    AcPart { kind, name: name.into(), params, geom: Some(geom) }
+}
 
 /// A WBM example rebuilt on the model map from acoustic components (fluid domain, obstacles /
 /// walls, sources, incident wave, microphones) wired to the Acoustics (WBM) analysis; the
 /// frequency range and microphones are those of the WBM application's example `id`.
 pub fn wbm_map(id: &str, domain: Vec<(&'static str, Value)>, parts: Vec<AcPart>) -> Project {
-    wbm_map_linked(id, domain, parts, &[])
+    wbm_map_geom(id, domain, None, parts, &[])
 }
 
-/// [`wbm_map`] with parts wired to other parts instead of to the domain: `links` holds
-/// (child, parent) pairs of indices into `parts`, e.g. a wall on an obstacle's edges, on the face of a
-/// block or on a strip of a baffle (the child's domain interface goes to the parent's walls interface).
-pub fn wbm_map_linked(id: &str, domain: Vec<(&'static str, Value)>, parts: Vec<AcPart>, links: &[(usize, usize)]) -> Project {
+/// [`wbm_map`] with an optional [`GeometryAsset`] on the domain and explicit wiring `links` of
+/// `(child_index, parent_index_or_none_for_domain, parent_interface)` (e.g. a wall wired to a
+/// cavity face on the domain, an edge of an obstacle/block, or `"walls"` on a baffle).
+pub fn wbm_map_geom(
+    id: &str,
+    domain: Vec<(&'static str, Value)>,
+    dom_geom: Option<GeometryAsset>,
+    parts: Vec<AcPart>,
+    links: &[(usize, Option<usize>, &str)],
+) -> Project {
     let ex = ::wbm::examples::all().into_iter().find(|e| e.id == id).expect("WBM example");
     let m = (ex.build)();
     let d = &m.defaults;
     let (lo, hi) = if d.f_max > d.f_min && d.f_min > 0.0 { (d.f_min, d.f_max) } else { (d.freq * 0.5, d.freq * 1.5) };
     let mut b = B::new(ex.title, &format!("{} Built on the model map: an Acoustic Fluid Domain with obstacles, walls, blocks or a baffle, sources, an incident wave and microphones wired to it, analysed by the Acoustics (WBM) component (frequency sweep, SPL at the microphones, pressure fields).", m.description));
     let dom = b.add("ac_domain", "Fluid", 380.0, 320.0, &domain);
+    if let Some(g) = dom_geom {
+        b.set_geom(dom, g);
+    }
     let mut all = parts;
     // all probe points of the original model in one Microphone component
     match m.probes.len() {
         0 => {}
-        1 => all.push(("ac_mic", "Mic".into(), vec![("pos", v3(m.probes[0][0], m.probes[0][1], m.probes[0][2]))])),
+        1 => all.push(ac_part("ac_mic", "Mic", vec![("pos", v3(m.probes[0][0], m.probes[0][1], m.probes[0][2]))])),
         _ => {
             let pts = m.probes.iter().map(|p| format!("{} {} {}", p[0], p[1], p[2])).collect::<Vec<_>>().join("; ");
-            all.push(("ac_mic", "Microphones".into(), vec![("layout", ch("Point list")), ("points", Value::Text(pts))]));
+            all.push(ac_part("ac_mic", "Microphones", vec![("layout", ch("Point list")), ("points", Value::Text(pts))]));
         }
     }
     let count = all.len().max(1);
     let mut ids = Vec::with_capacity(all.len());
-    for (k, (kind, name, prm)) in all.iter().enumerate() {
+    for (k, part) in all.into_iter().enumerate() {
         let x = 80.0 + 600.0 * k as f32 / (count as f32 - 1.0).max(1.0);
-        ids.push(b.add(kind, name, x, 130.0, prm));
+        let cid = b.add(part.kind, &part.name, x, 130.0, &part.params);
+        if let Some(g) = part.geom {
+            b.set_geom(cid, g);
+        }
+        ids.push(cid);
     }
     for (k, id) in ids.iter().enumerate() {
-        match links.iter().find(|(child, _)| *child == k) {
-            Some((_, parent)) => b.con(*id, "domain", ids[*parent], "walls"),
+        match links.iter().find(|(child, _, _)| *child == k) {
+            Some((_, Some(parent), iface)) => b.con(*id, "domain", ids[*parent], iface),
+            Some((_, None, iface)) => b.con(*id, "domain", dom, iface),
             None => b.con(*id, "domain", dom, "boundaries"),
         }
     }
@@ -145,34 +175,68 @@ pub fn ac_dom3(radius: f64) -> Vec<(&'static str, Value)> {
 pub fn ac_dom_fe(radius: f64, core: f64, h: f64, layers: i64) -> Vec<(&'static str, Value)> {
     vec![("adim", ch("3D")), ("region", ch("Unbounded with FE near field (3D, hybrid FE–WB)")), ("radius", n(radius)), ("fe_core", v3(core, core, core)), ("fe_h", n(h)), ("fe_layers", i(layers))]
 }
-/// Bounded cavity domain (2D or 3D); the cells and walls are separate components.
+/// Bounded cavity domain (2D or 3D); geometry comes from the domain's Geometry Asset or wired Acoustic Blocks.
 pub fn ac_cavity(dim: &'static str) -> Vec<(&'static str, Value)> {
     vec![("adim", ch(dim)), ("region", ch("Bounded (cavity)"))]
 }
-pub fn ac_circle(name: &str, c: [f64; 3], r: f64, bc: &str) -> AcPart {
-    ("ac_obstacle", name.into(), vec![("shape", ch("Circle / sphere")), ("center", v3(c[0], c[1], c[2])), ("radius", n(r)), ("bc", ch(bc))])
+pub fn ac_circle2(name: &str, c: [f64; 2], r: f64, bc: &str) -> AcPart {
+    ac_part_geom("ac_obstacle", name, vec![("bc", ch(bc))], circle_asset(name, c, r))
 }
-pub fn ac_box(name: &str, c: [f64; 3], size: [f64; 3], bc: &str) -> AcPart {
-    ("ac_obstacle", name.into(), vec![("shape", ch("Rectangle / box")), ("center", v3(c[0], c[1], c[2])), ("size", v3(size[0], size[1], size[2])), ("bc", ch(bc))])
+pub fn ac_sphere3(name: &str, c: [f64; 3], r: f64, bc: &str) -> AcPart {
+    ac_part_geom("ac_obstacle", name, vec![("bc", ch(bc))], sphere_asset(name, c, r))
 }
-/// Polygon obstacle from its vertices (relative to its center, which is the origin here).
+pub fn ac_rect2(name: &str, c: [f64; 2], size: [f64; 2], bc: &str) -> AcPart {
+    ac_part_geom("ac_obstacle", name, vec![("bc", ch(bc))], rect_asset(name, c, size, 0.0))
+}
+pub fn ac_box3(name: &str, c: [f64; 3], size: [f64; 3], bc: &str) -> AcPart {
+    ac_part_geom("ac_obstacle", name, vec![("bc", ch(bc))], box_asset(name, c, size, [0.0; 3]))
+}
 pub fn ac_polygon(name: &str, pts: &[[f64; 2]], bc: &str) -> AcPart {
-    ("ac_obstacle", name.into(), vec![("shape", ch("Polygon (vertex list, 2D)")), ("vertices", Value::Text(vertex_text(pts))), ("bc", ch(bc))])
-}
-/// `x y; x y; …` text of a vertex list (shortest exact representation of every number).
-pub fn vertex_text(pts: &[[f64; 2]]) -> String {
-    pts.iter().map(|p| format!("{} {}", p[0], p[1])).collect::<Vec<_>>().join("; ")
+    ac_part_geom("ac_obstacle", name, vec![("bc", ch(bc))], poly_asset(name, pts.to_vec()))
 }
 pub fn ac_wave(d: [f64; 3]) -> AcPart {
-    ("ac_plane_wave", "Plane wave".into(), vec![("dir", v3(d[0], d[1], d[2])), ("amp", n(1.0))])
+    ac_part("ac_plane_wave", "Plane wave", vec![("dir", v3(d[0], d[1], d[2])), ("amp", n(1.0))])
 }
 /// Monopole (3D) / line (2D) source of pressure amplitude `amp` (Pa at 1 m).
 pub fn ac_monopole(name: &str, pos: [f64; 3], amp: f64) -> AcPart {
-    ("ac_source", name.into(), vec![("pos", v3(pos[0], pos[1], pos[2])), ("strength", n(amp)), ("skind", ch("Amplitude (Pa at 1 m)"))])
+    ac_part("ac_source", name, vec![("pos", v3(pos[0], pos[1], pos[2])), ("strength", n(amp)), ("skind", ch("Amplitude (Pa at 1 m)"))])
 }
-/// Wall condition on edges `first..=last` (counted from 1) of the polygon it is wired to.
-pub fn ac_edges(name: &str, first: i64, last: i64, bc: Vec<(&'static str, Value)>) -> AcPart {
-    let mut p = vec![("face", ch("Polygon edges (2D)")), ("edge", i(first)), ("edge_last", i(last))];
-    p.extend(bc);
-    ("ac_wall", name.into(), p)
+pub fn ac_wall(name: &str, bc: Vec<(&'static str, Value)>) -> AcPart {
+    ac_part("ac_wall", name, bc)
+}
+/// 3D box Geometry Asset with `"x min"`..`"z max"` acoustic face interfaces.
+pub fn box_cavity_asset(name: &str, lo: [f64; 3], hi: [f64; 3]) -> GeometryAsset {
+    let ctr = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+    let sz = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let mut a = box_asset(name, ctr, sz, [0.0; 3]);
+    a.interfaces = box_face_interfaces(ctr, sz, ["x min", "x max", "y min", "y max", "z min", "z max"], Some(Domain::Acoustic));
+    a
+}
+/// 2D rectangle Geometry Asset with `"x min"`..`"y max"` acoustic edge interfaces.
+pub fn rect_cavity_asset(name: &str, lo: [f64; 2], hi: [f64; 2]) -> GeometryAsset {
+    let ctr = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
+    let sz = [hi[0] - lo[0], hi[1] - lo[1]];
+    let mut a = rect_asset(name, ctr, sz, 0.0);
+    a.interfaces = rect_edge_interfaces(ctr, sz, 0.0, ["x min", "x max", "y min", "y max"], Some(Domain::Acoustic));
+    a
+}
+/// Named 2D line interface on edge `edge_1based` (1-based) of polygon `pts`.
+pub fn poly_edge_iface(name: &str, pts: &[[f64; 2]], edge_1based: usize) -> GeomInterfaceDef {
+    let a = pts[edge_1based - 1];
+    let b = pts[edge_1based % pts.len()];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = (dx * dx + dy * dy).sqrt().max(1e-12);
+    GeomInterfaceDef {
+        name: name.into(),
+        entity_kind: GeomEntityKind::Line,
+        selectors: vec![GeomSelector::Plane {
+            point: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.0],
+            normal: [dy / len, -dx / len, 0.0],
+            tol: 1e-6 * (1.0 + len),
+        }],
+        surface_only: true,
+        frame_axis: None,
+        default_domain: Some(Domain::Acoustic),
+    }
 }

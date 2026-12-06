@@ -196,7 +196,6 @@ pub fn naca4(code: &str, c: f64, n: usize) -> Result<Vec<[f64; 2]>, String> {
 
 /// Propeller of `blades` blades about +z, thrusting +z when it turns about +z (`ccw`; else the
 /// mirror image, thrusting +z when turning about −z). Blades start at the hub radius.
-#[allow(clippy::too_many_arguments)]
 /// `t_min`: smallest section thickness [m]: a lattice only resolves solids of at least a cell or two, so thinner
 /// sections are thickened (the camber line and the chord stay).
 #[allow(clippy::too_many_arguments)]

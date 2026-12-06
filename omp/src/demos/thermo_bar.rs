@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Selector, Shape};
+use crate::fe::ElemShape;
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
@@ -13,15 +13,20 @@ pub fn build() -> Project {
         "Bar",
         400.0,
         200.0,
-        &[("physics", ch("Thermo-elastic (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.02)), ("min_size", n(0.02)), ("T0", n(293.0)), ("gravity", Value::Bool(false))],
+        &[("physics", ch("Thermo-elastic (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("T0", n(293.0)), ("gravity", Value::Bool(false))],
     );
-    b.set_fe(
+    b.set_geom_mesh(
         bar,
-        solid_box(
+        solid_box_asset(
             [0.0; 3],
             [0.2, 0.04, 0.04],
-            vec![plane_area("face x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("face x1", [0.2, 0.0, 0.0], [1.0, 0.0, 0.0]), plane_area("face z1", [0.0, 0.0, 0.04], [0.0, 0.0, 1.0])],
+            vec![plane_iface("face x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_iface("face x1", [0.2, 0.0, 0.0], [1.0, 0.0, 0.0]), plane_iface("face z1", [0.0, 0.0, 0.04], [0.0, 0.0, 1.0])],
+            0.02,
         ),
+        ElemShape::Hex8,
+        0.02,
+        0.02,
+        1.3,
     );
     b.fix(bar, "face x0", 160.0, 120.0);
     let t = b.add("temperature_bc", "RootTemperature", 160.0, 280.0, &[("T", f(FnSpec::Const { v: 293.0 }))]);

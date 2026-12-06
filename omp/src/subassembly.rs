@@ -391,10 +391,343 @@ struct Flattener<'a> {
     stack: Vec<String>,
 }
 
+/// 2D affine placement mapping a subassembly's local editor coordinates onto the flattened
+/// model map around the parent instance's position.
+#[derive(Clone, Copy)]
+struct LayoutXform {
+    origin: [f32; 2],
+    src_center: [f32; 2],
+    scale: f32,
+}
+
+impl LayoutXform {
+    fn identity() -> Self {
+        Self { origin: [0.0, 0.0], src_center: [0.0, 0.0], scale: 1.0 }
+    }
+
+    fn apply(self, p: [f32; 2]) -> [f32; 2] {
+        [
+            self.origin[0] + self.scale * (p[0] - self.src_center[0]),
+            self.origin[1] + self.scale * (p[1] - self.src_center[1]),
+        ]
+    }
+}
+
+fn scope_bounds(comps: &[Component]) -> ([f32; 2], [f32; 2]) {
+    if comps.is_empty() {
+        return ([0.0, 0.0], [1.0, 1.0]);
+    }
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for c in comps {
+        let s = c.size.unwrap_or(library::MAP_BOX);
+        for k in 0..2 {
+            lo[k] = lo[k].min(c.pos[k] - 0.5 * s[k]);
+            hi[k] = hi[k].max(c.pos[k] + 0.5 * s[k]);
+        }
+    }
+    ([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])], [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)])
+}
+
+/// Collects `GeometryAsset` IDs referenced by `asset` (e.g. `Extrude2D`/`Revolve2D` profiles).
+fn collect_nested_asset_ids(asset: &crate::geom::GeometryAsset, out: &mut Vec<u32>) {
+    fn walk_feats(feats: &[crate::geom::GeomFeature], out: &mut Vec<u32>) {
+        for f in feats {
+            match &f.shape {
+                crate::geom::GeomOp::Extrude2D { profile, .. }
+                | crate::geom::GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+                    crate::geom::ExtrudeTarget::Inline { features } => walk_feats(features, out),
+                    crate::geom::ExtrudeTarget::Profile { asset_id, .. } => out.push(*asset_id),
+                },
+                _ => {}
+            }
+        }
+    }
+    walk_feats(&asset.features, out);
+}
+
+fn remap_nested_asset_ids(asset: &mut crate::geom::GeometryAsset, map: &BTreeMap<u32, u32>) {
+    fn walk_feats(feats: &mut [crate::geom::GeomFeature], map: &BTreeMap<u32, u32>) {
+        for f in feats {
+            match &mut f.shape {
+                crate::geom::GeomOp::Extrude2D { profile, .. }
+                | crate::geom::GeomOp::Revolve2D { profile, .. } => match profile.as_mut() {
+                    crate::geom::ExtrudeTarget::Inline { features } => walk_feats(features, map),
+                    crate::geom::ExtrudeTarget::Profile { asset_id, .. } => {
+                        if let Some(&nid) = map.get(asset_id) {
+                            *asset_id = nid;
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    walk_feats(&mut asset.features, map);
+}
+
+fn subst_expr_text(text: &str, subs: &BTreeMap<String, Value>) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let format_val = |v: &Value| -> Option<String> {
+        match v {
+            Value::Num(x) => Some(crate::model::fmt_num(*x)),
+            Value::Int(x) => Some(x.to_string()),
+            Value::Param(p) => Some(format!("({})", p.trim())),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(end) = text[i + 1..].find(']')
+        {
+            let inner = text[i + 1..i + 1 + end].trim();
+            if let Some(v) = subs.get(inner)
+                && let Some(rep) = format_val(v)
+            {
+                if text.trim() == &text[i..i + 2 + end]
+                    && let Value::Param(p) = v
+                {
+                    return Some(p.trim().to_string());
+                }
+                out.push_str(&format!("({rep})"));
+                i += 2 + end;
+                changed = true;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident(bytes[i]) {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            if let Some(v) = subs.get(ident)
+                && let Some(rep) = format_val(v)
+            {
+                if text.trim() == ident {
+                    if let Value::Param(p) = v {
+                        return Some(p.trim().to_string());
+                    }
+                    return Some(rep);
+                }
+                out.push_str(&format!("({rep})"));
+                changed = true;
+                continue;
+            }
+            out.push_str(ident);
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+fn subst_param_num(p: &mut crate::geom::ParamNum, subs: &BTreeMap<String, Value>) -> bool {
+    let crate::geom::ParamNum::Expr(text) = p else { return false };
+    let Some(rep) = subst_expr_text(text, subs) else { return false };
+    if let Ok(v) = rep.trim().parse::<f64>()
+        && v.is_finite()
+    {
+        *p = crate::geom::ParamNum::Num(v);
+    } else {
+        *p = crate::geom::ParamNum::Expr(rep);
+    }
+    true
+}
+
+fn subst_v2(v: &mut [crate::geom::ParamNum; 2], subs: &BTreeMap<String, Value>) -> bool {
+    let mut c = subst_param_num(&mut v[0], subs);
+    c |= subst_param_num(&mut v[1], subs);
+    c
+}
+
+fn subst_v3(v: &mut [crate::geom::ParamNum; 3], subs: &BTreeMap<String, Value>) -> bool {
+    let mut c = subst_param_num(&mut v[0], subs);
+    c |= subst_param_num(&mut v[1], subs);
+    c |= subst_param_num(&mut v[2], subs);
+    c
+}
+
+fn subst_features_params(feats: &mut [crate::geom::GeomFeature], subs: &BTreeMap<String, Value>) -> bool {
+    use crate::geom::{ExtrudeTarget, GeomOp};
+    let mut changed = false;
+    for feat in feats {
+        if !feat.enabled {
+            continue;
+        }
+        match &mut feat.shape {
+            GeomOp::Line { a, b } => {
+                changed |= subst_v3(a, subs);
+                changed |= subst_v3(b, subs);
+            }
+            GeomOp::Arc { center, start, axis, angle_deg } => {
+                changed |= subst_v3(center, subs);
+                changed |= subst_v3(start, subs);
+                changed |= subst_v3(axis, subs);
+                changed |= subst_param_num(angle_deg, subs);
+            }
+            GeomOp::Polyline { pts, .. } => {
+                for p in pts {
+                    changed |= subst_v3(p, subs);
+                }
+            }
+            GeomOp::Helix { center, axis, radius, pitch, turns } => {
+                changed |= subst_v3(center, subs);
+                changed |= subst_v3(axis, subs);
+                changed |= subst_param_num(radius, subs);
+                changed |= subst_param_num(pitch, subs);
+                changed |= subst_param_num(turns, subs);
+            }
+            GeomOp::Spline { ctrl, .. } => {
+                for p in ctrl {
+                    changed |= subst_v3(p, subs);
+                }
+            }
+            GeomOp::Rect { center, size, angle_deg } => {
+                changed |= subst_v2(center, subs);
+                changed |= subst_v2(size, subs);
+                changed |= subst_param_num(angle_deg, subs);
+            }
+            GeomOp::Circle { center, radius } => {
+                changed |= subst_v2(center, subs);
+                changed |= subst_param_num(radius, subs);
+            }
+            GeomOp::Ellipse { center, semi, angle_deg } => {
+                changed |= subst_v2(center, subs);
+                changed |= subst_v2(semi, subs);
+                changed |= subst_param_num(angle_deg, subs);
+            }
+            GeomOp::Polygon { pts } => {
+                for p in pts {
+                    changed |= subst_v2(p, subs);
+                }
+            }
+            GeomOp::RegularPolygon { center, radius, angle_deg, .. } => {
+                changed |= subst_v2(center, subs);
+                changed |= subst_param_num(radius, subs);
+                changed |= subst_param_num(angle_deg, subs);
+            }
+            GeomOp::AirfoilNaca { chord, origin, angle_deg, .. } => {
+                changed |= subst_param_num(chord, subs);
+                changed |= subst_v2(origin, subs);
+                changed |= subst_param_num(angle_deg, subs);
+            }
+            GeomOp::Sketch { start, .. } => {
+                changed |= subst_v2(start, subs);
+            }
+            GeomOp::Box { center, size, rot_deg } => {
+                changed |= subst_v3(center, subs);
+                changed |= subst_v3(size, subs);
+                changed |= subst_v3(rot_deg, subs);
+            }
+            GeomOp::Sphere { center, radius } => {
+                changed |= subst_v3(center, subs);
+                changed |= subst_param_num(radius, subs);
+            }
+            GeomOp::Cylinder { a, b, radius } => {
+                changed |= subst_v3(a, subs);
+                changed |= subst_v3(b, subs);
+                changed |= subst_param_num(radius, subs);
+            }
+            GeomOp::Cone { a, b, ra, rb } => {
+                changed |= subst_v3(a, subs);
+                changed |= subst_v3(b, subs);
+                changed |= subst_param_num(ra, subs);
+                changed |= subst_param_num(rb, subs);
+            }
+            GeomOp::Torus { center, axis, major, minor } => {
+                changed |= subst_v3(center, subs);
+                changed |= subst_v3(axis, subs);
+                changed |= subst_param_num(major, subs);
+                changed |= subst_param_num(minor, subs);
+            }
+            GeomOp::Ellipsoid { center, semi } => {
+                changed |= subst_v3(center, subs);
+                changed |= subst_v3(semi, subs);
+            }
+            GeomOp::Extrude2D { profile, origin, rot_deg, dir } => {
+                changed |= subst_v3(origin, subs);
+                changed |= subst_v3(rot_deg, subs);
+                changed |= subst_v3(dir, subs);
+                if let ExtrudeTarget::Inline { features } = profile.as_mut() {
+                    changed |= subst_features_params(features, subs);
+                }
+            }
+            GeomOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => {
+                changed |= subst_v3(origin, subs);
+                changed |= subst_v3(rot_deg, subs);
+                changed |= subst_v3(axis_origin, subs);
+                changed |= subst_v3(axis_dir, subs);
+                changed |= subst_param_num(angle_deg, subs);
+                if let ExtrudeTarget::Inline { features } = profile.as_mut() {
+                    changed |= subst_features_params(features, subs);
+                }
+            }
+            GeomOp::Transform { translate, rot_deg, scale } => {
+                changed |= subst_v3(translate, subs);
+                changed |= subst_v3(rot_deg, subs);
+                changed |= subst_param_num(scale, subs);
+            }
+            GeomOp::Fillet { radius, .. } => changed |= subst_param_num(radius, subs),
+            GeomOp::Chamfer { dist, .. } => changed |= subst_param_num(dist, subs),
+            GeomOp::PointsCsv { .. }
+            | GeomOp::ShellMeshImport { .. }
+            | GeomOp::SurfaceImport { .. }
+            | GeomOp::VolumeImport { .. }
+            | GeomOp::CompoundPartition { .. }
+            | GeomOp::Unknown => {}
+        }
+    }
+    changed
+}
+
+/// Clone-on-write specialization of `asset_id` in `proj.geometries` when `subs` overrides parameters
+/// referenced in `ParamNum`/`ParamV3` expressions (recursing into `ExtrudeTarget::Profile` references).
+fn specialize_asset(
+    proj: &mut Project,
+    asset_id: u32,
+    subs: &BTreeMap<String, Value>,
+    label: &str,
+) -> u32 {
+    if subs.is_empty() {
+        return asset_id;
+    }
+    let Some(mut cloned) = proj.geometry(asset_id).cloned() else {
+        return asset_id;
+    };
+    let mut nested_ids = Vec::new();
+    collect_nested_asset_ids(&cloned, &mut nested_ids);
+    let mut nested_map = BTreeMap::new();
+    for nid in nested_ids {
+        let new_nid = specialize_asset(proj, nid, subs, label);
+        if new_nid != nid {
+            nested_map.insert(nid, new_nid);
+        }
+    }
+    let nested_changed = !nested_map.is_empty();
+    if nested_changed {
+        remap_nested_asset_ids(&mut cloned, &nested_map);
+    }
+    let self_changed = subst_features_params(&mut cloned.features, subs);
+    if !self_changed && !nested_changed {
+        return asset_id;
+    }
+    cloned.name = format!("{} ({label})", cloned.name);
+    proj.add_geometry(cloned)
+}
+
 /// Writes the exposed parameter values of instance `inst` into the components of its definition.
-fn apply_params(def: &SubDef, inst: &Component, comps: &mut [Component]) {
+fn apply_params(def: &SubDef, inst: &Component, comps: &mut [Component]) -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::new();
     for sp in &def.params {
         let v = inst.params.get(&sp.name).cloned().unwrap_or_else(|| sp.default.clone());
+        map.insert(sp.name.clone(), v.clone());
         let unit = inst.units.get(&sp.name);
         let prefix = format!("{}.", sp.name);
         let exprs: Vec<(String, String)> = inst.fn_exprs.iter().filter_map(|(k, t)| k.strip_prefix(&prefix).map(|rest| (rest.to_string(), t.clone()))).collect();
@@ -413,10 +746,19 @@ fn apply_params(def: &SubDef, inst: &Component, comps: &mut [Component]) {
             }
         }
     }
+    map
 }
 
 impl Flattener<'_> {
-    fn scope(&mut self, comps: &[Component], conns: &[Connection], prefix: &str, chain: &[u32]) -> Result<ScopeMap, String> {
+    fn scope(
+        &mut self,
+        comps: &[Component],
+        conns: &[Connection],
+        prefix: &str,
+        chain: &[u32],
+        active_params: &BTreeMap<String, Value>,
+        xform: LayoutXform,
+    ) -> Result<ScopeMap, String> {
         let subs = self.subs;
         let top = chain.is_empty();
         let mut map = ScopeMap::default();
@@ -435,6 +777,19 @@ impl Flattener<'_> {
                 let mut n = c.clone();
                 n.id = fid;
                 n.name = path.clone();
+                if !top {
+                    n.pos = xform.apply(c.pos);
+                    if xform.scale < 1.0 {
+                        let s = n.size.unwrap_or(library::MAP_BOX);
+                        n.size = Some([
+                            (s[0] * xform.scale).max(44.0_f32.min(s[0])),
+                            (s[1] * xform.scale).max(34.0_f32.min(s[1])),
+                        ]);
+                    }
+                }
+                if let Some(gr) = n.geom.as_mut() {
+                    gr.asset_id = specialize_asset(&mut self.out, gr.asset_id, active_params, &path);
+                }
                 map.ids.insert(c.id, fid);
                 map.rel.insert(c.name.clone(), path);
                 self.comp_trace.insert(fid, (chain.to_vec(), c.id));
@@ -447,11 +802,24 @@ impl Flattener<'_> {
             }
             let def = subs.iter().find(|d| d.name == r.def).ok_or_else(|| format!("{path}: unknown subassembly '{}'", r.def))?;
             let mut inner = def.components.clone();
-            apply_params(def, c, &mut inner);
+            let inst_map = apply_params(def, c, &mut inner);
+            let mut merged_params = active_params.clone();
+            merged_params.extend(inst_map);
+            let inst_world = if top { c.pos } else { xform.apply(c.pos) };
+            let inst_box = c.size.unwrap_or_else(|| block_size(&port_defs(subs, &r.def, 0)));
+            let (src_center, src_span) = scope_bounds(&inner);
+            let target_box = [inst_box[0] * xform.scale * 1.2, inst_box[1] * xform.scale * 1.2];
+            let fit = (target_box[0] / src_span[0]).min(target_box[1] / src_span[1]);
+            let local_scale = fit.clamp(0.55, 1.0);
+            let child_xform = LayoutXform {
+                origin: inst_world,
+                src_center,
+                scale: (xform.scale * local_scale).clamp(0.45, 1.0),
+            };
             let mut ch = chain.to_vec();
             ch.push(c.id);
             self.stack.push(def.name.clone());
-            let m = self.scope(&inner, &def.connections, &format!("{path}{SEP}"), &ch);
+            let m = self.scope(&inner, &def.connections, &format!("{path}{SEP}"), &ch, &merged_params, child_xform);
             self.stack.pop();
             let m = m?;
             let mut pm = BTreeMap::new();
@@ -469,6 +837,11 @@ impl Flattener<'_> {
             let mut n = cn.clone();
             n.a = map.resolve(&cn.a).map_err(|e| format!("{prefix}connection {i}: {e}"))?;
             n.b = map.resolve(&cn.b).map_err(|e| format!("{prefix}connection {i}: {e}"))?;
+            if !top {
+                for pt in &mut n.pts {
+                    *pt = xform.apply(*pt);
+                }
+            }
             self.out.connections.push(n);
             self.conn_trace.push((chain.to_vec(), i));
         }
@@ -499,9 +872,28 @@ pub fn flatten(p: &Project) -> Result<Flat, String> {
         format: root.format,
         subs: vec![],
         nav: vec![],
+        geometries: root.geometries.clone(),
+        next_geom_id: root.next_geom_id,
+        opt: root.opt.clone(),
+        mc: root.mc.clone(),
     };
     let mut fx = Flattener { subs: &root.subs, out, comp_trace: BTreeMap::new(), conn_trace: vec![], stack: vec![] };
-    fx.scope(&root.components, &root.connections, "", &[])?;
+    let empty_params = BTreeMap::new();
+    fx.scope(&root.components, &root.connections, "", &[], &empty_params, LayoutXform::identity())?;
+    let mut used: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<u32> = fx.out.components.iter().filter_map(|c| c.geom.as_ref().map(|g| g.asset_id)).collect();
+    while let Some(aid) = stack.pop() {
+        if !used.insert(aid) {
+            continue;
+        }
+        if let Some(asset) = fx.out.geometry(aid) {
+            let mut nested = Vec::new();
+            collect_nested_asset_ids(asset, &mut nested);
+            stack.extend(nested);
+        }
+    }
+    fx.out.geometries.retain(|a| used.contains(&a.id));
+    crate::geom::sync::sync_geometries(&mut fx.out);
     Ok(Flat { project: fx.out, comp_trace: fx.comp_trace, conn_trace: fx.conn_trace })
 }
 
@@ -584,13 +976,15 @@ fn make_instance(p: &mut Project, def: &str, pos: [f32; 2], name: &str) -> Resul
         pos,
         params,
         note: String::new(),
-        fe: None,
+        legacy_fe: None,
         interface_places: BTreeMap::new(),
         size: Some(block_size(&ports)),
         image: None,
         units: BTreeMap::new(),
         fn_exprs: BTreeMap::new(),
         sub: Some(SubRef { def: def.to_string(), ports }),
+        geom: None,
+        mag_regions: None,
     });
     Ok(id)
 }
@@ -1074,13 +1468,15 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
         pos: center,
         params: values,
         note: String::new(),
-        fe: None,
+        legacy_fe: None,
         interface_places: BTreeMap::new(),
         size: Some(size),
         image: None,
         units: BTreeMap::new(),
         fn_exprs: BTreeMap::new(),
         sub: Some(SubRef { def: def_name.clone(), ports: vec![] }),
+        geom: None,
+        mag_regions: None,
     });
     sync_instances(p);
     Ok(Grouped { def: def_name, instance: inst_id, ports: port_names, notes })
@@ -1093,7 +1489,12 @@ pub fn explode(p: &mut Project, inst: u32) -> Result<Vec<u32>, String> {
     let r = ic.sub.as_ref().ok_or_else(|| format!("{} is not a subassembly instance", ic.name))?;
     let d = def(p, &r.def).ok_or_else(|| format!("no subassembly '{}'", r.def))?.clone();
     let mut comps = d.components.clone();
-    apply_params(&d, &ic, &mut comps);
+    let inst_map = apply_params(&d, &ic, &mut comps);
+    for c in comps.iter_mut() {
+        if let Some(gr) = c.geom.as_mut() {
+            gr.asset_id = specialize_asset(p, gr.asset_id, &inst_map, &ic.name);
+        }
+    }
     // new ids and names
     let others: Vec<Component> = p.components.iter().filter(|c| c.id != inst).cloned().collect();
     let mut idmap: BTreeMap<u32, u32> = BTreeMap::new();
@@ -1113,7 +1514,7 @@ pub fn explode(p: &mut Project, inst: u32) -> Result<Vec<u32>, String> {
         p.next_id += 1;
         idmap.insert(c.id, id);
         let old = c.name.clone();
-        let new = if taken.contains(&old) { unique_in(|n| taken.iter().any(|t| t == n), &format!("{}-{old}", ic.name)) } else { old.clone() };
+        let new = unique_in(|n| taken.iter().any(|t| t == n), &format!("{}{SEP}{old}", ic.name));
         taken.push(new.clone());
         namemap.insert(old, new.clone());
         c.id = id;
@@ -1185,6 +1586,7 @@ pub fn explode(p: &mut Project, inst: u32) -> Result<Vec<u32>, String> {
         }
         p.subs[di].params.retain(|sp| !sp.targets.is_empty());
     }
+    crate::geom::sync::sync_geometries(p);
     sync_instances(p);
     prune_connections(p);
     Ok(new_ids)
@@ -1236,16 +1638,21 @@ pub struct FileCaseParam {
     pub value: f64,
 }
 
-/// A subassembly on its own: the definition and the definitions it nests.
+/// A subassembly on its own: the definition, the definitions it nests, and bundled geometry assets.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubFile {
     pub format: String,
+    /// Model format version (`crate::model::FORMAT`) when exported (0 for legacy files).
+    #[serde(default)]
+    pub model_format: u32,
     /// the definition to place
     pub main: String,
     /// `main` and what it uses, used definitions first
     pub defs: Vec<SubDef>,
     #[serde(default)]
     pub case_params: Vec<FileCaseParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geometries: Vec<crate::geom::GeometryAsset>,
 }
 
 fn param_names(v: &Value, fn_exprs: &BTreeMap<String, String>, cases: &[CaseParam], out: &mut BTreeSet<String>) {
@@ -1283,16 +1690,65 @@ pub fn export_def(p: &Project, name: &str) -> Result<SubFile, String> {
     }
     visit(&root.subs, name, &mut order, 0);
     let defs: Vec<SubDef> = order.iter().filter_map(|n| root.subs.iter().find(|d| &d.name == n).cloned()).collect();
+    fn visit_geom(
+        root: &Project,
+        aid: u32,
+        seen: &mut BTreeSet<u32>,
+        order: &mut Vec<u32>,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH || !seen.insert(aid) {
+            return;
+        }
+        if let Some(asset) = root.geometry(aid) {
+            let mut nested = Vec::new();
+            collect_nested_asset_ids(asset, &mut nested);
+            for nid in nested {
+                visit_geom(root, nid, seen, order, depth + 1);
+            }
+            order.push(aid);
+        }
+    }
+    let mut geom_ids: Vec<u32> = Vec::new();
+    let mut seen_geom: BTreeSet<u32> = BTreeSet::new();
+    for d in &defs {
+        for c in &d.components {
+            if let Some(gr) = &c.geom {
+                visit_geom(&root, gr.asset_id, &mut seen_geom, &mut geom_ids, 0);
+            }
+        }
+    }
+    let geometries: Vec<crate::geom::GeometryAsset> = geom_ids
+        .iter()
+        .filter_map(|&aid| root.geometry(aid).cloned())
+        .collect();
     let mut names = BTreeSet::new();
     for d in &defs {
+        let sub_param_names: BTreeSet<&str> = d.params.iter().map(|sp| sp.name.as_str()).collect();
         for c in &d.components {
             for v in c.params.values() {
                 param_names(v, &BTreeMap::new(), &root.cases.params, &mut names);
             }
             param_names(&Value::Num(0.0), &c.fn_exprs, &root.cases.params, &mut names);
+            if let Some(gr) = &c.geom
+                && let Some(asset) = root.geometry(gr.asset_id)
+            {
+                for pname in crate::geom::eval::referenced_params(asset) {
+                    if !sub_param_names.contains(pname.as_str()) {
+                        names.insert(pname);
+                    }
+                }
+            }
         }
         for sp in &d.params {
             param_names(&sp.default, &BTreeMap::new(), &root.cases.params, &mut names);
+        }
+    }
+    for asset in &geometries {
+        for pname in crate::geom::eval::referenced_params(asset) {
+            if root.cases.params.iter().any(|x| x.name == pname) {
+                names.insert(pname);
+            }
         }
     }
     let case_params = root
@@ -1302,7 +1758,14 @@ pub fn export_def(p: &Project, name: &str) -> Result<SubFile, String> {
         .filter(|x| names.contains(&x.name))
         .map(|x| FileCaseParam { name: x.name.clone(), unit: x.unit.clone(), description: x.description.clone(), value: x.values.first().copied().unwrap_or(0.0) })
         .collect();
-    Ok(SubFile { format: FILE_FORMAT.into(), main: name.to_string(), defs, case_params })
+    Ok(SubFile {
+        format: FILE_FORMAT.into(),
+        model_format: crate::model::FORMAT,
+        main: name.to_string(),
+        defs,
+        case_params,
+        geometries,
+    })
 }
 
 /// Writes definition `name` (and what it nests) to `path`.
@@ -1318,19 +1781,68 @@ pub fn save_def(p: &Project, name: &str, path: &Path) -> Result<(), String> {
 /// Reads a subassembly file.
 pub fn read_file(path: &Path) -> Result<SubFile, String> {
     let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let f: SubFile = serde_json::from_str(&s).map_err(|e| format!("{}: not a subassembly file ({e})", path.display()))?;
+    let mut f: SubFile = serde_json::from_str(&s).map_err(|e| format!("{}: not a subassembly file ({e})", path.display()))?;
     if !f.format.starts_with("omp-subassembly") {
         return Err(format!("{}: not a subassembly file", path.display()));
     }
     if !f.defs.iter().any(|d| d.name == f.main) {
         return Err(format!("{}: the file has no subassembly '{}'", path.display(), f.main));
     }
+    if f.model_format != crate::model::FORMAT {
+        let _ = crate::migrate::migrate_subfile(&mut f);
+    }
     Ok(f)
 }
 
 /// Adds the definitions of a file to the model (a definition of the same name with other contents is kept: the new
 /// one gets a numbered name) and the case parameters it needs. Returns the name of the main definition.
-pub fn import(p: &mut Project, f: SubFile) -> Result<String, String> {
+pub fn import(p: &mut Project, mut f: SubFile) -> Result<String, String> {
+    if f.model_format != crate::model::FORMAT {
+        let _ = crate::migrate::migrate_subfile(&mut f);
+    }
+    // Process imported geometries in dependency order so nested IDs are remapped before deduplication.
+    let mut geom_order: Vec<usize> = Vec::with_capacity(f.geometries.len());
+    let mut seen_idx: BTreeSet<u32> = BTreeSet::new();
+    fn visit_file_geom(
+        geoms: &[crate::geom::GeometryAsset],
+        aid: u32,
+        seen: &mut BTreeSet<u32>,
+        order: &mut Vec<usize>,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH || !seen.insert(aid) {
+            return;
+        }
+        if let Some((idx, asset)) = geoms.iter().enumerate().find(|(_, a)| a.id == aid) {
+            let mut nested = Vec::new();
+            collect_nested_asset_ids(asset, &mut nested);
+            for nid in nested {
+                visit_file_geom(geoms, nid, seen, order, depth + 1);
+            }
+            order.push(idx);
+        }
+    }
+    for asset in &f.geometries {
+        visit_file_geom(&f.geometries, asset.id, &mut seen_idx, &mut geom_order, 0);
+    }
+
+    let mut geom_map: BTreeMap<u32, u32> = BTreeMap::new();
+    for idx in geom_order {
+        let mut asset = f.geometries[idx].clone();
+        let old_id = asset.id;
+        remap_nested_asset_ids(&mut asset, &geom_map);
+        let existing_id = p.geometries.iter().find_map(|ex| {
+            let mut cmp = ex.clone();
+            cmp.id = old_id;
+            (cmp == asset).then_some(ex.id)
+        });
+        let new_id = if let Some(eid) = existing_id {
+            eid
+        } else {
+            p.add_geometry(asset)
+        };
+        geom_map.insert(old_id, new_id);
+    }
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     for mut d in f.defs {
         for c in d.components.iter_mut() {
@@ -1338,6 +1850,11 @@ pub fn import(p: &mut Project, f: SubFile) -> Result<String, String> {
                 && let Some(n) = map.get(&s.def)
             {
                 s.def = n.clone();
+            }
+            if let Some(gr) = c.geom.as_mut()
+                && let Some(&nid) = geom_map.get(&gr.asset_id)
+            {
+                gr.asset_id = nid;
             }
         }
         let old = d.name.clone();
@@ -1364,6 +1881,7 @@ pub fn import(p: &mut Project, f: SubFile) -> Result<String, String> {
             p.cases.params.push(CaseParam { name: cp.name, unit: cp.unit, description: cp.description, values: vec![cp.value; n] });
         }
     }
+    crate::geom::sync::sync_geometries(p);
     sync_instances(p);
     map.get(&f.main).cloned().ok_or_else(|| "the file has no main subassembly".to_string())
 }

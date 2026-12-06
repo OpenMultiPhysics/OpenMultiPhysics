@@ -10,8 +10,10 @@ pub fn build() -> Project {
         "Steady-state frequency-domain study of a machine (100 kg on a 400 kN/m mount, natural frequency ≈ 10 Hz) shaken by a harmonic force of 100 N, with a tuned absorber (5 kg on a 20 kN/m spring, also tuned to ≈ 10 Hz). The machine's response has an anti-resonance at the absorber frequency, where the absorber cancels the excitation, flanked by two resonance peaks (Den Hartog). Spectra tab: displacement, velocity and acceleration amplitudes and phases of both masses; Modes tab: the operating deflection shapes at the two peaks.",
     );
     let gnd = b.add("ground", "Ground", 120.0, 420.0, &[]);
-    let m1 = b.add("body", "Machine", 320.0, 260.0, &[("size", v3(0.6, 0.4, 0.3)), ("mass", n(100.0)), ("pos", v3(0.0, 0.0, 0.5))]);
-    let m2 = b.add("body", "Absorber", 320.0, 100.0, &[("size", v3(0.15, 0.15, 0.1)), ("mass", n(5.0)), ("pos", v3(0.0, 0.0, 0.9))]);
+    let m1 = b.add("body", "Machine", 320.0, 260.0, &[("mass", n(100.0)), ("pos", v3(0.0, 0.0, 0.5))]);
+    b.set_geom(m1, box_asset("Machine", [0.0; 3], [0.6, 0.4, 0.3], [0.0; 3]));
+    let m2 = b.add("body", "Absorber", 320.0, 100.0, &[("mass", n(5.0)), ("pos", v3(0.0, 0.0, 0.9))]);
+    b.set_geom(m2, box_asset("Absorber", [0.0; 3], [0.15, 0.15, 0.1], [0.0; 3]));
     let k1 = b.add("tsda", "Mount", 220.0, 340.0, &[("pa", v3(0.0, 0.0, 0.35)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(4e5)), ("c", n(200.0)), ("l0", n(0.35))]);
     b.con(k1, "A", m1, "frame");
     b.con(k1, "B", gnd, "frame");

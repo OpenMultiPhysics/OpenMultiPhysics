@@ -22,15 +22,14 @@ fn smc_rolling_sphere_implicit_energy() {
     let ke0 = 0.7 * m * v0 * v0;
     for (integrator, h) in [(Integrator::Hht, 1e-3), (Integrator::Hht, 3e-3), (Integrator::Newmark, 2e-3)] {
         let mut bld = B::new("rolling sphere", "");
-        bld.add("floor", "Floor", 0.0, 0.0, &[("size", n(20.0)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(0.0))]);
-        bld.add(
+        let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(0.0))]);
+        bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
+        let ball = bld.add(
             "body",
             "Ball",
             200.0,
             0.0,
             &[
-                ("shape", ch("Sphere")),
-                ("radius", n(r)),
                 ("density", n(rho)),
                 ("pos", v3(0.0, 0.0, r)),
                 ("vel", v3(v0, 0.0, 0.0)),
@@ -42,6 +41,7 @@ fn smc_rolling_sphere_implicit_energy() {
                 ("rolling_friction", n(0.0)),
             ],
         );
+        bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], r));
         bld.add("energy_probe", "Energy", 0.0, 0.0, &[]);
         let mut p = bld.p;
         p.study.kind = StudyKind::Transient;

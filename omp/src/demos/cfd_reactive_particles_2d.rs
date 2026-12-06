@@ -16,7 +16,7 @@ pub fn build() -> Project {
         300.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.12, 0.048, 0.01)),
+            ("depth", n(0.01)),
             ("cells", i(480)),
             ("fluid", ch("Custom")),
             ("rho", n(0.696)),
@@ -29,9 +29,11 @@ pub fn build() -> Project {
             ("frame_px", i(200)),
         ],
     );
+    b.set_geom(dom, rect_asset("Hot gas stream", [0.0, 0.0], [0.12, 0.048], 0.0));
     for (k, (name, x, y)) in [("Particle 1 (upstream)", -0.035, 0.0003), ("Particle 2 (in the wake)", -0.005, 0.0)].iter().enumerate() {
         let col = 120.0 + 420.0 * k as f32;
-        let body = b.add("cfd_body", name, col, 120.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.002)), ("pos", v3(*x, *y, 0.0)), ("heat", ch("Forced convection correlation (local flow speed)"))]);
+        let body = b.add("cfd_body", name, col, 120.0, &[("source", ch("Geometry asset")), ("heat", ch("Forced convection correlation (local flow speed)"))]);
+        b.set_geom(body, circle_asset(name, [*x, *y], 0.002));
         let short = if k == 0 { "1" } else { "2" };
         let m = b.add("th_mass", &format!("Particle {short} heat capacity"), col, 300.0, &[("c", n(0.01)), ("T0", n(500.0))]);
         let rx = b.add("th_reaction", &format!("Particle {short} reaction"), col + 120.0, 420.0, &[("q_total", n(8.0)), ("a", n(1.2e8)), ("ea", n(100.0)), ("order", n(1.0))]);

@@ -9,7 +9,8 @@ fn spring_energy_conservation() {
     let (m, k) = (1.0, 100.0);
     let mut bld = B::new("spring energy", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("shape", ch("Sphere")), ("radius", n(0.05)), ("mass", n(m)), ("pos", v3(0.0, 0.0, -1.0))]);
+    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, -1.0))]);
+    bld.set_geom(mass, sphere_asset("Mass", [0.0; 3], 0.05));
     let guide = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);
     let sp = bld.add("tsda", "Spring", 0.0, 100.0, &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(0.0, 0.0, -1.0)), ("k", n(k)), ("c", n(0.0)), ("l0", n(1.0))]);
     bld.add("energy_probe", "Energy", 200.0, 100.0, &[]);

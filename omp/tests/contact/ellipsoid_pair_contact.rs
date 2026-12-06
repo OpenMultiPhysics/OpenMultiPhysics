@@ -44,7 +44,17 @@
 //! SMC penetration then agrees with the Hertz value of the shape-based effective radius to 1e-9 m.
 
 use crate::common::*;
+use omp::geom::v3_num;
 use omp::model::{ContactMethod, LinearSolver};
+
+fn ellipsoid_asset(name: &str, center: [f64; 3], semi: [f64; 3]) -> GeometryAsset {
+    GeometryAsset {
+        name: name.into(),
+        dim: GeomDim::D3,
+        features: vec![geom_union(GeomOp::Ellipsoid { center: v3_num(center), semi: v3_num(semi) })],
+        ..Default::default()
+    }
+}
 
 const RHO: f64 = 1000.0;
 const G: f64 = 9.81;
@@ -172,16 +182,26 @@ fn check(case: &Case, scale: f64, nsc: bool) -> Vec<String> {
     let a = match case.support {
         Support::Ellipsoid(s, rot) => {
             let s = sc(s);
-            bld.add("body", "A", 100.0, 0.0, &[("shape", ch("Ellipsoid")), ("semi", v3(s[0], s[1], s[2])), ("rot", v3(rot[0], rot[1], rot[2])), ("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))])
+            let id = bld.add("body", "A", 100.0, 0.0, &[("rot", v3(rot[0], rot[1], rot[2])), ("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))]);
+            bld.set_geom(id, ellipsoid_asset("A", [0.0; 3], s));
+            id
         }
-        Support::Sphere(r) => bld.add("body", "A", 100.0, 0.0, &[("shape", ch("Sphere")), ("radius", n(r * scale)), ("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))]),
-        Support::CylinderY(r, len) => bld.add(
-            "body",
-            "A",
-            100.0,
-            0.0,
-            &[("shape", ch("Cylinder")), ("radius", n(r * scale)), ("length", n(len * scale)), ("cyl_axis", ch("Y")), ("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))],
-        ),
+        Support::Sphere(r) => {
+            let id = bld.add("body", "A", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))]);
+            bld.set_geom(id, sphere_asset("A", [0.0; 3], r * scale));
+            id
+        }
+        Support::CylinderY(r, len) => {
+            let id = bld.add(
+                "body",
+                "A",
+                100.0,
+                0.0,
+                &[("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))],
+            );
+            bld.set_geom(id, cyl_asset("A", [0.0, -0.5 * len * scale, 0.0], [0.0, 0.5 * len * scale, 0.0], r * scale));
+            id
+        }
     };
     let _ = a;
     let sb = sc(case.semi);
@@ -191,8 +211,9 @@ fn check(case: &Case, scale: f64, nsc: bool) -> Vec<String> {
         "B",
         300.0,
         0.0,
-        &[("shape", ch("Ellipsoid")), ("semi", v3(sb[0], sb[1], sb[2])), ("rot", v3(case.rot[0], case.rot[1], case.rot[2])), ("pos", v3(pb[0], pb[1], pb[2])), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))],
+        &[("rot", v3(case.rot[0], case.rot[1], case.rot[2])), ("pos", v3(pb[0], pb[1], pb[2])), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))],
     );
+    bld.set_geom(body, ellipsoid_asset("B", [0.0; 3], sb));
     if let Some(g) = case.guide {
         let rail = bld.add("prismatic", "Guide", 200.0, 100.0, &[("pos", v3(pb[0], pb[1], pb[2])), ("axis", v3(g[0], g[1], g[2])), ("axis_mode", ch("Absolute"))]);
         bld.con(rail, "A", body, "frame");

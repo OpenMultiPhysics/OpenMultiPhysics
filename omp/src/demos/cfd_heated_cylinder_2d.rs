@@ -15,7 +15,6 @@ pub fn build() -> Project {
         300.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.4, 0.16, 1.0)),
             ("cells", i(640)),
             ("u_inf", f(FnSpec::Const { v: 0.15 })),
             ("thermal", Value::Bool(true)),
@@ -24,8 +23,11 @@ pub fn build() -> Project {
             ("frame_px", i(320)),
         ],
     );
-    let r1 = b.add("cfd_body", "Rod resolved", 120.0, 120.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.005)), ("pos", v3(-0.12, 0.02, 0.0)), ("heat", ch("Resolved (LBM temperature field)"))]);
-    let r2 = b.add("cfd_body", "Rod correlation", 600.0, 120.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.005)), ("pos", v3(-0.12, -0.03, 0.0)), ("heat", ch("Forced convection correlation (local flow speed)"))]);
+    b.set_geom(dom, rect_asset("Air channel", [0.0, 0.0], [0.4, 0.16], 0.0));
+    let r1 = b.add("cfd_body", "Rod resolved", 120.0, 120.0, &[("source", ch("Geometry asset")), ("heat", ch("Resolved (LBM temperature field)"))]);
+    b.set_geom(r1, circle_asset("Rod resolved", [-0.12, 0.02], 0.005));
+    let r2 = b.add("cfd_body", "Rod correlation", 600.0, 120.0, &[("source", ch("Geometry asset")), ("heat", ch("Forced convection correlation (local flow speed)"))]);
+    b.set_geom(r2, circle_asset("Rod correlation", [-0.12, -0.03], 0.005));
     let m1 = b.add("th_mass", "Rod 1 mass", 120.0, 300.0, &[("c", n(2.0)), ("T0", n(293.15))]);
     let m2 = b.add("th_mass", "Rod 2 mass", 600.0, 300.0, &[("c", n(2.0)), ("T0", n(293.15))]);
     let q1 = b.add("th_heat_source", "Heater 1", 40.0, 420.0, &[("P", f(FnSpec::Const { v: 5.0 }))]);

@@ -23,7 +23,17 @@
 //! Skipped when the build has no Chrono::Multicore (`OMP_HAVE_MULTICORE`), like `multicore_settling`.
 
 use crate::common::*;
+use omp::geom::v3_num;
 use omp::model::{ContactMethod, LinearSolver, MulticoreMode};
+
+fn ellipsoid_asset(name: &str, center: [f64; 3], semi: [f64; 3]) -> GeometryAsset {
+    GeometryAsset {
+        name: name.into(),
+        dim: GeomDim::D3,
+        features: vec![geom_union(GeomOp::Ellipsoid { center: v3_num(center), semi: v3_num(semi) })],
+        ..Default::default()
+    }
+}
 
 const RHO: f64 = 1000.0;
 const G: f64 = 9.81;
@@ -60,14 +70,16 @@ fn model(semi: [f64; 3], rot: [f64; 3], scale: f64, nsc: bool, tilted: bool, t_e
     let young = 2e7 * scale;
     let z0 = support_height(s, omp::assemble::euler_quat(rot)) * if tilted { 1.0 } else { 1.1 };
     let mut bld = B::new("ellipsoid on floor, multicore", "");
-    bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young)), ("size", n(5.0 * scale))]);
-    bld.add(
+    let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))]);
+    bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [10.0 * scale, 10.0 * scale, 0.2], [0.0; 3]));
+    let body = bld.add(
         "body",
         "E",
         200.0,
         0.0,
-        &[("shape", ch("Ellipsoid")), ("semi", v3(s[0], s[1], s[2])), ("density", n(RHO)), ("pos", v3(0.4 * scale, -0.3 * scale, z0)), ("rot", v3(rot[0], rot[1], rot[2])), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))],
+        &[("density", n(RHO)), ("pos", v3(0.4 * scale, -0.3 * scale, z0)), ("rot", v3(rot[0], rot[1], rot[2])), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))],
     );
+    bld.set_geom(body, ellipsoid_asset("E", [0.0; 3], s));
     let mut p = bld.p;
     p.study.multicore = MulticoreMode::On;
     if nsc {

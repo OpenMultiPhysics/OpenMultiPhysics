@@ -12,19 +12,26 @@ pub fn build() -> Project {
     let yp = t + ph;
     // solid cabinet (walls + membrane + interface plate) as one polygon; edge k runs from vertex k to vertex k+1
     let pts = [[0.0, 0.0], [w, 0.0], [w, t], [t, t], [t, h - t], [w - t, h - t], [w - t, m1], [w - t, m0], [w - t, yp + t], [w - pl, yp + t], [w - pl, yp], [w, yp], [w, m0], [w, m1], [w, h], [0.0, h]];
+    let mut asset = poly_asset("Cabinet", pts.to_vec());
+    asset.interfaces = vec![
+        super::poly_edge_iface("membrane inside", &pts, 7),
+        super::poly_edge_iface("membrane outside", &pts, 13),
+    ];
+    let cabinet = super::ac_part_geom("ac_obstacle", "Cabinet", vec![("bc", ch("Rigid"))], asset);
     let vel = |a: f64| vec![("bc", ch("Normal velocity (vibrating)")), ("vn", n(a))];
     let mut dom = super::ac_dom2(0.5);
     dom.push(("center", v3(w / 2.0, h / 2.0, 0.0)));
     dom.push(("segments", i(28)));
-    super::wbm_map_linked(
+    super::wbm_map_geom(
         "bassreflex",
         dom,
+        None,
         vec![
-            super::ac_polygon("Cabinet", &pts, "Rigid"),
+            cabinet,
             // membrane back face (edge 7) moves away from the cabinet air, front face (edge 13) pushes the outside air
-            super::ac_edges("Membrane (inside)", 7, 0, vel(-v)),
-            super::ac_edges("Membrane (outside)", 13, 0, vel(v)),
+            super::ac_wall("Membrane (inside)", vel(-v)),
+            super::ac_wall("Membrane (outside)", vel(v)),
         ],
-        &[(1, 0), (2, 0)],
+        &[(1, Some(0), "membrane inside"), (2, Some(0), "membrane outside")],
     )
 }

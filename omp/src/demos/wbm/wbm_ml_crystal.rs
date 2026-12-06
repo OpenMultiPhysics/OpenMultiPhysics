@@ -12,7 +12,7 @@ pub fn build() -> Project {
     for k in 0..5 {
         for j in 0..5 {
             let (x, y) = ((k as f64 - 2.0) * a, (j as f64 - 2.0) * a);
-            parts.push(super::ac_circle(&format!("Rod {}{}", k + 1, j + 1), [x, y, 0.0], r, "Rigid"));
+            parts.push(super::ac_circle2(&format!("Rod {}{}", k + 1, j + 1), [x, y], r, "Rigid"));
         }
     }
     parts.push(super::ac_wave([1.0, 0.0, 0.0]));

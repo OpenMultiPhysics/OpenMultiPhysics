@@ -20,13 +20,14 @@ fn smc_restitution_hooke_hertz() {
         for e in [0.1, 0.2, 0.5, 0.8] {
             let mut bld = B::new("restitution", "");
             bld.add("floor", "Floor", 0.0, 0.0, &[("restitution", n(1.0)), ("friction", n(0.0))]);
-            bld.add(
+            let ball = bld.add(
                 "body",
                 "Ball",
                 100.0,
                 0.0,
-                &[("shape", ch("Sphere")), ("radius", n(0.1)), ("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1 + 1e-6)), ("vel", v3(0.0, 0.0, -v0)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))],
+                &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1 + 1e-6)), ("vel", v3(0.0, 0.0, -v0)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))],
             );
+            bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], 0.1));
             let mut p = bld.p;
             p.study.gravity = [0.0; 3];
             p.study.contact_method = ContactMethod::Smc;

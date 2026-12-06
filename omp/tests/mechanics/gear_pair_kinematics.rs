@@ -10,7 +10,9 @@ fn gear_pair_kinematics() {
     let mut bld = B::new("gear pair", "");
     let gnd = bld.add("ground", "Truss", 0.0, 0.0, &[]);
     let cyl = |bld: &mut B, name: &str, r: f64, x: f64, w: f64| {
-        bld.add("body", name, 0.0, 0.0, &[("shape", ch("Cylinder")), ("radius", n(r)), ("length", n(0.05)), ("density", n(1000.0)), ("pos", v3(x, 0.0, 0.0)), ("angvel", v3(0.0, 0.0, w))])
+        let id = bld.add("body", name, 0.0, 0.0, &[("density", n(1000.0)), ("pos", v3(x, 0.0, 0.0)), ("angvel", v3(0.0, 0.0, w))]);
+        bld.set_geom(id, cyl_asset(name, [0.0, 0.0, -0.025], [0.0, 0.0, 0.025], r));
+        id
     };
     let ga = cyl(&mut bld, "GearA", ra, 0.0, wa);
     let gb = cyl(&mut bld, "GearB", rb, ra + rb, wb);

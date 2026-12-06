@@ -33,7 +33,7 @@ fn species_inflow_face_supplies_the_convected_flux_only() {
         0.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.2, 0.02, 0.1)),
+            ("depth", n(0.1)),
             ("cells", i(100)),
             ("fluid", ch("Custom")),
             ("rho", n(0.465)),
@@ -53,6 +53,7 @@ fn species_inflow_face_supplies_the_convected_flux_only() {
             ("frame_px", i(64)),
         ],
     );
+    b.set_geom(dom, rect_asset("Channel", [0.0, 0.0], [0.2, 0.02], 0.0));
     for (name, x) in [("Mid", 0.0), ("Exit", 0.097)] {
         let probe = b.add("cfd_probe", name, 200.0, 0.0, &[("pos", v3(x, 0.0, 0.0))]);
         b.con(probe, "domain", dom, "objects");

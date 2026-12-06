@@ -10,7 +10,9 @@ const JF: f64 = 1e-3;
 const JB: f64 = 0.1;
 
 fn free_body(b: &mut B) -> u32 {
-    b.add("body", "Frame", 0.0, 0.0, &[("shape", ch("Box")), ("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(JB, JB, JB))])
+    let id = b.add("body", "Frame", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(JB, JB, JB))]);
+    b.set_geom(id, box_asset("Frame", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
+    id
 }
 
 fn study(p: &mut Project, t_end: f64) {

@@ -7,7 +7,8 @@ use crate::common::*;
 fn screw_joint_lead() {
     let pitch = 0.01;
     let mut bld = B::new("screw", "");
-    let nut = bld.add("body", "Nut", 100.0, 0.0, &[("shape", ch("Cylinder")), ("radius", n(0.05)), ("length", n(0.03)), ("density", n(7800.0))]);
+    let nut = bld.add("body", "Nut", 100.0, 0.0, &[("density", n(7800.0))]);
+    bld.set_geom(nut, cyl_asset("Nut", [0.0, 0.0, -0.015], [0.0, 0.0, 0.015], 0.05));
     let sc = bld.add("screw", "Thread", 0.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("pitch", n(pitch))]);
     bld.con(sc, "A", nut, "frame");
     let mut p = bld.p;

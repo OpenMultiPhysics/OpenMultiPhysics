@@ -270,46 +270,18 @@ pub struct FePart {
     pub areas: Vec<Area>,
 }
 
-impl FePart {
-    /// Default geometry for a new FE part component of `kind` (None for other kinds).
-    pub fn default_for(kind: &str) -> Option<FePart> {
-        let u = |shape| Feature { op: BoolOp::Union, shape };
-        let near = |name: &str, p: V3| Area { name: name.into(), sel: vec![Selector::Nearest { point: p }], surface_only: true };
-        let plane = |name: &str, p: V3, n: V3| Area { name: name.into(), sel: vec![Selector::Plane { point: p, normal: n, tol: 1e-6 }], surface_only: true };
-        match kind {
-            "fe_line" => Some(FePart {
-                dim: PartDim::Line,
-                features: vec![u(Shape::Line { a: [0.0; 3], b: [1.0, 0.0, 0.0] })],
-                plane: Plane::default(),
-                areas: vec![near("end A", [0.0; 3]), near("end B", [1.0, 0.0, 0.0])],
-            }),
-            "fe_shell" => Some(FePart {
-                dim: PartDim::Shell,
-                features: vec![u(Shape::Rect { center: [0.5, 0.25], size: [1.0, 0.5], angle: 0.0 })],
-                plane: Plane::default(),
-                areas: vec![plane("edge x0", [0.0; 3], [1.0, 0.0, 0.0]), plane("edge x1", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
-            }),
-            "fe_solid" => Some(FePart {
-                dim: PartDim::Solid,
-                features: vec![u(Shape::Box { center: [0.5, 0.05, 0.05], size: [1.0, 0.1, 0.1], rot: [0.0; 3] })],
-                plane: Plane::default(),
-                areas: vec![plane("face x0", [0.0; 3], [1.0, 0.0, 0.0]), plane("face x1", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
-            }),
-            _ => None,
-        }
-    }
-}
-
 // ------------------------------------------------------------------ element catalog
 
 /// Element shapes produced by the meshers (Chrono node ordering).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ElemShape {
     #[default]
     Seg2,
     /// 3-node segment: end, end, middle
     Seg3,
     Tri3,
+    /// 3 corners then mid-edges 01 12 20
+    Tri6,
     Quad4,
     /// 4 corners then mid-edges 01 12 23 30
     Quad8,
@@ -327,6 +299,7 @@ impl ElemShape {
             ElemShape::Seg2 => 2,
             ElemShape::Seg3 => 3,
             ElemShape::Tri3 => 3,
+            ElemShape::Tri6 => 6,
             ElemShape::Quad4 => 4,
             ElemShape::Quad8 => 8,
             ElemShape::Tet4 => 4,
@@ -338,7 +311,7 @@ impl ElemShape {
     pub fn n_corners(self) -> usize {
         match self {
             ElemShape::Seg2 | ElemShape::Seg3 => 2,
-            ElemShape::Tri3 => 3,
+            ElemShape::Tri3 | ElemShape::Tri6 => 3,
             ElemShape::Quad4 | ElemShape::Quad8 | ElemShape::Tet4 | ElemShape::Tet10 => 4,
             ElemShape::Hex8 | ElemShape::Hex20 => 8,
         }
@@ -346,13 +319,14 @@ impl ElemShape {
     pub fn dim(self) -> usize {
         match self {
             ElemShape::Seg2 | ElemShape::Seg3 => 1,
-            ElemShape::Tri3 | ElemShape::Quad4 | ElemShape::Quad8 => 2,
+            ElemShape::Tri3 | ElemShape::Tri6 | ElemShape::Quad4 | ElemShape::Quad8 => 2,
             _ => 3,
         }
     }
     pub fn linear(self) -> ElemShape {
         match self {
             ElemShape::Seg3 => ElemShape::Seg2,
+            ElemShape::Tri6 => ElemShape::Tri3,
             ElemShape::Quad8 => ElemShape::Quad4,
             ElemShape::Tet10 => ElemShape::Tet4,
             ElemShape::Hex20 => ElemShape::Hex8,
@@ -373,6 +347,7 @@ impl ElemShape {
     pub fn mid_edges(self) -> &'static [[usize; 2]] {
         match self {
             ElemShape::Seg3 => &[[0, 1]],
+            ElemShape::Tri6 => &[[0, 1], [1, 2], [2, 0]],
             ElemShape::Quad8 => &[[0, 1], [1, 2], [2, 3], [3, 0]],
             ElemShape::Tet10 => &[[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]],
             ElemShape::Hex20 => &[[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]],
@@ -461,6 +436,8 @@ pub struct Mesh {
     pub cad_face: Vec<Option<CadFaceId>>,
     /// cached surface graph and topological selections (see [`select`])
     pub cache: SelCache,
+    /// Multi-region ID per element (0 for single-region parts; length matches `elems`).
+    pub elem_region: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -469,6 +446,13 @@ pub struct MeshParams {
     pub size: f64,
     pub min_size: f64,
     pub growth: f64,
+}
+
+#[derive(Clone, Copy)]
+enum RegionFacetFilter {
+    All,
+    ForRegion(u32),
+    Between(u32, u32),
 }
 
 impl Mesh {
@@ -618,6 +602,144 @@ impl Mesh {
 
     pub fn stats(&self) -> String {
         format!("{} nodes, {} elements ({:?}), {} boundary facets", self.nodes.len(), self.elems.len(), self.shape, self.bfaces.len())
+    }
+
+    /// Region ID of element `ei` (defaults to 0 when `elem_region` is empty/unpopulated).
+    pub fn elem_region_of(&self, ei: usize) -> u32 {
+        self.elem_region.get(ei).copied().unwrap_or(0)
+    }
+
+    /// Sorted unique region IDs present in this mesh.
+    pub fn regions_present(&self) -> Vec<u32> {
+        if self.elems.is_empty() {
+            return vec![];
+        }
+        if self.elem_region.len() != self.elems.len() {
+            return vec![0];
+        }
+        let mut out: Vec<u32> = self.elem_region.clone();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Sorted unique node IDs belonging to any element in region `r`.
+    pub fn nodes_in_region(&self, r: u32) -> Vec<u32> {
+        let mut nodes = Vec::new();
+        for (ei, e) in self.elems.iter().enumerate() {
+            if self.elem_region_of(ei) == r {
+                nodes.extend_from_slice(e);
+            }
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+    }
+
+    /// Element indices belonging to region `r`.
+    pub fn elems_in_region(&self, r: u32) -> Vec<usize> {
+        self.elems
+            .iter()
+            .enumerate()
+            .filter_map(|(ei, _)| (self.elem_region_of(ei) == r).then_some(ei))
+            .collect()
+    }
+
+    /// All boundary facets of individual regions: outer mesh boundary facets once plus BOTH sides
+    /// of internal facets shared between two elements with distinct `elem_region` values. Each
+    /// `BFace` is oriented outward from its `elem`'s region, sorted deterministically by
+    /// `(elem, face)`.
+    pub fn region_boundary_facets(&self) -> Vec<BFace> {
+        if self.elems.is_empty() {
+            return vec![];
+        }
+        if self.elem_region.len() != self.elems.len() || self.regions_present().len() <= 1 {
+            return self.bfaces.clone();
+        }
+        self.collect_region_facets(RegionFacetFilter::All)
+    }
+
+    /// All boundary facets belonging to `region`: outer boundary facets of `region` plus internal
+    /// interface facets on `region`'s side (each `BFace` oriented outward from `region`, sorted
+    /// deterministically by `(elem, face)`).
+    pub fn region_own_facets(&self, region: u32) -> Vec<BFace> {
+        self.collect_region_facets(RegionFacetFilter::ForRegion(region))
+    }
+
+    /// Boundary facets strictly between region `a` and region `b` (or outer boundary of `a` if `b == u32::MAX`).
+    pub fn region_interface_facets(&self, a: u32, b: u32) -> Vec<BFace> {
+        self.collect_region_facets(RegionFacetFilter::Between(a, b))
+    }
+
+    fn collect_region_facets(&self, filter: RegionFacetFilter) -> Vec<BFace> {
+        if self.elems.is_empty() {
+            return vec![];
+        }
+        let lin = self.shape.linear();
+        let mids = self.shape.mid_edges();
+        let faces = lin.faces();
+        let mut map: HashMap<Vec<u32>, Vec<(u32, u8, u32)>> = HashMap::new();
+        for (ei, e) in self.elems.iter().enumerate() {
+            let reg = self.elem_region_of(ei);
+            for (fi, f) in faces.iter().enumerate() {
+                let mut key: Vec<u32> = f.iter().map(|k| e[*k]).collect();
+                key.sort_unstable();
+                map.entry(key).or_default().push((ei as u32, fi as u8, reg));
+            }
+        }
+        let mut picked: Vec<(u32, u8)> = Vec::new();
+        for entries in map.values() {
+            match filter {
+                RegionFacetFilter::All => {
+                    if entries.len() == 1 {
+                        picked.push((entries[0].0, entries[0].1));
+                    } else if entries.len() == 2 && entries[0].2 != entries[1].2 {
+                        picked.push((entries[0].0, entries[0].1));
+                        picked.push((entries[1].0, entries[1].1));
+                    }
+                }
+                RegionFacetFilter::ForRegion(r) => {
+                    if entries.len() == 1 && entries[0].2 == r {
+                        picked.push((entries[0].0, entries[0].1));
+                    } else if entries.len() == 2 && entries[0].2 != entries[1].2 {
+                        if entries[0].2 == r {
+                            picked.push((entries[0].0, entries[0].1));
+                        } else if entries[1].2 == r {
+                            picked.push((entries[1].0, entries[1].1));
+                        }
+                    }
+                }
+                RegionFacetFilter::Between(a, b) => {
+                    if b == u32::MAX {
+                        if entries.len() == 1 && entries[0].2 == a {
+                            picked.push((entries[0].0, entries[0].1));
+                        }
+                    } else if entries.len() == 2 && entries[0].2 != entries[1].2 {
+                        let (r0, r1) = (entries[0].2, entries[1].2);
+                        if r0 == a && r1 == b {
+                            picked.push((entries[0].0, entries[0].1));
+                        } else if r0 == b && r1 == a {
+                            picked.push((entries[1].0, entries[1].1));
+                        }
+                    }
+                }
+            }
+        }
+        picked.sort_unstable();
+        picked
+            .into_iter()
+            .map(|(ei, fi)| {
+                let e = &self.elems[ei as usize];
+                let corners: &[usize] = faces[fi as usize];
+                let mut nodes: Vec<u32> = corners.iter().map(|k| e[*k]).collect();
+                for (mi, me) in mids.iter().enumerate() {
+                    if corners.contains(&me[0]) && corners.contains(&me[1]) {
+                        nodes.push(e[lin.n_nodes() + mi]);
+                    }
+                }
+                BFace { elem: ei, face: fi, nodes }
+            })
+            .collect()
     }
 
     pub fn bbox(&self) -> geom::Aabb {
@@ -1012,28 +1134,43 @@ pub fn mesh_cancellable(part: &FePart, p: &MeshParams, cancel: &Arc<std::sync::a
 
 /// Meshes a part (cached by geometry and settings). The cache has one slot per key
 /// ([`cache::KeyedOnce`]) and is locked only to find the slot, so cases that mesh different parts
-/// run in parallel and cases that need the same mesh wait for one meshing and share it.
+/// run in parallel and cases that need the same mesh wait for one meshing and share it. If a
+/// concurrent caller cancels while sharing a slot, a non-cancelled caller retries up to 8 times.
 pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Arc<Mesh>, String> {
-    mesh_cache().try_get(&mesh_key(part, p), || {
-        if !(p.size > 0.0) {
-            return Err("element size must be positive".into());
+    let key = mesh_key(part, p);
+    for attempt in 0..8 {
+        let r = mesh_cache().try_get(&key, || {
+            if !(p.size > 0.0) {
+                return Err("element size must be positive".into());
+            }
+            if cancelled() {
+                return Err(CANCELLED.into());
+            }
+            let mut m = match part.dim {
+                PartDim::Line => mesh1d::mesh(part, p)?,
+                PartDim::Shell => mesh2d::mesh(part, p)?,
+                PartDim::Solid => mesh3d::mesh(part, p)?,
+            };
+            if m.elem_region.len() != m.elems.len() {
+                m.elem_region = vec![0; m.elems.len()];
+            }
+            if m.elems.is_empty() {
+                return Err("meshing produced no elements (geometry smaller than the element size?)".into());
+            }
+            select::tag_cad_faces(&mut m, part);
+            let m = Arc::new(m);
+            last_warnings().lock().unwrap().insert(geometry_key(part), m.warnings.clone());
+            Ok(m)
+        });
+        match r {
+            Err(ref e) if e == CANCELLED && !cancelled() && attempt + 1 < 8 => {
+                std::thread::yield_now();
+                continue;
+            }
+            other => return other,
         }
-        if cancelled() {
-            return Err(CANCELLED.into());
-        }
-        let mut m = match part.dim {
-            PartDim::Line => mesh1d::mesh(part, p)?,
-            PartDim::Shell => mesh2d::mesh(part, p)?,
-            PartDim::Solid => mesh3d::mesh(part, p)?,
-        };
-        if m.elems.is_empty() {
-            return Err("meshing produced no elements (geometry smaller than the element size?)".into());
-        }
-        select::tag_cad_faces(&mut m, part);
-        let m = Arc::new(m);
-        last_warnings().lock().unwrap().insert(geometry_key(part), m.warnings.clone());
-        Ok(m)
-    })
+    }
+    Err(CANCELLED.into())
 }
 
 /// Signed volume of a tetrahedron.

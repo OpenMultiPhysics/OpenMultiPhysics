@@ -21,10 +21,14 @@ fn applied(method: ContactMethod, margin: f64, envelope: f64, split_box: bool) -
         v.extend(extra);
         v
     };
-    bld.add("body", "Small", 100.0, 0.0, &col(vec![("size", v3(0.05, 0.05, 0.05)), ("pos", v3(0.0, 0.0, 0.025))]));
-    bld.add("body", "Large", 200.0, 0.0, &col(vec![("size", v3(2.0, 2.0, 2.0)), ("pos", v3(5.0, 0.0, 1.0))]));
-    bld.add("body", "Pole", 300.0, 0.0, &col(vec![("shape", ch("Cylinder")), ("radius", n(0.05)), ("length", n(10.0)), ("pos", v3(0.0, 5.0, 0.05))]));
-    bld.add("body", "Bar", 400.0, 0.0, &col(vec![("size", v3(10.0, 0.05, 0.05)), ("pos", v3(0.0, -5.0, 0.025))]));
+    let small = bld.add("body", "Small", 100.0, 0.0, &col(vec![("pos", v3(0.0, 0.0, 0.025))]));
+    bld.set_geom(small, box_asset("Small", [0.0; 3], [0.05, 0.05, 0.05], [0.0; 3]));
+    let large = bld.add("body", "Large", 200.0, 0.0, &col(vec![("pos", v3(5.0, 0.0, 1.0))]));
+    bld.set_geom(large, box_asset("Large", [0.0; 3], [2.0, 2.0, 2.0], [0.0; 3]));
+    let pole = bld.add("body", "Pole", 300.0, 0.0, &col(vec![("pos", v3(0.0, 5.0, 0.05))]));
+    bld.set_geom(pole, cyl_asset("Pole", [0.0, 0.0, -5.0], [0.0, 0.0, 5.0], 0.05));
+    let bar = bld.add("body", "Bar", 400.0, 0.0, &col(vec![("pos", v3(0.0, -5.0, 0.025))]));
+    bld.set_geom(bar, box_asset("Bar", [0.0; 3], [10.0, 0.05, 0.05], [0.0; 3]));
     if !split_box {
         // without curved shapes a slender box stays one box (box-box contact is exact)
         bld.p.components.retain(|c| c.name == "Floor" || c.name == "Small" || c.name == "Large" || c.name == "Bar");

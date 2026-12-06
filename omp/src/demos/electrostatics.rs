@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Area, Selector, Shape};
+use crate::fe::ElemShape;
+use crate::geom::{GeomDim, GeomEntityKind, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset};
 use crate::model::{Case, CaseParam, FnSpec, Integrator, Project, StudyKind, Value};
 
 /// Permittivity of vacuum [F/m].
@@ -9,8 +10,8 @@ const E0: f64 = 8.8541878128e-12;
 const TAU_MW: f64 = 0.25;
 
 /// Volume region (all nodes inside the box, not only surface nodes): elements of space charge and materials.
-fn region(name: &str, min: [f64; 3], max: [f64; 3]) -> Area {
-    Area { name: name.into(), sel: vec![Selector::Box { min, max }], surface_only: false }
+fn region(name: &str, min: [f64; 3], max: [f64; 3]) -> GeomInterfaceDef {
+    GeomInterfaceDef { name: name.into(), entity_kind: GeomEntityKind::Volume, selectors: vec![GeomSelector::Box { min, max }], surface_only: false, frame_axis: None, default_domain: None }
 }
 
 pub fn build() -> Project {
@@ -44,20 +45,24 @@ pub fn build() -> Project {
         "Dielectric",
         360.0,
         220.0,
-        &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.01)), ("min_size", n(0.005)), ("growth", n(1.3)), ("eps", n(E0)), ("sigma", n(0.0))],
+        &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("eps", n(E0)), ("sigma", n(0.0))],
     );
-    let part = crate::fe::FePart {
-        dim: crate::fe::PartDim::Solid,
-        features: vec![union(Shape::Box { center: [0.05, 0.05, 0.01], size: [0.1, 0.1, 0.02], rot: [0.0; 3] }), subtract(Shape::Cylinder { a: [0.05, 0.05, -0.01], b: [0.05, 0.05, 0.03], r: 0.02 })],
-        plane: Default::default(),
-        areas: vec![
-            plane_area("electrode +", [0.0; 3], [1.0, 0.0, 0.0]),
-            plane_area("electrode 0", [0.1, 0.0, 0.0], [1.0, 0.0, 0.0]),
+    let asset = GeometryAsset {
+        name: "Dielectric".into(),
+        dim: GeomDim::D3,
+        features: vec![
+            geom_union(GeomOp::Box { center: pv3([0.05, 0.05, 0.01]), size: pv3([0.1, 0.1, 0.02]), rot_deg: pv3([0.0; 3]) }),
+            geom_sub(GeomOp::Cylinder { a: pv3([0.05, 0.05, -0.01]), b: pv3([0.05, 0.05, 0.03]), radius: pnum(0.02) }),
+        ],
+        interfaces: vec![
+            plane_iface("electrode +", [0.0; 3], [1.0, 0.0, 0.0]),
+            plane_iface("electrode 0", [0.1, 0.0, 0.0], [1.0, 0.0, 0.0]),
             region("left half", [-0.01, -0.01, -0.01], [0.05, 0.11, 0.03]),
             region("right half", [0.05, -0.01, -0.01], [0.11, 0.11, 0.03]),
         ],
+        ..Default::default()
     };
-    b.set_fe(bl, part);
+    b.set_geom_mesh(bl, asset, ElemShape::Tet4, 0.01, 0.005, 1.3);
     // electrodes left and right of the part, the region components above it
     let v1 = b.add("voltage_bc", "Plus21V", 130.0, 220.0, &[("V", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.05, y1: 21.0 }))]);
     b.con(v1, "surface", bl, "electrode +");

@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::cfd::defs::{BCS, DIMS, HEAT_MODES, SHAPES};
+use crate::cfd::defs::{BCS, BODY_SOURCES, DIMS, HEAT_MODES};
 use crate::gas::chem::CHEM_VOL;
 use crate::gas::defs::COMP_MODES;
 use crate::model::{FnSpec, Project, StudyKind, Value};
@@ -82,7 +82,6 @@ pub fn build() -> Project {
         590.0,
         &[
             ("dim", ch(DIMS[1])),
-            ("size", v3(0.28, 0.10, 0.075)),
             ("cells", i(112)),
             ("u_inf", f(FnSpec::Const { v: 3.0 })),
             // the tubes narrow the duct by 20 %: the flow between them is faster than the free stream
@@ -96,6 +95,7 @@ pub fn build() -> Project {
             ("passive_t", Value::Bool(true)),
         ],
     );
+    b.set_geom(dom, box_asset("Duct", [0.0; 3], [0.28, 0.10, 0.075], [0.0; 3]));
     let (tx, ty) = ([-0.07, 0.0, 0.07], [0.015, -0.015, 0.015]);
     for k in 0..3 {
         let tube = b.add(
@@ -103,8 +103,9 @@ pub fn build() -> Project {
             &format!("Tube {}", k + 1),
             xp[k],
             380.0,
-            &[("shape", ch(SHAPES[3])), ("radius", n(0.01)), ("length", n(0.06)), ("pos", v3(tx[k], ty[k], 0.0)), ("heat", ch(HEAT_MODES[1])), ("area", n(0.045))],
+            &[("source", ch(BODY_SOURCES[1])), ("heat", ch(HEAT_MODES[1])), ("area", n(0.045))],
         );
+        b.set_geom(tube, cyl_asset(&format!("Tube {}", k + 1), [tx[k], ty[k], -0.03], [tx[k], ty[k], 0.03], 0.01));
         b.con(tube, "domain", dom, "objects");
         b.con(tube, "heat", wall[k], "node");
     }

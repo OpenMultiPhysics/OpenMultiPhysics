@@ -8,5 +8,5 @@ pub fn build() -> Project {
     let mut dom = super::ac_dom2(1.0);
     dom.push(("partition", ch("Sectors around the obstacle (2D)")));
     dom.push(("span", n(30.0)));
-    super::wbm_map("barrier", dom, vec![super::ac_box("Barrier", [0.0; 3], [0.1, 1.4, 0.0], "Rigid"), super::ac_monopole("Line source", [-0.5, 0.1, 0.0], 1.0)])
+    super::wbm_map("barrier", dom, vec![super::ac_rect2("Barrier", [0.0, 0.0], [0.1, 1.4], "Rigid"), super::ac_monopole("Line source", [-0.5, 0.1, 0.0], 1.0)])
 }

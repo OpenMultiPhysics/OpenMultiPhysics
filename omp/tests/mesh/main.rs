@@ -4,6 +4,14 @@
 mod common;
 
 mod cad_step_import;
+mod geom_boolean_ops;
+mod geom_cache_invalidation;
+mod geom_determinism;
+mod geom_interface_persistence;
+mod geom_migrate_v2_to_v3;
+mod geom_multiregion_mesh;
+mod geom_node_override;
+mod geom_subassembly;
 mod graded_line_mesh;
 mod hex_mesh_curved_boundary;
 mod mesh2d_outline_conforming;

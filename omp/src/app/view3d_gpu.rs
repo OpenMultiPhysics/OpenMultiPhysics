@@ -91,7 +91,13 @@ struct Uniforms {
     near: f32,
     /// pixels per point
     px: f32,
-    pad: f32,
+    /// 0.0 for perspective; > 0.0 for orthographic (`ortho_scale`, points per meter)
+    ortho_scale: f32,
+    /// 1.0 / max_z for linear depth in orthographic mode
+    ortho_inv_far: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 /// Triangle vertex: position (points, from the view's corner), camera depth, color, component.
@@ -118,7 +124,7 @@ struct SphI {
     id: u32,
 }
 
-/// Line segment instance: ends (points), camera depths, half width (pixels), color.
+/// Line segment instance: ends (points), camera depths, half width (pixels), color, pick id.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SegI {
@@ -126,6 +132,7 @@ struct SegI {
     z: [f32; 2],
     r: f32,
     c: [u8; 4],
+    id: u32,
 }
 
 const SHADER: &str = r#"
@@ -136,7 +143,11 @@ struct U {
     focal: f32,
     near: f32,
     px: f32,
-    pad: f32,
+    ortho_scale: f32,
+    ortho_inv_far: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -144,12 +155,19 @@ fn ndc(p: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(p.x / u.size.x * 2.0 - 1.0, 1.0 - p.y / u.size.y * 2.0);
 }
 
+fn z_to_depth(z: f32) -> f32 {
+    if (u.ortho_scale > 0.0) {
+        return clamp(1.0 - z * u.ortho_inv_far, 0.0, 1.0);
+    }
+    return min(u.near / z, 1.0);
+}
+
 fn corner(k: u32) -> vec2<f32> {
     var c = array<vec2<f32>, 6>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0));
     return c[k];
 }
 
-// ---- triangles: clip w = camera depth (perspective-correct), depth = near / z (reversed)
+// ---- triangles: clip w = camera depth (perspective-correct), depth = near / z (reversed), or linear in ortho
 struct TriOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
@@ -160,7 +178,11 @@ struct TriOut {
 @vertex
 fn tri_vs(@location(0) p: vec2<f32>, @location(1) z: f32, @location(2) color: vec4<f32>, @location(3) id: u32) -> TriOut {
     var o: TriOut;
-    o.pos = vec4<f32>(ndc(p) * z, u.near, z);
+    if (u.ortho_scale > 0.0) {
+        o.pos = vec4<f32>(ndc(p), z_to_depth(z), 1.0);
+    } else {
+        o.pos = vec4<f32>(ndc(p) * z, u.near, z);
+    }
     o.color = color;
     o.z = z;
     o.id = id;
@@ -202,7 +224,11 @@ fn sph_vs(@builtin(vertex_index) vi: u32, @location(0) c: vec4<f32>, @location(1
     let m = vec2<f32>(1.0 / u.px);
     let p = mix(b.xy - m, b.zw + m, corner(vi));
     o.pos = vec4<f32>(ndc(p), 0.0, 1.0);
-    o.ray = vec2<f32>((p.x - u.center.x) / u.focal, (u.center.y - p.y) / u.focal);
+    if (u.ortho_scale > 0.0) {
+        o.ray = vec2<f32>((p.x - u.center.x) / u.ortho_scale, (u.center.y - p.y) / u.ortho_scale);
+    } else {
+        o.ray = vec2<f32>((p.x - u.center.x) / u.focal, (u.center.y - p.y) / u.focal);
+    }
     o.c = c;
     o.ax = ax;
     o.ay = ay;
@@ -213,8 +239,18 @@ fn sph_vs(@builtin(vertex_index) vi: u32, @location(0) c: vec4<f32>, @location(1
     return o;
 }
 
-// nearest hit of the view ray (x, y, 1): the vector from the center (xyz) and the depth (w; <= 0: miss)
+// nearest hit of the view ray (x, y, 1) or parallel ray (x, y, z) in ortho: vector from center (xyz) and depth (w; <= 0: miss)
 fn sph_hit(ray: vec2<f32>, c: vec4<f32>) -> vec4<f32> {
+    if (u.ortho_scale > 0.0) {
+        let dx = ray.x - c.x;
+        let dy = ray.y - c.y;
+        let h = c.w * c.w - (dx * dx + dy * dy);
+        if (h < 0.0) {
+            return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        }
+        let dt = sqrt(h);
+        return vec4<f32>(dx, dy, -dt, c.z - dt);
+    }
     let x = ray.x;
     let y = ray.y;
     let a = x * x + y * y + 1.0;
@@ -245,7 +281,7 @@ fn sph_fs(i: SphOut) -> SphFrag {
     let lum = 0.32 + 0.6 * d + 0.12 * pow(d, 24.0);
     var o: SphFrag;
     o.color = vec4<f32>(select(i.col0, i.col1, odd) * lum, 1.0);
-    o.depth = min(u.near / h.w, 1.0);
+    o.depth = z_to_depth(h.w);
     return o;
 }
 
@@ -262,7 +298,7 @@ fn sph_id_fs(i: SphOut) -> SphIdFrag {
     }
     var o: SphIdFrag;
     o.id = vec2<u32>(i.id, bitcast<u32>(h.w));
-    o.depth = min(u.near / h.w, 1.0);
+    o.depth = z_to_depth(h.w);
     return o;
 }
 
@@ -274,10 +310,10 @@ struct SegOut {
     @location(2) @interpolate(flat) iz: vec2<f32>,
     @location(3) @interpolate(flat) r: f32,
     @location(4) @interpolate(flat) color: vec4<f32>,
+    @location(5) @interpolate(flat) id: u32,
 };
 
-@vertex
-fn seg_vs(@builtin(vertex_index) vi: u32, @location(0) ab: vec4<f32>, @location(1) z: vec2<f32>, @location(2) r: f32, @location(3) color: vec4<f32>) -> SegOut {
+fn seg_vertex(vi: u32, ab: vec4<f32>, z: vec2<f32>, r_in: f32, color: vec4<f32>, id: u32) -> SegOut {
     var o: SegOut;
     let a = ab.xy * u.px;
     let b = ab.zw * u.px;
@@ -288,16 +324,31 @@ fn seg_vs(@builtin(vertex_index) vi: u32, @location(0) ab: vec4<f32>, @location(
         e = d / l;
     }
     let nrm = vec2<f32>(-e.y, e.x);
-    let rr = r + 1.0;
+    let rr = r_in + 1.0;
     let uv = corner(vi);
     let p = mix(a - e * rr, b + e * rr, uv.x) + nrm * ((uv.y * 2.0 - 1.0) * rr);
     o.pos = vec4<f32>(ndc(p / u.px), 0.0, 1.0);
     o.p = p;
     o.ab = vec4<f32>(a, b);
-    o.iz = vec2<f32>(1.0 / z.x, 1.0 / z.y);
-    o.r = r;
+    if (u.ortho_scale > 0.0) {
+        o.iz = z;
+    } else {
+        o.iz = vec2<f32>(1.0 / z.x, 1.0 / z.y);
+    }
+    o.r = r_in;
     o.color = color;
+    o.id = id;
     return o;
+}
+
+@vertex
+fn seg_vs(@builtin(vertex_index) vi: u32, @location(0) ab: vec4<f32>, @location(1) z: vec2<f32>, @location(2) r: f32, @location(3) color: vec4<f32>, @location(4) id: u32) -> SegOut {
+    return seg_vertex(vi, ab, z, r, color, id);
+}
+
+@vertex
+fn seg_id_vs(@builtin(vertex_index) vi: u32, @location(0) ab: vec4<f32>, @location(1) z: vec2<f32>, @location(2) r: f32, @location(3) color: vec4<f32>, @location(4) id: u32) -> SegOut {
+    return seg_vertex(vi, ab, z, r + 2.5 * u.px, color, id);
 }
 
 struct SegFrag {
@@ -320,8 +371,41 @@ fn seg_fs(i: SegOut) -> SegFrag {
         discard;
     }
     var o: SegFrag;
-    o.depth = min(u.near * mix(i.iz.x, i.iz.y, t) * 1.002, 1.0);
+    if (u.ortho_scale > 0.0) {
+        let z = mix(i.iz.x, i.iz.y, t);
+        o.depth = clamp(z_to_depth(z) * 1.002, 0.0, 1.0);
+    } else {
+        o.depth = min(u.near * mix(i.iz.x, i.iz.y, t) * 1.002, 1.0);
+    }
     o.color = vec4<f32>(i.color.rgb, i.color.a * cov);
+    return o;
+}
+
+@fragment
+fn seg_id_fs(i: SegOut) -> SphIdFrag {
+    if (i.id == 0xFFFFFFFFu) {
+        discard;
+    }
+    let a = i.ab.xy;
+    let d = i.ab.zw - a;
+    let l2 = dot(d, d);
+    var t = 0.0;
+    if (l2 > 1e-6) {
+        t = clamp(dot(i.p - a, d) / l2, 0.0, 1.0);
+    }
+    let q = i.p - (a + d * t);
+    let cov = clamp(i.r + 0.5 - length(q), 0.0, 1.0);
+    if (cov <= 0.0) {
+        discard;
+    }
+    var o: SphIdFrag;
+    let z = select(1.0 / max(mix(i.iz.x, i.iz.y, t), 1e-9), mix(i.iz.x, i.iz.y, t), u.ortho_scale > 0.0);
+    o.id = vec2<u32>(i.id, bitcast<u32>(z));
+    if (u.ortho_scale > 0.0) {
+        o.depth = clamp(z_to_depth(z) * 1.003, 0.0, 1.0);
+    } else {
+        o.depth = min(u.near * mix(i.iz.x, i.iz.y, t) * 1.003, 1.0);
+    }
     return o;
 }
 "#;
@@ -335,6 +419,7 @@ struct Pipes {
     sph: wgpu::RenderPipeline,
     sph_id: wgpu::RenderPipeline,
     seg: wgpu::RenderPipeline,
+    seg_id: wgpu::RenderPipeline,
 }
 
 impl Pipes {
@@ -356,7 +441,7 @@ impl Pipes {
         let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let tri_attr = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Unorm8x4, 3 => Uint32];
         let sph_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x4, 5 => Unorm8x4, 6 => Unorm8x4, 7 => Uint32];
-        let seg_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32, 3 => Unorm8x4];
+        let seg_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32, 3 => Unorm8x4, 4 => Uint32];
         let tri_buf = wgpu::VertexBufferLayout { array_stride: size_of::<TriV>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &tri_attr };
         let sph_buf = wgpu::VertexBufferLayout { array_stride: size_of::<SphI>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &sph_attr };
         let seg_buf = wgpu::VertexBufferLayout { array_stride: size_of::<SegI>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &seg_attr };
@@ -395,10 +480,11 @@ impl Pipes {
         let sph = make(P { vs: "sph_vs", fs: "sph_fs", buf: &sph_buf, format: COLOR, blend: None, samples, write: true, cmp: Greater });
         let sph_id = make(P { vs: "sph_vs", fs: "sph_id_fs", buf: &sph_buf, format: ID, blend: None, samples: 1, write: true, cmp: Greater });
         let seg = make(P { vs: "seg_vs", fs: "seg_fs", buf: &seg_buf, format: COLOR, blend: Some(wgpu::BlendState::ALPHA_BLENDING), samples, write: false, cmp: GreaterEqual });
+        let seg_id = make(P { vs: "seg_id_vs", fs: "seg_id_fs", buf: &seg_buf, format: ID, blend: None, samples: 1, write: true, cmp: GreaterEqual });
         if let Some(e) = block_on(scope.pop()).flatten() {
             return Err(e.to_string());
         }
-        Ok(Pipes { layout, samples, tri, tri_a, tri_id, sph, sph_id, seg })
+        Ok(Pipes { layout, samples, tri, tri_a, tri_id, sph, sph_id, seg, seg_id })
     }
 }
 
@@ -549,6 +635,7 @@ fn id_pass(enc: &mut wgpu::CommandEncoder, g: &Gpu, t: &Targets, res: &Res, coun
     pass.set_bind_group(0, &res.bind, &[]);
     draw(&mut pass, &g.p.tri_id, &res.tri, counts[0], false);
     draw(&mut pass, &g.p.sph_id, &res.sph, counts[1], true);
+    draw(&mut pass, &g.p.seg_id, &res.seg, counts[2], true);
 }
 
 impl GpuView {
@@ -607,14 +694,16 @@ impl GpuView {
                 id: s.comp,
             })
             .collect();
-        let seg: Vec<SegI> = sc.segs.par_iter().map(|s| SegI { ab: [s.a.x - o.x, s.a.y - o.y, s.b.x - o.x, s.b.y - o.y], z: [s.za.max(1e-6), s.zb.max(1e-6)], r: (s.r * px).max(0.5), c: s.rgba }).collect();
+        let seg: Vec<SegI> = sc.segs.par_iter().map(|s| SegI { ab: [s.a.x - o.x, s.a.y - o.y, s.b.x - o.x, s.b.y - o.y], z: [s.za.max(1e-6), s.zb.max(1e-6)], r: (s.r * px).max(0.5), c: s.rgba, id: s.id }).collect();
         res.tri.upload(dev, q, bytes(&tris));
         res.sph.upload(dev, q, bytes(&sph));
         res.seg.upload(dev, q, bytes(&seg));
         self.counts = [n_opaque as u32, sph.len() as u32, seg.len() as u32];
         let cam = sc.cam;
         let light = [cam.r, cam.u, cam.f].map(|a| (a[0] * sc.light[0] + a[1] * sc.light[1] + a[2] * sc.light[2]) as f32);
-        let un = Uniforms { size: [w as f32 / px, h as f32 / px], center: [cam.c.x - o.x, cam.c.y - o.y], light: [light[0], light[1], light[2], 0.0], focal: cam.focal as f32, near: NEAR_Z, px, pad: 0.0 };
+        let ortho_scale = if cam.ortho { cam.ortho_scale as f32 } else { 0.0 };
+        let ortho_inv_far = if cam.ortho { cam.ortho_inv_far as f32 } else { 0.0 };
+        let un = Uniforms { size: [w as f32 / px, h as f32 / px], center: [cam.c.x - o.x, cam.c.y - o.y], light: [light[0], light[1], light[2], 0.0], focal: cam.focal as f32, near: NEAR_Z, px, ortho_scale, ortho_inv_far, pad0: 0.0, pad1: 0.0, pad2: 0.0 };
         q.write_buffer(&res.ubuf, 0, bytes(std::slice::from_ref(&un)));
 
         let Some(t) = self.t.as_ref() else { return Err("no render target".into()) };

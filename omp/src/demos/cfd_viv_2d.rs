@@ -14,8 +14,9 @@ pub fn build() -> Project {
         "Cylinder",
         300.0,
         120.0,
-        &[("shape", ch("Cylinder")), ("radius", n(0.005)), ("length", n(1.0)), ("cyl_axis", ch("Z")), ("mass", n(9.45e-4)), ("pos", v3(-0.1, 0.0, 0.0)), ("vel", v3(0.0, 0.01, 0.0))],
+        &[("mass", n(9.45e-4)), ("pos", v3(-0.1, 0.0, 0.0)), ("vel", v3(0.0, 0.01, 0.0))],
     );
+    b.set_geom(cyl, cyl_asset("Cylinder", [0.0, 0.0, -0.5], [0.0, 0.0, 0.5], 0.005));
     let rail = b.add("prismatic", "Rail", 180.0, 260.0, &[("pos", v3(-0.1, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     let spring = b.add("tsda", "Spring", 420.0, 260.0, &[("pa", v3(-0.1, 0.0, 0.0)), ("pb", v3(-0.1, -0.05, 0.0)), ("k", n(0.233)), ("c", n(3.0e-4))]);
     let dom = b.add(
@@ -23,9 +24,10 @@ pub fn build() -> Project {
         "Channel",
         560.0,
         380.0,
-        &[("dim", ch("2D (D2Q9, x–y plane)")), ("size", v3(0.4, 0.16, 1.0)), ("cells", i(640)), ("u_inf", f(FnSpec::Const { v: 0.15 })), ("frame_px", i(320))],
+        &[("dim", ch("2D (D2Q9, x–y plane)")), ("cells", i(640)), ("u_inf", f(FnSpec::Const { v: 0.15 })), ("frame_px", i(320))],
     );
-    let fsi = b.add("cfd_body", "Cylinder flow", 560.0, 120.0, &[("shape", ch("Shape of the wired body"))]);
+    b.set_geom(dom, rect_asset("Channel", [0.0, 0.0], [0.4, 0.16], 0.0));
+    let fsi = b.add("cfd_body", "Cylinder flow", 560.0, 120.0, &[("source", ch("Wired body"))]);
     b.con(rail, "A", cyl, "frame");
     b.con(rail, "B", gnd, "frame");
     b.con(spring, "A", cyl, "frame");

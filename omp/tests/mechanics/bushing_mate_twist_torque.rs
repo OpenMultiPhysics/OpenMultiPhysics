@@ -15,7 +15,8 @@ fn bushing_mate_twist_torque() {
     let m = rho * side.powi(3);
     let mut bld = B::new("mate bushing", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let blk = bld.add("body", "Block", 100.0, 0.0, &[("size", v3(side, side, side)), ("pos", v3(0.0, 0.0, 1.0))]);
+    let blk = bld.add("body", "Block", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 1.0))]);
+    bld.set_geom(blk, box_asset("Block", [0.0; 3], [side, side, side], [0.0; 3]));
     let bu = bld.add(
         "bushing",
         "Mount",

@@ -11,7 +11,8 @@ pub fn build() -> Project {
     let gb = b.add("gearbox", "Gearbox", 460.0, 200.0, &[("ratio", n(-0.25)), ("teeth_in", i(20)), ("teeth_out", i(80)), ("dir", v3(1.0, 0.0, 0.0))]);
     let sout = b.add("shaft", "OutputShaft", 620.0, 100.0, &[("inertia", n(0.5))]);
     let drag = b.add("torque_source", "Load", 780.0, 100.0, &[("torque", f(FnSpec::Const { v: -5.0 }))]);
-    let housing = b.add("body", "Housing", 460.0, 380.0, &[("size", v3(0.3, 0.3, 0.3)), ("mass", n(20.0))]);
+    let housing = b.add("body", "Housing", 460.0, 380.0, &[("mass", n(20.0))]);
+    b.set_geom(housing, box_asset("Housing", [0.0; 3], [0.3, 0.3, 0.3], [0.0; 3]));
     let gnd = b.add("ground", "Ground", 760.0, 400.0, &[]);
     let rev = b.add("revolute", "Mount", 620.0, 300.0, &[("axis", v3(1.0, 0.0, 0.0))]);
     let rs = b.add("rsda", "MountSpring", 620.0, 460.0, &[("axis", v3(1.0, 0.0, 0.0)), ("k", n(500.0)), ("c", n(5.0))]);

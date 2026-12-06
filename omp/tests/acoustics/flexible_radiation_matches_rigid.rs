@@ -13,7 +13,9 @@ fn model(flexible: bool) -> Project {
         bld.set_fe(id, solid_box([-a / 2.0; 3], [a / 2.0; 3], vec![all_area("all")]));
         (id, "all")
     } else {
-        (bld.add("body", "Box", 200.0, 100.0, &[("size", v3(a, a, a)), ("density", n(rho))]), "frame")
+        let id = bld.add("body", "Box", 200.0, 100.0, &[("density", n(rho))]);
+        bld.set_geom(id, box_asset("Box", [0.0; 3], [a, a, a], [0.0; 3]));
+        (id, "frame")
     };
     let f = bld.add("force", "Shaker", 50.0, 100.0, &[("dir", v3(0.0, 0.0, 10.0))]);
     bld.con(f, "to", part.0, part.1);

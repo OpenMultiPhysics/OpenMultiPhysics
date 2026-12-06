@@ -9,14 +9,17 @@ use crate::common::*;
 fn support_reaction_sign() {
     let (m, g) = (2.0, 9.81);
     let mut bld = B::new("supports", "");
-    let blk = bld.add("body", "Block", 100.0, 0.0, &[("size", v3(0.2, 0.2, 0.2)), ("mass", n(m)), ("pos", v3(0.0, 0.0, 1.0)), ("rot", v3(0.0, 0.0, 30.0))]);
+    let blk = bld.add("body", "Block", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, 1.0)), ("rot", v3(0.0, 0.0, 30.0))]);
+    bld.set_geom(blk, box_asset("Block", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let s1 = bld.add("fixed_support", "Clamp", 0.0, 0.0, &[]);
     bld.con(s1, "to", blk, "frame");
     // a second block on a roller: only Z fixed (absolute), free to slide in X and Y and to rotate
-    let blk2 = bld.add("body", "Slider", 100.0, 100.0, &[("size", v3(0.2, 0.2, 0.2)), ("mass", n(m)), ("pos", v3(1.0, 0.0, 1.0)), ("rot", v3(45.0, 0.0, 0.0)), ("vel", v3(0.5, 0.0, 0.0))]);
+    let blk2 = bld.add("body", "Slider", 100.0, 100.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(1.0, 0.0, 1.0)), ("rot", v3(45.0, 0.0, 0.0)), ("vel", v3(0.5, 0.0, 0.0))]);
+    bld.set_geom(blk2, box_asset("Slider", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let s2 = bld.add("fixed_support", "Roller", 0.0, 100.0, &[("cx", b(false)), ("cy", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
     bld.con(s2, "to", blk2, "frame");
-    let beam = bld.add("beam", "Beam", 200.0, 0.0, &[("a", v3(0.0, 2.0, 0.0)), ("b", v3(1.0, 2.0, 0.0)), ("nel", i(10))]);
+    let beam = bld.add("fe_line", "Beam", 200.0, 0.0, &[("element", ch("Euler beam"))]);
+    bld.set_geom(beam, line_asset(vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0]], vec![geom_iface("all nodes", GeomEntityKind::Point, GeomSelector::All)], 0.1));
     let s3 = bld.add("fixed_support", "Root", 200.0, 100.0, &[]);
     bld.con(s3, "to", beam, "end A");
     let mut p = bld.p;

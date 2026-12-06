@@ -22,7 +22,8 @@ fn fe_section_forces() {
 
     // the simple Beam kind (ChBuilderBeamEuler)
     let mut bld = B::new("builder cantilever", "");
-    let bm = bld.add("beam", "Beam", 300.0, 100.0, &[("a", v3(0.0, 0.0, 0.0)), ("b", v3(l, 0.0, 0.0)), ("nel", i(10)), ("E", n(e)), ("nu", n(0.3)), ("rho", n(1000.0)), ("wy", n(w)), ("wz", n(w))]);
+    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("Euler beam")), ("E", n(e)), ("nu", n(0.3)), ("rho", n(1000.0)), ("wy", n(w)), ("wz", n(w))]);
+    bld.set_geom(bm, line_asset(vec![[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![geom_iface("all nodes", GeomEntityKind::Point, GeomSelector::All)], l / 10.0));
     bld.fix(bm, "end A", 100.0, 100.0);
     let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
     bld.con(fz, "to", bm, "end B");
@@ -50,5 +51,22 @@ fn fe_section_forces() {
     let r = run(&pr, 0);
     check("bar N".into(), last(&r, "Bar", "section axial force N (peak)"), pb);
     check("bar σ".into(), last(&r, "Bar", "axial stress (peak)"), pb / area);
+
+    // linear static section forces on straight cantilevers (small and moderate load) and curved beams_iga
+    for el in ["Euler beam", "IGA beam (Cosserat rod)", "Tapered Timoshenko beam"] {
+        for p_lin in [0.1, 20.0] {
+            let mut pr = beam_cantilever(el, l, w, e, p_lin, 0.1);
+            pr.study.static_nonlinear = false;
+            let r = run(&pr, 0);
+            check(format!("{el} linear P={p_lin} Vz"), last(&r, "Beam", "section shear force Vz (peak)").abs(), p_lin);
+            check(format!("{el} linear P={p_lin} My"), last(&r, "Beam", "section bending moment My (peak)").abs(), p_lin * l);
+        }
+    }
+    let mut pr_iga = demo_id("beams_iga");
+    pr_iga.study.static_nonlinear = false;
+    pr_iga.study.gravity = [0.0; 3];
+    let r_iga = run(&pr_iga, 0);
+    check("beams_iga linear Vy".into(), last(&r_iga, "Rod", "section shear force Vy (peak)").abs(), 20.0);
+
     assert!(fails.is_empty(), "{fails:#?}");
 }

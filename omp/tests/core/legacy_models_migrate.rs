@@ -16,7 +16,11 @@ fn legacy_models_migrate() {
     // the clamped plate edge becomes a Fixed Support; 'fixed' is a body attribute (immovable body) again
     assert_eq!(p.components.iter().filter(|c| c.kind == "fixed_support").count(), 1);
     let ball = p.components.iter().find(|c| c.name == "Ball").unwrap();
-    assert_eq!(ball.params.get("radius"), Some(&omp::model::Value::Num(0.3)));
+    let ball_asset = p.geometry(ball.geom.as_ref().expect("Ball geom").asset_id).expect("Ball asset");
+    assert!(matches!(
+        ball_asset.features.first().map(|f| &f.shape),
+        Some(omp::geom::GeomOp::Sphere { radius: omp::geom::ParamNum::Num(r), .. }) if (*r - 0.3).abs() < 1e-12
+    ));
     assert_eq!(ball.params.get("fixed"), Some(&omp::model::Value::Bool(true)));
     let r = run(&p, 0);
     assert!(!r.modes.is_empty());

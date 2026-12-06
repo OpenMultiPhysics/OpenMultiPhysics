@@ -19,7 +19,8 @@ fn oscillating_sphere_radiation() {
     let (a, rho_s, f0) = (0.1f64, 1000.0f64, 10.0f64);
     let (c0, rho0) = (343.0f64, 1.21f64);
     let mut bld = B::new("sphere", "");
-    let s = bld.add("body", "Ball", 200.0, 100.0, &[("shape", ch("Sphere")), ("radius", n(a)), ("density", n(rho_s))]);
+    let s = bld.add("body", "Ball", 200.0, 100.0, &[("density", n(rho_s))]);
+    bld.set_geom(s, sphere_asset("Ball", [0.0; 3], a));
     let f = bld.add("force", "Shaker", 50.0, 100.0, &[("dir", v3(0.0, 0.0, f0))]);
     bld.con(f, "to", s, "frame");
     let ac = bld.add("wbm_acoustics", "Acoustics", 400.0, 100.0, &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("0 0 1; 0.6 0 0.8".into())), ("h", n(0.02)), ("patches", i(6)), ("c", n(c0)), ("rho", n(rho0)), ("store_fields", Value::Bool(false))]);

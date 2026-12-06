@@ -10,8 +10,10 @@ fn incline_stick_slip() {
     for ratio in [0.9, 1.2] {
         let th = (ratio * mu as f64).atan();
         let mut bld = B::new("incline", "");
-        bld.add("floor", "Floor", 0.0, 0.0, &[("size", n(20.0)), ("friction", n(mu)), ("restitution", n(0.0))]);
-        bld.add("body", "Box", 100.0, 0.0, &[("size", v3(0.2, 0.2, 0.2)), ("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true)), ("friction", n(mu)), ("restitution", n(0.0))]);
+        let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(mu)), ("restitution", n(0.0))]);
+        bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
+        let bx = bld.add("body", "Box", 100.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true)), ("friction", n(mu)), ("restitution", n(0.0))]);
+        bld.set_geom(bx, box_asset("Box", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
         let mut p = bld.p;
         p.study.gravity = [g * th.sin(), 0.0, -g * th.cos()];
         p.study.contact_method = ContactMethod::Nsc;

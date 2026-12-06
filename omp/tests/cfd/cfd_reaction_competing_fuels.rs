@@ -33,7 +33,7 @@ fn competing_fuels_share_the_oxygen_independent_of_their_order() {
     for (k, (name, list)) in [("CH4 first", "CH4, H2"), ("H2 first", "H2, CH4")].into_iter().enumerate() {
         let attrs = vec![
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.2, 0.02, 0.1)),
+            ("depth", n(0.1)),
             ("cells", i(200)),
             ("fluid", ch("Custom")),
             ("rho", n(0.301)),
@@ -52,6 +52,7 @@ fn competing_fuels_share_the_oxygen_independent_of_their_order() {
             ("frame_px", i(64)),
         ];
         let dom = b.add("cfd_domain", name, 0.0, 200.0 * k as f32, &attrs);
+        b.set_geom(dom, rect_asset(name, [0.0, 0.0], [0.2, 0.02], 0.0));
         let probe = b.add("cfd_probe", &format!("{name} exit"), 200.0, 200.0 * k as f32, &[("pos", v3(0.09, 0.0, 0.0))]);
         b.con(probe, "domain", dom, "objects");
     }

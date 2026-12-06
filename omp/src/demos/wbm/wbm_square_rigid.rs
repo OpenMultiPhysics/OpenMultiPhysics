@@ -8,5 +8,5 @@ pub fn build() -> Project {
     let mut dom = super::ac_dom2(0.6);
     dom.push(("partition", ch("Sectors around the obstacle (2D)")));
     dom.push(("span", n(45.0)));
-    super::wbm_map("square_rigid", dom, vec![super::ac_box("Square", [0.0; 3], [0.6, 0.6, 0.0], "Rigid"), super::ac_wave([30f64.to_radians().cos(), 30f64.to_radians().sin(), 0.0])])
+    super::wbm_map("square_rigid", dom, vec![super::ac_rect2("Square", [0.0, 0.0], [0.6, 0.6], "Rigid"), super::ac_wave([30f64.to_radians().cos(), 30f64.to_radians().sin(), 0.0])])
 }

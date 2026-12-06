@@ -130,11 +130,13 @@ pub fn build() -> Project {
     b.con(vdc, "n", gnd, "p");
     let mut link = vec![];
     for k in 0..6 {
-        let mut p: Vec<(&str, Value)> = vec![("shape", ch("Box")), ("size", v3(SIZE[k][0], SIZE[k][1], SIZE[k][2])), ("mass", n(MASS[k])), ("pos", v3(centers[k][0], centers[k][1], centers[k][2]))];
+        let mut p: Vec<(&str, Value)> = vec![("mass", n(MASS[k])), ("pos", v3(centers[k][0], centers[k][1], centers[k][2]))];
         if let Some(a) = dirs[k] {
             p.push(("rot", v3(0.0, -a.to_degrees(), 0.0)));
         }
-        link.push(b.add("body", BODIES[k], 1300.0, 100.0 + 120.0 * k as f32, &p));
+        let id = b.add("body", BODIES[k], 1300.0, 100.0 + 120.0 * k as f32, &p);
+        b.set_geom(id, box_asset(BODIES[k], [0.0; 3], SIZE[k], [0.0; 3]));
+        link.push(id);
     }
     for i in 0..6 {
         let name = format!("J{}", i + 1);

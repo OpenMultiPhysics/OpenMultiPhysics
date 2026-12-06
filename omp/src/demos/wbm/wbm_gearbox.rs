@@ -4,14 +4,19 @@
 //! surface vibration of the part.
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Area, Selector, Shape};
+use crate::fe::ElemShape;
+use crate::geom::{GeomDim, GeomEntityKind, GeomFeature, GeomOp, GeomSelector, GeometryAsset};
 use crate::model::{Project, StudyKind, Value};
 
-fn bx(lo: [f64; 3], hi: [f64; 3]) -> Feature {
-    union(Shape::Box { center: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0], size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], rot: [0.0; 3] })
+fn bx(lo: [f64; 3], hi: [f64; 3]) -> GeomFeature {
+    geom_union(GeomOp::Box {
+        center: pv3([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]),
+        size: pv3([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]),
+        rot_deg: pv3([0.0; 3]),
+    })
 }
-fn cyl(a: [f64; 3], b: [f64; 3], r: f64) -> Feature {
-    union(Shape::Cylinder { a, b, r })
+fn cyl(a: [f64; 3], b: [f64; 3], r: f64) -> GeomFeature {
+    geom_union(GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) })
 }
 
 pub fn build() -> Project {
@@ -29,14 +34,15 @@ pub fn build() -> Project {
     f.push(cyl([-0.10, -0.21, 0.02], [-0.10, -0.30, 0.02], 0.025));
     f.push(cyl([0.10, 0.21, -0.05], [0.10, 0.31, -0.05], 0.03));
     f.push(bx([-0.22, -0.16, -0.19], [0.22, 0.16, -0.15]));
-    let areas = vec![
-        Area { name: "surface".into(), sel: vec![Selector::All], surface_only: true },
-        plane_area("base", [0.0, 0.0, -0.19], [0.0, 0.0, 1.0]),
-        Area { name: "input boss".into(), sel: vec![Selector::Box { min: [-0.17, -0.215, -0.05], max: [-0.03, -0.14, 0.09] }], surface_only: true },
-        Area { name: "output boss".into(), sel: vec![Selector::Box { min: [0.02, 0.14, -0.13], max: [0.18, 0.215, 0.03] }], surface_only: true },
+    let interfaces = vec![
+        geom_iface("surface", GeomEntityKind::Face, GeomSelector::All),
+        plane_iface("base", [0.0, 0.0, -0.19], [0.0, 0.0, 1.0]),
+        box_iface("input boss", [-0.17, -0.215, -0.05], [-0.03, -0.14, 0.09]),
+        box_iface("output boss", [0.02, 0.14, -0.13], [0.18, 0.215, 0.03]),
     ];
-    let gb = m.add("fe_solid", "Housing", 300.0, 200.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.024)), ("min_size", n(0.012)), ("E", n(1.1e11)), ("nu", n(0.28)), ("rho", n(7200.0)), ("gravity", b(false))]);
-    m.set_fe(gb, FePart { dim: PartDim::Solid, features: f, plane: Plane::default(), areas });
+    let gb = m.add("fe_solid", "Housing", 300.0, 200.0, &[("element", ch("Tetra 4 (corotational)")), ("E", n(1.1e11)), ("nu", n(0.28)), ("rho", n(7200.0)), ("gravity", b(false))]);
+    let asset = GeometryAsset { name: "Housing".into(), dim: GeomDim::D3, features: f, interfaces, ..Default::default() };
+    m.set_geom_mesh(gb, asset, ElemShape::Tet4, 0.024, 0.012, 1.4);
     let base = m.add("fixed_support", "Bolted base", 300.0, 380.0, &[]);
     m.con(base, "to", gb, "base");
     let fi = m.add("force", "Mesh force (input)", 100.0, 120.0, &[("dir", v3(0.0, 0.0, 300.0))]);

@@ -16,8 +16,9 @@ fn heavy_top_precession() {
         "Disc",
         100.0,
         0.0,
-        &[("shape", ch("Cylinder")), ("radius", n(r)), ("length", n(len)), ("cyl_axis", ch("X")), ("density", n(rho)), ("pos", v3(l, 0.0, 0.0)), ("vel", v3(0.0, om * l, 0.0)), ("angvel", v3(w3, 0.0, om))],
+        &[("density", n(rho)), ("pos", v3(l, 0.0, 0.0)), ("vel", v3(0.0, om * l, 0.0)), ("angvel", v3(w3, 0.0, om))],
     );
+    bld.set_geom(disc, cyl_asset("Disc", [-0.5 * len, 0.0, 0.0], [0.5 * len, 0.0, 0.0], r));
     let ball = bld.add("spherical", "Pivot", 0.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0))]);
     bld.con(ball, "A", disc, "frame");
     let mut p = bld.p;

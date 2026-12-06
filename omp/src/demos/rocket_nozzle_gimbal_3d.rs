@@ -15,7 +15,8 @@ pub fn build() -> Project {
 Chrono side: the Nozzle's 'mount' is wired to the Engine body, which hangs on a universal joint (the gimbal) at the throat, the point the flow forces act about. Two rotational spring-dampers (10⁷ N·m/rad, 8·10³ N·m·s/rad; TVCpitch about y, TVCyaw about z) are the thrust-vector-control actuators that hold the gimbal angles at zero; gravity is off. Measured at 2 ms: with the cross flow the side force (Nozzle 'side force') peaks at 4.5 kN and is 2.5 kN at the end, the side moment about the throat ('side moment (throat)') is 2.9 kN·m, the pitch actuator carries 2.5 kN·m (TVCpitch 'torque', 85 % of the moment: the rest accelerates the body, 4.9 kg·m² about the gimbal) with a deflection of 9.7·10⁻⁵ rad (0.006°, TVCpitch 'angle'), the transverse reaction of the gimbal (Gimbal 'reaction Fz') is −3.9 kN (it adds the inertia force of the body about the pivot to the side force) and the body turns at −0.19 rad/s (Engine 'angular velocity y'); yaw and roll stay at round-off. Symmetry check (case 'No cross flow'): the flow stays symmetric about the axis to round-off: side force ≲ 2e-7 N (5.8e-9 N at the end) and side moment ≲ 5e-8 N·m against 11–34 kN of thrust, gimbal angles ≈ 1e-17 rad, body rate ≈ 1e-13 rad/s, mass balance of the flow domain 2e-12 (metric 'mass balance error'). The axial thrust is not the steady value: the shock entering the bell makes it vary between 11 and 37 kN within the run, and the transient flow is sensitive to the grid (80 × 12 × 24 cells plus 30 × 8 external: side force 1.9 kN at the end, peak 3.2 kN, moment 3.1 kN·m, pitch deflection 1.4·10⁻⁴ rad, 220 s). \
 Model limits: the column of cells with extreme Mach values at the shock in the bell is a numerical artifact of the conservative scheme at the strong shock (the double-flux contact option or a finer grid reduce it). The multi-dimensional flow is inviscid (no boundary layer, no wall flow separation, whose asymmetry causes most real side loads). The 5 bar ambient is chosen because it gives the largest inviscid side load of the cases tried; at 1 atm the exhaust stays supersonic and only the base pressure is asymmetric (side force 1.3 kN at most, moment 3.1 kN·m). Run time 80 s (idle machine) to 190 s (loaded machine) for both cases in parallel.",
     );
-    let wall = bell_geom(&BellSpec::default()).map(|g| g.to_json()).unwrap_or_default();
+    let mut wall = crate::geom::convert::from_geom2d(&bell_geom(&BellSpec::default()).expect("bell geom"), "NozzleWall");
+    wall.mesh_spec = None;
     b.add(
         "gas_setup",
         "GasSetup",
@@ -48,7 +49,6 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
         180.0,
         &[
             ("geom_src", ch(SRC_GEOM)),
-            ("geom", Value::Text(wall)),
             ("model", ch(MODEL_3D)),
             ("chem", ch(CHEM_FROZEN)),
             ("n_ax", i(64)),
@@ -69,17 +69,22 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
             ("steady", Value::Bool(false)),
         ],
     );
+    let wall_id = b.add_geom(wall);
+    b.bind_geom_ext(noz, wall_id, None, Some("wall"));
     let amb = b.add("gas_ambient", "BackPressure", 720.0, 180.0, &[("p", n(5.0e5)), ("T", f(FnSpec::Const { v: 300.0 }))]);
-    let eng = b.add("body", "Engine", 420.0, 20.0, &[
-            ("shape", ch("Cylinder")),
-            ("radius", n(0.05)),
-            ("length", n(0.225)),
-            ("cyl_axis", ch("X")),
+    let eng = b.add(
+        "body",
+        "Engine",
+        420.0,
+        20.0,
+        &[
             ("mass_mode", ch("Given mass and inertia")),
             ("mass", n(80.0)),
             ("inertia", v3(0.8333, 2.0833, 2.0833)),
             ("pos", v3(0.186, 0.0, 0.0)),
-        ]);
+        ],
+    );
+    b.set_geom(eng, cyl_asset("Engine", [-0.1125, 0.0, 0.0], [0.1125, 0.0, 0.0], 0.05));
     let gnd = b.add("ground", "Ground", 120.0, 20.0, &[]);
     let gim = b.add("universal", "Gimbal", 270.0, 20.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
     let tp = b.add("rsda", "TVCpitch", 270.0, -90.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0)), ("k", n(1.0e7)), ("c", n(8.0e3))]);

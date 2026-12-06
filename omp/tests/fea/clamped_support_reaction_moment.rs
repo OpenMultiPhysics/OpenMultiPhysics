@@ -9,7 +9,13 @@ use crate::common::*;
 fn clamped_support_reaction_moment() {
     let (l, w, p) = (0.6f64, 0.4f64, 5.0f64);
     let mut bld = B::new("plate", "");
-    let pl = bld.add("plate", "Plate", 300.0, 200.0, &[("lx", n(l)), ("ly", n(w)), ("nx", i(12)), ("ny", i(8)), ("t", n(0.004))]);
+    let pl = bld.add("fe_shell", "Plate", 300.0, 200.0, &[("element", ch("Reissner shell (4-node)")), ("t", n(0.004))]);
+    let mut ifaces = omp::geom::convert::rect_edge_interfaces([0.5 * l, 0.5 * w], [l, w], 0.0, ["edge x0", "edge x1", "edge y0", "edge y1"], Some(omp::library::Domain::Mech));
+    ifaces.push(geom_iface("surface", GeomEntityKind::Face, GeomSelector::All));
+    bld.set_geom(
+        pl,
+        shell_asset(vec![geom_union(GeomOp::Rect { center: omp::demos::pv2([0.5 * l, 0.5 * w]), size: omp::demos::pv2([l, w]), angle_deg: omp::demos::pnum(0.0) })], ifaces, (l / 12.0).min(w / 8.0)),
+    );
     let clamp = bld.add("fixed_support", "Clamp", 100.0, 200.0, &[]);
     bld.con(clamp, "to", pl, "edge x0");
     let ld = bld.add("force", "Load", 500.0, 200.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);

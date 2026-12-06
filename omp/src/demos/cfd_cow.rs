@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, ImportSource};
 use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
 // Aerodynamics of a cow.
@@ -58,8 +59,6 @@ pub fn build() -> Project {
         260.0,
         &[
             ("dim", ch("3D (D3Q19)")),
-            ("center", v3(3.0, 0.0, 2.3)),
-            ("size", v3(12.0, 5.0, 4.6)),
             ("cells", i(320)),
             ("u_inf", Value::Param("u".into())),
             ("dir", v3(1.0, 0.0, 0.0)),
@@ -75,22 +74,40 @@ pub fn build() -> Project {
             ("frame_px", i(400)),
         ],
     );
+    b.set_geom(dom, box_asset("Air", [3.0, 0.0, 2.3], [12.0, 5.0, 4.6], [0.0; 3]));
     let cow = b.add(
         "cfd_body",
         "Cow",
         200.0,
         260.0,
         &[
-            ("shape", ch("STL file")),
-            ("file", Value::Text(mesh())),
-            ("scale", n(0.02)),
-            // the file has the nose at +x: turn it by 180° so the nose points upstream into the +x wind, hooves 1 cm into the ground
-            ("pos", v3(0.0, 0.0, -0.01)),
-            ("rot", v3(0.0, 0.0, 180.0)),
+            ("source", ch("Geometry asset")),
             // frontal (y–z) silhouette area of the mesh, 0.686 m² (the automatic value counts overlapping surfaces twice)
             ("a_ref", n(0.686)),
             ("gravity", Value::Bool(false)),
         ],
+    );
+    b.set_geom(
+        cow,
+        GeometryAsset {
+            name: "Cow".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::SurfaceImport {
+                    src: ImportSource { path: mesh(), scale: 0.02, offset: [0.0, 0.0, -0.01], ..Default::default() },
+                }),
+                // the file has the nose at +x: turn it by 180° so the nose points upstream into the +x wind, hooves 1 cm into the ground
+                GeomFeature {
+                    id: 0,
+                    name: "Rotate".into(),
+                    enabled: true,
+                    op: BoolOpOrMod::Modify,
+                    region: None,
+                    shape: GeomOp::Transform { translate: pv3([0.0; 3]), rot_deg: pv3([0.0, 0.0, 180.0]), scale: pnum(1.0) },
+                },
+            ],
+            ..Default::default()
+        },
     );
     let probe = b.add("cfd_probe", "Wake probe", 520.0, 60.0, &[("pos", v3(2.0, 0.0, 0.9))]);
     b.con(cow, "domain", dom, "objects");

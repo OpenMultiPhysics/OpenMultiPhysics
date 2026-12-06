@@ -9,7 +9,8 @@ use crate::common::*;
 
 fn log_of(out_dt: f64) -> Vec<String> {
     let mut b = B::new("sphere", "");
-    let s = b.add("body", "Ball", 200.0, 100.0, &[("shape", ch("Sphere")), ("radius", n(0.1)), ("density", n(1000.0))]);
+    let s = b.add("body", "Ball", 200.0, 100.0, &[("density", n(1000.0))]);
+    b.set_geom(s, sphere_asset("Ball", [0.0; 3], 0.1));
     let fo = b.add("force", "Shaker", 50.0, 100.0, &[("dir", v3(0.0, 0.0, 10.0))]);
     b.con(fo, "to", s, "frame");
     let ac = b.add(

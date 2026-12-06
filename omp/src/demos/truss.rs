@@ -1,27 +1,34 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Selector, Shape};
+use crate::fe::ElemShape;
+use crate::geom::{GeomDim, GeomEntityKind, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
     let mut b = B::new("Truss bridge", "After demo_FEA_truss: a Warren truss of ChElementBar bars (one FE Line Part made of polylines) pinned at both ends and loaded with 10 kN at mid-span (static). Round bars of 20 mm diameter (A = π d²/4), E = 210 GPa: the mid-span joint moves down 1.05 mm (virtual work, Σ N² L / (E A F)), the largest bar force is 12.5 kN (centre bar of the top chord) and each support carries 5 kN.");
-    let tr = b.add("fe_line", "Truss", 320.0, 200.0, &[("element", ch("Truss bar")), ("d", n(0.02)), ("size", n(1.0)), ("min_size", n(1.0)), ("E", n(2.1e11)), ("gravity", Value::Bool(false))]);
+    let tr = b.add("fe_line", "Truss", 320.0, 200.0, &[("element", ch("Truss bar")), ("d", n(0.02)), ("E", n(2.1e11)), ("gravity", Value::Bool(false))]);
     let mut feats = vec![];
     let l = 1.0;
     for k in 0..4 {
         let x = k as f64 * l;
-        feats.push(union(Shape::Polyline { pts: vec![[x, 0.0, 0.0], [x + 0.5 * l, 0.0, 0.8], [x + l, 0.0, 0.0], [x, 0.0, 0.0]] }));
+        feats.push(geom_union(GeomOp::Polyline { pts: vec![pv3([x, 0.0, 0.0]), pv3([x + 0.5 * l, 0.0, 0.8]), pv3([x + l, 0.0, 0.0]), pv3([x, 0.0, 0.0])], closed: false }));
         if k < 3 {
-            feats.push(union(Shape::Line { a: [x + 0.5 * l, 0.0, 0.8], b: [x + 1.5 * l, 0.0, 0.8] }));
+            feats.push(geom_union(GeomOp::Line { a: pv3([x + 0.5 * l, 0.0, 0.8]), b: pv3([x + 1.5 * l, 0.0, 0.8]) }));
         }
     }
-    let part = crate::fe::FePart { dim: crate::fe::PartDim::Line, features: feats, plane: Default::default(), areas: vec![
-            near_area("left", [0.0; 3]),
-            near_area("right", [4.0, 0.0, 0.0]),
-            near_area("mid", [2.0, 0.0, 0.0]),
-            crate::fe::Area { name: "inner joints".into(), sel: vec![Selector::Box { min: [0.01, -1.0, -1.0], max: [3.99, 1.0, 1.0] }], surface_only: false },
-        ] };
-    b.set_fe(tr, part);
+    let asset = GeometryAsset {
+        name: "Truss".into(),
+        dim: GeomDim::D1,
+        features: feats,
+        interfaces: vec![
+            near_iface("left", [0.0; 3]),
+            near_iface("right", [4.0, 0.0, 0.0]),
+            near_iface("mid", [2.0, 0.0, 0.0]),
+            GeomInterfaceDef { name: "inner joints".into(), entity_kind: GeomEntityKind::Point, selectors: vec![GeomSelector::Box { min: [0.01, -1.0, -1.0], max: [3.99, 1.0, 1.0] }], surface_only: false, frame_axis: None, default_domain: None },
+        ],
+        ..Default::default()
+    };
+    b.set_geom_mesh(tr, asset, ElemShape::Seg2, 1.0, 1.0, 1.3);
     b.fix(tr, "left", 120.0, 200.0);
     let rr = b.add("fixed_support", "Roller", 520.0, 200.0, &[("cx", Value::Bool(false)), ("crx", Value::Bool(false)), ("cry", Value::Bool(false)), ("crz", Value::Bool(false))]);
     b.con(rr, "to", tr, "right");

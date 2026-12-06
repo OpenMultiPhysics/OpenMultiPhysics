@@ -1,0 +1,5617 @@
+//! Detached Geometry Editor window (`GeomDim::D1` / `D2` / `D3`):
+//! - Left rail: project geometry assets, +New 1D/2D/3D, Duplicate, Delete (with confirmation),
+//!   async CAD/Mesh import, and Used-by links (including referencing 3D profile assets)
+//! - Step 1 (Setup): parametric feature stack (`ParamNum` with `[param]` expressions & units),
+//!   multi-region tags, and `GeomInterfaceDef` selector rules with Step 1 gizmos & picking
+//! - Step 2 (Meshing & Node Overrides, optional): `ElemShape` / preset & sizing / quality
+//!   diagnostics, debounced 300 ms cancellable background mesher, and Click / Brush / Box-Select
+//!   interface node overrides
+//! - Right viewport: `View3D` (`CadPreview` + `Mesh` + perspective/ortho) for 3D/1D, or embedded 2D
+//!   orthographic sketch/mesh canvas reusing `geom2d_editor.rs` helpers for 2D.
+
+use super::canvas::Selection;
+use super::doc::Doc;
+use super::geom2d_editor::{
+    Canvas2DState, draw_grid_axes, draw_sketch_guides, fit_bounds, s2w, snap_pt, w2s,
+};
+use super::icons::{self, ui as ic};
+use super::props::{self, ExprCtx, expr_edit, num_edit};
+use super::theme;
+use super::view3d::{CadPreview, DrawOpts, Field, PickEntityKind, PickSubId, View3D};
+use super::{View, detach};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
+use omp::assemble::{NodeSrc, Visual};
+use omp::fe::{ElemShape, Mesh, Plane, select::DEFAULT_CREASE_ANGLE, select::DEFAULT_TANGENT_ANGLE};
+use omp::geom::convert;
+use omp::geom::eval::{EvalOutcome, case_env, eval_asset_cached};
+use omp::geom::mesh::{
+    ResolvedInterface, auto_mesh_params, compute_mesh_quality, invalidate_mesh_cache,
+    mesh_asset_ready_with_assets, mesh_asset_with_assets, record_node_override, resolve_interfaces,
+};
+use omp::geom::sync::{
+    prune_dangling_geom_connections, rename_feature, rename_interface, rename_region,
+    sync_geometries,
+};
+use omp::geom::{
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp,
+    GeomSelector, GeometryAsset, ImportSource, MeshPreset, MeshQuality, MeshSpec, ParamEnv,
+    ParamNum, ParamV2, ParamV3, RegionTag, sha256_hex, v2_num, v3_num,
+};
+use omp::geom2d::{P, Seg, Shape as G2Shape};
+use omp::model::{GeometryUsage, Project};
+use omp::run::Snapshot;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum GeomStep {
+    #[default]
+    Setup,
+    Meshing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum GeomPickMode {
+    #[default]
+    None,
+    PickFace,
+    PickEdge,
+    PickPoint,
+    TangentChain,
+    TangentEdge,
+    PickFeatureEdges(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeEditMode {
+    #[default]
+    Click,
+    Brush,
+    BoxSelect,
+}
+
+type EvalJobHandle = (u64, Instant, Receiver<Result<Arc<EvalOutcome>, String>>, Arc<AtomicBool>);
+type MeshJobHandle = (String, Instant, Receiver<Result<Arc<Mesh>, String>>, Arc<AtomicBool>);
+
+enum ImportTarget {
+    NewAsset { path: PathBuf, embed: bool },
+    ReloadFeature { asset_id: u32, feat_id: u32, path: PathBuf, embed: bool },
+}
+
+type ImportJobHandle = (ImportTarget, Receiver<Result<Vec<u8>, String>>);
+
+struct MeshRenderCache {
+    mesh_key: String,
+    asset_name: String,
+    node_edit: bool,
+    snap: Snapshot,
+    visuals: Vec<Visual>,
+    pick_points: Vec<([f64; 3], u32)>,
+    bounds: Option<([f64; 3], [f64; 3])>,
+}
+
+struct Mesh2DCache {
+    mesh_key: String,
+    plane_hash: u64,
+    polys: Vec<Vec<P>>,
+    lines: Vec<[P; 2]>,
+}
+
+struct Step1GizmoCache {
+    key: u64,
+    hl_faces: Vec<u32>,
+    hl_edges: Vec<u32>,
+    hl_verts: Vec<u32>,
+    lines3d: Vec<([f64; 3], [f64; 3], Color32)>,
+    points: Vec<([f64; 3], Color32, f32)>,
+}
+
+struct PendingDeleteModal {
+    asset_id: u32,
+    name: String,
+    usage: GeometryUsage,
+}
+
+pub struct GeomEditorState {
+    pub selected_asset: Option<u32>,
+    pub step: GeomStep,
+    pub selected_feature: Option<usize>,
+    pub selected_iface: Option<String>,
+    pub pick_mode: GeomPickMode,
+    pub pick_angle: f64,
+    pub show_edges: bool,
+    pub show_vertices: bool,
+    pub node_edit: bool,
+    pub node_edit_mode: NodeEditMode,
+    /// `true` = Add nodes, `false` = Remove nodes.
+    pub node_polarity: bool,
+    pub brush_radius: f64,
+    brush_radius_custom: bool,
+    pub last_brush_pt: Option<[f64; 3]>,
+    brush_dirty: bool,
+    pub status: String,
+    status_at: Option<Instant>,
+    pub embed_imports: bool,
+    pub view3d: View3D,
+    pub view2d: Canvas2DState,
+    pub fit_requested: bool,
+    /// True while dragging or typing inside the detached Geometry Editor viewport.
+    pub interacting: bool,
+    // Key memoization: skip recomputing hashes when (geom_rev, selected_asset, active_case) unchanged
+    key_ctx: Option<(u64, Option<u32>, usize)>,
+    cached_eval_hash: u64,
+    cached_mesh_key: String,
+    // Step 1 debounced background evaluation cache
+    eval_key: u64,
+    eval_outcome: Option<Result<Arc<EvalOutcome>, String>>,
+    last_good_eval: Option<Arc<EvalOutcome>>,
+    eval_bounds_key: u64,
+    eval_bounds: Option<([f64; 3], [f64; 3])>,
+    eval_job: Option<EvalJobHandle>,
+    eval_want: Option<(u64, Instant)>,
+    eval_immediate: bool,
+    // Async import file reader
+    import_job: Option<ImportJobHandle>,
+    // Step 2 debounced cancellable mesh worker
+    mesh_job: Option<MeshJobHandle>,
+    mesh_want: Option<(String, Instant)>,
+    mesh_now: bool,
+    mesh_failed: Option<(String, String)>,
+    last_mesh_key: String,
+    last_mesh: Option<Arc<Mesh>>,
+    last_quality: Option<MeshQuality>,
+    resolved_key: u64,
+    resolved_ifaces: Vec<ResolvedInterface>,
+    resolved_err: Option<String>,
+    // Viewport caches
+    mesh_render_cache: Option<MeshRenderCache>,
+    mesh_2d_cache: Option<Mesh2DCache>,
+    outlines_2d_key: (u64, i32),
+    outlines_2d: Vec<(Vec<P>, bool)>,
+    gizmo_cache: Option<Step1GizmoCache>,
+    pending_delete: Option<PendingDeleteModal>,
+}
+
+impl Default for GeomEditorState {
+    fn default() -> Self {
+        Self {
+            selected_asset: None,
+            step: GeomStep::Setup,
+            selected_feature: None,
+            selected_iface: None,
+            pick_mode: GeomPickMode::None,
+            pick_angle: DEFAULT_TANGENT_ANGLE,
+            show_edges: true,
+            show_vertices: true,
+            node_edit: false,
+            node_edit_mode: NodeEditMode::Click,
+            node_polarity: true,
+            brush_radius: 0.02,
+            brush_radius_custom: false,
+            last_brush_pt: None,
+            brush_dirty: false,
+            status: String::new(),
+            status_at: None,
+            embed_imports: true,
+            view3d: View3D {
+                field: Field::None,
+                show_glyphs: false,
+                ..Default::default()
+            },
+            view2d: Canvas2DState::default(),
+            fit_requested: true,
+            interacting: false,
+            key_ctx: None,
+            cached_eval_hash: 0,
+            cached_mesh_key: String::new(),
+            eval_key: 0,
+            eval_outcome: None,
+            last_good_eval: None,
+            eval_bounds_key: 0,
+            eval_bounds: None,
+            eval_job: None,
+            eval_want: None,
+            eval_immediate: true,
+            import_job: None,
+            mesh_job: None,
+            mesh_want: None,
+            mesh_now: false,
+            mesh_failed: None,
+            last_mesh_key: String::new(),
+            last_mesh: None,
+            last_quality: None,
+            resolved_key: 0,
+            resolved_ifaces: Vec::new(),
+            resolved_err: None,
+            mesh_render_cache: None,
+            mesh_2d_cache: None,
+            outlines_2d_key: (0, 0),
+            outlines_2d: Vec::new(),
+            gizmo_cache: None,
+            pending_delete: None,
+        }
+    }
+}
+
+impl GeomEditorState {
+    pub fn has_active_job(&self) -> bool {
+        self.mesh_job.is_some()
+            || self.mesh_want.is_some()
+            || self.eval_job.is_some()
+            || self.eval_want.is_some()
+            || self.import_job.is_some()
+    }
+
+    pub fn cancel_mesh_jobs(&mut self) {
+        if let Some(j) = &self.mesh_job {
+            j.3.store(true, Ordering::Relaxed);
+        }
+        self.mesh_job = None;
+        self.mesh_want = None;
+        self.mesh_now = false;
+    }
+
+    pub fn cancel_eval_jobs(&mut self) {
+        if let Some(j) = &self.eval_job {
+            j.3.store(true, Ordering::Relaxed);
+        }
+        self.eval_job = None;
+        self.eval_want = None;
+    }
+
+    pub fn cancel_jobs(&mut self) {
+        self.cancel_mesh_jobs();
+        self.cancel_eval_jobs();
+        self.import_job = None;
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_at = Some(Instant::now());
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status.clear();
+        self.status_at = None;
+    }
+
+    pub fn reset_for_asset_switch(&mut self) {
+        self.cancel_eval_jobs();
+        self.cancel_mesh_jobs();
+        self.selected_feature = Some(0);
+        self.selected_iface = None;
+        self.pick_mode = GeomPickMode::None;
+        self.node_edit = false;
+        self.last_brush_pt = None;
+        self.brush_dirty = false;
+        self.brush_radius_custom = false;
+        self.fit_requested = true;
+        self.eval_immediate = true;
+        self.eval_key = 0;
+        self.eval_outcome = None;
+        self.last_good_eval = None;
+        self.eval_bounds_key = 0;
+        self.eval_bounds = None;
+        self.key_ctx = None;
+        self.last_mesh_key.clear();
+        self.last_mesh = None;
+        self.last_quality = None;
+        self.mesh_failed = None;
+        self.resolved_key = 0;
+        self.resolved_ifaces.clear();
+        self.resolved_err = None;
+        self.mesh_render_cache = None;
+        self.mesh_2d_cache = None;
+        self.outlines_2d_key = (0, 0);
+        self.outlines_2d.clear();
+        self.gizmo_cache = None;
+    }
+
+    pub fn reconcile_selection(&mut self, project: &Project) {
+        if let Some(id) = self.selected_asset
+            && project.geometry(id).is_none()
+        {
+            self.selected_asset = None;
+            self.reset_for_asset_switch();
+        }
+        if self.selected_asset.is_none()
+            && let Some(first) = project.geometries.first()
+        {
+            self.selected_asset = Some(first.id);
+            self.reset_for_asset_switch();
+        }
+    }
+}
+
+/// Shows the detached Geometry Editor window (respecting `OMP_EMBED_WINDOWS=1`).
+pub fn geom_editor_window(ctx: &egui::Context, d: &mut Doc, open: &mut bool) {
+    if !*open {
+        d.geom_editor.cancel_jobs();
+        d.geom_editor.interacting = false;
+        return;
+    }
+    d.geom_editor.reconcile_selection(&d.project);
+    let title = format!("Geometry Editor — {}", d.title());
+    let mut select_comp_id: Option<u32> = None;
+    let mut discrete_commit = false;
+    let mut changed = false;
+
+    detach::native_window(ctx, "geom_editor", &title, [1240.0, 760.0], open, |ui| {
+        // Handle Undo / Redo and Escape inside the detached viewport's own input context
+        if !ui.ctx().egui_wants_keyboard_input() {
+            use egui::{Key, KeyboardShortcut as K, Modifiers as M};
+            let (r1, r2, u, esc) = ui.input_mut(|i| {
+                (
+                    i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::Z)),
+                    i.consume_shortcut(&K::new(M::COMMAND, Key::Y)),
+                    i.consume_shortcut(&K::new(M::COMMAND, Key::Z)),
+                    i.consume_key(M::NONE, Key::Escape),
+                )
+            });
+            if r1 || r2 {
+                d.redo();
+            } else if u {
+                d.undo();
+            }
+            if esc {
+                if d.geom_editor.pick_mode != GeomPickMode::None {
+                    d.geom_editor.pick_mode = GeomPickMode::None;
+                }
+                if d.geom_editor.node_edit {
+                    d.geom_editor.node_edit = false;
+                    d.geom_editor.last_brush_pt = None;
+                }
+            }
+        }
+
+        let out = editor_contents(ui, d);
+        changed = out.changed;
+        discrete_commit = out.discrete_commit;
+        select_comp_id = out.select_comp;
+
+        let ptr_down = ui.input(|i| i.pointer.any_down());
+        let typing = ui.ctx().egui_wants_keyboard_input()
+            && (out.changed || d.edit_at.elapsed() < Duration::from_millis(900));
+        d.geom_editor.interacting = ptr_down || typing;
+    });
+
+    if !*open {
+        d.geom_editor.cancel_jobs();
+        d.geom_editor.interacting = false;
+    }
+
+    if changed {
+        sync_geometries(&mut d.project);
+        prune_dangling_geom_connections(&mut d.project);
+        d.touch();
+        if discrete_commit {
+            d.commit();
+        }
+    }
+    if let Some(cid) = select_comp_id {
+        d.canvas.selected = Some(Selection::Comp(cid));
+        d.view = View::Map;
+    }
+}
+
+enum PendingRename {
+    Interface { old: String, new: String },
+    Region { old: String, new: String },
+    Feature { old: String, new: String },
+}
+
+enum InspectorAction {
+    PromoteInlineProfile { feat_id: u32, features: Vec<GeomFeature> },
+    ReloadImport { feat_id: u32, path: PathBuf, embed: bool },
+}
+
+struct EditorOut {
+    changed: bool,
+    discrete_commit: bool,
+    select_comp: Option<u32>,
+    renames: Vec<PendingRename>,
+}
+
+fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
+    let mut out = EditorOut {
+        changed: false,
+        discrete_commit: false,
+        select_comp: None,
+        renames: Vec::new(),
+    };
+
+    // Auto-clear status after ~5 s
+    if let Some(t) = d.geom_editor.status_at {
+        let elapsed = t.elapsed();
+        if elapsed >= Duration::from_secs(5) {
+            d.geom_editor.clear_status();
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_secs(5) - elapsed);
+        }
+    }
+
+    // Poll async file import job (Browse / Reload / Import CAD)
+    if poll_import_job(ui.ctx(), d) {
+        out.changed = true;
+        out.discrete_commit = true;
+    }
+
+    // Confirm delete modal (using Project::geometry_usage + Project::remove_geometry)
+    if show_delete_modal(ui.ctx(), &mut d.project, &mut d.geom_editor) {
+        out.changed = true;
+        out.discrete_commit = true;
+    }
+
+    let active_case = d.project.cases.cases.iter().position(|c| c.active).unwrap_or(0);
+    let env = case_env(&d.project.cases, active_case);
+
+    // ---- Left rail: project assets & Used-by pills
+    egui::Panel::left("geom_assets_rail")
+        .default_size(180.0)
+        .min_size(150.0)
+        .resizable(true)
+        .show(ui, |ui| {
+            let (ch, dc, sc) = left_rail(ui, &mut d.project, &mut d.geom_editor);
+            out.changed |= ch;
+            out.discrete_commit |= dc;
+            if sc.is_some() {
+                out.select_comp = sc;
+            }
+        });
+
+    let ex = ExprCtx::new(&d.project.cases);
+
+    let Some(asset_id) = d.geom_editor.selected_asset else {
+        d.geom_editor.cancel_jobs();
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(
+                        "No Geometry Assets in this model yet.\nUse + New 1D / 2D / 3D or Import CAD/Mesh on the left.",
+                    )
+                    .weak(),
+                );
+            });
+        });
+        return out;
+    };
+
+    let Some(mut asset) = d.project.geometry(asset_id).cloned() else {
+        d.geom_editor.cancel_jobs();
+        return out;
+    };
+    let asset_before = asset.clone();
+    let consumers = asset_consumers(&d.project, asset_id);
+    let needs_mesh = consumers.iter().any(|(_, kind, _, _)| kind.starts_with("fe_"));
+
+    // Sync selected_iface with asset.interfaces (reset pick_mode on interface switch)
+    let prev_iface = d.geom_editor.selected_iface.clone();
+    if let Some(ref name) = d.geom_editor.selected_iface
+        && !asset.interfaces.iter().any(|i| &i.name == name)
+    {
+        d.geom_editor.selected_iface = None;
+    }
+    if d.geom_editor.selected_iface.is_none() {
+        d.geom_editor.selected_iface = asset.interfaces.first().map(|i| i.name.clone());
+    }
+    if d.geom_editor.selected_iface != prev_iface
+        && !matches!(d.geom_editor.pick_mode, GeomPickMode::PickFeatureEdges(_))
+    {
+        d.geom_editor.pick_mode = GeomPickMode::None;
+    }
+    if let Some(si) = d.geom_editor.selected_feature
+        && si >= asset.features.len()
+    {
+        d.geom_editor.selected_feature =
+            (!asset.features.is_empty()).then_some(asset.features.len() - 1);
+    }
+
+    // Compute cached keys only when (geom_rev, selected_asset, active_case) changed
+    let cur_ctx = (d.geom_rev, d.geom_editor.selected_asset, active_case);
+    if d.geom_editor.key_ctx != Some(cur_ctx) || d.geom_editor.cached_eval_hash == 0 {
+        d.geom_editor.cached_eval_hash = eval_cache_key(&asset, &d.project.geometries, &env);
+        d.geom_editor.cached_mesh_key = mesh_job_key(&asset, &d.project.geometries, &env);
+        d.geom_editor.key_ctx = Some(cur_ctx);
+    }
+    let eval_hash = d.geom_editor.cached_eval_hash;
+    let mesh_key = d.geom_editor.cached_mesh_key.clone();
+
+    // ---- Step 1 evaluation (debounced ~100 ms background worker, immediate on switch)
+    let eval_res = poll_or_start_eval(
+        ui.ctx(),
+        &mut d.geom_editor,
+        &asset,
+        &d.project.geometries,
+        &env,
+        eval_hash,
+    );
+
+    // ---- Step 2 meshing status (cancel when leaving Step 2 without node_edit, or when disabled)
+    let mesh_res = if d.geom_editor.step == GeomStep::Meshing || d.geom_editor.node_edit {
+        poll_or_start_mesh(
+            ui.ctx(),
+            &mut d.geom_editor,
+            &asset,
+            &d.project.geometries,
+            &env,
+            &mesh_key,
+        )
+    } else {
+        d.geom_editor.cancel_mesh_jobs();
+        None
+    };
+
+    if let Some(Ok(ref mesh)) = mesh_res {
+        if !d.geom_editor.brush_radius_custom {
+            d.geom_editor.brush_radius = (mesh.mean_edge() * 2.5).max(1e-5);
+        }
+        let res_hash = resolved_cache_key(&asset, &d.geom_editor.last_mesh_key);
+        if d.geom_editor.resolved_key != res_hash {
+            d.geom_editor.resolved_key = res_hash;
+            let prev_ref = eval_res
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .or(d.geom_editor.last_good_eval.as_ref())
+                .map(|o| &o.preview);
+            match resolve_interfaces(mesh, &asset, prev_ref) {
+                Ok(v) => {
+                    d.geom_editor.resolved_ifaces = v;
+                    d.geom_editor.resolved_err = None;
+                }
+                Err(e) => {
+                    d.geom_editor.resolved_ifaces.clear();
+                    d.geom_editor.resolved_err = Some(e);
+                }
+            }
+        }
+    } else {
+        d.geom_editor.resolved_ifaces.clear();
+        d.geom_editor.resolved_err = None;
+    }
+
+    // ---- Inspector panel (Step 1 / Step 2)
+    let mut actions = Vec::new();
+    egui::Panel::left("geom_inspector")
+        .default_size(300.0)
+        .min_size(250.0)
+        .resizable(true)
+        .show(ui, |ui| {
+            let (dc, rens, acts) = inspector_panel(
+                ui,
+                &mut asset,
+                &d.project.geometries,
+                &mut d.geom_editor,
+                &ex,
+                &env,
+                needs_mesh,
+                &eval_res,
+                &mesh_res,
+            );
+            out.discrete_commit |= dc;
+            out.renames.extend(rens);
+            actions.extend(acts);
+        });
+
+    // ---- Right viewport (3D/1D View3D or 2D orthographic canvas)
+    egui::CentralPanel::default().show(ui, |ui| {
+        let dc = viewport_panel(
+            ui,
+            &mut asset,
+            &mut d.geom_editor,
+            &env,
+            &eval_res,
+            &mesh_res,
+        );
+        out.discrete_commit |= dc;
+    });
+
+    if asset != asset_before {
+        if let Some(slot) = d.project.geometry_mut(asset_id) {
+            *slot = asset;
+        }
+        out.changed = true;
+    }
+
+    // Apply inspector actions (Promote inline profile to 2D asset, Async reload)
+    for act in actions {
+        match act {
+            InspectorAction::PromoteInlineProfile { feat_id, features } => {
+                let name = d.project.unique_geometry_name(&format!(
+                    "{} Profile",
+                    d.project.geometry(asset_id).map(|a| a.name.as_str()).unwrap_or("2D")
+                ));
+                let prof_asset = GeometryAsset {
+                    name,
+                    dim: GeomDim::D2,
+                    features,
+                    mesh_spec: Some(default_mesh_spec(GeomDim::D2)),
+                    ..GeometryAsset::default()
+                };
+                let new_aid = d.project.add_geometry(prof_asset);
+                if let Some(cur) = d.project.geometry_mut(asset_id)
+                    && let Some(feat) = cur.features.iter_mut().find(|f| f.id == feat_id)
+                {
+                    match &mut feat.shape {
+                        GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => {
+                            **profile = ExtrudeTarget::Profile { asset_id: new_aid, profile: None };
+                        }
+                        _ => {}
+                    }
+                }
+                d.geom_editor.set_status("Promoted inline profile to a shared 2D asset");
+                out.changed = true;
+                out.discrete_commit = true;
+            }
+            InspectorAction::ReloadImport { feat_id, path, embed } => {
+                start_import_read(
+                    ui.ctx(),
+                    &mut d.geom_editor,
+                    ImportTarget::ReloadFeature { asset_id, feat_id, path, embed },
+                );
+            }
+        }
+    }
+
+    // Apply buffered renames BEFORE geom_editor_window runs sync_geometries + prune_dangling_geom_connections
+    for ren in out.renames.drain(..) {
+        match ren {
+            PendingRename::Interface { old, new } => {
+                rename_interface(&mut d.project, asset_id, &old, &new);
+                out.changed = true;
+                out.discrete_commit = true;
+            }
+            PendingRename::Region { old, new } => {
+                rename_region(&mut d.project, asset_id, &old, &new);
+                out.changed = true;
+                out.discrete_commit = true;
+            }
+            PendingRename::Feature { old, new } => {
+                rename_feature(&mut d.project, asset_id, &old, &new);
+                out.changed = true;
+                out.discrete_commit = true;
+            }
+        }
+    }
+
+    out
+}
+
+// ============================================================================
+// Left rail: asset list, creation, duplication, import, delete confirm, used-by
+// ============================================================================
+
+fn add_and_select_asset(project: &mut Project, st: &mut GeomEditorState, mut asset: GeometryAsset) {
+    asset.name = project.unique_geometry_name(&asset.name);
+    let id = project.add_geometry(asset);
+    st.selected_asset = Some(id);
+    st.reset_for_asset_switch();
+}
+
+fn asset_consumers(p: &Project, asset_id: u32) -> Vec<(u32, String, String, bool)> {
+    let mut out = Vec::new();
+    for c in &p.components {
+        if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+            out.push((c.id, c.kind.clone(), c.name.clone(), true));
+        }
+    }
+    for f in &p.nav {
+        for c in &f.components {
+            if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+                out.push((c.id, c.kind.clone(), format!("{}/{}", f.def, c.name), false));
+            }
+        }
+    }
+    for s in &p.subs {
+        if p.nav.iter().any(|f| f.def == s.name) {
+            continue;
+        }
+        for c in &s.components {
+            if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+                out.push((c.id, c.kind.clone(), format!("{}/{}", s.name, c.name), false));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn left_rail(ui: &mut egui::Ui, project: &mut Project, st: &mut GeomEditorState) -> (bool, bool, Option<u32>) {
+    let mut changed = false;
+    let mut discrete = false;
+    let mut select_comp = None;
+    let dark = ui.visuals().dark_mode;
+
+    ui.add_space(4.0);
+    ui.label(RichText::new("Geometry Assets").strong());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui.small_button("+ New 1D").on_hover_text("Create a 1D curve / polyline asset").clicked() {
+            let mut a = convert::line1d("Line", [0.0; 3], [1.0, 0.0, 0.0]);
+            if let Some(sp) = a.mesh_spec.as_mut() {
+                sp.preset = Some(MeshPreset::Medium);
+            }
+            add_and_select_asset(project, st, a);
+            changed = true;
+            discrete = true;
+        }
+        if ui.small_button("+ New 2D").on_hover_text("Create a 2D planar sketch / shell asset").clicked() {
+            let mut a = convert::rect2d("Sketch2D", [0.0, 0.0], [1.0, 0.5], 0.0);
+            if let Some(sp) = a.mesh_spec.as_mut() {
+                sp.preset = Some(MeshPreset::Medium);
+            }
+            add_and_select_asset(project, st, a);
+            changed = true;
+            discrete = true;
+        }
+        if ui.small_button("+ New 3D").on_hover_text("Create a 3D solid CAD asset").clicked() {
+            let mut a = convert::box3d("Solid3D", [0.0; 3], [0.2, 0.1, 0.1], [0.0; 3]);
+            if let Some(sp) = a.mesh_spec.as_mut() {
+                sp.preset = Some(MeshPreset::Medium);
+            }
+            add_and_select_asset(project, st, a);
+            changed = true;
+            discrete = true;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui
+            .add(icons::button(ic::IMPORT, "Import…"))
+            .on_hover_text("Import STEP, IGES, BREP, STL, OBJ, Gmsh .msh, Abaqus .inp, TetGen .node, or CSV points")
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter(
+                    "CAD / Mesh / Points",
+                    &["step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "msh", "inp", "node", "ele", "csv"],
+                )
+                .pick_file()
+        {
+            if st.embed_imports {
+                start_import_read(
+                    ui.ctx(),
+                    st,
+                    ImportTarget::NewAsset { path, embed: true },
+                );
+            } else {
+                let asset = build_imported_asset(&path, project, None);
+                add_and_select_asset(project, st, asset);
+                st.set_status(format!("Imported '{}'", path.display()));
+                changed = true;
+                discrete = true;
+            }
+        }
+        ui.checkbox(&mut st.embed_imports, "Embed")
+            .on_hover_text("Embed imported file bytes inside the model JSON so it stays portable");
+    });
+
+    if st.import_job.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Reading file…").small().weak());
+        });
+    }
+
+    ui.separator();
+    // Sorted alphabetically by name, breaking ties by id
+    let mut list: Vec<(u32, String, GeomDim)> = project
+        .geometries
+        .iter()
+        .map(|g| (g.id, g.name.clone(), g.dim))
+        .collect();
+    list.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+
+    egui::ScrollArea::vertical().id_salt("geom_asset_list").max_height(260.0).show(ui, |ui| {
+        for (id, name, dim) in &list {
+            let sel = st.selected_asset == Some(*id);
+            let (tag, col) = theme::dim_badge(*dim, dark);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tag).monospace().small().color(col));
+                let label = if name.trim().is_empty() { format!("Geometry-{id}") } else { name.clone() };
+                if ui.selectable_label(sel, label).clicked() && !sel {
+                    st.selected_asset = Some(*id);
+                    st.reset_for_asset_switch();
+                }
+            });
+        }
+        if list.is_empty() {
+            ui.label(RichText::new("No geometry assets").weak());
+        }
+    });
+
+    if let Some(sel_id) = st.selected_asset {
+        ui.horizontal(|ui| {
+            if ui
+                .add(icons::button(ic::COPY, "Duplicate"))
+                .on_hover_text("Duplicate the selected geometry asset")
+                .clicked()
+                && let Some(mut copy) = project.geometry(sel_id).cloned()
+            {
+                copy.name = project.unique_geometry_name(&format!("{} Copy", copy.name));
+                add_and_select_asset(project, st, copy);
+                changed = true;
+                discrete = true;
+            }
+            if ui
+                .add(icons::button(ic::TRASH, "Delete"))
+                .on_hover_text("Delete this geometry asset (prompts for confirmation)")
+                .clicked()
+            {
+                let name = project
+                    .geometry(sel_id)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| format!("Geometry-{sel_id}"));
+                let usage = project.geometry_usage(sel_id);
+                st.pending_delete = Some(PendingDeleteModal {
+                    asset_id: sel_id,
+                    name,
+                    usage,
+                });
+            }
+        });
+
+        ui.separator();
+        ui.label(RichText::new("Used by:").strong().small());
+        let consumers = asset_consumers(project, sel_id);
+        let usage = project.geometry_usage(sel_id);
+        if consumers.is_empty() && usage.profile_assets.is_empty() {
+            ui.label(RichText::new("Unused (bind from a component's properties)").small().weak());
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (cid, kind, cname, in_active) in consumers {
+                    let btn = egui::Button::new((
+                        icons::atom_sized(icons::kind(&kind), 13.0),
+                        RichText::new(cname).small(),
+                    ));
+                    let resp = ui.add_enabled(in_active, btn).on_hover_text(if in_active {
+                        "Click to select this component on the Model Map"
+                    } else {
+                        "Inside another subassembly level"
+                    });
+                    if resp.clicked() {
+                        select_comp = Some(cid);
+                    }
+                }
+                for (aid, aname) in usage.profile_assets {
+                    let (tag, col) = theme::dim_badge(GeomDim::D3, dark);
+                    let btn = egui::Button::new((
+                        RichText::new(tag).monospace().small().color(col),
+                        RichText::new(aname).small(),
+                    ));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("3D asset referencing this 2D profile — click to open")
+                        .clicked()
+                    {
+                        st.selected_asset = Some(aid);
+                        st.reset_for_asset_switch();
+                    }
+                }
+            });
+        }
+    }
+
+    (changed, discrete, select_comp)
+}
+
+fn show_delete_modal(ctx: &egui::Context, project: &mut Project, st: &mut GeomEditorState) -> bool {
+    let Some(pending) = st.pending_delete.take() else {
+        return false;
+    };
+    let mut confirmed = false;
+    let mut cancelled = false;
+    egui::Modal::new(egui::Id::unique(("confirm_delete_geom", pending.asset_id))).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.heading(format!("Delete '{}'?", pending.name));
+        ui.add_space(4.0);
+        let n_comp = pending.usage.components.len();
+        let n_prof = pending.usage.profile_assets.len();
+        let n_conn = pending.usage.connection_count;
+        if n_comp == 0 && n_prof == 0 && n_conn == 0 {
+            ui.label("This geometry asset is unused and will be removed.");
+        } else {
+            ui.label(format!(
+                "Removing this asset will unbind {n_comp} component(s), affect {n_prof} referencing 3D asset(s), and remove {n_conn} connection(s)."
+            ));
+            if !pending.usage.components.is_empty() {
+                let names: Vec<&str> = pending.usage.components.iter().take(5).map(|(_, n)| n.as_str()).collect();
+                let more = if n_comp > 5 { format!(" (+{} more)", n_comp - 5) } else { String::new() };
+                ui.label(RichText::new(format!("Components: {}{more}", names.join(", "))).small().weak());
+            }
+            if !pending.usage.profile_assets.is_empty() {
+                let names: Vec<&str> = pending.usage.profile_assets.iter().take(5).map(|(_, n)| n.as_str()).collect();
+                ui.label(RichText::new(format!("3D profile assets: {}", names.join(", "))).small().weak());
+            }
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new("Delete").strong().color(theme::error(ui.visuals().dark_mode))).clicked() {
+                confirmed = true;
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancelled = true;
+            }
+        });
+    });
+
+    if confirmed {
+        if let Some(report) = project.remove_geometry(pending.asset_id) {
+            st.set_status(format!(
+                "Deleted '{}': unbound {}, affected {} asset(s), pruned {} connection(s)",
+                report.name, report.unbound_components, report.affected_assets, report.pruned_connections
+            ));
+        }
+        st.selected_asset = project.geometries.first().map(|g| g.id);
+        st.reset_for_asset_switch();
+        return true;
+    }
+    if !cancelled {
+        st.pending_delete = Some(pending);
+    }
+    false
+}
+
+fn start_import_read(ctx: &egui::Context, st: &mut GeomEditorState, target: ImportTarget) {
+    let path = match &target {
+        ImportTarget::NewAsset { path, .. } | ImportTarget::ReloadFeature { path, .. } => path.clone(),
+    };
+    let (tx, rx) = channel();
+    let ctx_cl = ctx.clone();
+    std::thread::spawn(move || {
+        let res = std::fs::read(&path).map_err(|e| format!("Cannot read '{}': {e}", path.display()));
+        let _ = tx.send(res);
+        ctx_cl.request_repaint();
+    });
+    st.import_job = Some((target, rx));
+}
+
+fn poll_import_job(ctx: &egui::Context, d: &mut Doc) -> bool {
+    let Some((target, rx)) = d.geom_editor.import_job.take() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(Ok(bytes)) => match target {
+            ImportTarget::NewAsset { path, embed } => {
+                let asset = build_imported_asset(&path, &d.project, embed.then_some(bytes.as_slice()));
+                add_and_select_asset(&mut d.project, &mut d.geom_editor, asset);
+                d.geom_editor.set_status(format!("Imported '{}'", path.display()));
+                true
+            }
+            ImportTarget::ReloadFeature { asset_id, feat_id, path, embed } => {
+                if let Some(asset) = d.project.geometry_mut(asset_id)
+                    && let Some(src) = find_import_src_mut(&mut asset.features, feat_id)
+                {
+                    src.path = path.display().to_string();
+                    if embed {
+                        src.embed_bytes(&bytes);
+                    } else {
+                        src.embedded_b64 = None;
+                        src.sha256 = None;
+                    }
+                    d.geom_editor.set_status(format!("Loaded '{}'", path.display()));
+                    return true;
+                }
+                false
+            }
+        },
+        Ok(Err(e)) => {
+            d.geom_editor.set_status(e);
+            false
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            d.geom_editor.import_job = Some((target, rx));
+            ctx.request_repaint_after(Duration::from_millis(50));
+            false
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            d.geom_editor.set_status("File import worker stopped unexpectedly");
+            false
+        }
+    }
+}
+
+fn find_import_src_mut(feats: &mut [GeomFeature], feat_id: u32) -> Option<&mut ImportSource> {
+    for f in feats {
+        if f.id == feat_id {
+            return import_src_mut(&mut f.shape);
+        }
+        match &mut f.shape {
+            GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => {
+                if let ExtrudeTarget::Inline { features } = profile.as_mut()
+                    && let Some(src) = find_import_src_mut(features, feat_id)
+                {
+                    return Some(src);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn import_src_mut(op: &mut GeomOp) -> Option<&mut ImportSource> {
+    match op {
+        GeomOp::PointsCsv { src }
+        | GeomOp::ShellMeshImport { src }
+        | GeomOp::SurfaceImport { src }
+        | GeomOp::VolumeImport { src } => Some(src),
+        _ => None,
+    }
+}
+
+fn build_imported_asset(
+    path: &std::path::Path,
+    project: &Project,
+    embedded_bytes: Option<&[u8]>,
+) -> GeometryAsset {
+    let path_str = path.display().to_string();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Import");
+    let mut src = ImportSource::from_path(&path_str);
+    if let Some(bytes) = embedded_bytes {
+        src.embed_bytes(bytes);
+    }
+    let (dim, shape) = match ext.as_str() {
+        "csv" => (GeomDim::D1, GeomOp::PointsCsv { src }),
+        "msh" | "inp" | "node" | "ele" => (GeomDim::D3, GeomOp::VolumeImport { src }),
+        _ => (GeomDim::D3, GeomOp::SurfaceImport { src }),
+    };
+    GeometryAsset {
+        id: 1,
+        name: project.unique_geometry_name(stem),
+        dim,
+        plane: Plane::default(),
+        features: vec![GeomFeature {
+            id: 1,
+            name: stem.to_string(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape,
+        }],
+        next_feature_id: 2,
+        ..GeometryAsset::default()
+    }
+}
+
+// ============================================================================
+// Inspector panel (Step 1: Setup, Step 2: Meshing & Node Overrides)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn inspector_panel(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    all_assets: &[GeometryAsset],
+    st: &mut GeomEditorState,
+    ex: &ExprCtx,
+    env: &ParamEnv,
+    needs_mesh: bool,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+    mesh_res: &Option<Result<Arc<Mesh>, String>>,
+) -> (bool, Vec<PendingRename>, Vec<InspectorAction>) {
+    let mut discrete = false;
+    let mut renames = Vec::new();
+    let mut actions = Vec::new();
+    let dark = ui.visuals().dark_mode;
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let (tag, col) = theme::dim_badge(asset.dim, dark);
+        ui.label(RichText::new(tag).monospace().strong().color(col));
+        ui.add(egui::TextEdit::singleline(&mut asset.name).desired_width(f32::INFINITY));
+    });
+    ui.add_space(4.0);
+    // Two-step segmented switcher
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(
+                st.step == GeomStep::Setup,
+                RichText::new("1. Setup & Interfaces").strong(),
+            )
+            .clicked()
+        {
+            st.step = GeomStep::Setup;
+            st.node_edit = false;
+            st.last_brush_pt = None;
+        }
+        let step2_lbl = if needs_mesh {
+            "2. Meshing (required)"
+        } else {
+            "2. Meshing (optional)"
+        };
+        if ui
+            .selectable_label(st.step == GeomStep::Meshing, RichText::new(step2_lbl).strong())
+            .clicked()
+        {
+            st.step = GeomStep::Meshing;
+            st.pick_mode = GeomPickMode::None;
+        }
+    });
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt("geom_inspector_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| match st.step {
+            GeomStep::Setup => {
+                let (dc, rens, acts) = step1_setup(ui, asset, all_assets, st, ex, eval_res);
+                discrete |= dc;
+                renames.extend(rens);
+                actions.extend(acts);
+            }
+            GeomStep::Meshing => {
+                discrete |= step2_meshing(ui, asset, all_assets, st, env, needs_mesh, eval_res, mesh_res);
+            }
+        });
+
+    if !st.status.is_empty() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&st.status).small().color(theme::info(dark)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::tool_button(ui, ic::CLOSE, 11.0, "Dismiss message").clicked() {
+                    st.clear_status();
+                }
+            });
+        });
+    }
+
+    (discrete, renames, actions)
+}
+
+/// Text field buffered in `ui.data_mut` that commits on Enter / `lost_focus()` with a non-empty trimmed name.
+fn buffered_rename_edit(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + std::fmt::Debug,
+    current: &str,
+    width: f32,
+) -> Option<String> {
+    let id = ui.make_persistent_id(id_salt);
+    let mut buf = ui
+        .data_mut(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| current.to_string());
+    let mut te = egui::TextEdit::singleline(&mut buf);
+    if width.is_finite() {
+        te = te.desired_width(width);
+    } else {
+        te = te.desired_width(f32::INFINITY);
+    }
+    let r = ui.add(te);
+    let committed = r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+    if committed {
+        let trimmed = buf.trim().to_string();
+        ui.data_mut(|d| d.remove::<String>(id));
+        if !trimmed.is_empty() && trimmed != current {
+            return Some(trimmed);
+        }
+        return None;
+    }
+    if r.has_focus() || r.changed() {
+        ui.data_mut(|d| d.insert_temp(id, buf));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, current.to_string()));
+    }
+    None
+}
+
+fn migrate_collapse_id(ctx: &egui::Context, old_id: egui::Id, new_id: egui::Id) {
+    let old_cs = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, old_id, false);
+    let mut new_cs = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, new_id, false);
+    new_cs.set_open(old_cs.is_open());
+    new_cs.store(ctx);
+}
+
+fn step1_setup(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    all_assets: &[GeometryAsset],
+    st: &mut GeomEditorState,
+    ex: &ExprCtx,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+) -> (bool, Vec<PendingRename>, Vec<InspectorAction>) {
+    let mut discrete = false;
+    let mut renames = Vec::new();
+    let mut actions = Vec::new();
+
+    step1_eval_summary(ui, asset, st, eval_res);
+
+    // 2D plane transform
+    if asset.dim == GeomDim::D2 {
+        egui::CollapsingHeader::new(RichText::new("Sketch Plane (3D placement)").strong())
+            .id_salt(("geom_plane", asset.id))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("origin [m]").small());
+                    for val in &mut asset.plane.origin {
+                        num_edit(ui, val);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("rot [deg]").small());
+                    for val in &mut asset.plane.rot {
+                        num_edit(ui, val);
+                    }
+                });
+            });
+    }
+
+    let (dc_f, rens_f, acts_f) = step1_feature_tree(ui, asset, all_assets, st, ex);
+    discrete |= dc_f;
+    renames.extend(rens_f);
+    actions.extend(acts_f);
+
+    let (dc_r, rens_r) = step1_regions_section(ui, asset);
+    discrete |= dc_r;
+    renames.extend(rens_r);
+
+    let (dc_i, rens_i) = step1_interfaces_section(ui, asset, st);
+    discrete |= dc_i;
+    renames.extend(rens_i);
+
+    (discrete, renames, actions)
+}
+
+fn step1_eval_summary(
+    ui: &mut egui::Ui,
+    asset: &GeometryAsset,
+    st: &GeomEditorState,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+) {
+    let dark = ui.visuals().dark_mode;
+    if st.eval_job.is_some() || st.eval_want.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Evaluating…").small().weak());
+        });
+    }
+    match eval_res {
+        Some(Ok(out)) => {
+            for w in &out.warnings {
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, ic::WARNING, 13.0, theme::warn(dark));
+                    ui.label(RichText::new(w).small().color(theme::warn(dark)));
+                });
+            }
+            let p = &out.preview.props;
+            if asset.dim == GeomDim::D3 && p.volume > 0.0 {
+                ui.label(
+                    RichText::new(format!(
+                        "V = {} m³ · A = {} m²{}",
+                        omp::model::fmt_num(p.volume),
+                        omp::model::fmt_num(p.area),
+                        if out.used_occt { " · OCCT" } else { "" }
+                    ))
+                    .small()
+                    .weak(),
+                );
+            } else if asset.dim == GeomDim::D2 && p.area > 0.0 {
+                ui.label(
+                    RichText::new(format!("Area = {} m²", omp::model::fmt_num(p.area)))
+                        .small()
+                        .weak(),
+                );
+            }
+        }
+        Some(Err(e)) => {
+            ui.colored_label(theme::error(dark), format!("Geometry error: {e}"));
+        }
+        None => {}
+    }
+}
+
+fn step1_feature_tree(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    all_assets: &[GeometryAsset],
+    st: &mut GeomEditorState,
+    ex: &ExprCtx,
+) -> (bool, Vec<PendingRename>, Vec<InspectorAction>) {
+    let mut discrete = false;
+    let mut renames = Vec::new();
+    let mut actions = Vec::new();
+    let asset_id = asset.id;
+    let asset_dim = asset.dim;
+
+    egui::CollapsingHeader::new(RichText::new(format!("Features ({})", asset.features.len())).strong())
+        .id_salt(("geom_feats", asset_id))
+        .default_open(true)
+        .show(ui, |ui| {
+            let mut mv: Option<(usize, isize)> = None;
+            let mut del: Option<usize> = None;
+            let mut dup: Option<usize> = None;
+            let reg_names: Vec<String> = asset.regions.iter().map(|r| r.name.clone()).collect();
+            let feat_choices: Vec<(u32, String)> = asset
+                .features
+                .iter()
+                .map(|f| {
+                    let lbl = if f.name.trim().is_empty() {
+                        geom_op_name(&f.shape).to_string()
+                    } else {
+                        f.name.clone()
+                    };
+                    (f.id, lbl)
+                })
+                .collect();
+            let n_feats = asset.features.len();
+
+            for (i, feat) in asset.features.iter_mut().enumerate() {
+                let sel = st.selected_feature == Some(i);
+                let item_id = ui.make_persistent_id(("geom_feat_item", asset_id, feat.id));
+                let cstate = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    item_id,
+                    false,
+                );
+                let was_open = cstate.is_open();
+                let display_name = if feat.name.trim().is_empty() {
+                    geom_op_name(&feat.shape)
+                } else {
+                    feat.name.as_str()
+                };
+                let mut name_text = RichText::new(display_name);
+                if !feat.enabled {
+                    name_text = name_text.weak().strikethrough();
+                }
+                let mut name_clicked = false;
+                cstate
+                    .show_header(ui, |ui| {
+                        ui.label(RichText::new(format!("#{}", feat.id)).monospace().small().weak());
+                        if ui.selectable_label(sel, name_text).clicked() {
+                            st.selected_feature = Some(i);
+                            name_clicked = true;
+                        }
+                    })
+                    .body(|ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.checkbox(&mut feat.enabled, "Enabled").changed() {
+                                    discrete = true;
+                                }
+                                ui.label(RichText::new(geom_op_name(&feat.shape)).small().weak());
+                                if i > 0
+                                    && icons::tool_button(ui, ic::ARROW_UP, 13.0, "Move feature up").clicked()
+                                {
+                                    mv = Some((i, -1));
+                                }
+                                if i + 1 < n_feats
+                                    && icons::tool_button(ui, ic::CHEVRON_DOWN, 13.0, "Move feature down").clicked()
+                                {
+                                    mv = Some((i, 1));
+                                }
+                                if icons::tool_button(ui, ic::COPY, 13.0, "Duplicate feature").clicked() {
+                                    dup = Some(i);
+                                }
+                                if icons::tool_button(ui, ic::TRASH, 13.0, "Delete feature").clicked() {
+                                    del = Some(i);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Name");
+                                if let Some(new) = buffered_rename_edit(
+                                    ui,
+                                    ("feat_rename", asset_id, feat.id),
+                                    &feat.name,
+                                    150.0,
+                                ) {
+                                    renames.push(PendingRename::Feature {
+                                        old: feat.name.clone(),
+                                        new,
+                                    });
+                                    discrete = true;
+                                }
+                            });
+                            if !is_modifier(&feat.shape) && asset_dim != GeomDim::D1 {
+                                ui.horizontal(|ui| {
+                                    ui.label("Op");
+                                    egui::ComboBox::from_id_salt(("feat_op", feat.id))
+                                        .selected_text(feat.op.name())
+                                        .width(105.0)
+                                        .show_ui(ui, |ui| {
+                                            for op in [
+                                                BoolOpOrMod::Union,
+                                                BoolOpOrMod::Subtract,
+                                                BoolOpOrMod::Intersect,
+                                                BoolOpOrMod::Partition,
+                                            ] {
+                                                if ui.selectable_value(&mut feat.op, op, op.name()).changed() {
+                                                    discrete = true;
+                                                }
+                                            }
+                                        });
+                                    if !reg_names.is_empty() {
+                                        ui.label("Region");
+                                        let cur_r = feat.region.clone().unwrap_or_else(|| "(default)".into());
+                                        egui::ComboBox::from_id_salt(("feat_reg", feat.id))
+                                            .selected_text(cur_r)
+                                            .width(95.0)
+                                            .show_ui(ui, |ui| {
+                                                if ui.selectable_label(feat.region.is_none(), "(default)").clicked() {
+                                                    feat.region = None;
+                                                    discrete = true;
+                                                }
+                                                for rn in &reg_names {
+                                                    if ui
+                                                        .selectable_label(
+                                                            feat.region.as_deref() == Some(rn.as_str()),
+                                                            rn,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        feat.region = Some(rn.clone());
+                                                        discrete = true;
+                                                    }
+                                                }
+                                            });
+                                    }
+                                });
+                            } else if !reg_names.is_empty() && !is_modifier(&feat.shape) {
+                                ui.horizontal(|ui| {
+                                    ui.label("Region");
+                                    let cur_r = feat.region.clone().unwrap_or_else(|| "(default)".into());
+                                    egui::ComboBox::from_id_salt(("feat_reg1", feat.id))
+                                        .selected_text(cur_r)
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(feat.region.is_none(), "(default)").clicked() {
+                                                feat.region = None;
+                                                discrete = true;
+                                            }
+                                            for rn in &reg_names {
+                                                if ui
+                                                    .selectable_label(
+                                                        feat.region.as_deref() == Some(rn.as_str()),
+                                                        rn,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    feat.region = Some(rn.clone());
+                                                    discrete = true;
+                                                }
+                                            }
+                                        });
+                                });
+                            }
+                            let fid = feat.id;
+                            let (dc, acts) = geom_op_editor(
+                                ui,
+                                &mut feat.shape,
+                                fid,
+                                all_assets,
+                                asset_id,
+                                &feat_choices,
+                                st,
+                                ex,
+                            );
+                            discrete |= dc;
+                            actions.extend(acts);
+                        });
+                    });
+                if name_clicked {
+                    let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        item_id,
+                        false,
+                    );
+                    cs.toggle(ui);
+                    cs.store(ui.ctx());
+                } else {
+                    let cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        item_id,
+                        false,
+                    );
+                    if !was_open && cs.is_open() {
+                        st.selected_feature = Some(i);
+                    }
+                }
+            }
+            if asset.features.is_empty() {
+                ui.label(RichText::new("No features yet. Add a primitive or import below.").weak());
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.menu_button("+ Add feature", |ui| {
+                    for (label, shape, op) in feature_templates(asset_dim) {
+                        if ui.button(label).clicked() {
+                            let nid = asset.alloc_feature_id();
+                            let name = format!("{label}{nid}");
+                            asset.features.push(GeomFeature {
+                                id: nid,
+                                name,
+                                enabled: true,
+                                op,
+                                region: None,
+                                shape,
+                            });
+                            let new_id = ui.make_persistent_id(("geom_feat_item", asset_id, nid));
+                            let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                new_id,
+                                true,
+                            );
+                            cs.set_open(true);
+                            cs.store(ui.ctx());
+                            st.selected_feature = Some(asset.features.len() - 1);
+                            discrete = true;
+                            ui.close();
+                        }
+                    }
+                });
+            });
+
+            if let Some((i, d)) = mv {
+                let j = (i as isize + d) as usize;
+                asset.features.swap(i, j);
+                st.selected_feature = Some(j);
+                discrete = true;
+            }
+            if let Some(i) = dup {
+                let mut copy = asset.features[i].clone();
+                let nid = asset.alloc_feature_id();
+                copy.id = nid;
+                copy.name = format!("{} copy", copy.name);
+                asset.features.insert(i + 1, copy);
+                let new_id = ui.make_persistent_id(("geom_feat_item", asset_id, nid));
+                let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    new_id,
+                    true,
+                );
+                cs.set_open(true);
+                cs.store(ui.ctx());
+                st.selected_feature = Some(i + 1);
+                discrete = true;
+            }
+            if let Some(i) = del {
+                let removed_id = asset.features[i].id;
+                asset.features.remove(i);
+                if st.pick_mode == GeomPickMode::PickFeatureEdges(removed_id) {
+                    st.pick_mode = GeomPickMode::None;
+                }
+                st.selected_feature = (!asset.features.is_empty()).then(|| i.min(asset.features.len() - 1));
+                discrete = true;
+            }
+        });
+
+    (discrete, renames, actions)
+}
+
+fn step1_regions_section(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+) -> (bool, Vec<PendingRename>) {
+    let mut discrete = false;
+    let mut renames = Vec::new();
+    let asset_id = asset.id;
+
+    egui::CollapsingHeader::new(RichText::new(format!("Regions ({})", asset.regions.len())).strong())
+        .id_salt(("geom_regs", asset_id))
+        .default_open(!asset.regions.is_empty())
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Named sub-regions for multi-material FEA or fluid/solid partitions.")
+                    .small()
+                    .weak(),
+            );
+            let mut rm_reg = None;
+            let mut seen_names: HashMap<String, usize> = HashMap::new();
+            for (ri, reg) in asset.regions.iter_mut().enumerate() {
+                let occ = *seen_names.entry(reg.name.clone()).and_modify(|c| *c += 1).or_insert(0);
+                let item_id = ui.make_persistent_id(("geom_reg_item", asset_id, reg.name.as_str(), occ));
+                let cstate = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    item_id,
+                    false,
+                );
+                let display_name = if reg.name.trim().is_empty() {
+                    "(unnamed region)"
+                } else {
+                    reg.name.as_str()
+                };
+                let mut name_clicked = false;
+                cstate
+                    .show_header(ui, |ui| {
+                        if ui.selectable_label(false, display_name).clicked() {
+                            name_clicked = true;
+                        }
+                    })
+                    .body(|ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut col = reg.color.unwrap_or([130, 170, 220]);
+                                if ui.color_edit_button_srgb(&mut col).changed() {
+                                    reg.color = Some(col);
+                                }
+                                ui.label("Name");
+                                if let Some(new) = buffered_rename_edit(
+                                    ui,
+                                    ("reg_rename", asset_id, reg.name.as_str(), occ),
+                                    &reg.name,
+                                    120.0,
+                                ) {
+                                    let new_id = ui.make_persistent_id(("geom_reg_item", asset_id, new.as_str(), 0usize));
+                                    migrate_collapse_id(ui.ctx(), item_id, new_id);
+                                    renames.push(PendingRename::Region {
+                                        old: reg.name.clone(),
+                                        new,
+                                    });
+                                    discrete = true;
+                                }
+                                if icons::tool_button(ui, ic::TRASH, 13.0, "Delete region").clicked() {
+                                    rm_reg = Some(ri);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Note");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut reg.note)
+                                        .hint_text("optional note")
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                        });
+                    });
+                if name_clicked {
+                    let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        item_id,
+                        false,
+                    );
+                    cs.toggle(ui);
+                    cs.store(ui.ctx());
+                }
+            }
+            if let Some(ri) = rm_reg {
+                asset.regions.remove(ri);
+                discrete = true;
+            }
+            if ui.small_button("+ Add region").clicked() {
+                let mut n = asset.regions.len() + 1;
+                while asset.regions.iter().any(|r| r.name == format!("region_{n}")) {
+                    n += 1;
+                }
+                let name = format!("region_{n}");
+                let palette = [[110, 175, 240], [235, 145, 85], [110, 210, 140], [210, 130, 225]];
+                asset.regions.push(RegionTag {
+                    name: name.clone(),
+                    color: Some(palette[(n - 1) % palette.len()]),
+                    note: String::new(),
+                });
+                let new_id = ui.make_persistent_id(("geom_reg_item", asset_id, name.as_str(), 0usize));
+                let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    new_id,
+                    true,
+                );
+                cs.set_open(true);
+                cs.store(ui.ctx());
+                discrete = true;
+            }
+        });
+
+    (discrete, renames)
+}
+
+fn step1_interfaces_section(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    st: &mut GeomEditorState,
+) -> (bool, Vec<PendingRename>) {
+    let mut discrete = false;
+    let mut renames = Vec::new();
+    let asset_id = asset.id;
+    let asset_dim = asset.dim;
+
+    egui::CollapsingHeader::new(RichText::new(format!("Interfaces ({})", asset.interfaces.len())).strong())
+        .id_salt(("geom_ifaces", asset_id))
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Exposed as connection ports on components bound to this geometry.")
+                    .small()
+                    .weak(),
+            );
+            let mut rm_iface = None;
+            let regions_snap = asset.regions.clone();
+            let mut seen_names: HashMap<String, usize> = HashMap::new();
+            for (ii, iface) in asset.interfaces.iter_mut().enumerate() {
+                let occ = *seen_names.entry(iface.name.clone()).and_modify(|c| *c += 1).or_insert(0);
+                let sel = st.selected_iface.as_deref() == Some(iface.name.as_str());
+                let item_id = ui.make_persistent_id(("geom_iface_item", asset_id, iface.name.as_str(), occ));
+                let cstate = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    item_id,
+                    false,
+                );
+                let was_open = cstate.is_open();
+                let display_name = if iface.name.trim().is_empty() {
+                    "(unnamed interface)"
+                } else {
+                    iface.name.as_str()
+                };
+                let mut name_clicked = false;
+                cstate
+                    .show_header(ui, |ui| {
+                        if ui.selectable_label(sel, display_name).clicked() {
+                            if !sel {
+                                st.pick_mode = GeomPickMode::None;
+                            }
+                            st.selected_iface = Some(iface.name.clone());
+                            name_clicked = true;
+                        }
+                    })
+                    .body(|ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Name");
+                                if let Some(new) = buffered_rename_edit(
+                                    ui,
+                                    ("iface_rename", asset_id, iface.name.as_str(), occ),
+                                    &iface.name,
+                                    110.0,
+                                ) {
+                                    let new_id = ui.make_persistent_id(("geom_iface_item", asset_id, new.as_str(), 0usize));
+                                    migrate_collapse_id(ui.ctx(), item_id, new_id);
+                                    if st.selected_iface.as_deref() == Some(iface.name.as_str()) {
+                                        st.selected_iface = Some(new.clone());
+                                    }
+                                    renames.push(PendingRename::Interface {
+                                        old: iface.name.clone(),
+                                        new,
+                                    });
+                                    discrete = true;
+                                }
+                                egui::ComboBox::from_id_salt(("iface_ekind", asset_id, iface.name.as_str(), occ))
+                                    .selected_text(format!("{:?}", iface.entity_kind))
+                                    .width(66.0)
+                                    .show_ui(ui, |ui| {
+                                        for k in [
+                                            GeomEntityKind::Face,
+                                            GeomEntityKind::Line,
+                                            GeomEntityKind::Point,
+                                            GeomEntityKind::Volume,
+                                        ] {
+                                            if ui.selectable_value(&mut iface.entity_kind, k, format!("{k:?}")).changed() {
+                                                discrete = true;
+                                            }
+                                        }
+                                    });
+                                if icons::tool_button(ui, ic::TRASH, 13.0, "Delete interface").clicked() {
+                                    rm_iface = Some(ii);
+                                }
+                            });
+                            if ui.checkbox(&mut iface.surface_only, "Surface / boundary only").changed() {
+                                st.resolved_key = 0;
+                                discrete = true;
+                            }
+
+                            // Viewport pick buttons
+                            ui.label(RichText::new("Viewport pick:").small().strong());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                let modes: &[(GeomPickMode, &str)] = match asset_dim {
+                                    GeomDim::D3 => &[
+                                        (GeomPickMode::PickFace, "Pick Face"),
+                                        (GeomPickMode::PickEdge, "Pick Edge"),
+                                        (GeomPickMode::PickPoint, "Pick Point"),
+                                        (GeomPickMode::TangentChain, "Tangent Chain"),
+                                        (GeomPickMode::TangentEdge, "Tangent Edge"),
+                                    ],
+                                    GeomDim::D2 | GeomDim::D1 => &[
+                                        (GeomPickMode::PickEdge, "Pick Edge"),
+                                        (GeomPickMode::PickPoint, "Pick Point"),
+                                    ],
+                                };
+                                for &(m, lbl) in modes {
+                                    let on = st.selected_iface.as_deref() == Some(iface.name.as_str())
+                                        && st.pick_mode == m;
+                                    if ui.selectable_label(on, lbl).clicked() {
+                                        st.selected_iface = Some(iface.name.clone());
+                                        st.pick_mode = if on { GeomPickMode::None } else { m };
+                                        st.clear_status();
+                                    }
+                                }
+                            });
+                            if st.selected_iface.as_deref() == Some(iface.name.as_str())
+                                && matches!(st.pick_mode, GeomPickMode::TangentChain | GeomPickMode::TangentEdge)
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("chain angle°").small());
+                                    ui.add(egui::DragValue::new(&mut st.pick_angle).speed(0.5).range(0.0..=180.0));
+                                });
+                            }
+
+                            // Selector list
+                            let mut rm_sel = None;
+                            for (si, sel) in iface.selectors.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(geom_sel_name(sel)).small().strong());
+                                    if icons::tool_button(ui, ic::CLOSE, 11.0, "Remove selector rule").clicked() {
+                                        rm_sel = Some(si);
+                                    }
+                                });
+                                geom_sel_editor(ui, sel, &regions_snap);
+                            }
+                            if let Some(si) = rm_sel {
+                                iface.selectors.remove(si);
+                                st.resolved_key = 0;
+                                discrete = true;
+                            }
+                            ui.menu_button("+ Add selector rule", |ui| {
+                                let presets: Vec<(&str, GeomSelector)> = vec![
+                                    ("Plane", GeomSelector::Plane { point: [0.0; 3], normal: [0.0, 0.0, 1.0], tol: 1e-4 }),
+                                    ("Box", GeomSelector::Box { min: [-0.05; 3], max: [0.05; 3] }),
+                                    ("Sphere", GeomSelector::Sphere { center: [0.0; 3], radius: 0.05 }),
+                                    ("Nearest Point", GeomSelector::Nearest { point: [0.0; 3] }),
+                                    ("All", GeomSelector::All),
+                                    ("Region", GeomSelector::Region { name: regions_snap.first().map(|r| r.name.clone()).unwrap_or_else(|| "default".into()) }),
+                                    ("Tangent Chain", GeomSelector::Tangent { seed: [0.0; 3], angle_deg: DEFAULT_TANGENT_ANGLE }),
+                                    ("Tangent Edge", GeomSelector::TangentEdge { seed: [0.0; 3], angle_deg: DEFAULT_TANGENT_ANGLE, crease: DEFAULT_CREASE_ANGLE }),
+                                    ("CAD Face", GeomSelector::CadFace { feature: 0, face: 0 }),
+                                    ("CAD Edge", GeomSelector::CadEdge { feature: 0, edge: 0 }),
+                                    ("CAD Vertex", GeomSelector::CadVertex { feature: 0, vertex: 0 }),
+                                ];
+                                for (lbl, s) in presets {
+                                    if ui.button(lbl).clicked() {
+                                        st.selected_iface = Some(iface.name.clone());
+                                        iface.selectors.push(s);
+                                        st.resolved_key = 0;
+                                        discrete = true;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                if name_clicked {
+                    let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        item_id,
+                        false,
+                    );
+                    cs.toggle(ui);
+                    cs.store(ui.ctx());
+                } else {
+                    let cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        item_id,
+                        false,
+                    );
+                    if !was_open && cs.is_open() {
+                        if !sel {
+                            st.pick_mode = GeomPickMode::None;
+                        }
+                        st.selected_iface = Some(iface.name.clone());
+                    }
+                }
+            }
+            if let Some(ii) = rm_iface {
+                let removed = asset.interfaces.remove(ii).name;
+                asset.node_overrides.retain(|o| o.interface_name != removed);
+                st.resolved_key = 0;
+                if st.selected_iface.as_deref() == Some(removed.as_str()) {
+                    st.selected_iface = asset.interfaces.first().map(|i| i.name.clone());
+                    st.pick_mode = GeomPickMode::None;
+                    st.node_edit = false;
+                }
+                discrete = true;
+            }
+            if ui.small_button("+ Add interface").clicked() {
+                let mut n = asset.interfaces.len() + 1;
+                while asset.interfaces.iter().any(|i| i.name == format!("iface_{n}")) {
+                    n += 1;
+                }
+                let name = format!("iface_{n}");
+                let entity_kind = match asset_dim {
+                    GeomDim::D1 => GeomEntityKind::Point,
+                    GeomDim::D2 => GeomEntityKind::Line,
+                    GeomDim::D3 => GeomEntityKind::Face,
+                };
+                asset.interfaces.push(GeomInterfaceDef {
+                    name: name.clone(),
+                    entity_kind,
+                    selectors: Vec::new(),
+                    surface_only: true,
+                    frame_axis: None,
+                    default_domain: None,
+                });
+                let new_id = ui.make_persistent_id(("geom_iface_item", asset_id, name.as_str(), 0usize));
+                let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    new_id,
+                    true,
+                );
+                cs.set_open(true);
+                cs.store(ui.ctx());
+                st.selected_iface = Some(name);
+                st.pick_mode = GeomPickMode::None;
+                discrete = true;
+            }
+        });
+
+    (discrete, renames)
+}
+
+// ============================================================================
+// Step 2: Meshing & Node Overrides
+// ============================================================================
+
+fn allowed_shapes(dim: GeomDim) -> &'static [(ElemShape, &'static str)] {
+    match dim {
+        GeomDim::D1 => &[
+            (ElemShape::Seg2, "Seg2 (2-node line)"),
+            (ElemShape::Seg3, "Seg3 (3-node quadratic line)"),
+        ],
+        GeomDim::D2 => &[
+            (ElemShape::Tri3, "Tri3 (3-node triangle)"),
+            (ElemShape::Tri6, "Tri6 (6-node quadratic triangle)"),
+            (ElemShape::Quad4, "Quad4 (4-node quad)"),
+            (ElemShape::Quad8, "Quad8 (8-node quadratic quad)"),
+        ],
+        GeomDim::D3 => &[
+            (ElemShape::Tet4, "Tet4 (4-node tetrahedron)"),
+            (ElemShape::Tet10, "Tet10 (10-node quadratic tet)"),
+            (ElemShape::Hex8, "Hex8 (8-node hexahedron)"),
+            (ElemShape::Hex20, "Hex20 (20-node quadratic hex)"),
+        ],
+    }
+}
+
+fn default_mesh_spec(dim: GeomDim) -> MeshSpec {
+    MeshSpec {
+        enabled: true,
+        shape: allowed_shapes(dim)[0].0,
+        preset: Some(MeshPreset::Medium),
+        size: 0.05,
+        min_size: 0.01,
+        growth: 1.35,
+        auto_refine: true,
+        crease_angle: DEFAULT_CREASE_ANGLE,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step2_meshing(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    all_assets: &[GeometryAsset],
+    st: &mut GeomEditorState,
+    env: &ParamEnv,
+    needs_mesh: bool,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+    mesh_res: &Option<Result<Arc<Mesh>, String>>,
+) -> bool {
+    let mut discrete = false;
+    let dark = ui.visuals().dark_mode;
+
+    let mut enabled = asset.mesh_spec.as_ref().is_some_and(|s| s.enabled);
+    if ui.checkbox(&mut enabled, "Enable Mesh (Step 2)").changed() {
+        if enabled {
+            let mut sp = asset.mesh_spec.take().unwrap_or_else(|| default_mesh_spec(asset.dim));
+            sp.enabled = true;
+            asset.mesh_spec = Some(sp);
+        } else if let Some(sp) = asset.mesh_spec.as_mut() {
+            sp.enabled = false;
+        }
+        discrete = true;
+    }
+    if needs_mesh && !enabled {
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, ic::WARNING, 14.0, theme::warn(dark));
+            ui.label(
+                RichText::new("A bound FEA component requires Step 2 meshing to be enabled.")
+                    .small()
+                    .color(theme::warn(dark)),
+            );
+        });
+    } else if !needs_mesh && !enabled {
+        ui.label(
+            RichText::new(
+                "Rigid bodies, CFD, and acoustic components work directly from Step 1 CAD/surfaces without meshing.",
+            )
+            .small()
+            .weak(),
+        );
+    }
+
+    if enabled {
+        let asset_dim = asset.dim;
+        let eval_ok = eval_res
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .or(st.last_good_eval.as_ref());
+
+        // Inspect/mutate mesh_spec without mutating on read-only preset display
+        let mut trigger_remesh = false;
+        {
+            let sp = asset.mesh_spec.get_or_insert_with(|| default_mesh_spec(asset_dim));
+            let shapes = allowed_shapes(asset_dim);
+            if !shapes.iter().any(|(s, _)| *s == sp.shape) {
+                sp.shape = shapes[0].0;
+            }
+            let (mut disp_size, mut disp_min_size, mut disp_growth) = if let Some(preset) = sp.preset
+                && let Some(outcome) = eval_ok
+            {
+                auto_mesh_params(asset_dim, outcome, sp.shape, preset)
+            } else {
+                (sp.size, sp.min_size, sp.growth)
+            };
+
+            let cur_label = shapes.iter().find(|(s, _)| *s == sp.shape).map(|x| x.1).unwrap_or("Shape");
+            let preset_label = match sp.preset {
+                Some(p) => p.label(),
+                None => "Custom",
+            };
+
+            ui.label(RichText::new(format!("Mesh density: {preset_label}")).small().strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                for preset in MeshPreset::ALL {
+                    let on = sp.preset == Some(preset);
+                    if ui.selectable_label(on, preset.label()).clicked() {
+                        sp.preset = Some(preset);
+                        discrete = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+
+            egui::Grid::new("mesh_spec_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("Element shape");
+                egui::ComboBox::from_id_salt("mesh_elem_shape")
+                    .selected_text(cur_label)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for &(s, lbl) in shapes {
+                            if ui.selectable_value(&mut sp.shape, s, lbl).changed() {
+                                discrete = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Element size [m]");
+                let sz_spd = (disp_size * 0.02).max(1e-5);
+                if ui
+                    .add(egui::DragValue::new(&mut disp_size).speed(sz_spd).range(1e-6..=100.0).max_decimals(5))
+                    .changed()
+                {
+                    sp.preset = None;
+                    sp.size = disp_size;
+                    sp.min_size = disp_min_size.min(disp_size);
+                    sp.growth = disp_growth;
+                }
+                ui.end_row();
+
+                ui.label("Min size [m]");
+                let msz_spd = (disp_min_size * 0.02).max(1e-5);
+                if ui
+                    .add(egui::DragValue::new(&mut disp_min_size).speed(msz_spd).range(1e-7..=100.0).max_decimals(5))
+                    .changed()
+                {
+                    sp.preset = None;
+                    sp.size = disp_size;
+                    sp.min_size = disp_min_size.min(disp_size);
+                    sp.growth = disp_growth;
+                }
+                ui.end_row();
+
+                ui.label("Growth rate");
+                if ui
+                    .add(egui::DragValue::new(&mut disp_growth).speed(0.02).range(1.0..=3.0).max_decimals(3))
+                    .changed()
+                {
+                    sp.preset = None;
+                    sp.size = disp_size;
+                    sp.min_size = disp_min_size.min(disp_size);
+                    sp.growth = disp_growth;
+                }
+                ui.end_row();
+
+                ui.label("Crease angle [°]");
+                ui.add(egui::DragValue::new(&mut sp.crease_angle).speed(0.5).range(1.0..=179.0).max_decimals(1));
+                ui.end_row();
+            });
+            ui.checkbox(&mut sp.auto_refine, "Auto-refine curved & small features");
+
+            ui.horizontal(|ui| {
+                if ui.button("Mesh Now").on_hover_text("Invalidate mesh cache and force a fresh remesh").clicked() {
+                    trigger_remesh = true;
+                }
+                if st.mesh_job.is_some() {
+                    ui.spinner();
+                    ui.label(RichText::new("Meshing…").small());
+                }
+            });
+        }
+
+        if trigger_remesh {
+            if let Some(sp) = asset.mesh_spec.as_ref() {
+                invalidate_mesh_cache(asset, sp, env, Some(all_assets));
+            }
+            st.last_mesh_key.clear();
+            st.last_mesh = None;
+            st.last_quality = None;
+            st.mesh_failed = None;
+            st.resolved_key = 0;
+            st.mesh_render_cache = None;
+            st.mesh_2d_cache = None;
+            st.mesh_now = true;
+            ui.ctx().request_repaint();
+        }
+
+        ui.separator();
+        match mesh_res {
+            Some(Ok(mesh)) => {
+                let q = st.last_quality.get_or_insert_with(|| compute_mesh_quality(mesh));
+                ui.label(RichText::new("Mesh Diagnostics").strong());
+                ui.label(
+                    RichText::new(format!("{} nodes · {} elements ({:?})", q.n_nodes, q.n_elems, mesh.shape))
+                        .small(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Scaled Jacobian: min {:.3} · mean {:.3}{}",
+                        q.min_jacobian,
+                        q.mean_jacobian,
+                        if q.min_dihedral_deg > 0.0 {
+                            format!(" · min dihedral {:.1}°", q.min_dihedral_deg)
+                        } else {
+                            String::new()
+                        }
+                    ))
+                    .small(),
+                );
+                for w in q.warnings.iter().chain(&mesh.warnings) {
+                    ui.horizontal_wrapped(|ui| {
+                        icons::show(ui, ic::WARNING, 13.0, theme::warn(dark));
+                        ui.label(RichText::new(w).small().color(theme::warn(dark)));
+                    });
+                }
+
+                ui.separator();
+                ui.label(RichText::new("Interface Node Overrides").strong());
+                if let Some(ref err) = st.resolved_err {
+                    ui.colored_label(theme::error(dark), format!("Interface resolution error: {err}"));
+                }
+                if asset.interfaces.is_empty() {
+                    ui.label(RichText::new("Add an interface in Step 1 to edit its mesh nodes.").small().weak());
+                } else {
+                    let cur_name = st
+                        .selected_iface
+                        .clone()
+                        .unwrap_or_else(|| asset.interfaces[0].name.clone());
+                    ui.horizontal(|ui| {
+                        ui.label("Interface");
+                        egui::ComboBox::from_id_salt("node_edit_iface")
+                            .selected_text(&cur_name)
+                            .show_ui(ui, |ui| {
+                                for iface in &asset.interfaces {
+                                    if ui
+                                        .selectable_value(
+                                            &mut st.selected_iface,
+                                            Some(iface.name.clone()),
+                                            &iface.name,
+                                        )
+                                        .changed()
+                                    {
+                                        st.pick_mode = GeomPickMode::None;
+                                    }
+                                }
+                            });
+                    });
+                    ui.checkbox(&mut st.node_edit, (icons::atom(ic::BRUSH), "Node Edit mode"));
+                    if st.node_edit {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut st.node_edit_mode, NodeEditMode::Click, "Click");
+                            ui.selectable_value(&mut st.node_edit_mode, NodeEditMode::Brush, "Brush");
+                            ui.selectable_value(&mut st.node_edit_mode, NodeEditMode::BoxSelect, "Box Select");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut st.node_polarity,
+                                true,
+                                RichText::new("+ Add").color(theme::success(dark)),
+                            );
+                            ui.selectable_value(
+                                &mut st.node_polarity,
+                                false,
+                                RichText::new("− Remove").color(theme::error(dark)),
+                            );
+                            if st.node_edit_mode == NodeEditMode::Brush {
+                                ui.label("r");
+                                let spd = (st.brush_radius * 0.02).max(1e-5);
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut st.brush_radius)
+                                            .speed(spd)
+                                            .range(1e-6..=1e4)
+                                            .suffix(" m")
+                                            .max_decimals(5),
+                                    )
+                                    .changed()
+                                {
+                                    st.brush_radius_custom = true;
+                                }
+                            }
+                        });
+                    }
+                    let resolved_sel = st.resolved_ifaces.iter().find(|r| r.name == cur_name);
+                    let auto_n = resolved_sel.map(|r| r.auto_nodes.len()).unwrap_or(0);
+                    let total_n = resolved_sel.map(|r| r.nodes.len()).unwrap_or(0);
+                    let (add_n, rem_n) = asset
+                        .node_overrides
+                        .iter()
+                        .find(|o| o.interface_name == cur_name)
+                        .map(|o| (o.add_nodes.len(), o.remove_nodes.len()))
+                        .unwrap_or((0, 0));
+                    ui.label(
+                        RichText::new(format!(
+                            "Auto: {auto_n}  ·  + Added: {add_n}  ·  − Removed: {rem_n}  ·  Final: {total_n}"
+                        ))
+                        .small(),
+                    );
+                    if let Some(r) = resolved_sel {
+                        for um in &r.unmapped_overrides {
+                            ui.horizontal_wrapped(|ui| {
+                                icons::show(ui, ic::WARNING, 13.0, theme::warn(dark));
+                                ui.label(RichText::new(um).small().color(theme::warn(dark)));
+                            });
+                        }
+                    }
+                    if (add_n > 0 || rem_n > 0) && ui.small_button("Clear overrides").clicked() {
+                        asset.node_overrides.retain(|o| o.interface_name != cur_name);
+                        st.resolved_key = 0;
+                        discrete = true;
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                ui.colored_label(theme::error(dark), format!("Meshing failed: {e}"));
+                if ui.button("Retry").clicked() {
+                    st.mesh_failed = None;
+                    st.mesh_now = true;
+                }
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Preparing mesh…");
+                });
+            }
+        }
+    }
+
+    discrete
+}
+
+// ============================================================================
+// Viewport (Right panel): 3D/1D View3D or 2D orthographic sketch/mesh canvas
+// ============================================================================
+
+fn viewport_panel(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    st: &mut GeomEditorState,
+    env: &ParamEnv,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+    mesh_res: &Option<Result<Arc<Mesh>, String>>,
+) -> bool {
+    if asset.dim == GeomDim::D2 {
+        return viewport_2d(ui, asset, st, env, eval_res, mesh_res);
+    }
+    viewport_3d(ui, asset, st, eval_res, mesh_res)
+}
+
+fn preview_bounds(prev: &omp::geom::PreviewMesh) -> Option<([f64; 3], [f64; 3])> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in prev.verts.iter().chain(&prev.edge_pts).chain(&prev.vertices) {
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    lo[0].is_finite().then_some((lo, hi))
+}
+
+fn mesh_bounds(mesh: &Mesh) -> Option<([f64; 3], [f64; 3])> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &mesh.nodes {
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    lo[0].is_finite().then_some((lo, hi))
+}
+
+/// Keeps the 3D preview camera orbiting around the center of the evaluated / imported geometry
+/// without refitting zoom/angles during parameter edits.
+fn sync_orbit_center(st: &mut GeomEditorState, bounds: Option<([f64; 3], [f64; 3])>) -> Option<[f64; 3]> {
+    let (lo, hi) = bounds?;
+    let center = [
+        (lo[0] + hi[0]) * 0.5,
+        (lo[1] + hi[1]) * 0.5,
+        (lo[2] + hi[2]) * 0.5,
+    ];
+    if st.fit_requested || !st.view3d.fitted {
+        st.view3d.fit_box(lo, hi);
+        st.fit_requested = false;
+    }
+    Some(center)
+}
+
+fn step1_gizmos_for_3d<'a>(
+    st: &'a mut GeomEditorState,
+    asset: &GeometryAsset,
+    prev: &omp::geom::PreviewMesh,
+    eval_key: u64,
+    bounds: Option<([f64; 3], [f64; 3])>,
+    dark: bool,
+) -> &'a Step1GizmoCache {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    eval_key.hash(&mut h);
+    dark.hash(&mut h);
+    st.pick_mode.hash(&mut h);
+    if let GeomPickMode::PickFeatureEdges(fid) = st.pick_mode {
+        if let Some(f) = asset.features.iter().find(|f| f.id == fid) {
+            match &f.shape {
+                GeomOp::Fillet { edge_ids, .. } | GeomOp::Chamfer { edge_ids, .. } => {
+                    edge_ids.hash(&mut h);
+                }
+                _ => {}
+            }
+        }
+    } else if let Some(ref iname) = st.selected_iface
+        && let Some(iface) = asset.interfaces.iter().find(|i| &i.name == iname)
+    {
+        iface.name.hash(&mut h);
+        serde_json::to_string(&iface.selectors).unwrap_or_default().hash(&mut h);
+    }
+    let cache_key = h.finish();
+
+    if st.gizmo_cache.as_ref().is_some_and(|c| c.key == cache_key) {
+        return st.gizmo_cache.as_ref().unwrap();
+    }
+
+    let mut hl_faces = Vec::new();
+    let mut hl_edges = Vec::new();
+    let mut hl_verts = Vec::new();
+    let mut lines3d = Vec::new();
+    let mut points = Vec::new();
+
+    let diag = bounds
+        .map(|(lo, hi)| omp::fe::geom::dist(lo, hi))
+        .filter(|d| d.is_finite() && *d > 1e-9)
+        .unwrap_or(1.0);
+
+    if let GeomPickMode::PickFeatureEdges(fid) = st.pick_mode {
+        if let Some(f) = asset.features.iter().find(|f| f.id == fid) {
+            match &f.shape {
+                GeomOp::Fillet { edge_ids, .. } | GeomOp::Chamfer { edge_ids, .. } => {
+                    hl_edges.extend(edge_ids.iter().copied());
+                }
+                _ => {}
+            }
+        }
+    } else if let Some(ref iname) = st.selected_iface
+        && let Some(iface) = asset.interfaces.iter().find(|i| &i.name == iname)
+    {
+        for s in &iface.selectors {
+            match s {
+                GeomSelector::CadFace { face, .. } => hl_faces.push(*face),
+                GeomSelector::CadEdge { edge, .. } => hl_edges.push(*edge),
+                GeomSelector::CadVertex { vertex, .. } => hl_verts.push(*vertex),
+                GeomSelector::All => {
+                    let mut fset: HashSet<u32> = HashSet::new();
+                    for &fid in &prev.face_ids {
+                        if fset.insert(fid) {
+                            hl_faces.push(fid);
+                        }
+                    }
+                    if prev.tris.is_empty() {
+                        let mut eset: HashSet<u32> = HashSet::new();
+                        for &eid in &prev.edge_ids {
+                            if eset.insert(eid) {
+                                hl_edges.push(eid);
+                            }
+                        }
+                    }
+                }
+                GeomSelector::Nearest { point } => {
+                    points.push((*point, theme::iface_active(dark), 6.5));
+                    if let Some((vi, _)) = prev
+                        .vertices
+                        .iter()
+                        .enumerate()
+                        .map(|(vi, &v)| (vi, omp::fe::geom::dist(v, *point)))
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                    {
+                        hl_verts.push(vi as u32);
+                    }
+                }
+                GeomSelector::Tangent { seed, angle_deg } => {
+                    points.push((*seed, theme::iface_active(dark), 6.0));
+                    hl_faces.extend(preview_tangent_faces(prev, *seed, *angle_deg));
+                }
+                GeomSelector::TangentEdge { seed, angle_deg, .. } => {
+                    points.push((*seed, theme::iface_active(dark), 6.0));
+                    hl_edges.extend(preview_tangent_edges(prev, *seed, *angle_deg));
+                }
+                GeomSelector::Plane { point, normal, tol } => {
+                    let col = theme::gizmo_plane(dark);
+                    let n = omp::fe::geom::unit(*normal);
+                    let up = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                    let u = omp::fe::geom::unit(omp::fe::geom::cross(n, up));
+                    let v = omp::fe::geom::cross(n, u);
+                    let hs = (diag * 0.45).max(0.02);
+                    let p00 = omp::fe::geom::add(*point, omp::fe::geom::add(omp::fe::geom::scale(u, -hs), omp::fe::geom::scale(v, -hs)));
+                    let p10 = omp::fe::geom::add(*point, omp::fe::geom::add(omp::fe::geom::scale(u, hs), omp::fe::geom::scale(v, -hs)));
+                    let p11 = omp::fe::geom::add(*point, omp::fe::geom::add(omp::fe::geom::scale(u, hs), omp::fe::geom::scale(v, hs)));
+                    let p01 = omp::fe::geom::add(*point, omp::fe::geom::add(omp::fe::geom::scale(u, -hs), omp::fe::geom::scale(v, hs)));
+                    lines3d.push((p00, p10, col));
+                    lines3d.push((p10, p11, col));
+                    lines3d.push((p11, p01, col));
+                    lines3d.push((p01, p00, col));
+                    lines3d.push((p00, p11, col.gamma_multiply(0.5)));
+                    lines3d.push((p10, p01, col.gamma_multiply(0.5)));
+                    lines3d.push((*point, omp::fe::geom::add(*point, omp::fe::geom::scale(n, hs * 0.5)), col));
+                    points.push((*point, col, 5.0));
+
+                    let eff_tol = tol.max(1e-5 * diag);
+                    hl_faces.extend(preview_plane_faces(prev, *point, n, eff_tol));
+                }
+                GeomSelector::Box { min, max } => {
+                    let col = theme::gizmo_box(dark);
+                    let c = [
+                        [min[0], min[1], min[2]],
+                        [max[0], min[1], min[2]],
+                        [max[0], max[1], min[2]],
+                        [min[0], max[1], min[2]],
+                        [min[0], min[1], max[2]],
+                        [max[0], min[1], max[2]],
+                        [max[0], max[1], max[2]],
+                        [min[0], max[1], max[2]],
+                    ];
+                    for (a, b) in [
+                        (0, 1), (1, 2), (2, 3), (3, 0),
+                        (4, 5), (5, 6), (6, 7), (7, 4),
+                        (0, 4), (1, 5), (2, 6), (3, 7),
+                    ] {
+                        lines3d.push((c[a], c[b], col));
+                    }
+                }
+                GeomSelector::Sphere { center, radius } => {
+                    let col = theme::gizmo_sphere(dark);
+                    let r = radius.abs();
+                    let n = 24usize;
+                    for plane in 0..3 {
+                        for k in 0..n {
+                            let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
+                            let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
+                            let pt = |ang: f64| -> [f64; 3] {
+                                let (s, c) = ang.sin_cos();
+                                match plane {
+                                    0 => [center[0] + r * c, center[1] + r * s, center[2]],
+                                    1 => [center[0] + r * c, center[1], center[2] + r * s],
+                                    _ => [center[0], center[1] + r * c, center[2] + r * s],
+                                }
+                            };
+                            lines3d.push((pt(a0), pt(a1), col));
+                        }
+                    }
+                    points.push((*center, col, 4.5));
+                }
+                GeomSelector::Paint { pts, .. } => {
+                    for &p in pts {
+                        points.push((p, theme::iface_active(dark), 4.5));
+                    }
+                }
+                GeomSelector::Region { .. } => {}
+            }
+        }
+    }
+
+    st.gizmo_cache = Some(Step1GizmoCache {
+        key: cache_key,
+        hl_faces,
+        hl_edges,
+        hl_verts,
+        lines3d,
+        points,
+    });
+    st.gizmo_cache.as_ref().unwrap()
+}
+
+fn preview_plane_faces(prev: &omp::geom::PreviewMesh, pt: [f64; 3], n: [f64; 3], tol: f64) -> Vec<u32> {
+    let mut all_ok: HashMap<u32, bool> = HashMap::new();
+    for (ti, t) in prev.tris.iter().enumerate() {
+        let fid = prev.face_ids.get(ti).copied().unwrap_or(0);
+        let ok = t.iter().all(|&vi| {
+            prev.verts
+                .get(vi as usize)
+                .is_some_and(|p| omp::fe::geom::dot(omp::fe::geom::sub(*p, pt), n).abs() <= tol)
+        });
+        let entry = all_ok.entry(fid).or_insert(true);
+        if !ok {
+            *entry = false;
+        }
+    }
+    all_ok.into_iter().filter_map(|(fid, ok)| ok.then_some(fid)).collect()
+}
+
+fn preview_tangent_faces(prev: &omp::geom::PreviewMesh, seed: [f64; 3], angle_deg: f64) -> Vec<u32> {
+    if prev.tris.is_empty() {
+        return Vec::new();
+    }
+    let cos_lim = angle_deg.clamp(0.0, 180.0).to_radians().cos();
+    let tri_norm = |t: &[u32; 3]| -> [f64; 3] {
+        let a = prev.verts[t[0] as usize];
+        let b = prev.verts[t[1] as usize];
+        let c = prev.verts[t[2] as usize];
+        omp::fe::geom::unit(omp::fe::geom::cross(omp::fe::geom::sub(b, a), omp::fe::geom::sub(c, a)))
+    };
+    let mut start_tri = None;
+    let mut best_d = f64::INFINITY;
+    for (ti, t) in prev.tris.iter().enumerate() {
+        let a = prev.verts[t[0] as usize];
+        let b = prev.verts[t[1] as usize];
+        let c = prev.verts[t[2] as usize];
+        let cen = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
+        let d = omp::fe::geom::dist(cen, seed);
+        if d < best_d {
+            best_d = d;
+            start_tri = Some(ti);
+        }
+    }
+    let Some(s0) = start_tri else {
+        return Vec::new();
+    };
+    let norms: Vec<[f64; 3]> = prev.tris.iter().map(tri_norm).collect();
+    let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (ti, t) in prev.tris.iter().enumerate() {
+        for k in 0..3 {
+            let (u, v) = (t[k], t[(k + 1) % 3]);
+            edge_tris.entry((u.min(v), u.max(v))).or_default().push(ti);
+        }
+    }
+    let mut vis = vec![false; prev.tris.len()];
+    let mut q = VecDeque::new();
+    vis[s0] = true;
+    q.push_back(s0);
+    let mut fids = HashSet::new();
+    while let Some(ti) = q.pop_front() {
+        if let Some(&fid) = prev.face_ids.get(ti) {
+            fids.insert(fid);
+        }
+        let t = prev.tris[ti];
+        for k in 0..3 {
+            let (u, v) = (t[k], t[(k + 1) % 3]);
+            if let Some(nbrs) = edge_tris.get(&(u.min(v), u.max(v))) {
+                for &nj in nbrs {
+                    if !vis[nj] && omp::fe::geom::dot(norms[ti], norms[nj]) >= cos_lim {
+                        vis[nj] = true;
+                        q.push_back(nj);
+                    }
+                }
+            }
+        }
+    }
+    fids.into_iter().collect()
+}
+
+fn preview_tangent_edges(prev: &omp::geom::PreviewMesh, seed: [f64; 3], angle_deg: f64) -> Vec<u32> {
+    if prev.edge_segs.is_empty() {
+        return Vec::new();
+    }
+    let cos_lim = angle_deg.clamp(0.0, 180.0).to_radians().cos();
+    let mut start_seg = None;
+    let mut best_d = f64::INFINITY;
+    for (si, &[a, b]) in prev.edge_segs.iter().enumerate() {
+        let (Some(&pa), Some(&pb)) = (prev.edge_pts.get(a as usize), prev.edge_pts.get(b as usize)) else {
+            continue;
+        };
+        let mid = omp::fe::geom::scale(omp::fe::geom::add(pa, pb), 0.5);
+        let d = omp::fe::geom::dist(mid, seed);
+        if d < best_d {
+            best_d = d;
+            start_seg = Some(si);
+        }
+    }
+    let Some(s0) = start_seg else {
+        return Vec::new();
+    };
+    let mut vert_segs: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (si, &[a, b]) in prev.edge_segs.iter().enumerate() {
+        vert_segs.entry(a).or_default().push(si);
+        vert_segs.entry(b).or_default().push(si);
+    }
+    let dir_of = |si: usize| -> [f64; 3] {
+        let [a, b] = prev.edge_segs[si];
+        omp::fe::geom::unit(omp::fe::geom::sub(prev.edge_pts[b as usize], prev.edge_pts[a as usize]))
+    };
+    let mut vis = vec![false; prev.edge_segs.len()];
+    let mut q = VecDeque::new();
+    vis[s0] = true;
+    q.push_back(s0);
+    let mut eids = HashSet::new();
+    while let Some(si) = q.pop_front() {
+        if let Some(&eid) = prev.edge_ids.get(si) {
+            eids.insert(eid);
+        }
+        let d0 = dir_of(si);
+        for v in prev.edge_segs[si] {
+            if let Some(nbrs) = vert_segs.get(&v) {
+                for &sj in nbrs {
+                    if !vis[sj] && omp::fe::geom::dot(d0, dir_of(sj)).abs() >= cos_lim {
+                        vis[sj] = true;
+                        q.push_back(sj);
+                    }
+                }
+            }
+        }
+    }
+    eids.into_iter().collect()
+}
+
+fn viewport_3d(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    st: &mut GeomEditorState,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+    mesh_res: &Option<Result<Arc<Mesh>, String>>,
+) -> bool {
+    let mut discrete = false;
+    let dark = ui.visuals().dark_mode;
+    ui.horizontal(|ui| {
+        if ui
+            .add(icons::button(ic::FIT, "Fit"))
+            .on_hover_text("Fit geometry in the viewport")
+            .clicked()
+        {
+            st.fit_requested = true;
+        }
+        let ortho_lbl = if st.view3d.ortho { "Ortho" } else { "Persp" };
+        if ui
+            .selectable_label(st.view3d.ortho, ortho_lbl)
+            .on_hover_text("Toggle orthographic / perspective projection")
+            .clicked()
+        {
+            st.view3d.ortho = !st.view3d.ortho;
+        }
+        if st.step == GeomStep::Setup {
+            ui.checkbox(&mut st.show_edges, "Edges");
+            ui.checkbox(&mut st.show_vertices, "Vertices");
+        }
+        if st.pick_mode != GeomPickMode::None
+            && ui.small_button("Done picking (Esc)").clicked()
+        {
+            st.pick_mode = GeomPickMode::None;
+        }
+    });
+
+    if st.step == GeomStep::Meshing
+        && let Some(Ok(mesh)) = mesh_res
+    {
+        return viewport_3d_mesh(ui, asset, st, mesh);
+    }
+
+    // Keep last_good_eval rendered with error banner instead of blanking 3D view
+    let eval_err = eval_res.as_ref().and_then(|r| r.as_ref().err());
+    if let Some(err) = eval_err {
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, ic::ERROR, 14.0, theme::error(dark));
+            ui.label(
+                RichText::new(if st.last_good_eval.is_some() {
+                    format!("Geometry error (showing last valid preview): {err}")
+                } else {
+                    format!("Geometry error: {err}")
+                })
+                .small()
+                .color(theme::error(dark)),
+            );
+        });
+    }
+
+    let outcome_opt = eval_res
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .or(st.last_good_eval.as_ref())
+        .cloned();
+
+    let Some(outcome) = outcome_opt else {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                RichText::new(if eval_err.is_some() {
+                    "Fix geometry errors to preview."
+                } else {
+                    "Evaluating geometry…"
+                })
+                .weak(),
+            );
+        });
+        return false;
+    };
+
+    let prev = &outcome.preview;
+    if st.eval_bounds_key != st.eval_key || st.eval_bounds.is_none() {
+        st.eval_bounds = preview_bounds(prev);
+        st.eval_bounds_key = st.eval_key;
+    }
+    let bounds = st.eval_bounds;
+    let orbit_center = sync_orbit_center(st, bounds);
+
+    let pick_mode = match st.pick_mode {
+        GeomPickMode::PickFace | GeomPickMode::TangentChain => Some(PickEntityKind::Face),
+        GeomPickMode::PickEdge
+        | GeomPickMode::TangentEdge
+        | GeomPickMode::PickFeatureEdges(_) => Some(PickEntityKind::Edge),
+        GeomPickMode::PickPoint => Some(PickEntityKind::Vertex),
+        GeomPickMode::None => None,
+    };
+
+    let pick_points: Vec<([f64; 3], u32)> = if st.pick_mode == GeomPickMode::PickPoint {
+        prev.vertices
+            .iter()
+            .enumerate()
+            .map(|(vi, &p)| (p, PickSubId::new(PickEntityKind::Vertex, vi as u32).pack()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let eval_k = st.eval_key;
+    let (hl_faces, hl_edges, hl_verts, lines3d, points) = {
+        let g = step1_gizmos_for_3d(st, asset, prev, eval_k, bounds, dark);
+        (
+            g.hl_faces.clone(),
+            g.hl_edges.clone(),
+            g.hl_verts.clone(),
+            g.lines3d.clone(),
+            g.points.clone(),
+        )
+    };
+
+    let cad = CadPreview {
+        mesh: prev,
+        base_color: if asset.dim == GeomDim::D1 {
+            theme::geom_line_preview(dark)
+        } else {
+            theme::geom_solid_preview(dark)
+        },
+        face_colors: &[],
+        highlight_faces: &hl_faces,
+        highlight_edges: &hl_edges,
+        highlight_vertices: &hl_verts,
+        pick_mode,
+        show_edges: st.show_edges
+            || asset.dim == GeomDim::D1
+            || matches!(st.pick_mode, GeomPickMode::PickFeatureEdges(_)),
+        show_vertices: st.show_vertices || st.pick_mode == GeomPickMode::PickPoint,
+    };
+
+    let hint = match st.pick_mode {
+        GeomPickMode::None => "drag: orbit · shift/right-drag: pan · scroll: zoom · double-click: fit",
+        GeomPickMode::PickFace => "click a face to add CadFace selector · Esc: done · drag: orbit",
+        GeomPickMode::PickEdge => "click an edge to add CadEdge selector · Esc: done · drag: orbit",
+        GeomPickMode::PickPoint => "click a vertex to add CadVertex selector · Esc: done · drag: orbit",
+        GeomPickMode::TangentChain => "click a surface to add Tangent Chain selector · Esc: done · drag: orbit",
+        GeomPickMode::TangentEdge => "click an edge/surface to add Tangent Edge selector · Esc: done · drag: orbit",
+        GeomPickMode::PickFeatureEdges(_) => "click an edge to toggle it on this Fillet/Chamfer · Esc: done · drag: orbit",
+    };
+
+    let snap = Snapshot::default();
+    let opts = DrawOpts {
+        cad_preview: Some(&cad),
+        pick_points: &pick_points,
+        lines3d,
+        points,
+        hint: Some(hint.into()),
+        orbit_center,
+        ..Default::default()
+    };
+    let ev = st.view3d.show(ui, &[], &snap, &opts);
+
+    if let GeomPickMode::PickFeatureEdges(fid) = st.pick_mode
+        && ev.clicked.is_some()
+    {
+        if let Some(sub) = ev.clicked_sub.filter(|s| s.kind == PickEntityKind::Edge)
+            && let Some(feat) = asset.features.iter_mut().find(|f| f.id == fid)
+        {
+            let edge_ids = match &mut feat.shape {
+                GeomOp::Fillet { edge_ids, .. } | GeomOp::Chamfer { edge_ids, .. } => Some(edge_ids),
+                _ => None,
+            };
+            if let Some(ids) = edge_ids {
+                if let Some(pos) = ids.iter().position(|&e| e == sub.index) {
+                    ids.remove(pos);
+                    st.set_status(format!("Removed edge #{} from feature #{fid}", sub.index));
+                } else {
+                    ids.push(sub.index);
+                    ids.sort_unstable();
+                    ids.dedup();
+                    st.set_status(format!("Added edge #{} to feature #{fid}", sub.index));
+                }
+                discrete = true;
+            }
+        } else {
+            st.set_status("No edge under cursor");
+        }
+    } else if st.pick_mode != GeomPickMode::None
+        && ev.clicked.is_some()
+        && let Some(ref iname) = st.selected_iface
+        && let Some(iface) = asset.interfaces.iter_mut().find(|i| &i.name == iname)
+    {
+        let added = match st.pick_mode {
+            GeomPickMode::PickFace => ev
+                .clicked_sub
+                .filter(|s| s.kind == PickEntityKind::Face)
+                .map(|s| GeomSelector::CadFace { feature: 0, face: s.index }),
+            GeomPickMode::PickEdge => ev
+                .clicked_sub
+                .filter(|s| s.kind == PickEntityKind::Edge)
+                .map(|s| GeomSelector::CadEdge { feature: 0, edge: s.index }),
+            GeomPickMode::PickPoint => ev
+                .clicked_sub
+                .filter(|s| s.kind == PickEntityKind::Vertex)
+                .map(|s| GeomSelector::CadVertex { feature: 0, vertex: s.index })
+                .or_else(|| ev.hover_point.map(|point| GeomSelector::Nearest { point })),
+            GeomPickMode::TangentChain => ev.hover_point.map(|seed| GeomSelector::Tangent {
+                seed,
+                angle_deg: st.pick_angle,
+            }),
+            GeomPickMode::TangentEdge => ev.hover_point.map(|seed| GeomSelector::TangentEdge {
+                seed,
+                angle_deg: st.pick_angle,
+                crease: DEFAULT_CREASE_ANGLE,
+            }),
+            GeomPickMode::None | GeomPickMode::PickFeatureEdges(_) => None,
+        };
+        if let Some(sel) = added {
+            let unstable = !outcome.used_occt
+                && matches!(
+                    sel,
+                    GeomSelector::CadFace { .. } | GeomSelector::CadEdge { .. } | GeomSelector::CadVertex { .. }
+                );
+            if !iface.selectors.contains(&sel) {
+                iface.selectors.push(sel);
+                st.resolved_key = 0;
+                if unstable {
+                    st.set_status(format!(
+                        "Added selector to '{}' (fallback mesh: IDs may shift on edit; prefer Tangent/Plane/Box)",
+                        iface.name
+                    ));
+                } else {
+                    st.set_status(format!("Added selector to '{}'", iface.name));
+                }
+                discrete = true;
+            }
+        } else {
+            st.set_status("No matching entity under cursor");
+        }
+    }
+
+    discrete
+}
+
+fn ensure_mesh_render_cache<'a>(
+    st: &'a mut GeomEditorState,
+    asset: &GeometryAsset,
+    mesh: &Arc<Mesh>,
+) -> &'a MeshRenderCache {
+    let key_matches = st.mesh_render_cache.as_ref().is_some_and(|c| {
+        c.mesh_key == st.last_mesh_key && c.asset_name == asset.name && c.node_edit == st.node_edit
+    });
+    if !key_matches {
+        let snap = Snapshot {
+            nodes: mesh.nodes.iter().map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]).collect(),
+            ..Default::default()
+        };
+        let visuals = vec![Visual::Mesh {
+            comp: 0,
+            src: NodeSrc::Global,
+            nodes: Arc::new((0..mesh.nodes.len() as i32).collect()),
+            tris: Arc::new(mesh.tris.clone()),
+            tri_elem: Arc::new(vec![]),
+            lines: Arc::new(mesh.lines.clone()),
+            color: [170, 178, 198],
+            name: asset.name.clone(),
+            stress: None,
+            scalar: false,
+            efield: None,
+        }];
+        let pick_points = if st.node_edit {
+            mesh.nodes
+                .iter()
+                .enumerate()
+                .map(|(ni, &p)| (p, PickSubId::new(PickEntityKind::Node, ni as u32).pack()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bounds = mesh_bounds(mesh);
+        st.mesh_render_cache = Some(MeshRenderCache {
+            mesh_key: st.last_mesh_key.clone(),
+            asset_name: asset.name.clone(),
+            node_edit: st.node_edit,
+            snap,
+            visuals,
+            pick_points,
+            bounds,
+        });
+    }
+    st.mesh_render_cache.as_ref().unwrap()
+}
+
+fn viewport_3d_mesh(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    st: &mut GeomEditorState,
+    mesh: &Arc<Mesh>,
+) -> bool {
+    let mut discrete = false;
+    let dark = ui.visuals().dark_mode;
+    let mut points = Vec::new();
+    let sel_iface = st.selected_iface.clone();
+    for (k, r) in st.resolved_ifaces.iter().enumerate() {
+        let active = sel_iface.as_deref() == Some(r.name.as_str());
+        let col = if active {
+            theme::iface_active(dark)
+        } else {
+            theme::iface_palette(k, dark)
+        };
+        let rad = if active { 4.2 } else { 2.5 };
+        for &ni in &r.nodes {
+            if let Some(&p) = mesh.nodes.get(ni as usize) {
+                points.push((p, col, rad));
+            }
+        }
+    }
+
+    let box_sel = st.node_edit && st.node_edit_mode == NodeEditMode::BoxSelect;
+    let paint_mode = st.node_edit && st.node_edit_mode == NodeEditMode::Brush;
+    let hint = if st.node_edit {
+        match st.node_edit_mode {
+            NodeEditMode::Click => "click a node to add/remove · Esc: exit · drag: orbit · scroll: zoom",
+            NodeEditMode::Brush => "left-drag: brush nodes · Esc: exit · right-drag: orbit · scroll: zoom",
+            NodeEditMode::BoxSelect => "left-drag rectangle: box-select nodes · Esc: exit · right-drag: orbit",
+        }
+    } else {
+        "drag: orbit · shift/right-drag: pan · scroll: zoom · double-click: fit"
+    };
+
+    let cache_bounds = ensure_mesh_render_cache(st, asset, mesh).bounds;
+    let orbit_center = sync_orbit_center(st, cache_bounds);
+    let cache = st.mesh_render_cache.as_ref().unwrap();
+    let opts = DrawOpts {
+        points,
+        pick_points: &cache.pick_points,
+        paint_mode,
+        box_select: box_sel,
+        hint: Some(hint.into()),
+        orbit_center,
+        ..Default::default()
+    };
+    let ev = st.view3d.show(ui, &cache.visuals, &cache.snap, &opts);
+
+    if st.node_edit
+        && let Some(ref iname) = st.selected_iface
+    {
+        let mut nodes_hit: Vec<u32> = Vec::new();
+        let mut stroke_ended = false;
+        match st.node_edit_mode {
+            NodeEditMode::Click => {
+                if ev.clicked.is_some()
+                    && let Some(sub) = ev.clicked_sub
+                    && sub.kind == PickEntityKind::Node
+                {
+                    nodes_hit.push(sub.index);
+                    discrete = true;
+                }
+            }
+            NodeEditMode::Brush => {
+                if ev.dragging_primary {
+                    if let Some(w) = ev.hover_point {
+                        let far = st
+                            .last_brush_pt
+                            .is_none_or(|l| omp::fe::geom::dist(l, w) > st.brush_radius * 0.35);
+                        if far {
+                            for (ni, &p) in mesh.nodes.iter().enumerate() {
+                                if omp::fe::geom::dist(p, w) <= st.brush_radius {
+                                    nodes_hit.push(ni as u32);
+                                }
+                            }
+                            st.last_brush_pt = Some(w);
+                        }
+                    }
+                } else {
+                    if st.last_brush_pt.is_some() || st.brush_dirty {
+                        stroke_ended = true;
+                    }
+                    st.last_brush_pt = None;
+                }
+            }
+            NodeEditMode::BoxSelect => {
+                if !ev.box_selected_ids.is_empty() {
+                    for raw in ev.box_selected_ids {
+                        if let Some(sub) = PickSubId::unpack(raw)
+                            && sub.kind == PickEntityKind::Node
+                        {
+                            nodes_hit.push(sub.index);
+                        }
+                    }
+                    discrete = true;
+                }
+            }
+        }
+        if !nodes_hit.is_empty() {
+            apply_node_edits(asset, mesh, iname, &nodes_hit, st.node_polarity);
+            if st.node_edit_mode == NodeEditMode::Brush {
+                patch_resolved_iface(&mut st.resolved_ifaces, iname, &nodes_hit, st.node_polarity);
+                st.brush_dirty = true;
+            } else {
+                st.resolved_key = 0;
+            }
+        }
+        if stroke_ended && st.brush_dirty {
+            st.brush_dirty = false;
+            st.resolved_key = 0;
+            discrete = true;
+        }
+    }
+
+    discrete
+}
+
+// ============================================================================
+// Embedded 2D orthographic sketch / mesh canvas (reusing geom2d_editor helpers)
+// ============================================================================
+
+fn viewport_2d(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    st: &mut GeomEditorState,
+    env: &ParamEnv,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+    mesh_res: &Option<Result<Arc<Mesh>, String>>,
+) -> bool {
+    let mut discrete = false;
+    let dark = ui.visuals().dark_mode;
+
+    viewport_2d_toolbar(ui, st);
+
+    let eval_err = eval_res.as_ref().and_then(|r| r.as_ref().err());
+    if let Some(err) = eval_err {
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, ic::ERROR, 14.0, theme::error(dark));
+            ui.label(
+                RichText::new(if st.last_good_eval.is_some() {
+                    format!("Geometry error (showing last valid preview): {err}")
+                } else {
+                    format!("Geometry error: {err}")
+                })
+                .small()
+                .color(theme::error(dark)),
+            );
+        });
+    }
+
+    let outcome_opt = eval_res
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .or(st.last_good_eval.as_ref())
+        .cloned();
+
+    let avail = ui.available_size().max(vec2(200.0, 200.0));
+    let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
+    let rect = resp.rect;
+    let vis = ui.visuals().clone();
+    painter.rect_filled(rect, 0.0, vis.extreme_bg_color);
+    let painter = painter.with_clip_rect(rect);
+
+    if !st.view2d.fitted
+        && let Some(ref out) = outcome_opt
+    {
+        if let Some(ref g2) = out.geom2d {
+            let (lo, hi) = g2.bounds();
+            fit_bounds(&mut st.view2d, lo, hi, rect);
+        } else {
+            fit_bounds(&mut st.view2d, [-0.5, -0.5], [0.5, 0.5], rect);
+        }
+        st.view2d.fitted = true;
+    }
+
+    // Zoom around cursor
+    if let Some(hp) = resp.hover_pos() {
+        let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let f = ((scroll * 0.002) as f64).exp() * zoom as f64;
+        if (f - 1.0).abs() > 1e-9 {
+            let cw = s2w(rect, st.view2d.vc, st.view2d.scale, hp);
+            st.view2d.scale = (st.view2d.scale * f).clamp(1e-6, 1e9);
+            st.view2d.vc = [
+                cw[0] - (hp.x - rect.center().x) as f64 / st.view2d.scale,
+                cw[1] + (hp.y - rect.center().y) as f64 / st.view2d.scale,
+            ];
+        }
+    }
+    let (vc, sc) = (st.view2d.vc, st.view2d.scale);
+    draw_grid_axes(&painter, rect, vc, sc, &vis);
+
+    let accent = vis.hyperlink_color;
+    let ink = vis.strong_text_color();
+    let tol = 0.5 / sc;
+    let rot_m = omp::fe::geom::rot_matrix(asset.plane.rot);
+    let origin = asset.plane.origin;
+    let to_local2 = |p3: [f64; 3]| -> P {
+        let v = omp::fe::geom::mat_t_vec(rot_m, omp::fe::geom::sub(p3, origin));
+        [v[0], v[1]]
+    };
+
+    if st.step == GeomStep::Meshing
+        && let Some(Ok(mesh)) = mesh_res
+    {
+        viewport_2d_mesh_overlay(&painter, rect, asset, st, mesh, vc, sc, accent, dark);
+        discrete |= viewport_2d_node_edit(ui, &painter, &resp, rect, asset, st, mesh, vc, sc);
+    }
+
+    // Draw cached evaluated 2D outlines (closed in ink, open profiles in amber)
+    let zb = (sc.log2() * 2.0).round() as i32;
+    if let Some(ref out) = outcome_opt
+        && let Some(ref g2) = out.geom2d
+    {
+        if st.outlines_2d_key != (st.eval_key, zb) {
+            st.outlines_2d = g2.outlines_tagged(tol);
+            st.outlines_2d_key = (st.eval_key, zb);
+        }
+        let open_col = theme::geom_open_curve(dark);
+        for (pts, closed) in &st.outlines_2d {
+            let q: Vec<Pos2> = pts.iter().map(|&p| w2s(rect, vc, sc, p)).collect();
+            if *closed {
+                painter.add(egui::Shape::closed_line(q, Stroke::new(1.8, ink)));
+            } else {
+                painter.add(egui::Shape::line(q, Stroke::new(2.0, open_col)));
+            }
+        }
+    }
+
+    // Step 1 selector gizmos in 2D
+    if st.step == GeomStep::Setup
+        && let Some(ref iname) = st.selected_iface
+        && let Some(iface) = asset.interfaces.iter().find(|i| &i.name == iname)
+    {
+        paint_2d_selector_gizmos(
+            &painter,
+            rect,
+            vc,
+            sc,
+            &iface.selectors,
+            &st.outlines_2d,
+            &to_local2,
+            &rot_m,
+            dark,
+        );
+    }
+
+    // Selected feature outline & draggable handles (Step 1)
+    let sel_feat_idx = if st.step == GeomStep::Setup {
+        st.selected_feature.filter(|&i| i < asset.features.len())
+    } else {
+        None
+    };
+    let mut handles: Vec<P> = Vec::new();
+    let mut locked_handles: Vec<bool> = Vec::new();
+    if let Some(fi) = sel_feat_idx
+        && let Some(g2s) = geom_op_to_g2shape(&asset.features[fi].shape, env)
+    {
+        for (pts, closed) in g2s.sample(tol) {
+            let q: Vec<Pos2> = pts.iter().map(|&p| w2s(rect, vc, sc, p)).collect();
+            if closed {
+                painter.add(egui::Shape::closed_line(q, Stroke::new(2.2, accent)));
+            } else {
+                painter.add(egui::Shape::line(q, Stroke::new(2.2, accent)));
+            }
+        }
+        if let G2Shape::Sketch { start, segs, .. } = &g2s {
+            draw_sketch_guides(&painter, rect, vc, sc, *start, segs, accent);
+        }
+        handles = g2s.handles();
+        locked_handles = (0..handles.len())
+            .map(|k| handle_is_fully_expr(&asset.features[fi].shape, k))
+            .collect();
+        for (k, &p) in handles.iter().enumerate() {
+            let q = w2s(rect, vc, sc, p);
+            let fully_locked = locked_handles.get(k).copied().unwrap_or(false);
+            let partial_expr = !fully_locked && handle_has_any_expr(&asset.features[fi].shape, k);
+            let on = st.view2d.drag == Some(k);
+            if fully_locked {
+                let r = Rect::from_center_size(q, vec2(7.0, 7.0));
+                painter.rect_filled(r, 1.0, vis.widgets.noninteractive.bg_fill);
+                painter.rect_stroke(r, 1.0, Stroke::new(1.2, vis.weak_text_color()), egui::StrokeKind::Inside);
+            } else {
+                let fill = if on {
+                    Color32::WHITE
+                } else if partial_expr {
+                    accent.gamma_multiply(0.55)
+                } else {
+                    accent
+                };
+                painter.circle_filled(q, if on { 6.0 } else { 4.5 }, fill);
+                painter.circle_stroke(q, if on { 6.0 } else { 4.5 }, Stroke::new(1.0, vis.extreme_bg_color));
+            }
+        }
+    }
+
+    discrete |= viewport_2d_interaction(
+        ui,
+        &resp,
+        rect,
+        asset,
+        st,
+        env,
+        sel_feat_idx,
+        &handles,
+        &locked_handles,
+    );
+
+    if resp.double_clicked() {
+        st.view2d.fitted = false;
+    }
+    if let Some(hp) = resp.hover_pos() {
+        let alt = ui.input(|i| i.modifiers.alt);
+        let snap_on = st.view2d.snap_on != alt;
+        let w = snap_pt(s2w(rect, st.view2d.vc, st.view2d.scale, hp), snap_on, st.view2d.snap);
+        painter.text(
+            rect.right_top() + vec2(-6.0, 6.0),
+            Align2::RIGHT_TOP,
+            format!("u {:.5}  v {:.5}  [m]", w[0], w[1]),
+            FontId::monospace(11.0),
+            vis.weak_text_color(),
+        );
+    }
+    painter.text(
+        rect.left_bottom() + vec2(8.0, -6.0),
+        Align2::LEFT_BOTTOM,
+        "wheel: zoom · drag background: pan · drag handles: edit · alt: toggle snap · double-click: fit",
+        FontId::proportional(10.0),
+        vis.weak_text_color(),
+    );
+
+    discrete
+}
+
+fn viewport_2d_toolbar(ui: &mut egui::Ui, st: &mut GeomEditorState) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(icons::button(ic::FIT, "Fit"))
+            .on_hover_text("Fit 2D geometry in the canvas")
+            .clicked()
+        {
+            st.view2d.fitted = false;
+        }
+        ui.checkbox(&mut st.view2d.snap_on, "Snap");
+        ui.add_enabled(
+            st.view2d.snap_on,
+            egui::DragValue::new(&mut st.view2d.snap)
+                .speed(0.001)
+                .range(1e-9..=1e6)
+                .suffix(" m")
+                .max_decimals(5),
+        );
+        if st.step == GeomStep::Setup {
+            ui.checkbox(&mut st.view2d.add_points, "Click adds points")
+                .on_hover_text("With a 2D Polygon, Polyline, or Sketch selected, clicking adds a vertex");
+            if st.pick_mode != GeomPickMode::None && ui.small_button("Done picking (Esc)").clicked() {
+                st.pick_mode = GeomPickMode::None;
+            }
+        }
+        if st.fit_requested {
+            st.view2d.fitted = false;
+            st.fit_requested = false;
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewport_2d_mesh_overlay(
+    painter: &egui::Painter,
+    rect: Rect,
+    asset: &GeometryAsset,
+    st: &mut GeomEditorState,
+    mesh: &Arc<Mesh>,
+    vc: P,
+    sc: f64,
+    accent: Color32,
+    dark: bool,
+) {
+    let mut ph = std::collections::hash_map::DefaultHasher::new();
+    for x in asset.plane.origin.iter().chain(&asset.plane.rot) {
+        x.to_bits().hash(&mut ph);
+    }
+    let plane_hash = ph.finish();
+    let cache_ok = st
+        .mesh_2d_cache
+        .as_ref()
+        .is_some_and(|c| c.mesh_key == st.last_mesh_key && c.plane_hash == plane_hash);
+
+    if !cache_ok {
+        let rot_m = omp::fe::geom::rot_matrix(asset.plane.rot);
+        let to_local2 = |p3: [f64; 3]| -> P {
+            let v = omp::fe::geom::mat_t_vec(rot_m, omp::fe::geom::sub(p3, asset.plane.origin));
+            [v[0], v[1]]
+        };
+        let mut polys = Vec::with_capacity(mesh.elems.len());
+        let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
+        let mut lines = Vec::new();
+        for e in &mesh.elems {
+            let nc = mesh.shape.n_corners().min(e.len());
+            if nc >= 3 {
+                let poly: Vec<P> = e[..nc]
+                    .iter()
+                    .filter_map(|&ni| mesh.nodes.get(ni as usize).map(|&p| to_local2(p)))
+                    .collect();
+                if poly.len() >= 3 {
+                    polys.push(poly);
+                }
+                for k in 0..nc {
+                    let (a, b) = (e[k], e[(k + 1) % nc]);
+                    if edge_set.insert((a.min(b), a.max(b)))
+                        && let (Some(&pa), Some(&pb)) = (mesh.nodes.get(a as usize), mesh.nodes.get(b as usize))
+                    {
+                        lines.push([to_local2(pa), to_local2(pb)]);
+                    }
+                }
+            }
+        }
+        st.mesh_2d_cache = Some(Mesh2DCache {
+            mesh_key: st.last_mesh_key.clone(),
+            plane_hash,
+            polys,
+            lines,
+        });
+    }
+
+    let cache = st.mesh_2d_cache.as_ref().unwrap();
+    let fill = accent.gamma_multiply(0.10);
+    let line = Stroke::new(0.8, accent.gamma_multiply(0.6));
+    let mut scratch = Vec::with_capacity(8);
+    for poly in &cache.polys {
+        scratch.clear();
+        for &p in poly {
+            scratch.push(w2s(rect, vc, sc, p));
+        }
+        painter.add(egui::Shape::convex_polygon(scratch.clone(), fill, Stroke::NONE));
+    }
+    for [a, b] in &cache.lines {
+        painter.line_segment([w2s(rect, vc, sc, *a), w2s(rect, vc, sc, *b)], line);
+    }
+
+    let rot_m = omp::fe::geom::rot_matrix(asset.plane.rot);
+    let to_local2 = |p3: [f64; 3]| -> P {
+        let v = omp::fe::geom::mat_t_vec(rot_m, omp::fe::geom::sub(p3, asset.plane.origin));
+        [v[0], v[1]]
+    };
+    let sel_name = st.selected_iface.as_deref();
+    for (k, r) in st.resolved_ifaces.iter().enumerate() {
+        let active = sel_name == Some(r.name.as_str());
+        let col = if active {
+            theme::iface_active(dark)
+        } else {
+            theme::iface_palette(k, dark)
+        };
+        let rad = if active { 4.5 } else { 3.0 };
+        for &ni in &r.nodes {
+            if let Some(&p) = mesh.nodes.get(ni as usize) {
+                painter.circle_filled(w2s(rect, vc, sc, to_local2(p)), rad, col);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewport_2d_node_edit(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    resp: &egui::Response,
+    rect: Rect,
+    asset: &mut GeometryAsset,
+    st: &mut GeomEditorState,
+    mesh: &Arc<Mesh>,
+    vc: P,
+    sc: f64,
+) -> bool {
+    let mut discrete = false;
+    if !st.node_edit {
+        return false;
+    }
+    let Some(ref iname) = st.selected_iface.clone() else {
+        return false;
+    };
+    let rot_m = omp::fe::geom::rot_matrix(asset.plane.rot);
+    let to_local2 = |p3: [f64; 3]| -> P {
+        let v = omp::fe::geom::mat_t_vec(rot_m, omp::fe::geom::sub(p3, asset.plane.origin));
+        [v[0], v[1]]
+    };
+
+    if st.node_edit_mode == NodeEditMode::BoxSelect {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            st.last_brush_pt = resp.interact_pointer_pos().map(|p| [p.x as f64, p.y as f64, 0.0]);
+        }
+        if let Some(a_pt) = st.last_brush_pt {
+            let a = pos2(a_pt[0] as f32, a_pt[1] as f32);
+            let b = resp.interact_pointer_pos().or(resp.hover_pos()).unwrap_or(a);
+            let r = Rect::from_two_pos(a, b);
+            if resp.drag_stopped_by(egui::PointerButton::Primary) || !ui.input(|i| i.pointer.primary_down()) {
+                st.last_brush_pt = None;
+                if r.width() > 3.0 || r.height() > 3.0 {
+                    let hits: Vec<u32> = mesh
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| r.contains(w2s(rect, vc, sc, to_local2(**p))))
+                        .map(|(ni, _)| ni as u32)
+                        .collect();
+                    if !hits.is_empty() {
+                        apply_node_edits(asset, mesh, iname, &hits, st.node_polarity);
+                        st.resolved_key = 0;
+                        discrete = true;
+                    }
+                }
+            } else {
+                painter.rect_filled(r, 0.0, theme::sel_box_fill());
+                painter.rect_stroke(r, 0.0, Stroke::new(1.5, theme::sel_box_stroke()), egui::StrokeKind::Inside);
+            }
+        }
+    } else if st.node_edit_mode == NodeEditMode::Brush {
+        if resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(pp) = resp.interact_pointer_pos()
+        {
+            let w2 = s2w(rect, vc, sc, pp);
+            let w3 = asset.plane.to_world(w2);
+            let far = st
+                .last_brush_pt
+                .is_none_or(|l| omp::fe::geom::dist(l, w3) > st.brush_radius * 0.35);
+            if far {
+                let hits: Vec<u32> = mesh
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| omp::fe::geom::dist(**p, w3) <= st.brush_radius)
+                    .map(|(ni, _)| ni as u32)
+                    .collect();
+                if !hits.is_empty() {
+                    apply_node_edits(asset, mesh, iname, &hits, st.node_polarity);
+                    patch_resolved_iface(&mut st.resolved_ifaces, iname, &hits, st.node_polarity);
+                    st.brush_dirty = true;
+                }
+                st.last_brush_pt = Some(w3);
+            }
+        } else {
+            if st.brush_dirty {
+                st.brush_dirty = false;
+                st.resolved_key = 0;
+                discrete = true;
+            }
+            st.last_brush_pt = None;
+        }
+    } else if resp.clicked_by(egui::PointerButton::Primary)
+        && let Some(pp) = resp.interact_pointer_pos()
+    {
+        let mut best: Option<(u32, f32)> = None;
+        for (ni, &p) in mesh.nodes.iter().enumerate() {
+            let d = w2s(rect, vc, sc, to_local2(p)).distance(pp);
+            if d < 12.0 && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((ni as u32, d));
+            }
+        }
+        if let Some((ni, _)) = best {
+            apply_node_edits(asset, mesh, iname, &[ni], st.node_polarity);
+            st.resolved_key = 0;
+            discrete = true;
+        }
+    }
+    discrete
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_2d_selector_gizmos(
+    painter: &egui::Painter,
+    rect: Rect,
+    vc: P,
+    sc: f64,
+    selectors: &[GeomSelector],
+    outlines: &[(Vec<P>, bool)],
+    to_local2: &dyn Fn([f64; 3]) -> P,
+    rot_m: &[[f64; 3]; 3],
+    dark: bool,
+) {
+    let active_col = theme::iface_active(dark);
+    for sel in selectors {
+        match sel {
+            GeomSelector::All => {
+                for (pts, closed) in outlines {
+                    let q: Vec<Pos2> = pts.iter().map(|&p| w2s(rect, vc, sc, p)).collect();
+                    if *closed {
+                        painter.add(egui::Shape::closed_line(q, Stroke::new(2.5, active_col)));
+                    } else {
+                        painter.add(egui::Shape::line(q, Stroke::new(2.5, active_col)));
+                    }
+                }
+            }
+            GeomSelector::Box { min, max } => {
+                let mut lo = [f64::INFINITY; 2];
+                let mut hi = [f64::NEG_INFINITY; 2];
+                for sx in [min[0], max[0]] {
+                    for sy in [min[1], max[1]] {
+                        for sz in [min[2], max[2]] {
+                            let p2 = to_local2([sx, sy, sz]);
+                            lo[0] = lo[0].min(p2[0]);
+                            lo[1] = lo[1].min(p2[1]);
+                            hi[0] = hi[0].max(p2[0]);
+                            hi[1] = hi[1].max(p2[1]);
+                        }
+                    }
+                }
+                let p0 = w2s(rect, vc, sc, lo);
+                let p1 = w2s(rect, vc, sc, hi);
+                let r = Rect::from_two_pos(p0, p1);
+                painter.rect_stroke(r, 0.0, Stroke::new(1.6, theme::gizmo_box(dark)), egui::StrokeKind::Inside);
+            }
+            GeomSelector::Sphere { center, radius } => {
+                let c = w2s(rect, vc, sc, to_local2(*center));
+                let r_px = (radius.abs() * sc) as f32;
+                painter.circle_stroke(c, r_px.max(2.0), Stroke::new(1.6, theme::gizmo_sphere(dark)));
+                painter.circle_filled(c, 3.5, theme::gizmo_sphere(dark));
+            }
+            GeomSelector::Plane { point, normal, .. } => {
+                let col = theme::gizmo_plane(dark);
+                let p2 = to_local2(*point);
+                let n3 = omp::fe::geom::mat_t_vec(*rot_m, *normal);
+                let nlen = (n3[0] * n3[0] + n3[1] * n3[1]).sqrt();
+                let c = w2s(rect, vc, sc, p2);
+                painter.circle_filled(c, 4.0, col);
+                if nlen > 1e-6 {
+                    let nx = n3[0] / nlen;
+                    let ny = n3[1] / nlen;
+                    let tx = -ny;
+                    let ty = nx;
+                    let span = (rect.width().max(rect.height()) as f64) / sc;
+                    let a = w2s(rect, vc, sc, [p2[0] - tx * span, p2[1] - ty * span]);
+                    let b = w2s(rect, vc, sc, [p2[0] + tx * span, p2[1] + ty * span]);
+                    painter.line_segment([a, b], Stroke::new(1.5, col));
+                    let tip = w2s(rect, vc, sc, [p2[0] + nx * 24.0 / sc, p2[1] + ny * 24.0 / sc]);
+                    painter.line_segment([c, tip], Stroke::new(1.5, col));
+                }
+            }
+            GeomSelector::Nearest { point } | GeomSelector::Tangent { seed: point, .. } => {
+                let c = w2s(rect, vc, sc, to_local2(*point));
+                painter.circle_stroke(c, 7.0, Stroke::new(1.8, active_col));
+                painter.circle_filled(c, 3.5, active_col);
+            }
+            GeomSelector::TangentEdge { seed, .. } => {
+                let s2 = to_local2(*seed);
+                let c = w2s(rect, vc, sc, s2);
+                painter.circle_stroke(c, 7.0, Stroke::new(1.8, active_col));
+                painter.circle_filled(c, 3.5, active_col);
+                // Highlight closest segment in outlines
+                let mut best: Option<(P, P, f64)> = None;
+                for (pts, closed) in outlines {
+                    if pts.len() < 2 {
+                        continue;
+                    }
+                    let n = if *closed { pts.len() } else { pts.len() - 1 };
+                    for k in 0..n {
+                        let a = pts[k];
+                        let b = pts[(k + 1) % pts.len()];
+                        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                        let d = ((mid[0] - s2[0]).powi(2) + (mid[1] - s2[1]).powi(2)).sqrt();
+                        if best.is_none_or(|(_, _, bd)| d < bd) {
+                            best = Some((a, b, d));
+                        }
+                    }
+                }
+                if let Some((a, b, _)) = best {
+                    painter.line_segment([w2s(rect, vc, sc, a), w2s(rect, vc, sc, b)], Stroke::new(3.0, active_col));
+                }
+            }
+            GeomSelector::Paint { pts, .. } => {
+                for &p in pts {
+                    painter.circle_filled(w2s(rect, vc, sc, to_local2(p)), 4.0, active_col);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewport_2d_interaction(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    rect: Rect,
+    asset: &mut GeometryAsset,
+    st: &mut GeomEditorState,
+    env: &ParamEnv,
+    sel_feat_idx: Option<usize>,
+    handles: &[P],
+    locked_handles: &[bool],
+) -> bool {
+    let mut discrete = false;
+    let alt = ui.input(|i| i.modifiers.alt);
+    let snap_on = st.view2d.snap_on != alt;
+    let picking_2d = st.step == GeomStep::Setup && st.pick_mode != GeomPickMode::None;
+    let (vc, sc) = (st.view2d.vc, st.view2d.scale);
+
+    if resp.drag_started_by(egui::PointerButton::Primary) && !picking_2d && !st.node_edit {
+        st.view2d.drag = None;
+        if let Some(pp) = resp.interact_pointer_pos() {
+            let mut best: Option<(usize, f32)> = None;
+            for (k, &p) in handles.iter().enumerate() {
+                if locked_handles.get(k).copied().unwrap_or(false) {
+                    continue;
+                }
+                let d = w2s(rect, vc, sc, p).distance(pp);
+                if d < 10.0 && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((k, d));
+                }
+            }
+            st.view2d.drag = best.map(|b| b.0);
+        }
+    }
+    if resp.dragged_by(egui::PointerButton::Primary) && !st.node_edit {
+        match (st.view2d.drag, sel_feat_idx, resp.interact_pointer_pos()) {
+            (Some(k), Some(fi), Some(pp)) => {
+                let p = snap_pt(s2w(rect, vc, sc, pp), snap_on, st.view2d.snap);
+                apply_2d_handle(&mut asset.features[fi].shape, env, k, p);
+            }
+            _ if !picking_2d => {
+                let d = resp.drag_delta();
+                st.view2d.vc = [vc[0] - d.x as f64 / sc, vc[1] + d.y as f64 / sc];
+            }
+            _ => {}
+        }
+    } else if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
+        let d = resp.drag_delta();
+        st.view2d.vc = [vc[0] - d.x as f64 / sc, vc[1] + d.y as f64 / sc];
+    }
+    if resp.drag_stopped() {
+        st.view2d.drag = None;
+    }
+
+    // Click to pick in 2D Setup (with deduplication) or append points
+    if resp.clicked_by(egui::PointerButton::Primary)
+        && let Some(pp) = resp.interact_pointer_pos()
+    {
+        if picking_2d
+            && let Some(ref iname) = st.selected_iface
+            && let Some(iface) = asset.interfaces.iter_mut().find(|i| &i.name == iname)
+        {
+            let w2 = s2w(rect, vc, sc, pp);
+            let w3 = asset.plane.to_world(w2);
+            let sel = match st.pick_mode {
+                GeomPickMode::PickPoint => Some(GeomSelector::Nearest { point: w3 }),
+                GeomPickMode::PickEdge => Some(GeomSelector::TangentEdge {
+                    seed: w3,
+                    angle_deg: st.pick_angle,
+                    crease: DEFAULT_CREASE_ANGLE,
+                }),
+                _ => None,
+            };
+            if let Some(s) = sel {
+                let dup = iface.selectors.contains(&s)
+                    || iface.selectors.iter().any(|existing| match (existing, &s) {
+                        (GeomSelector::Nearest { point: a }, GeomSelector::Nearest { point: b }) => {
+                            omp::fe::geom::dist(*a, *b) < 1e-9
+                        }
+                        (
+                            GeomSelector::TangentEdge { seed: a, angle_deg: aa, .. },
+                            GeomSelector::TangentEdge { seed: b, angle_deg: ab, .. },
+                        ) => omp::fe::geom::dist(*a, *b) < 1e-9 && (aa - ab).abs() < 1e-9,
+                        _ => false,
+                    });
+                if !dup {
+                    iface.selectors.push(s);
+                    st.resolved_key = 0;
+                    st.set_status(format!("Added 2D selector to '{}'", iface.name));
+                    discrete = true;
+                }
+            }
+        } else if st.step == GeomStep::Setup
+            && st.view2d.add_points
+            && let Some(fi) = sel_feat_idx
+        {
+            let p = snap_pt(s2w(rect, vc, sc, pp), snap_on, st.view2d.snap);
+            match &mut asset.features[fi].shape {
+                GeomOp::Polygon { pts } => {
+                    pts.push(v2_num(p));
+                    discrete = true;
+                }
+                GeomOp::Polyline { pts, .. } => {
+                    pts.push(v3_num([p[0], p[1], 0.0]));
+                    discrete = true;
+                }
+                GeomOp::Sketch { segs, .. } => {
+                    segs.push(Seg::Line { to: p });
+                    discrete = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    discrete
+}
+
+// ============================================================================
+// Helpers: node overrides, caching, 2D shape handle mapping, GeomOp/Selector UI
+// ============================================================================
+
+fn apply_node_edits(
+    asset: &mut GeometryAsset,
+    mesh: &Mesh,
+    iface_name: &str,
+    nodes_hit: &[u32],
+    polarity_add: bool,
+) {
+    let cur = asset
+        .node_overrides
+        .iter()
+        .find(|o| o.interface_name == iface_name)
+        .cloned()
+        .unwrap_or_else(|| omp::geom::NodeOverride {
+            interface_name: iface_name.to_string(),
+            ..Default::default()
+        });
+    let mut add_set: HashSet<u32> = cur.add_nodes.into_iter().collect();
+    let mut rem_set: HashSet<u32> = cur.remove_nodes.into_iter().collect();
+    for &n in nodes_hit {
+        if polarity_add {
+            rem_set.remove(&n);
+            add_set.insert(n);
+        } else {
+            add_set.remove(&n);
+            rem_set.insert(n);
+        }
+    }
+    let mut add_vec: Vec<u32> = add_set.into_iter().collect();
+    let mut rem_vec: Vec<u32> = rem_set.into_iter().collect();
+    add_vec.sort_unstable();
+    rem_vec.sort_unstable();
+    let ov = record_node_override(mesh, iface_name, add_vec, rem_vec);
+    if let Some(slot) = asset.node_overrides.iter_mut().find(|o| o.interface_name == iface_name) {
+        *slot = ov;
+    } else {
+        asset.node_overrides.push(ov);
+    }
+}
+
+fn patch_resolved_iface(
+    resolved: &mut [ResolvedInterface],
+    iface_name: &str,
+    nodes_hit: &[u32],
+    polarity_add: bool,
+) {
+    let Some(r) = resolved.iter_mut().find(|r| r.name == iface_name) else {
+        return;
+    };
+    let mut set: HashSet<u32> = r.nodes.iter().copied().collect();
+    for &n in nodes_hit {
+        if polarity_add {
+            set.insert(n);
+        } else {
+            set.remove(&n);
+        }
+    }
+    r.nodes = set.into_iter().collect();
+    r.nodes.sort_unstable();
+}
+
+fn hash_param_num(p: &ParamNum, h: &mut impl Hasher) {
+    match p {
+        ParamNum::Num(v) => {
+            0u8.hash(h);
+            v.to_bits().hash(h);
+        }
+        ParamNum::Expr(s) => {
+            1u8.hash(h);
+            s.hash(h);
+        }
+    }
+}
+
+fn hash_import_source(src: &ImportSource, h: &mut impl Hasher) {
+    src.path.hash(h);
+    src.sha256.hash(h);
+    src.embedded_b64.as_ref().map(|s| s.len()).hash(h);
+    src.scale.to_bits().hash(h);
+    for v in src.offset {
+        v.to_bits().hash(h);
+    }
+    src.crease.to_bits().hash(h);
+}
+
+fn hash_geom_op(op: &GeomOp, h: &mut impl Hasher) {
+    std::mem::discriminant(op).hash(h);
+    match op {
+        GeomOp::Line { a, b } => {
+            for p in a.iter().chain(b) {
+                hash_param_num(p, h);
+            }
+        }
+        GeomOp::Arc { center, start, axis, angle_deg } => {
+            for p in center.iter().chain(start).chain(axis) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(angle_deg, h);
+        }
+        GeomOp::Polyline { pts, closed } => {
+            closed.hash(h);
+            pts.len().hash(h);
+            for pt in pts {
+                for p in pt {
+                    hash_param_num(p, h);
+                }
+            }
+        }
+        GeomOp::Helix { center, axis, radius, pitch, turns } => {
+            for p in center.iter().chain(axis) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(radius, h);
+            hash_param_num(pitch, h);
+            hash_param_num(turns, h);
+        }
+        GeomOp::Spline { ctrl, closed, samples } => {
+            closed.hash(h);
+            samples.hash(h);
+            ctrl.len().hash(h);
+            for pt in ctrl {
+                for p in pt {
+                    hash_param_num(p, h);
+                }
+            }
+        }
+        GeomOp::PointsCsv { src }
+        | GeomOp::ShellMeshImport { src }
+        | GeomOp::SurfaceImport { src }
+        | GeomOp::VolumeImport { src } => hash_import_source(src, h),
+        GeomOp::Rect { center, size, angle_deg } => {
+            for p in center.iter().chain(size) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(angle_deg, h);
+        }
+        GeomOp::Circle { center, radius } => {
+            for p in center {
+                hash_param_num(p, h);
+            }
+            hash_param_num(radius, h);
+        }
+        GeomOp::Ellipse { center, semi, angle_deg } => {
+            for p in center.iter().chain(semi) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(angle_deg, h);
+        }
+        GeomOp::Polygon { pts } => {
+            pts.len().hash(h);
+            for pt in pts {
+                for p in pt {
+                    hash_param_num(p, h);
+                }
+            }
+        }
+        GeomOp::RegularPolygon { center, radius, sides, angle_deg } => {
+            for p in center {
+                hash_param_num(p, h);
+            }
+            hash_param_num(radius, h);
+            sides.hash(h);
+            hash_param_num(angle_deg, h);
+        }
+        GeomOp::AirfoilNaca { code, chord, origin, angle_deg, n_pts } => {
+            code.hash(h);
+            hash_param_num(chord, h);
+            for p in origin {
+                hash_param_num(p, h);
+            }
+            hash_param_num(angle_deg, h);
+            n_pts.hash(h);
+        }
+        GeomOp::Sketch { start, segs, closed } => {
+            for p in start {
+                hash_param_num(p, h);
+            }
+            closed.hash(h);
+            serde_json::to_string(segs).unwrap_or_default().hash(h);
+        }
+        GeomOp::Box { center, size, rot_deg } => {
+            for p in center.iter().chain(size).chain(rot_deg) {
+                hash_param_num(p, h);
+            }
+        }
+        GeomOp::Sphere { center, radius } => {
+            for p in center {
+                hash_param_num(p, h);
+            }
+            hash_param_num(radius, h);
+        }
+        GeomOp::Cylinder { a, b, radius } => {
+            for p in a.iter().chain(b) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(radius, h);
+        }
+        GeomOp::Cone { a, b, ra, rb } => {
+            for p in a.iter().chain(b) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(ra, h);
+            hash_param_num(rb, h);
+        }
+        GeomOp::Torus { center, axis, major, minor } => {
+            for p in center.iter().chain(axis) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(major, h);
+            hash_param_num(minor, h);
+        }
+        GeomOp::Ellipsoid { center, semi } => {
+            for p in center.iter().chain(semi) {
+                hash_param_num(p, h);
+            }
+        }
+        GeomOp::Extrude2D { profile, origin, rot_deg, dir } => {
+            hash_extrude_target(profile, h);
+            for p in origin.iter().chain(rot_deg).chain(dir) {
+                hash_param_num(p, h);
+            }
+        }
+        GeomOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => {
+            hash_extrude_target(profile, h);
+            for p in origin.iter().chain(rot_deg).chain(axis_origin).chain(axis_dir) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(angle_deg, h);
+        }
+        GeomOp::Transform { translate, rot_deg, scale } => {
+            for p in translate.iter().chain(rot_deg) {
+                hash_param_num(p, h);
+            }
+            hash_param_num(scale, h);
+        }
+        GeomOp::Fillet { edge_ids, radius } => {
+            edge_ids.hash(h);
+            hash_param_num(radius, h);
+        }
+        GeomOp::Chamfer { edge_ids, dist } => {
+            edge_ids.hash(h);
+            hash_param_num(dist, h);
+        }
+        GeomOp::CompoundPartition { targets } => targets.hash(h),
+        GeomOp::Unknown => {}
+    }
+}
+
+fn hash_extrude_target(t: &ExtrudeTarget, h: &mut impl Hasher) {
+    match t {
+        ExtrudeTarget::Inline { features } => {
+            0u8.hash(h);
+            features.len().hash(h);
+            for f in features {
+                hash_feature(f, h);
+            }
+        }
+        ExtrudeTarget::Profile { asset_id, profile } => {
+            1u8.hash(h);
+            asset_id.hash(h);
+            profile.hash(h);
+        }
+    }
+}
+
+fn hash_feature(f: &GeomFeature, h: &mut impl Hasher) {
+    f.id.hash(h);
+    f.name.hash(h);
+    f.enabled.hash(h);
+    f.op.hash(h);
+    f.region.hash(h);
+    hash_geom_op(&f.shape, h);
+}
+
+fn hash_asset_core(asset: &GeometryAsset, h: &mut impl Hasher) {
+    asset.dim.hash(h);
+    for x in asset.plane.origin.iter().chain(&asset.plane.rot) {
+        x.to_bits().hash(h);
+    }
+    asset.features.len().hash(h);
+    for f in &asset.features {
+        hash_feature(f, h);
+    }
+    asset.regions.len().hash(h);
+    for r in &asset.regions {
+        r.name.hash(h);
+        r.color.hash(h);
+        r.note.hash(h);
+    }
+}
+
+fn collect_sub_assets(asset: &GeometryAsset, all_assets: &[GeometryAsset]) -> Vec<GeometryAsset> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![asset.id];
+    let mut out = Vec::new();
+    fn scan_feats(feats: &[GeomFeature], stack: &mut Vec<u32>) {
+        for f in feats {
+            match &f.shape {
+                GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+                    ExtrudeTarget::Profile { asset_id, .. } => stack.push(*asset_id),
+                    ExtrudeTarget::Inline { features } => scan_feats(features, stack),
+                },
+                _ => {}
+            }
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let cur = if id == asset.id {
+            asset
+        } else if let Some(found) = all_assets.iter().find(|a| a.id == id) {
+            out.push(found.clone());
+            found
+        } else {
+            continue;
+        };
+        scan_feats(&cur.features, &mut stack);
+    }
+    out
+}
+
+fn hash_sub_assets(asset: &GeometryAsset, all_assets: &[GeometryAsset], h: &mut impl Hasher) {
+    let mut visited = HashSet::new();
+    let mut stack = vec![asset.id];
+    fn scan_feats(feats: &[GeomFeature], stack: &mut Vec<u32>) {
+        for f in feats {
+            match &f.shape {
+                GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+                    ExtrudeTarget::Profile { asset_id, .. } => stack.push(*asset_id),
+                    ExtrudeTarget::Inline { features } => scan_feats(features, stack),
+                },
+                _ => {}
+            }
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let cur = if id == asset.id {
+            asset
+        } else if let Some(found) = all_assets.iter().find(|a| a.id == id) {
+            found.id.hash(h);
+            hash_asset_core(found, h);
+            found
+        } else {
+            continue;
+        };
+        scan_feats(&cur.features, &mut stack);
+    }
+}
+
+fn hash_env(env: &ParamEnv, h: &mut impl Hasher) {
+    env.len().hash(h);
+    for (k, (v, u)) in env {
+        k.hash(h);
+        v.to_bits().hash(h);
+        u.hash(h);
+    }
+}
+
+fn eval_cache_key(asset: &GeometryAsset, all_assets: &[GeometryAsset], env: &ParamEnv) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_asset_core(asset, &mut h);
+    hash_env(env, &mut h);
+    hash_sub_assets(asset, all_assets, &mut h);
+    h.finish()
+}
+
+fn resolved_cache_key(asset: &GeometryAsset, mesh_key: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    mesh_key.hash(&mut h);
+    serde_json::to_string(&(&asset.interfaces, &asset.node_overrides, &asset.regions))
+        .unwrap_or_default()
+        .hash(&mut h);
+    h.finish()
+}
+
+fn mesh_job_key(asset: &GeometryAsset, all_assets: &[GeometryAsset], env: &ParamEnv) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_asset_core(asset, &mut h);
+    let spec = asset.effective_mesh_spec();
+    spec.enabled.hash(&mut h);
+    spec.shape.hash(&mut h);
+    spec.preset.hash(&mut h);
+    if spec.preset.is_none() {
+        spec.size.to_bits().hash(&mut h);
+        spec.min_size.to_bits().hash(&mut h);
+        spec.growth.to_bits().hash(&mut h);
+    }
+    spec.auto_refine.hash(&mut h);
+    spec.crease_angle.to_bits().hash(&mut h);
+    hash_env(env, &mut h);
+    hash_sub_assets(asset, all_assets, &mut h);
+    let digest_input = format!("{:016x}", h.finish());
+    sha256_hex(digest_input.as_bytes())
+}
+
+fn poll_or_start_eval(
+    ctx: &egui::Context,
+    st: &mut GeomEditorState,
+    asset: &GeometryAsset,
+    all_assets: &[GeometryAsset],
+    env: &ParamEnv,
+    key: u64,
+) -> Option<Result<Arc<EvalOutcome>, String>> {
+    if st.eval_key == key && st.eval_outcome.is_some() {
+        st.eval_want = None;
+        return st.eval_outcome.clone();
+    }
+
+    let mut finished = false;
+    if let Some((jk, _, rx, cancel)) = &st.eval_job {
+        if *jk != key {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        match rx.try_recv() {
+            Ok(res) => {
+                finished = true;
+                if *jk == key && !cancel.load(Ordering::Relaxed) {
+                    if let Ok(ref ok) = res {
+                        st.last_good_eval = Some(ok.clone());
+                    }
+                    st.eval_key = key;
+                    st.eval_outcome = Some(res);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                finished = true;
+                if *jk == key {
+                    st.eval_key = key;
+                    st.eval_outcome = Some(Err("geometry evaluation worker stopped unexpectedly".into()));
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if finished {
+        st.eval_job = None;
+    }
+
+    if (st.eval_key != key || st.eval_outcome.is_none()) && st.eval_job.is_none() {
+        if st.eval_want.as_ref().is_none_or(|(k, _)| *k != key) {
+            st.eval_want = Some((key, Instant::now()));
+        }
+        let waited = st.eval_want.as_ref().map_or(0.0, |w| w.1.elapsed().as_secs_f64());
+        if st.eval_immediate || waited >= 0.10 {
+            st.eval_immediate = false;
+            st.eval_want = None;
+            let (tx, rx) = channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let a_cl = asset.clone();
+            let sub_cl = collect_sub_assets(asset, all_assets);
+            let env_cl = env.clone();
+            let ctx_cl = ctx.clone();
+            let cflag = cancel.clone();
+            st.eval_job = std::thread::Builder::new()
+                .stack_size(32 << 20)
+                .spawn(move || {
+                    if !cflag.load(Ordering::Relaxed) {
+                        let res = eval_asset_cached(&a_cl, &env_cl, Some(&sub_cl));
+                        let _ = tx.send(res);
+                    }
+                    ctx_cl.request_repaint();
+                })
+                .ok()
+                .map(|_| (key, Instant::now(), rx, cancel));
+            if st.eval_job.is_none() {
+                st.eval_key = key;
+                st.eval_outcome = Some(Err("cannot spawn evaluation thread".into()));
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(35));
+        }
+    }
+
+    st.eval_outcome.clone()
+}
+
+fn poll_or_start_mesh(
+    ctx: &egui::Context,
+    st: &mut GeomEditorState,
+    asset: &GeometryAsset,
+    all_assets: &[GeometryAsset],
+    env: &ParamEnv,
+    key: &str,
+) -> Option<Result<Arc<Mesh>, String>> {
+    if !asset.mesh_spec.as_ref().is_some_and(|s| s.enabled) {
+        st.cancel_mesh_jobs();
+        return None;
+    }
+    if st.last_mesh_key == key
+        && let Some(m) = &st.last_mesh
+    {
+        st.mesh_want = None;
+        st.mesh_now = false;
+        return Some(Ok(m.clone()));
+    }
+    if !st.mesh_now
+        && let Some(m) = mesh_asset_ready_with_assets(asset, env, Some(all_assets))
+    {
+        st.mesh_want = None;
+        if let Some(j) = &st.mesh_job {
+            j.3.store(true, Ordering::Relaxed);
+        }
+        if st.last_mesh_key != key {
+            st.last_mesh_key = key.to_string();
+            st.last_quality = Some(compute_mesh_quality(&m));
+        }
+        st.last_mesh = Some(m.clone());
+        return Some(Ok(m));
+    }
+    if let Some((_, e)) = st.mesh_failed.as_ref().filter(|(k, _)| k == key) {
+        st.mesh_now = false;
+        return Some(Err(e.clone()));
+    }
+
+    let mut done: Option<Result<Arc<Mesh>, String>> = None;
+    let mut finished = false;
+    if let Some((k, _, rx, cancel)) = &st.mesh_job {
+        if k != key {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        match rx.try_recv() {
+            Ok(r) => {
+                finished = true;
+                if k == key && r.as_ref().err().is_none_or(|e| e != omp::fe::CANCELLED) {
+                    done = Some(r);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                finished = true;
+                if k == key {
+                    done = Some(Err("the meshing worker stopped unexpectedly".into()));
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if finished {
+        st.mesh_job = None;
+    }
+    if done.is_none() && st.mesh_job.is_none() {
+        if st.mesh_want.as_ref().is_none_or(|(k, _)| k != key) {
+            st.mesh_want = Some((key.to_string(), Instant::now()));
+        }
+        let waited = st.mesh_want.as_ref().map_or(0.0, |w| w.1.elapsed().as_secs_f64());
+        if st.mesh_now || waited >= 0.3 {
+            st.mesh_now = false;
+            st.mesh_want = None;
+            let (tx, rx) = channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let a_cl = asset.clone();
+            let sub_cl = collect_sub_assets(asset, all_assets);
+            let env_cl = env.clone();
+            let ctx_cl = ctx.clone();
+            let k_cl = key.to_string();
+            let flag = cancel.clone();
+            st.mesh_job = std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    let _ = tx.send(mesh_asset_with_assets(&a_cl, &env_cl, Some(&sub_cl), Some(&flag)));
+                    ctx_cl.request_repaint();
+                })
+                .ok()
+                .map(|_| (k_cl, Instant::now(), rx, cancel));
+            if st.mesh_job.is_none() {
+                done = Some(Err("cannot spawn meshing thread".into()));
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+    match done {
+        Some(Ok(m)) => {
+            st.last_mesh_key = key.to_string();
+            st.last_quality = Some(compute_mesh_quality(&m));
+            st.last_mesh = Some(m.clone());
+            Some(Ok(m))
+        }
+        Some(Err(e)) => {
+            st.mesh_failed = Some((key.to_string(), e.clone()));
+            Some(Err(e))
+        }
+        None => None,
+    }
+}
+
+fn geom_op_to_g2shape(op: &GeomOp, env: &ParamEnv) -> Option<G2Shape> {
+    match op {
+        GeomOp::Rect { center, size, angle_deg } => Some(G2Shape::Rect {
+            center: [center[0].eval_unit(env, "m").ok()?, center[1].eval_unit(env, "m").ok()?],
+            size: [size[0].eval_unit(env, "m").ok()?, size[1].eval_unit(env, "m").ok()?],
+            angle_deg: angle_deg.eval_unit(env, "deg").ok()?,
+        }),
+        GeomOp::Circle { center, radius } => Some(G2Shape::Circle {
+            center: [center[0].eval_unit(env, "m").ok()?, center[1].eval_unit(env, "m").ok()?],
+            radius: radius.eval_unit(env, "m").ok()?,
+        }),
+        GeomOp::RegularPolygon { center, radius, sides, angle_deg } => Some(G2Shape::RegularPolygon {
+            center: [center[0].eval_unit(env, "m").ok()?, center[1].eval_unit(env, "m").ok()?],
+            radius: radius.eval_unit(env, "m").ok()?,
+            sides: *sides,
+            angle_deg: angle_deg.eval_unit(env, "deg").ok()?,
+        }),
+        GeomOp::Polygon { pts } => Some(G2Shape::Polygon {
+            pts: pts
+                .iter()
+                .map(|p| Some([p[0].eval_unit(env, "m").ok()?, p[1].eval_unit(env, "m").ok()?]))
+                .collect::<Option<Vec<_>>>()?,
+        }),
+        GeomOp::Polyline { pts, closed } => Some(G2Shape::Polyline {
+            pts: pts
+                .iter()
+                .map(|p| Some([p[0].eval_unit(env, "m").ok()?, p[1].eval_unit(env, "m").ok()?]))
+                .collect::<Option<Vec<_>>>()?,
+            closed: *closed,
+        }),
+        GeomOp::Sketch { start, segs, closed } => Some(G2Shape::Sketch {
+            start: [start[0].eval_unit(env, "m").ok()?, start[1].eval_unit(env, "m").ok()?],
+            segs: segs.clone(),
+            closed: *closed,
+        }),
+        _ => None,
+    }
+}
+
+fn set_if_num(p: &mut ParamNum, val: f64) {
+    if let ParamNum::Num(slot) = p {
+        *slot = val;
+    }
+}
+
+fn is_expr(p: &ParamNum) -> bool {
+    matches!(p, ParamNum::Expr(_))
+}
+
+fn handle_is_fully_expr(op: &GeomOp, handle_idx: usize) -> bool {
+    match op {
+        GeomOp::Rect { center, size, .. } => match handle_idx {
+            0 => is_expr(&center[0]) && is_expr(&center[1]),
+            1 => is_expr(&size[0]),
+            2 => is_expr(&size[1]),
+            _ => false,
+        },
+        GeomOp::Circle { center, radius } => match handle_idx {
+            0 => is_expr(&center[0]) && is_expr(&center[1]),
+            1 => is_expr(radius),
+            _ => false,
+        },
+        GeomOp::RegularPolygon { center, radius, angle_deg, .. } => match handle_idx {
+            0 => is_expr(&center[0]) && is_expr(&center[1]),
+            1 => is_expr(radius) && is_expr(angle_deg),
+            _ => false,
+        },
+        GeomOp::Polygon { pts } => pts
+            .get(handle_idx)
+            .is_some_and(|p| is_expr(&p[0]) && is_expr(&p[1])),
+        GeomOp::Polyline { pts, .. } => pts
+            .get(handle_idx)
+            .is_some_and(|p| is_expr(&p[0]) && is_expr(&p[1])),
+        GeomOp::Sketch { start, .. } if handle_idx == 0 => is_expr(&start[0]) && is_expr(&start[1]),
+        _ => false,
+    }
+}
+
+fn handle_has_any_expr(op: &GeomOp, handle_idx: usize) -> bool {
+    match op {
+        GeomOp::Rect { center, size, .. } => match handle_idx {
+            0 => is_expr(&center[0]) || is_expr(&center[1]),
+            1 => is_expr(&size[0]),
+            2 => is_expr(&size[1]),
+            _ => false,
+        },
+        GeomOp::Circle { center, radius } => match handle_idx {
+            0 => is_expr(&center[0]) || is_expr(&center[1]),
+            1 => is_expr(radius),
+            _ => false,
+        },
+        GeomOp::RegularPolygon { center, radius, angle_deg, .. } => match handle_idx {
+            0 => is_expr(&center[0]) || is_expr(&center[1]),
+            1 => is_expr(radius) || is_expr(angle_deg),
+            _ => false,
+        },
+        GeomOp::Polygon { pts } => pts
+            .get(handle_idx)
+            .is_some_and(|p| is_expr(&p[0]) || is_expr(&p[1])),
+        GeomOp::Polyline { pts, .. } => pts
+            .get(handle_idx)
+            .is_some_and(|p| is_expr(&p[0]) || is_expr(&p[1])),
+        GeomOp::Sketch { start, .. } if handle_idx == 0 => is_expr(&start[0]) || is_expr(&start[1]),
+        _ => false,
+    }
+}
+
+fn apply_2d_handle(op: &mut GeomOp, env: &ParamEnv, handle_idx: usize, pos: P) {
+    let Some(mut g2) = geom_op_to_g2shape(op, env) else {
+        return;
+    };
+    g2.set_handle(handle_idx, pos);
+    match (op, g2) {
+        (
+            GeomOp::Rect { center, size, .. },
+            G2Shape::Rect { center: c, size: s, .. },
+        ) => match handle_idx {
+            0 => {
+                set_if_num(&mut center[0], c[0]);
+                set_if_num(&mut center[1], c[1]);
+            }
+            1 => set_if_num(&mut size[0], s[0]),
+            2 => set_if_num(&mut size[1], s[1]),
+            _ => {}
+        },
+        (
+            GeomOp::Circle { center, radius },
+            G2Shape::Circle { center: c, radius: r },
+        ) => match handle_idx {
+            0 => {
+                set_if_num(&mut center[0], c[0]);
+                set_if_num(&mut center[1], c[1]);
+            }
+            1 => set_if_num(radius, r),
+            _ => {}
+        },
+        (
+            GeomOp::RegularPolygon { center, radius, angle_deg, .. },
+            G2Shape::RegularPolygon { center: c, radius: r, angle_deg: a, .. },
+        ) => match handle_idx {
+            0 => {
+                set_if_num(&mut center[0], c[0]);
+                set_if_num(&mut center[1], c[1]);
+            }
+            1 => {
+                set_if_num(radius, r);
+                set_if_num(angle_deg, a);
+            }
+            _ => {}
+        },
+        (GeomOp::Polygon { pts }, G2Shape::Polygon { pts: np }) => {
+            if let (Some(pt), Some(&npt)) = (pts.get_mut(handle_idx), np.get(handle_idx)) {
+                set_if_num(&mut pt[0], npt[0]);
+                set_if_num(&mut pt[1], npt[1]);
+            }
+        }
+        (GeomOp::Polyline { pts, .. }, G2Shape::Polyline { pts: np, .. }) => {
+            if let (Some(pt), Some(&npt)) = (pts.get_mut(handle_idx), np.get(handle_idx)) {
+                set_if_num(&mut pt[0], npt[0]);
+                set_if_num(&mut pt[1], npt[1]);
+                // Preserve pt[2]
+            }
+        }
+        (GeomOp::Sketch { start, segs, .. }, G2Shape::Sketch { start: ns, segs: nsegs, .. }) => {
+            if handle_idx == 0 {
+                set_if_num(&mut start[0], ns[0]);
+                set_if_num(&mut start[1], ns[1]);
+            } else {
+                *segs = nsegs;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_modifier(op: &GeomOp) -> bool {
+    matches!(
+        op,
+        GeomOp::Transform { .. }
+            | GeomOp::Fillet { .. }
+            | GeomOp::Chamfer { .. }
+            | GeomOp::CompoundPartition { .. }
+    )
+}
+
+fn geom_op_name(op: &GeomOp) -> &'static str {
+    match op {
+        GeomOp::Line { .. } => "Line",
+        GeomOp::Arc { .. } => "Arc",
+        GeomOp::Polyline { .. } => "Polyline",
+        GeomOp::Helix { .. } => "Helix",
+        GeomOp::Spline { .. } => "Spline",
+        GeomOp::PointsCsv { .. } => "Points CSV",
+        GeomOp::Rect { .. } => "Rectangle",
+        GeomOp::Circle { .. } => "Circle",
+        GeomOp::Ellipse { .. } => "Ellipse",
+        GeomOp::Polygon { .. } => "Polygon",
+        GeomOp::RegularPolygon { .. } => "Regular Polygon",
+        GeomOp::AirfoilNaca { .. } => "NACA Airfoil",
+        GeomOp::Sketch { closed: true, .. } => "Sketch",
+        GeomOp::Sketch { closed: false, .. } => "Profile (Open)",
+        GeomOp::ShellMeshImport { .. } => "Shell Mesh Import",
+        GeomOp::Box { .. } => "Box",
+        GeomOp::Sphere { .. } => "Sphere",
+        GeomOp::Cylinder { .. } => "Cylinder",
+        GeomOp::Cone { .. } => "Cone",
+        GeomOp::Torus { .. } => "Torus",
+        GeomOp::Ellipsoid { .. } => "Ellipsoid",
+        GeomOp::Extrude2D { .. } => "Extrude 2D",
+        GeomOp::Revolve2D { .. } => "Revolve 2D",
+        GeomOp::SurfaceImport { .. } => "Surface Import",
+        GeomOp::VolumeImport { .. } => "Volume Import",
+        GeomOp::Transform { .. } => "Transform",
+        GeomOp::Fillet { .. } => "Fillet",
+        GeomOp::Chamfer { .. } => "Chamfer",
+        GeomOp::CompoundPartition { .. } => "Compound Partition",
+        GeomOp::Unknown => "Unknown (newer version)",
+    }
+}
+
+fn feature_templates(dim: GeomDim) -> Vec<(&'static str, GeomOp, BoolOpOrMod)> {
+    match dim {
+        GeomDim::D1 => vec![
+            ("Line", GeomOp::Line { a: v3_num([0.0; 3]), b: v3_num([1.0, 0.0, 0.0]) }, BoolOpOrMod::Union),
+            ("Arc", GeomOp::Arc { center: v3_num([0.0; 3]), start: v3_num([0.5, 0.0, 0.0]), axis: v3_num([0.0, 0.0, 1.0]), angle_deg: ParamNum::Num(90.0) }, BoolOpOrMod::Union),
+            ("Polyline", GeomOp::Polyline { pts: vec![v3_num([0.0; 3]), v3_num([0.5, 0.2, 0.0]), v3_num([1.0, 0.0, 0.0])], closed: false }, BoolOpOrMod::Union),
+            ("Helix", GeomOp::Helix { center: v3_num([0.0; 3]), axis: v3_num([0.0, 0.0, 1.0]), radius: ParamNum::Num(0.1), pitch: ParamNum::Num(0.05), turns: ParamNum::Num(3.0) }, BoolOpOrMod::Union),
+            ("Spline", GeomOp::Spline { ctrl: vec![v3_num([0.0; 3]), v3_num([0.4, 0.2, 0.0]), v3_num([0.8, -0.1, 0.0]), v3_num([1.2, 0.0, 0.0])], closed: false, samples: 48 }, BoolOpOrMod::Union),
+            ("Points CSV", GeomOp::PointsCsv { src: ImportSource::default() }, BoolOpOrMod::Union),
+            ("Transform", GeomOp::Transform { translate: v3_num([0.0; 3]), rot_deg: v3_num([0.0; 3]), scale: ParamNum::Num(1.0) }, BoolOpOrMod::Modify),
+        ],
+        GeomDim::D2 => vec![
+            ("Rectangle", GeomOp::Rect { center: v2_num([0.0, 0.0]), size: v2_num([0.4, 0.2]), angle_deg: ParamNum::Num(0.0) }, BoolOpOrMod::Union),
+            ("Circle", GeomOp::Circle { center: v2_num([0.0, 0.0]), radius: ParamNum::Num(0.15) }, BoolOpOrMod::Union),
+            ("Ellipse", GeomOp::Ellipse { center: v2_num([0.0, 0.0]), semi: v2_num([0.2, 0.1]), angle_deg: ParamNum::Num(0.0) }, BoolOpOrMod::Union),
+            ("Polygon", GeomOp::Polygon { pts: vec![v2_num([-0.2, -0.1]), v2_num([0.2, -0.1]), v2_num([0.0, 0.2])] }, BoolOpOrMod::Union),
+            ("Regular Polygon", GeomOp::RegularPolygon { center: v2_num([0.0, 0.0]), radius: ParamNum::Num(0.15), sides: 6, angle_deg: ParamNum::Num(0.0) }, BoolOpOrMod::Union),
+            ("NACA Airfoil", GeomOp::AirfoilNaca { code: "0012".into(), chord: ParamNum::Num(0.2), origin: v2_num([0.0, 0.0]), angle_deg: ParamNum::Num(0.0), n_pts: 80 }, BoolOpOrMod::Union),
+            ("Sketch (Closed)", GeomOp::Sketch { start: v2_num([-0.15, 0.0]), segs: vec![Seg::Arc { mid: [0.0, 0.15], to: [0.15, 0.0] }, Seg::Line { to: [-0.15, 0.0] }], closed: true }, BoolOpOrMod::Union),
+            ("Profile (Open)", GeomOp::Sketch { start: v2_num([0.0, 0.05]), segs: vec![Seg::Line { to: [0.3, 0.1] }], closed: false }, BoolOpOrMod::Union),
+            ("Shell Mesh Import", GeomOp::ShellMeshImport { src: ImportSource::default() }, BoolOpOrMod::Union),
+            ("Transform", GeomOp::Transform { translate: v3_num([0.0; 3]), rot_deg: v3_num([0.0; 3]), scale: ParamNum::Num(1.0) }, BoolOpOrMod::Modify),
+        ],
+        GeomDim::D3 => vec![
+            ("Box", GeomOp::Box { center: v3_num([0.0; 3]), size: v3_num([0.2, 0.1, 0.1]), rot_deg: v3_num([0.0; 3]) }, BoolOpOrMod::Union),
+            ("Sphere", GeomOp::Sphere { center: v3_num([0.0; 3]), radius: ParamNum::Num(0.1) }, BoolOpOrMod::Union),
+            ("Cylinder", GeomOp::Cylinder { a: v3_num([0.0, 0.0, -0.05]), b: v3_num([0.0, 0.0, 0.05]), radius: ParamNum::Num(0.05) }, BoolOpOrMod::Union),
+            ("Cone", GeomOp::Cone { a: v3_num([0.0, 0.0, -0.05]), b: v3_num([0.0, 0.0, 0.05]), ra: ParamNum::Num(0.06), rb: ParamNum::Num(0.02) }, BoolOpOrMod::Union),
+            ("Torus", GeomOp::Torus { center: v3_num([0.0; 3]), axis: v3_num([0.0, 0.0, 1.0]), major: ParamNum::Num(0.1), minor: ParamNum::Num(0.03) }, BoolOpOrMod::Union),
+            ("Ellipsoid", GeomOp::Ellipsoid { center: v3_num([0.0; 3]), semi: v3_num([0.1, 0.06, 0.04]) }, BoolOpOrMod::Union),
+            ("Extrude 2D", GeomOp::Extrude2D {
+                profile: Box::new(ExtrudeTarget::Inline { features: vec![GeomFeature { id: 1, name: "rect".into(), enabled: true, op: BoolOpOrMod::Union, region: None, shape: GeomOp::Rect { center: v2_num([0.0, 0.0]), size: v2_num([0.1, 0.1]), angle_deg: ParamNum::Num(0.0) } }] }),
+                origin: v3_num([0.0; 3]),
+                rot_deg: v3_num([0.0; 3]),
+                dir: v3_num([0.0, 0.0, 0.2]),
+            }, BoolOpOrMod::Union),
+            ("Revolve 2D", GeomOp::Revolve2D {
+                profile: Box::new(ExtrudeTarget::Inline { features: vec![GeomFeature { id: 1, name: "rect".into(), enabled: true, op: BoolOpOrMod::Union, region: None, shape: GeomOp::Rect { center: v2_num([0.1, 0.0]), size: v2_num([0.04, 0.08]), angle_deg: ParamNum::Num(0.0) } }] }),
+                origin: v3_num([0.0; 3]),
+                rot_deg: v3_num([0.0; 3]),
+                axis_origin: v3_num([0.0; 3]),
+                axis_dir: v3_num([0.0, 1.0, 0.0]),
+                angle_deg: ParamNum::Num(360.0),
+            }, BoolOpOrMod::Union),
+            ("Surface Import", GeomOp::SurfaceImport { src: ImportSource::default() }, BoolOpOrMod::Union),
+            ("Volume Import", GeomOp::VolumeImport { src: ImportSource::default() }, BoolOpOrMod::Union),
+            ("Transform", GeomOp::Transform { translate: v3_num([0.0; 3]), rot_deg: v3_num([0.0; 3]), scale: ParamNum::Num(1.0) }, BoolOpOrMod::Modify),
+            ("Fillet", GeomOp::Fillet { edge_ids: Vec::new(), radius: ParamNum::Num(0.005) }, BoolOpOrMod::Modify),
+            ("Chamfer", GeomOp::Chamfer { edge_ids: Vec::new(), dist: ParamNum::Num(0.005) }, BoolOpOrMod::Modify),
+            ("Compound Partition", GeomOp::CompoundPartition { targets: Vec::new() }, BoolOpOrMod::Partition),
+        ],
+    }
+}
+
+fn param_num_edit(ui: &mut egui::Ui, p: &mut ParamNum, unit: &str, ex: &ExprCtx) -> bool {
+    let mut discrete = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        match p {
+            ParamNum::Num(v) => {
+                if unit.is_empty() {
+                    num_edit(ui, v);
+                } else {
+                    let uid = ui.scope_id().with("pnum_unit");
+                    let mut disp = ui.data_mut(|d| d.get_temp::<String>(uid)).unwrap_or_default();
+                    let disp_before = disp.clone();
+                    props::num_with_unit(ui, uid, v, unit, &mut disp);
+                    if disp != disp_before {
+                        ui.data_mut(|d| d.insert_temp(uid, disp));
+                    }
+                }
+                if ui
+                    .small_button("fx")
+                    .on_hover_text("Enter parametric expression using Case Setup parameters or [units]")
+                    .clicked()
+                {
+                    *p = ParamNum::Expr(v.to_string());
+                    discrete = true;
+                }
+            }
+            ParamNum::Expr(s) => {
+                expr_edit(ui, s, ex, unit, 92.0, "expr");
+                let eval_res = ex.cases.eval_attr(s, ex.case, unit);
+                let valid = eval_res.as_ref().is_ok_and(|v| v.is_finite());
+                let btn = ui
+                    .add_enabled(valid, egui::Button::new("#").small())
+                    .on_hover_text("Switch back to fixed number")
+                    .on_disabled_hover_text(match &eval_res {
+                        Ok(_) => "Cannot convert: expression evaluates to a non-finite value".to_string(),
+                        Err(e) => format!("Cannot convert: {e}"),
+                    });
+                if btn.clicked()
+                    && let Ok(v) = eval_res
+                    && v.is_finite()
+                {
+                    *p = ParamNum::Num(v);
+                    discrete = true;
+                }
+            }
+        }
+    });
+    discrete
+}
+
+fn param_v2_edit(ui: &mut egui::Ui, label: &str, v: &mut ParamV2, unit: &str, ex: &ExprCtx) -> bool {
+    let mut discrete = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(label).small());
+        discrete |= param_num_edit(ui, &mut v[0], unit, ex);
+        discrete |= param_num_edit(ui, &mut v[1], unit, ex);
+    });
+    discrete
+}
+
+fn param_v3_edit(ui: &mut egui::Ui, label: &str, v: &mut ParamV3, unit: &str, ex: &ExprCtx) -> bool {
+    let mut discrete = false;
+    ui.label(RichText::new(label).small());
+    ui.horizontal_wrapped(|ui| {
+        discrete |= param_num_edit(ui, &mut v[0], unit, ex);
+        discrete |= param_num_edit(ui, &mut v[1], unit, ex);
+        discrete |= param_num_edit(ui, &mut v[2], unit, ex);
+    });
+    discrete
+}
+
+fn import_source_editor(
+    ui: &mut egui::Ui,
+    src: &mut ImportSource,
+    feat_id: u32,
+    ext: &[&str],
+    embed: bool,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut discrete = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("file").small());
+        ui.add(egui::TextEdit::singleline(&mut src.path).desired_width(135.0).hint_text("path"));
+        if ui
+            .add(egui::Button::new(icons::atom_sized(ic::FOLDER_OPEN, 14.0)).small())
+            .on_hover_text("Browse…")
+            .clicked()
+        {
+            let mut d = rfd::FileDialog::new();
+            if !ext.is_empty() {
+                d = d.add_filter("Geometry", ext);
+            }
+            if let Some(p) = d.pick_file() {
+                src.path = p.display().to_string();
+                if embed {
+                    actions.push(InspectorAction::ReloadImport {
+                        feat_id,
+                        path: p,
+                        embed: true,
+                    });
+                } else {
+                    src.embedded_b64 = None;
+                    src.sha256 = None;
+                    discrete = true;
+                }
+            }
+        }
+        if !src.path.is_empty()
+            && ui
+                .add(egui::Button::new(icons::atom_sized(ic::RELOAD, 14.0)).small())
+                .on_hover_text(if embed {
+                    "Reload file from disk and refresh embedded bytes"
+                } else {
+                    "Refresh path-based import (clear embedded bytes)"
+                })
+                .clicked()
+        {
+            if embed {
+                actions.push(InspectorAction::ReloadImport {
+                    feat_id,
+                    path: PathBuf::from(&src.path),
+                    embed: true,
+                });
+            } else {
+                src.embedded_b64 = None;
+                src.sha256 = None;
+                discrete = true;
+            }
+        }
+    });
+    if src.embedded_b64.is_some() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Embedded in model").small().weak());
+            if ui.small_button("Unembed").clicked() {
+                src.embedded_b64 = None;
+                src.sha256 = None;
+                discrete = true;
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("scale").small());
+        num_edit(ui, &mut src.scale);
+        ui.label(RichText::new("crease°").small());
+        num_edit(ui, &mut src.crease);
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("offset").small());
+        for val in &mut src.offset {
+            num_edit(ui, val);
+        }
+    });
+    discrete
+}
+
+#[allow(clippy::too_many_arguments)]
+fn geom_op_editor(
+    ui: &mut egui::Ui,
+    shape: &mut GeomOp,
+    feat_id: u32,
+    all_assets: &[GeometryAsset],
+    self_id: u32,
+    feature_choices: &[(u32, String)],
+    st: &mut GeomEditorState,
+    ex: &ExprCtx,
+) -> (bool, Vec<InspectorAction>) {
+    let mut discrete = false;
+    let mut actions = Vec::new();
+    let embed = st.embed_imports;
+    match shape {
+        GeomOp::Line { .. }
+        | GeomOp::Arc { .. }
+        | GeomOp::Polyline { .. }
+        | GeomOp::Helix { .. }
+        | GeomOp::Spline { .. }
+        | GeomOp::PointsCsv { .. } => {
+            discrete |= geom_op_1d_editor(ui, shape, feat_id, embed, ex, &mut actions);
+        }
+        GeomOp::Rect { .. }
+        | GeomOp::Circle { .. }
+        | GeomOp::Ellipse { .. }
+        | GeomOp::Polygon { .. }
+        | GeomOp::RegularPolygon { .. }
+        | GeomOp::AirfoilNaca { .. }
+        | GeomOp::Sketch { .. }
+        | GeomOp::ShellMeshImport { .. } => {
+            discrete |= geom_op_2d_editor(ui, shape, feat_id, embed, ex, &mut actions);
+        }
+        GeomOp::Box { .. }
+        | GeomOp::Sphere { .. }
+        | GeomOp::Cylinder { .. }
+        | GeomOp::Cone { .. }
+        | GeomOp::Torus { .. }
+        | GeomOp::Ellipsoid { .. }
+        | GeomOp::Extrude2D { .. }
+        | GeomOp::Revolve2D { .. }
+        | GeomOp::SurfaceImport { .. }
+        | GeomOp::VolumeImport { .. } => {
+            discrete |= geom_op_3d_editor(ui, shape, feat_id, all_assets, self_id, st, ex, &mut actions);
+        }
+        GeomOp::Transform { .. }
+        | GeomOp::Fillet { .. }
+        | GeomOp::Chamfer { .. }
+        | GeomOp::CompoundPartition { .. } => {
+            discrete |= geom_op_mod_editor(ui, shape, feat_id, self_id, feature_choices, st, ex);
+        }
+        GeomOp::Unknown => {
+            ui.label(
+                RichText::new("Unknown operation from a newer version; left unmodified.")
+                    .small()
+                    .color(theme::warn(ui.visuals().dark_mode)),
+            );
+        }
+    }
+    (discrete, actions)
+}
+
+fn geom_op_1d_editor(
+    ui: &mut egui::Ui,
+    shape: &mut GeomOp,
+    feat_id: u32,
+    embed: bool,
+    ex: &ExprCtx,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut discrete = false;
+    match shape {
+        GeomOp::Line { a, b } => {
+            discrete |= param_v3_edit(ui, "A [m]", a, "m", ex);
+            discrete |= param_v3_edit(ui, "B [m]", b, "m", ex);
+        }
+        GeomOp::Arc { center, start, axis, angle_deg } => {
+            discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
+            discrete |= param_v3_edit(ui, "start [m]", start, "m", ex);
+            discrete |= param_v3_edit(ui, "axis", axis, "", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("angle°").small());
+                discrete |= param_num_edit(ui, angle_deg, "deg", ex);
+            });
+        }
+        GeomOp::Polyline { pts, closed } => {
+            if ui.checkbox(closed, "Closed").changed() {
+                discrete = true;
+            }
+            let mut rm = None;
+            for (k, p) in pts.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("p{k}")).small());
+                    discrete |= param_num_edit(ui, &mut p[0], "m", ex);
+                    discrete |= param_num_edit(ui, &mut p[1], "m", ex);
+                    discrete |= param_num_edit(ui, &mut p[2], "m", ex);
+                    if ui.small_button("×").clicked() {
+                        rm = Some(k);
+                    }
+                });
+            }
+            if let Some(k) = rm.filter(|_| pts.len() > 2) {
+                pts.remove(k);
+                discrete = true;
+            }
+            if ui.small_button("+ point").clicked() {
+                pts.push(v3_num([0.1, 0.0, 0.0]));
+                discrete = true;
+            }
+        }
+        GeomOp::Helix { center, axis, radius, pitch, turns } => {
+            discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
+            discrete |= param_v3_edit(ui, "axis", axis, "", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("radius [m]").small());
+                discrete |= param_num_edit(ui, radius, "m", ex);
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("pitch [m]").small());
+                discrete |= param_num_edit(ui, pitch, "m", ex);
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("turns").small());
+                discrete |= param_num_edit(ui, turns, "", ex);
+            });
+        }
+        GeomOp::Spline { ctrl, closed, samples } => {
+            if ui.checkbox(closed, "Closed").changed() {
+                discrete = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("samples").small());
+                ui.add(egui::DragValue::new(samples).range(8..=500));
+            });
+            let mut rm = None;
+            for (k, p) in ctrl.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("c{k}")).small());
+                    discrete |= param_num_edit(ui, &mut p[0], "m", ex);
+                    discrete |= param_num_edit(ui, &mut p[1], "m", ex);
+                    discrete |= param_num_edit(ui, &mut p[2], "m", ex);
+                    if ui.small_button("×").clicked() {
+                        rm = Some(k);
+                    }
+                });
+            }
+            if let Some(k) = rm.filter(|_| ctrl.len() > 2) {
+                ctrl.remove(k);
+                discrete = true;
+            }
+            if ui.small_button("+ control pt").clicked() {
+                ctrl.push(v3_num([0.2, 0.0, 0.0]));
+                discrete = true;
+            }
+        }
+        GeomOp::PointsCsv { src } => {
+            discrete |= import_source_editor(ui, src, feat_id, &["csv", "txt", "dat"], embed, actions);
+        }
+        _ => {}
+    }
+    discrete
+}
+
+fn geom_op_2d_editor(
+    ui: &mut egui::Ui,
+    shape: &mut GeomOp,
+    feat_id: u32,
+    embed: bool,
+    ex: &ExprCtx,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut discrete = false;
+    match shape {
+        GeomOp::Rect { center, size, angle_deg } => {
+            discrete |= param_v2_edit(ui, "center [m]", center, "m", ex);
+            discrete |= param_v2_edit(ui, "size [m]", size, "m", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("angle°").small());
+                discrete |= param_num_edit(ui, angle_deg, "deg", ex);
+            });
+        }
+        GeomOp::Circle { center, radius } => {
+            discrete |= param_v2_edit(ui, "center [m]", center, "m", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("radius [m]").small());
+                discrete |= param_num_edit(ui, radius, "m", ex);
+            });
+        }
+        GeomOp::Ellipse { center, semi, angle_deg } => {
+            discrete |= param_v2_edit(ui, "center [m]", center, "m", ex);
+            discrete |= param_v2_edit(ui, "semi [m]", semi, "m", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("angle°").small());
+                discrete |= param_num_edit(ui, angle_deg, "deg", ex);
+            });
+        }
+        GeomOp::Polygon { pts } => {
+            let mut rm = None;
+            for (k, p) in pts.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("p{k}")).small());
+                    discrete |= param_num_edit(ui, &mut p[0], "m", ex);
+                    discrete |= param_num_edit(ui, &mut p[1], "m", ex);
+                    if ui.small_button("×").clicked() {
+                        rm = Some(k);
+                    }
+                });
+            }
+            if let Some(k) = rm.filter(|_| pts.len() > 3) {
+                pts.remove(k);
+                discrete = true;
+            }
+            if ui.small_button("+ vertex").clicked() {
+                pts.push(v2_num([0.1, 0.1]));
+                discrete = true;
+            }
+        }
+        GeomOp::RegularPolygon { center, radius, sides, angle_deg } => {
+            discrete |= param_v2_edit(ui, "center [m]", center, "m", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("radius [m]").small());
+                discrete |= param_num_edit(ui, radius, "m", ex);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("sides").small());
+                ui.add(egui::DragValue::new(sides).range(3..=256));
+                ui.label(RichText::new("angle°").small());
+                discrete |= param_num_edit(ui, angle_deg, "deg", ex);
+            });
+        }
+        GeomOp::AirfoilNaca { code, chord, origin, angle_deg, n_pts } => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("NACA").small());
+                ui.add(egui::TextEdit::singleline(code).desired_width(70.0));
+                ui.label(RichText::new("pts").small());
+                ui.add(egui::DragValue::new(n_pts).range(16..=400));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("chord [m]").small());
+                discrete |= param_num_edit(ui, chord, "m", ex);
+                ui.label(RichText::new("angle°").small());
+                discrete |= param_num_edit(ui, angle_deg, "deg", ex);
+            });
+            discrete |= param_v2_edit(ui, "origin [m]", origin, "m", ex);
+        }
+        GeomOp::Sketch { start, segs, closed } => {
+            if ui.checkbox(closed, "Closed (region) instead of open profile").changed() {
+                discrete = true;
+            }
+            discrete |= param_v2_edit(ui, "start [m]", start, "m", ex);
+            let mut rm = None;
+            for (k, s) in segs.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}. {}", k + 1, s.kind())).small().strong());
+                    if ui.small_button("×").clicked() {
+                        rm = Some(k);
+                    }
+                });
+                match s {
+                    Seg::Line { to } => {
+                        ui.horizontal(|ui| {
+                            ui.label("to");
+                            num_edit(ui, &mut to[0]);
+                            num_edit(ui, &mut to[1]);
+                        });
+                    }
+                    Seg::Arc { mid, to } => {
+                        ui.horizontal(|ui| {
+                            ui.label("mid");
+                            num_edit(ui, &mut mid[0]);
+                            num_edit(ui, &mut mid[1]);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("to");
+                            num_edit(ui, &mut to[0]);
+                            num_edit(ui, &mut to[1]);
+                        });
+                    }
+                    Seg::Quad { c, to } => {
+                        ui.horizontal(|ui| {
+                            ui.label("ctrl");
+                            num_edit(ui, &mut c[0]);
+                            num_edit(ui, &mut c[1]);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("to");
+                            num_edit(ui, &mut to[0]);
+                            num_edit(ui, &mut to[1]);
+                        });
+                    }
+                    Seg::Cubic { c1, c2, to } => {
+                        ui.horizontal(|ui| {
+                            ui.label("c1");
+                            num_edit(ui, &mut c1[0]);
+                            num_edit(ui, &mut c1[1]);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("c2");
+                            num_edit(ui, &mut c2[0]);
+                            num_edit(ui, &mut c2[1]);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("to");
+                            num_edit(ui, &mut to[0]);
+                            num_edit(ui, &mut to[1]);
+                        });
+                    }
+                    Seg::Spline { through } => {
+                        for p in through.iter_mut() {
+                            ui.horizontal(|ui| {
+                                num_edit(ui, &mut p[0]);
+                                num_edit(ui, &mut p[1]);
+                            });
+                        }
+                        if ui.small_button("+ spline pt").clicked() {
+                            let l = through.last().copied().unwrap_or([0.0, 0.0]);
+                            through.push([l[0] + 0.05, l[1]]);
+                            discrete = true;
+                        }
+                    }
+                }
+            }
+            if let Some(k) = rm {
+                segs.remove(k);
+                discrete = true;
+            }
+            let last = segs.last().map(|s| s.end()).unwrap_or([0.0, 0.0]);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Add seg:").small());
+                if ui.small_button("Line").clicked() {
+                    segs.push(Seg::Line { to: [last[0] + 0.1, last[1]] });
+                    discrete = true;
+                }
+                if ui.small_button("Arc").clicked() {
+                    segs.push(Seg::Arc { mid: [last[0] + 0.05, last[1] + 0.05], to: [last[0] + 0.1, last[1]] });
+                    discrete = true;
+                }
+                if ui.small_button("Quad").clicked() {
+                    segs.push(Seg::Quad { c: [last[0] + 0.05, last[1] + 0.05], to: [last[0] + 0.1, last[1]] });
+                    discrete = true;
+                }
+                if ui.small_button("Cubic").clicked() {
+                    segs.push(Seg::Cubic { c1: [last[0] + 0.03, last[1] + 0.05], c2: [last[0] + 0.07, last[1] + 0.05], to: [last[0] + 0.1, last[1]] });
+                    discrete = true;
+                }
+            });
+        }
+        GeomOp::ShellMeshImport { src } => {
+            discrete |= import_source_editor(ui, src, feat_id, &["stl", "obj", "msh", "inp"], embed, actions);
+        }
+        _ => {}
+    }
+    discrete
+}
+
+#[allow(clippy::too_many_arguments)]
+fn geom_op_3d_editor(
+    ui: &mut egui::Ui,
+    shape: &mut GeomOp,
+    feat_id: u32,
+    all_assets: &[GeometryAsset],
+    self_id: u32,
+    st: &mut GeomEditorState,
+    ex: &ExprCtx,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut discrete = false;
+    let embed = st.embed_imports;
+    match shape {
+        GeomOp::Box { center, size, rot_deg } => {
+            discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
+            discrete |= param_v3_edit(ui, "size [m]", size, "m", ex);
+            discrete |= param_v3_edit(ui, "rot [deg]", rot_deg, "deg", ex);
+        }
+        GeomOp::Sphere { center, radius } => {
+            discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("radius [m]").small());
+                discrete |= param_num_edit(ui, radius, "m", ex);
+            });
+        }
+        GeomOp::Cylinder { a, b, radius } => {
+            discrete |= param_v3_edit(ui, "end A [m]", a, "m", ex);
+            discrete |= param_v3_edit(ui, "end B [m]", b, "m", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("radius [m]").small());
+                discrete |= param_num_edit(ui, radius, "m", ex);
+            });
+        }
+        GeomOp::Cone { a, b, ra, rb } => {
+            discrete |= param_v3_edit(ui, "end A [m]", a, "m", ex);
+            discrete |= param_v3_edit(ui, "end B [m]", b, "m", ex);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("rA [m]").small());
+                discrete |= param_num_edit(ui, ra, "m", ex);
+                ui.label(RichText::new("rB [m]").small());
+                discrete |= param_num_edit(ui, rb, "m", ex);
+            });
+        }
+        GeomOp::Torus { center, axis, major, minor } => {
+            discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
+            discrete |= param_v3_edit(ui, "axis", axis, "", ex);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("major R").small());
+                discrete |= param_num_edit(ui, major, "m", ex);
+                ui.label(RichText::new("minor r").small());
+                discrete |= param_num_edit(ui, minor, "m", ex);
+            });
+        }
+        GeomOp::Ellipsoid { center, semi } => {
+            discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
+            discrete |= param_v3_edit(ui, "semi [m]", semi, "m", ex);
+        }
+        GeomOp::Extrude2D { profile, origin, rot_deg, dir } => {
+            discrete |= extrude_target_editor(ui, profile, feat_id, all_assets, self_id, st, ex, actions);
+            discrete |= param_v3_edit(ui, "origin [m]", origin, "m", ex);
+            discrete |= param_v3_edit(ui, "rot [deg]", rot_deg, "deg", ex);
+            discrete |= param_v3_edit(ui, "dir [m]", dir, "m", ex);
+        }
+        GeomOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => {
+            discrete |= extrude_target_editor(ui, profile, feat_id, all_assets, self_id, st, ex, actions);
+            discrete |= param_v3_edit(ui, "origin [m]", origin, "m", ex);
+            discrete |= param_v3_edit(ui, "rot [deg]", rot_deg, "deg", ex);
+            discrete |= param_v3_edit(ui, "axis origin [m]", axis_origin, "m", ex);
+            discrete |= param_v3_edit(ui, "axis dir", axis_dir, "", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("angle°").small());
+                discrete |= param_num_edit(ui, angle_deg, "deg", ex);
+            });
+        }
+        GeomOp::SurfaceImport { src } => {
+            discrete |= import_source_editor(
+                ui,
+                src,
+                feat_id,
+                &["step", "stp", "iges", "igs", "brep", "brp", "stl", "obj"],
+                embed,
+                actions,
+            );
+        }
+        GeomOp::VolumeImport { src } => {
+            discrete |= import_source_editor(
+                ui,
+                src,
+                feat_id,
+                &["msh", "inp", "node", "ele"],
+                embed,
+                actions,
+            );
+        }
+        _ => {}
+    }
+    discrete
+}
+
+fn geom_op_mod_editor(
+    ui: &mut egui::Ui,
+    shape: &mut GeomOp,
+    feat_id: u32,
+    self_id: u32,
+    feature_choices: &[(u32, String)],
+    st: &mut GeomEditorState,
+    ex: &ExprCtx,
+) -> bool {
+    let mut discrete = false;
+    match shape {
+        GeomOp::Transform { translate, rot_deg, scale } => {
+            discrete |= param_v3_edit(ui, "translate [m]", translate, "m", ex);
+            discrete |= param_v3_edit(ui, "rot [deg]", rot_deg, "deg", ex);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("scale").small());
+                discrete |= param_num_edit(ui, scale, "", ex);
+            });
+        }
+        GeomOp::Fillet { edge_ids, radius } => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("radius [m]").small());
+                discrete |= param_num_edit(ui, radius, "m", ex);
+            });
+            edge_ids_picker_row(ui, self_id, feat_id, edge_ids, st, &mut discrete);
+        }
+        GeomOp::Chamfer { edge_ids, dist } => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("dist [m]").small());
+                discrete |= param_num_edit(ui, dist, "m", ex);
+            });
+            edge_ids_picker_row(ui, self_id, feat_id, edge_ids, st, &mut discrete);
+        }
+        GeomOp::CompoundPartition { targets } => {
+            ui.label(RichText::new("Target features:").small().strong());
+            let siblings: Vec<&(u32, String)> = feature_choices
+                .iter()
+                .filter(|(id, _)| *id != feat_id)
+                .collect();
+            if siblings.is_empty() {
+                ui.label(RichText::new("Add solid features above to partition.").small().weak());
+            } else {
+                for (sid, sname) in siblings {
+                    let mut checked = targets.contains(sid);
+                    if ui.checkbox(&mut checked, format!("#{sid} {sname}")).changed() {
+                        if checked {
+                            targets.push(*sid);
+                            targets.sort_unstable();
+                            targets.dedup();
+                        } else {
+                            targets.retain(|id| id != sid);
+                        }
+                        discrete = true;
+                    }
+                }
+            }
+            discrete |= u32_list_edit(
+                ui,
+                ("cp_targets", self_id, feat_id),
+                "target feature IDs",
+                targets,
+            );
+        }
+        _ => {}
+    }
+    discrete
+}
+
+fn edge_ids_picker_row(
+    ui: &mut egui::Ui,
+    asset_id: u32,
+    feat_id: u32,
+    edge_ids: &mut Vec<u32>,
+    st: &mut GeomEditorState,
+    discrete: &mut bool,
+) {
+    let picking = st.pick_mode == GeomPickMode::PickFeatureEdges(feat_id);
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(picking, if picking { "Done picking" } else { "Pick edges" })
+            .on_hover_text("Click edges in the 3D viewport to add/remove them")
+            .clicked()
+        {
+            st.pick_mode = if picking {
+                GeomPickMode::None
+            } else {
+                st.set_status("Click edges in the 3D viewport to toggle them");
+                GeomPickMode::PickFeatureEdges(feat_id)
+            };
+        }
+        if !edge_ids.is_empty() && ui.small_button("Clear").clicked() {
+            edge_ids.clear();
+            *discrete = true;
+        }
+    });
+    *discrete |= u32_list_edit(
+        ui,
+        ("edge_ids", asset_id, feat_id),
+        "edge IDs (empty = all)",
+        edge_ids,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extrude_target_editor(
+    ui: &mut egui::Ui,
+    target: &mut ExtrudeTarget,
+    feat_id: u32,
+    all_assets: &[GeometryAsset],
+    self_id: u32,
+    st: &mut GeomEditorState,
+    ex: &ExprCtx,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut discrete = false;
+    let d2_assets: Vec<&GeometryAsset> = all_assets
+        .iter()
+        .filter(|a| a.dim == GeomDim::D2 && a.id != self_id)
+        .collect();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("2D Profile").small());
+        let cur = match target {
+            ExtrudeTarget::Inline { features } => format!("Inline ({} feat)", features.len()),
+            ExtrudeTarget::Profile { asset_id, .. } => d2_assets
+                .iter()
+                .find(|a| a.id == *asset_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| format!("Asset #{asset_id}")),
+        };
+        egui::ComboBox::from_id_salt(("ext_prof", feat_id))
+            .selected_text(cur)
+            .show_ui(ui, |ui| {
+                let is_inline = matches!(target, ExtrudeTarget::Inline { .. });
+                if ui.selectable_label(is_inline, "Inline 2D sketch").clicked() && !is_inline {
+                    *target = ExtrudeTarget::Inline {
+                        features: vec![GeomFeature {
+                            id: 1,
+                            name: "rect".into(),
+                            enabled: true,
+                            op: BoolOpOrMod::Union,
+                            region: None,
+                            shape: GeomOp::Rect {
+                                center: v2_num([0.0, 0.0]),
+                                size: v2_num([0.1, 0.1]),
+                                angle_deg: ParamNum::Num(0.0),
+                            },
+                        }],
+                    };
+                    discrete = true;
+                }
+                for a in &d2_assets {
+                    let sel = matches!(target, ExtrudeTarget::Profile { asset_id, .. } if *asset_id == a.id);
+                    if ui.selectable_label(sel, &a.name).clicked() && !sel {
+                        *target = ExtrudeTarget::Profile {
+                            asset_id: a.id,
+                            profile: None,
+                        };
+                        discrete = true;
+                    }
+                }
+            });
+    });
+
+    if let ExtrudeTarget::Inline { features } = target {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Inline 2D Features").small().strong());
+                if ui
+                    .small_button("Promote to 2D Asset")
+                    .on_hover_text("Create a standalone reusable 2D Geometry Asset from these inline features")
+                    .clicked()
+                {
+                    actions.push(InspectorAction::PromoteInlineProfile {
+                        feat_id,
+                        features: features.clone(),
+                    });
+                }
+            });
+            let mut rm = None;
+            let mut mv = None;
+            let n = features.len();
+            for (k, subf) in features.iter_mut().enumerate() {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.checkbox(&mut subf.enabled, "").changed() {
+                        discrete = true;
+                    }
+                    ui.label(RichText::new(format!("#{}", subf.id)).monospace().small().weak());
+                    ui.add(egui::TextEdit::singleline(&mut subf.name).desired_width(85.0));
+                    egui::ComboBox::from_id_salt(("inl_op", feat_id, subf.id))
+                        .selected_text(subf.op.name())
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            for op in [BoolOpOrMod::Union, BoolOpOrMod::Subtract, BoolOpOrMod::Intersect] {
+                                if ui.selectable_value(&mut subf.op, op, op.name()).changed() {
+                                    discrete = true;
+                                }
+                            }
+                        });
+                    if k > 0 && ui.small_button("↑").clicked() {
+                        mv = Some((k, -1));
+                    }
+                    if k + 1 < n && ui.small_button("↓").clicked() {
+                        mv = Some((k, 1));
+                    }
+                    if ui.small_button("×").clicked() {
+                        rm = Some(k);
+                    }
+                });
+                let sfid = subf.id;
+                let (dc, acts) = geom_op_editor(ui, &mut subf.shape, sfid, all_assets, self_id, &[], st, ex);
+                discrete |= dc;
+                actions.extend(acts);
+            }
+            if let Some((k, d)) = mv {
+                features.swap(k, (k as isize + d) as usize);
+                discrete = true;
+            }
+            if let Some(k) = rm {
+                features.remove(k);
+                discrete = true;
+            }
+            ui.menu_button("+ Add inline 2D feature", |ui| {
+                for (label, shape, op) in feature_templates(GeomDim::D2) {
+                    if ui.button(label).clicked() {
+                        let nid = features.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+                        features.push(GeomFeature {
+                            id: nid,
+                            name: format!("{label}{nid}"),
+                            enabled: true,
+                            op,
+                            region: None,
+                            shape,
+                        });
+                        discrete = true;
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
+    discrete
+}
+
+fn u32_list_edit(ui: &mut egui::Ui, id_salt: impl Hash + std::fmt::Debug, hint: &str, ids: &mut Vec<u32>) -> bool {
+    let state_id = ui.make_persistent_id(id_salt);
+    let mut state: (String, Vec<u32>) = ui
+        .data_mut(|d| d.get_temp::<(String, Vec<u32>)>(state_id))
+        .unwrap_or_else(|| {
+            let txt = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            (txt, ids.clone())
+        });
+    if state.1 != *ids {
+        state.0 = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        state.1 = ids.clone();
+    }
+    let mut changed = false;
+    let r = ui.add(egui::TextEdit::singleline(&mut state.0).hint_text(hint).desired_width(190.0));
+    if r.changed() {
+        let parsed: Vec<u32> = state
+            .0
+            .split([',', ' ', ';'])
+            .filter_map(|t| t.trim().parse::<u32>().ok())
+            .collect();
+        *ids = parsed.clone();
+        state.1 = parsed;
+        changed = true;
+    }
+    ui.data_mut(|d| d.insert_temp(state_id, state));
+    changed
+}
+
+fn geom_sel_name(s: &GeomSelector) -> &'static str {
+    match s {
+        GeomSelector::CadFace { .. } => "CAD Face",
+        GeomSelector::CadEdge { .. } => "CAD Edge",
+        GeomSelector::CadVertex { .. } => "CAD Vertex",
+        GeomSelector::Tangent { .. } => "Tangent Chain",
+        GeomSelector::TangentEdge { .. } => "Tangent Edge",
+        GeomSelector::Plane { .. } => "Plane",
+        GeomSelector::Box { .. } => "Box",
+        GeomSelector::Sphere { .. } => "Sphere",
+        GeomSelector::Paint { .. } => "Paint Brush",
+        GeomSelector::Nearest { .. } => "Nearest Point",
+        GeomSelector::Region { .. } => "Region",
+        GeomSelector::All => "All",
+    }
+}
+
+fn f3_edit(ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).small());
+        for val in v.iter_mut() {
+            num_edit(ui, val);
+        }
+    });
+}
+
+fn geom_sel_editor(ui: &mut egui::Ui, sel: &mut GeomSelector, regions: &[RegionTag]) {
+    let tip_cad = "feature: 0 refers to the evaluated body; without OCCT, raw indices can shift after edits";
+    match sel {
+        GeomSelector::CadFace { feature, face } => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("feat").small()).on_hover_text(tip_cad);
+                ui.add(egui::DragValue::new(feature)).on_hover_text(tip_cad);
+                ui.label(RichText::new("face").small());
+                ui.add(egui::DragValue::new(face));
+            });
+        }
+        GeomSelector::CadEdge { feature, edge } => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("feat").small()).on_hover_text(tip_cad);
+                ui.add(egui::DragValue::new(feature)).on_hover_text(tip_cad);
+                ui.label(RichText::new("edge").small());
+                ui.add(egui::DragValue::new(edge));
+            });
+        }
+        GeomSelector::CadVertex { feature, vertex } => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("feat").small()).on_hover_text(tip_cad);
+                ui.add(egui::DragValue::new(feature)).on_hover_text(tip_cad);
+                ui.label(RichText::new("vertex").small());
+                ui.add(egui::DragValue::new(vertex));
+            });
+        }
+        GeomSelector::Tangent { seed, angle_deg } => {
+            f3_edit(ui, "seed", seed);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("angle°").small());
+                num_edit(ui, angle_deg);
+            });
+        }
+        GeomSelector::TangentEdge { seed, angle_deg, crease } => {
+            f3_edit(ui, "seed", seed);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("angle°").small());
+                num_edit(ui, angle_deg);
+                ui.label(RichText::new("crease°").small());
+                num_edit(ui, crease);
+            });
+        }
+        GeomSelector::Plane { point, normal, tol } => {
+            f3_edit(ui, "point", point);
+            f3_edit(ui, "normal", normal);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("tol").small());
+                num_edit(ui, tol);
+            });
+        }
+        GeomSelector::Box { min, max } => {
+            f3_edit(ui, "min", min);
+            f3_edit(ui, "max", max);
+        }
+        GeomSelector::Sphere { center, radius } => {
+            f3_edit(ui, "center", center);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("radius").small());
+                num_edit(ui, radius);
+            });
+        }
+        GeomSelector::Paint { pts, radius } => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} paint pts, radius", pts.len())).small());
+                num_edit(ui, radius);
+            });
+        }
+        GeomSelector::Nearest { point } => f3_edit(ui, "point", point),
+        GeomSelector::Region { name } => {
+            if regions.is_empty() {
+                ui.text_edit_singleline(name);
+            } else {
+                egui::ComboBox::from_id_salt(("sel_reg", name.as_str()))
+                    .selected_text(name.as_str())
+                    .show_ui(ui, |ui| {
+                        for r in regions {
+                            ui.selectable_value(name, r.name.clone(), &r.name);
+                        }
+                    });
+            }
+        }
+        GeomSelector::All => {}
+    }
+}

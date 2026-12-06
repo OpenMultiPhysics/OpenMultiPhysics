@@ -18,7 +18,8 @@ fn shaft(element: &str, circular: bool, torque: f64) -> f64 {
     let bm = bld.add("fe_line", "Shaft", 300.0, 100.0, &prm);
     bld.set_fe(bm, line(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![]));
     bld.fix(bm, "end A", 100.0, 100.0);
-    let hub = bld.add("body", "Hub", 500.0, 100.0, &[("size", v3(0.02, 0.02, 0.02)), ("density", n(1000.0)), ("pos", v3(1.0, 0.0, 0.0))]);
+    let hub = bld.add("body", "Hub", 500.0, 100.0, &[("density", n(1000.0)), ("pos", v3(1.0, 0.0, 0.0))]);
+    bld.set_geom(hub, box_asset("Hub", [0.0; 3], [0.02, 0.02, 0.02], [0.0; 3]));
     bld.con(bm, "end B", hub, "frame");
     let t = bld.add("force", "Torque", 500.0, 250.0, &[("type", ch("Moment")), ("dir", v3(torque, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
     bld.con(t, "to", hub, "frame");

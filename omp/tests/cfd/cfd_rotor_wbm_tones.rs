@@ -54,7 +54,8 @@ fn model(floor: Option<f64>, sphere: [f64; 3], radius: f64, mics: &str) -> (Proj
     let rot = bld.add("cfd_rotor", "Prop", 100.0, 100.0, &[]);
     let center = [sphere[0], sphere[1], floor.unwrap_or(sphere[2])];
     let dom = bld.add("ac_domain", "Air", 300.0, 100.0, &[("adim", ch("3D")), ("c", n(343.0)), ("rho", n(1.204)), ("center", v3(center[0], center[1], center[2]))]);
-    let obs = bld.add("ac_obstacle", "Sphere", 300.0, 250.0, &[("shape", ch("Circle / sphere")), ("center", v3(center[0], center[1], center[2])), ("radius", n(radius))]);
+    let obs = bld.add("ac_obstacle", "Sphere", 300.0, 250.0, &[]);
+    bld.set_geom(obs, sphere_asset("Sphere", center, radius));
     let mic = bld.add("ac_mic", "Observers", 500.0, 250.0, &[("layout", ch("Point list")), ("points", Value::Text(mics.into()))]);
     let ac = bld.add(
         "wbm_acoustics",
@@ -147,7 +148,8 @@ fn rotor_tones_in_wave_based_acoustics() {
     let mut bld = B::new("plate", "");
     let rot = bld.add("cfd_rotor", "Prop", 100.0, 100.0, &[]);
     let dom = bld.add("ac_domain", "Air", 300.0, 100.0, &[("adim", ch("3D")), ("c", n(343.0)), ("rho", n(1.204)), ("center", v3(0.8, 0.0, 0.0))]);
-    let plate = bld.add("ac_obstacle", "Plate", 300.0, 250.0, &[("shape", ch("Rectangle / box")), ("center", v3(0.8, 0.0, 0.0)), ("size", v3(0.02, 0.6, 0.6))]);
+    let plate = bld.add("ac_obstacle", "Plate", 300.0, 250.0, &[]);
+    bld.set_geom(plate, box_asset("Plate", [0.8, 0.0, 0.0], [0.02, 0.6, 0.6], [0.0; 3]));
     let mic = bld.add("ac_mic", "Observer", 500.0, 250.0, &[("pos", v3(0.0, 1.0, 0.0))]);
     let ac = bld.add("wbm_acoustics", "Rotor acoustics", 500.0, 100.0, &[("mode", ch("Acoustic model built on the map")), ("f_min", n(100.0)), ("f_max", n(1000.0)), ("store_fields", Value::Bool(false))]);
     bld.con(rot, "acoustic", dom, "boundaries");

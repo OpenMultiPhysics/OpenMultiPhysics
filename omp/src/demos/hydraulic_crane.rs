@@ -21,8 +21,10 @@ pub fn build() -> Project {
     let lever = (dir[2] * cp[0] - dir[0] * cp[2]).abs();
     let f0 = gt / lever;
     let gnd = b.add("ground", "Ground", 80.0, 320.0, &[]);
-    let crane = b.add("body", "Boom", 420.0, 120.0, &[("shape", ch("Box")), ("size", v3(1.0, 0.1, 0.1)), ("mass", n(500.0)), ("pos", v3(cp[0], cp[1], cp[2])), ("rot", v3(0.0, -30.0, 0.0))]);
-    let ball = b.add("body", "Payload", 760.0, 120.0, &[("shape", ch("Sphere")), ("radius", n(0.08)), ("mass", n(100.0)), ("pos", v3(pp[0], pp[1], pp[2]))]);
+    let crane = b.add("body", "Boom", 420.0, 120.0, &[("mass", n(500.0)), ("pos", v3(cp[0], cp[1], cp[2])), ("rot", v3(0.0, -30.0, 0.0))]);
+    b.set_geom(crane, box_asset("Boom", [0.0; 3], [1.0, 0.1, 0.1], [0.0; 3]));
+    let ball = b.add("body", "Payload", 760.0, 120.0, &[("mass", n(100.0)), ("pos", v3(pp[0], pp[1], pp[2]))]);
+    b.set_geom(ball, sphere_asset("Payload", [0.0; 3], 0.08));
     let rev = b.add("revolute", "Pivot", 240.0, 200.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     let sph = b.add("spherical", "Hook", 600.0, 200.0, &[("pos", v3(2.0 * cp[0], 0.0, 2.0 * cp[2]))]);
     let act = b.add(

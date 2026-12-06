@@ -8,9 +8,19 @@
 //!   physics domains (tables in `renames_v1`), chemistry pressures from bar to Pa
 //! * format 1 → 2: subassemblies were added (`Project::subs`, instance components). Nothing in older files changes; the
 //!   interface caches of instance blocks are rebuilt, and later upgrades of components also run on the definitions.
+//! * format 2 → 3: shared [`GeometryAsset`]s (`Project::geometries`) replace `Component::legacy_fe`, `ParamKind::Geom2D`,
+//!   legacy `beam` / `cable` / `plate` / `ac_cutout` components, and inline component shape attributes.
 
-use crate::fe::{Area, BoolOp, FePart, Feature, PartDim, Plane, Selector, Shape};
+use crate::fe::{Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape};
+use crate::fe::select::DEFAULT_CREASE_ANGLE;
+use crate::geom::convert::{box_face_interfaces, from_fe_part, from_geom2d, rect_edge_interfaces};
+use crate::geom::{
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp,
+    GeomRef, GeomSelector, GeometryAsset, ImportSource, MeshSpec, ParamNum, ParamV3, v2_num, v3_num,
+};
+use crate::library::Domain;
 use crate::model::{Component, FnSpec, Project, Value};
+use std::collections::{BTreeSet, HashSet};
 
 fn take(c: &mut Component, k: &str) -> Option<Value> {
     c.params.remove(k)
@@ -30,22 +40,424 @@ fn s(v: &Option<Value>) -> String {
     }
 }
 
+fn to_param_num(v: Option<Value>, d: f64) -> ParamNum {
+    match v {
+        Some(Value::Num(x)) => ParamNum::Num(x),
+        Some(Value::Int(i)) => ParamNum::Num(i as f64),
+        Some(Value::Param(t)) => ParamNum::from(t),
+        _ => ParamNum::Num(d),
+    }
+}
+
+fn to_param_v3(v: Option<Value>, d: [f64; 3]) -> ParamV3 {
+    match v {
+        Some(Value::Vec3(x)) => v3_num(x),
+        Some(Value::Param(t)) => {
+            let parts: Vec<&str> = t.split(';').map(str::trim).collect();
+            if parts.len() == 3 {
+                [ParamNum::from(parts[0]), ParamNum::from(parts[1]), ParamNum::from(parts[2])]
+            } else {
+                v3_num(d)
+            }
+        }
+        _ => v3_num(d),
+    }
+}
+
+fn param_scale(p: ParamNum, k: f64) -> ParamNum {
+    match p {
+        ParamNum::Num(v) => ParamNum::Num(v * k),
+        ParamNum::Expr(t) => {
+            if k == 0.0 {
+                ParamNum::Num(0.0)
+            } else if (k - 1.0).abs() == 0.0 {
+                ParamNum::Expr(t)
+            } else {
+                ParamNum::Expr(format!("{} * ({})", crate::model::fmt_num(k), t.trim()))
+            }
+        }
+    }
+}
+
+fn param_add(a: ParamNum, b: ParamNum) -> ParamNum {
+    match (a, b) {
+        (ParamNum::Num(x), ParamNum::Num(y)) => ParamNum::Num(x + y),
+        (ParamNum::Num(0.0), other) | (other, ParamNum::Num(0.0)) => other,
+        (ParamNum::Num(x), ParamNum::Expr(t)) => {
+            ParamNum::Expr(format!("{} + ({})", crate::model::fmt_num(x), t.trim()))
+        }
+        (ParamNum::Expr(t), ParamNum::Num(y)) => {
+            if y < 0.0 {
+                ParamNum::Expr(format!("({}) - {}", t.trim(), crate::model::fmt_num(-y)))
+            } else {
+                ParamNum::Expr(format!("({}) + {}", t.trim(), crate::model::fmt_num(y)))
+            }
+        }
+        (ParamNum::Expr(ta), ParamNum::Expr(tb)) => {
+            ParamNum::Expr(format!("({}) + ({})", ta.trim(), tb.trim()))
+        }
+    }
+}
+
+fn param_midpoint(a: ParamNum, b: ParamNum) -> ParamNum {
+    match (a, b) {
+        (ParamNum::Num(x), ParamNum::Num(y)) => ParamNum::Num(0.5 * (x + y)),
+        (a, b) => param_scale(param_add(a, b), 0.5),
+    }
+}
+
+fn param_span(lo: ParamNum, hi: ParamNum, min_abs: f64) -> ParamNum {
+    match (lo, hi) {
+        (ParamNum::Num(a), ParamNum::Num(b)) => ParamNum::Num((b - a).abs().max(min_abs)),
+        (lo, hi) => {
+            let expr_str = |p: ParamNum| match p {
+                ParamNum::Num(v) => crate::model::fmt_num(v),
+                ParamNum::Expr(t) => format!("({})", t.trim()),
+            };
+            let diff = format!("abs({} - {})", expr_str(hi), expr_str(lo));
+            if min_abs > 0.0 {
+                ParamNum::Expr(format!("max({diff}, {})", crate::model::fmt_num(min_abs)))
+            } else {
+                ParamNum::Expr(diff)
+            }
+        }
+    }
+}
+
+fn param_clamp_min(p: ParamNum, min_val: f64) -> ParamNum {
+    match p {
+        ParamNum::Num(v) => ParamNum::Num(v.max(min_val)),
+        ParamNum::Expr(t) => {
+            ParamNum::Expr(format!("max(({}), {})", t.trim(), crate::model::fmt_num(min_val)))
+        }
+    }
+}
+
+fn param_v3_add(a: &ParamV3, b: &ParamV3) -> ParamV3 {
+    [
+        param_add(a[0].clone(), b[0].clone()),
+        param_add(a[1].clone(), b[1].clone()),
+        param_add(a[2].clone(), b[2].clone()),
+    ]
+}
+
+fn param_v3_scale(a: &ParamV3, k: f64) -> ParamV3 {
+    [
+        param_scale(a[0].clone(), k),
+        param_scale(a[1].clone(), k),
+        param_scale(a[2].clone(), k),
+    ]
+}
+
+fn param_v3_midpoint(a: &ParamV3, b: &ParamV3) -> ParamV3 {
+    [
+        param_midpoint(a[0].clone(), b[0].clone()),
+        param_midpoint(a[1].clone(), b[1].clone()),
+        param_midpoint(a[2].clone(), b[2].clone()),
+    ]
+}
+
+fn param_v3_span(lo: &ParamV3, hi: &ParamV3, min_abs: f64) -> ParamV3 {
+    [
+        param_span(lo[0].clone(), hi[0].clone(), min_abs),
+        param_span(lo[1].clone(), hi[1].clone(), min_abs),
+        param_span(lo[2].clone(), hi[2].clone(), min_abs),
+    ]
+}
+
+fn eval_or_default_log(
+    p: &Project,
+    v: Option<&Value>,
+    default: f64,
+    comp_name: &str,
+    attr: &str,
+    reason: &str,
+    log: &mut Vec<String>,
+) -> f64 {
+    match v {
+        Some(Value::Num(x)) => *x,
+        Some(Value::Int(i)) => *i as f64,
+        Some(Value::Param(t)) => match p.cases.eval(t, 0) {
+            Ok(val) if val.is_finite() => {
+                log.push(format!(
+                    "{comp_name}: '{attr}' expression [{t}] evaluated at Case 1 ({val}) for {reason}"
+                ));
+                val
+            }
+            Ok(_) => {
+                log.push(format!(
+                    "{comp_name}: '{attr}' expression [{t}] evaluated to non-finite value; using default {default} for {reason}"
+                ));
+                default
+            }
+            Err(e) => {
+                log.push(format!(
+                    "{comp_name}: '{attr}' expression [{t}] could not be evaluated ({e}); using default {default} for {reason}"
+                ));
+                default
+            }
+        },
+        _ => default,
+    }
+}
+
+fn eval_param_num_log(
+    p: &Project,
+    pn: &ParamNum,
+    default: f64,
+    comp_name: &str,
+    attr: &str,
+    reason: &str,
+    log: &mut Vec<String>,
+) -> f64 {
+    match pn {
+        ParamNum::Num(x) => *x,
+        ParamNum::Expr(t) => match p.cases.eval(t, 0) {
+            Ok(val) if val.is_finite() => {
+                log.push(format!(
+                    "{comp_name}: '{attr}' expression [{t}] evaluated at Case 1 ({val}) for {reason}"
+                ));
+                val
+            }
+            Ok(_) => {
+                log.push(format!(
+                    "{comp_name}: '{attr}' expression [{t}] evaluated to non-finite value; using default {default} for {reason}"
+                ));
+                default
+            }
+            Err(e) => {
+                log.push(format!(
+                    "{comp_name}: '{attr}' expression [{t}] could not be evaluated ({e}); using default {default} for {reason}"
+                ));
+                default
+            }
+        },
+    }
+}
+
+fn eval_param_v3_log(
+    p: &Project,
+    pv: &ParamV3,
+    default: [f64; 3],
+    comp_name: &str,
+    attr: &str,
+    reason: &str,
+    log: &mut Vec<String>,
+) -> [f64; 3] {
+    let mut out = default;
+    let mut exprs = Vec::new();
+    let mut had_err = false;
+    for k in 0..3 {
+        match &pv[k] {
+            ParamNum::Num(x) => out[k] = *x,
+            ParamNum::Expr(t) => {
+                exprs.push(t.trim());
+                match p.cases.eval(t, 0) {
+                    Ok(val) if val.is_finite() => out[k] = val,
+                    _ => {
+                        out[k] = default[k];
+                        had_err = true;
+                    }
+                }
+            }
+        }
+    }
+    if !exprs.is_empty() {
+        let joined = exprs.join("; ");
+        if had_err {
+            log.push(format!(
+                "{comp_name}: '{attr}' expression [{joined}] could not be fully evaluated at Case 1; using [{}, {}, {}] for {reason}",
+                crate::model::fmt_num(out[0]),
+                crate::model::fmt_num(out[1]),
+                crate::model::fmt_num(out[2])
+            ));
+        } else {
+            log.push(format!(
+                "{comp_name}: '{attr}' expression [{joined}] evaluated at Case 1 ([{}, {}, {}]) for {reason}",
+                crate::model::fmt_num(out[0]),
+                crate::model::fmt_num(out[1]),
+                crate::model::fmt_num(out[2])
+            ));
+        }
+    }
+    out
+}
+
+fn eval_param_v2_log(
+    p: &Project,
+    pv: &[ParamNum; 2],
+    default: [f64; 2],
+    comp_name: &str,
+    attr: &str,
+    reason: &str,
+    log: &mut Vec<String>,
+) -> [f64; 2] {
+    let v3 = eval_param_v3_log(
+        p,
+        &[pv[0].clone(), pv[1].clone(), ParamNum::Num(0.0)],
+        [default[0], default[1], 0.0],
+        comp_name,
+        attr,
+        reason,
+        log,
+    );
+    [v3[0], v3[1]]
+}
+
+fn parse_rows(text: &str) -> Vec<Vec<f64>> {
+    text.split([';', '\n'])
+        .filter_map(|row| {
+            let nums: Vec<f64> = row
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|t| !t.is_empty())
+                .filter_map(|t| t.parse::<f64>().ok())
+                .collect();
+            if nums.is_empty() { None } else { Some(nums) }
+        })
+        .collect()
+}
+
+fn half_param_pair(v: Option<Value>, default_len: f64) -> (ParamNum, ParamNum) {
+    match to_param_num(v, default_len) {
+        ParamNum::Num(l) => (ParamNum::Num(-0.5 * l), ParamNum::Num(0.5 * l)),
+        ParamNum::Expr(t) => {
+            let t = t.trim();
+            (
+                ParamNum::Expr(format!("-0.5 * ({t})")),
+                ParamNum::Expr(format!("0.5 * ({t})")),
+            )
+        }
+    }
+}
+
+fn attach_asset(p: &mut Project, c: &mut Component, asset: GeometryAsset, profile: Option<String>) {
+    let asset_id = p.add_geometry(asset);
+    c.geom = Some(GeomRef {
+        asset_id,
+        region: None,
+        profile,
+        interfaces: Vec::new(),
+    });
+}
+
+fn make_box_asset_param(name: impl Into<String>, center: ParamV3, size: ParamV3, rot_deg: ParamV3) -> GeometryAsset {
+    GeometryAsset {
+        id: 1,
+        name: name.into(),
+        dim: GeomDim::D3,
+        plane: Plane::default(),
+        features: vec![GeomFeature {
+            id: 1,
+            name: "Box".into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape: GeomOp::Box { center, size, rot_deg },
+        }],
+        regions: Vec::new(),
+        interfaces: Vec::new(),
+        mesh_spec: None,
+        node_overrides: Vec::new(),
+        next_feature_id: 0,
+    }
+}
+
+fn make_box_asset(name: impl Into<String>, center: [f64; 3], size: [f64; 3], rot_deg: [f64; 3]) -> GeometryAsset {
+    make_box_asset_param(name, v3_num(center), v3_num(size), v3_num(rot_deg))
+}
+
+fn hex_obj_bytes(corners: &[[f64; 3]]) -> Vec<u8> {
+    let mut out = String::new();
+    for p in corners {
+        out.push_str(&format!("v {} {} {}\n", p[0], p[1], p[2]));
+    }
+    // 6 quad faces matching ac_block / WALL_FACES numbering (1-based)
+    const QUADS: [[usize; 4]; 6] = [
+        [1, 2, 3, 4],
+        [5, 6, 7, 8],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 4, 8, 7],
+        [4, 1, 5, 8],
+    ];
+    for (fi, q) in QUADS.iter().enumerate() {
+        out.push_str(&format!("g face_{}\n", fi + 1));
+        out.push_str(&format!("f {} {} {}\n", q[0], q[1], q[2]));
+        out.push_str(&format!("f {} {} {}\n", q[0], q[2], q[3]));
+    }
+    out.into_bytes()
+}
+
+fn hex_face_interfaces(corners: &[[f64; 3]]) -> Vec<GeomInterfaceDef> {
+    const SPECS: [(&str, [usize; 4]); 6] = [
+        ("hex 1-2-3-4", [0, 1, 2, 3]),
+        ("hex 5-6-7-8", [4, 5, 6, 7]),
+        ("hex 1-2-6-5", [0, 1, 5, 4]),
+        ("hex 2-3-7-6", [1, 2, 6, 5]),
+        ("hex 3-4-8-7", [2, 3, 7, 6]),
+        ("hex 4-1-5-8", [3, 0, 4, 7]),
+    ];
+    let mut out = Vec::with_capacity(6);
+    for (name, idx) in SPECS {
+        let pts = [corners[idx[0]], corners[idx[1]], corners[idx[2]], corners[idx[3]]];
+        let u = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]];
+        let v = [pts[3][0] - pts[0][0], pts[3][1] - pts[0][1], pts[3][2] - pts[0][2]];
+        let nrm = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let span = pts.iter().map(|p| p[0].abs().max(p[1].abs()).max(p[2].abs())).fold(1.0, f64::max);
+        out.push(GeomInterfaceDef {
+            name: name.to_string(),
+            entity_kind: GeomEntityKind::Face,
+            selectors: vec![GeomSelector::Plane {
+                point: pts[0],
+                normal: nrm,
+                tol: 1e-5 * span,
+            }],
+            surface_only: true,
+            frame_axis: None,
+            default_domain: Some(Domain::Acoustic),
+        });
+    }
+    out
+}
+
 /// Applies all upgrades in place; returns a description of what changed.
+type PendingBcSpec = (String, Vec<(String, Value)>, String, [f32; 2]);
+
 pub fn migrate(p: &mut Project) -> Vec<String> {
     let mut log = vec![];
+    if p.format > crate::model::FORMAT {
+        log.push(format!(
+            "warning: model format v{} is newer than supported format v{} — some features (e.g. geometry assets) may be missing or lost if re-saved",
+            p.format,
+            crate::model::FORMAT
+        ));
+        crate::geom::sync::sync_geometries(p);
+        crate::subassembly::sync_instances(p);
+        return log;
+    }
+    if p.format == crate::model::FORMAT {
+        crate::geom::sync::sync_geometries(p);
+        crate::subassembly::sync_instances(p);
+        return log;
+    }
+    let mut cfd_inlet_faces: Vec<(u32, String)> = vec![];
     let ids: Vec<u32> = p.components.iter().map(|c| c.id).collect();
     for id in ids {
         let Some(c) = p.comp(id).cloned() else { continue };
         let mut c = c;
-        let mut new_bcs: Vec<(String, Vec<(String, Value)>, String, [f32; 2])> = vec![]; // (kind, params, interface on c, offset)
+        let mut new_bcs: Vec<PendingBcSpec> = vec![]; // (kind, params, interface on c, offset)
         match c.kind.as_str() {
             "wbm_acoustics" if matches!(c.params.get("mode"), Some(Value::Choice(m)) if m == "Radiation of the connected rigid body") => {
                 c.params.insert("mode".into(), Value::Choice("Radiation of the connected body (rigid or FE solid)".into()));
                 log.push(format!("{}: analysis mode renamed to 'Radiation of the connected body (rigid or FE solid)'", c.name));
             }
             "body" => {
-                if let Some(Value::Vec3(sz)) = c.params.get("size").cloned() {
-                    match s(&c.params.get("shape").cloned()).as_str() {
+                match c.params.get("size").cloned() {
+                    Some(Value::Vec3(sz)) => match s(&c.params.get("shape").cloned()).as_str() {
                         "Sphere" if !c.params.contains_key("radius") => {
                             c.params.insert("radius".into(), Value::Num(sz[0]));
                         }
@@ -55,7 +467,24 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             c.params.insert("cyl_axis".into(), Value::Choice("Z".into()));
                         }
                         _ => {}
+                    },
+                    Some(Value::Param(t)) => {
+                        let parts: Vec<&str> = t.split(';').map(str::trim).collect();
+                        if parts.len() == 3 {
+                            match s(&c.params.get("shape").cloned()).as_str() {
+                                "Sphere" if !c.params.contains_key("radius") => {
+                                    c.params.insert("radius".into(), Value::Param(parts[0].to_string()));
+                                }
+                                "Cylinder" if !c.params.contains_key("radius") => {
+                                    c.params.insert("radius".into(), Value::Param(parts[0].to_string()));
+                                    c.params.insert("length".into(), Value::Param(parts[1].to_string()));
+                                    c.params.insert("cyl_axis".into(), Value::Choice("Z".into()));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
+                    _ => {}
                 }
                 if let Some(Value::Num(m)) = c.params.get("mass").cloned()
                     && m > 0.0 && !c.params.contains_key("mass_mode") {
@@ -63,12 +492,1055 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }
                 // "fixed" (an immovable body) used to become a Fixed Support component; it is a body
                 // attribute again with the same meaning (ChBody::SetFixed), so it stays as it is
+                if c.geom.is_none()
+                    && (c.params.contains_key("shape")
+                        || c.params.contains_key("size")
+                        || c.params.contains_key("radius")
+                        || c.params.contains_key("semi")
+                        || c.params.contains_key("file")
+                        || c.params.contains_key("vis_file"))
+                {
+                    let shape_name = s(&take(&mut c, "shape"));
+                    let shape_kind = if shape_name.is_empty() { "Box" } else { shape_name.as_str() };
+                    let sz_v = take(&mut c, "size");
+                    let rad_v = take(&mut c, "radius");
+                    let len_v = take(&mut c, "length");
+                    let cyl_axis = s(&take(&mut c, "cyl_axis"));
+                    let semi_v = take(&mut c, "semi");
+                    let file_path = s(&take(&mut c, "file"));
+                    let file_scale = eval_or_default_log(
+                        p,
+                        take(&mut c, "file_scale").as_ref(),
+                        1.0,
+                        &c.name,
+                        "file_scale",
+                        "ImportSource.scale",
+                        &mut log,
+                    );
+                    if let Some(vf) = take(&mut c, "vis_file") {
+                        let vp = s(&Some(vf));
+                        if !vp.trim().is_empty() {
+                            log.push(format!("{}: dropped legacy 'vis_file' ('{vp}')", c.name));
+                        }
+                    }
+
+                    if shape_kind == "Point mass" {
+                        c.params.insert("mass_mode".into(), Value::Choice("Point mass".into()));
+                    } else {
+                        let feat_op = match shape_kind {
+                            "Sphere" => GeomOp::Sphere {
+                                center: v3_num([0.0; 3]),
+                                radius: to_param_num(rad_v, 0.1),
+                            },
+                            "Cylinder" => {
+                                let (lo, hi) = half_param_pair(len_v, 0.2);
+                                let z = ParamNum::Num(0.0);
+                                let (a, b) = match cyl_axis.as_str() {
+                                    "X" => ([lo, z.clone(), z.clone()], [hi, z.clone(), z]),
+                                    "Y" => ([z.clone(), lo, z.clone()], [z.clone(), hi, z]),
+                                    _ => ([z.clone(), z.clone(), lo], [z.clone(), z, hi]),
+                                };
+                                GeomOp::Cylinder {
+                                    a,
+                                    b,
+                                    radius: to_param_num(rad_v, 0.1),
+                                }
+                            }
+                            "Ellipsoid" => GeomOp::Ellipsoid {
+                                center: v3_num([0.0; 3]),
+                                semi: to_param_v3(semi_v, [0.2, 0.1, 0.1]),
+                            },
+                            "Mesh (OBJ)" => GeomOp::SurfaceImport {
+                                src: ImportSource {
+                                    path: file_path,
+                                    scale: file_scale,
+                                    ..Default::default()
+                                },
+                            },
+                            "Convex hull (points file)" => GeomOp::PointsCsv {
+                                src: ImportSource {
+                                    path: file_path,
+                                    scale: file_scale,
+                                    ..Default::default()
+                                },
+                            },
+                            _ => GeomOp::Box {
+                                center: v3_num([0.0; 3]),
+                                size: to_param_v3(sz_v, [0.2, 0.2, 0.2]),
+                                rot_deg: v3_num([0.0; 3]),
+                            },
+                        };
+                        let asset = GeometryAsset {
+                            id: 1,
+                            name: format!("{} Geometry", c.name),
+                            dim: GeomDim::D3,
+                            plane: Plane::default(),
+                            features: vec![GeomFeature {
+                                id: 1,
+                                name: shape_kind.into(),
+                                enabled: true,
+                                op: BoolOpOrMod::Union,
+                                region: None,
+                                shape: feat_op,
+                            }],
+                            regions: Vec::new(),
+                            interfaces: vec![GeomInterfaceDef {
+                                name: "frame".into(),
+                                entity_kind: GeomEntityKind::Point,
+                                selectors: vec![GeomSelector::Nearest { point: [0.0; 3] }],
+                                surface_only: true,
+                                frame_axis: Some([0.0, 0.0, 1.0]),
+                                default_domain: Some(Domain::Mech),
+                            }],
+                            mesh_spec: None,
+                            node_overrides: Vec::new(),
+                            next_feature_id: 0,
+                        };
+                        attach_asset(p, &mut c, asset, None);
+                    }
+                } else if let Some(vf) = take(&mut c, "vis_file") {
+                    let vp = s(&Some(vf));
+                    if !vp.trim().is_empty() {
+                        log.push(format!("{}: dropped legacy 'vis_file' ('{vp}')", c.name));
+                    }
+                }
+            }
+            "floor" => {
+                let h_v = take(&mut c, "height");
+                let sz_v = take(&mut c, "size");
+                if c.geom.is_none() {
+                    let h_p = to_param_num(h_v, 0.0);
+                    let half_p = param_clamp_min(to_param_num(sz_v, 5.0), 1e-3);
+                    let span_p = param_scale(half_p, 2.0);
+                    let cz_p = param_add(h_p.clone(), ParamNum::Num(-0.1));
+                    let mut asset = make_box_asset_param(
+                        format!("{} Geometry", c.name),
+                        [ParamNum::Num(0.0), ParamNum::Num(0.0), cz_p],
+                        [span_p.clone(), span_p, ParamNum::Num(0.2)],
+                        v3_num([0.0; 3]),
+                    );
+                    let h_num = eval_param_num_log(
+                        p,
+                        &h_p,
+                        0.0,
+                        &c.name,
+                        "height",
+                        "GeomSelector::Nearest",
+                        &mut log,
+                    );
+                    asset.interfaces.push(GeomInterfaceDef {
+                        name: "frame".into(),
+                        entity_kind: GeomEntityKind::Point,
+                        selectors: vec![GeomSelector::Nearest { point: [0.0, 0.0, h_num] }],
+                        surface_only: true,
+                        frame_axis: Some([0.0, 0.0, 1.0]),
+                        default_domain: Some(Domain::Mech),
+                    });
+                    attach_asset(p, &mut c, asset, None);
+                }
+            }
+            "conveyor" => {
+                let lx_v = take(&mut c, "lx");
+                let ly_v = take(&mut c, "ly");
+                let lz_v = take(&mut c, "lz");
+                if c.geom.is_none() {
+                    let lx = to_param_num(lx_v, 2.0);
+                    let ly = to_param_num(ly_v, 0.05);
+                    let lz = to_param_num(lz_v, 0.5);
+                    let mut asset = make_box_asset_param(
+                        format!("{} Geometry", c.name),
+                        v3_num([0.0; 3]),
+                        [lx, ly, lz],
+                        v3_num([0.0; 3]),
+                    );
+                    asset.interfaces.push(GeomInterfaceDef {
+                        name: "frame".into(),
+                        entity_kind: GeomEntityKind::Point,
+                        selectors: vec![GeomSelector::Nearest { point: [0.0; 3] }],
+                        surface_only: true,
+                        frame_axis: Some([0.0, 0.0, 1.0]),
+                        default_domain: Some(Domain::Mech),
+                    });
+                    attach_asset(p, &mut c, asset, None);
+                }
+            }
+            "peri_solid" => {
+                let shape_name = s(&take(&mut c, "shape"));
+                let sz_v = take(&mut c, "size");
+                let rad_v = take(&mut c, "radius");
+                let rlo_v = take(&mut c, "region_lo");
+                let rhi_v = take(&mut c, "region_hi");
+                if c.geom.is_none() {
+                    let rlo_p = to_param_v3(rlo_v, [-10.0, -10.0, -10.0]);
+                    let rhi_p = to_param_v3(rhi_v, [-1.3, 10.0, 10.0]);
+                    let rlo = eval_param_v3_log(
+                        p,
+                        &rlo_p,
+                        [-10.0, -10.0, -10.0],
+                        &c.name,
+                        "region_lo",
+                        "GeomSelector::Box",
+                        &mut log,
+                    );
+                    let rhi = eval_param_v3_log(
+                        p,
+                        &rhi_p,
+                        [-1.3, 10.0, 10.0],
+                        &c.name,
+                        "region_hi",
+                        "GeomSelector::Box",
+                        &mut log,
+                    );
+                    let feat_op = if shape_name == "Sphere" {
+                        GeomOp::Sphere {
+                            center: v3_num([0.0; 3]),
+                            radius: to_param_num(rad_v, 1.0),
+                        }
+                    } else {
+                        GeomOp::Box {
+                            center: v3_num([0.0; 3]),
+                            size: to_param_v3(sz_v, [3.0, 1.5, 3.0]),
+                            rot_deg: v3_num([0.0; 3]),
+                        }
+                    };
+                    let asset = GeometryAsset {
+                        id: 1,
+                        name: format!("{} Geometry", c.name),
+                        dim: GeomDim::D3,
+                        plane: Plane::default(),
+                        features: vec![GeomFeature {
+                            id: 1,
+                            name: if shape_name.is_empty() { "Box".into() } else { shape_name },
+                            enabled: true,
+                            op: BoolOpOrMod::Union,
+                            region: None,
+                            shape: feat_op,
+                        }],
+                        regions: Vec::new(),
+                        interfaces: vec![GeomInterfaceDef {
+                            name: "region".into(),
+                            entity_kind: GeomEntityKind::Volume,
+                            selectors: vec![GeomSelector::Box { min: rlo, max: rhi }],
+                            surface_only: false,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Mech),
+                        }],
+                        mesh_spec: None,
+                        node_overrides: Vec::new(),
+                        next_feature_id: 0,
+                    };
+                    attach_asset(p, &mut c, asset, None);
+                }
+            }
+            "particle_cloud" | "granular" => {
+                let lo_v = take(&mut c, "lo");
+                let hi_v = take(&mut c, "hi");
+                if c.geom.is_none() {
+                    let default_lo = if c.kind == "particle_cloud" { [-0.2, -0.2, 0.3] } else { [-0.2, -0.2, 0.0] };
+                    let default_hi = if c.kind == "particle_cloud" { [0.2, 0.2, 0.8] } else { [0.2, 0.2, 0.4] };
+                    let lo_p = to_param_v3(lo_v, default_lo);
+                    let hi_p = to_param_v3(hi_v, default_hi);
+                    let center = param_v3_midpoint(&lo_p, &hi_p);
+                    let size = param_v3_span(&lo_p, &hi_p, 1e-6);
+                    let asset = make_box_asset_param(format!("{} Volume", c.name), center, size, v3_num([0.0; 3]));
+                    attach_asset(p, &mut c, asset, None);
+                }
             }
             "cfd_domain" => {
                 // the output plane of the field frames is chosen in the CFD result view now
                 let had = take(&mut c, "slice").is_some() | take(&mut c, "slice_pos").is_some();
                 if had {
                     log.push(format!("{}: 'Field output plane' and 'Plane position' were removed: the CFD result view chooses the plane (stored plane, or x / y / z across the box cut from the volume output)", c.name));
+                }
+                let center_v = take(&mut c, "center");
+                let size_v = take(&mut c, "size");
+                if c.geom.is_none() {
+                    let is_2d = s(&c.params.get("dim").cloned()).starts_with("2D");
+                    let center_p = to_param_v3(center_v, [0.0; 3]);
+                    let size_p = to_param_v3(size_v, [2.0, 1.0, 1.0]);
+                    if is_2d && !c.params.contains_key("depth") {
+                        match &size_p[2] {
+                            ParamNum::Num(z) if (*z - 1.0).abs() > 1e-12 => {
+                                c.params.insert("depth".into(), Value::Num(*z));
+                            }
+                            ParamNum::Expr(t) => {
+                                c.params.insert("depth".into(), Value::Param(t.clone()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let center_num = eval_param_v3_log(
+                        p,
+                        &center_p,
+                        [0.0; 3],
+                        &c.name,
+                        "center",
+                        "domain boundary interfaces",
+                        &mut log,
+                    );
+                    let size_num = eval_param_v3_log(
+                        p,
+                        &size_p,
+                        [2.0, 1.0, 1.0],
+                        &c.name,
+                        "size",
+                        "domain boundary interfaces",
+                        &mut log,
+                    );
+                    let asset = if is_2d {
+                        GeometryAsset {
+                            id: 1,
+                            name: format!("{} Domain", c.name),
+                            dim: GeomDim::D2,
+                            plane: Plane::default(),
+                            features: vec![GeomFeature {
+                                id: 1,
+                                name: "Domain".into(),
+                                enabled: true,
+                                op: BoolOpOrMod::Union,
+                                region: None,
+                                shape: GeomOp::Rect {
+                                    center: [center_p[0].clone(), center_p[1].clone()],
+                                    size: [size_p[0].clone(), size_p[1].clone()],
+                                    angle_deg: ParamNum::Num(0.0),
+                                },
+                            }],
+                            regions: Vec::new(),
+                            interfaces: rect_edge_interfaces(
+                                [center_num[0], center_num[1]],
+                                [size_num[0], size_num[1]],
+                                0.0,
+                                ["face x0", "face x1", "face y0", "face y1"],
+                                Some(Domain::Fluid),
+                            ),
+                            mesh_spec: None,
+                            node_overrides: Vec::new(),
+                            next_feature_id: 0,
+                        }
+                    } else {
+                        let mut a = make_box_asset_param(
+                            format!("{} Domain", c.name),
+                            center_p,
+                            size_p,
+                            v3_num([0.0; 3]),
+                        );
+                        a.interfaces = box_face_interfaces(
+                            center_num,
+                            size_num,
+                            ["face x0", "face x1", "face y0", "face y1", "face z0", "face z1"],
+                            Some(Domain::Fluid),
+                        );
+                        a
+                    };
+                    attach_asset(p, &mut c, asset, None);
+                }
+            }
+            "cfd_body" => {
+                let sh = s(&take(&mut c, "shape"));
+                let pos_v = take(&mut c, "pos");
+                let rot_v = take(&mut c, "rot");
+                let size_v = take(&mut c, "size");
+                let radius_v = take(&mut c, "radius");
+                let length_v = take(&mut c, "length");
+                let naca_v = take(&mut c, "naca");
+                let chord_v = take(&mut c, "chord");
+                let span_v = take(&mut c, "span");
+                let file_v = take(&mut c, "file");
+                let scale_v = take(&mut c, "scale");
+                let points_v = take(&mut c, "points");
+                if c.geom.is_none() && !sh.is_empty() && sh != "Shape of the wired body" {
+                    let pos_p = to_param_v3(pos_v, [0.0; 3]);
+                    let rot_p = to_param_v3(rot_v, [0.0; 3]);
+                    let (dim, features) = match sh.as_str() {
+                        "Box / rectangle" => {
+                            let sz_p = to_param_v3(size_v, [0.2, 0.1, 0.1]);
+                            (
+                                GeomDim::D3,
+                                vec![GeomFeature {
+                                    id: 1,
+                                    name: "Box".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Union,
+                                    region: None,
+                                    shape: GeomOp::Box {
+                                        center: pos_p,
+                                        size: sz_p,
+                                        rot_deg: rot_p,
+                                    },
+                                }],
+                            )
+                        }
+                        "Sphere / circle" => {
+                            let r_p = to_param_num(radius_v, 0.05);
+                            (
+                                GeomDim::D3,
+                                vec![GeomFeature {
+                                    id: 1,
+                                    name: "Sphere".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Union,
+                                    region: None,
+                                    shape: GeomOp::Sphere {
+                                        center: pos_p,
+                                        radius: r_p,
+                                    },
+                                }],
+                            )
+                        }
+                        "Cylinder" => {
+                            let r_p = to_param_num(radius_v, 0.05);
+                            let (lo, hi) = half_param_pair(length_v, 0.2);
+                            let mut feats = vec![GeomFeature {
+                                id: 1,
+                                name: "Cylinder".into(),
+                                enabled: true,
+                                op: BoolOpOrMod::Union,
+                                region: None,
+                                shape: GeomOp::Cylinder {
+                                    a: [ParamNum::Num(0.0), ParamNum::Num(0.0), lo],
+                                    b: [ParamNum::Num(0.0), ParamNum::Num(0.0), hi],
+                                    radius: r_p,
+                                },
+                            }];
+                            if pos_p != v3_num([0.0; 3]) || rot_p != v3_num([0.0; 3]) {
+                                feats.push(GeomFeature {
+                                    id: 2,
+                                    name: "Placement".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Modify,
+                                    region: None,
+                                    shape: GeomOp::Transform {
+                                        translate: pos_p,
+                                        rot_deg: rot_p,
+                                        scale: ParamNum::Num(1.0),
+                                    },
+                                });
+                            }
+                            (GeomDim::D3, feats)
+                        }
+                        "Wing / airfoil (NACA 4-digit)" => {
+                            let code = {
+                                let t = s(&naca_v);
+                                if t.is_empty() { "0012".into() } else { t }
+                            };
+                            let chord_p = to_param_num(chord_v, 0.2);
+                            let span_p = to_param_num(span_v, 0.6);
+                            let foil = GeomFeature {
+                                id: 1,
+                                name: "Airfoil".into(),
+                                enabled: true,
+                                op: BoolOpOrMod::Union,
+                                region: None,
+                                shape: GeomOp::AirfoilNaca {
+                                    code,
+                                    chord: chord_p,
+                                    origin: v2_num([0.0, 0.0]),
+                                    angle_deg: ParamNum::Num(0.0),
+                                    n_pts: 80,
+                                },
+                            };
+                            let half_neg = param_scale(span_p.clone(), -0.5);
+                            let origin = [
+                                pos_p[0].clone(),
+                                pos_p[1].clone(),
+                                param_add(pos_p[2].clone(), half_neg),
+                            ];
+                            (
+                                GeomDim::D3,
+                                vec![GeomFeature {
+                                    id: 1,
+                                    name: "Wing".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Union,
+                                    region: None,
+                                    shape: GeomOp::Extrude2D {
+                                        profile: Box::new(ExtrudeTarget::Inline { features: vec![foil] }),
+                                        origin,
+                                        rot_deg: rot_p,
+                                        dir: [ParamNum::Num(0.0), ParamNum::Num(0.0), span_p],
+                                    },
+                                }],
+                            )
+                        }
+                        "STL file" => {
+                            let path = s(&file_v);
+                            let scale = eval_or_default_log(
+                                p,
+                                scale_v.as_ref(),
+                                0.001,
+                                &c.name,
+                                "scale",
+                                "ImportSource.scale",
+                                &mut log,
+                            );
+                            let pos_has_expr = pos_p.iter().any(|x| matches!(x, ParamNum::Expr(_)));
+                            let offset = if pos_has_expr {
+                                [0.0; 3]
+                            } else {
+                                [
+                                    pos_p[0].as_f64().unwrap_or(0.0),
+                                    pos_p[1].as_f64().unwrap_or(0.0),
+                                    pos_p[2].as_f64().unwrap_or(0.0),
+                                ]
+                            };
+                            let mut feats = vec![GeomFeature {
+                                id: 1,
+                                name: "STL".into(),
+                                enabled: true,
+                                op: BoolOpOrMod::Union,
+                                region: None,
+                                shape: GeomOp::SurfaceImport {
+                                    src: ImportSource {
+                                        path,
+                                        scale,
+                                        offset,
+                                        ..Default::default()
+                                    },
+                                },
+                            }];
+                            if pos_has_expr || rot_p != v3_num([0.0; 3]) {
+                                feats.push(GeomFeature {
+                                    id: 2,
+                                    name: if pos_has_expr { "Placement" } else { "Rotate" }.into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Modify,
+                                    region: None,
+                                    shape: GeomOp::Transform {
+                                        translate: if pos_has_expr { pos_p } else { v3_num([0.0; 3]) },
+                                        rot_deg: rot_p,
+                                        scale: ParamNum::Num(1.0),
+                                    },
+                                });
+                            }
+                            (GeomDim::D3, feats)
+                        }
+                        "Polygon (2D)" => {
+                            let pts: Vec<[f64; 2]> = parse_rows(&s(&points_v))
+                                .into_iter()
+                                .filter(|r| r.len() >= 2)
+                                .map(|r| [r[0], r[1]])
+                                .collect();
+                            (
+                                GeomDim::D2,
+                                vec![GeomFeature {
+                                    id: 1,
+                                    name: "Polygon".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Union,
+                                    region: None,
+                                    shape: GeomOp::Polygon {
+                                        pts: pts.into_iter().map(v2_num).collect(),
+                                    },
+                                }],
+                            )
+                        }
+                        _ => (GeomDim::D3, vec![]),
+                    };
+                    if !features.is_empty() {
+                        let asset = GeometryAsset {
+                            id: 1,
+                            name: format!("{} Geometry", c.name),
+                            dim,
+                            plane: Plane::default(),
+                            features,
+                            regions: Vec::new(),
+                            interfaces: Vec::new(),
+                            mesh_spec: None,
+                            node_overrides: Vec::new(),
+                            next_feature_id: 0,
+                        };
+                        attach_asset(p, &mut c, asset, None);
+                    }
+                }
+            }
+            "cfd_inlet" => {
+                let face_val = s(&take(&mut c, "face"));
+                let pos_val = take(&mut c, "pos");
+                let sh_val = s(&take(&mut c, "shape"));
+                let w_val = take(&mut c, "width");
+                let h_val = take(&mut c, "height");
+                let d_val = take(&mut c, "diameter");
+                let fi = crate::cfd::defs::FACES
+                    .iter()
+                    .position(|x| *x == face_val)
+                    .or_else(|| match face_val.as_str() {
+                        "x min" | "face x0" => Some(0),
+                        "x max" | "face x1" => Some(1),
+                        "y min" | "face y0" => Some(2),
+                        "y max" | "face y1" => Some(3),
+                        "z min" | "face z0" => Some(4),
+                        "z max" | "face z1" => Some(5),
+                        _ => None,
+                    })
+                    .unwrap_or(2);
+                let (b0, b1) = match fi / 2 {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    _ => (0, 1),
+                };
+                let face_iface = ["face x0", "face x1", "face y0", "face y1", "face z0", "face z1"][fi];
+                cfd_inlet_faces.push((id, face_iface.to_string()));
+                if c.geom.is_none() {
+                    let pos_p = to_param_v3(pos_val, [0.0; 3]);
+                    let ctr2 = [pos_p[b0].clone(), pos_p[b1].clone()];
+                    let op = if sh_val == "Circle" {
+                        let radius = param_scale(to_param_num(d_val, 0.02), 0.5);
+                        GeomOp::Circle { center: ctr2, radius }
+                    } else {
+                        GeomOp::Rect {
+                            center: ctr2,
+                            size: [to_param_num(w_val, 0.02), to_param_num(h_val, 0.02)],
+                            angle_deg: ParamNum::Num(0.0),
+                        }
+                    };
+                    let asset = GeometryAsset {
+                        id: 1,
+                        name: format!("{} Opening", c.name),
+                        dim: GeomDim::D2,
+                        plane: Plane::default(),
+                        features: vec![GeomFeature {
+                            id: 1,
+                            name: "Opening".into(),
+                            enabled: true,
+                            op: BoolOpOrMod::Union,
+                            region: None,
+                            shape: op,
+                        }],
+                        regions: Vec::new(),
+                        interfaces: Vec::new(),
+                        mesh_spec: None,
+                        node_overrides: Vec::new(),
+                        next_feature_id: 0,
+                    };
+                    attach_asset(p, &mut c, asset, None);
+                }
+            }
+            "gas_rocket_nozzle" => {
+                let legacy_json = take(&mut c, "geom");
+                if c.geom.is_none() {
+                    let src = s(&c.params.get("geom_src").cloned());
+                    let mut maybe_asset = None;
+                    if src == "2D geometry (profile 'wall')"
+                        && let Some(Value::Text(txt)) = &legacy_json
+                        && let Ok(g2) = crate::geom2d::Geom2D::from_json(txt)
+                    {
+                        maybe_asset = Some(from_geom2d(&g2, format!("{} Wall", c.name)));
+                    }
+                    if maybe_asset.is_none() {
+                        let mut spec = crate::gas::nozzle::BellSpec::default();
+                        spec.conical = s(&c.params.get("shape").cloned()) == crate::gas::nozzle::SHAPE_CONE;
+                        spec.rt = eval_or_default_log(p, c.params.get("r_t"), spec.rt, &c.name, "r_t", "nozzle BellSpec", &mut log);
+                        spec.eps = eval_or_default_log(p, c.params.get("eps"), spec.eps, &c.name, "eps", "nozzle BellSpec", &mut log);
+                        spec.cr = eval_or_default_log(p, c.params.get("cr"), spec.cr, &c.name, "cr", "nozzle BellSpec", &mut log);
+                        spec.theta_c = eval_or_default_log(p, c.params.get("theta_c"), spec.theta_c, &c.name, "theta_c", "nozzle BellSpec", &mut log);
+                        spec.l_cyl = eval_or_default_log(p, c.params.get("l_cyl"), spec.l_cyl, &c.name, "l_cyl", "nozzle BellSpec", &mut log);
+                        spec.l_frac = eval_or_default_log(p, c.params.get("l_frac"), spec.l_frac, &c.name, "l_frac", "nozzle BellSpec", &mut log);
+                        spec.theta_n = eval_or_default_log(p, c.params.get("theta_n"), spec.theta_n, &c.name, "theta_n", "nozzle BellSpec", &mut log);
+                        spec.theta_e = eval_or_default_log(p, c.params.get("theta_e"), spec.theta_e, &c.name, "theta_e", "nozzle BellSpec", &mut log);
+                        spec.half = eval_or_default_log(p, c.params.get("half"), spec.half, &c.name, "half", "nozzle BellSpec", &mut log);
+                        if let Ok(g2) = crate::gas::nozzle::bell_geom(&spec) {
+                            maybe_asset = Some(from_geom2d(&g2, format!("{} Wall", c.name)));
+                        }
+                    }
+                    if let Some(mut asset) = maybe_asset {
+                        asset.mesh_spec = None;
+                        attach_asset(p, &mut c, asset, Some("wall".into()));
+                    }
+                }
+            }
+            "ac_domain" => {
+                let lo_v = take(&mut c, "lo");
+                let hi_v = take(&mut c, "hi");
+                let _ = take(&mut c, "size");
+                let reg = s(&c.params.get("region").cloned());
+                let (ctr_v, r_v) = if reg == "Bounded (cavity)" {
+                    (take(&mut c, "center"), take(&mut c, "radius"))
+                } else {
+                    (c.params.get("center").cloned(), c.params.get("radius").cloned())
+                };
+                if c.geom.is_none() {
+                    let dim3 = s(&c.params.get("adim").cloned()) == "3D";
+                    if reg == "Bounded (cavity)" {
+                        let lo_p = to_param_v3(lo_v, [0.0; 3]);
+                        let hi_p = to_param_v3(hi_v, [1.0, 1.0, 1.0]);
+                        let asset = if dim3 {
+                            let ctr_p = param_v3_midpoint(&lo_p, &hi_p);
+                            let sz_p = param_v3_span(&lo_p, &hi_p, 1e-6);
+                            let ctr_num = eval_param_v3_log(p, &ctr_p, [0.5, 0.5, 0.5], &c.name, "lo/hi", "cavity face interfaces", &mut log);
+                            let sz_num = eval_param_v3_log(p, &sz_p, [1.0, 1.0, 1.0], &c.name, "lo/hi", "cavity face interfaces", &mut log);
+                            let mut a = make_box_asset_param(format!("{} Cavity", c.name), ctr_p, sz_p, v3_num([0.0; 3]));
+                            a.interfaces = box_face_interfaces(
+                                ctr_num,
+                                sz_num,
+                                ["x min", "x max", "y min", "y max", "z min", "z max"],
+                                Some(Domain::Acoustic),
+                            );
+                            a
+                        } else {
+                            let ctr2_p = [
+                                param_midpoint(lo_p[0].clone(), hi_p[0].clone()),
+                                param_midpoint(lo_p[1].clone(), hi_p[1].clone()),
+                            ];
+                            let sz2_p = [
+                                param_span(lo_p[0].clone(), hi_p[0].clone(), 1e-6),
+                                param_span(lo_p[1].clone(), hi_p[1].clone(), 1e-6),
+                            ];
+                            let ctr_num = eval_param_v2_log(p, &ctr2_p, [0.5, 0.5], &c.name, "lo/hi", "cavity edge interfaces", &mut log);
+                            let sz_num = eval_param_v2_log(p, &sz2_p, [1.0, 1.0], &c.name, "lo/hi", "cavity edge interfaces", &mut log);
+                            GeometryAsset {
+                                id: 1,
+                                name: format!("{} Cavity", c.name),
+                                dim: GeomDim::D2,
+                                plane: Plane::default(),
+                                features: vec![GeomFeature {
+                                    id: 1,
+                                    name: "Cavity".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Union,
+                                    region: None,
+                                    shape: GeomOp::Rect {
+                                        center: ctr2_p,
+                                        size: sz2_p,
+                                        angle_deg: ParamNum::Num(0.0),
+                                    },
+                                }],
+                                regions: Vec::new(),
+                                interfaces: rect_edge_interfaces(
+                                    ctr_num,
+                                    sz_num,
+                                    0.0,
+                                    ["x min", "x max", "y min", "y max"],
+                                    Some(Domain::Acoustic),
+                                ),
+                                mesh_spec: None,
+                                node_overrides: Vec::new(),
+                                next_feature_id: 0,
+                            }
+                        };
+                        attach_asset(p, &mut c, asset, None);
+                    } else {
+                        let ctr_p = to_param_v3(ctr_v, [0.0; 3]);
+                        let r_p = to_param_num(r_v, 0.0);
+                        let r_num = eval_param_num_log(p, &r_p, 0.0, &c.name, "radius", "unbounded truncation asset", &mut log);
+                        let fe_core_p = to_param_v3(c.params.get("fe_core").cloned(), [0.5, 0.5, 0.5]);
+                        let asset = if r_num > 0.0 {
+                            GeometryAsset {
+                                id: 1,
+                                name: format!("{} Domain", c.name),
+                                dim: if dim3 { GeomDim::D3 } else { GeomDim::D2 },
+                                plane: Plane::default(),
+                                features: vec![GeomFeature {
+                                    id: 1,
+                                    name: "Truncation".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Union,
+                                    region: None,
+                                    shape: if dim3 {
+                                        GeomOp::Sphere { center: ctr_p, radius: r_p }
+                                    } else {
+                                        GeomOp::Circle { center: [ctr_p[0].clone(), ctr_p[1].clone()], radius: r_p }
+                                    },
+                                }],
+                                regions: Vec::new(),
+                                interfaces: Vec::new(),
+                                mesh_spec: None,
+                                node_overrides: Vec::new(),
+                                next_feature_id: 0,
+                            }
+                        } else if dim3 {
+                            make_box_asset_param(
+                                format!("{} Domain", c.name),
+                                ctr_p,
+                                param_v3_scale(&fe_core_p, 2.0),
+                                v3_num([0.0; 3]),
+                            )
+                        } else {
+                            GeometryAsset {
+                                id: 1,
+                                name: format!("{} Domain", c.name),
+                                dim: GeomDim::D2,
+                                plane: Plane::default(),
+                                features: vec![GeomFeature {
+                                    id: 1,
+                                    name: "Domain".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Union,
+                                    region: None,
+                                    shape: GeomOp::Circle {
+                                        center: [ctr_p[0].clone(), ctr_p[1].clone()],
+                                        radius: ParamNum::Num(1.0),
+                                    },
+                                }],
+                                regions: Vec::new(),
+                                interfaces: Vec::new(),
+                                mesh_spec: None,
+                                node_overrides: Vec::new(),
+                                next_feature_id: 0,
+                            }
+                        };
+                        attach_asset(p, &mut c, asset, None);
+                    }
+                }
+            }
+            "ac_obstacle" => {
+                let sh = s(&take(&mut c, "shape"));
+                let ctr_v = take(&mut c, "center");
+                let rad_v = take(&mut c, "radius");
+                let sz_v = take(&mut c, "size");
+                let sides_v = take(&mut c, "sides");
+                let phase_v = take(&mut c, "phase");
+                let verts_v = take(&mut c, "vertices");
+                if c.geom.is_none() {
+                    let dim3 = is_component_in_3d_acoustic_domain(p, id);
+                    let ctr_p = to_param_v3(ctr_v, [0.0; 3]);
+                    let rad_p = to_param_num(rad_v, 0.5);
+                    let sz_p = to_param_v3(sz_v, [0.5, 0.5, 0.5]);
+                    let sides = eval_or_default_log(
+                        p,
+                        sides_v.as_ref(),
+                        6.0,
+                        &c.name,
+                        "sides",
+                        "RegularPolygon.sides",
+                        &mut log,
+                    )
+                    .round()
+                    .max(3.0) as usize;
+                    let phase_p = to_param_num(phase_v, 0.0);
+                    let verts = parse_rows(&s(&verts_v));
+                    let (dim, shape, ifaces) = if dim3 {
+                        match sh.as_str() {
+                            "Rectangle / box" => {
+                                let ctr_num = eval_param_v3_log(p, &ctr_p, [0.0; 3], &c.name, "center", "obstacle box interfaces", &mut log);
+                                let sz_num = eval_param_v3_log(p, &sz_p, [0.5, 0.5, 0.5], &c.name, "size", "obstacle box interfaces", &mut log);
+                                (
+                                    GeomDim::D3,
+                                    GeomOp::Box { center: ctr_p, size: sz_p, rot_deg: v3_num([0.0; 3]) },
+                                    box_face_interfaces(ctr_num, sz_num, ["x min", "x max", "y min", "y max", "z min", "z max"], Some(Domain::Acoustic)),
+                                )
+                            }
+                            _ => (
+                                GeomDim::D3,
+                                GeomOp::Sphere { center: ctr_p, radius: rad_p },
+                                vec![GeomInterfaceDef {
+                                    name: "surface".into(),
+                                    entity_kind: GeomEntityKind::Face,
+                                    selectors: vec![GeomSelector::All],
+                                    surface_only: true,
+                                    frame_axis: None,
+                                    default_domain: Some(Domain::Acoustic),
+                                }],
+                            ),
+                        }
+                    } else {
+                        match sh.as_str() {
+                            "Rectangle / box" => {
+                                let ctr2_p = [ctr_p[0].clone(), ctr_p[1].clone()];
+                                let sz2_p = [sz_p[0].clone(), sz_p[1].clone()];
+                                let ctr_num = eval_param_v2_log(p, &ctr2_p, [0.0, 0.0], &c.name, "center", "obstacle edge interfaces", &mut log);
+                                let sz_num = eval_param_v2_log(p, &sz2_p, [0.5, 0.5], &c.name, "size", "obstacle edge interfaces", &mut log);
+                                (
+                                    GeomDim::D2,
+                                    GeomOp::Rect { center: ctr2_p, size: sz2_p, angle_deg: ParamNum::Num(0.0) },
+                                    rect_edge_interfaces(ctr_num, sz_num, 0.0, ["x min", "x max", "y min", "y max"], Some(Domain::Acoustic)),
+                                )
+                            }
+                            "Regular polygon (2D)" => (
+                                GeomDim::D2,
+                                GeomOp::RegularPolygon {
+                                    center: [ctr_p[0].clone(), ctr_p[1].clone()],
+                                    radius: rad_p,
+                                    sides,
+                                    angle_deg: phase_p,
+                                },
+                                vec![GeomInterfaceDef {
+                                    name: "surface".into(),
+                                    entity_kind: GeomEntityKind::Line,
+                                    selectors: vec![GeomSelector::All],
+                                    surface_only: true,
+                                    frame_axis: None,
+                                    default_domain: Some(Domain::Acoustic),
+                                }],
+                            ),
+                            "Polygon (vertex list, 2D)" => {
+                                let pts: Vec<_> = verts
+                                    .into_iter()
+                                    .filter(|r| r.len() >= 2)
+                                    .map(|r| [
+                                        param_add(ctr_p[0].clone(), ParamNum::Num(r[0])),
+                                        param_add(ctr_p[1].clone(), ParamNum::Num(r[1])),
+                                    ])
+                                    .collect();
+                                (
+                                    GeomDim::D2,
+                                    GeomOp::Polygon { pts },
+                                    vec![GeomInterfaceDef {
+                                        name: "surface".into(),
+                                        entity_kind: GeomEntityKind::Line,
+                                        selectors: vec![GeomSelector::All],
+                                        surface_only: true,
+                                        frame_axis: None,
+                                        default_domain: Some(Domain::Acoustic),
+                                    }],
+                                )
+                            }
+                            _ => (
+                                GeomDim::D2,
+                                GeomOp::Circle { center: [ctr_p[0].clone(), ctr_p[1].clone()], radius: rad_p },
+                                vec![GeomInterfaceDef {
+                                    name: "surface".into(),
+                                    entity_kind: GeomEntityKind::Line,
+                                    selectors: vec![GeomSelector::All],
+                                    surface_only: true,
+                                    frame_axis: None,
+                                    default_domain: Some(Domain::Acoustic),
+                                }],
+                            ),
+                        }
+                    };
+                    let asset = GeometryAsset {
+                        id: 1,
+                        name: format!("{} Geometry", c.name),
+                        dim,
+                        plane: Plane::default(),
+                        features: vec![GeomFeature {
+                            id: 1,
+                            name: if sh.is_empty() { "Obstacle".into() } else { sh },
+                            enabled: true,
+                            op: BoolOpOrMod::Union,
+                            region: None,
+                            shape,
+                        }],
+                        regions: Vec::new(),
+                        interfaces: ifaces,
+                        mesh_spec: None,
+                        node_overrides: Vec::new(),
+                        next_feature_id: 0,
+                    };
+                    attach_asset(p, &mut c, asset, None);
+                }
+            }
+            "ac_block" => {
+                let sh = s(&take(&mut c, "shape"));
+                let verts_v = take(&mut c, "vertices");
+                let corners_v = take(&mut c, "corners");
+                let lo_v = take(&mut c, "lo");
+                let hi_v = take(&mut c, "hi");
+                if c.geom.is_none() {
+                    let asset = match sh.as_str() {
+                        "Polygon outline (2D)" => {
+                            let pts: Vec<_> = parse_rows(&s(&verts_v))
+                                .into_iter()
+                                .filter(|r| r.len() >= 2)
+                                .map(|r| v2_num([r[0], r[1]]))
+                                .collect();
+                            GeometryAsset {
+                                id: 1,
+                                name: format!("{} Block", c.name),
+                                dim: GeomDim::D2,
+                                plane: Plane::default(),
+                                features: vec![GeomFeature {
+                                    id: 1,
+                                    name: "Polygon".into(),
+                                    enabled: true,
+                                    op: BoolOpOrMod::Union,
+                                    region: None,
+                                    shape: GeomOp::Polygon { pts },
+                                }],
+                                regions: Vec::new(),
+                                interfaces: Vec::new(),
+                                mesh_spec: None,
+                                node_overrides: Vec::new(),
+                                next_feature_id: 0,
+                            }
+                        }
+                        "Hexahedron (8 corners, 3D)" => {
+                            let pts: Vec<[f64; 3]> = parse_rows(&s(&corners_v))
+                                .into_iter()
+                                .filter(|r| r.len() >= 3)
+                                .map(|r| [r[0], r[1], r[2]])
+                                .collect();
+                            if pts.len() >= 8 {
+                                let bytes = hex_obj_bytes(&pts[..8]);
+                                let src = ImportSource::from_embedded(format!("{}.obj", c.name), &bytes);
+                                GeometryAsset {
+                                    id: 1,
+                                    name: format!("{} HexBlock", c.name),
+                                    dim: GeomDim::D3,
+                                    plane: Plane::default(),
+                                    features: vec![GeomFeature {
+                                        id: 1,
+                                        name: "Hexahedron".into(),
+                                        enabled: true,
+                                        op: BoolOpOrMod::Union,
+                                        region: None,
+                                        shape: GeomOp::SurfaceImport { src },
+                                    }],
+                                    regions: Vec::new(),
+                                    interfaces: hex_face_interfaces(&pts[..8]),
+                                    mesh_spec: None,
+                                    node_overrides: Vec::new(),
+                                    next_feature_id: 0,
+                                }
+                            } else {
+                                make_box_asset(format!("{} Block", c.name), [0.5, 0.5, 0.5], [1.0, 1.0, 1.0], [0.0; 3])
+                            }
+                        }
+                        _ => {
+                            let lo_p = to_param_v3(lo_v, [0.0; 3]);
+                            let hi_p = to_param_v3(hi_v, [1.0, 1.0, 1.0]);
+                            let ctr_p = param_v3_midpoint(&lo_p, &hi_p);
+                            let sz_p = param_v3_span(&lo_p, &hi_p, 1e-6);
+                            let ctr_num = eval_param_v3_log(p, &ctr_p, [0.5, 0.5, 0.5], &c.name, "lo/hi", "block face interfaces", &mut log);
+                            let sz_num = eval_param_v3_log(p, &sz_p, [1.0, 1.0, 1.0], &c.name, "lo/hi", "block face interfaces", &mut log);
+                            let mut a = make_box_asset_param(format!("{} Block", c.name), ctr_p, sz_p, v3_num([0.0; 3]));
+                            a.interfaces = box_face_interfaces(ctr_num, sz_num, ["x min", "x max", "y min", "y max", "z min", "z max"], Some(Domain::Acoustic));
+                            a
+                        }
+                    };
+                    attach_asset(p, &mut c, asset, None);
+                }
+            }
+            "vehicle_terrain" => {
+                if c.geom.is_none() {
+                    let ty = s(&c.params.get("type").cloned());
+                    let length_p = to_param_num(c.params.get("length").cloned(), 200.0);
+                    let width_p = to_param_num(c.params.get("width").cloned(), 200.0);
+                    let height_p = to_param_num(c.params.get("height").cloned(), 0.0);
+                    let file = s(&c.params.get("file").cloned());
+                    let maybe_asset = match ty.as_str() {
+                        "Rigid box patch" | "SCM deformable soil" => Some(make_box_asset_param(
+                            format!("{} Terrain", c.name),
+                            [ParamNum::Num(0.0), ParamNum::Num(0.0), param_add(height_p, ParamNum::Num(-0.1))],
+                            [length_p, width_p, ParamNum::Num(0.2)],
+                            v3_num([0.0; 3]),
+                        )),
+                        "Rigid mesh (OBJ)" | "Height map (BMP)" if !file.is_empty() => Some(GeometryAsset {
+                            id: 1,
+                            name: format!("{} Terrain", c.name),
+                            dim: GeomDim::D3,
+                            plane: Plane::default(),
+                            features: vec![GeomFeature {
+                                id: 1,
+                                name: "Terrain".into(),
+                                enabled: true,
+                                op: BoolOpOrMod::Union,
+                                region: None,
+                                shape: GeomOp::SurfaceImport {
+                                    src: ImportSource::from_path(file),
+                                },
+                            }],
+                            regions: Vec::new(),
+                            interfaces: Vec::new(),
+                            mesh_spec: None,
+                            node_overrides: Vec::new(),
+                            next_feature_id: 0,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(asset) = maybe_asset {
+                        attach_asset(p, &mut c, asset, None);
+                    }
                 }
             }
             "force" => {
@@ -80,15 +1552,157 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 }
             }
             "beam" => {
-                let load = vec3(&take(&mut c, "tip_load"), [0.0; 3]);
+                let tip_load = take(&mut c, "tip_load");
                 let f = take(&mut c, "tip_fn");
-                if load.iter().any(|x| *x != 0.0) {
-                    let mut prm = vec![("dir".to_string(), Value::Vec3(load))];
+                let has_tip_load = match &tip_load {
+                    Some(Value::Vec3(v)) => v.iter().any(|x| *x != 0.0),
+                    Some(Value::Param(t)) => !t.trim().is_empty(),
+                    _ => false,
+                };
+                if has_tip_load {
+                    let mut prm = vec![("dir".to_string(), tip_load.unwrap())];
                     if let Some(f) = f {
                         prm.push(("fn".into(), f));
                     }
                     new_bcs.push(("force".into(), prm, "end B".into(), [90.0, 0.0]));
                 }
+                let a_val = take(&mut c, "a");
+                let b_val = take(&mut c, "b");
+                let a_p = to_param_v3(a_val, [0.0; 3]);
+                let b_p = to_param_v3(b_val, [1.0, 0.0, 0.0]);
+                let a_num = eval_param_v3_log(p, &a_p, [0.0; 3], &c.name, "a", "endpoint interface & MeshSpec.size", &mut log);
+                let b_num = eval_param_v3_log(p, &b_p, [1.0, 0.0, 0.0], &c.name, "b", "endpoint interface & MeshSpec.size", &mut log);
+                let nel = eval_or_default_log(p, take(&mut c, "nel").as_ref(), 10.0, &c.name, "nel", "MeshSpec.size", &mut log).max(1.0);
+                let len = ((b_num[0] - a_num[0]).powi(2) + (b_num[1] - a_num[1]).powi(2) + (b_num[2] - a_num[2]).powi(2)).sqrt();
+                let h = if len > 1e-9 { (len / nel).max(1e-6) } else { 0.1 };
+                let asset = GeometryAsset {
+                    id: 1,
+                    name: format!("{} Geometry", c.name),
+                    dim: GeomDim::D1,
+                    plane: Plane::default(),
+                    features: vec![GeomFeature {
+                        id: 1,
+                        name: "Line".into(),
+                        enabled: true,
+                        op: BoolOpOrMod::Union,
+                        region: None,
+                        shape: GeomOp::Line { a: a_p, b: b_p },
+                    }],
+                    regions: Vec::new(),
+                    interfaces: vec![
+                        GeomInterfaceDef {
+                            name: "end A".into(),
+                            entity_kind: GeomEntityKind::Point,
+                            selectors: vec![GeomSelector::Nearest { point: a_num }],
+                            surface_only: true,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Mech),
+                        },
+                        GeomInterfaceDef {
+                            name: "end B".into(),
+                            entity_kind: GeomEntityKind::Point,
+                            selectors: vec![GeomSelector::Nearest { point: b_num }],
+                            surface_only: true,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Mech),
+                        },
+                        GeomInterfaceDef {
+                            name: "all nodes".into(),
+                            entity_kind: GeomEntityKind::Point,
+                            selectors: vec![GeomSelector::All],
+                            surface_only: true,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Mech),
+                        },
+                    ],
+                    mesh_spec: Some(MeshSpec {
+                        enabled: true,
+                        shape: ElemShape::Seg2,
+                        preset: None,
+                        size: h,
+                        min_size: h,
+                        growth: 1.3,
+                        auto_refine: true,
+                        crease_angle: DEFAULT_CREASE_ANGLE,
+                    }),
+                    node_overrides: Vec::new(),
+                    next_feature_id: 0,
+                };
+                attach_asset(p, &mut c, asset, None);
+                c.kind = "fe_line".into();
+                c.params.insert("element".into(), Value::Choice("Euler beam".into()));
+                log.push(format!("{}: converted Straight Euler Beam to an FE Line Part", c.name));
+            }
+            "cable" => {
+                let a_val = take(&mut c, "a");
+                let b_val = take(&mut c, "b");
+                let a_p = to_param_v3(a_val, [0.0; 3]);
+                let b_p = to_param_v3(b_val, [1.0, 0.0, 0.0]);
+                let a_num = eval_param_v3_log(p, &a_p, [0.0; 3], &c.name, "a", "endpoint interface & MeshSpec.size", &mut log);
+                let b_num = eval_param_v3_log(p, &b_p, [1.0, 0.0, 0.0], &c.name, "b", "endpoint interface & MeshSpec.size", &mut log);
+                let nel = eval_or_default_log(p, take(&mut c, "nel").as_ref(), 15.0, &c.name, "nel", "MeshSpec.size", &mut log).max(1.0);
+                let len = ((b_num[0] - a_num[0]).powi(2) + (b_num[1] - a_num[1]).powi(2) + (b_num[2] - a_num[2]).powi(2)).sqrt();
+                let h = if len > 1e-9 { (len / nel).max(1e-6) } else { 0.066 };
+                if let Some(d) = take(&mut c, "damping") {
+                    c.params.entry("beta".into()).or_insert(d);
+                }
+                let asset = GeometryAsset {
+                    id: 1,
+                    name: format!("{} Geometry", c.name),
+                    dim: GeomDim::D1,
+                    plane: Plane::default(),
+                    features: vec![GeomFeature {
+                        id: 1,
+                        name: "Line".into(),
+                        enabled: true,
+                        op: BoolOpOrMod::Union,
+                        region: None,
+                        shape: GeomOp::Line { a: a_p, b: b_p },
+                    }],
+                    regions: Vec::new(),
+                    interfaces: vec![
+                        GeomInterfaceDef {
+                            name: "end A".into(),
+                            entity_kind: GeomEntityKind::Point,
+                            selectors: vec![GeomSelector::Nearest { point: a_num }],
+                            surface_only: true,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Mech),
+                        },
+                        GeomInterfaceDef {
+                            name: "end B".into(),
+                            entity_kind: GeomEntityKind::Point,
+                            selectors: vec![GeomSelector::Nearest { point: b_num }],
+                            surface_only: true,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Mech),
+                        },
+                        GeomInterfaceDef {
+                            name: "all nodes".into(),
+                            entity_kind: GeomEntityKind::Point,
+                            selectors: vec![GeomSelector::All],
+                            surface_only: true,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Mech),
+                        },
+                    ],
+                    mesh_spec: Some(MeshSpec {
+                        enabled: true,
+                        shape: ElemShape::Seg2,
+                        preset: None,
+                        size: h,
+                        min_size: h,
+                        growth: 1.3,
+                        auto_refine: true,
+                        crease_angle: DEFAULT_CREASE_ANGLE,
+                    }),
+                    node_overrides: Vec::new(),
+                    next_feature_id: 0,
+                };
+                attach_asset(p, &mut c, asset, None);
+                c.kind = "fe_line".into();
+                c.params.insert("element".into(), Value::Choice("ANCF cable".into()));
+                log.push(format!("{}: converted Straight ANCF Cable to an FE Line Part", c.name));
             }
             "plate" => {
                 for e in ["x0", "x1", "y0", "y1"] {
@@ -98,21 +1712,138 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 }
                 let pr = take(&mut c, "pressure");
                 let f = take(&mut c, "pressure_fn");
-                if let Some(Value::Num(v)) = pr
-                    && v != 0.0 {
-                        // old convention: pressure along +Z; new: positive pushes against the normal
-                        let mut prm = vec![("p".to_string(), Value::Num(v)), ("flip".to_string(), Value::Bool(true))];
-                        if let Some(f) = f {
-                            prm.push(("fn".into(), f));
-                        }
-                        new_bcs.push(("pressure".into(), prm, "surface".into(), [0.0, 100.0]));
+                let pr_val = match pr {
+                    Some(Value::Num(v)) if v != 0.0 => Some(Value::Num(v)),
+                    Some(Value::Int(i)) if i != 0 => Some(Value::Num(i as f64)),
+                    Some(Value::Param(t)) if !t.trim().is_empty() => Some(Value::Param(t)),
+                    _ => None,
+                };
+                if let Some(pv) = pr_val {
+                    // old convention: pressure along +Z; new: positive pushes against the normal
+                    let mut prm = vec![("p".to_string(), pv), ("flip".to_string(), Value::Bool(true))];
+                    if let Some(f) = f {
+                        prm.push(("fn".into(), f));
                     }
+                    new_bcs.push(("pressure".into(), prm, "surface".into(), [0.0, 100.0]));
+                }
+                let orig_p = to_param_v3(take(&mut c, "origin"), [0.0; 3]);
+                let lx_p = to_param_num(take(&mut c, "lx"), 1.0);
+                let ly_p = to_param_num(take(&mut c, "ly"), 0.5);
+                let orig = eval_param_v3_log(p, &orig_p, [0.0; 3], &c.name, "origin", "plate plane & edge interfaces", &mut log);
+                let lx_n = eval_param_num_log(p, &lx_p, 1.0, &c.name, "lx", "plate edge interfaces & MeshSpec.size", &mut log).max(1e-6);
+                let ly_n = eval_param_num_log(p, &ly_p, 0.5, &c.name, "ly", "plate edge interfaces & MeshSpec.size", &mut log).max(1e-6);
+                let nx = eval_or_default_log(p, take(&mut c, "nx").as_ref(), 12.0, &c.name, "nx", "MeshSpec.size", &mut log).max(1.0);
+                let ny = eval_or_default_log(p, take(&mut c, "ny").as_ref(), 6.0, &c.name, "ny", "MeshSpec.size", &mut log).max(1.0);
+                let h = (lx_n / nx).min(ly_n / ny).max(1e-6);
+                if let Some(d) = take(&mut c, "damping") {
+                    c.params.entry("beta".into()).or_insert(d);
+                }
+                let ctr2 = [orig[0] + 0.5 * lx_n, orig[1] + 0.5 * ly_n];
+                let mut ifaces = rect_edge_interfaces(
+                    ctr2,
+                    [lx_n, ly_n],
+                    orig[2],
+                    ["edge x0", "edge x1", "edge y0", "edge y1"],
+                    Some(Domain::Mech),
+                );
+                ifaces.push(GeomInterfaceDef {
+                    name: "surface".into(),
+                    entity_kind: GeomEntityKind::Face,
+                    selectors: vec![GeomSelector::All],
+                    surface_only: true,
+                    frame_axis: None,
+                    default_domain: Some(Domain::Mech),
+                });
+                let plane = Plane { origin: [0.0, 0.0, orig[2]], ..Plane::default() };
+                let asset = GeometryAsset {
+                    id: 1,
+                    name: format!("{} Geometry", c.name),
+                    dim: GeomDim::D2,
+                    plane,
+                    features: vec![GeomFeature {
+                        id: 1,
+                        name: "Rectangle".into(),
+                        enabled: true,
+                        op: BoolOpOrMod::Union,
+                        region: None,
+                        shape: GeomOp::Rect {
+                            center: [
+                                param_add(orig_p[0].clone(), param_scale(lx_p.clone(), 0.5)),
+                                param_add(orig_p[1].clone(), param_scale(ly_p.clone(), 0.5)),
+                            ],
+                            size: [lx_p, ly_p],
+                            angle_deg: ParamNum::Num(0.0),
+                        },
+                    }],
+                    regions: Vec::new(),
+                    interfaces: ifaces,
+                    mesh_spec: Some(MeshSpec {
+                        enabled: true,
+                        shape: ElemShape::Quad4,
+                        preset: None,
+                        size: h,
+                        min_size: h,
+                        growth: 1.3,
+                        auto_refine: true,
+                        crease_angle: DEFAULT_CREASE_ANGLE,
+                    }),
+                    node_overrides: Vec::new(),
+                    next_feature_id: 0,
+                };
+                attach_asset(p, &mut c, asset, None);
+                c.kind = "fe_shell".into();
+                c.params.insert("element".into(), Value::Choice("Reissner shell (4-node)".into()));
+                log.push(format!("{}: converted Rectangular Shell Plate to an FE Shell Part", c.name));
+            }
+            "fe_line" | "fe_shell" | "fe_solid" => {
+                if let Some(fe_part) = c.legacy_fe.take()
+                    && c.geom.is_none()
+                {
+                    let def_sz = match fe_part.dim {
+                        PartDim::Line => 0.1,
+                        PartDim::Shell => 0.05,
+                        PartDim::Solid => 0.02,
+                    };
+                    let sz = eval_or_default_log(p, take(&mut c, "size").as_ref(), def_sz, &c.name, "size", "MeshSpec.size", &mut log).max(1e-6);
+                    let msz = eval_or_default_log(p, take(&mut c, "min_size").as_ref(), sz, &c.name, "min_size", "MeshSpec.min_size", &mut log).max(1e-7);
+                    let gr = eval_or_default_log(p, take(&mut c, "growth").as_ref(), 1.3, &c.name, "growth", "MeshSpec.growth", &mut log).max(1.0);
+                    let el = s(&c.params.get("element").cloned());
+                    let shape = crate::fe::elem_info(&el)
+                        .map(|e| e.shape)
+                        .unwrap_or(match fe_part.dim {
+                            PartDim::Line => ElemShape::Seg2,
+                            PartDim::Shell => ElemShape::Quad4,
+                            PartDim::Solid => ElemShape::Tet4,
+                        });
+                    let mp = MeshParams {
+                        shape,
+                        size: sz,
+                        min_size: msz,
+                        growth: gr,
+                    };
+                    let mut asset = from_fe_part(&fe_part, &mp, format!("{} Geometry", c.name));
+                    if fe_part.dim == PartDim::Solid {
+                        for (area, gi) in fe_part.areas.iter().zip(asset.interfaces.iter_mut()) {
+                            if !area.surface_only {
+                                gi.entity_kind = GeomEntityKind::Volume;
+                            }
+                        }
+                    }
+                    attach_asset(p, &mut c, asset, None);
+                } else {
+                    take(&mut c, "size");
+                    take(&mut c, "min_size");
+                    take(&mut c, "growth");
+                }
             }
             "solid" | "thermal_solid" => {
-                let o = vec3(&take(&mut c, "origin"), [0.0; 3]);
-                let sz = vec3(&take(&mut c, "size"), [1.0, 0.1, 0.1]);
-                let nv = vec3(&take(&mut c, "n"), [10.0, 2.0, 2.0]);
-                let h = (0..3).map(|k| sz[k] / nv[k].max(1.0)).fold(f64::INFINITY, f64::min);
+                let o_p = to_param_v3(take(&mut c, "origin"), [0.0; 3]);
+                let sz_p = to_param_v3(take(&mut c, "size"), [1.0, 0.1, 0.1]);
+                let n_p = to_param_v3(take(&mut c, "n"), [10.0, 2.0, 2.0]);
+                let o = eval_param_v3_log(p, &o_p, [0.0; 3], &c.name, "origin", "face interface selectors", &mut log);
+                let sz = eval_param_v3_log(p, &sz_p, [1.0, 0.1, 0.1], &c.name, "size", "face interface selectors & MeshSpec.size", &mut log);
+                let nv = eval_param_v3_log(p, &n_p, [10.0, 2.0, 2.0], &c.name, "n", "MeshSpec.size", &mut log);
+                let h = (0..3).map(|k| sz[k] / nv[k].max(1.0)).fold(f64::INFINITY, f64::min).max(1e-6);
                 let mut areas = vec![];
                 for (fi, f) in ["x0", "x1", "y0", "y1", "z0", "z1"].iter().enumerate() {
                     let ax = fi / 2;
@@ -125,7 +1856,12 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     areas.push(Area { name: format!("face {f}"), sel: vec![Selector::Plane { point: pt, normal: nrm, tol: 1e-6 * (1.0 + sz[ax]) }], surface_only: true });
                 }
                 let center = [o[0] + sz[0] / 2.0, o[1] + sz[1] / 2.0, o[2] + sz[2] / 2.0];
-                c.fe = Some(FePart { dim: PartDim::Solid, features: vec![Feature { op: BoolOp::Union, shape: Shape::Box { center, size: sz, rot: [0.0; 3] } }], plane: Plane::default(), areas });
+                let mut fe_part = FePart {
+                    dim: PartDim::Solid,
+                    features: vec![Feature { op: BoolOp::Union, shape: Shape::Box { center, size: sz, rot: [0.0; 3] } }],
+                    plane: Plane::default(),
+                    areas,
+                };
                 let thermal = c.kind == "thermal_solid";
                 let mode = s(&take(&mut c, "mode"));
                 let physics = if !thermal {
@@ -139,44 +1875,77 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 };
                 c.params.insert("physics".into(), Value::Choice(physics.into()));
                 c.params.insert("element".into(), Value::Choice("Hexa 8 (corotational)".into()));
-                c.params.insert("size".into(), Value::Num(h));
-                c.params.insert("min_size".into(), Value::Num(h));
                 for f in ["x0", "x1", "y0", "y1", "z0", "z1"] {
                     let bc = s(&take(&mut c, &format!("bc_{f}")));
                     let v1 = take(&mut c, &format!("v1_{f}"));
                     let v2 = take(&mut c, &format!("v2_{f}"));
                     let interface = format!("face {f}");
-                    let n = |v: &Option<Value>| match v {
-                        Some(Value::Num(x)) => *x,
-                        _ => 0.0,
-                    };
                     let fixed = bc == "Fixed" || bc == "Fixed + Temperature";
                     if fixed {
                         new_bcs.push(("fixed_support".into(), vec![], interface.clone(), [-90.0, 0.0]));
                     }
                     match bc.as_str() {
-                        "Temperature" | "Fixed + Temperature" => new_bcs.push(("temperature_bc".into(), vec![("T".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], interface.clone(), [-90.0, 70.0])),
-                        "Heat flux" => new_bcs.push(("heat_flux_bc".into(), vec![("q".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], interface.clone(), [90.0, 0.0])),
-                        "Convection" => new_bcs.push(("convection_bc".into(), vec![("h".into(), Value::Num(n(&v1))), ("Tinf".into(), Value::Func(FnSpec::Const { v: n(&v2) }))], interface.clone(), [90.0, 70.0])),
-                        "Radiation" => new_bcs.push(("radiation_bc".into(), vec![("Tenv".into(), Value::Func(FnSpec::Const { v: n(&v1) }))], interface.clone(), [90.0, -70.0])),
+                        "Temperature" | "Fixed + Temperature" => {
+                            let val = eval_or_default_log(p, v1.as_ref(), 0.0, &c.name, &format!("v1_{f}"), "temperature_bc.T", &mut log);
+                            new_bcs.push(("temperature_bc".into(), vec![("T".into(), Value::Func(FnSpec::Const { v: val }))], interface.clone(), [-90.0, 70.0]));
+                        }
+                        "Heat flux" => {
+                            let val = eval_or_default_log(p, v1.as_ref(), 0.0, &c.name, &format!("v1_{f}"), "heat_flux_bc.q", &mut log);
+                            new_bcs.push(("heat_flux_bc".into(), vec![("q".into(), Value::Func(FnSpec::Const { v: val }))], interface.clone(), [90.0, 0.0]));
+                        }
+                        "Convection" => {
+                            let h_val = v1.filter(|v| matches!(v, Value::Num(_) | Value::Int(_) | Value::Param(_))).unwrap_or(Value::Num(0.0));
+                            let t_val = eval_or_default_log(p, v2.as_ref(), 0.0, &c.name, &format!("v2_{f}"), "convection_bc.Tinf", &mut log);
+                            new_bcs.push(("convection_bc".into(), vec![("h".into(), h_val), ("Tinf".into(), Value::Func(FnSpec::Const { v: t_val }))], interface.clone(), [90.0, 70.0]));
+                        }
+                        "Radiation" => {
+                            let val = eval_or_default_log(p, v1.as_ref(), 0.0, &c.name, &format!("v1_{f}"), "radiation_bc.Tenv", &mut log);
+                            new_bcs.push(("radiation_bc".into(), vec![("Tenv".into(), Value::Func(FnSpec::Const { v: val }))], interface.clone(), [90.0, -70.0]));
+                        }
                         _ => {}
                     }
                 }
-                if let Some(Value::Num(q)) = take(&mut c, "q_vol")
-                    && q != 0.0 {
-                        c.fe.as_mut().unwrap().areas.push(Area { name: "volume".into(), sel: vec![Selector::All], surface_only: false });
+                if let Some(qv) = take(&mut c, "q_vol") {
+                    let q = eval_or_default_log(p, Some(&qv), 0.0, &c.name, "q_vol", "heat_source.q", &mut log);
+                    if q != 0.0 {
+                        fe_part.areas.push(Area { name: "volume".into(), sel: vec![Selector::All], surface_only: false });
                         new_bcs.push(("heat_source".into(), vec![("q".into(), Value::Func(FnSpec::Const { v: q }))], "volume".into(), [0.0, 110.0]));
                     }
+                }
                 let lf = s(&take(&mut c, "load_face"));
-                let load = vec3(&take(&mut c, "load"), [0.0; 3]);
+                let load_v = take(&mut c, "load");
                 let lfn = take(&mut c, "load_fn");
                 if lf != "None" && !lf.is_empty() {
-                    let mut prm = vec![("dir".to_string(), Value::Vec3(load))];
+                    let dir_val = match load_v {
+                        Some(Value::Param(t)) if !t.trim().is_empty() => Value::Param(t),
+                        other => Value::Vec3(vec3(&other, [0.0; 3])),
+                    };
+                    let mut prm = vec![("dir".to_string(), dir_val)];
                     if let Some(f) = lfn {
                         prm.push(("fn".into(), f));
                     }
                     new_bcs.push(("force".into(), prm, format!("face {lf}"), [90.0, -40.0]));
                 }
+                let mp = MeshParams {
+                    shape: ElemShape::Hex8,
+                    size: h,
+                    min_size: h,
+                    growth: 1.3,
+                };
+                let mut asset = from_fe_part(&fe_part, &mp, format!("{} Geometry", c.name));
+                if let Some(feat) = asset.features.first_mut() {
+                    feat.shape = GeomOp::Box {
+                        center: param_v3_add(&o_p, &param_v3_scale(&sz_p, 0.5)),
+                        size: sz_p,
+                        rot_deg: v3_num([0.0; 3]),
+                    };
+                }
+                for (area, gi) in fe_part.areas.iter().zip(asset.interfaces.iter_mut()) {
+                    if !area.surface_only {
+                        gi.entity_kind = GeomEntityKind::Volume;
+                    }
+                }
+                attach_asset(p, &mut c, asset, None);
                 log.push(format!("{}: converted to an FE Solid Part", c.name));
                 c.kind = "fe_solid".into();
             }
@@ -200,6 +1969,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
             log.push(format!("{}: '{interface}' condition moved to a {} component", c.name, crate::library::def(&k).map(|d| d.name).unwrap_or(&k)));
         }
     }
+    cfd_inlet_postpass(p, &cfd_inlet_faces);
+    acoustic_geometry_postpass(p, &mut log);
     wbm_frequencies(p, &mut log);
     circuit_setup(p, &mut log);
     circuit_method(p, &mut log);
@@ -214,12 +1985,479 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         migrate_defs(p, &mut log);
     }
     p.format = crate::model::FORMAT;
+    crate::geom::sync::sync_geometries(p);
     crate::subassembly::sync_instances(p);
     log
 }
 
+/// Checks whether component `comp_id` connects to an `ac_domain` configured for 3D.
+fn is_component_in_3d_acoustic_domain(p: &Project, comp_id: u32) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![comp_id];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(c) = p.comp(id)
+            && c.kind == "ac_domain"
+        {
+            return s(&c.params.get("adim").cloned()) == "3D";
+        }
+        for cn in &p.connections {
+            if cn.a.comp == id {
+                stack.push(cn.b.comp);
+            } else if cn.b.comp == id {
+                stack.push(cn.a.comp);
+            }
+        }
+    }
+    false
+}
+
+/// Rewires legacy `cfd_inlet.domain -> cfd_domain.objects` connections onto the corresponding
+/// `"face x0..z1"` interface on the domain's `GeometryAsset` when available.
+fn cfd_inlet_postpass(p: &mut Project, inlet_faces: &[(u32, String)]) {
+    for (inlet_id, face_iface) in inlet_faces {
+        for ci in 0..p.connections.len() {
+            let (dom_id, dom_iface_is_objects, dom_on_b) = if p.connections[ci].a.comp == *inlet_id
+                && p.connections[ci].a.interface == "domain"
+            {
+                (p.connections[ci].b.comp, p.connections[ci].b.interface == "objects", true)
+            } else if p.connections[ci].b.comp == *inlet_id
+                && p.connections[ci].b.interface == "domain"
+            {
+                (p.connections[ci].a.comp, p.connections[ci].a.interface == "objects", false)
+            } else {
+                continue;
+            };
+            if !dom_iface_is_objects {
+                continue;
+            }
+            let has_face = p
+                .comp(dom_id)
+                .filter(|d| d.kind == "cfd_domain")
+                .and_then(|d| d.geom.as_ref())
+                .and_then(|g| p.geometry(g.asset_id))
+                .is_some_and(|a| a.interfaces.iter().any(|i| i.name == *face_iface));
+            if has_face {
+                if dom_on_b {
+                    p.connections[ci].b.interface = face_iface.clone();
+                } else {
+                    p.connections[ci].a.interface = face_iface.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Computes an approximate AABB `[min, max]` for a `GeometryAsset` from its enabled union/partition
+/// primitive features (returns `None` when bounds cannot be determined analytically, e.g. imports).
+fn asset_aabb(asset: &GeometryAsset) -> Option<([f64; 3], [f64; 3])> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    let mut expand = |p_lo: [f64; 3], p_hi: [f64; 3]| {
+        any = true;
+        for k in 0..3 {
+            lo[k] = lo[k].min(p_lo[k]);
+            hi[k] = hi[k].max(p_hi[k]);
+        }
+    };
+    for feat in asset.features.iter().filter(|f| f.enabled && !matches!(f.op, BoolOpOrMod::Subtract | BoolOpOrMod::Modify)) {
+        match &feat.shape {
+            GeomOp::Box { center, size, .. } => {
+                let c = [center[0].as_f64()?, center[1].as_f64()?, center[2].as_f64()?];
+                let s = [size[0].as_f64()?.abs(), size[1].as_f64()?.abs(), size[2].as_f64()?.abs()];
+                expand(
+                    [c[0] - 0.5 * s[0], c[1] - 0.5 * s[1], c[2] - 0.5 * s[2]],
+                    [c[0] + 0.5 * s[0], c[1] + 0.5 * s[1], c[2] + 0.5 * s[2]],
+                );
+            }
+            GeomOp::Sphere { center, radius } => {
+                let c = [center[0].as_f64()?, center[1].as_f64()?, center[2].as_f64()?];
+                let r = radius.as_f64()?.abs();
+                expand([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
+            }
+            GeomOp::Cylinder { a, b, radius } => {
+                let pa = [a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?];
+                let pb = [b[0].as_f64()?, b[1].as_f64()?, b[2].as_f64()?];
+                let r = radius.as_f64()?.abs();
+                expand(
+                    [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
+                    [pa[0].max(pb[0]) + r, pa[1].max(pb[1]) + r, pa[2].max(pb[2]) + r],
+                );
+            }
+            GeomOp::Ellipsoid { center, semi } => {
+                let c = [center[0].as_f64()?, center[1].as_f64()?, center[2].as_f64()?];
+                let s = [semi[0].as_f64()?.abs(), semi[1].as_f64()?.abs(), semi[2].as_f64()?.abs()];
+                expand([c[0] - s[0], c[1] - s[1], c[2] - s[2]], [c[0] + s[0], c[1] + s[1], c[2] + s[2]]);
+            }
+            GeomOp::Rect { center, size, .. } => {
+                let c = [center[0].as_f64()?, center[1].as_f64()?];
+                let s = [size[0].as_f64()?.abs(), size[1].as_f64()?.abs()];
+                expand([c[0] - 0.5 * s[0], c[1] - 0.5 * s[1], 0.0], [c[0] + 0.5 * s[0], c[1] + 0.5 * s[1], 0.0]);
+            }
+            GeomOp::Circle { center, radius } => {
+                let c = [center[0].as_f64()?, center[1].as_f64()?];
+                let r = radius.as_f64()?.abs();
+                expand([c[0] - r, c[1] - r, 0.0], [c[0] + r, c[1] + r, 0.0]);
+            }
+            _ => return None,
+        }
+    }
+    any.then_some((lo, hi))
+}
+
+fn eval_pn_case0(p: &Project, pn: &ParamNum) -> Option<f64> {
+    match pn {
+        ParamNum::Num(x) => Some(*x),
+        ParamNum::Expr(t) => p.cases.eval(t, 0).ok().filter(|v| v.is_finite()),
+    }
+}
+
+fn asset_aabb_eval(p: &Project, asset: &GeometryAsset) -> Option<([f64; 3], [f64; 3])> {
+    if let Some(b) = asset_aabb(asset) {
+        return Some(b);
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    let mut expand = |p_lo: [f64; 3], p_hi: [f64; 3]| {
+        any = true;
+        for k in 0..3 {
+            lo[k] = lo[k].min(p_lo[k]);
+            hi[k] = hi[k].max(p_hi[k]);
+        }
+    };
+    for feat in asset.features.iter().filter(|f| f.enabled && !matches!(f.op, BoolOpOrMod::Subtract | BoolOpOrMod::Modify)) {
+        match &feat.shape {
+            GeomOp::Box { center, size, .. } => {
+                let c = [eval_pn_case0(p, &center[0])?, eval_pn_case0(p, &center[1])?, eval_pn_case0(p, &center[2])?];
+                let s = [eval_pn_case0(p, &size[0])?.abs(), eval_pn_case0(p, &size[1])?.abs(), eval_pn_case0(p, &size[2])?.abs()];
+                expand(
+                    [c[0] - 0.5 * s[0], c[1] - 0.5 * s[1], c[2] - 0.5 * s[2]],
+                    [c[0] + 0.5 * s[0], c[1] + 0.5 * s[1], c[2] + 0.5 * s[2]],
+                );
+            }
+            GeomOp::Sphere { center, radius } => {
+                let c = [eval_pn_case0(p, &center[0])?, eval_pn_case0(p, &center[1])?, eval_pn_case0(p, &center[2])?];
+                let r = eval_pn_case0(p, radius)?.abs();
+                expand([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
+            }
+            GeomOp::Cylinder { a, b, radius } => {
+                let pa = [eval_pn_case0(p, &a[0])?, eval_pn_case0(p, &a[1])?, eval_pn_case0(p, &a[2])?];
+                let pb = [eval_pn_case0(p, &b[0])?, eval_pn_case0(p, &b[1])?, eval_pn_case0(p, &b[2])?];
+                let r = eval_pn_case0(p, radius)?.abs();
+                expand(
+                    [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
+                    [pa[0].max(pb[0]) + r, pa[1].max(pb[1]) + r, pa[2].max(pb[2]) + r],
+                );
+            }
+            GeomOp::Ellipsoid { center, semi } => {
+                let c = [eval_pn_case0(p, &center[0])?, eval_pn_case0(p, &center[1])?, eval_pn_case0(p, &center[2])?];
+                let s = [eval_pn_case0(p, &semi[0])?.abs(), eval_pn_case0(p, &semi[1])?.abs(), eval_pn_case0(p, &semi[2])?.abs()];
+                expand([c[0] - s[0], c[1] - s[1], c[2] - s[2]], [c[0] + s[0], c[1] + s[1], c[2] + s[2]]);
+            }
+            GeomOp::Rect { center, size, .. } => {
+                let c = [eval_pn_case0(p, &center[0])?, eval_pn_case0(p, &center[1])?];
+                let s = [eval_pn_case0(p, &size[0])?.abs(), eval_pn_case0(p, &size[1])?.abs()];
+                expand([c[0] - 0.5 * s[0], c[1] - 0.5 * s[1], 0.0], [c[0] + 0.5 * s[0], c[1] + 0.5 * s[1], 0.0]);
+            }
+            GeomOp::Circle { center, radius } => {
+                let c = [eval_pn_case0(p, &center[0])?, eval_pn_case0(p, &center[1])?];
+                let r = eval_pn_case0(p, radius)?.abs();
+                expand([c[0] - r, c[1] - r, 0.0], [c[0] + r, c[1] + r, 0.0]);
+            }
+            _ => return None,
+        }
+    }
+    any.then_some((lo, hi))
+}
+
+fn aabbs_overlap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
+    (0..3).all(|k| a.1[k] >= b.0[k] - 1e-9 && b.1[k] >= a.0[k] - 1e-9)
+}
+
+/// Folds `ac_cutout` components as `Subtract` features into overlapping sibling `ac_obstacle`
+/// `GeometryAsset`s (removing every `ac_cutout` component), and promotes `ac_wall` face/edge
+/// selections into `GeomInterfaceDef`s on their target `GeometryAsset`s.
+fn acoustic_geometry_postpass(p: &mut Project, log: &mut Vec<String>) {
+    // 1. Fold ac_cutout -> Subtract feature on overlapping connected ac_obstacle GeometryAsset(s),
+    //    and always remove retired ac_cutout components.
+    let cutout_ids: Vec<u32> = p
+        .components
+        .iter()
+        .filter(|c| c.kind == "ac_cutout")
+        .map(|c| c.id)
+        .collect();
+    for cid in cutout_ids {
+        let Some(cut) = p.comp(cid).cloned() else { continue };
+        let ctr_p = to_param_v3(cut.params.get("center").cloned(), [0.3, 0.3, 0.3]);
+        let sz_p = to_param_v3(cut.params.get("size").cloned(), [0.6, 0.6, 0.6]);
+        let ctr = eval_param_v3_log(p, &ctr_p, [0.3, 0.3, 0.3], &cut.name, "center", "ac_cutout overlap check", log);
+        let sz = eval_param_v3_log(p, &sz_p, [0.6, 0.6, 0.6], &cut.name, "size", "ac_cutout overlap check", log);
+        let cut_aabb = (
+            [ctr[0] - 0.5 * sz[0].abs(), ctr[1] - 0.5 * sz[1].abs(), ctr[2] - 0.5 * sz[2].abs()],
+            [ctr[0] + 0.5 * sz[0].abs(), ctr[1] + 0.5 * sz[1].abs(), ctr[2] + 0.5 * sz[2].abs()],
+        );
+        // Find connected ac_domain, then overlapping ac_obstacles connected to that domain
+        let mut seen = HashSet::new();
+        let mut stack = vec![cid];
+        let mut domain_ids = Vec::new();
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            if let Some(c) = p.comp(u)
+                && c.kind == "ac_domain"
+            {
+                domain_ids.push(u);
+                continue;
+            }
+            for cn in &p.connections {
+                if cn.a.comp == u {
+                    stack.push(cn.b.comp);
+                } else if cn.b.comp == u {
+                    stack.push(cn.a.comp);
+                }
+            }
+        }
+        let mut target_assets = BTreeSet::new();
+        for did in domain_ids {
+            for cn in &p.connections {
+                let other = if cn.a.comp == did {
+                    cn.b.comp
+                } else if cn.b.comp == did {
+                    cn.a.comp
+                } else {
+                    continue;
+                };
+                if let Some(obs) = p.comp(other)
+                    && obs.kind == "ac_obstacle"
+                    && let Some(gr) = &obs.geom
+                    && p.geometry(gr.asset_id)
+                        .is_some_and(|a| asset_aabb_eval(p, a).is_none_or(|b| aabbs_overlap(cut_aabb, b)))
+                {
+                    target_assets.insert(gr.asset_id);
+                }
+            }
+        }
+        let folded = !target_assets.is_empty();
+        for aid in target_assets {
+            if let Some(asset) = p.geometry_mut(aid) {
+                let next_fid = asset.features.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+                asset.features.push(GeomFeature {
+                    id: next_fid,
+                    name: cut.name.clone(),
+                    enabled: true,
+                    op: BoolOpOrMod::Subtract,
+                    region: None,
+                    shape: GeomOp::Box {
+                        center: ctr_p.clone(),
+                        size: sz_p.clone(),
+                        rot_deg: v3_num([0.0; 3]),
+                    },
+                });
+            }
+        }
+        p.remove(cid);
+        if folded {
+            log.push(format!("{}: folded Mesh Cut-out as a Subtract feature on overlapping obstacle Geometry Asset(s)", cut.name));
+        } else {
+            log.push(format!("{}: removed retired Mesh Cut-out (no overlapping acoustic obstacle in domain)", cut.name));
+        }
+    }
+
+    // 2. Rewire ac_wall face/edge selections to GeomInterfaceDefs on target GeometryAssets
+    let wall_ids: Vec<u32> = p
+        .components
+        .iter()
+        .filter(|c| c.kind == "ac_wall")
+        .map(|c| c.id)
+        .collect();
+    for wid in wall_ids {
+        let Some(mut wall) = p.comp(wid).cloned() else { continue };
+        let face = s(&take(&mut wall, "face"));
+        let edge_v = take(&mut wall, "edge");
+        let edge_last_v = take(&mut wall, "edge_last");
+        if let Some(wc) = p.comp_mut(wid) {
+            *wc = wall.clone();
+        }
+        if face.is_empty() || face == "Baffle strip (2D)" {
+            continue;
+        }
+        let edge_a = eval_or_default_log(p, edge_v.as_ref(), 1.0, &wall.name, "edge", "Polygon edges selector", log)
+            .round()
+            .max(1.0) as usize;
+        let edge_b = {
+            let b = eval_or_default_log(p, edge_last_v.as_ref(), 0.0, &wall.name, "edge_last", "Polygon edges selector", log)
+                .round() as isize;
+            if b <= 0 { edge_a } else { (b as usize).max(edge_a) }
+        };
+        for ci in 0..p.connections.len() {
+            let (target_id, target_iface, target_on_b) = if p.connections[ci].a.comp == wid
+                && p.connections[ci].a.interface == "domain"
+            {
+                (p.connections[ci].b.comp, p.connections[ci].b.interface.clone(), true)
+            } else if p.connections[ci].b.comp == wid && p.connections[ci].b.interface == "domain" {
+                (p.connections[ci].a.comp, p.connections[ci].a.interface.clone(), false)
+            } else {
+                continue;
+            };
+            if target_iface != "walls" && target_iface != "boundaries" {
+                continue;
+            }
+            let Some(asset_id) = p.comp(target_id).and_then(|t| t.geom.as_ref()).map(|g| g.asset_id) else {
+                continue;
+            };
+            let new_iface_name = if face == "Polygon edges (2D)" {
+                if edge_b == edge_a {
+                    format!("edge {edge_a}")
+                } else {
+                    format!("edges {edge_a}..{edge_b}")
+                }
+            } else {
+                face.clone()
+            };
+            let aabb = p.geometry(asset_id).and_then(|a| asset_aabb_eval(p, a));
+            let need_iface = p
+                .geometry(asset_id)
+                .is_some_and(|a| !a.interfaces.iter().any(|i| i.name == new_iface_name));
+            if need_iface {
+                let (asset_dim, asset_name) = {
+                    let a = p.geometry(asset_id).unwrap();
+                    (a.dim, a.name.clone())
+                };
+                let idef = if face == "Polygon edges (2D)" {
+                    let asset_ref = p.geometry(asset_id).unwrap();
+                    polygon_edges_iface(asset_ref, &new_iface_name, edge_a, edge_b)
+                } else if matches!(face.as_str(), "x min" | "x max" | "y min" | "y max" | "z min" | "z max") {
+                    let selectors = if let Some((lo, hi)) = aabb {
+                        let cx = 0.5 * (lo[0] + hi[0]);
+                        let cy = 0.5 * (lo[1] + hi[1]);
+                        let cz = 0.5 * (lo[2] + hi[2]);
+                        let (point, normal, span) = match face.as_str() {
+                            "x min" => ([lo[0], cy, cz], [1.0, 0.0, 0.0], (hi[0] - lo[0]).abs()),
+                            "x max" => ([hi[0], cy, cz], [1.0, 0.0, 0.0], (hi[0] - lo[0]).abs()),
+                            "y min" => ([cx, lo[1], cz], [0.0, 1.0, 0.0], (hi[1] - lo[1]).abs()),
+                            "y max" => ([cx, hi[1], cz], [0.0, 1.0, 0.0], (hi[1] - lo[1]).abs()),
+                            "z min" => ([cx, cy, lo[2]], [0.0, 0.0, 1.0], (hi[2] - lo[2]).abs()),
+                            _ => ([cx, cy, hi[2]], [0.0, 0.0, 1.0], (hi[2] - lo[2]).abs()),
+                        };
+                        vec![GeomSelector::Plane {
+                            point,
+                            normal,
+                            tol: 1e-6 * (1.0 + span),
+                        }]
+                    } else {
+                        log.push(format!(
+                            "{}: could not determine bounding box of '{}' for wall face '{}'; falling back to All",
+                            wall.name, asset_name, face
+                        ));
+                        vec![GeomSelector::All]
+                    };
+                    GeomInterfaceDef {
+                        name: new_iface_name.clone(),
+                        entity_kind: if asset_dim == GeomDim::D2 { GeomEntityKind::Line } else { GeomEntityKind::Face },
+                        selectors,
+                        surface_only: true,
+                        frame_axis: None,
+                        default_domain: Some(Domain::Acoustic),
+                    }
+                } else {
+                    if !matches!(face.as_str(), "Surface" | "All") {
+                        log.push(format!(
+                            "{}: unrecognized wall face '{}' on '{}'; falling back to All",
+                            wall.name, face, asset_name
+                        ));
+                    }
+                    GeomInterfaceDef {
+                        name: new_iface_name.clone(),
+                        entity_kind: if asset_dim == GeomDim::D2 { GeomEntityKind::Line } else { GeomEntityKind::Face },
+                        selectors: vec![GeomSelector::All],
+                        surface_only: true,
+                        frame_axis: None,
+                        default_domain: Some(Domain::Acoustic),
+                    }
+                };
+                if let Some(asset) = p.geometry_mut(asset_id) {
+                    asset.interfaces.push(idef);
+                }
+            }
+            if p.geometry(asset_id).is_some() {
+                if target_on_b {
+                    p.connections[ci].b.interface = new_iface_name;
+                } else {
+                    p.connections[ci].a.interface = new_iface_name;
+                }
+            }
+        }
+    }
+}
+
+fn polygon_edges_iface(asset: &GeometryAsset, name: &str, edge_a: usize, edge_b: usize) -> GeomInterfaceDef {
+    let mut selectors = Vec::new();
+    for feat in &asset.features {
+        let vals: Option<Vec<[f64; 2]>> = match &feat.shape {
+            GeomOp::Polygon { pts } if pts.len() >= 3 => pts
+                .iter()
+                .map(|p| Some([p[0].as_f64()?, p[1].as_f64()?]))
+                .collect(),
+            GeomOp::RegularPolygon { center, radius, sides, angle_deg } if *sides >= 3 => {
+                if let (Some(cx), Some(cy), Some(r), Some(a0)) = (
+                    center[0].as_f64(),
+                    center[1].as_f64(),
+                    radius.as_f64(),
+                    angle_deg.as_f64(),
+                ) {
+                    let n = *sides;
+                    let a0_rad = a0.to_radians();
+                    Some(
+                        (0..n)
+                            .map(|k| {
+                                let th = a0_rad + std::f64::consts::TAU * (k as f64) / (n as f64);
+                                [cx + r * th.cos(), cy + r * th.sin()]
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(vals) = vals {
+            for ei in (edge_a - 1)..edge_b.min(vals.len()) {
+                let a = vals[ei];
+                let b = vals[(ei + 1) % vals.len()];
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len = (dx * dx + dy * dy).sqrt().max(1e-12);
+                selectors.push(GeomSelector::Plane {
+                    point: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.0],
+                    normal: [dy / len, -dx / len, 0.0],
+                    tol: 1e-6 * (1.0 + len),
+                });
+            }
+        }
+    }
+    if selectors.is_empty() {
+        selectors.push(GeomSelector::All);
+    }
+    GeomInterfaceDef {
+        name: name.to_string(),
+        entity_kind: GeomEntityKind::Line,
+        selectors,
+        surface_only: true,
+        frame_axis: None,
+        default_domain: Some(Domain::Acoustic),
+    }
+}
+
 /// Runs the upgrades on the contents of the subassembly definitions (each one as a model of its own).
 fn migrate_defs(p: &mut Project, log: &mut Vec<String>) {
+    let mut geometries = std::mem::take(&mut p.geometries);
+    let mut next_geom_id = p.next_geom_id;
     for i in 0..p.subs.len() {
         let d = &p.subs[i];
         let mut q = Project {
@@ -231,9 +2469,13 @@ fn migrate_defs(p: &mut Project, log: &mut Vec<String>) {
             cases: p.cases.clone(),
             study: p.study.clone(),
             format: p.format,
+            geometries: std::mem::take(&mut geometries),
+            next_geom_id,
             ..Project::default()
         };
         let notes = migrate(&mut q);
+        geometries = std::mem::take(&mut q.geometries);
+        next_geom_id = q.next_geom_id;
         let d = &mut p.subs[i];
         let name = d.name.clone();
         d.components = q.components;
@@ -242,6 +2484,63 @@ fn migrate_defs(p: &mut Project, log: &mut Vec<String>) {
         d.next_id = q.next_id;
         log.extend(notes.into_iter().map(|n| format!("subassembly {name}: {n}")));
     }
+    p.geometries = geometries;
+    p.next_geom_id = next_geom_id;
+}
+
+/// Migrates a standalone subassembly file (`SubFile`) to `crate::model::FORMAT` in place.
+/// When `f.model_format > crate::model::FORMAT`, warns without overwriting `f.model_format`.
+pub(crate) fn migrate_subfile(f: &mut crate::subassembly::SubFile) -> Vec<String> {
+    if f.model_format > crate::model::FORMAT {
+        return vec![format!(
+            "warning: subassembly '{}' model format v{} is newer than supported format v{} — some features (e.g. geometry assets) may be missing or lost if re-saved",
+            f.main,
+            f.model_format,
+            crate::model::FORMAT
+        )];
+    }
+    if f.model_format == crate::model::FORMAT {
+        return Vec::new();
+    }
+    let cases = crate::model::CaseSetup {
+        cases: vec![crate::model::Case { name: "Case 1".into(), active: true }],
+        params: f
+            .case_params
+            .iter()
+            .map(|cp| crate::model::CaseParam {
+                name: cp.name.clone(),
+                unit: cp.unit.clone(),
+                description: cp.description.clone(),
+                values: vec![cp.value],
+            })
+            .collect(),
+    };
+    let next_geom_id = f
+        .geometries
+        .iter()
+        .map(|g| g.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
+    let eff_format = if f.model_format == 0 { 2 } else { f.model_format };
+    let mut tmp = Project {
+        name: f.main.clone(),
+        cases,
+        format: eff_format,
+        subs: std::mem::take(&mut f.defs),
+        geometries: std::mem::take(&mut f.geometries),
+        next_geom_id,
+        ..Project::default()
+    };
+    let mut log = Vec::new();
+    migrate_defs(&mut tmp, &mut log);
+    crate::geom::sync::sync_geometries(&mut tmp);
+    crate::subassembly::sync_instances(&mut tmp);
+    f.defs = tmp.subs;
+    f.geometries = tmp.geometries;
+    f.model_format = crate::model::FORMAT;
+    log
 }
 
 /// Renames attribute `old` of the components of kind `kind` to `new` and multiplies its value by `scale` (a change

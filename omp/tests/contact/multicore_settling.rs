@@ -8,7 +8,8 @@ use omp::model::MulticoreMode;
 
 fn bed(mode: MulticoreMode) -> Project {
     let mut bld = B::new("settling", "");
-    bld.add("granular", "Bed", 100.0, 100.0, &[("lo", v3(-0.1, -0.1, 0.0)), ("hi", v3(0.1, 0.1, 0.4)), ("radius", n(0.02)), ("layers", i(6)), ("density", n(2000.0)), ("friction", n(0.4)), ("restitution", n(0.1)), ("young", n(2e6))]);
+    let bed = bld.add("granular", "Bed", 100.0, 100.0, &[("radius", n(0.02)), ("layers", i(6)), ("density", n(2000.0)), ("friction", n(0.4)), ("restitution", n(0.1)), ("young", n(2e6))]);
+    bld.set_geom(bed, box_asset("GranularBox", [0.0, 0.0, 0.2], [0.2, 0.2, 0.4], [0.0; 3]));
     let mut p = bld.p;
     p.study.t_end = 1.0;
     p.study.dt = 2e-4;

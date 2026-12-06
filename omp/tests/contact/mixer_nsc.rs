@@ -22,7 +22,8 @@ fn mixer_nsc() {
         ("WallYp", [0.0, 2.25, 1.0], [4.5, 0.5, 2.0]),
     ];
     for (k, (name, c, s)) in walls.iter().enumerate() {
-        let w = bld.add("body", name, 100.0 * k as f32, 400.0, &mat(&[("size", v3(s[0], s[1], s[2])), ("pos", v3(c[0], c[1], c[2]))]));
+        let w = bld.add("body", name, 100.0 * k as f32, 400.0, &mat(&[("pos", v3(c[0], c[1], c[2]))]));
+        bld.set_geom(w, box_asset(name, [0.0; 3], *s, [0.0; 3]));
         let fx = bld.add("fixed_joint", &format!("Fix{name}"), 100.0 * k as f32, 500.0, &[]);
         bld.con(fx, "A", w, "frame");
         bld.con(fx, "B", gnd, "frame");
@@ -31,7 +32,8 @@ fn mixer_nsc() {
     // box), so no object can be jammed between a tip and a wall. (With a 3 m paddle, 0.5 m clearance, objects do
     // jam; a rigid speed motor and rigid contacts then contradict each other and the solver has to violate one
     // of them: the motor speed, or the object is pressed into the wall.)
-    let paddle = bld.add("body", "Paddle", 600.0, 100.0, &mat(&[("size", v3(2.4, 0.2, 0.6)), ("pos", v3(0.0, 0.0, 0.35)), ("density", n(4000.0))]));
+    let paddle = bld.add("body", "Paddle", 600.0, 100.0, &mat(&[("pos", v3(0.0, 0.0, 0.35)), ("density", n(4000.0))]));
+    bld.set_geom(paddle, box_asset("Paddle", [0.0; 3], [2.4, 0.2, 0.6], [0.0; 3]));
     let m = bld.add("motor_rot", "Motor", 600.0, 200.0, &[("mode", ch("Speed")), ("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.35)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", f(FnSpec::Const { v: std::f64::consts::FRAC_PI_2 }))]);
     bld.con(m, "rotor", paddle, "frame");
     bld.con(m, "stator", gnd, "frame");
@@ -40,14 +42,14 @@ fn mixer_nsc() {
         let (x, y) = (-1.2 + 1.2 * (k % 3) as f64, -1.2 + 1.2 * (k / 3) as f64);
         let z = 1.2 + 0.3 * k as f64;
         let name = format!("Obj{k}");
-        let shape: Vec<(&'static str, Value)> = match k % 3 {
-            0 => vec![("shape", ch("Sphere")), ("radius", n(0.25))],
-            1 => vec![("size", v3(0.4, 0.4, 0.4))],
-            _ => vec![("shape", ch("Cylinder")), ("radius", n(0.2)), ("length", n(0.4))],
+        let prm = mat(&[("pos", v3(x, y, z))]);
+        let obj = bld.add("body", &name, 50.0 * k as f32, 100.0, &prm);
+        let asset = match k % 3 {
+            0 => sphere_asset(&name, [0.0; 3], 0.25),
+            1 => box_asset(&name, [0.0; 3], [0.4, 0.4, 0.4], [0.0; 3]),
+            _ => cyl_asset(&name, [0.0, 0.0, -0.2], [0.0, 0.0, 0.2], 0.2),
         };
-        let mut prm = mat(&shape);
-        prm.push(("pos", v3(x, y, z)));
-        bld.add("body", &name, 50.0 * k as f32, 100.0, &prm);
+        bld.set_geom(obj, asset);
         objs.push(name);
     }
     let mut p = bld.p;

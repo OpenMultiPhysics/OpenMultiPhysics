@@ -30,7 +30,6 @@ fn model(follow: bool) -> Project {
         100.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.48, 0.4, 1.0)),
             ("cells", i(480)),
             ("fluid", ch("Custom")),
             ("rho", n(RHO)),
@@ -41,8 +40,11 @@ fn model(follow: bool) -> Project {
             ("frame_px", i(16)),
         ],
     );
+    let dom_center = if follow { [-0.1, 0.0] } else { [0.0, 0.0] };
+    b.set_geom(dom, rect_asset("Water", dom_center, [0.48, 0.4], 0.0));
     // fixed cylinder (no Chrono body): buoyancy and flow force
-    let fixed = b.add("cfd_body", "Fixed", 100.0, 0.0, &[("shape", ch("Sphere / circle")), ("radius", n(R)), ("pos", v3(-0.12, 0.0, 0.0))]);
+    let fixed = b.add("cfd_body", "Fixed", 100.0, 0.0, &[("source", ch("Geometry asset"))]);
+    b.set_geom(fixed, circle_asset("Fixed", [-0.12, 0.0], R));
     b.con(fixed, "domain", dom, "objects");
     // two probes 0.2 m apart vertically: the pressure difference includes the hydrostatic part ρ·g·Δh
     let lo = b.add("cfd_probe", "Low", 0.0, 200.0, &[("pos", v3(-0.12, -0.1, 0.0)), ("ref_probe", Value::Text("High".into()))]);
@@ -51,16 +53,16 @@ fn model(follow: bool) -> Project {
     b.con(hi, "domain", dom, "objects");
     // released cylinder of twice the water's density on a vertical rail
     let m = 2.0 * RHO * std::f64::consts::PI * R * R;
-    let cyl = b.add("body", "Sinker", 200.0, 0.0, &[("shape", ch("Cylinder")), ("radius", n(R)), ("length", n(1.0)), ("cyl_axis", ch("Z")), ("mass", n(m)), ("pos", v3(0.1, 0.0, 0.0))]);
+    let cyl = b.add("body", "Sinker", 200.0, 0.0, &[("mass", n(m)), ("pos", v3(0.1, 0.0, 0.0))]);
+    b.set_geom(cyl, cyl_asset("Sinker", [0.0, 0.0, -0.5], [0.0, 0.0, 0.5], R));
     let rail = b.add("prismatic", "Rail", 300.0, 0.0, &[("pos", v3(0.1, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     b.con(rail, "A", cyl, "frame");
     b.con(rail, "B", gnd, "frame");
-    let flow = b.add("cfd_body", "Sinker flow", 300.0, 100.0, &[("shape", ch("Shape of the wired body")), ("relax", n(0.6))]);
+    let flow = b.add("cfd_body", "Sinker flow", 300.0, 100.0, &[("source", ch("Wired body")), ("relax", n(0.6))]);
     b.con(flow, "body", cyl, "frame");
     b.con(flow, "domain", dom, "objects");
     if follow {
         b.con(dom, "follow", cyl, "frame");
-        b.p.set(dom, "center", v3(-0.1, 0.0, 0.0));
     }
     let mut p = b.p;
     p.study.kind = StudyKind::Transient;

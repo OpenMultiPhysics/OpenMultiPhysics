@@ -10,7 +10,8 @@ fn compound_pendulum_period() {
     let mut bld = B::new("pendulum", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
     let th = amp.to_radians();
-    let rod = bld.add("body", "Rod", 200.0, 0.0, &[("size", v3(w, w, l)), ("density", n(1000.0)), ("pos", v3(0.5 * l * th.sin(), 0.0, -0.5 * l * th.cos())), ("rot", v3(0.0, amp, 0.0))]);
+    let rod = bld.add("body", "Rod", 200.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.5 * l * th.sin(), 0.0, -0.5 * l * th.cos())), ("rot", v3(0.0, amp, 0.0))]);
+    bld.set_geom(rod, box_asset("Rod", [0.0; 3], [w, w, l], [0.0; 3]));
     let h = bld.add("revolute", "Hinge", 100.0, 0.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     bld.con(h, "A", rod, "frame");
     bld.con(h, "B", gnd, "frame");

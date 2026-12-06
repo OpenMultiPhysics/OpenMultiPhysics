@@ -46,22 +46,26 @@ pub fn build() -> Project {
     b.con(pri, "b", out, "node");
     // Chrono: crank on the block, flywheel on a shaft, dyno load
     let gnd = b.add("ground", "Foundation", 100.0, 640.0, &[]);
-    let block = b.add("body", "Block", 360.0, 640.0, &[("shape", ch("Box")), ("size", v3(0.16, 0.10, 0.25)), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(50.0)), ("pos", v3(0.0, 0.0, 0.10))]);
+    let block = b.add("body", "Block", 360.0, 640.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(50.0)), ("pos", v3(0.0, 0.0, 0.10))]);
+    b.set_geom(block, box_asset("Block", [0.0; 3], [0.16, 0.10, 0.25], [0.0; 3]));
     let crank = b.add(
         "body",
         "Crank",
         560.0,
         640.0,
-        &[("shape", ch("Box")), ("size", v3(0.02, 0.04, r)), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.9)), ("pos", v3(0.0, 0.0, 0.5 * r)), ("angvel", v3(0.0, w, 0.0))],
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.9)), ("pos", v3(0.0, 0.0, 0.5 * r)), ("angvel", v3(0.0, w, 0.0))],
     );
+    b.set_geom(crank, box_asset("Crank", [0.0; 3], [0.02, 0.04, r], [0.0; 3]));
     let rod = b.add(
         "body",
         "Rod",
         760.0,
         640.0,
-        &[("shape", ch("Box")), ("size", v3(0.02, 0.02, l)), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.6)), ("pos", v3(0.0, 0.0, r + 0.5 * l)), ("vel", v3(0.5 * r * w, 0.0, 0.0)), ("angvel", v3(0.0, -r * w / l, 0.0))],
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.6)), ("pos", v3(0.0, 0.0, r + 0.5 * l)), ("vel", v3(0.5 * r * w, 0.0, 0.0)), ("angvel", v3(0.0, -r * w / l, 0.0))],
     );
-    let piston = b.add("body", "Piston", 960.0, 640.0, &[("shape", ch("Box")), ("size", v3(0.086, 0.086, 0.045)), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.45)), ("pos", v3(0.0, 0.0, r + l))]);
+    b.set_geom(rod, box_asset("Rod", [0.0; 3], [0.02, 0.02, l], [0.0; 3]));
+    let piston = b.add("body", "Piston", 960.0, 640.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.45)), ("pos", v3(0.0, 0.0, r + l))]);
+    b.set_geom(piston, box_asset("Piston", [0.0; 3], [0.086, 0.086, 0.045], [0.0; 3]));
     let main = b.add("revolute", "MainBearing", 460.0, 760.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     let pin = b.add("spherical", "CrankPin", 660.0, 760.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, r))]);
     let wrist = b.add("spherical", "WristPin", 860.0, 760.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, r + l))]);

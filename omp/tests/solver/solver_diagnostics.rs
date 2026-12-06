@@ -9,7 +9,8 @@ use omp::model::LinearSolver;
 fn pendulum(integrator: Integrator, solver: Option<LinearSolver>) -> Project {
     let mut bld = B::new("pendulum diagnostics", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let link = bld.add("body", "Link", 150.0, 0.0, &[("size", v3(0.5, 0.05, 0.05)), ("density", n(500.0)), ("pos", v3(0.25, 0.0, 0.0))]);
+    let link = bld.add("body", "Link", 150.0, 0.0, &[("density", n(500.0)), ("pos", v3(0.25, 0.0, 0.0))]);
+    bld.set_geom(link, box_asset("Link", [0.0; 3], [0.5, 0.05, 0.05], [0.0; 3]));
     let j = bld.add("revolute", "Hinge", 75.0, 100.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     bld.con(j, "A", link, "frame");
     bld.con(j, "B", gnd, "frame");

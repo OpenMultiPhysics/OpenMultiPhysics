@@ -8,7 +8,8 @@ use crate::common::*;
 fn prescribed_motion_world_axes() {
     let m = 2.0;
     let mut bld = B::new("imposed motion", "");
-    let blk = bld.add("body", "Block", 100.0, 0.0, &[("size", v3(0.2, 0.1, 0.05)), ("mass", n(m)), ("pos", v3(1.0, 2.0, 3.0)), ("rot", v3(90.0, 0.0, 45.0))]);
+    let blk = bld.add("body", "Block", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(1.0, 2.0, 3.0)), ("rot", v3(90.0, 0.0, 45.0))]);
+    bld.set_geom(blk, box_asset("Block", [0.0; 3], [0.2, 0.1, 0.05], [0.0; 3]));
     let pm = bld.add(
         "prescribed_motion",
         "Motion",

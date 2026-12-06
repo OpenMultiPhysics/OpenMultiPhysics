@@ -18,8 +18,9 @@ pub fn build() -> Project {
         "Plate",
         200.0,
         320.0,
-        &[("shape", ch("Box")), ("size", v3(1.2, 0.4, 0.05)), ("density", n(2700.0)), ("pos", v3(0.0, 0.0, -0.025)), ("collide", Value::Bool(true)), ("friction", n(0.5)), ("restitution", n(0.2))],
+        &[("density", n(2700.0)), ("pos", v3(0.0, 0.0, -0.025)), ("collide", Value::Bool(true)), ("friction", n(0.5)), ("restitution", n(0.2))],
     );
+    b.set_geom(plate, box_asset("Plate", [0.0; 3], [1.2, 0.4, 0.05], [0.0; 3]));
     // the tray follows x(t), z(t): the prescribed motion keeps it to the line however the parts load it
     let drive = b.add(
         "prescribed_motion",
@@ -35,14 +36,16 @@ pub fn build() -> Project {
         ],
     );
     b.con(drive, "to", plate, "frame");
+    let part_geom = b.add_geom(box_asset("Part", [0.0; 3], [0.06, 0.04, 0.03], [0.0; 3]));
     for (k, x) in [-0.45f64, -0.3, -0.15].iter().enumerate() {
-        b.add(
+        let part = b.add(
             "body",
             &format!("Part {}", k + 1),
             120.0 + 120.0 * k as f32,
             120.0,
-            &[("shape", ch("Box")), ("size", v3(0.06, 0.04, 0.03)), ("density", n(1000.0)), ("pos", v3(*x, 0.0, 0.05)), ("collide", Value::Bool(true)), ("friction", n(0.5)), ("restitution", n(0.2))],
+            &[("density", n(1000.0)), ("pos", v3(*x, 0.0, 0.05)), ("collide", Value::Bool(true)), ("friction", n(0.5)), ("restitution", n(0.2))],
         );
+        b.bind_geom(part, part_geom);
     }
     let s = &mut b.p.study;
     s.t_end = 4.0;

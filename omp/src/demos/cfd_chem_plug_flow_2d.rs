@@ -15,7 +15,7 @@ pub fn build() -> Project {
     let channel = |b: &mut B, name: &str, y: f32, heat: bool| -> u32 {
         let mut attrs: Vec<(&str, Value)> = vec![
             ("dim", ch(DIMS[0])),
-            ("size", v3(0.2, 0.02, 0.1)),
+            ("depth", n(0.1)),
             ("cells", i(200)),
             ("fluid", ch("Custom")),
             ("rho", n(0.465)),
@@ -37,6 +37,7 @@ pub fn build() -> Project {
             attrs.push(("passive_t", Value::Bool(true)));
         }
         let dom = b.add("cfd_domain", name, 420.0, y, &attrs);
+        b.set_geom(dom, rect_asset(name, [0.0, 0.0], [0.2, 0.02], 0.0));
         let short = if heat { "adiabatic" } else { "isothermal" };
         let mid = b.add("cfd_probe", &format!("Mid probe, {short} (100 mm)"), 120.0, y + 140.0, &[("pos", v3(0.0, 0.0, 0.0))]);
         let exit = b.add("cfd_probe", &format!("Exit probe, {short} (195 mm)"), 720.0, y + 140.0, &[("pos", v3(0.095, 0.0, 0.0))]);

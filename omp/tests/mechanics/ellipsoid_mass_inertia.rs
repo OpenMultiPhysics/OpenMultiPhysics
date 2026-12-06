@@ -12,7 +12,16 @@ use crate::common::*;
 
 fn ellipsoid(s: [f64; 3], rho: f64, rot: [f64; 3], vel: [f64; 3], angvel: [f64; 3]) -> Project {
     let mut bld = B::new("ellipsoid", "");
-    bld.add("body", "E", 0.0, 0.0, &[("shape", ch("Ellipsoid")), ("semi", v3(s[0], s[1], s[2])), ("density", n(rho)), ("rot", v3(rot[0], rot[1], rot[2])), ("vel", v3(vel[0], vel[1], vel[2])), ("angvel", v3(angvel[0], angvel[1], angvel[2]))]);
+    let e = bld.add("body", "E", 0.0, 0.0, &[("density", n(rho)), ("rot", v3(rot[0], rot[1], rot[2])), ("vel", v3(vel[0], vel[1], vel[2])), ("angvel", v3(angvel[0], angvel[1], angvel[2]))]);
+    bld.set_geom(
+        e,
+        GeometryAsset {
+            name: "E".into(),
+            dim: GeomDim::D3,
+            features: vec![geom_union(GeomOp::Ellipsoid { center: omp::geom::v3_num([0.0; 3]), semi: omp::geom::v3_num(s) })],
+            ..Default::default()
+        },
+    );
     let mut p = bld.p;
     p.study.gravity = [0.0; 3];
     p.study.t_end = 1e-3;

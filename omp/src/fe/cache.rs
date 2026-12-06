@@ -14,29 +14,62 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 type Slot<V> = Arc<OnceLock<Result<V, String>>>;
 
+struct CacheInner<V> {
+    entries: HashMap<String, (Slot<V>, u64)>,
+    tick: u64,
+}
+
 pub struct KeyedOnce<V> {
-    map: Mutex<HashMap<String, Slot<V>>>,
-    /// number of keys above which the map is emptied before a new key is inserted
+    map: Mutex<CacheInner<V>>,
+    /// Maximum number of cached keys before oldest-half LRU eviction runs.
     cap: usize,
 }
 
 impl<V: Clone> KeyedOnce<V> {
     pub fn new(cap: usize) -> Self {
-        KeyedOnce { map: Mutex::new(HashMap::new()), cap }
+        KeyedOnce {
+            map: Mutex::new(CacheInner {
+                entries: HashMap::new(),
+                tick: 0,
+            }),
+            cap,
+        }
     }
 
     fn slot(&self, key: &str) -> Slot<V> {
-        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = m.get(key) {
+        let mut inner = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tick = inner.tick.wrapping_add(1);
+        let now = inner.tick;
+        if let Some((s, last)) = inner.entries.get_mut(key) {
+            *last = now;
             return s.clone();
         }
-        if m.len() >= self.cap {
-            // threads that hold a slot keep it alive; later requests for the same key recompute
-            m.clear();
+        if self.cap > 0 && inner.entries.len() >= self.cap {
+            // Evict the least-recently-used half of entries so hot keys stay cached while
+            // threads that already hold a `Slot<V>` keep their `Arc` alive.
+            let target_keep = self.cap / 2;
+            let to_remove = inner.entries.len().saturating_sub(target_keep).max(1);
+            let mut by_age: Vec<(u64, String)> = inner
+                .entries
+                .iter()
+                .map(|(k, (_, t))| (*t, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(t, _)| *t);
+            for (_, k) in by_age.into_iter().take(to_remove) {
+                inner.entries.remove(&k);
+            }
         }
         let s: Slot<V> = Arc::new(OnceLock::new());
-        m.insert(key.to_string(), s.clone());
+        if self.cap > 0 {
+            inner.entries.insert(key.to_string(), (s.clone(), now));
+        }
         s
+    }
+
+    /// Removes `key` from the cache so the next request recomputes it.
+    pub fn remove(&self, key: &str) {
+        let mut inner = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.remove(key);
     }
 
     /// The value of `key`, computed by `f` if no thread did yet (or is doing so now).
@@ -44,9 +77,9 @@ impl<V: Clone> KeyedOnce<V> {
         let slot = self.slot(key);
         let r = slot.get_or_init(f).clone();
         if r.is_err() {
-            let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            if m.get(key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
-                m.remove(key);
+            let mut inner = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.entries.get(key).is_some_and(|(s, _)| Arc::ptr_eq(s, &slot)) {
+                inner.entries.remove(key);
             }
         }
         r
@@ -55,8 +88,12 @@ impl<V: Clone> KeyedOnce<V> {
     /// The value of `key` if it has been computed, without computing it or waiting for a thread
     /// that does.
     pub fn peek(&self, key: &str) -> Option<V> {
-        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        m.get(key)?.get()?.as_ref().ok().cloned()
+        let mut inner = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tick = inner.tick.wrapping_add(1);
+        let now = inner.tick;
+        let (slot, last) = inner.entries.get_mut(key)?;
+        *last = now;
+        slot.get()?.as_ref().ok().cloned()
     }
 
     /// [`try_get`](Self::try_get) for a computation that cannot fail.
@@ -69,7 +106,7 @@ impl<V: Clone> KeyedOnce<V> {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.map.lock().unwrap().len()
+        self.map.lock().unwrap().entries.len()
     }
 }
 
@@ -145,5 +182,22 @@ mod tests {
             c.get(&i.to_string(), || i);
         }
         assert!(c.len() <= 3);
+    }
+
+    #[test]
+    fn lru_evicts_oldest_half_and_remove_invalidates() {
+        let c: KeyedOnce<usize> = KeyedOnce::new(4);
+        c.get("a", || 1);
+        c.get("b", || 2);
+        c.get("c", || 3);
+        c.get("d", || 4);
+        // Touch "a" so "b" and "c" are the oldest two
+        assert_eq!(c.peek("a"), Some(1));
+        c.get("e", || 5);
+        assert!(c.peek("a").is_some(), "recently accessed key should survive LRU eviction");
+        assert!(c.peek("e").is_some());
+        assert!(c.len() <= 4);
+        c.remove("a");
+        assert_eq!(c.peek("a"), None);
     }
 }

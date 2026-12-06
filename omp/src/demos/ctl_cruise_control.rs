@@ -23,8 +23,9 @@ pub fn build() -> Project {
         "Car",
         400.0,
         220.0,
-        &[("shape", ch("Box")), ("size", v3(4.2, 1.4, 1.8)), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m_car)), ("pos", v3(0.0, 0.8, 0.0)), ("rot", v3(0.0, 0.0, 3.0))],
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m_car)), ("pos", v3(0.0, 0.8, 0.0)), ("rot", v3(0.0, 0.0, 3.0))],
     );
+    b.set_geom(car, box_asset("Car", [0.0; 3], [4.2, 1.4, 1.8], [0.0; 3]));
     let drive = b.add("motor_lin", "Drive", 150.0, 220.0, &[("mode", ch("Force")), ("axis", v3(axis.0, axis.1, 0.0)), ("fn", f(FnSpec::Const { v: 0.0 }))]);
     // drag: damper along the slope between the car and a point of the ground behind it
     let drag = b.add("tsda", "Drag", 400.0, 390.0, &[("pt_mode", ch("Absolute")), ("pa", v3(0.0, 0.8, 0.0)), ("pb", v3(-0.5 * axis.0, 0.8 - 0.5 * axis.1, 0.0)), ("k", n(0.0)), ("c", n(c_drag)), ("l0", n(0.5))]);

@@ -7,8 +7,10 @@ fn rolling_sphere() {
     let th = 10f64.to_radians();
     let g = 9.81;
     let mut bld = B::new("rolling", "");
-    bld.add("floor", "Floor", 0.0, 0.0, &[("size", n(20.0)), ("friction", n(0.8)), ("restitution", n(0.0)), ("young", n(1e8))]);
-    bld.add("body", "Ball", 200.0, 0.0, &[("shape", ch("Sphere")), ("radius", n(0.1)), ("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true)), ("friction", n(0.8)), ("restitution", n(0.0)), ("young", n(1e8))]);
+    let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.8)), ("restitution", n(0.0)), ("young", n(1e8))]);
+    bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
+    let ball = bld.add("body", "Ball", 200.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true)), ("friction", n(0.8)), ("restitution", n(0.0)), ("young", n(1e8))]);
+    bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], 0.1));
     let mut p = bld.p;
     p.study.gravity = [g * th.sin(), 0.0, -g * th.cos()];
     p.study.t_end = 1.0;

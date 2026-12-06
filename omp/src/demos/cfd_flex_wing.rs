@@ -1,6 +1,8 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{FePart, Plane};
+use crate::fe::{ElemShape, Plane};
+use crate::geom::{GeomEntityKind, GeomInterfaceDef, GeomOp, GeomSelector};
+use crate::library::Domain;
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 /// Flexible cantilever wing (FE shell) in a 3D lattice Boltzmann flow: detailed (element-wise immersed boundary) fluid–structure coupling.
@@ -14,18 +16,26 @@ pub fn build() -> Project {
         "Wing",
         200.0,
         260.0,
-        &[("element", ch("Reissner shell (4-node)")), ("size", n(0.0125)), ("min_size", n(0.0125)), ("growth", n(1.3)), ("t", n(0.001)), ("E", n(5.0e10)), ("nu", n(0.3)), ("rho", n(1600.0)), ("beta", n(1e-4)), ("gravity", Value::Bool(false))],
+        &[("element", ch("Reissner shell (4-node)")), ("t", n(0.001)), ("E", n(5.0e10)), ("nu", n(0.3)), ("rho", n(1600.0)), ("beta", n(1e-4)), ("gravity", Value::Bool(false))],
     );
     // chord (u) along x, span (v) along z: the plate plane is rotated 90° about x and then −5° about z (angle of attack 5°: trailing edge down)
-    b.set_fe(
-        wing,
-        FePart {
-            dim: PartDim::Shell,
-            features: vec![union(Shape::Rect { center: [0.05, 0.2], size: [0.1, 0.4], angle: 0.0 })],
-            plane: Plane { origin: [0.0; 3], rot: [90.0, 0.0, -5.0] },
-            areas: vec![plane_area("root", [0.0; 3], [0.0, 0.0, 1.0]), all_area("wetted")],
-        },
+    let mut wing_asset = shell_asset(
+        vec![geom_union(GeomOp::Rect { center: pv2([0.05, 0.2]), size: pv2([0.1, 0.4]), angle_deg: pnum(0.0) })],
+        vec![
+            plane_iface("root", [0.0; 3], [0.0, 0.0, 1.0]),
+            GeomInterfaceDef {
+                name: "wetted".into(),
+                entity_kind: GeomEntityKind::Face,
+                selectors: vec![GeomSelector::All],
+                surface_only: true,
+                frame_axis: None,
+                default_domain: Some(Domain::Mech),
+            },
+        ],
+        0.0125,
     );
+    wing_asset.plane = Plane { origin: [0.0; 3], rot: [90.0, 0.0, -5.0] };
+    b.set_geom_mesh(wing, wing_asset, ElemShape::Quad4, 0.0125, 0.0125, 1.3);
     b.fix(wing, "root", 40.0, 260.0);
     let dom = b.add(
         "cfd_domain",
@@ -34,8 +44,6 @@ pub fn build() -> Project {
         260.0,
         &[
             ("dim", ch("3D (D3Q19)")),
-            ("center", v3(0.15, 0.0, 0.25)),
-            ("size", v3(0.8, 0.5, 0.7)),
             ("cells", i(160)),
             ("u_inf", f(FnSpec::Const { v: 15.0 })),
             ("dir", v3(1.0, 0.0, 0.0)),
@@ -43,6 +51,7 @@ pub fn build() -> Project {
             ("frame_px", i(320)),
         ],
     );
+    b.set_geom(dom, box_asset("Wind tunnel", [0.15, 0.0, 0.25], [0.8, 0.5, 0.7], [0.0; 3]));
     let body = b.add("cfd_body", "Wing flow", 380.0, 120.0, &[("coupling", ch(crate::cfd::defs::COUPLINGS[1])), ("spacing", n(0.7)), ("relax", n(1.0)), ("a_ref", n(0.04))]);
     let probe = b.add("cfd_probe", "Wake probe", 560.0, 100.0, &[("pos", v3(0.25, -0.02, 0.2))]);
     b.con(body, "body", wing, "wetted");

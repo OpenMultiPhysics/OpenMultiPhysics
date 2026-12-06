@@ -11,7 +11,8 @@ fn torque_free_precession() {
     let (i1, i3) = (m * (3.0 * r * r + len * len) / 12.0, 0.5 * m * r * r);
     let (w1, w3) = (2.0, 10.0);
     let mut bld = B::new("free body", "");
-    bld.add("body", "Rotor", 0.0, 0.0, &[("shape", ch("Cylinder")), ("radius", n(r)), ("length", n(len)), ("density", n(rho)), ("angvel", v3(w1, 0.0, w3))]);
+    let rotor = bld.add("body", "Rotor", 0.0, 0.0, &[("density", n(rho)), ("angvel", v3(w1, 0.0, w3))]);
+    bld.set_geom(rotor, cyl_asset("Rotor", [0.0, 0.0, -0.5 * len], [0.0, 0.0, 0.5 * len], r));
     let mut p = bld.p;
     p.study.gravity = [0.0; 3];
     p.study.t_end = 3.0;

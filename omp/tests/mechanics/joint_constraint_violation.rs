@@ -16,7 +16,8 @@ const G: f64 = 9.81;
 fn pendulum(integrator: Integrator, dt: f64) -> Project {
     let mut bld = B::new("pendulum violation", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let link = bld.add("body", "Link", 150.0, 0.0, &[("size", v3(L, T, T)), ("density", n(500.0)), ("pos", v3(0.5 * L, 0.0, 0.0))]);
+    let link = bld.add("body", "Link", 150.0, 0.0, &[("density", n(500.0)), ("pos", v3(0.5 * L, 0.0, 0.0))]);
+    bld.set_geom(link, box_asset("Link", [0.0; 3], [L, T, T], [0.0; 3]));
     let j = bld.add("revolute", "Hinge", 75.0, 100.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     bld.con(j, "A", link, "frame");
     bld.con(j, "B", gnd, "frame");

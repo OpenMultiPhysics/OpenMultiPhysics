@@ -78,29 +78,31 @@ pub fn build() -> Project {
         "Link1",
         400.0,
         300.0,
-        &[("shape", ch("Box")), ("size", v3(A1, 0.08, 0.06)), ("mass", n(4.0)), ("pos", v3(0.5 * A1 * q10.cos(), 0.5 * A1 * q10.sin(), Z1)), ("rot", v3(0.0, 0.0, q10.to_degrees()))],
+        &[("mass", n(4.0)), ("pos", v3(0.5 * A1 * q10.cos(), 0.5 * A1 * q10.sin(), Z1)), ("rot", v3(0.0, 0.0, q10.to_degrees()))],
     );
+    b.set_geom(link1, box_asset("Link1", [0.0; 3], [A1, 0.08, 0.06], [0.0; 3]));
     let link2 = b.add(
         "body",
         "Link2",
         700.0,
         300.0,
         &[
-            ("shape", ch("Box")),
-            ("size", v3(A2, 0.07, 0.05)),
             ("mass", n(3.0)),
             ("pos", v3(elbow[0] + 0.5 * A2 * (q10 + q20).cos(), elbow[1] + 0.5 * A2 * (q10 + q20).sin(), Z2)),
             ("rot", v3(0.0, 0.0, (q10 + q20).to_degrees())),
         ],
     );
-    let quill = b.add("body", "Quill", 1000.0, 300.0, &[("shape", ch("Cylinder")), ("radius", n(0.015)), ("length", n(0.30)), ("cyl_axis", ch("Z")), ("mass", n(1.2)), ("pos", v3(tcp[0], tcp[1], Z2 - 0.05))]);
+    b.set_geom(link2, box_asset("Link2", [0.0; 3], [A2, 0.07, 0.05], [0.0; 3]));
+    let quill = b.add("body", "Quill", 1000.0, 300.0, &[("mass", n(1.2)), ("pos", v3(tcp[0], tcp[1], Z2 - 0.05))]);
+    b.set_geom(quill, cyl_asset("Quill", [0.0, 0.0, -0.15], [0.0, 0.0, 0.15], 0.015));
     let gripper = b.add(
         "body",
         "Gripper",
         1300.0,
         300.0,
-        &[("shape", ch("Box")), ("size", v3(0.06, 0.04, 0.04)), ("mass", n(1.0)), ("pos", v3(tcp[0], tcp[1], Z2 - 0.22)), ("rot", v3(0.0, 0.0, (q10 + q20).to_degrees()))],
+        &[("mass", n(1.0)), ("pos", v3(tcp[0], tcp[1], Z2 - 0.22)), ("rot", v3(0.0, 0.0, (q10 + q20).to_degrees()))],
     );
+    b.set_geom(gripper, box_asset("Gripper", [0.0; 3], [0.06, 0.04, 0.04], [0.0; 3]));
     let j1 = b.add("motor_rot", "J1", 230.0, 300.0, &[("mode", ch("Angle")), ("pos", v3(0.0, 0.0, Z1)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", col(0))]);
     let j2 = b.add("motor_rot", "J2", 550.0, 300.0, &[("mode", ch("Angle")), ("pos", v3(elbow[0], elbow[1], Z2)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", col(1))]);
     let z = b.add("motor_lin", "Z", 850.0, 300.0, &[("mode", ch("Position")), ("pos", v3(tcp[0], tcp[1], Z2)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", col(2))]);

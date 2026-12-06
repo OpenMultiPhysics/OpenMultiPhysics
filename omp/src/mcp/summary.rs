@@ -218,3 +218,135 @@ pub fn series(r: &CaseResult, ch: usize, n: usize) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// Returns `true` when `asset` matches the default geometry produced by
+/// [`crate::geom::convert::default_asset_for`] for `comp.kind`, ignoring project-local `id`, `name`,
+/// and monotonic `next_feature_id`.
+pub fn is_default_asset_for(asset: &crate::geom::GeometryAsset, comp: &crate::model::Component) -> bool {
+    let Some((def_asset, _)) = crate::geom::convert::default_asset_for(&comp.kind) else {
+        return false;
+    };
+    asset.dim == def_asset.dim
+        && asset.plane == def_asset.plane
+        && asset.features == def_asset.features
+        && asset.regions == def_asset.regions
+        && asset.interfaces == def_asset.interfaces
+        && asset.mesh_spec == def_asset.mesh_spec
+        && asset.node_overrides == def_asset.node_overrides
+}
+
+/// Asset IDs that are untouched defaults bound to a single visible component (and not referenced by
+/// any `ExtrudeTarget::Profile`), so `model_summary` can fold them onto their component line.
+pub fn folded_default_assets(p: &crate::model::Project) -> std::collections::BTreeSet<u32> {
+    let mut folded = std::collections::BTreeSet::new();
+    for a in &p.geometries {
+        let usage = p.geometry_usage(a.id);
+        if usage.components.len() != 1 || !usage.profile_assets.is_empty() {
+            continue;
+        }
+        let comp_id = usage.components[0].0;
+        let Some(comp) = p.components.iter().take(150).find(|c| c.id == comp_id) else {
+            continue;
+        };
+        let Some((_, def_profile)) = crate::geom::convert::default_asset_for(&comp.kind) else {
+            continue;
+        };
+        let untouched_ref = comp
+            .geom
+            .as_ref()
+            .is_some_and(|gr| gr.asset_id == a.id && gr.region.is_none() && gr.profile == def_profile);
+        if untouched_ref && is_default_asset_for(a, comp) {
+            folded.insert(a.id);
+        }
+    }
+    folded
+}
+
+/// Compact `Geometries` section for `model_summary`: lists non-folded `project.geometries` and
+/// which components bind each asset.
+pub fn geometries_section(p: &crate::model::Project) -> String {
+    if p.geometries.is_empty() {
+        return String::new();
+    }
+    let folded = folded_default_assets(p);
+    let shown: Vec<&crate::geom::GeometryAsset> =
+        p.geometries.iter().filter(|a| !folded.contains(&a.id)).collect();
+    if shown.is_empty() {
+        return format!(
+            "geometries ({} untouched default asset(s) folded inline onto component lines; list_geometries shows all)\n",
+            folded.len()
+        );
+    }
+    let mut s = if folded.is_empty() {
+        format!("geometries ({}):\n", shown.len())
+    } else {
+        format!(
+            "geometries ({}, {} untouched default asset(s) folded onto component lines):\n",
+            shown.len(),
+            folded.len()
+        )
+    };
+    for a in shown.iter().take(60) {
+        let dim = match a.dim {
+            crate::geom::GeomDim::D1 => "1D",
+            crate::geom::GeomDim::D2 => "2D",
+            crate::geom::GeomDim::D3 => "3D",
+        };
+        let regs = a.effective_regions();
+        let reg_str = if regs.len() > 1 || regs.first().is_some_and(|(_, n)| n != "default") {
+            format!(", regions: {}", regs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", "))
+        } else {
+            String::new()
+        };
+        let if_str = if a.interfaces.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = a.interfaces.iter().take(8).map(|i| format!("{} ({:?})", i.name, i.entity_kind)).collect();
+            let more = a.interfaces.len().saturating_sub(8);
+            format!(", interfaces: {}{}", names.join(", "), if more > 0 { format!(" +{more}") } else { String::new() })
+        };
+        let mesh_str = match &a.mesh_spec {
+            Some(ms) if ms.enabled => format!(", mesh: {:?} size {} m", ms.shape, fmt_num(ms.size)),
+            Some(_) => ", mesh: disabled".into(),
+            None => String::new(),
+        };
+        let mut bound: Vec<String> = p
+            .components
+            .iter()
+            .filter_map(|c| {
+                let gr = c.geom.as_ref().filter(|g| g.asset_id == a.id)?;
+                let mut tag = format!("#{} {}", c.id, c.name);
+                if let Some(r) = &gr.region {
+                    tag += &format!("(region={r})");
+                }
+                if let Some(pr) = &gr.profile {
+                    tag += &format!("[profile={pr}]");
+                }
+                Some(tag)
+            })
+            .collect();
+        for sub in &p.subs {
+            for c in &sub.components {
+                if c.geom.as_ref().is_some_and(|g| g.asset_id == a.id) {
+                    bound.push(format!("{}:{}", sub.name, c.name));
+                }
+            }
+        }
+        let bound_str = if bound.is_empty() {
+            "unbound".into()
+        } else {
+            let capped: Vec<&str> = bound.iter().take(6).map(String::as_str).collect();
+            let more = bound.len().saturating_sub(6);
+            if more > 0 {
+                format!("bound by {}, … +{more}", capped.join(", "))
+            } else {
+                format!("bound by {}", capped.join(", "))
+            }
+        };
+        s += &format!("  #{} '{}' ({}, {} feature(s){}{}{}; {})\n", a.id, a.name, dim, a.features.len(), reg_str, if_str, mesh_str, bound_str);
+    }
+    if shown.len() > 60 {
+        s += &format!("  … {} more\n", shown.len() - 60);
+    }
+    s
+}

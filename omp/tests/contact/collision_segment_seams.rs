@@ -14,19 +14,20 @@ use crate::common::*;
 fn roll(shape: &str) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let (r, v) = (0.05, 1.0);
     let mut bld = B::new("seams", "");
-    let rail = if shape == "Cylinder" {
-        bld.add("body", "Rail", 300.0, 0.0, &[("shape", ch("Cylinder")), ("cyl_axis", ch("X")), ("radius", n(0.1)), ("length", n(10.0)), ("pos", v3(0.0, 0.0, -0.1)), ("fixed", b(true)), ("collide", b(true)), ("restitution", n(0.0))])
+    let rail = bld.add("body", "Rail", 300.0, 0.0, &[("pos", v3(0.0, 0.0, -0.1)), ("fixed", b(true)), ("collide", b(true)), ("restitution", n(0.0))]);
+    if shape == "Cylinder" {
+        bld.set_geom(rail, cyl_asset("Rail", [-5.0, 0.0, 0.0], [5.0, 0.0, 0.0], 0.1));
     } else {
-        bld.add("body", "Rail", 300.0, 0.0, &[("size", v3(10.0, 0.4, 0.2)), ("pos", v3(0.0, 0.0, -0.1)), ("fixed", b(true)), ("collide", b(true)), ("restitution", n(0.0))])
-    };
-    let _ = rail;
+        bld.set_geom(rail, box_asset("Rail", [0.0; 3], [10.0, 0.4, 0.2], [0.0; 3]));
+    }
     let ball = bld.add(
         "body",
         "Ball",
         100.0,
         0.0,
-        &[("shape", ch("Sphere")), ("radius", n(r)), ("density", n(1000.0)), ("pos", v3(-4.0, 0.0, r)), ("vel", v3(v, 0.0, 0.0)), ("angvel", v3(0.0, v / r, 0.0)), ("collide", b(true)), ("restitution", n(0.0)), ("friction", n(0.5))],
+        &[("density", n(1000.0)), ("pos", v3(-4.0, 0.0, r)), ("vel", v3(v, 0.0, 0.0)), ("angvel", v3(0.0, v / r, 0.0)), ("collide", b(true)), ("restitution", n(0.0)), ("friction", n(0.5))],
     );
+    bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], r));
     // roller: holds y only
     let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(*c == "cy"))).collect();
     let sp = bld.add("fixed_support", "Roller", 100.0, 150.0, &prm);

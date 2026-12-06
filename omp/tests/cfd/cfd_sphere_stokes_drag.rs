@@ -33,9 +33,11 @@ fn sphere_stokes_drag() {
         "Air",
         0.0,
         0.0,
-        &[("dim", ch("3D (D3Q19)")), ("size", v3(l, l, l)), ("cells", i((nl * cpd) as i64)), ("u_inf", f(FnSpec::Const { v: u })), ("u_ref", n(u)), ("u_lat", n(ul)), ("frame_px", i(16)), ("vol_cells", i(0))],
+        &[("dim", ch("3D (D3Q19)")), ("cells", i((nl * cpd) as i64)), ("u_inf", f(FnSpec::Const { v: u })), ("u_ref", n(u)), ("u_lat", n(ul)), ("frame_px", i(16)), ("vol_cells", i(0))],
     );
-    let s = b.add("cfd_body", "Sphere", 100.0, 0.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.5 * d))]);
+    b.set_geom(dom, box_asset("Air", [0.0; 3], [l, l, l], [0.0; 3]));
+    let s = b.add("cfd_body", "Sphere", 100.0, 0.0, &[("source", ch("Geometry asset"))]);
+    b.set_geom(s, sphere_asset("Sphere", [0.0; 3], 0.5 * d));
     b.con(s, "domain", dom, "objects");
     // 1.2 viscous diffusion times of the box (lattice steps N²/ν_lat)
     let dx = l / (nl * cpd);

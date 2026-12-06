@@ -15,7 +15,8 @@ Check (ideal rocket, Sutton & Biblarz eqs. 3-25, 3-30, 3-32, with the frozen cha
 The steady analysis at the end (Chemistry view curves, metrics) gives, from the same chamber state: shifting equilibrium c* ≈ 2360 m/s, Isp ≈ 466 s vacuum / 326 s sea level (thrust ≈ 26.6 / 18.6 kN); frozen 2315 m/s, 440 / 303 s; finite-rate kinetics in between, close to equilibrium (≈ 462 s vacuum: recombination freezes out downstream of the throat). \
 Cases (Case Setup [pb]): sea level (over-expanded, p_e ≈ 16 kPa < 0.4 p_b: a real nozzle would separate, the log warns), 30 km altitude (1.2 kPa, under-expanded) and a 5 bar test cell, where a normal shock stands in the bell at A/A_t ≈ 24 (shifting equilibrium; 23 frozen, Rankine–Hugoniot), about 0.23 m downstream of the throat.",
     );
-    let wall = bell_geom(&BellSpec::default()).map(|g| g.to_json()).unwrap_or_default();
+    let mut wall = crate::geom::convert::from_geom2d(&bell_geom(&BellSpec::default()).expect("bell geom"), "NozzleWall");
+    wall.mesh_spec = None;
     b.add(
         "gas_setup",
         "GasSetup",
@@ -48,7 +49,6 @@ Cases (Case Setup [pb]): sea level (over-expanded, p_e ≈ 16 kPa < 0.4 p_b: a r
         180.0,
         &[
             ("geom_src", ch(SRC_GEOM)),
-            ("geom", Value::Text(wall)),
             ("chem", ch(CHEM_EQ)),
             ("ncells", i(150)),
             ("p0", n(101325.0)),
@@ -59,6 +59,8 @@ Cases (Case Setup [pb]): sea level (over-expanded, p_e ≈ 16 kPa < 0.4 p_b: a r
             ("kinetic", Value::Bool(true)),
         ],
     );
+    let wall_id = b.add_geom(wall);
+    b.bind_geom_ext(noz, wall_id, None, Some("wall"));
     let amb = b.add("gas_ambient", "BackPressure", 720.0, 180.0, &[("p", Value::Param("pb".into())), ("T", f(FnSpec::Const { v: 300.0 }))]);
     b.con(cmb, "out", noz, "in");
     b.con(noz, "out", amb, "node");

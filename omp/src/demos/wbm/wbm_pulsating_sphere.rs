@@ -4,5 +4,11 @@ use super::*;
 use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    super::wbm_map("pulsating_sphere", super::ac_dom3(0.0), vec![("ac_obstacle", "Sphere".into(), vec![("shape", ch("Circle / sphere")), ("radius", n(0.2)), ("bc", ch("Normal velocity (vibrating)")), ("vn", n(1e-3))])])
+    let sphere = super::ac_part_geom(
+        "ac_obstacle",
+        "Sphere",
+        vec![("bc", ch("Normal velocity (vibrating)")), ("vn", n(1e-3))],
+        sphere_asset("Sphere", [0.0; 3], 0.2),
+    );
+    super::wbm_map("pulsating_sphere", super::ac_dom3(0.0), vec![sphere])
 }

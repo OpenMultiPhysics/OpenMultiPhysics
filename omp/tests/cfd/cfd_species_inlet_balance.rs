@@ -9,6 +9,8 @@
 //! Skipped without the FluidX3D helper or an OpenCL device.
 
 use crate::common::*;
+use omp::geom::convert::box_face_interfaces;
+use omp::library::Domain;
 
 #[test]
 fn inlet_species_and_heat_leave_the_duct() {
@@ -24,7 +26,6 @@ fn inlet_species_and_heat_leave_the_duct() {
         200.0,
         &[
             ("dim", ch("3D (D3Q19)")),
-            ("size", v3(0.2, 0.06, 0.06)),
             ("cells", i(60)),
             ("u_inf", f(FnSpec::Const { v: 1.0 })),
             ("bc_y", ch("No-slip walls")),
@@ -36,23 +37,28 @@ fn inlet_species_and_heat_leave_the_duct() {
             ("vol_cells", i(2000)),
         ],
     );
+    let mut dom_asset = box_asset("Duct", [0.0; 3], [0.2, 0.06, 0.06], [0.0; 3]);
+    dom_asset.interfaces = box_face_interfaces(
+        [0.0; 3],
+        [0.2, 0.06, 0.06],
+        ["face x0", "face x1", "face y0", "face y1", "face z0", "face z1"],
+        Some(Domain::Fluid),
+    );
+    b.set_geom(dom, dom_asset);
     let inlet = b.add(
         "cfd_inlet",
         "Hot gas",
         0.0,
         0.0,
         &[
-            ("face", ch("y− face (lower y)")),
-            ("pos", v3(-0.05, 0.0, 0.0)),
-            ("shape", ch("Circle")),
-            ("diameter", n(0.02)),
             ("flow", f(FnSpec::Const { v: 2e-4 })),
             ("T", f(FnSpec::Const { v: 600.0 })),
             ("x_in", Value::Text("CO2:0.1, H2O:0.1, O2:0.1, N2:0.7".into())),
         ],
     );
+    b.set_geom(inlet, circle_asset("Hot gas opening", [-0.05, 0.0], 0.01));
     let probe = b.add("cfd_probe", "Outlet probe", 200.0, 200.0, &[("pos", v3(0.08, -0.01, 0.0))]);
-    b.con(inlet, "domain", dom, "objects");
+    b.con(inlet, "domain", dom, "face y0");
     b.con(probe, "domain", dom, "objects");
     let mut p = b.p;
     p.study.kind = StudyKind::Transient;

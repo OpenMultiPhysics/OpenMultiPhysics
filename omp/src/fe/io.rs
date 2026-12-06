@@ -120,26 +120,13 @@ pub fn cad_face_ids(tris: &[[u32; 3]], nverts: usize) -> Vec<u32> {
 }
 
 /// Path of an OBJ version of a surface file (Chrono's mesh bodies read Wavefront OBJ): OBJ
-/// files are returned as they are, other formats are converted into the temp directory.
+/// files are returned as they are, other formats are converted into the per-user atomic cache.
 pub fn surface_as_obj(path: &str) -> Result<String, String> {
     if path.to_lowercase().ends_with(".obj") {
         return Ok(path.to_string());
     }
     let (v, t) = read_surface(path)?;
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut h);
-    std::fs::metadata(path).and_then(|m| m.modified()).ok().hash(&mut h);
-    let out = std::env::temp_dir().join(format!("omp_surface_{:016x}.obj", h.finish()));
-    let mut s = String::with_capacity(v.len() * 40 + t.len() * 24);
-    for p in &v {
-        s.push_str(&format!("v {} {} {}\n", p[0], p[1], p[2]));
-    }
-    for f in &t {
-        s.push_str(&format!("f {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1));
-    }
-    std::fs::write(&out, s).map_err(|e| e.to_string())?;
-    Ok(out.to_string_lossy().to_string())
+    crate::geom::eval::write_cached_obj(&v, &t, &[])
 }
 
 /// Group names of a surface file and the group of every triangle (indices into the names, in order
@@ -326,7 +313,7 @@ pub fn read_volume_mesh(path: &str) -> Result<Mesh, String> {
 }
 
 fn finish(nodes: Vec<V3>, elems: Vec<(ElemShape, Vec<u32>)>) -> Result<Mesh, String> {
-    let best = [ElemShape::Hex20, ElemShape::Tet10, ElemShape::Hex8, ElemShape::Tet4, ElemShape::Quad8, ElemShape::Quad4, ElemShape::Tri3, ElemShape::Seg3, ElemShape::Seg2]
+    let best = [ElemShape::Hex20, ElemShape::Tet10, ElemShape::Hex8, ElemShape::Tet4, ElemShape::Quad8, ElemShape::Tri6, ElemShape::Quad4, ElemShape::Tri3, ElemShape::Seg3, ElemShape::Seg2]
         .into_iter()
         .max_by_key(|s| (s.dim() * 1000 + elems.iter().filter(|e| e.0 == *s).count().min(999)) * elems.iter().any(|e| e.0 == *s) as usize)
         .unwrap();
@@ -353,6 +340,7 @@ fn parse_gmsh(text: &str) -> Result<Mesh, String> {
             1 => ElemShape::Seg2,
             8 => ElemShape::Seg3,
             2 => ElemShape::Tri3,
+            9 => ElemShape::Tri6,
             3 => ElemShape::Quad4,
             16 => ElemShape::Quad8,
             4 => ElemShape::Tet4,
@@ -467,7 +455,8 @@ fn parse_inp(text: &str) -> Result<Mesh, String> {
                     t if t.starts_with("C3D20") => Some(ElemShape::Hex20),
                     t if t.starts_with("S4") => Some(ElemShape::Quad4),
                     t if t.starts_with("S8") => Some(ElemShape::Quad8),
-                    t if t.starts_with("S3") => Some(ElemShape::Tri3),
+                    t if t.starts_with("S3") || t.starts_with("STRI3") => Some(ElemShape::Tri3),
+                    t if t.starts_with("STRI6") || t.starts_with("S6") => Some(ElemShape::Tri6),
                     t if t.starts_with("B31") || t.starts_with("T3D2") => Some(ElemShape::Seg2),
                     t if t.starts_with("B32") || t.starts_with("T3D3") => Some(ElemShape::Seg3),
                     _ => None,

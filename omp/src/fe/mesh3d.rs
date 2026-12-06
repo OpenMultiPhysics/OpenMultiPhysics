@@ -26,9 +26,10 @@
 //!   curving would nearly fold an element (det J < 2 % at a node or, for hexahedra, at a Gauss
 //!   point) stays straight and is reported.
 
-use super::geom::{Aabb, Solid, V3, add, cross, dist, dot, norm, scale, sub, unit};
+use super::geom::{Aabb, SdfEval, Solid, V3, add, cross, dist, dot, norm, scale, sub, unit};
 use super::{ElemShape, FePart, Mesh, MeshParams, Shape, tet_volume};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     // imported volume mesh replaces the mesher
@@ -122,6 +123,9 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     m.jagged = q.frac;
     if !q.face_patch.is_empty() {
         m.face_patch = q.face_patch.clone();
+    }
+    if m.elem_region.len() != m.elems.len() {
+        m.elem_region = vec![0; m.elems.len()];
     }
     Ok(m)
 }
@@ -369,6 +373,9 @@ fn convert(mut m: Mesh, target: ElemShape) -> Result<Mesh, String> {
     }
     orient(&mut m);
     m.finalize();
+    if m.elem_region.len() != m.elems.len() {
+        m.elem_region = vec![0; m.elems.len()];
+    }
     Ok(m)
 }
 
@@ -901,15 +908,23 @@ fn pyramid(z: u32, q: [u32; 4], out: &mut Vec<[u32; 4]>) {
 
 /// Splits the prism with triangles `p`, `q` (edges p[i]–q[i]) into three tetrahedra whose quad
 /// diagonals run through the lowest vertex number of each quad (always possible, conforming).
+/// Preserves positive orientation when `(p[1] - p[0]) × (p[2] - p[0])` points toward `q`.
 fn prism(p: [u32; 3], q: [u32; 3], out: &mut Vec<[u32; 4]>) {
     let all = [p[0], p[1], p[2], q[0], q[1], q[2]];
     let im = (0..6).min_by_key(|i| all[*i]).unwrap();
-    let (p, q) = if im < 3 { (p, q) } else { (q, p) };
     let r = im % 3;
-    let (p0, p1, p2) = (p[r], p[(r + 1) % 3], p[(r + 2) % 3]);
-    let (q0, q1, q2) = (q[r], q[(r + 1) % 3], q[(r + 2) % 3]);
-    out.push([p0, q0, q1, q2]);
-    pyramid(p0, [p1, p2, q2, q1], out);
+    if im < 3 {
+        let (p0, p1, p2) = (p[r], p[(r + 1) % 3], p[(r + 2) % 3]);
+        let (q0, q1, q2) = (q[r], q[(r + 1) % 3], q[(r + 2) % 3]);
+        out.push([p0, q0, q1, q2]);
+        pyramid(p0, [p1, p2, q2, q1], out);
+    } else {
+        // Swapping p <-> q reverses the cap normal unless we reverse the triangle cycle as well.
+        let (p0, p1, p2) = (q[r], q[(r + 2) % 3], q[(r + 1) % 3]);
+        let (q0, q1, q2) = (p[r], p[(r + 2) % 3], p[(r + 1) % 3]);
+        out.push([p0, q0, q1, q2]);
+        pyramid(p0, [p1, p2, q2, q1], out);
+    }
 }
 
 /// Boundary faces (faces of one tetrahedron only).
@@ -3478,6 +3493,1932 @@ fn hex20_min_jacobian(x: &[V3]) -> f64 {
         }
     }
     if worst.is_finite() { worst } else { 1.0 }
+}
+
+// ------------------------------------------------------------------ multi-region 3D meshing
+
+type MultiDomain3<'a> = super::geom::MultiDomain<'a, Solid, V3>;
+
+fn is_even_perm4(orig: [u32; 4], perm: [u32; 4]) -> bool {
+    let mut idx = [0usize; 4];
+    for (i, &p) in perm.iter().enumerate() {
+        idx[i] = orig.iter().position(|&x| x == p).unwrap_or(0);
+    }
+    let mut inv = 0usize;
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            if idx[i] > idx[j] {
+                inv += 1;
+            }
+        }
+    }
+    inv % 2 == 0
+}
+
+fn edge_root_union_3d(dom: &MultiDomain3<'_>, v_in: V3, v_out: V3) -> (V3, f64) {
+    let (mut t0, mut t1) = (0.0, 1.0);
+    for _ in 0..48 {
+        let tm = 0.5 * (t0 + t1);
+        let p = add(v_in, scale(sub(v_out, v_in), tm));
+        if dom.union_sdf(p) <= 0.0 {
+            t0 = tm;
+        } else {
+            t1 = tm;
+        }
+    }
+    let t = 0.5 * (t0 + t1);
+    (add(v_in, scale(sub(v_out, v_in), t)), t)
+}
+
+/// Effective interface function between regions `lu` and `lv` (`lu, lv < dom.m`) ignoring
+/// clamping by any higher-priority region `k > max(lu, lv)` so grazing through a higher-priority
+/// region cannot create a flat-zero plateau.
+fn interface_fn_prefix(dom: &MultiDomain3<'_>, lu: usize, lv: usize, p: V3) -> f64 {
+    if lu == lv {
+        return 0.0;
+    }
+    let lo = lu.min(lv);
+    let hi = lu.max(lv);
+    let mut suf = f64::NEG_INFINITY;
+    let mut p_lu = 0.0;
+    let mut p_lv = 0.0;
+    for i in (lo..=hi).rev() {
+        let r = dom.regions[i].1.eval_sdf(p);
+        let v = r.max(suf);
+        if i == lu {
+            p_lu = v;
+        }
+        if i == lv {
+            p_lv = v;
+        }
+        suf = suf.max(-r);
+    }
+    p_lu - p_lv
+}
+
+fn edge_root_fn_3d(dom: &MultiDomain3<'_>, lu: usize, lv: usize, a: V3, b: V3) -> (V3, f64) {
+    if lu == dom.m {
+        let (pt, t) = edge_root_union_3d(dom, b, a);
+        return (pt, 1.0 - t);
+    }
+    if lv == dom.m {
+        return edge_root_union_3d(dom, a, b);
+    }
+    let l = dist(a, b);
+    let at = |t: f64| add(a, scale(sub(b, a), t));
+    let (mut t0, mut f0) = (0.0, interface_fn_prefix(dom, lu, lv, a));
+    let (mut t1, mut f1) = (1.0, interface_fn_prefix(dom, lu, lv, b));
+    let mut side = 0i32;
+    let mut t = 0.5;
+    for _ in 0..80 {
+        t = if (f1 - f0).abs() > 0.0 { (t0 * f1 - t1 * f0) / (f1 - f0) } else { 0.5 * (t0 + t1) };
+        if !(t > t0 && t < t1) {
+            t = 0.5 * (t0 + t1);
+        }
+        let f = interface_fn_prefix(dom, lu, lv, at(t));
+        if f.abs() <= 1e-13 * l || (t1 - t0) <= 1e-14 {
+            break;
+        }
+        if (f < 0.0) == (f0 < 0.0) {
+            t0 = t;
+            f0 = f;
+            if side == 1 {
+                f1 *= 0.5;
+            }
+            side = 1;
+        } else {
+            t1 = t;
+            f1 = f;
+            if side == -1 {
+                f0 *= 0.5;
+            }
+            side = -1;
+        }
+    }
+    (at(t), t)
+}
+
+/// Barycentric coordinates of projection of `pt` onto triangle `(pa, pb, pe)` in 3D.
+fn bary_tri_3d(pa: V3, pb: V3, pe: V3, pt: V3) -> [f64; 3] {
+    let e0 = sub(pa, pe);
+    let e1 = sub(pb, pe);
+    let rhs = sub(pt, pe);
+    let m00 = dot(e0, e0);
+    let m01 = dot(e0, e1);
+    let m11 = dot(e1, e1);
+    let det = m00 * m11 - m01 * m01;
+    if det.abs() < 1e-24 {
+        return [1.0 / 3.0; 3];
+    }
+    let r0 = dot(e0, rhs);
+    let r1 = dot(e1, rhs);
+    let l0 = (r0 * m11 - m01 * r1) / det;
+    let l1 = (m00 * r1 - r0 * m01) / det;
+    [l0, l1, 1.0 - l0 - l1]
+}
+
+fn solve_3x3(mut a: [[f64; 4]; 3]) -> Option<V3> {
+    for c in 0..3 {
+        let piv = (c..3).max_by(|i, j| a[*i][c].abs().total_cmp(&a[*j][c].abs())).unwrap();
+        a.swap(c, piv);
+        if a[c][c].abs() < 1e-16 {
+            return None;
+        }
+        for r in 0..3 {
+            if r != c {
+                let f = a[r][c] / a[c][c];
+                for j in c..4 {
+                    a[r][j] -= f * a[c][j];
+                }
+            }
+        }
+    }
+    Some([a[0][3] / a[0][0], a[1][3] / a[1][1], a[2][3] / a[2][2]])
+}
+
+fn bary_tet_3d(pts: [V3; 4], q: V3) -> Option<[f64; 4]> {
+    let e0 = sub(pts[1], pts[0]);
+    let e1 = sub(pts[2], pts[0]);
+    let e2 = sub(pts[3], pts[0]);
+    let rhs = sub(q, pts[0]);
+    let mat = [
+        [e0[0], e1[0], e2[0], rhs[0]],
+        [e0[1], e1[1], e2[1], rhs[1]],
+        [e0[2], e1[2], e2[2], rhs[2]],
+    ];
+    let [l1, l2, l3] = solve_3x3(mat)?;
+    Some([1.0 - l1 - l2 - l3, l1, l2, l3])
+}
+
+/// Evaluates the 2-component triple-junction residual for sorted region labels
+/// `sorted = [r0, r1, r2]` (`r0 < r1 < r2`) without clamping `(r0, r1)` by `r2`, preventing
+/// flat-zero Jacobian degeneracy inside `r2`.
+fn eval_triple_residual_3d(dom: &MultiDomain3<'_>, sorted: [usize; 3], p: V3) -> [f64; 2] {
+    let [r0, r1, r2] = sorted;
+    let mut suf_no2 = f64::NEG_INFINITY;
+    let mut suf_all = f64::NEG_INFINITY;
+    let mut p0_no2 = 0.0;
+    let mut p1_no2 = 0.0;
+    let mut p2_all = 0.0;
+    for i in (r0..dom.m).rev() {
+        let r = dom.regions[i].1.eval_sdf(p);
+        let v_all = r.max(suf_all);
+        if i == r2 {
+            p2_all = v_all;
+        }
+        suf_all = suf_all.max(-r);
+
+        if i != r2 {
+            let v_no2 = r.max(suf_no2);
+            if i == r1 {
+                p1_no2 = v_no2;
+            } else if i == r0 {
+                p0_no2 = v_no2;
+            }
+            suf_no2 = suf_no2.max(-r);
+        }
+    }
+    [p0_no2 - p1_no2, p2_all - 0.5 * (p0_no2 + p1_no2)]
+}
+
+/// Evaluates the 3-component quadruple-junction residual for sorted region labels
+/// `sorted = [r0, r1, r2, r3]` (`r0 < r1 < r2 < r3`) without clamping lower pairs by higher
+/// junction labels, preventing flat-zero Jacobian degeneracy inside `r2` or `r3`.
+fn eval_quad_residual_3d(dom: &MultiDomain3<'_>, sorted: [usize; 4], p: V3) -> [f64; 3] {
+    let [r0, r1, r2, r3] = sorted;
+    let mut suf_01 = f64::NEG_INFINITY;
+    let mut suf_2 = f64::NEG_INFINITY;
+    let mut suf_3 = f64::NEG_INFINITY;
+    let (mut p0, mut p1, mut p2, mut p3) = (0.0, 0.0, 0.0, 0.0);
+    for i in (r0..dom.m).rev() {
+        let r = dom.regions[i].1.eval_sdf(p);
+        let v3 = r.max(suf_3);
+        if i == r3 {
+            p3 = v3;
+        }
+        suf_3 = suf_3.max(-r);
+
+        if i != r3 {
+            let v2 = r.max(suf_2);
+            if i == r2 {
+                p2 = v2;
+            }
+            suf_2 = suf_2.max(-r);
+        }
+
+        if i != r3 && i != r2 {
+            let v01 = r.max(suf_01);
+            if i == r1 {
+                p1 = v01;
+            } else if i == r0 {
+                p0 = v01;
+            }
+            suf_01 = suf_01.max(-r);
+        }
+    }
+    [p0 - p1, p2 - 0.5 * (p0 + p1), p3 - (p0 + p1 + p2) / 3.0]
+}
+
+fn triple_point_with_ext_3d(dom: &MultiDomain3<'_>, a: usize, b: usize, pa: V3, pb: V3, pe: V3) -> V3 {
+    let (c_ae, _) = edge_root_union_3d(dom, pa, pe);
+    let (c_be, _) = edge_root_union_3d(dom, pb, pe);
+    let eps = 1e-4;
+    let c_ae_in = add(c_ae, scale(sub(pa, c_ae), eps));
+    let c_be_in = add(c_be, scale(sub(pb, c_be), eps));
+    let fa = interface_fn_prefix(dom, a, b, c_ae_in);
+    let fb = interface_fn_prefix(dom, a, b, c_be_in);
+    let u = if fa * fb < 0.0 {
+        let (_, u) = edge_root_fn_3d(dom, a, b, c_ae_in, c_be_in);
+        u.clamp(0.02, 0.98)
+    } else if fa >= 0.0 && fb >= 0.0 {
+        0.02
+    } else {
+        0.98
+    };
+    let q = add(c_ae, scale(sub(c_be, c_ae), u));
+    let h_tri = dist(pa, pb).max(dist(pa, pe)).max(1e-12);
+    let mut lam = if fa * fb < 0.0 && dom.union_sdf(q).abs() > 1e-6 * h_tri {
+        // When c_ae and c_be sit on different outer faces or a curved boundary, trace the
+        // union_sdf == 0 curve inside triangle (pa, pb, pe) directly via rays from [pa, pb] -> pe.
+        let (mut s0, mut s1) = (0.0, 1.0);
+        let mut p_s = q;
+        for _ in 0..32 {
+            let sm = 0.5 * (s0 + s1);
+            let base = add(pa, scale(sub(pb, pa), sm));
+            let (pt, _) = edge_root_union_3d(dom, base, pe);
+            p_s = pt;
+            let fm = interface_fn_prefix(dom, a, b, add(pt, scale(sub(base, pt), eps)));
+            if fm.abs() <= 1e-12 * h_tri {
+                break;
+            }
+            if (fm < 0.0) == (fa < 0.0) {
+                s0 = sm;
+            } else {
+                s1 = sm;
+            }
+        }
+        bary_tri_3d(pa, pb, pe, p_s)
+    } else {
+        let mut lam = bary_tri_3d(pa, pb, pe, q);
+        let sum01 = (lam[0] + lam[1]).max(1e-12);
+        let dir_base = add(scale(pa, lam[0] / sum01), scale(pb, lam[1] / sum01));
+        if dom.union_sdf(dir_base) <= 0.0 && dom.union_sdf(pe) > 0.0 {
+            let (pt, _) = edge_root_union_3d(dom, dir_base, pe);
+            lam = bary_tri_3d(pa, pb, pe, pt);
+        }
+        lam
+    };
+    for l in &mut lam {
+        *l = (*l).max(1e-4);
+    }
+    let s: f64 = lam.iter().sum();
+    for l in &mut lam {
+        *l /= s;
+    }
+    add(add(scale(pa, lam[0]), scale(pb, lam[1])), scale(pe, lam[2]))
+}
+
+fn triple_point_3d_face(dom: &MultiDomain3<'_>, vs: [usize; 3], pts: [V3; 3]) -> V3 {
+    if let Some(ei) = vs.iter().position(|&l| l == dom.m) {
+        let i0 = (ei + 1) % 3;
+        let i1 = (ei + 2) % 3;
+        return triple_point_with_ext_3d(dom, vs[i0], vs[i1], pts[i0], pts[i1], pts[ei]);
+    }
+    let mut sorted = vs;
+    sorted.sort_unstable();
+    let (p0, p1, p2) = (pts[0], pts[1], pts[2]);
+    let rs = [
+        eval_triple_residual_3d(dom, sorted, p0),
+        eval_triple_residual_3d(dom, sorted, p1),
+        eval_triple_residual_3d(dom, sorted, p2),
+    ];
+    let m0 = [rs[0][0], rs[1][0], rs[2][0]];
+    let m1 = [rs[0][1], rs[1][1], rs[2][1]];
+    let d00 = m0[1] - m0[0];
+    let d01 = m0[2] - m0[0];
+    let d10 = m1[1] - m1[0];
+    let d11 = m1[2] - m1[0];
+    let det0 = d00 * d11 - d01 * d10;
+    let mut lam = [1.0 / 3.0; 3];
+    if det0.abs() > 1e-14 {
+        let l1 = (-m0[0] * d11 + m1[0] * d01) / det0;
+        let l2 = (-d00 * m1[0] + d10 * m0[0]) / det0;
+        let l0 = 1.0 - l1 - l2;
+        if l0 > 0.02 && l1 > 0.02 && l2 > 0.02 {
+            lam = [l0, l1, l2];
+        }
+    }
+    let h = dist(p0, p1).max(dist(p0, p2)).max(1e-12);
+    let d1 = sub(p1, p0);
+    let d2 = sub(p2, p0);
+    let mut x = add(add(scale(p0, lam[0]), scale(p1, lam[1])), scale(p2, lam[2]));
+    let [mut f0, mut f1] = eval_triple_residual_3d(dom, sorted, x);
+    let mut res = f0.hypot(f1);
+    for _ in 0..10 {
+        if res < 1e-12 * h {
+            break;
+        }
+        let step = 1e-6;
+        let pp1 = eval_triple_residual_3d(dom, sorted, add(x, scale(d1, step)));
+        let pm1 = eval_triple_residual_3d(dom, sorted, sub(x, scale(d1, step)));
+        let pp2 = eval_triple_residual_3d(dom, sorted, add(x, scale(d2, step)));
+        let pm2 = eval_triple_residual_3d(dom, sorted, sub(x, scale(d2, step)));
+        let j00 = (pp1[0] - pm1[0]) / (2.0 * step);
+        let j10 = (pp1[1] - pm1[1]) / (2.0 * step);
+        let j01 = (pp2[0] - pm2[0]) / (2.0 * step);
+        let j11 = (pp2[1] - pm2[1]) / (2.0 * step);
+        let det = j00 * j11 - j01 * j10;
+        if det.abs() < 1e-18 {
+            break;
+        }
+        let dl1 = (-f0 * j11 + f1 * j01) / det;
+        let dl2 = (-j00 * f1 + j10 * f0) / det;
+        let mut accepted = false;
+        for alpha in [1.0, 0.5, 0.25, 0.125] {
+            let mut nl = [
+                lam[0] - alpha * (dl1 + dl2),
+                lam[1] + alpha * dl1,
+                lam[2] + alpha * dl2,
+            ];
+            for v in &mut nl {
+                *v = (*v).max(0.01);
+            }
+            let s: f64 = nl.iter().sum();
+            for v in &mut nl {
+                *v /= s;
+            }
+            let nx = add(add(scale(p0, nl[0]), scale(p1, nl[1])), scale(p2, nl[2]));
+            let [nf0, nf1] = eval_triple_residual_3d(dom, sorted, nx);
+            let nres = nf0.hypot(nf1);
+            if nres < res || nres < 1e-12 * h {
+                lam = nl;
+                x = nx;
+                f0 = nf0;
+                f1 = nf1;
+                res = nres;
+                accepted = true;
+                break;
+            }
+        }
+        if !accepted {
+            let g1 = j00 * f0 + j10 * f1;
+            let g2 = j01 * f0 + j11 * f1;
+            let gn = g1.hypot(g2);
+            if gn > 1e-18 {
+                for step_g in [0.1, 0.03, 0.01, 0.003] {
+                    let mut nl = [
+                        lam[0] + step_g * (g1 + g2) / gn,
+                        lam[1] - step_g * g1 / gn,
+                        lam[2] - step_g * g2 / gn,
+                    ];
+                    for v in &mut nl {
+                        *v = (*v).max(0.01);
+                    }
+                    let s: f64 = nl.iter().sum();
+                    for v in &mut nl {
+                        *v /= s;
+                    }
+                    let nx = add(add(scale(p0, nl[0]), scale(p1, nl[1])), scale(p2, nl[2]));
+                    let [nf0, nf1] = eval_triple_residual_3d(dom, sorted, nx);
+                    let nres = nf0.hypot(nf1);
+                    if nres < res {
+                        lam = nl;
+                        x = nx;
+                        f0 = nf0;
+                        f1 = nf1;
+                        res = nres;
+                        accepted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !accepted {
+            break;
+        }
+    }
+    for l in &mut lam {
+        *l = (*l).max(0.01);
+    }
+    let s: f64 = lam.iter().sum();
+    for l in &mut lam {
+        *l /= s;
+    }
+    add(add(scale(p0, lam[0]), scale(p1, lam[1])), scale(p2, lam[2]))
+}
+
+fn quad_point_3d(dom: &MultiDomain3<'_>, ls: [usize; 4], pts: [V3; 4]) -> V3 {
+    let mut sorted = ls;
+    sorted.sort_unstable();
+    let rs = [
+        eval_quad_residual_3d(dom, sorted, pts[0]),
+        eval_quad_residual_3d(dom, sorted, pts[1]),
+        eval_quad_residual_3d(dom, sorted, pts[2]),
+        eval_quad_residual_3d(dom, sorted, pts[3]),
+    ];
+    let mut mat = [[0.0; 4]; 3];
+    for col in 1..4 {
+        mat[0][col - 1] = rs[col][0] - rs[0][0];
+        mat[1][col - 1] = rs[col][1] - rs[0][1];
+        mat[2][col - 1] = rs[col][2] - rs[0][2];
+    }
+    mat[0][3] = -rs[0][0];
+    mat[1][3] = -rs[0][1];
+    mat[2][3] = -rs[0][2];
+    let mut lam = [0.25; 4];
+    if let Some([l1, l2, l3]) = solve_3x3(mat) {
+        let l0 = 1.0 - l1 - l2 - l3;
+        if l0 > 0.02 && l1 > 0.02 && l2 > 0.02 && l3 > 0.02 {
+            lam = [l0, l1, l2, l3];
+        }
+    }
+    let h = dist(pts[0], pts[1]).max(dist(pts[0], pts[2])).max(dist(pts[0], pts[3])).max(1e-12);
+    let dirs = [sub(pts[1], pts[0]), sub(pts[2], pts[0]), sub(pts[3], pts[0])];
+    let eval_x = |l: [f64; 4]| {
+        add(
+            add(scale(pts[0], l[0]), scale(pts[1], l[1])),
+            add(scale(pts[2], l[2]), scale(pts[3], l[3])),
+        )
+    };
+    let mut x = eval_x(lam);
+    let mut f = eval_quad_residual_3d(dom, sorted, x);
+    let mut res = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+    for _ in 0..10 {
+        if res < 1e-12 * h {
+            break;
+        }
+        let step = 1e-6;
+        let mut jac = [[0.0; 4]; 3];
+        for (col, dv) in dirs.iter().enumerate() {
+            let pp = eval_quad_residual_3d(dom, sorted, add(x, scale(*dv, step)));
+            let pm = eval_quad_residual_3d(dom, sorted, sub(x, scale(*dv, step)));
+            jac[0][col] = (pp[0] - pm[0]) / (2.0 * step);
+            jac[1][col] = (pp[1] - pm[1]) / (2.0 * step);
+            jac[2][col] = (pp[2] - pm[2]) / (2.0 * step);
+        }
+        jac[0][3] = -f[0];
+        jac[1][3] = -f[1];
+        jac[2][3] = -f[2];
+        let Some([dl1, dl2, dl3]) = solve_3x3(jac) else { break };
+        let mut accepted = false;
+        for alpha in [1.0, 0.5, 0.25, 0.125] {
+            let nl = [
+                lam[0] - alpha * (dl1 + dl2 + dl3),
+                lam[1] + alpha * dl1,
+                lam[2] + alpha * dl2,
+                lam[3] + alpha * dl3,
+            ];
+            if nl.iter().all(|&v| v >= 0.01) {
+                let nx = eval_x(nl);
+                let nf = eval_quad_residual_3d(dom, sorted, nx);
+                let nres = (nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2]).sqrt();
+                if nres < res || nres < 1e-12 * h {
+                    lam = nl;
+                    x = nx;
+                    f = nf;
+                    res = nres;
+                    accepted = true;
+                    break;
+                }
+            }
+        }
+        if !accepted {
+            break;
+        }
+    }
+    for l in &mut lam {
+        *l = (*l).max(0.01);
+    }
+    let s: f64 = lam.iter().sum();
+    for l in &mut lam {
+        *l /= s;
+    }
+    eval_x(lam)
+}
+
+fn collapse_short_edges_multiregion(
+    verts: &[V3],
+    tets: &mut Vec<[u32; 4]>,
+    regs: &mut Vec<usize>,
+    dom: &MultiDomain3<'_>,
+) {
+    let nv = verts.len();
+    for _pass in 0..10 {
+        let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
+        let mut hs: Vec<(f64, u32)> = vec![(0.0, 0); nv];
+        let mut v_regs: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        let mut face_regs: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+        for (ti, (t, &r)) in tets.iter().zip(regs.iter()).enumerate() {
+            for &k in t {
+                vt[k as usize].push(ti);
+                v_regs[k as usize].push(r);
+            }
+            for f in tet_faces(*t) {
+                face_regs.entry(f).or_default().push(r);
+            }
+            for e in TET_EDGES {
+                let l = dist(verts[t[e[0]] as usize], verts[t[e[1]] as usize]);
+                for (a, b) in [(t[e[0]], t[e[1]]), (t[e[1]], t[e[0]])] {
+                    nb[a as usize].push(b);
+                    hs[a as usize].0 += l;
+                    hs[a as usize].1 += 1;
+                }
+            }
+        }
+        let mut iface_nbrs: Vec<Vec<u32>> = vec![Vec::new(); nv];
+        for (f, rs) in &face_regs {
+            if rs.len() == 1 {
+                for &k in f {
+                    v_regs[k as usize].push(dom.m);
+                }
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                    iface_nbrs[f[i] as usize].push(f[j]);
+                    iface_nbrs[f[j] as usize].push(f[i]);
+                }
+            } else if rs.len() == 2 && rs[0] != rs[1] {
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                    iface_nbrs[f[i] as usize].push(f[j]);
+                    iface_nbrs[f[j] as usize].push(f[i]);
+                }
+            }
+        }
+        for l in &mut nb {
+            if l.len() > 1 {
+                l.sort_unstable();
+                l.dedup();
+            }
+        }
+        for rs in &mut v_regs {
+            if rs.len() > 1 {
+                rs.sort_unstable();
+                rs.dedup();
+            }
+        }
+        for ifs in &mut iface_nbrs {
+            if ifs.len() > 1 {
+                ifs.sort_unstable();
+                ifs.dedup();
+            }
+        }
+        let mean = |v: u32| hs[v as usize].0 / hs[v as usize].1.max(1) as f64;
+        let mut edges: Vec<(f64, u32, u32)> = Vec::new();
+        for a in 0..nv {
+            let au = a as u32;
+            for &b in &nb[a] {
+                if au < b {
+                    let d = dist(verts[a], verts[b as usize]);
+                    if d < 0.35 * 0.5 * (mean(au) + mean(b)) {
+                        edges.push((d, au, b));
+                    }
+                }
+            }
+        }
+        for t in tets.iter() {
+            let p = t.map(|k| verts[k as usize]);
+            if tet_quality(p[0], p[1], p[2], p[3]) < 0.15 {
+                for e in TET_EDGES {
+                    let (a, b) = ek(t[e[0]], t[e[1]]);
+                    edges.push((dist(p[e[0]], p[e[1]]), a, b));
+                }
+            }
+        }
+        edges.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+        edges.dedup_by(|x, y| x.1 == y.1 && x.2 == y.2);
+
+        let mut dead = vec![false; tets.len()];
+        let mut busy = vec![false; nv];
+        let mut done = 0usize;
+        for (_, a, b) in edges {
+            if busy[a as usize] || busy[b as usize] {
+                continue;
+            }
+            let shared: Vec<u32> = nb[a as usize].iter().copied().filter(|k| nb[b as usize].contains(k)).collect();
+            let mut ring: Vec<u32> = vt[a as usize]
+                .iter()
+                .filter(|ti| tets[**ti].contains(&b))
+                .flat_map(|ti| tets[*ti])
+                .filter(|&k| k != a && k != b)
+                .collect();
+            ring.sort_unstable();
+            ring.dedup();
+            if shared != ring {
+                continue;
+            }
+            let is_iface = iface_nbrs[a as usize].contains(&b);
+            let ra = &v_regs[a as usize];
+            let rb = &v_regs[b as usize];
+            let mut best: Option<(f64, u32, u32)> = None;
+            for (v, w, rv, rw) in [(a, b, ra, rb), (b, a, rb, ra)] {
+                if !rv.iter().all(|r| rw.contains(r)) {
+                    continue;
+                }
+                if rv.len() >= 2 && !is_iface {
+                    continue;
+                }
+                let mut q_old = f64::INFINITY;
+                let mut q_new = f64::INFINITY;
+                for &ti in &vt[v as usize] {
+                    let t = tets[ti];
+                    let p = t.map(|k| verts[k as usize]);
+                    q_old = q_old.min(tet_quality(p[0], p[1], p[2], p[3]));
+                    if t.contains(&w) {
+                        continue;
+                    }
+                    let pn = t.map(|k| verts[if k == v { w } else { k } as usize]);
+                    q_new = q_new.min(tet_quality(pn[0], pn[1], pn[2], pn[3]));
+                }
+                if q_new.is_finite() && q_new > q_old && q_new > 1e-6 && best.is_none_or(|bq| q_new > bq.0) {
+                    best = Some((q_new, v, w));
+                }
+            }
+            let Some((_, v, w)) = best else { continue };
+            for &ti in &vt[v as usize] {
+                if tets[ti].contains(&w) {
+                    dead[ti] = true;
+                } else {
+                    tets[ti] = tets[ti].map(|k| if k == v { w } else { k });
+                }
+            }
+            for &k in &nb[v as usize] {
+                busy[k as usize] = true;
+            }
+            for &k in &nb[w as usize] {
+                busy[k as usize] = true;
+            }
+            busy[v as usize] = true;
+            busy[w as usize] = true;
+            done += 1;
+        }
+        let mut keep_t = Vec::with_capacity(tets.len());
+        let mut keep_r = Vec::with_capacity(regs.len());
+        for ti in 0..tets.len() {
+            if !dead[ti] {
+                keep_t.push(tets[ti]);
+                keep_r.push(regs[ti]);
+            }
+        }
+        *tets = keep_t;
+        *regs = keep_r;
+        if done == 0 {
+            break;
+        }
+    }
+}
+
+fn conform_features_multiregion(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usize], dom: &MultiDomain3<'_>) {
+    let nv = verts.len();
+    let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut hsum: Vec<(f64, u32)> = vec![(0.0, 0); nv];
+    let mut v_regs: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut face_owner: HashMap<[u32; 3], Vec<(usize, [u32; 3])>> = HashMap::new();
+    for (ti, (t, &r)) in tets.iter().zip(regs.iter()).enumerate() {
+        for &k in t {
+            vt[k as usize].push(ti);
+            v_regs[k as usize].push(r);
+        }
+        for f in [[t[0], t[1], t[2]], [t[0], t[1], t[3]], [t[0], t[2], t[3]], [t[1], t[2], t[3]]] {
+            let mut key = f;
+            key.sort_unstable();
+            face_owner.entry(key).or_default().push((r, f));
+        }
+        for e in TET_EDGES {
+            let l = dist(verts[t[e[0]] as usize], verts[t[e[1]] as usize]);
+            for k in [t[e[0]], t[e[1]]] {
+                hsum[k as usize].0 += l;
+                hsum[k as usize].1 += 1;
+            }
+        }
+    }
+    for rs in &mut v_regs {
+        if rs.len() > 1 {
+            rs.sort_unstable();
+            rs.dedup();
+        }
+    }
+    let hl = |v: u32| hsum[v as usize].0 / hsum[v as usize].1.max(1) as f64;
+    let mut bnb: Vec<(usize, Vec<u32>)> = vec![(usize::MAX, Vec::new()); nv];
+    for list in face_owner.values() {
+        if list.len() == 1 {
+            let (r, f) = list[0];
+            // Only snap exterior vertices exclusively adjacent to region `r` (not interface junctions)
+            if f.iter().all(|v| v_regs[*v as usize].len() == 1) {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        if i != j {
+                            let e = &mut bnb[f[i] as usize];
+                            e.0 = r;
+                            e.1.push(f[j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut keys: Vec<(u32, usize)> = Vec::new();
+    for (v, (r, l)) in bnb.iter_mut().enumerate() {
+        if *r != usize::MAX {
+            l.sort_unstable();
+            l.dedup();
+            keys.push((v as u32, *r));
+        }
+    }
+    let mut on: Vec<Vec<u16>> = vec![Vec::new(); nv];
+    for &(v, r) in &keys {
+        on[v as usize] = bpatches(&dom.regions[r].1, verts[v as usize], hl(v));
+    }
+    for _pass in 0..2 {
+        for &(v, r) in &keys {
+            let vu = v as usize;
+            let solid = &dom.regions[r].1;
+            let pv = on[vu].clone();
+            if pv.is_empty() || pv.len() >= 3 {
+                continue;
+            }
+            let h = hl(v);
+            let x0 = verts[vu];
+            let mut cands: Vec<u16> = Vec::new();
+            for &w in &bnb[vu].1 {
+                for b in &on[w as usize] {
+                    if !pv.contains(b) && !cands.contains(b) {
+                        cands.push(*b);
+                    }
+                }
+            }
+            let mut opts: Vec<(f64, V3)> = Vec::new();
+            for b in cands {
+                let ks = union_of(&pv, &[b]);
+                let Some(x) = solid.project_patches(&ks, x0, h) else { continue };
+                let d = dist(x, x0);
+                if d < 1e-9 * h || d > 0.35 * h || dom.union_sdf(x).abs() > 1e-6 * h || !genuine(solid, b, x, &pv, h) {
+                    continue;
+                }
+                opts.push((d, x));
+            }
+            opts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, x) in opts {
+                let q0 = star_quality(verts, tets, &vt[vu]);
+                verts[vu] = x;
+                let q = star_quality(verts, tets, &vt[vu]);
+                if q > 0.02f64.min(0.5 * q0) {
+                    on[vu] = bpatches(solid, x, h);
+                    break;
+                }
+                verts[vu] = x0;
+            }
+        }
+    }
+}
+
+fn smooth_multiregion_3d(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usize], dom: &MultiDomain3<'_>) {
+    let nv = verts.len();
+    let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    let mut v_regs: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut face_map: HashMap<[u32; 3], Vec<(usize, [u32; 3])>> = HashMap::new();
+    for (ti, (t, &r)) in tets.iter().zip(regs.iter()).enumerate() {
+        for &k in t {
+            vt[k as usize].push(ti);
+            v_regs[k as usize].push(r);
+        }
+        for f in [[t[0], t[1], t[2]], [t[0], t[1], t[3]], [t[0], t[2], t[3]], [t[1], t[2], t[3]]] {
+            let mut key = f;
+            key.sort_unstable();
+            face_map.entry(key).or_default().push((r, f));
+        }
+        for e in TET_EDGES {
+            nb[t[e[0]] as usize].push(t[e[1]]);
+            nb[t[e[1]] as usize].push(t[e[0]]);
+        }
+    }
+    let mut surf_normals: Vec<Vec<V3>> = vec![Vec::new(); nv];
+    for list in face_map.values() {
+        let f = list[0].1;
+        let is_outer = list.len() == 1;
+        let is_iface = list.len() == 2 && list[0].0 != list[1].0;
+        if is_outer {
+            for &k in &f {
+                v_regs[k as usize].push(dom.m);
+            }
+        }
+        if is_outer || is_iface {
+            let n = unit(cross(sub(verts[f[1] as usize], verts[f[0] as usize]), sub(verts[f[2] as usize], verts[f[0] as usize])));
+            for &k in &f {
+                surf_normals[k as usize].push(n);
+            }
+        }
+    }
+    for l in &mut nb {
+        if l.len() > 1 {
+            l.sort_unstable();
+            l.dedup();
+        }
+    }
+    for rs in &mut v_regs {
+        if rs.len() > 1 {
+            rs.sort_unstable();
+            rs.dedup();
+        }
+    }
+    let hl = |verts: &[V3], v: u32| {
+        nb[v as usize].iter().map(|w| dist(verts[*w as usize], verts[v as usize])).sum::<f64>() / nb[v as usize].len() as f64
+    };
+    let ids: Vec<u32> = (0..nv as u32).filter(|&v| !nb[v as usize].is_empty()).collect();
+    for _sweep in 0..4 {
+        for &v in &ids {
+            let vu = v as usize;
+            let rv = &v_regs[vu];
+            let x0 = verts[vu];
+            let target = if rv.len() == 1 {
+                let n = nb[vu].len() as f64;
+                nb[vu].iter().fold([0.0; 3], |acc, &w| add(acc, scale(verts[w as usize], 1.0 / n)))
+            } else if rv.len() == 2 {
+                // Pin vertices along sharp surface/interface ridges or corners so smoothing never rounds edges
+                let ns = &surf_normals[vu];
+                let mut sharp = false;
+                for i in 0..ns.len() {
+                    for j in (i + 1)..ns.len() {
+                        if dot(ns[i], ns[j]).abs() < 0.90 {
+                            sharp = true;
+                            break;
+                        }
+                    }
+                    if sharp {
+                        break;
+                    }
+                }
+                if sharp {
+                    continue;
+                }
+                let (ra, rb) = (rv[0], rv[1]);
+                let same: Vec<u32> = nb[vu]
+                    .iter()
+                    .copied()
+                    .filter(|w| rv.iter().all(|r| v_regs[*w as usize].contains(r)))
+                    .collect();
+                if same.len() < 3 {
+                    continue;
+                }
+                let n = same.len() as f64;
+                let c = same.iter().fold([0.0; 3], |acc, &w| add(acc, scale(verts[w as usize], 1.0 / n)));
+                let h = hl(verts, v);
+                let eps = 1e-5 * h;
+                let eval_if = |pt: V3| {
+                    if ra < dom.m && rb < dom.m {
+                        interface_fn_prefix(dom, ra, rb, pt)
+                    } else {
+                        dom.interface_fn(ra, rb, pt)
+                    }
+                };
+                let mut x = c;
+                let mut ok = true;
+                for _ in 0..5 {
+                    let f = eval_if(x);
+                    if f.abs() < 1e-10 * h {
+                        break;
+                    }
+                    let mut g = [0.0; 3];
+                    for ax in 0..3 {
+                        let mut xp = x;
+                        let mut xm = x;
+                        xp[ax] += eps;
+                        xm[ax] -= eps;
+                        g[ax] = (eval_if(xp) - eval_if(xm)) / (2.0 * eps);
+                    }
+                    let gg = dot(g, g);
+                    if gg < 1e-20 {
+                        ok = false;
+                        break;
+                    }
+                    x = sub(x, scale(g, f / gg));
+                }
+                if !ok || dist(x, x0) > 0.5 * h || eval_if(x).abs() > 1e-5 * h {
+                    continue;
+                }
+                x
+            } else {
+                continue;
+            };
+            let q0 = star_quality(verts, tets, &vt[vu]);
+            verts[vu] = target;
+            if star_quality(verts, tets, &vt[vu]) <= q0 {
+                verts[vu] = x0;
+            }
+        }
+    }
+}
+
+fn is_axis_aligned_planes(solid: &Solid) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    if let Some(b) = solid.single_box() {
+        return Some((vec![b.lo[0], b.hi[0]], vec![b.lo[1], b.hi[1]], vec![b.lo[2], b.hi[2]]));
+    }
+    let np = solid.n_patches();
+    if np == 0 {
+        return None;
+    }
+    let bb = solid.bbox();
+    if !bb.is_valid() {
+        return None;
+    }
+    let d = bb.diag().max(1.0);
+    let c = bb.center();
+    let p2 = add(c, [0.13 * d, 0.27 * d, 0.41 * d]);
+    let p3 = add(c, [-0.19 * d, 0.31 * d, -0.23 * d]);
+    let eps = 1e-5 * d;
+    let (mut xs, mut ys, mut zs) = (Vec::new(), Vec::new(), Vec::new());
+    for k in 0..np {
+        let n1 = solid.patch_normal(k, c, eps);
+        let n2 = solid.patch_normal(k, p2, eps);
+        if norm(sub(n1, n2)) > 1e-7 {
+            return None;
+        }
+        let ax = (0..3).max_by(|&a, &b| n1[a].abs().total_cmp(&n1[b].abs()))?;
+        let s = n1[ax];
+        if (s.abs() - 1.0).abs() > 1e-7 {
+            return None;
+        }
+        let sgn = s.signum();
+        // Check linearity along normal axis and invariance orthogonally
+        let coord1 = c[ax] - sgn * solid.patch_value(k, c);
+        let coord2 = p2[ax] - sgn * solid.patch_value(k, p2);
+        let coord3 = p3[ax] - sgn * solid.patch_value(k, p3);
+        if (coord1 - coord2).abs() > 1e-6 * d || (coord1 - coord3).abs() > 1e-6 * d {
+            return None;
+        }
+        match ax {
+            0 => xs.push(coord1),
+            1 => ys.push(coord1),
+            _ => zs.push(coord1),
+        }
+    }
+    Some((xs, ys, zs))
+}
+
+fn hex_multiregion_structured(
+    regions: &[(u32, Solid)],
+    p: &MeshParams,
+    cancel: Option<&AtomicBool>,
+) -> Result<Mesh, String> {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut zs = Vec::new();
+    for (_, s) in regions {
+        let Some((rx, ry, rz)) = is_axis_aligned_planes(s) else {
+            return Err("multi-region Hex8/Hex20 meshing requires axis-aligned box regions in v1; use Tet4/Tet10 for curved or rotated multi-region geometry".into());
+        };
+        xs.extend(rx);
+        ys.extend(ry);
+        zs.extend(rz);
+    }
+    let h = p.size;
+    let build_axis = |mut coords: Vec<f64>| -> Vec<f64> {
+        coords.sort_by(|a, b| a.total_cmp(b));
+        let mut uniq: Vec<f64> = Vec::new();
+        for x in coords {
+            if uniq.last().is_none_or(|&prev| (x - prev).abs() > 1e-8 * h.max(1.0)) {
+                uniq.push(x);
+            }
+        }
+        let mut grid = Vec::new();
+        if uniq.is_empty() {
+            return grid;
+        }
+        grid.push(uniq[0]);
+        for w in uniq.windows(2) {
+            let len = w[1] - w[0];
+            let n = (len / h).round().max(1.0) as usize;
+            for i in 1..=n {
+                grid.push(w[0] + len * (i as f64 / n as f64));
+            }
+        }
+        grid
+    };
+    let gx = build_axis(xs);
+    let gy = build_axis(ys);
+    let gz = build_axis(zs);
+    if gx.len() < 2 || gy.len() < 2 || gz.len() < 2 {
+        return Err("axis-aligned multi-region domain has zero thickness".into());
+    }
+    let (nx, ny, nz) = (gx.len() - 1, gy.len() - 1, gz.len() - 1);
+    let total = (nx + 1) * (ny + 1) * (nz + 1);
+    if total > 3_000_000 {
+        return Err(format!("element size {h} is too small for the multi-region Hex8 grid (≈{total} nodes)"));
+    }
+    let dom = MultiDomain3::new(regions);
+    let vid = |i: usize, j: usize, k: usize| ((i * (ny + 1) + j) * (nz + 1) + k) as u32;
+    let mut nodes = vec![[0.0; 3]; total];
+    for (i, &x) in gx.iter().enumerate() {
+        for (j, &y) in gy.iter().enumerate() {
+            for (k, &z) in gz.iter().enumerate() {
+                nodes[vid(i, j, k) as usize] = [x, y, z];
+            }
+        }
+    }
+    let mut elems = Vec::new();
+    let mut elem_region = Vec::new();
+    for i in 0..nx {
+        if super::cancelled() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(super::CANCELLED.into());
+        }
+        for j in 0..ny {
+            for k in 0..nz {
+                let cen = [
+                    0.5 * (gx[i] + gx[i + 1]),
+                    0.5 * (gy[j] + gy[j + 1]),
+                    0.5 * (gz[k] + gz[k + 1]),
+                ];
+                let lbl = dom.label(cen);
+                if lbl < dom.m {
+                    elems.push(vec![
+                        vid(i, j, k),
+                        vid(i + 1, j, k),
+                        vid(i + 1, j + 1, k),
+                        vid(i, j + 1, k),
+                        vid(i, j, k + 1),
+                        vid(i + 1, j, k + 1),
+                        vid(i + 1, j + 1, k + 1),
+                        vid(i, j + 1, k + 1),
+                    ]);
+                    elem_region.push(regions[lbl].0);
+                }
+            }
+        }
+    }
+    if elems.is_empty() {
+        return Err("multi-region Hex8 grid produced no interior elements".into());
+    }
+    let mut m = Mesh {
+        nodes,
+        elems,
+        shape: ElemShape::Hex8,
+        elem_region,
+        ..Default::default()
+    };
+    m.compact();
+    if p.shape == ElemShape::Hex20 {
+        m.to_quadratic(ElemShape::Hex20, &|_| None);
+    }
+    m.finalize();
+    Ok(m)
+}
+
+/// Meshes multiple 3D regions on a shared conforming mesh with exact shared interfaces and
+/// per-element region IDs (`Mesh::elem_region` holds each element's caller `u32` region ID).
+pub fn mesh_multiregion_3d(
+    regions: &[(u32, Solid)],
+    p: &MeshParams,
+    cancel: Option<&AtomicBool>,
+) -> Result<Mesh, String> {
+    if !(p.size > 0.0) {
+        return Err("element size must be positive".into());
+    }
+    if regions.is_empty() {
+        return Err("at least one 3D region is required".into());
+    }
+    let check_cancel = || super::cancelled() || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if check_cancel() {
+        return Err(super::CANCELLED.into());
+    }
+    let hex = p.shape.linear() == ElemShape::Hex8;
+    if regions.len() == 1 {
+        let (reg_id, ref solid) = regions[0];
+        let mut m = if hex { hex_mesh(solid, p)? } else { tet_mesh(solid, p)? };
+        m.to_quadratic(p.shape, &|_| None);
+        place_mid_nodes(&mut m, solid);
+        m.finalize();
+        m.elem_region = vec![reg_id; m.elems.len()];
+        return Ok(m);
+    }
+    if hex {
+        return hex_multiregion_structured(regions, p, cancel);
+    }
+
+    let dom = MultiDomain3::new(regions);
+    let mut bb = Aabb::empty();
+    for (_, s) in regions {
+        bb.merge(&s.bbox());
+    }
+    if !bb.is_valid() {
+        return Err("empty multi-region geometry".into());
+    }
+    let h = p.size;
+    let (mut n, mut o, d) = lattice(bb.lo, bb.hi, h, false);
+    for (k, f) in [0.2763932, 0.1458980, 0.3819660].into_iter().enumerate() {
+        o[k] -= f * h;
+        n[k] += 1;
+    }
+    let total = (n[0] + 1) * (n[1] + 1) * (n[2] + 1);
+    if total > 3_000_000 {
+        return Err(format!("element size {h} is too small for the multi-region domain (≈{total} lattice nodes)"));
+    }
+    let vid = |i: usize, j: usize, k: usize| ((i * (n[1] + 1) + j) * (n[2] + 1) + k) as u32;
+    let mut tm = TetMesh {
+        v: vec![[0.0; 3]; total],
+        t: Vec::new(),
+        alive: Vec::new(),
+        edge_tets: HashMap::new(),
+    };
+    for i in 0..=n[0] {
+        for j in 0..=n[1] {
+            for k in 0..=n[2] {
+                tm.v[vid(i, j, k) as usize] = [o[0] + i as f64 * d[0], o[1] + j as f64 * d[1], o[2] + k as f64 * d[2]];
+            }
+        }
+    }
+    let diag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for i in 0..n[0] {
+        for j in 0..n[1] {
+            for k in 0..n[2] {
+                let c = [o[0] + (i as f64 + 0.5) * d[0], o[1] + (j as f64 + 0.5) * d[1], o[2] + (k as f64 + 0.5) * d[2]];
+                if dom.union_sdf(c) > diag {
+                    continue;
+                }
+                for pm in perms {
+                    let mut cur = [i, j, k];
+                    let mut t = [vid(i, j, k), 0, 0, 0];
+                    for s in 0..3 {
+                        cur[pm[s]] += 1;
+                        t[s + 1] = vid(cur[0], cur[1], cur[2]);
+                    }
+                    tm.add_tet(t);
+                }
+            }
+        }
+    }
+
+    // Graded longest-edge refinement towards interfaces and outer boundary
+    let hmin = p.min_size.clamp(h * 0.02, h);
+    let g = p.growth.max(1.0);
+    if hmin < h * 0.99 {
+        let mut start = 0usize;
+        for _pass in 0..12 {
+            if check_cancel() {
+                return Err(super::CANCELLED.into());
+            }
+            let end = tm.t.len();
+            let mut todo = Vec::new();
+            for idt in start..end {
+                if !tm.alive[idt] {
+                    continue;
+                }
+                let idt_u = idt as u32;
+                let c = tm.centroid(idt_u);
+                let e = tm.longest(idt_u);
+                let l = dist(tm.v[e.0 as usize], tm.v[e.1 as usize]);
+                let (ud, sd) = dom.union_and_iface_dist(c);
+                if ud > l {
+                    continue;
+                }
+                if l > 1.5 * (hmin + (g - 1.0) * sd).min(h) {
+                    todo.push(e);
+                }
+            }
+            if todo.is_empty() {
+                break;
+            }
+            start = end;
+            for e in todo {
+                tm.refine_edge(e);
+            }
+        }
+    }
+
+    // Resolve lattice edges that cross an internal interface before exiting the outer boundary
+    // (or straddle a third region), so multi-label face triple points stay on both surfaces.
+    if dom.m >= 2 {
+        let min_edge = 0.15 * hmin;
+        let mut v_lbl: Vec<usize> = Vec::new();
+        for _pass in 0..4 {
+            if check_cancel() {
+                return Err(super::CANCELLED.into());
+            }
+            if v_lbl.len() < tm.v.len() {
+                let old_len = v_lbl.len();
+                v_lbl.resize(tm.v.len(), dom.m);
+                let mut touched = vec![false; tm.v.len() - old_len];
+                for idt in 0..tm.t.len() {
+                    if !tm.alive[idt] {
+                        continue;
+                    }
+                    for &k in &tm.t[idt] {
+                        let ku = k as usize;
+                        if ku >= old_len && !touched[ku - old_len] {
+                            touched[ku - old_len] = true;
+                            v_lbl[ku] = dom.label(tm.v[ku]);
+                        }
+                    }
+                }
+            }
+            let mut checked: HashMap<(u32, u32), bool> = HashMap::new();
+            let mut todo: Vec<(u32, u32)> = Vec::new();
+            for idt in 0..tm.t.len() {
+                if !tm.alive[idt] {
+                    continue;
+                }
+                let t = tm.t[idt];
+                for e in TET_EDGES {
+                    let (u, v) = ek(t[e[0]], t[e[1]]);
+                    let (lu, lv) = (v_lbl[u as usize], v_lbl[v as usize]);
+                    if lu == lv {
+                        continue;
+                    }
+                    if checked.contains_key(&(u, v)) {
+                        continue;
+                    }
+                    checked.insert((u, v), true);
+                    let (pu, pv) = (tm.v[u as usize], tm.v[v as usize]);
+                    let len = dist(pu, pv);
+                    if len <= min_edge {
+                        continue;
+                    }
+                    let bad = if lu == dom.m || lv == dom.m {
+                        let (p_in, l_in, p_out) = if lu == dom.m { (pv, lv, pu) } else { (pu, lu, pv) };
+                        let (c, _) = edge_root_union_3d(&dom, p_in, p_out);
+                        let c_in = add(c, scale(sub(p_in, c), 1e-4));
+                        dom.label(c_in) != l_in
+                    } else {
+                        let mid = scale(add(pu, pv), 0.5);
+                        let lm = dom.label(mid);
+                        lm != lu && lm != lv
+                    };
+                    if bad {
+                        todo.push((u, v));
+                    }
+                }
+            }
+            if todo.is_empty() {
+                break;
+            }
+            for e in todo {
+                tm.refine_edge(e);
+            }
+        }
+    }
+
+    let n_grid_v = tm.v.len();
+    let mut used = vec![false; n_grid_v];
+    let mut active = Vec::new();
+    for idt in 0..tm.t.len() {
+        if !tm.alive[idt] {
+            continue;
+        }
+        for &k in &tm.t[idt] {
+            let ku = k as usize;
+            if !used[ku] {
+                used[ku] = true;
+                active.push(k);
+            }
+        }
+    }
+    let eval_active = |&k: &u32| dom.label_dist(tm.v[k as usize]);
+    let res: Vec<(usize, f64)> = if active.len() >= 1024 {
+        use rayon::prelude::*;
+        active.par_iter().map(eval_active).collect()
+    } else {
+        active.iter().map(eval_active).collect()
+    };
+    let mut labels = vec![dom.m; n_grid_v];
+    let mut psi_dist = vec![0.0f64; n_grid_v];
+    for (&k, (l, d)) in active.iter().zip(res) {
+        labels[k as usize] = l;
+        psi_dist[k as usize] = d;
+    }
+    let mut cand: Vec<[u32; 4]> = Vec::new();
+    for idt in 0..tm.t.len() {
+        if !tm.alive[idt] {
+            continue;
+        }
+        let mut t = tm.t[idt];
+        if t.iter().any(|&k| labels[k as usize] < dom.m) {
+            if tet_volume(tm.v[t[0] as usize], tm.v[t[1] as usize], tm.v[t[2] as usize], tm.v[t[3] as usize]) < 0.0 {
+                t.swap(1, 2);
+            }
+            cand.push(t);
+        }
+    }
+    if check_cancel() {
+        return Err(super::CANCELLED.into());
+    }
+
+    let mut verts = tm.v;
+    let mut nb: Vec<Vec<u32>> = vec![Vec::new(); n_grid_v];
+    let mut vt: Vec<Vec<usize>> = vec![Vec::new(); n_grid_v];
+    for (ti, t) in cand.iter().enumerate() {
+        for &k in t {
+            vt[k as usize].push(ti);
+        }
+        for e in TET_EDGES {
+            nb[t[e[0]] as usize].push(t[e[1]]);
+            nb[t[e[1]] as usize].push(t[e[0]]);
+        }
+    }
+    for l in &mut nb {
+        if l.len() > 1 {
+            l.sort_unstable();
+            l.dedup();
+        }
+    }
+
+    // 2-ring pure 2-label warping
+    let mut pure_pair: Vec<Option<(usize, usize)>> = vec![None; n_grid_v];
+    let mut order: Vec<u32> = Vec::new();
+    for v in 0..n_grid_v {
+        if nb[v].is_empty() {
+            continue;
+        }
+        let mut s1 = vec![labels[v]];
+        for &w in &nb[v] {
+            let lw = labels[w as usize];
+            if !s1.contains(&lw) {
+                s1.push(lw);
+            }
+        }
+        if s1.len() == 2 {
+            let ok = nb[v].iter().all(|&w| {
+                nb[w as usize].iter().all(|&u| s1.contains(&labels[u as usize]))
+            });
+            if ok {
+                pure_pair[v] = Some((s1[0].min(s1[1]), s1[0].max(s1[1])));
+                order.push(v as u32);
+            }
+        }
+    }
+
+    let mut zero_pair: Vec<Option<(usize, usize)>> = vec![None; n_grid_v];
+    let mut warp_cuts: HashMap<(u32, u32), V3> = HashMap::new();
+    order.sort_by(|&a, &b| {
+        psi_dist[a as usize].total_cmp(&psi_dist[b as usize]).then(a.cmp(&b))
+    });
+    for v in order {
+        let vu = v as usize;
+        let (a, b) = pure_pair[vu].unwrap();
+        if nb[vu].iter().any(|&w| zero_pair[w as usize].is_some_and(|p| p != (a, b))) {
+            continue;
+        }
+        let x0 = verts[vu];
+        let mut best: Option<(f64, V3)> = None;
+        for &w in &nb[vu] {
+            let wu = w as usize;
+            if labels[wu] == labels[vu] || zero_pair[wu].is_some() {
+                continue;
+            }
+            let key = ek(v, w);
+            let c = *warp_cuts.entry(key).or_insert_with(|| edge_root_fn_3d(&dom, labels[vu], labels[wu], verts[vu], verts[wu]).0);
+            let frac = dist(c, x0) / dist(verts[wu], x0).max(1e-300);
+            if frac < WARP && best.is_none_or(|bn| frac < bn.0) {
+                best = Some((frac, c));
+            }
+        }
+        let Some((_, c)) = best else { continue };
+        verts[vu] = c;
+        let mut ok = true;
+        for &ti in &vt[vu] {
+            let t = cand[ti];
+            let p = t.map(|k| verts[k as usize]);
+            if tet_quality(p[0], p[1], p[2], p[3]) <= 1e-3 {
+                ok = false;
+                break;
+            }
+            let has_other = t.iter().any(|&k| k != v && zero_pair[k as usize].is_none());
+            if !has_other {
+                let size = TET_EDGES.iter().map(|e| dist(p[e[0]], p[e[1]])).sum::<f64>() / 6.0;
+                let cen = scale(add(add(p[0], p[1]), add(p[2], p[3])), 0.25);
+                let [pa, pb] = dom.psi_subset([a, b], cen);
+                if pa.min(pb) < -DEPTH * size {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            zero_pair[vu] = Some((a, b));
+        } else {
+            verts[vu] = x0;
+        }
+    }
+    if check_cancel() {
+        return Err(super::CANCELLED.into());
+    }
+
+    let mut edge_cut_id: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut face_triple_id: HashMap<[u32; 3], u32> = HashMap::new();
+    let get_edge_cut = |u: u32, v: u32, verts: &mut Vec<V3>, cache: &mut HashMap<(u32, u32), u32>| -> u32 {
+        let key = ek(u, v);
+        if let Some(&id) = cache.get(&key) {
+            return id;
+        }
+        let (pa, pb) = (verts[key.0 as usize], verts[key.1 as usize]);
+        let (mut pt, t) = edge_root_fn_3d(&dom, labels[key.0 as usize], labels[key.1 as usize], pa, pb);
+        if t < 1e-5 {
+            pt = add(pa, scale(sub(pb, pa), 1e-5));
+        } else if t > 1.0 - 1e-5 {
+            pt = add(pa, scale(sub(pb, pa), 1.0 - 1e-5));
+        }
+        let idx = verts.len() as u32;
+        verts.push(pt);
+        cache.insert(key, idx);
+        idx
+    };
+    let get_face_triple = |u: u32, v: u32, w: u32, verts: &mut Vec<V3>, cache: &mut HashMap<[u32; 3], u32>| -> u32 {
+        let mut key = [u, v, w];
+        key.sort_unstable();
+        if let Some(&id) = cache.get(&key) {
+            return id;
+        }
+        let ls = [labels[key[0] as usize], labels[key[1] as usize], labels[key[2] as usize]];
+        let pts = [verts[key[0] as usize], verts[key[1] as usize], verts[key[2] as usize]];
+        let pt = triple_point_3d_face(&dom, ls, pts);
+        let idx = verts.len() as u32;
+        verts.push(pt);
+        cache.insert(key, idx);
+        idx
+    };
+
+    let mut out_tets: Vec<[u32; 4]> = Vec::new();
+    let mut out_regs: Vec<usize> = Vec::new();
+    let mut rejected = 0usize;
+    let emit = |t: [u32; 4], reg: usize, verts: &[V3], out_t: &mut Vec<[u32; 4]>, out_r: &mut Vec<usize>, rej: &mut usize| {
+        if reg >= dom.m {
+            return;
+        }
+        if tet_volume(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize], verts[t[3] as usize]) <= 0.0 {
+            *rej += 1;
+            return;
+        }
+        out_t.push(t);
+        out_r.push(reg);
+    };
+
+    for t in cand {
+        let z_vs: Vec<u32> = t.iter().copied().filter(|&k| zero_pair[k as usize].is_some()).collect();
+        if !z_vs.is_empty() {
+            let (a, b) = zero_pair[z_vs[0] as usize].unwrap();
+            let a_vs: Vec<u32> = t.iter().copied().filter(|&k| zero_pair[k as usize].is_none() && labels[k as usize] == a).collect();
+            let b_vs: Vec<u32> = t.iter().copied().filter(|&k| zero_pair[k as usize].is_none() && labels[k as usize] == b).collect();
+            if a_vs.is_empty() && b_vs.is_empty() {
+                let cen = scale(add(add(verts[t[0] as usize], verts[t[1] as usize]), add(verts[t[2] as usize], verts[t[3] as usize])), 0.25);
+                let l = dom.label(cen);
+                emit(t, l, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+            } else if b_vs.is_empty() {
+                emit(t, a, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+            } else if a_vs.is_empty() {
+                emit(t, b, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+            } else {
+                let (na, nz, nb_c) = (a_vs.len(), z_vs.len(), b_vs.len());
+                if (na, nz, nb_c) == (2, 1, 1) {
+                    let (mut m0, mut m1, z, d) = (a_vs[0], a_vs[1], z_vs[0], b_vs[0]);
+                    if !is_even_perm4(t, [m0, m1, z, d]) {
+                        std::mem::swap(&mut m0, &mut m1);
+                    }
+                    let c0 = get_edge_cut(m0, d, &mut verts, &mut edge_cut_id);
+                    let c1 = get_edge_cut(m1, d, &mut verts, &mut edge_cut_id);
+                    let mut pcs = Vec::new();
+                    pyramid(z, [m0, m1, c1, c0], &mut pcs);
+                    for pc in pcs {
+                        emit(pc, a, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                    }
+                    emit([d, z, c1, c0], b, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                } else if (na, nz, nb_c) == (1, 1, 2) {
+                    let (mut m0, mut m1, z, d) = (b_vs[0], b_vs[1], z_vs[0], a_vs[0]);
+                    if !is_even_perm4(t, [m0, m1, z, d]) {
+                        std::mem::swap(&mut m0, &mut m1);
+                    }
+                    let c0 = get_edge_cut(m0, d, &mut verts, &mut edge_cut_id);
+                    let c1 = get_edge_cut(m1, d, &mut verts, &mut edge_cut_id);
+                    let mut pcs = Vec::new();
+                    pyramid(z, [m0, m1, c1, c0], &mut pcs);
+                    for pc in pcs {
+                        emit(pc, b, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                    }
+                    emit([d, z, c1, c0], a, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                } else if (na, nz, nb_c) == (1, 2, 1) {
+                    let (a0, mut z0, mut z1, b0) = (a_vs[0], z_vs[0], z_vs[1], b_vs[0]);
+                    if !is_even_perm4(t, [a0, z0, z1, b0]) {
+                        std::mem::swap(&mut z0, &mut z1);
+                    }
+                    let c = get_edge_cut(a0, b0, &mut verts, &mut edge_cut_id);
+                    emit([a0, z0, z1, c], a, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                    emit([b0, z1, z0, c], b, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                }
+            }
+            continue;
+        }
+
+        let ls = [
+            labels[t[0] as usize],
+            labels[t[1] as usize],
+            labels[t[2] as usize],
+            labels[t[3] as usize],
+        ];
+        let mut uniq: Vec<usize> = ls.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        if uniq.len() == 1 {
+            emit(t, uniq[0], &verts, &mut out_tets, &mut out_regs, &mut rejected);
+        } else if uniq.len() == 2 {
+            let c0 = ls.iter().filter(|&&l| l == uniq[0]).count();
+            if c0 == 3 || c0 == 1 {
+                let (maj, mn) = if c0 == 3 { (uniq[0], uniq[1]) } else { (uniq[1], uniq[0]) };
+                let a_vs: Vec<u32> = t.iter().copied().filter(|&k| labels[k as usize] == maj).collect();
+                let d = t.iter().copied().find(|&k| labels[k as usize] == mn).unwrap();
+                let (a0, mut a1, mut a2) = (a_vs[0], a_vs[1], a_vs[2]);
+                if !is_even_perm4(t, [a0, a1, a2, d]) {
+                    std::mem::swap(&mut a1, &mut a2);
+                }
+                let q = [
+                    get_edge_cut(a0, d, &mut verts, &mut edge_cut_id),
+                    get_edge_cut(a1, d, &mut verts, &mut edge_cut_id),
+                    get_edge_cut(a2, d, &mut verts, &mut edge_cut_id),
+                ];
+                let mut pcs = Vec::new();
+                prism([a0, a1, a2], q, &mut pcs);
+                for pc in pcs {
+                    emit(pc, maj, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                }
+                emit([q[0], q[1], q[2], d], mn, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+            } else {
+                let (a, b) = (uniq[0], uniq[1]);
+                let a_vs: Vec<u32> = t.iter().copied().filter(|&k| labels[k as usize] == a).collect();
+                let b_vs: Vec<u32> = t.iter().copied().filter(|&k| labels[k as usize] == b).collect();
+                let (a0, a1, mut b0, mut b1) = (a_vs[0], a_vs[1], b_vs[0], b_vs[1]);
+                if !is_even_perm4(t, [a0, a1, b0, b1]) {
+                    std::mem::swap(&mut b0, &mut b1);
+                }
+                let c00 = get_edge_cut(a0, b0, &mut verts, &mut edge_cut_id);
+                let c01 = get_edge_cut(a0, b1, &mut verts, &mut edge_cut_id);
+                let c10 = get_edge_cut(a1, b0, &mut verts, &mut edge_cut_id);
+                let c11 = get_edge_cut(a1, b1, &mut verts, &mut edge_cut_id);
+                let mut pcs_a = Vec::new();
+                prism([a0, c00, c01], [a1, c10, c11], &mut pcs_a);
+                for pc in pcs_a {
+                    emit(pc, a, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                }
+                let mut pcs_b = Vec::new();
+                prism([b0, c00, c10], [b1, c01, c11], &mut pcs_b);
+                for pc in pcs_b {
+                    emit(pc, b, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                }
+            }
+        } else if uniq.len() == 3 {
+            let maj = *uniq.iter().find(|&&u| ls.iter().filter(|&&l| l == u).count() == 2).unwrap();
+            let mns: Vec<usize> = uniq.iter().copied().filter(|&u| u != maj).collect();
+            let a_vs: Vec<u32> = t.iter().copied().filter(|&k| labels[k as usize] == maj).collect();
+            let b_v = t.iter().copied().find(|&k| labels[k as usize] == mns[0]).unwrap();
+            let c_v = t.iter().copied().find(|&k| labels[k as usize] == mns[1]).unwrap();
+            let t0 = get_face_triple(a_vs[0], b_v, c_v, &mut verts, &mut face_triple_id);
+            let t1 = get_face_triple(a_vs[1], b_v, c_v, &mut verts, &mut face_triple_id);
+            let mut s_pt = scale(add(verts[t0 as usize], verts[t1 as usize]), 0.5);
+            if ls.contains(&dom.m) {
+                let t_pts = t.map(|k| verts[k as usize]);
+                let h_t = TET_EDGES.iter().map(|e| dist(t_pts[e[0]], t_pts[e[1]])).fold(0.0f64, f64::max).max(1e-12);
+                if dom.union_sdf(s_pt).abs() > 1e-6 * h_t {
+                    let (mut p_in, mut n_in, mut p_out, mut n_out) = ([0.0; 3], 0usize, [0.0; 3], 0usize);
+                    for k in 0..4 {
+                        if ls[k] == dom.m {
+                            p_out = add(p_out, t_pts[k]);
+                            n_out += 1;
+                        } else {
+                            p_in = add(p_in, t_pts[k]);
+                            n_in += 1;
+                        }
+                    }
+                    p_in = scale(p_in, 1.0 / n_in.max(1) as f64);
+                    p_out = scale(p_out, 1.0 / n_out.max(1) as f64);
+                    let reg_pair: Vec<usize> = uniq.iter().copied().filter(|&u| u != dom.m).collect();
+                    let mut x = s_pt;
+                    if reg_pair.len() == 2 {
+                        let (ra, rb) = (reg_pair[0], reg_pair[1]);
+                        let eps_g = 1e-5 * h_t;
+                        let eps_in = 1e-4 * h_t;
+                        for _ in 0..6 {
+                            let u_val = dom.union_sdf(x);
+                            let mut g_u = [0.0; 3];
+                            for ax in 0..3 {
+                                let (mut xp, mut xm) = (x, x);
+                                xp[ax] += eps_g;
+                                xm[ax] -= eps_g;
+                                g_u[ax] = (dom.union_sdf(xp) - dom.union_sdf(xm)) / (2.0 * eps_g);
+                            }
+                            let gu_n = norm(g_u);
+                            let n_u = if gu_n > 1e-12 { scale(g_u, 1.0 / gu_n) } else { unit(sub(p_out, p_in)) };
+                            let x_in = sub(x, scale(n_u, eps_in));
+                            let f_val = interface_fn_prefix(&dom, ra, rb, x_in);
+                            let mut g_f = [0.0; 3];
+                            for ax in 0..3 {
+                                let (mut xp, mut xm) = (x_in, x_in);
+                                xp[ax] += eps_g;
+                                xm[ax] -= eps_g;
+                                g_f[ax] = (interface_fn_prefix(&dom, ra, rb, xp) - interface_fn_prefix(&dom, ra, rb, xm)) / (2.0 * eps_g);
+                            }
+                            let m00 = dot(g_u, g_u);
+                            let m01 = dot(g_u, g_f);
+                            let m11 = dot(g_f, g_f);
+                            let det = m00 * m11 - m01 * m01;
+                            let dx = if det > 1e-16 * m00 * m11 {
+                                let c0 = (-u_val * m11 + f_val * m01) / det;
+                                let c1 = (u_val * m01 - f_val * m00) / det;
+                                add(scale(g_u, c0), scale(g_f, c1))
+                            } else if m00 > 1e-20 {
+                                scale(g_u, -u_val / m00)
+                            } else {
+                                break;
+                            };
+                            let dl = norm(dx);
+                            let step = if dl > 0.5 * h_t { scale(dx, 0.5 * h_t / dl) } else { dx };
+                            x = add(x, step);
+                            if u_val.abs() <= 1e-7 * h_t && f_val.abs() <= 1e-7 * h_t {
+                                break;
+                            }
+                        }
+                    }
+                    let valid_in_tet = |cand_x: V3| -> bool {
+                        bary_tet_3d(t_pts, cand_x).is_some_and(|l| l.iter().all(|&v| v >= 1e-4))
+                    };
+                    if dom.union_sdf(x).abs() <= 1e-5 * h_t && valid_in_tet(x) {
+                        s_pt = x;
+                    } else if dom.union_sdf(s_pt) <= 0.0 && dom.union_sdf(p_out) > 0.0 {
+                        let (pt, _) = edge_root_union_3d(&dom, s_pt, p_out);
+                        if valid_in_tet(pt) {
+                            s_pt = pt;
+                        }
+                    } else if dom.union_sdf(s_pt) > 0.0 && dom.union_sdf(p_in) <= 0.0 {
+                        let (pt, _) = edge_root_union_3d(&dom, p_in, s_pt);
+                        if valid_in_tet(pt) {
+                            s_pt = pt;
+                        }
+                    }
+                }
+            } else if uniq.len() == 3 {
+                let t_pts = t.map(|k| verts[k as usize]);
+                let h_t = TET_EDGES.iter().map(|e| dist(t_pts[e[0]], t_pts[e[1]])).fold(0.0f64, f64::max).max(1e-12);
+                let mut sorted = [uniq[0], uniq[1], uniq[2]];
+                sorted.sort_unstable();
+                let mut x = s_pt;
+                let r0 = eval_triple_residual_3d(&dom, sorted, x);
+                let mut res = r0[0].hypot(r0[1]);
+                let eps_g = 1e-5 * h_t;
+                for _ in 0..6 {
+                    let f = eval_triple_residual_3d(&dom, sorted, x);
+                    let cur_res = f[0].hypot(f[1]);
+                    if cur_res <= 1e-10 * h_t {
+                        break;
+                    }
+                    let mut j = [[0.0; 3]; 2];
+                    for ax in 0..3 {
+                        let (mut xp, mut xm) = (x, x);
+                        xp[ax] += eps_g;
+                        xm[ax] -= eps_g;
+                        let fp = eval_triple_residual_3d(&dom, sorted, xp);
+                        let fm = eval_triple_residual_3d(&dom, sorted, xm);
+                        j[0][ax] = (fp[0] - fm[0]) / (2.0 * eps_g);
+                        j[1][ax] = (fp[1] - fm[1]) / (2.0 * eps_g);
+                    }
+                    let m00 = dot(j[0], j[0]);
+                    let m01 = dot(j[0], j[1]);
+                    let m11 = dot(j[1], j[1]);
+                    let det = m00 * m11 - m01 * m01;
+                    if det <= 1e-16 * m00 * m11 {
+                        break;
+                    }
+                    let c0 = (-f[0] * m11 + f[1] * m01) / det;
+                    let c1 = (f[0] * m01 - f[1] * m00) / det;
+                    let dx = add(scale(j[0], c0), scale(j[1], c1));
+                    let dl = norm(dx);
+                    let step = if dl > 0.5 * h_t { scale(dx, 0.5 * h_t / dl) } else { dx };
+                    let nx = add(x, step);
+                    let nf = eval_triple_residual_3d(&dom, sorted, nx);
+                    let nres = nf[0].hypot(nf[1]);
+                    if nres < cur_res {
+                        x = nx;
+                        res = nres;
+                    } else {
+                        break;
+                    }
+                }
+                if res < r0[0].hypot(r0[1]) && bary_tet_3d(t_pts, x).is_some_and(|l| l.iter().all(|&v| v >= 1e-4)) {
+                    s_pt = x;
+                }
+            }
+            let s_id = verts.len() as u32;
+            verts.push(s_pt);
+            for fi in ElemShape::Tet4.faces() {
+                let f = [t[fi[0]], t[fi[1]], t[fi[2]]];
+                let fls = [labels[f[0] as usize], labels[f[1] as usize], labels[f[2] as usize]];
+                if fls[0] != fls[1] && fls[1] != fls[2] && fls[0] != fls[2] {
+                    let tf = get_face_triple(f[0], f[1], f[2], &mut verts, &mut face_triple_id);
+                    let c01 = get_edge_cut(f[0], f[1], &mut verts, &mut edge_cut_id);
+                    let c12 = get_edge_cut(f[1], f[2], &mut verts, &mut edge_cut_id);
+                    let c20 = get_edge_cut(f[2], f[0], &mut verts, &mut edge_cut_id);
+                    for (tri, reg) in [
+                        ([f[0], c01, tf], fls[0]),
+                        ([f[0], tf, c20], fls[0]),
+                        ([f[1], c12, tf], fls[1]),
+                        ([f[1], tf, c01], fls[1]),
+                        ([f[2], c20, tf], fls[2]),
+                        ([f[2], tf, c12], fls[2]),
+                    ] {
+                        emit([s_id, tri[0], tri[1], tri[2]], reg, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                    }
+                } else {
+                    let xi = (0..3).find(|&k| fls[k] != maj).unwrap();
+                    let (x_v, a0, a1) = (f[xi], f[(xi + 1) % 3], f[(xi + 2) % 3]);
+                    let lx = fls[xi];
+                    let c0 = get_edge_cut(x_v, a0, &mut verts, &mut edge_cut_id);
+                    let c1 = get_edge_cut(x_v, a1, &mut verts, &mut edge_cut_id);
+                    emit([s_id, x_v, c0, c1], lx, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                    let q = [a0, a1, c1, c0];
+                    let m = *q.iter().min().unwrap();
+                    if m == q[0] || m == q[2] {
+                        emit([s_id, q[0], q[1], q[2]], maj, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                        emit([s_id, q[0], q[2], q[3]], maj, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                    } else {
+                        emit([s_id, q[1], q[2], q[3]], maj, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                        emit([s_id, q[1], q[3], q[0]], maj, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                    }
+                }
+            }
+        } else {
+            let (v0, v1, v2, v3) = (t[0], t[1], t[2], t[3]);
+            let qp = if ls.contains(&dom.m) {
+                let mut sum = [0.0; 3];
+                for fi in ElemShape::Tet4.faces() {
+                    let tid = get_face_triple(t[fi[0]], t[fi[1]], t[fi[2]], &mut verts, &mut face_triple_id);
+                    sum = add(sum, verts[tid as usize]);
+                }
+                let mut q_pt = scale(sum, 0.25);
+                let t_pts = t.map(|k| verts[k as usize]);
+                let h_t = TET_EDGES.iter().map(|e| dist(t_pts[e[0]], t_pts[e[1]])).fold(0.0f64, f64::max).max(1e-12);
+                if dom.union_sdf(q_pt).abs() > 1e-6 * h_t {
+                    let (mut p_in, mut n_in, mut p_out, mut n_out) = ([0.0; 3], 0usize, [0.0; 3], 0usize);
+                    for k in 0..4 {
+                        if ls[k] == dom.m {
+                            p_out = add(p_out, t_pts[k]);
+                            n_out += 1;
+                        } else {
+                            p_in = add(p_in, t_pts[k]);
+                            n_in += 1;
+                        }
+                    }
+                    p_in = scale(p_in, 1.0 / n_in.max(1) as f64);
+                    p_out = scale(p_out, 1.0 / n_out.max(1) as f64);
+                    let pt = if dom.union_sdf(q_pt) <= 0.0 && dom.union_sdf(p_out) > 0.0 {
+                        Some(edge_root_union_3d(&dom, q_pt, p_out).0)
+                    } else if dom.union_sdf(q_pt) > 0.0 && dom.union_sdf(p_in) <= 0.0 {
+                        Some(edge_root_union_3d(&dom, p_in, q_pt).0)
+                    } else {
+                        None
+                    };
+                    if let Some(pt) = pt
+                        && bary_tet_3d(t_pts, pt).is_some_and(|l| l.iter().all(|&v| v >= 1e-4))
+                    {
+                        q_pt = pt;
+                    }
+                }
+                q_pt
+            } else {
+                quad_point_3d(&dom, ls, [verts[v0 as usize], verts[v1 as usize], verts[v2 as usize], verts[v3 as usize]])
+            };
+            let q_id = verts.len() as u32;
+            verts.push(qp);
+            for fi in ElemShape::Tet4.faces() {
+                let f = [t[fi[0]], t[fi[1]], t[fi[2]]];
+                let tf = get_face_triple(f[0], f[1], f[2], &mut verts, &mut face_triple_id);
+                let c01 = get_edge_cut(f[0], f[1], &mut verts, &mut edge_cut_id);
+                let c12 = get_edge_cut(f[1], f[2], &mut verts, &mut edge_cut_id);
+                let c20 = get_edge_cut(f[2], f[0], &mut verts, &mut edge_cut_id);
+                for (tri, reg) in [
+                    ([f[0], c01, tf], labels[f[0] as usize]),
+                    ([f[0], tf, c20], labels[f[0] as usize]),
+                    ([f[1], c12, tf], labels[f[1] as usize]),
+                    ([f[1], tf, c01], labels[f[1] as usize]),
+                    ([f[2], c20, tf], labels[f[2] as usize]),
+                    ([f[2], tf, c12], labels[f[2] as usize]),
+                ] {
+                    emit([q_id, tri[0], tri[1], tri[2]], reg, &verts, &mut out_tets, &mut out_regs, &mut rejected);
+                }
+            }
+        }
+    }
+
+    if out_tets.is_empty() {
+        return Err("multi-region 3D meshing produced no elements".into());
+    }
+    if check_cancel() {
+        return Err(super::CANCELLED.into());
+    }
+
+    collapse_short_edges_multiregion(&verts, &mut out_tets, &mut out_regs, &dom);
+    conform_features_multiregion(&mut verts, &out_tets, &out_regs, &dom);
+    smooth_multiregion_3d(&mut verts, &out_tets, &out_regs, &dom);
+
+    let mut m = Mesh {
+        nodes: verts,
+        elems: out_tets.into_iter().map(|t| t.to_vec()).collect(),
+        shape: ElemShape::Tet4,
+        elem_region: out_regs.into_iter().map(|idx| regions[idx].0).collect(),
+        ..Default::default()
+    };
+    if rejected > 0 {
+        m.warnings.push(format!("rejected {rejected} non-positive cut tetrahedron(s) in multi-region 3D mesh"));
+    }
+    m.compact();
+    if p.shape == ElemShape::Tet10 {
+        m.to_quadratic(ElemShape::Tet10, &|_| None);
+        // Project mid-edge nodes only on actual boundary or 2-region interface facet edges,
+        // so interior edges spanning across thin/concave regions stay straight, guarding element Jacobian.
+        let mut face_regs: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+        for (ei, e) in m.elems.iter().enumerate() {
+            let r_idx = regions.iter().position(|(id, _)| *id == m.elem_region[ei]).unwrap_or(0);
+            for f in tet_faces([e[0], e[1], e[2], e[3]]) {
+                face_regs.entry(f).or_default().push(r_idx);
+            }
+        }
+        let mut edge_ifaces: HashMap<(u32, u32), Vec<(usize, usize)>> = HashMap::new();
+        for (f, rs) in face_regs {
+            let pair = if rs.len() == 1 {
+                Some((rs[0], dom.m))
+            } else if rs.len() == 2 && rs[0] != rs[1] {
+                Some((rs[0].min(rs[1]), rs[0].max(rs[1])))
+            } else {
+                None
+            };
+            if let Some(pair) = pair {
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                    let list = edge_ifaces.entry(ek(f[i], f[j])).or_default();
+                    if !list.contains(&pair) {
+                        list.push(pair);
+                    }
+                }
+            }
+        }
+        let mids = ElemShape::Tet10.mid_edges();
+        let mut moved: Vec<Option<V3>> = vec![None; m.nodes.len()];
+        let mut done = vec![false; m.nodes.len()];
+        for ei in 0..m.elems.len() {
+            for (mi, me) in mids.iter().enumerate() {
+                let (a, b, c) = (m.elems[ei][me[0]], m.elems[ei][me[1]], m.elems[ei][4 + mi]);
+                if done[c as usize] {
+                    continue;
+                }
+                done[c as usize] = true;
+                let Some(pairs) = edge_ifaces.get(&ek(a, b)) else { continue };
+                if pairs.len() != 1 {
+                    continue;
+                }
+                let (ra, rb) = pairs[0];
+                let chord = m.nodes[c as usize];
+                let l = dist(m.nodes[a as usize], m.nodes[b as usize]);
+                if l < 1e-12 {
+                    continue;
+                }
+                let eps = 1e-5 * l;
+                let mut x = chord;
+                for _ in 0..5 {
+                    let f = dom.interface_fn(ra, rb, x);
+                    if f.abs() < 1e-8 * l {
+                        break;
+                    }
+                    let mut g = [0.0; 3];
+                    for ax in 0..3 {
+                        let (mut xp, mut xm) = (x, x);
+                        xp[ax] += eps;
+                        xm[ax] -= eps;
+                        g[ax] = (dom.interface_fn(ra, rb, xp) - dom.interface_fn(ra, rb, xm)) / (2.0 * eps);
+                    }
+                    let gg = dot(g, g);
+                    if gg < 1e-20 {
+                        break;
+                    }
+                    x = sub(x, scale(g, f / gg));
+                }
+                if dist(x, chord) < 0.25 * l && dom.interface_fn(ra, rb, x).abs() < 1e-4 * l {
+                    moved[c as usize] = Some(chord);
+                    m.nodes[c as usize] = x;
+                }
+            }
+        }
+        for _ in 0..4 {
+            let mut any = false;
+            for e in &m.elems {
+                let x: Vec<V3> = e.iter().map(|k| m.nodes[*k as usize]).collect();
+                if quad_min_jacobian(&x) > 0.02 {
+                    continue;
+                }
+                for mi in 0..mids.len() {
+                    if let Some(ch) = moved[e[4 + mi] as usize].take() {
+                        m.nodes[e[4 + mi] as usize] = ch;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+    m.finalize();
+    Ok(m)
 }
 
 #[cfg(test)]

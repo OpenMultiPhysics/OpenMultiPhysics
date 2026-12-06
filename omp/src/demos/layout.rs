@@ -4,8 +4,9 @@
 //! line attaches to the facing sides of its two boxes.
 
 use crate::fe::Shape;
+use crate::geom::{BoolOpOrMod, GeomOp, GeometryAsset, eval_v2, eval_v3};
 use crate::model::{Project, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Width (canvas units) at which the model-map notes wrap their text (the map canvas uses the same value).
 pub const NOTE_WRAP: f32 = 480.0;
@@ -54,7 +55,50 @@ fn mean(v: &[[f64; 3]]) -> Option<[f64; 3]> {
     Some([v.iter().map(|p| p[0]).sum::<f64>() / n, v.iter().map(|p| p[1]).sum::<f64>() / n, v.iter().map(|p| p[2]).sum::<f64>() / n])
 }
 
-/// Center of an FE part's geometry (primitive centers; 2D shapes in their plane).
+/// Center of a `GeometryAsset`'s enabled additive features (fast lightweight layout estimate).
+fn asset_center(asset: &GeometryAsset, env: &BTreeMap<String, (f64, String)>) -> Option<[f64; 3]> {
+    let o = asset.plane.origin;
+    let pts: Vec<[f64; 3]> = asset
+        .features
+        .iter()
+        .filter(|f| f.enabled && matches!(f.op, BoolOpOrMod::Union | BoolOpOrMod::Partition))
+        .filter_map(|f| match &f.shape {
+            GeomOp::Box { center, .. }
+            | GeomOp::Sphere { center, .. }
+            | GeomOp::Torus { center, .. }
+            | GeomOp::Ellipsoid { center, .. }
+            | GeomOp::Helix { center, .. }
+            | GeomOp::Arc { center, .. } => eval_v3(center, env, "m").ok(),
+            GeomOp::Cylinder { a, b, .. } | GeomOp::Cone { a, b, .. } | GeomOp::Line { a, b } => {
+                let a = eval_v3(a, env, "m").ok()?;
+                let b = eval_v3(b, env, "m").ok()?;
+                Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0])
+            }
+            GeomOp::Polyline { pts, .. } | GeomOp::Spline { ctrl: pts, .. } => {
+                let v: Vec<[f64; 3]> = pts.iter().filter_map(|q| eval_v3(q, env, "m").ok()).collect();
+                mean(&v)
+            }
+            GeomOp::Rect { center, .. } | GeomOp::Circle { center, .. } | GeomOp::Ellipse { center, .. } | GeomOp::RegularPolygon { center, .. } => {
+                let c = eval_v2(center, env, "m").ok()?;
+                Some([o[0] + c[0], o[1] + c[1], o[2]])
+            }
+            GeomOp::Polygon { pts } => {
+                let v: Vec<[f64; 3]> = pts.iter().filter_map(|q| eval_v2(q, env, "m").ok()).map(|q| [o[0] + q[0], o[1] + q[1], o[2]]).collect();
+                mean(&v)
+            }
+            GeomOp::AirfoilNaca { origin, chord, .. } => {
+                let c = eval_v2(origin, env, "m").ok()?;
+                let ch = chord.eval_unit(env, "m").ok()?;
+                Some([o[0] + c[0] + 0.5 * ch, o[1] + c[1], o[2]])
+            }
+            GeomOp::SurfaceImport { src } | GeomOp::VolumeImport { src } | GeomOp::ShellMeshImport { src } | GeomOp::PointsCsv { src } => Some(src.offset),
+            GeomOp::Sketch { .. } | GeomOp::Extrude2D { .. } | GeomOp::Revolve2D { .. } | GeomOp::Transform { .. } | GeomOp::Fillet { .. } | GeomOp::Chamfer { .. } | GeomOp::CompoundPartition { .. } | GeomOp::Unknown => None,
+        })
+        .collect();
+    mean(&pts)
+}
+
+/// Center of a legacy FE part's geometry (primitive centers; 2D shapes in their plane).
 fn fe_center(part: &crate::fe::FePart) -> Option<[f64; 3]> {
     let o = part.plane.origin;
     let pts: Vec<[f64; 3]> = part
@@ -74,18 +118,20 @@ fn fe_center(part: &crate::fe::FePart) -> Option<[f64; 3]> {
 }
 
 /// Position of a component in the model's initial 3D state, if it has one of its own.
-fn own_position(c: &crate::model::Component) -> Option<[f64; 3]> {
+fn own_position(p: &Project, env: &BTreeMap<String, (f64, String)>, c: &crate::model::Component) -> Option<[f64; 3]> {
     let absolute = matches!(c.params.get("loc_mode"), Some(Value::Choice(m)) if m == "Absolute");
+    let geom_ctr = || c.geom.as_ref().and_then(|gr| p.geometry(gr.asset_id)).and_then(|a| asset_center(a, env));
     match c.kind.as_str() {
-        "body" | "conveyor" => vec3(c, "pos").or(Some([0.0; 3])),
-        "floor" => Some([0.0, 0.0, num(c, "height").unwrap_or(0.0) - 0.3]),
+        "body" | "conveyor" => vec3(c, "pos").or_else(geom_ctr).or(Some([0.0; 3])),
+        "floor" => geom_ctr().map(|q| [q[0], q[1], q[2] - 0.2]).or_else(|| Some([0.0, 0.0, num(c, "height").unwrap_or(0.0) - 0.3])),
         "vehicle_wheeled" | "vehicle_tracked" | "vehicle_json" | "vehicle_custom" => vec3(c, "init_pos"),
-        "granular" | "particle_cloud" => match (vec3(c, "lo"), vec3(c, "hi")) {
+        "granular" | "particle_cloud" => geom_ctr().or_else(|| match (vec3(c, "lo"), vec3(c, "hi")) {
             (Some(a), Some(b)) => Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]),
             _ => None,
-        },
-        "fe_line" | "fe_shell" | "fe_solid" => c.fe.as_ref().and_then(fe_center),
-        "ac_obstacle" | "ac_domain" | "ac_level" | "ac_cutout" => vec3(c, "center"),
+        }),
+        "fe_line" | "fe_shell" | "fe_solid" => geom_ctr().or_else(|| c.legacy_fe.as_ref().and_then(fe_center)),
+        "ac_obstacle" | "ac_domain" | "ac_block" => geom_ctr().or_else(|| vec3(c, "center")),
+        "ac_level" => vec3(c, "center"),
         "ac_mic" | "ac_source" => vec3(c, "pos"),
         _ if absolute => vec3(c, "pos"),
         _ => None,
@@ -102,7 +148,8 @@ fn arrange_grid(mut p: Project) -> (Project, bool) {
         nbr.entry(c.a.comp).or_default().push(c.b.comp);
         nbr.entry(c.b.comp).or_default().push(c.a.comp);
     }
-    let mut pos: HashMap<u32, [f64; 3]> = p.components.iter().filter_map(|c| own_position(c).map(|q| (c.id, q))).collect();
+    let env = crate::geom::eval::case_env(&p.cases, 0);
+    let mut pos: HashMap<u32, [f64; 3]> = p.components.iter().filter_map(|c| own_position(&p, &env, c).map(|q| (c.id, q))).collect();
     let own: HashSet<u32> = pos.keys().copied().collect();
     let grounds: HashSet<u32> = p.components.iter().filter(|c| c.kind == "ground").map(|c| c.id).collect();
     // connectors and boundary conditions sit between / at the parts they act on (ground is
@@ -315,28 +362,33 @@ fn growth_of(p: &Project) -> HashMap<u32, [f32; 2]> {
     g
 }
 
-fn finish(mut p: Project) -> Project {
+/// Shifts and rounds all component centers (and any existing bend points) so the map starts
+/// cleanly below the note column, preserving explicit `ends` / `auto_sides`.
+fn normalize_positions(p: &mut Project) {
+    if p.components.is_empty() {
+        place_notes(p);
+        return;
+    }
     let (mx, my) = p.components.iter().fold((f32::INFINITY, f32::INFINITY), |a, c| {
         let r = flow::rect_of(c);
         (a.0.min(c.pos[0] - r.w / 2.0), a.1.min(c.pos[1] - r.h / 2.0))
     });
-    let top = 80.0 + notes_height(&p);
+    let top = 80.0 + notes_height(p);
+    let dx = 80.0 - mx;
+    let dy = top - my;
     for c in &mut p.components {
-        c.pos = [(c.pos[0] - mx + 80.0).round(), (c.pos[1] - my + top).round()];
+        c.pos = [(c.pos[0] + dx).round(), (c.pos[1] + dy).round()];
         c.interface_places.clear();
     }
     for c in &mut p.connections {
-        c.auto_sides = true;
-        c.ends = None;
         for q in c.pts.iter_mut() {
-            *q = [(q[0] - mx + 80.0).round(), (q[1] - my + top).round()];
+            *q = [(q[0] + dx).round(), (q[1] + dy).round()];
         }
     }
-    place_notes(&mut p);
-    p
+    place_notes(p);
 }
 
-/// Flow layout (lanes by physics, left to right, sized boxes, routed lines).
+/// Flow layout (lanes by physics, left to right, sized boxes, orthogonal 90° routed lines).
 fn arrange_flow(mut p: Project) -> Project {
     for c in p.components.iter_mut() {
         c.size = None;
@@ -350,6 +402,8 @@ fn arrange_flow(mut p: Project) -> Project {
             c.size = Some(sizes[i]);
         }
         for (k, c) in p.connections.iter_mut().enumerate() {
+            c.auto_sides = true;
+            c.ends = None;
             c.pts = f.pts[k].clone();
         }
         // straight-through dummy points are noise: drop collinear bend points
@@ -364,13 +418,19 @@ fn arrange_flow(mut p: Project) -> Project {
             e[1] = e[1].max(v[1]);
         }
     }
-    flow::route(&mut p);
     for c in p.components.iter_mut() {
         if c.size == Some(flow::BOX) {
             c.size = None;
         }
     }
-    finish(p)
+    for c in p.connections.iter_mut() {
+        c.auto_sides = true;
+        c.ends = None;
+        c.pts.clear();
+    }
+    normalize_positions(&mut p);
+    flow::route(&mut p);
+    p
 }
 
 /// The author's (physical or hand-placed) arrangement with role sizes where they fit.
@@ -391,6 +451,7 @@ fn arrange_kept(p: Project) -> (Project, bool) {
             p.components[i].size = old;
         }
     }
+    normalize_positions(&mut p);
     flow::route(&mut p);
     (p, physical)
 }
@@ -414,10 +475,13 @@ pub fn arrange_demo(id: &str, p: Project) -> Project {
     let mut t = q.clone();
     for c in t.connections.iter_mut() {
         c.pts.clear();
+        c.ends = None;
+        c.auto_sides = true;
     }
     if super::layout_hand::tune(id, &mut t) {
+        normalize_positions(&mut t);
         flow::route(&mut t);
-        q = finish(t);
+        q = t;
     }
     q
 }

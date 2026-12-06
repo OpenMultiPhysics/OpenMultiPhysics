@@ -23,7 +23,8 @@ pub fn build() -> Project {
     let gear = b.add("gear", "Gear20", 720.0, 120.0, &[("ratio", n(1.0 / 20.0))]);
     let out = b.add("shaft", "ArmShaft", 860.0, 40.0, &[("inertia", n(1e-3))]);
     let sb = b.add("shaft_body", "ShaftToArm", 1000.0, 120.0, &[("axis", v3(0.0, -1.0, 0.0))]);
-    let arm = b.add("body", "Arm", 1140.0, 40.0, &[("shape", ch("Box")), ("size", v3(0.5, 0.04, 0.04)), ("mass", n(2.0)), ("pos", v3(0.25, 0.0, 0.0))]);
+    let arm = b.add("body", "Arm", 1140.0, 40.0, &[("mass", n(2.0)), ("pos", v3(0.25, 0.0, 0.0))]);
+    b.set_geom(arm, box_asset("Arm", [0.0; 3], [0.5, 0.04, 0.04], [0.0; 3]));
     let hinge = b.add("revolute", "Hinge", 1140.0, 200.0, &[("axis", v3(0.0, 1.0, 0.0)), ("pos", v3(0.0, 0.0, 0.0))]);
     let gnd = b.add("ground", "Frame", 1280.0, 200.0, &[]);
     b.con(vdc, "p", hb, "dcp");

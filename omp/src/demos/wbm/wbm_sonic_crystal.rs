@@ -8,7 +8,7 @@ pub fn build() -> Project {
         let mut parts = vec![];
         for i in -1..=1 {
             for j in -1..=1 {
-                parts.push(super::ac_box(&format!("Rod {}{}", i + 2, j + 2), [0.2 * i as f64, 0.2 * j as f64, 0.0], [0.08, 0.08, 0.0], "Rigid"));
+                parts.push(super::ac_rect2(&format!("Rod {}{}", i + 2, j + 2), [0.2 * i as f64, 0.2 * j as f64], [0.08, 0.08], "Rigid"));
             }
         }
         parts.push(super::ac_wave([1.0, 0.0, 0.0]));

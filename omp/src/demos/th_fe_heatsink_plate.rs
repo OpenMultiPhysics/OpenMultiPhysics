@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Selector, Shape};
+use crate::fe::ElemShape;
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 /// A 20 W resistor heating an FE aluminium plate through a thermal pad; the plate convects and radiates.
@@ -18,11 +18,15 @@ pub fn build() -> Project {
         "Plate",
         460.0,
         320.0,
-        &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.0125)), ("min_size", n(0.0125)), ("rho", n(2700.0)), ("k", n(200.0)), ("cp", n(900.0)), ("T0", n(293.15))],
+        &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("rho", n(2700.0)), ("k", n(200.0)), ("cp", n(900.0)), ("T0", n(293.15))],
     );
-    b.set_fe(
+    b.set_geom_mesh(
         plate,
-        solid_box([0.0; 3], [0.15, 0.15, 0.005], vec![box_area("pad", [0.055, 0.055, -1e-4], [0.095, 0.095, 1e-4]), plane_area("top", [0.0, 0.0, 0.005], [0.0, 0.0, 1.0])]),
+        solid_box_asset([0.0; 3], [0.15, 0.15, 0.005], vec![box_iface("pad", [0.055, 0.055, -1e-4], [0.095, 0.095, 1e-4]), plane_iface("top", [0.0, 0.0, 0.005], [0.0, 0.0, 1.0])], 0.0125),
+        ElemShape::Hex8,
+        0.0125,
+        0.0125,
+        1.3,
     );
     let conv = b.add("th_convection", "AirCooling", 680.0, 260.0, &[("h", n(15.0)), ("Tf", f(FnSpec::Const { v: 293.15 }))]);
     let rad = b.add("th_radiation", "Radiation", 680.0, 400.0, &[("emissivity", n(0.85)), ("Tenv", f(FnSpec::Const { v: 293.15 }))]);

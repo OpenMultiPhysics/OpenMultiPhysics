@@ -30,7 +30,6 @@ fn conduction_from_a_cylinder_in_a_square() {
         100.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(W, W, 1.0)),
             ("cells", i(100)),
             ("fluid", ch("Custom")),
             ("rho", n(1.0)),
@@ -47,13 +46,15 @@ fn conduction_from_a_cylinder_in_a_square() {
             ("frame_px", i(16)),
         ],
     );
+    b.set_geom(dom, rect_asset("Box", [0.0, 0.0], [W, W], 0.0));
     let cyl = b.add(
         "cfd_body",
         "Cylinder",
         0.0,
         0.0,
-        &[("shape", ch("Sphere / circle")), ("radius", n(0.5 * D)), ("heat", ch("Resolved (LBM temperature field)")), ("T_wall", f(FnSpec::Const { v: 300.0 + DT }))],
+        &[("source", ch("Geometry asset")), ("heat", ch("Resolved (LBM temperature field)")), ("T_wall", f(FnSpec::Const { v: 300.0 + DT }))],
     );
+    b.set_geom(cyl, circle_asset("Cylinder", [0.0, 0.0], 0.5 * D));
     b.con(cyl, "domain", dom, "objects");
     let mut p = b.p;
     p.study.kind = StudyKind::Transient;

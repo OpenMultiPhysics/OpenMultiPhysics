@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::cfd::defs::{BCS, DIMS, HEAT_MODES, SHAPES};
+use crate::cfd::defs::{BCS, BODY_SOURCES, DIMS, HEAT_MODES};
 use crate::gas::chem::CHEM_VOL;
 use crate::gas::defs::COMP_MODES;
 use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
@@ -46,7 +46,6 @@ pub fn build() -> Project {
         400.0,
         &[
             ("dim", ch(DIMS[1])),
-            ("size", v3(0.24, 0.12, 0.12)),
             ("cells", i(64)),
             ("u_inf", Value::Param("u".into())),
             ("bc_y", ch(BCS[2])),
@@ -58,13 +57,15 @@ pub fn build() -> Project {
             ("passive_t", Value::Bool(true)),
         ],
     );
+    b.set_geom(dom, box_asset("Cooling-air duct", [0.0; 3], [0.24, 0.12, 0.12], [0.0; 3]));
     let ball = b.add(
         "cfd_body",
         "Finned sphere",
         330.0,
         400.0,
-        &[("shape", ch(SHAPES[2])), ("radius", n(0.025)), ("pos", v3(-0.03, 0.0, 0.0)), ("heat", ch(HEAT_MODES[1])), ("area", n(0.06))],
+        &[("source", ch(BODY_SOURCES[1])), ("heat", ch(HEAT_MODES[1])), ("area", n(0.06))],
     );
+    b.set_geom(ball, sphere_asset("Finned sphere", [-0.03, 0.0, 0.0], 0.025));
     let probe = b.add("cfd_probe", "Wake probe", 900.0, 400.0, &[("pos", v3(0.06, 0.0, 0.0))]);
     b.con(ball, "domain", dom, "objects");
     b.con(probe, "domain", dom, "objects");

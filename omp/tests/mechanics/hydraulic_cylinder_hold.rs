@@ -10,7 +10,8 @@ fn hydraulic_cylinder_hold() {
     let (dp, dr) = (0.1, 0.05);
     let mut bld = B::new("hydraulic hold", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("size", v3(0.2, 0.2, 0.2)), ("mass", n(m)), ("pos", v3(0.0, 0.0, 0.5))]);
+    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, 0.5))]);
+    bld.set_geom(mass, box_asset("Mass", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let guide = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);
     let cyl = bld.add(
         "hydraulic_actuator",

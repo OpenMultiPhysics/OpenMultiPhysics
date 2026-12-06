@@ -32,10 +32,13 @@ pub fn build() -> Project {
     let sb = b.add("shaft_body", "ShaftToDrum", 960.0, 60.0, &[("axis", v3(0.0, 1.0, 0.0))]);
     // 3D mechanical row
     let gnd = b.add("ground", "Frame", 810.0, 300.0, &[]);
-    let drum = b.add("body", "Drum", 960.0, 180.0, &[("shape", ch("Cylinder")), ("radius", n(0.25)), ("length", n(0.3)), ("cyl_axis", ch("Y")), ("mass", n(50.0))]);
+    let drum = b.add("body", "Drum", 960.0, 180.0, &[("mass", n(50.0))]);
+    b.set_geom(drum, cyl_asset("Drum", [0.0, -0.15, 0.0], [0.0, 0.15, 0.0], 0.25));
     let bearing = b.add("revolute", "DrumBearing", 960.0, 300.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
-    let car = b.add("body", "Car", 1110.0, 180.0, &[("size", v3(1.0, 1.0, 2.0)), ("mass", n(400.0)), ("pos", v3(-0.75, 0.0, -3.0))]);
-    let cw = b.add("body", "Counterweight", 1260.0, 180.0, &[("size", v3(0.3, 0.6, 1.0)), ("mass", n(350.0)), ("pos", v3(0.4, 0.0, -2.0))]);
+    let car = b.add("body", "Car", 1110.0, 180.0, &[("mass", n(400.0)), ("pos", v3(-0.75, 0.0, -3.0))]);
+    b.set_geom(car, box_asset("Car", [0.0; 3], [1.0, 1.0, 2.0], [0.0; 3]));
+    let cw = b.add("body", "Counterweight", 1260.0, 180.0, &[("mass", n(350.0)), ("pos", v3(0.4, 0.0, -2.0))]);
+    b.set_geom(cw, box_asset("Counterweight", [0.0; 3], [0.3, 0.6, 1.0], [0.0; 3]));
     let rope1 = b.add("rack_pinion", "CarRope", 1110.0, 60.0, &[("radius", n(0.25)), ("pinion_axis", v3(0.0, 1.0, 0.0)), ("rack_dir", v3(0.0, 0.0, 1.0))]);
     let rope2 = b.add("rack_pinion", "CounterweightRope", 1260.0, 60.0, &[("radius", n(0.25)), ("pinion_axis", v3(0.0, 1.0, 0.0)), ("rack_dir", v3(0.0, 0.0, 1.0))]);
     let g1 = b.add("prismatic", "CarGuide", 1110.0, 300.0, &[("loc_mode", ch("Relative to A")), ("axis", v3(0.0, 0.0, 1.0))]);

@@ -21,10 +21,9 @@ fn moving_and_fixed_cylinders_have_the_same_drag() {
         return;
     }
     let mut b = B::new("Moving vs fixed cylinder", "");
-    let air = |len: f64, cells: i64, u: f64| -> Vec<(&'static str, Value)> {
+    let air = |cells: i64, u: f64| -> Vec<(&'static str, Value)> {
         vec![
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(len, 0.16, 1.0)),
             ("cells", i(cells)),
             ("u_inf", f(FnSpec::Const { v: u })),
             ("u_ref", n(U)),
@@ -32,19 +31,25 @@ fn moving_and_fixed_cylinders_have_the_same_drag() {
         ]
     };
     // fixed cylinder in a stream
-    let da = b.add("cfd_domain", "Tunnel", 0.0, 0.0, &air(0.4, 640, U));
-    let ca = b.add("cfd_body", "Fixed", 0.0, 100.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.5 * D)), ("pos", v3(-0.1, 0.0, 0.0))]);
+    let da = b.add("cfd_domain", "Tunnel", 0.0, 0.0, &air(640, U));
+    b.set_geom(da, rect_asset("Tunnel", [0.0, 0.0], [0.4, 0.16], 0.0));
+    let ca = b.add("cfd_body", "Fixed", 0.0, 100.0, &[("source", ch("Geometry asset"))]);
+    b.set_geom(ca, circle_asset("Fixed", [-0.1, 0.0], 0.5 * D));
     b.con(ca, "domain", da, "objects");
     // cylinder moving at −U through still air: a heavy body coasting without gravity
-    let db = b.add("cfd_domain", "Still air", 200.0, 0.0, &[air(0.6, 960, 0.0), vec![("center", v3(0.0, 1.0, 0.0))]].concat());
-    let mb = b.add("body", "Mover", 200.0, 200.0, &[("shape", ch("Cylinder")), ("radius", n(0.5 * D)), ("length", n(1.0)), ("cyl_axis", ch("Z")), ("mass", n(1e6)), ("pos", v3(0.2, 1.0, 0.0)), ("vel", v3(-U, 0.0, 0.0))]);
-    let cb = b.add("cfd_body", "Moving", 200.0, 100.0, &[("shape", ch("Shape of the wired body")), ("u_max", n(U))]);
+    let db = b.add("cfd_domain", "Still air", 200.0, 0.0, &air(960, 0.0));
+    b.set_geom(db, rect_asset("Still air", [0.0, 1.0], [0.6, 0.16], 0.0));
+    let mb = b.add("body", "Mover", 200.0, 200.0, &[("mass", n(1e6)), ("pos", v3(0.2, 1.0, 0.0)), ("vel", v3(-U, 0.0, 0.0))]);
+    b.set_geom(mb, cyl_asset("Mover", [0.0, 0.0, -0.5], [0.0, 0.0, 0.5], 0.5 * D));
+    let cb = b.add("cfd_body", "Moving", 200.0, 100.0, &[("source", ch("Wired body")), ("u_max", n(U))]);
     b.con(cb, "body", mb, "frame");
     b.con(cb, "domain", db, "objects");
     // the same in a lattice that follows the body (the far field sees +U)
-    let dc = b.add("cfd_domain", "Following", 400.0, 0.0, &[air(0.4, 640, 0.0), vec![("center", v3(0.1, 0.0, 0.0))]].concat());
-    let mc = b.add("body", "Follower", 400.0, 200.0, &[("shape", ch("Cylinder")), ("radius", n(0.5 * D)), ("length", n(1.0)), ("cyl_axis", ch("Z")), ("mass", n(1e6)), ("pos", v3(0.0, 2.0, 0.0)), ("vel", v3(-U, 0.0, 0.0))]);
-    let cc = b.add("cfd_body", "Followed", 400.0, 100.0, &[("shape", ch("Shape of the wired body")), ("u_max", n(U))]);
+    let dc = b.add("cfd_domain", "Following", 400.0, 0.0, &air(640, 0.0));
+    b.set_geom(dc, rect_asset("Following", [0.1, 0.0], [0.4, 0.16], 0.0));
+    let mc = b.add("body", "Follower", 400.0, 200.0, &[("mass", n(1e6)), ("pos", v3(0.0, 2.0, 0.0)), ("vel", v3(-U, 0.0, 0.0))]);
+    b.set_geom(mc, cyl_asset("Follower", [0.0, 0.0, -0.5], [0.0, 0.0, 0.5], 0.5 * D));
+    let cc = b.add("cfd_body", "Followed", 400.0, 100.0, &[("source", ch("Wired body")), ("u_max", n(U))]);
     b.con(cc, "body", mc, "frame");
     b.con(cc, "domain", dc, "objects");
     b.con(dc, "follow", mc, "frame");

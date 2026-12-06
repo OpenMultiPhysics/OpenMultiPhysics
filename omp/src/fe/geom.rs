@@ -121,7 +121,7 @@ pub struct TriSurface {
 /// Bounding volume hierarchy of a set of triangles: a binary tree in depth-first order, split at
 /// the median of the triangle centres along the longest axis of their bounds.
 #[derive(Debug, Default)]
-struct Bvh {
+pub(crate) struct Bvh {
     nodes: Vec<BvhNode>,
     /// triangle numbers; the triangles of a leaf are a range of it
     order: Vec<u32>,
@@ -154,8 +154,11 @@ fn box_dist2(lo: V3, hi: V3, p: V3) -> f64 {
 }
 
 impl Bvh {
-    /// Hierarchy of the triangles `ids` (at least one) of a surface.
-    fn build(verts: &[V3], tris: &[[u32; 3]], ids: Vec<u32>, diag: f64) -> Bvh {
+    /// Hierarchy of the triangles `ids` of a surface.
+    pub(crate) fn build(verts: &[V3], tris: &[[u32; 3]], ids: Vec<u32>, diag: f64) -> Bvh {
+        if ids.is_empty() {
+            return Bvh::default();
+        }
         // box and centre of each of the triangles, by position in `ids`
         let boxes: Vec<(V3, V3, V3)> = ids
             .iter()
@@ -203,8 +206,11 @@ impl Bvh {
 
     /// Nearest triangle to `p`: the closest point, its distance and the triangle (`usize::MAX` if
     /// there is none).
-    fn closest(&self, verts: &[V3], tris: &[[u32; 3]], p: V3) -> (V3, f64, usize) {
+    pub(crate) fn closest(&self, verts: &[V3], tris: &[[u32; 3]], p: V3) -> (V3, f64, usize) {
         let mut best = (p, f64::INFINITY, usize::MAX);
+        if self.nodes.is_empty() {
+            return best;
+        }
         let mut best2 = f64::INFINITY;
         let mut stack = [0u32; 128];
         let mut sp = 1;
@@ -240,7 +246,10 @@ impl Bvh {
     }
 
     /// Calls `f` with the number of every triangle whose closest point to `p` is within `tol`.
-    fn near(&self, verts: &[V3], tris: &[[u32; 3]], p: V3, tol: f64, f: &mut impl FnMut(usize)) {
+    pub(crate) fn near(&self, verts: &[V3], tris: &[[u32; 3]], p: V3, tol: f64, f: &mut impl FnMut(usize)) {
+        if self.nodes.is_empty() {
+            return;
+        }
         let mut stack = [0u32; 128];
         let mut sp = 1;
         while sp > 0 {
@@ -267,7 +276,10 @@ impl Bvh {
     }
 
     /// Number of triangles the ray `o + t·d`, `t > 0` crosses.
-    fn crossings(&self, verts: &[V3], tris: &[[u32; 3]], o: V3, d: V3) -> usize {
+    pub(crate) fn crossings(&self, verts: &[V3], tris: &[[u32; 3]], o: V3, d: V3) -> usize {
+        if self.nodes.is_empty() {
+            return 0;
+        }
         let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
         let mut n = 0;
         let mut stack = [0u32; 128];
@@ -648,10 +660,12 @@ pub fn load_surface(path: &str, sc: f64, offset: V3, crease: f64) -> Result<Arc<
 // ------------------------------------------------------------------ 3D CSG
 
 /// Evaluable CSG solid (signed distance, negative inside).
+#[derive(Clone)]
 pub struct Solid {
     items: Vec<(BoolOp, Prim3)>,
 }
 
+#[derive(Clone)]
 enum Prim3 {
     Box { c: V3, h: V3, r: [[f64; 3]; 3] },
     Sphere { c: V3, r: f64 },
@@ -1091,10 +1105,12 @@ pub fn transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 
 pub type V2 = [f64; 2];
 
+#[derive(Clone)]
 pub struct Region {
     items: Vec<(BoolOp, Prim2)>,
 }
 
+#[derive(Clone)]
 enum Prim2 {
     Rect { c: V2, h: V2, cs: (f64, f64) },
     Circle { c: V2, r: f64 },
@@ -1178,9 +1194,11 @@ impl Prim2 {
 
     fn bbox(&self) -> (V2, V2) {
         match self {
-            Prim2::Rect { c, h, .. } => {
-                let r = (h[0] * h[0] + h[1] * h[1]).sqrt();
-                ([c[0] - r, c[1] - r], [c[0] + r, c[1] + r])
+            Prim2::Rect { c, h, cs } => {
+                let (s, co) = (cs.0.abs(), cs.1.abs());
+                let ex = co * h[0] + s * h[1];
+                let ey = s * h[0] + co * h[1];
+                ([c[0] - ex, c[1] - ey], [c[0] + ex, c[1] + ey])
             }
             Prim2::Circle { c, r } => ([c[0] - r, c[1] - r], [c[0] + r, c[1] + r]),
             Prim2::Ellipse { c, s, .. } => {
@@ -1376,6 +1394,157 @@ impl Region {
     }
 }
 
+// ------------------------------------------------------------------ multi-region priority domain
+
+/// Signed distance evaluator over coordinates `P` (2D [`V2`] for [`Region`], 3D [`V3`] for [`Solid`]).
+pub(crate) trait SdfEval<P: Copy>: Sync {
+    fn eval_sdf(&self, p: P) -> f64;
+}
+
+impl SdfEval<V2> for Region {
+    fn eval_sdf(&self, p: V2) -> f64 {
+        self.sdf(p)
+    }
+}
+
+impl SdfEval<V3> for Solid {
+    fn eval_sdf(&self, p: V3) -> f64 {
+        self.sdf(p)
+    }
+}
+
+/// Priority-ordered multi-region implicit domain over `M` regions (later regions override earlier
+/// ones: $\tilde\phi_k(p) = \max(\phi_k(p), \max_{j > k} (-\phi_j(p)))$, label $M$ is exterior).
+pub(crate) struct MultiDomain<'a, S, P> {
+    pub(crate) regions: &'a [(u32, S)],
+    pub(crate) m: usize,
+    _marker: std::marker::PhantomData<fn(P) -> P>,
+}
+
+impl<'a, S: SdfEval<P>, P: Copy> MultiDomain<'a, S, P> {
+    pub(crate) fn new(regions: &'a [(u32, S)]) -> Self {
+        Self { regions, m: regions.len(), _marker: std::marker::PhantomData }
+    }
+
+    /// Union signed distance $d_{\cup}(p) = \min_{k=0}^{M-1} \phi_k(p)$ (negative inside).
+    pub(crate) fn union_sdf(&self, p: P) -> f64 {
+        let mut d = f64::INFINITY;
+        for (_, r) in self.regions {
+            d = d.min(r.eval_sdf(p));
+        }
+        d
+    }
+
+    /// Single-pass evaluation returning `(union_sdf(p), iface_dist(p))` where `iface_dist` is
+    /// $\frac{1}{2}(\psi_{(1)} - \psi_{(0)}) \ge 0$ across $\{\tilde\phi_0, \dots, \tilde\phi_{M-1}, -\min_k \tilde\phi_k\}$.
+    pub(crate) fn union_and_iface_dist(&self, p: P) -> (f64, f64) {
+        if self.m == 0 {
+            return (f64::INFINITY, f64::INFINITY);
+        }
+        let mut union_d = f64::INFINITY;
+        let mut suf = f64::NEG_INFINITY;
+        let (mut s0, mut s1) = (f64::INFINITY, f64::INFINITY);
+        for i in (0..self.m).rev() {
+            let r = self.regions[i].1.eval_sdf(p);
+            union_d = union_d.min(r);
+            let v = r.max(suf);
+            if v < s0 {
+                s1 = s0;
+                s0 = v;
+            } else if v < s1 {
+                s1 = v;
+            }
+            suf = suf.max(-r);
+        }
+        let v_ext = -s0;
+        let (first, second) = if v_ext < s0 {
+            (v_ext, s0)
+        } else if v_ext < s1 {
+            (s0, v_ext)
+        } else {
+            (s0, s1)
+        };
+        (union_d, 0.5 * (second - first))
+    }
+
+    /// Effective signed distances $\tilde\phi_k(p)$ (or $-\min_i \tilde\phi_i(p)$ when `id >= m`)
+    /// for a fixed-size subset `ids`, evaluated in a single O(M) reverse scan with zero heap
+    /// allocations.
+    pub(crate) fn psi_subset<const K: usize>(&self, ids: [usize; K], p: P) -> [f64; K] {
+        let mut out = [0.0; K];
+        if K == 0 || self.m == 0 {
+            return out;
+        }
+        let need_all = ids.iter().any(|&id| id >= self.m);
+        let start = if need_all { 0 } else { *ids.iter().min().unwrap() };
+        let mut suf = f64::NEG_INFINITY;
+        let mut min_eff = f64::INFINITY;
+        for i in (start..self.m).rev() {
+            let r = self.regions[i].1.eval_sdf(p);
+            let v = r.max(suf);
+            if v < min_eff {
+                min_eff = v;
+            }
+            for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                if id == i {
+                    *slot = v;
+                }
+            }
+            suf = suf.max(-r);
+        }
+        if need_all {
+            for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                if id >= self.m {
+                    *slot = -min_eff;
+                }
+            }
+        }
+        out
+    }
+
+    /// Material label $L(p) \in \{0, \dots, M-1\}$ or $M$ for exterior.
+    pub(crate) fn label(&self, p: P) -> usize {
+        self.label_dist(p).0
+    }
+
+    /// Returns `(L(p), |psi[L(p)]|)` in a single O(M) reverse scan with zero allocations.
+    pub(crate) fn label_dist(&self, p: P) -> (usize, f64) {
+        let mut suf = f64::NEG_INFINITY;
+        let mut best_i = self.m;
+        let mut best_v = f64::INFINITY;
+        for i in (0..self.m).rev() {
+            let r = self.regions[i].1.eval_sdf(p);
+            let v = r.max(suf);
+            // Non-strict <= in reverse order matches forward strict < tie-breaking (lowest index wins).
+            if v <= best_v {
+                best_v = v;
+                best_i = i;
+            }
+            suf = suf.max(-r);
+        }
+        if best_v <= 0.0 {
+            (best_i, best_v.abs())
+        } else {
+            (self.m, best_v.abs())
+        }
+    }
+
+    /// Implicit interface function between distinct labels `a` and `b` ($f_{ab}(p) = 0$ on seam).
+    pub(crate) fn interface_fn(&self, a: usize, b: usize, p: P) -> f64 {
+        if a == b {
+            return 0.0;
+        }
+        if b == self.m {
+            return self.union_sdf(p);
+        }
+        if a == self.m {
+            return -self.union_sdf(p);
+        }
+        let [pa, pb] = self.psi_subset([a, b], p);
+        pa - pb
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::patch::fixtures::{circle, cube, prism, stl_solid, tmp_file};
@@ -1498,5 +1667,46 @@ mod tests {
         let f = vec![Feature { op: BoolOp::Union, shape: Shape::SurfaceMesh { path, scale: 1.0, offset: [0.0; 3], crease: 30.0 } }];
         assert_eq!(Solid::with_import_patches(&f, 0.1).unwrap().n_patches(), 6);
         assert_eq!(Solid::new(&f).unwrap().n_patches(), 1);
+    }
+
+    #[test]
+    fn multidomain_reverse_scan_matches_definition() {
+        let r0 = Region::new(&[Feature { op: BoolOp::Union, shape: Shape::Rect { center: [0.0, 0.0], size: [0.6, 0.6], angle: 0.0 } }]).unwrap();
+        let r1 = Region::new(&[Feature { op: BoolOp::Union, shape: Shape::Circle { center: [0.0, 0.0], r: 0.15 } }]).unwrap();
+        let r2 = Region::new(&[Feature { op: BoolOp::Union, shape: Shape::Rect { center: [0.25, 0.0], size: [0.2, 0.2], angle: 0.0 } }]).unwrap();
+        let regs = [(0, r0), (1, r1), (2, r2)];
+        let dom = MultiDomain::new(&regs);
+
+        let brute = |p: [f64; 2]| -> Vec<f64> {
+            let raw: Vec<f64> = regs.iter().map(|(_, r)| r.sdf(p)).collect();
+            let mut eff = Vec::with_capacity(regs.len() + 1);
+            let mut min_e = f64::INFINITY;
+            for i in 0..regs.len() {
+                let mut v = raw[i];
+                for &rj in &raw[(i + 1)..] {
+                    v = v.max(-rj);
+                }
+                min_e = min_e.min(v);
+                eff.push(v);
+            }
+            eff.push(-min_e);
+            eff
+        };
+
+        for p in [[0.0, 0.0], [0.15, 0.0], [0.2, 0.0], [0.28, 0.0], [0.35, 0.0], [0.5, 0.5]] {
+            let ps = brute(p);
+            assert_eq!(dom.psi_subset([0, 1, 2, 3], p), [ps[0], ps[1], ps[2], ps[3]]);
+            let (ud, sd) = dom.union_and_iface_dist(p);
+            let mut sp = ps.clone();
+            sp.sort_by(|a, b| a.total_cmp(b));
+            assert!((ud - dom.union_sdf(p)).abs() < 1e-15);
+            assert!((sd - 0.5 * (sp[1] - sp[0])).abs() < 1e-14);
+            let (lbl, ldist) = dom.label_dist(p);
+            assert_eq!(lbl, dom.label(p));
+            assert!((ldist - ps[lbl].abs()).abs() < 1e-15);
+            assert!((dom.interface_fn(0, 1, p) - (ps[0] - ps[1])).abs() < 1e-15);
+            assert!((dom.interface_fn(1, 3, p) - dom.union_sdf(p)).abs() < 1e-15);
+            assert!((dom.interface_fn(3, 1, p) + dom.union_sdf(p)).abs() < 1e-15);
+        }
     }
 }

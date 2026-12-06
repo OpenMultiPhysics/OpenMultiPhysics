@@ -15,9 +15,10 @@ pub fn build() -> Project {
         "A 27 kg mobile robot (0.2 m wheels, 0.4 m track, two passive casters) is driven by two 48 V permanent-magnet synchronous motors, each under field-oriented speed control behind a 10:1 gearbox whose reaction acts on the chassis, on a rigid floor (smooth contact, μ = 0.8). The wheel-speed commands are the only input: both wheels accelerate to 10 rad/s in 1 s, run straight for 2 s, then the left wheel goes to 8 rad/s and the right one to 12 rad/s for 4 s (a left turn), and both stop at 8 s. Analytic check (rolling without slip): v = r·(ω_R + ω_L)/2 and the yaw rate ψ' = r·(ω_R − ω_L)/b. Straight: 1.0 m/s (0.5 m covered while speeding up, 2.5 m at 3 s; the run gives 0.995 m/s at 1 s and x = 2.495 m at 3 s). Turn: ψ' = 0.1·4/0.4 = 1 rad/s on a circle of radius (b/2)·(ω_R + ω_L)/(ω_R − ω_L) = 1.0 m; integrating the commands gives a final heading of 4.50 rad (257.8°) and the end point (1.77 m, 1.22 m); the run gives 256.5° and (1.79 m, 1.23 m), with the cruise speed on the arc 0.98 m/s (2 % below the ideal, wheel and caster compliance). Peak motor current about 11.5 A (limit 30 A), while speeding up.",
     );
     let (j_ch, j_w) = (M_CHASSIS, M_WHEEL);
-    let floor = b.add("floor", "Floor", 60.0, 700.0, &[("height", n(0.0)), ("size", n(10.0)), ("friction", n(0.8)), ("young", n(2e7)), ("restitution", n(0.0))]);
-    let _ = floor;
-    let chassis = b.add("body", "Chassis", 1300.0, 400.0, &[("shape", ch("Box")), ("size", v3(0.55, 0.30, 0.10)), ("mass", n(M_CHASSIS)), ("pos", v3(0.0, 0.0, 0.15))]);
+    let floor = b.add("floor", "Floor", 60.0, 700.0, &[("friction", n(0.8)), ("young", n(2e7)), ("restitution", n(0.0))]);
+    b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.1], [20.0, 20.0, 0.2], [0.0; 3]));
+    let chassis = b.add("body", "Chassis", 1300.0, 400.0, &[("mass", n(M_CHASSIS)), ("pos", v3(0.0, 0.0, 0.15))]);
+    b.set_geom(chassis, box_asset("Chassis", [0.0; 3], [0.55, 0.30, 0.10], [0.0; 3]));
     let vdc = b.add("el_vsource", "Vdc", 60.0, 60.0, &[("dc", n(48.0))]);
     let gnd = b.add("el_ground", "GND", 60.0, 200.0, &[]);
     b.con(vdc, "n", gnd, "p");
@@ -28,6 +29,7 @@ pub fn build() -> Project {
         // to motor rpm
         pts.iter().map(|p| [p[0], p[1] * GEAR * 60.0 / (2.0 * std::f64::consts::PI)]).collect::<Vec<[f64; 2]>>()
     };
+    let wheel_geom = b.add_geom(cyl_asset("Wheel", [0.0, -0.02, 0.0], [0.0, 0.02, 0.0], R_W));
     for (side, y, left) in [("Left", TRACK / 2.0, true), ("Right", -TRACK / 2.0, false)] {
         let wheel = b.add(
             "body",
@@ -35,10 +37,6 @@ pub fn build() -> Project {
             1000.0,
             if left { 200.0 } else { 600.0 },
             &[
-                ("shape", ch("Cylinder")),
-                ("radius", n(R_W)),
-                ("length", n(0.04)),
-                ("cyl_axis", ch("Y")),
                 ("mass", n(M_WHEEL)),
                 ("pos", v3(0.0, y, R_W)),
                 ("collide", Value::Bool(true)),
@@ -47,6 +45,7 @@ pub fn build() -> Project {
                 ("young", n(2e7)),
             ],
         );
+        b.bind_geom(wheel, wheel_geom);
         // inertia the speed loop sees at the motor: chassis share and wheel (slip-free rolling), plus the rotor
         let j_est = ((j_ch / 2.0 + j_w) * R_W * R_W + 0.5 * j_w * R_W * R_W) / (GEAR * GEAR) + 2.5e-4;
         let (x0, y0) = (200.0, if left { 60.0 } else { 460.0 });
@@ -82,8 +81,10 @@ pub fn build() -> Project {
         b.con(axle, "B", chassis, "frame");
     }
     // casters: frictionless spheres welded to the chassis
+    let caster_geom = b.add_geom(sphere_asset("Caster", [0.0; 3], 0.05));
     for (name, mount, x, y) in [("Front Caster", "Front Mount", 0.22, 100.0), ("Rear Caster", "Rear Mount", -0.22, 700.0)] {
-        let c = b.add("body", name, 1300.0, y, &[("shape", ch("Sphere")), ("radius", n(0.05)), ("mass", n(0.5)), ("pos", v3(x, 0.0, 0.05)), ("collide", Value::Bool(true)), ("friction", n(0.0)), ("restitution", n(0.0))]);
+        let c = b.add("body", name, 1300.0, y, &[("mass", n(0.5)), ("pos", v3(x, 0.0, 0.05)), ("collide", Value::Bool(true)), ("friction", n(0.0)), ("restitution", n(0.0))]);
+        b.bind_geom(c, caster_geom);
         let fx = b.add("fixed_joint", mount, 1150.0, y, &[("pos", v3(x, 0.0, 0.05))]);
         b.con(fx, "A", c, "frame");
         b.con(fx, "B", chassis, "frame");

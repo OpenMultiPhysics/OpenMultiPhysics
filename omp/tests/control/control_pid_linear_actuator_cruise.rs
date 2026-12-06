@@ -12,7 +12,8 @@ fn cruise_control_with_a_linear_actuator_in_force_mode() {
     let (m, c, r, kp) = (2.0, 4.0, 1.0, 20.0);
     let mut b = B::new("PID cruise", "");
     let gnd = b.add("ground", "Ground", 80.0, 400.0, &[]);
-    let sl = b.add("body", "Slider", 300.0, 80.0, &[("size", v3(0.1, 0.1, 0.1)), ("mass", n(m)), ("pos", v3(0.0, 1.0, 0.0))]);
+    let sl = b.add("body", "Slider", 300.0, 80.0, &[("mass", n(m)), ("pos", v3(0.0, 1.0, 0.0))]);
+    b.set_geom(sl, box_asset("Slider", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
     let act = b.add("motor_lin", "Actuator", 300.0, 240.0, &[("mode", ch("Force")), ("axis", v3(1.0, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 0.0 }))]);
     let dp = b.add("tsda", "Drag", 500.0, 160.0, &[("pt_mode", ch("Absolute")), ("pa", v3(0.0, 1.0, 0.0)), ("pb", v3(-0.5, 1.0, 0.0)), ("k", n(0.0)), ("c", n(c)), ("l0", n(0.5))]);
     b.add("ctl_pid", "Cruise", 100.0, 80.0, &[("meas", pid_text("Actuator | speed")), ("sp", f(FnSpec::Const { v: r })), ("target", pid_text("Actuator | fn")), ("kp", n(kp)), ("u_min", n(-100.0)), ("u_max", n(100.0))]);

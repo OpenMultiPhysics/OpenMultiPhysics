@@ -8,7 +8,8 @@ use crate::common::*;
 #[test]
 fn fea_contact_settles() {
     let mut bld = B::new("FE contact", "");
-    bld.add("floor", "Floor", 100.0, 300.0, &[("height", n(0.0)), ("size", n(2.0)), ("friction", n(0.3)), ("restitution", n(0.2)), ("young", n(6e4))]);
+    let fl = bld.add("floor", "Floor", 100.0, 300.0, &[("friction", n(0.3)), ("restitution", n(0.2)), ("young", n(6e4))]);
+    bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [4.0, 4.0, 0.2], [0.0; 3]));
     let h0 = 0.05;
     for (k, x) in [-0.2f64, 0.2].iter().enumerate() {
         let lo = [x - 0.05, -0.05, h0];

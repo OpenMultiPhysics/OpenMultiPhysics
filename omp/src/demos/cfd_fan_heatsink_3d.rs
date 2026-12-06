@@ -16,7 +16,6 @@ pub fn build() -> Project {
         300.0,
         &[
             ("dim", ch("3D (D3Q19)")),
-            ("size", v3(0.2, 0.1, 0.1)),
             ("cells", i(100)),
             ("u_inf", f(FnSpec::Const { v: 0.0 })),
             // reference speed of the lattice: the slipstream of this high-solidity fan reaches ≈ 9 m/s at the disk, three
@@ -32,6 +31,7 @@ pub fn build() -> Project {
             ("frame_px", i(200)),
         ],
     );
+    b.set_geom(dom, box_asset("Duct", [0.0; 3], [0.2, 0.1, 0.1], [0.0; 3]));
     let fan = b.add(
         "cfd_rotor",
         "Fan",
@@ -58,8 +58,9 @@ pub fn build() -> Project {
         "Heat sink",
         600.0,
         120.0,
-        &[("shape", ch("Box / rectangle")), ("size", v3(0.04, 0.05, 0.05)), ("pos", v3(0.03, 0.0, 0.0)), ("heat", ch("Forced convection correlation (local flow speed)")), ("l_char", n(0.04)), ("area", n(0.05))],
+        &[("source", ch("Geometry asset")), ("heat", ch("Forced convection correlation (local flow speed)")), ("l_char", n(0.04)), ("area", n(0.05))],
     );
+    b.set_geom(sink, box_asset("Heat sink", [0.03, 0.0, 0.0], [0.04, 0.05, 0.05], [0.0; 3]));
     let m = b.add("th_mass", "Heat sink capacity", 600.0, 300.0, &[("c", n(6.0)), ("T0", n(298.15))]);
     let q = b.add("th_heat_source", "Component (20 W)", 760.0, 420.0, &[("P", f(FnSpec::Const { v: 20.0 }))]);
     let probe = b.add("cfd_probe", "Jet probe", 420.0, 120.0, &[("pos", v3(-0.02, 0.02, 0.0))]);

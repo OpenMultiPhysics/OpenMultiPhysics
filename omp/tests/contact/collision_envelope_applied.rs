@@ -13,7 +13,8 @@ use omp::model::ContactMethod;
 fn applied(method: ContactMethod, envelope: f64, margin: f64) -> (f64, f64) {
     let mut bld = B::new("collision", "");
     bld.add("floor", "Floor", 0.0, 0.0, &[]);
-    bld.add("body", "Box", 100.0, 0.0, &[("size", v3(0.2, 0.2, 0.2)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true))]);
+    let bx = bld.add("body", "Box", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true))]);
+    bld.set_geom(bx, box_asset("Box", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let mut p = bld.p;
     p.study.contact_method = method;
     p.study.collision_envelope = envelope;

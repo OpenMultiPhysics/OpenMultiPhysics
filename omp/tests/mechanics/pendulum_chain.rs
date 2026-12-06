@@ -13,7 +13,8 @@ fn pendulum_chain() {
     let mut prev = gnd;
     for k in 0..nl {
         let x0 = (k as f64 + 0.5) * len;
-        let link = bld.add("body", &format!("Link{k}"), 150.0 * (k + 1) as f32, 0.0, &[("size", v3(len, w, w)), ("density", n(500.0)), ("pos", v3(x0, 0.0, 0.0))]);
+        let link = bld.add("body", &format!("Link{k}"), 150.0 * (k + 1) as f32, 0.0, &[("density", n(500.0)), ("pos", v3(x0, 0.0, 0.0))]);
+        bld.set_geom(link, box_asset(&format!("Link{k}"), [0.0; 3], [len, w, w], [0.0; 3]));
         let j = bld.add("revolute", &format!("Joint{k}"), 150.0 * k as f32 + 75.0, 100.0, &[("loc_mode", ch("Absolute")), ("pos", v3(k as f64 * len, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
         bld.con(j, "A", link, "frame");
         bld.con(j, "B", prev, "frame");

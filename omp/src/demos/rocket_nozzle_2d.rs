@@ -15,7 +15,8 @@ Check against the ideal rocket (Sutton & Biblarz, eqs. 3-25, 3-30, 3-32; the ste
 Divergence loss: the 2D flow turns at the throat and leaves the bell at 9.2° with a non-uniform exit profile, so its thrust coefficient is 1–1.4 % below the quasi-1D one: measured C_F = 1.912 at 30 km (ratio to quasi-1D 0.9902, Isp 459.7 s, thrust 25.6 kN) and 1.324 at sea level (ratio 0.9860, Isp 318.3 s, thrust 17.7 kN); the exit wall angle alone gives λ = (1 + cos θe)/2 = 0.9935 (metric 'divergence factor') and the exit momentum efficiency of the flow is 0.9938. c* = 2358 m/s (quasi-1D 2360), mean exit Mach 4.04 (quasi-1D 4.04), chamber pressure 6.8 MPa at 4 ms still approaching 7.0 MPa. The thrust from the hardware faces ('thrust') and the exit-plane momentum agree within 0.3 % (25.57 / 25.50 kN), and the mass balance of the flow domain closes to round-off (metric 'mass balance error' 3e-14). The start-up from cold N2 puts some near-vacuum cells at the 20 K temperature floor (counted in the log), which does not affect the integral results. \
 Chemistry ordering (2D, 30 km, steady start, 120 × 30 cells; switch the Nozzle's chemistry to compare): Isp frozen 436 s < finite-rate 462 s < shifting equilibrium 463 s (recombination of OH, H and O releases energy in the divergent section and freezes late at 7 MPa). Cases (Case Setup [pb]): sea level (1 atm: over-expanded, p_e ≈ 16 kPa < 0.4 p_b, a real nozzle would separate) and 30 km altitude (1.2 kPa, under-expanded). Higher back pressures (exit-plane mode, p_b above the normal-shock pressure p₂ ≈ 2.85 bar of the exit state): the back pressure pushes a shock into the bell. Measured on this model (4 ms, station-mean Mach crossing, A/A_t; quasi-1D steady shifting-equilibrium analysis in brackets): 3.9 bar 24.9 (30.2), 5 bar 17.8 (23.5), 7.7 bar 12.5 (15.0), 11.2 bar 8.8 (10.1); at 3.1 / 3.3 bar the shock sits at 29–30 / 28–33 (quasi-1D 34 / 33). The inviscid 2D shock lies at 0.75–1.0 × the quasi-1D position (the deviation grows with p_b) and is curved: the axis crossing (Mach-disk-like, A/A_t ≈ 19–20 at 3.9 bar) is ahead of the wall crossing (23–32), the flow behind it has a stagnant core and a supersonic wall jet, and at 4 ms it is still unsteady (the shock position and the exit pressure oscillate, about ±2 in A/A_t), so compare time averages over the last millisecond. With the Nozzle's 'Downstream of the exit' set to the external region the plume itself is computed: at 30 km the thrust coefficient ratio is 0.985 and the exit Mach number 4.44 (frozen chemistry), at about 200 s per case.",
     );
-    let wall = bell_geom(&BellSpec::default()).map(|g| g.to_json()).unwrap_or_default();
+    let mut wall = crate::geom::convert::from_geom2d(&bell_geom(&BellSpec::default()).expect("bell geom"), "NozzleWall");
+    wall.mesh_spec = None;
     b.add(
         "gas_setup",
         "GasSetup",
@@ -48,7 +49,6 @@ Chemistry ordering (2D, 30 km, steady start, 120 × 30 cells; switch the Nozzle'
         180.0,
         &[
             ("geom_src", ch(SRC_GEOM)),
-            ("geom", Value::Text(wall)),
             ("model", ch(MODEL_2D)),
             ("chem", ch(CHEM_EQ)),
             ("n_ax", i(100)),
@@ -63,6 +63,8 @@ Chemistry ordering (2D, 30 km, steady start, 120 × 30 cells; switch the Nozzle'
             ("kinetic", Value::Bool(true)),
         ],
     );
+    let wall_id = b.add_geom(wall);
+    b.bind_geom_ext(noz, wall_id, None, Some("wall"));
     let amb = b.add("gas_ambient", "BackPressure", 720.0, 180.0, &[("p", Value::Param("pb".into())), ("T", f(FnSpec::Const { v: 300.0 }))]);
     b.con(cmb, "out", noz, "in");
     b.con(noz, "out", amb, "node");

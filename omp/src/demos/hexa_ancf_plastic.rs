@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Selector, Shape};
+use crate::fe::ElemShape;
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
@@ -15,8 +15,6 @@ pub fn build() -> Project {
         200.0,
         &[
             ("element", ch("Hexa ANCF 3813_9")),
-            ("size", n(0.05)),
-            ("min_size", n(0.05)),
             ("E", n(1e8)),
             ("nu", n(0.3)),
             ("rho", n(500.0)),
@@ -27,7 +25,14 @@ pub fn build() -> Project {
             ("hardening_slope", n(1e7)),
         ],
     );
-    b.set_fe(bar, solid_box([0.0; 3], [0.5, 0.05, 0.05], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [0.5, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    b.set_geom_mesh(
+        bar,
+        solid_box_asset([0.0; 3], [0.5, 0.05, 0.05], vec![plane_iface("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_iface("tip", [0.5, 0.0, 0.0], [1.0, 0.0, 0.0])], 0.05),
+        ElemShape::Hex8,
+        0.05,
+        0.05,
+        1.3,
+    );
     b.fix(bar, "root", 120.0, 200.0);
     let ld = b.add(
         "force",

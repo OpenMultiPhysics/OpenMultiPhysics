@@ -15,14 +15,15 @@ pub fn build() -> Project {
         260.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.4, 0.16, 1.0)),
             ("cells", i(640)),
             ("u_inf", f(FnSpec::Const { v: 0.15 })),
             ("dir", v3(1.0, 0.0, 0.0)),
             ("frame_px", i(320)),
         ],
     );
-    let cyl = b.add("cfd_body", "Cylinder", 120.0, 100.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.005)), ("pos", v3(-0.1, 0.0005, 0.0))]);
+    b.set_geom(dom, rect_asset("Wind tunnel", [0.0, 0.0], [0.4, 0.16], 0.0));
+    let cyl = b.add("cfd_body", "Cylinder", 120.0, 100.0, &[("source", ch("Geometry asset"))]);
+    b.set_geom(cyl, circle_asset("Cylinder", [-0.1, 0.0005], 0.005));
     let probe = b.add("cfd_probe", "Wake probe", 520.0, 100.0, &[("pos", v3(-0.06, 0.004, 0.0))]);
     b.con(cyl, "domain", dom, "objects");
     b.con(probe, "domain", dom, "objects");

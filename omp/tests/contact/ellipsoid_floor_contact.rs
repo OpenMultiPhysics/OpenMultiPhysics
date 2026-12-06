@@ -14,6 +14,16 @@
 //! and fell through the floor.
 
 use crate::common::*;
+use omp::geom::v3_num;
+
+fn ellipsoid_asset(name: &str, center: [f64; 3], semi: [f64; 3]) -> GeometryAsset {
+    GeometryAsset {
+        name: name.into(),
+        dim: GeomDim::D3,
+        features: vec![geom_union(GeomOp::Ellipsoid { center: v3_num(center), semi: v3_num(semi) })],
+        ..Default::default()
+    }
+}
 
 /// Center height of an ellipsoid with semi-axes `s` and unit quaternion `q` above its lowest point.
 fn support_height(s: [f64; 3], q: [f64; 4]) -> f64 {
@@ -53,8 +63,9 @@ fn ellipsoid_floor_contact() {
                     "E",
                     200.0,
                     0.0,
-                    &[("shape", ch("Ellipsoid")), ("semi", v3(s[0], s[1], s[2])), ("density", n(rho)), ("pos", v3(0.4 * scale, -0.3 * scale, z0)), ("rot", v3(rot[0], rot[1], rot[2])), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))],
+                    &[("density", n(rho)), ("pos", v3(0.4 * scale, -0.3 * scale, z0)), ("rot", v3(rot[0], rot[1], rot[2])), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))],
                 );
+                bld.set_geom(body, ellipsoid_asset("E", [0.0; 3], s));
                 let damper = bld.add("bushing", "Damper", 200.0, 200.0, &[("kt", v3(0.0, 0.0, 0.0)), ("ct", v3(0.0, 0.0, 0.0)), ("kr", v3(0.0, 0.0, 0.0)), ("cr", v3(cr, cr, cr))]);
                 bld.con(damper, "A", body, "frame");
                 let mut p = bld.p;

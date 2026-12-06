@@ -1,5 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomEntityKind, GeomInterfaceDef, GeomSelector};
+use crate::library::Domain;
 use crate::model::{Case, CaseParam, FnSpec, Integrator, Project, StudyKind, Value};
 
 /// Flexible flag (FE beam) behind a fixed cylinder in a 2D lattice Boltzmann channel flow: detailed fluid–structure coupling.
@@ -15,7 +17,6 @@ pub fn build() -> Project {
         300.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("size", v3(0.4, 0.16, 1.0)),
             ("cells", i(640)),
             ("u_inf", f(FnSpec::Const { v: 0.15 })),
             ("dir", v3(1.0, 0.0, 0.0)),
@@ -25,25 +26,40 @@ pub fn build() -> Project {
             ("fsi_iter", Value::Param("iters".into())),
         ],
     );
-    let cyl = b.add("cfd_body", "Cylinder", 120.0, 100.0, &[("shape", ch("Sphere / circle")), ("radius", n(0.005)), ("pos", v3(-0.1, 0.0005, 0.0)), ("coupling", ch(crate::cfd::defs::COUPLINGS[0]))]);
+    b.set_geom(dom, rect_asset("Channel", [0.0, 0.0], [0.4, 0.16], 0.0));
+    let cyl = b.add("cfd_body", "Cylinder", 120.0, 100.0, &[("source", ch("Geometry asset")), ("coupling", ch(crate::cfd::defs::COUPLINGS[0]))]);
+    b.set_geom(cyl, circle_asset("Cylinder", [-0.1, 0.0005], 0.005));
     let flag = b.add(
-        "beam",
+        "fe_line",
         "Flag",
         160.0,
         300.0,
         &[
-            ("a", v3(-0.095, 0.0005, 0.0)),
-            ("b", v3(-0.055, 0.0005, 0.0)),
-            ("ydir", v3(0.0, 1.0, 0.0)),
-            ("nel", i(20)),
+            ("element", ch("Euler beam")),
             ("section", ch("Rectangular")),
             ("wy", n(0.0005)),
             ("wz", n(1.0)),
+            ("ydir", v3(0.0, 1.0, 0.0)),
             ("E", n(5.0e4)),
             ("nu", n(0.3)),
             ("rho", Value::Param("rho_flag".into())),
             ("beta", n(1e-4)),
         ],
+    );
+    b.set_geom(
+        flag,
+        line_asset(
+            vec![[-0.095, 0.0005, 0.0], [-0.055, 0.0005, 0.0]],
+            vec![GeomInterfaceDef {
+                name: "all nodes".into(),
+                entity_kind: GeomEntityKind::Point,
+                selectors: vec![GeomSelector::All],
+                surface_only: true,
+                frame_axis: None,
+                default_domain: Some(Domain::Mech),
+            }],
+            0.002,
+        ),
     );
     b.fix(flag, "end A", 40.0, 300.0);
     let fsi = b.add("cfd_body", "Flag flow", 360.0, 200.0, &[("coupling", ch(crate::cfd::defs::COUPLINGS[1])), ("spacing", n(0.7)), ("relax", n(1.0)), ("a_ref", n(0.04))]);

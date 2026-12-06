@@ -3,18 +3,23 @@
 //! analysis takes the surface vibration of the part and computes the radiated sound.
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Area, Selector, Shape};
+use crate::fe::ElemShape;
+use crate::geom::{GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset};
 use crate::model::{Project, StudyKind, Value};
 
-fn bx(lo: [f64; 3], hi: [f64; 3]) -> Feature {
-    union(Shape::Box { center: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0], size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], rot: [0.0; 3] })
+fn bx(lo: [f64; 3], hi: [f64; 3]) -> GeomFeature {
+    geom_union(GeomOp::Box {
+        center: pv3([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]),
+        size: pv3([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]),
+        rot_deg: pv3([0.0; 3]),
+    })
 }
-fn cyl(a: [f64; 3], b: [f64; 3], r: f64) -> Feature {
-    union(Shape::Cylinder { a, b, r })
+fn cyl(a: [f64; 3], b: [f64; 3], r: f64) -> GeomFeature {
+    geom_union(GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) })
 }
 
 /// The inline-four engine of the WBM examples (crankshaft along x), as solid primitives.
-pub fn engine_features() -> Vec<Feature> {
+pub fn engine_features() -> Vec<GeomFeature> {
     let mut f = vec![
         bx([-0.25, -0.13, -0.05], [0.25, 0.13, 0.20]),
         bx([-0.25, -0.15, -0.15], [0.25, 0.15, -0.05]),
@@ -44,14 +49,22 @@ pub fn build() -> Project {
         "Engine block radiation",
         "Vibro-acoustics of an inline-four engine (the geometry of the WBM application's engine block example, rebuilt from solid primitives in an FE Solid Part, aluminium, tetrahedral mesh; the block is solid, not cast with thin walls and water jackets, so it is stiffer than a real engine). The engine rests on its two mount pads (vertical supports) and is shaken by its second-order inertia force (vertical, 800 N, along the crank axis). The steady-state frequency-domain study computes its forced vibration from 50 to 600 Hz; the Acoustics (WBM) analysis is wired to the FE part and turns the surface normal velocities into the radiated sound (hybrid FE–wave based method): SPL at four microphones, radiated power and pressure fields.",
     );
-    let areas = vec![
-        Area { name: "surface".into(), sel: vec![Selector::All], surface_only: true },
-        Area { name: "crank axis".into(), sel: vec![Selector::Box { min: [-0.24, -0.04, -0.09], max: [0.24, 0.04, -0.01] }], surface_only: false },
-        Area { name: "mount right".into(), sel: vec![Selector::Box { min: [-0.001, 0.185, -0.101], max: [0.081, 0.191, 0.001] }], surface_only: true },
-        Area { name: "mount left".into(), sel: vec![Selector::Box { min: [-0.001, -0.191, -0.101], max: [0.081, -0.185, 0.001] }], surface_only: true },
+    let interfaces = vec![
+        geom_iface("surface", GeomEntityKind::Face, GeomSelector::All),
+        GeomInterfaceDef {
+            name: "crank axis".into(),
+            entity_kind: GeomEntityKind::Volume,
+            selectors: vec![GeomSelector::Box { min: [-0.24, -0.04, -0.09], max: [0.24, 0.04, -0.01] }],
+            surface_only: false,
+            frame_axis: None,
+            default_domain: None,
+        },
+        box_iface("mount right", [-0.001, 0.185, -0.101], [0.081, 0.191, 0.001]),
+        box_iface("mount left", [-0.001, -0.191, -0.101], [0.081, -0.185, 0.001]),
     ];
-    let eng = m.add("fe_solid", "Engine", 300.0, 200.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.04)), ("min_size", n(0.02)), ("E", n(7e10)), ("nu", n(0.33)), ("rho", n(2700.0)), ("gravity", b(false))]);
-    m.set_fe(eng, FePart { dim: PartDim::Solid, features: engine_features(), plane: Plane::default(), areas });
+    let eng = m.add("fe_solid", "Engine", 300.0, 200.0, &[("element", ch("Tetra 4 (corotational)")), ("E", n(7e10)), ("nu", n(0.33)), ("rho", n(2700.0)), ("gravity", b(false))]);
+    let asset = GeometryAsset { name: "Engine".into(), dim: GeomDim::D3, features: engine_features(), interfaces, ..Default::default() };
+    m.set_geom_mesh(eng, asset, ElemShape::Tet4, 0.04, 0.02, 1.4);
     for (interface, y) in [("mount right", 380.0), ("mount left", 60.0)] {
         let s = m.add("fixed_support", &format!("Mount {}", &interface[6..]), 120.0, y, &[("cx", b(false)), ("cy", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
         m.con(s, "to", eng, interface);

@@ -2,7 +2,10 @@
 #![allow(dead_code, unused_imports)]
 
 pub use omp::demos::demos;
-pub use omp::fe::{self, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Shape, tet_volume};
+pub use omp::demos::{B, b, ch, f, i, n, v3};
+pub use omp::demos::{all_iface, box_asset, box_iface, circle_asset, cone_asset, cyl_asset, geom_iface, geom_sub, geom_union, line_asset, near_iface, plane_iface, point_iface, poly_asset, rect_asset, shell_asset, solid_box_asset, sphere_asset};
+pub use omp::fe::{self, Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape, tet_volume};
+pub use omp::geom::{BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, MeshSpec};
 pub use omp::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub use omp::run::{CaseResult, run_case};
 pub use std::sync::atomic::AtomicBool;
@@ -70,8 +73,74 @@ pub fn s(shape: Shape) -> Feature {
     Feature { op: BoolOp::Subtract, shape }
 }
 
-// ---- model building (the example builder) ----
-pub use omp::demos::{B, all_area, b, box_area, ch, f, i, line, n, near_area, plane_area, shell, solid_box, subtract, union, v3};
+pub fn union(shape: Shape) -> Feature {
+    Feature { op: BoolOp::Union, shape }
+}
+pub fn subtract(shape: Shape) -> Feature {
+    Feature { op: BoolOp::Subtract, shape }
+}
+pub fn plane_area(name: &str, point: [f64; 3], normal: [f64; 3]) -> Area {
+    Area { name: name.into(), sel: vec![Selector::Plane { point, normal, tol: 1e-6 }], surface_only: true }
+}
+pub fn near_area(name: &str, point: [f64; 3]) -> Area {
+    Area { name: name.into(), sel: vec![Selector::Nearest { point }], surface_only: true }
+}
+pub fn box_area(name: &str, min: [f64; 3], max: [f64; 3]) -> Area {
+    Area { name: name.into(), sel: vec![Selector::Box { min, max }], surface_only: true }
+}
+pub fn all_area(name: &str) -> Area {
+    Area { name: name.into(), sel: vec![Selector::All], surface_only: false }
+}
+pub fn solid_box(lo: [f64; 3], hi: [f64; 3], areas: Vec<Area>) -> FePart {
+    let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+    let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    FePart { dim: PartDim::Solid, features: vec![union(Shape::Box { center, size, rot: [0.0; 3] })], plane: Plane::default(), areas }
+}
+pub fn line(pts: Vec<[f64; 3]>, mut areas: Vec<Area>) -> FePart {
+    let (a, z) = (pts[0], pts[pts.len() - 1]);
+    let mut v = vec![near_area("end A", a), near_area("end B", z)];
+    v.append(&mut areas);
+    let shape = if pts.len() == 2 { Shape::Line { a, b: z } } else { Shape::Polyline { pts } };
+    FePart { dim: PartDim::Line, features: vec![union(shape)], plane: Plane::default(), areas: v }
+}
+pub fn shell(features: Vec<Feature>, areas: Vec<Area>) -> FePart {
+    FePart { dim: PartDim::Shell, features, plane: Plane::default(), areas }
+}
+
+/// Compatibility shim for existing integration tests written against `FePart`: converts `part`
+/// (and any legacy `size`/`min_size`/`growth` attributes on `comp_id`) into a `GeometryAsset`.
+pub trait FeTestCompat {
+    fn set_fe(&mut self, comp_id: u32, part: FePart);
+}
+
+impl FeTestCompat for B {
+    fn set_fe(&mut self, comp_id: u32, part: FePart) {
+        let (size, min_size, growth, el_shape) = if let Some(c) = self.p.comp_mut(comp_id) {
+            let num = |v: Option<Value>, d: f64| match v {
+                Some(Value::Num(x)) => x,
+                _ => d,
+            };
+            let s = num(c.params.remove("size"), 0.05);
+            let ms = num(c.params.remove("min_size"), s);
+            let g = num(c.params.remove("growth"), 1.3);
+            let shape = match c.params.get("element") {
+                Some(Value::Choice(lbl)) => fe::elem_info(lbl).map(|e| e.shape),
+                _ => None,
+            }
+            .unwrap_or(match part.dim {
+                PartDim::Line => ElemShape::Seg2,
+                PartDim::Shell => ElemShape::Quad4,
+                PartDim::Solid => ElemShape::Tet4,
+            });
+            (s, ms, g, shape)
+        } else {
+            (0.05, 0.05, 1.3, ElemShape::Tet4)
+        };
+        let mp = MeshParams { shape: el_shape, size, min_size, growth };
+        let asset = omp::geom::convert::from_fe_part(&part, &mp, "Part");
+        self.set_geom(comp_id, asset);
+    }
+}
 
 /// Large-deflection cantilever (inextensible elastica) of length `l` under a dead tip load
 /// perpendicular to the undeformed axis with load parameter `alpha` = P·L²/EI. Returns the tip
@@ -120,8 +189,8 @@ pub fn static_study(p: &mut Project) {
 /// "end B": an FE line part of `element` with a square w × w section.
 pub fn beam_cantilever(element: &str, l: f64, w: f64, e: f64, p: f64, h: f64) -> Project {
     let mut bld = B::new("cantilever", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(element)), ("size", n(h)), ("min_size", n(h)), ("wy", n(w)), ("wz", n(w)), ("E", n(e)), ("nu", n(0.0)), ("rho", n(1000.0)), ("gravity", b(false))]);
-    bld.set_fe(bm, line(vec![[0.0; 3], [l, 0.0, 0.0]], vec![]));
+    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(element)), ("wy", n(w)), ("wz", n(w)), ("E", n(e)), ("nu", n(0.0)), ("rho", n(1000.0)), ("gravity", b(false))]);
+    bld.set_geom_mesh(bm, line_asset(vec![[0.0; 3], [l, 0.0, 0.0]], vec![], h), ElemShape::Seg2, h, h, 1.3);
     bld.fix(bm, "end A", 100.0, 100.0);
     let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
     bld.con(fz, "to", bm, "end B");
@@ -429,15 +498,14 @@ pub mod rolling_sphere {
 
     pub fn model(method: ContactMethod) -> Project {
         let mut bld = B::new("rolling_resistance", "");
-        bld.add("floor", "Floor", 0.0, 0.0, &[("size", n(20.0)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(MU_R))]);
-        bld.add(
+        let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(MU_R))]);
+        bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
+        let ball = bld.add(
             "body",
             "Ball",
             200.0,
             0.0,
             &[
-                ("shape", ch("Sphere")),
-                ("radius", n(R)),
                 ("density", n(1000.0)),
                 ("pos", v3(0.0, 0.0, R)),
                 // rolling forward along +x: ω_y = v / R
@@ -450,6 +518,7 @@ pub mod rolling_sphere {
                 ("rolling_friction", n(MU_R)),
             ],
         );
+        bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], R));
         let mut p = bld.p;
         p.study.gravity = [0.0, 0.0, -G];
         p.study.contact_method = method;
@@ -501,8 +570,6 @@ pub mod block_drop {
                 &[
                     ("physics", ch(physics)),
                     ("element", ch(element)),
-                    ("size", n(0.03)),
-                    ("min_size", n(0.03)),
                     ("E", n(2e6)),
                     ("nu", n(0.3)),
                     ("rho", n(rho)),
@@ -515,7 +582,8 @@ pub mod block_drop {
                     ("contact_restitution", n(0.2)),
                 ],
             );
-            bld.set_fe(blk, solid_box([-0.15, -0.04, 0.05], [0.15, 0.04, 0.13], vec![all_area("all")]));
+            let el_shape = fe::elem_info(element).map(|e| e.shape).unwrap_or(ElemShape::Tet4);
+            bld.set_geom_mesh(blk, solid_box_asset([-0.15, -0.04, 0.05], [0.15, 0.04, 0.13], vec![all_iface("all")], 0.03), el_shape, 0.03, 0.03, 1.3);
             let mut p = bld.p;
             p.study.kind = StudyKind::Transient;
             p.study.t_end = 0.8;

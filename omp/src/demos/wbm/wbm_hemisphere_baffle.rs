@@ -5,6 +5,6 @@ use crate::model::{Project, Value};
 
 pub fn build() -> Project {
     // rigid sphere (radius 0.5 m) centered on the rigid baffle z = 0: a hemisphere in the half space above it
-    let baffle = ("ac_baffle", "Rigid baffle".to_string(), vec![("offset", n(0.0))]);
-    super::wbm_map("hemisphere_baffle", super::ac_dom3(0.0), vec![baffle, super::ac_circle("Hemisphere", [0.0; 3], 0.5, "Rigid"), super::ac_wave([1.0, 0.3, -0.6])])
+    let baffle = super::ac_part("ac_baffle", "Rigid baffle", vec![("offset", n(0.0))]);
+    super::wbm_map("hemisphere_baffle", super::ac_dom3(0.0), vec![baffle, super::ac_sphere3("Hemisphere", [0.0; 3], 0.5, "Rigid"), super::ac_wave([1.0, 0.3, -0.6])])
 }

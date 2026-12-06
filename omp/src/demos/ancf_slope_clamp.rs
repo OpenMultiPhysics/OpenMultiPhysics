@@ -1,6 +1,5 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Selector, Shape};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
@@ -14,9 +13,9 @@ pub fn build() -> Project {
             name,
             x,
             200.0,
-            &[("element", ch("ANCF cable")), ("size", n(0.05)), ("min_size", n(0.05)), ("d", n(0.02)), ("E", n(2e8)), ("rho", n(1000.0)), ("beta", n(1e-3))],
+            &[("element", ch("ANCF cable")), ("d", n(0.02)), ("E", n(2e8)), ("rho", n(1000.0)), ("beta", n(1e-3))],
         );
-        b.set_fe(c, line(vec![[0.0, y, 0.0], [1.0, y, 0.0]], vec![]));
+        b.set_geom(c, line_asset(vec![[0.0, y, 0.0], [1.0, y, 0.0]], vec![], 0.05));
         c
     };
     let clamped = mk(&mut b, "Clamped", 260.0, 0.0);

@@ -9,7 +9,8 @@ use crate::common::*;
 fn rest(density: f64) -> Project {
     let mut bld = B::new("box on floor", "");
     bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.0))]);
-    bld.add("body", "Box", 150.0, 0.0, &[("size", v3(0.2, 0.2, 0.2)), ("density", n(density)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.0))]);
+    let bx = bld.add("body", "Box", 150.0, 0.0, &[("density", n(density)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.0))]);
+    bld.set_geom(bx, box_asset("Box", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     bld.add("energy_probe", "Energy", 300.0, 100.0, &[]);
     let mut p = bld.p;
     p.study.t_end = 1.5;

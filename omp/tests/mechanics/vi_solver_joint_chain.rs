@@ -10,7 +10,8 @@ fn vi_solver_joint_chain() {
     let mut prev = bld.add("ground", "Ground", 0.0, 0.0, &[]);
     for k in 0..5 {
         let x = 0.8 * k as f64;
-        let link = bld.add("body", &format!("Link{k}"), 200.0, 100.0 * k as f32, &[("size", v3(0.04, 0.04, 0.8)), ("density", n(1000.0)), ("pos", v3(x + 0.4, 0.0, 0.0)), ("rot", v3(0.0, 90.0, 0.0))]);
+        let link = bld.add("body", &format!("Link{k}"), 200.0, 100.0 * k as f32, &[("density", n(1000.0)), ("pos", v3(x + 0.4, 0.0, 0.0)), ("rot", v3(0.0, 90.0, 0.0))]);
+        bld.set_geom(link, box_asset(&format!("Link{k}"), [0.0; 3], [0.04, 0.04, 0.8], [0.0; 3]));
         let j = bld.add("revolute", &format!("J{k}"), 100.0, 100.0 * k as f32, &[("pos", v3(x, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
         bld.con(j, "A", link, "frame");
         bld.con(j, "B", prev, "frame");

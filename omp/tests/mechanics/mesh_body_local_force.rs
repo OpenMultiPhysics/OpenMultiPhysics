@@ -24,7 +24,18 @@ fn mesh_body_local_force() {
 
     let (rho, fx) = (1000.0, 10.0);
     let mut bld = B::new("mesh body force", "");
-    let body = bld.add("body", "Box", 100.0, 0.0, &[("shape", ch("Mesh (OBJ)")), ("file", Value::Text(path.display().to_string())), ("density", n(rho))]);
+    let body = bld.add("body", "Box", 100.0, 0.0, &[("density", n(rho))]);
+    bld.set_geom(
+        body,
+        GeometryAsset {
+            name: "Box".into(),
+            dim: GeomDim::D3,
+            features: vec![geom_union(GeomOp::SurfaceImport {
+                src: omp::geom::ImportSource { path: path.display().to_string(), ..Default::default() },
+            })],
+            ..Default::default()
+        },
+    );
     let force = bld.add("force", "Push", 0.0, 0.0, &[("dir", v3(fx, 0.0, 0.0)), ("point", v3(0.0, 0.0, 0.0)), ("local", b(true))]);
     bld.con(force, "to", body, "frame");
     let mut p = bld.p;

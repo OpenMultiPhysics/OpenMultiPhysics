@@ -178,23 +178,22 @@ pub fn build() -> Project {
         950.0,
         row(1),
         &[
-            ("shape", ch("Cylinder")),
-            ("radius", n(0.08)),
-            ("length", n(0.01)),
-            ("cyl_axis", ch("Z")),
             ("mass_mode", ch("Given mass and inertia")),
             ("mass", n(M_PLAT)),
             ("inertia", v3(ix, ix, 0.5 * M_PLAT * 0.08 * 0.08)),
             ("pos", v3(PICK[0], PICK[1], PICK[2])),
         ],
     );
-    let payload = b.add("body", "Payload", 1220.0, row(1), &[("shape", ch("Box")), ("size", v3(0.06, 0.06, 0.05)), ("mass", n(M_PAY)), ("pos", v3(PICK[0], PICK[1], PICK[2] - 0.035))]);
+    b.set_geom(platform, cyl_asset("Platform", [0.0, 0.0, -0.005], [0.0, 0.0, 0.005], 0.08));
+    let payload = b.add("body", "Payload", 1220.0, row(1), &[("mass", n(M_PAY)), ("pos", v3(PICK[0], PICK[1], PICK[2] - 0.035))]);
+    b.set_geom(payload, box_asset("Payload", [0.0; 3], [0.06, 0.06, 0.05], [0.0; 3]));
     let grip = b.add("fixed_joint", "Grip", 1090.0, row(1), &[("pos", v3(PICK[0], PICK[1], PICK[2] - 0.015))]);
     b.con(grip, "A", payload, "frame");
     b.con(grip, "B", platform, "frame");
 
     // arm: x along the arm, y along its axis; inertia about the centre of mass
     let i_t = I_J - M_ARM * L_C * L_C;
+    let arm_geom = b.add_geom(box_asset("Arm", [0.0; 3], [L_A, 0.03, 0.02], [0.0; 3]));
     for i in 0..3 {
         let (e, t) = (e_r(i), e_t(i));
         let th = th0[i];
@@ -205,8 +204,6 @@ pub fn build() -> Project {
             480.0,
             row(i),
             &[
-                ("shape", ch("Box")),
-                ("size", v3(L_A, 0.03, 0.02)),
                 ("mass_mode", ch("Given mass and inertia")),
                 ("mass", n(M_ARM)),
                 ("inertia", v3(2.1e-4, i_t, i_t + 1.75e-4)),
@@ -214,6 +211,7 @@ pub fn build() -> Project {
                 ("rot", v3(0.0, th.to_degrees(), phi(i).to_degrees())),
             ],
         );
+        b.bind_geom(arm, arm_geom);
         let b0 = base_pt(i);
         let motor = b.add("motor_rot", &format!("J{}", i + 1), 250.0, row(i) + 35.0, &[("mode", ch("Torque")), ("pos", v3(b0[0], b0[1], b0[2])), ("axis", v3(t[0], t[1], t[2])), ("fn", f(FnSpec::Const { v: 0.0 }))]);
         b.con(motor, "rotor", arm, "frame");

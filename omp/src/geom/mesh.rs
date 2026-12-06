@@ -1,0 +1,1854 @@
+//! Cached single- and multi-region FE meshing for [`GeometryAsset`], element quality checks,
+//! and topological / geometric interface node & facet resolution with [`NodeOverride`] persistence.
+
+use super::convert::to_fe_part_env;
+use super::eval::{
+    EvalOutcome, asset_eval_fingerprint, eval_asset_cached, materialize_import_file,
+    write_cached_obj,
+};
+use super::{
+    GeomDim, GeomSelector, GeometryAsset, MeshPreset, MeshQuality, MeshSpec, NodeOverride,
+    ParamEnv, PreviewMesh,
+};
+use crate::fe::cache::KeyedOnce;
+use crate::fe::geom::{V3, add, cross, dist, dot, norm, scale, sub, unit};
+use crate::fe::mesh2d::mesh_multiregion_2d;
+use crate::fe::mesh3d::{
+    hex_gauss_jacobian, hex_scaled_jacobian, mesh_multiregion_3d, tet_quality,
+};
+use crate::fe::{
+    self, Area, BFace, BoolOp as FeBoolOp, ElemShape, FePart, Feature as FeFeature, Mesh,
+    MeshParams, Selector as FeSelector, Shape as FeShape,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+fn geom_mesh_cache() -> &'static KeyedOnce<Arc<Mesh>> {
+    static CACHE: OnceLock<KeyedOnce<Arc<Mesh>>> = OnceLock::new();
+    CACHE.get_or_init(|| KeyedOnce::new(64))
+}
+
+/// Converts a [`GeometryAsset`]'s `MeshSpec` (or sensible default) into `fe::MeshParams`.
+pub fn asset_mesh_params(asset: &GeometryAsset) -> MeshParams {
+    spec_to_params(asset.dim, &asset.effective_mesh_spec())
+}
+
+fn round_sig(x: f64, sig: u32) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return x;
+    }
+    let exp = x.log10().floor() as i32;
+    let scale = 10f64.powi(sig as i32 - 1 - exp);
+    (x * scale).round() / scale
+}
+
+/// Extracts `(char_diag, min_extent, feature_thickness)` from an evaluated geometry outcome.
+fn outcome_geom_scales(dim: GeomDim, outcome: &EvalOutcome) -> (f64, f64, f64) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut n_pts = 0usize;
+    let mut visit = |p: [f64; 3]| {
+        if p.iter().all(|v| v.is_finite()) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+            n_pts += 1;
+        }
+    };
+    for &p in &outcome.preview.verts {
+        visit(p);
+    }
+    for &p in &outcome.preview.edge_pts {
+        visit(p);
+    }
+    for &p in &outcome.preview.vertices {
+        visit(p);
+    }
+    for c in &outcome.curves_1d {
+        for &p in c {
+            visit(p);
+        }
+    }
+    if n_pts == 0 {
+        return (1.0, 0.2, 0.2);
+    }
+    let ext = [
+        (hi[0] - lo[0]).max(0.0),
+        (hi[1] - lo[1]).max(0.0),
+        (hi[2] - lo[2]).max(0.0),
+    ];
+    let diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-6);
+
+    match dim {
+        GeomDim::D1 => {
+            let mut total_len = 0.0f64;
+            let mut min_seg = f64::INFINITY;
+            if !outcome.curves_1d.is_empty() {
+                for pts in &outcome.curves_1d {
+                    let mut c_len = 0.0;
+                    for w in pts.windows(2) {
+                        let d = dist(w[0], w[1]);
+                        if d.is_finite() && d > 1e-12 {
+                            c_len += d;
+                        }
+                    }
+                    if c_len > 1e-12 {
+                        total_len += c_len;
+                        min_seg = min_seg.min(c_len);
+                    }
+                }
+            } else {
+                for &[a, b] in &outcome.preview.edge_segs {
+                    if let (Some(&pa), Some(&pb)) = (
+                        outcome.preview.edge_pts.get(a as usize),
+                        outcome.preview.edge_pts.get(b as usize),
+                    ) {
+                        let d = dist(pa, pb);
+                        if d.is_finite() && d > 1e-12 {
+                            total_len += d;
+                        }
+                    }
+                }
+            }
+            let char_len = total_len.max(diag).max(1e-6);
+            let t_feat = if min_seg.is_finite() {
+                min_seg.clamp(char_len / 40.0, char_len)
+            } else {
+                char_len
+            };
+            (char_len, t_feat, t_feat)
+        }
+        GeomDim::D2 => {
+            let min_ext = ext
+                .iter()
+                .copied()
+                .filter(|&e| e > diag * 1e-5)
+                .fold(diag, f64::min);
+            let mut perim = 0.0f64;
+            for &[a, b] in &outcome.preview.edge_segs {
+                if let (Some(&pa), Some(&pb)) = (
+                    outcome.preview.edge_pts.get(a as usize),
+                    outcome.preview.edge_pts.get(b as usize),
+                ) {
+                    let d = dist(pa, pb);
+                    if d.is_finite() {
+                        perim += d;
+                    }
+                }
+            }
+            let area = outcome.preview.props.area;
+            let t_hyd = if area.is_finite() && area > 1e-18 && perim > 1e-12 {
+                (2.0 * area / perim) * 1.4
+            } else {
+                min_ext
+            };
+            let t_feat = min_ext.min(t_hyd).clamp(diag / 80.0, diag);
+            (diag, min_ext, t_feat)
+        }
+        GeomDim::D3 => {
+            let min_ext = ext
+                .iter()
+                .copied()
+                .filter(|&e| e > diag * 1e-5)
+                .fold(diag, f64::min);
+            let vol = outcome.preview.props.volume;
+            let area = outcome.preview.props.area;
+            // Hydraulic thickness `2 * V / A` equals wall thickness `t` for thin plates/shells
+            // and `L / 3` for a cube, capturing hollow/thin walls hidden inside the outer AABB.
+            let t_hyd = if vol.is_finite() && vol > 1e-18 && area.is_finite() && area > 1e-18 {
+                (2.0 * vol / area) * 1.35
+            } else {
+                min_ext
+            };
+            let t_feat = min_ext.min(t_hyd).clamp(diag / 80.0, diag);
+            (diag, min_ext, t_feat)
+        }
+    }
+}
+
+/// Automatically computes geometry-aware `(size, min_size, growth)` for a [`MeshPreset`] level
+/// from the evaluated geometry's bounding box, hydraulic thin-wall thickness, dimension, and
+/// element shape.
+pub fn auto_mesh_params(
+    dim: GeomDim,
+    outcome: &EvalOutcome,
+    shape: ElemShape,
+    preset: MeshPreset,
+) -> (f64, f64, f64) {
+    let (diag, _, t_feat) = outcome_geom_scales(dim, outcome);
+
+    // (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, floor_div)
+    let (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, floor_div) =
+        match preset {
+            MeshPreset::VeryCoarse => (7.0, 8.0, 8.0, 1.65, 1.50, 0.70, 0.85, 45.0),
+            MeshPreset::Coarse => (10.5, 13.0, 16.0, 1.50, 1.40, 0.60, 0.65, 65.0),
+            MeshPreset::Medium => (15.5, 20.0, 28.0, 1.35, 1.30, 0.50, 0.50, 90.0),
+            MeshPreset::Fine => (22.5, 32.0, 48.0, 1.25, 1.20, 0.42, 0.38, 120.0),
+            MeshPreset::VeryFine => (31.0, 48.0, 80.0, 1.15, 1.12, 0.35, 0.28, 160.0),
+        };
+
+    let is_quadratic = matches!(
+        shape,
+        ElemShape::Seg3 | ElemShape::Tri6 | ElemShape::Quad8 | ElemShape::Tet10 | ElemShape::Hex20
+    );
+    let quad_scale = if is_quadratic { 1.35 } else { 1.0 };
+
+    let (mut size, mut min_size, growth) = match dim {
+        GeomDim::D1 => {
+            let s = (diag / div_1d) * quad_scale;
+            let ms = (s * min_frac).min(t_feat * thin_frac);
+            (s, ms, growth_1d)
+        }
+        GeomDim::D2 => {
+            let s = (diag / div_2d) * quad_scale;
+            let ms = (s * min_frac).min(t_feat * thin_frac);
+            (s, ms, growth_2d3d)
+        }
+        GeomDim::D3 => {
+            let mut s = (diag / div_3d) * quad_scale;
+            if shape.linear() == ElemShape::Hex8 {
+                // Hex mesher uses `size` uniformly; bound `size` by thin-wall thickness so thin
+                // sections get interior core cells without blowing up element counts.
+                let hex_floor = (diag / (floor_div * 0.7)).max(1e-6);
+                let hex_cap = (t_feat * thin_frac.min(0.55) * quad_scale).max(hex_floor);
+                s = s.min(hex_cap);
+            }
+            let ms = (s * min_frac).min(t_feat * thin_frac * quad_scale);
+            (s, ms, growth_2d3d)
+        }
+    };
+
+    // Slightly tighten `min_size` for multi-region assets to resolve curved inter-region interfaces.
+    if outcome.regions_3d.len() > 1 || outcome.regions_2d.len() > 1 {
+        min_size *= 0.85;
+    }
+
+    let min_floor = (diag / floor_div).max(1e-7);
+    size = round_sig(size.max(1e-6), 4);
+    min_size = round_sig(min_size.max(min_floor).min(size), 4).min(size);
+    (size, min_size, growth)
+}
+
+/// Resolves effective [`MeshParams`] for `spec`, computing geometry-aware sizing whenever
+/// `spec.preset` is `Some(preset)`.
+pub fn resolve_mesh_params(dim: GeomDim, outcome: &EvalOutcome, spec: &MeshSpec) -> MeshParams {
+    let mut p = spec_to_params(dim, spec);
+    if let Some(preset) = spec.preset {
+        let (size, min_size, growth) = auto_mesh_params(dim, outcome, p.shape, preset);
+        p.size = size.max(1e-6);
+        p.min_size = min_size.max(1e-7).min(p.size);
+        p.growth = growth.max(1.0);
+    }
+    p
+}
+
+fn spec_to_params(dim: GeomDim, spec: &MeshSpec) -> MeshParams {
+    let default_shape = match dim {
+        GeomDim::D1 => ElemShape::Seg2,
+        GeomDim::D2 => ElemShape::Tri3,
+        GeomDim::D3 => ElemShape::Tet4,
+    };
+    let expected_dim = match dim {
+        GeomDim::D1 => 1,
+        GeomDim::D2 => 2,
+        GeomDim::D3 => 3,
+    };
+    let size = spec.size.max(1e-6);
+    let min_size = spec.min_size.max(1e-7).min(size);
+    MeshParams {
+        shape: if spec.shape.dim() == expected_dim { spec.shape } else { default_shape },
+        size,
+        min_size,
+        growth: spec.growth.max(1.0),
+    }
+}
+
+fn cache_key(
+    asset: &GeometryAsset,
+    spec: &MeshSpec,
+    env: &ParamEnv,
+    all_assets: Option<&[GeometryAsset]>,
+) -> Result<String, String> {
+    asset_eval_fingerprint(asset, env, all_assets, Some(spec))
+}
+
+pub fn mesh_asset(
+    asset: &GeometryAsset,
+    env: &ParamEnv,
+) -> Result<Arc<Mesh>, String> {
+    let spec = asset.effective_mesh_spec();
+    mesh_asset_with_spec(asset, &spec, env, None, None)
+}
+
+pub fn mesh_asset_cancellable(
+    asset: &GeometryAsset,
+    env: &ParamEnv,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Arc<Mesh>, String> {
+    let spec = asset.effective_mesh_spec();
+    mesh_asset_with_spec(asset, &spec, env, None, Some(cancel))
+}
+
+pub fn mesh_asset_ready_with_assets(
+    asset: &GeometryAsset,
+    env: &ParamEnv,
+    all_assets: Option<&[GeometryAsset]>,
+) -> Option<Arc<Mesh>> {
+    let spec = asset.effective_mesh_spec();
+    let key = cache_key(asset, &spec, env, all_assets).ok()?;
+    geom_mesh_cache().peek(&key)
+}
+
+pub fn mesh_asset_ready(
+    asset: &GeometryAsset,
+    env: &ParamEnv,
+) -> Option<Arc<Mesh>> {
+    mesh_asset_ready_with_assets(asset, env, None)
+}
+
+pub fn invalidate_mesh_cache(
+    asset: &GeometryAsset,
+    spec: &MeshSpec,
+    env: &ParamEnv,
+    all_assets: Option<&[GeometryAsset]>,
+) {
+    if let Ok(key) = cache_key(asset, spec, env, all_assets) {
+        geom_mesh_cache().remove(&key);
+    }
+}
+
+pub fn mesh_asset_with_assets(
+    asset: &GeometryAsset,
+    env: &ParamEnv,
+    all_assets: Option<&[GeometryAsset]>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Arc<Mesh>, String> {
+    let spec = asset.effective_mesh_spec();
+    mesh_asset_with_spec(asset, &spec, env, all_assets, cancel)
+}
+
+pub fn mesh_asset_with_spec(
+    asset: &GeometryAsset,
+    spec: &MeshSpec,
+    env: &ParamEnv,
+    all_assets: Option<&[GeometryAsset]>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Arc<Mesh>, String> {
+    let key = cache_key(asset, spec, env, all_assets)?;
+    for attempt in 0..8 {
+        let res = geom_mesh_cache().try_get(&key, || {
+            if !spec.enabled {
+                return Err(format!("meshing is disabled on GeometryAsset '{}'", asset.name));
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(fe::CANCELLED.into());
+            }
+            let outcome = eval_asset_cached(asset, env, all_assets)?;
+            let params = resolve_mesh_params(asset.dim, &outcome, spec);
+            build_mesh_from_outcome(asset, &outcome, &params, env, spec, cancel)
+        });
+        match res {
+            Err(ref e)
+                if e == fe::CANCELLED
+                    && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    && attempt + 1 < 8 =>
+            {
+                std::thread::yield_now();
+                continue;
+            }
+            other => return other,
+        }
+    }
+    Err(fe::CANCELLED.into())
+}
+
+fn mesh_has_invalid_hex(m: &Mesh) -> bool {
+    if m.shape.linear() != ElemShape::Hex8 {
+        return false;
+    }
+    m.elems.iter().any(|e| {
+        if e.len() < 8 {
+            return true;
+        }
+        let pts = [
+            m.nodes[e[0] as usize],
+            m.nodes[e[1] as usize],
+            m.nodes[e[2] as usize],
+            m.nodes[e[3] as usize],
+            m.nodes[e[4] as usize],
+            m.nodes[e[5] as usize],
+            m.nodes[e[6] as usize],
+            m.nodes[e[7] as usize],
+        ];
+        hex_gauss_jacobian(&pts) <= 0.0
+    })
+}
+
+fn is_retryable_mesh_err(e: &str) -> bool {
+    e.contains("too thin for hexahedra")
+        || e.contains("produced no elements")
+        || e.contains("produced no interior elements")
+        || e.contains("zero elements")
+        || e.contains("inverted hexahedral")
+}
+
+fn build_mesh_from_outcome(
+    asset: &GeometryAsset,
+    outcome: &EvalOutcome,
+    params: &MeshParams,
+    env: &ParamEnv,
+    spec: &MeshSpec,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Arc<Mesh>, String> {
+    let first = build_mesh_once(asset, outcome, params, env, spec, cancel);
+    let mut best_fallback: Option<Arc<Mesh>> = None;
+    let first_err: String;
+
+    match first {
+        Ok(m) if !m.elems.is_empty() && !(spec.auto_refine && mesh_has_invalid_hex(&m)) => {
+            return Ok(m);
+        }
+        Ok(m) => {
+            if !spec.auto_refine {
+                return if m.elems.is_empty() {
+                    Err("mesher produced zero elements".into())
+                } else {
+                    Ok(m)
+                };
+            }
+            if !m.elems.is_empty() {
+                best_fallback = Some(m);
+                first_err = "mesh contained inverted hexahedral element(s)".into();
+            } else {
+                first_err = "mesher produced zero elements".into();
+            }
+        }
+        Err(e) => {
+            if !spec.auto_refine || e == fe::CANCELLED || !is_retryable_mesh_err(&e) {
+                return Err(e);
+            }
+            first_err = e;
+        }
+    }
+
+    // Progressive adaptive retry ladder: tighten size, min_size, and growth rate up to 3 times
+    // when initial meshing fails with a size/thinness error or inverted hexahedral elements.
+    let mut last_err = first_err.clone();
+    let mut trial = *params;
+    for attempt in 1..=3 {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(fe::CANCELLED.into());
+        }
+        trial.size = (trial.size * 0.5).max(1e-6);
+        if last_err.contains("too thin for hexahedra") {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for &p in &outcome.preview.verts {
+                if p.iter().all(|v| v.is_finite()) {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+            }
+            if !lo[0].is_finite() {
+                for (_, s) in &outcome.regions_3d {
+                    let bb = s.bbox();
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(bb.lo[k]);
+                        hi[k] = hi[k].max(bb.hi[k]);
+                    }
+                }
+            }
+            if lo.iter().all(|v| v.is_finite()) && hi.iter().all(|v| v.is_finite()) {
+                let min_extent = (0..3)
+                    .map(|k| hi[k] - lo[k])
+                    .filter(|&e| e > 0.0)
+                    .fold(f64::INFINITY, f64::min);
+                if min_extent.is_finite() {
+                    trial.size = trial.size.min((0.38 * min_extent).max(1e-6));
+                }
+            }
+        }
+        trial.min_size = (trial.min_size * 0.5).max(1e-7).min(trial.size);
+        trial.growth = (trial.growth - 0.08).max(1.12);
+
+        match build_mesh_once(asset, outcome, &trial, env, spec, cancel) {
+            Ok(mut m_arc) if !m_arc.elems.is_empty() && !mesh_has_invalid_hex(&m_arc) => {
+                Arc::make_mut(&mut m_arc).warnings.push(format!(
+                    "auto-mesher refined element size {:.4} -> {:.4} m (attempt {attempt}) to recover a valid mesh",
+                    params.size, trial.size
+                ));
+                return Ok(m_arc);
+            }
+            Ok(m) => {
+                if !m.elems.is_empty() && best_fallback.is_none() {
+                    best_fallback = Some(m);
+                }
+                last_err = if best_fallback.is_some() {
+                    "mesh contained inverted hexahedral element(s)".into()
+                } else {
+                    "mesher produced zero elements".into()
+                };
+            }
+            Err(e) => {
+                if e == fe::CANCELLED || !is_retryable_mesh_err(&e) {
+                    return Err(e);
+                }
+                last_err = e;
+            }
+        }
+    }
+
+    if let Some(mut m_arc) = best_fallback {
+        Arc::make_mut(&mut m_arc).warnings.push(
+            "auto-mesher retries could not eliminate all inverted hexahedra; try a finer preset or tetrahedral elements"
+                .into(),
+        );
+        return Ok(m_arc);
+    }
+    Err(first_err)
+}
+
+fn attach_region_and_warnings(
+    mut m_arc: Arc<Mesh>,
+    rid: u32,
+    warnings: &[String],
+) -> Arc<Mesh> {
+    let need_region = rid != 0
+        && (m_arc.elem_region.len() != m_arc.elems.len()
+            || m_arc.elem_region.iter().any(|&r| r != rid));
+    if need_region || !warnings.is_empty() {
+        let m = Arc::make_mut(&mut m_arc);
+        if need_region {
+            m.elem_region = vec![rid; m.elems.len()];
+        }
+        if !warnings.is_empty() {
+            m.warnings.extend(warnings.iter().cloned());
+        }
+    }
+    m_arc
+}
+
+fn build_mesh_once(
+    asset: &GeometryAsset,
+    outcome: &EvalOutcome,
+    params: &MeshParams,
+    env: &ParamEnv,
+    spec: &MeshSpec,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Arc<Mesh>, String> {
+    let run_fe = |part: &FePart| -> Result<Arc<Mesh>, String> {
+        for attempt in 0..8 {
+            let res = if let Some(c) = cancel {
+                fe::mesh_cancellable(part, params, c)
+            } else {
+                fe::mesh(part, params)
+            };
+            match res {
+                Err(ref e)
+                    if e == fe::CANCELLED
+                        && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        && attempt + 1 < 8 =>
+                {
+                    std::thread::yield_now();
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        Err(fe::CANCELLED.into())
+    };
+
+    match asset.dim {
+        GeomDim::D1 => {
+            if let Some(part) = to_fe_part_env(asset, env)
+                && asset.effective_regions().len() <= 1
+            {
+                let rid = asset.effective_regions().first().map(|r| r.0).unwrap_or(0);
+                return Ok(attach_region_and_warnings(run_fe(&part)?, rid, &outcome.warnings));
+            }
+            if outcome.curves_1d.is_empty() {
+                return Err(format!("1D GeometryAsset '{}' produced no curves", asset.name));
+            }
+            // Mesh each curve region via `mesh1d` (stitched cleanly) and preserve region IDs
+            let features: Vec<FeFeature> = outcome
+                .curves_1d
+                .iter()
+                .map(|pts| FeFeature {
+                    op: FeBoolOp::Union,
+                    shape: FeShape::Polyline { pts: pts.clone() },
+                })
+                .collect();
+            let part = FePart {
+                dim: fe::PartDim::Line,
+                features,
+                plane: asset.plane,
+                areas: Vec::new(),
+            };
+            let mut m_arc = run_fe(&part)?;
+            let m = Arc::make_mut(&mut m_arc);
+            // Assign each 1D element to nearest source curve region
+            let n_e = m.elems.len();
+            let mut elem_reg = vec![0u32; n_e];
+            for (ei, e) in m.elems.iter().enumerate() {
+                let mid = scale(add(m.nodes[e[0] as usize], m.nodes[e[1] as usize]), 0.5);
+                let mut best_r = 0u32;
+                let mut best_d = f64::INFINITY;
+                for (ci, pts) in outcome.curves_1d.iter().enumerate() {
+                    let r = outcome.curve_regions_1d.get(ci).copied().unwrap_or(0);
+                    for w in pts.windows(2) {
+                        let d = point_seg_dist(mid, w[0], w[1]);
+                        if d < best_d {
+                            best_d = d;
+                            best_r = r;
+                        }
+                    }
+                }
+                elem_reg[ei] = best_r;
+            }
+            m.elem_region = elem_reg;
+            m.warnings.extend(outcome.warnings.clone());
+            Ok(m_arc)
+        }
+        GeomDim::D2 => {
+            if let Some(ref src) = outcome.imported_shell_mesh {
+                let path = materialize_import_file(src)?;
+                let part = FePart {
+                    dim: fe::PartDim::Shell,
+                    features: vec![FeFeature {
+                        op: FeBoolOp::Union,
+                        shape: FeShape::ShellMesh {
+                            path,
+                            scale: src.scale,
+                            offset: src.offset,
+                        },
+                    }],
+                    plane: asset.plane,
+                    areas: Vec::new(),
+                };
+                return Ok(attach_region_and_warnings(run_fe(&part)?, 0, &outcome.warnings));
+            }
+            if outcome.regions_2d.len() <= 1
+                && let Some(part) = to_fe_part_env(asset, env)
+            {
+                let rid = outcome.regions_2d.first().map(|r| r.0).unwrap_or(0);
+                return Ok(attach_region_and_warnings(run_fe(&part)?, rid, &outcome.warnings));
+            }
+            let cflag = cancel.map(|c| c.as_ref());
+            let mut m = mesh_multiregion_2d(&outcome.regions_2d, params, cflag)?;
+            for n in m.nodes.iter_mut() {
+                *n = asset.plane.to_world([n[0], n[1]]);
+            }
+            m.finalize();
+            m.warnings.extend(outcome.warnings.clone());
+            Ok(Arc::new(m))
+        }
+        GeomDim::D3 => {
+            if let Some(ref src) = outcome.imported_volume_mesh {
+                let path = materialize_import_file(src)?;
+                let part = FePart {
+                    dim: fe::PartDim::Solid,
+                    features: vec![FeFeature {
+                        op: FeBoolOp::Union,
+                        shape: FeShape::VolumeMesh {
+                            path,
+                            scale: src.scale,
+                            offset: src.offset,
+                        },
+                    }],
+                    plane: asset.plane,
+                    areas: Vec::new(),
+                };
+                return Ok(attach_region_and_warnings(run_fe(&part)?, 0, &outcome.warnings));
+            }
+            if outcome.regions_3d.len() > 1 {
+                let cflag = cancel.map(|c| c.as_ref());
+                let mut m = mesh_multiregion_3d(&outcome.regions_3d, params, cflag)?;
+                m.warnings.extend(outcome.warnings.clone());
+                return Ok(Arc::new(m));
+            }
+            // Single-region 3D: prefer exact analytic `FePart` meshing whenever `to_fe_part_env`
+            // accepts all operations; OCCT-only operations fall back to cached surface OBJ.
+            if let Some(part) = to_fe_part_env(asset, env) {
+                let rid = outcome.regions_3d.first().map(|r| r.0).unwrap_or(0);
+                return Ok(attach_region_and_warnings(run_fe(&part)?, rid, &outcome.warnings));
+            }
+            let obj_path = if let Some(ref p) = outcome.brep_obj_path {
+                p.clone()
+            } else if !outcome.preview.tris.is_empty() {
+                write_cached_obj(
+                    &outcome.preview.verts,
+                    &outcome.preview.tris,
+                    &outcome.preview.face_ids,
+                )?
+            } else {
+                return Err("missing surface representation for 3D meshing".into());
+            };
+            let part = FePart {
+                dim: fe::PartDim::Solid,
+                features: vec![FeFeature {
+                    op: FeBoolOp::Union,
+                    shape: FeShape::SurfaceMesh {
+                        path: obj_path,
+                        scale: 1.0,
+                        offset: [0.0; 3],
+                        crease: spec.crease_angle,
+                    },
+                }],
+                plane: asset.plane,
+                areas: Vec::new(),
+            };
+            let rid = outcome.regions_3d.first().map(|r| r.0).unwrap_or(0);
+            Ok(attach_region_and_warnings(run_fe(&part)?, rid, &outcome.warnings))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ mesh quality evaluation
+
+fn point_seg_dist(p: V3, a: V3, b: V3) -> f64 {
+    let ab = sub(b, a);
+    let len2 = dot(ab, ab);
+    if len2 < 1e-30 {
+        return dist(p, a);
+    }
+    let t = (dot(sub(p, a), ab) / len2).clamp(0.0, 1.0);
+    dist(p, add(a, scale(ab, t)))
+}
+
+const POOR_QUALITY_THRESHOLD: f64 = 0.05;
+
+fn tri_scaled_quality(a: V3, b: V3, c: V3, plane_n: Option<V3>) -> f64 {
+    let e0 = sub(b, a);
+    let e1 = sub(c, b);
+    let e2 = sub(a, c);
+    let s = dot(e0, e0) + dot(e1, e1) + dot(e2, e2);
+    if s <= 1e-30 {
+        0.0
+    } else {
+        let cr = cross(e0, sub(c, a));
+        let area = match plane_n {
+            Some(n) => 0.5 * dot(cr, n),
+            None => 0.5 * norm(cr),
+        };
+        4.0 * 3.0f64.sqrt() * area / s
+    }
+}
+
+fn quad_scaled_quality_3d(pts: &[V3], plane_n: Option<V3>) -> f64 {
+    let ref_n = plane_n.unwrap_or_else(|| unit(cross(sub(pts[2], pts[0]), sub(pts[3], pts[1]))));
+    let mut min_j = f64::INFINITY;
+    for k in 0..4 {
+        let cur = pts[k];
+        let next = pts[(k + 1) % 4];
+        let prev = pts[(k + 3) % 4];
+        let u = sub(next, cur);
+        let w = sub(prev, cur);
+        let l = norm(u) * norm(w);
+        if l <= 1e-30 {
+            return 0.0;
+        }
+        let j = dot(ref_n, cross(u, w)) / l;
+        min_j = min_j.min(j);
+    }
+    min_j
+}
+
+fn dominant_planar_shell_normal(mesh: &Mesh) -> Option<V3> {
+    let lin = mesh.shape.linear();
+    if lin.dim() != 2 || mesh.elems.is_empty() {
+        return None;
+    }
+    let mut sum_n = [0.0; 3];
+    for e in &mesh.elems {
+        let cr = match lin {
+            ElemShape::Tri3 if e.len() >= 3 => {
+                let a = mesh.nodes[e[0] as usize];
+                let b = mesh.nodes[e[1] as usize];
+                let c = mesh.nodes[e[2] as usize];
+                cross(sub(b, a), sub(c, a))
+            }
+            ElemShape::Quad4 if e.len() >= 4 => {
+                let p0 = mesh.nodes[e[0] as usize];
+                let p1 = mesh.nodes[e[1] as usize];
+                let p2 = mesh.nodes[e[2] as usize];
+                let p3 = mesh.nodes[e[3] as usize];
+                cross(sub(p2, p0), sub(p3, p1))
+            }
+            _ => continue,
+        };
+        sum_n = add(sum_n, cr);
+    }
+    let len = norm(sum_n);
+    if len <= 1e-24 {
+        return None;
+    }
+    let n = scale(sum_n, 1.0 / len);
+    // Treat as a planar 2D shell when every non-degenerate element lies in the same plane.
+    for e in &mesh.elems {
+        let cr = match lin {
+            ElemShape::Tri3 if e.len() >= 3 => cross(
+                sub(mesh.nodes[e[1] as usize], mesh.nodes[e[0] as usize]),
+                sub(mesh.nodes[e[2] as usize], mesh.nodes[e[0] as usize]),
+            ),
+            ElemShape::Quad4 if e.len() >= 4 => cross(
+                sub(mesh.nodes[e[2] as usize], mesh.nodes[e[0] as usize]),
+                sub(mesh.nodes[e[3] as usize], mesh.nodes[e[1] as usize]),
+            ),
+            _ => continue,
+        };
+        let cn = norm(cr);
+        if cn > 1e-24 && dot(scale(cr, 1.0 / cn), n).abs() < 0.985 {
+            return None;
+        }
+    }
+    Some(n)
+}
+
+fn tet_min_dihedral_deg(p: &[V3; 4]) -> f64 {
+    let faces = [[1, 2, 3, 0], [0, 2, 3, 1], [0, 1, 3, 2], [0, 1, 2, 3]];
+    let mut normals = [[0.0; 3]; 4];
+    for (i, &[a, b, c, opp]) in faces.iter().enumerate() {
+        let mut n = unit(cross(sub(p[b], p[a]), sub(p[c], p[a])));
+        if dot(n, sub(p[opp], p[a])) > 0.0 {
+            n = scale(n, -1.0);
+        }
+        normals[i] = n;
+    }
+    let mut min_deg = 180.0f64;
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            let d = (std::f64::consts::PI - dot(normals[i], normals[j]).clamp(-1.0, 1.0).acos()).to_degrees();
+            min_deg = min_deg.min(d);
+        }
+    }
+    min_deg
+}
+
+fn hex_min_dihedral_deg(p: &[V3]) -> f64 {
+    let faces: [[usize; 4]; 6] = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ];
+    let cen = scale(p[..8].iter().copied().fold([0.0; 3], add), 0.125);
+    let mut normals = [[0.0; 3]; 6];
+    for (i, f) in faces.iter().enumerate() {
+        let mut n = unit(cross(sub(p[f[2]], p[f[0]]), sub(p[f[3]], p[f[1]])));
+        if dot(n, sub(p[f[0]], cen)) < 0.0 {
+            n = scale(n, -1.0);
+        }
+        normals[i] = n;
+    }
+    let adj_pairs = [
+        (0, 2), (0, 3), (0, 4), (0, 5),
+        (1, 2), (1, 3), (1, 4), (1, 5),
+        (2, 3), (3, 4), (4, 5), (5, 2),
+    ];
+    let mut min_deg = 180.0f64;
+    for (i, j) in adj_pairs {
+        let d = (std::f64::consts::PI - dot(normals[i], normals[j]).clamp(-1.0, 1.0).acos()).to_degrees();
+        min_deg = min_deg.min(d);
+    }
+    min_deg
+}
+
+/// Evaluates minimum/mean scaled Jacobian and minimum dihedral angle (for 3D elements) on `mesh`.
+pub fn compute_mesh_quality(mesh: &Mesh) -> MeshQuality {
+    if mesh.elems.is_empty() {
+        return MeshQuality {
+            n_nodes: mesh.nodes.len(),
+            n_elems: 0,
+            min_jacobian: 0.0,
+            mean_jacobian: 0.0,
+            min_dihedral_deg: 0.0,
+            warnings: vec!["mesh contains zero elements".into()],
+        };
+    }
+    let lin = mesh.shape.linear();
+    let plane_n = dominant_planar_shell_normal(mesh);
+    let mut min_j = f64::INFINITY;
+    let mut sum_j = 0.0;
+    let mut min_dih = 180.0f64;
+    let mut n_inv = 0usize;
+    let mut n_poor = 0usize;
+
+    for e in &mesh.elems {
+        let j = match mesh.shape {
+            ElemShape::Seg2 => {
+                if dist(mesh.nodes[e[0] as usize], mesh.nodes[e[1] as usize]) > 1e-15 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            ElemShape::Seg3 => {
+                let p0 = mesh.nodes[e[0] as usize];
+                let p1 = mesh.nodes[e[1] as usize];
+                if e.len() >= 3 {
+                    let p2 = mesh.nodes[e[2] as usize];
+                    if dist(p0, p2) > 1e-15 && dist(p2, p1) > 1e-15 && dot(sub(p2, p0), sub(p1, p2)) > 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else if dist(p0, p1) > 1e-15 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            ElemShape::Tri3 => tri_scaled_quality(
+                mesh.nodes[e[0] as usize],
+                mesh.nodes[e[1] as usize],
+                mesh.nodes[e[2] as usize],
+                plane_n,
+            ),
+            ElemShape::Tri6 => {
+                let p = |i: usize| mesh.nodes[e[i] as usize];
+                let q_lin = tri_scaled_quality(p(0), p(1), p(2), plane_n);
+                if e.len() >= 6 {
+                    let sub_tris = [[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]];
+                    sub_tris
+                        .iter()
+                        .fold(q_lin, |acc, &[a, b, c]| acc.min(tri_scaled_quality(p(a), p(b), p(c), plane_n)))
+                } else {
+                    q_lin
+                }
+            }
+            ElemShape::Quad4 => {
+                let pts = [
+                    mesh.nodes[e[0] as usize],
+                    mesh.nodes[e[1] as usize],
+                    mesh.nodes[e[2] as usize],
+                    mesh.nodes[e[3] as usize],
+                ];
+                quad_scaled_quality_3d(&pts, plane_n)
+            }
+            ElemShape::Quad8 => {
+                let corners = [
+                    mesh.nodes[e[0] as usize],
+                    mesh.nodes[e[1] as usize],
+                    mesh.nodes[e[2] as usize],
+                    mesh.nodes[e[3] as usize],
+                ];
+                let mut q = quad_scaled_quality_3d(&corners, plane_n);
+                if e.len() >= 8 {
+                    let ref_n = plane_n.unwrap_or_else(|| {
+                        unit(cross(sub(corners[2], corners[0]), sub(corners[3], corners[1])))
+                    });
+                    // Check corner tangent Jacobian against the adjacent mid-side nodes
+                    let mid_pairs = [(4usize, 7usize), (5, 4), (6, 5), (7, 6)];
+                    for (k, &(m_next, m_prev)) in mid_pairs.iter().enumerate() {
+                        let cur = corners[k];
+                        let u = sub(mesh.nodes[e[m_next] as usize], cur);
+                        let w = sub(mesh.nodes[e[m_prev] as usize], cur);
+                        let l = norm(u) * norm(w);
+                        if l <= 1e-30 {
+                            q = 0.0;
+                            break;
+                        }
+                        q = q.min(dot(ref_n, cross(u, w)) / l);
+                    }
+                }
+                q
+            }
+            ElemShape::Tet4 => {
+                let pts = [
+                    mesh.nodes[e[0] as usize],
+                    mesh.nodes[e[1] as usize],
+                    mesh.nodes[e[2] as usize],
+                    mesh.nodes[e[3] as usize],
+                ];
+                min_dih = min_dih.min(tet_min_dihedral_deg(&pts));
+                tet_quality(pts[0], pts[1], pts[2], pts[3])
+            }
+            ElemShape::Tet10 => {
+                let p = |i: usize| mesh.nodes[e[i] as usize];
+                let corners = [p(0), p(1), p(2), p(3)];
+                min_dih = min_dih.min(tet_min_dihedral_deg(&corners));
+                let mut q = tet_quality(corners[0], corners[1], corners[2], corners[3]);
+                if e.len() >= 10 {
+                    for &[a, b, c, d] in &[[0usize, 4, 6, 7], [4, 1, 5, 8], [6, 5, 2, 9], [7, 8, 9, 3]] {
+                        q = q.min(tet_quality(p(a), p(b), p(c), p(d)));
+                    }
+                }
+                q
+            }
+            ElemShape::Hex8 => {
+                let pts: Vec<V3> = e[..8].iter().map(|&k| mesh.nodes[k as usize]).collect();
+                min_dih = min_dih.min(hex_min_dihedral_deg(&pts));
+                hex_scaled_jacobian(&pts).min(hex_gauss_jacobian(&pts))
+            }
+            ElemShape::Hex20 => {
+                let pts: Vec<V3> = e[..8].iter().map(|&k| mesh.nodes[k as usize]).collect();
+                min_dih = min_dih.min(hex_min_dihedral_deg(&pts));
+                let mut q = hex_scaled_jacobian(&pts).min(hex_gauss_jacobian(&pts));
+                if e.len() >= 20 {
+                    let mid_corners = [
+                        [0usize, 8, 11, 16],
+                        [1, 9, 8, 17],
+                        [2, 10, 9, 18],
+                        [3, 11, 10, 19],
+                        [4, 15, 12, 16],
+                        [5, 12, 13, 17],
+                        [6, 13, 14, 18],
+                        [7, 14, 15, 19],
+                    ];
+                    for &[c, a, b, d] in &mid_corners {
+                        let pc = mesh.nodes[e[c] as usize];
+                        let e1 = sub(mesh.nodes[e[a] as usize], pc);
+                        let e2 = sub(mesh.nodes[e[b] as usize], pc);
+                        let e3 = sub(mesh.nodes[e[d] as usize], pc);
+                        let l = norm(e1) * norm(e2) * norm(e3);
+                        let jc = if l <= 0.0 { -1.0 } else { dot(e1, cross(e2, e3)) / l };
+                        q = q.min(jc);
+                    }
+                }
+                q
+            }
+        };
+        min_j = min_j.min(j);
+        sum_j += j;
+        if j <= 0.0 {
+            n_inv += 1;
+        } else if j < POOR_QUALITY_THRESHOLD {
+            n_poor += 1;
+        }
+    }
+
+    let mut warnings = mesh.warnings.clone();
+    if n_inv > 0 {
+        warnings.push(format!("{n_inv} inverted or degenerate elements (min scaled Jacobian = {min_j:.3})"));
+    } else if n_poor > 0 {
+        warnings.push(format!(
+            "{n_poor} poorly shaped elements (min scaled Jacobian = {min_j:.3} < {POOR_QUALITY_THRESHOLD})"
+        ));
+    }
+    if lin.dim() == 3 && min_dih < 5.0 {
+        warnings.push(format!("minimum dihedral angle is very small ({min_dih:.2} deg)"));
+    }
+    if lin.dim() < 3 {
+        min_dih = 0.0;
+    }
+
+    MeshQuality {
+        n_nodes: mesh.nodes.len(),
+        n_elems: mesh.elems.len(),
+        min_jacobian: if min_j.is_finite() { min_j } else { 0.0 },
+        mean_jacobian: sum_j / mesh.elems.len() as f64,
+        min_dihedral_deg: min_dih,
+        warnings,
+    }
+}
+
+// ------------------------------------------------------------------ topological hash & interface resolution
+
+/// Deterministic FNV-1a 64-bit hash of mesh connectivity and region assignments (excludes float jitter).
+pub fn mesh_topology_hash(mesh: &Mesh) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    feed(mesh.nodes.len() as u64);
+    feed(mesh.elems.len() as u64);
+    feed(mesh.shape as u64);
+    for (ei, e) in mesh.elems.iter().enumerate() {
+        feed(e.len() as u64);
+        for &n in e {
+            feed(n as u64);
+        }
+        feed(mesh.elem_region_of(ei) as u64);
+    }
+    h
+}
+
+/// Captures exact node IDs AND positions so manual edits survive identical topology or remeshing.
+pub fn record_node_override(
+    mesh: &Mesh,
+    iface_name: &str,
+    add_nodes: Vec<u32>,
+    remove_nodes: Vec<u32>,
+) -> NodeOverride {
+    let add_positions = add_nodes
+        .iter()
+        .filter_map(|&n| mesh.nodes.get(n as usize).copied())
+        .collect();
+    let remove_positions = remove_nodes
+        .iter()
+        .filter_map(|&n| mesh.nodes.get(n as usize).copied())
+        .collect();
+    NodeOverride {
+        interface_name: iface_name.to_string(),
+        topology_hash: Some(mesh_topology_hash(mesh)),
+        add_nodes,
+        remove_nodes,
+        add_positions,
+        remove_positions,
+    }
+}
+
+/// Resolved node and boundary/interface facet set for one [`GeomInterfaceDef`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedInterface {
+    pub name: String,
+    pub nodes: Vec<u32>,
+    pub auto_nodes: Vec<u32>,
+    pub facets: Vec<usize>,
+    pub unmapped_overrides: Vec<String>,
+}
+
+fn facet_corner_key(f: &BFace, nc: usize) -> Vec<u32> {
+    let mut k = f.nodes[..nc].to_vec();
+    k.sort_unstable();
+    k
+}
+
+fn dedup_facets_preserving(
+    mesh: &Mesh,
+    rb_facets: &[BFace],
+    fs: Vec<usize>,
+    nc: usize,
+    auto_facet_by_key: &HashMap<Vec<u32>, usize>,
+    pref_regions: &HashSet<u32>,
+    pref_normals: &[V3],
+) -> Vec<usize> {
+    let mut by_key: HashMap<Vec<u32>, (u8, u8, u8, u32, u32, usize)> =
+        HashMap::with_capacity(fs.len());
+    for fi in fs {
+        let Some(f) = rb_facets.get(fi) else {
+            continue;
+        };
+        let key = facet_corner_key(f, nc);
+        let reg = mesh.elem_region_of(f.elem as usize);
+        let rank_auto = u8::from(auto_facet_by_key.get(&key).copied() != Some(fi));
+        let rank_reg = if !pref_regions.is_empty() {
+            u8::from(!pref_regions.contains(&reg))
+        } else {
+            1
+        };
+        let rank_norm = if !pref_normals.is_empty() {
+            let area = mesh.facet_area(f);
+            u8::from(!pref_normals.iter().any(|&n| dot(area, unit(n)) >= 0.0))
+        } else {
+            1
+        };
+        let cand = (rank_auto, rank_reg, rank_norm, reg, f.elem, fi);
+        by_key
+            .entry(key)
+            .and_modify(|best| {
+                if cand < *best {
+                    *best = cand;
+                }
+            })
+            .or_insert(cand);
+    }
+    let mut out: Vec<usize> = by_key.into_values().map(|(_, _, _, _, _, fi)| fi).collect();
+    out.sort_unstable();
+    out
+}
+
+fn dedup_facets(mesh: &Mesh, rb_facets: &[BFace], fs: Vec<usize>, nc: usize) -> Vec<usize> {
+    let mut by_key: HashMap<Vec<u32>, (u32, u32, usize)> = HashMap::with_capacity(fs.len());
+    for fi in fs {
+        let Some(f) = rb_facets.get(fi) else {
+            continue;
+        };
+        let key = facet_corner_key(f, nc);
+        let cand = (mesh.elem_region_of(f.elem as usize), f.elem, fi);
+        by_key
+            .entry(key)
+            .and_modify(|best| {
+                if cand < *best {
+                    *best = cand;
+                }
+            })
+            .or_insert(cand);
+    }
+    let mut out: Vec<usize> = by_key.into_values().map(|(_, _, fi)| fi).collect();
+    out.sort_unstable();
+    out
+}
+
+fn dedup_facets_plane(
+    mesh: &Mesh,
+    rb_facets: &[BFace],
+    fs: Vec<usize>,
+    nc: usize,
+    normal: V3,
+) -> Vec<usize> {
+    let n = unit(normal);
+    let mut by_key: HashMap<Vec<u32>, (f64, u32, u32, usize)> = HashMap::with_capacity(fs.len());
+    for fi in fs {
+        let Some(f) = rb_facets.get(fi) else {
+            continue;
+        };
+        let key = facet_corner_key(f, nc);
+        let align = dot(mesh.facet_area(f), n);
+        let cand = (align, mesh.elem_region_of(f.elem as usize), f.elem, fi);
+        by_key
+            .entry(key)
+            .and_modify(|best| {
+                // Pick side most aligned with `normal`; break ties deterministically by lower region/elem.
+                if cand.0 > best.0 + 1e-15
+                    || ((cand.0 - best.0).abs() <= 1e-15 && (cand.1, cand.2, cand.3) < (best.1, best.2, best.3))
+                {
+                    *best = cand;
+                }
+            })
+            .or_insert(cand);
+    }
+    let mut out: Vec<usize> = by_key.into_values().map(|(_, _, _, fi)| fi).collect();
+    out.sort_unstable();
+    out
+}
+
+struct SpatialTriGrid<'a> {
+    verts: &'a [V3],
+    tris: Vec<[u32; 3]>,
+    cell: f64,
+    cells: HashMap<[i32; 3], Vec<usize>>,
+    large_tris: Vec<usize>,
+}
+
+impl<'a> SpatialTriGrid<'a> {
+    fn new(verts: &'a [V3], tris: Vec<[u32; 3]>, pad: f64) -> Self {
+        let mut edge_sum = 0.0;
+        let mut edge_cnt = 0usize;
+        for t in tris.iter().take(256) {
+            let p0 = verts[t[0] as usize];
+            let p1 = verts[t[1] as usize];
+            let p2 = verts[t[2] as usize];
+            edge_sum += dist(p0, p1) + dist(p1, p2) + dist(p2, p0);
+            edge_cnt += 3;
+        }
+        let avg_edge = if edge_cnt > 0 { edge_sum / edge_cnt as f64 } else { pad };
+        let cell = (pad * 2.0).max(avg_edge * 0.75).max(1e-6);
+        let mut cells: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+        let mut large_tris = Vec::new();
+        for (ti, t) in tris.iter().enumerate() {
+            let ps = [verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]];
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in &ps {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            let c0 = [
+                ((lo[0] - pad) / cell).floor() as i64,
+                ((lo[1] - pad) / cell).floor() as i64,
+                ((lo[2] - pad) / cell).floor() as i64,
+            ];
+            let c1 = [
+                ((hi[0] + pad) / cell).floor() as i64,
+                ((hi[1] + pad) / cell).floor() as i64,
+                ((hi[2] + pad) / cell).floor() as i64,
+            ];
+            let span = (c1[0] - c0[0] + 1)
+                .saturating_mul(c1[1] - c0[1] + 1)
+                .saturating_mul(c1[2] - c0[2] + 1);
+            if span <= 512 && c0.iter().chain(c1.iter()).all(|&c| c.abs() <= 1_000_000) {
+                for ix in c0[0]..=c1[0] {
+                    for iy in c0[1]..=c1[1] {
+                        for iz in c0[2]..=c1[2] {
+                            cells.entry([ix as i32, iy as i32, iz as i32]).or_default().push(ti);
+                        }
+                    }
+                }
+            } else {
+                large_tris.push(ti);
+            }
+        }
+        Self { verts, tris, cell, cells, large_tris }
+    }
+
+    fn within_tol(&self, p: V3, tol: f64) -> bool {
+        let c = [
+            (p[0] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+            (p[1] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+            (p[2] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+        ];
+        let check = |ti: usize| {
+            let t = self.tris[ti];
+            dist(
+                p,
+                fe::geom::closest_on_tri(
+                    p,
+                    self.verts[t[0] as usize],
+                    self.verts[t[1] as usize],
+                    self.verts[t[2] as usize],
+                ),
+            ) <= tol
+        };
+        self.cells.get(&c).is_some_and(|v| v.iter().copied().any(check))
+            || self.large_tris.iter().copied().any(check)
+    }
+}
+
+fn eval_geom_selectors_on_region_facets(
+    mesh: &Mesh,
+    asset: &GeometryAsset,
+    sel: &GeomSelector,
+    surface_only: bool,
+    preview: Option<&PreviewMesh>,
+    rb_facets: &[fe::BFace],
+    bface_to_rb: &[usize],
+) -> (Vec<u32>, Vec<usize>) {
+    let remap_bf = |fs: Vec<usize>| -> Vec<usize> {
+        fs.into_iter().filter_map(|fi| bface_to_rb.get(fi).copied()).filter(|&i| i != usize::MAX).collect()
+    };
+    let nc = mesh.facet_corners().max(1);
+    let pdim = asset.dim.to_part_dim();
+    let mesh_edge = mesh.mean_edge().max(1e-6);
+    let diag = {
+        let bb = mesh.bbox();
+        norm(sub(bb.hi, bb.lo)).max(mesh_edge)
+    };
+
+    match sel {
+        GeomSelector::Region { name } => {
+            let Some(rid) = asset.region_index(Some(name)) else {
+                return (Vec::new(), Vec::new());
+            };
+            let mut picked_nodes = HashSet::new();
+            let mut picked_facets = Vec::new();
+            if surface_only && pdim == fe::PartDim::Solid {
+                for (fi, f) in rb_facets.iter().enumerate() {
+                    if mesh.elem_region_of(f.elem as usize) == rid {
+                        picked_facets.push(fi);
+                        for &n in &f.nodes {
+                            picked_nodes.insert(n);
+                        }
+                    }
+                }
+            } else {
+                for &n in &mesh.nodes_in_region(rid) {
+                    picked_nodes.insert(n);
+                }
+                for (fi, f) in rb_facets.iter().enumerate() {
+                    if mesh.elem_region_of(f.elem as usize) == rid {
+                        picked_facets.push(fi);
+                    }
+                }
+            }
+            let mut ns: Vec<u32> = picked_nodes.into_iter().collect();
+            ns.sort_unstable();
+            (ns, picked_facets)
+        }
+        GeomSelector::CadFace { feature, face } => {
+            // Try preview OCCT face match first if mesh lacks imported cad_face tags
+            if mesh.cad_face.is_empty()
+                && let Some(prev) = preview
+            {
+                let face_tris: Vec<[u32; 3]> = prev
+                    .tris
+                    .iter()
+                    .zip(&prev.face_ids)
+                    .filter(|(_, fid)| **fid == *face)
+                    .map(|(t, _)| *t)
+                    .collect();
+                if !face_tris.is_empty() {
+                    let facet_h = |f: &BFace| -> f64 {
+                        let mut mh = 0.0f64;
+                        for k in 0..nc {
+                            let a = mesh.nodes[f.nodes[k] as usize];
+                            let b = mesh.nodes[f.nodes[(k + 1) % nc] as usize];
+                            mh = mh.max(dist(a, b));
+                        }
+                        mh
+                    };
+                    let max_h = rb_facets.iter().map(&facet_h).fold(mesh_edge, f64::max);
+                    let max_tol = (0.35 * max_h).max(0.25 * mesh_edge).max(1e-6 * diag);
+                    let grid = SpatialTriGrid::new(&prev.verts, face_tris, max_tol);
+                    let mut ns = HashSet::new();
+                    let mut fs = Vec::new();
+                    for (fi, f) in rb_facets.iter().enumerate() {
+                        let fh = facet_h(f);
+                        let tol = (0.35 * fh).max(0.25 * mesh_edge).max(1e-6 * diag);
+                        let cen = scale(
+                            f.nodes[..nc].iter().fold([0.0; 3], |a, &k| add(a, mesh.nodes[k as usize])),
+                            1.0 / nc as f64,
+                        );
+                        if grid.within_tol(cen, tol)
+                            && f.nodes[..nc].iter().all(|&n| grid.within_tol(mesh.nodes[n as usize], tol))
+                        {
+                            fs.push(fi);
+                            for &n in &f.nodes {
+                                ns.insert(n);
+                            }
+                        }
+                    }
+                    let fs = dedup_facets(mesh, rb_facets, fs, nc);
+                    let mut out: Vec<u32> = ns.into_iter().collect();
+                    out.sort_unstable();
+                    return (out, fs);
+                }
+            }
+            let area = Area {
+                name: String::new(),
+                sel: vec![FeSelector::CadFace { feature: *feature, face: *face }],
+                surface_only,
+            };
+            let (ns, fs) = mesh.select_area(&area, pdim);
+            (ns, dedup_facets(mesh, rb_facets, remap_bf(fs), nc))
+        }
+        GeomSelector::CadEdge { feature: _, edge } => {
+            if let Some(prev) = preview {
+                let segs: Vec<[u32; 2]> = prev
+                    .edge_segs
+                    .iter()
+                    .zip(&prev.edge_ids)
+                    .filter(|(_, eid)| **eid == *edge)
+                    .map(|(s, _)| *s)
+                    .collect();
+                if !segs.is_empty() {
+                    let tol = 0.5 * mesh_edge;
+                    let boundary_only: HashSet<u32> = if surface_only && pdim == fe::PartDim::Solid {
+                        rb_facets.iter().flat_map(|f| f.nodes.iter().copied()).collect()
+                    } else {
+                        HashSet::new()
+                    };
+                    let mut ns = Vec::new();
+                    for (ni, &p) in mesh.nodes.iter().enumerate() {
+                        if surface_only && pdim == fe::PartDim::Solid && !boundary_only.contains(&(ni as u32)) {
+                            continue;
+                        }
+                        if segs.iter().any(|s| {
+                            point_seg_dist(
+                                p,
+                                prev.edge_pts[s[0] as usize],
+                                prev.edge_pts[s[1] as usize],
+                            ) <= tol
+                        }) {
+                            ns.push(ni as u32);
+                        }
+                    }
+                    return (ns, Vec::new());
+                }
+            }
+            (Vec::new(), Vec::new())
+        }
+        GeomSelector::CadVertex { feature: _, vertex } => {
+            if let Some(prev) = preview
+                && let Some(&target) = prev.vertices.get(*vertex as usize)
+            {
+                let area = Area {
+                    name: String::new(),
+                    sel: vec![FeSelector::Nearest { point: target }],
+                    surface_only,
+                };
+                let (ns, fs) = mesh.select_area(&area, pdim);
+                return (ns, dedup_facets(mesh, rb_facets, remap_bf(fs), nc));
+            }
+            (Vec::new(), Vec::new())
+        }
+        other => {
+            // Plane / Box / Sphere / Nearest / All / Tangent / TangentEdge: map to `FeSelector`
+            let plane_tol = |tol: f64| tol.max(1e-9 * (1.0 + diag));
+            let fe_sel = match other {
+                GeomSelector::Tangent { seed, angle_deg } => {
+                    FeSelector::Tangent { seed: *seed, angle: *angle_deg }
+                }
+                GeomSelector::TangentEdge { seed, angle_deg, crease } => FeSelector::TangentEdge {
+                    seed: *seed,
+                    angle: *angle_deg,
+                    crease: *crease,
+                },
+                GeomSelector::Plane { point, normal, tol } => FeSelector::Plane {
+                    point: *point,
+                    normal: *normal,
+                    tol: plane_tol(*tol),
+                },
+                GeomSelector::Box { min, max } => FeSelector::Box { min: *min, max: *max },
+                GeomSelector::Sphere { center, radius } => {
+                    FeSelector::Sphere { center: *center, r: *radius }
+                }
+                GeomSelector::Paint { pts, radius } => FeSelector::Paint {
+                    pts: pts.clone(),
+                    radius: *radius,
+                },
+                GeomSelector::Nearest { point } => FeSelector::Nearest { point: *point },
+                GeomSelector::All => FeSelector::All,
+                _ => unreachable!(),
+            };
+            let area = Area {
+                name: String::new(),
+                sel: vec![fe_sel],
+                surface_only,
+            };
+            let (base_ns, base_fs) = mesh.select_area(&area, pdim);
+            let mut picked_nodes: HashSet<u32> = base_ns.into_iter().collect();
+            let mut fs: Vec<usize> = remap_bf(base_fs);
+
+            // On multi-region meshes where `rb_facets` includes internal interfaces, also catch
+            // internal interface nodes and facets lying inside geometric selectors.
+            let multi_reg = rb_facets.len() != mesh.bfaces.len();
+            if multi_reg
+                && matches!(
+                    other,
+                    GeomSelector::Plane { .. } | GeomSelector::Box { .. } | GeomSelector::Sphere { .. }
+                )
+            {
+                let mut hit_nodes = HashSet::new();
+                for f in rb_facets {
+                    for &ni in &f.nodes {
+                        let p = mesh.nodes[ni as usize];
+                        let hit = match other {
+                            GeomSelector::Plane { point, normal, tol } => {
+                                let n = unit(*normal);
+                                dot(sub(p, *point), n).abs() <= plane_tol(*tol)
+                            }
+                            GeomSelector::Box { min, max } => {
+                                (0..3).all(|k| p[k] >= min[k] - 1e-12 && p[k] <= max[k] + 1e-12)
+                            }
+                            GeomSelector::Sphere { center, radius } => dist(p, *center) <= *radius,
+                            _ => false,
+                        };
+                        if hit {
+                            hit_nodes.insert(ni);
+                            picked_nodes.insert(ni);
+                        }
+                    }
+                }
+                for (fi, f) in rb_facets.iter().enumerate() {
+                    if f.nodes[..nc].iter().all(|n| hit_nodes.contains(n)) {
+                        fs.push(fi);
+                    }
+                }
+            }
+            let fs = match other {
+                GeomSelector::Plane { normal, .. } => dedup_facets_plane(mesh, rb_facets, fs, nc, *normal),
+                _ => dedup_facets(mesh, rb_facets, fs, nc),
+            };
+            let mut ns: Vec<u32> = if matches!(other, GeomSelector::Plane { .. })
+                && surface_only
+                && pdim == fe::PartDim::Solid
+                && !fs.is_empty()
+            {
+                let mut facet_nodes = HashSet::new();
+                for &fi in &fs {
+                    facet_nodes.extend(rb_facets[fi].nodes.iter().copied());
+                }
+                facet_nodes.into_iter().collect()
+            } else {
+                picked_nodes.into_iter().collect()
+            };
+            ns.sort_unstable();
+            (ns, fs)
+        }
+    }
+}
+
+/// Resolves all [`GeomInterfaceDef`] selectors and [`NodeOverride`] adjustments on `mesh`.
+pub fn resolve_interfaces(
+    mesh: &Mesh,
+    asset: &GeometryAsset,
+    preview: Option<&PreviewMesh>,
+) -> Result<Vec<ResolvedInterface>, String> {
+    let rb_facets = mesh.region_boundary_facets();
+    let nc = mesh.facet_corners().max(1);
+    let pdim = asset.dim.to_part_dim();
+    let bface_to_rb: Vec<usize> = if rb_facets.len() == mesh.bfaces.len() {
+        (0..mesh.bfaces.len()).collect()
+    } else {
+        let mut rb_map: HashMap<Vec<u32>, usize> = HashMap::with_capacity(rb_facets.len());
+        for (ri, f) in rb_facets.iter().enumerate() {
+            let key = facet_corner_key(f, nc);
+            rb_map.entry(key).or_insert(ri);
+        }
+        mesh.bfaces
+            .iter()
+            .map(|f| {
+                let key = facet_corner_key(f, nc);
+                rb_map.get(&key).copied().unwrap_or(usize::MAX)
+            })
+            .collect()
+    };
+    let snap_tol = 0.25 * mesh.mean_edge().max(1e-6);
+    let topo_hash = mesh_topology_hash(mesh);
+
+    let mut out = Vec::with_capacity(asset.interfaces.len());
+    for iface in &asset.interfaces {
+        let mut auto_set: HashSet<u32> = HashSet::new();
+        let mut facet_set: HashSet<usize> = HashSet::new();
+        let mut auto_facet_by_key: HashMap<Vec<u32>, usize> = HashMap::new();
+        let mut pref_regions: HashSet<u32> = HashSet::new();
+        let mut pref_normals: Vec<V3> = Vec::new();
+        for sel in &iface.selectors {
+            match sel {
+                GeomSelector::Region { name } => {
+                    if let Some(rid) = asset.region_index(Some(name)) {
+                        pref_regions.insert(rid);
+                    }
+                }
+                GeomSelector::Plane { normal, .. } => {
+                    pref_normals.push(unit(*normal));
+                }
+                _ => {}
+            }
+            let (ns, fs) = eval_geom_selectors_on_region_facets(
+                mesh,
+                asset,
+                sel,
+                iface.surface_only,
+                preview,
+                &rb_facets,
+                &bface_to_rb,
+            );
+            auto_set.extend(ns);
+            for fi in fs {
+                facet_set.insert(fi);
+                if let Some(f) = rb_facets.get(fi) {
+                    auto_facet_by_key.entry(facet_corner_key(f, nc)).or_insert(fi);
+                }
+            }
+        }
+        let mut auto_nodes: Vec<u32> = auto_set.iter().copied().collect();
+        auto_nodes.sort_unstable();
+        let mut final_set = auto_set;
+        let mut unmapped = Vec::new();
+
+        if let Some(ov) = asset.node_overrides.iter().find(|o| o.interface_name == iface.name) {
+            let exact_topo = ov.topology_hash == Some(topo_hash);
+            if exact_topo {
+                for &rm in &ov.remove_nodes {
+                    if (rm as usize) < mesh.nodes.len() {
+                        final_set.remove(&rm);
+                    } else {
+                        unmapped.push(format!("override remove node {rm} out of range"));
+                    }
+                }
+                for &ad in &ov.add_nodes {
+                    if (ad as usize) < mesh.nodes.len() {
+                        final_set.insert(ad);
+                    } else {
+                        unmapped.push(format!("override add node {ad} out of range"));
+                    }
+                }
+            } else {
+                // Topology changed: re-snap overrides spatially via a grid within `0.25 * mean_edge`.
+                let cell = snap_tol.max(1e-9);
+                let cell_of = |p: V3| -> [i32; 3] {
+                    [
+                        (p[0] / cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+                        (p[1] / cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+                        (p[2] / cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+                    ]
+                };
+                let mut node_grid: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+                if iface.surface_only && pdim == fe::PartDim::Solid {
+                    let mut seen = HashSet::new();
+                    for f in &rb_facets {
+                        for &ni in &f.nodes {
+                            if seen.insert(ni) {
+                                node_grid.entry(cell_of(mesh.nodes[ni as usize])).or_default().push(ni);
+                            }
+                        }
+                    }
+                } else {
+                    for (ni, &p) in mesh.nodes.iter().enumerate() {
+                        node_grid.entry(cell_of(p)).or_default().push(ni as u32);
+                    }
+                }
+                let find_nearest = |pos: V3| -> Option<(u32, f64)> {
+                    let c = cell_of(pos);
+                    let mut best: Option<(u32, f64)> = None;
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                if let Some(cand) = node_grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                                    for &ni in cand {
+                                        let d = dist(mesh.nodes[ni as usize], pos);
+                                        if d <= snap_tol && best.is_none_or(|(bn, bd)| (d, ni) < (bd, bn)) {
+                                            best = Some((ni, d));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    best
+                };
+                if !ov.remove_positions.is_empty() {
+                    for &pos in &ov.remove_positions {
+                        if let Some((nid, _)) = find_nearest(pos) {
+                            final_set.remove(&nid);
+                        } else {
+                            unmapped.push(format!(
+                                "remove override near ({:.4}, {:.4}, {:.4}) exceeded snap tolerance {:.4}",
+                                pos[0], pos[1], pos[2], snap_tol
+                            ));
+                        }
+                    }
+                } else {
+                    for &rm in &ov.remove_nodes {
+                        unmapped.push(format!("topology changed: remove node {rm} had no stored position"));
+                    }
+                }
+                if !ov.add_positions.is_empty() {
+                    for &pos in &ov.add_positions {
+                        if let Some((nid, _)) = find_nearest(pos) {
+                            final_set.insert(nid);
+                        } else {
+                            unmapped.push(format!(
+                                "add override near ({:.4}, {:.4}, {:.4}) exceeded snap tolerance {:.4}",
+                                pos[0], pos[1], pos[2], snap_tol
+                            ));
+                        }
+                    }
+                } else {
+                    for &ad in &ov.add_nodes {
+                        unmapped.push(format!("topology changed: add node {ad} had no stored position"));
+                    }
+                }
+            }
+        }
+
+        let mut nodes: Vec<u32> = final_set.into_iter().collect();
+        nodes.sort_unstable();
+
+        // Update facet membership only if overrides actually changed node membership
+        if nodes != auto_nodes {
+            facet_set.clear();
+            let final_lookup: HashSet<u32> = nodes.iter().copied().collect();
+            let mut raw_fs = Vec::new();
+            for (fi, f) in rb_facets.iter().enumerate() {
+                if f.nodes[..nc].iter().all(|n| final_lookup.contains(n)) {
+                    raw_fs.push(fi);
+                }
+            }
+            facet_set.extend(dedup_facets_preserving(
+                mesh,
+                &rb_facets,
+                raw_fs,
+                nc,
+                &auto_facet_by_key,
+                &pref_regions,
+                &pref_normals,
+            ));
+        }
+        let mut facets: Vec<usize> = facet_set.into_iter().collect();
+        facets.sort_unstable();
+
+        out.push(ResolvedInterface {
+            name: iface.name.clone(),
+            nodes,
+            auto_nodes,
+            facets,
+            unmapped_overrides: unmapped,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::convert::{box3d, line1d, rect2d};
+
+    #[test]
+    fn auto_mesh_presets_scale_and_refine_monotonically() {
+        let env = ParamEnv::new();
+        // Test across 3 orders of magnitude (5 mm, 0.2 m, 10 m) plus a thin plate
+        let cases = [
+            box3d("small_5mm", [0.0; 3], [0.005, 0.005, 0.005], [0.0; 3]),
+            box3d("med_20cm", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]),
+            box3d("large_10m", [0.0; 3], [10.0, 10.0, 10.0], [0.0; 3]),
+            box3d("thin_plate", [0.0; 3], [1.0, 0.5, 0.02], [0.0; 3]),
+        ];
+        for asset in &cases {
+            let outcome = eval_asset_cached(asset, &env, None).unwrap();
+            let mut prev_size = f64::INFINITY;
+            let mut prev_min = f64::INFINITY;
+            let mut prev_growth = f64::INFINITY;
+            for preset in MeshPreset::ALL {
+                let (sz, msz, gr) = auto_mesh_params(asset.dim, &outcome, ElemShape::Tet4, preset);
+                assert!(sz > 0.0 && msz > 0.0 && msz <= sz, "invalid sizes for {}: ({sz}, {msz})", asset.name);
+                assert!(sz < prev_size, "size must strictly decrease across presets on {}", asset.name);
+                assert!(msz <= prev_min, "min_size must not increase across presets on {}", asset.name);
+                assert!(gr < prev_growth, "growth must strictly decrease across presets on {}", asset.name);
+                prev_size = sz;
+                prev_min = msz;
+                prev_growth = gr;
+            }
+        }
+        // Thin plate Medium min_size should adapt to the 0.02 m thickness (<= 0.015 m)
+        let plate = box3d("thin_plate", [0.0; 3], [1.0, 0.5, 0.02], [0.0; 3]);
+        let plate_out = eval_asset_cached(&plate, &env, None).unwrap();
+        let (p_sz, p_msz, _) = auto_mesh_params(GeomDim::D3, &plate_out, ElemShape::Tet4, MeshPreset::Medium);
+        assert!(p_msz <= 0.015 && p_msz < p_sz, "thin plate min_size should resolve thickness: ({p_sz}, {p_msz})");
+
+        // Verify 1D, 2D, and 3D Medium preset actually produce valid positive-Jacobian meshes
+        for (mut asset, shape) in [
+            (line1d("beam", [0.0; 3], [2.0, 0.0, 0.0]), ElemShape::Seg2),
+            (rect2d("shell", [0.0, 0.0], [1.0, 0.4], 0.0), ElemShape::Tri3),
+            (box3d("block", [1.5, -0.5, 0.25], [0.005, 0.005, 0.005], [0.0; 3]), ElemShape::Tet4),
+        ] {
+            asset.mesh_spec = Some(MeshSpec {
+                shape,
+                preset: Some(MeshPreset::Medium),
+                ..Default::default()
+            });
+            let mesh = mesh_asset(&asset, &env).unwrap();
+            let qual = compute_mesh_quality(&mesh);
+            assert!(qual.n_elems > 0, "expected elements for {}", asset.name);
+            assert!(qual.min_jacobian > 0.0, "expected positive Jacobian for {}, got {}", asset.name, qual.min_jacobian);
+        }
+    }
+
+    #[test]
+    fn custom_spec_without_preset_honors_explicit_sizes() {
+        let env = ParamEnv::new();
+        let asset = box3d("explicit", [0.0; 3], [0.4, 0.2, 0.2], [0.0; 3]);
+        let outcome = eval_asset_cached(&asset, &env, None).unwrap();
+        let spec = MeshSpec {
+            shape: ElemShape::Tet4,
+            preset: None,
+            size: 0.08,
+            min_size: 0.04,
+            growth: 1.45,
+            ..Default::default()
+        };
+        let eff = resolve_mesh_params(GeomDim::D3, &outcome, &spec);
+        assert!((eff.size - 0.08).abs() < 1e-12);
+        assert!((eff.min_size - 0.04).abs() < 1e-12);
+        assert!((eff.growth - 1.45).abs() < 1e-12);
+    }
+
+    #[test]
+    fn adaptive_retry_recovers_from_overly_coarse_size() {
+        let env = ParamEnv::new();
+        let mut asset = box3d("retry_cyl", [0.0; 3], [0.2, 0.2, 0.04], [0.0; 3]);
+        asset.features[0].shape = crate::geom::GeomOp::Cylinder {
+            a: crate::geom::v3_num([0.0, 0.0, -0.02]),
+            b: crate::geom::v3_num([0.0, 0.0, 0.02]),
+            radius: crate::geom::ParamNum::Num(0.05),
+        };
+        // Overly coarse size relative to radius=0.05, height=0.04; adaptive retry with auto_refine recovers
+        let spec = MeshSpec {
+            shape: ElemShape::Hex8,
+            preset: None,
+            size: 0.12,
+            min_size: 0.12,
+            growth: 1.5,
+            auto_refine: true,
+            ..Default::default()
+        };
+        let mesh = mesh_asset_with_spec(&asset, &spec, &env, None, None).unwrap();
+        assert!(!mesh.elems.is_empty(), "adaptive retry should produce non-empty mesh");
+        assert!(
+            mesh.warnings.iter().any(|w| w.contains("refined")),
+            "expected adaptive retry warning in mesh.warnings, got: {:?}",
+            mesh.warnings
+        );
+    }
+}

@@ -15,7 +15,8 @@ fn rotor_torque_yaws_its_mount() {
     }
     let mut b = B::new("Rotor yaw reaction", "");
     let g = b.add("ground", "Ground", 0.0, 0.0, &[]);
-    let fr = b.add("body", "Frame", 100.0, 0.0, &[("size", v3(0.06, 0.06, 0.02)), ("mass_mode", ch("Given mass and inertia")), ("mass", n(0.5)), ("inertia", v3(I, I, I))]);
+    let fr = b.add("body", "Frame", 100.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(0.5)), ("inertia", v3(I, I, I))]);
+    b.set_geom(fr, box_asset("Frame", [0.0; 3], [0.06, 0.06, 0.02], [0.0; 3]));
     let j = b.add("revolute", "Yaw bearing", 200.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
     b.con(j, "A", fr, "frame");
     b.con(j, "B", g, "frame");
@@ -24,8 +25,9 @@ fn rotor_torque_yaws_its_mount() {
         "Air",
         0.0,
         100.0,
-        &[("dim", ch("3D (D3Q19)")), ("size", v3(0.6, 0.6, 0.6)), ("cells", i(48)), ("u_inf", f(FnSpec::Const { v: 0.0 })), ("frame_px", i(16)), ("vol_cells", i(0))],
+        &[("dim", ch("3D (D3Q19)")), ("cells", i(48)), ("u_inf", f(FnSpec::Const { v: 0.0 })), ("frame_px", i(16)), ("vol_cells", i(0))],
     );
+    b.set_geom(d, box_asset("Air", [0.0; 3], [0.6, 0.6, 0.6], [0.0; 3]));
     let r = b.add(
         "cfd_rotor",
         "Prop",

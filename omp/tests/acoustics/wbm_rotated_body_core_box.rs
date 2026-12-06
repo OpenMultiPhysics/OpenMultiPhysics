@@ -13,7 +13,8 @@ use crate::common::*;
 
 fn levels(rot_z: f64, force: [f64; 3], mic: &str) -> (Vec<f64>, Vec<f64>) {
     let mut b = B::new("bar", "");
-    let bar = b.add("body", "Bar", 200.0, 100.0, &[("shape", ch("Box")), ("size", v3(0.4, 0.06, 0.06)), ("density", n(1000.0)), ("rot", v3(0.0, 0.0, rot_z))]);
+    let bar = b.add("body", "Bar", 200.0, 100.0, &[("density", n(1000.0)), ("rot", v3(0.0, 0.0, rot_z))]);
+    b.set_geom(bar, box_asset("Bar", [0.0; 3], [0.4, 0.06, 0.06], [0.0; 3]));
     let fo = b.add("force", "Shaker", 50.0, 100.0, &[("dir", v3(force[0], force[1], force[2]))]);
     b.con(fo, "to", bar, "frame");
     let ac = b.add(

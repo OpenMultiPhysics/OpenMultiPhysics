@@ -24,13 +24,14 @@ fn hertz_static_indentation() {
         let delta = (9.0 * force * force / (16.0 * e_star * e_star * radius)).cbrt();
         let mut bld = B::new("hertz indentation", "");
         bld.add("floor", "Floor", 0.0, 0.0, &[("restitution", n(0.0)), ("friction", n(0.5)), ("young", n(young))]);
-        bld.add(
+        let ball = bld.add(
             "body",
             "Ball",
             100.0,
             0.0,
-            &[("shape", ch("Sphere")), ("radius", n(radius)), ("density", n(rho)), ("pos", v3(0.0, 0.0, radius)), ("collide", b(true)), ("restitution", n(0.0)), ("friction", n(0.5)), ("young", n(young))],
+            &[("density", n(rho)), ("pos", v3(0.0, 0.0, radius)), ("collide", b(true)), ("restitution", n(0.0)), ("friction", n(0.5)), ("young", n(young))],
         );
+        bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], radius));
         let mut p = bld.p;
         p.study.t_end = t_end;
         p.study.dt = 1e-4;

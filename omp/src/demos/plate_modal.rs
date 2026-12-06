@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{Selector, Shape};
+use crate::geom::{GeomOp, convert::rect_edge_interfaces};
+use crate::library::Domain;
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
@@ -8,7 +9,15 @@ pub fn build() -> Project {
         "Clamped plate modes",
         "Aluminium plate 0.6 × 0.4 × 4 mm clamped along edge x0 by a Fixed Support (Reissner 4-node shells). Kirchhoff theory: f1 ≈ 0.56/L²·√(D/ρh) ≈ 9.7 Hz (D = Eh³/(12(1−ν²))).",
     );
-    let pl = b.add("plate", "Plate", 300.0, 200.0, &[("lx", n(0.6)), ("ly", n(0.4)), ("nx", i(12)), ("ny", i(8)), ("t", n(0.004))]);
+    let pl = b.add("fe_shell", "Plate", 300.0, 200.0, &[("element", ch("Reissner shell (4-node)")), ("t", n(0.004))]);
+    b.set_geom(
+        pl,
+        shell_asset(
+            vec![geom_union(GeomOp::Rect { center: pv2([0.3, 0.2]), size: pv2([0.6, 0.4]), angle_deg: pnum(0.0) })],
+            rect_edge_interfaces([0.3, 0.2], [0.6, 0.4], 0.0, ["edge x0", "edge x1", "edge y0", "edge y1"], Some(Domain::Mech)),
+            0.05,
+        ),
+    );
     b.fix(pl, "edge x0", 120.0, 200.0);
     let s = &mut b.p.study;
     s.kind = StudyKind::Modal;

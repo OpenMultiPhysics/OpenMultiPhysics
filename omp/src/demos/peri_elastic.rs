@@ -1,5 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomEntityKind, GeomInterfaceDef, GeomSelector};
+use crate::library::Domain;
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 pub fn build() -> Project {
@@ -20,7 +22,8 @@ pub fn build() -> Project {
 #[allow(clippy::too_many_arguments)]
 pub fn peri_impact(title: &str, desc: &str, material: &str, e: f64, max_stretch: f64, spacing: f64, v: f64, t_end: f64, dt: f64) -> Project {
     let mut b = B::new(title, desc);
-    b.add("floor", "Floor", 520.0, 360.0, &[("height", n(-2.6)), ("size", n(6.0)), ("friction", n(0.2)), ("young", n(1e8))]);
+    let floor = b.add("floor", "Floor", 520.0, 360.0, &[("friction", n(0.2)), ("young", n(1e8))]);
+    b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -2.7], [12.0, 12.0, 0.2], [0.0; 3]));
     let slab = b.add(
         "peri_solid",
         "Slab",
@@ -32,24 +35,32 @@ pub fn peri_impact(title: &str, desc: &str, material: &str, e: f64, max_stretch:
             ("damping", n(1e-4)),
             ("max_stretch", n(max_stretch)),
             ("density", n(1000.0)),
-            ("size", v3(3.0, 3.0, 1.5)),
             ("pos", v3(0.0, 0.0, 1.0)),
             ("spacing", n(spacing)),
             ("horizon", n(1.6)),
             ("collision", n(0.4)),
-            ("region_lo", v3(-10.0, -10.0, -10.0)),
-            ("region_hi", v3(-1.3, 10.0, 10.0)),
             ("young", n(1e8)),
         ],
     );
+    let mut slab_asset = box_asset("Slab", [0.0; 3], [3.0, 3.0, 1.5], [0.0; 3]);
+    slab_asset.interfaces = vec![GeomInterfaceDef {
+        name: "region".into(),
+        entity_kind: GeomEntityKind::Volume,
+        selectors: vec![GeomSelector::Box { min: [-10.0, -10.0, -10.0], max: [-1.3, 10.0, 10.0] }],
+        surface_only: false,
+        frame_axis: None,
+        default_domain: Some(Domain::Mech),
+    }];
+    b.set_geom(slab, slab_asset);
     b.fix(slab, "region", 100.0, 200.0);
-    b.add(
+    let sphere = b.add(
         "body",
         "Sphere",
         520.0,
         120.0,
-        &[("shape", ch("Sphere")), ("radius", n(0.7)), ("density", n(7000.0)), ("pos", v3(0.0, 0.0, 2.9)), ("vel", v3(0.0, 0.0, v)), ("collide", Value::Bool(true)), ("young", n(1e8)), ("friction", n(0.2))],
+        &[("density", n(7000.0)), ("pos", v3(0.0, 0.0, 2.9)), ("vel", v3(0.0, 0.0, v)), ("collide", Value::Bool(true)), ("young", n(1e8)), ("friction", n(0.2))],
     );
+    b.set_geom(sphere, sphere_asset("Sphere", [0.0; 3], 0.7));
     let s = &mut b.p.study;
     s.t_end = t_end;
     s.dt = dt;

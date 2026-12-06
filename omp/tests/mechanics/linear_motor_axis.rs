@@ -9,8 +9,10 @@ fn linear_motor_axis() {
     let (m, force) = (2.0, 10.0);
     let mut bld = B::new("linear motors", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let s1 = bld.add("body", "Slider", 100.0, 0.0, &[("size", v3(0.1, 0.1, 0.1)), ("mass", n(1.0)), ("pos", v3(0.0, 0.0, 0.0))]);
-    let s2 = bld.add("body", "Pushed", 100.0, 100.0, &[("size", v3(0.1, 0.1, 0.1)), ("mass", n(m)), ("pos", v3(1.0, 0.0, 0.0))]);
+    let s1 = bld.add("body", "Slider", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(1.0)), ("pos", v3(0.0, 0.0, 0.0))]);
+    bld.set_geom(s1, box_asset("Slider", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
+    let s2 = bld.add("body", "Pushed", 100.0, 100.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(1.0, 0.0, 0.0))]);
+    bld.set_geom(s2, box_asset("Pushed", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
     let m1 = bld.add("motor_lin", "Position", 50.0, 0.0, &[("mode", ch("Position")), ("axis", v3(1.0, 0.0, 0.0)), ("fn", f(FnSpec::Ramp { y0: 0.0, slope: 0.3 }))]);
     let m2 = bld.add("motor_lin", "Force", 50.0, 100.0, &[("mode", ch("Force")), ("axis", v3(0.0, 1.0, 0.0)), ("fn", f(FnSpec::Const { v: force }))]);
     bld.con(m1, "slider", s1, "frame");

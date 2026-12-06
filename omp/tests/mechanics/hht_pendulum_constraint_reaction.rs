@@ -20,7 +20,8 @@ fn hht_pendulum_constraint_reaction() {
     for integrator in [Integrator::Hht, Integrator::Newmark] {
         let mut bld = B::new("hinged sphere", "");
         let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-        let ball = bld.add("body", "Ball", 100.0, 0.0, &[("shape", ch("Sphere")), ("radius", n(r)), ("density", n(rho)), ("pos", v3(l, 0.0, 0.0))]);
+        let ball = bld.add("body", "Ball", 100.0, 0.0, &[("density", n(rho)), ("pos", v3(l, 0.0, 0.0))]);
+        bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], r));
         let j = bld.add("revolute", "Hinge", 50.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
         bld.con(j, "A", ball, "frame");
         bld.con(j, "B", gnd, "frame");

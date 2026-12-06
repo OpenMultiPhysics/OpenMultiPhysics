@@ -377,26 +377,29 @@ pub fn mesh_asset_with_spec_cancel(
     Err(fe::CANCELLED.into())
 }
 
-fn mesh_has_invalid_hex(m: &Mesh) -> bool {
+fn count_invalid_hex(m: &Mesh) -> usize {
     if m.shape.linear() != ElemShape::Hex8 {
-        return false;
+        return 0;
     }
-    m.elems.iter().any(|e| {
-        if e.len() < 8 {
-            return true;
-        }
-        let pts = [
-            m.nodes[e[0] as usize],
-            m.nodes[e[1] as usize],
-            m.nodes[e[2] as usize],
-            m.nodes[e[3] as usize],
-            m.nodes[e[4] as usize],
-            m.nodes[e[5] as usize],
-            m.nodes[e[6] as usize],
-            m.nodes[e[7] as usize],
-        ];
-        hex_gauss_jacobian(&pts) <= 0.0
-    })
+    m.elems
+        .iter()
+        .filter(|e| {
+            if e.len() < 8 {
+                return true;
+            }
+            let pts = [
+                m.nodes[e[0] as usize],
+                m.nodes[e[1] as usize],
+                m.nodes[e[2] as usize],
+                m.nodes[e[3] as usize],
+                m.nodes[e[4] as usize],
+                m.nodes[e[5] as usize],
+                m.nodes[e[6] as usize],
+                m.nodes[e[7] as usize],
+            ];
+            hex_gauss_jacobian(&pts) <= 0.0
+        })
+        .count()
 }
 
 fn is_retryable_mesh_err(e: &str) -> bool {
@@ -419,14 +422,15 @@ fn build_mesh_from_outcome(
         return Err(fe::CANCELLED.into());
     }
     let first = build_mesh_once(asset, outcome, params, env, spec, cancel);
-    let mut best_fallback: Option<Arc<Mesh>> = None;
+    let mut best_fallback: Option<(usize, Arc<Mesh>)> = None;
     let first_err: String;
 
     match first {
-        Ok(m) if !m.elems.is_empty() && !(spec.auto_refine && mesh_has_invalid_hex(&m)) => {
-            return Ok(m);
-        }
         Ok(m) => {
+            let n_inv = if spec.auto_refine { count_invalid_hex(&m) } else { 0 };
+            if !m.elems.is_empty() && n_inv == 0 {
+                return Ok(m);
+            }
             if !spec.auto_refine {
                 return if m.elems.is_empty() {
                     Err("mesher produced zero elements".into())
@@ -435,7 +439,7 @@ fn build_mesh_from_outcome(
                 };
             }
             if !m.elems.is_empty() {
-                best_fallback = Some(m);
+                best_fallback = Some((n_inv, m));
                 first_err = "mesh contained inverted hexahedral element(s)".into();
             } else {
                 first_err = "mesher produced zero elements".into();
@@ -451,57 +455,56 @@ fn build_mesh_from_outcome(
 
     // Progressive adaptive retry ladder: tighten size, min_size, and growth rate up to 3 times
     // when initial meshing fails with a size/thinness error or inverted hexahedral elements.
+    // For thin-walled solids (e.g., L-brackets whose outer AABB is much larger than the plate
+    // wall), use the hydraulic feature thickness `t_feat` so a single retry lands directly on a
+    // size that fits an interior hexahedral core (`h <= 0.35 * t_feat` guarantees `t - 0.8h >= 2h`
+    // under any lattice shift) without wasting retries or exploding element counts.
+    let (_, _, t_feat) = outcome_geom_scales(asset.dim, outcome);
+    let vol = outcome.preview.props.volume;
+    let is_hex = params.shape.linear() == ElemShape::Hex8;
+    let max_auto_hex_elems: f64 = if params.shape == ElemShape::Hex20 { 12_000.0 } else { 40_000.0 };
+
     let mut last_err = first_err.clone();
     let mut trial = *params;
     for attempt in 1..=3 {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(fe::CANCELLED.into());
         }
-        trial.size = (trial.size * 0.5).max(1e-6);
+        let scale = if is_hex && !last_err.contains("too thin for hexahedra") { 0.65 } else { 0.5 };
+        trial.size = (trial.size * scale).max(1e-6);
         if last_err.contains("too thin for hexahedra") {
-            let mut lo = [f64::INFINITY; 3];
-            let mut hi = [f64::NEG_INFINITY; 3];
-            for &p in &outcome.preview.verts {
-                if p.iter().all(|v| v.is_finite()) {
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(p[k]);
-                        hi[k] = hi[k].max(p[k]);
-                    }
-                }
-            }
-            if !lo[0].is_finite() {
-                for (_, s) in &outcome.regions_3d {
-                    let bb = s.bbox();
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(bb.lo[k]);
-                        hi[k] = hi[k].max(bb.hi[k]);
-                    }
-                }
-            }
-            if lo.iter().all(|v| v.is_finite()) && hi.iter().all(|v| v.is_finite()) {
-                let min_extent = (0..3)
-                    .map(|k| hi[k] - lo[k])
-                    .filter(|&e| e > 0.0)
-                    .fold(f64::INFINITY, f64::min);
-                if min_extent.is_finite() {
-                    trial.size = trial.size.min((0.38 * min_extent).max(1e-6));
-                }
+            let thin_cap = (0.35 * t_feat).max(1e-6);
+            trial.size = trial.size.min(thin_cap);
+            if params.min_size > 0.0 && params.min_size < params.size {
+                trial.size = trial.size.min(params.min_size);
             }
         }
-        trial.min_size = (trial.min_size * 0.5).max(1e-7).min(trial.size);
+        trial.min_size = (trial.min_size * scale).max(1e-7).min(trial.size);
         trial.growth = (trial.growth - 0.08).max(1.12);
 
+        if is_hex
+            && best_fallback.is_some()
+            && vol.is_finite()
+            && vol > 0.0
+            && vol / (trial.size * trial.size * trial.size) > max_auto_hex_elems
+        {
+            break;
+        }
+
         match build_mesh_once(asset, outcome, &trial, env, spec, cancel) {
-            Ok(mut m_arc) if !m_arc.elems.is_empty() && !mesh_has_invalid_hex(&m_arc) => {
-                Arc::make_mut(&mut m_arc).warnings.push(format!(
-                    "auto-mesher refined element size {:.4} -> {:.4} m (attempt {attempt}) to recover a valid mesh",
-                    params.size, trial.size
-                ));
-                return Ok(m_arc);
-            }
-            Ok(m) => {
-                if !m.elems.is_empty() && best_fallback.is_none() {
-                    best_fallback = Some(m);
+            Ok(mut m_arc) => {
+                let n_inv = count_invalid_hex(&m_arc);
+                if !m_arc.elems.is_empty() && n_inv == 0 {
+                    Arc::make_mut(&mut m_arc).warnings.push(format!(
+                        "auto-mesher refined element size {:.4} -> {:.4} m (attempt {attempt}) to recover a valid mesh",
+                        params.size, trial.size
+                    ));
+                    return Ok(m_arc);
+                }
+                if !m_arc.elems.is_empty()
+                    && best_fallback.as_ref().is_none_or(|(prev_inv, _)| n_inv < *prev_inv)
+                {
+                    best_fallback = Some((n_inv, m_arc));
                 }
                 last_err = if best_fallback.is_some() {
                     "mesh contained inverted hexahedral element(s)".into()
@@ -518,7 +521,7 @@ fn build_mesh_from_outcome(
         }
     }
 
-    if let Some(mut m_arc) = best_fallback {
+    if let Some((_, mut m_arc)) = best_fallback {
         Arc::make_mut(&mut m_arc).warnings.push(
             "auto-mesher retries could not eliminate all inverted hexahedra; try a finer preset or tetrahedral elements"
                 .into(),

@@ -2473,10 +2473,32 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
     if let Some(orig) = &asset.mesh_spec
         && orig.shape != target_shape
     {
-        cx.log.push(format!(
-            "{name}: Geometry Asset '{}' MeshSpec shape ({:?}) differs from component element '{label}' ({:?}); meshing with {:?}",
-            asset.name, orig.shape, target_shape, target_shape
-        ));
+        // A graded tetrahedral MeshSpec stores the coarse interior size in `size` and the
+        // feature-resolving surface size in `min_size`. Uniform hexahedral meshing ignores
+        // `min_size`, so switching from graded tetrahedra to hexahedra (e.g. across parameterized
+        // cases) starts from `min_size` instead of the coarse interior size.
+        if orig.shape.linear() == ElemShape::Tet4
+            && target_shape.linear() == ElemShape::Hex8
+            && spec.preset.is_none()
+            && spec.min_size > 0.0
+            && spec.min_size < spec.size
+        {
+            cx.log.push(format!(
+                "{name}: Geometry Asset '{}' MeshSpec is graded {:?} (size {}, min_size {}); meshing uniform {:?} with element size {} m",
+                asset.name,
+                orig.shape,
+                crate::model::fmt_num(spec.size),
+                crate::model::fmt_num(spec.min_size),
+                target_shape,
+                crate::model::fmt_num(spec.min_size)
+            ));
+            spec.size = spec.min_size;
+        } else {
+            cx.log.push(format!(
+                "{name}: Geometry Asset '{}' MeshSpec shape ({:?}) differs from component element '{label}' ({:?}); meshing with {:?}",
+                asset.name, orig.shape, target_shape, target_shape
+            ));
+        }
     }
     spec.shape = target_shape;
 

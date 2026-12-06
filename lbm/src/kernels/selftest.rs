@@ -15,21 +15,31 @@ use std::time::Instant;
 use cubecl::prelude::*;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_MS, TYPE_S, is_fluid_or_ms};
+use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S, is_fluid_or_ms};
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s, encode_fp16s};
 use crate::gpu::devices::{DeviceInfo, enumerate_devices};
 use crate::gpu::memory::{init_client, refine_capabilities};
 use crate::gpu::runtime::available_runtimes;
 use crate::gpu::staging::HostStaging;
+use crate::host::react::{CH_NT, cpu_react_cell};
 use crate::kernels::core::{
     CoreLaunchCfg, compute_max_speed_host, host_compute_pool_budget, launch_init_equilibrium,
     launch_max_speed_sq, launch_stream_collide, launch_update_fields,
 };
+use crate::kernels::omp_ibm::{
+    IbmKinematicsCfg, launch_ibm_enclosed, launch_ibm_force, launch_ibm_spread,
+};
+use crate::kernels::omp_react::launch_ch_react;
+use crate::kernels::omp_scalars::{
+    ScalarsLaunchCfg, launch_sc_bflux, launch_sc_mass, launch_sc_set, launch_sc_step,
+};
+use crate::kernels::omp_thermal::check_omp_thermal_phase5;
+use crate::kernels::thermal::{ThermalLaunchCfg, check_thermal_phase5, launch_thermal_init_equil};
 use crate::kernels::voxel::{
     launch_add_mass, launch_force_cells, launch_pool_cells, launch_refill, launch_set_u_cells,
     launch_update_moving_flags, launch_voxelize_mesh_box, launch_voxelize_poly_box, launch_wall_dv,
 };
-use crate::lattice::LatticeKind;
+use crate::lattice::{LatticeKind, ThermalLatticeKind};
 
 const SELFTEST_ELEMS: usize = 4096;
 const WORKGROUP_SIZE: u32 = 256;
@@ -205,6 +215,18 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
 
     // Phase 3 voxelizer, TYPE_MS, Wen (2014) momentum exchange, pool, wall_dv, refill, add_mass
     check_voxel_phase3(&client, dev, caps.shader_f16)?;
+
+    // Phase 5 thermal, omp_thermal, omp_ibm, omp_scalars, and omp_react kernel checks
+    check_thermal_phase5(&client).map_err(|e| format!("device {} thermal_phase5: {e}", dev.id))?;
+    println!("  [PASS] thermal_phase5: D2Q5 diffusion/Dirichlet + D3Q19/D3Q7 Boussinesq");
+
+    check_omp_thermal_phase5(&client)
+        .map_err(|e| format!("device {} omp_thermal_phase5: {e}", dev.id))?;
+    println!("  [PASS] omp_thermal_phase5: shell_step + pool_thermal + moving_heat + wall_dv + trefill + add_heat");
+
+    check_ibm_phase5(&client, dev, caps.shader_float32_atomic)?;
+    check_scalars_phase5(&client, dev)?;
+    check_react_phase5(&client, dev, caps.shader_float32_atomic)?;
 
     Ok(())
 }
@@ -1088,5 +1110,362 @@ fn check_moving_solid_kernels(
         ));
     }
 
+    Ok(())
+}
+
+fn check_ibm_phase5(
+    client: &Client,
+    dev: &DeviceInfo,
+    native_f32_atomic: bool,
+) -> Result<(), String> {
+    let (nx, ny, nz) = (16_u32, 16_u32, 1_u32);
+    let n_cells = (nx * ny * nz) as usize;
+    let cfg = CoreLaunchCfg {
+        lattice: LatticeKind::D2Q9,
+        fp16s: false,
+        les: false,
+        nx,
+        ny,
+        nz,
+        tau0: 0.8_f32,
+        f_vol: [0.0; 3],
+    };
+
+    let fi = HostStaging::upload_slice(client, &vec![0.0_f32; cfg.q() * n_cells]);
+    let flags = HostStaging::upload_slice(client, &vec![CELL_FLUID; n_cells]);
+    let rho = HostStaging::upload_slice(client, &vec![1.0_f32; n_cells]);
+    let mut u_host = vec![0.0_f32; 3 * n_cells];
+    u_host[0..n_cells].fill(0.05_f32);
+    let u = HostStaging::upload_slice(client, &u_host);
+    let f_field = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_cells]);
+
+    launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+
+    // Closed 2D circle of 16 outward markers around (8.0, 8.0) of radius R = 3.0.
+    let nm = 16_u32;
+    let rad = 3.0_f32;
+    let ds = 2.0_f32 * std::f32::consts::PI * rad / (nm as f32);
+    let mut mk_host = Vec::with_capacity((nm as usize) * 10);
+    let mut mf_host = Vec::with_capacity((nm as usize) * 6);
+    let mut pts_host = Vec::with_capacity((nm as usize) * 6);
+    for i in 0..nm as usize {
+        let th = (i as f32) * 2.0_f32 * std::f32::consts::PI / (nm as f32);
+        let (nx_m, ny_m) = (th.cos(), th.sin());
+        let px = 8.0_f32 + rad * nx_m;
+        let py = 8.0_f32 + rad * ny_m;
+        mk_host.extend_from_slice(&[px, py, 0.5, 0.0, 0.0, 0.0, ds, nx_m, ny_m, 0.0]);
+        mf_host.extend_from_slice(&[0.0, 0.0, 0.0, px, py, 0.5]);
+        pts_host.extend_from_slice(&[px, py, 0.5, ds * nx_m, ds * ny_m, 0.0]);
+    }
+
+    let mk = HostStaging::upload_slice(client, &mk_host);
+    let mfn = HostStaging::upload_slice(client, &vec![0.0_f32; (nm as usize) * 8]);
+    let mf = HostStaging::upload_slice(client, &mf_host);
+    let ms = HostStaging::upload_slice(client, &vec![0.0_f32; (nm as usize) * 5]);
+    let tot = HostStaging::upload_slice(client, &vec![0.0_f32; 6]);
+    let kin = IbmKinematicsCfg {
+        nm,
+        c0: [8.0, 8.0, 0.5],
+        v: [0.0; 3],
+        w: [0.0; 3],
+        k: 0.0,
+    };
+
+    launch_ibm_force(
+        client, cfg, 0, &fi, &rho, &u, &flags, &f_field, &mk, &mfn, &mf, kin, 1.0, 4, 2.0,
+    );
+    launch_ibm_spread(
+        client,
+        cfg,
+        native_f32_atomic,
+        &flags,
+        &f_field,
+        &mk,
+        &mfn,
+        &mf,
+        &ms,
+        &tot,
+        kin,
+        false,
+        true,
+    );
+
+    let pts = HostStaging::upload_slice(client, &pts_host);
+    let b0 = [3_i32, 3_i32, 0_i32];
+    let bn = [11_u32, 11_u32, 1_u32];
+    let n_groups = (bn[0] * bn[1] * bn[2]).div_ceil(64);
+    let out_red = HostStaging::upload_slice(client, &vec![0.0_f32; (n_groups as usize) * 7]);
+    let launched_groups = launch_ibm_enclosed(
+        client,
+        cfg,
+        0,
+        &fi,
+        &rho,
+        &u,
+        &flags,
+        &f_field,
+        &pts,
+        nm,
+        [8.0, 8.0, 0.5],
+        b0,
+        bn,
+        &out_red,
+    );
+    HostStaging::sync(client)?;
+
+    let tot_host: Vec<f32> = HostStaging::read_typed(client, tot)?;
+    let red_host: Vec<f32> = HostStaging::read_typed(client, out_red)?;
+    let mut enc_vol = 0.0_f64;
+    for g in 0..launched_groups as usize {
+        enc_vol += red_host[7 * g] as f64;
+    }
+
+    // Stream flow (+x = +0.05) pushes stationary markers in +x => tot[0] > 0.
+    // Enclosed circle area pi * R^2 = 28.27 cells^2 (within diffuse-band discretization tolerance).
+    if !(tot_host[0] > 0.0 && tot_host[0].is_finite() && tot_host[1].abs() < 1e-4) {
+        return Err(format!(
+            "device {} omp_ibm force/spread unexpected tot=({:?})",
+            dev.id, tot_host
+        ));
+    }
+    let expected_area = std::f64::consts::PI * (rad as f64) * (rad as f64);
+    if (enc_vol - expected_area).abs() > 4.0 {
+        return Err(format!(
+            "device {} omp_ibm_enclosed area mismatch: got={enc_vol:.3}, expected~{expected_area:.3}",
+            dev.id
+        ));
+    }
+
+    println!(
+        "  [PASS] omp_ibm_phase5: drag_fx={:.5}, enclosed_area={enc_vol:.2} (expected {expected_area:.2})",
+        tot_host[0]
+    );
+    Ok(())
+}
+
+fn check_scalars_phase5(client: &Client, dev: &DeviceInfo) -> Result<(), String> {
+    let (nx, ny, nz) = (12_u32, 6_u32, 1_u32);
+    let n_cells = (nx * ny * nz) as usize;
+    let cfg = CoreLaunchCfg {
+        lattice: LatticeKind::D2Q9,
+        fp16s: false,
+        les: false,
+        nx,
+        ny,
+        nz,
+        tau0: 0.8_f32,
+        f_vol: [0.0; 3],
+    };
+    let sc_cfg = ScalarsLaunchCfg {
+        ns: 1,
+        nt: 1,
+        d_y: 0.01,
+        d_t: 0.01,
+    };
+
+    let mut flags_host = vec![CELL_FLUID; n_cells];
+    let mut bcells_host = Vec::new();
+    for y in 0..ny as usize {
+        flags_host[y * (nx as usize)] = TYPE_E;
+        bcells_host.push((y * (nx as usize) + 1) as u32);
+    }
+
+    let fi = HostStaging::upload_slice(client, &vec![0.0_f32; cfg.q() * n_cells]);
+    let flags = HostStaging::upload_slice(client, &flags_host);
+    let rho = HostStaging::upload_slice(client, &vec![1.0_f32; n_cells]);
+    let mut u_host = vec![0.0_f32; 3 * n_cells];
+    u_host[0..n_cells].fill(0.05_f32);
+    let u = HostStaging::upload_slice(client, &u_host);
+    launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+
+    let mut y0_host = vec![0.0_f32; 2 * n_cells];
+    for y in 0..ny as usize {
+        let e = y * (nx as usize);
+        y0_host[e] = 1.0; // farfield species Y=1 at x0
+        y0_host[n_cells + e] = 0.5; // passive theta=0.5 at x0
+    }
+    let y0 = HostStaging::upload_slice(client, &y0_host);
+    let y1 = HostStaging::upload_slice(client, &y0_host);
+    let sid = HostStaging::upload_slice(client, &vec![0_u16; n_cells]);
+    let tab = HostStaging::upload_slice(client, &[0.0_f32; 4]);
+    let mcell = HostStaging::upload_slice(client, &vec![1.0_f32; n_cells]);
+    let bcells = HostStaging::upload_slice(client, &bcells_host);
+    let bacc = HostStaging::upload_slice(client, &vec![0.0_f32; bcells_host.len() * 4]);
+
+    let cmax = launch_sc_mass(client, cfg, 0, &fi, &flags, &mcell, 0.01, &sid, &tab, 4, 1)?;
+    if !(cmax > 0.0 && cmax.is_finite()) {
+        return Err(format!("device {} omp_sc_mass invalid cmax={cmax}", dev.id));
+    }
+    let dt_sub = 0.5_f32;
+    launch_sc_bflux(
+        client,
+        cfg,
+        sc_cfg,
+        0,
+        dt_sub,
+        &fi,
+        &flags,
+        &y0,
+        &bcells,
+        &bacc,
+        bcells_host.len() as u32,
+        &sid,
+        &tab,
+        4,
+        &mcell,
+    );
+    launch_sc_step(
+        client, cfg, sc_cfg, 0, dt_sub, &fi, &flags, &y0, &y1, &sid, &tab, 4, &mcell,
+    );
+
+    // Also compile/exercise sc_set on 1 cell
+    let set_c = HostStaging::upload_slice(client, &[1_u32]);
+    let set_v = HostStaging::upload_slice(client, &[0.5_f32, 0.25_f32]);
+    launch_sc_set(client, n_cells, &y1, &set_c, &set_v, 1, 2);
+    HostStaging::sync(client)?;
+
+    let y_out: Vec<f32> = HostStaging::read_typed(client, y1)?;
+    let bacc_out: Vec<f32> = HostStaging::read_typed(client, bacc)?;
+    let y_inflow = y_out[2]; // cell x=2 downstream of x=1
+    if !y_out[0..n_cells].iter().all(|&v| v >= -1e-6 && v <= 1.0001) {
+        return Err(format!("device {} omp_sc_step violated [0,1] positivity", dev.id));
+    }
+    if !(bacc_out[2] > 0.0 && y_inflow >= 0.0) {
+        return Err(format!(
+            "device {} omp_sc_bflux unexpected inflow={:?}",
+            dev.id,
+            &bacc_out[0..4]
+        ));
+    }
+    println!(
+        "  [PASS] omp_scalars_phase5: cmax={cmax:.4}, cell0_inflow_flux={:.5}",
+        bacc_out[2]
+    );
+    Ok(())
+}
+
+fn check_react_phase5(
+    client: &Client,
+    dev: &DeviceInfo,
+    native_f32_atomic: bool,
+) -> Result<(), String> {
+    let (nx, ny, nz) = (4_u32, 4_u32, 1_u32);
+    let n_cells = (nx * ny * nz) as usize;
+    let cfg = CoreLaunchCfg {
+        lattice: LatticeKind::D2Q9,
+        fp16s: false,
+        les: false,
+        nx,
+        ny,
+        nz,
+        tau0: 0.8_f32,
+        f_vol: [0.0; 3],
+    };
+
+    // Pack 1-reaction Westbrook-Dryer table matching `cpu_react_cell`.
+    let mut tab_host = vec![
+        1.0_f32, 101_325.0, 1e-4, 0.5, 0.0, 10.0, 0.035, 64.0,
+    ];
+    for i in 0..CH_NT {
+        tab_host.push(300.0 + (i as f32) * 30.0);
+    }
+    tab_host.extend_from_slice(&[0.0625, 0.03125]);
+    tab_host.extend_from_slice(&[
+        12.0, 2000.0, 1.0, 1.0, 0.0, 1.0, 16.0, 32.0, 4.0, 10.0, -1.0, -4.0,
+    ]);
+    let tab_len = tab_host.len();
+
+    // Non-thermal passive temperature mode (`nt = 1`)
+    let flags = HostStaging::upload_slice(client, &vec![CELL_FLUID; n_cells]);
+    let mcell = HostStaging::upload_slice(client, &vec![1.0_f32; n_cells]);
+    let tab = HostStaging::upload_slice(client, &tab_host);
+    let acc = HostStaging::upload_slice(client, &vec![0.0_f32; 4]);
+    let smax = HostStaging::upload_slice(client, &[0_u32; 1]);
+
+    let mut y_host = vec![0.0_f32; 3 * n_cells];
+    y_host[0..n_cells].fill(0.05);
+    y_host[n_cells..2 * n_cells].fill(0.25);
+    y_host[2 * n_cells..3 * n_cells].fill(1.0);
+    let y_gpu = HostStaging::upload_slice(client, &y_host);
+
+    launch_ch_react(
+        client,
+        cfg,
+        native_f32_atomic,
+        false,
+        0,
+        2,
+        1,
+        10.0,
+        &flags,
+        &y_gpu,
+        &mcell,
+        &tab,
+        tab_len,
+        &acc,
+        &smax,
+        None,
+    );
+
+    // Thermal mode (`thermal = true`, `nt = 0`, D2Q5 gi)
+    let tcfg = ThermalLaunchCfg {
+        lattice: ThermalLatticeKind::D2Q5,
+        nx,
+        ny,
+        nz,
+        alpha_arg: 0.1,
+    };
+    let gi = HostStaging::upload_slice(client, &vec![0.0_f32; tcfg.q() * n_cells]);
+    let t_init = HostStaging::upload_slice(client, &vec![2.0_f32; n_cells]); // theta = 1.0
+    let u_zero = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_cells]);
+    launch_thermal_init_equil(client, tcfg, &gi, &t_init, &u_zero);
+
+    let mut y_th_host = vec![0.0_f32; 2 * n_cells];
+    y_th_host[0..n_cells].fill(0.05);
+    y_th_host[n_cells..2 * n_cells].fill(0.25);
+    let y_th_gpu = HostStaging::upload_slice(client, &y_th_host);
+    let acc_th = HostStaging::upload_slice(client, &vec![0.0_f32; 4]);
+    let smax_th = HostStaging::upload_slice(client, &[0_u32; 1]);
+
+    launch_ch_react(
+        client,
+        cfg,
+        native_f32_atomic,
+        true,
+        0,
+        2,
+        0,
+        10.0,
+        &flags,
+        &y_th_gpu,
+        &mcell,
+        &tab,
+        tab_len,
+        &acc_th,
+        &smax_th,
+        Some(&gi),
+    );
+    HostStaging::sync(client)?;
+
+    let acc_nt_out: Vec<f32> = HostStaging::read_typed(client, acc)?;
+    let acc_th_out: Vec<f32> = HostStaging::read_typed(client, acc_th)?;
+    let mut cpu_y = [0.05_f32, 0.25_f32];
+    let mut cpu_th = 1.0_f32;
+    let mut cpu_burned = [0.0_f32];
+    let _ = cpu_react_cell(&mut cpu_y, &mut cpu_th, 2, 10.0 * 1e-4, &tab_host, &mut cpu_burned);
+    let expected_total = cpu_burned[0] * (n_cells as f32);
+
+    if (acc_nt_out[0] - expected_total).abs() > 1e-5
+        || (acc_th_out[0] - expected_total).abs() > 1e-5
+    {
+        return Err(format!(
+            "device {} omp_react burned mismatch: nt={}, th={}, expected={expected_total}",
+            dev.id, acc_nt_out[0], acc_th_out[0]
+        ));
+    }
+    println!(
+        "  [PASS] omp_react_phase5: burned_nt={:.6}, burned_th={:.6}, cpu_ref={expected_total:.6}",
+        acc_nt_out[0], acc_th_out[0]
+    );
     Ok(())
 }

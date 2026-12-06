@@ -417,9 +417,11 @@ pub fn stream_collide_kernel<F: Float>(
     rho_equil: &[f32],
     u: &[f32],
     f_field: &[f32],
+    t_buf: &[f32],
     fx_vol: f32,
     fy_vol: f32,
     fz_vol: f32,
+    beta: f32,
     tau0: f32,
     nx: u32,
     ny: u32,
@@ -428,6 +430,7 @@ pub fn stream_collide_kernel<F: Float>(
     #[comptime] fp16s: bool,
     #[comptime] les: bool,
     #[comptime] parity: bool,
+    #[comptime] thermal: bool,
 ) {
     let x = ABSOLUTE_POS_X;
     let y = ABSOLUTE_POS_Y;
@@ -510,9 +513,20 @@ pub fn stream_collide_kernel<F: Float>(
         }
 
         let rho = 1.0_f32 + sum_f;
-        let fx_tot = fx_vol + f_field[n];
-        let fy_tot = fy_vol + f_field[n_cells + n];
-        let fz_tot = fz_vol + f_field[2usize * n_cells + n];
+        let mut fx_tot = f_field[n];
+        let mut fy_tot = f_field[n_cells + n];
+        let mut fz_tot = f_field[2usize * n_cells + n];
+        if comptime!(thermal) {
+            // OMP Alteration 2: Boussinesq buoyancy replaces constant f_vol with -f_vol * beta * (T - 1).
+            let dt_b = t_buf[n] - 1.0_f32;
+            fx_tot -= fx_vol * beta * dt_b;
+            fy_tot -= fy_vol * beta * dt_b;
+            fz_tot -= fz_vol * beta * dt_b;
+        } else {
+            fx_tot += fx_vol;
+            fy_tot += fy_vol;
+            fz_tot += fz_vol;
+        }
         let inv_rho = 1.0_f32 / rho;
         let ux = (jx_star + 0.5_f32 * fx_tot) * inv_rho;
         let uy = (jy_star + 0.5_f32 * fy_tot) * inv_rho;
@@ -597,15 +611,18 @@ pub fn update_fields_kernel<F: Float>(
     rho: &mut [f32],
     u: &mut [f32],
     f_field: &[f32],
+    t_buf: &[f32],
     fx_vol: f32,
     fy_vol: f32,
     fz_vol: f32,
+    beta: f32,
     nx: u32,
     ny: u32,
     nz: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
+    #[comptime] thermal: bool,
 ) {
     let x = ABSOLUTE_POS_X;
     let y = ABSOLUTE_POS_Y;
@@ -662,9 +679,19 @@ pub fn update_fields_kernel<F: Float>(
     }
 
     let r = 1.0_f32 + sum_f;
-    let fx_tot = fx_vol + f_field[n];
-    let fy_tot = fy_vol + f_field[n_cells + n];
-    let fz_tot = fz_vol + f_field[2usize * n_cells + n];
+    let mut fx_tot = f_field[n];
+    let mut fy_tot = f_field[n_cells + n];
+    let mut fz_tot = f_field[2usize * n_cells + n];
+    if comptime!(thermal) {
+        let dt_b = t_buf[n] - 1.0_f32;
+        fx_tot -= fx_vol * beta * dt_b;
+        fy_tot -= fy_vol * beta * dt_b;
+        fz_tot -= fz_vol * beta * dt_b;
+    } else {
+        fx_tot += fx_vol;
+        fy_tot += fy_vol;
+        fz_tot += fz_vol;
+    }
     let inv_r = 1.0_f32 / r;
 
     rho[n] = r;
@@ -837,8 +864,10 @@ pub fn launch_apply_boundary_equil(
     }
 }
 
-/// Dispatches one LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`).
-pub fn launch_stream_collide(
+/// Dispatches one LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`),
+/// optionally replacing constant volume force `f_vol` with Boussinesq thermal buoyancy
+/// `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))` (OMP Alteration 2).
+pub fn launch_stream_collide_ext(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -847,6 +876,7 @@ pub fn launch_stream_collide(
     rho_equil: &Handle,
     u: &Handle,
     f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
 ) {
     let n_cells = cfg.cells();
     if n_cells == 0 {
@@ -855,6 +885,10 @@ pub fn launch_stream_collide(
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
+    let (t_handle, beta, thermal_on) = match thermal {
+        Some((t_buf, beta)) => (t_buf, beta, true),
+        None => (f_field, 0.0_f32, false),
+    };
     let (cube_count, cube_dim) = cell_dispatch(cfg);
     unsafe {
         if cfg.fp16s {
@@ -867,9 +901,11 @@ pub fn launch_stream_collide(
                 BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
+                beta,
                 cfg.tau0,
                 cfg.nx,
                 cfg.ny,
@@ -878,6 +914,7 @@ pub fn launch_stream_collide(
                 true,
                 cfg.les,
                 parity,
+                thermal_on,
             );
         } else {
             stream_collide_kernel::launch_unchecked::<f32>(
@@ -889,9 +926,11 @@ pub fn launch_stream_collide(
                 BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
+                beta,
                 cfg.tau0,
                 cfg.nx,
                 cfg.ny,
@@ -900,6 +939,97 @@ pub fn launch_stream_collide(
                 false,
                 cfg.les,
                 parity,
+                thermal_on,
+            );
+        }
+    }
+}
+
+/// Dispatches one non-thermal LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`).
+pub fn launch_stream_collide(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+) {
+    launch_stream_collide_ext(client, cfg, t, fi, flags, rho_equil, u, f_field, None);
+}
+
+/// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells at step `t`, optionally
+/// applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
+pub fn launch_update_fields_ext(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let (t_handle, beta, thermal_on) = match thermal {
+        Some((t_buf, beta)) => (t_buf, beta, true),
+        None => (f_field, 0.0_f32, false),
+    };
+    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    unsafe {
+        if cfg.fp16s {
+            update_fields_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                cfg.f_vol[0],
+                cfg.f_vol[1],
+                cfg.f_vol[2],
+                beta,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+                thermal_on,
+            );
+        } else {
+            update_fields_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                cfg.f_vol[0],
+                cfg.f_vol[1],
+                cfg.f_vol[2],
+                beta,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+                thermal_on,
             );
         }
     }
@@ -916,57 +1046,7 @@ pub fn launch_update_fields(
     u: &Handle,
     f_field: &Handle,
 ) {
-    let n_cells = cfg.cells();
-    if n_cells == 0 {
-        return;
-    }
-    let q = cfg.q();
-    let lattice = cfg.lattice_code();
-    let parity = (t & 1) != 0;
-    let (cube_count, cube_dim) = cell_dispatch(cfg);
-    unsafe {
-        if cfg.fp16s {
-            update_fields_kernel::launch_unchecked::<f16>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                cfg.f_vol[0],
-                cfg.f_vol[1],
-                cfg.f_vol[2],
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                true,
-                parity,
-            );
-        } else {
-            update_fields_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                cfg.f_vol[0],
-                cfg.f_vol[1],
-                cfg.f_vol[2],
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                false,
-                parity,
-            );
-        }
-    }
+    launch_update_fields_ext(client, cfg, t, fi, flags, rho, u, f_field, None);
 }
 
 /// Computes `max |u|` on host over fluid cells (`CELL_FLUID` / `TYPE_MS`), returning `f32::NAN`
@@ -1002,19 +1082,19 @@ pub fn compute_max_speed_host(rho: &[f32], u: &[f32], flags: &[u32]) -> f32 {
     max_sq.sqrt()
 }
 
-/// Runs GPU workgroup bit-max reduction for `max (ux^2 + uy^2 + uz^2)` over fluid cells
-/// (`CELL_FLUID` / `TYPE_MS`), returning `f32::NAN` if any fluid cell's velocity is non-finite.
-pub fn launch_max_speed_sq(
+/// Enqueues `max_speed_sq_kernel` into a caller-provided zeroed `[0_u32]` 1-element device buffer
+/// without syncing or reading back.
+pub fn enqueue_max_speed_sq(
     client: &Client,
     cfg: CoreLaunchCfg,
     flags: &Handle,
     u: &Handle,
-) -> f32 {
+    out_handle: &Handle,
+) {
     let n_cells = cfg.cells();
     if n_cells == 0 {
-        return 0.0;
+        return;
     }
-    let out_handle = HostStaging::upload_slice(client, &[0_u32]);
     let n_groups = (n_cells as u32)
         .div_ceil(MAX_SPEED_WORKGROUP)
         .clamp(1, MAX_SPEED_MAX_GROUPS);
@@ -1031,6 +1111,31 @@ pub fn launch_max_speed_sq(
             BufferArg::from_raw_parts(out_handle.clone(), 1),
         );
     }
+}
+
+/// Decodes raw `u32` ordered bit-max output produced by `max_speed_sq_kernel` into `max |u|^2`.
+#[inline]
+pub fn decode_max_speed_sq_bits(bits: u32) -> f32 {
+    if (bits & 0x7F80_0000) == 0x7F80_0000 || (bits & 0x8000_0000) != 0 {
+        f32::NAN
+    } else {
+        f32::from_bits(bits)
+    }
+}
+
+/// Runs GPU workgroup bit-max reduction for `max (ux^2 + uy^2 + uz^2)` over fluid cells
+/// (`CELL_FLUID` / `TYPE_MS`), returning `f32::NAN` if any fluid cell's velocity is non-finite.
+pub fn launch_max_speed_sq(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    u: &Handle,
+) -> f32 {
+    if cfg.cells() == 0 {
+        return 0.0;
+    }
+    let out_handle = HostStaging::upload_slice(client, &[0_u32]);
+    enqueue_max_speed_sq(client, cfg, flags, u, &out_handle);
 
     if HostStaging::sync(client).is_err() {
         return f32::NAN;
@@ -1041,10 +1146,162 @@ pub fn launch_max_speed_sq(
     let Some(&bits) = bits_vec.first() else {
         return f32::NAN;
     };
-    if (bits & 0x7F80_0000) == 0x7F80_0000 || (bits & 0x8000_0000) != 0 {
-        f32::NAN
+    decode_max_speed_sq_bits(bits)
+}
+
+/// Applies sparse per-cell AoS force deltas `[dfx, dfy, dfz, ...]` directly into SoA `f_field`
+/// without overwriting existing force contributions (e.g. IBM) on other cells.
+#[cube(launch_unchecked)]
+pub fn vforce_delta_kernel(
+    cells: &[u32],
+    df: &[f32],
+    f_field: &mut [f32],
+    n_cells: u32,
+    m: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i >= m as usize {
+        terminate!();
+    }
+    let nc = n_cells as usize;
+    let c = cells[i] as usize;
+    let b = i * 3usize;
+    f_field[c] += df[b];
+    f_field[nc + c] += df[b + 1usize];
+    f_field[2usize * nc + c] += df[b + 2usize];
+}
+
+/// Launches `vforce_delta_kernel` over `m` distinct sparse cells.
+pub fn launch_vforce_delta(
+    client: &Client,
+    n_cells: usize,
+    cells: &Handle,
+    df: &Handle,
+    m: u32,
+    f_field: &Handle,
+) {
+    if n_cells == 0 || m == 0 {
+        return;
+    }
+    let m_u = m as usize;
+    let cube_dim = CubeDim::new_1d(256);
+    let cube_count = CubeCount::Static(m.div_ceil(256), 1, 1);
+
+    unsafe {
+        vforce_delta_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(cells.clone(), m_u),
+            BufferArg::from_raw_parts(df.clone(), 3 * m_u),
+            BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+            n_cells as u32,
+            m,
+        );
+    }
+}
+
+/// Gathers `(rho, ux, uy, uz, T, Y_0..Y_{ns-1})` at `np` pre-resolved cell indices into a packed
+/// row-major output buffer (`stride = 5 + (has_sc != 0 ? sc_ns : 0)`).
+#[cube(launch_unchecked)]
+pub fn probe_sample_kernel(
+    cells: &[u32],
+    rho: &[f32],
+    u: &[f32],
+    t_buf: &[f32],
+    sc_buf: &[f32],
+    out: &mut [f32],
+    n_cells: u32,
+    np: u32,
+    has_t: u32,
+    has_sc: u32,
+    sc_ns: u32,
+    sc_nt: u32,
+) {
+    let p = ABSOLUTE_POS;
+    if p >= np as usize {
+        terminate!();
+    }
+    let nc = n_cells as usize;
+    let c = cells[p] as usize;
+    let n_sc_out = if has_sc != 0u32 {
+        sc_ns as usize
     } else {
-        f32::from_bits(bits)
+        0usize
+    };
+    let stride = 5usize + n_sc_out;
+    let base = p * stride;
+
+    out[base] = rho[c];
+    out[base + 1usize] = u[c];
+    out[base + 2usize] = u[nc + c];
+    out[base + 3usize] = u[2usize * nc + c];
+
+    let mut tc = 1.0_f32;
+    if has_t != 0u32 {
+        tc = t_buf[c];
+    } else if has_sc != 0u32 && sc_nt != 0u32 {
+        tc = 1.0_f32 + sc_buf[(sc_ns as usize) * nc + c];
+    }
+    out[base + 4usize] = tc;
+
+    if has_sc != 0u32 {
+        for q in 0u32..sc_ns {
+            let qu = q as usize;
+            out[base + 5usize + qu] = sc_buf[qu * nc + c];
+        }
+    }
+}
+
+/// Launches `probe_sample_kernel` over `np` probe points.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_probe_sample(
+    client: &Client,
+    n_cells: usize,
+    cells: &Handle,
+    np: u32,
+    rho: &Handle,
+    u: &Handle,
+    t_buf: Option<&Handle>,
+    sc_buf: Option<&Handle>,
+    sc_ns: u32,
+    sc_nt: u32,
+    out: &Handle,
+) {
+    if n_cells == 0 || np == 0 {
+        return;
+    }
+    let has_t = u32::from(t_buf.is_some());
+    let has_sc = u32::from(sc_buf.is_some());
+    let t_h = t_buf.unwrap_or(rho);
+    let sc_h = sc_buf.unwrap_or(rho);
+    let sc_len = if sc_buf.is_some() {
+        ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells
+    } else {
+        n_cells
+    };
+    let stride = 5usize + if has_sc != 0 { sc_ns as usize } else { 0usize };
+    let cube_dim = CubeDim::new_1d(64);
+    let cube_count = CubeCount::Static(np.div_ceil(64), 1, 1);
+
+    unsafe {
+        probe_sample_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(cells.clone(), np as usize),
+            BufferArg::from_raw_parts(rho.clone(), n_cells),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+            BufferArg::from_raw_parts(t_h.clone(), n_cells),
+            BufferArg::from_raw_parts(sc_h.clone(), sc_len),
+            BufferArg::from_raw_parts(out.clone(), (np as usize) * stride),
+            n_cells as u32,
+            np,
+            has_t,
+            has_sc,
+            sc_ns,
+            sc_nt,
+        );
     }
 }
 

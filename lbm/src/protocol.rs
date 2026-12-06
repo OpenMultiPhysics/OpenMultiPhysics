@@ -7,11 +7,8 @@ use crate::gpu::runtime::available_runtimes;
 use crate::host::engine::{LbmEngine, parse_i64};
 use crate::host::objects::ObjectGeomKind;
 
-/// Known v2/v3 protocol commands deferred to Phase 4+.
-const PHASE4_PLUS_COMMANDS: &[&str] = &[
-    "TWALL", "SCALARS", "SPINIT", "SPFACE", "SOURCE", "QWALL", "REACT", "IBM", "IBMCFG", "SAVE",
-    "RESTORE", "FILL", "SURFTENS", "PSEED", "PREMOVE",
-];
+/// Known v3 protocol commands deferred to Phase 7+.
+const PHASE7_PLUS_COMMANDS: &[&str] = &["FILL", "SURFTENS", "PSEED", "PREMOVE"];
 
 /// Runs the blocking Protocol v3 stdin/stdout command loop until `QUIT`, EOF, or error.
 ///
@@ -202,6 +199,163 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
+        "TWALL" => match engine.as_mut() {
+            None => write_err(writer, "TWALL needs INIT first")?,
+            Some(eng) => match eng.set_twall(tokens) {
+                Ok(Some((id, cells))) => {
+                    writeln!(writer, "@@OMP TWALL {id} {cells}")?;
+                    writeln!(writer, "@@OMP END")?;
+                }
+                Ok(None) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "SCALARS" => match engine.as_mut() {
+            None => write_err(writer, "SCALARS needs INIT first")?,
+            Some(eng) => match eng.set_scalars(tokens) {
+                Ok((ns, nt, bpc)) => {
+                    writeln!(writer, "@@OMP SCALARS {ns} {nt} {bpc}")?;
+                    writeln!(writer, "@@OMP END")?;
+                }
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "SPINIT" => match engine.as_mut() {
+            None => write_err(writer, "SPINIT needs INIT first")?,
+            Some(eng) => match eng.set_spinit(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "SPFACE" => match engine.as_mut() {
+            None => write_err(writer, "SPFACE needs INIT first")?,
+            Some(eng) => match eng.set_spface(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "SOURCE" => {
+            if tokens.len() < 6 {
+                return Err(FrameErr::Framing(
+                    "SOURCE: expected SOURCE id n m h T Y... and a payload".to_string(),
+                ));
+            }
+            let Ok(n) = tokens[2].parse::<i64>() else {
+                return Err(FrameErr::Framing(format!(
+                    "SOURCE: bad count {}",
+                    tokens[2]
+                )));
+            };
+            if !(0..=10_000_000).contains(&n) {
+                return Err(FrameErr::Framing(format!(
+                    "SOURCE: bad count {}",
+                    tokens[2]
+                )));
+            }
+            let payload = read_f32_payload(reader, (n as usize) * 3)?;
+            match engine.as_mut() {
+                None => write_err(writer, "SOURCE needs INIT first")?,
+                Some(eng) => match eng.set_source(tokens, &payload) {
+                    Ok(Some(cells)) => {
+                        let id = tokens[1].parse::<i64>().unwrap_or(0);
+                        writeln!(writer, "@@OMP SOURCE {id} {cells}")?;
+                        writeln!(writer, "@@OMP END")?;
+                    }
+                    Ok(None) => writeln!(writer, "@@OMP END")?,
+                    Err(err) => write_err(writer, &err)?,
+                },
+            }
+        }
+        "QWALL" => match engine.as_mut() {
+            None => write_err(writer, "QWALL needs INIT first")?,
+            Some(eng) => match eng.set_qwall(tokens) {
+                Ok(Some((id, cells))) => {
+                    writeln!(writer, "@@OMP QWALL {id} {cells}")?;
+                    writeln!(writer, "@@OMP END")?;
+                }
+                Ok(None) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "REACT" => {
+            if tokens.len() < 2 {
+                return Err(FrameErr::Framing(
+                    "REACT: expected REACT nr p dt cap th_lo th_hi winv_rest smax and a payload"
+                        .to_string(),
+                ));
+            }
+            let Ok(nr) = tokens[1].parse::<i64>() else {
+                return Err(FrameErr::Framing(format!(
+                    "REACT: bad reaction count {}",
+                    tokens[1]
+                )));
+            };
+            if !(0..=4).contains(&nr) {
+                return Err(FrameErr::Framing(
+                    "REACT: the number of reactions must be 0 ... 4".to_string(),
+                ));
+            }
+            let sc_ns = engine.as_ref().map_or(0, LbmEngine::scalars_ns) as usize;
+            let n_floats = if nr > 0 {
+                64 + sc_ns + (nr as usize) * (10 + sc_ns)
+            } else {
+                0
+            };
+            let payload = read_f32_payload(reader, n_floats)?;
+            match engine.as_mut() {
+                None => write_err(writer, "REACT needs INIT first")?,
+                Some(eng) => match eng.set_react(tokens, &payload) {
+                    Ok(()) => writeln!(writer, "@@OMP END")?,
+                    Err(err) => write_err(writer, &err)?,
+                },
+            }
+        }
+        "IBMCFG" => match engine.as_mut() {
+            None => write_err(writer, "IBMCFG needs INIT first")?,
+            Some(eng) => match eng.set_ibmcfg(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "IBM" => {
+            if tokens.len() != 13 {
+                return Err(FrameErr::Framing(
+                    "IBM: expected IBM id n cx cy cz vx vy vz wx wy wz mode and a payload"
+                        .to_string(),
+                ));
+            }
+            let Ok(n) = tokens[2].parse::<i64>() else {
+                return Err(FrameErr::Framing(format!("IBM: bad count {}", tokens[2])));
+            };
+            if !(0..=50_000_000).contains(&n) {
+                return Err(FrameErr::Framing(format!("IBM: bad count {}", tokens[2])));
+            }
+            let payload = read_f32_payload(reader, (n as usize) * 10)?;
+            match engine.as_mut() {
+                None => write_err(writer, "IBM needs INIT first")?,
+                Some(eng) => match eng.set_ibm(tokens, payload) {
+                    Ok(()) => writeln!(writer, "@@OMP END")?,
+                    Err(err) => write_err(writer, &err)?,
+                },
+            }
+        }
+        "SAVE" => match engine.as_mut() {
+            None => write_err(writer, "SAVE needs INIT first")?,
+            Some(eng) => match eng.save_state(tokens) {
+                Ok(bytes) => {
+                    writeln!(writer, "@@OMP SAVED {bytes}")?;
+                    writeln!(writer, "@@OMP END")?;
+                }
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "RESTORE" => match engine.as_mut() {
+            None => write_err(writer, "RESTORE needs INIT first")?,
+            Some(eng) => match eng.restore_state(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
         "PROBES" => {
             if tokens.len() != 2 {
                 return Err(FrameErr::Framing(
@@ -314,6 +468,31 @@ fn handle_command<R: BufRead, W: Write>(
                         fmt_f32(out.max_u),
                         fmt_f64(out.mlups)
                     )?;
+                    if let Some(heat) = out.heat {
+                        writeln!(writer, "@@OMP HEAT {}", fmt_f64(heat))?;
+                    }
+                    if let Some((tmin, tmax)) = out.trange {
+                        writeln!(writer, "@@OMP TRANGE {} {}", fmt_f64(tmin), fmt_f64(tmax))?;
+                    }
+                    if let Some((sub_max, fl, fin)) = &out.scal {
+                        write!(writer, "@@OMP SCAL {sub_max}")?;
+                        for &x in fl {
+                            write!(writer, " {}", fmt_f64(x))?;
+                        }
+                        writeln!(writer)?;
+                        write!(writer, "@@OMP SCALIN")?;
+                        for &x in fin {
+                            write!(writer, " {}", fmt_f64(x))?;
+                        }
+                        writeln!(writer)?;
+                    }
+                    if let Some((sub_max, burned)) = &out.chem {
+                        write!(writer, "@@OMP CHEM {}", fmt_f32(*sub_max))?;
+                        for &x in burned {
+                            write!(writer, " {}", fmt_f64(x))?;
+                        }
+                        writeln!(writer)?;
+                    }
                     for (id, f, tq, q) in &out.forces {
                         writeln!(
                             writer,
@@ -327,16 +506,51 @@ fn handle_command<R: BufRead, W: Write>(
                             fmt_f32(*q)
                         )?;
                     }
-                    for (idx, p) in out.probes.iter().enumerate() {
+                    for ibm in &out.ibm {
                         writeln!(
                             writer,
-                            "@@OMP P {idx} {} {} {} {} {}",
-                            fmt_f32(p[0]),
-                            fmt_f32(p[1]),
-                            fmt_f32(p[2]),
-                            fmt_f32(p[3]),
-                            fmt_f32(p[4])
+                            "@@OMP IBMT {} {} {} {} {} {} {}",
+                            ibm.id,
+                            fmt_f64(ibm.force[0]),
+                            fmt_f64(ibm.force[1]),
+                            fmt_f64(ibm.force[2]),
+                            fmt_f64(ibm.torque[0]),
+                            fmt_f64(ibm.torque[1]),
+                            fmt_f64(ibm.torque[2])
                         )?;
+                        if let Some(enc) = ibm.enclosed {
+                            writeln!(
+                                writer,
+                                "@@OMP IBMP {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                                ibm.id,
+                                fmt_f64(enc.vol),
+                                fmt_f64(enc.p0[0]),
+                                fmt_f64(enc.p0[1]),
+                                fmt_f64(enc.p0[2]),
+                                fmt_f64(enc.l0[0]),
+                                fmt_f64(enc.l0[1]),
+                                fmt_f64(enc.l0[2]),
+                                fmt_f64(enc.p1[0]),
+                                fmt_f64(enc.p1[1]),
+                                fmt_f64(enc.p1[2]),
+                                fmt_f64(enc.l1[0]),
+                                fmt_f64(enc.l1[1]),
+                                fmt_f64(enc.l1[2])
+                            )?;
+                        }
+                        let bytes = ibm.mean.len() * std::mem::size_of::<f32>();
+                        let n_mk = ibm.mean.len() / 5;
+                        writeln!(writer, "@@OMP IBMF {} {n_mk} {bytes}", ibm.id)?;
+                        if !ibm.mean.is_empty() {
+                            write_f32_le(writer, &ibm.mean)?;
+                        }
+                    }
+                    for (idx, p) in out.probes.iter().enumerate() {
+                        write!(writer, "@@OMP P {idx}")?;
+                        for &v in p {
+                            write!(writer, " {}", fmt_f32(v))?;
+                        }
+                        writeln!(writer)?;
                     }
                     if let Some((w, h, payload)) = out.field {
                         let bytes = payload.len() * std::mem::size_of::<f32>();
@@ -357,26 +571,26 @@ fn handle_command<R: BufRead, W: Write>(
             None => write_err(writer, "BUDGET needs INIT first")?,
             Some(eng) => match eng.budget(tokens) {
                 Ok(b) => {
-                    writeln!(
-                        writer,
-                        "@@OMP BUDGET {} {} {} {} {} {} {} {}",
-                        fmt_f64(b[0]),
-                        fmt_f64(b[1]),
-                        fmt_f64(b[2]),
-                        fmt_f64(b[3]),
-                        fmt_f64(b[4]),
-                        fmt_f64(b[5]),
-                        fmt_f64(b[6]),
-                        fmt_f64(b[7])
-                    )?;
+                    write!(writer, "@@OMP BUDGET")?;
+                    for &v in &b.vals {
+                        write!(writer, " {}", fmt_f64(v))?;
+                    }
+                    writeln!(writer)?;
+                    if let Some(sb) = b.scal_budget {
+                        write!(writer, "@@OMP SCALBUDGET")?;
+                        for &v in &sb {
+                            write!(writer, " {}", fmt_f64(v))?;
+                        }
+                        writeln!(writer)?;
+                    }
                     writeln!(writer, "@@OMP END")?;
                 }
                 Err(err) => write_err(writer, &err)?,
             },
         },
-        _ if PHASE4_PLUS_COMMANDS.contains(&cmd) => {
+        _ if PHASE7_PLUS_COMMANDS.contains(&cmd) => {
             drain_unimplemented_payload(cmd, tokens, reader)?;
-            write_err(writer, &format!("{cmd}: not implemented yet (Phase 4+)"))?;
+            write_err(writer, &format!("{cmd}: not implemented yet (Phase 7+)"))?;
         }
         _ => {
             write_err(writer, &format!("unknown command {cmd}"))?;
@@ -397,31 +611,10 @@ fn drain_unimplemented_payload<R: BufRead>(
             let stride = if tokens[1] == "mesh" { 9 } else { 2 };
             let _ = read_mesh_or_poly_payload(cmd, keyword, stride, reader)?;
         }
-        "SOURCE" if tokens.len() >= 3 => {
-            if let Ok(n) = tokens[2].parse::<i64>() {
-                if (0..=10_000_000).contains(&n) {
-                    let _ = read_f32_payload(reader, (n as usize) * 3)?;
-                }
-            }
-        }
-        "IBM" if tokens.len() >= 3 => {
-            if let Ok(n) = tokens[2].parse::<i64>() {
-                if (0..=100_000_000).contains(&n) {
-                    let _ = read_f32_payload(reader, (n as usize) * 10)?;
-                }
-            }
-        }
         "PSEED" if tokens.len() >= 3 => {
             if let Ok(n) = tokens[2].parse::<i64>() {
                 if (0..=100_000_000).contains(&n) {
                     let _ = read_f32_payload(reader, (n as usize) * 3)?;
-                }
-            }
-        }
-        "REACT" if tokens.len() >= 2 => {
-            if let Ok(nr) = tokens[1].parse::<i64>() {
-                if (1..=4).contains(&nr) {
-                    let _ = read_f32_payload(reader, 64 + (nr as usize) * 10)?;
                 }
             }
         }
@@ -569,8 +762,8 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn protocol_hello_phase4_and_unknown_errors() {
-        let input = b"HELLO\nTWALL 0 1.5\nOBJECT 0 mesh 0\nMESH 0\nBOGUS 1 2\nQUIT\n";
+    fn protocol_hello_phase7_and_unknown_errors() {
+        let input = b"HELLO\nTWALL 0 1.5\nFILL box 0 0 0 1 1 1\nOBJECT 0 mesh 0\nMESH 0\nBOGUS 1 2\nQUIT\n";
         let mut out = Vec::new();
         run_loop(Cursor::new(&input[..]), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -583,10 +776,11 @@ mod tests {
              volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1"
         ));
         assert_eq!(lines[1], "@@OMP END");
-        assert_eq!(lines[2], "@@OMP ERR TWALL: not implemented yet (Phase 4+)");
-        assert_eq!(lines[3], "@@OMP ERR OBJECT needs INIT first");
-        assert_eq!(lines[4], "@@OMP ERR unknown command BOGUS");
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[2], "@@OMP ERR TWALL needs INIT first");
+        assert_eq!(lines[3], "@@OMP ERR FILL: not implemented yet (Phase 7+)");
+        assert_eq!(lines[4], "@@OMP ERR OBJECT needs INIT first");
+        assert_eq!(lines[5], "@@OMP ERR unknown command BOGUS");
+        assert_eq!(lines.len(), 6);
     }
 
     #[test]

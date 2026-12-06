@@ -1,0 +1,751 @@
+//! Strong-coupling state checkpointing (`SAVE`, `RESTORE`, `docs/design/lbm_engine.md` §12).
+//!
+//! Protocol v2/v3 `SAVE` and `RESTORE` take zero arguments (`omp/cfd/PROTOCOL.md:359`,
+//! `lbm/PROTOCOL.md:105`): `SAVE` snapshots the live lattice buffers, time step `t`, `t_eval`,
+//! `VFORCE` sets, `IBM` marker sets, and `PSEED` particle sets in memory and replies with
+//! `@@OMP SAVED <bytes>`. `RESTORE` validates matching compatibility constraints plus `IBM` and
+//! `PSEED` set ids/counts and restores the lattice and structure-coupling state.
+//!
+//! This module also provides a deterministic little-endian binary codec (`to_bytes` /
+//! `from_bytes`) for checkpoint verification and serialized state exchange.
+
+use std::collections::BTreeMap;
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+
+use crate::gpu::staging::HostStaging;
+use crate::host::objects::LbmObject;
+use crate::host::probes::VForceSet;
+use crate::lattice::LatticeKind;
+
+const SAVE_MAGIC: &[u8; 8] = b"OMPLBMSV";
+const SAVE_FORMAT_VERSION: u32 = 1;
+
+/// Validates whether strong-coupling `SAVE` / `RESTORE` is permitted for the active simulation
+/// configuration (`omp/cfd/omp_fluidx3d.cpp:2566-2575`, `docs/design/lbm_engine.md` §12).
+///
+/// Returns `Some(reason)` when refused, where callers format:
+/// - on `SAVE`: `"SAVE: {reason}: the strong coupling supports immersed boundaries and resting objects only"`
+///   (or `docs/design/lbm_engine.md` §12 phrasing),
+/// - on `RESTORE`: `"RESTORE: {reason} since the SAVE"`.
+pub fn save_refusal(
+    fs: bool,
+    objects: &BTreeMap<u16, LbmObject>,
+    twall_active_ids: &[u16],
+    has_sources: bool,
+    scalars_on: bool,
+    react_nr: u32,
+) -> Option<String> {
+    if fs {
+        return Some("free surface (fs=1)".to_string());
+    }
+    for (&id, obj) in objects {
+        if obj.posed && obj.moving() {
+            return Some(format!("object {id} moves (a re-voxelized solid)"));
+        }
+    }
+    if let Some(&id) = twall_active_ids.first() {
+        return Some(format!("object {id} has a thermal shell"));
+    }
+    if has_sources {
+        return Some("the lattice has sources".to_string());
+    }
+    if scalars_on || react_nr > 0 {
+        return Some("the lattice transports scalars".to_string());
+    }
+    None
+}
+
+/// Snapshot of one `IBM` marker set at `SAVE` time (`omp/cfd/omp_fluidx3d.cpp:2552`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedIbmSet {
+    pub n: u32,
+    pub mode: u32,
+    pub markers: Vec<f32>,
+    /// Applied marker forces and positions on the device (`6 * n` floats: `fx, fy, fz, px, py, pz`),
+    /// empty when the set was uploaded before `START` (unallocated).
+    pub applied_mf: Vec<f32>,
+    pub mean: Vec<f32>,
+    pub c0: [f32; 3],
+    pub v: [f32; 3],
+    pub w: [f32; 3],
+    pub t0: u64,
+    pub force: [f64; 3],
+    pub torque: [f64; 3],
+}
+
+/// Snapshot of one `PSEED` particle set for `RESTORE` parity validation and state restoration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedParticleSet {
+    pub id: u16,
+    pub count: u32,
+    pub coupled: bool,
+    pub rho_p: f32,
+    pub diameter: f32,
+    pub restitution: f32,
+    pub stride: u32,
+    /// Raw serialized particle positions, velocities, previous forcing state, and active flags.
+    pub payload_bytes: Vec<u8>,
+}
+
+/// Raw byte copies of the hydrodynamic (and optional thermal) GPU lattice buffers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedDeviceSnapshot {
+    pub fi: Vec<u8>,
+    pub flags: Vec<u8>,
+    pub rho: Vec<u8>,
+    pub u: Vec<u8>,
+    pub f_field: Vec<u8>,
+    pub gi: Option<Vec<u8>>,
+    pub temp: Option<Vec<u8>>,
+}
+
+impl SavedDeviceSnapshot {
+    /// Total byte footprint of all snapshotted lattice buffers (reported by `@@OMP SAVED <bytes>`).
+    pub fn total_bytes(&self) -> usize {
+        self.fi.len()
+            + self.flags.len()
+            + self.rho.len()
+            + self.u.len()
+            + self.f_field.len()
+            + self.gi.as_ref().map_or(0, Vec::len)
+            + self.temp.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Reads the active device buffers synchronously into a host snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture(
+        client: &Client,
+        fi: &Handle,
+        flags: &Handle,
+        rho: &Handle,
+        u: &Handle,
+        f_field: &Handle,
+        gi: Option<&Handle>,
+        temp: Option<&Handle>,
+    ) -> Result<Self, String> {
+        HostStaging::sync(client)?;
+        let fi_bytes = HostStaging::read_sync(client, fi.clone())?;
+        let flags_bytes = HostStaging::read_sync(client, flags.clone())?;
+        let rho_bytes = HostStaging::read_sync(client, rho.clone())?;
+        let u_bytes = HostStaging::read_sync(client, u.clone())?;
+        let f_bytes = HostStaging::read_sync(client, f_field.clone())?;
+        let gi_bytes = gi
+            .map(|h| HostStaging::read_sync(client, h.clone()))
+            .transpose()?;
+        let temp_bytes = temp
+            .map(|h| HostStaging::read_sync(client, h.clone()))
+            .transpose()?;
+        Ok(Self {
+            fi: fi_bytes,
+            flags: flags_bytes,
+            rho: rho_bytes,
+            u: u_bytes,
+            f_field: f_bytes,
+            gi: gi_bytes,
+            temp: temp_bytes,
+        })
+    }
+
+    /// Restores the snapshotted buffers back into the active device handles and synchronizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        &self,
+        client: &Client,
+        fi: &Handle,
+        flags: &Handle,
+        rho: &Handle,
+        u: &Handle,
+        f_field: &Handle,
+        gi: Option<&Handle>,
+        temp: Option<&Handle>,
+    ) -> Result<(), String> {
+        HostStaging::write_bytes(client, fi, &self.fi);
+        HostStaging::write_bytes(client, flags, &self.flags);
+        HostStaging::write_bytes(client, rho, &self.rho);
+        HostStaging::write_bytes(client, u, &self.u);
+        HostStaging::write_bytes(client, f_field, &self.f_field);
+        if let (Some(bytes), Some(handle)) = (&self.gi, gi) {
+            HostStaging::write_bytes(client, handle, bytes);
+        }
+        if let (Some(bytes), Some(handle)) = (&self.temp, temp) {
+            HostStaging::write_bytes(client, handle, bytes);
+        }
+        HostStaging::sync(client)
+    }
+}
+
+/// Complete strong-coupling checkpoint held by `LbmEngine` for `SAVE` / `RESTORE`.
+#[derive(Clone, Debug)]
+pub struct SavedState {
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub lattice: LatticeKind,
+    pub thermal: bool,
+    pub fp16s: bool,
+    pub t: u64,
+    pub t_eval: u64,
+    pub buffers: SavedDeviceSnapshot,
+    pub host_flags: Vec<u32>,
+    pub host_owner: Vec<u16>,
+    pub ibm: BTreeMap<i32, SavedIbmSet>,
+    pub particles: BTreeMap<u16, SavedParticleSet>,
+    pub vforces: BTreeMap<i64, VForceSet>,
+}
+
+impl SavedState {
+    /// Verifies lattice geometry/mode compatibility and checks that active `IBM` and `PSEED`
+    /// set ids, counts, and allocation flags match the snapshot (`lbm/PROTOCOL.md:105`,
+    /// `omp/cfd/omp_fluidx3d.cpp:2626-2630`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_restore_parity<'a, I, P>(
+        &self,
+        nx: u32,
+        ny: u32,
+        nz: u32,
+        lattice: LatticeKind,
+        thermal: bool,
+        fp16s: bool,
+        current_ibm: I,
+        current_particles: P,
+    ) -> Result<(), String>
+    where
+        I: IntoIterator<Item = (i32, u32, bool)>,
+        P: IntoIterator<Item = (u16, u32)>,
+    {
+        if (self.nx, self.ny, self.nz) != (nx, ny, nz)
+            || self.lattice != lattice
+            || self.thermal != thermal
+            || self.fp16s != fp16s
+        {
+            return Err("RESTORE: domain dimensions or configuration changed since the SAVE".into());
+        }
+
+        let ibm_map: BTreeMap<i32, (u32, bool)> = current_ibm
+            .into_iter()
+            .map(|(id, n, active)| (id, (n, active)))
+            .collect();
+        for (&id, saved_set) in &self.ibm {
+            let expected_active = !saved_set.applied_mf.is_empty();
+            match ibm_map.get(&id) {
+                Some(&(cur_n, cur_active))
+                    if cur_n == saved_set.n && cur_active == expected_active => {}
+                _ => {
+                    return Err(format!(
+                        "RESTORE: marker set {id} changed since the SAVE"
+                    ));
+                }
+            }
+        }
+        if ibm_map.len() != self.ibm.len() {
+            return Err("RESTORE: marker sets were added since the SAVE".to_string());
+        }
+
+        let part_map: BTreeMap<u16, u32> = current_particles.into_iter().collect();
+        for (&id, saved_p) in &self.particles {
+            match part_map.get(&id) {
+                Some(&cur_n) if cur_n == saved_p.count => {}
+                _ => {
+                    return Err(format!(
+                        "RESTORE: particle set {id} changed since the SAVE"
+                    ));
+                }
+            }
+        }
+        if part_map.len() != self.particles.len() {
+            return Err("RESTORE: particle sets were added since the SAVE".to_string());
+        }
+
+        Ok(())
+    }
+
+    /// Encodes the full checkpoint into a deterministic little-endian binary stream.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(SAVE_MAGIC);
+        push_u32(&mut out, SAVE_FORMAT_VERSION);
+        push_u32(&mut out, self.nx);
+        push_u32(&mut out, self.ny);
+        push_u32(&mut out, self.nz);
+        let lat_code: u32 = match self.lattice {
+            LatticeKind::D2Q9 => 0,
+            LatticeKind::D3Q19 => 1,
+            LatticeKind::D3Q27 => 2,
+        };
+        push_u32(&mut out, lat_code);
+        out.push(u8::from(self.thermal));
+        out.push(u8::from(self.fp16s));
+        push_u64(&mut out, self.t);
+        push_u64(&mut out, self.t_eval);
+
+        push_bytes(&mut out, &self.buffers.fi);
+        push_bytes(&mut out, &self.buffers.flags);
+        push_bytes(&mut out, &self.buffers.rho);
+        push_bytes(&mut out, &self.buffers.u);
+        push_bytes(&mut out, &self.buffers.f_field);
+        push_opt_bytes(&mut out, self.buffers.gi.as_deref());
+        push_opt_bytes(&mut out, self.buffers.temp.as_deref());
+
+        push_u64(&mut out, self.host_flags.len() as u64);
+        for &f in &self.host_flags {
+            push_u32(&mut out, f);
+        }
+        push_u64(&mut out, self.host_owner.len() as u64);
+        for &o in &self.host_owner {
+            push_u16(&mut out, o);
+        }
+
+        push_u32(&mut out, self.ibm.len() as u32);
+        for (&id, s) in &self.ibm {
+            push_i32(&mut out, id);
+            push_u32(&mut out, s.n);
+            push_u32(&mut out, s.mode);
+            push_u64(&mut out, s.t0);
+            for x in s.c0.iter().chain(s.v.iter()).chain(s.w.iter()) {
+                push_f32(&mut out, *x);
+            }
+            for x in s.force.iter().chain(s.torque.iter()) {
+                push_f64(&mut out, *x);
+            }
+            push_f32_slice(&mut out, &s.markers);
+            push_f32_slice(&mut out, &s.applied_mf);
+            push_f32_slice(&mut out, &s.mean);
+        }
+
+        push_u32(&mut out, self.particles.len() as u32);
+        for (&id, p) in &self.particles {
+            push_u16(&mut out, id);
+            push_u32(&mut out, p.count);
+            out.push(u8::from(p.coupled));
+            push_f32(&mut out, p.rho_p);
+            push_f32(&mut out, p.diameter);
+            push_f32(&mut out, p.restitution);
+            push_u32(&mut out, p.stride);
+            push_bytes(&mut out, &p.payload_bytes);
+        }
+
+        push_u32(&mut out, self.vforces.len() as u32);
+        for (&id, vf) in &self.vforces {
+            push_i64(&mut out, id);
+            push_u64(&mut out, vf.cells.len() as u64);
+            for (&c, &f) in vf.cells.iter().zip(vf.forces.iter()) {
+                push_u64(&mut out, c as u64);
+                push_f32(&mut out, f[0]);
+                push_f32(&mut out, f[1]);
+                push_f32(&mut out, f[2]);
+            }
+        }
+        out
+    }
+
+    /// Decodes a binary checkpoint stream and checks dimensions and structural integrity.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut cur = Reader::new(bytes);
+        let magic = cur.take(8)?;
+        if magic != SAVE_MAGIC {
+            return Err("RESTORE: invalid checkpoint header".to_string());
+        }
+        let ver = cur.u32()?;
+        if ver != SAVE_FORMAT_VERSION {
+            return Err(format!("RESTORE: unsupported checkpoint version {ver}"));
+        }
+        let nx = cur.u32()?;
+        let ny = cur.u32()?;
+        let nz = cur.u32()?;
+        let lattice = match cur.u32()? {
+            0 => LatticeKind::D2Q9,
+            1 => LatticeKind::D3Q19,
+            2 => LatticeKind::D3Q27,
+            other => return Err(format!("RESTORE: invalid lattice code {other}")),
+        };
+        let thermal = cur.u8()? != 0;
+        let fp16s = cur.u8()? != 0;
+        let t = cur.u64()?;
+        let t_eval = cur.u64()?;
+
+        let buffers = SavedDeviceSnapshot {
+            fi: cur.bytes()?,
+            flags: cur.bytes()?,
+            rho: cur.bytes()?,
+            u: cur.bytes()?,
+            f_field: cur.bytes()?,
+            gi: cur.opt_bytes()?,
+            temp: cur.opt_bytes()?,
+        };
+
+        let nf = cur.u64()? as usize;
+        let mut host_flags = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            host_flags.push(cur.u32()?);
+        }
+        let no = cur.u64()? as usize;
+        let mut host_owner = Vec::with_capacity(no);
+        for _ in 0..no {
+            host_owner.push(cur.u16()?);
+        }
+
+        let n_ibm = cur.u32()? as usize;
+        let mut ibm = BTreeMap::new();
+        for _ in 0..n_ibm {
+            let id = cur.i32()?;
+            let n = cur.u32()?;
+            let mode = cur.u32()?;
+            let t0 = cur.u64()?;
+            let c0 = [cur.f32()?, cur.f32()?, cur.f32()?];
+            let v = [cur.f32()?, cur.f32()?, cur.f32()?];
+            let w = [cur.f32()?, cur.f32()?, cur.f32()?];
+            let force = [cur.f64()?, cur.f64()?, cur.f64()?];
+            let torque = [cur.f64()?, cur.f64()?, cur.f64()?];
+            let markers = cur.f32_vec()?;
+            let applied_mf = cur.f32_vec()?;
+            let mean = cur.f32_vec()?;
+            ibm.insert(
+                id,
+                SavedIbmSet {
+                    n,
+                    mode,
+                    markers,
+                    applied_mf,
+                    mean,
+                    c0,
+                    v,
+                    w,
+                    t0,
+                    force,
+                    torque,
+                },
+            );
+        }
+
+        let n_part = cur.u32()? as usize;
+        let mut particles = BTreeMap::new();
+        for _ in 0..n_part {
+            let id = cur.u16()?;
+            let count = cur.u32()?;
+            let coupled = cur.u8()? != 0;
+            let rho_p = cur.f32()?;
+            let diameter = cur.f32()?;
+            let restitution = cur.f32()?;
+            let stride = cur.u32()?;
+            let payload_bytes = cur.bytes()?;
+            particles.insert(
+                id,
+                SavedParticleSet {
+                    id,
+                    count,
+                    coupled,
+                    rho_p,
+                    diameter,
+                    restitution,
+                    stride,
+                    payload_bytes,
+                },
+            );
+        }
+
+        let n_vf = cur.u32()? as usize;
+        let mut vforces = BTreeMap::new();
+        for _ in 0..n_vf {
+            let id = cur.i64()?;
+            let len = cur.u64()? as usize;
+            let mut cells = Vec::with_capacity(len);
+            let mut forces = Vec::with_capacity(len);
+            for _ in 0..len {
+                cells.push(cur.u64()? as usize);
+                forces.push([cur.f32()?, cur.f32()?, cur.f32()?]);
+            }
+            vforces.insert(id, VForceSet { cells, forces });
+        }
+
+        if cur.pos != bytes.len() {
+            return Err("RESTORE: trailing bytes in checkpoint".to_string());
+        }
+
+        Ok(Self {
+            nx,
+            ny,
+            nz,
+            lattice,
+            thermal,
+            fp16s,
+            t,
+            t_eval,
+            buffers,
+            host_flags,
+            host_owner,
+            ibm,
+            particles,
+            vforces,
+        })
+    }
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_f64(out: &mut Vec<u8>, v: f64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    push_u64(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+fn push_opt_bytes(out: &mut Vec<u8>, data: Option<&[u8]>) {
+    match data {
+        Some(slice) => {
+            out.push(1);
+            push_bytes(out, slice);
+        }
+        None => out.push(0),
+    }
+}
+fn push_f32_slice(out: &mut Vec<u8>, data: &[f32]) {
+    push_u64(out, data.len() as u64);
+    for &v in data {
+        push_f32(out, v);
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "RESTORE: checkpoint size overflow".to_string())?;
+        if end > self.data.len() {
+            return Err("RESTORE: unexpected end of checkpoint".to_string());
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> Result<i32, String> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i64(&mut self) -> Result<i64, String> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn f64(&mut self) -> Result<f64, String> {
+        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        let len = self.u64()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+    fn opt_bytes(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.u8()? != 0 {
+            Ok(Some(self.bytes()?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn f32_vec(&mut self) -> Result<Vec<f32>, String> {
+        let len = self.u64()? as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.f32()?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::objects::ObjectGeomKind;
+
+    #[test]
+    fn save_refusal_checks_all_disallowed_features() {
+        let mut objects = BTreeMap::new();
+        let mut stat = LbmObject::new(1, ObjectGeomKind::Poly, 0, vec![0.0; 6]);
+        stat.posed = true;
+        objects.insert(1, stat);
+
+        assert_eq!(save_refusal(false, &objects, &[], false, false, 0), None);
+        assert!(save_refusal(true, &objects, &[], false, false, 0)
+            .unwrap()
+            .contains("free surface"));
+        assert!(save_refusal(false, &objects, &[1], false, false, 0)
+            .unwrap()
+            .contains("thermal shell"));
+        assert!(save_refusal(false, &objects, &[], true, false, 0)
+            .unwrap()
+            .contains("sources"));
+        assert!(save_refusal(false, &objects, &[], false, true, 0)
+            .unwrap()
+            .contains("transports scalars"));
+
+        objects.get_mut(&1).unwrap().v = [0.05, 0.0, 0.0];
+        assert!(save_refusal(false, &objects, &[], false, false, 0)
+            .unwrap()
+            .contains("moves"));
+    }
+
+    #[test]
+    fn saved_state_binary_roundtrip_and_parity_validation() {
+        let mut ibm = BTreeMap::new();
+        ibm.insert(
+            0,
+            SavedIbmSet {
+                n: 2,
+                mode: 4,
+                markers: vec![1.0; 20],
+                applied_mf: vec![0.0; 12],
+                mean: vec![0.0; 10],
+                c0: [4.0, 4.0, 0.5],
+                v: [0.0; 3],
+                w: [0.0; 3],
+                t0: 10,
+                force: [1.5, -0.25, 0.0],
+                torque: [0.0, 0.0, 0.1],
+            },
+        );
+        let mut particles = BTreeMap::new();
+        particles.insert(
+            2,
+            SavedParticleSet {
+                id: 2,
+                count: 5,
+                coupled: true,
+                rho_p: 2.5,
+                diameter: 0.25,
+                restitution: 0.9,
+                stride: 1,
+                payload_bytes: vec![1, 2, 3, 4],
+            },
+        );
+        let mut vforces = BTreeMap::new();
+        vforces.insert(
+            0_i64,
+            VForceSet {
+                cells: vec![3],
+                forces: vec![[0.1, 0.2, 0.3]],
+            },
+        );
+        let high_id = 1_i64 << 32;
+        vforces.insert(
+            high_id,
+            VForceSet {
+                cells: vec![7],
+                forces: vec![[-0.4, 0.5, -0.6]],
+            },
+        );
+
+        let state = SavedState {
+            nx: 8,
+            ny: 8,
+            nz: 1,
+            lattice: LatticeKind::D2Q9,
+            thermal: false,
+            fp16s: false,
+            t: 42,
+            t_eval: 40,
+            buffers: SavedDeviceSnapshot {
+                fi: vec![1, 2, 3, 4],
+                flags: vec![0; 256],
+                rho: vec![0; 256],
+                u: vec![0; 768],
+                f_field: vec![0; 768],
+                gi: None,
+                temp: None,
+            },
+            host_flags: vec![0; 64],
+            host_owner: vec![0xFFFF; 64],
+            ibm,
+            particles,
+            vforces,
+        };
+
+        let raw = state.to_bytes();
+        let decoded = SavedState::from_bytes(&raw).expect("valid decode");
+        assert_eq!(decoded.t, 42);
+        assert_eq!(decoded.vforces.len(), 2);
+        assert_eq!(decoded.vforces[&0_i64].cells, vec![3]);
+        assert_eq!(decoded.vforces[&high_id].cells, vec![7]);
+        assert_eq!(decoded.vforces[&high_id].forces, vec![[-0.4, 0.5, -0.6]]);
+        assert_eq!(decoded.buffers.total_bytes(), 4 + 256 + 256 + 768 + 768);
+
+        assert!(decoded
+            .validate_restore_parity(
+                8,
+                8,
+                1,
+                LatticeKind::D2Q9,
+                false,
+                false,
+                [(0, 2, true)],
+                [(2, 5)],
+            )
+            .is_ok());
+
+        let err_ibm = decoded
+            .validate_restore_parity(
+                8,
+                8,
+                1,
+                LatticeKind::D2Q9,
+                false,
+                false,
+                [(0, 3, true)],
+                [(2, 5)],
+            )
+            .unwrap_err();
+        assert!(err_ibm.contains("marker set 0"));
+
+        let err_part = decoded
+            .validate_restore_parity(
+                8,
+                8,
+                1,
+                LatticeKind::D2Q9,
+                false,
+                false,
+                [(0, 2, true)],
+                [(2, 4)],
+            )
+            .unwrap_err();
+        assert!(err_part.contains("particle set 2"));
+    }
+}

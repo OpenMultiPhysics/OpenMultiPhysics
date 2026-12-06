@@ -15,7 +15,7 @@ use crate::model::{DcSweepSettings, FnSpec, Project, StudyKind, Value};
 ///   `f_-3dB = 1 / (2 * pi * R_C * (C_L + C_jc)) ~ 709 kHz`.
 pub fn build() -> Project {
     let mut b = B::new(
-        "BJT differential pair: tanh transfer and Bode response",
+        "BJT differential pair - tanh transfer and Bode response",
         "NPN BJT differential amplifier with a diode-connected NPN current-mirror tail bias (I_EE ≈ 2.0 mA, R_C = 2.2 kΩ, C_L = 100 pF, ±5 V rails). DC Sweep varies Vin_p from −0.25 V to +0.25 V to trace the hyperbolic-tangent transfer I_C1 − I_C2 = I_EE·tanh(V_id/(2·φ_t)). Switch Study to Steady State (Frequency Domain) for the differential Bode plot: A_dm = g_m·R_C ≈ 85 (38.6 dB) and −3 dB pole f_−3dB = 1/(2π·R_C·(C_L + C_jc)) ≈ 709 kHz.",
     );
 

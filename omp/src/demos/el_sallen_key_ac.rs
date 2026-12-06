@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Unity-gain Sallen–Key low-pass (op amp as a voltage-controlled voltage source): AC sweep.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Sallen–Key active low-pass: AC sweep",
+        "Sallen-Key active low-pass - AC sweep",
         "Electrical circuit, Steady State study: a unity-gain Sallen–Key second-order low-pass, the op amp modeled as an ideal voltage follower (VCVS, gain 1). R1 = R2 = 10 kΩ, C1 = 22 nF (feedback), C2 = 10 nF: f0 = 1/(2π·√(R1·R2·C1·C2)) = 1073 Hz, Q = √(R1·R2·C1·C2)/(C2·(R1 + R2)) = 0.74. The voltmeter at the output gives the Bode plot (0 dB passband, −40 dB/decade above f0, −90° at f0).",
     );
     let v = b.add("el_vsource", "Vin", 60.0, 140.0, &[("ac_mag", n(1.0))]);

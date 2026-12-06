@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// door openings.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Cold room at −20 °C: R-134a condensing unit, pull-down and door openings",
+        "Cold room at -20 C - R-134a condensing unit, pull-down and door openings",
         "Low-temperature cold room (frozen food at −20 °C) with an R-134a condensing unit: a 180 cm³ semi-hermetic compressor at 2900 rpm (η_is = 0.65, motor 0.88) switched by a thermostat on the room air (cut-in −18 °C, cut-out −22 °C), an air-cooled condenser (UA = 700 W/K, 1.2 kg/s of 30 °C outdoor air) with a liquid receiver, a thermostatic valve (6 K superheat) and a unit cooler in the room (UA = 650 W/K, 1.2 kg/s of room air). The room with its goods (400 kJ/K) leaks 35 W/K through the insulated panels to 30 °C outdoors; after four hours the door opens for 60 s every 30 minutes (4 kW of warm, moist air while open). The dynamic refrigerant loop starts at rest at 30 °C. Results: the pull-down to −20 °C takes ≈ 70 minutes (−18 °C after 1 h), the room then cycles between −22 and −18 °C with a duty of ≈ 56 % (≈ 1.8 kW of transmission load at −20 °C; the 'duty cycle' metric of the Compressor, 61 %, is taken over the whole run with the pull-down), the evaporating temperature falls to ≈ −42 °C at the end of an on-period, and over the 8 h run the unit removes 19.3 kWh for 13.2 kWh of electricity (mean COP ≈ 1.47, 1.59 during the first hour of pull-down). Watch the room temperature, the compressor 'running' state, the suction / discharge pressures, the cooling capacity and the COP.",
     );
     let t_amb = 303.15;

@@ -8,7 +8,7 @@ use crate::subassembly as sub;
 /// that each instance sets itself.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Subassembly: bank of RC branches",
+        "Subassembly - bank of RC branches",
         "Subassemblies: the resistor and the capacitor of an RC low-pass branch are defined once as the subassembly 'RC branch' with the ports 'in' and 'ref' and the exposed parameters R and C, and placed three times with different values \
 (double-click a branch block to see its inside). A 5 V step drives all three branches. Each capacitor voltage follows v_C(t) = 5 V·(1 − exp(−t/τ)) with τ = R·C: branch 1 (1 kΩ, 1 µF) τ = 1 ms, branch 2 (2 kΩ, 1 µF) τ = 2 ms, \
 branch 3 (2 kΩ, 2 µF) τ = 4 ms. Checks at t = 10 ms: 5.000 V, 4.966 V, 4.590 V. Results of the inner components are reached by path, e.g. 'Branch 2/C'.",

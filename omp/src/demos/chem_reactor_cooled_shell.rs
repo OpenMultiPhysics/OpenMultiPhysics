@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Auto-ignition of hydrogen–air in a reactor whose wall heat flows into a thermal mass through the 'heat' interface.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Hydrogen–air reactor with a heat-sink shell: ignition and wall heat through the heat interface",
+        "Hydrogen-air reactor with a heat-sink shell - ignition and wall heat through the heat interface",
         "Stoichiometric hydrogen–air at 1100 K and 1 atm ignites in a 1 L constant-pressure reactor (h2o2 mechanism, Cantera; mass 0.23 g). Its wall (h = 200 W/(m²·K), A = 0.05 m², h·A = 10 W/K) is wired through the 'heat' interface to a Thermal Mass of 100 J/K (the shell) at 300 K. After the ignition at ≈ 90 µs the gas reaches ≈ 2700 K and then gives its heat to the shell with the time constant m·c_p/(h·A) ≈ 0.03 s: the gas cools down to the shell temperature and the shell warms by the heat released and sensibly stored in the gas, ≈ 1 kJ / (100 J/K) ≈ 10 K (the run gives 1059 J and 10.6 K; hand estimate: 3.4 MJ/kg fuel energy of the mixture plus the sensible heat of the reactants above 300 K, times the mass). The reactor and the node are coupled explicitly with the study step (20 µs) and the energy the exchange leaves over is carried to the next step, so the heat the gas loses is exactly the heat the shell gains: watch 'wall heat flow' of the Reactor (heat into the gas, negative here) and the shell temperature. Open the Pathways panel of the Chemistry tab for the reaction paths of H and O at the ignition, the peak of the heat release and the end of the run. Needs Cantera.",
     );
     let r = b.add(

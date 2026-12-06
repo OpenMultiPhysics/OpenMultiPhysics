@@ -25,7 +25,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 //    r = ω/ω_n: 6.28 mm·44.5/43.6 = 6.42 mm at 1200 rpm (the mass-eccentricity limit m_u·e/M = 6.28 mm).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Washing machine spin cycle: unbalanced drum on a suspended tub",
+        "Washing machine spin cycle - unbalanced drum on a suspended tub",
         "Appliance dynamics: a direct-drive PMSM (FOC speed control) ramps a front-loader drum (Ø 0.5 m) holding 7 kg of wet laundry, 1.5 kg of it bunched against the wall at 0.18 m (unbalance 0.27 kg·m), to 1200 rpm in 12 s. The 43 kg suspended assembly (tub with counterweights 28 kg, drum 8 kg, laundry 7 kg; 65 kg machine with its cabinet) hangs on two 45° springs and two 45° dampers (f_n = 3.0 Hz = 180 rpm, ζ = 0.12) and moves in the drum plane without rocking. Look at the tub displacement: it swells to a maximum of about 25 mm at about 2.5 s, just after the drum passes the 180 rpm resonance (the response lags the crossing) (the 1.5 kg bunch is about what a balance-detecting machine still lets through) and settles to a 6.42 mm circle at 1200 rpm: the forced response (m_u·e/M)·r²/√((1 − r²)² + (2ζr)²) = 6.4 mm, just above the mass-eccentricity limit m_u·e/M = 6.28 mm. The motor needs about 11 N·m (J·α = 8.4 N·m plus the 2.6 N·m gravity torque of the bunch, i_q ≈ 4.5 A) during the ramp and about ±2.6 N·m (±1.1 A) at constant speed while the bunch is lifted and lowered; the cabinet carries the 422 N weight of the suspended parts plus ≈ 190 N amplitude of dynamic force at full spin. (The peak values are predictions that the first run has to confirm; the 1200 rpm orbit is checked by the test.)",
     );
     // electrical row

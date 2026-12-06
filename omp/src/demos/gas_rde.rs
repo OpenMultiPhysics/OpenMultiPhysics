@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Rotating detonation engine on hydrogen–air: one detonation wave circles an annulus fed from a plenum.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Rotating detonation engine (H2–air)",
+        "Rotating detonation engine (H2-air)",
         "Rotating detonation engine (RDE) unrolled to a periodic quasi-1D duct of 0.28 m circumference (≈ 90 mm annulus diameter), stoichiometric hydrogen–air. A plenum (6 bar, 300 K) feeds the annulus through distributed injectors (only where the duct pressure is below the plenum pressure); the burned gas leaves axially to the atmosphere (1 bar). A hot, high-pressure igniter kernel launches a single detonation wave in +x; a block of inert products behind it suppresses the counter-running wave. The injected reactants form a stratified fresh layer that only the detonation shock ignites (not the products left in the cells). One-step chemistry calibrated to Cantera ignition delays of hydrogen–air (see the log). The wave settles at ≈ 1800 m/s (≈ 91 % of the Chapman–Jouguet speed of ≈ 1980 m/s printed in the log, equilibrium products; real RDEs run at 80–95 %), ≈ 55–60 bar peak pressure, circling the annulus every ≈ 0.16 ms (≈ 6 kHz): the pressure probes record the passing fronts (FFT view). The metric 'rotating wave speed' is its mean speed over the second half of the run.",
     );
     let plenum = b.add("gas_ambient", "Plenum", 80.0, 80.0, &[("p", f(FnSpec::Const { v: 6e5 })), ("T", f(FnSpec::Const { v: 300.0 })), ("comp", ch("Fuel–air mixture")), ("fuel", Value::Text("H2".into())), ("phi", n(1.0))]);

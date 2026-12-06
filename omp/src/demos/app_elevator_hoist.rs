@@ -14,7 +14,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 //    constraint (v = ω·r), the car on one side of the drum, the counterweight on the other.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Elevator hoist: PMSM drive lifting a car one floor",
+        "Elevator hoist - PMSM drive lifting a car one floor",
         "Traction hoist (small elevator): a 2.2 kW PMSM under field-oriented speed control follows a trapezoidal profile (764 rpm motor, 1 m/s car, 0.5 m/s²) through a 20:1 gear to a 0.25 m drum that lifts a 400 kg car by 3 m against a 350 kg counterweight; at the end a holding brake on the motor shaft engages and the drive is switched off. Results: the motor torque is 6.14 N·m at constant speed, the static imbalance (m_car − m_cw)·g·r/N = 6.13 N·m, plus 4.9 N·m while accelerating (11.1 N·m, 4.5 A on the plateau; at the start of each ramp the speed PI, a double pole at 2π·10 rad/s, overshoots the acceleration step by e⁻² ≈ 13.5 %: car 0.57 m/s² and 11.7 N·m / 4.75 A peak about 32 ms after the ramp starts); the DC link supplies 1747 J for 1472 J of potential energy and 274 J of copper loss. At 5.4 s the holding brake engages and 0.2 s later the drive is disabled (FOC enable → 0, zero current): the brake then carries 6.14 N·m and the car does not drift.",
     );
     // electrical row

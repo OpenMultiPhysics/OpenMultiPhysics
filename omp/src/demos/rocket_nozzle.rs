@@ -8,7 +8,7 @@ use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 /// pressures (cases).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Rocket nozzle: H2/O2 bell, start-up, chemistry and shock position (cases)",
+        "Rocket nozzle - H2-O2 bell, start-up, chemistry and shock position (cases)",
         "Gaseous hydrogen and oxygen (O/F = 6 by mass, 300 K) are fed into a 2 L combustion chamber (equilibrium chemistry, L* ≈ 1 m) at 5.82 kg/s, ramped up over 5 ms. The chamber discharges through a converging–diverging nozzle whose wall is drawn in the 2D geometry attribute of the Rocket Nozzle (profile 'wall': 20 mm cylinder, 30° cone, 1.5 r_t and 0.382 r_t throat arcs, parabolic Rao bell of 80 % length, θn = 33°, θe = 9°), throat radius 25 mm, expansion ratio 40, 150 cells, shifting-equilibrium chemistry. \
 Start-up: the chamber fills in ≈ 1 ms; while the chamber pressure is below ≈ 2.4 MPa a normal shock stands in the bell (channel 'shock position') and is swallowed as p_c rises; then the exit flow is supersonic. Steady state: p_c = ṁ·c*/A_t ≈ 7.0 MPa. \
 Check (ideal rocket, Sutton & Biblarz eqs. 3-25, 3-30, 3-32, with the frozen chamber γ = 1.198, R = 627 J/(kg·K), T_c ≈ 3595 K): c* = √(γRT_c)/(γ·√((2/(γ+1))^((γ+1)/(γ−1)))) ≈ 2316 m/s, ṁ = p_c·A_t/c*, exit Mach 4.23 from A_e/A_t = 40, C_F = 1.887 in vacuum and 1.308 at sea level, Isp = c*·C_F/g₀ ≈ 446 s (vacuum) and 309 s (sea level). \

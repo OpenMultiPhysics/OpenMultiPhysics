@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// with a single valve spring, driven by a camshaft whose speed ramps up through the valve float speed.
 pub fn build() -> Project {
     let mut b = B::new(
-        "OHV pushrod valvetrain: valve float on a speed ramp",
+        "OHV pushrod valvetrain - valve float on a speed ramp",
         "Pushrod valvetrain of an intake valve (cam → roller lifter → 280 mm tube pushrod → rocker 1.6:1 → valve, one 340 N / 52 N/mm spring) with a polydyne cam (6.5 mm cam lift, 124° flanks of which 18° clearance ramps, valve lift 10.15 mm at 0.25 mm lash). \
          The camshaft speed ramps from 1000 to 3500 rpm (cam rpm = half the engine rpm) in 2.5 s, slowly enough for every cam revolution to be quasi-steady. \
          Analytic check: a rigid train floats when the spring can no longer give the reduced mass its deceleration on the closing side of the nose, ω² = F_spring(x) / (m_eff·|x″|) with x = r·h − lash the valve lift and m_eff the reduced mass of valve, spring, rocker, pushrod and lifter at the valve; the kinematic float speed (about 2290 cam rpm) is reported as metric 'kinematic float speed (cam)'. \

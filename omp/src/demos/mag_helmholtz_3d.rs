@@ -24,7 +24,7 @@ fn reg(name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
 /// with flat axial uniformity near z = 0 (B_z(0, 0, 20 mm) within 0.5% of B_z(0)).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Helmholtz coil pair: uniform 3D axial field (scalar φ_r + Biot–Savart)",
+        "Helmholtz coil pair - uniform 3D axial field (scalar phi_r + Biot-Savart)",
         "3D magnetostatic reduced scalar potential (φ_r) with Biot–Savart coil sources (Static study): two coaxial circular coils of radius R = 80 mm carrying N = 100 turns at I = 2.0 A (200 A·turns each) placed at z = −40 mm and z = +40 mm (Helmholtz spacing d = R). Analytic check: the centerline field at the midpoint (0, 0, 0) is B_z(0) = (4/5)^(3/2)·μ₀·N·I/R = 2.248 mT (within < 0.5%), and the Helmholtz condition ∂²B_z/∂z² = 0 keeps B_z(0, 0, 20 mm) within 0.5% of B_z(0).",
     );
 

@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// into a water–glycol loop with a pump and a radiator.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Engine cooling system: cylinder wall heat, coolant loop and radiator",
+        "Engine cooling system - cylinder wall heat, coolant loop and radiator",
         "Automotive engine cooling: a fired single-cylinder SI engine (86 × 86 mm, 0.5 L, CR 10, methane, Wiebe combustion, held at 3000 rpm by a speed-controlled dyno) loses heat to its walls by Woschni convection (multiplier 1.4, calibrated to the coolant heat of production engines). The cylinder's heat interface feeds the liner and head metal (Thermal Mass), which conducts 60 W/K into the coolant jacket; a pump circulates 40 L/min of 50 % water–glycol from the jacket to the radiator and back (Coolant Flows), and the radiator rejects heat to 30 °C air (h·A = 128 W/K). The heat capacities are scaled down so that the warm-up from 27 °C settles within the 2 s run (the heat flows and steady temperatures are those of the full-size parts; real warm-up takes minutes). Result: IMEP 11.0 bar, indicated efficiency 0.39; at steady state the coolant reaches ≈ 91 °C (radiator outlet ≈ 88 °C, liner/head metal ≈ 200 °C) and the radiator rejects ≈ 7.3 kW, the cylinder wall heat, ≈ 21 % of the 35.5 kW fuel energy. Watch the 'wall heat loss' of the cylinder (it pulses with every combustion), the metal, jacket and radiator temperatures and the heat flows of WallToCoolant and RadiatorAir.",
     );
     let fuel = |v: &mut Vec<(&'static str, Value)>| v.extend([("comp", ch("Fuel–air mixture")), ("fuel", Value::Text("CH4".into())), ("phi", n(1.0))]);

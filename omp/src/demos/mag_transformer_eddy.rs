@@ -32,7 +32,7 @@ fn sub_rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
 /// 2.09 mm at 1 kHz (strong skin-effect crowding and steep rise in eddy-current power loss).
 pub fn build() -> Project {
     let mut b = B::new(
-        "E-core transformer: skin depth and eddy-current loss (2D MQS)",
+        "E-core transformer - skin depth and eddy-current loss (2D MQS)",
         "2D planar Time-Harmonic MQS frequency sweep (50 Hz to 1 kHz) of a laminated Silicon-steel M19 E-core transformer (80 × 80 mm, depth 50 mm) with a 100-turn primary winding (5 A AC), a 50-turn secondary winding, and two solid copper flux-shielding bars (16 × 14 mm, σ = 5.8×10⁷ S/m) seated in the windows. Analytic check: the electromagnetic skin depth in copper δ = √(2/(ω·μ₀·σ)) drops from 9.35 mm at 50 Hz (comparable to the 7 mm shield half-thickness) to 2.09 mm at 1 kHz, concentrating induced eddy currents J_z near the bar perimeter and driving total eddy loss upward across the sweep.",
     );
 

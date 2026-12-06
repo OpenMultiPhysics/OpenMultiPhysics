@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Single-cylinder engine as a 3D slider-crank (crank, rod, piston, block on elastic mounts) driven by the gas force.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Engine slider-crank in 3D: gas force on a Chrono piston",
+        "Engine slider-crank in 3D - gas force on a Chrono piston",
         "Single-cylinder four-stroke engine (86 × 86 mm, compression ratio 10, Wiebe combustion, premixed methane–air) whose slider-crank is built from Chrono bodies: crank (r = 43 mm), connecting rod (145 mm) and piston on a prismatic guide, all carried by an engine block (50 kg) on elastic mounts (bushing, 6 Hz bounce). The gas network of the cylinder reads the piston position from the Chrono body (volume, dV/dt), applies the gas force to the piston and its reaction to the block through the 'piston' and 'block' interfaces; the crank is coupled to a 0.15 kg·m² flywheel (Chrono shaft with a 46 N·m dynamometer load) whose angle times the gas exchange and combustion. Compare the cylinder pressure with the single-cylinder example (0D crank kinematics); the block rocks and bounces on its mounts under the gas force and the reciprocating inertia of the piston and rod (block displacement channels).",
     );
     let r = 0.043;

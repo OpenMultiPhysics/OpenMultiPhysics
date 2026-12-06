@@ -7,7 +7,7 @@ use crate::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, Op
 /// Reference check: heating COP peaks at ~2.843 around p_gc ~ 100-103 bar (vs 2.74 at 80 bar, 2.76 at 120 bar).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Transcritical CO2 heat pump: optimal gas cooler pressure",
+        "Transcritical CO2 heat pump - optimal gas cooler pressure",
         "Air-to-water transcritical R-744 (CO2) heat pump water heater in steady-state operation (7 cm³ rotary compressor at 3000 rpm, η_is = 0.7, counter-flow gas cooler UA = 1 kW/K heating 0.02 kg/s water from 15 °C, internal heat exchanger ε = 0.5, 7 °C outdoor air evaporator). Because CO2 rejects heat above the critical point (73.8 bar, 31.1 °C), the high pressure [p_gc] in [75e5, 130e5] Pa is optimized to maximize heating COP while delivering hot water ≥ 65 °C (338.15 K). Reference check: heating COP exhibits the classical transcritical peak of ≈ 2.84 at p_gc* ≈ 100–103 bar (compared to 2.74 at 80 bar and 2.76 at 120 bar).",
     );
     let comp = b.add(

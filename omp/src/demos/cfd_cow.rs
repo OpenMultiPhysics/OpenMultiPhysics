@@ -34,7 +34,7 @@ const WIND: [f64; 3] = [5.0, 10.0, 15.0];
 
 pub fn build() -> Project {
     let mut b = B::new(
-        "Aerodynamics of a cow: wind loads on a Holstein standing on the ground (3D CFD)",
+        "Aerodynamics of a cow - wind loads on a Holstein standing on the ground (3D CFD)",
         "A spherical cow is easy; a real one is not. A Holstein dairy cow (STL mesh scaled by 0.02 m per file unit: 2.40 m from nose to tail, 1.48 m to the top of the head, back line 1.30–1.38 m, 0.74 m across the barrel, 0.689 m³ i.e. about 690 kg, \
          frontal silhouette area A = 0.686 m²; a Holstein cow is 2.3–2.5 m long, 1.45 m at the withers, 650–700 kg, so the one factor fits length and mass, the back is a few cm low) stands on the ground, hooves 1 cm in, and the wind comes from the nose. \
          `omp-lbm` lattice Boltzmann (D3Q19, LES), a 12 × 5 × 4.6 m box (blockage A / (5 × 4.6 m²) = 3 %: the cow is placed 1.8 m behind the upstream face and 7.8 m before the downstream one, sides far field, the floor is the ground, the roof a wall like a wind-tunnel test section), \

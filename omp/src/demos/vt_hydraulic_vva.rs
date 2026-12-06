@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// valve is closed by a solenoid between two cam angles.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Hydraulic lost-motion valve actuation: full lift and early closing",
+        "Hydraulic lost-motion valve actuation - full lift and early closing",
         "One cam (9 mm lift, 4-5-6-7 polynomial, 140° flanks) drives two valves through a roller tappet, an oil chamber (200 mm² pistons, 1:1) and a spring-closed valve each. \
          The spill valve of the upper chamber is closed by the solenoid from 100° to 260° cam angle, longer than the cam lobe (so the valve follows the cam at full lift); the spill valve of the lower chamber opens at 165° cam angle, on the opening flank before the nose at 180°, so that the oil escapes, the lift collapses and the spring closes the valve early (lost motion). \
          Cam at 1500 rpm (0.04 s per revolution), 0.3 s. \

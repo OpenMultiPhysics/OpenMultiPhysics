@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Single-cylinder four-stroke spark-ignition engine (0.5 L, CR 10) at about 3000 rpm.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Single-cylinder SI engine: gas exchange, combustion, exhaust noise",
+        "Single-cylinder SI engine - gas exchange, combustion, exhaust noise",
         "Four-stroke spark-ignition single (86 mm bore, 86 mm stroke, 0.5 L, compression ratio 10) on a premixed stoichiometric methane–air charge, burning by a Wiebe law (start 22° before TDC, 50° duration) with Woschni wall heat transfer. Intake: ambient → 0.35 m runner → intake valve. Exhaust: exhaust valve → 0.45 m primary → expansion chamber muffler → 0.7 m tail pipe → ambient, with a microphone 0.5 m from the tail pipe mouth. The crank drives a 0.12 kg·m² flywheel (Chrono shaft) loaded by a constant 46 N·m dynamometer torque; the indicated torque of the cylinder is applied to the shaft in every step. The engine starts at gas-exchange TDC with the flywheel at 3000 rpm; metrics (IMEP, power, peak pressure, indicated efficiency) belong to the last complete cycle, the microphone gives the overall radiated sound level.",
     );
     let air_in = b.add("gas_ambient", "IntakeAir", 60.0, 120.0, &[("comp", ch("Fuel–air mixture")), ("fuel", Value::Text("CH4".into())), ("phi", n(1.0))]);

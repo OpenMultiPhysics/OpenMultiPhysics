@@ -11,7 +11,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// holding force to B_g^2*A_g/(2*mu_0) ~ 220 N, easily overcoming the 1.8 N return spring.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Solenoid actuator: plunger pull-in and 3D guide",
+        "Solenoid actuator - plunger pull-in and 3D guide",
         "Electro-mechanical DC solenoid actuator (0D+3D Transient study, 0.06 s): a 24 V step energizes a 400-turn M19 steel solenoid (R = 4 Ω, g₀ = 0.5 mm, A_g = 2 cm², l_c = 0.10 m) coupled via a translational Shaft to a 50 g 3D Chrono plunger guided on a Z-axis prismatic joint with stroke limits [0, 6 mm] and a 400 N/m return spring (rest at 4.5 mm). Analytic check: steady current I = 6 A (2400 A·turns); at the open 5.0 mm air gap, L ≈ 9.04 mH and pull-in force F_em ≈ ½ i² dL/dx ≈ 29 N accelerates the plunger to the closed stop (x = 0, g = 0.5 mm) in ~5–10 ms, where M19 saturation (B_c ≈ 1.75 T, B_g ≈ 1.66 T) produces ≈ 220 N holding force against the 1.8 N compressed spring.",
     );
 

@@ -11,7 +11,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// `Q_step = C_L * V_DD = 36 fC` per rising transition (`I_avg ~ C_L * V_DD * f`).
 pub fn build() -> Project {
     let mut b = B::new(
-        "CMOS logic gates: truth table, propagation delay and rail current",
+        "CMOS logic gates - truth table, propagation delay and rail current",
         "Behavioral CMOS logic gates (NAND2, NOR2, XOR2, NOT) at V_DD = 1.8 V driven by a 2-bit digital pattern generator (500 MHz, sequence 0,1,2,3 covering all 4 input combinations) and a 500 MHz clock. Configured delays t_pLH = t_pHL = 100 ps with 20 fF loads (τ_RC = 2 ps ≪ 100 ps). Analytic check: 50% propagation delay matches 100 ps within 5%, truth tables appear cleanly in the Logic Analyzer, and each rising load transition draws Q = C_L·V_DD = 36 fC from Vdd (measured via Idd).",
     );
 

@@ -34,7 +34,7 @@ fn sub_circle(r: f64) -> Feature {
 /// 6th-order slot/cogging harmonic ripple at 300 Hz.
 pub fn build() -> Project {
     let mut b = B::new(
-        "SPM motor (4-pole / 6-slot): sliding-band torque and vibro-acoustics",
+        "SPM motor (4-pole, 6-slot) - sliding-band torque and vibro-acoustics",
         "Multiphysics 4-pole / 6-slot surface-PM motor (0D+2D+3D Transient study, 0.02 s): a 2D planar sliding-band domain (r_gap = 33 mm, depth 60 mm, N42 NdFeB radial 4-pole rotor, M19 stator core with 6 teeth, concentrated 50 Hz 3-phase windings of 60 turns at 10 A peak) drives a Chrono shaft inertia starting at synchronous speed ω = 157.08 rad/s (1500 RPM) against a 1.0 N·m load brake. The stator link wires to a 3D Tetra-4 elastic stator housing coupled to WBM acoustics (150–300 Hz). Analytic check: air-gap radial flux density B_g ≈ 0.62 T and Arkkio air-gap torque T_z ≈ 1.5–2.5 N·m accelerate the 0.002 kg·m² rotor while exciting 6th-order slot ripple at 150–300 Hz.",
     );
 

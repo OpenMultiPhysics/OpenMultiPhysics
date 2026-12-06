@@ -7,7 +7,7 @@ use crate::model::{FnSpec, Project, Value};
 /// bank gives the V8 burble.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Cross-plane V8 with ECU: dual exhaust burble and throttle blip",
+        "Cross-plane V8 with ECU - dual exhaust burble and throttle blip",
         "5.7 L 90° V8 (101.6 × 88.4 mm, compression ratio 10, cross-plane crank, firing order 1-8-4-3-6-5-7-2 every 90°) on methane with an engine control unit: 75 mm drive-by-wire throttle body, 5 L plenum, port fuel injectors (8 g/s) and spark plugs on all eight cylinders, speed-density fueling with closed-loop λ (left bank sensor), spark map, idle control at 700 rpm. Each bank (left 1-3-5-7, right 2-4-6-8) has its own 4-into-1 collector, muffler and tail pipe with a microphone. Within a bank the cylinders fire 90° / 180° / 270° apart — the uneven pulse train of each tail pipe is the characteristic V8 burble, and a blip of the pedal (0.3–0.55 s) revs it up, and the idle control brings it back to 700 rpm after the deceleration fuel cut. The crank drives a 0.35 kg·m² flywheel against a 25 N·m dynamometer (plus engine friction). The first cycles misfire (the runners start filled with air). The λ channel (left bank sensor) reads very lean during and after the fuel cut, because the sensor sees the air pumped through the engine; the closed loop waits until the exhaust is burned gas again, and at 3 s the engine idles at about 690 rpm (target 700; it drops to about 530 rpm after the cut) with λ ≈ 0.95 (the closed-loop trim is still unwinding the blip).",
     );
     let eng = Engine { bore: 0.1016, stroke: 0.0884, rod: 0.145, cr: 10.0, valves: [(0.050, 0.012), (0.040, 0.011)], runner: (0.35, 0.045), primary: (0.45, 0.040), inj_rate: 8e-3, fuel: "CH4", burn_dur: 45.0 };

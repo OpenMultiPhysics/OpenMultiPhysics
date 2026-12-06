@@ -1074,7 +1074,7 @@ impl Doc {
         };
         let first = self.path.is_none();
         let path = if as_new || first || (with_results && !self.path.as_deref().is_some_and(is_ompr)) {
-            let base = self.project.name.replace(' ', "_");
+            let base = sanitize_filename(&self.project.name);
             if with_results {
                 rfd::FileDialog::new()
                     .add_filter("Model with results (HDF5 / VTKHDF)", &["ompr", "vtkhdf", "h5", "hdf5"])
@@ -1183,4 +1183,81 @@ impl Doc {
         }
         idle
     }
+}
+
+/// Turns a project name into a safe cross-platform filename stem (without extension) for file dialogs.
+/// Replaces path separators, Windows/macOS forbidden characters (`: / \ * ? " < > |`), control
+/// characters, and awkward punctuation so save dialogs never fail on user-renamed or legacy models.
+pub(crate) fn sanitize_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_sep = false;
+    for raw in name.chars() {
+        if raw.is_control() {
+            continue;
+        }
+        let mapped = match raw {
+            '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+            '\u{00d7}' => 'x',
+            c if c.is_alphanumeric() || matches!(c, '-' | '.') => c,
+            _ => '_',
+        };
+        if mapped == '_' {
+            if !prev_sep && !out.is_empty() {
+                out.push('_');
+                prev_sep = true;
+            }
+        } else if mapped == '.' {
+            if !out.is_empty() && !out.ends_with('.') {
+                out.push('.');
+                prev_sep = false;
+            }
+        } else {
+            out.push(mapped);
+            prev_sep = false;
+        }
+    }
+    let trimmed = out.trim_matches(|c| matches!(c, '_' | '.' | '-'));
+    // Keep stems well below the 255-byte single-component path limit after adding `.omp.json`.
+    let mut stem = if trimmed.len() > 180 {
+        let mut end = 180;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].trim_matches(|c| matches!(c, '_' | '.' | '-')).to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if stem.is_empty() {
+        return "model".into();
+    }
+    let first = stem.split('.').next().unwrap_or("");
+    let is_win_reserved = matches!(
+        first.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_win_reserved {
+        stem.insert_str(0, "model_");
+    }
+    stem
 }

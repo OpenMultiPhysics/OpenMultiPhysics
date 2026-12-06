@@ -11,7 +11,7 @@ use crate::model::{DcSweepSettings, FnSpec, Project, StudyKind, Value};
 /// `E_dyn = C_L * V_DD^2 = 0.324 pJ`.
 pub fn build() -> Project {
     let mut b = B::new(
-        "CMOS inverter: DC voltage transfer characteristic",
+        "CMOS inverter - DC voltage transfer characteristic",
         "180 nm complementary CMOS inverter (EKV v2.6 MP + MN, matched W_p/W_n = μ_n/μ_p = 3 with W_n = 1 µm, W_p = 3 µm, L = 180 nm, |V_th0| = 0.45 V, C_L = 100 fF). DC Sweep varies Vin from 0 to 1.8 V across supply family V_DD ∈ {1.2, 1.5, 1.8} V. Analytic check: V_M = (V_DD − |V_tp| + √(k_n/k_p)·V_tn)/(1 + √(k_n/k_p)) ≈ V_DD/2 = 0.90 V at V_DD = 1.8 V; switch Study to Transient for dynamic switching energy E_dyn = C_L·V_DD² = 0.324 pJ/cycle.",
     );
 

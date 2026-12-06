@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Pulse detonation tube: closed head end, open exhaust, stoichiometric H2–air, ignition at the closed end.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Pulse detonation tube (H2–air)",
+        "Pulse detonation tube (H2-air)",
         "Pulse detonation engine tube: 0.6 m long, 50 mm bore, filled with a stoichiometric hydrogen–air mixture at 1 bar / 300 K, closed at the head end (end a left unconnected) and open to the atmosphere at b. A hot, high-pressure igniter kernel at the closed end directly initiates a detonation (one-step chemistry calibrated to Cantera ignition delays) that runs down the tube at ≈ 2000 m/s (Chapman–Jouguet speed in the log), with a pressure spike of ≈ 20 bar at the front, followed by the Taylor rarefaction wave and the blow-down through the open end. Probes along the tube show the arrival of the front; the head-end pressure ('pressure a') plateaus at ≈ 6 bar (≈ 0.4 of the Chapman–Jouguet pressure) behind the Taylor wave while the tube empties through the open end.",
     );
     let tube = b.add(

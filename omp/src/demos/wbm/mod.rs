@@ -43,6 +43,11 @@ pub mod wbm_cats_eye;
 pub mod wbm_fe_sphere;
 pub mod wbm_fe_monopole;
 
+/// Turns a `wbm::examples::Example::title` into a cross-platform filename-safe `Project::name`.
+fn clean_wbm_title(title: &str) -> String {
+    title.replace(": ", " - ").replace('×', "x").replace('–', "-").replace('§', "sec. ")
+}
+
 /// Example model running one of the original WBM application examples (by id) as an
 /// additional analysis: frequency sweep around the example's own frequency range, SPL at its
 /// probes, radiated power and pressure fields for the 3D field viewer.
@@ -59,7 +64,7 @@ pub fn wbm_demo(id: &str) -> Project {
     } else {
         m.probes.iter().map(|p| format!("{} {} {}", p[0], p[1], p[2])).collect::<Vec<_>>().join("; ")
     };
-    let mut b = B::new(ex.title, &format!("{} — {} (from the WBM acoustics application). The Acoustics (WBM) component sweeps the model over frequency; Results show SPL at the model's probes, radiated power and the pressure field on cut planes and boundary surfaces (Fields tab).", ex.title, m.description));
+    let mut b = B::new(&clean_wbm_title(ex.title), &format!("{} — {} (from the WBM acoustics application). The Acoustics (WBM) component sweeps the model over frequency; Results show SPL at the model's probes, radiated power and the pressure field on cut planes and boundary surfaces (Fields tab).", ex.title, m.description));
     b.add(
         "wbm_acoustics",
         "Acoustics",
@@ -108,7 +113,7 @@ pub fn wbm_map_geom(
     let m = (ex.build)();
     let d = &m.defaults;
     let (lo, hi) = if d.f_max > d.f_min && d.f_min > 0.0 { (d.f_min, d.f_max) } else { (d.freq * 0.5, d.freq * 1.5) };
-    let mut b = B::new(ex.title, &format!("{} Built on the model map: an Acoustic Fluid Domain with obstacles, walls, blocks or a baffle, sources, an incident wave and microphones wired to it, analysed by the Acoustics (WBM) component (frequency sweep, SPL at the microphones, pressure fields).", m.description));
+    let mut b = B::new(&clean_wbm_title(ex.title), &format!("{} Built on the model map: an Acoustic Fluid Domain with obstacles, walls, blocks or a baffle, sources, an incident wave and microphones wired to it, analysed by the Acoustics (WBM) component (frequency sweep, SPL at the microphones, pressure fields).", m.description));
     let dom = b.add("ac_domain", "Fluid", 380.0, 320.0, &domain);
     if let Some(g) = dom_geom {
         b.set_geom(dom, g);

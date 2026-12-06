@@ -4,7 +4,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Series RLC low-pass: f0 = 1/(2π√LC) = 1592 Hz, Q = 1/R·√(L/C) = 1.
 pub fn build() -> Project {
-    let mut b = B::new("RLC filter: AC sweep (Bode)", "Electrical circuit, Steady State study: AC sweep of a series RLC low-pass (R = 10 Ω, L = 1 mH, C = 10 µF; f0 = 1592 Hz, Q = 1) from 100 Hz to 20 kHz. The voltmeter across the capacitor gives the transfer function (amplitude, dB, phase); the impedance probe gives the input impedance seen by the source (minimum |Z| = R at resonance).");
+    let mut b = B::new("RLC filter - AC sweep (Bode)", "Electrical circuit, Steady State study: AC sweep of a series RLC low-pass (R = 10 Ω, L = 1 mH, C = 10 µF; f0 = 1592 Hz, Q = 1) from 100 Hz to 20 kHz. The voltmeter across the capacitor gives the transfer function (amplitude, dB, phase); the impedance probe gives the input impedance seen by the source (minimum |Z| = R at resonance).");
     let v = b.add("el_vsource", "Vin", 80.0, 120.0, &[("wave", ch("Sine")), ("ac_mag", n(1.0)), ("ac_phase", n(0.0))]);
     let r = b.add("el_resistor", "R1", 240.0, 60.0, &[("r", n(10.0))]);
     let l = b.add("el_inductor", "L1", 400.0, 60.0, &[("l", n(1e-3))]);

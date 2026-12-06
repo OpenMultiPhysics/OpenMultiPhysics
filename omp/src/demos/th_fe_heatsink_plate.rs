@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 /// A 20 W resistor heating an FE aluminium plate through a thermal pad; the plate convects and radiates.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Resistor heating an FE heat-sink plate (lumped ↔ FE coupling)",
+        "Resistor heating an FE heat-sink plate (lumped-FE coupling)",
         "Electrical load, lumped heat transfer and Chrono FEA together: a 7.2 Ω resistor on 12 V (≈ 20 W, self-heating model with α = +0.004 /K) is pressed onto a 150 × 150 × 5 mm aluminium plate (multiphysics thermal part, Hexa 8). Its heat interface goes through a Conduction (thermal pad, 0.5 K/W) to the painted 'pad' area under the resistor, so the losses enter the FE plate there as a heat flux. The painted 'top' face loses heat by Convection (h = 15 W/m²K to 20 °C air) and Radiation (ε = 0.85 to 20 °C surroundings), applied as Chrono face loads. The plate warms with a time constant of roughly ten minutes towards ≈ 55–60 °C (the run covers about three time constants), hottest under the pad; the resistor runs ≈ 10 K above the pad. See the temperature field in the 3D view and the heat-flow channels of the pad, convection and radiation.",
     );
     let v = b.add("el_vsource", "Supply", 60.0, 120.0, &[("dc", n(12.0))]);

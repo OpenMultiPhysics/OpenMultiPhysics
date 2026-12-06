@@ -14,7 +14,7 @@ use crate::opt::schema::{
 ///     peak height ~ 0.618 m (+118 mm excursion), peak-to-peak travel ~ 148 mm, RMS acceleration ~ 2.59 m/s^2.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Quarter-car suspension ride UQ: correlated Monte Carlo and PCE surrogate",
+        "Quarter-car suspension ride UQ - correlated Monte Carlo and PCE surrogate",
         "A 3D quarter-car sprung mass constrained to vertical translation on a prismatic guide, supported by a preloaded spring-damper (l0 = 0.5 + m_sprung·g/k_spring maintains static ride height z = 0.5 m for every sample) and excited by a 0.20 s half-sine vertical road bump force at t = 0.20–0.40 s. A 128-sample Sobol Monte Carlo + Polynomial Chaos Expansion (PCE) surrogate analysis (trained on 36 physics runs) propagates correlated uncertainties in sprung payload mass [m_sprung] ~ Triangular(300, 350, 440) kg, spring stiffness [k_spring] ~ N(22000, 1100) N/m, damper rate [c_damp] ~ TN(2200, 260; 1400, 3000) N·s/m, and bump force [f_bump] ~ LogNormal(ln(4500), 0.15) N with correlations ρ(k_spring, c_damp) = +0.30 and ρ(m_sprung, f_bump) = +0.25. Analytic check at nominal (350 kg, 22 kN/m, 2.2 kN·s/m, 4.5 kN): ω_n = √(k/m) = 7.928 rad/s (f_n = 1.262 Hz), ζ = c/(2√(k·m)) = 0.3964, static sag m·g/k = 0.1561 m (156.1 mm), peak vertical acceleration ≈ 8.54 m/s², peak-to-peak suspension travel ≈ 148 mm, and RMS acceleration ≈ 2.59 m/s². Outputs evaluate capability (C_pk) and reliability P_f against 11 m/s² peak acceleration and 185 mm travel limits, with P5–P95 time-history envelopes and Sobol sensitivity indices.",
     );
 

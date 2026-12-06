@@ -6,7 +6,7 @@ use crate::model::{Case, CaseParam, FnSpec, Project, Value};
 /// Spark-timing sweep of a single-cylinder engine at fixed speed and wide-open throttle (cases).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Spark timing sweep: MBT, peak pressure and knock (cases)",
+        "Spark timing sweep - MBT, peak pressure and knock (cases)",
         "Single-cylinder 0.5 L spark-ignition engine (86 × 86 mm, compression ratio 11) held at 3000 rpm (crank interface open: fixed speed) at wide-open throttle, with a port fuel injector, a spark plug and an ECU (speed-density fueling at the target equivalence ratio, closed-loop λ off, constant spark advance). Six cases sweep the spark advance from 0 to 50° before TDC (Case Setup parameter [adv]); compare IMEP, peak pressure and its angle, CA50 and the knock integral of the end gas in the Summary: torque peaks at the minimum advance for best torque (MBT, CA50 ≈ 8–10° after TDC), more advance raises the peak pressure and the knock integral (knock when it reaches 1; natural gas, octane ≈ 120). Change [phi] to repeat the sweep lean or rich.",
     );
     let eng = Engine { bore: 0.086, stroke: 0.086, rod: 0.145, cr: 11.0, valves: [(0.032, 0.009), (0.028, 0.0085)], runner: (0.3, 0.036), primary: (0.45, 0.032), inj_rate: 4e-3, fuel: "CH4", burn_dur: 42.0 };

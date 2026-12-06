@@ -9,7 +9,7 @@ use crate::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, Op
 /// Bayesian optimization raises IMEP to ~12.95 bar near adv ~ 26 deg BTDC, phi ~ 1.07 at the 80 bar limit.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Spark timing and mixture optimization: MBT under knock and pressure limits",
+        "Spark timing and mixture optimization - MBT under knock and pressure limits",
         "Single-cylinder 0.5 L spark-ignition engine (86 × 86 mm, CR 11, CH4) at 3000 rpm and wide-open throttle. Bayesian optimization searches spark advance [adv] in [5, 45]° BTDC and equivalence ratio [phi] in [0.75, 1.2] to maximize net IMEP subject to knock integral ≤ 0.9 and peak cylinder pressure ≤ 80 bar. Reference check: nominal (20° BTDC, φ = 1.0) yields IMEP = 12.19 bar, p_max = 64.0 bar, knock integral = 0.40; slightly rich fueling (φ ≈ 1.07) and advanced timing (≈ 26° BTDC) maximize indicated work up to ≈ 12.95 bar right against the 80 bar structural pressure limit.",
     );
     let eng = Engine { bore: 0.086, stroke: 0.086, rod: 0.145, cr: 11.0, valves: [(0.032, 0.009), (0.028, 0.0085)], runner: (0.3, 0.036), primary: (0.45, 0.032), inj_rate: 4e-3, fuel: "CH4", burn_dur: 42.0 };

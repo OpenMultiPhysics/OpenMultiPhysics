@@ -12,7 +12,7 @@ use crate::opt::schema::{
 /// total heat sink conductance G_tot = (h_conv + h_rad) * a_hs with h_rad ~ 4*eps*sigma*T^3 ~ 5.8 W/(m^2*K).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Heat sink sizing with a PINN surrogate: junction temperature versus area",
+        "Heat sink sizing with a PINN surrogate - junction temperature versus area",
         "Electro-thermal sizing of a 4.8 Ω power resistor (α = +0.004 /K, 5 J/K) on a 24 V supply mounted via a thermal interface pad [r_tim] to a 0.3 kg aluminium heat sink cooled by convection [h_conv] over area [a_hs] and radiation (ε = 0.85) to 25 °C air. Multi-fidelity optimization with an MlpPinn surrogate explores the Pareto trade-off between heat sink area [a_hs] and steady resistor temperature under T_r ≤ 85 °C. Analytic steady-state check: at 24 V with α = +0.004 /K, Q ≈ 103 W at ≈ 64 °C nominal; ΔT_tim = Q·r_tim ≈ 10.3 K and total thermal conductance G_tot = (h_conv + h_rad)·a_hs with h_rad ≈ 4εσT³ ≈ 5.8 W/(m²·K).",
     );
     let v = b.add("el_vsource", "Supply", 60.0, 140.0, &[("dc", n(24.0))]);

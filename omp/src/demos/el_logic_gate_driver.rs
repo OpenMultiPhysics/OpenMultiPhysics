@@ -13,7 +13,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// (`L = 100 uH`, `C = 47 uF`, `R_load = 4 Ω`).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Mixed-signal gate driver: Schmitt, dead-time logic and BJT totem-pole",
+        "Mixed-signal gate driver - Schmitt, dead-time logic and BJT totem-pole",
         "Mixed-signal power gate driver and 48 V synchronous buck converter (50 kHz, D = 0.4): a PWM input passes through a Schmitt trigger (el_schmitt) into an asymmetric RC + Schottky + AND/NOT dead-time interlock (el_gate) enforcing t_dead ≈ 340 ns to prevent half-bridge shoot-through. A complementary NPN/PNP totem-pole stage (el_npn + el_pnp) drives the low-side 100 V power MOSFET gate, while a bootstrap-referenced level-shifter drives the high-side MOSFET. Analytic check: V_out ≈ D·V_bus = 0.4 × 48 V = 19.2 V minus conduction/dead-time drops, and gate waveforms show clean ~340 ns non-overlap.",
     );
 

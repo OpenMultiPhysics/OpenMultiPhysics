@@ -9,7 +9,7 @@ use crate::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, Op
 /// F_mag = mu_0*N^2*A_c*(V/R_0)^2 / (2*g_eff^2) = 19.73 N, net spring force F_net = F_mag - m_p*g = 14.83 N.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Solenoid actuator optimization: net plunger force versus mass",
+        "Solenoid actuator optimization - net plunger force versus mass",
         "Electromechanical DC solenoid actuator coupling an RL coil circuit (with copper resistance temperature coefficient α = +0.0039 /K), convective coil thermal mass (h = 45 W/(m²·K) to 25 °C air), and a 3D Chrono plunger (0.5 kg) guided against a 1200 N/m return spring. Coil turns [n_turns] in [200, 1200], copper wire diameter [wire_d] in [0.25, 0.75] mm, and supply voltage [v_sup] in [6, 24] V trade off maximizing net actuator force against minimizing total mass subject to coil temperature ≤ 100 °C and dissipation ≤ 80 W. Analytic check at nominal (600 turns, 0.45 mm, 12 V): R₀ = 5.191 Ω, L = 25.9 mH, m_coil = 0.068 kg (total 0.568 kg), F_mag = 19.73 N, net force F_mag − m_p·g = 14.83 N, coil settles near 47.8 °C.",
     );
     let r_expr = "1.72e-8 * n_turns * 0.08 / (pi * (wire_d * 0.5e-3)^2)";

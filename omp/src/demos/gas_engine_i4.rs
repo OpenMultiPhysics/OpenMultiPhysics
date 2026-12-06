@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Inline-four 2.0 L spark-ignition engine with a 4-into-1 exhaust manifold, muffler, Helmholtz resonator and tail pipe.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Inline-four engine: 4-into-1 exhaust manifold and muffler noise",
+        "Inline-four engine - 4-into-1 exhaust manifold and muffler noise",
         "Four-cylinder, four-stroke 2.0 L spark-ignition engine (86 × 86 mm, compression ratio 10, firing order 1-3-4-2, crank offsets 0 / 180 / 540 / 360°) at about 3000 rpm on a premixed methane–air charge (Wiebe combustion). Intake: ambient → 0.25 m inlet pipe → 2 L plenum → four 0.28 m runners. Exhaust: four 0.35 m primaries joined in a junction (4-into-1 collector) → 0.5 m downpipe → expansion chamber muffler → Helmholtz side-branch resonator → 0.8 m tail pipe → ambient, with a microphone 0.5 m from the tail pipe mouth. All four crank interfaces are wired to the same Chrono flywheel shaft (0.35 kg·m²) with a constant 190 N·m dynamometer torque; the exhaust pulses of the four cylinders, the engine firing order (2nd engine order = 100 Hz at 3000 rpm), the manifold tuning and the muffler shape the radiated noise (open the FFT view of the microphone).",
     );
     let air = b.add("gas_ambient", "IntakeAir", 60.0, 100.0, &[("comp", ch("Fuel–air mixture")), ("fuel", Value::Text("CH4".into())), ("phi", n(1.0))]);

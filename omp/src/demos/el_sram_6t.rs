@@ -12,7 +12,7 @@ use crate::model::{DcSweepSettings, FnSpec, Project, StudyKind, Value};
 /// -> Hold (`8.0-10.0 ns`). Switch Study to DC Sweep for the `Vbl` write-trip curve.
 pub fn build() -> Project {
     let mut b = B::new(
-        "6T CMOS SRAM cell: read stability and write flip",
+        "6T CMOS SRAM cell - read stability and write flip",
         "6-transistor 180 nm CMOS SRAM cell (pull-down W_PD = 2.0 µm, access W_AX = 1.0 µm, pull-up W_PU = 0.6 µm, L = 180 nm; cell ratio CR = 2.0, pull-up ratio PR = 0.6, SNM ≈ 0.28 V at V_DD = 1.8 V). Transient sequence (10 ns): Write '1' (0.5–2 ns), Hold (2–4 ns), Read '1' with bitline droop (4–6 ns, storage node stays < 0.3 V < V_th,n, no read upset), Write '0' (6–8 ns), Hold '0' (8–10 ns). Switch Study to DC Sweep for the Vbl write-trip curve.",
     );
 

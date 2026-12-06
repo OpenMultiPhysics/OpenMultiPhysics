@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// PMSM speed drive (FOC) rejecting an active load step and reversing through it (four-quadrant operation).
 pub fn build() -> Project {
     let mut b = B::new(
-        "PMSM speed control: load step and reversal",
+        "PMSM speed control - load step and reversal",
         "Drive control study: a 2.2 kW PMSM under field-oriented speed control (speed PI → MTPA → dq current PI → SVPWM, averaged 540 V inverter) drives a Chrono shaft (0.05 kg·m²). At 0.3 s a Chrono Torque Source applies an active load of −8 N·m (a hoist-like load that keeps its direction): the speed dips and the speed PI restores 1000 rpm with the q-axis current rising to carry the load (≈ 3.3 A). At 0.6 s the reference reverses to −1000 rpm: the drive brakes regeneratively (negative DC-link current, see the Vdc current channel), passes zero speed, and in reverse the active load drives the shaft while the motor holds the speed by braking (generating, like lowering a hoist: negative DC-link current again). Compare the FOC speed reference / measured speed and current reference / current channels.",
     );
     let vdc = b.add("el_vsource", "Vdc", 60.0, 120.0, &[("dc", n(540.0))]);

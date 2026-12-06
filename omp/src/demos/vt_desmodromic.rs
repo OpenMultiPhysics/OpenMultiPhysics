@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// second one with a closing cam and a closing arm instead of the valve spring doing the work alone.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Desmodromic valve versus spring valve: float on a speed ramp",
+        "Desmodromic valve versus spring valve - float on a speed ramp",
         "Two racing finger-follower valves driven by the same polydyne opening cam (6 mm cam lift, rocker 1.5:1, valve lift 8.85 mm at 0.15 mm lash, 120° flanks). \
          The upper valve closes with a valve spring only (200 N preload, 30 N/mm); the lower valve is desmodromic: a second cam of 9 mm lift (the opening profile scaled by the rocker ratio, so that it is the upper bound of the valve lift) presses a closing arm that pulls the valve onto its seat through a collar with 0.05 mm clearance, and only a light 120 N return spring is left. \
          The camshaft speed ramps from 2000 to 6500 cam rpm (engine speeds of 4000 to 13000 rpm) in 3 s. \

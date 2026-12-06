@@ -9,7 +9,7 @@ use crate::opt::schema::{CmpOp, Constraint, CorrelationSpec, Distribution, McOut
 /// 256-sample Sobol + PCE yields P_f ~ 1.95 %, C_pk(T) ~ 0.76, with h_conv dominating T variance (S_1 ~ 0.67).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Electro-thermal tolerance stack-up: correlated Monte Carlo and Sobol indices",
+        "Electro-thermal tolerance stack-up - correlated Monte Carlo and Sobol indices",
         "Electro-thermal voltage-divider load circuit (24 V supply, 2 Ω series resistor, 10 Ω load resistor with α = +0.0039 /K, 100 µF filter capacitor) coupled to a 10 J/K thermal mass cooled by convection (A = 0.025 m²) to ambient air. A 256-sample Sobol Monte Carlo + PCE surrogate analysis propagates correlated uncertainties in [r_load] ~ N(10, 0.5) Ω, [v_sup] ~ N(24, 0.8) V, [h_conv] ~ TN(25, 3.5; 12, 40) W/(m²·K), and [t_amb] ~ N(298.15, 4.0) K (ρ(v_sup, t_amb) = +0.35, ρ(h_conv, t_amb) = −0.30). Analytic check: nominal settles at V_L = 20.62 V, P_L = 34.9 W, T = 80.8 °C; 256-sample UQ yields μ_T ≈ 81.7 °C (σ_T ≈ 10.2 °C), P_f(T > 105 °C) ≈ 1.95 % (β ≈ 2.06), C_pk ≈ 0.76, with Sobol S₁(h_conv) ≈ 0.67 for temperature and S₁(v_sup) ≈ 0.96 for voltage.",
     );
     let vsup = b.add("el_vsource", "Vsup", 60.0, 140.0, &[("wave", ch("DC")), ("dc", Value::Param("v_sup".into()))]);

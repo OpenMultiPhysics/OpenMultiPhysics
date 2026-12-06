@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Expansion chamber muffler transmission loss, plane-wave network.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Expansion chamber muffler: transmission loss",
+        "Expansion chamber muffler - transmission loss",
         "Frequency-domain (plane-wave) acoustic analysis of a simple expansion chamber: an anechoic Acoustic Source feeds a 40 mm inlet pipe (0.5 m), a 120 mm × 0.3 m expansion chamber (area ratio m = 9) and a 40 mm outlet pipe (0.5 m) that ends in an anechoic termination, all in air at 25 °C. The transmission loss of the Acoustic Source channel follows TL = 10·log10(1 + ¼(m − 1/m)²·sin²(kL)): maxima 13.2 dB at kL = π/2, 3π/2 … (f = 286, 858, 1430 Hz), zero where the chamber is a half-wavelength multiple (572, 1144 Hz). Valid below the cut-on of the first cross mode of the chamber (≈ 1.7 kHz).",
     );
     let src = b.add("gas_source", "Source", 100.0, 100.0, &[("q_amp", n(1e-4)), ("anechoic", Value::Bool(true))]);

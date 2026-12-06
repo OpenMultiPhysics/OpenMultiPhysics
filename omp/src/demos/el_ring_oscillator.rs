@@ -12,7 +12,7 @@ use crate::subassembly as sub;
 /// on `Inv1.in` breaks DC metastability cleanly into self-sustained rail-to-rail oscillation.
 pub fn build() -> Project {
     let mut b = B::new(
-        "CMOS ring oscillator: 5-stage GHz limit cycle",
+        "CMOS ring oscillator - 5-stage GHz limit cycle",
         "5-stage 180 nm CMOS ring oscillator using five cmos_inv standard-cell subassemblies (W_n = 1 µm, W_p = 2 µm, L = 180 nm) at V_DD = 1.8 V with C_L = 10 fF per stage. A 50 ps, 200 µA startup pulse breaks the metastable DC operating point into a clean limit cycle. Analytic check: stage delay t_pd ≈ 50 ps gives f_osc = 1/(2·N·t_pd) ≈ 2.0 GHz (period ≈ 500 ps); average dynamic supply power P ≈ N·C_tot·V_DD²·f_osc.",
     );
 

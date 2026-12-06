@@ -17,7 +17,7 @@ use crate::opt::schema::{CmpOp, Constraint, CorrelationSpec, Distribution, McOut
 /// mu_Tmin ≈ 191.1 K (sigma ≈ 5.5 K, P_f(T < 180 K) ≈ 2.0 %, C_pk ≈ 0.67).
 pub fn build() -> Project {
     let mut b = B::new(
-        "Gas tank blowdown: correlated Monte Carlo uncertainty and Sobol indices",
+        "Gas tank blowdown - correlated Monte Carlo uncertainty and Sobol indices",
         "A 10 L adiabatic air tank (nominal 10 bar, 300 K) discharges through a 5 mm choked orifice (C_d = 0.80) into ambient air (1 atm) over 4 s. A 256-sample Sobol Monte Carlo + PCE surrogate analysis propagates correlated uncertainties in [p_init] ~ N(1.0e6, 3.5e4) Pa, [t_init] ~ N(300, 6) K (thermal charging correlation ρ(p_init, t_init) = +0.50), [d_orifice] ~ N(5.0, 0.1) mm machining tolerance, and [cd] ~ TN(0.80, 0.035; 0.68, 0.92). Analytic check (air R ≈ 288.2 J/(kg·K), γ = 1.40): choked peak flow ṁ₀ = C_d·A·p₀·√(γ/(R·T₀))·(2/(γ+1))^((γ+1)/(2(γ−1))) ≈ 36.6 g/s; with τ ≈ 3.16 s, adiabatic blowdown reaches p(4 s) = p₀·(1 + (γ−1)/2·t/τ)^(−2γ/(γ−1)) ≈ 2.06 bar and T(4 s) = T₀·(p/p₀)^((γ−1)/γ) ≈ 191.1 K. UQ tracks P5–P95 pressure and temperature blowdown envelopes against depressurization (p(4 s) ≤ 2.5 bar, C_pk ≈ 0.77) and seal-embrittlement / icing (T_min ≥ 180 K, C_pk ≈ 0.67) limits.",
     );
 

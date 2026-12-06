@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Induction motor under V/Hz control driving a Chrono shaft, loaded by a Chrono brake.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Induction motor V/Hz with a Chrono brake load",
+        "Induction motor V-Hz with a Chrono brake load",
         "Drive study: a 2.2 kW induction motor under open-loop V/Hz control (0 → 50 Hz in 1 s) runs up a Chrono shaft (0.03 kg·m²) and settles near synchronous speed (157 rad/s). At 1.5 s a Chrono brake (ChShaftsClutch to ground) applies 10 N·m: without speed feedback the rotor slows by the slip needed for that torque (a few percent) and the stator current rises. Shows open-loop scalar control, slip and the machine's torque–speed behavior with a Chrono load.",
     );
     let vdc = b.add("el_vsource", "Vdc", 60.0, 120.0, &[("dc", n(600.0))]);

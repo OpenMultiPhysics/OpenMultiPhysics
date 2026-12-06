@@ -9,7 +9,7 @@ use crate::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, Op
 /// with step overshoot M_p = exp(-pi) = 4.32 % <= 5 % and 2 % settling time t_s ~ 0.27 s.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Spring-mass tuning: natural frequency and critical damping",
+        "Spring-mass tuning - natural frequency and critical damping",
         "A 10 kg mass on a vertical prismatic guide hangs on a spring-damper released from free length under gravity. Parametric optimization tunes spring stiffness [k] in [1000, 20000] N/m and damping [c] in [5, 250] N·s/m to minimize 2 % settling time and deviation from the target natural frequency f_n = 2.5 Hz while bounding step overshoot below 5 %. Analytic optimum: k* = m·(2π·f_n)² = 2467.4 N/m (static drop mg/k* = 39.8 mm) and ζ = 1/√2 ≈ 0.7071 → c* = 2ζ√(k*·m) = 222.14 N·s/m, yielding M_p = exp(−π) = 4.32 % and t_s ≈ 0.27 s.",
     );
     let gnd = b.add("ground", "Ground", 80.0, 280.0, &[]);

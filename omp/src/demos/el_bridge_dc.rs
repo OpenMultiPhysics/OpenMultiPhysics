@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// DC operating point (Static study): Wheatstone bridge and a diode branch.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Wheatstone bridge and diode: DC operating point",
+        "Wheatstone bridge and diode - DC operating point",
         "Electrical circuit, Static study (DC operating point): a 10 V Wheatstone bridge with R1 = R2 = R3 = 1 kΩ and the measuring arm Rx = 1.1 kΩ gives a bridge voltage of 10·(1.1/2.1 − 0.5) = 0.238 V (voltmeter between the mid points). A second branch from the same source, 470 Ω in series with an exponential (Shockley) diode, needs Newton iterations: the diode settles at ≈ 0.61 V (I_s = 1 pA) and carries ≈ 20 mA. Capacitors are open and inductors short in the operating point.",
     );
     let v = b.add("el_vsource", "V10", 60.0, 160.0, &[("dc", n(10.0))]);

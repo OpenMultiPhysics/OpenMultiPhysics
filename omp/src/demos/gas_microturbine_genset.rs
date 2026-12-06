@@ -6,7 +6,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// permanent-magnet DC generator into a resistive load.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Micro gas-turbine genset: spool-up, shaft power balance and electrical output",
+        "Micro gas-turbine genset - spool-up, shaft power balance and electrical output",
         "Micro gas-turbine generator set (distributed power, ≈ 35 kW class, no recuperator): ambient air at 15 °C → centrifugal compressor → combustor (methane, equilibrium chemistry, fuel ramped to 6 g/s from 0.5 to 1.5 s) → radial turbine → exhaust duct. Compressor, turbine and a permanent-magnet DC generator (k = 0.04 V·s, R_a = 50 mΩ) share one high-speed shaft (4·10⁻⁴ kg·m²); the generator feeds an 8 Ω load bank, so its braking torque k·i grows with the speed. A 3 N·m starter turns the spool for 0.8 s. The engine lights, accelerates and settles near 128 000 rpm at a compressor pressure ratio of 3.56 (η_c ≈ 0.76, 0.49 kg/s), turbine inlet temperature ≈ 1000 K and turbine efficiency ≈ 0.80. Shaft power balance: turbine ≈ 124 kW = compressor ≈ 89 kW + generator ≈ 36 kW (within 1 %); the load receives 35.5 kW at 533 V and 67 A, an electrical efficiency of ≈ 12 % of the 300 kW fuel energy (simple-cycle microturbines without recuperator: 12–17 %). Watch the spool speed, the compressor and turbine powers, the combustor temperature and the load-bank power.",
     );
     // ---------------------------------------------------------------- gas path (row 1)

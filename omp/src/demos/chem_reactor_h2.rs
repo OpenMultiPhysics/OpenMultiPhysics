@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Constant-pressure auto-ignition of hydrogen–air.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Constant-pressure reactor: hydrogen–air auto-ignition",
+        "Constant-pressure reactor - hydrogen-air auto-ignition",
         "Stoichiometric hydrogen–air at 1100 K and 1 atm in an adiabatic constant-pressure reactor (h2o2 mechanism, Cantera). After an induction period of ≈ 90 µs in which the radicals H, O and OH build up, the mixture ignites: the temperature rises to the adiabatic flame temperature at constant pressure (≈ 2 700 K after 0.5 ms, still recombining towards the ≈ 2 800 K equilibrium) and the density falls accordingly, H2 and O2 are consumed into H2O and the radicals pass through a maximum. Compare with the constant-volume case (Reactor setting) where the pressure also rises. Metric: the ignition time. Needs Cantera.",
     );
     b.add(

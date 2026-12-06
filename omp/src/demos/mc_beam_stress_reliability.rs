@@ -22,7 +22,7 @@ use crate::opt::schema::{CmpOp, Constraint, CorrelationSpec, Distribution, McOut
 ///   P_f(delta > L/250 = 4.0 mm) ~ 2%, P_f(sigma_max > 60 MPa) ~ 0.7%.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Cantilever beam reliability: FEA Monte Carlo and Sobol indices",
+        "Cantilever beam reliability - FEA Monte Carlo and Sobol indices",
         "Clamped 1D Euler-Bernoulli steel cantilever beam (L = 1.0 m, rectangular section b = 40 mm × h = [h_beam], E = [e_mod], self-weight off) under a static vertical tip load [f_tip]. A 256-sample Sobol Monte Carlo + PCE surrogate analysis propagates material, manufacturing, and load uncertainties: [e_mod] ~ N(200, 6) GPa (3% CoV), [h_beam] ~ N(50, 1.5) mm (3% CoV), and [f_tip] ~ LogNormal(ln 750, 0.10) N (~10% CoV). Analytic check at nominal (I = b·h³/12 = 4.167×10⁻⁷ m⁴): tip deflection δ = F·L³/(3·E·I) = 3.00 mm (USL = L/250 = 4.00 mm), root bending moment |M_y| = F·L = 750 N·m, peak bending stress σ_max = F·L·(h/2)/I = 6·|M_y|/(b·h²) = 45.0 MPa (USL = 60.0 MPa allowable working stress). First-order Sobol variance shares: tip deflection is governed by load (S₁ ≈ 0.53) and section height (S₁ ≈ 0.43) with minor modulus contribution (S₁ ≈ 0.05), whereas bending stress is statically determinate and independent of E (S₁(f_tip) ≈ 0.74, S₁(h_beam) ≈ 0.26, S₁(e_mod) = 0).",
     );
 

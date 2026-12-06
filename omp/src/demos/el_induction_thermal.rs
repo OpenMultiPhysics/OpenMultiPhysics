@@ -5,7 +5,7 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// 2.2 kW induction motor V/Hz start-up with a winding thermal model.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Induction motor start-up: winding heating",
+        "Induction motor start-up - winding heating",
         "The 2.2 kW / 400 V induction motor of the V/Hz start-up example (inverse-Γ model, averaged 600 V inverter, fan load) with its winding thermal model on: the stator and rotor copper losses 3/2·(R_s·i_s² + R_R·i_R²) — large while the machine accelerates and slips, smaller at the 50 Hz operating point — heat the windings (heat capacity 40 J/K, 0.5 K/W to the 25 °C ambient; the thermal mass is scaled down so the rise is visible within the 2.5 s run). Both winding resistances follow the temperature (α = +0.0039 /K). Compare the winding temperature, copper loss and speed channels; the metrics give the average dissipation and the peak temperature.",
     );
     let vdc = b.add("el_vsource", "Vdc", 60.0, 120.0, &[("dc", n(600.0))]);

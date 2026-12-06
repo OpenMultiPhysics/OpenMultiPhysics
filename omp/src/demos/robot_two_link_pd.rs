@@ -16,7 +16,7 @@ fn gravity(q1: f64, q2: f64) -> (f64, f64) {
 
 pub fn build() -> Project {
     let mut b = B::new(
-        "Two-link arm: PD control with gravity compensation",
+        "Two-link arm - PD control with gravity compensation",
         "A planar two-link arm in a vertical plane (shoulder: 0.5 m, 5 kg link; elbow: 0.4 m, 3 kg link) is driven by two Rotary Motors in Torque control. Two PID Controller blocks (no wires: each names the measured motor angle and the driven torque) lift it from the horizontal to q1 = 60°, q2 = −45° (setpoint ramp from 0.5 s to 1.5 s); shoulder K_p = 400 N·m/rad, K_d = 60 N·m·s/rad, elbow K_p = 150, K_d = 15. Three cases (case parameters [g1], [g2], [ki1], [ki2]): PD only; PD with the constant gravity feed-forward g(q_d) as the controller bias; PID with integral gains 600 and 200 N·m/(rad·s). Analytic check: the holding torques are g1 = 19.17 N·m and g2 = 5.69 N·m at the target (the run gives 19.17 and 5.69 N·m with the feed-forward, and with the integral action once it has settled). PD only cannot hold the target: it settles where K·(q_d − q) = g(q), q1 = 57.07°, q2 = −47.21° (errors 2.93° and 2.22°); the run gives 57.07° and −47.22° with holding torques 20.5 and 5.8 N·m. With the feed-forward the steady error is zero (below 1e-10 rad) and the arm is within 2 % of the target from 1.67 s; PID removes the offset too, but more slowly (within 2 % from 2.8 s, 8.4° overshoot at the shoulder). The peak shoulder torque is 41 N·m while lifting.",
     );
     let (m1, m2, l1, l2) = (5.0, 3.0, 0.5, 0.4);

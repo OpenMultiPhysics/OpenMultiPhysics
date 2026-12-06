@@ -8,7 +8,7 @@ use crate::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, Op
 /// yields normalized delay deficit ~ (tau/T)*(1 - exp(-T/(2*tau))), while power ~ V_dd^2/(2*R_pull) + C_load*V_dd^2*f.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Electro-thermal MOSFET inverter: switching delay versus power (Pareto)",
+        "Electro-thermal MOSFET inverter - switching delay versus power (Pareto)",
         "Electro-thermal switching inverter stage (100 kHz, C_load = 50 nF, C_gate = 1 nF) coupled through the MOSFET heat interface to a lumped package thermal mass (2e-5 J/K) and convective cooling (50 W/(m²·K) over 10 cm² to 40 °C air). NSGA-II sweeps supply voltage [v_dd] in [5, 15] V and pull-up resistance [r_pull] in [30, 300] Ω to trace the Pareto front between normalized rising-edge delay deficit (0.5·v_dd − mean(V_out))/v_dd and average supply power, subject to Q1 peak junction temperature ≤ 95 °C. Analytic check: τ = R_pull·C_load gives delay deficit ≈ (τ/T)·(1 − exp(−T/(2τ))) (≈ 0.29 at R_pull = 80 Ω) and total power P ≈ V_dd²/(2·R_pull) + C_load·V_dd²·f (≈ 1.13 W at 10 V, 80 Ω).",
     );
     let vdd = b.add("el_vsource", "Vdd", 80.0, 100.0, &[("wave", ch("DC")), ("dc", Value::Param("v_dd".into()))]);

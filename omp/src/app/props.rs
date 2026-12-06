@@ -1233,7 +1233,11 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
         ui.label("Name");
         changed |= ui.text_edit_singleline(&mut comp.name).changed();
     });
-    ui.label(RichText::new(def.description).small());
+    if !def.description.is_empty() {
+        egui::CollapsingHeader::new(RichText::new("Description").small().weak()).id_salt(format!("desc_{id}")).default_open(false).show(ui, |ui| {
+            ui.label(RichText::new(def.description).small());
+        });
+    }
     for i in ctx.issues.iter().filter(|i| i.comp == Some(id)) {
         let col = if i.error { Color32::from_rgb(235, 90, 80) } else { Color32::from_rgb(230, 160, 60) };
         ui.horizontal_wrapped(|ui| {
@@ -4384,7 +4388,9 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
         }
     });
     if !description.is_empty() {
-        ui.label(RichText::new(description).small());
+        egui::CollapsingHeader::new(RichText::new("Description").small().weak()).id_salt(format!("sub_desc_{id}")).default_open(false).show(ui, |ui| {
+            ui.label(RichText::new(description).small());
+        });
     }
     for i in ctx.issues.iter().filter(|i| i.comp == Some(id)) {
         let col = if i.error { Color32::from_rgb(235, 90, 80) } else { Color32::from_rgb(230, 160, 60) };

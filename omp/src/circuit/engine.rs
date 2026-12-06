@@ -533,6 +533,219 @@ pub fn heat_of(kind: &Kind) -> Option<&Heat> {
     }
 }
 
+/// Compact step-rollback state for [`PmsmLutRuntime`] (saved/restored inside `Snap`).
+#[derive(Clone, Copy, Debug, Default)]
+struct PmsmLutSnap {
+    psi_m: [f64; 2],
+    p_stator_core: f64,
+    p_rotor: f64,
+    p_winding_ac: f64,
+}
+
+/// Nonlinear mapped-PMSM runtime state driven by a Tier-1 FEA [`crate::mag::link::MachineLut`].
+///
+/// Solves the rotor-frame flux-linkage ODE
+/// `dψ_d/dt = v_d - R_s·i_d(ψ_d, ψ_q, θ_m) + ω_e·ψ_q`,
+/// `dψ_q/dt = v_q - R_s·i_q(ψ_d, ψ_q, θ_m) - ω_e·ψ_d`
+/// using the exact bilinear incremental inductance tensor `L_diff = ∂ψ/∂i` for the 3×3 Norton
+/// companion stamp, followed by exact nonlinear Newton consistency at `commit`, plus component-resolved
+/// stator core, rotor, and AC winding losses fed into the machine's thermal port.
+#[derive(Clone, Debug)]
+pub struct PmsmLutRuntime {
+    pub lut: std::sync::Arc<crate::mag::link::MachineLut>,
+    pub psi_m: [f64; 2],
+    th1: f64,
+    we: f64,
+    hist_rhs: [f64; 2],
+    psi1_0: [f64; 2],
+    s_mat: [[f64; 2]; 2],
+    pub p_stator_core: f64,
+    pub p_rotor: f64,
+    pub p_winding_ac: f64,
+}
+
+impl PmsmLutRuntime {
+    pub fn new(lut: std::sync::Arc<crate::mag::link::MachineLut>, psi0: [f64; 2]) -> Self {
+        Self {
+            lut,
+            psi_m: psi0,
+            th1: 0.0,
+            we: 0.0,
+            hist_rhs: [0.0; 2],
+            psi1_0: psi0,
+            s_mat: [[1.0, 0.0], [0.0, 1.0]],
+            p_stator_core: 0.0,
+            p_rotor: 0.0,
+            p_winding_ac: 0.0,
+        }
+    }
+
+    fn snap(&self) -> PmsmLutSnap {
+        PmsmLutSnap {
+            psi_m: self.psi_m,
+            p_stator_core: self.p_stator_core,
+            p_rotor: self.p_rotor,
+            p_winding_ac: self.p_winding_ac,
+        }
+    }
+
+    fn restore(&mut self, s: PmsmLutSnap) {
+        self.psi_m = s.psi_m;
+        self.p_stator_core = s.p_stator_core;
+        self.p_rotor = s.p_rotor;
+        self.p_winding_ac = s.p_winding_ac;
+    }
+
+    /// Builds the linearized 3×3 stationary-frame Norton companion from the local incremental
+    /// inductance tensor `L_diff(i_d, i_q, θ_m1)` of the FEA look-up table.
+    pub fn prepare(&mut self, m: &mut Pmsm, t: f64, h: f64, cf: Coef) {
+        let w_m = m.mech.predict(t, h);
+        let we = m.pp * w_m;
+        let th1 = m.th_e + h * we;
+        let th_m1 = (th1 - m.th_e0) / m.pp;
+        self.th1 = th1;
+        self.we = we;
+
+        let samp = self.lut.eval(m.idq[0], m.idq[1], th_m1);
+        let [[ldd, ldq], [lqd, lqq]] = samp.l_diff;
+        let det = (ldd * lqq - ldq * lqd).max(1e-24);
+        let g = [[lqq / det, -ldq / det], [-lqd / det, ldd / det]];
+        let i_off = [
+            m.idq[0] - (g[0][0] * samp.psi[0] + g[0][1] * samp.psi[1]),
+            m.idq[1] - (g[1][0] * samp.psi[0] + g[1][1] * samp.psi[1]),
+        ];
+
+        // dψ/dt = M·ψ + v_dq + c, with M = -R_s·Γ - ω_e·J, c = -R_s·i_off
+        let mm = [
+            [-m.rs * g[0][0], -m.rs * g[0][1] + we],
+            [-m.rs * g[1][0] - we, -m.rs * g[1][1]],
+        ];
+        let c = [-m.rs * i_off[0], -m.rs * i_off[1]];
+
+        // Exact nonlinear derivative at the start of the step
+        let f0 = [
+            m.vdq[0] - m.rs * m.idq[0] + we * m.psi[1],
+            m.vdq[1] - m.rs * m.idq[1] - we * m.psi[0],
+        ];
+        let hist = [
+            -cf.a1 * m.psi[0] - cf.a2 * self.psi_m[0] - cf.b1 * f0[0],
+            -cf.a1 * m.psi[1] - cf.a2 * self.psi_m[1] - cf.b1 * f0[1],
+        ];
+        self.hist_rhs = hist;
+
+        let a00 = cf.a0 - mm[0][0];
+        let a01 = -mm[0][1];
+        let a10 = -mm[1][0];
+        let a11 = cf.a0 - mm[1][1];
+        let adet = a00 * a11 - a01 * a10;
+        let s = if adet.abs() > 1e-30 {
+            [[a11 / adet, -a01 / adet], [-a10 / adet, a00 / adet]]
+        } else {
+            [[1.0, 0.0], [0.0, 1.0]]
+        };
+        let r0 = hist[0] + c[0];
+        let r1 = hist[1] + c[1];
+        let p0 = [s[0][0] * r0 + s[0][1] * r1, s[1][0] * r0 + s[1][1] * r1];
+        self.psi1_0 = p0;
+        self.s_mat = s;
+
+        let i0 = [
+            g[0][0] * p0[0] + g[0][1] * p0[1] + i_off[0],
+            g[1][0] * p0[0] + g[1][1] * p0[1] + i_off[1],
+        ];
+        let ad = [
+            [
+                g[0][0] * s[0][0] + g[0][1] * s[1][0],
+                g[0][0] * s[0][1] + g[0][1] * s[1][1],
+            ],
+            [
+                g[1][0] * s[0][0] + g[1][1] * s[1][0],
+                g[1][0] * s[0][1] + g[1][1] * s[1][1],
+            ],
+        ];
+        let (sn, cs) = th1.sin_cos();
+        let r = [[cs, -sn], [sn, cs]];
+        let rt = [[cs, sn], [-sn, cs]];
+        let mut y = [[0.0; 2]; 2];
+        for i in 0..2 {
+            for j in 0..2 {
+                for k in 0..2 {
+                    for l in 0..2 {
+                        y[i][j] += r[i][k] * ad[k][l] * rt[l][j];
+                    }
+                }
+            }
+        }
+        m.y = y;
+        m.ieq = [cs * i0[0] - sn * i0[1], sn * i0[0] + cs * i0[1]];
+    }
+
+    /// Commits one circuit step using the solved terminal voltages `v`, enforcing exact nonlinear
+    /// flux-current consistency via damped Newton, updating FEA torque and component losses, and
+    /// returning total dissipated thermal power [W] (DC copper + AC winding + stator core + rotor).
+    pub fn commit(&mut self, m: &mut Pmsm, t1: f64, h: f64, v: [f64; 3], cf: Coef) -> f64 {
+        let vab = super::machines::clarke(v);
+        let (sn, cs) = self.th1.sin_cos();
+        let vdq = [cs * vab[0] + sn * vab[1], -sn * vab[0] + cs * vab[1]];
+        let th_m1 = (self.th1 - m.th_e0) / m.pp;
+
+        let mut psi1 = [
+            self.psi1_0[0] + self.s_mat[0][0] * vdq[0] + self.s_mat[0][1] * vdq[1],
+            self.psi1_0[1] + self.s_mat[1][0] * vdq[0] + self.s_mat[1][1] * vdq[1],
+        ];
+        let mut i1 = m.idq;
+        let rhs0 = vdq[0] + self.hist_rhs[0];
+        let rhs1 = vdq[1] + self.hist_rhs[1];
+        let scale = 1.0 + vdq[0].hypot(vdq[1]);
+        for _ in 0..4 {
+            let (ic, ld) = self.lut.invert_flux(psi1, th_m1, i1);
+            i1 = ic;
+            let f0 = cf.a0 * psi1[0] - self.we * psi1[1] + m.rs * i1[0] - rhs0;
+            let f1 = self.we * psi1[0] + cf.a0 * psi1[1] + m.rs * i1[1] - rhs1;
+            if f0.hypot(f1) <= 1e-10 * scale {
+                break;
+            }
+            let [[ldd, ldq], [lqd, lqq]] = ld;
+            let ldet = (ldd * lqq - ldq * lqd).max(1e-24);
+            let g = [[lqq / ldet, -ldq / ldet], [-lqd / ldet, ldd / ldet]];
+            let j00 = cf.a0 + m.rs * g[0][0];
+            let j01 = -self.we + m.rs * g[0][1];
+            let j10 = self.we + m.rs * g[1][0];
+            let j11 = cf.a0 + m.rs * g[1][1];
+            let jdet = j00 * j11 - j01 * j10;
+            if jdet.abs() < 1e-30 {
+                break;
+            }
+            psi1[0] -= (j11 * f0 - j01 * f1) / jdet;
+            psi1[1] -= (-j10 * f0 + j00 * f1) / jdet;
+        }
+        let (ic, _) = self.lut.invert_flux(psi1, th_m1, i1);
+        i1 = ic;
+        let samp = self.lut.eval(i1[0], i1[1], th_m1);
+        let te1 = samp.torque;
+        let te_mean = 0.5 * (m.te + te1);
+
+        self.psi_m = m.psi;
+        m.psi = psi1;
+        m.vdq = vdq;
+        m.idq = i1;
+        m.iabc = super::machines::clarke_inv([cs * i1[0] - sn * i1[1], sn * i1[0] + cs * i1[1]]);
+        m.vabc = v;
+        m.te = te1;
+        m.th_e = self.th1;
+        m.p_el = v[0] * m.iabc[0] + v[1] * m.iabc[1] + v[2] * m.iabc[2];
+        m.p_cu = 1.5 * m.rs * (i1[0] * i1[0] + i1[1] * i1[1]);
+        m.mech.advance(t1, h, te_mean, Some(th_m1));
+        m.mech.te = te1;
+
+        let losses = self.lut.eval_losses(i1[0], i1[1], m.mech.omega);
+        self.p_stator_core = losses.stator_core_w;
+        self.p_rotor = losses.rotor_w;
+        self.p_winding_ac = losses.winding_ac_w;
+        m.p_cu + self.p_winding_ac + self.p_stator_core + self.p_rotor
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Elem {
     /// name of the component (channel owner) and a label prefix for components made of several devices
@@ -544,11 +757,13 @@ pub struct Elem {
     pub emit: bool,
     /// full channel set (otherwise only the main channels of power devices inside converters)
     pub detail: bool,
+    /// Optional Tier-1 FEA look-up table runtime state attached to `Kind::Pmsm` (mapped-machine mode).
+    pub pmsm_lut: Option<Box<PmsmLutRuntime>>,
 }
 
 impl Elem {
     pub fn new(comp: &str, tag: &str, kind: Kind) -> Elem {
-        Elem { comp: comp.into(), tag: tag.into(), kind, br: 0, emit: true, detail: true }
+        Elem { comp: comp.into(), tag: tag.into(), kind, br: 0, emit: true, detail: true, pmsm_lut: None }
     }
     fn n_branch(&self) -> usize {
         match &self.kind {
@@ -838,6 +1053,7 @@ struct Snap {
     t: f64,
     x: Vec<f64>,
     kinds: Vec<Kind>,
+    pmsm_luts: Vec<Option<PmsmLutSnap>>,
     legs: Vec<Leg>,
     gates: Vec<bool>,
     ctrls: Option<Vec<Controller>>,
@@ -1789,7 +2005,13 @@ impl Circuit {
                     let tv = if s.wave.has_edges() { if edge { t_src - 1e-6 * h } else { self.t_step_end } } else { t_src };
                     s.last = s.wave.eval(tv);
                 }
-                Kind::Pmsm(m) => m.prepare(t0, h, cf),
+                Kind::Pmsm(m) => {
+                    if let Some(lr) = e.pmsm_lut.as_deref_mut() {
+                        lr.prepare(m, t0, h, cf);
+                    } else {
+                        m.prepare(t0, h, cf);
+                    }
+                }
                 Kind::Im(m) => m.prepare(t0, h, cf),
                 Kind::Solenoid(s) => s.prepare(t0, h),
                 Kind::Comparator(c) => c.prepare_step(h),
@@ -1860,7 +2082,13 @@ impl Circuit {
         for e in self.elems.iter_mut() {
             match &mut e.kind {
                 Kind::V(s) | Kind::I(s) => s.last = s.wave.eval(if locate { if s.wave.has_edges() { t0 + 1e-6 * h } else { t0 } } else { t0 + h }),
-                Kind::Pmsm(m) => m.prepare(t0, eps, cf),
+                Kind::Pmsm(m) => {
+                    if let Some(lr) = e.pmsm_lut.as_deref_mut() {
+                        lr.prepare(m, t0, eps, cf);
+                    } else {
+                        m.prepare(t0, eps, cf);
+                    }
+                }
                 Kind::Im(m) => m.prepare(t0, eps, cf),
                 Kind::Solenoid(s) => s.prepare(t0, eps),
                 _ => {}
@@ -1972,13 +2200,18 @@ impl Circuit {
                     }
                 }
                 Kind::Dcm(m) => out.push((m.i, m.vl / m.la.max(1e-30))),
-                // PMSM: dq flux linkages, dψd/dt = −(R/Ld)(ψd − ψf) + ωe ψq + vd, dψq/dt = −(R/Lq) ψq − ωe ψd + vq (see `Pmsm::prepare`)
+                // PMSM: dq flux linkages, dψd/dt = −R·id + ωe ψq + vd, dψq/dt = −R·iq − ωe ψd + vq
                 Kind::Pmsm(m) => {
                     let we = m.pp * m.mech.omega;
-                    let (rd, rq) = (m.rs / m.ld.max(1e-30), m.rs / m.lq.max(1e-30));
                     let [pd, pq] = m.psi;
-                    out.push((pd, -rd * pd + we * pq + m.vdq[0] + rd * m.psif));
-                    out.push((pq, -we * pd - rq * pq + m.vdq[1]));
+                    if e.pmsm_lut.is_some() {
+                        out.push((pd, -m.rs * m.idq[0] + we * pq + m.vdq[0]));
+                        out.push((pq, -m.rs * m.idq[1] - we * pd + m.vdq[1]));
+                    } else {
+                        let (rd, rq) = (m.rs / m.ld.max(1e-30), m.rs / m.lq.max(1e-30));
+                        out.push((pd, -rd * pd + we * pq + m.vdq[0] + rd * m.psif));
+                        out.push((pq, -we * pd - rq * pq + m.vdq[1]));
+                    }
                 }
                 // induction machine: stator and rotor flux linkages (alpha, beta), see `Im::prepare`
                 Kind::Im(m) => {
@@ -2121,6 +2354,8 @@ impl Circuit {
         sn.x.clone_from(&self.x);
         sn.kinds.clear();
         sn.kinds.extend(self.elems.iter().map(|e| e.kind.clone()));
+        sn.pmsm_luts.clear();
+        sn.pmsm_luts.extend(self.elems.iter().map(|e| e.pmsm_lut.as_deref().map(PmsmLutRuntime::snap)));
         sn.legs.clone_from(&self.legs);
         sn.gates.clone_from(&self.gates);
         sn.restart = self.restart;
@@ -2138,6 +2373,11 @@ impl Circuit {
         self.x.clone_from(&sn.x);
         for (e, k) in self.elems.iter_mut().zip(&sn.kinds) {
             e.kind.clone_from(k);
+        }
+        for (e, ls) in self.elems.iter_mut().zip(&sn.pmsm_luts) {
+            if let (Some(lr), Some(s)) = (e.pmsm_lut.as_deref_mut(), *ls) {
+                lr.restore(s);
+            }
         }
         self.legs.clone_from(&sn.legs);
         self.gates.clone_from(&sn.gates);
@@ -2568,9 +2808,14 @@ impl Circuit {
                 }
                 Kind::Pmsm(m) => {
                     let v = [Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])];
-                    m.commit(t1, h, v);
+                    let p_loss = if let Some(lr) = e.pmsm_lut.as_deref_mut() {
+                        lr.commit(m, t1, h, v, cf)
+                    } else {
+                        m.commit(t1, h, v);
+                        m.p_cu
+                    };
                     if let Some(hh) = &mut m.heat {
-                        m.rs = m.rs0 * hh.step(m.p_cu, h, t_amb);
+                        m.rs = m.rs0 * hh.step(p_loss, h, t_amb);
                     }
                 }
                 Kind::Im(m) => {
@@ -4578,6 +4823,14 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             f("electrical power", "W", m.p_el);
             f("mechanical power", "W", m.te * m.mech.omega);
             f("copper loss", "W", m.p_cu);
+            if let Some(lr) = e.pmsm_lut.as_deref() {
+                f("flux linkage psi_d", "Wb", m.psi[0]);
+                f("flux linkage psi_q", "Wb", m.psi[1]);
+                f("stator core loss", "W", lr.p_stator_core);
+                f("rotor loss", "W", lr.p_rotor);
+                f("winding AC loss", "W", lr.p_winding_ac);
+                f("total loss", "W", m.p_cu + lr.p_winding_ac + lr.p_stator_core + lr.p_rotor);
+            }
             if let Some(h) = &m.heat {
                 f("winding temperature", "°C", h.t);
                 f("winding resistance", "Ω", m.rs);

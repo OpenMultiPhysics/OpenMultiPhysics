@@ -191,10 +191,22 @@ enum RegionsJsonInput {
     },
 }
 
-/// Exported flux-linkage and torque look-up tables $\Psi_d(i_d, i_q, \theta), \Psi_q(i_d, i_q, \theta), T(i_d, i_q, \theta)$
+/// Exported flux-linkage, torque, and component-resolved loss look-up tables
+/// $\Psi_d(i_d, i_q, \theta)$, $\Psi_q(i_d, i_q, \theta)$, $T_e(i_d, i_q, \theta)$, and
+/// $(P_{\text{stator,core}}, P_{\text{rotor}}, P_{\text{winding,AC}})(i_d, i_q)$
 /// for coupling Tier 1 FEA characterization into `el_pmsm` / `el_srm` / `el_bldc` drive simulations.
+///
+/// Units (SI):
+/// * `angles_rad`: mechanical rotor angle $\theta_m$ [rad]
+/// * `id_grid`, `iq_grid`: amplitude-invariant Park currents $(i_d, i_q)$ [A]
+/// * `psi_d`, `psi_q`: amplitude-invariant flux linkages $(\psi_d, \psi_q)$ [Wb], indexed `[id][iq][theta]`
+/// * `torque`: electromagnetic torque $T_e$ [N·m], indexed `[id][iq][theta]`
+/// * `stator_core_loss_w`, `rotor_loss_w`, `winding_ac_loss_w`: component losses [W] at `loss_ref_speed_rad_s`, indexed `[id][iq]`
+/// * `loss_ref_speed_rad_s`: reference mechanical speed $\omega_{\text{ref}}$ [rad/s] (0 = unscaled)
+/// * `core_loss_speed_exp`: Steinmetz speed exponent $\alpha$ for stator core loss scaling $(|\omega_m|/\omega_{\text{ref}})^\alpha$ (default 1.6)
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MachineLut {
+    #[serde(default)]
     pub domain: String,
     pub pole_pairs: i32,
     pub angles_rad: Vec<f64>,
@@ -203,6 +215,350 @@ pub struct MachineLut {
     pub psi_d: Vec<Vec<Vec<f64>>>,
     pub psi_q: Vec<Vec<Vec<f64>>>,
     pub torque: Vec<Vec<Vec<f64>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stator_core_loss_w: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotor_loss_w: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub winding_ac_loss_w: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub loss_ref_speed_rad_s: f64,
+    #[serde(default = "default_core_loss_speed_exp")]
+    pub core_loss_speed_exp: f64,
+}
+
+fn default_core_loss_speed_exp() -> f64 {
+    1.6
+}
+
+/// Interpolated flux linkage, incremental inductance tensor, and torque from a [`MachineLut`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MachineLutSample {
+    /// Flux linkage $[\psi_d, \psi_q]$ [Wb].
+    pub psi: [f64; 2],
+    /// Incremental inductance Jacobian $L_{\text{diff}} = \partial(\psi_d, \psi_q)/\partial(i_d, i_q)$ [H].
+    pub l_diff: [[f64; 2]; 2],
+    /// Electromagnetic torque $T_e$ [N·m].
+    pub torque: f64,
+}
+
+/// Component-resolved non-DC losses [W] interpolated from a [`MachineLut`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MachineLutLosses {
+    pub stator_core_w: f64,
+    pub rotor_w: f64,
+    pub winding_ac_w: f64,
+}
+
+impl MachineLut {
+    /// Parses a `MachineLut` from either an inline JSON payload or a JSON file path on disk,
+    /// validating grid monotonicity and array dimensions.
+    pub fn load_spec(inline_json: &str, file_path: &str) -> Result<Self, String> {
+        let raw = if !inline_json.trim().is_empty() {
+            inline_json.trim().to_string()
+        } else if !file_path.trim().is_empty() {
+            let p = file_path.trim();
+            std::fs::read_to_string(p).map_err(|e| format!("failed to read MachineLut file '{p}': {e}"))?
+        } else {
+            return Err("empty MachineLut specification".into());
+        };
+        let lut: Self = serde_json::from_str(&raw).map_err(|e| format!("invalid MachineLut JSON: {e}"))?;
+        lut.validate()?;
+        Ok(lut)
+    }
+
+    /// Validates monotonicity and shape consistency of all look-up grids.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.pole_pairs < 1 {
+            return Err(format!("MachineLut pole_pairs must be >= 1 (got {})", self.pole_pairs));
+        }
+        let nd = self.id_grid.len();
+        let nq = self.iq_grid.len();
+        let nt = self.angles_rad.len();
+        if nd < 2 || nq < 2 || nt < 1 {
+            return Err(format!(
+                "MachineLut requires id_grid.len() >= 2, iq_grid.len() >= 2, angles_rad.len() >= 1 (got {nd} × {nq} × {nt})"
+            ));
+        }
+        for (name, g) in [("id_grid", &self.id_grid), ("iq_grid", &self.iq_grid), ("angles_rad", &self.angles_rad)] {
+            if g.iter().any(|x| !x.is_finite()) {
+                return Err(format!("MachineLut {name} contains non-finite values"));
+            }
+            for w in g.windows(2) {
+                if w[1] <= w[0] {
+                    return Err(format!("MachineLut {name} must be strictly increasing ({} >= {})", w[0], w[1]));
+                }
+            }
+        }
+        let check_3d = |name: &str, arr: &[Vec<Vec<f64>>]| -> Result<(), String> {
+            if arr.len() != nd {
+                return Err(format!("MachineLut {name} outer len {} != id_grid len {nd}", arr.len()));
+            }
+            for (i, row) in arr.iter().enumerate() {
+                if row.len() != nq {
+                    return Err(format!("MachineLut {name}[{i}] len {} != iq_grid len {nq}", row.len()));
+                }
+                for (j, col) in row.iter().enumerate() {
+                    if col.len() != nt {
+                        return Err(format!("MachineLut {name}[{i}][{j}] len {} != angles_rad len {nt}", col.len()));
+                    }
+                    if col.iter().any(|x| !x.is_finite()) {
+                        return Err(format!("MachineLut {name}[{i}][{j}] contains non-finite values"));
+                    }
+                }
+            }
+            Ok(())
+        };
+        check_3d("psi_d", &self.psi_d)?;
+        check_3d("psi_q", &self.psi_q)?;
+        if !self.torque.is_empty() {
+            check_3d("torque", &self.torque)?;
+        }
+        let check_2d = |name: &str, arr: &[Vec<f64>]| -> Result<(), String> {
+            if arr.is_empty() {
+                return Ok(());
+            }
+            if arr.len() != nd {
+                return Err(format!("MachineLut {name} outer len {} != id_grid len {nd}", arr.len()));
+            }
+            for (i, row) in arr.iter().enumerate() {
+                if row.len() != nq {
+                    return Err(format!("MachineLut {name}[{i}] len {} != iq_grid len {nq}", row.len()));
+                }
+                if row.iter().any(|x| !x.is_finite()) {
+                    return Err(format!("MachineLut {name}[{i}] contains non-finite values"));
+                }
+            }
+            Ok(())
+        };
+        check_2d("stator_core_loss_w", &self.stator_core_loss_w)?;
+        check_2d("rotor_loss_w", &self.rotor_loss_w)?;
+        check_2d("winding_ac_loss_w", &self.winding_ac_loss_w)?;
+        Ok(())
+    }
+
+    /// True if the look-up table provides a non-empty, non-identically-zero torque map.
+    pub fn has_torque_map(&self) -> bool {
+        !self.torque.is_empty()
+            && self
+                .torque
+                .iter()
+                .any(|r| r.iter().any(|c| c.iter().any(|&v| v.abs() > 1e-15)))
+    }
+
+    /// Locates the bracketing cell `(idx, frac)` on a strictly increasing 1D grid, clamped to bounds.
+    fn bracket(grid: &[f64], x: f64) -> (usize, f64, f64) {
+        let n = grid.len();
+        if n <= 1 {
+            return (0, 0.0, 1.0);
+        }
+        if x <= grid[0] {
+            return (0, 0.0, (grid[1] - grid[0]).max(1e-18));
+        }
+        if x >= grid[n - 1] {
+            return (n - 2, 1.0, (grid[n - 1] - grid[n - 2]).max(1e-18));
+        }
+        let pos = grid.partition_point(|&g| g <= x).saturating_sub(1).min(n - 2);
+        let dx = (grid[pos + 1] - grid[pos]).max(1e-18);
+        let u = ((x - grid[pos]) / dx).clamp(0.0, 1.0);
+        (pos, u, dx)
+    }
+
+    /// Computes angle interpolation indices `(k0, k1, wt)` with periodic wrap across `angles_rad`.
+    fn angle_weights(&self, theta_mech: f64) -> (usize, usize, f64) {
+        let nt = self.angles_rad.len();
+        if nt <= 1 {
+            return (0, 0, 0.0);
+        }
+        let a0 = self.angles_rad[0];
+        let span = self.angles_rad[nt - 1] - a0;
+        if span <= 1e-15 {
+            return (0, 0, 0.0);
+        }
+        let th_mod = a0 + (theta_mech - a0).rem_euclid(span);
+        let (k0, wt, _) = Self::bracket(&self.angles_rad, th_mod);
+        (k0, (k0 + 1).min(nt - 1), wt)
+    }
+
+    /// Interpolates a 3D table `[id][iq][theta]` bilinearly in `(id, iq)` and linearly in `theta`,
+    /// returning `(value, d/d_id, d/d_iq)` at the clamped `(id*, iq*)`.
+    fn interp_3d(
+        &self,
+        arr: &[Vec<Vec<f64>>],
+        i0: usize,
+        u: f64,
+        di: f64,
+        j0: usize,
+        v: f64,
+        dj: f64,
+        k0: usize,
+        k1: usize,
+        wt: f64,
+    ) -> (f64, f64, f64) {
+        let at = |ii: usize, jj: usize| -> f64 {
+            let a = arr[ii][jj][k0];
+            if k0 == k1 {
+                a
+            } else {
+                a + wt * (arr[ii][jj][k1] - a)
+            }
+        };
+        let f00 = at(i0, j0);
+        let f10 = at(i0 + 1, j0);
+        let f01 = at(i0, j0 + 1);
+        let f11 = at(i0 + 1, j0 + 1);
+        let val = (1.0 - u) * (1.0 - v) * f00
+            + u * (1.0 - v) * f10
+            + (1.0 - u) * v * f01
+            + u * v * f11;
+        let df_di = ((1.0 - v) * (f10 - f00) + v * (f11 - f01)) / di;
+        let df_dj = ((1.0 - u) * (f01 - f00) + u * (f11 - f10)) / dj;
+        (val, df_di, df_dj)
+    }
+
+    /// Bilinear interpolation of a 2D `[id][iq]` loss map (clamped to bounds, non-negative).
+    fn interp_2d(&self, arr: &[Vec<f64>], id: f64, iq: f64) -> f64 {
+        if arr.is_empty() {
+            return 0.0;
+        }
+        let (i0, u, _) = Self::bracket(&self.id_grid, id);
+        let (j0, v, _) = Self::bracket(&self.iq_grid, iq);
+        let f00 = arr[i0][j0];
+        let f10 = arr[i0 + 1][j0];
+        let f01 = arr[i0][j0 + 1];
+        let f11 = arr[i0 + 1][j0 + 1];
+        ((1.0 - u) * (1.0 - v) * f00
+            + u * (1.0 - v) * f10
+            + (1.0 - u) * v * f01
+            + u * v * f11)
+            .max(0.0)
+    }
+
+    /// Evaluates flux linkages $(\psi_d, \psi_q)$, regularized incremental inductance Jacobian
+    /// $L_{\text{diff}} = \partial\boldsymbol{\psi}/\partial\mathbf{i}$, and torque $T_e$ at
+    /// $(i_d, i_q, \theta_m)$, using tangent linear extrapolation outside the table bounds so
+    /// current inversion stays well-conditioned.
+    pub fn eval(&self, id: f64, iq: f64, theta_mech: f64) -> MachineLutSample {
+        let id_c = id.clamp(self.id_grid[0], *self.id_grid.last().unwrap());
+        let iq_c = iq.clamp(self.iq_grid[0], *self.iq_grid.last().unwrap());
+        let (i0, u, di) = Self::bracket(&self.id_grid, id_c);
+        let (j0, v, dj) = Self::bracket(&self.iq_grid, iq_c);
+        let (k0, k1, wt) = self.angle_weights(theta_mech);
+
+        let (pd_c, mut ldd, mut ldq) = self.interp_3d(&self.psi_d, i0, u, di, j0, v, dj, k0, k1, wt);
+        let (pq_c, mut lqd, mut lqq) = self.interp_3d(&self.psi_q, i0, u, di, j0, v, dj, k0, k1, wt);
+
+        // Enforce positive-definite incremental inductance so flux inversion is monotone & invertible
+        const L_MIN: f64 = 1e-7;
+        ldd = ldd.max(L_MIN);
+        lqq = lqq.max(L_MIN);
+        let max_off = (0.95 * ldd * lqq).sqrt();
+        if (ldq * lqd).abs() > max_off * max_off {
+            let s = max_off / (ldq * lqd).abs().sqrt().max(1e-30);
+            ldq *= s;
+            lqd *= s;
+        }
+        let did = id - id_c;
+        let diq = iq - iq_c;
+        let psi_d = pd_c + ldd * did + ldq * diq;
+        let psi_q = pq_c + lqd * did + lqq * diq;
+
+        let pp = self.pole_pairs.max(1) as f64;
+        let torque = if self.has_torque_map() {
+            let (t_c, _, _) = self.interp_3d(&self.torque, i0, u, di, j0, v, dj, k0, k1, wt);
+            if did == 0.0 && diq == 0.0 {
+                t_c
+            } else {
+                // Smooth Maxwell-consistent extrapolation beyond table boundary
+                t_c + 1.5 * pp * ((psi_d * iq - psi_q * id) - (pd_c * iq_c - pq_c * id_c))
+            }
+        } else {
+            1.5 * pp * (psi_d * iq - psi_q * id)
+        };
+
+        MachineLutSample {
+            psi: [psi_d, psi_q],
+            l_diff: [[ldd, ldq], [lqd, lqq]],
+            torque,
+        }
+    }
+
+    /// Inverts $\boldsymbol{\psi}(i_d, i_q, \theta_m) = \boldsymbol{\psi}_{\text{target}}$ via
+    /// damped 2D Newton-Raphson, returning `(idq, L_diff)`.
+    pub fn invert_flux(
+        &self,
+        psi_target: [f64; 2],
+        theta_mech: f64,
+        i_guess: [f64; 2],
+    ) -> ([f64; 2], [[f64; 2]; 2]) {
+        let mut cur = i_guess;
+        let mut last_l = [[1e-3, 0.0], [0.0, 1e-3]];
+        for _ in 0..16 {
+            let s = self.eval(cur[0], cur[1], theta_mech);
+            last_l = s.l_diff;
+            let r0 = s.psi[0] - psi_target[0];
+            let r1 = s.psi[1] - psi_target[1];
+            let err = r0.hypot(r1);
+            if err <= 1e-11 * (1.0 + psi_target[0].hypot(psi_target[1])) {
+                break;
+            }
+            let [[a, b], [c, d]] = s.l_diff;
+            let det = a * d - b * c;
+            if det.abs() < 1e-30 {
+                break;
+            }
+            let dd = -(d * r0 - b * r1) / det;
+            let dq = -(-c * r0 + a * r1) / det;
+            // Backtracking line search for robust convergence across sharp saturation knees
+            let mut alpha = 1.0;
+            for _ in 0..6 {
+                let cand = [cur[0] + alpha * dd, cur[1] + alpha * dq];
+                let sc = self.eval(cand[0], cand[1], theta_mech);
+                let e_cand = (sc.psi[0] - psi_target[0]).hypot(sc.psi[1] - psi_target[1]);
+                if e_cand <= err || alpha <= 0.0625 {
+                    cur = cand;
+                    last_l = sc.l_diff;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+        }
+        (cur, last_l)
+    }
+
+    /// Evaluates component-resolved stator core, rotor eddy/iron, and AC winding losses [W]
+    /// at operating point `(id, iq, omega_mech)`.
+    pub fn eval_losses(&self, id: f64, iq: f64, omega_mech: f64) -> MachineLutLosses {
+        let p_core0 = self.interp_2d(&self.stator_core_loss_w, id, iq);
+        let p_rot0 = self.interp_2d(&self.rotor_loss_w, id, iq);
+        let p_ac0 = self.interp_2d(&self.winding_ac_loss_w, id, iq);
+        if self.loss_ref_speed_rad_s > 1e-9 {
+            let ratio = omega_mech.abs() / self.loss_ref_speed_rad_s;
+            let exp_c = if self.core_loss_speed_exp > 0.0 {
+                self.core_loss_speed_exp
+            } else {
+                1.6
+            };
+            MachineLutLosses {
+                stator_core_w: p_core0 * ratio.powf(exp_c),
+                rotor_w: p_rot0 * ratio * ratio,
+                winding_ac_w: p_ac0 * ratio * ratio,
+            }
+        } else {
+            MachineLutLosses {
+                stator_core_w: p_core0,
+                rotor_w: p_rot0,
+                winding_ac_w: p_ac0,
+            }
+        }
+    }
+
+    /// Zero-current nominal linear equivalent `(L_d0 [H], L_q0 [H], psi_f0 [Wb])` for
+    /// controller gain sizing (`el_foc`) and initial flux-linkage setup.
+    pub fn linear_equivalent(&self) -> (f64, f64, f64) {
+        let s = self.eval(0.0, 0.0, 0.0);
+        (s.l_diff[0][0].max(1e-6), s.l_diff[1][1].max(1e-6), s.psi[0])
+    }
 }
 
 /// Read-only field summary returned by `MagRuntime::summary` (used by MCP `get_mag_field_summary`).
@@ -4183,9 +4539,16 @@ impl MagRuntime {
         let mut psi_d = vec![vec![vec![0.0; angles_rad.len()]; iq_grid.len()]; id_grid.len()];
         let mut psi_q = vec![vec![vec![0.0; angles_rad.len()]; iq_grid.len()]; id_grid.len()];
         let mut torque = vec![vec![vec![0.0; angles_rad.len()]; iq_grid.len()]; id_grid.len()];
+        let mut stator_core_loss_w = vec![vec![0.0; iq_grid.len()]; id_grid.len()];
+        let mut rotor_loss_w = vec![vec![0.0; iq_grid.len()]; id_grid.len()];
+        let mut winding_ac_loss_w = vec![vec![0.0; iq_grid.len()]; id_grid.len()];
+        let inv_nt = 1.0 / (angles_rad.len().max(1) as f64);
 
         for (ii, &id) in id_grid.iter().enumerate() {
             for (jj, &iq) in iq_grid.iter().enumerate() {
+                let mut core_acc = 0.0;
+                let mut rotor_acc = 0.0;
+                let mut w_ac_acc = 0.0;
                 for (kk, &th_mech) in angles_rad.iter().enumerate() {
                     let th_e = pp * th_mech;
                     let (s, c) = th_e.sin_cos();
@@ -4229,9 +4592,27 @@ impl MagRuntime {
                     psi_d[ii][jj][kk] = pd;
                     psi_q[ii][jj][kk] = pq;
                     torque[ii][jj][kk] = dom.motions.first().map(|m| m.last_load.torque[2]).unwrap_or(0.0);
+                    core_acc += dom.last_core_loss_w;
+                    match &dom.solver {
+                        DomainSolver::PlanarSliding { last_stator, last_rotor, .. } => {
+                            rotor_acc += last_rotor.total_eddy_loss;
+                            w_ac_acc += last_stator.total_eddy_loss;
+                        }
+                        DomainSolver::Planar { last_sol, .. } => {
+                            w_ac_acc += last_sol.total_eddy_loss;
+                        }
+                        _ => {}
+                    }
                 }
+                stator_core_loss_w[ii][jj] = core_acc * inv_nt;
+                rotor_loss_w[ii][jj] = rotor_acc * inv_nt;
+                winding_ac_loss_w[ii][jj] = w_ac_acc * inv_nt;
             }
         }
+
+        let has_core = stator_core_loss_w.iter().any(|r| r.iter().any(|&v| v > 0.0));
+        let has_rotor = rotor_loss_w.iter().any(|r| r.iter().any(|&v| v > 0.0));
+        let has_ac = winding_ac_loss_w.iter().any(|r| r.iter().any(|&v| v > 0.0));
 
         Ok(MachineLut {
             domain: dom.comp_name.clone(),
@@ -4242,6 +4623,11 @@ impl MagRuntime {
             psi_d,
             psi_q,
             torque,
+            stator_core_loss_w: if has_core { stator_core_loss_w } else { Vec::new() },
+            rotor_loss_w: if has_rotor { rotor_loss_w } else { Vec::new() },
+            winding_ac_loss_w: if has_ac { winding_ac_loss_w } else { Vec::new() },
+            loss_ref_speed_rad_s: 0.0,
+            core_loss_speed_exp: default_core_loss_speed_exp(),
         })
     }
 

@@ -940,6 +940,8 @@ pub fn defs() -> Vec<CompDef> {
             num("ld", "d-axis inductance L_d", "Main", "H", 0.036).when("preset", &["Custom"]),
             num("lq", "q-axis inductance L_q", "Main", "H", 0.051).when("preset", &["Custom"]),
             num("psif", "Permanent magnet flux ψ_f", "Main", "Wb", 0.545).when("preset", &["Custom"]).help("Peak flux linkage of one phase (amplitude-invariant dq model): the no-load phase voltage amplitude is p·ω·ψ_f. From a datasheet back-EMF constant K_e in V (line-to-line RMS) per 1000 rpm: ψ_f = K_e·√2/√3 / (p·1000·2π/60). Torque T = 1.5·p·(ψ_f·i_q + (L_d − L_q)·i_d·i_q) with peak currents."),
+            text("machine_lut", "Machine LUT JSON (inline)", "FEA Map", "").help("Optional MachineLut JSON payload exported from Tier-1 FEA (psi_d, psi_q, torque, and optional stator_core_loss_w, rotor_loss_w, winding_ac_loss_w over id_grid × iq_grid × angles_rad). When non-empty (or when lut_file is set), runs mapped-machine mode with bilinear/trilinear interpolation, incremental saturation inductances, and component-resolved losses fed to the heat interface; leave empty for the standard constant-(L_d, L_q, ψ_f) model."),
+            text("lut_file", "Machine LUT JSON file", "FEA Map", "").help("Optional path to a MachineLut JSON file exported from Tier-1 FEA (used when machine_lut is empty)."),
             num("th0", "Initial rotor angle (electrical)", "Initial state", "deg", 0.0),
         ];
         p.extend(mech_params(PMSM_PRESETS, "j"));
@@ -948,7 +950,7 @@ pub fn defs() -> Vec<CompDef> {
             "el_pmsm",
             "PMSM",
             "Ⓜ",
-            "Permanent-magnet synchronous machine (PMSM): dq model with flux-linkage states and magnetic saliency, star connected. Wire the shaft interface to a mechanical shaft and the rotor becomes part of the mechanical model: the electromagnetic torque drives the shaft, and the shaft speed is read back. Otherwise the built-in rotor mechanics (inertia, friction, load) apply. The 'sense' interface gives a controller access to currents, angle and speed.",
+            "Permanent-magnet synchronous machine (PMSM): dq model with flux-linkage states and magnetic saliency (or optional FEA MachineLut nonlinear flux, torque, and loss maps), star connected. Wire the shaft interface to a mechanical shaft and the rotor becomes part of the mechanical model: the electromagnetic torque drives the shaft, and the shaft speed is read back. Otherwise the built-in rotor mechanics (inertia, friction, load) apply. The 'sense' interface gives a controller access to currents, angle and speed.",
             machine_interfaces(),
             p,
         ));

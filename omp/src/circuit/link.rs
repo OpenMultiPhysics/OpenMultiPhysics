@@ -1448,6 +1448,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 }
                 "el_pmsm" | "el_induction" | "el_dc_motor" | "el_voice_coil" => {
                     let mut mech = mech_of_params(&p, if c.kind == "el_voice_coil" { "mms" } else { "j" })?;
+                    let mut pmsm_lut: Option<Box<eng::PmsmLutRuntime>> = None;
                     let kind = match c.kind.as_str() {
                         "el_pmsm" => {
                             let preset = p.choice("preset");
@@ -1455,7 +1456,33 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                                 Some(v) => v,
                                 None => (p.int("pp")? as i64, p.num("rs")?, p.num("ld")?, p.num("lq")?, p.num("psif")?),
                             };
-                            Kind::Pmsm(Pmsm::new([n("a"), n("b"), n("c")], pp as f64, rs, ld, lq, psif, mech, p.num("th0")?.to_radians()))
+                            let lut_inline = p.text("machine_lut");
+                            let lut_file = p.text("lut_file");
+                            if !lut_inline.trim().is_empty() || !lut_file.trim().is_empty() {
+                                let lut = crate::mag::link::MachineLut::load_spec(&lut_inline, &lut_file)
+                                    .map_err(|e| format!("{}: {e}", c.name))?;
+                                let (ld0, lq0, psif0) = lut.linear_equivalent();
+                                let pp_lut = lut.pole_pairs.max(1) as f64;
+                                let mut pm = Pmsm::new(
+                                    [n("a"), n("b"), n("c")],
+                                    pp_lut,
+                                    rs,
+                                    ld0,
+                                    lq0,
+                                    psif0,
+                                    mech,
+                                    p.num("th0")?.to_radians(),
+                                );
+                                let psi0 = lut.eval(0.0, 0.0, pm.mech.theta).psi;
+                                pm.psi = psi0;
+                                pmsm_lut = Some(Box::new(eng::PmsmLutRuntime::new(
+                                    std::sync::Arc::new(lut),
+                                    psi0,
+                                )));
+                                Kind::Pmsm(pm)
+                            } else {
+                                Kind::Pmsm(Pmsm::new([n("a"), n("b"), n("c")], pp as f64, rs, ld, lq, psif, mech, p.num("th0")?.to_radians()))
+                            }
                         }
                         "el_induction" => {
                             let preset = p.choice("preset");
@@ -1498,6 +1525,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         _ => {}
                     }
                     let i = push!(c, "", kind);
+                    elems[i].pmsm_lut = pmsm_lut;
                     motor.insert(c.id, i);
                     let connected = project.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == "shaft") || (x.b.comp == c.id && x.b.interface == "shaft"));
                     if connected {
@@ -3202,21 +3230,43 @@ fn attr_choice(c: &crate::model::Component, key: &str) -> String {
     }
 }
 
+fn attr_text(c: &crate::model::Component, key: &str) -> String {
+    match c.params.get(key).cloned().or_else(|| library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone())) {
+        Some(Value::Text(s)) => s,
+        _ => String::new(),
+    }
+}
+
 /// Machine data checks and the stability of the explicit motor ↔ Chrono shaft coupling.
 fn machine_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, out: &mut Vec<Issue>) {
     for c in comps.iter().filter(|c| matches!(c.kind.as_str(), "el_pmsm" | "el_induction" | "el_dc_motor" | "el_voice_coil")) {
         let id = Some(c.id);
         let custom = attr_choice(c, "preset") == "Custom";
+        let has_pmsm_lut = if c.kind == "el_pmsm" {
+            let inline = attr_text(c, "machine_lut");
+            let file = attr_text(c, "lut_file");
+            if !inline.trim().is_empty() || !file.trim().is_empty() {
+                if let Err(e) = crate::mag::link::MachineLut::load_spec(&inline, &file) {
+                    out.push(Issue { error: true, comp: id, conn: None, msg: format!("invalid MachineLut: {e}") });
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let bad = |keys: &[&str], strict: bool| keys.iter().filter(|k| attr_num(c, k).is_some_and(|v| if strict { !(v > 0.0) } else { !(v >= 0.0) })).map(|k| k.to_string()).collect::<Vec<_>>();
         if custom {
             let (pos, nonneg): (&[&str], &[&str]) = match c.kind.as_str() {
+                "el_pmsm" if has_pmsm_lut => (&[], &["rs"]),
                 "el_pmsm" => (&["ld", "lq"], &["rs", "psif"]),
                 "el_induction" => (&["rr", "lsgm", "lm"], &["rs"]),
                 _ => (&["la", "k"], &["ra"]),
             };
             let mut b = bad(pos, true);
             b.extend(bad(nonneg, false));
-            if c.kind != "el_dc_motor" && attr_num(c, "pp").is_some_and(|v| v < 1.0) {
+            if c.kind != "el_dc_motor" && !has_pmsm_lut && attr_num(c, "pp").is_some_and(|v| v < 1.0) {
                 b.push("pp".into());
             }
             if !b.is_empty() {

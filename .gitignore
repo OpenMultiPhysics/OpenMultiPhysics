@@ -47,6 +47,7 @@ todo_*.md
 *planning*.md
 /SESSION_SUMMARY*.md
 TEST_OUTPUT/*
+lbm/tests/reference/*
 
 ### Release packages ###
 /dist

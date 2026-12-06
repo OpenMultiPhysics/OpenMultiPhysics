@@ -5,6 +5,7 @@
 
 mod assistant;
 mod audio;
+mod auto_hint;
 mod canvas;
 mod chem_view;
 mod geom2d_editor;

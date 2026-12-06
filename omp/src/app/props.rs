@@ -526,7 +526,7 @@ fn is_plain_ident(s: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<NewParam>, t_end: f64, key: &str, disp: &mut String, ex: &ExprCtx, fn_exprs: &mut BTreeMap<String, String>) -> bool {
+fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, project_params: &mut Vec<NewParam>, t_end: f64, key: &str, disp: &mut String, ex: &ExprCtx, fn_exprs: &mut BTreeMap<String, String>, default_val: &Value) -> bool {
     let mut changed = false;
     match kind {
         ParamKind::Num(unit) => {
@@ -631,7 +631,8 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                 Value::Num(v) => *v as i64,
                 _ => 1,
             };
-            if ui.add(egui::DragValue::new(&mut i).range(0..=100000)).changed() {
+            let min_i = if matches!(default_val, Value::Int(d) if *d < 0) || i < 0 { -1 } else { 0 };
+            if ui.add(egui::DragValue::new(&mut i).range(min_i..=100000)).changed() {
                 *val = Value::Int(i);
                 changed = true;
             }
@@ -1166,7 +1167,20 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                     // display unit of this attribute (empty = the definition's unit), kept in the component
                     let mut disp = comp.units.get(p.key).cloned().unwrap_or_default();
                     let disp_before = disp.clone();
-                    let res = ui.add_enabled_ui(!pin_wired, |ui| value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs));
+                    let auto_hint = super::auto_hint::resolve(project, &comp, p, &val, &ex, ctx.resolved, &disp);
+                    let res = ui.add_enabled_ui(!pin_wired, |ui| {
+                        ui.horizontal(|ui| {
+                            let ed = value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default);
+                            if let Some((short, detail)) = &auto_hint {
+                                let dark = ui.visuals().dark_mode;
+                                let col = if dark { Color32::from_rgb(130, 195, 245) } else { Color32::from_rgb(25, 100, 175) };
+                                ui.label(RichText::new(format!("→ {short}")).small().monospace().color(col))
+                                    .on_hover_text(detail);
+                            }
+                            ed
+                        })
+                        .inner
+                    });
                     let edited = res.inner;
                     if pin_wired {
                         res.response.on_hover_text("Ignored: the 'pin' interface is wired, the potential is the voltage of the circuit node.");
@@ -4107,7 +4121,7 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
                             let mut val = comp.params.get(&sp.name).cloned().unwrap_or_else(|| sp.default.clone());
                             let mut disp = comp.units.get(&sp.name).cloned().unwrap_or_default();
                             let disp_before = disp.clone();
-                            if value_edit(ui, &format!("{id}_{}", sp.name), kind, &mut val, &mut new_params, t_end, &sp.name, &mut disp, &ex, &mut comp.fn_exprs) {
+                            if value_edit(ui, &format!("{id}_{}", sp.name), kind, &mut val, &mut new_params, t_end, &sp.name, &mut disp, &ex, &mut comp.fn_exprs, &sp.default) {
                                 comp.params.insert(sp.name.clone(), val);
                                 changed = true;
                             }
@@ -4338,7 +4352,7 @@ pub fn definition_editor(ui: &mut egui::Ui, project: &mut Project) -> bool {
                     let mut val = sp.default.clone();
                     let mut disp = String::new();
                     let mut fx = BTreeMap::new();
-                    if value_edit(ui, &format!("def_{}", sp.name), kind, &mut val, &mut new_params, t_end, &sp.name, &mut disp, &ex, &mut fx) {
+                    if value_edit(ui, &format!("def_{}", sp.name), kind, &mut val, &mut new_params, t_end, &sp.name, &mut disp, &ex, &mut fx, &sp.default) {
                         let _ = omp::subassembly::set_param_default(project, &def, &sp.name, val);
                         changed = true;
                     }

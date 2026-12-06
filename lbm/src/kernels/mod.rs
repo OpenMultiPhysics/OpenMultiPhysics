@@ -3,3 +3,4 @@
 pub mod core;
 pub mod les;
 pub mod selftest;
+pub mod voxel;

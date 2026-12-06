@@ -5,11 +5,12 @@ use std::io::{self, BufRead, ErrorKind, Write};
 use crate::gpu::devices::{DeviceInfo, enumerate_devices};
 use crate::gpu::runtime::available_runtimes;
 use crate::host::engine::{LbmEngine, parse_i64};
+use crate::host::objects::ObjectGeomKind;
 
-/// Known v2/v3 protocol commands deferred to Phase 3+.
-const PHASE3_PLUS_COMMANDS: &[&str] = &[
-    "OBJECT", "POSE", "TWALL", "SCALARS", "SPINIT", "SPFACE", "SOURCE", "QWALL", "REACT",
-    "IBM", "IBMCFG", "SAVE", "RESTORE", "FILL", "SURFTENS", "PSEED", "PREMOVE",
+/// Known v2/v3 protocol commands deferred to Phase 4+.
+const PHASE4_PLUS_COMMANDS: &[&str] = &[
+    "TWALL", "SCALARS", "SPINIT", "SPFACE", "SOURCE", "QWALL", "REACT", "IBM", "IBMCFG", "SAVE",
+    "RESTORE", "FILL", "SURFTENS", "PSEED", "PREMOVE",
 ];
 
 /// Runs the blocking Protocol v3 stdin/stdout command loop until `QUIT`, EOF, or error.
@@ -159,6 +160,48 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
+        "OBJECT" => {
+            if tokens.len() < 3 {
+                return Err(FrameErr::Framing(
+                    "OBJECT: expected OBJECT id kind marker and a payload".to_string(),
+                ));
+            }
+            let (kind, keyword, stride) = match tokens[2] {
+                "mesh" => (ObjectGeomKind::Mesh, "MESH", 9usize),
+                "poly" => (ObjectGeomKind::Poly, "POLY", 2usize),
+                other => {
+                    return Err(FrameErr::Framing(format!(
+                        "OBJECT: unknown kind {other} (mesh poly)"
+                    )));
+                }
+            };
+            let geom = read_mesh_or_poly_payload("OBJECT", keyword, stride, reader)?;
+            if tokens.len() != 4 {
+                write_err(
+                    writer,
+                    &format!("OBJECT expects 3 arguments, got {}", tokens.len() - 1),
+                )?;
+            } else {
+                match engine.as_mut() {
+                    None => write_err(writer, "OBJECT needs INIT first")?,
+                    Some(eng) => match (parse_i64("OBJECT", tokens[1]), parse_i64("OBJECT", tokens[3]))
+                    {
+                        (Ok(id), Ok(marker)) => match eng.set_object(id, kind, marker, geom) {
+                            Ok(()) => writeln!(writer, "@@OMP END")?,
+                            Err(err) => write_err(writer, &err)?,
+                        },
+                        (Err(err), _) | (_, Err(err)) => write_err(writer, &err)?,
+                    },
+                }
+            }
+        }
+        "POSE" => match engine.as_mut() {
+            None => write_err(writer, "POSE needs INIT first")?,
+            Some(eng) => match eng.set_pose(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
         "PROBES" => {
             if tokens.len() != 2 {
                 return Err(FrameErr::Framing(
@@ -271,6 +314,19 @@ fn handle_command<R: BufRead, W: Write>(
                         fmt_f32(out.max_u),
                         fmt_f64(out.mlups)
                     )?;
+                    for (id, f, tq, q) in &out.forces {
+                        writeln!(
+                            writer,
+                            "@@OMP F {id} {} {} {} {} {} {} {}",
+                            fmt_f32(f[0]),
+                            fmt_f32(f[1]),
+                            fmt_f32(f[2]),
+                            fmt_f32(tq[0]),
+                            fmt_f32(tq[1]),
+                            fmt_f32(tq[2]),
+                            fmt_f32(*q)
+                        )?;
+                    }
                     for (idx, p) in out.probes.iter().enumerate() {
                         writeln!(
                             writer,
@@ -318,9 +374,9 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
-        _ if PHASE3_PLUS_COMMANDS.contains(&cmd) => {
+        _ if PHASE4_PLUS_COMMANDS.contains(&cmd) => {
             drain_unimplemented_payload(cmd, tokens, reader)?;
-            write_err(writer, &format!("{cmd}: not implemented yet (Phase 3+)"))?;
+            write_err(writer, &format!("{cmd}: not implemented yet (Phase 4+)"))?;
         }
         _ => {
             write_err(writer, &format!("unknown command {cmd}"))?;
@@ -336,15 +392,10 @@ fn drain_unimplemented_payload<R: BufRead>(
     reader: &mut R,
 ) -> Result<(), FrameErr> {
     match cmd {
-        "OBJECT" if tokens.len() >= 3 && (tokens[2] == "mesh" || tokens[2] == "poly") => {
-            let keyword = if tokens[2] == "mesh" { "MESH" } else { "POLY" };
-            let stride = if tokens[2] == "mesh" { 9 } else { 2 };
-            drain_mesh_or_poly(cmd, keyword, stride, reader)?;
-        }
         "FILL" if tokens.len() >= 2 && (tokens[1] == "mesh" || tokens[1] == "poly") => {
             let keyword = if tokens[1] == "mesh" { "MESH" } else { "POLY" };
             let stride = if tokens[1] == "mesh" { 9 } else { 2 };
-            drain_mesh_or_poly(cmd, keyword, stride, reader)?;
+            let _ = read_mesh_or_poly_payload(cmd, keyword, stride, reader)?;
         }
         "SOURCE" if tokens.len() >= 3 => {
             if let Ok(n) = tokens[2].parse::<i64>() {
@@ -379,12 +430,12 @@ fn drain_unimplemented_payload<R: BufRead>(
     Ok(())
 }
 
-fn drain_mesh_or_poly<R: BufRead>(
+fn read_mesh_or_poly_payload<R: BufRead>(
     cmd: &str,
     keyword: &str,
     stride: usize,
     reader: &mut R,
-) -> Result<(), FrameErr> {
+) -> Result<Vec<f32>, FrameErr> {
     let mut header_buf = Vec::new();
     let n = reader.read_until(b'\n', &mut header_buf)?;
     if n == 0 {
@@ -413,8 +464,7 @@ fn drain_mesh_or_poly<R: BufRead>(
             h[1]
         )));
     }
-    let _ = read_f32_payload(reader, (count as usize) * stride)?;
-    Ok(())
+    read_f32_payload(reader, (count as usize) * stride)
 }
 
 fn read_f32_payload<R: BufRead>(reader: &mut R, count: usize) -> Result<Vec<f32>, FrameErr> {
@@ -519,7 +569,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn protocol_hello_phase3_and_unknown_errors() {
+    fn protocol_hello_phase4_and_unknown_errors() {
         let input = b"HELLO\nTWALL 0 1.5\nOBJECT 0 mesh 0\nMESH 0\nBOGUS 1 2\nQUIT\n";
         let mut out = Vec::new();
         run_loop(Cursor::new(&input[..]), &mut out).unwrap();
@@ -533,8 +583,8 @@ mod tests {
              volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1"
         ));
         assert_eq!(lines[1], "@@OMP END");
-        assert_eq!(lines[2], "@@OMP ERR TWALL: not implemented yet (Phase 3+)");
-        assert_eq!(lines[3], "@@OMP ERR OBJECT: not implemented yet (Phase 3+)");
+        assert_eq!(lines[2], "@@OMP ERR TWALL: not implemented yet (Phase 4+)");
+        assert_eq!(lines[3], "@@OMP ERR OBJECT needs INIT first");
         assert_eq!(lines[4], "@@OMP ERR unknown command BOGUS");
         assert_eq!(lines.len(), 5);
     }

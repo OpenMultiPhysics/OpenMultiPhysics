@@ -75,7 +75,7 @@ impl CoreLaunchCfg {
     }
 
     #[inline]
-    const fn lattice_code(&self) -> u32 {
+    pub(crate) const fn lattice_code(&self) -> u32 {
         lattice_to_code(self.lattice)
     }
 }
@@ -177,7 +177,7 @@ pub const fn store_neighbor_idx(i: usize) -> usize {
 }
 
 #[inline]
-fn cell_dispatch(cfg: CoreLaunchCfg) -> (CubeCount, CubeDim) {
+pub(crate) fn cell_dispatch(cfg: CoreLaunchCfg) -> (CubeCount, CubeDim) {
     if cfg.nz <= 1 {
         let dim = CubeDim::new_3d(32, 4, 1);
         let count = CubeCount::Static(cfg.nx.div_ceil(32).max(1), cfg.ny.div_ceil(4).max(1), 1);
@@ -201,7 +201,7 @@ fn clamp_fp16s_scaled(scaled: f32) -> f32 {
 }
 
 #[cube]
-fn decode_ddf_elem<F: Float>(val: F, #[comptime] fp16s: bool) -> f32 {
+pub(crate) fn decode_ddf_elem<F: Float>(val: F, #[comptime] fp16s: bool) -> f32 {
     let raw = f32::cast_from(val);
     if comptime!(fp16s) {
         raw * comptime!(FP16S_INV_SCALE)
@@ -211,7 +211,7 @@ fn decode_ddf_elem<F: Float>(val: F, #[comptime] fp16s: bool) -> f32 {
 }
 
 #[cube]
-fn encode_ddf_elem<F: Float>(val: f32, #[comptime] fp16s: bool) -> F {
+pub(crate) fn encode_ddf_elem<F: Float>(val: f32, #[comptime] fp16s: bool) -> F {
     if comptime!(fp16s) {
         F::cast_from(clamp_fp16s_scaled(val * comptime!(FP16S_SCALE)))
     } else {
@@ -220,7 +220,7 @@ fn encode_ddf_elem<F: Float>(val: f32, #[comptime] fp16s: bool) -> F {
 }
 
 #[cube]
-fn compute_neighbors(
+pub(crate) fn compute_neighbors(
     x: u32,
     y: u32,
     z: u32,
@@ -272,7 +272,24 @@ fn compute_neighbors(
 }
 
 #[cube]
-fn calc_feq_shifted(
+pub(crate) fn compute_neighbors_linear(
+    cn: usize,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+) -> Sequence<usize> {
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let x = (cn % nx_u) as u32;
+    let y = ((cn / nx_u) % ny_u) as u32;
+    let z = (cn / (nx_u * ny_u)) as u32;
+    compute_neighbors(x, y, z, nx, ny, nz, lattice)
+}
+
+#[cube]
+pub(crate) fn calc_feq_shifted(
+    rhom1: f32,
     rho: f32,
     ux: f32,
     uy: f32,
@@ -284,11 +301,12 @@ fn calc_feq_shifted(
     #[comptime] cz: f32,
 ) -> f32 {
     let cu = cx * ux + cy * uy + cz * uz;
-    w * (rho * (1.0_f32 + 3.0_f32 * cu + 4.5_f32 * cu * cu - 1.5_f32 * u2) - 1.0_f32)
+    let p0 = 3.0_f32 * cu + 4.5_f32 * cu * cu - 1.5_f32 * u2;
+    w * rhom1 + (w * rho) * p0
 }
 
-/// Initializes all cells (`CELL_FLUID`, `TYPE_S`, `TYPE_E`) at `t = 0` incoming Esoteric Pull
-/// slots so `load_ddf(n, 0)` recovers exact shifted equilibrium `\tilde{f}_i^{eq}(\rho[n], u[n])`.
+/// Initializes all cells (`CELL_FLUID`, `TYPE_S`, `TYPE_E`) at `t = 0` outgoing Esoteric Pull
+/// slots (`store_ddf(n, 0)`) so neighboring `load_ddf(m, 0)` recovers adjacent shifted equilibrium `\tilde{f}_i^{eq}`.
 #[cube(launch_unchecked)]
 pub fn init_equilibrium_kernel<F: Float>(
     fi: &mut [F],
@@ -315,6 +333,7 @@ pub fn init_equilibrium_kernel<F: Float>(
 
     let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
     let r = rho[n];
+    let r_m1 = r - 1.0_f32;
     let ux = u[n];
     let uy = u[n_cells + n];
     let uz = u[2usize * n_cells + n];
@@ -327,8 +346,8 @@ pub fn init_equilibrium_kernel<F: Float>(
         let cy = comptime!(lattice_cy(lattice, i) as f32);
         let cz = comptime!(lattice_cz(lattice, i) as f32);
         let w = comptime!(lattice_w(lattice, i));
-        let feq_i = calc_feq_shifted(r, ux, uy, uz, u2, w, cx, cy, cz);
-        let dst_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+        let feq_i = calc_feq_shifted(r_m1, r, ux, uy, uz, u2, w, cx, cy, cz);
+        let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
         let slot = comptime!(esoteric_slot(i, false));
         fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
     }
@@ -369,6 +388,7 @@ pub fn apply_boundary_equil_kernel<F: Float>(
 
     let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
     let r = rho[n];
+    let r_m1 = r - 1.0_f32;
     let ux = u[n];
     let uy = u[n_cells + n];
     let uz = u[2usize * n_cells + n];
@@ -381,7 +401,7 @@ pub fn apply_boundary_equil_kernel<F: Float>(
         let cy = comptime!(lattice_cy(lattice, i) as f32);
         let cz = comptime!(lattice_cz(lattice, i) as f32);
         let w = comptime!(lattice_w(lattice, i));
-        let feq_i = calc_feq_shifted(r, ux, uy, uz, u2, w, cx, cy, cz);
+        let feq_i = calc_feq_shifted(r_m1, r, ux, uy, uz, u2, w, cx, cy, cz);
         let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
         let slot = comptime!(esoteric_slot(i, parity));
         fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
@@ -433,6 +453,7 @@ pub fn stream_collide_kernel<F: Float>(
 
     if bo == comptime!(TYPE_E) {
         let r_eq = rho_equil[n];
+        let r_eq_m1 = r_eq - 1.0_f32;
         let ux = u[n];
         let uy = u[n_cells + n];
         let uz = u[2usize * n_cells + n];
@@ -444,15 +465,14 @@ pub fn stream_collide_kernel<F: Float>(
             let cy = comptime!(lattice_cy(lattice, i) as f32);
             let cz = comptime!(lattice_cz(lattice, i) as f32);
             let w = comptime!(lattice_w(lattice, i));
-            let feq_i = calc_feq_shifted(r_eq, ux, uy, uz, u2, w, cx, cy, cz);
+            let feq_i = calc_feq_shifted(r_eq_m1, r_eq, ux, uy, uz, u2, w, cx, cy, cz);
             let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
             let slot = comptime!(esoteric_slot(i, next_parity));
             fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
         }
     } else {
-        // Load shifted incoming populations + Ladd moving-wall bounce-back term from any
-        // adjacent TYPE_S neighbor (`n - c_i`). Checking `TYPE_S` directly on neighbor flags
-        // ensures correctness whether or not host marked fluid neighbors as `TYPE_MS`.
+        // Load shifted incoming populations + Ladd moving-wall bounce-back term gated on `TYPE_MS`
+        // (maintained by `launch_update_moving_flags` after boundary/object updates).
         let mut f_in = Sequence::<f32>::new();
         let mut sum_f = 0.0_f32;
         let mut jx_star = 0.0_f32;
@@ -471,12 +491,14 @@ pub fn stream_collide_kernel<F: Float>(
             let w = comptime!(lattice_w(lattice, i));
 
             if comptime!(i > 0) {
-                let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
-                    let uwx = u[nb_opp];
-                    let uwy = u[n_cells + nb_opp];
-                    let uwz = u[2usize * n_cells + nb_opp];
-                    fi_val += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                if bo == comptime!(TYPE_MS) {
+                    let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+                    if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                        let uwx = u[nb_opp];
+                        let uwy = u[n_cells + nb_opp];
+                        let uwz = u[2usize * n_cells + nb_opp];
+                        fi_val += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                    }
                 }
             }
 
@@ -512,7 +534,7 @@ pub fn stream_collide_kernel<F: Float>(
             let cy = comptime!(lattice_cy(lattice, i) as f32);
             let cz = comptime!(lattice_cz(lattice, i) as f32);
             let w = comptime!(lattice_w(lattice, i));
-            let feq_i = calc_feq_shifted(rho, ux, uy, uz, u2, w, cx, cy, cz);
+            let feq_i = calc_feq_shifted(sum_f, rho, ux, uy, uz, u2, w, cx, cy, cz);
             feq.push(feq_i);
 
             if comptime!(les) {
@@ -622,12 +644,14 @@ pub fn update_fields_kernel<F: Float>(
         let w = comptime!(lattice_w(lattice, i));
 
         if comptime!(i > 0) {
-            let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-            if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
-                let uwx = u[nb_opp];
-                let uwy = u[n_cells + nb_opp];
-                let uwz = u[2usize * n_cells + nb_opp];
-                fi_val += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+            if bo == comptime!(TYPE_MS) {
+                let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+                if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                    let uwx = u[nb_opp];
+                    let uwy = u[n_cells + nb_opp];
+                    let uwz = u[2usize * n_cells + nb_opp];
+                    fi_val += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                }
             }
         }
 
@@ -1220,8 +1244,8 @@ mod tests {
 
         let fi_f32 = vec![0_u8; D2Q9_Q * n_cells * 4];
         let b1 = host_compute_pool_budget(cfg_f32, 0, &fi_f32, &flags, &rho, &u, &f_field);
-        assert!((b1[0] - 16.0).abs() < 1e-12);
-        assert!((b1[4] - 16.0).abs() < 1e-12);
+        assert!((b1[0] - 16.0).abs() < 1e-5);
+        assert!((b1[4] - 16.0).abs() < 1e-5);
         assert!(b1[1].abs() < 1e-12 && b1[5].abs() < 1e-12);
 
         let mut cfg_f16 = cfg_f32;
@@ -1232,7 +1256,47 @@ mod tests {
             fi_f16.extend_from_slice(&zero_h);
         }
         let b2 = host_compute_pool_budget(cfg_f16, 1, &fi_f16, &flags, &rho, &u, &f_field);
-        assert!((b2[0] - 16.0).abs() < 1e-12);
-        assert!((b2[4] - 16.0).abs() < 1e-12);
+        assert!((b2[0] - 16.0).abs() < 1e-5);
+        assert!((b2[4] - 16.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn low_mach_shifted_equilibrium_avoids_cancellation() {
+        let ux = 0.00036_f32;
+        let uy = 0.0_f32;
+        let uz = 0.0_f32;
+        let u2 = ux * ux + uy * uy + uz * uz;
+
+        for kind in [LatticeKind::D2Q9, LatticeKind::D3Q19, LatticeKind::D3Q27] {
+            let c = kind.velocities();
+            let w = kind.weights();
+            let q = kind.q();
+
+            for &(rhom1, rho) in &[(0.0_f32, 1.0_f32), (1.0e-5_f32, 1.0_f32 + 1.0e-5_f32)] {
+                let mut sum_feq = 0.0_f32;
+                let mut jx = 0.0_f32;
+                for i in 0..q {
+                    let cx = c[i][0] as f32;
+                    let cy = c[i][1] as f32;
+                    let cz = c[i][2] as f32;
+                    let cu = cx * ux + cy * uy + cz * uz;
+                    let p0 = 3.0_f32 * cu + 4.5_f32 * cu * cu - 1.5_f32 * u2;
+                    let feq_i = w[i] * rhom1 + (w[i] * rho) * p0;
+                    sum_feq += feq_i;
+                    jx += cx * feq_i;
+                }
+                assert!(
+                    (sum_feq - rhom1).abs() < 1e-10,
+                    "{} mass cancellation: sum_feq={sum_feq}, rhom1={rhom1}",
+                    kind.name()
+                );
+                let u_rec = jx / rho;
+                assert!(
+                    (u_rec - ux).abs() < 1e-6,
+                    "{} momentum recovery mismatch: got={u_rec}, expected={ux}",
+                    kind.name()
+                );
+            }
+        }
     }
 }

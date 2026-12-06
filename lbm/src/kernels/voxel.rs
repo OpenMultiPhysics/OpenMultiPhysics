@@ -1,0 +1,1200 @@
+//! Clean-room GPU voxelization, moving-boundary flagging, Galilean-invariant Wen (2014)
+//! momentum exchange, conservative cell-pool accounting, velocity-shift (`wall_dv`), refill,
+//! and mass-settlement kernels.
+//!
+//! Coordinate convention (`lbm/PROTOCOL.md`, `docs/design/lbm_engine.md` §8):
+//! - Global box cell `(x, y, z)` spans `[x, x + 1) × [y, y + 1) × [z, z + 1)` with center
+//!   `(x + 0.5, y + 0.5, z + 0.5)` (`z = 0.5` in 2D).
+//! - Triangles (`tris_xyz`) and polygon vertices (`verts_xy`) arrive already transformed
+//!   and jittered in global box cell coordinates (matching host bounding boxes) for one periodic
+//!   image.
+//!
+//! References:
+//! - M. Schwarz, H.-P. Seidel, "Fast parallel surface and solid voxelization on GPUs,"
+//!   ACM Trans. Graph. 29(6), 179, 2010 (tiled column ray-parity, top-left edge inclusion).
+//! - B. Wen, C. Zhang, Y. Tu, C. Wang, H. Fang, "Galilean invariant fluid-solid interfacial
+//!   dynamics in lattice Boltzmann simulations," J. Comput. Phys. 266, 161–170, 2014.
+//! - A. J. C. Ladd, "Numerical simulations of particulate suspensions via a discretized Boltzmann
+//!   equation. Part 1. Theoretical foundation," J. Fluid Mech. 271, 285–309, 1994.
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+use half::f16;
+
+use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_MS, TYPE_S};
+use crate::kernels::core::{
+    CoreLaunchCfg, calc_feq_shifted, cell_dispatch, compute_neighbors, compute_neighbors_linear,
+    decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz,
+    lattice_q, lattice_w, load_neighbor_idx, store_neighbor_idx,
+};
+use crate::lattice::opposite;
+
+const TILE_DIM: u32 = 16;
+const TRI_BATCH: usize = 256;
+const POLY_WORKGROUP: u32 = 64;
+const CELL_WORKGROUP: u32 = 128;
+const CELL_MAX_GROUPS: u32 = 32768;
+
+#[inline]
+fn cell_list_dispatch(n_cells: u32) -> (CubeCount, CubeDim) {
+    let n_groups = n_cells
+        .div_ceil(CELL_WORKGROUP)
+        .clamp(1, CELL_MAX_GROUPS);
+    (
+        CubeCount::Static(n_groups, 1, 1),
+        CubeDim::new_1d(CELL_WORKGROUP),
+    )
+}
+
+/// 3D tiled column ray-parity kernel (16×16 tiles, 256-triangle shared-memory batches,
+/// 64-cell Z-slabs with `parity_init` carry, Schwarz & Seidel 2010 top-left CCW edge inclusion).
+#[cube(launch_unchecked)]
+pub fn voxelize_mesh_box_kernel(
+    tris_xyz: &[f32],
+    inside_mask: &mut [u32],
+    x0: u32,
+    y0: u32,
+    z0: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    n_tris: u32,
+) {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let active = lx < bx && ly < by;
+
+    let px = (x0 + lx) as f32 + 0.5_f32;
+    let py = (y0 + ly) as f32 + 0.5_f32;
+    let lid = (UNIT_POS_Y * comptime!(TILE_DIM) + UNIT_POS_X) as usize;
+
+    comptime!(assert_eq!(TRI_BATCH, 256));
+    let mut tri_smem = Shared::<[f32]>::new_slice(2304usize);
+
+    let mut carry_parity = 0u32;
+    let mut slab_offset = 0u32;
+
+    while slab_offset < bz {
+        let slab_z0 = z0 + slab_offset;
+        let slab_f = slab_z0 as f32;
+        let first_slab = slab_offset == 0u32;
+
+        let mut parity_init = if first_slab { 0u32 } else { carry_parity };
+        let mut mask_lo = 0u32;
+        let mut mask_hi = 0u32;
+
+        let mut t_base = 0u32;
+        while t_base < n_tris {
+            let rem = n_tris - t_base;
+            let batch_len = if rem < 256u32 { rem } else { 256u32 };
+
+            if (lid as u32) < batch_len {
+                let base = ((t_base + lid as u32) as usize) * 9usize;
+                let sbase = lid * 9usize;
+                tri_smem[sbase] = tris_xyz[base];
+                tri_smem[sbase + 1usize] = tris_xyz[base + 1usize];
+                tri_smem[sbase + 2usize] = tris_xyz[base + 2usize];
+                tri_smem[sbase + 3usize] = tris_xyz[base + 3usize];
+                tri_smem[sbase + 4usize] = tris_xyz[base + 4usize];
+                tri_smem[sbase + 5usize] = tris_xyz[base + 5usize];
+                tri_smem[sbase + 6usize] = tris_xyz[base + 6usize];
+                tri_smem[sbase + 7usize] = tris_xyz[base + 7usize];
+                tri_smem[sbase + 8usize] = tris_xyz[base + 8usize];
+            }
+            sync_cube();
+
+            if active {
+                let mut ti = 0u32;
+                while ti < batch_len {
+                    let sb = (ti as usize) * 9usize;
+                    let x0v = tri_smem[sb];
+                    let y0v = tri_smem[sb + 1usize];
+                    let z0v = tri_smem[sb + 2usize];
+                    let mut x1v = tri_smem[sb + 3usize];
+                    let mut y1v = tri_smem[sb + 4usize];
+                    let mut z1v = tri_smem[sb + 5usize];
+                    let mut x2v = tri_smem[sb + 6usize];
+                    let mut y2v = tri_smem[sb + 7usize];
+                    let mut z2v = tri_smem[sb + 8usize];
+
+                    let min_x = x0v.min(x1v).min(x2v);
+                    let max_x = x0v.max(x1v).max(x2v);
+                    let min_y = y0v.min(y1v).min(y2v);
+                    let max_y = y0v.max(y1v).max(y2v);
+
+                    if px >= min_x && px <= max_x && py >= min_y && py <= max_y {
+                        let mut det = (x1v - x0v) * (y2v - y0v) - (y1v - y0v) * (x2v - x0v);
+                        if det != 0.0_f32 {
+                            if det < 0.0_f32 {
+                                let tx = x1v;
+                                let ty = y1v;
+                                let tz = z1v;
+                                x1v = x2v;
+                                y1v = y2v;
+                                z1v = z2v;
+                                x2v = tx;
+                                y2v = ty;
+                                z2v = tz;
+                                det = -det;
+                            }
+
+                            let dx01 = x1v - x0v;
+                            let dy01 = y1v - y0v;
+                            let dx12 = x2v - x1v;
+                            let dy12 = y2v - y1v;
+                            let dx20 = x0v - x2v;
+                            let dy20 = y0v - y2v;
+
+                            let e01 = dx01 * (py - y0v) - dy01 * (px - x0v);
+                            let e12 = dx12 * (py - y1v) - dy12 * (px - x1v);
+                            let e20 = dx20 * (py - y2v) - dy20 * (px - x2v);
+
+                            let tl01 = (dy01 < 0.0_f32) || (dy01 == 0.0_f32 && dx01 < 0.0_f32);
+                            let tl12 = (dy12 < 0.0_f32) || (dy12 == 0.0_f32 && dx12 < 0.0_f32);
+                            let tl20 = (dy20 < 0.0_f32) || (dy20 == 0.0_f32 && dx20 < 0.0_f32);
+
+                            let in01 = e01 > 0.0_f32 || (tl01 && e01 == 0.0_f32);
+                            let in12 = e12 > 0.0_f32 || (tl12 && e12 == 0.0_f32);
+                            let in20 = e20 > 0.0_f32 || (tl20 && e20 == 0.0_f32);
+
+                            if in01 && in12 && in20 {
+                                let z_hit =
+                                    z0v + (e20 * (z1v - z0v) + e01 * (z2v - z0v)) / det;
+                                if z_hit <= slab_f - 0.5_f32 {
+                                    if first_slab {
+                                        parity_init ^= 1u32;
+                                    }
+                                } else if z_hit <= slab_f + 63.5_f32 {
+                                    let mut rel = (z_hit - 0.5_f32 - slab_f).ceil() as i32;
+                                    if rel < 0_i32 {
+                                        rel = 0_i32;
+                                    }
+                                    if rel > 63_i32 {
+                                        rel = 63_i32;
+                                    }
+                                    let r_u = rel as u32;
+                                    if r_u < 32u32 {
+                                        mask_lo ^= 1u32 << r_u;
+                                    } else {
+                                        mask_hi ^= 1u32 << (r_u - 32u32);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ti += 1u32;
+                }
+            }
+            sync_cube();
+            t_base += 256u32;
+        }
+
+        if active {
+            let rem_z = bz - slab_offset;
+            let slab_len = if rem_z < 64u32 { rem_z } else { 64u32 };
+            let mut p = parity_init;
+            let mut bit_idx = 0u32;
+            while bit_idx < slab_len {
+                let b = if bit_idx < 32u32 {
+                    (mask_lo >> bit_idx) & 1u32
+                } else {
+                    (mask_hi >> (bit_idx - 32u32)) & 1u32
+                };
+                p ^= b;
+                if (p & 1u32) != 0u32 {
+                    let lz = slab_offset + bit_idx;
+                    let out_idx = ((lz * by + ly) * bx + lx) as usize;
+                    inside_mask[out_idx] = 1u32;
+                }
+                bit_idx += 1u32;
+            }
+            carry_parity = p;
+        }
+
+        slab_offset += 64u32;
+    }
+}
+
+/// 2D column ray-parity kernel using half-open `[x_min, x_max)` segment inclusion and 64-cell Y-slabs.
+#[cube(launch_unchecked)]
+pub fn voxelize_poly_box_kernel(
+    verts_xy: &[f32],
+    inside_mask: &mut [u32],
+    x0: u32,
+    y0: u32,
+    bx: u32,
+    by: u32,
+    n_verts: u32,
+) {
+    let lx = ABSOLUTE_POS_X;
+    if lx >= bx {
+        terminate!();
+    }
+
+    let px = (x0 + lx) as f32 + 0.5_f32;
+    let mut carry_parity = 0u32;
+    let mut slab_offset = 0u32;
+
+    while slab_offset < by {
+        let slab_y0 = y0 + slab_offset;
+        let slab_f = slab_y0 as f32;
+        let first_slab = slab_offset == 0u32;
+
+        let mut parity_init = if first_slab { 0u32 } else { carry_parity };
+        let mut mask_lo = 0u32;
+        let mut mask_hi = 0u32;
+
+        let mut k = 0u32;
+        while k < n_verts {
+            let k_next = if k + 1u32 == n_verts { 0u32 } else { k + 1u32 };
+            let i0 = (k as usize) * 2usize;
+            let i1 = (k_next as usize) * 2usize;
+            let ax = verts_xy[i0];
+            let ay = verts_xy[i0 + 1usize];
+            let bx_v = verts_xy[i1];
+            let by_v = verts_xy[i1 + 1usize];
+
+            let x_min = if ax < bx_v { ax } else { bx_v };
+            let x_max = if ax > bx_v { ax } else { bx_v };
+
+            if px >= x_min && px < x_max {
+                let y_hit = ay + ((px - ax) / (bx_v - ax)) * (by_v - ay);
+                if y_hit <= slab_f - 0.5_f32 {
+                    if first_slab {
+                        parity_init ^= 1u32;
+                    }
+                } else if y_hit <= slab_f + 63.5_f32 {
+                    let mut rel = (y_hit - 0.5_f32 - slab_f).ceil() as i32;
+                    if rel < 0_i32 {
+                        rel = 0_i32;
+                    }
+                    if rel > 63_i32 {
+                        rel = 63_i32;
+                    }
+                    let r_u = rel as u32;
+                    if r_u < 32u32 {
+                        mask_lo ^= 1u32 << r_u;
+                    } else {
+                        mask_hi ^= 1u32 << (r_u - 32u32);
+                    }
+                }
+            }
+            k += 1u32;
+        }
+
+        let rem_y = by - slab_offset;
+        let slab_len = if rem_y < 64u32 { rem_y } else { 64u32 };
+        let mut p = parity_init;
+        let mut bit_idx = 0u32;
+        while bit_idx < slab_len {
+            let b = if bit_idx < 32u32 {
+                (mask_lo >> bit_idx) & 1u32
+            } else {
+                (mask_hi >> (bit_idx - 32u32)) & 1u32
+            };
+            p ^= b;
+            if (p & 1u32) != 0u32 {
+                let ly = slab_offset + bit_idx;
+                let out_idx = (ly * bx + lx) as usize;
+                inside_mask[out_idx] = 1u32;
+            }
+            bit_idx += 1u32;
+        }
+        carry_parity = p;
+        slab_offset += 64u32;
+    }
+}
+
+/// Scans all cells and sets `TYPE_MS` on fluid cells adjacent to at least one `TYPE_S` neighbor
+/// with nonzero wall speed `|u_w|^2 > 0`, clearing back to `CELL_FLUID` otherwise while
+/// preserving higher flag bits (`TYPE_T`, `FS_*`).
+#[cube(launch_unchecked)]
+pub fn update_moving_flags_kernel(
+    flags: &mut [u32],
+    u: &[f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+) {
+    let x = ABSOLUTE_POS_X;
+    let y = ABSOLUTE_POS_Y;
+    let z = ABSOLUTE_POS_Z;
+    if x >= nx || y >= ny || z >= nz {
+        terminate!();
+    }
+
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nz_u = nz as usize;
+    let n_cells = nx_u * ny_u * nz_u;
+    let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
+
+    let old_flag = flags[n];
+    let bo = old_flag & comptime!(TYPE_BO);
+    if bo != comptime!(CELL_FLUID) && bo != comptime!(TYPE_MS) {
+        terminate!();
+    }
+
+    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let q = comptime!(lattice_q(lattice));
+    let mut has_moving = false;
+
+    #[unroll]
+    for i in 1usize..q {
+        let nb = *Sequence::<usize>::index(&j, i);
+        if (flags[nb] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+            let ux = u[nb];
+            let uy = u[n_cells + nb];
+            let uz = u[2usize * n_cells + nb];
+            if ux * ux + uy * uy + uz * uz > 0.0_f32 {
+                has_moving = true;
+            }
+        }
+    }
+
+    let new_bo = if has_moving {
+        comptime!(TYPE_MS)
+    } else {
+        comptime!(CELL_FLUID)
+    };
+    if new_bo != bo {
+        flags[n] = (old_flag & comptime!(!TYPE_BO)) | new_bo;
+    }
+}
+
+/// Galilean-invariant Wen et al. (2014) momentum exchange over listed `TYPE_S` cells.
+#[cube(launch_unchecked)]
+pub fn force_cells_kernel<F: Float>(
+    fi: &[F],
+    flags: &[u32],
+    u: &[f32],
+    cells: &[u32],
+    out_fx: &mut [f32],
+    out_fy: &mut [f32],
+    out_fz: &mut [f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+    #[comptime] accumulate: bool,
+) {
+    let n_listed = cells.len();
+    let n_cells_tot = flags.len();
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+    let q = comptime!(lattice_q(lattice));
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let cn = cells[k] as usize;
+        let j = compute_neighbors_linear(cn, nx, ny, nz, lattice);
+        let uwx = u[cn];
+        let uwy = u[n_cells_tot + cn];
+        let uwz = u[2usize * n_cells_tot + cn];
+
+        let mut fx = 0.0_f32;
+        let mut fy = 0.0_f32;
+        let mut fz = 0.0_f32;
+
+        #[unroll]
+        for i in 1usize..q {
+            let nb = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+            if (flags[nb] & comptime!(TYPE_BO)) != comptime!(TYPE_S) {
+                let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                let slot = comptime!(esoteric_slot(i, parity));
+                let f_in = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells_tot], fp16s);
+
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let w = comptime!(lattice_w(lattice, i));
+                let d = comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                let s = 2.0_f32 * f_in - d;
+                fx += cx * s - uwx * d;
+                fy += cy * s - uwy * d;
+                fz += cz * s - uwz * d;
+            }
+        }
+
+        if comptime!(accumulate) {
+            out_fx[k] += fx;
+            out_fy[k] += fy;
+            out_fz[k] += fz;
+        } else {
+            out_fx[k] = fx;
+            out_fy[k] = fy;
+            out_fz[k] = fz;
+        }
+
+        k += stride;
+    }
+}
+
+/// Conservative cell-pool kernel (`omp_ibm.cl::omp_pool`) computing `(mass, px, py, pz)`
+/// per listed cell into `out_pool` (`4 * n_cells`).
+#[cube(launch_unchecked)]
+pub fn pool_cells_kernel<F: Float>(
+    fi: &[F],
+    flags: &[u32],
+    u: &[f32],
+    cells: &[u32],
+    out_pool: &mut [f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let n_listed = cells.len();
+    let n_cells_tot = flags.len();
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+    let q = comptime!(lattice_q(lattice));
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let cn = cells[k] as usize;
+        let bo = flags[cn] & comptime!(TYPE_BO);
+        let mut m = 0.0_f32;
+        let mut px = 0.0_f32;
+        let mut py = 0.0_f32;
+        let mut pz = 0.0_f32;
+
+        if bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS) {
+            let j = compute_neighbors_linear(cn, nx, ny, nz, lattice);
+            #[unroll]
+            for i in 0usize..q {
+                let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                let slot = comptime!(esoteric_slot(i, parity));
+                let f_sh = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells_tot], fp16s);
+
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let w = comptime!(lattice_w(lattice, i));
+                let mut f = f_sh + w;
+
+                if comptime!(i > 0) {
+                    let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+                    if (flags[s] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                        let uwx = u[s];
+                        let uwy = u[n_cells_tot + s];
+                        let uwz = u[2usize * n_cells_tot + s];
+                        f += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                    }
+                }
+                m += f;
+                px += cx * f;
+                py += cy * f;
+                pz += cz * f;
+            }
+        } else if bo == comptime!(TYPE_S) {
+            let j = compute_neighbors_linear(cn, nx, ny, nz, lattice);
+            let uwx = u[cn];
+            let uwy = u[n_cells_tot + cn];
+            let uwz = u[2usize * n_cells_tot + cn];
+
+            #[unroll]
+            for i in 1usize..q {
+                let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+                let s_bo = flags[s] & comptime!(TYPE_BO);
+                if s_bo == comptime!(CELL_FLUID) || s_bo == comptime!(TYPE_MS) {
+                    let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                    let slot = comptime!(esoteric_slot(i, parity));
+                    let f_sh = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells_tot], fp16s);
+
+                    let cx = comptime!(lattice_cx(lattice, i) as f32);
+                    let cy = comptime!(lattice_cy(lattice, i) as f32);
+                    let cz = comptime!(lattice_cz(lattice, i) as f32);
+                    let w = comptime!(lattice_w(lattice, i));
+                    let fo = f_sh + w - comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                    m += fo;
+                    px -= cx * fo;
+                    py -= cy * fo;
+                    pz -= cz * fo;
+                }
+            }
+        }
+
+        let ob = k * 4usize;
+        out_pool[ob] = m;
+        out_pool[ob + 1usize] = px;
+        out_pool[ob + 2usize] = py;
+        out_pool[ob + 3usize] = pz;
+
+        k += stride;
+    }
+}
+
+/// Velocity-change DDF adjustment (`omp_ibm.cl::omp_wall_dv`) for persistent `TYPE_S` cells
+/// whose wall velocity shifted by `du = u_new - u_old` (`du_xyz`).
+#[cube(launch_unchecked)]
+pub fn wall_dv_kernel<F: Float>(
+    fi: &mut [F],
+    flags: &[u32],
+    cells: &[u32],
+    du_xyz: &[f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let n_listed = cells.len();
+    let n_cells_tot = flags.len();
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+    let q = comptime!(lattice_q(lattice));
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let dux = du_xyz[k * 3usize];
+        let duy = du_xyz[k * 3usize + 1usize];
+        let duz = du_xyz[k * 3usize + 2usize];
+
+        if dux != 0.0_f32 || duy != 0.0_f32 || duz != 0.0_f32 {
+            let cn = cells[k] as usize;
+            let j = compute_neighbors_linear(cn, nx, ny, nz, lattice);
+
+            #[unroll]
+            for i in 1usize..q {
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let w = comptime!(lattice_w(lattice, i));
+                let d = comptime!(6.0_f32 * w) * (cx * dux + cy * duy + cz * duz);
+
+                if d != 0.0_f32 {
+                    let slot = comptime!(esoteric_slot(i, parity));
+
+                    // Gen A: DDF entering solid `cn` along `c_i` from fluid neighbor `s = cn - c_i`.
+                    let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+                    let s_bo = flags[s] & comptime!(TYPE_BO);
+                    if s_bo == comptime!(CELL_FLUID) || s_bo == comptime!(TYPE_MS) {
+                        let cell_a = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                        let idx_a = cell_a + slot * n_cells_tot;
+                        let f_a = decode_ddf_elem::<F>(fi[idx_a], fp16s);
+                        fi[idx_a] = encode_ddf_elem::<F>(f_a + d, fp16s);
+                    }
+
+                    // Gen B: DDF entering fluid neighbor `x = cn + c_i` along `c_i` from `cn`.
+                    let x = *Sequence::<usize>::index(&j, i);
+                    let x_bo = flags[x] & comptime!(TYPE_BO);
+                    if x_bo == comptime!(CELL_FLUID) || x_bo == comptime!(TYPE_MS) {
+                        // Since `x - c_i = cn`, even `i` maps `x + c_{i-1} = cn` without extra neighbor lookup.
+                        let cell_b = if comptime!(i % 2 == 1) { x } else { cn };
+                        let idx_b = cell_b + slot * n_cells_tot;
+                        let f_b = decode_ddf_elem::<F>(fi[idx_b], fp16s);
+                        fi[idx_b] = encode_ddf_elem::<F>(f_b - d, fp16s);
+                    }
+                }
+            }
+        }
+
+        k += stride;
+    }
+}
+
+/// Refills newly uncovered fluid cells (`omp_ibm.cl::omp_refill`): sets `rho[cn] = refill_rho[k]`,
+/// `u[cn] = u_old`, and writes shifted equilibrium at outgoing slots (`store_ddf(..., t)`) and
+/// `TYPE_S`-adjacent incoming slots (`store_in_ddf(..., t)`).
+#[cube(launch_unchecked)]
+pub fn refill_apply_kernel<F: Float>(
+    fi: &mut [F],
+    flags: &[u32],
+    rho: &mut [f32],
+    u: &mut [f32],
+    cells: &[u32],
+    refill_rho: &[f32],
+    u_old_xyz: &[f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let n_listed = cells.len();
+    let n_cells_tot = flags.len();
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+    let q = comptime!(lattice_q(lattice));
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let cn = cells[k] as usize;
+        let j = compute_neighbors_linear(cn, nx, ny, nz, lattice);
+        let r_bar = refill_rho[k];
+        let r_bar_m1 = r_bar - 1.0_f32;
+        let uox = u_old_xyz[k * 3usize];
+        let uoy = u_old_xyz[k * 3usize + 1usize];
+        let uoz = u_old_xyz[k * 3usize + 2usize];
+        let u2 = uox * uox + uoy * uoy + uoz * uoz;
+
+        rho[cn] = r_bar;
+        u[cn] = uox;
+        u[n_cells_tot + cn] = uoy;
+        u[2usize * n_cells_tot + cn] = uoz;
+
+        #[unroll]
+        for i in 0usize..q {
+            let cx = comptime!(lattice_cx(lattice, i) as f32);
+            let cy = comptime!(lattice_cy(lattice, i) as f32);
+            let cz = comptime!(lattice_cz(lattice, i) as f32);
+            let w = comptime!(lattice_w(lattice, i));
+            let feq_i = calc_feq_shifted(r_bar_m1, r_bar, uox, uoy, uoz, u2, w, cx, cy, cz);
+            let encoded = encode_ddf_elem::<F>(feq_i, fp16s);
+            let slot = comptime!(esoteric_slot(i, parity));
+
+            // Outgoing DDF read by neighbors at step `t`.
+            let dst_out = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
+            fi[dst_out + slot * n_cells_tot] = encoded;
+
+            // Incoming DDF from still-solid `TYPE_S` neighbors (stale bounce-back slots).
+            if comptime!(i > 0) {
+                let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+                if (flags[s] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                    let dst_in = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                    fi[dst_in + slot * n_cells_tot] = encoded;
+                }
+            }
+        }
+
+        k += stride;
+    }
+}
+
+/// Rest-equilibrium mass addition (`omp_ibm.cl::omp_add_mass`) into incoming slots at step `t`.
+#[cube(launch_unchecked)]
+pub fn add_mass_kernel<F: Float>(
+    fi: &mut [F],
+    cells: &[u32],
+    dm: &[f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let n_listed = cells.len();
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nz_u = nz as usize;
+    let n_cells_tot = nx_u * ny_u * nz_u;
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+    let q = comptime!(lattice_q(lattice));
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let d = dm[k];
+        if d != 0.0_f32 {
+            let cn = cells[k] as usize;
+            let j = compute_neighbors_linear(cn, nx, ny, nz, lattice);
+            #[unroll]
+            for i in 0usize..q {
+                let dst_in = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                let slot = comptime!(esoteric_slot(i, parity));
+                let idx = dst_in + slot * n_cells_tot;
+                let cur = decode_ddf_elem::<F>(fi[idx], fp16s);
+                let w = comptime!(lattice_w(lattice, i));
+                fi[idx] = encode_ddf_elem::<F>(cur + d * w, fp16s);
+            }
+        }
+        k += stride;
+    }
+}
+
+/// Scatter-writes SoA velocity `u` for a cell index list (`omp_ibm.cl::omp_set_u`).
+#[cube(launch_unchecked)]
+pub fn set_u_cells_kernel(
+    u: &mut [f32],
+    cells: &[u32],
+    u_xyz: &[f32],
+    n_cells_tot: u32,
+) {
+    let n_listed = cells.len();
+    let n_tot = n_cells_tot as usize;
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let cn = cells[k] as usize;
+        u[cn] = u_xyz[k * 3usize];
+        u[n_tot + cn] = u_xyz[k * 3usize + 1usize];
+        u[2usize * n_tot + cn] = u_xyz[k * 3usize + 2usize];
+        k += stride;
+    }
+}
+
+// ============================================================================
+// Public Host Launch Wrappers
+// ============================================================================
+
+/// Voxelizes a 3D triangle mesh over clamped box `[box_min..box_max)` into `inside_mask`,
+/// OR-accumulating `1` for inside cells across periodic image calls.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_voxelize_mesh_box(
+    client: &Client,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    box_min: [u32; 3],
+    box_max: [u32; 3],
+    tris_xyz: &Handle,
+    n_tris: u32,
+    inside_mask: &Handle,
+) {
+    let x0 = box_min[0].min(nx);
+    let y0 = box_min[1].min(ny);
+    let z0 = box_min[2].min(nz);
+    let x1 = box_max[0].min(nx).max(x0);
+    let y1 = box_max[1].min(ny).max(y0);
+    let z1 = box_max[2].min(nz).max(z0);
+    let bx = x1 - x0;
+    let by = y1 - y0;
+    let bz = z1 - z0;
+    if bx == 0 || by == 0 || bz == 0 || n_tris == 0 {
+        return;
+    }
+
+    let mask_len = (bx as usize) * (by as usize) * (bz as usize);
+    let tris_len = (n_tris as usize) * 9;
+    let cube_dim = CubeDim::new_3d(TILE_DIM, TILE_DIM, 1);
+    let cube_count = CubeCount::Static(bx.div_ceil(TILE_DIM), by.div_ceil(TILE_DIM), 1);
+
+    unsafe {
+        voxelize_mesh_box_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(tris_xyz.clone(), tris_len),
+            BufferArg::from_raw_parts(inside_mask.clone(), mask_len),
+            x0,
+            y0,
+            z0,
+            bx,
+            by,
+            bz,
+            n_tris,
+        );
+    }
+}
+
+/// Voxelizes a 2D closed polygon over clamped box `[box_min..box_max)` into `inside_mask`,
+/// OR-accumulating `1` for inside cells across periodic image calls.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_voxelize_poly_box(
+    client: &Client,
+    nx: u32,
+    ny: u32,
+    box_min: [u32; 2],
+    box_max: [u32; 2],
+    verts_xy: &Handle,
+    n_verts: u32,
+    inside_mask: &Handle,
+) {
+    let x0 = box_min[0].min(nx);
+    let y0 = box_min[1].min(ny);
+    let x1 = box_max[0].min(nx).max(x0);
+    let y1 = box_max[1].min(ny).max(y0);
+    let bx = x1 - x0;
+    let by = y1 - y0;
+    if bx == 0 || by == 0 || n_verts < 2 {
+        return;
+    }
+
+    let mask_len = (bx as usize) * (by as usize);
+    let verts_len = (n_verts as usize) * 2;
+    let cube_dim = CubeDim::new_1d(POLY_WORKGROUP);
+    let cube_count = CubeCount::Static(bx.div_ceil(POLY_WORKGROUP), 1, 1);
+
+    unsafe {
+        voxelize_poly_box_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(verts_xy.clone(), verts_len),
+            BufferArg::from_raw_parts(inside_mask.clone(), mask_len),
+            x0,
+            y0,
+            bx,
+            by,
+            n_verts,
+        );
+    }
+}
+
+/// Updates `TYPE_MS` flags across the entire grid for fluid cells adjacent to moving `TYPE_S` neighbors.
+pub fn launch_update_moving_flags(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    u: &Handle,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 {
+        return;
+    }
+    let lattice = cfg.lattice_code();
+    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    unsafe {
+        update_moving_flags_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+            cfg.nx,
+            cfg.ny,
+            cfg.nz,
+            lattice,
+        );
+    }
+}
+
+/// Computes Wen et al. (2014) Galilean-invariant momentum exchange over `cells[0..n_cells]`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_force_cells(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: &Handle,
+    cells: &Handle,
+    n_cells: u32,
+    out_fx: &Handle,
+    out_fy: &Handle,
+    out_fz: &Handle,
+    accumulate: bool,
+) {
+    let n_tot = cfg.cells();
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
+
+    unsafe {
+        if cfg.fp16s {
+            force_cells_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(out_fx.clone(), listed),
+                BufferArg::from_raw_parts(out_fy.clone(), listed),
+                BufferArg::from_raw_parts(out_fz.clone(), listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+                accumulate,
+            );
+        } else {
+            force_cells_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(out_fx.clone(), listed),
+                BufferArg::from_raw_parts(out_fy.clone(), listed),
+                BufferArg::from_raw_parts(out_fz.clone(), listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+                accumulate,
+            );
+        }
+    }
+}
+
+/// Computes per-cell pool `(mass, px, py, pz)` into `out_pool` (`4 * n_cells` floats).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_pool_cells(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: &Handle,
+    cells: &Handle,
+    n_cells: u32,
+    out_pool: &Handle,
+) {
+    let n_tot = cfg.cells();
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
+
+    unsafe {
+        if cfg.fp16s {
+            pool_cells_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(out_pool.clone(), 4 * listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+            );
+        } else {
+            pool_cells_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(out_pool.clone(), 4 * listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+            );
+        }
+    }
+}
+
+/// Adjusts bounce-back DDFs in transit through persistent `TYPE_S` cells after velocity change `du_xyz`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_wall_dv(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    cells: &Handle,
+    du_xyz: &Handle,
+    n_cells: u32,
+) {
+    let n_tot = cfg.cells();
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
+
+    unsafe {
+        if cfg.fp16s {
+            wall_dv_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(du_xyz.clone(), 3 * listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+            );
+        } else {
+            wall_dv_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(du_xyz.clone(), 3 * listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+            );
+        }
+    }
+}
+
+/// Refills newly uncovered fluid cells with equilibrium at supplied `refill_rho` and `u_old`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_refill(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    cells: &Handle,
+    refill_rho: &Handle,
+    u_old_xyz: &Handle,
+    n_cells: u32,
+) {
+    let n_tot = cfg.cells();
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
+
+    unsafe {
+        if cfg.fp16s {
+            refill_apply_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(rho.clone(), n_tot),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(refill_rho.clone(), listed),
+                BufferArg::from_raw_parts(u_old_xyz.clone(), 3 * listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+            );
+        } else {
+            refill_apply_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(rho.clone(), n_tot),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(refill_rho.clone(), listed),
+                BufferArg::from_raw_parts(u_old_xyz.clone(), 3 * listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+            );
+        }
+    }
+}
+
+/// Adds rest-equilibrium mass `dm[k]` to incoming DDF slots of fluid cells `cells[k]`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_add_mass(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    cells: &Handle,
+    dm: &Handle,
+    n_cells: u32,
+) {
+    let n_tot = cfg.cells();
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
+
+    unsafe {
+        if cfg.fp16s {
+            add_mass_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(dm.clone(), listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+            );
+        } else {
+            add_mass_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(cells.clone(), listed),
+                BufferArg::from_raw_parts(dm.clone(), listed),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+            );
+        }
+    }
+}
+
+/// Writes SoA velocity `u` for a sparse list of cells `cells[0..n_cells]`.
+pub fn launch_set_u_cells(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    u: &Handle,
+    cells: &Handle,
+    u_xyz: &Handle,
+    n_cells: u32,
+) {
+    let n_tot = cfg.cells();
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
+
+    unsafe {
+        set_u_cells_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+            BufferArg::from_raw_parts(cells.clone(), listed),
+            BufferArg::from_raw_parts(u_xyz.clone(), 3 * listed),
+            n_tot as u32,
+        );
+    }
+}

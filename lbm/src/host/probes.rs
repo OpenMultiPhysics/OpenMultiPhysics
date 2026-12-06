@@ -107,7 +107,11 @@ mod tests {
         assert_eq!(set.cells, vec![1]);
         assert!((set.forces[0][0] - 0.5).abs() < 1e-6);
         assert!((set.forces[0][1] - 0.1).abs() < 1e-6);
-        assert!((set.forces[0][2] - 0.3).abs() < 1e-6);
+        assert!(set.forces[0][2].abs() < 1e-6);
+
+        let set_3d = VForceSet::from_payload(&payload, 4, 4, 2);
+        assert_eq!(set_3d.cells, vec![1]);
+        assert!((set_3d.forces[0][2] - 0.3).abs() < 1e-6);
 
         let n_cells = 16;
         let mut f_field = vec![0.0_f32; 3 * n_cells];

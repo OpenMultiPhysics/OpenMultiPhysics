@@ -24,8 +24,8 @@ use half::f16;
 
 use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_MS, TYPE_T};
 use crate::kernels::core::{
-    CoreLaunchCfg, compute_neighbors_linear, decode_ddf_elem, encode_ddf_elem, esoteric_slot,
-    load_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, compute_neighbors_linear, decode_ddf_elem, encode_ddf_elem,
+    esoteric_slot, load_neighbor_idx,
 };
 
 pub const CH_MAX_REACTIONS: usize = 4;
@@ -301,14 +301,26 @@ fn ch_cell_react<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] q_t: usize,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] subgrid: bool,
 ) -> f32 {
-    let n = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(CH_WORKGROUP) + UNIT_POS) as usize;
+    let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(CH_WORKGROUP) + UNIT_POS) as usize;
     let n_cells = flags.len();
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let inx_u = inx as usize;
+    let iny_u = iny as usize;
+    let n_sub = inx_u * iny_u * (inz as usize);
     let nr = tab[0usize] as usize;
     #[unroll]
     for q in 0usize..CH_MAX_REACTIONS {
@@ -317,7 +329,17 @@ fn ch_cell_react<F: Float>(
     let mut it_f = 0.0_f32;
 
     let mut active = false;
-    if n < n_cells {
+    let mut n = 0usize;
+    if tid < n_sub {
+        n = if comptime!(subgrid) {
+            let lx = tid % inx_u;
+            let rem = tid / inx_u;
+            let ly = rem % iny_u;
+            let lz = rem / iny_u;
+            ((hz as usize + lz) * ny_u + (hy as usize + ly)) * nx_u + (hx as usize + lx)
+        } else {
+            tid
+        };
         active = if comptime!(thermal) {
             ch_is_fluid_flag(flags[n]) && (flags[n] & comptime!(TYPE_T)) == 0u32
         } else {
@@ -418,16 +440,23 @@ pub fn ch_react_cas_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] q_t: usize,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] subgrid: bool,
 ) {
     let mut v = Array::<f32>::new(CH_MAX_REACTIONS);
     let it_f = ch_cell_react::<F>(
-        flags, y_buf, mcell, tab, gi, &mut v, ns, nt, k_steps, nx, ny, nz, lattice, q_t, fp16s,
-        parity, thermal,
+        flags, y_buf, mcell, tab, gi, &mut v, ns, nt, k_steps, nx, ny, nz, hx, hy, hz, inx, iny,
+        inz, lattice, q_t, fp16s, parity, thermal, subgrid,
     );
 
     comptime!(assert_eq!(CH_WORKGROUP, 256));
@@ -489,16 +518,23 @@ pub fn ch_react_native_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] q_t: usize,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] subgrid: bool,
 ) {
     let mut v = Array::<f32>::new(CH_MAX_REACTIONS);
     let it_f = ch_cell_react::<F>(
-        flags, y_buf, mcell, tab, gi, &mut v, ns, nt, k_steps, nx, ny, nz, lattice, q_t, fp16s,
-        parity, thermal,
+        flags, y_buf, mcell, tab, gi, &mut v, ns, nt, k_steps, nx, ny, nz, hx, hy, hz, inx, iny,
+        inz, lattice, q_t, fp16s, parity, thermal, subgrid,
     );
 
     comptime!(assert_eq!(CH_WORKGROUP, 256));
@@ -544,10 +580,10 @@ pub fn ch_react_native_kernel<F: Float>(
     }
 }
 
-/// Dispatches `ch_react` over all cells for non-thermal (`thermal = false`, `gi` ignored) or
-/// thermal (`thermal = true`, `gi` updated at Esoteric Pull parity `t`) modes.
+/// Dispatches `ch_react` over interior box `ibox` for non-thermal (`thermal = false`, `gi` ignored)
+/// or thermal (`thermal = true`, `gi` updated at Esoteric Pull parity `t`) modes.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_ch_react(
+pub fn launch_ch_react_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     native_f32_atomic: bool,
@@ -564,14 +600,27 @@ pub fn launch_ch_react(
     acc: &Handle,
     smax_bits: &Handle,
     gi: Option<&Handle>,
+    ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
+    let n_sub = ibox.cells();
     let nsc = (ns + nt) as usize;
-    if n_cells == 0 || nsc == 0 || k_steps <= 0.0 {
+    if n_cells == 0 || n_sub == 0 || nsc == 0 || k_steps <= 0.0 {
         return;
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
+    let subgrid = !(ibox.hx == 0
+        && ibox.hy == 0
+        && ibox.hz == 0
+        && ibox.inx == cfg.nx
+        && ibox.iny == cfg.ny
+        && ibox.inz == cfg.nz);
 
-    let (cube_count, cube_dim) = cell_grid_256(n_cells);
+    let (cube_count, cube_dim) = cell_grid_256(n_sub);
     let lattice = cfg.lattice_code();
     let q_t = cfg.lattice.thermal_counterpart().q();
     let parity = (t & 1) != 0;
@@ -606,11 +655,18 @@ pub fn launch_ch_react(
                     cfg.nx,
                     cfg.ny,
                     cfg.nz,
+                    ibox.hx,
+                    ibox.hy,
+                    ibox.hz,
+                    ibox.inx,
+                    ibox.iny,
+                    ibox.inz,
                     lattice,
                     q_t,
                     true,
                     parity,
                     thermal,
+                    subgrid,
                 );
             }
             (true, false) => {
@@ -631,11 +687,18 @@ pub fn launch_ch_react(
                     cfg.nx,
                     cfg.ny,
                     cfg.nz,
+                    ibox.hx,
+                    ibox.hy,
+                    ibox.hz,
+                    ibox.inx,
+                    ibox.iny,
+                    ibox.inz,
                     lattice,
                     q_t,
                     false,
                     parity,
                     thermal,
+                    subgrid,
                 );
             }
             (false, true) => {
@@ -656,11 +719,18 @@ pub fn launch_ch_react(
                     cfg.nx,
                     cfg.ny,
                     cfg.nz,
+                    ibox.hx,
+                    ibox.hy,
+                    ibox.hz,
+                    ibox.inx,
+                    ibox.iny,
+                    ibox.inz,
                     lattice,
                     q_t,
                     true,
                     parity,
                     thermal,
+                    subgrid,
                 );
             }
             (false, false) => {
@@ -681,13 +751,62 @@ pub fn launch_ch_react(
                     cfg.nx,
                     cfg.ny,
                     cfg.nz,
+                    ibox.hx,
+                    ibox.hy,
+                    ibox.hz,
+                    ibox.inx,
+                    ibox.iny,
+                    ibox.inz,
                     lattice,
                     q_t,
                     false,
                     parity,
                     thermal,
+                    subgrid,
                 );
             }
         }
     }
+}
+
+/// Dispatches `ch_react` over all cells for non-thermal (`thermal = false`, `gi` ignored) or
+/// thermal (`thermal = true`, `gi` updated at Esoteric Pull parity `t`) modes.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ch_react(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    native_f32_atomic: bool,
+    thermal: bool,
+    t: u64,
+    ns: u32,
+    nt: u32,
+    k_steps: f32,
+    flags: &Handle,
+    y_buf: &Handle,
+    mcell: &Handle,
+    tab: &Handle,
+    tab_len: usize,
+    acc: &Handle,
+    smax_bits: &Handle,
+    gi: Option<&Handle>,
+) {
+    launch_ch_react_sub(
+        client,
+        cfg,
+        native_f32_atomic,
+        thermal,
+        t,
+        ns,
+        nt,
+        k_steps,
+        flags,
+        y_buf,
+        mcell,
+        tab,
+        tab_len,
+        acc,
+        smax_bits,
+        gi,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
 }

@@ -439,17 +439,30 @@ fn handle_command<R: BufRead, W: Write>(
                     Some(eng) => match eng.start() {
                         Ok(info) => {
                             writeln!(writer, "@@OMP STARTED {}", info.total_memory_mb)?;
-                            writeln!(writer, "@@OMP DOMAINS 1 1 1 1")?;
                             writeln!(
                                 writer,
-                                "@@OMP DOMAIN 0 {} {} 0 0 0 {} {} {} {}",
-                                info.device_id,
-                                info.runtime,
-                                info.nx,
-                                info.ny,
-                                info.nz,
-                                info.total_memory_mb
+                                "@@OMP DOMAINS {} {} {} {}",
+                                info.domains.len(),
+                                info.split[0],
+                                info.split[1],
+                                info.split[2]
                             )?;
+                            for dom in &info.domains {
+                                writeln!(
+                                    writer,
+                                    "@@OMP DOMAIN {} {} {} {} {} {} {} {} {} {}",
+                                    dom.sid,
+                                    dom.device_id,
+                                    dom.runtime,
+                                    dom.ox,
+                                    dom.oy,
+                                    dom.oz,
+                                    dom.inx,
+                                    dom.iny,
+                                    dom.inz,
+                                    dom.memory_mb
+                                )?;
+                            }
                             writeln!(writer, "@@OMP END")?;
                         }
                         Err(err) => write_err(writer, &err)?,
@@ -567,7 +580,7 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
-        "BUDGET" => match engine.as_ref() {
+        "BUDGET" => match engine.as_mut() {
             None => write_err(writer, "BUDGET needs INIT first")?,
             Some(eng) => match eng.budget(tokens) {
                 Ok(b) => {

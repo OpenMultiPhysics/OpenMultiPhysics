@@ -25,9 +25,9 @@ use half::f16;
 use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, cell_dispatch, compute_neighbors, compute_neighbors_linear, decode_ddf_elem,
-    esoteric_slot, lattice_cx, lattice_cy, lattice_cz, lattice_q, lattice_w, load_neighbor_idx,
-    store_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, box_dispatch, compute_neighbors, compute_neighbors_linear,
+    decode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz, lattice_q, lattice_w,
+    load_neighbor_idx, store_neighbor_idx,
 };
 use crate::lattice::opposite;
 
@@ -239,16 +239,25 @@ pub fn sc_step_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
 ) {
-    let x = ABSOLUTE_POS_X;
-    let y_coord = ABSOLUTE_POS_Y;
-    let z = ABSOLUTE_POS_Z;
-    if x >= nx || y_coord >= ny || z >= nz {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
         terminate!();
     }
+    let x = hx + lx;
+    let y_coord = hy + ly;
+    let z = hz + lz;
 
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -413,6 +422,12 @@ pub fn sc_bflux_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
@@ -434,6 +449,9 @@ pub fn sc_bflux_kernel<F: Float>(
     let px = (n % nx_u) as u32;
     let py = ((n / nx_u) % ny_u) as u32;
     let pz = (n / (nx_u * ny_u)) as u32;
+    if px < hx || px >= hx + inx || py < hy || py >= hy + iny || pz < hz || pz >= hz + inz {
+        terminate!();
+    }
 
     let j = compute_neighbors(px, py, pz, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
@@ -506,19 +524,46 @@ pub fn sc_mass_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
+    #[comptime] subgrid: bool,
 ) {
     let n_cells = flags.len();
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let hx_u = hx as usize;
+    let hy_u = hy as usize;
+    let hz_u = hz as usize;
+    let inx_u = inx as usize;
+    let iny_u = iny as usize;
+    let n_sub = inx_u * iny_u * (inz as usize);
     let total_threads = CUBE_COUNT * (comptime!(SC_MASS_WORKGROUP as usize));
     let naxes = if nz > 1u32 { 6usize } else { 4usize };
     let q = comptime!(lattice_q(lattice));
     let mut local_max_bits = 0u32;
     let mut j_flux = Array::<f32>::new(27usize);
 
-    let mut n = ABSOLUTE_POS;
-    while n < n_cells {
+    let mut tid = ABSOLUTE_POS;
+    while tid < n_sub {
+        let n = if comptime!(subgrid) {
+            let lx = tid % inx_u;
+            let rem = tid / inx_u;
+            let ly = rem % iny_u;
+            let lz = rem / iny_u;
+            let x = hx_u + lx;
+            let y = hy_u + ly;
+            let z = hz_u + lz;
+            (z * ny_u + y) * nx_u + x
+        } else {
+            tid
+        };
         let bo = flags[n] & comptime!(TYPE_BO);
         if bo == comptime!(TYPE_S) {
             mcell[n] = 1.0_f32;
@@ -565,7 +610,7 @@ pub fn sc_mass_kernel<F: Float>(
                 }
             }
         }
-        n += total_threads;
+        tid += total_threads;
     }
 
     comptime!(assert_eq!(SC_MASS_WORKGROUP, 256));
@@ -610,9 +655,9 @@ pub fn sc_set_kernel(y: &mut [f32], cells: &[u32], v: &[f32], n_listed: u32, nsc
     }
 }
 
-/// Dispatches one conservative scalar advection-diffusion substep (`y -> yn`).
+/// Dispatches one conservative scalar advection-diffusion substep (`y -> yn`) inside `ibox`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_sc_step(
+pub fn launch_sc_step_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     sc_cfg: ScalarsLaunchCfg,
@@ -626,16 +671,22 @@ pub fn launch_sc_step(
     tab: &Handle,
     tab_len: usize,
     mcell: &Handle,
+    ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
     let nsc = (sc_cfg.ns + sc_cfg.nt) as usize;
-    if n_cells == 0 || nsc == 0 {
+    if n_cells == 0 || nsc == 0 || ibox.cells() == 0 {
         return;
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
-    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
     let tab_elems = tab_len.max(1);
 
     unsafe {
@@ -659,6 +710,12 @@ pub fn launch_sc_step(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 true,
                 parity,
@@ -683,6 +740,12 @@ pub fn launch_sc_step(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 false,
                 parity,
@@ -691,9 +754,44 @@ pub fn launch_sc_step(
     }
 }
 
-/// Dispatches `sc_bflux_kernel` over `nb` fluid cells adjacent to `TYPE_E` farfield boundaries.
+/// Dispatches one conservative scalar advection-diffusion substep (`y -> yn`).
 #[allow(clippy::too_many_arguments)]
-pub fn launch_sc_bflux(
+pub fn launch_sc_step(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    sc_cfg: ScalarsLaunchCfg,
+    t: u64,
+    dt: f32,
+    fi: &Handle,
+    flags: &Handle,
+    y: &Handle,
+    yn: &Handle,
+    sid: &Handle,
+    tab: &Handle,
+    tab_len: usize,
+    mcell: &Handle,
+) {
+    launch_sc_step_sub(
+        client,
+        cfg,
+        sc_cfg,
+        t,
+        dt,
+        fi,
+        flags,
+        y,
+        yn,
+        sid,
+        tab,
+        tab_len,
+        mcell,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Dispatches `sc_bflux_kernel` over `nb` listed boundary cells filtered to interior box `ibox`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_sc_bflux_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     sc_cfg: ScalarsLaunchCfg,
@@ -709,12 +807,18 @@ pub fn launch_sc_bflux(
     tab: &Handle,
     tab_len: usize,
     mcell: &Handle,
+    ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
     let nsc = (sc_cfg.ns + sc_cfg.nt) as usize;
-    if n_cells == 0 || nb == 0 || nsc == 0 {
+    if n_cells == 0 || nb == 0 || nsc == 0 || ibox.cells() == 0 {
         return;
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
@@ -743,6 +847,12 @@ pub fn launch_sc_bflux(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 true,
                 parity,
@@ -767,6 +877,12 @@ pub fn launch_sc_bflux(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 false,
                 parity,
@@ -775,9 +891,49 @@ pub fn launch_sc_bflux(
     }
 }
 
-/// Updates `mcell` on device and returns the maximum positivity rate `(2 * sum_out J_i + sum_axes D) / M`.
+/// Dispatches `sc_bflux_kernel` over `nb` fluid cells adjacent to `TYPE_E` farfield boundaries.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_sc_mass(
+pub fn launch_sc_bflux(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    sc_cfg: ScalarsLaunchCfg,
+    t: u64,
+    dt: f32,
+    fi: &Handle,
+    flags: &Handle,
+    y: &Handle,
+    cells: &Handle,
+    acc: &Handle,
+    nb: u32,
+    sid: &Handle,
+    tab: &Handle,
+    tab_len: usize,
+    mcell: &Handle,
+) {
+    launch_sc_bflux_sub(
+        client,
+        cfg,
+        sc_cfg,
+        t,
+        dt,
+        fi,
+        flags,
+        y,
+        cells,
+        acc,
+        nb,
+        sid,
+        tab,
+        tab_len,
+        mcell,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Updates `mcell` over interior box `ibox` and returns the interior maximum positivity rate
+/// `(2 * sum_out J_i + sum_axes D) / M`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_sc_mass_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -789,13 +945,26 @@ pub fn launch_sc_mass(
     tab: &Handle,
     tab_len: usize,
     ns: u32,
+    ibox: InteriorBox,
 ) -> Result<f32, String> {
     let n_cells = cfg.cells();
-    if n_cells == 0 {
+    let n_sub = ibox.cells();
+    if n_cells == 0 || n_sub == 0 {
         return Ok(0.0);
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
+    let subgrid = !(ibox.hx == 0
+        && ibox.hy == 0
+        && ibox.hz == 0
+        && ibox.inx == cfg.nx
+        && ibox.iny == cfg.ny
+        && ibox.inz == cfg.nz);
     let cmax_handle = HostStaging::upload_slice(client, &[0_u32]);
-    let n_groups = (n_cells as u32)
+    let n_groups = (n_sub as u32)
         .div_ceil(SC_MASS_WORKGROUP)
         .clamp(1, SC_MASS_MAX_GROUPS);
     let cube_dim = CubeDim::new_1d(SC_MASS_WORKGROUP);
@@ -822,9 +991,16 @@ pub fn launch_sc_mass(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 true,
                 parity,
+                subgrid,
             );
         } else {
             sc_mass_kernel::launch_unchecked::<f32>(
@@ -842,9 +1018,16 @@ pub fn launch_sc_mass(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 false,
                 parity,
+                subgrid,
             );
         }
     }
@@ -853,6 +1036,37 @@ pub fn launch_sc_mass(
     let bits_vec = HostStaging::read_typed::<u32>(client, cmax_handle)?;
     let bits = bits_vec.first().copied().unwrap_or(0);
     Ok(f32::from_bits(bits))
+}
+
+/// Updates `mcell` on device and returns the maximum positivity rate `(2 * sum_out J_i + sum_axes D) / M`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_sc_mass(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    mcell: &Handle,
+    d_max: f32,
+    sid: &Handle,
+    tab: &Handle,
+    tab_len: usize,
+    ns: u32,
+) -> Result<f32, String> {
+    launch_sc_mass_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        mcell,
+        d_max,
+        sid,
+        tab,
+        tab_len,
+        ns,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    )
 }
 
 /// Dispatches `sc_set_kernel` to write `nsc` scalar planes on `n_listed` cells.

@@ -1,6 +1,7 @@
 //! CubeCL GPU compute kernels for `omp-lbm`.
 
 pub mod core;
+pub mod halo;
 pub mod les;
 pub mod omp_ibm;
 pub mod omp_react;

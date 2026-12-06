@@ -26,8 +26,8 @@ use half::f16;
 
 use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S};
 use crate::kernels::core::{
-    CoreLaunchCfg, compute_neighbors_linear, decode_ddf_elem, esoteric_slot, lattice_cx,
-    lattice_cy, lattice_cz, lattice_q, lattice_w, load_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, compute_neighbors_linear, decode_ddf_elem, esoteric_slot,
+    lattice_cx, lattice_cy, lattice_cz, lattice_q, lattice_w, load_neighbor_idx,
 };
 use crate::lattice::opposite;
 
@@ -195,10 +195,14 @@ fn wrap_axis_coord(c: i32, n: i32) -> (i32, bool) {
     (res, wrapped)
 }
 
-/// Maps `(x, y, z)` into linear cell index with periodic wrapping across open faces,
-/// returning `(false, 0)` if wrapping crossed a `TYPE_S` or `TYPE_E` face layer.
+/// Maps `(x, y, z)` into linear cell index with optional periodic wrapping across unsplit
+/// faces (`(split_mask >> axis) & 1 == 0`) or strict `[0..n_pad)` bounds on split axes
+/// (`(split_mask >> axis) & 1 != 0`), also rejecting halo cells `[0..halo_w)` /
+/// `[n_pad - halo_w..n_pad)` on non-periodic global outer faces flagged in `closed_outer_mask`
+/// (`bits 0..=5` = `-X, +X, -Y, +Y, -Z, +Z`). Returns `(false, _)` on out-of-bounds,
+/// closed outer halo, or solid/farfield periodic face cross.
 #[cube]
-pub(crate) fn ibm_cell(
+pub(crate) fn ibm_cell_masked(
     x: i32,
     y: i32,
     z: i32,
@@ -206,6 +210,9 @@ pub(crate) fn ibm_cell(
     ny: u32,
     nz: u32,
     flags: &[u32],
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) -> (bool, usize) {
     let nx_i = nx as i32;
     let ny_i = ny as i32;
@@ -213,18 +220,70 @@ pub(crate) fn ibm_cell(
     let nx_u = nx as usize;
     let ny_u = ny as usize;
     let nz_u = nz as usize;
+    let halo_i = halo_w as i32;
 
-    let (cx, wx) = wrap_axis_coord(x, nx_i);
-    let (cy, wy) = wrap_axis_coord(y, ny_i);
-    let (cz, wz) = wrap_axis_coord(z, nz_i);
+    let split_x = (split_mask & 1u32) != 0u32;
+    let split_y = (split_mask & 2u32) != 0u32;
+    let split_z = (split_mask & 4u32) != 0u32;
+
+    let mut ok = true;
+    let mut cx = x;
+    let mut wx = false;
+    if split_x {
+        if x < 0_i32 || x >= nx_i {
+            ok = false;
+            cx = 0_i32;
+        } else if ((closed_outer_mask & 1u32) != 0u32 && x < halo_i)
+            || ((closed_outer_mask & 2u32) != 0u32 && x >= nx_i - halo_i)
+        {
+            ok = false;
+        }
+    } else {
+        let (rx, w) = wrap_axis_coord(x, nx_i);
+        cx = rx;
+        wx = w;
+    }
+
+    let mut cy = y;
+    let mut wy = false;
+    if split_y {
+        if y < 0_i32 || y >= ny_i {
+            ok = false;
+            cy = 0_i32;
+        } else if ((closed_outer_mask & 4u32) != 0u32 && y < halo_i)
+            || ((closed_outer_mask & 8u32) != 0u32 && y >= ny_i - halo_i)
+        {
+            ok = false;
+        }
+    } else {
+        let (ry, w) = wrap_axis_coord(y, ny_i);
+        cy = ry;
+        wy = w;
+    }
+
+    let mut cz = z;
+    let mut wz = false;
+    if split_z {
+        if z < 0_i32 || z >= nz_i {
+            ok = false;
+            cz = 0_i32;
+        } else if ((closed_outer_mask & 16u32) != 0u32 && z < halo_i)
+            || ((closed_outer_mask & 32u32) != 0u32 && z >= nz_i - halo_i)
+        {
+            ok = false;
+        }
+    } else {
+        let (rz, w) = wrap_axis_coord(z, nz_i);
+        cz = rz;
+        wz = w;
+    }
 
     let cx_u = cx as usize;
     let cy_u = cy as usize;
     let cz_u = cz as usize;
     let n = (cz_u * ny_u + cy_u) * nx_u + cx_u;
 
-    let mut ok = true;
-    if wx {
+    if ok && wx {
         let f0 = (cz_u * ny_u + cy_u) * nx_u;
         let f1 = f0 + (nx_u - 1usize);
         let b0 = flags[f0] & comptime!(TYPE_BO);
@@ -268,6 +327,21 @@ pub(crate) fn ibm_cell(
     (ok, n)
 }
 
+/// Maps `(x, y, z)` into linear cell index with periodic wrapping across open faces,
+/// returning `(false, 0)` if wrapping crossed a `TYPE_S` or `TYPE_E` face layer.
+#[cube]
+pub(crate) fn ibm_cell(
+    x: i32,
+    y: i32,
+    z: i32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    flags: &[u32],
+) -> (bool, usize) {
+    ibm_cell_masked(x, y, z, nx, ny, nz, flags, 0u32, 0u32, 0u32)
+}
+
 #[cube]
 fn ibm_weight(
     bx: i32,
@@ -281,6 +355,9 @@ fn ibm_weight(
     ny: u32,
     nz: u32,
     flags: &[u32],
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) -> (f32, usize) {
     let i = ((c >> 2u32) & 1u32) as i32;
     let jj = ((c >> 1u32) & 1u32) as i32;
@@ -303,7 +380,18 @@ fn ibm_weight(
     let mut w_res = 0.0_f32;
     let mut n_res = 0usize;
     if !skip {
-        let (ok, n) = ibm_cell(x, y, z, nx, ny, nz, flags);
+        let (ok, n) = ibm_cell_masked(
+            x,
+            y,
+            z,
+            nx,
+            ny,
+            nz,
+            flags,
+            split_mask,
+            closed_outer_mask,
+            halo_w,
+        );
         if ok {
             let wx = if i != 0_i32 { frx } else { 1.0_f32 - frx };
             let wy = if jj != 0_i32 { fry } else { 1.0_f32 - fry };
@@ -334,6 +422,7 @@ fn ibm_cell_rho_u<F: Float>(
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] use_cached_fields: bool,
 ) -> (f32, f32, f32, f32) {
     let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
     let bo = flags[n] & comptime!(TYPE_BO);
@@ -341,7 +430,14 @@ fn ibm_cell_rho_u<F: Float>(
     let ux_out: f32;
     let uy_out: f32;
     let uz_out: f32;
-    if bo == comptime!(TYPE_S) {
+    if comptime!(use_cached_fields) {
+        if bo != comptime!(TYPE_S) {
+            rn_out = rho[n];
+        }
+        ux_out = u[n];
+        uy_out = u[n_cells + n];
+        uz_out = u[2usize * n_cells + n];
+    } else if bo == comptime!(TYPE_S) {
         ux_out = u[n];
         uy_out = u[n_cells + n];
         uz_out = u[2usize * n_cells + n];
@@ -428,10 +524,14 @@ fn ibm_sample<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] use_cached_fields: bool,
 ) -> (f32, f32, f32, f32, f32) {
     let (bx, by, bz, frx, fry, frz) = ibm_stencil(px, py, pz);
     let mut ws = 0.0_f32;
@@ -441,11 +541,43 @@ fn ibm_sample<F: Float>(
     let mut usz = 0.0_f32;
 
     for c in 0u32..8u32 {
-        let (wc, n) = ibm_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags);
+        let (wc, n) = ibm_weight(
+            bx,
+            by,
+            bz,
+            frx,
+            fry,
+            frz,
+            c,
+            nx,
+            ny,
+            nz,
+            flags,
+            split_mask,
+            closed_outer_mask,
+            halo_w,
+        );
         if wc > 0.0_f32 {
             let (rn, ux, uy, uz) = ibm_cell_rho_u::<F>(
-                n, fi, rho, u, flags, f_field, t_buf, fx_vol, fy_vol, fz_vol, beta, nx, ny, nz,
-                lattice, fp16s, parity, thermal,
+                n,
+                fi,
+                rho,
+                u,
+                flags,
+                f_field,
+                t_buf,
+                fx_vol,
+                fy_vol,
+                fz_vol,
+                beta,
+                nx,
+                ny,
+                nz,
+                lattice,
+                fp16s,
+                parity,
+                thermal,
+                use_cached_fields,
             );
             ws += wc;
             rs += wc * rn;
@@ -504,10 +636,14 @@ pub fn ibm_force_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] use_cached_fields: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(IBM_WORKGROUP) + UNIT_POS;
     if i_u32 >= nm {
@@ -570,10 +706,14 @@ pub fn ibm_force_kernel<F: Float>(
             nx,
             ny,
             nz,
+            split_mask,
+            closed_outer_mask,
+            halo_w,
             lattice,
             fp16s,
             parity,
             thermal,
+            use_cached_fields,
         );
         pp = rp - 1.0_f32;
 
@@ -595,10 +735,14 @@ pub fn ibm_force_kernel<F: Float>(
                 nx,
                 ny,
                 nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
                 lattice,
                 fp16s,
                 parity,
                 thermal,
+                use_cached_fields,
             );
             pm = rm - 1.0_f32;
         }
@@ -635,8 +779,30 @@ pub fn ibm_force_kernel<F: Float>(
     }
 
     let (ws, rx, ux, uy, uz) = ibm_sample::<F>(
-        xx, xy, xz, fi, rho, u, flags, f_field, t_buf, fx_vol, fy_vol, fz_vol, beta, nx, ny, nz,
-        lattice, fp16s, parity, thermal,
+        xx,
+        xy,
+        xz,
+        fi,
+        rho,
+        u,
+        flags,
+        f_field,
+        t_buf,
+        fx_vol,
+        fy_vol,
+        fz_vol,
+        beta,
+        nx,
+        ny,
+        nz,
+        split_mask,
+        closed_outer_mask,
+        halo_w,
+        lattice,
+        fp16s,
+        parity,
+        thermal,
+        use_cached_fields,
     );
 
     let mf_base = i * 6usize;
@@ -680,10 +846,28 @@ fn ibm_spread_sum_weights(
     ny: u32,
     nz: u32,
     flags: &[u32],
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) -> f32 {
     let mut ws = 0.0_f32;
     for c in 0u32..8u32 {
-        let (wc, n) = ibm_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags);
+        let (wc, n) = ibm_weight(
+            bx,
+            by,
+            bz,
+            frx,
+            fry,
+            frz,
+            c,
+            nx,
+            ny,
+            nz,
+            flags,
+            split_mask,
+            closed_outer_mask,
+            halo_w,
+        );
         if wc > 0.0_f32 && ibm_is_fluid_flag(flags[n]) {
             ws += wc;
         }
@@ -704,14 +888,46 @@ fn ibm_spread_at_cas(
     nx: u32,
     ny: u32,
     nz: u32,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) {
     let (bx, by, bz, frx, fry, frz) = ibm_stencil(px, py, pz);
-    let ws = ibm_spread_sum_weights(bx, by, bz, frx, fry, frz, nx, ny, nz, flags);
+    let ws = ibm_spread_sum_weights(
+        bx,
+        by,
+        bz,
+        frx,
+        fry,
+        frz,
+        nx,
+        ny,
+        nz,
+        flags,
+        split_mask,
+        closed_outer_mask,
+        halo_w,
+    );
     if ws > 0.0_f32 {
         let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
         let inv_ws = 1.0_f32 / ws;
         for c in 0u32..8u32 {
-            let (wc, n) = ibm_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags);
+            let (wc, n) = ibm_weight(
+                bx,
+                by,
+                bz,
+                frx,
+                fry,
+                frz,
+                c,
+                nx,
+                ny,
+                nz,
+                flags,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
+            );
             if wc > 0.0_f32 && ibm_is_fluid_flag(flags[n]) {
                 let s = wc * inv_ws;
                 let fcx = fx * s;
@@ -744,14 +960,46 @@ fn ibm_spread_at_native(
     nx: u32,
     ny: u32,
     nz: u32,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) {
     let (bx, by, bz, frx, fry, frz) = ibm_stencil(px, py, pz);
-    let ws = ibm_spread_sum_weights(bx, by, bz, frx, fry, frz, nx, ny, nz, flags);
+    let ws = ibm_spread_sum_weights(
+        bx,
+        by,
+        bz,
+        frx,
+        fry,
+        frz,
+        nx,
+        ny,
+        nz,
+        flags,
+        split_mask,
+        closed_outer_mask,
+        halo_w,
+    );
     if ws > 0.0_f32 {
         let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
         let inv_ws = 1.0_f32 / ws;
         for c in 0u32..8u32 {
-            let (wc, n) = ibm_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags);
+            let (wc, n) = ibm_weight(
+                bx,
+                by,
+                bz,
+                frx,
+                fry,
+                frz,
+                c,
+                nx,
+                ny,
+                nz,
+                flags,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
+            );
             if wc > 0.0_f32 && ibm_is_fluid_flag(flags[n]) {
                 let s = wc * inv_ws;
                 let fcx = fx * s;
@@ -797,6 +1045,9 @@ pub fn ibm_spread_cas_kernel(
     nx: u32,
     ny: u32,
     nz: u32,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(IBM_WORKGROUP) + UNIT_POS;
     if i_u32 >= nm {
@@ -826,6 +1077,9 @@ pub fn ibm_spread_cas_kernel(
             nx,
             ny,
             nz,
+            split_mask,
+            closed_outer_mask,
+            halo_w,
         );
     }
 
@@ -856,6 +1110,9 @@ pub fn ibm_spread_cas_kernel(
         nx,
         ny,
         nz,
+        split_mask,
+        closed_outer_mask,
+        halo_w,
     );
 
     mf[mf_base] = fx;
@@ -934,6 +1191,9 @@ pub fn ibm_spread_native_kernel(
     nx: u32,
     ny: u32,
     nz: u32,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(IBM_WORKGROUP) + UNIT_POS;
     if i_u32 >= nm {
@@ -963,6 +1223,9 @@ pub fn ibm_spread_native_kernel(
             nx,
             ny,
             nz,
+            split_mask,
+            closed_outer_mask,
+            halo_w,
         );
     }
 
@@ -993,6 +1256,9 @@ pub fn ibm_spread_native_kernel(
         nx,
         ny,
         nz,
+        split_mask,
+        closed_outer_mask,
+        halo_w,
     );
 
     mf[mf_base] = fx;
@@ -1074,11 +1340,15 @@ pub fn ibm_enclosed_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
     out_red: &mut [f32],
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] use_cached_fields: bool,
 ) {
     let group_id = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     let lid = UNIT_POS as usize;
@@ -1098,7 +1368,18 @@ pub fn ibm_enclosed_kernel<F: Float>(
         let y = by + (((gid / bnx_u) % bny_u) as i32);
         let z = bz + ((gid / (bnx_u * bny_u)) as i32);
 
-        let (ok, n) = ibm_cell(x, y, z, nx, ny, nz, flags);
+        let (ok, n) = ibm_cell_masked(
+            x,
+            y,
+            z,
+            nx,
+            ny,
+            nz,
+            flags,
+            split_mask,
+            closed_outer_mask,
+            halo_w,
+        );
         if ok && ibm_is_fluid_flag(flags[n]) {
             let px = (x as f32) + 0.5_f32;
             let py = (y as f32) + 0.5_f32;
@@ -1136,8 +1417,25 @@ pub fn ibm_enclosed_kernel<F: Float>(
             let phi = (wn * scale).clamp(0.0_f32, 1.0_f32);
             if phi > 0.0_f32 {
                 let (rn, ux, uy, uz) = ibm_cell_rho_u::<F>(
-                    n, fi, rho, u, flags, f_field, t_buf, fx_vol, fy_vol, fz_vol, beta, nx, ny,
-                    nz, lattice, fp16s, parity, thermal,
+                    n,
+                    fi,
+                    rho,
+                    u,
+                    flags,
+                    f_field,
+                    t_buf,
+                    fx_vol,
+                    fy_vol,
+                    fz_vol,
+                    beta,
+                    nx,
+                    ny,
+                    nz,
+                    lattice,
+                    fp16s,
+                    parity,
+                    thermal,
+                    use_cached_fields,
                 );
                 let pr = phi * rn;
                 let mx = ux * pr;
@@ -1178,10 +1476,12 @@ pub fn ibm_enclosed_kernel<F: Float>(
     }
 }
 
-/// Dispatches `ibm_force_kernel` for `kin.nm` markers at step `t`, optionally applying
-/// OMP Alteration 2 Boussinesq thermal buoyancy (`-f_vol * beta * (T - 1)`) when `thermal` is `Some`.
+/// Dispatches `ibm_force_kernel` for `kin.nm` markers at step `t` inside a possibly
+/// domain-decomposed padded box (`use_cached_fields` reads pre-synced `rho`/`u` directly;
+/// `split_mask` disables periodic wrapping along split axes; `closed_outer_mask` with `halo_w`
+/// rejects global non-periodic outer halo slabs on split axes).
 #[allow(clippy::too_many_arguments)]
-pub fn launch_ibm_force_ext(
+pub fn launch_ibm_force_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1198,6 +1498,10 @@ pub fn launch_ibm_force_ext(
     mode: u32,
     h: f32,
     thermal: Option<(&Handle, f32)>,
+    use_cached_fields: bool,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) {
     let n_cells = cfg.cells();
     if n_cells == 0 || kin.nm == 0 {
@@ -1251,10 +1555,14 @@ pub fn launch_ibm_force_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
                 lattice,
                 true,
                 parity,
                 has_t,
+                use_cached_fields,
             );
         } else {
             ibm_force_kernel::launch_unchecked::<f32>(
@@ -1292,13 +1600,44 @@ pub fn launch_ibm_force_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
                 lattice,
                 false,
                 parity,
                 has_t,
+                use_cached_fields,
             );
         }
     }
+}
+
+/// Dispatches `ibm_force_kernel` for `kin.nm` markers at step `t`, optionally applying
+/// OMP Alteration 2 Boussinesq thermal buoyancy (`-f_vol * beta * (T - 1)`) when `thermal` is `Some`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ibm_force_ext(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    flags: &Handle,
+    f_field: &Handle,
+    mk: &Handle,
+    mfn: &Handle,
+    mf: &Handle,
+    kin: IbmKinematicsCfg,
+    gain: f32,
+    mode: u32,
+    h: f32,
+    thermal: Option<(&Handle, f32)>,
+) {
+    launch_ibm_force_sub(
+        client, cfg, t, fi, rho, u, flags, f_field, mk, mfn, mf, kin, gain, mode, h, thermal,
+        false, 0_u32, 0_u32, 0_u32,
+    );
 }
 
 /// Dispatches non-thermal `ibm_force_kernel` for `kin.nm` markers at step `t`.
@@ -1325,9 +1664,11 @@ pub fn launch_ibm_force(
     );
 }
 
-/// Dispatches `ibm_spread_native_kernel` or `ibm_spread_cas_kernel` according to `native_f32_atomic`.
+/// Dispatches `ibm_spread_native_kernel` or `ibm_spread_cas_kernel` with split-axis
+/// wrap-suppression `split_mask` (`(split_mask >> axis) & 1 != 0` omits periodic wrapping on `axis`)
+/// and non-periodic global outer-face rejection (`closed_outer_mask`, `halo_w`).
 #[allow(clippy::too_many_arguments)]
-pub fn launch_ibm_spread(
+pub fn launch_ibm_spread_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     native_f32_atomic: bool,
@@ -1341,6 +1682,9 @@ pub fn launch_ibm_spread(
     kin: IbmKinematicsCfg,
     remove: bool,
     acc: bool,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
 ) {
     let n_cells = cfg.cells();
     if n_cells == 0 || kin.nm == 0 {
@@ -1378,6 +1722,9 @@ pub fn launch_ibm_spread(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
             );
         } else {
             ibm_spread_cas_kernel::launch_unchecked(
@@ -1407,15 +1754,56 @@ pub fn launch_ibm_spread(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
             );
         }
     }
 }
 
-/// Dispatches `ibm_enclosed_kernel` over box `[b0, b0 + bn)` and returns `n_groups` written to `out_red`,
-/// optionally applying OMP Alteration 2 Boussinesq thermal buoyancy (`-f_vol * beta * (T - 1)`).
+/// Dispatches `ibm_spread_native_kernel` or `ibm_spread_cas_kernel` according to `native_f32_atomic`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_ibm_enclosed_ext(
+pub fn launch_ibm_spread(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    native_f32_atomic: bool,
+    flags: &Handle,
+    f_field: &Handle,
+    mk: &Handle,
+    mfn: &Handle,
+    mf: &Handle,
+    ms: &Handle,
+    tot: &Handle,
+    kin: IbmKinematicsCfg,
+    remove: bool,
+    acc: bool,
+) {
+    launch_ibm_spread_sub(
+        client,
+        cfg,
+        native_f32_atomic,
+        flags,
+        f_field,
+        mk,
+        mfn,
+        mf,
+        ms,
+        tot,
+        kin,
+        remove,
+        acc,
+        0_u32,
+        0_u32,
+        0_u32,
+    );
+}
+
+/// Dispatches `ibm_enclosed_kernel` clipped to interior box `ibox` on split axes (`split_mask`),
+/// with non-periodic outer-face rejection (`closed_outer_mask`, `halo_w`), optionally reading
+/// cached `(rho, u)` and applying OMP Alteration 2 Boussinesq buoyancy.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ibm_enclosed_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1431,10 +1819,34 @@ pub fn launch_ibm_enclosed_ext(
     bn: [u32; 3],
     out_red: &Handle,
     thermal: Option<(&Handle, f32)>,
+    use_cached_fields: bool,
+    split_mask: u32,
+    closed_outer_mask: u32,
+    halo_w: u32,
+    ibox: InteriorBox,
 ) -> u32 {
     let n_cells = cfg.cells();
-    let nb = (bn[0] as u64) * (bn[1] as u64) * (bn[2] as u64);
-    if n_cells == 0 || nb == 0 {
+    if n_cells == 0 || ibox.cells() == 0 {
+        return 0;
+    }
+    let mut cb0 = b0;
+    let mut cbn = bn;
+    let h_arr = [ibox.hx as i32, ibox.hy as i32, ibox.hz as i32];
+    let i_arr = [ibox.inx as i32, ibox.iny as i32, ibox.inz as i32];
+    for a in 0..3 {
+        if (split_mask & (1u32 << a)) != 0 {
+            let start = b0[a].max(h_arr[a]);
+            let end = (b0[a] + (bn[a] as i32)).min(h_arr[a] + i_arr[a]);
+            if end <= start {
+                return 0;
+            }
+            cb0[a] = start;
+            cbn[a] = (end - start) as u32;
+        }
+    }
+
+    let nb = (cbn[0] as u64) * (cbn[1] as u64) * (cbn[2] as u64);
+    if nb == 0 {
         return 0;
     }
     let n_groups = nb.div_ceil(IBM_WORKGROUP as u64) as u32;
@@ -1467,12 +1879,12 @@ pub fn launch_ibm_enclosed_ext(
                 ck[0],
                 ck[1],
                 ck[2],
-                b0[0],
-                b0[1],
-                b0[2],
-                bn[0],
-                bn[1],
-                bn[2],
+                cb0[0],
+                cb0[1],
+                cb0[2],
+                cbn[0],
+                cbn[1],
+                cbn[2],
                 n_groups,
                 cfg.f_vol[0],
                 cfg.f_vol[1],
@@ -1481,11 +1893,15 @@ pub fn launch_ibm_enclosed_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
                 BufferArg::from_raw_parts(out_red.clone(), 7 * (n_groups as usize)),
                 lattice,
                 true,
                 parity,
                 has_t,
+                use_cached_fields,
             );
         } else {
             ibm_enclosed_kernel::launch_unchecked::<f32>(
@@ -1503,12 +1919,12 @@ pub fn launch_ibm_enclosed_ext(
                 ck[0],
                 ck[1],
                 ck[2],
-                b0[0],
-                b0[1],
-                b0[2],
-                bn[0],
-                bn[1],
-                bn[2],
+                cb0[0],
+                cb0[1],
+                cb0[2],
+                cbn[0],
+                cbn[1],
+                cbn[2],
                 n_groups,
                 cfg.f_vol[0],
                 cfg.f_vol[1],
@@ -1517,15 +1933,63 @@ pub fn launch_ibm_enclosed_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
                 BufferArg::from_raw_parts(out_red.clone(), 7 * (n_groups as usize)),
                 lattice,
                 false,
                 parity,
                 has_t,
+                use_cached_fields,
             );
         }
     }
     n_groups
+}
+
+/// Dispatches `ibm_enclosed_kernel` over box `[b0, b0 + bn)` and returns `n_groups` written to `out_red`,
+/// optionally applying OMP Alteration 2 Boussinesq thermal buoyancy (`-f_vol * beta * (T - 1)`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ibm_enclosed_ext(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    flags: &Handle,
+    f_field: &Handle,
+    pts: &Handle,
+    nm: u32,
+    ck: [f32; 3],
+    b0: [i32; 3],
+    bn: [u32; 3],
+    out_red: &Handle,
+    thermal: Option<(&Handle, f32)>,
+) -> u32 {
+    launch_ibm_enclosed_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        rho,
+        u,
+        flags,
+        f_field,
+        pts,
+        nm,
+        ck,
+        b0,
+        bn,
+        out_red,
+        thermal,
+        false,
+        0_u32,
+        0_u32,
+        0_u32,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    )
 }
 
 /// Dispatches non-thermal `ibm_enclosed_kernel` over box `[b0, b0 + bn)` and returns `n_groups`

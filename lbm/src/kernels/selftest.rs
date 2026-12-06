@@ -26,6 +26,7 @@ use crate::kernels::core::{
     CoreLaunchCfg, compute_max_speed_host, host_compute_pool_budget, launch_init_equilibrium,
     launch_max_speed_sq, launch_stream_collide, launch_update_fields,
 };
+use crate::kernels::halo::check_halo_phase6;
 use crate::kernels::omp_ibm::{
     IbmKinematicsCfg, launch_ibm_enclosed, launch_ibm_force, launch_ibm_spread,
 };
@@ -227,6 +228,10 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
     check_ibm_phase5(&client, dev, caps.shader_float32_atomic)?;
     check_scalars_phase5(&client, dev)?;
     check_react_phase5(&client, dev, caps.shader_float32_atomic)?;
+
+    let halo_summary = check_halo_phase6(&client)
+        .map_err(|e| format!("device {} halo_phase6: {e}", dev.id))?;
+    println!("  [PASS] halo_phase6: {halo_summary}");
 
     Ok(())
 }

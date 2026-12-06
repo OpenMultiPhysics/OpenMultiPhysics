@@ -9,6 +9,10 @@ use std::time::Instant;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
+use crate::domain::decomp::{
+    DomainGrid, plan_decomposition_ext, validate_device_selection,
+};
+use crate::domain::runtime::{MultiDomainRuntime, finalize_grid_for_start};
 use crate::flags::{
     CELL_FLUID, OWNER_FARFIELD_FACE, OWNER_MAX_OBJECT_ID, OWNER_NONE, OWNER_WALL_FACE, TYPE_BO,
     TYPE_E, TYPE_S, TYPE_T, is_fluid_or_ms, is_solid,
@@ -20,7 +24,7 @@ use crate::host::ibm::{
     IBM_ENC_WG, IBM_GAIN, IBM_MF_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE, IbmEnclosedState, IbmState,
     IbmUpdateAction, collect_set_averages, enclosed_points_and_box,
 };
-use crate::gpu::{BackendKind, DeviceCapabilities, RuntimeKind};
+use crate::gpu::DeviceCapabilities;
 use crate::host::objects::{
     LbmObject, ObjectGeomKind, Placement, Quat, arm, build_world_geom, cell_at, coords,
     image_box_cells, is_zero3, on_closed_face, voxelize_inside_cells, wall_velocity_at,
@@ -59,7 +63,7 @@ use crate::kernels::thermal::{
 };
 use crate::kernels::voxel::{
     launch_add_mass, launch_force_cells, launch_pool_cells, launch_refill, launch_set_u_cells,
-    launch_update_moving_flags, launch_wall_dv,
+    launch_update_moving_flags, launch_update_moving_flags_sub, launch_wall_dv,
 };
 use crate::lattice::LatticeKind;
 
@@ -118,15 +122,27 @@ pub struct InitOkInfo {
     pub device_name: String,
 }
 
+/// Per-subdomain summary emitted as `@@OMP DOMAIN ...` on `START`.
+#[derive(Clone, Debug)]
+pub struct StartDomainInfo {
+    pub sid: usize,
+    pub device_id: usize,
+    pub runtime: &'static str,
+    pub ox: u32,
+    pub oy: u32,
+    pub oz: u32,
+    pub inx: u32,
+    pub iny: u32,
+    pub inz: u32,
+    pub memory_mb: u64,
+}
+
 /// Reply data for `START`.
 #[derive(Clone, Debug)]
 pub struct StartInfo {
     pub total_memory_mb: u64,
-    pub device_id: usize,
-    pub runtime: &'static str,
-    pub nx: u32,
-    pub ny: u32,
-    pub nz: u32,
+    pub split: [u32; 3],
+    pub domains: Vec<StartDomainInfo>,
 }
 
 /// Per-IBM-set report emitted during `STEP`.
@@ -240,11 +256,16 @@ struct RestAccumulator {
     entries: Vec<(u16, usize, usize)>,
 }
 
-/// Stateful host controller for a single-domain LBM simulation.
+/// Stateful host controller for single- and multi-domain LBM simulations.
 pub struct LbmEngine {
     device: DeviceInfo,
     caps: DeviceCapabilities,
     client: Client,
+    devices: Vec<DeviceInfo>,
+    clients: Vec<Client>,
+    all_caps: Vec<DeviceCapabilities>,
+    explicit_split: Option<[u32; 3]>,
+    grid: DomainGrid,
     cfg: CoreLaunchCfg,
     alpha: f32,
     beta: f32,
@@ -277,6 +298,7 @@ pub struct LbmEngine {
     slice: Option<SliceConfig>,
     volume: Option<VolumeConfig>,
     gpu: Option<GpuBuffers>,
+    multi: Option<MultiDomainRuntime>,
 }
 
 impl LbmEngine {
@@ -452,55 +474,65 @@ impl LbmEngine {
         if fs {
             return Err("INIT: fs=1 is not implemented yet (Phase 7+)".to_string());
         }
-        if let Some(ref ids) = devices_list {
-            if ids.len() > 1 {
-                return Err(
-                    "INIT: multi-GPU devices= is not implemented yet (Phase 6+)".to_string()
-                );
-            }
-        }
-        if let Some([dx, dy, dz]) = split_req {
-            if (dx as u64) * (dy as u64) * (dz as u64) > 1 {
-                return Err(
-                    "INIT: multi-domain split= is not implemented yet (Phase 6+)".to_string()
-                );
-            }
-        }
 
-        let q = lattice.q() as u64;
-        if q.saturating_mul(n_cells_u64) > i32::MAX as u64 {
-            return Err(format!(
-                "INIT: Q * N ({} * {n_cells_u64}) exceeds 32-bit CubeCL index bound (multi-domain split arrives in Phase 6+)",
-                lattice.q()
-            ));
-        }
-
-        let selected_idx = if let Some(ref ids) = devices_list {
-            ids[0]
-        } else if dev_arg == -1 {
-            select_auto_device(&all_devices)
-        } else if dev_arg >= 0 && (dev_arg as usize) < all_devices.len() {
-            dev_arg as usize
+        let devices = validate_device_selection(&all_devices, dev_arg, devices_list.as_deref())?;
+        let env_split = if split_req.is_none() {
+            parse_env_split(nx, ny, nz, devices.len())
         } else {
-            return Err(format!(
-                "INIT: unknown device {dev_arg} ({} available)",
-                all_devices.len()
-            ));
+            None
         };
+        let explicit_split = split_req.or(env_split);
 
-        let device = all_devices[selected_idx].clone();
-        let client = init_client(&device).map_err(|e| format!("INIT: {e}"))?;
-        let caps = refine_capabilities(&device.capabilities, &client);
+        let mut clients = Vec::with_capacity(devices.len());
+        let mut all_caps = Vec::with_capacity(devices.len());
+        for dev in &devices {
+            let c = init_client(dev).map_err(|e| format!("INIT: {e}"))?;
+            let cap = refine_capabilities(&dev.capabilities, &c);
+            clients.push(c);
+            all_caps.push(cap);
+        }
 
-        let fp16s = if fp16s_req && !caps.shader_f16 {
-            eprintln!(
-                "omp-lbm: device {} ({}) lacks SHADER_F16; upgrading FP16S to FP32 fallback",
-                device.id, device.name
-            );
+        let fp16s = if fp16s_req && all_caps.iter().any(|c| !c.shader_f16) {
+            for (dev, cap) in devices.iter().zip(all_caps.iter()) {
+                if !cap.shader_f16 {
+                    eprintln!(
+                        "omp-lbm: device {} ({}) lacks SHADER_F16; upgrading FP16S to FP32 fallback",
+                        dev.id, dev.name
+                    );
+                }
+            }
             false
         } else {
             fp16s_req
         };
+
+        let min_binding = all_caps
+            .iter()
+            .map(|c| c.max_storage_buffer_binding_size)
+            .min()
+            .unwrap_or(0);
+        let min_buffer = all_caps
+            .iter()
+            .map(|c| c.max_buffer_size)
+            .min()
+            .unwrap_or(0);
+        let grid = plan_decomposition_ext(
+            nx,
+            ny,
+            nz,
+            lattice,
+            fp16s,
+            1,
+            devices.len(),
+            explicit_split,
+            min_binding,
+            min_buffer,
+            thermal.then(|| lattice.thermal_counterpart().q()),
+        )?;
+
+        let device = devices[0].clone();
+        let client = clients[0].clone();
+        let caps = all_caps[0].clone();
 
         let tau0 = 3.0_f32 * nu + 0.5_f32;
         if tau0 > 1.2_f32 {
@@ -523,6 +555,11 @@ impl LbmEngine {
             device,
             caps,
             client,
+            devices,
+            clients,
+            all_caps,
+            explicit_split,
+            grid,
             cfg,
             alpha,
             beta,
@@ -555,6 +592,7 @@ impl LbmEngine {
             slice: None,
             volume: None,
             gpu: None,
+            multi: None,
         })
     }
 
@@ -614,8 +652,12 @@ impl LbmEngine {
             })
     }
 
-    fn sync_t_frozen_if_needed(&self) -> Result<(), String> {
-        if self.thermal && self.has_moving_thermal_boundary() {
+    fn sync_t_frozen_if_needed(&mut self) -> Result<(), String> {
+        let has_moving_thermal = self.has_moving_thermal_boundary();
+        if let Some(ref mut multi) = self.multi {
+            return multi.sync_t_frozen(&self.clients, self.thermal, has_moving_thermal);
+        }
+        if self.thermal && has_moving_thermal {
             if let Some(gpu) = self.gpu.as_ref() {
                 if let (Some(th), Some(fr)) = (&gpu.t_buf, &gpu.t_frozen) {
                     let t_bytes = HostStaging::read_sync(&self.client, th.clone())?;
@@ -677,74 +719,112 @@ impl LbmEngine {
         if self.started && self.face_active(face_idx) {
             let cfg = self.cfg;
             let tcfg = self.thermal_cfg();
+            let alpha = self.alpha;
             let beta = self.beta;
             let thermal = self.thermal;
             let t = self.t;
-            let (mut rho_buf, mut u_buf, mut t_buf_opt) = {
-                let gpu = self.gpu.as_ref().ok_or("BOUNDARY: missing GPU buffers")?;
-                let client = &self.client;
-                let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                run_kernel("launch_update_fields", || {
-                    launch_update_fields_ext(
-                        client,
+            if self.multi.is_some() {
+                let (mut rho_buf, mut u_buf, mut t_buf_opt) = {
+                    let mut multi = self.multi.take().unwrap();
+                    let prep = multi.prepare_boundary_fields(
+                        &self.clients,
                         cfg,
+                        alpha,
+                        beta,
+                        thermal,
                         t,
-                        &gpu.fi,
-                        &gpu.flags,
-                        &gpu.rho,
-                        &gpu.u,
-                        &gpu.f_field,
-                        th_param,
                     );
-                })?;
-                HostStaging::sync(client)?;
-                let rho_buf: Vec<f32> = HostStaging::read_typed(client, gpu.rho.clone())?;
-                let u_buf: Vec<f32> = HostStaging::read_typed(client, gpu.u.clone())?;
-                let t_buf_opt = if let Some(ref th) = gpu.t_buf {
-                    Some(HostStaging::read_typed(client, th.clone())?)
-                } else {
-                    None
+                    self.multi = Some(multi);
+                    prep?
                 };
-                (rho_buf, u_buf, t_buf_opt)
-            };
-
-            self.apply_faces_host(&mut rho_buf, &mut u_buf, t_buf_opt.as_deref_mut());
-            self.rebuild_all_force_cells();
-
-            {
-                let gpu = self.gpu.as_ref().ok_or("BOUNDARY: missing GPU buffers")?;
-                let client = &self.client;
-                HostStaging::write_bytes(
-                    client,
-                    &gpu.flags,
-                    bytemuck::cast_slice(&self.host_flags),
+                self.apply_faces_host(
+                    &mut rho_buf,
+                    &mut u_buf,
+                    thermal.then_some(t_buf_opt.as_mut_slice()),
                 );
-                HostStaging::write_bytes(client, &gpu.rho, bytemuck::cast_slice(&rho_buf));
-                HostStaging::write_bytes(client, &gpu.u, bytemuck::cast_slice(&u_buf));
-                if let (Some(t_bytes), Some(th)) = (&t_buf_opt, &gpu.t_buf) {
-                    HostStaging::write_bytes(client, th, bytemuck::cast_slice(t_bytes));
-                }
-                run_kernel("launch_apply_boundary_equil", || {
-                    launch_apply_boundary_equil(
-                        client, cfg, t, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u,
+                self.rebuild_all_force_cells();
+                let mut multi = self.multi.take().unwrap();
+                let res = multi.commit_boundary_fields(
+                    &self.clients,
+                    cfg,
+                    alpha,
+                    thermal,
+                    t,
+                    &mut self.host_flags,
+                    &rho_buf,
+                    &u_buf,
+                    &t_buf_opt,
+                );
+                self.multi = Some(multi);
+                res?;
+                self.sync_t_frozen_if_needed()?;
+            } else {
+                let (mut rho_buf, mut u_buf, mut t_buf_opt) = {
+                    let gpu = self.gpu.as_ref().ok_or("BOUNDARY: missing GPU buffers")?;
+                    let client = &self.client;
+                    let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
+                    run_kernel("launch_update_fields", || {
+                        launch_update_fields_ext(
+                            client,
+                            cfg,
+                            t,
+                            &gpu.fi,
+                            &gpu.flags,
+                            &gpu.rho,
+                            &gpu.u,
+                            &gpu.f_field,
+                            th_param,
+                        );
+                    })?;
+                    HostStaging::sync(client)?;
+                    let rho_buf: Vec<f32> = HostStaging::read_typed(client, gpu.rho.clone())?;
+                    let u_buf: Vec<f32> = HostStaging::read_typed(client, gpu.u.clone())?;
+                    let t_buf_opt = if let Some(ref th) = gpu.t_buf {
+                        Some(HostStaging::read_typed(client, th.clone())?)
+                    } else {
+                        None
+                    };
+                    (rho_buf, u_buf, t_buf_opt)
+                };
+
+                self.apply_faces_host(&mut rho_buf, &mut u_buf, t_buf_opt.as_deref_mut());
+                self.rebuild_all_force_cells();
+
+                {
+                    let gpu = self.gpu.as_ref().ok_or("BOUNDARY: missing GPU buffers")?;
+                    let client = &self.client;
+                    HostStaging::write_bytes(
+                        client,
+                        &gpu.flags,
+                        bytemuck::cast_slice(&self.host_flags),
                     );
-                })?;
-                if thermal {
-                    if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
-                        run_kernel("launch_thermal_apply_boundary_equil", || {
-                            launch_thermal_apply_boundary_equil(
-                                client, tcfg, t, gi, &gpu.flags, th, &gpu.u,
-                            );
-                        })?;
+                    HostStaging::write_bytes(client, &gpu.rho, bytemuck::cast_slice(&rho_buf));
+                    HostStaging::write_bytes(client, &gpu.u, bytemuck::cast_slice(&u_buf));
+                    if let (Some(t_bytes), Some(th)) = (&t_buf_opt, &gpu.t_buf) {
+                        HostStaging::write_bytes(client, th, bytemuck::cast_slice(t_bytes));
                     }
+                    run_kernel("launch_apply_boundary_equil", || {
+                        launch_apply_boundary_equil(
+                            client, cfg, t, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u,
+                        );
+                    })?;
+                    if thermal {
+                        if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                            run_kernel("launch_thermal_apply_boundary_equil", || {
+                                launch_thermal_apply_boundary_equil(
+                                    client, tcfg, t, gi, &gpu.flags, th, &gpu.u,
+                                );
+                            })?;
+                        }
+                    }
+                    run_kernel("launch_update_moving_flags", || {
+                        launch_update_moving_flags(client, cfg, &gpu.flags, &gpu.u);
+                    })?;
+                    HostStaging::sync(client)?;
+                    self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
                 }
-                run_kernel("launch_update_moving_flags", || {
-                    launch_update_moving_flags(client, cfg, &gpu.flags, &gpu.u);
-                })?;
-                HostStaging::sync(client)?;
-                self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
+                self.sync_t_frozen_if_needed()?;
             }
-            self.sync_t_frozen_if_needed()?;
             if self.scalars.is_on() {
                 self.sc_write_face(face_idx)?;
                 self.sc_build_boundary_gpu()?;
@@ -807,46 +887,71 @@ impl LbmEngine {
 
         if self.started {
             let cfg = self.cfg;
+            let alpha = self.alpha;
             let beta = self.beta;
+            let thermal = self.thermal;
             let t = self.t;
             let n_cells = self.n_cells();
-            let mut u_buf = {
+            if let Some(ref mut multi) = self.multi {
+                let mut ff_cells = Vec::new();
+                for f in 0..6 {
+                    if (f < 4 || cfg.nz > 1) && self.faces[f].kind == FaceType::Farfield {
+                        for_face_layer(f, 0, cfg.nx, cfg.ny, cfg.nz, |n| {
+                            if (self.host_flags[n] & TYPE_BO) == TYPE_E {
+                                ff_cells.push(n as u32);
+                            }
+                        });
+                    }
+                }
+                multi.apply_farfield_update(
+                    &self.clients,
+                    cfg,
+                    alpha,
+                    beta,
+                    thermal,
+                    t,
+                    &ff_cells,
+                    [ux, uy, uz],
+                )?;
+            } else {
+                let mut u_buf = {
+                    let gpu = self.gpu.as_ref().ok_or("FARFIELD: missing GPU buffers")?;
+                    let client = &self.client;
+                    let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
+                    run_kernel("launch_update_fields", || {
+                        launch_update_fields_ext(
+                            client,
+                            cfg,
+                            t,
+                            &gpu.fi,
+                            &gpu.flags,
+                            &gpu.rho,
+                            &gpu.u,
+                            &gpu.f_field,
+                            th_param,
+                        );
+                    })?;
+                    HostStaging::sync(client)?;
+                    HostStaging::read_typed(client, gpu.u.clone())?
+                };
+
+                for f in 0..6 {
+                    if self.face_active(f) && self.faces[f].kind == FaceType::Farfield {
+                        for_face_layer(f, 0, self.cfg.nx, self.cfg.ny, self.cfg.nz, |n| {
+                            if (self.host_flags[n] & TYPE_BO) == TYPE_E {
+                                u_buf[n] = ux;
+                                u_buf[n_cells + n] = uy;
+                                u_buf[2 * n_cells + n] = uz;
+                            }
+                        });
+                    }
+                }
+
                 let gpu = self.gpu.as_ref().ok_or("FARFIELD: missing GPU buffers")?;
                 let client = &self.client;
-                let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                run_kernel("launch_update_fields", || {
-                    launch_update_fields_ext(
-                        client,
-                        cfg,
-                        t,
-                        &gpu.fi,
-                        &gpu.flags,
-                        &gpu.rho,
-                        &gpu.u,
-                        &gpu.f_field,
-                        th_param,
-                    );
-                })?;
+                HostStaging::write_bytes(client, &gpu.u, bytemuck::cast_slice(&u_buf));
                 HostStaging::sync(client)?;
-                HostStaging::read_typed(client, gpu.u.clone())?
-            };
-
-            for f in 0..6 {
-                if self.face_active(f) && self.faces[f].kind == FaceType::Farfield {
-                    for_face_layer(f, 0, self.cfg.nx, self.cfg.ny, self.cfg.nz, |n| {
-                        if (self.host_flags[n] & TYPE_BO) == TYPE_E {
-                            u_buf[n] = ux;
-                            u_buf[n_cells + n] = uy;
-                            u_buf[2 * n_cells + n] = uz;
-                        }
-                    });
-                }
             }
-
-            let gpu = self.gpu.as_ref().ok_or("FARFIELD: missing GPU buffers")?;
-            let client = &self.client;
-            HostStaging::write_bytes(client, &gpu.u, bytemuck::cast_slice(&u_buf));
-            HostStaging::sync(client)?;
         }
 
         Ok(())
@@ -1057,6 +1162,8 @@ impl LbmEngine {
                 self.host_f_field[n_cells + c] += f[1];
                 self.host_f_field[2 * n_cells + c] += f[2];
             }
+        } else if let Some(ref mut multi) = self.multi {
+            multi.apply_vforce_delta(&self.clients, &delta)?;
         } else {
             let mut cells = Vec::new();
             let mut df = Vec::new();
@@ -1213,14 +1320,34 @@ impl LbmEngine {
                 st.twall1 = cmd.t_end;
             }
             self.make_shell(cmd.id, true)?;
-            let cfg = self.cfg;
-            let gpu = self.gpu.as_ref().ok_or("TWALL: missing GPU buffers")?;
-            let client = &self.client;
-            run_kernel("launch_update_moving_flags", || {
-                launch_update_moving_flags(client, cfg, &gpu.flags, &gpu.u);
-            })?;
-            HostStaging::sync(client)?;
-            self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
+            if let Some(ref mut multi) = self.multi {
+                let g_dims = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+                let h = multi.grid.halo_width;
+                for sub in &multi.subs {
+                    let client = &self.clients[sub.spec.device_slot];
+                    run_kernel("launch_update_moving_flags_sub", || {
+                        launch_update_moving_flags_sub(
+                            client,
+                            sub.ccfg,
+                            &sub.flags,
+                            &sub.u,
+                            sub.ibox,
+                        );
+                    })?;
+                }
+                multi.swap_flags_halo(&self.clients, h)?;
+                multi.sync_all_clients(&self.clients)?;
+                multi.sync_host_flags_from_gpu(&self.clients, g_dims, &mut self.host_flags)?;
+            } else {
+                let cfg = self.cfg;
+                let gpu = self.gpu.as_ref().ok_or("TWALL: missing GPU buffers")?;
+                let client = &self.client;
+                run_kernel("launch_update_moving_flags", || {
+                    launch_update_moving_flags(client, cfg, &gpu.flags, &gpu.u);
+                })?;
+                HostStaging::sync(client)?;
+                self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
+            }
             self.sync_t_frozen_if_needed()?;
         } else {
             let st = self.thermal_state.entry_mut(cmd.id);
@@ -1432,14 +1559,40 @@ impl LbmEngine {
                     self.ibm_remove_gpu(id_i32)?;
                 }
                 IbmUpdateAction::KeepForces { id: kid } => {
-                    let gpu = self.gpu.as_ref().ok_or("IBM: missing GPU buffers")?;
-                    let client = &self.client;
-                    if let (Some(ig), Some(set)) = (gpu.ibms.get(&kid), self.ibm.sets.get(&kid)) {
-                        HostStaging::write_bytes(client, &ig.mk, bytemuck::cast_slice(&set.markers));
-                        HostStaging::sync(client)?;
+                    if let Some(ref mut multi) = self.multi {
+                        if let Some(set) = self.ibm.sets.get_mut(&kid) {
+                            multi.ibm_update_keep_forces(
+                                &self.clients,
+                                &self.all_caps,
+                                &self.faces,
+                                set,
+                            )?;
+                        }
+                    } else {
+                        let gpu = self.gpu.as_ref().ok_or("IBM: missing GPU buffers")?;
+                        let client = &self.client;
+                        if let (Some(ig), Some(set)) = (gpu.ibms.get(&kid), self.ibm.sets.get(&kid))
+                        {
+                            HostStaging::write_bytes(
+                                client,
+                                &ig.mk,
+                                bytemuck::cast_slice(&set.markers),
+                            );
+                            HostStaging::sync(client)?;
+                        }
                     }
                 }
                 IbmUpdateAction::Reallocate { id: rid } => {
+                    if let Some(ref multi) = self.multi {
+                        let req_h =
+                            crate::domain::runtime::required_halo_width(self.scalars.is_on(), &self.ibm);
+                        if req_h > multi.grid.halo_width {
+                            return Err(format!(
+                                "IBM: post-START set {rid} requires halo width {req_h} > started halo {}; declare IBM before START",
+                                multi.grid.halo_width
+                            ));
+                        }
+                    }
                     self.ibm_remove_gpu(rid)?;
                     self.ibm_alloc_gpu(rid)?;
                 }
@@ -1472,45 +1625,82 @@ impl LbmEngine {
             ));
         }
 
-        let gpu = self.gpu.as_ref().ok_or("SAVE: missing GPU buffers")?;
-        let client = &self.client;
-        let buffers = SavedDeviceSnapshot::capture(
-            client,
-            &gpu.fi,
-            &gpu.flags,
-            &gpu.rho,
-            &gpu.u,
-            &gpu.f_field,
-            gpu.gi.as_ref(),
-            gpu.t_buf.as_ref(),
-        )?;
-
-        let mut saved_ibm = BTreeMap::new();
-        for (&id, set) in &self.ibm.sets {
-            let applied_mf = if let Some(ig) = gpu.ibms.get(&id) {
-                HostStaging::read_typed(client, ig.mf.clone())?
-            } else {
-                Vec::new()
+        let (total_bytes, buffers, saved_ibm) = if let Some(ref mut multi) = self.multi {
+            let total_bytes = multi.capture_save(&self.clients)?;
+            let mut saved_ibm = BTreeMap::new();
+            for (&id, set) in &self.ibm.sets {
+                let applied_mf = if set.allocated && set.n > 0 {
+                    vec![0.0_f32; (set.n as usize) * IBM_MF_STRIDE]
+                } else {
+                    Vec::new()
+                };
+                saved_ibm.insert(
+                    id,
+                    SavedIbmSet {
+                        n: set.n,
+                        mode: set.mode,
+                        markers: set.markers.clone(),
+                        applied_mf,
+                        mean: set.mean.clone(),
+                        c0: set.c0,
+                        v: set.v,
+                        w: set.w,
+                        t0: set.t0,
+                        force: set.force,
+                        torque: set.torque,
+                    },
+                );
+            }
+            let placeholder = SavedDeviceSnapshot {
+                fi: Vec::new(),
+                flags: Vec::new(),
+                rho: Vec::new(),
+                u: Vec::new(),
+                f_field: Vec::new(),
+                gi: None,
+                temp: None,
             };
-            saved_ibm.insert(
-                id,
-                SavedIbmSet {
-                    n: set.n,
-                    mode: set.mode,
-                    markers: set.markers.clone(),
-                    applied_mf,
-                    mean: set.mean.clone(),
-                    c0: set.c0,
-                    v: set.v,
-                    w: set.w,
-                    t0: set.t0,
-                    force: set.force,
-                    torque: set.torque,
-                },
-            );
-        }
+            (total_bytes, placeholder, saved_ibm)
+        } else {
+            let gpu = self.gpu.as_ref().ok_or("SAVE: missing GPU buffers")?;
+            let client = &self.client;
+            let buffers = SavedDeviceSnapshot::capture(
+                client,
+                &gpu.fi,
+                &gpu.flags,
+                &gpu.rho,
+                &gpu.u,
+                &gpu.f_field,
+                gpu.gi.as_ref(),
+                gpu.t_buf.as_ref(),
+            )?;
 
-        let total_bytes = buffers.total_bytes();
+            let mut saved_ibm = BTreeMap::new();
+            for (&id, set) in &self.ibm.sets {
+                let applied_mf = if let Some(ig) = gpu.ibms.get(&id) {
+                    HostStaging::read_typed(client, ig.mf.clone())?
+                } else {
+                    Vec::new()
+                };
+                saved_ibm.insert(
+                    id,
+                    SavedIbmSet {
+                        n: set.n,
+                        mode: set.mode,
+                        markers: set.markers.clone(),
+                        applied_mf,
+                        mean: set.mean.clone(),
+                        c0: set.c0,
+                        v: set.v,
+                        w: set.w,
+                        t0: set.t0,
+                        force: set.force,
+                        torque: set.torque,
+                    },
+                );
+            }
+            (buffers.total_bytes(), buffers, saved_ibm)
+        };
         let vforces = self.vforces.clone();
         self.saved = Some(SavedState {
             nx: self.cfg.nx,
@@ -1570,7 +1760,26 @@ impl LbmEngine {
             std::iter::empty::<(u16, u32)>(),
         )?;
 
-        {
+        if self.multi.is_some() {
+            for (&id, sb) in &saved.ibm {
+                if let Some(s) = self.ibm.sets.get_mut(&id) {
+                    s.mode = sb.mode;
+                    s.markers = sb.markers.clone();
+                    s.mean = sb.mean.clone();
+                    s.c0 = sb.c0;
+                    s.v = sb.v;
+                    s.w = sb.w;
+                    s.t0 = sb.t0;
+                    s.force = sb.force;
+                    s.torque = sb.torque;
+                    s.nsum = 0;
+                }
+            }
+            let mut multi = self.multi.take().unwrap();
+            let restore_res = multi.restore_save(&self.clients, &mut self.ibm);
+            self.multi = Some(multi);
+            restore_res?;
+        } else {
             let gpu = self.gpu.as_ref().ok_or("RESTORE: missing GPU buffers")?;
             let client = &self.client;
             saved.buffers.restore(
@@ -1598,7 +1807,11 @@ impl LbmEngine {
                     s.nsum = 0;
                     if let Some(ig) = gpu.ibms.get(&id) {
                         HostStaging::write_bytes(client, &ig.mk, bytemuck::cast_slice(&s.markers));
-                        HostStaging::write_bytes(client, &ig.mf, bytemuck::cast_slice(&sb.applied_mf));
+                        HostStaging::write_bytes(
+                            client,
+                            &ig.mf,
+                            bytemuck::cast_slice(&sb.applied_mf),
+                        );
                         let z_ms = vec![0.0_f32; (s.n as usize) * IBM_MS_STRIDE];
                         let z_tot = [0.0_f32; 6];
                         HostStaging::write_bytes(client, &ig.ms, bytemuck::cast_slice(&z_ms));
@@ -1628,6 +1841,18 @@ impl LbmEngine {
             return Err("START: already started".to_string());
         }
 
+        self.grid = finalize_grid_for_start(
+            &self.grid,
+            self.cfg,
+            self.thermal,
+            self.devices.len(),
+            self.explicit_split,
+            &self.all_caps,
+            self.scalars.is_on(),
+            &self.ibm,
+        )?;
+        let is_multi = self.grid.subdomains.len() > 1;
+
         let n_cells = self.n_cells();
         let ddf_elem_bytes = if self.cfg.fp16s { 2_usize } else { 4_usize };
         let fi_bytes = self.cfg.lattice.q() * n_cells * ddf_elem_bytes;
@@ -1638,15 +1863,18 @@ impl LbmEngine {
         } else {
             0
         };
-        let max_buf = fi_bytes.max(vec3_bytes).max(gi_bytes) as u64;
-        if max_buf > self.caps.max_storage_buffer_binding_size || max_buf > self.caps.max_buffer_size
-        {
-            return Err(format!(
-                "START: largest buffer ({:.2} MiB) exceeds device limit (binding={} B, buffer={} B)",
-                max_buf as f64 / (1024.0 * 1024.0),
-                self.caps.max_storage_buffer_binding_size,
-                self.caps.max_buffer_size
-            ));
+        if !is_multi {
+            let max_buf = fi_bytes.max(vec3_bytes).max(gi_bytes) as u64;
+            if max_buf > self.caps.max_storage_buffer_binding_size
+                || max_buf > self.caps.max_buffer_size
+            {
+                return Err(format!(
+                    "START: largest buffer ({:.2} MiB) exceeds device limit (binding={} B, buffer={} B)",
+                    max_buf as f64 / (1024.0 * 1024.0),
+                    self.caps.max_storage_buffer_binding_size,
+                    self.caps.max_buffer_size
+                ));
+            }
         }
 
         self.host_flags.fill(CELL_FLUID);
@@ -1768,109 +1996,142 @@ impl LbmEngine {
             }
         }
 
-        let gpu = catch_unwind(AssertUnwindSafe(|| {
-            let fi = self.client.empty(fi_bytes);
-            let flags_h = HostStaging::upload_slice(&self.client, &self.host_flags);
-            let rho_h = HostStaging::upload_slice(&self.client, &rho);
-            let u_h = HostStaging::upload_slice(&self.client, &u);
-            let f_h = HostStaging::upload_slice(&self.client, &self.host_f_field);
-            let (gi, t_buf, t_frozen) = if self.thermal {
-                (
-                    Some(self.client.empty(gi_bytes)),
-                    Some(HostStaging::upload_slice(&self.client, &t_buf_host)),
-                    Some(HostStaging::upload_slice(&self.client, &t_buf_host)),
-                )
-            } else {
-                (None, None, None)
-            };
-            GpuBuffers {
-                fi,
-                flags: flags_h,
-                rho: rho_h,
-                u: u_h,
-                f_field: f_h,
-                max_u_buf: HostStaging::upload_slice(&self.client, &[0_u32]),
-                vf_cells: None,
-                vf_df: None,
-                vf_cap: 0,
-                probe_cells: None,
-                probe_out: None,
-                probe_cap_n: 0,
-                probe_cap_stride: 0,
-                gi,
-                t_buf,
-                t_frozen,
-                shells: BTreeMap::new(),
-                sc: None,
-                ch: None,
-                ibms: BTreeMap::new(),
-            }
-        }))
-        .map_err(|_| "START: GPU buffer allocation panicked".to_string())?;
-
-        {
-            let cfg = self.cfg;
-            let beta = self.beta;
-            let thermal = self.thermal;
-            let client = &self.client;
-            run_kernel("launch_init_equilibrium", || {
-                launch_init_equilibrium(client, cfg, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
-            })?;
-            run_kernel("launch_apply_boundary_equil", || {
-                launch_apply_boundary_equil(client, cfg, 0, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
-            })?;
-            if thermal {
-                if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
-                    run_kernel("launch_thermal_init_equil", || {
-                        launch_thermal_init_equil(client, tcfg, gi, th, &gpu.u);
-                    })?;
-                    run_kernel("launch_thermal_apply_boundary_equil", || {
-                        launch_thermal_apply_boundary_equil(
-                            client, tcfg, 0, gi, &gpu.flags, th, &gpu.u,
-                        );
-                    })?;
+        if is_multi {
+            let has_moving_thermal = self.has_moving_thermal_boundary();
+            let multi = MultiDomainRuntime::allocate(
+                &self.clients,
+                &self.all_caps,
+                self.grid.clone(),
+                self.cfg,
+                self.thermal,
+                self.alpha,
+                self.beta,
+                has_moving_thermal,
+                &mut self.host_flags,
+                &rho,
+                &u,
+                &self.host_f_field,
+                &t_buf_host,
+            )?;
+            self.multi = Some(multi);
+            self.gpu = None;
+        } else {
+            let gpu = catch_unwind(AssertUnwindSafe(|| {
+                let fi = self.client.empty(fi_bytes);
+                let flags_h = HostStaging::upload_slice(&self.client, &self.host_flags);
+                let rho_h = HostStaging::upload_slice(&self.client, &rho);
+                let u_h = HostStaging::upload_slice(&self.client, &u);
+                let f_h = HostStaging::upload_slice(&self.client, &self.host_f_field);
+                let (gi, t_buf, t_frozen) = if self.thermal {
+                    (
+                        Some(self.client.empty(gi_bytes)),
+                        Some(HostStaging::upload_slice(&self.client, &t_buf_host)),
+                        Some(HostStaging::upload_slice(&self.client, &t_buf_host)),
+                    )
+                } else {
+                    (None, None, None)
+                };
+                GpuBuffers {
+                    fi,
+                    flags: flags_h,
+                    rho: rho_h,
+                    u: u_h,
+                    f_field: f_h,
+                    max_u_buf: HostStaging::upload_slice(&self.client, &[0_u32]),
+                    vf_cells: None,
+                    vf_df: None,
+                    vf_cap: 0,
+                    probe_cells: None,
+                    probe_out: None,
+                    probe_cap_n: 0,
+                    probe_cap_stride: 0,
+                    gi,
+                    t_buf,
+                    t_frozen,
+                    shells: BTreeMap::new(),
+                    sc: None,
+                    ch: None,
+                    ibms: BTreeMap::new(),
                 }
-            }
-            run_kernel("launch_update_moving_flags", || {
-                launch_update_moving_flags(client, cfg, &gpu.flags, &gpu.u);
-            })?;
-            let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-            run_kernel("launch_update_fields", || {
-                launch_update_fields_ext(
-                    client,
-                    cfg,
-                    0,
-                    &gpu.fi,
-                    &gpu.flags,
-                    &gpu.rho,
-                    &gpu.u,
-                    &gpu.f_field,
-                    th_param,
-                );
-            })?;
-            if thermal {
-                if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
-                    let has_moving_thermal = self.has_moving_thermal_boundary();
-                    let t_fr = if has_moving_thermal {
-                        gpu.t_frozen.as_ref()
-                    } else {
-                        None
-                    };
-                    run_kernel("launch_thermal_update_t", || {
-                        launch_thermal_update_t(client, tcfg, 0, gi, &gpu.flags, th, t_fr, &gpu.u);
-                    })?;
-                    if let Some(fr) = t_fr {
-                        HostStaging::sync(client)?;
-                        let t_bytes = HostStaging::read_sync(client, th.clone())?;
-                        HostStaging::write_bytes(client, fr, &t_bytes);
+            }))
+            .map_err(|_| "START: GPU buffer allocation panicked".to_string())?;
+
+            {
+                let cfg = self.cfg;
+                let beta = self.beta;
+                let thermal = self.thermal;
+                let client = &self.client;
+                run_kernel("launch_init_equilibrium", || {
+                    launch_init_equilibrium(client, cfg, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
+                })?;
+                run_kernel("launch_apply_boundary_equil", || {
+                    launch_apply_boundary_equil(
+                        client, cfg, 0, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u,
+                    );
+                })?;
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                        run_kernel("launch_thermal_init_equil", || {
+                            launch_thermal_init_equil(client, tcfg, gi, th, &gpu.u);
+                        })?;
+                        run_kernel("launch_thermal_apply_boundary_equil", || {
+                            launch_thermal_apply_boundary_equil(
+                                client, tcfg, 0, gi, &gpu.flags, th, &gpu.u,
+                            );
+                        })?;
                     }
                 }
+                run_kernel("launch_update_moving_flags", || {
+                    launch_update_moving_flags(client, cfg, &gpu.flags, &gpu.u);
+                })?;
+                let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
+                run_kernel("launch_update_fields", || {
+                    launch_update_fields_ext(
+                        client,
+                        cfg,
+                        0,
+                        &gpu.fi,
+                        &gpu.flags,
+                        &gpu.rho,
+                        &gpu.u,
+                        &gpu.f_field,
+                        th_param,
+                    );
+                })?;
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                        let has_moving_thermal = self.has_moving_thermal_boundary();
+                        let t_fr = if has_moving_thermal {
+                            gpu.t_frozen.as_ref()
+                        } else {
+                            None
+                        };
+                        run_kernel("launch_thermal_update_t", || {
+                            launch_thermal_update_t(
+                                client,
+                                tcfg,
+                                0,
+                                gi,
+                                &gpu.flags,
+                                th,
+                                t_fr,
+                                &gpu.u,
+                            );
+                        })?;
+                        if let Some(fr) = t_fr {
+                            HostStaging::sync(client)?;
+                            let t_bytes = HostStaging::read_sync(client, th.clone())?;
+                            HostStaging::write_bytes(client, fr, &t_bytes);
+                        }
+                    }
+                }
+                HostStaging::sync(client)?;
+                self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
             }
-            HostStaging::sync(client)?;
-            self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
-        }
 
-        self.gpu = Some(gpu);
+            self.gpu = Some(gpu);
+            self.multi = None;
+        }
         self.started = true;
         self.t = 0;
         self.t_eval = None;
@@ -1911,6 +2172,10 @@ impl LbmEngine {
             self.sc_sync_sources_and_map()?;
         }
 
+        if let Some(ref multi) = self.multi {
+            return Ok(multi.build_start_info(&self.devices, &self.scalars, self.thermal));
+        }
+
         let sc_bytes = if self.scalars.is_on() {
             (self.scalars.device_bytes_per_cell() as usize) * n_cells
         } else {
@@ -1931,11 +2196,19 @@ impl LbmEngine {
 
         Ok(StartInfo {
             total_memory_mb,
-            device_id: self.device.id,
-            runtime: self.device.runtime.as_str(),
-            nx: self.cfg.nx,
-            ny: self.cfg.ny,
-            nz: self.cfg.nz,
+            split: [1, 1, 1],
+            domains: vec![StartDomainInfo {
+                sid: 0,
+                device_id: self.device.id,
+                runtime: self.device.runtime.as_str(),
+                ox: 0,
+                oy: 0,
+                oz: 0,
+                inx: self.cfg.nx,
+                iny: self.cfg.ny,
+                inz: self.cfg.nz,
+                memory_mb: total_memory_mb,
+            }],
         })
     }
 
@@ -2046,7 +2319,18 @@ impl LbmEngine {
                         if any_shell {
                             self.shell_step_all(done + s, n_steps_u64)?;
                         }
-                        {
+                        if let Some(ref mut multi) = self.multi {
+                            let t_cur = self.t;
+                            multi.step_collide_and_exchange(
+                                &self.clients,
+                                cfg,
+                                self.alpha,
+                                beta,
+                                thermal,
+                                has_moving_thermal,
+                                t_cur,
+                            )?;
+                        } else {
                             let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
                             let client = &self.client;
                             let t_cur = self.t;
@@ -2097,7 +2381,9 @@ impl LbmEngine {
                             self.sources_step()?;
                         }
                         if any_rest {
-                            if let Some(ref acc) = self.rest_acc {
+                            if let Some(ref multi) = self.multi {
+                                multi.step_rest_forces(&self.clients, self.t)?;
+                            } else if let Some(ref acc) = self.rest_acc {
                                 if acc.total_cells > 0 {
                                     let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
                                     let client = &self.client;
@@ -2129,7 +2415,11 @@ impl LbmEngine {
                             self.sc_steps_done(1, false)?;
                         }
                     }
-                    HostStaging::sync(&self.client)?;
+                    if let Some(ref multi) = self.multi {
+                        multi.sync_all_clients(&self.clients)?;
+                    } else {
+                        HostStaging::sync(&self.client)?;
+                    }
                     lbm_seconds += t0.elapsed().as_secs_f64();
                     done += k;
 
@@ -2153,7 +2443,19 @@ impl LbmEngine {
                         } else {
                             left
                         };
-                        {
+                        if let Some(ref mut multi) = self.multi {
+                            for s in 0..c {
+                                multi.step_collide_and_exchange(
+                                    &self.clients,
+                                    cfg,
+                                    self.alpha,
+                                    beta,
+                                    thermal,
+                                    has_moving_thermal,
+                                    self.t + s,
+                                )?;
+                            }
+                        } else {
                             let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
                             let client = &self.client;
                             run_kernel("launch_stream_collide", || {
@@ -2200,7 +2502,11 @@ impl LbmEngine {
                         self.t += c;
                         left -= c;
                         if left == 0 {
-                            HostStaging::sync(&self.client)?;
+                            if let Some(ref multi) = self.multi {
+                                multi.sync_all_clients(&self.clients)?;
+                            } else {
+                                HostStaging::sync(&self.client)?;
+                            }
                         }
                         if left > 0 {
                             self.sc_steps_done(c, false)?;
@@ -2284,237 +2590,360 @@ impl LbmEngine {
         let want_heat = thermal && field == 1;
         let want_trange = thermal && self.is_3d() && read_umax;
         let need_t = want_heat || want_trange || (thermal && !self.probes.is_empty());
-        if need_fields || need_t {
-            let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
-            let client = &self.client;
-            let t_now = self.t;
-            // `launch_thermal_update_t` must run before `launch_update_fields_ext` so fluid
-            // `t_buf` is fresh when Boussinesq Guo forcing evaluates `(T - 1) * beta`.
-            if need_t || (thermal && need_fields) {
-                if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
-                    let t_fr = if has_moving_thermal {
-                        gpu.t_frozen.as_ref()
+
+        let (host_flags, host_rho, host_u, host_t, host_sc, heat, trange, scal_multi, probe_raw) =
+            if self.multi.is_some() {
+                if need_fields || need_t {
+                    let mut multi = self.multi.take().unwrap();
+                    let res = multi.post_step_update(
+                        &self.clients,
+                        cfg,
+                        self.alpha,
+                        beta,
+                        thermal,
+                        has_moving_thermal,
+                        self.t,
+                        need_t,
+                        need_fields,
+                    );
+                    self.multi = Some(multi);
+                    res?;
+                }
+                if !any_moving && (need_t || (thermal && need_fields)) {
+                    self.sync_t_frozen_if_needed()?;
+                }
+                let is_3d = self.is_3d();
+                let mut multi = self.multi.take().unwrap();
+                let diag_res = multi.read_step_diagnostics(
+                    &self.clients,
+                    cfg,
+                    thermal,
+                    &self.scalars,
+                    &self.probe_cells,
+                    &mut self.probes_dirty,
+                    field,
+                    read_umax,
+                    is_3d,
+                );
+                self.multi = Some(multi);
+                let diag = diag_res?;
+
+                if let Some(mut max_u) = diag.max_u {
+                    if let (Some(flags), Some(u_buf)) =
+                        (diag.host_flags.as_ref(), diag.host_u.as_ref())
+                    {
+                        for i in 0..n_cells {
+                            if (flags[i] & TYPE_BO) == TYPE_S {
+                                continue;
+                            }
+                            let u2 = u_buf[i] * u_buf[i]
+                                + u_buf[n_cells + i] * u_buf[n_cells + i]
+                                + u_buf[2 * n_cells + i] * u_buf[2 * n_cells + i];
+                            if !u2.is_finite() {
+                                max_u = f32::NAN;
+                                break;
+                            }
+                        }
+                    }
+                    self.last_max_u = max_u;
+                }
+                self.step_calls += 1;
+
+                (
+                    diag.host_flags,
+                    diag.host_rho,
+                    diag.host_u,
+                    diag.host_t,
+                    diag.host_sc,
+                    diag.heat,
+                    diag.trange,
+                    diag.scal,
+                    diag.probes_out,
+                )
+            } else {
+                if need_fields || need_t {
+                    let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                    let client = &self.client;
+                    let t_now = self.t;
+                    // `launch_thermal_update_t` must run before `launch_update_fields_ext` so fluid
+                    // `t_buf` is fresh when Boussinesq Guo forcing evaluates `(T - 1) * beta`.
+                    if need_t || (thermal && need_fields) {
+                        if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                            let t_fr = if has_moving_thermal {
+                                gpu.t_frozen.as_ref()
+                            } else {
+                                None
+                            };
+                            run_kernel("launch_thermal_update_t", || {
+                                launch_thermal_update_t(
+                                    client,
+                                    tcfg,
+                                    t_now,
+                                    gi,
+                                    &gpu.flags,
+                                    th,
+                                    t_fr,
+                                    &gpu.u,
+                                );
+                            })?;
+                        }
+                    }
+                    if need_fields {
+                        let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
+                        run_kernel("launch_update_fields", || {
+                            launch_update_fields_ext(
+                                client,
+                                cfg,
+                                t_now,
+                                &gpu.fi,
+                                &gpu.flags,
+                                &gpu.rho,
+                                &gpu.u,
+                                &gpu.f_field,
+                                th_param,
+                            );
+                        })?;
+                    }
+                }
+                if !any_moving && (need_t || (thermal && need_fields)) {
+                    self.sync_t_frozen_if_needed()?;
+                }
+
+                let use_gpu_probes = field == 0 && !self.probes.is_empty();
+                let probe_stride =
+                    5usize + if self.scalars.is_on() { self.scalars.ns as usize } else { 0 };
+                if use_gpu_probes {
+                    let np = self.probe_cells.len();
+                    let client = &self.client;
+                    let gpu = self.gpu.as_mut().ok_or("STEP: missing GPU buffers")?;
+                    if self.probes_dirty || gpu.probe_cells.is_none() || gpu.probe_cap_n != np {
+                        if gpu.probe_cap_n == np && gpu.probe_cells.is_some() {
+                            HostStaging::write_bytes(
+                                client,
+                                gpu.probe_cells.as_ref().unwrap(),
+                                bytemuck::cast_slice(&self.probe_cells),
+                            );
+                        } else {
+                            gpu.probe_cells =
+                                Some(HostStaging::upload_slice(client, &self.probe_cells));
+                        }
+                    }
+                    if gpu.probe_out.is_none()
+                        || gpu.probe_cap_n != np
+                        || gpu.probe_cap_stride != probe_stride
+                    {
+                        gpu.probe_out = Some(HostStaging::upload_slice(
+                            client,
+                            &vec![0.0_f32; np * probe_stride],
+                        ));
+                    }
+                    gpu.probe_cap_n = np;
+                    gpu.probe_cap_stride = probe_stride;
+                    self.probes_dirty = false;
+                }
+
+                let (
+                    host_flags,
+                    host_rho,
+                    host_u,
+                    host_t,
+                    host_sc,
+                    max_u_raw,
+                    probe_raw_flat,
+                    bacc_host,
+                ) = {
+                    let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                    let client = &self.client;
+
+                    if read_umax {
+                        HostStaging::write_bytes(
+                            client,
+                            &gpu.max_u_buf,
+                            bytemuck::cast_slice(&[0_u32]),
+                        );
+                        run_kernel("enqueue_max_speed_sq", || {
+                            enqueue_max_speed_sq(client, cfg, &gpu.flags, &gpu.u, &gpu.max_u_buf);
+                        })?;
+                    }
+                    if use_gpu_probes {
+                        let p_cells_h = gpu.probe_cells.as_ref().expect("probe_cells allocated");
+                        let p_out_h = gpu.probe_out.as_ref().expect("probe_out allocated");
+                        let sc_h = if self.scalars.is_on() {
+                            gpu.sc.as_ref().map(|sc| &sc.buf[self.scalars.cur_buf])
+                        } else {
+                            None
+                        };
+                        let np = self.probe_cells.len() as u32;
+                        let sc_ns = self.scalars.ns;
+                        let sc_nt = self.scalars.nt;
+                        run_kernel("launch_probe_sample", || {
+                            launch_probe_sample(
+                                client,
+                                n_cells,
+                                p_cells_h,
+                                np,
+                                &gpu.rho,
+                                &gpu.u,
+                                gpu.t_buf.as_ref(),
+                                sc_h,
+                                sc_ns,
+                                sc_nt,
+                                p_out_h,
+                            );
+                        })?;
+                    }
+
+                    let want_flags = field == 1 || (thermal && self.is_3d() && read_umax);
+                    let want_rho_u = field == 1;
+                    let want_t_buf = thermal && (field == 1 || (self.is_3d() && read_umax));
+                    let want_sc_full = self.scalars.is_on() && field == 1;
+                    let bacc_h = if self.scalars.is_on() {
+                        gpu.sc.as_ref().and_then(|s| s.bacc.as_ref())
                     } else {
                         None
                     };
-                    run_kernel("launch_thermal_update_t", || {
-                        launch_thermal_update_t(
-                            client, tcfg, t_now, gi, &gpu.flags, th, t_fr, &gpu.u,
-                        );
-                    })?;
-                }
-            }
-            if need_fields {
-                let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                run_kernel("launch_update_fields", || {
-                    launch_update_fields_ext(
-                        client,
-                        cfg,
-                        t_now,
-                        &gpu.fi,
-                        &gpu.flags,
-                        &gpu.rho,
-                        &gpu.u,
-                        &gpu.f_field,
-                        th_param,
-                    );
-                })?;
-            }
-        }
-        if !any_moving && (need_t || (thermal && need_fields)) {
-            self.sync_t_frozen_if_needed()?;
-        }
 
-        let use_gpu_probes = field == 0 && !self.probes.is_empty();
-        let probe_stride = 5usize + if self.scalars.is_on() { self.scalars.ns as usize } else { 0 };
-        if use_gpu_probes {
-            let np = self.probe_cells.len();
-            let client = &self.client;
-            let gpu = self.gpu.as_mut().ok_or("STEP: missing GPU buffers")?;
-            if self.probes_dirty || gpu.probe_cells.is_none() || gpu.probe_cap_n != np {
-                if gpu.probe_cap_n == np && gpu.probe_cells.is_some() {
-                    HostStaging::write_bytes(
-                        client,
-                        gpu.probe_cells.as_ref().unwrap(),
-                        bytemuck::cast_slice(&self.probe_cells),
-                    );
+                    let mut handles = Vec::with_capacity(8);
+                    let flags_idx = want_flags.then(|| {
+                        handles.push(gpu.flags.clone());
+                        handles.len() - 1
+                    });
+                    let rho_idx = want_rho_u.then(|| {
+                        handles.push(gpu.rho.clone());
+                        handles.len() - 1
+                    });
+                    let u_idx = want_rho_u.then(|| {
+                        handles.push(gpu.u.clone());
+                        handles.len() - 1
+                    });
+                    let t_idx = if want_t_buf {
+                        gpu.t_buf.as_ref().map(|h| {
+                            handles.push(h.clone());
+                            handles.len() - 1
+                        })
+                    } else {
+                        None
+                    };
+                    let sc_full_idx = if want_sc_full {
+                        gpu.sc.as_ref().map(|sc| {
+                            handles.push(sc.buf[self.scalars.cur_buf].clone());
+                            handles.len() - 1
+                        })
+                    } else {
+                        None
+                    };
+                    let max_u_idx = read_umax.then(|| {
+                        handles.push(gpu.max_u_buf.clone());
+                        handles.len() - 1
+                    });
+                    let probe_out_idx = if use_gpu_probes {
+                        gpu.probe_out.as_ref().map(|h| {
+                            handles.push(h.clone());
+                            handles.len() - 1
+                        })
+                    } else {
+                        None
+                    };
+                    let bacc_idx = bacc_h.map(|h| {
+                        handles.push(h.clone());
+                        handles.len() - 1
+                    });
+
+                    if handles.is_empty() {
+                        (None, None, None, None, None, None, None, Vec::new())
+                    } else {
+                        let bufs = HostStaging::read_many_sync(client, handles)?;
+                        let bacc_vals = bacc_idx
+                            .map(|i| f32::from_bytes(&bufs[i]).to_vec())
+                            .unwrap_or_default();
+                        if let Some(bacc) = bacc_h {
+                            let zeros = vec![0.0_f32; bacc_vals.len()];
+                            HostStaging::write_bytes(client, bacc, bytemuck::cast_slice(&zeros));
+                        }
+                        (
+                            flags_idx.map(|i| u32::from_bytes(&bufs[i]).to_vec()),
+                            rho_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                            u_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                            t_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                            sc_full_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                            max_u_idx.map(|i| u32::from_bytes(&bufs[i]).first().copied().unwrap_or(0)),
+                            probe_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                            bacc_vals,
+                        )
+                    }
+                };
+
+                if let Some(bits) = max_u_raw {
+                    let max_u2 = if n_cells == 0 {
+                        0.0
+                    } else {
+                        decode_max_speed_sq_bits(bits)
+                    };
+                    let mut max_u = if max_u2.is_finite() && max_u2 >= 0.0 {
+                        max_u2.sqrt()
+                    } else {
+                        f32::NAN
+                    };
+                    if let (Some(flags), Some(u_buf)) = (host_flags.as_ref(), host_u.as_ref()) {
+                        for i in 0..n_cells {
+                            if (flags[i] & TYPE_BO) == TYPE_S {
+                                continue;
+                            }
+                            let u2 = u_buf[i] * u_buf[i]
+                                + u_buf[n_cells + i] * u_buf[n_cells + i]
+                                + u_buf[2 * n_cells + i] * u_buf[2 * n_cells + i];
+                            if !u2.is_finite() {
+                                max_u = f32::NAN;
+                                break;
+                            }
+                        }
+                    }
+                    self.last_max_u = max_u;
+                }
+                self.step_calls += 1;
+
+                let (heat, trange) = if thermal {
+                    if let (Some(flags), Some(t_host)) = (host_flags.as_ref(), host_t.as_ref()) {
+                        compute_heat_and_trange(
+                            flags,
+                            t_host,
+                            field == 1,
+                            self.is_3d() && read_umax,
+                        )
+                    } else {
+                        (None, None)
+                    }
                 } else {
-                    gpu.probe_cells = Some(HostStaging::upload_slice(client, &self.probe_cells));
-                }
-            }
-            if gpu.probe_out.is_none()
-                || gpu.probe_cap_n != np
-                || gpu.probe_cap_stride != probe_stride
-            {
-                gpu.probe_out = Some(HostStaging::upload_slice(
-                    client,
-                    &vec![0.0_f32; np * probe_stride],
-                ));
-            }
-            gpu.probe_cap_n = np;
-            gpu.probe_cap_stride = probe_stride;
-            self.probes_dirty = false;
-        }
+                    (None, None)
+                };
 
-        let (host_flags, host_rho, host_u, host_t, host_sc, max_u_raw, probe_raw, bacc_host) = {
-            let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
-            let client = &self.client;
-
-            if read_umax {
-                HostStaging::write_bytes(client, &gpu.max_u_buf, bytemuck::cast_slice(&[0_u32]));
-                run_kernel("enqueue_max_speed_sq", || {
-                    enqueue_max_speed_sq(client, cfg, &gpu.flags, &gpu.u, &gpu.max_u_buf);
-                })?;
-            }
-            if use_gpu_probes {
-                let p_cells_h = gpu.probe_cells.as_ref().expect("probe_cells allocated");
-                let p_out_h = gpu.probe_out.as_ref().expect("probe_out allocated");
-                let sc_h = if self.scalars.is_on() {
-                    gpu.sc.as_ref().map(|sc| &sc.buf[self.scalars.cur_buf])
+                let scal_single = if self.scalars.is_on() {
+                    let (fl, fin) = self.scalars.reduce_boundary_fluxes(&bacc_host);
+                    Some((self.scalars.sub_max, fl, fin))
                 } else {
                     None
                 };
-                let np = self.probe_cells.len() as u32;
-                let sc_ns = self.scalars.ns;
-                let sc_nt = self.scalars.nt;
-                run_kernel("launch_probe_sample", || {
-                    launch_probe_sample(
-                        client,
-                        n_cells,
-                        p_cells_h,
-                        np,
-                        &gpu.rho,
-                        &gpu.u,
-                        gpu.t_buf.as_ref(),
-                        sc_h,
-                        sc_ns,
-                        sc_nt,
-                        p_out_h,
-                    );
-                })?;
-            }
 
-            let want_flags = field == 1 || (thermal && self.is_3d() && read_umax);
-            let want_rho_u = field == 1;
-            let want_t_buf = thermal && (field == 1 || (self.is_3d() && read_umax));
-            let want_sc_full = self.scalars.is_on() && field == 1;
-            let bacc_h = if self.scalars.is_on() {
-                gpu.sc.as_ref().and_then(|s| s.bacc.as_ref())
-            } else {
-                None
-            };
+                let probe_rows = probe_raw_flat.map(|flat| {
+                    flat.chunks_exact(probe_stride)
+                        .map(|row| row.to_vec())
+                        .collect()
+                });
 
-            let mut handles = Vec::with_capacity(8);
-            let flags_idx = want_flags.then(|| {
-                handles.push(gpu.flags.clone());
-                handles.len() - 1
-            });
-            let rho_idx = want_rho_u.then(|| {
-                handles.push(gpu.rho.clone());
-                handles.len() - 1
-            });
-            let u_idx = want_rho_u.then(|| {
-                handles.push(gpu.u.clone());
-                handles.len() - 1
-            });
-            let t_idx = if want_t_buf {
-                gpu.t_buf.as_ref().map(|h| {
-                    handles.push(h.clone());
-                    handles.len() - 1
-                })
-            } else {
-                None
-            };
-            let sc_full_idx = if want_sc_full {
-                gpu.sc.as_ref().map(|sc| {
-                    handles.push(sc.buf[self.scalars.cur_buf].clone());
-                    handles.len() - 1
-                })
-            } else {
-                None
-            };
-            let max_u_idx = read_umax.then(|| {
-                handles.push(gpu.max_u_buf.clone());
-                handles.len() - 1
-            });
-            let probe_out_idx = if use_gpu_probes {
-                gpu.probe_out.as_ref().map(|h| {
-                    handles.push(h.clone());
-                    handles.len() - 1
-                })
-            } else {
-                None
-            };
-            let bacc_idx = bacc_h.map(|h| {
-                handles.push(h.clone());
-                handles.len() - 1
-            });
-
-            if handles.is_empty() {
-                (None, None, None, None, None, None, None, Vec::new())
-            } else {
-                let bufs = HostStaging::read_many_sync(client, handles)?;
-                let bacc_vals = bacc_idx
-                    .map(|i| f32::from_bytes(&bufs[i]).to_vec())
-                    .unwrap_or_default();
-                if let Some(bacc) = bacc_h {
-                    let zeros = vec![0.0_f32; bacc_vals.len()];
-                    HostStaging::write_bytes(client, bacc, bytemuck::cast_slice(&zeros));
-                }
                 (
-                    flags_idx.map(|i| u32::from_bytes(&bufs[i]).to_vec()),
-                    rho_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                    u_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                    t_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                    sc_full_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                    max_u_idx.map(|i| u32::from_bytes(&bufs[i]).first().copied().unwrap_or(0)),
-                    probe_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                    bacc_vals,
+                    host_flags,
+                    host_rho,
+                    host_u,
+                    host_t,
+                    host_sc,
+                    heat,
+                    trange,
+                    scal_single,
+                    probe_rows,
                 )
-            }
-        };
-
-        if let Some(bits) = max_u_raw {
-            let max_u2 = if n_cells == 0 {
-                0.0
-            } else {
-                decode_max_speed_sq_bits(bits)
             };
-            let mut max_u = if max_u2.is_finite() && max_u2 >= 0.0 {
-                max_u2.sqrt()
-            } else {
-                f32::NAN
-            };
-            if let (Some(flags), Some(u_buf)) = (host_flags.as_ref(), host_u.as_ref()) {
-                for i in 0..n_cells {
-                    if (flags[i] & TYPE_BO) == TYPE_S {
-                        continue;
-                    }
-                    let u2 = u_buf[i] * u_buf[i]
-                        + u_buf[n_cells + i] * u_buf[n_cells + i]
-                        + u_buf[2 * n_cells + i] * u_buf[2 * n_cells + i];
-                    if !u2.is_finite() {
-                        max_u = f32::NAN;
-                        break;
-                    }
-                }
-            }
-            self.last_max_u = max_u;
-        }
-        self.step_calls += 1;
-
-        let (heat, trange) = if thermal {
-            if let (Some(flags), Some(t_host)) = (host_flags.as_ref(), host_t.as_ref()) {
-                compute_heat_and_trange(flags, t_host, field == 1, self.is_3d() && read_umax)
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
 
         let (scal, chem) = if self.scalars.is_on() {
-            let (fl, fin) = self.scalars.reduce_boundary_fluxes(&bacc_host);
             let chem_out = if self.react.nr > 0 {
                 self.ch_collect()?;
                 let mut burned = self.react.burned.clone();
@@ -2523,7 +2952,7 @@ impl LbmEngine {
             } else {
                 None
             };
-            (Some((self.scalars.sub_max, fl, fin)), chem_out)
+            (scal_multi, chem_out)
         } else {
             (None, None)
         };
@@ -2553,11 +2982,8 @@ impl LbmEngine {
 
         let probes = if self.probes.is_empty() {
             Vec::new()
-        } else if let Some(raw_probes) = probe_raw {
-            raw_probes
-                .chunks_exact(probe_stride)
-                .map(|row| row.to_vec())
-                .collect()
+        } else if let Some(rows) = probe_raw {
+            rows
         } else {
             let r = host_rho.as_ref().expect("rho read for probes");
             let u_buf = host_u.as_ref().expect("u read for probes");
@@ -2634,7 +3060,7 @@ impl LbmEngine {
         })
     }
 
-    pub fn budget(&self, tokens: &[&str]) -> Result<BudgetOutput, String> {
+    pub fn budget(&mut self, tokens: &[&str]) -> Result<BudgetOutput, String> {
         if tokens.len() != 1 {
             return Err(format!(
                 "BUDGET expects 0 arguments, got {}",
@@ -2643,6 +3069,24 @@ impl LbmEngine {
         }
         if !self.started {
             return Err("BUDGET needs START first".to_string());
+        }
+        if self.multi.is_some() {
+            let has_moving_thermal = self.has_moving_thermal_boundary();
+            let mut multi = self.multi.take().unwrap();
+            let res = multi.budget(
+                &self.clients,
+                self.cfg,
+                self.alpha,
+                self.beta,
+                self.thermal,
+                has_moving_thermal,
+                &self.thermal_state,
+                &self.scalars,
+                self.t,
+            );
+            self.multi = Some(multi);
+            let (vals, scal_budget) = res?;
+            return Ok(BudgetOutput { vals, scal_budget });
         }
         let cfg = self.cfg;
         let tcfg = self.thermal_cfg();
@@ -2765,6 +3209,15 @@ impl LbmEngine {
         if ids.is_empty() {
             return Ok(());
         }
+        if let Some(ref multi) = self.multi {
+            return multi.evaluate_object_list(
+                &self.clients,
+                &self.faces,
+                self.t,
+                &mut self.objects,
+                ids,
+            );
+        }
         let mut flat_cells: Vec<u32> = Vec::new();
         let mut ranges: Vec<(u16, usize, usize, [f32; 3])> = Vec::with_capacity(ids.len());
         for &id in ids {
@@ -2843,6 +3296,11 @@ impl LbmEngine {
     }
 
     fn rebuild_rest_accumulator(&mut self) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            multi.rebuild_rest_accumulator(&self.clients, &self.objects);
+            self.rest_dirty = false;
+            return Ok(());
+        }
         let mut flat_cells = Vec::new();
         let mut entries = Vec::new();
         for (&id, obj) in &self.objects {
@@ -2881,6 +3339,14 @@ impl LbmEngine {
     }
 
     fn fold_rest_accumulator(&mut self, rest_steps: u64) -> Result<(), String> {
+        if let Some(ref multi) = self.multi {
+            return multi.fold_rest_accumulator(
+                &self.clients,
+                &self.faces,
+                &mut self.objects,
+                rest_steps,
+            );
+        }
         let Some(acc) = self.rest_acc.as_ref() else {
             return Ok(());
         };
@@ -3000,6 +3466,25 @@ impl LbmEngine {
                 u_cells.push(n);
                 u_xyz.extend_from_slice(&[0.0_f32; 3]);
             }
+        }
+
+        if self.multi.is_some() {
+            let mut multi = self.multi.take().unwrap();
+            let res = multi.unplace_object_gpu(
+                &self.clients,
+                self.cfg,
+                self.alpha,
+                self.thermal,
+                self.t,
+                &mut self.host_flags,
+                &u_cells,
+                &u_xyz,
+                &restored_rho,
+                &restored_t,
+                need_equil_restore,
+            );
+            self.multi = Some(multi);
+            return res;
         }
 
         let cfg = self.cfg;
@@ -3133,7 +3618,13 @@ impl LbmEngine {
         });
         self.rest_dirty = true;
 
-        {
+        if self.multi.is_some() {
+            let mut multi = self.multi.take().unwrap();
+            let res =
+                multi.put_object_gpu(&self.clients, &mut self.host_flags, &cells, &u_xyz);
+            self.multi = Some(multi);
+            res?;
+        } else {
             let cfg = self.cfg;
             let gpu = self.gpu.as_ref().ok_or("put: missing GPU buffers")?;
             let client = &self.client;
@@ -3229,7 +3720,16 @@ impl LbmEngine {
         let n_cells = self.n_cells();
 
         // 1. Before-move hydrodynamic and (if thermal) thermal pool snapshots + host velocity.
-        let (d_cl, d_pool, d_tpool, pb, tb, u_buf_before) = {
+        let mut multi_snap = None;
+        let mut single_bufs = None;
+        let (pb, tb, u_cl_multi, u_buf_single) = if let Some(ref multi) = self.multi {
+            let snap = multi.snapshot_pool_before_move(&self.clients, self.alpha, thermal, t, &cl)?;
+            let pb = snap.pb.clone();
+            let tb = snap.tb.clone();
+            let u_cl = snap.u_cl.clone();
+            multi_snap = Some(snap);
+            (pb, tb, u_cl, Vec::new())
+        } else {
             let gpu = self.gpu.as_ref().ok_or("move: missing GPU buffers")?;
             let client = &self.client;
             let d_cl = HostStaging::upload_slice(client, &cl);
@@ -3275,7 +3775,8 @@ impl LbmEngine {
                 .transpose()?
                 .unwrap_or_default();
             let u_buf: Vec<f32> = HostStaging::read_typed(client, gpu.u.clone())?;
-            (d_cl, d_pool, d_tpool, pb, tb, u_buf)
+            single_bufs = Some((d_cl, d_pool, d_tpool));
+            (pb, tb, Vec::new(), u_buf)
         };
 
         let fb: Vec<u32> = cl.iter().map(|&n| self.host_flags[n as usize]).collect();
@@ -3320,11 +3821,15 @@ impl LbmEngine {
             let nu = n as usize;
             let was = owner_before[k] == id;
             let now = now_mine.contains(&n);
-            let u_old = [
-                u_buf_before[nu],
-                u_buf_before[n_cells + nu],
-                u_buf_before[2 * n_cells + nu],
-            ];
+            let u_old = if multi_snap.is_some() {
+                [u_cl_multi[3 * k], u_cl_multi[3 * k + 1], u_cl_multi[3 * k + 2]]
+            } else {
+                [
+                    u_buf_single[nu],
+                    u_buf_single[n_cells + nu],
+                    u_buf_single[2 * n_cells + nu],
+                ]
+            };
 
             if !was && now {
                 ev[k] = -1;
@@ -3483,164 +3988,215 @@ impl LbmEngine {
         }
         strip_stolen_cells(&mut self.objects, stolen);
 
-        // 3. Apply flags, rho, T, u, refill, boundary equil, wall_dv, and moving flags on GPU.
-        {
-            let gpu = self.gpu.as_ref().ok_or("move: missing GPU buffers")?;
-            let client = &self.client;
+        // 3. Apply flags, rho, T, u, refill, boundary equil, wall_dv, moving flags & 4. After pool.
+        let (pa, ta) = if let Some(snap) = multi_snap {
+            let mut multi = self.multi.take().unwrap();
+            let res = multi.apply_move_and_pool_after(
+                &self.clients,
+                cfg,
+                self.alpha,
+                thermal,
+                t,
+                &mut self.host_flags,
+                &snap,
+                &restored_rho,
+                &restored_t,
+                &u_upd_cells,
+                &u_upd_xyz,
+                &refill_cells,
+                &refill_rhos,
+                &refill_u_old,
+                &refill_t_vals,
+                need_equil_restore,
+                &wall_dv_cells,
+                &wall_dv_du,
+            );
+            self.multi = Some(multi);
+            res?
+        } else {
+            let (d_cl, d_pool, d_tpool) = single_bufs.unwrap();
+            {
+                let gpu = self.gpu.as_ref().ok_or("move: missing GPU buffers")?;
+                let client = &self.client;
 
-            HostStaging::write_bytes(client, &gpu.flags, bytemuck::cast_slice(&self.host_flags));
-            if !restored_rho.is_empty() {
-                let mut rho_buf: Vec<f32> = HostStaging::read_typed(client, gpu.rho.clone())?;
-                for (nu, rv) in restored_rho {
-                    rho_buf[nu] = rv;
-                }
-                HostStaging::write_bytes(client, &gpu.rho, bytemuck::cast_slice(&rho_buf));
-            }
-            if thermal && !restored_t.is_empty() {
-                if let Some(ref th) = gpu.t_buf {
-                    let mut t_buf: Vec<f32> = HostStaging::read_typed(client, th.clone())?;
-                    for (nu, tv) in restored_t {
-                        t_buf[nu] = tv;
+                HostStaging::write_bytes(
+                    client,
+                    &gpu.flags,
+                    bytemuck::cast_slice(&self.host_flags),
+                );
+                if !restored_rho.is_empty() {
+                    let mut rho_buf: Vec<f32> = HostStaging::read_typed(client, gpu.rho.clone())?;
+                    for (nu, rv) in restored_rho {
+                        rho_buf[nu] = rv;
                     }
-                    HostStaging::write_bytes(client, th, bytemuck::cast_slice(&t_buf));
+                    HostStaging::write_bytes(client, &gpu.rho, bytemuck::cast_slice(&rho_buf));
                 }
-            }
-            if !u_upd_cells.is_empty() {
-                let dc = HostStaging::upload_slice(client, &u_upd_cells);
-                let du = HostStaging::upload_slice(client, &u_upd_xyz);
-                run_kernel("launch_set_u_cells", || {
-                    launch_set_u_cells(client, cfg, &gpu.u, &dc, &du, u_upd_cells.len() as u32);
-                })?;
-            }
-            if !refill_cells.is_empty() {
-                let d_rc = HostStaging::upload_slice(client, &refill_cells);
-                let d_rr = HostStaging::upload_slice(client, &refill_rhos);
-                let d_ru = HostStaging::upload_slice(client, &refill_u_old);
-                run_kernel("launch_refill", || {
-                    launch_refill(
-                        client,
-                        cfg,
-                        t,
-                        &gpu.fi,
-                        &gpu.flags,
-                        &gpu.rho,
-                        &gpu.u,
-                        &d_rc,
-                        &d_rr,
-                        &d_ru,
-                        refill_cells.len() as u32,
-                    );
-                })?;
-                if thermal {
-                    let gi = gpu.gi.as_ref().expect("thermal gi");
-                    let th = gpu.t_buf.as_ref().expect("thermal t_buf");
-                    let d_rt = HostStaging::upload_slice(client, &refill_t_vals);
-                    run_kernel("launch_trefill", || {
-                        launch_trefill(
+                if thermal && !restored_t.is_empty() {
+                    if let Some(ref th) = gpu.t_buf {
+                        let mut t_buf: Vec<f32> = HostStaging::read_typed(client, th.clone())?;
+                        for (nu, tv) in restored_t {
+                            t_buf[nu] = tv;
+                        }
+                        HostStaging::write_bytes(client, th, bytemuck::cast_slice(&t_buf));
+                    }
+                }
+                if !u_upd_cells.is_empty() {
+                    let dc = HostStaging::upload_slice(client, &u_upd_cells);
+                    let du = HostStaging::upload_slice(client, &u_upd_xyz);
+                    run_kernel("launch_set_u_cells", || {
+                        launch_set_u_cells(
                             client,
-                            tcfg,
+                            cfg,
+                            &gpu.u,
+                            &dc,
+                            &du,
+                            u_upd_cells.len() as u32,
+                        );
+                    })?;
+                }
+                if !refill_cells.is_empty() {
+                    let d_rc = HostStaging::upload_slice(client, &refill_cells);
+                    let d_rr = HostStaging::upload_slice(client, &refill_rhos);
+                    let d_ru = HostStaging::upload_slice(client, &refill_u_old);
+                    run_kernel("launch_refill", || {
+                        launch_refill(
+                            client,
+                            cfg,
                             t,
-                            gi,
+                            &gpu.fi,
                             &gpu.flags,
-                            th,
+                            &gpu.rho,
                             &gpu.u,
                             &d_rc,
-                            &d_rt,
+                            &d_rr,
+                            &d_ru,
                             refill_cells.len() as u32,
                         );
                     })?;
+                    if thermal {
+                        let gi = gpu.gi.as_ref().expect("thermal gi");
+                        let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                        let d_rt = HostStaging::upload_slice(client, &refill_t_vals);
+                        run_kernel("launch_trefill", || {
+                            launch_trefill(
+                                client,
+                                tcfg,
+                                t,
+                                gi,
+                                &gpu.flags,
+                                th,
+                                &gpu.u,
+                                &d_rc,
+                                &d_rt,
+                                refill_cells.len() as u32,
+                            );
+                        })?;
+                    }
                 }
-            }
-            if need_equil_restore {
-                run_kernel("launch_apply_boundary_equil", || {
-                    launch_apply_boundary_equil(
-                        client, cfg, t, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u,
-                    );
-                })?;
-                if thermal {
-                    let gi = gpu.gi.as_ref().expect("thermal gi");
-                    let th = gpu.t_buf.as_ref().expect("thermal t_buf");
-                    run_kernel("launch_thermal_apply_boundary_equil", || {
-                        launch_thermal_apply_boundary_equil(
-                            client, tcfg, t, gi, &gpu.flags, th, &gpu.u,
+                if need_equil_restore {
+                    run_kernel("launch_apply_boundary_equil", || {
+                        launch_apply_boundary_equil(
+                            client,
+                            cfg,
+                            t,
+                            &gpu.fi,
+                            &gpu.flags,
+                            &gpu.rho,
+                            &gpu.u,
                         );
                     })?;
+                    if thermal {
+                        let gi = gpu.gi.as_ref().expect("thermal gi");
+                        let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                        run_kernel("launch_thermal_apply_boundary_equil", || {
+                            launch_thermal_apply_boundary_equil(
+                                client,
+                                tcfg,
+                                t,
+                                gi,
+                                &gpu.flags,
+                                th,
+                                &gpu.u,
+                            );
+                        })?;
+                    }
                 }
-            }
-            if !wall_dv_cells.is_empty() {
-                let d_wc = HostStaging::upload_slice(client, &wall_dv_cells);
-                let d_du = HostStaging::upload_slice(client, &wall_dv_du);
-                run_kernel("launch_wall_dv", || {
-                    launch_wall_dv(
-                        client,
-                        cfg,
-                        t,
-                        &gpu.fi,
-                        &gpu.flags,
-                        &d_wc,
-                        &d_du,
-                        wall_dv_cells.len() as u32,
-                    );
-                })?;
-                if thermal {
-                    let gi = gpu.gi.as_ref().expect("thermal gi");
-                    run_kernel("launch_wall_dv_thermal", || {
-                        launch_wall_dv_thermal(
+                if !wall_dv_cells.is_empty() {
+                    let d_wc = HostStaging::upload_slice(client, &wall_dv_cells);
+                    let d_du = HostStaging::upload_slice(client, &wall_dv_du);
+                    run_kernel("launch_wall_dv", || {
+                        launch_wall_dv(
                             client,
-                            tcfg,
+                            cfg,
                             t,
-                            gi,
+                            &gpu.fi,
                             &gpu.flags,
                             &d_wc,
                             &d_du,
                             wall_dv_cells.len() as u32,
                         );
                     })?;
+                    if thermal {
+                        let gi = gpu.gi.as_ref().expect("thermal gi");
+                        run_kernel("launch_wall_dv_thermal", || {
+                            launch_wall_dv_thermal(
+                                client,
+                                tcfg,
+                                t,
+                                gi,
+                                &gpu.flags,
+                                &d_wc,
+                                &d_du,
+                                wall_dv_cells.len() as u32,
+                            );
+                        })?;
+                    }
                 }
-            }
-            run_kernel("launch_update_moving_flags", || {
-                launch_update_moving_flags(client, cfg, &gpu.flags, &gpu.u);
-            })?;
+                run_kernel("launch_update_moving_flags", || {
+                    launch_update_moving_flags(client, cfg, &gpu.flags, &gpu.u);
+                })?;
 
-            // 4. After-move pool snapshot.
-            run_kernel("launch_pool_cells(after)", || {
-                launch_pool_cells(
-                    client,
-                    cfg,
-                    t,
-                    &gpu.fi,
-                    &gpu.flags,
-                    &gpu.u,
-                    &d_cl,
-                    nb as u32,
-                    &d_pool,
-                );
-            })?;
-            if let Some(ref dt) = d_tpool {
-                let gi = gpu.gi.as_ref().expect("thermal gi");
-                run_kernel("launch_pool_thermal(after)", || {
-                    launch_pool_thermal(
+                // 4. After-move pool snapshot.
+                run_kernel("launch_pool_cells(after)", || {
+                    launch_pool_cells(
                         client,
-                        tcfg,
+                        cfg,
                         t,
-                        gi,
-                        &gpu.u,
+                        &gpu.fi,
                         &gpu.flags,
+                        &gpu.u,
                         &d_cl,
                         nb as u32,
-                        dt,
+                        &d_pool,
                     );
                 })?;
+                if let Some(ref dt) = d_tpool {
+                    let gi = gpu.gi.as_ref().expect("thermal gi");
+                    run_kernel("launch_pool_thermal(after)", || {
+                        launch_pool_thermal(
+                            client,
+                            tcfg,
+                            t,
+                            gi,
+                            &gpu.u,
+                            &gpu.flags,
+                            &d_cl,
+                            nb as u32,
+                            dt,
+                        );
+                    })?;
+                }
+                HostStaging::sync(client)?;
+                self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
             }
-            HostStaging::sync(client)?;
-            self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
-        }
 
-        let pa: Vec<f32> = HostStaging::read_typed(&self.client, d_pool)?;
-        let ta = d_tpool
-            .map(|h| HostStaging::read_typed::<f32>(&self.client, h))
-            .transpose()?
-            .unwrap_or_default();
+            let pa: Vec<f32> = HostStaging::read_typed(&self.client, d_pool)?;
+            let ta = d_tpool
+                .map(|h| HostStaging::read_typed::<f32>(&self.client, h))
+                .transpose()?
+                .unwrap_or_default();
+            (pa, ta)
+        };
 
         // 5. Momentum impulse & conservative mass/heat settlement.
         let mut dm = vec![0.0_f64; nb];
@@ -3690,17 +4246,8 @@ impl LbmEngine {
                     am.push(add_m[k] as f32);
                 }
             }
-            if !ac.is_empty() {
-                let gpu = self.gpu.as_ref().ok_or("move: missing GPU buffers")?;
-                let client = &self.client;
-                let d_ac = HostStaging::upload_slice(client, &ac);
-                let d_am = HostStaging::upload_slice(client, &am);
-                run_kernel("launch_add_mass", || {
-                    launch_add_mass(client, cfg, t, &gpu.fi, &d_ac, &d_am, ac.len() as u32);
-                })?;
-                HostStaging::sync(client)?;
-            }
-
+            let mut ach = Vec::new();
+            let mut ahm = Vec::new();
             if thermal {
                 let de: Vec<f64> = (0..nb)
                     .map(|k| (ta[k] as f64) - (tb[k] as f64))
@@ -3728,15 +4275,36 @@ impl LbmEngine {
                     &de,
                     eh,
                 );
-                let mut ach = Vec::new();
-                let mut ahm = Vec::new();
                 for k in 0..nb {
                     if add_h[k] != 0.0 {
                         ach.push(cl[k]);
                         ahm.push(add_h[k] as f32);
                     }
                 }
-                if !ach.is_empty() {
+            }
+            if let Some(ref multi) = self.multi {
+                multi.apply_add_mass_and_heat(
+                    &self.clients,
+                    self.alpha,
+                    thermal,
+                    t,
+                    &ac,
+                    &am,
+                    &ach,
+                    &ahm,
+                )?;
+            } else {
+                if !ac.is_empty() {
+                    let gpu = self.gpu.as_ref().ok_or("move: missing GPU buffers")?;
+                    let client = &self.client;
+                    let d_ac = HostStaging::upload_slice(client, &ac);
+                    let d_am = HostStaging::upload_slice(client, &am);
+                    run_kernel("launch_add_mass", || {
+                        launch_add_mass(client, cfg, t, &gpu.fi, &d_ac, &d_am, ac.len() as u32);
+                    })?;
+                    HostStaging::sync(client)?;
+                }
+                if thermal && !ach.is_empty() {
                     let gpu = self.gpu.as_ref().ok_or("move: missing GPU buffers")?;
                     let client = &self.client;
                     let gi = gpu.gi.as_ref().expect("thermal gi");
@@ -3971,6 +4539,18 @@ impl LbmEngine {
             return Ok(());
         }
         clear_shell_on_host(&shell, &mut self.host_flags);
+        if self.multi.is_some() {
+            let mut multi = self.multi.take().unwrap();
+            let res = multi.release_shell_gpu(
+                &self.clients,
+                &mut self.thermal_state,
+                &self.host_flags,
+                id,
+                sync_gpu,
+            );
+            self.multi = Some(multi);
+            return res;
+        }
         if sync_gpu {
             let gpu = self.gpu.as_ref().ok_or("release_shell: missing GPU buffers")?;
             let client = &self.client;
@@ -4010,18 +4590,25 @@ impl LbmEngine {
             return Ok(());
         }
         if sync_gpu {
-            let gpu = self.gpu.as_ref().ok_or("make_shell: missing GPU buffers")?;
-            let client = &self.client;
-            let mut t_buf: Vec<f32> =
-                HostStaging::read_typed(client, gpu.t_buf.as_ref().unwrap().clone())?;
-            apply_shell_to_host(&shell, twall, &mut self.host_flags, &mut t_buf);
-            HostStaging::write_bytes(client, &gpu.flags, bytemuck::cast_slice(&self.host_flags));
-            HostStaging::write_bytes(
-                client,
-                gpu.t_buf.as_ref().unwrap(),
-                bytemuck::cast_slice(&t_buf),
-            );
-            HostStaging::sync(client)?;
+            if let Some(ref mut multi) = self.multi {
+                for &j in &shell {
+                    self.host_flags[j as usize] |= TYPE_T;
+                }
+                multi.make_shell_gpu(&self.clients, &self.host_flags, id, twall, &shell)?;
+            } else {
+                let gpu = self.gpu.as_ref().ok_or("make_shell: missing GPU buffers")?;
+                let client = &self.client;
+                let mut t_buf: Vec<f32> =
+                    HostStaging::read_typed(client, gpu.t_buf.as_ref().unwrap().clone())?;
+                apply_shell_to_host(&shell, twall, &mut self.host_flags, &mut t_buf);
+                HostStaging::write_bytes(client, &gpu.flags, bytemuck::cast_slice(&self.host_flags));
+                HostStaging::write_bytes(
+                    client,
+                    gpu.t_buf.as_ref().unwrap(),
+                    bytemuck::cast_slice(&t_buf),
+                );
+                HostStaging::sync(client)?;
+            }
         } else {
             for &j in &shell {
                 self.host_flags[j as usize] |= TYPE_T;
@@ -4032,6 +4619,9 @@ impl LbmEngine {
     }
 
     fn fold_shell_id(&mut self, id: u16) -> Result<(), String> {
+        if let Some(ref multi) = self.multi {
+            return multi.fold_shell_id(&self.clients, &mut self.thermal_state, id);
+        }
         let Some(gpu) = self.gpu.as_ref() else {
             return Ok(());
         };
@@ -4051,6 +4641,9 @@ impl LbmEngine {
     }
 
     fn fold_all_shells_into_sq(&mut self) -> Result<(), String> {
+        if let Some(ref multi) = self.multi {
+            return multi.fold_all_shells_into_sq(&self.clients, &mut self.thermal_state);
+        }
         let Some(gpu) = self.gpu.as_ref() else {
             return Ok(());
         };
@@ -4085,6 +4678,16 @@ impl LbmEngine {
     }
 
     fn shell_step_all(&mut self, step_in_call: u64, total_steps: u64) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            return multi.shell_step_all(
+                &self.clients,
+                self.alpha,
+                self.t,
+                &mut self.thermal_state,
+                step_in_call,
+                total_steps,
+            );
+        }
         let need_any_rebuild = {
             let gpu_shells = self.gpu.as_ref().map(|g| &g.shells);
             self.thermal_state.objects.iter().any(|(&id, st)| {
@@ -4151,6 +4754,36 @@ impl LbmEngine {
         let tcfg = self.thermal_cfg();
         let beta = self.beta;
         let t_now = self.t;
+        if let Some(ref mut multi) = self.multi {
+            let moving_shells: Vec<(u16, Vec<u32>)> = self
+                .objects
+                .iter()
+                .filter(|(_, o)| o.posed && o.moving() && o.vox.is_some())
+                .map(|(&id, o)| {
+                    (
+                        id,
+                        find_object_shell_cells(
+                            &self.faces,
+                            cfg.nx,
+                            cfg.ny,
+                            cfg.nz,
+                            &o.cells,
+                            &self.host_flags,
+                        ),
+                    )
+                })
+                .collect();
+            return multi.moving_heat_block(
+                &self.clients,
+                cfg,
+                self.alpha,
+                beta,
+                t_now,
+                block_steps,
+                &moving_shells,
+                &mut self.thermal_state,
+            );
+        }
         {
             let gpu = self.gpu.as_ref().ok_or("moving_heat_block: missing GPU buffers")?;
             let client = &self.client;
@@ -4220,6 +4853,12 @@ impl LbmEngine {
     // ---- Phase 5 IBM Helpers ------------------------------------------------------------------
 
     fn ibm_alloc_gpu(&mut self, id: i32) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            let Some(set) = self.ibm.sets.get_mut(&id) else {
+                return Ok(());
+            };
+            return multi.ibm_alloc_gpu(&self.clients, &self.faces, set);
+        }
         let Some(set) = self.ibm.sets.get_mut(&id) else {
             return Ok(());
         };
@@ -4253,6 +4892,13 @@ impl LbmEngine {
     }
 
     fn ibm_remove_gpu(&mut self, id: i32) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            multi.ibm_remove_gpu(&self.clients, &self.all_caps, &self.faces, id)?;
+            if let Some(set) = self.ibm.sets.get_mut(&id) {
+                set.allocated = false;
+            }
+            return Ok(());
+        }
         let cfg = self.cfg;
         let native_atomics = self.caps.shader_float32_atomic;
         let removed_ig = self.gpu.as_mut().and_then(|g| g.ibms.remove(&id));
@@ -4294,6 +4940,19 @@ impl LbmEngine {
     }
 
     fn ibm_step_all(&mut self) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            return multi.ibm_step_all(
+                &self.clients,
+                &self.all_caps,
+                self.cfg,
+                self.alpha,
+                self.beta,
+                self.thermal,
+                self.t,
+                &self.faces,
+                &mut self.ibm,
+            );
+        }
         let cfg = self.cfg;
         let t_now = self.t;
         let iters = self.ibm.cfg.iters;
@@ -4372,6 +5031,9 @@ impl LbmEngine {
     }
 
     fn ibm_collect_all(&mut self) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            return multi.ibm_collect_all(&self.clients, &mut self.ibm);
+        }
         let gpu = self.gpu.as_ref().ok_or("ibm_collect: missing GPU buffers")?;
         let mut active: Vec<(i32, Handle, Handle)> = Vec::new();
         for (&id, s) in &self.ibm.sets {
@@ -4408,6 +5070,19 @@ impl LbmEngine {
     }
 
     fn ibm_enclosed_measure_one(&mut self, id: i32) -> Result<(f64, [f64; 3], [f64; 3]), String> {
+        if let Some(ref mut multi) = self.multi {
+            let set = self.ibm.sets[&id].clone();
+            return multi.ibm_enclosed_measure_one(
+                &self.clients,
+                self.cfg,
+                self.alpha,
+                self.beta,
+                self.thermal,
+                self.t,
+                &self.faces,
+                &set,
+            );
+        }
         let Some((pts_host, ck, b0, bn)) = ({
             let set = &self.ibm.sets[&id];
             enclosed_points_and_box(set, &self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, self.t)
@@ -4529,6 +5204,16 @@ impl LbmEngine {
         if !self.scalars.is_on() {
             return Ok(());
         }
+        if let Some(ref mut multi) = self.multi {
+            return multi.sc_alloc_gpu(
+                &self.clients,
+                &self.all_caps,
+                &self.faces,
+                &mut self.scalars,
+                &self.host_flags,
+                self.init_t,
+            );
+        }
         let n_cells = self.n_cells();
         let init_host = self.scalars.build_initial_host_buffer(
             &self.faces,
@@ -4582,6 +5267,10 @@ impl LbmEngine {
 
     fn sc_build_boundary_gpu(&mut self) -> Result<(), String> {
         if !self.scalars.is_on() {
+            return Ok(());
+        }
+        if let Some(ref mut multi) = self.multi {
+            multi.sc_build_boundary_gpu(&self.clients, &mut self.scalars, &self.host_flags);
             return Ok(());
         }
         self.scalars.rebuild_boundary_cells(
@@ -4645,6 +5334,9 @@ impl LbmEngine {
                 vals.push(th);
             }
         }
+        if let Some(ref mut multi) = self.multi {
+            return multi.sc_write_face(&self.clients, &self.scalars, &cells, &vals);
+        }
         let n_cells = self.n_cells();
         let gpu = self.gpu.as_ref().ok_or("sc_write_face: missing GPU buffers")?;
         if let Some(ref sc) = gpu.sc {
@@ -4670,6 +5362,9 @@ impl LbmEngine {
     }
 
     fn sc_sync_sources_and_map(&mut self) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            return multi.sc_sync_sources_and_map(&self.clients, &mut self.scalars);
+        }
         if self.scalars.is_on() && self.scalars.map_dirty {
             let map = self.scalars.build_source_map(self.n_cells());
             let new_tab = HostStaging::upload_slice(&self.client, &map.tab);
@@ -4683,6 +5378,15 @@ impl LbmEngine {
     }
 
     fn sources_step(&mut self) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            return multi.sources_step(
+                &self.clients,
+                self.alpha,
+                self.thermal,
+                self.t,
+                &mut self.scalars,
+            );
+        }
         let need_sync = {
             let sc_opt = self.gpu.as_ref().and_then(|g| g.sc.as_ref());
             let stale_gpu = sc_opt.is_some_and(|sc| {
@@ -4822,6 +5526,16 @@ impl LbmEngine {
         if !self.scalars.is_on() || self.scalars.pending_steps == 0 {
             return Ok(());
         }
+        if let Some(ref mut multi) = self.multi {
+            return multi.sc_update(
+                &self.clients,
+                &self.all_caps,
+                self.thermal,
+                self.t,
+                &mut self.scalars,
+                &mut self.react,
+            );
+        }
         self.sc_sync_sources_and_map()?;
         let cfg = self.cfg;
         let t_now = self.t;
@@ -4952,6 +5666,10 @@ impl LbmEngine {
     }
 
     fn ch_build_gpu(&mut self) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            multi.ch_build_gpu(&self.clients, &mut self.react);
+            return Ok(());
+        }
         self.react.dirty = false;
         self.react.ran = false;
         if self.react.nr == 0 {
@@ -4975,6 +5693,9 @@ impl LbmEngine {
     fn ch_collect(&mut self) -> Result<(), String> {
         if !self.react.ran {
             return Ok(());
+        }
+        if let Some(ref multi) = self.multi {
+            return multi.ch_collect(&self.clients, &mut self.react);
         }
         let (acc, smax_bits) = {
             let gpu = self.gpu.as_ref().ok_or("ch_collect: missing GPU buffers")?;
@@ -5448,28 +6169,38 @@ fn for_face_layer(
     }
 }
 
-fn select_auto_device(devices: &[DeviceInfo]) -> usize {
-    if let Some(pos) = devices
-        .iter()
-        .position(|d| d.runtime == RuntimeKind::Cuda && d.is_gpu)
-    {
-        return pos;
-    }
-    if let Some(pos) = devices
-        .iter()
-        .position(|d| d.is_gpu && d.backend != BackendKind::Cpu)
-    {
-        return pos;
-    }
-    if let Some(pos) = devices.iter().position(|d| d.is_gpu) {
-        return pos;
-    }
-    0
-}
-
-fn run_kernel<T>(label: &str, f: impl FnOnce() -> T) -> Result<T, String> {
+pub(crate) fn run_kernel<T>(label: &str, f: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f))
         .map_err(|_| format!("{label}: GPU kernel launch/compilation panicked"))
+}
+
+fn parse_env_split(nx: u32, ny: u32, nz: u32, device_count: usize) -> Option<[u32; 3]> {
+    let raw = std::env::var("OMP_LBM_SPLIT").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let dx = parts[0].trim().parse::<u32>().ok()?;
+    let dy = parts[1].trim().parse::<u32>().ok()?;
+    let dz = parts[2].trim().parse::<u32>().ok()?;
+    if dx == 0 || dy == 0 || dz == 0 {
+        return None;
+    }
+    if nz == 1 && dz > 1 {
+        return None;
+    }
+    if (dx > 1 && nx < 4 * dx) || (dy > 1 && ny < 4 * dy) || (dz > 1 && nz < 4 * dz) {
+        return None;
+    }
+    let total = (dx as u64).saturating_mul(dy as u64).saturating_mul(dz as u64);
+    if total < device_count as u64 {
+        return None;
+    }
+    Some([dx, dy, dz])
 }
 
 pub fn parse_i64(cmd: &str, token: &str) -> Result<i64, String> {

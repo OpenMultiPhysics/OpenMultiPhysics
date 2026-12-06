@@ -80,6 +80,39 @@ impl CoreLaunchCfg {
     }
 }
 
+/// Active interior sub-box `[hx..hx+inx) x [hy..hy+iny) x [hz..hz+inz)` inside a padded
+/// sub-domain grid of total dimensions `(nx, ny, nz)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InteriorBox {
+    pub hx: u32,
+    pub hy: u32,
+    pub hz: u32,
+    pub inx: u32,
+    pub iny: u32,
+    pub inz: u32,
+}
+
+impl InteriorBox {
+    /// Full-domain unsplit box covering `[0..nx) x [0..ny) x [0..nz)`.
+    #[inline]
+    pub const fn full(nx: u32, ny: u32, nz: u32) -> Self {
+        Self {
+            hx: 0,
+            hy: 0,
+            hz: 0,
+            inx: nx,
+            iny: ny,
+            inz: nz,
+        }
+    }
+
+    /// Number of interior cells `inx * iny * inz`.
+    #[inline]
+    pub const fn cells(&self) -> usize {
+        (self.inx as usize) * (self.iny as usize) * (self.inz as usize)
+    }
+}
+
 #[inline]
 pub const fn lattice_to_code(kind: LatticeKind) -> u32 {
     match kind {
@@ -177,20 +210,29 @@ pub const fn store_neighbor_idx(i: usize) -> usize {
 }
 
 #[inline]
-pub(crate) fn cell_dispatch(cfg: CoreLaunchCfg) -> (CubeCount, CubeDim) {
-    if cfg.nz <= 1 {
+pub(crate) fn box_dispatch(ibox: InteriorBox) -> (CubeCount, CubeDim) {
+    if ibox.inz <= 1 {
         let dim = CubeDim::new_3d(32, 4, 1);
-        let count = CubeCount::Static(cfg.nx.div_ceil(32).max(1), cfg.ny.div_ceil(4).max(1), 1);
+        let count = CubeCount::Static(
+            ibox.inx.div_ceil(32).max(1),
+            ibox.iny.div_ceil(4).max(1),
+            1,
+        );
         (count, dim)
     } else {
         let dim = CubeDim::new_3d(32, 4, 2);
         let count = CubeCount::Static(
-            cfg.nx.div_ceil(32).max(1),
-            cfg.ny.div_ceil(4).max(1),
-            cfg.nz.div_ceil(2).max(1),
+            ibox.inx.div_ceil(32).max(1),
+            ibox.iny.div_ceil(4).max(1),
+            ibox.inz.div_ceil(2).max(1),
         );
         (count, dim)
     }
+}
+
+#[inline]
+pub(crate) fn cell_dispatch(cfg: CoreLaunchCfg) -> (CubeCount, CubeDim) {
+    box_dispatch(InteriorBox::full(cfg.nx, cfg.ny, cfg.nz))
 }
 
 #[cube]
@@ -426,18 +468,27 @@ pub fn stream_collide_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] les: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
 ) {
-    let x = ABSOLUTE_POS_X;
-    let y = ABSOLUTE_POS_Y;
-    let z = ABSOLUTE_POS_Z;
-    if x >= nx || y >= ny || z >= nz {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
         terminate!();
     }
+    let x = hx + lx;
+    let y = hy + ly;
+    let z = hz + lz;
 
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -619,17 +670,26 @@ pub fn update_fields_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
 ) {
-    let x = ABSOLUTE_POS_X;
-    let y = ABSOLUTE_POS_Y;
-    let z = ABSOLUTE_POS_Z;
-    if x >= nx || y >= ny || z >= nz {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
         terminate!();
     }
+    let x = hx + lx;
+    let y = hy + ly;
+    let z = hz + lz;
 
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -704,13 +764,46 @@ pub fn update_fields_kernel<F: Float>(
 /// (`CELL_FLUID` / `TYPE_MS`). Non-finite or negative patterns map to `0x7FC0_0000` (quiet NaN),
 /// which outranks every finite non-negative `f32` under unsigned `u32` ordering.
 #[cube(launch_unchecked)]
-pub fn max_speed_sq_kernel(flags: &[u32], u: &[f32], out_bits: &[Atomic<u32>]) {
+pub fn max_speed_sq_kernel(
+    flags: &[u32],
+    u: &[f32],
+    out_bits: &[Atomic<u32>],
+    nx: u32,
+    ny: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
+    #[comptime] subgrid: bool,
+) {
     let n_cells = flags.len();
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let hx_u = hx as usize;
+    let hy_u = hy as usize;
+    let hz_u = hz as usize;
+    let inx_u = inx as usize;
+    let iny_u = iny as usize;
+    let n_sub = inx_u * iny_u * (inz as usize);
     let total_threads = CUBE_COUNT * (comptime!(MAX_SPEED_WORKGROUP as usize));
     let mut local_max = 0u32;
-    let mut idx = ABSOLUTE_POS;
+    let mut tid = ABSOLUTE_POS;
 
-    while idx < n_cells {
+    while tid < n_sub {
+        let idx = if comptime!(subgrid) {
+            let lx = tid % inx_u;
+            let rem = tid / inx_u;
+            let ly = rem % iny_u;
+            let lz = rem / iny_u;
+            let x = hx_u + lx;
+            let y = hy_u + ly;
+            let z = hz_u + lz;
+            (z * ny_u + y) * nx_u + x
+        } else {
+            tid
+        };
         let bo = flags[idx] & comptime!(TYPE_BO);
         if bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS) {
             let ux = u[idx];
@@ -733,7 +826,7 @@ pub fn max_speed_sq_kernel(flags: &[u32], u: &[f32], out_bits: &[Atomic<u32>]) {
                 local_max = clean_bits;
             }
         }
-        idx += total_threads;
+        tid += total_threads;
     }
 
     comptime!(assert_eq!(MAX_SPEED_WORKGROUP, 256));
@@ -864,10 +957,11 @@ pub fn launch_apply_boundary_equil(
     }
 }
 
-/// Dispatches one LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`),
-/// optionally replacing constant volume force `f_vol` with Boussinesq thermal buoyancy
-/// `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))` (OMP Alteration 2).
-pub fn launch_stream_collide_ext(
+/// Dispatches one LBM stream-and-collide step over interior sub-box `ibox` at step `t`
+/// (`Esoteric Pull` parity `t & 1`), optionally replacing constant volume force `f_vol` with
+/// Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_stream_collide_ext_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -877,11 +971,17 @@ pub fn launch_stream_collide_ext(
     u: &Handle,
     f_field: &Handle,
     thermal: Option<(&Handle, f32)>,
+    ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
-    if n_cells == 0 {
+    if n_cells == 0 || ibox.cells() == 0 {
         return;
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
@@ -889,7 +989,7 @@ pub fn launch_stream_collide_ext(
         Some((t_buf, beta)) => (t_buf, beta, true),
         None => (f_field, 0.0_f32, false),
     };
-    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
             stream_collide_kernel::launch_unchecked::<f16>(
@@ -910,6 +1010,12 @@ pub fn launch_stream_collide_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 true,
                 cfg.les,
@@ -935,6 +1041,12 @@ pub fn launch_stream_collide_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 false,
                 cfg.les,
@@ -943,6 +1055,35 @@ pub fn launch_stream_collide_ext(
             );
         }
     }
+}
+
+/// Dispatches one LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`),
+/// optionally replacing constant volume force `f_vol` with Boussinesq thermal buoyancy
+/// `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))` (OMP Alteration 2).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_stream_collide_ext(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+) {
+    launch_stream_collide_ext_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho_equil,
+        u,
+        f_field,
+        thermal,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
 }
 
 /// Dispatches one non-thermal LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`).
@@ -959,9 +1100,10 @@ pub fn launch_stream_collide(
     launch_stream_collide_ext(client, cfg, t, fi, flags, rho_equil, u, f_field, None);
 }
 
-/// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells at step `t`, optionally
-/// applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
-pub fn launch_update_fields_ext(
+/// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells inside `ibox` at step `t`,
+/// optionally applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_update_fields_ext_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -971,11 +1113,17 @@ pub fn launch_update_fields_ext(
     u: &Handle,
     f_field: &Handle,
     thermal: Option<(&Handle, f32)>,
+    ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
-    if n_cells == 0 {
+    if n_cells == 0 || ibox.cells() == 0 {
         return;
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
@@ -983,7 +1131,7 @@ pub fn launch_update_fields_ext(
         Some((t_buf, beta)) => (t_buf, beta, true),
         None => (f_field, 0.0_f32, false),
     };
-    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
             update_fields_kernel::launch_unchecked::<f16>(
@@ -1003,6 +1151,12 @@ pub fn launch_update_fields_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 true,
                 parity,
@@ -1026,6 +1180,12 @@ pub fn launch_update_fields_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 false,
                 parity,
@@ -1033,6 +1193,34 @@ pub fn launch_update_fields_ext(
             );
         }
     }
+}
+
+/// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells at step `t`, optionally
+/// applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_update_fields_ext(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+) {
+    launch_update_fields_ext_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        thermal,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
 }
 
 /// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells at step `t`.
@@ -1082,20 +1270,33 @@ pub fn compute_max_speed_host(rho: &[f32], u: &[f32], flags: &[u32]) -> f32 {
     max_sq.sqrt()
 }
 
-/// Enqueues `max_speed_sq_kernel` into a caller-provided zeroed `[0_u32]` 1-element device buffer
-/// without syncing or reading back.
-pub fn enqueue_max_speed_sq(
+/// Enqueues `max_speed_sq_kernel` over interior box `ibox` into a caller-provided zeroed
+/// `[0_u32]` 1-element device buffer without syncing or reading back.
+pub fn enqueue_max_speed_sq_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     flags: &Handle,
     u: &Handle,
     out_handle: &Handle,
+    ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
-    if n_cells == 0 {
+    let n_sub = ibox.cells();
+    if n_cells == 0 || n_sub == 0 {
         return;
     }
-    let n_groups = (n_cells as u32)
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
+    let subgrid = !(ibox.hx == 0
+        && ibox.hy == 0
+        && ibox.hz == 0
+        && ibox.inx == cfg.nx
+        && ibox.iny == cfg.ny
+        && ibox.inz == cfg.nz);
+    let n_groups = (n_sub as u32)
         .div_ceil(MAX_SPEED_WORKGROUP)
         .clamp(1, MAX_SPEED_MAX_GROUPS);
     let cube_dim = CubeDim::new_1d(MAX_SPEED_WORKGROUP);
@@ -1109,8 +1310,36 @@ pub fn enqueue_max_speed_sq(
             BufferArg::from_raw_parts(flags.clone(), n_cells),
             BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
             BufferArg::from_raw_parts(out_handle.clone(), 1),
+            cfg.nx,
+            cfg.ny,
+            ibox.hx,
+            ibox.hy,
+            ibox.hz,
+            ibox.inx,
+            ibox.iny,
+            ibox.inz,
+            subgrid,
         );
     }
+}
+
+/// Enqueues `max_speed_sq_kernel` into a caller-provided zeroed `[0_u32]` 1-element device buffer
+/// without syncing or reading back.
+pub fn enqueue_max_speed_sq(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    u: &Handle,
+    out_handle: &Handle,
+) {
+    enqueue_max_speed_sq_sub(
+        client,
+        cfg,
+        flags,
+        u,
+        out_handle,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
 }
 
 /// Decodes raw `u32` ordered bit-max output produced by `max_speed_sq_kernel` into `max |u|^2`.

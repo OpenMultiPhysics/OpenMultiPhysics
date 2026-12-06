@@ -31,7 +31,7 @@ use half::f16;
 use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S, TYPE_T};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, calc_feq_shifted, cell_dispatch, compute_neighbors, decode_ddf_elem,
+    CoreLaunchCfg, InteriorBox, box_dispatch, calc_feq_shifted, compute_neighbors, decode_ddf_elem,
     encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz, lattice_q, lattice_w,
     launch_init_equilibrium, launch_stream_collide_ext, launch_update_fields_ext,
     load_neighbor_idx, store_neighbor_idx,
@@ -172,19 +172,7 @@ pub const fn thermal_w(code: u32, i: usize) -> f32 {
 
 #[inline]
 pub(crate) fn thermal_cell_dispatch(cfg: ThermalLaunchCfg) -> (CubeCount, CubeDim) {
-    if cfg.nz <= 1 {
-        let dim = CubeDim::new_3d(32, 4, 1);
-        let count = CubeCount::Static(cfg.nx.div_ceil(32).max(1), cfg.ny.div_ceil(4).max(1), 1);
-        (count, dim)
-    } else {
-        let dim = CubeDim::new_3d(32, 4, 2);
-        let count = CubeCount::Static(
-            cfg.nx.div_ceil(32).max(1),
-            cfg.ny.div_ceil(4).max(1),
-            cfg.nz.div_ceil(2).max(1),
-        );
-        (count, dim)
-    }
+    box_dispatch(InteriorBox::full(cfg.nx, cfg.ny, cfg.nz))
 }
 
 #[inline]
@@ -400,15 +388,24 @@ pub fn thermal_stream_collide_kernel(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] parity: bool,
 ) {
-    let x = ABSOLUTE_POS_X;
-    let y = ABSOLUTE_POS_Y;
-    let z = ABSOLUTE_POS_Z;
-    if x >= nx || y >= ny || z >= nz {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
         terminate!();
     }
+    let x = hx + lx;
+    let y = hy + ly;
+    let z = hz + lz;
 
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -528,16 +525,25 @@ pub fn thermal_update_t_kernel(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] parity: bool,
     #[comptime] has_frozen: bool,
 ) {
-    let x = ABSOLUTE_POS_X;
-    let y = ABSOLUTE_POS_Y;
-    let z = ABSOLUTE_POS_Z;
-    if x >= nx || y >= ny || z >= nz {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
         terminate!();
     }
+    let x = hx + lx;
+    let y = hy + ly;
+    let z = hz + lz;
 
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -608,6 +614,12 @@ pub fn stream_collide_thermal_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] tlattice: u32,
     #[comptime] fp16s: bool,
@@ -615,12 +627,15 @@ pub fn stream_collide_thermal_kernel<F: Float>(
     #[comptime] parity: bool,
     #[comptime] has_frozen: bool,
 ) {
-    let x = ABSOLUTE_POS_X;
-    let y = ABSOLUTE_POS_Y;
-    let z = ABSOLUTE_POS_Z;
-    if x >= nx || y >= ny || z >= nz {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
         terminate!();
     }
+    let x = hx + lx;
+    let y = hy + ly;
+    let z = hz + lz;
 
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -929,6 +944,60 @@ pub fn launch_thermal_apply_boundary_equil(
     }
 }
 
+/// Dispatches one thermal Esoteric Pull stream-and-collide step over interior sub-box `ibox`
+/// at step `t`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_thermal_stream_collide_sub(
+    client: &Client,
+    cfg: ThermalLaunchCfg,
+    t: u64,
+    gi: &Handle,
+    flags: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    ibox: InteriorBox,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 || ibox.cells() == 0 {
+        return;
+    }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let frozen_handle = t_frozen.unwrap_or(t_buf);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
+    unsafe {
+        thermal_stream_collide_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(gi.clone(), q * n_cells),
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(t_buf.clone(), n_cells),
+            BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+            cfg.omega_t(),
+            cfg.nx,
+            cfg.ny,
+            cfg.nz,
+            ibox.hx,
+            ibox.hy,
+            ibox.hz,
+            ibox.inx,
+            ibox.iny,
+            ibox.inz,
+            lattice,
+            parity,
+        );
+    }
+}
+
 /// Dispatches one thermal Esoteric Pull stream-and-collide step at step `t`.
 ///
 /// When `t_frozen` is `None`, `t_buf` is passed as the read-only moving-wall reference `T_w`
@@ -944,17 +1013,51 @@ pub fn launch_thermal_stream_collide(
     t_frozen: Option<&Handle>,
     u: &Handle,
 ) {
+    launch_thermal_stream_collide_sub(
+        client,
+        cfg,
+        t,
+        gi,
+        flags,
+        t_buf,
+        t_frozen,
+        u,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Recomputes macroscopic temperature `t_buf` over interior sub-box `ibox` at step `t`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_thermal_update_t_sub(
+    client: &Client,
+    cfg: ThermalLaunchCfg,
+    t: u64,
+    gi: &Handle,
+    flags: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    ibox: InteriorBox,
+) {
     let n_cells = cfg.cells();
-    if n_cells == 0 {
+    if n_cells == 0 || ibox.cells() == 0 {
         return;
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
-    let frozen_handle = t_frozen.unwrap_or(t_buf);
-    let (cube_count, cube_dim) = thermal_cell_dispatch(cfg);
+    let (frozen_handle, has_frozen) = match t_frozen {
+        Some(h) => (h, true),
+        None => (u, false),
+    };
+    let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
-        thermal_stream_collide_kernel::launch_unchecked(
+        thermal_update_t_kernel::launch_unchecked(
             client,
             cube_count,
             cube_dim,
@@ -963,12 +1066,18 @@ pub fn launch_thermal_stream_collide(
             BufferArg::from_raw_parts(t_buf.clone(), n_cells),
             BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
             BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-            cfg.omega_t(),
             cfg.nx,
             cfg.ny,
             cfg.nz,
+            ibox.hx,
+            ibox.hy,
+            ibox.hz,
+            ibox.inx,
+            ibox.iny,
+            ibox.inz,
             lattice,
             parity,
+            has_frozen,
         );
     }
 }
@@ -989,44 +1098,22 @@ pub fn launch_thermal_update_t(
     t_frozen: Option<&Handle>,
     u: &Handle,
 ) {
-    let n_cells = cfg.cells();
-    if n_cells == 0 {
-        return;
-    }
-    let q = cfg.q();
-    let lattice = cfg.lattice_code();
-    let parity = (t & 1) != 0;
-    let (frozen_handle, has_frozen) = match t_frozen {
-        Some(h) => (h, true),
-        None => (u, false),
-    };
-    let (cube_count, cube_dim) = thermal_cell_dispatch(cfg);
-    unsafe {
-        thermal_update_t_kernel::launch_unchecked(
-            client,
-            cube_count,
-            cube_dim,
-            BufferArg::from_raw_parts(gi.clone(), q * n_cells),
-            BufferArg::from_raw_parts(flags.clone(), n_cells),
-            BufferArg::from_raw_parts(t_buf.clone(), n_cells),
-            BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
-            BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-            cfg.nx,
-            cfg.ny,
-            cfg.nz,
-            lattice,
-            parity,
-            has_frozen,
-        );
-    }
+    launch_thermal_update_t_sub(
+        client,
+        cfg,
+        t,
+        gi,
+        flags,
+        t_buf,
+        t_frozen,
+        u,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
 }
 
-/// Fused coupled hydro + thermal stream-collide step (`D2Q9+D2Q5` or `D3Q19`/`D3Q27+D3Q7`),
-/// replacing separate hydro/thermal `stream_collide` and intermediate `update_t`/`update_fields`
-/// passes inside `STEP` loops. `t_buf` and `u` remain read-only; callers run
-/// [`launch_thermal_update_t`] and [`launch_update_fields_ext`] once macroscopic outputs are needed.
+/// Fused coupled hydro + thermal stream-collide step over interior sub-box `ibox`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_stream_collide_thermal(
+pub fn launch_stream_collide_thermal_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     tcfg: ThermalLaunchCfg,
@@ -1040,6 +1127,7 @@ pub fn launch_stream_collide_thermal(
     u: &Handle,
     f_field: &Handle,
     beta: f32,
+    ibox: InteriorBox,
 ) {
     assert_eq!(
         tcfg.lattice,
@@ -1051,9 +1139,14 @@ pub fn launch_stream_collide_thermal(
         "hydro and thermal launch grids must have identical dimensions"
     );
     let n_cells = cfg.cells();
-    if n_cells == 0 {
+    if n_cells == 0 || ibox.cells() == 0 {
         return;
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
     let q = cfg.q();
     let qt = tcfg.q();
     let lattice = cfg.lattice_code();
@@ -1061,7 +1154,7 @@ pub fn launch_stream_collide_thermal(
     let parity = (t & 1) != 0;
     let frozen_handle = t_frozen.unwrap_or(t_buf);
     let has_frozen = true;
-    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
             stream_collide_thermal_kernel::launch_unchecked::<f16>(
@@ -1085,6 +1178,12 @@ pub fn launch_stream_collide_thermal(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 tlattice,
                 true,
@@ -1114,6 +1213,12 @@ pub fn launch_stream_collide_thermal(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
                 lattice,
                 tlattice,
                 false,
@@ -1123,6 +1228,44 @@ pub fn launch_stream_collide_thermal(
             );
         }
     }
+}
+
+/// Fused coupled hydro + thermal stream-collide step (`D2Q9+D2Q5` or `D3Q19`/`D3Q27+D3Q7`),
+/// replacing separate hydro/thermal `stream_collide` and intermediate `update_t`/`update_fields`
+/// passes inside `STEP` loops. `t_buf` and `u` remain read-only; callers run
+/// [`launch_thermal_update_t`] and [`launch_update_fields_ext`] once macroscopic outputs are needed.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_stream_collide_thermal(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    gi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    f_field: &Handle,
+    beta: f32,
+) {
+    launch_stream_collide_thermal_sub(
+        client,
+        cfg,
+        tcfg,
+        t,
+        fi,
+        gi,
+        flags,
+        rho_equil,
+        t_buf,
+        t_frozen,
+        u,
+        f_field,
+        beta,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
 }
 
 /// Computes `HEAT`, `BUDGET`, and `TRANGE` thermal diagnostics on the host (`omp_fluidx3d.cpp:3059-3075`).

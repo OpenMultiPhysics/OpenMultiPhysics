@@ -23,9 +23,9 @@ use half::f16;
 
 use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_MS, TYPE_S};
 use crate::kernels::core::{
-    CoreLaunchCfg, calc_feq_shifted, cell_dispatch, compute_neighbors, compute_neighbors_linear,
-    decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz,
-    lattice_q, lattice_w, load_neighbor_idx, store_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, box_dispatch, calc_feq_shifted, compute_neighbors,
+    compute_neighbors_linear, decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx,
+    lattice_cy, lattice_cz, lattice_q, lattice_w, load_neighbor_idx, store_neighbor_idx,
 };
 use crate::lattice::opposite;
 
@@ -315,14 +315,23 @@ pub fn update_moving_flags_kernel(
     nx: u32,
     ny: u32,
     nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
 ) {
-    let x = ABSOLUTE_POS_X;
-    let y = ABSOLUTE_POS_Y;
-    let z = ABSOLUTE_POS_Z;
-    if x >= nx || y >= ny || z >= nz {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
         terminate!();
     }
+    let x = hx + lx;
+    let y = hy + ly;
+    let z = hz + lz;
 
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -826,19 +835,25 @@ pub fn launch_voxelize_poly_box(
     }
 }
 
-/// Updates `TYPE_MS` flags across the entire grid for fluid cells adjacent to moving `TYPE_S` neighbors.
-pub fn launch_update_moving_flags(
+/// Updates `TYPE_MS` flags inside `ibox` for fluid cells adjacent to moving `TYPE_S` neighbors.
+pub fn launch_update_moving_flags_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     flags: &Handle,
     u: &Handle,
+    ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
-    if n_cells == 0 {
+    if n_cells == 0 || ibox.cells() == 0 {
         return;
     }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
     let lattice = cfg.lattice_code();
-    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         update_moving_flags_kernel::launch_unchecked(
             client,
@@ -849,9 +864,31 @@ pub fn launch_update_moving_flags(
             cfg.nx,
             cfg.ny,
             cfg.nz,
+            ibox.hx,
+            ibox.hy,
+            ibox.hz,
+            ibox.inx,
+            ibox.iny,
+            ibox.inz,
             lattice,
         );
     }
+}
+
+/// Updates `TYPE_MS` flags across the entire grid for fluid cells adjacent to moving `TYPE_S` neighbors.
+pub fn launch_update_moving_flags(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    u: &Handle,
+) {
+    launch_update_moving_flags_sub(
+        client,
+        cfg,
+        flags,
+        u,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
 }
 
 /// Computes Wen et al. (2014) Galilean-invariant momentum exchange over `cells[0..n_cells]`.

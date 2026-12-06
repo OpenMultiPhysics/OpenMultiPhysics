@@ -9,6 +9,7 @@
 //! - M. Lehmann, "Esoteric Pull and Esoteric Push: Two Simple In-Place Streaming
 //!   Schemes for the Lattice Boltzmann Method on GPUs," Computation 10(6), 92, 2022.
 
+pub mod domain;
 pub mod flags;
 pub mod fp16s;
 pub mod gpu;

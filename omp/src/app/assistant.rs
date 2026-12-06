@@ -19,6 +19,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Chat,
+    DesignLog,
     Settings,
     /// setup instructions: ACP, API keys, MCP clients
     Info,
@@ -385,7 +386,7 @@ impl Assistant {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
+    pub fn show(&mut self, ctx: &egui::Context, design_log: &[omp::opt::DesignLogEntry]) {
         self.poll();
         if self.chats.iter().any(|c| c.busy) {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -399,10 +400,11 @@ impl Assistant {
         super::detach::native_window(ctx, "assistant", "Assistant", [540.0, 680.0], &mut open, |ui| {
             let ctx = ui.ctx().clone();
             let ctx = &ctx;
-            self.top_bar(ui);
+            self.top_bar(ui, design_log.len());
             ui.separator();
             match self.view {
                 View::Chat => self.chat(ui, ctx),
+                View::DesignLog => self.design_log_tab(ui, design_log),
                 View::Settings => self.settings_tab(ui),
                 View::Info => self.info_tab(ui, ctx),
             }
@@ -414,8 +416,8 @@ impl Assistant {
     }
 
     /// Top bar: chat tabs (scrollable with left/right arrows when overflowing) and `+` on the left;
-    /// Settings and Info icon buttons in the upper right.
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
+    /// Design Log, Settings and Info buttons in the upper right.
+    fn top_bar(&mut self, ui: &mut egui::Ui, log_count: usize) {
         let mut close_idx: Option<usize> = None;
         let mut add_chat = false;
         let mut start_rename: Option<(u64, String)> = None;
@@ -426,7 +428,7 @@ impl Assistant {
         const SCROLL_STEP: f32 = 120.0;
 
         ui.horizontal(|ui| {
-            let right_w = 64.0;
+            let right_w = if log_count > 0 { 184.0 } else { 158.0 };
             let plus_w = 28.0;
             let arrows_w = if overflow { 52.0 } else { 0.0 };
             let tabs_w = (ui.available_width() - right_w - plus_w - arrows_w).max(60.0);
@@ -531,6 +533,15 @@ impl Assistant {
                 let settings_on = self.view == View::Settings;
                 if ui.add(egui::Button::new(icons::atom(ic::SETTINGS)).selected(settings_on).frame_when_inactive(settings_on)).on_hover_text("Settings").clicked() {
                     self.view = if settings_on { View::Chat } else { View::Settings };
+                }
+                let log_on = self.view == View::DesignLog;
+                let log_label = if log_count > 0 { format!("Design Log ({log_count})") } else { "Design Log".to_string() };
+                if ui
+                    .add(egui::Button::new((icons::atom_sized(ic::BOOK, 13.0), RichText::new(log_label).size(12.5))).selected(log_on).frame_when_inactive(log_on))
+                    .on_hover_text("Engineering Design Log (immutable traceability of DOE, optimization, surrogates, MC, verification & apply)")
+                    .clicked()
+                {
+                    self.view = if log_on { View::Chat } else { View::DesignLog };
                 }
             });
         });
@@ -1042,6 +1053,74 @@ impl Assistant {
                 Some(p) => ui.colored_label(Color32::from_rgb(120, 200, 120), format!("found: {p}")),
                 None => ui.colored_label(Color32::from_rgb(235, 100, 80), missing),
             };
+        });
+    }
+
+    /// Immutable Engineering Design Log timeline (DOE, Optimization, Surrogate, Verify, MC, Apply).
+    fn design_log_tab(&mut self, ui: &mut egui::Ui, log: &[omp::opt::DesignLogEntry]) {
+        let dark = ui.visuals().dark_mode;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Engineering Design Log ({})", log.len())).strong());
+            ui.label(RichText::new("Immutable audit trail · true physics vs surrogate predictions").small().weak());
+        });
+        ui.add_space(4.0);
+        if log.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("No design-space stages recorded yet.").weak());
+                ui.label(RichText::new("Run DOE, Optimization, Surrogate training, Verification, Monte Carlo UQ, or Apply Design to record entries here.").small().weak());
+            });
+            return;
+        }
+        egui::ScrollArea::vertical().id_salt("assistant_design_log").auto_shrink([false; 2]).show(ui, |ui| {
+            egui::Grid::new("assistant_design_log_grid")
+                .striped(true)
+                .num_columns(4)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Time").small().strong());
+                    ui.label(RichText::new("Stage").small().strong());
+                    ui.label(RichText::new("Status").small().strong());
+                    ui.label(RichText::new("Summary").small().strong());
+                    ui.end_row();
+                    for entry in log.iter().rev() {
+                        ui.label(RichText::new(&entry.timestamp).monospace().small().weak());
+                        let stage_bg = if dark { Color32::from_rgb(48, 56, 72) } else { Color32::from_rgb(228, 234, 244) };
+                        egui::Frame::new()
+                            .fill(stage_bg)
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&entry.stage).small().strong());
+                            });
+                        let (badge_txt, badge_fg, badge_bg) = if entry.verified {
+                            if dark {
+                                ("✓ Verified", Color32::from_rgb(130, 220, 145), Color32::from_rgb(28, 62, 36))
+                            } else {
+                                ("✓ Verified", Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224))
+                            }
+                        } else if entry.stage.eq_ignore_ascii_case("Surrogate") || entry.stage.eq_ignore_ascii_case("Screen") {
+                            if dark {
+                                ("~ Surrogate", Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22))
+                            } else {
+                                ("~ Surrogate", Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206))
+                            }
+                        } else if dark {
+                            ("○ Setup", Color32::from_rgb(180, 195, 220), Color32::from_rgb(44, 50, 64))
+                        } else {
+                            ("○ Setup", Color32::from_rgb(70, 82, 104), Color32::from_rgb(232, 236, 244))
+                        };
+                        egui::Frame::new()
+                            .fill(badge_bg)
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(badge_txt).small().strong().color(badge_fg));
+                            });
+                        ui.add(egui::Label::new(RichText::new(&entry.summary).small()).wrap().selectable(true));
+                        ui.end_row();
+                    }
+                });
         });
     }
 

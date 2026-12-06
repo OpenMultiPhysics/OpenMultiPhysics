@@ -1,0 +1,2038 @@
+//! Design Space post-processor for DOE, parametric optimization, surrogate response surfaces,
+//! and Monte Carlo uncertainty quantification (`RTab::DesignSpace`).
+
+use super::theme;
+use super::viewkit::{self, fmt2, fmt_time, fmt_unit};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke, StrokeKind, Vec2};
+use egui_plot::{Bar, BarChart, GridMark, Line, LineStyle, MarkerShape, PlotPoint, PlotPoints, Points, Polygon};
+use omp::opt::gp::{GaussianProcess, MeanKind};
+use omp::opt::mc::pearson_r;
+use omp::opt::schema::{Candidate, EvalStatus, KpiStats, MonteCarloResult, OptimizationResult, SurrogateDiagnostics};
+
+/// User actions emitted from the Design Space candidate action bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesignSpaceAction {
+    ApplyToModel(usize),
+    AddAsCase(usize),
+    InspectFull(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DsTab {
+    #[default]
+    Convergence,
+    Pareto,
+    Parallel,
+    PairMatrix,
+    Sensitivity,
+    ResponseSurface,
+    MonteCarlo,
+}
+
+impl DsTab {
+    const ALL: [DsTab; 7] = [
+        DsTab::Convergence,
+        DsTab::Pareto,
+        DsTab::Parallel,
+        DsTab::PairMatrix,
+        DsTab::Sensitivity,
+        DsTab::ResponseSurface,
+        DsTab::MonteCarlo,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            DsTab::Convergence => "Convergence",
+            DsTab::Pareto => "Pareto Front",
+            DsTab::Parallel => "Parallel Coords",
+            DsTab::PairMatrix => "Pair Matrix",
+            DsTab::Sensitivity => "Sensitivity",
+            DsTab::ResponseSurface => "Response Surface",
+            DsTab::MonteCarlo => "Monte Carlo",
+        }
+    }
+}
+
+struct GpCache {
+    opt_ptr: usize,
+    n_cands: usize,
+    obj_idx: usize,
+    gp: Result<GaussianProcess, String>,
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    subsampled_from: Option<usize>,
+    grid_key: Option<(usize, usize, Vec<u64>)>,
+    grid_mean: Vec<f64>,
+}
+
+pub struct DesignSpaceView {
+    pub tab: DsTab,
+    pub selected_cand: Option<usize>,
+    reset: bool,
+    // Pareto controls
+    pareto_x: usize,
+    pareto_y: usize,
+    pareto_color: usize,
+    pareto_show_infeasible: bool,
+    // Parallel coordinates brushing
+    pc_filters: Vec<[f64; 2]>,
+    pc_include_infeasible: bool,
+    // Pair matrix axes (indices into vars ++ objs)
+    pm_axes: Vec<usize>,
+    // Sensitivity & MC controls
+    mc_kpi: usize,
+    mc_band: usize,
+    // Response surface controls & cached GP
+    rs_obj: usize,
+    rs_x_var: usize,
+    rs_y_var: usize,
+    rs_2d: bool,
+    rs_fixed: Vec<f64>,
+    gp_cache: Option<GpCache>,
+}
+
+impl Default for DesignSpaceView {
+    fn default() -> Self {
+        Self {
+            tab: DsTab::Convergence,
+            selected_cand: None,
+            reset: false,
+            pareto_x: 0,
+            pareto_y: 1,
+            pareto_color: 0,
+            pareto_show_infeasible: true,
+            pc_filters: Vec::new(),
+            pc_include_infeasible: false,
+            pm_axes: Vec::new(),
+            mc_kpi: 0,
+            mc_band: 0,
+            rs_obj: 0,
+            rs_x_var: 0,
+            rs_y_var: 1,
+            rs_2d: false,
+            rs_fixed: Vec::new(),
+            gp_cache: None,
+        }
+    }
+}
+
+impl DesignSpaceView {
+    /// Resets the bounds of all Design Space plots back to their data.
+    pub fn reset_views(&mut self) {
+        self.reset = true;
+    }
+
+    pub fn sync_opt(&mut self, opt: Option<&OptimizationResult>) {
+        self.gp_cache = None;
+        let Some(opt) = opt else {
+            self.selected_cand = None;
+            return;
+        };
+        self.selected_cand = opt.best_index.or_else(|| opt.pareto_indices.first().copied()).or_else(|| {
+            opt.candidates
+                .iter()
+                .position(|c| matches!(c.status, EvalStatus::Ok))
+        });
+        let total_axes = opt.var_names.len() + opt.obj_names.len();
+        self.pareto_x = 0;
+        self.pareto_y = if opt.obj_names.len() >= 2 {
+            1
+        } else if total_axes >= 2 {
+            opt.obj_names.len()
+        } else {
+            0
+        };
+        self.pareto_color = 0;
+        self.pc_filters = vec![[0.0, 1.0]; total_axes + opt.con_names.len()];
+        self.pm_axes = (0..total_axes.min(5)).collect();
+        self.rs_obj = 0;
+        self.rs_x_var = 0;
+        self.rs_y_var = usize::from(opt.var_names.len() > 1);
+        self.rs_2d = opt.var_names.len() >= 2;
+        self.init_rs_fixed(opt);
+        if matches!(self.tab, DsTab::Sensitivity | DsTab::MonteCarlo) {
+            self.tab = DsTab::Convergence;
+        }
+    }
+
+    pub fn sync_mc(&mut self, mc: Option<&MonteCarloResult>) {
+        self.mc_kpi = 0;
+        self.mc_band = 0;
+        if let Some(mc) = mc {
+            let has_sobol_or_prcc = mc.stats.iter().any(|s| !s.sensitivities.is_empty());
+            if !matches!(self.tab, DsTab::Sensitivity | DsTab::MonteCarlo) {
+                self.tab = if !mc.stats.is_empty() {
+                    DsTab::MonteCarlo
+                } else if has_sobol_or_prcc {
+                    DsTab::Sensitivity
+                } else {
+                    self.tab
+                };
+            }
+        }
+    }
+
+    fn init_rs_fixed(&mut self, opt: &OptimizationResult) {
+        let d = opt.var_names.len();
+        self.rs_fixed = vec![0.0; d];
+        if let Some(ref_cand) = opt
+            .best_index
+            .and_then(|i| opt.candidates.get(i))
+            .or_else(|| opt.candidates.iter().find(|c| matches!(c.status, EvalStatus::Ok)))
+        {
+            for j in 0..d {
+                self.rs_fixed[j] = ref_cand.params.get(j).copied().unwrap_or(0.0);
+            }
+        }
+    }
+
+    pub fn tree_summary(
+        &mut self,
+        ui: &mut egui::Ui,
+        opt: Option<&OptimizationResult>,
+        mc: Option<&MonteCarloResult>,
+    ) {
+        ui.label(RichText::new("Design Space").strong());
+        if let Some(opt) = opt {
+            let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
+            let n_feas = opt
+                .candidates
+                .iter()
+                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                .count();
+            egui::CollapsingHeader::new(RichText::new("Optimization / DOE").strong())
+                .id_salt("ds_tree_opt")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(format!("Method: {}", opt.method_used)).small());
+                    ui.label(RichText::new(format!("Evaluations: {} ({n_ok} ok, {n_feas} feasible)", opt.candidates.len())).small());
+                    ui.label(RichText::new(format!("Pareto points: {}", opt.pareto_indices.len())).small());
+                    ui.label(RichText::new(format!("Wall time: {}", fmt_time(opt.wall_time))).small());
+                    if let Some(reason) = &opt.stopped_reason {
+                        ui.label(RichText::new(format!("Stopped: {reason}")).small().weak());
+                    }
+                    if let Some(bi) = opt.best_index
+                        && let Some(c) = opt.candidates.get(bi)
+                    {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Best: #{}", c.id)).strong().small());
+                            if ui.small_button("Select").clicked() {
+                                self.selected_cand = Some(bi);
+                            }
+                        });
+                        for (j, name) in opt.var_names.iter().enumerate() {
+                            if let Some(&v) = c.params.get(j) {
+                                let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                                ui.label(RichText::new(format!("  {name} = {}", fmt_unit(v, u))).small());
+                            }
+                        }
+                        for (k, name) in opt.obj_names.iter().enumerate() {
+                            if let Some(&v) = c.objectives.get(k) {
+                                let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+                                ui.label(RichText::new(format!("  {name} = {}", fmt_unit(v, u))).small());
+                            }
+                        }
+                    }
+                });
+        }
+        if let Some(mc) = mc {
+            egui::CollapsingHeader::new(RichText::new("Monte Carlo UQ").strong())
+                .id_salt("ds_tree_mc")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(format!("Samples: {} ({} feasible, {} failed)", mc.samples_x.len(), mc.n_feasible, mc.n_failed)).small());
+                    ui.label(RichText::new(format!("Pf: {:.3}% (95% CI [{:.3}%, {:.3}%])", mc.pf * 100.0, mc.pf_ci95[0] * 100.0, mc.pf_ci95[1] * 100.0)).small());
+                    if let Some(pf_p) = mc.pf_pessimistic {
+                        ui.label(RichText::new(format!("Pessimistic Pf: {:.3}%", pf_p * 100.0)).small());
+                    }
+                    ui.label(RichText::new(format!("Reliability β: {}", fmt2(mc.reliability_beta))).small());
+                    ui.label(RichText::new(format!("Wall time: {}", fmt_time(mc.wall_time))).small());
+                    if let Some(reason) = &mc.stopped_reason {
+                        ui.label(RichText::new(format!("Stopped: {reason}")).small().weak());
+                    }
+                    for s in &mc.stats {
+                        ui.label(RichText::new(format!("  {}: {} ± {}", s.name, fmt_unit(s.mean, &s.unit), fmt2(s.std))).small());
+                    }
+                });
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        opt: Option<&OptimizationResult>,
+        mc: Option<&MonteCarloResult>,
+    ) -> Option<DesignSpaceAction> {
+        let mut action = None;
+        if opt.is_none() && mc.is_none() {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("No optimization or Monte Carlo results yet — configure and run from Cases.").weak());
+            });
+            return None;
+        }
+
+        // Auto-switch away from unavailable sub-tabs
+        let tab_ok = |t: DsTab| match t {
+            DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface => opt.is_some(),
+            DsTab::Sensitivity | DsTab::MonteCarlo => mc.is_some(),
+        };
+        if !tab_ok(self.tab) {
+            self.tab = if opt.is_some() { DsTab::Convergence } else { DsTab::MonteCarlo };
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            for t in DsTab::ALL {
+                if !tab_ok(t) {
+                    continue;
+                }
+                if ui.selectable_label(self.tab == t, t.label()).clicked() {
+                    self.tab = t;
+                }
+            }
+        });
+        ui.separator();
+
+        // Direct Action Bar when a candidate is selected in opt_result
+        if let Some(opt) = opt
+            && let Some(idx) = self.selected_cand
+            && let Some(cand) = opt.candidates.get(idx)
+        {
+            action = self.candidate_action_bar(ui, opt, idx, cand);
+            ui.separator();
+        }
+
+        match self.tab {
+            DsTab::Convergence => {
+                if let Some(opt) = opt {
+                    self.show_convergence(ui, opt, mc);
+                }
+            }
+            DsTab::Pareto => {
+                if let Some(opt) = opt {
+                    self.show_pareto(ui, opt);
+                }
+            }
+            DsTab::Parallel => {
+                if let Some(opt) = opt {
+                    self.show_parallel(ui, opt);
+                }
+            }
+            DsTab::PairMatrix => {
+                if let Some(opt) = opt {
+                    self.show_pair_matrix(ui, opt);
+                }
+            }
+            DsTab::Sensitivity => {
+                if let Some(mc) = mc {
+                    self.show_sensitivity(ui, mc);
+                }
+            }
+            DsTab::ResponseSurface => {
+                if let Some(opt) = opt {
+                    self.show_response_surface(ui, opt);
+                }
+            }
+            DsTab::MonteCarlo => {
+                if let Some(mc) = mc {
+                    self.show_monte_carlo(ui, mc);
+                }
+            }
+        }
+        self.reset = false;
+
+        action
+    }
+
+    fn candidate_action_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        opt: &OptimizationResult,
+        idx: usize,
+        cand: &Candidate,
+    ) -> Option<DesignSpaceAction> {
+        let mut action = None;
+        let dark = ui.visuals().dark_mode;
+        let ok = matches!(cand.status, EvalStatus::Ok);
+        let fill = theme::card_fill(dark, false);
+        let stroke = theme::card_stroke(dark);
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Selected Candidate #{}", cand.id)).strong());
+                    if !ok {
+                        ui.colored_label(theme::error(dark), "Failed");
+                    } else if cand.feasible {
+                        ui.colored_label(
+                            if dark { Color32::from_rgb(110, 210, 125) } else { Color32::from_rgb(25, 130, 55) },
+                            "Feasible",
+                        );
+                    } else {
+                        ui.colored_label(theme::warn(dark), format!("Infeasible (viol = {})", fmt2(cand.max_violation)));
+                    }
+                    if opt.pareto_indices.contains(&idx) {
+                        ui.colored_label(theme::accent(dark), "★ Pareto");
+                    }
+                    ui.separator();
+                    let params_summary: Vec<String> = opt
+                        .var_names
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, n)| {
+                            cand.params.get(j).map(|&v| {
+                                let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                                format!("{n}={}", fmt_unit(v, u))
+                            })
+                        })
+                        .collect();
+                    ui.label(RichText::new(params_summary.join(", ")).small());
+                    if !cand.objectives.is_empty() {
+                        ui.separator();
+                        let objs_summary: Vec<String> = opt
+                            .obj_names
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(k, n)| {
+                                cand.objectives.get(k).map(|&v| {
+                                    let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+                                    format!("{n}={}", fmt_unit(v, u))
+                                })
+                            })
+                            .collect();
+                        ui.label(RichText::new(objs_summary.join(", ")).small().strong());
+                    }
+                    ui.separator();
+                    if ui.button("Apply design to model").on_hover_text("Write this candidate's design variables into Case Setup (undoable)").clicked() {
+                        action = Some(DesignSpaceAction::ApplyToModel(idx));
+                    }
+                    if ui.button("Add as Case").on_hover_text("Append a new case in Case Setup with these design parameters").clicked() {
+                        action = Some(DesignSpaceAction::AddAsCase(idx));
+                    }
+                    if ui.button("Inspect full 3D/CFD results").on_hover_text("Re-run this single design with full 3D animation, fields, and CFD outputs").clicked() {
+                        action = Some(DesignSpaceAction::InspectFull(idx));
+                    }
+                });
+            });
+        action
+    }
+
+    // --------------------------------------------------------------------------------- Convergence
+
+    fn show_convergence(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult, mc: Option<&MonteCarloResult>) {
+        let dark = ui.visuals().dark_mode;
+        let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
+        let n_feas = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible).count();
+        let n_fail = opt.candidates.len().saturating_sub(n_ok);
+
+        egui::ScrollArea::vertical().id_salt("ds_conv_scroll").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                stat_card(ui, "Method", &opt.method_used, &format!("Wall: {}", fmt_time(opt.wall_time)));
+                stat_card(ui, "Evaluations", &opt.candidates.len().to_string(), &format!("{n_ok} ok · {n_feas} feasible · {n_fail} failed"));
+                stat_card(ui, "Pareto Set", &opt.pareto_indices.len().to_string(), "non-dominated feasible");
+                if let Some(bi) = opt.best_index
+                    && let Some(c) = opt.candidates.get(bi)
+                {
+                    let best_txt = opt
+                        .obj_names
+                        .first()
+                        .zip(c.objectives.first())
+                        .map(|(n, &v)| {
+                            let u = opt.obj_units.first().map(|s| s.as_str()).unwrap_or("");
+                            format!("{n}: {}", fmt_unit(v, u))
+                        })
+                        .unwrap_or_else(|| format!("#{}", c.id));
+                    stat_card(ui, &format!("Best (#{})", c.id), &best_txt, if c.feasible { "feasible" } else { "best infeasible" });
+                }
+            });
+            ui.add_space(8.0);
+
+            if !opt.convergence.is_empty() {
+                let obj0_name = opt.obj_names.first().map(|s| s.as_str()).unwrap_or("Objective");
+                let obj0_unit = opt.obj_units.first().map(|s| s.as_str()).unwrap_or("");
+                let ys = viewkit::UnitSel::get(ui.ctx(), obj0_unit);
+                let pts: Vec<[f64; 2]> = opt
+                    .convergence
+                    .iter()
+                    .filter(|(_, y)| y.is_finite())
+                    .map(|&(id, y)| [id as f64, ys.v(y)])
+                    .collect();
+                let h = 280.0_f32.min((ui.available_height() * 0.45).max(180.0));
+                let col = theme::accent(dark);
+                let mut plot = viewkit::with_legend(ui, viewkit::plot(("opt_conv_plot", &ys.shown)).height(h));
+                if self.reset {
+                    plot = plot.reset();
+                }
+                let resp = plot.show(ui, |pu| {
+                    let mut hv = viewkit::Hover::begin(pu, None);
+                    hv.line(pu, "Best feasible objective", col, 2.2, LineStyle::Solid, &ys.shown, pts.clone());
+                    pu.points(Points::new("Improvements", pts).radius(3.5).color(col));
+                    hv
+                });
+                resp.inner.paint(ui, &resp.transform, "Evaluation", "");
+                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("Evaluation", "")), Some((obj0_name, obj0_unit)));
+                ui.add_space(8.0);
+            } else {
+                ui.label(RichText::new("No scalar convergence trace recorded (DOE or no feasible objective improvements yet).").weak());
+                ui.add_space(6.0);
+            }
+
+            // Surrogate diagnostics
+            let all_diag: Vec<&SurrogateDiagnostics> = opt
+                .surrogate_diag
+                .iter()
+                .chain(mc.iter().flat_map(|m| m.surrogate_diag.iter()))
+                .collect();
+            if !all_diag.is_empty() {
+                draw_surrogate_diag(ui, "ds_diag_grid", &all_diag, dark);
+                ui.add_space(6.0);
+            }
+
+            if !opt.log.is_empty() {
+                egui::CollapsingHeader::new(RichText::new(format!("Design Log ({})", opt.log.len())).strong())
+                    .id_salt("ds_opt_log")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::Grid::new("ds_log_grid").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                            for entry in &opt.log {
+                                ui.label(RichText::new(&entry.timestamp).monospace().small().weak());
+                                ui.label(RichText::new(&entry.stage).strong().small());
+                                ui.label(RichText::new(&entry.summary).small());
+                                ui.label(if entry.verified { "✓" } else { "○" });
+                                ui.end_row();
+                            }
+                        });
+                    });
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------------- Pareto Front
+
+    fn axis_count(opt: &OptimizationResult) -> usize {
+        opt.obj_names.len() + opt.var_names.len() + 1
+    }
+
+    fn axis_label(opt: &OptimizationResult, idx: usize) -> (String, String) {
+        let no = opt.obj_names.len();
+        let nv = opt.var_names.len();
+        if idx < no {
+            (opt.obj_names[idx].clone(), opt.obj_units.get(idx).cloned().unwrap_or_default())
+        } else if idx - no < nv {
+            let vi = idx - no;
+            (opt.var_names[vi].clone(), opt.var_units.get(vi).cloned().unwrap_or_default())
+        } else {
+            ("Max violation".into(), String::new())
+        }
+    }
+
+    fn axis_value(opt: &OptimizationResult, cand: &Candidate, idx: usize) -> f64 {
+        let no = opt.obj_names.len();
+        let nv = opt.var_names.len();
+        if idx < no {
+            cand.objectives.get(idx).copied().unwrap_or(f64::NAN)
+        } else if idx - no < nv {
+            cand.params.get(idx - no).copied().unwrap_or(f64::NAN)
+        } else {
+            cand.max_violation
+        }
+    }
+
+    fn show_pareto(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
+        let n_axes = Self::axis_count(opt);
+        if n_axes == 0 || opt.candidates.is_empty() {
+            ui.label(RichText::new("No candidates or axes to display.").weak());
+            return;
+        }
+        self.pareto_x = self.pareto_x.min(n_axes - 1);
+        self.pareto_y = self.pareto_y.min(n_axes - 1);
+        self.pareto_color = self.pareto_color.min(n_axes - 1);
+
+        ui.horizontal_wrapped(|ui| {
+            let axis_text = |i: usize| {
+                let (n, u) = Self::axis_label(opt, i);
+                if u.is_empty() { n } else { format!("{n} [{u}]") }
+            };
+            ui.label("X:");
+            egui::ComboBox::from_id_salt("pareto_x")
+                .selected_text(axis_text(self.pareto_x))
+                .show_ui(ui, |ui| {
+                    for i in 0..n_axes {
+                        ui.selectable_value(&mut self.pareto_x, i, axis_text(i));
+                    }
+                });
+            ui.label("Y:");
+            egui::ComboBox::from_id_salt("pareto_y")
+                .selected_text(axis_text(self.pareto_y))
+                .show_ui(ui, |ui| {
+                    for i in 0..n_axes {
+                        ui.selectable_value(&mut self.pareto_y, i, axis_text(i));
+                    }
+                });
+            ui.label("Color:");
+            egui::ComboBox::from_id_salt("pareto_c")
+                .selected_text(axis_text(self.pareto_color))
+                .show_ui(ui, |ui| {
+                    for i in 0..n_axes {
+                        ui.selectable_value(&mut self.pareto_color, i, axis_text(i));
+                    }
+                });
+            ui.checkbox(&mut self.pareto_show_infeasible, "Show infeasible");
+            ui.label(RichText::new("Click a point to select candidate").small().weak());
+        });
+
+        let (x_name, x_unit) = Self::axis_label(opt, self.pareto_x);
+        let (y_name, y_unit) = Self::axis_label(opt, self.pareto_y);
+        let (c_name, c_unit) = Self::axis_label(opt, self.pareto_color);
+        let xs = viewkit::UnitSel::get(ui.ctx(), &x_unit);
+        let ys = viewkit::UnitSel::get(ui.ctx(), &y_unit);
+        let cs = viewkit::UnitSel::get(ui.ctx(), &c_unit);
+
+        let mut c_min = f64::INFINITY;
+        let mut c_max = f64::NEG_INFINITY;
+        let mut plotted: Vec<(usize, [f64; 2], f64, bool, bool)> = Vec::new();
+        for (i, c) in opt.candidates.iter().enumerate() {
+            if !matches!(c.status, EvalStatus::Ok) {
+                continue;
+            }
+            if !self.pareto_show_infeasible && !c.feasible {
+                continue;
+            }
+            let raw_x = Self::axis_value(opt, c, self.pareto_x);
+            let raw_y = Self::axis_value(opt, c, self.pareto_y);
+            let raw_c = Self::axis_value(opt, c, self.pareto_color);
+            if !raw_x.is_finite() || !raw_y.is_finite() {
+                continue;
+            }
+            let xv = xs.v(raw_x);
+            let yv = ys.v(raw_y);
+            let cv = if raw_c.is_finite() { cs.v(raw_c) } else { f64::NAN };
+            if c.feasible && cv.is_finite() {
+                c_min = c_min.min(cv);
+                c_max = c_max.max(cv);
+            }
+            let is_pareto = opt.pareto_indices.contains(&i);
+            plotted.push((i, [xv, yv], cv, c.feasible, is_pareto));
+        }
+
+        let dark = ui.visuals().dark_mode;
+        let h = ui.available_height().max(260.0);
+        let mut pareto_line: Vec<[f64; 2]> = opt
+            .pareto_indices
+            .iter()
+            .filter_map(|&i| {
+                let c = opt.candidates.get(i)?;
+                let x = Self::axis_value(opt, c, self.pareto_x);
+                let y = Self::axis_value(opt, c, self.pareto_y);
+                (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
+            })
+            .collect();
+        pareto_line.sort_by(|a, b| a[0].total_cmp(&b[0]));
+
+        let infeas_pts: Vec<[f64; 2]> = plotted.iter().filter(|p| !p.3).map(|p| p.1).collect();
+        let feas_non_p: Vec<[f64; 2]> = plotted.iter().filter(|p| p.3 && !p.4).map(|p| p.1).collect();
+        let pareto_pts: Vec<[f64; 2]> = plotted.iter().filter(|p| p.4).map(|p| p.1).collect();
+        let sel_pt: Vec<[f64; 2]> = self
+            .selected_cand
+            .and_then(|si| plotted.iter().find(|p| p.0 == si).map(|p| vec![p.1]))
+            .unwrap_or_default();
+
+        let pareto_col = if dark { Color32::from_rgb(255, 190, 60) } else { Color32::from_rgb(210, 110, 10) };
+        let feas_col = theme::accent(dark);
+        let infeas_col = Color32::from_gray(if dark { 110 } else { 155 });
+
+        let has_colorbar = c_max > c_min && c_min.is_finite() && c_max.is_finite();
+        let mut plot = viewkit::plot(("opt_pareto_plot", self.pareto_x, self.pareto_y, &xs.shown, &ys.shown)).height(h);
+        if self.reset {
+            plot = plot.reset();
+        }
+        // Keep the series legend in the top-left when the color bar occupies the top-right.
+        let plot = if has_colorbar {
+            if viewkit::legend_on(ui.ctx()) {
+                plot.legend(egui_plot::Legend::default().position(egui_plot::Corner::LeftTop))
+            } else {
+                plot
+            }
+        } else {
+            viewkit::with_legend(ui, plot)
+        };
+        let resp = plot.show(ui, |pu| {
+                viewkit::axis_input(pu, [true, true]);
+                if !infeas_pts.is_empty() {
+                    pu.points(
+                        Points::new("Infeasible", infeas_pts)
+                            .shape(MarkerShape::Cross)
+                            .radius(4.0)
+                            .color(infeas_col),
+                    );
+                }
+                if !feas_non_p.is_empty() {
+                    pu.points(
+                        Points::new("Feasible", feas_non_p)
+                            .shape(MarkerShape::Circle)
+                            .radius(4.0)
+                            .color(feas_col.gamma_multiply(0.7)),
+                    );
+                }
+                if pareto_line.len() >= 2 {
+                    pu.line(
+                        Line::new("Pareto front", pareto_line)
+                            .color(pareto_col)
+                            .width(1.8),
+                    );
+                }
+                if !pareto_pts.is_empty() {
+                    pu.points(
+                        Points::new("Pareto optimal", pareto_pts)
+                            .shape(MarkerShape::Diamond)
+                            .radius(6.0)
+                            .color(pareto_col),
+                    );
+                }
+                if !sel_pt.is_empty() {
+                    pu.points(
+                        Points::new("Selected", sel_pt)
+                            .shape(MarkerShape::Asterisk)
+                            .radius(8.5)
+                            .color(Color32::from_rgb(235, 80, 90)),
+                    );
+                }
+            });
+
+        // Paint color-mapped feasible dots & color bar when metric varies
+        let frame = *resp.transform.frame();
+        if c_max > c_min && c_min.is_finite() && c_max.is_finite() {
+            let painter = ui.painter_at(frame);
+            for &(idx, pt, cv, feas, is_p) in &plotted {
+                if !feas || !cv.is_finite() {
+                    continue;
+                }
+                let t = ((cv - c_min) / (c_max - c_min)).clamp(0.0, 1.0) as f32;
+                let col = colormap(t);
+                let screen = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
+                let r = if is_p { 5.5 } else { 4.2 };
+                painter.circle_filled(screen, r, col);
+                if Some(idx) == self.selected_cand {
+                    painter.circle_stroke(screen, 8.0, Stroke::new(2.0, Color32::from_rgb(235, 80, 90)));
+                } else if is_p {
+                    painter.circle_stroke(screen, r + 1.0, Stroke::new(1.3, pareto_col));
+                }
+            }
+            let (_, tc, _) = viewkit::theme(dark);
+            let clbl = if cs.shown.is_empty() { c_name } else { format!("{c_name} [{}]", cs.shown) };
+            viewkit::legend(&painter, frame, &clbl, c_min as f32, c_max as f32, tc, &|v| {
+                let t = ((v as f64 - c_min) / (c_max - c_min)).clamp(0.0, 1.0) as f32;
+                colormap(t)
+            });
+        }
+
+        // Hover tooltip & click-to-select
+        let ptr = resp.response.hover_pos().filter(|p| frame.contains(*p));
+        let nearest = ptr.and_then(|p| {
+            plotted
+                .iter()
+                .map(|&(idx, pt, _, _, _)| {
+                    let s = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
+                    (idx, s.distance(p))
+                })
+                .filter(|(_, d)| *d <= 18.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(idx, _)| idx)
+        });
+
+        if resp.response.clicked()
+            && !resp.response.dragged()
+            && let Some(idx) = nearest
+        {
+            self.selected_cand = Some(idx);
+        }
+
+        if let Some(idx) = nearest
+            && let Some(p) = ptr
+            && let Some(c) = opt.candidates.get(idx)
+        {
+            let txt = format_candidate_tooltip(ui.ctx(), opt, idx, c);
+            viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), p, &txt, dark);
+        }
+
+        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((&x_name, &x_unit)), Some((&y_name, &y_unit)));
+    }
+
+    // ------------------------------------------------------------------------ Parallel Coordinates
+
+    fn show_parallel(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
+        let nv = opt.var_names.len();
+        let no = opt.obj_names.len();
+        let nc = opt.con_names.len();
+        let m = nv + no + nc;
+        if m == 0 || opt.candidates.is_empty() {
+            ui.label(RichText::new("No variables/objectives to plot.").weak());
+            return;
+        }
+        if self.pc_filters.len() != m {
+            self.pc_filters = vec![[0.0, 1.0]; m];
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.pc_include_infeasible, "Include infeasible");
+            if ui.button("Reset axis filters").clicked() {
+                self.pc_filters.fill([0.0, 1.0]);
+            }
+            ui.label(RichText::new("Drag sliders below each axis to brush feasible trade-offs; click a line to select candidate").small().weak());
+        });
+
+        let get_val = |c: &Candidate, a: usize| -> f64 {
+            if a < nv {
+                c.params.get(a).copied().unwrap_or(f64::NAN)
+            } else if a - nv < no {
+                c.objectives.get(a - nv).copied().unwrap_or(f64::NAN)
+            } else {
+                c.constraints.get(a - nv - no).copied().unwrap_or(f64::NAN)
+            }
+        };
+        let get_name = |a: usize| -> String {
+            if a < nv {
+                opt.var_names[a].clone()
+            } else if a - nv < no {
+                opt.obj_names[a - nv].clone()
+            } else {
+                opt.con_names[a - nv - no].clone()
+            }
+        };
+
+        let ok_cands: Vec<(usize, &Candidate)> = opt
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c.status, EvalStatus::Ok) && (self.pc_include_infeasible || c.feasible))
+            .collect();
+        if ok_cands.is_empty() {
+            ui.label(RichText::new("No matching candidates (try enabling 'Include infeasible').").weak());
+            return;
+        }
+
+        let mut mins = vec![f64::INFINITY; m];
+        let mut maxs = vec![f64::NEG_INFINITY; m];
+        for &(_, c) in &ok_cands {
+            for a in 0..m {
+                let v = get_val(c, a);
+                if v.is_finite() {
+                    mins[a] = mins[a].min(v);
+                    maxs[a] = maxs[a].max(v);
+                }
+            }
+        }
+        for a in 0..m {
+            if !mins[a].is_finite() {
+                mins[a] = 0.0;
+                maxs[a] = 1.0;
+            } else if (maxs[a] - mins[a]).abs() <= 1e-15 {
+                mins[a] -= 0.5;
+                maxs[a] += 0.5;
+            }
+        }
+
+        let norm_val = |c: &Candidate, a: usize| -> f64 {
+            let v = get_val(c, a);
+            if !v.is_finite() {
+                0.5
+            } else {
+                ((v - mins[a]) / (maxs[a] - mins[a])).clamp(0.0, 1.0)
+            }
+        };
+
+        let dark = ui.visuals().dark_mode;
+        let (bg, tc, wall) = viewkit::theme(dark);
+        let plot_h = (ui.available_height() - 95.0).max(180.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), egui::Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(4), bg);
+        painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, wall.gamma_multiply(0.3)), StrokeKind::Inside);
+
+        let pad_x = 48.0;
+        let pad_top = 28.0;
+        let pad_bot = 24.0;
+        let x_of = |a: usize| -> f32 {
+            if m <= 1 {
+                rect.center().x
+            } else {
+                rect.left() + pad_x + (a as f32 / (m - 1) as f32) * (rect.width() - 2.0 * pad_x).max(20.0)
+            }
+        };
+        let y_of = |frac: f64| -> f32 {
+            let top = rect.top() + pad_top;
+            let bot = rect.bottom() - pad_bot;
+            bot - (frac as f32) * (bot - top).max(10.0)
+        };
+
+        let mut matching_count = 0usize;
+        let mut polylines: Vec<(usize, Vec<Pos2>)> = Vec::with_capacity(ok_cands.len());
+
+        // Draw non-matching / infeasible first, then matching, then Pareto, then selected
+        let mut layers: Vec<(u8, usize, Vec<Pos2>, Color32, f32)> = Vec::new();
+        for &(idx, c) in &ok_cands {
+            let mut match_all = true;
+            let mut pts = Vec::with_capacity(m);
+            for a in 0..m {
+                let f = norm_val(c, a);
+                if f + 1e-9 < self.pc_filters[a][0] || f - 1e-9 > self.pc_filters[a][1] {
+                    match_all = false;
+                }
+                pts.push(Pos2::new(x_of(a), y_of(f)));
+            }
+            if match_all {
+                matching_count += 1;
+            }
+            let is_sel = self.selected_cand == Some(idx);
+            let is_p = opt.pareto_indices.contains(&idx);
+            let (tier, col, w) = if is_sel {
+                (3, Color32::from_rgb(235, 80, 90), 2.8)
+            } else if !match_all {
+                (0, wall.gamma_multiply(0.15), 1.0)
+            } else if !c.feasible {
+                (0, wall.gamma_multiply(0.35), 1.1)
+            } else if is_p {
+                (2, if dark { Color32::from_rgb(255, 190, 60) } else { Color32::from_rgb(210, 110, 10) }, 2.0)
+            } else {
+                let t = if no > 0 { norm_val(c, nv) as f32 } else { 0.3 };
+                (1, colormap(t).gamma_multiply(0.75), 1.3)
+            };
+            polylines.push((idx, pts.clone()));
+            layers.push((tier, idx, pts, col, w));
+        }
+        layers.sort_by_key(|l| l.0);
+        for (_, _, pts, col, w) in layers {
+            painter.add(Shape::line(pts, Stroke::new(w, col)));
+        }
+
+        // Draw vertical axes and brush bands
+        for a in 0..m {
+            let x = x_of(a);
+            let y_top = y_of(1.0);
+            let y_bot = y_of(0.0);
+            painter.line_segment([Pos2::new(x, y_top), Pos2::new(x, y_bot)], Stroke::new(1.2, wall.gamma_multiply(0.6)));
+            let [f_lo, f_hi] = self.pc_filters[a];
+            if f_lo > 0.0 || f_hi < 1.0 {
+                let b_rect = Rect::from_min_max(Pos2::new(x - 4.0, y_of(f_hi)), Pos2::new(x + 4.0, y_of(f_lo)));
+                painter.rect_filled(b_rect, 2.0, theme::accent(dark).gamma_multiply(0.35));
+                painter.rect_stroke(b_rect, 2.0, Stroke::new(1.2, theme::accent(dark)), StrokeKind::Outside);
+            }
+            painter.text(Pos2::new(x, rect.top() + 5.0), Align2::CENTER_TOP, get_name(a), FontId::proportional(11.0), tc);
+            painter.text(Pos2::new(x, y_top - 2.0), Align2::CENTER_BOTTOM, fmt2(maxs[a]), FontId::proportional(10.0), tc.gamma_multiply(0.7));
+            painter.text(Pos2::new(x, y_bot + 3.0), Align2::CENTER_TOP, fmt2(mins[a]), FontId::proportional(10.0), tc.gamma_multiply(0.7));
+        }
+
+        // Hover & click nearest polyline
+        if let Some(p) = resp.hover_pos().filter(|p| rect.contains(*p)) {
+            let hit = polylines
+                .iter()
+                .map(|(idx, pts)| (*idx, viewkit::poly_dist(p, pts)))
+                .filter(|(_, d)| *d <= 10.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((idx, _)) = hit {
+                if resp.clicked() {
+                    self.selected_cand = Some(idx);
+                }
+                if let Some(c) = opt.candidates.get(idx) {
+                    let txt = format_candidate_tooltip(ui.ctx(), opt, idx, c);
+                    viewkit::tip(&ui.painter_at(rect.expand(200.0)), ui.ctx().content_rect(), p, &txt, dark);
+                }
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Matching filter: {matching_count} / {} candidates", ok_cands.len())).small().weak());
+
+        // Per-axis brush sliders in horizontal scroll area
+        egui::ScrollArea::horizontal().id_salt("pc_sliders").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for a in 0..m {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(110.0);
+                        ui.label(RichText::new(get_name(a)).small().strong());
+                        let [mut lo, mut hi] = self.pc_filters[a];
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut lo).speed(0.01).range(0.0..=hi).prefix("min "));
+                            ui.add(egui::DragValue::new(&mut hi).speed(0.01).range(lo..=1.0).prefix("max "));
+                        });
+                        self.pc_filters[a] = [lo.clamp(0.0, 1.0), hi.clamp(lo, 1.0)];
+                    });
+                }
+            });
+        });
+    }
+
+    // --------------------------------------------------------------------------------- Pair Matrix
+
+    fn show_pair_matrix(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
+        let total = opt.var_names.len() + opt.obj_names.len();
+        if total == 0 || opt.candidates.is_empty() {
+            ui.label(RichText::new("No variables/objectives for pair matrix.").weak());
+            return;
+        }
+        self.pm_axes.retain(|&i| i < total);
+        if self.pm_axes.is_empty() {
+            self.pm_axes = (0..total.min(5)).collect();
+        }
+        let axis_name = |i: usize| -> String {
+            if i < opt.var_names.len() {
+                opt.var_names[i].clone()
+            } else {
+                opt.obj_names[i - opt.var_names.len()].clone()
+            }
+        };
+        let axis_val = |c: &Candidate, i: usize| -> f64 {
+            if i < opt.var_names.len() {
+                c.params.get(i).copied().unwrap_or(f64::NAN)
+            } else {
+                c.objectives.get(i - opt.var_names.len()).copied().unwrap_or(f64::NAN)
+            }
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Axes (up to 5):").strong());
+            for i in 0..total {
+                let mut on = self.pm_axes.contains(&i);
+                let enabled = on || self.pm_axes.len() < 5;
+                if ui.add_enabled(enabled, egui::Checkbox::new(&mut on, axis_name(i))).changed() {
+                    if on {
+                        self.pm_axes.push(i);
+                    } else {
+                        self.pm_axes.retain(|&x| x != i);
+                    }
+                }
+            }
+        });
+
+        let k = self.pm_axes.len();
+        if k == 0 {
+            return;
+        }
+        let ok_cands: Vec<(usize, &Candidate)> = opt
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c.status, EvalStatus::Ok))
+            .collect();
+        if ok_cands.is_empty() {
+            ui.label(RichText::new("No successful evaluations yet.").weak());
+            return;
+        }
+
+        let dark = ui.visuals().dark_mode;
+        let pareto_col = if dark { Color32::from_rgb(255, 190, 60) } else { Color32::from_rgb(210, 110, 10) };
+        let feas_col = theme::accent(dark);
+        let infeas_col = Color32::from_gray(if dark { 110 } else { 155 });
+
+        let cell_sz = ((ui.available_width() - 24.0) / k as f32).min((ui.available_height() - 40.0) / k as f32).clamp(110.0, 240.0);
+
+        egui::ScrollArea::both().id_salt("ds_pair_matrix_scroll").show(ui, |ui| {
+            egui::Grid::new("ds_pair_grid").spacing([6.0, 6.0]).show(ui, |ui| {
+                for row in 0..k {
+                    let yi = self.pm_axes[row];
+                    for col in 0..k {
+                        let xi = self.pm_axes[col];
+                        if col > row {
+                            ui.allocate_exact_size(Vec2::splat(cell_sz), egui::Sense::hover());
+                        } else if col == row {
+                            // Diagonal histogram
+                            let vals: Vec<f64> = ok_cands.iter().map(|(_, c)| axis_val(c, xi)).filter(|v| v.is_finite()).collect();
+                            let mut sorted = vals.clone();
+                            sorted.sort_by(|a, b| a.total_cmp(b));
+                            let (edges, counts) = omp::opt::mc::build_histogram(&sorted);
+                            let bars: Vec<Bar> = counts
+                                .iter()
+                                .enumerate()
+                                .map(|(bi, &cnt)| {
+                                    let cx = 0.5 * (edges[bi] + edges[bi + 1]);
+                                    let w = (edges[bi + 1] - edges[bi]).max(1e-12) * 0.88;
+                                    Bar::new(cx, cnt as f64).width(w).fill(feas_col.gamma_multiply(0.8))
+                                })
+                                .collect();
+                            ui.vertical(|ui| {
+                                ui.set_width(cell_sz);
+                                ui.label(RichText::new(axis_name(xi)).small().strong());
+                                let mut plot = viewkit::plot(("pm_diag", row, col))
+                                    .width(cell_sz)
+                                    .height((cell_sz - 18.0).max(80.0));
+                                if self.reset {
+                                    plot = plot.reset();
+                                }
+                                plot.show(ui, |pu| {
+                                    viewkit::axis_input(pu, [true, true]);
+                                    pu.bar_chart(BarChart::new("", bars));
+                                });
+                            });
+                        } else {
+                            // Lower-triangular scatter + Pearson r
+                            let mut xs = Vec::new();
+                            let mut ys = Vec::new();
+                            let mut pts_feas = Vec::new();
+                            let mut pts_par = Vec::new();
+                            let mut pts_inf = Vec::new();
+                            let mut all_pts = Vec::new();
+                            for &(ci, c) in &ok_cands {
+                                let x = axis_val(c, xi);
+                                let y = axis_val(c, yi);
+                                if x.is_finite() && y.is_finite() {
+                                    xs.push(x);
+                                    ys.push(y);
+                                    all_pts.push((ci, [x, y]));
+                                    if !c.feasible {
+                                        pts_inf.push([x, y]);
+                                    } else if opt.pareto_indices.contains(&ci) {
+                                        pts_par.push([x, y]);
+                                    } else {
+                                        pts_feas.push([x, y]);
+                                    }
+                                }
+                            }
+                            let r = pearson_r(&xs, &ys);
+                            ui.vertical(|ui| {
+                                ui.set_width(cell_sz);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("{} vs {}", axis_name(yi), axis_name(xi))).small());
+                                    ui.colored_label(
+                                        if r.abs() > 0.7 { pareto_col } else { ui.visuals().weak_text_color() },
+                                        RichText::new(format!("r={r:.2}")).small().strong(),
+                                    );
+                                });
+                                let mut plot = viewkit::plot(("pm_cell", row, col))
+                                    .width(cell_sz)
+                                    .height((cell_sz - 18.0).max(80.0));
+                                if self.reset {
+                                    plot = plot.reset();
+                                }
+                                let resp = plot.show(ui, |pu| {
+                                        viewkit::axis_input(pu, [true, true]);
+                                        if !pts_inf.is_empty() {
+                                            pu.points(Points::new("Infeasible", pts_inf).shape(MarkerShape::Cross).radius(2.8).color(infeas_col));
+                                        }
+                                        if !pts_feas.is_empty() {
+                                            pu.points(Points::new("Feasible", pts_feas).radius(3.0).color(feas_col));
+                                        }
+                                        if !pts_par.is_empty() {
+                                            pu.points(Points::new("Pareto", pts_par).shape(MarkerShape::Diamond).radius(4.5).color(pareto_col));
+                                        }
+                                    });
+                                if resp.response.clicked()
+                                    && let Some(p) = resp.response.hover_pos()
+                                    && let Some((ci, _)) = all_pts
+                                        .iter()
+                                        .map(|(ci, pt)| (*ci, resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1])).distance(p)))
+                                        .filter(|(_, d)| *d <= 12.0)
+                                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                                {
+                                    self.selected_cand = Some(ci);
+                                }
+                            });
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    // --------------------------------------------------------------------------------- Sensitivity
+
+    fn show_sensitivity(&mut self, ui: &mut egui::Ui, mc: &MonteCarloResult) {
+        if mc.stats.is_empty() {
+            ui.label(RichText::new("No MC output KPIs to compute sensitivities.").weak());
+            return;
+        }
+        self.mc_kpi = self.mc_kpi.min(mc.stats.len() - 1);
+        ui.horizontal(|ui| {
+            ui.label("Output KPI:");
+            egui::ComboBox::from_id_salt("sens_kpi")
+                .selected_text(&mc.stats[self.mc_kpi].name)
+                .show_ui(ui, |ui| {
+                    for (i, s) in mc.stats.iter().enumerate() {
+                        ui.selectable_value(&mut self.mc_kpi, i, &s.name);
+                    }
+                });
+        });
+        let stat = &mc.stats[self.mc_kpi];
+        if stat.sensitivities.is_empty() {
+            ui.label(RichText::new("No sensitivity indices recorded for this KPI.").weak());
+            return;
+        }
+
+        let dark = ui.visuals().dark_mode;
+        let has_sobol = stat.sensitivities.iter().any(|s| s.sobol_first.abs() > 1e-9 || s.sobol_total.abs() > 1e-9);
+        let narrow = ui.available_width() < 780.0;
+        let plot_h = if narrow { 240.0 } else { (ui.available_height() - 210.0).clamp(220.0, 360.0) };
+
+        egui::ScrollArea::vertical().id_salt("ds_sens_scroll").show(ui, |ui| {
+            let draw_sobol = |ui: &mut egui::Ui, w: f32| {
+                ui.vertical(|ui| {
+                    ui.set_width(w);
+                    ui.label(RichText::new("Sobol Indices (First-Order S_i vs Total-Effect S_Ti)").strong());
+                    if !has_sobol {
+                        ui.label(RichText::new("Sobol indices not computed (enable 'Compute Sobol' in MC settings).").small().weak());
+                    }
+                    let names: Vec<String> = stat.sensitivities.iter().map(|s| s.var_name.clone()).collect();
+                    let n = names.len();
+                    let mut bars_s1 = Vec::with_capacity(n);
+                    let mut bars_st = Vec::with_capacity(n);
+                    for (i, s) in stat.sensitivities.iter().enumerate() {
+                        bars_s1.push(
+                            Bar::new(i as f64 - 0.18, s.sobol_first)
+                                .width(0.32)
+                                .name(format!("{} (S_i)", s.var_name))
+                                .fill(theme::accent(dark)),
+                        );
+                        bars_st.push(
+                            Bar::new(i as f64 + 0.18, s.sobol_total)
+                                .width(0.32)
+                                .name(format!("{} (S_Ti)", s.var_name))
+                                .fill(Color32::from_rgb(236, 128, 72)),
+                        );
+                    }
+                    let names_x = names.clone();
+                    let mut plot = viewkit::with_legend(
+                        ui,
+                        viewkit::plot(("ds_sobol", self.mc_kpi))
+                            .width(w)
+                            .height(plot_h)
+                            .x_axis_formatter(move |m, _| {
+                                let idx = m.value.round();
+                                if (m.value - idx).abs() < 1e-6 && idx >= 0.0 {
+                                    names_x.get(idx as usize).cloned().unwrap_or_default()
+                                } else {
+                                    String::new()
+                                }
+                            })
+                            .x_grid_spacer(move |_| (0..n).map(|i| GridMark { value: i as f64, step_size: 1.0 }).collect()),
+                    );
+                    if self.reset {
+                        plot = plot.reset();
+                    }
+                    plot.show(ui, |pu| {
+                        viewkit::axis_input(pu, [true, true]);
+                        pu.bar_chart(BarChart::new("First-order S_i", bars_s1));
+                        pu.bar_chart(BarChart::new("Total-effect S_Ti", bars_st));
+                    });
+                });
+            };
+
+            let draw_tornado = |ui: &mut egui::Ui, w: f32| {
+                ui.vertical(|ui| {
+                    ui.set_width(w);
+                    ui.label(RichText::new("Signed PRCC Tornado Chart").strong());
+                    let mut sorted = stat.sensitivities.clone();
+                    sorted.sort_by(|a, b| b.prcc.abs().total_cmp(&a.prcc.abs()));
+                    let (bg, tc, wall) = viewkit::theme(dark);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, plot_h), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, CornerRadius::same(4), bg);
+                    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, wall.gamma_multiply(0.3)), StrokeKind::Inside);
+
+                    let label_w = 110.0_f32.min(w * 0.32);
+                    let right_pad = 44.0;
+                    let bar_left = rect.left() + label_w;
+                    let bar_right = (rect.right() - right_pad).max(bar_left + 20.0);
+                    let zero_x = 0.5 * (bar_left + bar_right);
+                    let half_span = 0.5 * (bar_right - bar_left);
+
+                    painter.line_segment(
+                        [Pos2::new(zero_x, rect.top() + 8.0), Pos2::new(zero_x, rect.bottom() - 18.0)],
+                        Stroke::new(1.2, wall.gamma_multiply(0.7)),
+                    );
+                    painter.text(Pos2::new(bar_left, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, "-1", FontId::proportional(10.0), tc.gamma_multiply(0.7));
+                    painter.text(Pos2::new(zero_x, rect.bottom() - 4.0), Align2::CENTER_BOTTOM, "0", FontId::proportional(10.0), tc.gamma_multiply(0.7));
+                    painter.text(Pos2::new(bar_right, rect.bottom() - 4.0), Align2::RIGHT_BOTTOM, "+1", FontId::proportional(10.0), tc.gamma_multiply(0.7));
+
+                    let n = sorted.len().max(1);
+                    let row_h = ((rect.height() - 32.0) / n as f32).clamp(16.0, 32.0);
+                    let pos_col = Color32::from_rgb(80, 165, 230);
+                    let neg_col = Color32::from_rgb(230, 105, 75);
+                    for (i, s) in sorted.iter().enumerate() {
+                        let yc = rect.top() + 10.0 + (i as f32 + 0.5) * row_h;
+                        if yc > rect.bottom() - 20.0 {
+                            break;
+                        }
+                        painter.text(Pos2::new(bar_left - 6.0, yc), Align2::RIGHT_CENTER, &s.var_name, FontId::proportional(11.0), tc);
+                        let dx = (s.prcc.clamp(-1.0, 1.0) as f32) * half_span;
+                        let (x0, x1, col) = if dx >= 0.0 {
+                            (zero_x, zero_x + dx, pos_col)
+                        } else {
+                            (zero_x + dx, zero_x, neg_col)
+                        };
+                        let bh = (row_h * 0.62).max(8.0);
+                        let br = Rect::from_min_max(Pos2::new(x0, yc - 0.5 * bh), Pos2::new(x1.max(x0 + 1.0), yc + 0.5 * bh));
+                        painter.rect_filled(br, 2.0, col);
+                        painter.text(
+                            Pos2::new(bar_right + 4.0, yc),
+                            Align2::LEFT_CENTER,
+                            format!("{:+.2}", s.prcc),
+                            FontId::proportional(10.5),
+                            tc,
+                        );
+                    }
+                });
+            };
+
+            if narrow {
+                let w = ui.available_width();
+                draw_sobol(ui, w);
+                ui.add_space(10.0);
+                draw_tornado(ui, w);
+            } else {
+                let w = ((ui.available_width() - 16.0) * 0.5).max(260.0);
+                ui.horizontal_top(|ui| {
+                    draw_sobol(ui, w);
+                    ui.add_space(12.0);
+                    draw_tornado(ui, w);
+                });
+            }
+
+            ui.add_space(10.0);
+            egui::Grid::new("ds_sens_table").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                ui.label(RichText::new("Variable").strong());
+                ui.label(RichText::new("Sobol S_i").strong());
+                ui.label(RichText::new("Sobol S_Ti").strong());
+                ui.label(RichText::new("Pearson r").strong());
+                ui.label(RichText::new("Spearman ρ").strong());
+                ui.label(RichText::new("PRCC").strong());
+                ui.end_row();
+                for s in &stat.sensitivities {
+                    ui.label(&s.var_name);
+                    ui.label(format!("{:.3}", s.sobol_first));
+                    ui.label(format!("{:.3}", s.sobol_total));
+                    ui.label(format!("{:+.3}", s.pearson_r));
+                    ui.label(format!("{:+.3}", s.spearman_rho));
+                    ui.label(format!("{:+.3}", s.prcc));
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------------------- Response Surface
+
+    fn ensure_gp_cache(&mut self, opt: &OptimizationResult) {
+        let d = opt.var_names.len();
+        if d == 0 || opt.obj_names.is_empty() {
+            self.gp_cache = None;
+            return;
+        }
+        self.rs_obj = self.rs_obj.min(opt.obj_names.len() - 1);
+        let ptr = opt as *const OptimizationResult as usize;
+        let n_cands = opt.candidates.len();
+        if let Some(c) = &self.gp_cache
+            && c.opt_ptr == ptr
+            && c.n_cands == n_cands
+            && c.obj_idx == self.rs_obj
+        {
+            return;
+        }
+
+        let pts: Vec<&Candidate> = opt
+            .candidates
+            .iter()
+            .filter(|c| {
+                matches!(c.status, EvalStatus::Ok)
+                    && c.params.len() == d
+                    && c.objectives.get(self.rs_obj).is_some_and(|v| v.is_finite())
+            })
+            .collect();
+
+        if pts.len() < 3 {
+            self.gp_cache = Some(GpCache {
+                opt_ptr: ptr,
+                n_cands,
+                obj_idx: self.rs_obj,
+                gp: Err(format!(
+                    "GP response surface needs at least 3 evaluated points (got {})",
+                    pts.len()
+                )),
+                lo: vec![0.0; d],
+                hi: vec![1.0; d],
+                subsampled_from: None,
+                grid_key: None,
+                grid_mean: Vec::new(),
+            });
+            return;
+        }
+
+        let mut lo = vec![f64::INFINITY; d];
+        let mut hi = vec![f64::NEG_INFINITY; d];
+        for c in &pts {
+            for j in 0..d {
+                lo[j] = lo[j].min(c.params[j]);
+                hi[j] = hi[j].max(c.params[j]);
+            }
+        }
+        for j in 0..d {
+            if !lo[j].is_finite() || (hi[j] - lo[j]).abs() <= 1e-12 {
+                lo[j] = if lo[j].is_finite() { lo[j] - 0.5 } else { 0.0 };
+                hi[j] = lo[j] + 1.0;
+            }
+        }
+        const MAX_GP_PTS: usize = 150;
+        let subsampled_from = (pts.len() > MAX_GP_PTS).then_some(pts.len());
+        let fit_pts: Vec<&Candidate> = if pts.len() > MAX_GP_PTS {
+            (0..MAX_GP_PTS)
+                .map(|i| pts[i * (pts.len() - 1) / (MAX_GP_PTS - 1)])
+                .collect()
+        } else {
+            pts
+        };
+        let x_norm: Vec<Vec<f64>> = fit_pts
+            .iter()
+            .map(|c| {
+                (0..d)
+                    .map(|j| ((c.params[j] - lo[j]) / (hi[j] - lo[j])).clamp(0.0, 1.0))
+                    .collect()
+            })
+            .collect();
+        let y: Vec<f64> = fit_pts.iter().map(|c| c.objectives[self.rs_obj]).collect();
+        let gp = GaussianProcess::fit(&x_norm, &y, MeanKind::Universal, 3, 42);
+        self.gp_cache = Some(GpCache {
+            opt_ptr: ptr,
+            n_cands,
+            obj_idx: self.rs_obj,
+            gp,
+            lo,
+            hi,
+            subsampled_from,
+            grid_key: None,
+            grid_mean: Vec::new(),
+        });
+    }
+
+    fn show_response_surface(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
+        let d = opt.var_names.len();
+        if d == 0 || opt.obj_names.is_empty() {
+            ui.label(RichText::new("Response surface needs at least 1 design variable and 1 objective.").weak());
+            return;
+        }
+        self.rs_obj = self.rs_obj.min(opt.obj_names.len() - 1);
+        self.rs_x_var = self.rs_x_var.min(d - 1);
+        if d >= 2 {
+            if self.rs_y_var >= d || self.rs_y_var == self.rs_x_var {
+                self.rs_y_var = (self.rs_x_var + 1) % d;
+            }
+        } else {
+            self.rs_2d = false;
+        }
+        if self.rs_fixed.len() != d {
+            self.init_rs_fixed(opt);
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Objective:");
+            egui::ComboBox::from_id_salt("rs_obj")
+                .selected_text(&opt.obj_names[self.rs_obj])
+                .show_ui(ui, |ui| {
+                    for (k, n) in opt.obj_names.iter().enumerate() {
+                        ui.selectable_value(&mut self.rs_obj, k, n);
+                    }
+                });
+            if d >= 2 {
+                ui.selectable_value(&mut self.rs_2d, false, "1D Slice");
+                ui.selectable_value(&mut self.rs_2d, true, "2D Contour");
+            }
+            ui.label("X:");
+            egui::ComboBox::from_id_salt("rs_xv")
+                .selected_text(&opt.var_names[self.rs_x_var])
+                .show_ui(ui, |ui| {
+                    for (j, n) in opt.var_names.iter().enumerate() {
+                        ui.selectable_value(&mut self.rs_x_var, j, n);
+                    }
+                });
+            if self.rs_2d && d >= 2 {
+                ui.label("Y:");
+                egui::ComboBox::from_id_salt("rs_yv")
+                    .selected_text(&opt.var_names[self.rs_y_var])
+                    .show_ui(ui, |ui| {
+                        for (j, n) in opt.var_names.iter().enumerate() {
+                            if j != self.rs_x_var {
+                                ui.selectable_value(&mut self.rs_y_var, j, n);
+                            }
+                        }
+                    });
+            }
+        });
+
+        self.ensure_gp_cache(opt);
+        let rs_obj = self.rs_obj;
+        let rs_x = self.rs_x_var;
+        let rs_y = self.rs_y_var;
+        let rs_2d = self.rs_2d;
+        let selected_cand = self.selected_cand;
+        let Some(cache) = &mut self.gp_cache else { return };
+        let subsampled_from = cache.subsampled_from;
+        let (gp, lo, hi) = match &cache.gp {
+            Ok(g) => (g, &cache.lo, &cache.hi),
+            Err(e) => {
+                ui.colored_label(theme::warn(ui.visuals().dark_mode), e);
+                return;
+            }
+        };
+
+        // Fixed variable sliders
+        let fixed_indices: Vec<usize> = (0..d)
+            .filter(|&j| j != rs_x && (!rs_2d || j != rs_y))
+            .collect();
+        if !fixed_indices.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Fixed variables:").small().strong());
+                for j in fixed_indices {
+                    let mut v = self.rs_fixed[j].clamp(lo[j], hi[j]);
+                    let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                    let lbl = if u.is_empty() {
+                        opt.var_names[j].clone()
+                    } else {
+                        format!("{} [{}]", opt.var_names[j], u)
+                    };
+                    if ui
+                        .add(egui::Slider::new(&mut v, lo[j]..=hi[j]).text(lbl))
+                        .changed()
+                    {
+                        self.rs_fixed[j] = v;
+                    }
+                }
+            });
+        }
+        let rs_fixed = self.rs_fixed.clone();
+
+        let dark = ui.visuals().dark_mode;
+        let obj_name = &opt.obj_names[rs_obj];
+        let obj_unit = opt.obj_units.get(rs_obj).map(|s| s.as_str()).unwrap_or("");
+        let x_name = &opt.var_names[rs_x];
+        let x_unit = opt.var_units.get(rs_x).map(|s| s.as_str()).unwrap_or("");
+
+        let gp_note = match subsampled_from {
+            Some(total) => format!(
+                "GP Matérn-5/2 ARD (fitted on 150 of {total} points) · LOO Q² = {:.3} · NRMSE = {:.4}",
+                gp.q2_loo, gp.nrmse_loo
+            ),
+            None => format!(
+                "GP Matérn-5/2 ARD · LOO Q² = {:.3} · NRMSE = {:.4}",
+                gp.q2_loo, gp.nrmse_loo
+            ),
+        };
+        ui.label(RichText::new(gp_note).small().weak());
+
+        let base_norm: Vec<f64> = (0..d)
+            .map(|j| ((rs_fixed[j] - lo[j]) / (hi[j] - lo[j])).clamp(0.0, 1.0))
+            .collect();
+        let h = ui.available_height().max(260.0);
+
+        if !rs_2d {
+            let xs = viewkit::UnitSel::get(ui.ctx(), x_unit);
+            let ys = viewkit::UnitSel::get(ui.ctx(), obj_unit);
+            let n = 100usize;
+            let mut mean_pts = Vec::with_capacity(n);
+            let mut hi_pts = Vec::with_capacity(n);
+            let mut lo_pts = Vec::with_capacity(n);
+            let mut q = base_norm.clone();
+            for i in 0..n {
+                let t = i as f64 / (n - 1) as f64;
+                q[rs_x] = t;
+                let (mu, std) = gp.predict(&q);
+                let x = xs.v(lo[rs_x] + t * (hi[rs_x] - lo[rs_x]));
+                mean_pts.push([x, ys.v(mu)]);
+                hi_pts.push([x, ys.v(mu + 2.0 * std)]);
+                lo_pts.push([x, ys.v(mu - 2.0 * std)]);
+            }
+            let obs_feas: Vec<[f64; 2]> = opt
+                .candidates
+                .iter()
+                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                .filter_map(|c| {
+                    let x = *c.params.get(rs_x)?;
+                    let y = *c.objectives.get(rs_obj)?;
+                    (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
+                })
+                .collect();
+            let obs_inf: Vec<[f64; 2]> = opt
+                .candidates
+                .iter()
+                .filter(|c| matches!(c.status, EvalStatus::Ok) && !c.feasible)
+                .filter_map(|c| {
+                    let x = *c.params.get(rs_x)?;
+                    let y = *c.objectives.get(rs_obj)?;
+                    (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
+                })
+                .collect();
+
+            let col = theme::accent(dark);
+            let band_col = col.gamma_multiply(0.14);
+            let mut plot = viewkit::with_legend(ui, viewkit::plot(("rs_1d", rs_obj, rs_x, &xs.shown, &ys.shown)).height(h));
+            if self.reset {
+                plot = plot.reset();
+            }
+            let resp = plot.show(ui, |pu| {
+                let mut hv = viewkit::Hover::begin(pu, None);
+                for w in 0..(n - 1) {
+                    let poly = vec![hi_pts[w], hi_pts[w + 1], lo_pts[w + 1], lo_pts[w]];
+                    pu.polygon(
+                        Polygon::new("", PlotPoints::from(poly))
+                            .fill_color(band_col)
+                            .stroke(Stroke::NONE)
+                            .allow_hover(false),
+                    );
+                }
+                pu.line(Line::new("μ ± 2σ", hi_pts).color(col.gamma_multiply(0.45)).width(1.0).style(LineStyle::dashed_dense()).allow_hover(false));
+                pu.line(Line::new("", lo_pts).color(col.gamma_multiply(0.45)).width(1.0).style(LineStyle::dashed_dense()).allow_hover(false));
+                hv.line(pu, "GP mean μ", col, 2.2, LineStyle::Solid, &ys.shown, mean_pts);
+                if !obs_feas.is_empty() {
+                    pu.points(Points::new("Observed (feasible)", obs_feas).radius(4.0).color(if dark { Color32::from_rgb(255, 190, 60) } else { Color32::from_rgb(210, 110, 10) }));
+                }
+                if !obs_inf.is_empty() {
+                    pu.points(Points::new("Observed (infeasible)", obs_inf).shape(MarkerShape::Cross).radius(3.8).color(Color32::from_gray(130)));
+                }
+                hv
+            });
+            resp.inner.paint(ui, &resp.transform, x_name, &xs.shown);
+            viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((x_name, x_unit)), Some((obj_name, obj_unit)));
+        } else {
+            // 2D Contour heatmap
+            let y_name = &opt.var_names[rs_y];
+            let y_unit = opt.var_units.get(rs_y).map(|s| s.as_str()).unwrap_or("");
+            let xs = viewkit::UnitSel::get(ui.ctx(), x_unit);
+            let ys = viewkit::UnitSel::get(ui.ctx(), y_unit);
+            let zs = viewkit::UnitSel::get(ui.ctx(), obj_unit);
+            let fixed_bits: Vec<u64> = rs_fixed.iter().map(|v| v.to_bits()).collect();
+            let gkey = (rs_x, rs_y, fixed_bits);
+            let gn = 28usize;
+            if cache.grid_key.as_ref() != Some(&gkey) {
+                let mut gm = Vec::with_capacity(gn * gn);
+                let mut q = base_norm.clone();
+                for iy in 0..gn {
+                    let ty = (iy as f64 + 0.5) / gn as f64;
+                    q[rs_y] = ty;
+                    for ix in 0..gn {
+                        let tx = (ix as f64 + 0.5) / gn as f64;
+                        q[rs_x] = tx;
+                        let (m, _) = gp.predict(&q);
+                        gm.push(m);
+                    }
+                }
+                cache.grid_mean = gm;
+                cache.grid_key = Some(gkey);
+            }
+
+            let z_min_nat = cache.grid_mean.iter().copied().fold(f64::INFINITY, f64::min);
+            let z_max_nat = cache.grid_mean.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let z_min = zs.v(z_min_nat);
+            let z_max = zs.v(z_max_nat);
+
+            let obs_feas: Vec<[f64; 2]> = opt
+                .candidates
+                .iter()
+                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                .filter_map(|c| Some([xs.v(*c.params.get(rs_x)?), ys.v(*c.params.get(rs_y)?)]))
+                .collect();
+            let corners = vec![
+                [xs.v(lo[rs_x]), ys.v(lo[rs_y])],
+                [xs.v(hi[rs_x]), ys.v(hi[rs_y])],
+            ];
+
+            let mut plot = viewkit::plot(("rs_2d", rs_obj, rs_x, rs_y, &xs.shown, &ys.shown)).height(h);
+            if self.reset {
+                plot = plot.reset();
+            }
+            let resp = plot.show(ui, |pu| {
+                    viewkit::axis_input(pu, [true, true]);
+                    pu.points(Points::new("", corners).radius(0.1).color(Color32::TRANSPARENT));
+                    if !obs_feas.is_empty() {
+                        pu.points(Points::new("Evaluated", obs_feas.clone()).radius(3.5).color(Color32::WHITE));
+                    }
+                });
+
+            let frame = *resp.transform.frame();
+            let painter = ui.painter_at(frame);
+            let dx = (hi[rs_x] - lo[rs_x]) / gn as f64;
+            let dy = (hi[rs_y] - lo[rs_y]) / gn as f64;
+            let span = (z_max - z_min).max(1e-12);
+            for iy in 0..gn {
+                let y0 = ys.v(lo[rs_y] + iy as f64 * dy);
+                let y1 = ys.v(lo[rs_y] + (iy + 1) as f64 * dy);
+                for ix in 0..gn {
+                    let x0 = xs.v(lo[rs_x] + ix as f64 * dx);
+                    let x1 = xs.v(lo[rs_x] + (ix + 1) as f64 * dx);
+                    let v = zs.v(cache.grid_mean[iy * gn + ix]);
+                    let t = ((v - z_min) / span).clamp(0.0, 1.0) as f32;
+                    let p0 = resp.transform.position_from_point(&PlotPoint::new(x0, y1));
+                    let p1 = resp.transform.position_from_point(&PlotPoint::new(x1, y0));
+                    let cell = Rect::from_min_max(
+                        Pos2::new(p0.x.min(p1.x), p0.y.min(p1.y)),
+                        Pos2::new(p0.x.max(p1.x) + 0.8, p0.y.max(p1.y) + 0.8),
+                    );
+                    painter.rect_filled(cell, 0.0, colormap(t).gamma_multiply(0.82));
+                }
+            }
+            // Re-draw observed points crisp on top of heatmap
+            for (ci, c) in opt.candidates.iter().enumerate() {
+                if !matches!(c.status, EvalStatus::Ok) {
+                    continue;
+                }
+                if let (Some(&x), Some(&y)) = (c.params.get(rs_x), c.params.get(rs_y)) {
+                    let s = resp.transform.position_from_point(&PlotPoint::new(xs.v(x), ys.v(y)));
+                    let is_sel = selected_cand == Some(ci);
+                    painter.circle_filled(s, if is_sel { 5.5 } else { 3.5 }, if c.feasible { Color32::WHITE } else { Color32::from_gray(140) });
+                    painter.circle_stroke(s, if is_sel { 6.5 } else { 3.5 }, Stroke::new(if is_sel { 2.0 } else { 1.0 }, if is_sel { Color32::from_rgb(235, 80, 90) } else { Color32::BLACK }));
+                }
+            }
+            let (_, tc, _) = viewkit::theme(dark);
+            let lbl = if zs.shown.is_empty() { obj_name.clone() } else { format!("{obj_name} [{}]", zs.shown) };
+            viewkit::legend(&painter, frame, &lbl, z_min as f32, z_max as f32, tc, &|v| {
+                let t = ((v as f64 - z_min) / span).clamp(0.0, 1.0) as f32;
+                colormap(t)
+            });
+
+            if let Some(ptr) = resp.response.hover_pos().filter(|p| frame.contains(*p)) {
+                let pt = resp.transform.value_from_position(ptr);
+                let x_nat = if xs.a.abs() > 1e-30 { (pt.x - xs.b) / xs.a } else { pt.x };
+                let y_nat = if ys.a.abs() > 1e-30 { (pt.y - ys.b) / ys.a } else { pt.y };
+                let tx = ((x_nat - lo[rs_x]) / (hi[rs_x] - lo[rs_x])).clamp(0.0, 1.0);
+                let ty = ((y_nat - lo[rs_y]) / (hi[rs_y] - lo[rs_y])).clamp(0.0, 1.0);
+                let mut q = base_norm;
+                q[rs_x] = tx;
+                q[rs_y] = ty;
+                let (m, s) = gp.predict(&q);
+                let txt = format!(
+                    "{x_name} = {}\n{y_name} = {}\nGP {obj_name}: {} ± {}",
+                    fmt_unit(pt.x, &xs.shown),
+                    fmt_unit(pt.y, &ys.shown),
+                    fmt_unit(zs.v(m), &zs.shown),
+                    fmt2(s * zs.a.abs()),
+                );
+                viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), ptr, &txt, dark);
+            }
+
+            viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((x_name, x_unit)), Some((y_name, y_unit)));
+        }
+    }
+
+    // --------------------------------------------------------------------------------- Monte Carlo
+
+    fn show_monte_carlo(&mut self, ui: &mut egui::Ui, mc: &MonteCarloResult) {
+        let dark = ui.visuals().dark_mode;
+        egui::ScrollArea::vertical().id_salt("ds_mc_scroll").show(ui, |ui| {
+            // Reliability & summary cards
+            ui.horizontal_wrapped(|ui| {
+                stat_card(
+                    ui,
+                    "Samples",
+                    &mc.samples_x.len().to_string(),
+                    &format!("{} feasible · {} failed · {}", mc.n_feasible, mc.n_failed, fmt_time(mc.wall_time)),
+                );
+                let pf_sub = if let Some(pf_p) = mc.pf_pessimistic {
+                    format!(
+                        "95% CI [{:.3}%, {:.3}%] · pess {:.3}%",
+                        mc.pf_ci95[0] * 100.0,
+                        mc.pf_ci95[1] * 100.0,
+                        pf_p * 100.0
+                    )
+                } else {
+                    format!("95% CI [{:.3}%, {:.3}%]", mc.pf_ci95[0] * 100.0, mc.pf_ci95[1] * 100.0)
+                };
+                stat_card(ui, "Failure Prob. Pf", &format!("{:.3}%", mc.pf * 100.0), &pf_sub);
+                stat_card(ui, "Reliability β", &fmt2(mc.reliability_beta), "-Φ⁻¹(Pf)");
+            });
+            if let Some(reason) = &mc.stopped_reason {
+                ui.label(RichText::new(format!("Stopped: {reason}")).small().weak());
+            }
+            ui.add_space(6.0);
+
+            if !mc.stats.is_empty() {
+                self.mc_kpi = self.mc_kpi.min(mc.stats.len() - 1);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Output KPI:").strong());
+                    egui::ComboBox::from_id_salt("mc_kpi_pick")
+                        .selected_text(&mc.stats[self.mc_kpi].name)
+                        .show_ui(ui, |ui| {
+                            for (i, s) in mc.stats.iter().enumerate() {
+                                ui.selectable_value(&mut self.mc_kpi, i, &s.name);
+                            }
+                        });
+                });
+                let stat = &mc.stats[self.mc_kpi];
+                ui.horizontal_wrapped(|ui| {
+                    stat_card(ui, "Mean ± Std", &format!("{} ± {}", fmt_unit(stat.mean, &stat.unit), fmt2(stat.std)), &format!("n = {}", stat.n));
+                    stat_card(ui, "Median (P50)", &fmt_unit(stat.p50, &stat.unit), &format!("P5={} · P95={}", fmt2(stat.p5), fmt2(stat.p95)));
+                    stat_card(
+                        ui,
+                        "IQR (P25–P75)",
+                        &format!("[{}, {}]", fmt2(stat.p25), fmt2(stat.p75)),
+                        &format!("P1={} · P99={}", fmt2(stat.p1), fmt2(stat.p99)),
+                    );
+                    stat_card(ui, "Range", &format!("[{}, {}]", fmt2(stat.min), fmt2(stat.max)), &format!("skew={:.2} · kurt={:.2}", stat.skewness, stat.excess_kurtosis));
+                    if stat.cp.is_some() || stat.cpk.is_some() {
+                        let cp = stat.cp.map(|v| format!("{v:.2}")).unwrap_or_else(|| "–".into());
+                        let cpk = stat.cpk.map(|v| format!("{v:.2}")).unwrap_or_else(|| "–".into());
+                        let lsl = stat.lsl.map(fmt2).unwrap_or_else(|| "–".into());
+                        let usl = stat.usl.map(fmt2).unwrap_or_else(|| "–".into());
+                        stat_card(ui, "Capability", &format!("Cp={cp} · Cpk={cpk}"), &format!("LSL={lsl} · USL={usl}"));
+                    }
+                });
+                ui.add_space(6.0);
+
+                let narrow = ui.available_width() < 760.0;
+                let plot_h = 250.0;
+                let col = theme::accent(dark);
+
+                let draw_hist = |ui: &mut egui::Ui, w: f32| {
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        ui.label(RichText::new("Histogram").strong());
+                        let xs = viewkit::UnitSel::get(ui.ctx(), &stat.unit);
+                        let bars: Vec<Bar> = stat
+                            .hist_counts
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(bi, &cnt)| {
+                                let e0 = xs.v(*stat.hist_edges.get(bi)?);
+                                let e1 = xs.v(*stat.hist_edges.get(bi + 1)?);
+                                Some(
+                                    Bar::new(0.5 * (e0 + e1), cnt as f64)
+                                        .width((e1 - e0).abs().max(1e-12) * 0.9)
+                                        .fill(col.gamma_multiply(0.85)),
+                                )
+                            })
+                            .collect();
+                        let mut plot = viewkit::plot(("mc_hist", self.mc_kpi, &xs.shown)).width(w).height(plot_h);
+                        if self.reset {
+                            plot = plot.reset();
+                        }
+                        let resp = plot.show(ui, |pu| {
+                            viewkit::axis_input(pu, [true, true]);
+                            pu.bar_chart(BarChart::new("Count", bars));
+                        });
+                        paint_spec_markers(ui, &resp.transform, stat, &xs);
+                        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((&stat.name, &stat.unit)), Some(("Count", "")));
+                    });
+                };
+
+                let draw_cdf = |ui: &mut egui::Ui, w: f32| {
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        ui.label(RichText::new("Empirical CDF").strong());
+                        let xs = viewkit::UnitSel::get(ui.ctx(), &stat.unit);
+                        let mut ys: Vec<f64> = mc
+                            .samples_y
+                            .get(self.mc_kpi)
+                            .map(|col| col.iter().copied().filter(|v| v.is_finite()).collect())
+                            .unwrap_or_default();
+                        ys.sort_by(|a, b| a.total_cmp(b));
+                        let n = ys.len();
+                        let pts: Vec<[f64; 2]> = ys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| [xs.v(v), (i as f64 + 0.5) / n.max(1) as f64])
+                            .collect();
+                        let mut plot = viewkit::plot(("mc_cdf", self.mc_kpi, &xs.shown)).width(w).height(plot_h);
+                        if self.reset {
+                            plot = plot.reset();
+                        }
+                        let resp = plot.show(ui, |pu| {
+                            let mut hv = viewkit::Hover::begin(pu, None);
+                            hv.line(pu, "Empirical CDF", col, 2.0, LineStyle::Solid, "", pts);
+                            hv
+                        });
+                        paint_spec_markers(ui, &resp.transform, stat, &xs);
+                        resp.inner.paint(ui, &resp.transform, &stat.name, &xs.shown);
+                        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((&stat.name, &stat.unit)), Some(("CDF", "")));
+                    });
+                };
+
+                if narrow {
+                    let w = ui.available_width();
+                    draw_hist(ui, w);
+                    ui.add_space(8.0);
+                    draw_cdf(ui, w);
+                } else {
+                    let w = ((ui.available_width() - 16.0) * 0.5).max(240.0);
+                    ui.horizontal_top(|ui| {
+                        draw_hist(ui, w);
+                        ui.add_space(12.0);
+                        draw_cdf(ui, w);
+                    });
+                }
+            }
+
+            // Surrogate LOO Diagnostics (also visible when MC is run standalone)
+            if !mc.surrogate_diag.is_empty() {
+                ui.add_space(10.0);
+                let diag_refs: Vec<&SurrogateDiagnostics> = mc.surrogate_diag.iter().collect();
+                draw_surrogate_diag(ui, "ds_mc_diag_grid", &diag_refs, dark);
+            }
+
+            // Percentile bands
+            if !mc.bands.is_empty() {
+                ui.add_space(10.0);
+                ui.separator();
+                self.mc_band = self.mc_band.min(mc.bands.len() - 1);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Tracked Channel Percentile Envelope (P5/P25/P50/P75/P95):").strong());
+                    egui::ComboBox::from_id_salt("mc_band_pick")
+                        .selected_text(&mc.bands[self.mc_band].channel)
+                        .show_ui(ui, |ui| {
+                            for (i, b) in mc.bands.iter().enumerate() {
+                                ui.selectable_value(&mut self.mc_band, i, &b.channel);
+                            }
+                        });
+                });
+                let band = &mc.bands[self.mc_band];
+                let m = band.grid.len().min(band.p50.len());
+                if m >= 2 {
+                    let ys = viewkit::UnitSel::get(ui.ctx(), &band.unit);
+                    let p50: Vec<[f64; 2]> = (0..m).map(|i| [band.grid[i], ys.v(band.p50[i])]).collect();
+                    let p5: Vec<[f64; 2]> = (0..m).map(|i| [band.grid[i], ys.v(band.p5[i])]).collect();
+                    let p95: Vec<[f64; 2]> = (0..m).map(|i| [band.grid[i], ys.v(band.p95[i])]).collect();
+                    let p25: Vec<[f64; 2]> = (0..m).map(|i| [band.grid[i], ys.v(band.p25[i])]).collect();
+                    let p75: Vec<[f64; 2]> = (0..m).map(|i| [band.grid[i], ys.v(band.p75[i])]).collect();
+                    let col = theme::accent(dark);
+                    let c_outer = col.gamma_multiply(0.12);
+                    let c_inner = col.gamma_multiply(0.22);
+                    let mut plot = viewkit::with_legend(ui, viewkit::plot(("mc_band_plot", self.mc_band, &ys.shown)).height(260.0));
+                    if self.reset {
+                        plot = plot.reset();
+                    }
+                    let resp = plot.show(ui, |pu| {
+                        let mut hv = viewkit::Hover::begin(pu, None);
+                        for i in 0..(m - 1) {
+                            pu.polygon(
+                                Polygon::new("", PlotPoints::from(vec![p95[i], p95[i + 1], p5[i + 1], p5[i]]))
+                                    .fill_color(c_outer)
+                                    .stroke(Stroke::NONE)
+                                    .allow_hover(false),
+                            );
+                        }
+                        for i in 0..(m - 1) {
+                            pu.polygon(
+                                Polygon::new("", PlotPoints::from(vec![p75[i], p75[i + 1], p25[i + 1], p25[i]]))
+                                    .fill_color(c_inner)
+                                    .stroke(Stroke::NONE)
+                                    .allow_hover(false),
+                            );
+                        }
+                        pu.line(Line::new("P5 / P95", p5).color(col.gamma_multiply(0.35)).width(1.0).allow_hover(false));
+                        pu.line(Line::new("", p95).color(col.gamma_multiply(0.35)).width(1.0).allow_hover(false));
+                        pu.line(Line::new("P25 / P75", p25).color(col.gamma_multiply(0.55)).width(1.0).style(LineStyle::dashed_dense()).allow_hover(false));
+                        pu.line(Line::new("", p75).color(col.gamma_multiply(0.55)).width(1.0).style(LineStyle::dashed_dense()).allow_hover(false));
+                        hv.line(pu, "Median (P50)", col, 2.2, LineStyle::Solid, &ys.shown, p50);
+                        hv
+                    });
+                    resp.inner.paint(ui, &resp.transform, "Grid", "");
+                    viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("Grid", "")), Some((&band.channel, &band.unit)));
+                }
+            }
+        });
+    }
+}
+
+fn draw_surrogate_diag(ui: &mut egui::Ui, grid_id: &str, diag: &[&SurrogateDiagnostics], dark: bool) {
+    egui::CollapsingHeader::new(RichText::new("Surrogate LOO Diagnostics").strong())
+        .id_salt((grid_id, "hdr"))
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::Grid::new(grid_id).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                ui.label(RichText::new("Output").strong());
+                ui.label(RichText::new("Surrogate").strong());
+                ui.label(RichText::new("LOO Q²").strong());
+                ui.label(RichText::new("NRMSE").strong());
+                ui.label(RichText::new("N train").strong());
+                ui.label(RichText::new("Status").strong());
+                ui.end_row();
+                for d in diag {
+                    ui.label(&d.output_name);
+                    ui.label(format!("{:?}", d.kind));
+                    let qcol = if d.q2_loo >= 0.95 {
+                        if dark { Color32::from_rgb(110, 210, 125) } else { Color32::from_rgb(25, 130, 55) }
+                    } else if d.q2_loo >= 0.8 {
+                        theme::warn(dark)
+                    } else {
+                        theme::error(dark)
+                    };
+                    ui.colored_label(qcol, format!("{:.3}", d.q2_loo));
+                    ui.label(format!("{:.4}", d.nrmse));
+                    ui.label(d.n_train.to_string());
+                    ui.label(d.warning.as_deref().unwrap_or("OK"));
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+fn paint_spec_markers(ui: &egui::Ui, tr: &egui_plot::PlotTransform, stat: &KpiStats, xs: &viewkit::UnitSel) {
+    let frame = *tr.frame();
+    let painter = ui.painter_at(frame);
+    let col = theme::error(ui.visuals().dark_mode);
+    for (lbl, opt_v) in [("LSL", stat.lsl), ("USL", stat.usl)] {
+        if let Some(v) = opt_v {
+            let vd = xs.v(v);
+            let px = tr.position_from_point_x(vd);
+            if px.is_finite() && px >= frame.left() && px <= frame.right() {
+                painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.6, col));
+                painter.text(Pos2::new(px + 3.0, frame.top() + 3.0), Align2::LEFT_TOP, format!("{lbl}={}", fmt2(vd)), FontId::proportional(10.5), col);
+            }
+        }
+    }
+}
+
+fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, sub: &str) {
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::NONE
+        .fill(theme::card_fill(dark, false))
+        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(140.0);
+            ui.label(RichText::new(title).small().weak());
+            ui.label(RichText::new(value).strong());
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).small().weak());
+            }
+        });
+}
+
+fn format_candidate_tooltip(ctx: &egui::Context, opt: &OptimizationResult, idx: usize, c: &Candidate) -> String {
+    let mut lines = Vec::new();
+    let tag = if opt.pareto_indices.contains(&idx) { " ★ Pareto" } else { "" };
+    let feas = if c.feasible { "feasible" } else { "infeasible" };
+    lines.push(format!("Candidate #{} ({feas}{tag})", c.id));
+    for (j, n) in opt.var_names.iter().enumerate() {
+        if let Some(&v) = c.params.get(j) {
+            let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+            let us = viewkit::UnitSel::get(ctx, u);
+            lines.push(format!("  {n}: {}", fmt_unit(us.v(v), &us.shown)));
+        }
+    }
+    for (k, n) in opt.obj_names.iter().enumerate() {
+        if let Some(&v) = c.objectives.get(k) {
+            let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+            let us = viewkit::UnitSel::get(ctx, u);
+            lines.push(format!("  {n}: {}", fmt_unit(us.v(v), &us.shown)));
+        }
+    }
+    if !c.feasible {
+        lines.push(format!("  max violation: {}", fmt2(c.max_violation)));
+    }
+    lines.join("\n")
+}
+
+/// Blue -> Cyan -> Yellow -> Red perceptual gradient on `t in [0, 1]`.
+fn colormap(t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let (r, g, b) = if t < 0.35 {
+        let s = t / 0.35;
+        (45.0 + 25.0 * s, 95.0 + 115.0 * s, 215.0 + 15.0 * s)
+    } else if t < 0.7 {
+        let s = (t - 0.35) / 0.35;
+        (70.0 + 175.0 * s, 210.0 - 15.0 * s, 230.0 - 165.0 * s)
+    } else {
+        let s = (t - 0.7) / 0.3;
+        (245.0 - 20.0 * s, 195.0 - 135.0 * s, 65.0 - 20.0 * s)
+    };
+    Color32::from_rgb(r as u8, g as u8, b as u8)
+}

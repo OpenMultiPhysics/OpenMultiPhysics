@@ -406,8 +406,27 @@ fn tl_source(net: &AcNet) -> Option<usize> {
     found
 }
 
-/// Assembles and solves one frequency; returns node pressures.
-fn solve_freq(net: &AcNet, w: f64) -> Result<Vec<C>, String> {
+/// Exact discrete adjoint sensitivities `dJ / dp` of a frequency-domain acoustic network solve.
+#[derive(Clone, Debug, Default)]
+pub struct AcousticGrads {
+    /// `(elem_idx, seg_idx, dJ/dlen)` for each duct segment length.
+    pub duct_len: Vec<(usize, usize, f64)>,
+    /// `(elem_idx, seg_idx, dJ/darea)` for each duct segment cross-sectional area.
+    pub duct_area: Vec<(usize, usize, f64)>,
+    /// `(elem_idx, dJ/dv)` for each lumped `Volume`.
+    pub volume: Vec<(usize, f64)>,
+    /// `(elem_idx, dJ/dr)` for each `Neck` acoustic resistance.
+    pub neck_r: Vec<(usize, f64)>,
+    /// `(elem_idx, dJ/dl_eff)` for each `Neck` effective length.
+    pub neck_l: Vec<(usize, f64)>,
+    /// `(elem_idx, dJ/darea)` for each `Neck` cross-sectional area.
+    pub neck_area: Vec<(usize, f64)>,
+    /// `(elem_idx, Complex64::new(dJ/dq_re, dJ/dq_im))` for each `Source` under the Wirtinger
+    /// convention `δJ = 2 Re(Σ dj_dp · δp)` (`.re = 2 Re(λ[node])` matches FD on `AcElem::Source::q`).
+    pub source_q: Vec<(usize, Complex64)>,
+}
+
+fn assemble_freq(net: &AcNet, w: f64) -> (Vec<C>, Vec<C>) {
     let n = net.n_nodes;
     let mut y = vec![ZERO; n * n];
     let mut rhs = vec![ZERO; n];
@@ -463,9 +482,177 @@ fn solve_freq(net: &AcNet, w: f64) -> Result<Vec<C>, String> {
             y[i * n + i] += FLOAT_Y;
         }
     }
-    lu_solve(&mut y, &mut rhs, n)
+    (y, rhs)
+}
+
+/// Assembles and solves one frequency; returns node pressures.
+fn solve_freq(net: &AcNet, w: f64) -> Result<Vec<C>, String> {
+    let (mut y, mut rhs) = assemble_freq(net, w);
+    lu_solve(&mut y, &mut rhs, net.n_nodes)
         .map_err(|e| format!("{e} at f = {:.6} Hz", w / (2.0 * std::f64::consts::PI)))?;
     Ok(rhs)
+}
+
+/// Solves `Y p = q` and its unconjugated transpose adjoint `Y^T lambda = dj_dp^T` at angular frequency `w`,
+/// reusing a single [`ComplexLu`](crate::circuit::linalg::ComplexLu) factorization.
+///
+/// Convention: `dj_dp` is the Wirtinger derivative `∂J/∂p` of a real scalar objective `J(p, p*)`
+/// satisfying `δJ = 2 Re(Σ dj_dp[k] · δp[k])`. Returns `(p, lambda, grads)`.
+pub fn solve_freq_adjoint(
+    net: &AcNet,
+    w: f64,
+    dj_dp: &[Complex64],
+) -> Result<(Vec<Complex64>, Vec<Complex64>, AcousticGrads), String> {
+    validate(net)?;
+    let n = net.n_nodes;
+    if dj_dp.len() != n {
+        return Err(format!("solve_freq_adjoint: dj_dp length {} != n_nodes {n}", dj_dp.len()));
+    }
+    if !(w > 0.0 && w.is_finite()) {
+        return Err("solve_freq_adjoint: angular frequency w must be positive and finite".into());
+    }
+    if n == 0 {
+        return Ok((vec![], vec![], AcousticGrads::default()));
+    }
+    let (y, rhs) = assemble_freq(net, w);
+    let lu = crate::circuit::linalg::ComplexLu::factor(n, &y).map_err(|_| {
+        format!(
+            "singular acoustic admittance matrix at f = {:.6} Hz",
+            w / (2.0 * std::f64::consts::PI)
+        )
+    })?;
+    let p = lu.solve(&rhs);
+    let lam = lu.solve_transpose(dj_dp);
+
+    let mut grads = AcousticGrads::default();
+    let eye = [ONE, ZERO, ZERO, ONE];
+    for (idx, e) in net.elems.iter().enumerate() {
+        match e {
+            AcElem::Duct { a, b, segs, m, losses, .. } => {
+                let ns = segs.len();
+                struct SegData {
+                    area: f64,
+                    len: f64,
+                    l_eff: f64,
+                    k: C,
+                    zc: C,
+                    cs: C,
+                    sn: C,
+                    t_seg: [C; 4],
+                }
+                let mut seg_data = Vec::with_capacity(ns);
+                for &(area, len) in segs {
+                    let l_eff = len.max(L_MIN);
+                    let k = if *losses {
+                        let r = (area / std::f64::consts::PI).sqrt();
+                        let alpha = (1.0 / (r * m.c))
+                            * (m.nu * w / 2.0).sqrt()
+                            * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
+                        C::new(w / m.c + alpha, -alpha)
+                    } else {
+                        C::new(w / m.c, 0.0)
+                    };
+                    let zc = (m.rho * w) / (k * area);
+                    let kl = k * l_eff;
+                    let (cs, sn) = (kl.cos(), kl.sin());
+                    let t_seg = [cs, J * zc * sn, J * sn / zc, cs];
+                    seg_data.push(SegData { area, len, l_eff, k, zc, cs, sn, t_seg });
+                }
+                let mut pref = Vec::with_capacity(ns);
+                pref.push(eye);
+                for s in 1..ns {
+                    pref.push(mat_mul(pref[s - 1], seg_data[s - 1].t_seg));
+                }
+                let mut suff = vec![eye; ns];
+                for s in (0..ns.saturating_sub(1)).rev() {
+                    suff[s] = mat_mul(seg_data[s + 1].t_seg, suff[s + 1]);
+                }
+                let t_tot = mat_mul(pref[ns - 1], seg_data[ns - 1].t_seg);
+                let bb = t_tot[1];
+                if bb.norm() < 1.0e-300 {
+                    for s in 0..ns {
+                        grads.duct_len.push((idx, s, 0.0));
+                        grads.duct_area.push((idx, s, 0.0));
+                    }
+                    continue;
+                }
+                let (aa, dd) = (t_tot[0], t_tot[3]);
+                let inv_bb2 = ONE / (bb * bb);
+                let duct_grad = |dt: [C; 4]| -> f64 {
+                    let d_aa = (dt[3] * bb - dd * dt[1]) * inv_bb2;
+                    let d_ab = dt[1] * inv_bb2;
+                    let d_bb = (dt[0] * bb - aa * dt[1]) * inv_bb2;
+                    let acc = -(lam[*a] * (d_aa * p[*a] + d_ab * p[*b])
+                        + lam[*b] * (d_ab * p[*a] + d_bb * p[*b]));
+                    2.0 * acc.re
+                };
+                for (s, sd) in seg_data.iter().enumerate() {
+                    let g_len = if sd.len > L_MIN {
+                        let dts_len = [
+                            -sd.k * sd.sn,
+                            J * sd.zc * sd.k * sd.cs,
+                            J * sd.k * sd.cs / sd.zc,
+                            -sd.k * sd.sn,
+                        ];
+                        duct_grad(mat_mul(mat_mul(pref[s], dts_len), suff[s]))
+                    } else {
+                        0.0
+                    };
+                    grads.duct_len.push((idx, s, g_len));
+
+                    let dk_da = if *losses {
+                        let r = (sd.area / std::f64::consts::PI).sqrt();
+                        let alpha = (1.0 / (r * m.c))
+                            * (m.nu * w / 2.0).sqrt()
+                            * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
+                        C::new(-alpha / (2.0 * sd.area), alpha / (2.0 * sd.area))
+                    } else {
+                        ZERO
+                    };
+                    let dkl_da = dk_da * sd.l_eff;
+                    let dzc_da = -sd.zc * (ONE / sd.area + dk_da / sd.k);
+                    let dinv_zc_da = (ONE / sd.zc) * (ONE / sd.area + dk_da / sd.k);
+                    let dts_area = [
+                        -sd.sn * dkl_da,
+                        J * (dzc_da * sd.sn + sd.zc * sd.cs * dkl_da),
+                        J * (dinv_zc_da * sd.sn + sd.cs / sd.zc * dkl_da),
+                        -sd.sn * dkl_da,
+                    ];
+                    let g_area = duct_grad(mat_mul(mat_mul(pref[s], dts_area), suff[s]));
+                    grads.duct_area.push((idx, s, g_area));
+                }
+            }
+            AcElem::Volume { node, m, .. } => {
+                let acc = -J * (w / (m.rho * m.c * m.c)) * lam[*node] * p[*node];
+                grads.volume.push((idx, 2.0 * acc.re));
+            }
+            AcElem::Neck { a, b, area, l_eff, r, m, .. } => {
+                let z = C::new(*r, w * m.rho * l_eff / area);
+                if Some(*a) == *b || z.norm() < Z_MIN {
+                    grads.neck_r.push((idx, 0.0));
+                    grads.neck_l.push((idx, 0.0));
+                    grads.neck_area.push((idx, 0.0));
+                } else {
+                    let yn = ONE / z;
+                    let dlam = lam[*a] - b.map_or(ZERO, |bi| lam[bi]);
+                    let dp = p[*a] - b.map_or(ZERO, |bi| p[bi]);
+                    let base = dlam * dp * yn * yn;
+                    grads.neck_r.push((idx, 2.0 * base.re));
+                    grads.neck_l.push((idx, 2.0 * (base * J * (w * m.rho / area)).re));
+                    grads
+                        .neck_area
+                        .push((idx, 2.0 * (base * (-J * (w * m.rho * l_eff / (area * area)))).re));
+                }
+            }
+            AcElem::Source { node, .. } => {
+                grads
+                    .source_q
+                    .push((idx, Complex64::new(2.0 * lam[*node].re, -2.0 * lam[*node].im)));
+            }
+            AcElem::Term { .. } => {}
+        }
+    }
+    Ok((p, lam, grads))
 }
 
 /// Computes all output samples for one frequency. The set/order of entries is independent of `w`.

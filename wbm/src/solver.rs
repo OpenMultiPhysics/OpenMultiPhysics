@@ -29,7 +29,7 @@ use crate::model::{Bc, PFace, Prepared, SourceKind, SubKind};
 use crate::special::hankel2_01;
 use crate::wavefun::WaveSet;
 use faer::linalg::matmul::matmul;
-use faer::prelude::*;
+use faer::linalg::solvers::{FullPivLu, PartialPivLu, Solve};
 use faer::{Accum, Mat, Par};
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
@@ -523,8 +523,42 @@ fn fe_coupling(ctx: &Ctx, mesh: &crate::fe::FeMesh, e: usize, par: Par) -> FeCou
     FeCoupling { wb: FaceContrib { blocks, loads, nq: pts.len() }, nodes, c_wb_fe, c_fe_wb, f_fe }
 }
 
+/// Factored dense linear solver for the equilibrated WBM matrix `A_s = D_r A D_c`.
+#[derive(Clone, Debug)]
+pub enum DenseLu {
+    Partial(PartialPivLu<C64>),
+    Full(FullPivLu<C64>),
+}
+
+/// Adjoint solver retaining the equilibrated LU factors and model metadata so exact
+/// discrete sensitivities can be computed without re-assembling or re-factoring `A`.
+pub struct AdjointSolver {
+    pub lu: DenseLu,
+    pub rs: Vec<f64>,
+    pub cs: Vec<f64>,
+    pub a: Mat<C64>,
+    pub b: Mat<C64>,
+    pub n: usize,
+    pub prep: Arc<Prepared>,
+    pub settings: Settings,
+    pub k: C64,
+    pub z_int: C64,
+    pub sets: Vec<WaveSet>,
+    pub offsets: Vec<usize>,
+}
+
 /// Assemble and solve the wave model at one frequency.
 pub fn solve(prep: Arc<Prepared>, s: &Settings) -> Result<Solution, String> {
+    solve_impl(prep, s, false).map(|(sol, _)| sol)
+}
+
+/// Assemble and solve the wave model at one frequency, returning both [`Solution`] and
+/// an [`AdjointSolver`] holding the factored equilibrated LU decomposition.
+pub fn solve_with_adjoint(prep: Arc<Prepared>, s: &Settings) -> Result<(Solution, AdjointSolver), String> {
+    solve_impl(prep, s, true).map(|(sol, adj)| (sol, adj.expect("adjoint solver")))
+}
+
+fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(Solution, Option<AdjointSolver>), String> {
     let t0 = Instant::now();
     let fluid = &prep.model.fluid;
     let omega = 2.0 * PI * s.freq;
@@ -665,18 +699,22 @@ pub fn solve(prep: Arc<Prepared>, s: &Settings) -> Result<Solution, String> {
     }
     let a_s = Mat::from_fn(n, n, |i, j| a[(i, j)] * (rs[i] * cs[j]));
     let b_s = Mat::from_fn(n, 1, |i, _| b[(i, 0)] * rs[i]);
-    let mut y = a_s.partial_piv_lu().solve(&b_s);
+    let lu_p = a_s.partial_piv_lu();
+    let mut y = lu_p.solve(&b_s);
     let resid = |y: &Mat<C64>| -> f64 {
         let r = &a_s * y - &b_s;
         r.norm_l2() / b_s.norm_l2().max(1e-300)
     };
     let mut residual = resid(&y);
+    let mut lu_full: Option<FullPivLu<C64>> = None;
     if !(residual < 1e-6) {
-        let y2 = a_s.full_piv_lu().solve(&b_s);
+        let lf = a_s.full_piv_lu();
+        let y2 = lf.solve(&b_s);
         let r2 = resid(&y2);
         if r2 < residual || !residual.is_finite() {
             y = y2;
             residual = r2;
+            lu_full = Some(lf);
         }
     }
     let coeffs: Vec<C64> = (0..n).map(|i| y[(i, 0)] * cs[i]).collect();
@@ -708,7 +746,313 @@ pub fn solve(prep: Arc<Prepared>, s: &Settings) -> Result<Solution, String> {
         t_solve,
         residual,
     };
-    Ok(Solution { prep, freq: s.freq, omega, k, rho, c, z_int, sets, offsets, coeffs, fe_values: Arc::new(fe_values), stats })
+    let adj = if with_adjoint {
+        let lu = match lu_full {
+            Some(lf) => DenseLu::Full(lf),
+            None => DenseLu::Partial(lu_p),
+        };
+        Some(AdjointSolver {
+            lu,
+            rs,
+            cs,
+            a,
+            b,
+            n,
+            prep: Arc::clone(&prep),
+            settings: s.clone(),
+            k,
+            z_int,
+            sets: sets.clone(),
+            offsets: offsets.clone(),
+        })
+    } else {
+        None
+    };
+    let sol = Solution { prep, freq: s.freq, omega, k, rho, c, z_int, sets, offsets, coeffs, fe_values: Arc::new(fe_values), stats };
+    Ok((sol, adj))
+}
+
+impl AdjointSolver {
+    /// Solves the unconjugated transpose system `A^T lambda = g` using the equilibrated LU factors:
+    /// `A = D_r^{-1} A_s D_c^{-1} => A_s^T (D_r^{-1} lambda) = D_c g => lambda = D_r (A_s^{-T} (D_c g))`.
+    pub fn solve_adjoint(&self, dj_dw: &[C64]) -> Vec<C64> {
+        assert_eq!(dj_dw.len(), self.n, "solve_adjoint: dj_dw length mismatch");
+        let rhs = Mat::from_fn(self.n, 1, |i, _| dj_dw[i] * self.cs[i]);
+        let lam_tilde = match &self.lu {
+            DenseLu::Partial(lu) => lu.solve_transpose(&rhs),
+            DenseLu::Full(lu) => lu.solve_transpose(&rhs),
+        };
+        (0..self.n).map(|i| lam_tilde[(i, 0)] * self.rs[i]).collect()
+    }
+
+    /// Wirtinger gradient `∂SPL/∂w` at microphone `mic` (satisfying `δSPL = 2 Re(Σ ∂SPL/∂w_j · δw_j)`),
+    /// or `None` if `mic` is outside the fluid or inside an FE subdomain.
+    pub fn spl_grad_w(&self, sol: &Solution, mic: V3) -> Option<Vec<C64>> {
+        let sub = self.prep.locate(mic)?;
+        if self.prep.fe_index == Some(sub) {
+            return None;
+        }
+        let fp = sol.eval_in(sub, mic);
+        let p = fp.p;
+        let p_norm_sq = p.norm_sqr();
+        let mut grad = vec![ZERO; self.n];
+        let rms_ratio = p.norm() / std::f64::consts::SQRT_2 / P_REF;
+        if !rms_ratio.is_finite() || rms_ratio <= 1e-12 || p_norm_sq <= 1e-300 {
+            return Some(grad);
+        }
+        let dspl_dp = p.conj() * (10.0 / (10.0_f64.ln() * p_norm_sq));
+        for m in self.prep.group_members(sub) {
+            let ws = &self.sets[m];
+            let nw = ws.len();
+            let mut phi = vec![ZERO; nw];
+            let mut gbuf = vec![[ZERO; 3]; nw];
+            ws.eval(mic, &mut phi, &mut gbuf);
+            let off = self.offsets[m];
+            for i in 0..nw {
+                grad[off + i] = dspl_dp * phi[i];
+            }
+        }
+        Some(grad)
+    }
+
+    /// Exact total derivative `dJ / dx = dj_dx_explicit + 2 Re(lambda^T (db - dA * w))` for a real parameter `x`.
+    pub fn sensitivity(&self, lambda: &[C64], sol: &Solution, da: Option<&Mat<C64>>, db: Option<&Mat<C64>>, dj_dx_explicit: f64) -> f64 {
+        assert_eq!(lambda.len(), self.n, "sensitivity: lambda length mismatch");
+        assert_eq!(sol.coeffs.len(), self.n, "sensitivity: sol.coeffs length mismatch");
+        let mut acc = ZERO;
+        if let Some(db) = db {
+            for i in 0..self.n {
+                acc += lambda[i] * db[(i, 0)];
+            }
+        }
+        if let Some(da) = da {
+            for i in 0..self.n {
+                let mut row_w = ZERO;
+                for j in 0..self.n {
+                    row_w += da[(i, j)] * sol.coeffs[j];
+                }
+                acc -= lambda[i] * row_w;
+            }
+        }
+        dj_dx_explicit + 2.0 * acc.re
+    }
+
+    fn ctx(&self) -> Ctx<'_> {
+        let fluid = &self.prep.model.fluid;
+        let omega = 2.0 * PI * self.settings.freq;
+        let rho = fluid.rho;
+        let zc = C64::new(rho, 0.0) * fluid.c_complex();
+        Ctx { prep: &self.prep, sets: &self.sets, k: self.k, rho, omega, zc, z_int: self.z_int }
+    }
+
+    /// Exact sensitivities `(d_vel_amp_re, d_vel_amp_im, d_imp_yn_re, d_imp_yn_im, d_pres_re, d_pres_im)`
+    /// for the boundary condition on `prep.faces[face_idx]` using a single-face evaluation (zero LU solve).
+    /// Here `yn = 1/z` is the surface admittance on `Bc::Impedance` / `Bc::Absorbing` faces.
+    pub fn face_bc_sensitivity(&self, sol: &Solution, lambda: &[C64], face_idx: usize) -> (f64, f64, f64, f64, f64, f64) {
+        assert_eq!(lambda.len(), self.n, "face_bc_sensitivity: lambda length mismatch");
+        assert_eq!(sol.coeffs.len(), self.n, "face_bc_sensitivity: sol.coeffs length mismatch");
+        let Some(face) = self.prep.faces.get(face_idx) else {
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        };
+        if matches!(face.bc, Bc::Rigid | Bc::Interface) {
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let ctx = self.ctx();
+        let s = face.owner;
+        let mut kmax = side_kmax(&ctx, s);
+        if let Some(t) = face.neighbor {
+            kmax = kmax.max(side_kmax(&ctx, t));
+        }
+        let mut pts = face.geom.quadrature(kmax, self.settings.quad_density);
+        if face.flip {
+            for q in pts.iter_mut() {
+                q.normal = -q.normal;
+            }
+        }
+        let g = J / (ctx.rho * ctx.omega);
+        let ss = make_side(&ctx, s, &pts);
+        let lam_s = &lambda[self.offsets[s]..self.offsets[s + 1]];
+        match &face.bc {
+            Bc::Velocity { .. } => {
+                let phi = &ss.test().phi;
+                let mut acc = ZERO;
+                for (q, qp) in pts.iter().enumerate() {
+                    let mut psi = ZERO;
+                    for i in 0..phi.ncols() {
+                        psi += phi[(q, i)] * lam_s[i];
+                    }
+                    acc -= qp.w * psi;
+                }
+                (2.0 * acc.re, -2.0 * acc.im, 0.0, 0.0, 0.0, 0.0)
+            }
+            Bc::Impedance { .. } | Bc::Absorbing => {
+                let phi = &ss.test().phi;
+                let mut acc = ZERO;
+                for (q, qp) in pts.iter().enumerate() {
+                    let mut psi = ZERO;
+                    for i in 0..phi.ncols() {
+                        psi += phi[(q, i)] * lam_s[i];
+                    }
+                    let mut p_tot = ss.part[q].0;
+                    for (c, ev) in &ss.trial {
+                        let w_c = &sol.coeffs[self.offsets[*c]..self.offsets[*c + 1]];
+                        for j in 0..ev.phi.ncols() {
+                            p_tot += ev.phi[(q, j)] * w_c[j];
+                        }
+                    }
+                    acc += qp.w * psi * p_tot;
+                }
+                (0.0, 0.0, 2.0 * acc.re, -2.0 * acc.im, 0.0, 0.0)
+            }
+            Bc::Pressure { .. } => {
+                let dn = &ss.test().dn;
+                let mut acc = ZERO;
+                for (q, qp) in pts.iter().enumerate() {
+                    let mut dpsi = ZERO;
+                    for i in 0..dn.ncols() {
+                        dpsi += dn[(q, i)] * lam_s[i];
+                    }
+                    acc -= g * qp.w * dpsi;
+                }
+                (0.0, 0.0, 0.0, 0.0, 2.0 * acc.re, -2.0 * acc.im)
+            }
+            Bc::Rigid | Bc::Interface => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    /// Indirect wave-expansion sensitivities `(dJ/d(strength.re), dJ/d(strength.im))` for
+    /// source `source_idx` via `2 Re/Im(lambda^T db/d(strength))` with zero LU factorization.
+    ///
+    /// Note: if the objective `J` is evaluated inside the source's subdomain group (so the
+    /// particular solution contributes explicitly at the evaluation point), add the explicit term
+    /// (e.g. from [`Self::spl_source_explicit`]).
+    pub fn source_sensitivity(&self, _sol: &Solution, lambda: &[C64], source_idx: usize) -> (f64, f64) {
+        assert_eq!(lambda.len(), self.n, "source_sensitivity: lambda length mismatch");
+        let Some(src) = self.prep.model.sources.get(source_idx) else {
+            return (0.0, 0.0);
+        };
+        let owner = self.prep.source_owner[source_idx];
+        if self.prep.fe_index == Some(owner) {
+            return (0.0, 0.0);
+        }
+        let ctx = self.ctx();
+        let dim3 = self.prep.is_3d();
+        let g = J / (ctx.rho * ctx.omega);
+        let zi = ctx.z_int;
+        let unit_src = crate::model::Source { pos: src.pos, strength: C64::new(1.0, 0.0), kind: src.kind };
+        let unit_at = |x: V3, n: V3| -> (C64, C64) {
+            let (pu, gu) = with_mirror(&self.prep, x, |y| source_field(&unit_src, y, ctx.k, ctx.rho, ctx.omega, dim3));
+            (pu, gu[0] * n.x + gu[1] * n.y + gu[2] * n.z)
+        };
+        let dot_ev = |mat: &Mat<C64>, pts: &[QPoint], f: &[C64], lam_sub: &[C64]| -> C64 {
+            let mut sum = ZERO;
+            for (q, qp) in pts.iter().enumerate() {
+                let mut psi = ZERO;
+                for i in 0..mat.ncols() {
+                    psi += mat[(q, i)] * lam_sub[i];
+                }
+                sum += qp.w * psi * f[q];
+            }
+            sum
+        };
+
+        let mut acc = ZERO;
+        for face in &self.prep.faces {
+            let s = face.owner;
+            let s_has = self.prep.group_members(s).contains(&owner);
+            let t_opt = face.neighbor;
+            let t_has = t_opt.is_some_and(|t| self.prep.group_members(t).contains(&owner));
+            if !s_has && !t_has {
+                continue;
+            }
+            let mut kmax = side_kmax(&ctx, s);
+            if let Some(t) = t_opt {
+                kmax = kmax.max(side_kmax(&ctx, t));
+            }
+            let mut pts = face.geom.quadrature(kmax, self.settings.quad_density);
+            if face.flip {
+                for q in pts.iter_mut() {
+                    q.normal = -q.normal;
+                }
+            }
+            let upart: Vec<(C64, C64)> = pts.iter().map(|q| unit_at(q.pos, q.normal)).collect();
+            let lam_s = &lambda[self.offsets[s]..self.offsets[s + 1]];
+            match &face.bc {
+                Bc::Rigid | Bc::Velocity { .. } => {
+                    let ev = eval_on(&self.sets[s], &pts, 1.0);
+                    let f: Vec<C64> = upart.iter().map(|(_, dpu)| -g * dpu).collect();
+                    acc += dot_ev(&ev.phi, &pts, &f, lam_s);
+                }
+                Bc::Impedance { .. } | Bc::Absorbing => {
+                    let z = match &face.bc {
+                        Bc::Impedance { z } => *z,
+                        _ => ctx.zc,
+                    };
+                    let ev = eval_on(&self.sets[s], &pts, 1.0);
+                    let f: Vec<C64> = upart.iter().map(|(pu, dpu)| *pu / z - g * dpu).collect();
+                    acc += dot_ev(&ev.phi, &pts, &f, lam_s);
+                }
+                Bc::Pressure { .. } => {
+                    let ev = eval_on(&self.sets[s], &pts, 1.0);
+                    let f: Vec<C64> = upart.iter().map(|(pu, _)| g * pu).collect();
+                    acc += dot_ev(&ev.dn, &pts, &f, lam_s);
+                }
+                Bc::Interface => {
+                    let t = t_opt.expect("interface without neighbour");
+                    let lam_t = &lambda[self.offsets[t]..self.offsets[t + 1]];
+                    let ev_s = eval_on(&self.sets[s], &pts, 1.0);
+                    let ev_t = eval_on(&self.sets[t], &pts, 1.0);
+                    let mut fs = vec![ZERO; pts.len()];
+                    let mut ft = vec![ZERO; pts.len()];
+                    if s_has {
+                        for (q, (pu, dpu)) in upart.iter().enumerate() {
+                            fs[q] -= g * dpu - pu / zi;
+                            ft[q] += -g * dpu - pu / zi;
+                        }
+                    }
+                    if t_has {
+                        for (q, (pu, dpu)) in upart.iter().enumerate() {
+                            fs[q] += g * dpu - pu / zi;
+                            ft[q] -= -g * dpu - pu / zi;
+                        }
+                    }
+                    acc += dot_ev(&ev_s.phi, &pts, &fs, lam_s);
+                    acc += dot_ev(&ev_t.phi, &pts, &ft, lam_t);
+                }
+            }
+        }
+        (2.0 * acc.re, -2.0 * acc.im)
+    }
+
+    /// Explicit SPL sensitivity `(∂SPL/∂(strength.re), ∂SPL/∂(strength.im))` at `mic` due to the
+    /// direct particular-solution contribution of `source_idx` (non-zero when `mic` lies in the
+    /// source's subdomain group).
+    pub fn spl_source_explicit(&self, sol: &Solution, mic: V3, source_idx: usize) -> (f64, f64) {
+        let Some(sub) = self.prep.locate(mic) else {
+            return (0.0, 0.0);
+        };
+        if self.prep.fe_index == Some(sub) {
+            return (0.0, 0.0);
+        }
+        let Some(src) = self.prep.model.sources.get(source_idx) else {
+            return (0.0, 0.0);
+        };
+        if !self.prep.group_members(sub).contains(&self.prep.source_owner[source_idx]) {
+            return (0.0, 0.0);
+        }
+        let p = sol.eval_in(sub, mic).p;
+        let p_norm_sq = p.norm_sqr();
+        let rms_ratio = p.norm() / std::f64::consts::SQRT_2 / P_REF;
+        if !rms_ratio.is_finite() || rms_ratio <= 1e-12 || p_norm_sq <= 1e-300 {
+            return (0.0, 0.0);
+        }
+        let dspl_dp = p.conj() * (10.0 / (10.0_f64.ln() * p_norm_sq));
+        let ctx = self.ctx();
+        let unit_src = crate::model::Source { pos: src.pos, strength: C64::new(1.0, 0.0), kind: src.kind };
+        let (pu, _) = with_mirror(&self.prep, mic, |y| source_field(&unit_src, y, ctx.k, ctx.rho, ctx.omega, self.prep.is_3d()));
+        let v = dspl_dp * pu;
+        (2.0 * v.re, -2.0 * v.im)
+    }
 }
 
 impl Solution {

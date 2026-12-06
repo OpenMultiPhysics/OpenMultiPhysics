@@ -16,6 +16,7 @@ pub mod bridge;
 pub mod channels;
 pub mod config;
 pub mod llm;
+mod opt;
 mod params;
 pub mod prompt;
 pub mod server;

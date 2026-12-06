@@ -24,7 +24,7 @@
 //! * [`subassembly`] — named groups of components with exposed ports and parameters, instanced and flattened before a run
 //! * [`expr`] — expressions of case parameters with units and dimension checks (attribute values)
 
-/// Version of the application and the packages: the release tag (`0.4.0`), or `0.4.0-rolling` between releases.
+/// Version of the application and the packages: the release tag (`0.4.1`), or `0.4.1-rolling` between releases.
 /// Set by `build.rs` from the git tags, see [`omp_version`](build) there.
 pub const VERSION: &str = env!("OMP_VERSION");
 

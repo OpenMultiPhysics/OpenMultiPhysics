@@ -19,7 +19,7 @@ use super::view3d::{BodyPaint, NodeValues};
 use super::viewkit::{fmt2, FieldVis};
 use eframe::egui::{self, Color32, RichText};
 use omp::assemble::{Anchor, Visual};
-use omp::cfd::scene::{box_edges, box_rgba, disk_lines, disk_rgba, hub_surf, obj_rgb};
+use omp::cfd::scene::{box_edges, box_rgba, disk_lines, disk_rgba, disk_rim, disk_rim_rgba, hub_surf, obj_rgb};
 use omp::cfd::viz::{DomainViz, ExtraMeta, FieldFrame, ObjKind, VolFrame};
 use omp::run::{CaseResult, Snapshot};
 use rayon::prelude::*;
@@ -1043,7 +1043,7 @@ pub(super) fn body_slice(ds: &[DomainViz]) -> Option<(SliceAxis, f64)> {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     for (sh, p) in d.shapes.iter().zip(&fr.poses) {
-        let Some(surf) = sh.surf.as_ref().filter(|_| sh.kind != ObjKind::Disk) else { continue };
+        let Some(surf) = sh.surf.as_ref() else { continue };
         let (c, q) = pose(p);
         for v in &surf.verts {
             let w = add(c, qrot(q, [v[0] as f64, v[1] as f64, v[2] as f64]));
@@ -1343,11 +1343,14 @@ impl Cfd3d {
                 continue;
             }
             for (si, s) in d.shapes.iter().enumerate() {
-                let surf = match s.kind {
-                    ObjKind::Disk => Some(hub_surf(s.hub, 0.5 * s.hub)),
-                    _ => s.surf.clone(),
+                let (surf, color) = match s.kind {
+                    ObjKind::Disk => match &s.surf {
+                        Some(m) => (Some(m.clone()), obj_rgb(ObjKind::Disk)),
+                        // legacy saved results without a stored blade mesh fall back to the hub cylinder
+                        None => (Some(hub_surf(s.hub, 0.5 * s.hub)), [70, 74, 82]),
+                    },
+                    _ => (s.surf.clone(), obj_rgb(s.kind)),
                 };
-                let color = obj_rgb(s.kind);
                 let Some(surf) = surf else { continue };
                 let reach = surf.verts.iter().map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt()).fold(s.radius, f64::max);
                 vis.push(Visual::Body { id: (base + slots.len()) as i32, comp: s.id, shape: 4, dims: [reach; 3], offset: [0.0; 3], color, name: s.comp.clone(), surf: Some(Arc::new(surf)) });
@@ -2028,12 +2031,19 @@ impl Cfd3d {
             for (a, b) in box_edges(fr.lo(d.axes), d.size) {
                 out.lines.push((a, b, box_c));
             }
-            // actuator disks: rim and blade lines at the rotor angle
+            // actuator disks: subtle swept-disk rim around the 3D blades (legacy results without a blade mesh keep the stick lines)
+            let rim_c = c4(disk_rim_rgba(dark));
             for (si, sh) in d.shapes.iter().enumerate().filter(|(_, s)| s.kind == ObjKind::Disk) {
                 let Some(p) = fr.poses.get(si) else { continue };
                 let (c0, q) = pose(p);
-                for (a, b, blade) in disk_lines(c0, q, sh.radius, sh.hub, sh.blades) {
-                    out.lines.push((a, b, c4(disk_rgba(blade))));
+                if sh.surf.is_some() {
+                    for (a, b) in disk_rim(c0, q, sh.radius) {
+                        out.lines.push((a, b, rim_c));
+                    }
+                } else {
+                    for (a, b, blade) in disk_lines(c0, q, sh.radius, sh.hub, sh.blades) {
+                        out.lines.push((a, b, c4(disk_rgba(blade))));
+                    }
                 }
             }
         }

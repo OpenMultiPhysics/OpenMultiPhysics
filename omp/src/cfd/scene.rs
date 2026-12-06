@@ -2,7 +2,7 @@
 //! preview while editing draws it at the initial poses, the 3D animation of the results (`app/cfd3d.rs`) uses the same
 //! colors and line sets for the box outline and the actuator disks, so that preview and animation look alike.
 
-use super::defs::{BCS, BODY_SOURCES, LIQUID, LIQUID_SOURCES, PARTICLES, PARTICLE_MODES, ROTOR_MODELS};
+use super::defs::{BCS, BODY_SOURCES, FSI_MODES, LIQUID, LIQUID_SOURCES, PARTICLES, PARTICLE_MODES, ROTOR_MODELS};
 use super::geom::{self, add, cross, norm, qaxis, qmul, qrot, scale, sub, unit, Tri, V3};
 use super::link::{asset_to_cfd_geom, domain_bounds, inlet_spec, seed_particle_positions, InletOpening};
 use super::viz::{weld, ObjKind};
@@ -23,18 +23,22 @@ pub fn box_rgba(dark: bool) -> Rgba {
 /// Fill color of the shape of an object kind.
 pub fn obj_rgb(kind: ObjKind) -> [u8; 3] {
     match kind {
-        ObjKind::Disk => [70, 74, 82],
-        ObjKind::Rotor => [205, 170, 95],
+        ObjKind::Disk | ObjKind::Rotor => [205, 170, 95],
         ObjKind::Body => [150, 156, 168],
     }
 }
 
-/// Color of the rim (`blade` false) and of the blade lines of an actuator disk.
+/// Color of the rim (`blade` false) and of the blade lines of a legacy wireframe actuator disk.
 pub fn disk_rgba(blade: bool) -> Rgba {
     if blade { [205, 170, 95, 255] } else { [205, 170, 95, 200] }
 }
 
-/// Closed cylinder about z (hub of an actuator disk).
+/// Subtle swept-disk rim color for an actuator-disk rotor rendered with solid 3D blades.
+pub fn disk_rim_rgba(dark: bool) -> Rgba {
+    if dark { [215, 180, 105, 130] } else { [165, 125, 45, 145] }
+}
+
+/// Closed cylinder about z (fallback hub of a legacy actuator-disk result without a stored blade mesh).
 pub fn hub_surf(r: f64, l: f64) -> TriSurf {
     weld(&geom::cylinder_mesh(r, l, 32))
 }
@@ -45,20 +49,28 @@ pub fn box_edges(lo: V3, s: V3) -> [(V3, V3); 12] {
     [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)].map(|(i, j)| (c(i), c(j)))
 }
 
-/// Rim segments (`false`) and blade lines (`true`) of an actuator disk of tip radius `radius`, hub radius `hub` and
-/// `blades` blades at center `c` and orientation `q` (the disk lies in the local x–y plane).
-pub fn disk_lines(c: V3, q: [f64; 4], radius: f64, hub: f64, blades: usize) -> Vec<(V3, V3, bool)> {
-    let rim = |th: f64, r: f64| add(c, qrot(q, [r * th.cos(), r * th.sin(), 0.0]));
+/// Circular swept-disk rim segments of tip radius `radius` at center `c` and orientation `q` (in the local x–y plane).
+pub fn disk_rim(c: V3, q: [f64; 4], radius: f64) -> Vec<(V3, V3)> {
+    let rim = |th: f64| add(c, qrot(q, [radius * th.cos(), radius * th.sin(), 0.0]));
     let n = 48;
-    let mut out = vec![];
-    for k in 0..n {
-        let (a0, a1) = (std::f64::consts::TAU * k as f64 / n as f64, std::f64::consts::TAU * (k + 1) as f64 / n as f64);
-        out.push((rim(a0, radius), rim(a1, radius), false));
-    }
+    (0..n)
+        .map(|k| {
+            let a0 = std::f64::consts::TAU * k as f64 / n as f64;
+            let a1 = std::f64::consts::TAU * (k + 1) as f64 / n as f64;
+            (rim(a0), rim(a1))
+        })
+        .collect()
+}
+
+/// Rim segments (`false`) and blade lines (`true`) of a legacy wireframe actuator disk of tip radius `radius`,
+/// hub radius `hub` and `blades` blades at center `c` and orientation `q` (the disk lies in the local x–y plane).
+pub fn disk_lines(c: V3, q: [f64; 4], radius: f64, hub: f64, blades: usize) -> Vec<(V3, V3, bool)> {
+    let pt = |th: f64, r: f64| add(c, qrot(q, [r * th.cos(), r * th.sin(), 0.0]));
+    let mut out: Vec<(V3, V3, bool)> = disk_rim(c, q, radius).into_iter().map(|(a, b)| (a, b, false)).collect();
     let nb = blades.max(1);
     for b in 0..nb {
         let th = std::f64::consts::TAU * b as f64 / nb as f64;
-        out.push((rim(th, hub), rim(th, radius), true));
+        out.push((pt(th, hub), pt(th, radius), true));
     }
     out
 }
@@ -422,25 +434,29 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                         continue;
                     }
                     let blades = blades.clamp(1, 12) as usize;
-                    let model = mp.choice("model");
+                    let own_model = mp.choice("model");
+                    let fsi_mode = dp.choice("fsi");
+                    let eff_model = if fsi_mode == FSI_MODES[2] {
+                        ROTOR_MODELS[2]
+                    } else if fsi_mode == FSI_MODES[1] && own_model == ROTOR_MODELS[2] {
+                        ROTOR_MODELS[0]
+                    } else {
+                        own_model.as_str()
+                    };
+                    let kind = if eff_model == ROTOR_MODELS[0] { ObjKind::Disk } else { ObjKind::Rotor };
                     let q_off = geom::q_from_z(axis);
-                    let hub = (0.5 * hubd).clamp(0.02 * 0.5 * dia, 0.6 * 0.5 * dia);
-                    if model == ROTOR_MODELS[0] {
-                        let s = hub_surf(hub, 0.5 * hub);
-                        (Some(s), ObjKind::Disk, q_off, (0.5 * dia, hub, blades))
-                    } else if let Some(gr) = &m.geom
+                    let m3 = if let Some(gr) = &m.geom
                         && let Some(asset) = project.geometry(gr.asset_id)
                         && let Ok((m3, _, _)) = asset_to_cfd_geom(project, case, asset, true, None)
                         && !m3.is_empty()
                     {
-                        (Some(weld(&drawn(m3))), ObjKind::Rotor, q_off, (0.5 * dia, hub, blades))
+                        m3
                     } else {
                         let (Ok(cr), Ok(ct), Ok(pitch), Ok(tc)) = (mp.num("chord_root"), mp.num("chord_tip"), mp.num("pitch"), mp.num("tc")) else { continue };
                         let ccw = mp.choice("sense") == super::defs::SENSES[0];
-                        let t_min = if model == ROTOR_MODELS[2] { 0.0 } else { 1.6 * dx };
-                        let m3 = geom::propeller(blades, dia, hubd, cr, ct, pitch, tc.clamp(0.04, 0.3), ccw, t_min);
-                        (Some(weld(&drawn(m3))), ObjKind::Rotor, q_off, (0.5 * dia, hub, blades))
-                    }
+                        geom::propeller(blades, dia, hubd, cr, ct, pitch, tc.clamp(0.04, 0.3), ccw, 0.0)
+                    };
+                    (Some(weld(&drawn(m3))), kind, q_off, 0.5 * dia)
                 } else {
                     let use_own_geom = mp.choice("source") == BODY_SOURCES[1]
                         || (!m.params.contains_key("source") && m.geom.is_some());
@@ -460,18 +476,19 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                     if m3.is_empty() {
                         continue;
                     }
-                    (Some(weld(&drawn(m3))), ObjKind::Body, [1.0, 0.0, 0.0, 0.0], (0.0, 0.0, 0))
+                    (Some(weld(&drawn(m3))), ObjKind::Body, [1.0, 0.0, 0.0, 0.0], 0.0)
                 };
                 let c = add(bp, qrot(bq, off));
                 let q = qmul(bq, q_off);
                 // a 2D lattice sees the object in the plane, turned about z only
                 let (c, q) = if dim3 { (c, q) } else { ([c[0], c[1], lo[2] + 0.5 * dx], qaxis([0.0, 0.0, 1.0], yaw(q))) };
                 let surf = surf.map(Arc::new);
-                let reach = surf.as_ref().map(|s| reach_of(s)).unwrap_or(0.0).max(reach_r.0);
+                let reach = surf.as_ref().map(|s| reach_of(s)).unwrap_or(0.0).max(reach_r);
                 out.bodies.push(SceneBody { comp: m.id, name: m.name.clone(), kind, surf, reach, pose: [c[0], c[1], c[2], q[0], q[1], q[2], q[3]], probe: false });
                 if kind == ObjKind::Disk {
-                    for (a, b, blade) in disk_lines(c, q, reach_r.0, reach_r.1, reach_r.2) {
-                        out.lines.push((a, b, disk_rgba(blade)));
+                    let rim_c = [195, 158, 80, 135];
+                    for (a, b) in disk_rim(c, q, reach_r) {
+                        out.lines.push((a, b, rim_c));
                     }
                 }
             }

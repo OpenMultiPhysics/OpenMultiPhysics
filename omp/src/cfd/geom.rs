@@ -200,14 +200,19 @@ pub fn naca4(code: &str, c: f64, n: usize) -> Result<Vec<[f64; 2]>, String> {
 /// sections are thickened (the camber line and the chord stay).
 #[allow(clippy::too_many_arguments)]
 pub fn propeller(blades: usize, d: f64, hub: f64, c_root: f64, c_tip: f64, pitch: f64, tc: f64, ccw: bool, t_min: f64) -> Vec<Tri> {
+    let d = d.max(1e-9);
     let rt = 0.5 * d;
     let rh = (0.5 * hub).clamp(0.02 * rt, 0.6 * rt);
-    let nr = 14;
-    let ns = 10;
+    let c_root = c_root.max(1e-4 * d);
+    let c_tip = c_tip.max(1e-4 * d);
+    let tc = tc.clamp(0.04, 0.3);
+    let nr = 16;
+    let ns = 12;
     let mut m: Vec<Tri> = vec![];
-    // NACA 00xx section, chord 1, quarter chord at the origin (x along the chord)
-    let sec = naca4(&format!("00{:02}", ((tc * 100.0).round() as u32).clamp(4, 30)), 1.0, ns).unwrap_or_else(|_| rect(1.0, tc));
-    let loop_at = |r: f64| -> Vec<V3> {
+    // Unit NACA 0010 section (chord 1, quarter chord at the origin; symmetric y is linear in thickness,
+    // so scaling by t_eff / 0.10 produces the exact NACA 00xx outline for any continuous `tc`)
+    let sec = naca4("0010", 1.0, ns).unwrap_or_else(|_| rect(1.0, 0.1));
+    let loop_at = |r: f64, on_hub: bool| -> Vec<V3> {
         let s = ((r - rh) / (rt - rh)).clamp(0.0, 1.0);
         // linear taper, rounded tip
         let c = (c_root + (c_tip - c_root) * s) * (1.0 - 0.7 * s.powi(8)).max(0.3);
@@ -216,35 +221,49 @@ pub fn propeller(blades: usize, d: f64, hub: f64, c_root: f64, c_tip: f64, pitch
         // towards +y (rotation about +z); a trailing edge below the leading edge pushes air to −z
         let dc = [0.0, -beta.cos(), -beta.sin()];
         let dn = [0.0, -beta.sin(), beta.cos()];
-        let thick = (t_min / (tc * c).max(1e-12)).max(1.0);
-        sec.iter().map(|p| add([r, 0.0, 0.0], add(scale(dc, c * p[0]), scale(dn, c * p[1] * thick)))).collect()
+        let thick_scale = (tc * c).max(t_min) / 0.10;
+        sec.iter()
+            .map(|p| {
+                let mut pt = add([r, 0.0, 0.0], add(scale(dc, c * p[0]), scale(dn, p[1] * thick_scale)));
+                if on_hub {
+                    // seat the root section flush against the cylindrical hub surface x² + y² = rh²
+                    let yc = pt[1].clamp(-0.92 * rh, 0.92 * rh);
+                    pt[0] = (rh * rh - yc * yc).max(0.0).sqrt();
+                }
+                pt
+            })
+            .collect()
     };
     // sections clustered towards the tip (where the chord rounds off)
     let radii: Vec<f64> = (0..=nr).map(|i| rh + (rt - rh) * (0.5 * PI * i as f64 / nr as f64).sin()).collect();
-    let loops: Vec<Vec<V3>> = radii.iter().map(|r| loop_at(*r)).collect();
+    let loops: Vec<Vec<V3>> = radii.iter().enumerate().map(|(i, r)| loop_at(*r, i == 0)).collect();
     let mut blade: Vec<Tri> = vec![];
     let k = loops[0].len();
     for w in loops.windows(2) {
         for i in 0..k {
             let j = (i + 1) % k;
-            blade.push([w[0][i], w[0][j], w[1][j]]);
-            blade.push([w[0][i], w[1][j], w[1][i]]);
+            // outward-facing winding (consistent with cylinder_mesh hub)
+            blade.push([w[0][i], w[1][j], w[0][j]]);
+            blade.push([w[0][i], w[1][i], w[1][j]]);
         }
     }
-    for (l, flip) in [(&loops[0], true), (&loops[nr], false)] {
+    for (l, tip) in [(&loops[0], false), (&loops[nr], true)] {
         let c = l.iter().fold([0.0; 3], |a, p| add(a, scale(*p, 1.0 / k as f64)));
         for i in 0..k {
             let j = (i + 1) % k;
-            blade.push(if flip { [c, l[j], l[i]] } else { [c, l[i], l[j]] });
+            blade.push(if tip { [c, l[j], l[i]] } else { [c, l[i], l[j]] });
         }
     }
     for b in 0..blades.max(1) {
         let q = qaxis([0.0, 0.0, 1.0], 2.0 * PI * b as f64 / blades.max(1) as f64);
         m.extend(blade.iter().map(|t| [qrot(q, t[0]), qrot(q, t[1]), qrot(q, t[2])]));
     }
-    // hub: a cylinder as tall as the root section
-    let hz = (c_root * (pitch / (2.0 * PI * rh)).atan().sin()).max(0.3 * c_root) * 1.15;
-    m.extend(cylinder_mesh(rh, hz, 24));
+    // hub: a cylinder spanning the root section's axial extent
+    let beta_root = (pitch / (2.0 * PI * rh)).atan();
+    let hz = (1.55 * c_root * beta_root.sin().abs() + (tc * c_root).max(t_min) * beta_root.cos())
+        .max(0.5 * rh)
+        .max(0.35 * c_root);
+    m.extend(cylinder_mesh(rh, hz, 32));
     if !ccw {
         m = m.into_iter().map(|t| [[t[0][0], -t[0][1], t[0][2]], [t[2][0], -t[2][1], t[2][2]], [t[1][0], -t[1][1], t[1][2]]]).collect();
     }

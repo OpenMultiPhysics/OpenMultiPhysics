@@ -2491,6 +2491,7 @@ pub(crate) fn build(
                     };
                     // geometry in object-local coordinates [m]
                     let mut mesh: Vec<Tri> = vec![];
+                    let mut rotor_vis_mesh: Vec<Tri> = vec![];
                     let mut poly: Vec<[f64; 2]> = vec![];
                     if rotor_kind {
                         if !dim3 {
@@ -2504,6 +2505,7 @@ pub(crate) fn build(
                         let blades = mp.int("blades")?.clamp(1, 12) as usize;
                         let tc = mp.num("tc")?.clamp(0.04, 0.3);
                         let (c_root, c_tip) = (mp.num("chord_root")?, mp.num("chord_tip")?);
+                        let hubd = mp.num("hub")?;
                         let model = rotor_model(&mp);
                         let actuator = model == ROTOR_MODELS[0];
                         let ibm_rotor = model == ROTOR_MODELS[2];
@@ -2512,7 +2514,7 @@ pub(crate) fn build(
                         let t_min = 1.6 * dx;
                         let act = if actuator {
                             let rt = 0.5 * dia;
-                            let rh = (0.5 * mp.num("hub")?).clamp(0.02 * rt, 0.6 * rt);
+                            let rh = (0.5 * hubd).clamp(0.02 * rt, 0.6 * rt);
                             let nb = 12;
                             let w = (rt - rh) / nb as f64;
                             let r: Vec<f64> = (0..nb).map(|i| rh + (i as f64 + 0.5) * w).collect();
@@ -2545,8 +2547,9 @@ pub(crate) fn build(
                                     .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
                                 mesh = asset_to_cfd_geom(project, case, asset, true, None).map_err(mctx)?.0;
                             } else {
-                                mesh = geom::propeller(blades, dia, mp.num("hub")?, c_root, c_tip, pitch, tc, ccw, 0.0);
+                                mesh = geom::propeller(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, 0.0);
                             }
+                            rotor_vis_mesh = mesh.clone();
                             let h = mp.num("spacing")?.clamp(0.2, 2.0) * dx;
                             let mk = fsi::rigid_mesh(&mesh, h);
                             if c_tip.min(c_root) / dx < 4.0 {
@@ -2563,12 +2566,27 @@ pub(crate) fn build(
                                     .geometry(gr.asset_id)
                                     .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
                                 mesh = asset_to_cfd_geom(project, case, asset, true, None).map_err(mctx)?.0;
+                                rotor_vis_mesh = mesh.clone();
                             } else {
-                                mesh = geom::propeller(blades, dia, mp.num("hub")?, c_root, c_tip, pitch, tc, ccw, t_min);
+                                mesh = geom::propeller(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, t_min);
+                                // keep true geometric blade thickness (t_min = 0) for 3D visualization while solver uses thickened voxel mesh
+                                rotor_vis_mesh = geom::propeller(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, 0.0);
                             }
                             if dia / dx < 100.0 {
                                 cx.log.push(format!("{mname}: warning: only {} cells across the rotor diameter: resolved blades need ≥ 100 for meaningful loads (use the actuator disk on coarser lattices)", fmt(dia / dx)));
                             }
+                        } else {
+                            // actuator disk: solver uses blade-element body forces only (`mesh` stays empty);
+                            // build the accurate 3D blade mesh strictly for 3D visualization
+                            rotor_vis_mesh = if let Some(gr) = &m.geom
+                                && let Some(asset) = project.geometry(gr.asset_id)
+                                && let Ok((m3, _, _)) = asset_to_cfd_geom(project, case, asset, true, None)
+                                && !m3.is_empty()
+                            {
+                                m3
+                            } else {
+                                geom::propeller(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, 0.0)
+                            };
                         }
                         obj.q_off = geom::q_from_z(mp.vec3("axis")?);
                         let shaft = match shaft_interfaces.get(&(m.id, "shaft".to_string())) {
@@ -2996,16 +3014,25 @@ pub(crate) fn build(
                     // geometry for the 3D view: a 2D outline extruded across the plane, none for the shape of the
                     // wired body (the Chrono body is drawn), a large STL as its bounding box
                     let shape_v = match &obj.rotor {
-                        Some(r) => ObjViz {
-                            comp: mname.clone(),
-                            id: m.id,
-                            kind: if r.act.is_some() { ObjKind::Disk } else { ObjKind::Rotor },
-                            surf: if mesh.is_empty() { None } else { Some(super::viz::weld(&mesh)) },
-                            radius: r.radius,
-                            hub: (0.5 * mp.num("hub")?).clamp(0.02 * r.radius, 0.6 * r.radius),
-                            blades: r.blades,
-                            ..Default::default()
-                        },
+                        Some(r) => {
+                            let m3: Vec<Tri> = if rotor_vis_mesh.len() > 40_000 {
+                                let (a, b) = geom::bounds(&rotor_vis_mesh);
+                                let c = scale(add(a, b), 0.5);
+                                geom::box_mesh(sub(b, a)).into_iter().map(|t| t.map(|p| add(p, c))).collect()
+                            } else {
+                                rotor_vis_mesh
+                            };
+                            ObjViz {
+                                comp: mname.clone(),
+                                id: m.id,
+                                kind: if r.act.is_some() { ObjKind::Disk } else { ObjKind::Rotor },
+                                surf: if m3.is_empty() { None } else { Some(super::viz::weld(&m3)) },
+                                radius: r.radius,
+                                hub: (0.5 * mp.num("hub")?).clamp(0.02 * r.radius, 0.6 * r.radius),
+                                blades: r.blades,
+                                ..Default::default()
+                            }
+                        }
                         None => {
                             let wired_shape = !(mp.choice("source") == BODY_SOURCES[1]
                                 || (!m.params.contains_key("source") && m.geom.is_some()))

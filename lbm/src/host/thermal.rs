@@ -286,12 +286,11 @@ pub fn compute_heat_and_trange(
     )
 }
 
-/// Computes the per-cell thermal pool settlement targets `eh` for `move_object` in thermal mode,
-/// reconciling thermal pool change against `HEAT` before/after re-voxelization.
+/// Computes the per-cell excess thermal pool settlement targets `eh` for `move_object` in thermal
+/// mode, reconciling excess thermal pool (`\sum \tilde{g}_i`) across re-voxelization.
 ///
-/// Covered fluid cells (`covered_mask[k] == true`) target baseline heat `1.0`, newly uncovered
-/// refilled cells target `-1.0`, and excess block moving-wall heat `*hmv` is taken back so the
-/// block + move change the heat pool solely by the integer solid-cell difference (`T_ref = 1`).
+/// Covering or uncovering cells targets zero net excess heat change, while excess block moving-wall
+/// heat `*hmv` is taken back so the block + move strictly conserve total excess thermal energy.
 pub fn reconcile_moving_heat_errors(
     hmv: &mut f64,
     tb: &[f32],
@@ -301,7 +300,7 @@ pub fn reconcile_moving_heat_errors(
 ) -> Vec<f64> {
     let nb = tb.len();
     let mut eh = vec![0.0_f64; nb];
-    let mut want = *hmv;
+    let want = *hmv;
     let mut have = 0.0_f64;
     let mut nev = 0_u64;
 
@@ -309,15 +308,13 @@ pub fn reconcile_moving_heat_errors(
         if covered_mask[k] {
             let v = tb[k] as f64;
             eh[k] = v;
-            want += 1.0;
             have += v;
             nev += 1;
         }
     }
     for (&k, &t_ref) in refill_k.iter().zip(refill_t.iter()) {
-        let v = t_ref as f64;
+        let v = (t_ref as f64) - 1.0;
         eh[k] = -v;
-        want -= 1.0;
         have -= v;
         nev += 1;
     }

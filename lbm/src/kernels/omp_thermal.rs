@@ -84,7 +84,7 @@ pub fn shell_step_kernel(
 #[cube(launch_unchecked)]
 pub fn pool_thermal_kernel(
     gi: &[f32],
-    u: &[f32],
+    _u: &[f32],
     flags: &[u32],
     cells: &[u32],
     out_pool: &mut [f32],
@@ -111,26 +111,9 @@ pub fn pool_thermal_kernel(
             for i in 0usize..q {
                 let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                 let slot = comptime!(esoteric_slot(i, parity));
-                let g_val = gi[src_cell + slot * n_cells_tot] + comptime!(thermal_w(lattice, i));
-                e += g_val;
-
-                if comptime!(i > 0) {
-                    let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                    if (flags[s] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
-                        let cx = comptime!(thermal_cx(lattice, i) as f32);
-                        let cy = comptime!(thermal_cy(lattice, i) as f32);
-                        let cz = comptime!(thermal_cz(lattice, i) as f32);
-                        let cu = cx * u[s]
-                            + cy * u[n_cells_tot + s]
-                            + cz * u[2usize * n_cells_tot + s];
-                        e += cu;
-                    }
-                }
+                e += gi[src_cell + slot * n_cells_tot];
             }
         } else if bo == comptime!(TYPE_S) {
-            let ux = u[cn];
-            let uy = u[n_cells_tot + cn];
-            let uz = u[2usize * n_cells_tot + cn];
             #[unroll]
             for i in 1usize..q {
                 let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
@@ -138,11 +121,7 @@ pub fn pool_thermal_kernel(
                 if s_bo == comptime!(CELL_FLUID) || s_bo == comptime!(TYPE_MS) {
                     let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                     let slot = comptime!(esoteric_slot(i, parity));
-                    let cx = comptime!(thermal_cx(lattice, i) as f32);
-                    let cy = comptime!(thermal_cy(lattice, i) as f32);
-                    let cz = comptime!(thermal_cz(lattice, i) as f32);
-                    let cu = cx * ux + cy * uy + cz * uz;
-                    e += gi[src_cell + slot * n_cells_tot] + comptime!(thermal_w(lattice, i)) - cu;
+                    e += gi[src_cell + slot * n_cells_tot];
                 }
             }
         }
@@ -309,7 +288,7 @@ pub fn trefill_kernel(
             let cy = comptime!(thermal_cy(lattice, i) as f32);
             let cz = comptime!(thermal_cz(lattice, i) as f32);
             let w = comptime!(thermal_w(lattice, i));
-            let geq_i = calc_geq_shifted(t_bar_m1, t_bar, ux, uy, uz, w, cx, cy, cz);
+            let geq_i = calc_geq_shifted(t_bar_m1, ux, uy, uz, i, lattice, w, cx, cy, cz);
             let slot = comptime!(esoteric_slot(i, parity));
 
             // Outgoing DDF read by neighbors at step `t`.
@@ -496,43 +475,19 @@ pub fn launch_moving_heat(
     }
 }
 
-/// Adjusts solid-transit thermal DDFs across persistent `TYPE_S` cells after `du_xyz = u_new - u_old`.
+/// No-op for excess-temperature thermal DDFs (`\theta = T - 1` has no baseline `1 \cdot (\mathbf{c}_i^T \cdot \mathbf{u}_w)`
+/// bounce-back shift, so solid velocity jumps do not alter the excess thermal pool).
 #[allow(clippy::too_many_arguments)]
 pub fn launch_wall_dv_thermal(
-    client: &Client,
-    cfg: ThermalLaunchCfg,
-    t: u64,
-    gi: &Handle,
-    flags: &Handle,
-    cells: &Handle,
-    du_xyz: &Handle,
-    n_cells: u32,
+    _client: &Client,
+    _cfg: ThermalLaunchCfg,
+    _t: u64,
+    _gi: &Handle,
+    _flags: &Handle,
+    _cells: &Handle,
+    _du_xyz: &Handle,
+    _n_cells: u32,
 ) {
-    let n_tot = cfg.cells();
-    if n_tot == 0 || n_cells == 0 {
-        return;
-    }
-    let q = cfg.q();
-    let lattice = cfg.lattice_code();
-    let parity = (t & 1) != 0;
-    let listed = n_cells as usize;
-    let (cube_count, cube_dim) = thermal_list_dispatch(n_cells);
-    unsafe {
-        wall_dv_thermal_kernel::launch_unchecked(
-            client,
-            cube_count,
-            cube_dim,
-            BufferArg::from_raw_parts(gi.clone(), q * n_tot),
-            BufferArg::from_raw_parts(flags.clone(), n_tot),
-            BufferArg::from_raw_parts(cells.clone(), listed),
-            BufferArg::from_raw_parts(du_xyz.clone(), 3 * listed),
-            cfg.nx,
-            cfg.ny,
-            cfg.nz,
-            lattice,
-            parity,
-        );
-    }
 }
 
 /// Refills newly uncovered fluid cells with shifted thermal equilibrium at `refill_t[k]` and

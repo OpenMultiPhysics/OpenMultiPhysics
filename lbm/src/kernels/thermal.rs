@@ -254,21 +254,38 @@ pub(crate) fn compute_thermal_neighbors_linear(
     compute_thermal_neighbors(x, y, z, nx, ny, nz, lattice)
 }
 
-/// Cancellation-free shifted thermal equilibrium `\tilde{g}_i^{eq} = w_i^T ((T - 1) + 4 T (\mathbf{c}_i^T \cdot \mathbf{u}))`.
+/// Cancellation-free shifted quadratic thermal equilibrium for excess temperature `\theta = T - 1`:
+/// - rest (`i == 0`): `\tilde{g}_0^{eq} = \theta (w_0^T - |\mathbf{u}|^2)`
+/// - non-rest (`i > 0`): `\tilde{g}_i^{eq} = w_i^T \theta (1 + 2 (\mathbf{c}_i^T \cdot \mathbf{u}))^2`
+///
+/// Transporting excess temperature `\theta = T - 1` eliminates spurious `O(\nabla \cdot \mathbf{u})`
+/// compression heating in weakly compressible flows, and the quadratic term eliminates the
+/// `-u_\alpha^2` diffusivity defect while keeping weights non-negative up to `|\mathbf{u}| \le 0.5`.
 #[cube]
 pub(crate) fn calc_geq_shifted(
     tm1: f32,
-    temp: f32,
     ux: f32,
     uy: f32,
     uz: f32,
+    #[comptime] i: usize,
+    #[comptime] lattice: u32,
     #[comptime] w: f32,
     #[comptime] cx: f32,
     #[comptime] cy: f32,
     #[comptime] cz: f32,
 ) -> f32 {
-    let cu = cx * ux + cy * uy + cz * uz;
-    w * tm1 + (w * temp) * (4.0_f32 * cu)
+    if comptime!(i == 0) {
+        let u2 = if comptime!(lattice == THERMAL_D3Q7) {
+            ux * ux + uy * uy + uz * uz
+        } else {
+            ux * ux + uy * uy
+        };
+        tm1 * (w - u2)
+    } else {
+        let cu = cx * ux + cy * uy + cz * uz;
+        let q = 1.0_f32 + 2.0_f32 * cu;
+        (w * tm1) * (q * q)
+    }
 }
 
 /// Initializes all cells at `t = 0` outgoing thermal Esoteric Pull slots (`store_g(..., 0)`)
@@ -310,7 +327,7 @@ pub fn thermal_init_equil_kernel(
         let cy = comptime!(thermal_cy(lattice, i) as f32);
         let cz = comptime!(thermal_cz(lattice, i) as f32);
         let w = comptime!(thermal_w(lattice, i));
-        let geq_i = calc_geq_shifted(tm1, temp, ux, uy, uz, w, cx, cy, cz);
+        let geq_i = calc_geq_shifted(tm1, ux, uy, uz, i, lattice, w, cx, cy, cz);
         let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
         let slot = comptime!(esoteric_slot(i, false));
         gi[dst_cell + slot * n_cells] = geq_i;
@@ -368,7 +385,7 @@ pub fn thermal_apply_boundary_equil_kernel(
         let cy = comptime!(thermal_cy(lattice, i) as f32);
         let cz = comptime!(thermal_cz(lattice, i) as f32);
         let w = comptime!(thermal_w(lattice, i));
-        let geq_i = calc_geq_shifted(tm1, temp, ux, uy, uz, w, cx, cy, cz);
+        let geq_i = calc_geq_shifted(tm1, ux, uy, uz, i, lattice, w, cx, cy, cz);
         let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
         let slot = comptime!(esoteric_slot(i, parity));
         gi[dst_cell + slot * n_cells] = geq_i;
@@ -436,7 +453,7 @@ pub fn thermal_stream_collide_kernel(
             let cy = comptime!(thermal_cy(lattice, i) as f32);
             let cz = comptime!(thermal_cz(lattice, i) as f32);
             let w = comptime!(thermal_w(lattice, i));
-            let geq_i = calc_geq_shifted(tm1, temp, ux, uy, uz, w, cx, cy, cz);
+            let geq_i = calc_geq_shifted(tm1, ux, uy, uz, i, lattice, w, cx, cy, cz);
             let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
             let slot = comptime!(esoteric_slot(i, next_parity));
             gi[dst_cell + slot * n_cells] = geq_i;
@@ -455,15 +472,15 @@ pub fn thermal_stream_collide_kernel(
                 if bo == comptime!(TYPE_MS) {
                     let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
                     if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
-                        // OMP Alteration 3: 2 * w_T / c_{s,T}^2 = 2 * 0.125 / 0.25 = 1.0 exact.
+                        // OMP Alteration 3 (excess-temperature form): 2 * w_T / c_{s,T}^2 = 1.0 exact.
                         let cx = comptime!(thermal_cx(lattice, i) as f32);
                         let cy = comptime!(thermal_cy(lattice, i) as f32);
                         let cz = comptime!(thermal_cz(lattice, i) as f32);
                         let uwx = u[nb_opp];
                         let uwy = u[n_cells + nb_opp];
                         let uwz = u[2usize * n_cells + nb_opp];
-                        let tw = t_frozen[n];
-                        gi_val += tw * (cx * uwx + cy * uwy + cz * uwz);
+                        let tw_m1 = t_frozen[n] - 1.0_f32;
+                        gi_val += tw_m1 * (cx * uwx + cy * uwy + cz * uwz);
                     }
                 }
             }
@@ -487,14 +504,13 @@ pub fn thermal_stream_collide_kernel(
                 let cy = comptime!(thermal_cy(lattice, i) as f32);
                 let cz = comptime!(thermal_cz(lattice, i) as f32);
                 let w = comptime!(thermal_w(lattice, i));
-                let geq_i = calc_geq_shifted(tm1_target, t_target, ux, uy, uz, w, cx, cy, cz);
+                let geq_i = calc_geq_shifted(tm1_target, ux, uy, uz, i, lattice, w, cx, cy, cz);
                 let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
                 let slot = comptime!(esoteric_slot(i, next_parity));
                 gi[dst_cell + slot * n_cells] = geq_i;
             }
         } else {
             let tm1 = sum_g;
-            let temp = 1.0_f32 + sum_g;
             #[unroll]
             for i in 0usize..q {
                 let gi_val = *Sequence::<f32>::index(&g_in, i);
@@ -502,7 +518,7 @@ pub fn thermal_stream_collide_kernel(
                 let cy = comptime!(thermal_cy(lattice, i) as f32);
                 let cz = comptime!(thermal_cz(lattice, i) as f32);
                 let w = comptime!(thermal_w(lattice, i));
-                let geq_i = calc_geq_shifted(tm1, temp, ux, uy, uz, w, cx, cy, cz);
+                let geq_i = calc_geq_shifted(tm1, ux, uy, uz, i, lattice, w, cx, cy, cz);
                 let g_out_i = gi_val - omega_t * (gi_val - geq_i);
                 let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
                 let slot = comptime!(esoteric_slot(i, next_parity));
@@ -578,8 +594,8 @@ pub fn thermal_update_t_kernel(
                         let uwx = u[nb_opp];
                         let uwy = u[n_cells + nb_opp];
                         let uwz = u[2usize * n_cells + nb_opp];
-                        let tw = t_frozen[n];
-                        gi_val += tw * (cx * uwx + cy * uwy + cz * uwz);
+                        let tw_m1 = t_frozen[n] - 1.0_f32;
+                        gi_val += tw_m1 * (cx * uwx + cy * uwy + cz * uwz);
                     }
                 }
             }
@@ -610,7 +626,7 @@ pub fn stream_collide_thermal_kernel<F: Float>(
     fz_vol: f32,
     beta: f32,
     tau0: f32,
-    omega_t: f32,
+    tau_t0: f32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -684,7 +700,7 @@ pub fn stream_collide_thermal_kernel<F: Float>(
             let cy = comptime!(thermal_cy(tlattice, i) as f32);
             let cz = comptime!(thermal_cz(tlattice, i) as f32);
             let w = comptime!(thermal_w(tlattice, i));
-            let geq_i = calc_geq_shifted(tm1, temp, ux, uy, uz, w, cx, cy, cz);
+            let geq_i = calc_geq_shifted(tm1, ux, uy, uz, i, tlattice, w, cx, cy, cz);
             let dst_cell = *Sequence::<usize>::index(&hj, comptime!(store_neighbor_idx(i)));
             let slot = comptime!(esoteric_slot(i, next_parity));
             gi[dst_cell + slot * n_cells] = geq_i;
@@ -711,8 +727,8 @@ pub fn stream_collide_thermal_kernel<F: Float>(
                             let uwx = u[nb_opp];
                             let uwy = u[n_cells + nb_opp];
                             let uwz = u[2usize * n_cells + nb_opp];
-                            let tw = t_frozen[n];
-                            gi_val += tw * (cx * uwx + cy * uwy + cz * uwz);
+                            let tw_m1 = t_frozen[n] - 1.0_f32;
+                            gi_val += tw_m1 * (cx * uwx + cy * uwy + cz * uwz);
                         }
                     }
                 }
@@ -723,10 +739,8 @@ pub fn stream_collide_thermal_kernel<F: Float>(
         }
 
         let mut tm1 = sum_g;
-        let mut live_temp = 1.0_f32 + sum_g;
         if (flag & comptime!(TYPE_T)) != 0u32 {
-            live_temp = t_buf[n];
-            tm1 = live_temp - 1.0_f32;
+            tm1 = t_buf[n] - 1.0_f32;
         }
 
         // 2. Gather hydrodynamic DDFs (`f_in`) + Ladd moving bounce-back -> Guo `u` with Boussinesq.
@@ -805,7 +819,7 @@ pub fn stream_collide_thermal_kernel<F: Float>(
             }
         }
 
-        let omega_eff = if comptime!(les) {
+        let (omega_eff, omega_t_eff) = if comptime!(les) {
             pi_xx += ux * fx_tot;
             pi_yy += uy * fy_tot;
             pi_zz += uz * fz_tot;
@@ -816,9 +830,11 @@ pub fn stream_collide_thermal_kernel<F: Float>(
                 + pi_yy * pi_yy
                 + pi_zz * pi_zz
                 + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz);
-            les::omega_smagorinsky(tau0, rho, pi_norm_sq.sqrt())
+            let tau_eff = les::tau_smagorinsky(tau0, rho, pi_norm_sq.sqrt());
+            let tau_t_eff = tau_t0 + comptime!(les::SMAGORINSKY_TAU_T_SCALE) * (tau_eff - tau0);
+            (1.0_f32 / tau_eff, 1.0_f32 / tau_t_eff)
         } else {
-            1.0_f32 / tau0
+            (1.0_f32 / tau0, 1.0_f32 / tau_t0)
         };
 
         let guo_scale = 1.0_f32 - 0.5_f32 * omega_eff;
@@ -850,12 +866,84 @@ pub fn stream_collide_thermal_kernel<F: Float>(
                 let cy = comptime!(thermal_cy(tlattice, i) as f32);
                 let cz = comptime!(thermal_cz(tlattice, i) as f32);
                 let w = comptime!(thermal_w(tlattice, i));
-                let geq_i = calc_geq_shifted(tm1, live_temp, ux, uy, uz, w, cx, cy, cz);
+                let geq_i = calc_geq_shifted(tm1, ux, uy, uz, i, tlattice, w, cx, cy, cz);
                 let dst_cell = *Sequence::<usize>::index(&hj, comptime!(store_neighbor_idx(i)));
                 let slot = comptime!(esoteric_slot(i, next_parity));
                 gi[dst_cell + slot * n_cells] = geq_i;
             }
         } else {
+            let mut om_t = omega_t_eff;
+            if comptime!(les) {
+                if om_t > 1.0_f32 {
+                    // Local Discrete Maximum Principle (DMP) limiter for high-Peclet 3D LES:
+                    // keeps every post-collision effective population temperature
+                    // `theta_i^* = theta_i^{in} - om_t * (theta_i^{in} - tm1)` inside
+                    // `[min_j theta_j^{in}, max_j theta_j^{in}]` while conserving `\sum g_i = tm1`
+                    // exactly (single scalar `om_t` per cell). Inactive on smooth linear profiles
+                    // (`cap = 2.0 > om_t`) and prevents dispersive Gibbs overshoots/undershoots.
+                    let u2_t = if comptime!(tlattice == THERMAL_D3Q7) {
+                        ux * ux + uy * uy + uz * uz
+                    } else {
+                        ux * ux + uy * uy
+                    };
+                    let mut th_in = Sequence::<f32>::new();
+                    let mut th_min = 0.0_f32;
+                    let mut th_max = 0.0_f32;
+                    #[unroll]
+                    for i in 0usize..qt {
+                        let w = comptime!(thermal_w(tlattice, i));
+                        let p_i = if comptime!(i == 0) {
+                            w - u2_t
+                        } else {
+                            let cx = comptime!(thermal_cx(tlattice, i) as f32);
+                            let cy = comptime!(thermal_cy(tlattice, i) as f32);
+                            let cz = comptime!(thermal_cz(tlattice, i) as f32);
+                            let q_u = 1.0_f32 + 2.0_f32 * (cx * ux + cy * uy + cz * uz);
+                            w * (q_u * q_u)
+                        };
+                        let gi_val = *Sequence::<f32>::index(&g_in, i);
+                        let ti = if p_i > 1.0e-6_f32 {
+                            gi_val / p_i
+                        } else {
+                            om_t = 1.0_f32;
+                            tm1
+                        };
+                        if comptime!(i == 0) {
+                            th_min = ti;
+                            th_max = ti;
+                        } else {
+                            if ti < th_min {
+                                th_min = ti;
+                            }
+                            if ti > th_max {
+                                th_max = ti;
+                            }
+                        }
+                        th_in.push(ti);
+                    }
+                    if om_t > 1.0_f32 {
+                        #[unroll]
+                        for i in 0usize..qt {
+                            let ti = *Sequence::<f32>::index(&th_in, i);
+                            let d = ti - tm1;
+                            if d > 1.0e-12_f32 {
+                                let cap = (ti - th_min) / d;
+                                if cap < om_t {
+                                    om_t = cap;
+                                }
+                            } else if d < -1.0e-12_f32 {
+                                let cap = (th_max - ti) / (-d);
+                                if cap < om_t {
+                                    om_t = cap;
+                                }
+                            }
+                        }
+                        if om_t < 1.0_f32 {
+                            om_t = 1.0_f32;
+                        }
+                    }
+                }
+            }
             #[unroll]
             for i in 0usize..qt {
                 let gi_val = *Sequence::<f32>::index(&g_in, i);
@@ -863,8 +951,8 @@ pub fn stream_collide_thermal_kernel<F: Float>(
                 let cy = comptime!(thermal_cy(tlattice, i) as f32);
                 let cz = comptime!(thermal_cz(tlattice, i) as f32);
                 let w = comptime!(thermal_w(tlattice, i));
-                let geq_i = calc_geq_shifted(tm1, live_temp, ux, uy, uz, w, cx, cy, cz);
-                let g_out_i = gi_val - omega_t * (gi_val - geq_i);
+                let geq_i = calc_geq_shifted(tm1, ux, uy, uz, i, tlattice, w, cx, cy, cz);
+                let g_out_i = gi_val - om_t * (gi_val - geq_i);
                 let dst_cell = *Sequence::<usize>::index(&hj, comptime!(store_neighbor_idx(i)));
                 let slot = comptime!(esoteric_slot(i, next_parity));
                 gi[dst_cell + slot * n_cells] = g_out_i;
@@ -1174,7 +1262,7 @@ pub fn launch_stream_collide_thermal_sub(
                 cfg.f_vol[2],
                 beta,
                 cfg.tau0,
-                tcfg.omega_t(),
+                tcfg.tau_t(),
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -1209,7 +1297,7 @@ pub fn launch_stream_collide_thermal_sub(
                 cfg.f_vol[2],
                 beta,
                 cfg.tau0,
-                tcfg.omega_t(),
+                tcfg.tau_t(),
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,

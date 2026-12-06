@@ -4176,22 +4176,25 @@ impl LbmEngine {
                             &pb,
                             4,
                             &axis_offsets[..2 * dim],
+                            1.0,
                         );
                         if thermal {
-                            let t_mean = mean_neighbor_val(
-                                &self.faces,
-                                cfg.nx,
-                                cfg.ny,
-                                cfg.nz,
-                                n,
-                                &kmap,
-                                &fb,
-                                &owner_before,
-                                id,
-                                &tb,
-                                1,
-                                &axis_offsets[..2 * dim],
-                            );
+                            let t_mean = 1.0
+                                + mean_neighbor_val(
+                                    &self.faces,
+                                    cfg.nx,
+                                    cfg.ny,
+                                    cfg.nz,
+                                    n,
+                                    &kmap,
+                                    &fb,
+                                    &owner_before,
+                                    id,
+                                    &tb,
+                                    1,
+                                    &axis_offsets[..2 * dim],
+                                    0.0,
+                                );
                             refill_t_vals.push(t_mean);
                             refill_t_k.push(k);
                         }
@@ -4217,22 +4220,25 @@ impl LbmEngine {
                         &pb,
                         4,
                         &axis_offsets[..2 * dim],
+                        1.0,
                     );
                     if thermal {
-                        let t_mean = mean_neighbor_val(
-                            &self.faces,
-                            cfg.nx,
-                            cfg.ny,
-                            cfg.nz,
-                            n,
-                            &kmap,
-                            &fb,
-                            &owner_before,
-                            id,
-                            &tb,
-                            1,
-                            &axis_offsets[..2 * dim],
-                        );
+                        let t_mean = 1.0
+                            + mean_neighbor_val(
+                                &self.faces,
+                                cfg.nx,
+                                cfg.ny,
+                                cfg.nz,
+                                n,
+                                &kmap,
+                                &fb,
+                                &owner_before,
+                                id,
+                                &tb,
+                                1,
+                                &axis_offsets[..2 * dim],
+                                0.0,
+                            );
                         refill_t_vals.push(t_mean);
                         refill_t_k.push(k);
                     }
@@ -6415,6 +6421,7 @@ fn mean_neighbor_val(
     vals: &[f32],
     stride: usize,
     offsets: &[[i64; 3]],
+    default_val: f32,
 ) -> f32 {
     let (cx, cy, cz) = coords(cell, nx, ny);
     let mut sum = 0.0_f64;
@@ -6437,7 +6444,7 @@ fn mean_neighbor_val(
             }
         }
     }
-    if cnt > 0.0 { (sum / cnt) as f32 } else { 1.0 }
+    if cnt > 0.0 { (sum / cnt) as f32 } else { default_val }
 }
 
 #[inline]

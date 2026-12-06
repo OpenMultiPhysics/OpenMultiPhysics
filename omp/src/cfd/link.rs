@@ -423,8 +423,7 @@ struct Dom {
     step_dt: f64,
     /// heat content of the fluid relative to T0 [J] (thermal lattice, at field frames)
     heat_fluid: Option<f64>,
-    /// warnings given once: a lattice temperature near the FP16 limit, the backflow of an inlet clipped
-    t_warned: bool,
+    /// warning given once: the backflow of an inlet clipped
     backflow_warned: bool,
     /// strong coupling (design note cfd_fsi_implicit 4.6): most sub-iterations per study step (1: staggered), relative
     /// tolerance of the interface velocities; iterations and residual of the last step; the domain's own state at the
@@ -1668,9 +1667,9 @@ pub(crate) fn build(
         let any_coupled_particles = members.iter().any(|c| {
             c.kind == PARTICLES && P { comp: c, project, case }.choice("mode") == PARTICLE_MODES[1]
         });
-        // temperature scale of the thermal lattice (lattice temperature θ = 1 + (T − T0)/t_span): the 3D lattice stores
-        // its temperature DDFs in FP16, whose rest population overflows at |θ − 1| = 8; the largest difference to T0
-        // known before the run sizes it (heat interfaces wired to the network are re-attached below)
+        // temperature scale of the thermal lattice (excess lattice temperature θ = (T − T0)/t_span; omp-lbm stores
+        // thermal DDFs in FP32, so the scale only sets the O(1) nondimensionalization and Boussinesq β_lat = β·t_span;
+        // heat interfaces wired to the network are re-attached below)
         let mut pre_ext: HashMap<u32, Option<usize>> = HashMap::new();
         let (t_span, dt_buoy) = if thermal_on {
             let given = dp.num("t_span")?;
@@ -1678,31 +1677,22 @@ pub(crate) fn build(
             let floor = if unknown { 50.0 } else { 0.0 };
             if given > 0.0 {
                 let ts = given.max(1e-3);
-                if dim3 && dt_max > 4.0 * ts {
-                    let raised = dt_max / 4.0;
-                    cx.log.push(format!(
-                        "{name}: temperature scale raised from {} K to {} K: {from} reaches {} K from T0 and the FP16 temperature of the 3D lattice holds at most 8 × the scale (4 × for a margin)",
-                        fmt(ts),
-                        fmt(raised),
-                        fmt(dt_max)
-                    ));
-                    (raised, dt_max)
-                } else {
-                    (ts, ts)
-                }
+                (ts, dt_max.max(ts))
             } else {
-                // automatic: the largest known difference (3D: a third of it, within the FP16 range with a margin)
+                // automatic: the largest known temperature difference (at least 50 K when unknown sources take part)
                 let known = dt_max > 0.0 || unknown;
-                let ts = if known { (if dim3 { dt_max / 3.0 } else { dt_max }).max(floor) } else { 50.0 };
-                cx.log.push(if known {
+                let ts = if known { dt_max.max(floor) } else { 50.0 };
+                cx.log.push(if dt_max > 0.0 {
                     format!(
                         "{name}: temperature scale {} K (automatic: {from} reaches {} K from T0{})",
                         fmt(ts),
                         fmt(dt_max),
                         if unknown { "; at least 50 K, the temperatures of thermal nodes and gas networks are known at the start only" } else { "" }
                     )
+                } else if unknown {
+                    format!("{name}: temperature scale {} K (automatic: thermal nodes or gas networks start at T0; using 50 K scale)", fmt(ts))
                 } else {
-                    format!("{name}: temperature scale 50 K (automatic: no heated body, inlet or reaction sets a temperature before the run; set 'Temperature scale' to the largest temperature difference expected)")
+                    format!("{name}: temperature scale 50 K (automatic: no heated body, inlet or reaction sets a temperature before the run)")
                 });
                 (ts.max(1e-3), if dt_max > 0.0 { dt_max } else { 50.0 })
             }
@@ -1804,9 +1794,9 @@ pub(crate) fn build(
         }
         let f_lat = if need_vol_g { scale(g_dom, dt * dt / dx) } else { [0.0; 3] };
         let f_lat = if dim3 { f_lat } else { [f_lat[0], f_lat[1], 0.0] };
-        // stability of the single-relaxation-time lattice: the 2D lattice has no subgrid model, so τ close to 0.5
-        // (a cell Reynolds number u_lat/ν_lat above ~30) makes it diverge; the temperature field has no subgrid
-        // diffusivity in 3D either (τ_T = 2·α_lat + 1/2, D2Q5/D3Q7)
+        // stability of the single-relaxation-time lattice: the 2D lattice has no subgrid model, so τ or τ_T close to 0.5
+        // (high cell Reynolds / Péclet number) can oscillate or diverge; in 3D, Smagorinsky–Lilly LES adds both eddy
+        // viscosity ν_sgs and subgrid thermal diffusivity α_sgs = ν_sgs / Pr_t (plus a local DMP limiter for high Pe).
         // the bounce-back walls of the single-relaxation-time lattice sit half-way between the nodes only near τ ≈ 0.93;
         // with a larger τ (slow, viscous flows) the effective wall moves into the fluid (Stokes drag of a sphere with 8
         // cells across: +1 % at τ = 0.7, −4 % at 0.93, −13 % at 1.5)
@@ -1814,11 +1804,11 @@ pub(crate) fn build(
             cx.log.push(format!("{name}: warning: relaxation time τ = {} is large: the walls of the single-relaxation-time lattice lose accuracy (wall shear and drag too low, about −13 % at τ = 1.5); use a smaller lattice velocity (τ ≈ 0.93 is best)", fmt(tau)));
         }
         if !dim3 && tau - 0.5 < 0.01 {
-            cx.log.push(format!("{name}: warning: relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may become unstable; use more cells or a smaller lattice velocity", fmt(tau), fmt(u_lat / nu_lat)));
+            cx.log.push(format!("{name}: warning: relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may become unstable; use more cells or a smaller reference speed", fmt(tau), fmt(u_lat / nu_lat)));
         }
-        if thermal_on && 4.0 * alpha_lat < 0.005 {
+        if !dim3 && thermal_on && 4.0 * alpha_lat < 0.005 {
             cx.log.push(format!(
-                "{name}: warning: thermal relaxation time τ_T = {} is close to 0.5 (thermal diffusivity {} in lattice units, no subgrid model for the temperature): the temperature field may oscillate or diverge; use more cells, a smaller lattice velocity or a smaller reference speed",
+                "{name}: warning: thermal relaxation time τ_T = {} is close to 0.5 (thermal diffusivity {} in lattice units, no subgrid model in 2D): the temperature field may oscillate or diverge; use more cells or a smaller reference speed",
                 fmt(4.0 * alpha_lat + 0.5),
                 fmt(alpha_lat)
             ));
@@ -2092,7 +2082,6 @@ pub(crate) fn build(
             zero_from: None,
             step_dt: 0.0,
             heat_fluid: None,
-            t_warned: false,
             backflow_warned: false,
             fsi_iter,
             fsi_tol,
@@ -3704,32 +3693,30 @@ impl Dom {
         (m, m * self.cp * self.t_span)
     }
 
-    /// Range check of a temperature [K] the host gives the 3D thermal lattice or reads from it: its FP16 temperature DDFs
-    /// overflow at |T − T0| = 8 × the temperature scale. Above 4 × a warning (once), above 6 × the run stops.
+    /// Sanity / divergence guard for temperatures [K] exchanged with or read from the thermal lattice (`omp-lbm`
+    /// stores thermal DDFs in FP32, so there is no FP16 dynamic-range overflow; this catches non-finite values,
+    /// unphysical negative Kelvin temperatures, or runaway numerical blow-up).
     fn t_guard(&mut self, t: f64, what: &str) -> Result<(), String> {
-        if !(self.thermal && self.dim3) || !t.is_finite() {
+        if !self.thermal {
             return Ok(());
         }
-        let r = (t - self.t0).abs() / self.t_span;
-        if r > 6.0 {
+        if !t.is_finite() {
+            return Err(format!("{what} became non-finite: the thermal lattice of {} diverged", self.comp));
+        }
+        if self.t0 > 0.0 && t < 0.0 {
             return Err(format!(
-                "{what} is {} K, {} × the temperature scale ({} K) from T0: the FP16 temperature of the 3D lattice overflows at 8 ×; set 'Temperature scale' of {} to at least {} K",
+                "{what} fell below absolute zero ({} K): the thermal lattice of {} became numerically unstable; check the reference speed and lattice resolution",
                 fmt(t),
-                fmt(r),
-                fmt(self.t_span),
-                self.comp,
-                fmt((t - self.t0).abs() / 4.0)
+                self.comp
             ));
         }
-        if r > 4.0 && !self.t_warned {
-            self.t_warned = true;
-            self.warnings.push(format!(
-                "{}: Warning: {what} is {} K, {} × the temperature scale ({} K) from T0 (the FP16 temperature of the 3D lattice overflows at 8 ×): raise 'Temperature scale' to at least {} K",
-                self.comp,
+        let max_dev = 1e4 * self.t_span.max(50.0);
+        if (t - self.t0).abs() > max_dev {
+            return Err(format!(
+                "{what} reached {} K ({} K from T0): the thermal lattice of {} diverged; check the reference speed, heat sources and lattice resolution",
                 fmt(t),
-                fmt(r),
-                fmt(self.t_span),
-                fmt((t - self.t0).abs() / 4.0)
+                fmt((t - self.t0).abs()),
+                self.comp
             ));
         }
         Ok(())
@@ -4574,8 +4561,8 @@ impl Dom {
             let sp = (s[1] * s[1] + s[2] * s[2] + s[3] * s[3]).sqrt();
             p.vals = [s[1], s[2], s[3], sp, s[0], s[0] - *mean, s[4]];
         }
-        // the temperature the 3D thermal lattice holds globally (TRANGE) and at the probes, against its FP16 range
-        if self.thermal && self.dim3 {
+        // sanity / divergence check on global thermal lattice temperature range (TRANGE) and probe temperatures
+        if self.thermal {
             if let Some(f) = r.first("TRANGE")
                 && let (Some(tlo), Some(thi)) = (f.first().and_then(|x| x.parse::<f64>().ok()), f.get(1).and_then(|x| x.parse::<f64>().ok()))
             {
@@ -5721,20 +5708,20 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 out,
                                 c.id,
                                 format!(
-                                    "lattice relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may oscillate or diverge; use more cells or a smaller lattice velocity",
+                                    "lattice relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may oscillate or diverge; use more cells or a smaller reference speed",
                                     fmt(tau),
                                     fmt(u_lat / nu_lat)
                                 ),
                             );
                         }
-                        if thermal && k > 0.0 && cp > 0.0 {
+                        if !dim3 && thermal && k > 0.0 && cp > 0.0 {
                             let alpha_lat = (k / (rho * cp)) * dt_lbm / (dx * dx);
                             if 4.0 * alpha_lat < 0.005 {
                                 warn(
                                     out,
                                     c.id,
                                     format!(
-                                        "thermal relaxation time τ_T = {} is close to 0.5 (lattice thermal diffusivity {}, no subgrid thermal diffusivity): the temperature field may oscillate or diverge; use more cells, a smaller lattice velocity or a smaller reference speed",
+                                        "thermal relaxation time τ_T = {} is close to 0.5 (lattice thermal diffusivity {}, no subgrid model in 2D): the temperature field may oscillate or diverge; use more cells or a smaller reference speed",
                                         fmt(4.0 * alpha_lat + 0.5),
                                         fmt(alpha_lat)
                                     ),

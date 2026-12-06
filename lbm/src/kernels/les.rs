@@ -17,6 +17,15 @@ use cubecl::prelude::*;
 /// Standard Smagorinsky–Lilly constant (`C_s = 0.1`, filter width `\Delta = 1` in lattice units).
 pub const SMAGORINSKY_CS: f32 = 0.1;
 
+/// Standard turbulent Prandtl number (`Pr_t = 0.85`) for Smagorinsky–Lilly subgrid thermal
+/// diffusivity `\alpha_{\text{sgs}} = \nu_{\text{sgs}} / Pr_t`.
+pub const SMAGORINSKY_PR_T: f32 = 0.85;
+
+/// Converts hydrodynamic relaxation excess `(\tau_{\text{eff}} - \tau_0)`
+/// (`\nu_{\text{sgs}} = (\tau_{\text{eff}} - \tau_0) / 3`) into D2Q5/D3Q7 thermal relaxation excess
+/// (`4\,\alpha_{\text{sgs}} = 4\,\nu_{\text{sgs}} / Pr_t`).
+pub const SMAGORINSKY_TAU_T_SCALE: f32 = 4.0 / (3.0 * SMAGORINSKY_PR_T);
+
 /// Closed-form quadratic prefactor `18 * sqrt(2) * C_s^2` (`c_s^2 = 1/3`).
 pub const SMAGORINSKY_PREFACTOR: f32 =
     18.0 * std::f32::consts::SQRT_2 * SMAGORINSKY_CS * SMAGORINSKY_CS;

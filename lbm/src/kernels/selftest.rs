@@ -15,11 +15,17 @@ use std::time::Instant;
 use cubecl::prelude::*;
 use half::f16;
 
+use crate::flags::CELL_FLUID;
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s, encode_fp16s};
 use crate::gpu::devices::{DeviceInfo, enumerate_devices};
 use crate::gpu::memory::{init_client, refine_capabilities};
 use crate::gpu::runtime::available_runtimes;
 use crate::gpu::staging::HostStaging;
+use crate::kernels::core::{
+    CoreLaunchCfg, compute_max_speed_host, launch_init_equilibrium, launch_max_speed_sq,
+    launch_stream_collide, launch_update_fields,
+};
+use crate::lattice::LatticeKind;
 
 const SELFTEST_ELEMS: usize = 4096;
 const WORKGROUP_SIZE: u32 = 256;
@@ -177,6 +183,20 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
         check_atomic_f32_add(&client, dev)?;
     } else {
         println!("  [SKIP] selftest_atomic_f32_add: SHADER_FLOAT32_ATOMIC unsupported (u32 CAS fallback active)");
+    }
+
+    // Core LBM stream_collide + update_fields + max_speed_sq checks across D2Q9 / D3Q19 / D3Q27
+    check_lbm_core(&client, dev, LatticeKind::D2Q9, 8, 8, 1, false, false)?;
+    check_lbm_core(&client, dev, LatticeKind::D2Q9, 8, 8, 1, false, true)?;
+    check_lbm_core(&client, dev, LatticeKind::D3Q19, 8, 8, 8, false, false)?;
+    check_lbm_core(&client, dev, LatticeKind::D3Q19, 8, 8, 8, false, true)?;
+    check_lbm_core(&client, dev, LatticeKind::D3Q27, 8, 8, 8, false, false)?;
+    if caps.shader_f16 {
+        check_lbm_core(&client, dev, LatticeKind::D2Q9, 8, 8, 1, true, false)?;
+        check_lbm_core(&client, dev, LatticeKind::D3Q19, 8, 8, 8, true, true)?;
+        check_lbm_core(&client, dev, LatticeKind::D3Q27, 8, 8, 8, true, false)?;
+    } else {
+        println!("  [SKIP] lbm_core FP16S checks: SHADER_F16 unsupported (FP32 fallback active)");
     }
 
     Ok(())
@@ -382,6 +402,128 @@ fn check_atomic_f32_add(client: &Client, dev: &DeviceInfo) -> Result<(), String>
     }
     println!(
         "  [PASS] selftest_atomic_f32_add: sum={got_sum} (expected={expected_sum}), err={err:.3e}, time={elapsed_ms:.2} ms"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_lbm_core(
+    client: &Client,
+    dev: &DeviceInfo,
+    lattice: LatticeKind,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    fp16s: bool,
+    les: bool,
+) -> Result<(), String> {
+    let cfg = CoreLaunchCfg {
+        lattice,
+        fp16s,
+        les,
+        nx,
+        ny,
+        nz,
+        tau0: 0.8,
+        f_vol: [1.0e-5, 0.0, 0.0],
+    };
+    let n = cfg.cells();
+    let q = cfg.q();
+    let n_steps = 8_u64;
+
+    let flags_host = vec![CELL_FLUID; n];
+    let rho_host = vec![1.0_f32; n];
+    let mut u_host = vec![0.0_f32; 3 * n];
+    let two_pi = std::f32::consts::TAU;
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let idx = ((z * ny + y) * nx + x) as usize;
+                let px = (x as f32 + 0.5) / (nx as f32);
+                let py = (y as f32 + 0.5) / (ny as f32);
+                let pz = (z as f32 + 0.5) / (nz as f32);
+                u_host[idx] = 0.04 * (two_pi * py).sin();
+                u_host[n + idx] = 0.02 * (two_pi * px).sin();
+                u_host[2 * n + idx] = if nz > 1 { 0.01 * (two_pi * pz).sin() } else { 0.0 };
+            }
+        }
+    }
+    let f_field_host = vec![0.0_f32; 3 * n];
+
+    let fi = if fp16s {
+        client.empty(q * n * std::mem::size_of::<f16>())
+    } else {
+        client.empty(q * n * std::mem::size_of::<f32>())
+    };
+    let flags = HostStaging::upload_slice(client, &flags_host);
+    let rho = HostStaging::upload_slice(client, &rho_host);
+    let u = HostStaging::upload_slice(client, &u_host);
+    let f_field = HostStaging::upload_slice(client, &f_field_host);
+
+    let t0 = Instant::now();
+    let launch_res = catch_unwind(AssertUnwindSafe(|| {
+        launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+        for t in 0..n_steps {
+            launch_stream_collide(client, cfg, t, &fi, &flags, &rho, &u, &f_field);
+        }
+        launch_update_fields(client, cfg, n_steps, &fi, &flags, &rho, &u, &f_field);
+        HostStaging::sync(client)
+    }));
+    match launch_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(format!(
+                "device {} lbm_core({:?}, fp16s={fp16s}, les={les}): {e}",
+                dev.id, lattice
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "device {} lbm_core({:?}, fp16s={fp16s}, les={les}) panicked",
+                dev.id, lattice
+            ));
+        }
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let max_u_sq = launch_max_speed_sq(client, cfg, &flags, &u);
+    let rho_out: Vec<f32> = HostStaging::read_typed(client, rho)?;
+    let u_out: Vec<f32> = HostStaging::read_typed(client, u)?;
+
+    if rho_out.iter().any(|v| !v.is_finite()) || u_out.iter().any(|v| !v.is_finite()) {
+        return Err(format!(
+            "device {} lbm_core({:?}, fp16s={fp16s}, les={les}) produced non-finite fields",
+            dev.id, lattice
+        ));
+    }
+    if !max_u_sq.is_finite() {
+        return Err(format!(
+            "device {} lbm_core({:?}, fp16s={fp16s}, les={les}) launch_max_speed_sq returned non-finite",
+            dev.id, lattice
+        ));
+    }
+
+    let host_max_u = compute_max_speed_host(&rho_out, &u_out, &flags_host);
+    let gpu_max_u = max_u_sq.sqrt();
+    if (gpu_max_u - host_max_u).abs() > 1e-5 {
+        return Err(format!(
+            "device {} lbm_core({:?}, fp16s={fp16s}, les={les}) max_u mismatch: gpu={gpu_max_u}, host={host_max_u}",
+            dev.id, lattice
+        ));
+    }
+
+    let sum_rho: f64 = rho_out.iter().map(|&r| r as f64).sum();
+    let rel_mass_err = (sum_rho - (n as f64)).abs() / (n as f64);
+    if rel_mass_err >= 1e-4 {
+        return Err(format!(
+            "device {} lbm_core({:?}, fp16s={fp16s}, les={les}) mass conservation error {rel_mass_err:.3e} >= 1e-4",
+            dev.id, lattice
+        ));
+    }
+
+    println!(
+        "  [PASS] lbm_core({:?}, {}x{}x{}, fp16s={}, les={}): steps={}, rel_mass_err={rel_mass_err:.3e}, max_u={gpu_max_u:.5}, time={elapsed_ms:.2} ms",
+        lattice, nx, ny, nz, fp16s, les, n_steps
     );
     Ok(())
 }

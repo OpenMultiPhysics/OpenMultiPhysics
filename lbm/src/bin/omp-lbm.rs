@@ -64,6 +64,7 @@ fn main() -> ExitCode {
     match lbm::protocol::run_stdio_loop() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.kind() == ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(err) if err.kind() == ErrorKind::InvalidData => ExitCode::from(2),
         Err(err) => {
             eprintln!("omp-lbm I/O error: {err}");
             ExitCode::FAILURE

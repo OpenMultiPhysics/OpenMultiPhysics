@@ -12,6 +12,7 @@
 pub mod flags;
 pub mod fp16s;
 pub mod gpu;
+pub mod host;
 pub mod kernels;
 pub mod lattice;
 pub mod protocol;

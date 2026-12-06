@@ -1,0 +1,1238 @@
+//! Clean-room CubeCL hydrodynamic LBM kernels (`D2Q9`, `D3Q19`, `D3Q27`) using
+//! in-place Esoteric Pull streaming, `FP32`/`FP16S` storage, Guo forcing,
+//! Ladd moving bounce-back, and optional Smagorinsky–Lilly LES.
+//!
+//! Buffer layout on GPU (`N = nx * ny * nz`, linear cell index `n = (z * ny + y) * nx + x`):
+//! - `fi`: `Q * N` shifted DDF elements (`f32` or native `half::f16`), SoA `slot * N + n`,
+//!   with Esoteric Pull parity `t & 1`.
+//! - `flags`: `N` `u32` cell boundary/type bitmasks (`CELL_FLUID=0`, `TYPE_S=1`, `TYPE_E=2`, `TYPE_MS=3`).
+//! - `rho`: `N` `f32` macroscopic densities (or prescribed `rho_equil` on `TYPE_E`).
+//! - `u`: `3 * N` `f32` SoA velocity field (`ux` in `[0..N]`, `uy` in `[N..2N]`, `uz` in `[2N..3N]`;
+//!   `TYPE_S` holds wall velocity `u_w`, `TYPE_E` holds prescribed far-field velocity).
+//! - `f_field`: `3 * N` `f32` SoA per-cell body force (`fx`, `fy`, `fz`).
+//!
+//! References:
+//! - T. Krüger, H. Kusumaatmaja, A. Kuzmin, O. Shardt, G. Silva, E. M. Viggen,
+//!   "The Lattice Boltzmann Method: Principles and Practice," Springer, 2017.
+//! - Z. Guo, C. Zheng, B. Shi, "Discrete lattice effects on the forcing term in the lattice
+//!   Boltzmann method," Phys. Rev. E 65, 046308, 2002.
+//! - A. J. C. Ladd, "Numerical simulations of particulate suspensions via a discretized Boltzmann
+//!   equation. Part 1. Theoretical foundation," J. Fluid Mech. 271, 285–309, 1994.
+//! - S. Hou, J. Sterling, S. Chen, G. D. Doolen, "A lattice Boltzmann subgrid model for high
+//!   Reynolds number flows," Fields Institute Communications 6, 151–166, 1996.
+//! - M. Lehmann, "Esoteric Pull and Esoteric Push: Two Simple In-Place Streaming Schemes for the
+//!   Lattice Boltzmann Method on GPUs," Computation 10(6), 92, 2022.
+//! - M. Lehmann, M. J. Krause, G. Amati, M. Sega, J. Harting, S. Gekle, "Accuracy and
+//!   performance of the lattice Boltzmann method with 64-bit, 32-bit, and customized 16-bit
+//!   number formats," Phys. Rev. E 106, 015308, 2022.
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+use half::f16;
+
+use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S, is_fluid_or_ms, is_solid};
+use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s};
+use crate::gpu::staging::HostStaging;
+use crate::kernels::les;
+use crate::lattice::{
+    D2Q9_C, D2Q9_Q, D2Q9_W, D3Q19_C, D3Q19_Q, D3Q19_W, D3Q27_C, D3Q27_Q, D3Q27_W, LatticeKind,
+    opposite,
+};
+
+pub const LATTICE_D2Q9: u32 = 0;
+pub const LATTICE_D3Q19: u32 = 1;
+pub const LATTICE_D3Q27: u32 = 2;
+
+const MAX_SPEED_WORKGROUP: u32 = 256;
+const MAX_SPEED_MAX_GROUPS: u32 = 32768;
+const NON_FINITE_SENTINEL_BITS: u32 = 0x7FC0_0000;
+
+/// Launch configuration for core hydrodynamic LBM kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct CoreLaunchCfg {
+    pub lattice: LatticeKind,
+    /// True when `fi` stores native `half::f16` (`FP16S`), false for `f32` (`FP32` or fallback).
+    pub fp16s: bool,
+    pub les: bool,
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub tau0: f32,
+    pub f_vol: [f32; 3],
+}
+
+impl CoreLaunchCfg {
+    /// Total number of lattice cells `nx * ny * nz`.
+    #[inline]
+    pub const fn cells(&self) -> usize {
+        (self.nx as usize) * (self.ny as usize) * (self.nz as usize)
+    }
+
+    /// Number of discrete velocities `Q` for the configured lattice.
+    #[inline]
+    pub const fn q(&self) -> usize {
+        self.lattice.q()
+    }
+
+    #[inline]
+    const fn lattice_code(&self) -> u32 {
+        lattice_to_code(self.lattice)
+    }
+}
+
+#[inline]
+pub const fn lattice_to_code(kind: LatticeKind) -> u32 {
+    match kind {
+        LatticeKind::D2Q9 => LATTICE_D2Q9,
+        LatticeKind::D3Q19 => LATTICE_D3Q19,
+        LatticeKind::D3Q27 => LATTICE_D3Q27,
+    }
+}
+
+#[inline]
+pub const fn lattice_from_code(code: u32) -> LatticeKind {
+    match code {
+        LATTICE_D2Q9 => LatticeKind::D2Q9,
+        LATTICE_D3Q19 => LatticeKind::D3Q19,
+        LATTICE_D3Q27 => LatticeKind::D3Q27,
+        _ => panic!("invalid hydrodynamic lattice code"),
+    }
+}
+
+#[inline]
+pub const fn lattice_q(code: u32) -> usize {
+    match code {
+        LATTICE_D2Q9 => D2Q9_Q,
+        LATTICE_D3Q19 => D3Q19_Q,
+        LATTICE_D3Q27 => D3Q27_Q,
+        _ => panic!("invalid hydrodynamic lattice code"),
+    }
+}
+
+#[inline]
+pub const fn lattice_cx(code: u32, i: usize) -> i32 {
+    match code {
+        LATTICE_D2Q9 => D2Q9_C[i][0],
+        LATTICE_D3Q19 => D3Q19_C[i][0],
+        LATTICE_D3Q27 => D3Q27_C[i][0],
+        _ => panic!("invalid hydrodynamic lattice code"),
+    }
+}
+
+#[inline]
+pub const fn lattice_cy(code: u32, i: usize) -> i32 {
+    match code {
+        LATTICE_D2Q9 => D2Q9_C[i][1],
+        LATTICE_D3Q19 => D3Q19_C[i][1],
+        LATTICE_D3Q27 => D3Q27_C[i][1],
+        _ => panic!("invalid hydrodynamic lattice code"),
+    }
+}
+
+#[inline]
+pub const fn lattice_cz(code: u32, i: usize) -> i32 {
+    match code {
+        LATTICE_D2Q9 => D2Q9_C[i][2],
+        LATTICE_D3Q19 => D3Q19_C[i][2],
+        LATTICE_D3Q27 => D3Q27_C[i][2],
+        _ => panic!("invalid hydrodynamic lattice code"),
+    }
+}
+
+#[inline]
+pub const fn lattice_w(code: u32, i: usize) -> f32 {
+    match code {
+        LATTICE_D2Q9 => D2Q9_W[i],
+        LATTICE_D3Q19 => D3Q19_W[i],
+        LATTICE_D3Q27 => D3Q27_W[i],
+        _ => panic!("invalid hydrodynamic lattice code"),
+    }
+}
+
+/// Esoteric Pull SoA slot index shared by both `load_ddf(..., t)` and `store_ddf(..., t)`
+/// (`docs/design/lbm_engine.md` §7.1; Lehmann 2022).
+#[inline]
+pub const fn esoteric_slot(i: usize, parity: bool) -> usize {
+    if i == 0 {
+        0
+    } else if i % 2 == 1 {
+        if parity { i } else { i + 1 }
+    } else if parity {
+        i
+    } else {
+        i - 1
+    }
+}
+
+/// Neighbor index inside `j[0..Q]` read by `load_ddf(n, t)` and written by `store_in_ddf(n, i, v, t)`.
+#[inline]
+pub const fn load_neighbor_idx(i: usize) -> usize {
+    if i > 0 && i % 2 == 0 { i - 1 } else { 0 }
+}
+
+/// Neighbor index inside `j[0..Q]` written by `store_ddf(n, f_out, t_next)`.
+#[inline]
+pub const fn store_neighbor_idx(i: usize) -> usize {
+    if i % 2 == 1 { i } else { 0 }
+}
+
+#[inline]
+fn cell_dispatch(cfg: CoreLaunchCfg) -> (CubeCount, CubeDim) {
+    if cfg.nz <= 1 {
+        let dim = CubeDim::new_3d(32, 4, 1);
+        let count = CubeCount::Static(cfg.nx.div_ceil(32).max(1), cfg.ny.div_ceil(4).max(1), 1);
+        (count, dim)
+    } else {
+        let dim = CubeDim::new_3d(32, 4, 2);
+        let count = CubeCount::Static(
+            cfg.nx.div_ceil(32).max(1),
+            cfg.ny.div_ceil(4).max(1),
+            cfg.nz.div_ceil(2).max(1),
+        );
+        (count, dim)
+    }
+}
+
+#[cube]
+fn clamp_fp16s_scaled(scaled: f32) -> f32 {
+    let raw_max = comptime!(FP16_RAW_MAX);
+    let hi = if scaled > raw_max { raw_max } else { scaled };
+    if hi < -raw_max { -raw_max } else { hi }
+}
+
+#[cube]
+fn decode_ddf_elem<F: Float>(val: F, #[comptime] fp16s: bool) -> f32 {
+    let raw = f32::cast_from(val);
+    if comptime!(fp16s) {
+        raw * comptime!(FP16S_INV_SCALE)
+    } else {
+        raw
+    }
+}
+
+#[cube]
+fn encode_ddf_elem<F: Float>(val: f32, #[comptime] fp16s: bool) -> F {
+    if comptime!(fp16s) {
+        F::cast_from(clamp_fp16s_scaled(val * comptime!(FP16S_SCALE)))
+    } else {
+        F::cast_from(val)
+    }
+}
+
+#[cube]
+fn compute_neighbors(
+    x: u32,
+    y: u32,
+    z: u32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+) -> Sequence<usize> {
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let xm = if x == 0u32 { nx - 1u32 } else { x - 1u32 };
+    let xp = if x + 1u32 >= nx { 0u32 } else { x + 1u32 };
+    let ym = if y == 0u32 { ny - 1u32 } else { y - 1u32 };
+    let yp = if y + 1u32 >= ny { 0u32 } else { y + 1u32 };
+    let zm = if z == 0u32 { nz - 1u32 } else { z - 1u32 };
+    let zp = if z + 1u32 >= nz { 0u32 } else { z + 1u32 };
+
+    let q = comptime!(lattice_q(lattice));
+    let mut j = Sequence::<usize>::new();
+    #[unroll]
+    for i in 0usize..q {
+        let cx = comptime!(lattice_cx(lattice, i));
+        let cy = comptime!(lattice_cy(lattice, i));
+        let cz = comptime!(lattice_cz(lattice, i));
+        let nx_i = if comptime!(cx == 0) {
+            x
+        } else if comptime!(cx == 1) {
+            xp
+        } else {
+            xm
+        };
+        let ny_i = if comptime!(cy == 0) {
+            y
+        } else if comptime!(cy == 1) {
+            yp
+        } else {
+            ym
+        };
+        let nz_i = if comptime!(cz == 0) {
+            z
+        } else if comptime!(cz == 1) {
+            zp
+        } else {
+            zm
+        };
+        j.push((nz_i as usize * ny_u + ny_i as usize) * nx_u + nx_i as usize);
+    }
+    j
+}
+
+#[cube]
+fn calc_feq_shifted(
+    rho: f32,
+    ux: f32,
+    uy: f32,
+    uz: f32,
+    u2: f32,
+    #[comptime] w: f32,
+    #[comptime] cx: f32,
+    #[comptime] cy: f32,
+    #[comptime] cz: f32,
+) -> f32 {
+    let cu = cx * ux + cy * uy + cz * uz;
+    w * (rho * (1.0_f32 + 3.0_f32 * cu + 4.5_f32 * cu * cu - 1.5_f32 * u2) - 1.0_f32)
+}
+
+/// Initializes all cells (`CELL_FLUID`, `TYPE_S`, `TYPE_E`) at `t = 0` incoming Esoteric Pull
+/// slots so `load_ddf(n, 0)` recovers exact shifted equilibrium `\tilde{f}_i^{eq}(\rho[n], u[n])`.
+#[cube(launch_unchecked)]
+pub fn init_equilibrium_kernel<F: Float>(
+    fi: &mut [F],
+    rho: &[f32],
+    u: &[f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+) {
+    let x = ABSOLUTE_POS_X;
+    let y = ABSOLUTE_POS_Y;
+    let z = ABSOLUTE_POS_Z;
+    if x >= nx || y >= ny || z >= nz {
+        terminate!();
+    }
+
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nz_u = nz as usize;
+    let n_cells = nx_u * ny_u * nz_u;
+    let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
+
+    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let r = rho[n];
+    let ux = u[n];
+    let uy = u[n_cells + n];
+    let uz = u[2usize * n_cells + n];
+    let u2 = ux * ux + uy * uy + uz * uz;
+
+    let q = comptime!(lattice_q(lattice));
+    #[unroll]
+    for i in 0usize..q {
+        let cx = comptime!(lattice_cx(lattice, i) as f32);
+        let cy = comptime!(lattice_cy(lattice, i) as f32);
+        let cz = comptime!(lattice_cz(lattice, i) as f32);
+        let w = comptime!(lattice_w(lattice, i));
+        let feq_i = calc_feq_shifted(r, ux, uy, uz, u2, w, cx, cy, cz);
+        let dst_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+        let slot = comptime!(esoteric_slot(i, false));
+        fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
+    }
+}
+
+/// Writes `\tilde{f}_i^{eq}(\rho[n], u[n])` via `store_ddf(n, feq, t)` for all `TYPE_E` cells
+/// so neighbors pulling from `TYPE_E` at step `t` see updated prescribed equilibrium values.
+#[cube(launch_unchecked)]
+pub fn apply_boundary_equil_kernel<F: Float>(
+    fi: &mut [F],
+    flags: &[u32],
+    rho: &[f32],
+    u: &[f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let x = ABSOLUTE_POS_X;
+    let y = ABSOLUTE_POS_Y;
+    let z = ABSOLUTE_POS_Z;
+    if x >= nx || y >= ny || z >= nz {
+        terminate!();
+    }
+
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nz_u = nz as usize;
+    let n_cells = nx_u * ny_u * nz_u;
+    let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
+
+    let bo = flags[n] & comptime!(TYPE_BO);
+    if bo != comptime!(TYPE_E) {
+        terminate!();
+    }
+
+    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let r = rho[n];
+    let ux = u[n];
+    let uy = u[n_cells + n];
+    let uz = u[2usize * n_cells + n];
+    let u2 = ux * ux + uy * uy + uz * uz;
+
+    let q = comptime!(lattice_q(lattice));
+    #[unroll]
+    for i in 0usize..q {
+        let cx = comptime!(lattice_cx(lattice, i) as f32);
+        let cy = comptime!(lattice_cy(lattice, i) as f32);
+        let cz = comptime!(lattice_cz(lattice, i) as f32);
+        let w = comptime!(lattice_w(lattice, i));
+        let feq_i = calc_feq_shifted(r, ux, uy, uz, u2, w, cx, cy, cz);
+        let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
+        let slot = comptime!(esoteric_slot(i, parity));
+        fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
+    }
+}
+
+/// Combined single-pass Esoteric Pull streaming + BGK-SRT collision + Guo forcing +
+/// Ladd moving bounce-back + optional Hou (1996) Smagorinsky LES + `TYPE_E` scatter.
+#[cube(launch_unchecked)]
+pub fn stream_collide_kernel<F: Float>(
+    fi: &mut [F],
+    flags: &[u32],
+    rho_equil: &[f32],
+    u: &[f32],
+    f_field: &[f32],
+    fx_vol: f32,
+    fy_vol: f32,
+    fz_vol: f32,
+    tau0: f32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] les: bool,
+    #[comptime] parity: bool,
+) {
+    let x = ABSOLUTE_POS_X;
+    let y = ABSOLUTE_POS_Y;
+    let z = ABSOLUTE_POS_Z;
+    if x >= nx || y >= ny || z >= nz {
+        terminate!();
+    }
+
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nz_u = nz as usize;
+    let n_cells = nx_u * ny_u * nz_u;
+    let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
+
+    let bo = flags[n] & comptime!(TYPE_BO);
+    if bo == comptime!(TYPE_S) {
+        terminate!();
+    }
+
+    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let q = comptime!(lattice_q(lattice));
+    let next_parity = comptime!(!parity);
+
+    if bo == comptime!(TYPE_E) {
+        let r_eq = rho_equil[n];
+        let ux = u[n];
+        let uy = u[n_cells + n];
+        let uz = u[2usize * n_cells + n];
+        let u2 = ux * ux + uy * uy + uz * uz;
+
+        #[unroll]
+        for i in 0usize..q {
+            let cx = comptime!(lattice_cx(lattice, i) as f32);
+            let cy = comptime!(lattice_cy(lattice, i) as f32);
+            let cz = comptime!(lattice_cz(lattice, i) as f32);
+            let w = comptime!(lattice_w(lattice, i));
+            let feq_i = calc_feq_shifted(r_eq, ux, uy, uz, u2, w, cx, cy, cz);
+            let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
+            let slot = comptime!(esoteric_slot(i, next_parity));
+            fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
+        }
+    } else {
+        // Load shifted incoming populations + Ladd moving-wall bounce-back term from any
+        // adjacent TYPE_S neighbor (`n - c_i`). Checking `TYPE_S` directly on neighbor flags
+        // ensures correctness whether or not host marked fluid neighbors as `TYPE_MS`.
+        let mut f_in = Sequence::<f32>::new();
+        let mut sum_f = 0.0_f32;
+        let mut jx_star = 0.0_f32;
+        let mut jy_star = 0.0_f32;
+        let mut jz_star = 0.0_f32;
+
+        #[unroll]
+        for i in 0usize..q {
+            let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+            let slot = comptime!(esoteric_slot(i, parity));
+            let mut fi_val = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells], fp16s);
+
+            let cx = comptime!(lattice_cx(lattice, i) as f32);
+            let cy = comptime!(lattice_cy(lattice, i) as f32);
+            let cz = comptime!(lattice_cz(lattice, i) as f32);
+            let w = comptime!(lattice_w(lattice, i));
+
+            if comptime!(i > 0) {
+                let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+                if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                    let uwx = u[nb_opp];
+                    let uwy = u[n_cells + nb_opp];
+                    let uwz = u[2usize * n_cells + nb_opp];
+                    fi_val += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                }
+            }
+
+            f_in.push(fi_val);
+            sum_f += fi_val;
+            jx_star += cx * fi_val;
+            jy_star += cy * fi_val;
+            jz_star += cz * fi_val;
+        }
+
+        let rho = 1.0_f32 + sum_f;
+        let fx_tot = fx_vol + f_field[n];
+        let fy_tot = fy_vol + f_field[n_cells + n];
+        let fz_tot = fz_vol + f_field[2usize * n_cells + n];
+        let inv_rho = 1.0_f32 / rho;
+        let ux = (jx_star + 0.5_f32 * fx_tot) * inv_rho;
+        let uy = (jy_star + 0.5_f32 * fy_tot) * inv_rho;
+        let uz = (jz_star + 0.5_f32 * fz_tot) * inv_rho;
+        let u2 = ux * ux + uy * uy + uz * uz;
+
+        let mut feq = Sequence::<f32>::new();
+        let mut pi_xx = 0.0_f32;
+        let mut pi_yy = 0.0_f32;
+        let mut pi_zz = 0.0_f32;
+        let mut pi_xy = 0.0_f32;
+        let mut pi_xz = 0.0_f32;
+        let mut pi_yz = 0.0_f32;
+
+        #[unroll]
+        for i in 0usize..q {
+            let fi_val = *Sequence::<f32>::index(&f_in, i);
+            let cx = comptime!(lattice_cx(lattice, i) as f32);
+            let cy = comptime!(lattice_cy(lattice, i) as f32);
+            let cz = comptime!(lattice_cz(lattice, i) as f32);
+            let w = comptime!(lattice_w(lattice, i));
+            let feq_i = calc_feq_shifted(rho, ux, uy, uz, u2, w, cx, cy, cz);
+            feq.push(feq_i);
+
+            if comptime!(les) {
+                let fneq = fi_val - feq_i;
+                pi_xx += comptime!((lattice_cx(lattice, i) * lattice_cx(lattice, i)) as f32) * fneq;
+                pi_yy += comptime!((lattice_cy(lattice, i) * lattice_cy(lattice, i)) as f32) * fneq;
+                pi_zz += comptime!((lattice_cz(lattice, i) * lattice_cz(lattice, i)) as f32) * fneq;
+                pi_xy += comptime!((lattice_cx(lattice, i) * lattice_cy(lattice, i)) as f32) * fneq;
+                pi_xz += comptime!((lattice_cx(lattice, i) * lattice_cz(lattice, i)) as f32) * fneq;
+                pi_yz += comptime!((lattice_cy(lattice, i) * lattice_cz(lattice, i)) as f32) * fneq;
+            }
+        }
+
+        let omega_eff = if comptime!(les) {
+            // Guo forcing second-moment correction: +0.5 * (u_a F_b + u_b F_a)
+            pi_xx += ux * fx_tot;
+            pi_yy += uy * fy_tot;
+            pi_zz += uz * fz_tot;
+            pi_xy += 0.5_f32 * (ux * fy_tot + uy * fx_tot);
+            pi_xz += 0.5_f32 * (ux * fz_tot + uz * fx_tot);
+            pi_yz += 0.5_f32 * (uy * fz_tot + uz * fy_tot);
+            let pi_norm_sq = pi_xx * pi_xx
+                + pi_yy * pi_yy
+                + pi_zz * pi_zz
+                + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz);
+            les::omega_smagorinsky(tau0, rho, pi_norm_sq.sqrt())
+        } else {
+            1.0_f32 / tau0
+        };
+
+        let guo_scale = 1.0_f32 - 0.5_f32 * omega_eff;
+        #[unroll]
+        for i in 0usize..q {
+            let fi_val = *Sequence::<f32>::index(&f_in, i);
+            let feq_i = *Sequence::<f32>::index(&feq, i);
+            let cx = comptime!(lattice_cx(lattice, i) as f32);
+            let cy = comptime!(lattice_cy(lattice, i) as f32);
+            let cz = comptime!(lattice_cz(lattice, i) as f32);
+            let w = comptime!(lattice_w(lattice, i));
+            let cu = cx * ux + cy * uy + cz * uz;
+            let s_i = guo_scale
+                * w
+                * ((3.0_f32 * (cx - ux) + 9.0_f32 * cu * cx) * fx_tot
+                    + (3.0_f32 * (cy - uy) + 9.0_f32 * cu * cy) * fy_tot
+                    + (3.0_f32 * (cz - uz) + 9.0_f32 * cu * cz) * fz_tot);
+            let f_out_i = fi_val - omega_eff * (fi_val - feq_i) + s_i;
+            let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
+            let slot = comptime!(esoteric_slot(i, next_parity));
+            fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(f_out_i, fp16s);
+        }
+    }
+}
+
+/// Recomputes macroscopic `rho[n]` and Guo-corrected `u[n]` at step `t` for fluid cells
+/// (`CELL_FLUID` / `TYPE_MS`), leaving `TYPE_S` wall velocities and `TYPE_E` far-field states untouched.
+#[cube(launch_unchecked)]
+pub fn update_fields_kernel<F: Float>(
+    fi: &[F],
+    flags: &[u32],
+    rho: &mut [f32],
+    u: &mut [f32],
+    f_field: &[f32],
+    fx_vol: f32,
+    fy_vol: f32,
+    fz_vol: f32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let x = ABSOLUTE_POS_X;
+    let y = ABSOLUTE_POS_Y;
+    let z = ABSOLUTE_POS_Z;
+    if x >= nx || y >= ny || z >= nz {
+        terminate!();
+    }
+
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nz_u = nz as usize;
+    let n_cells = nx_u * ny_u * nz_u;
+    let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
+
+    let bo = flags[n] & comptime!(TYPE_BO);
+    if bo == comptime!(TYPE_S) || bo == comptime!(TYPE_E) {
+        terminate!();
+    }
+
+    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let q = comptime!(lattice_q(lattice));
+    let mut sum_f = 0.0_f32;
+    let mut jx_star = 0.0_f32;
+    let mut jy_star = 0.0_f32;
+    let mut jz_star = 0.0_f32;
+
+    #[unroll]
+    for i in 0usize..q {
+        let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+        let slot = comptime!(esoteric_slot(i, parity));
+        let mut fi_val = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells], fp16s);
+
+        let cx = comptime!(lattice_cx(lattice, i) as f32);
+        let cy = comptime!(lattice_cy(lattice, i) as f32);
+        let cz = comptime!(lattice_cz(lattice, i) as f32);
+        let w = comptime!(lattice_w(lattice, i));
+
+        if comptime!(i > 0) {
+            let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+            if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                let uwx = u[nb_opp];
+                let uwy = u[n_cells + nb_opp];
+                let uwz = u[2usize * n_cells + nb_opp];
+                fi_val += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+            }
+        }
+
+        sum_f += fi_val;
+        jx_star += cx * fi_val;
+        jy_star += cy * fi_val;
+        jz_star += cz * fi_val;
+    }
+
+    let r = 1.0_f32 + sum_f;
+    let fx_tot = fx_vol + f_field[n];
+    let fy_tot = fy_vol + f_field[n_cells + n];
+    let fz_tot = fz_vol + f_field[2usize * n_cells + n];
+    let inv_r = 1.0_f32 / r;
+
+    rho[n] = r;
+    u[n] = (jx_star + 0.5_f32 * fx_tot) * inv_r;
+    u[n_cells + n] = (jy_star + 0.5_f32 * fy_tot) * inv_r;
+    u[2usize * n_cells + n] = (jz_star + 0.5_f32 * fz_tot) * inv_r;
+}
+
+/// Workgroup `u32` IEEE-754 bit-max reduction for `u_sq = ux^2 + uy^2 + uz^2` over fluid cells
+/// (`CELL_FLUID` / `TYPE_MS`). Non-finite or negative patterns map to `0x7FC0_0000` (quiet NaN),
+/// which outranks every finite non-negative `f32` under unsigned `u32` ordering.
+#[cube(launch_unchecked)]
+pub fn max_speed_sq_kernel(flags: &[u32], u: &[f32], out_bits: &[Atomic<u32>]) {
+    let n_cells = flags.len();
+    let total_threads = CUBE_COUNT * (comptime!(MAX_SPEED_WORKGROUP as usize));
+    let mut local_max = 0u32;
+    let mut idx = ABSOLUTE_POS;
+
+    while idx < n_cells {
+        let bo = flags[idx] & comptime!(TYPE_BO);
+        if bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS) {
+            let ux = u[idx];
+            let uy = u[n_cells + idx];
+            let uz = u[2usize * n_cells + idx];
+            let u_sq = ux * ux + uy * uy + uz * uz;
+            let bits = u32::reinterpret(u_sq);
+            let is_zero = u_sq == 0.0_f32;
+            let is_bad = !is_zero
+                && (((bits & 0x7F80_0000_u32) == 0x7F80_0000_u32)
+                    || ((bits & 0x8000_0000_u32) != 0u32));
+            let clean_bits = if is_bad {
+                comptime!(NON_FINITE_SENTINEL_BITS)
+            } else if is_zero {
+                0u32
+            } else {
+                bits
+            };
+            if clean_bits > local_max {
+                local_max = clean_bits;
+            }
+        }
+        idx += total_threads;
+    }
+
+    comptime!(assert_eq!(MAX_SPEED_WORKGROUP, 256));
+    let mut shared = Shared::<[u32]>::new_slice(256usize);
+    let upos = UNIT_POS as usize;
+    shared[upos] = local_max;
+    sync_cube();
+
+    let mut stride = 128usize;
+    while stride > 0usize {
+        if upos < stride {
+            let other = shared[upos + stride];
+            if other > shared[upos] {
+                shared[upos] = other;
+            }
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    if UNIT_POS == 0u32 {
+        out_bits[0usize].fetch_max(shared[0usize]);
+    }
+}
+
+/// Initializes DDF buffer `fi` to shifted equilibrium `\tilde{f}_i^{eq}(\rho, u)` at `t = 0`.
+pub fn launch_init_equilibrium(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    fi: &Handle,
+    _flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    unsafe {
+        if cfg.fp16s {
+            init_equilibrium_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+            );
+        } else {
+            init_equilibrium_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+            );
+        }
+    }
+}
+
+/// Re-scatters shifted equilibrium `\tilde{f}_i^{eq}(\rho, u)` from all `TYPE_E` cells at
+/// Esoteric Pull parity `t` so fluid neighbors pulling at step `t` see updated `BOUNDARY`/`FARFIELD`.
+pub fn launch_apply_boundary_equil(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    unsafe {
+        if cfg.fp16s {
+            apply_boundary_equil_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+            );
+        } else {
+            apply_boundary_equil_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+            );
+        }
+    }
+}
+
+/// Dispatches one LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`).
+pub fn launch_stream_collide(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    unsafe {
+        if cfg.fp16s {
+            stream_collide_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                cfg.f_vol[0],
+                cfg.f_vol[1],
+                cfg.f_vol[2],
+                cfg.tau0,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                cfg.les,
+                parity,
+            );
+        } else {
+            stream_collide_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                cfg.f_vol[0],
+                cfg.f_vol[1],
+                cfg.f_vol[2],
+                cfg.tau0,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                cfg.les,
+                parity,
+            );
+        }
+    }
+}
+
+/// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells at step `t`.
+pub fn launch_update_fields(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let (cube_count, cube_dim) = cell_dispatch(cfg);
+    unsafe {
+        if cfg.fp16s {
+            update_fields_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                cfg.f_vol[0],
+                cfg.f_vol[1],
+                cfg.f_vol[2],
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+            );
+        } else {
+            update_fields_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                cfg.f_vol[0],
+                cfg.f_vol[1],
+                cfg.f_vol[2],
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+            );
+        }
+    }
+}
+
+/// Computes `max |u|` on host over fluid cells (`CELL_FLUID` / `TYPE_MS`), returning `f32::NAN`
+/// if any fluid cell's `rho` or `u` is non-finite.
+pub fn compute_max_speed_host(rho: &[f32], u: &[f32], flags: &[u32]) -> f32 {
+    let n_cells = flags.len();
+    if n_cells == 0 {
+        return 0.0;
+    }
+    assert_eq!(rho.len(), n_cells, "rho length mismatch");
+    assert_eq!(u.len(), 3 * n_cells, "u length mismatch");
+
+    let mut max_sq = 0.0_f32;
+    for (n, &flag) in flags.iter().enumerate() {
+        if !is_fluid_or_ms(flag) {
+            continue;
+        }
+        let r = rho[n];
+        let ux = u[n];
+        let uy = u[n_cells + n];
+        let uz = u[2 * n_cells + n];
+        if !r.is_finite() || !ux.is_finite() || !uy.is_finite() || !uz.is_finite() {
+            return f32::NAN;
+        }
+        let u_sq = ux * ux + uy * uy + uz * uz;
+        if !u_sq.is_finite() {
+            return f32::NAN;
+        }
+        if u_sq > max_sq {
+            max_sq = u_sq;
+        }
+    }
+    max_sq.sqrt()
+}
+
+/// Runs GPU workgroup bit-max reduction for `max (ux^2 + uy^2 + uz^2)` over fluid cells
+/// (`CELL_FLUID` / `TYPE_MS`), returning `f32::NAN` if any fluid cell's velocity is non-finite.
+pub fn launch_max_speed_sq(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    u: &Handle,
+) -> f32 {
+    let n_cells = cfg.cells();
+    if n_cells == 0 {
+        return 0.0;
+    }
+    let out_handle = HostStaging::upload_slice(client, &[0_u32]);
+    let n_groups = (n_cells as u32)
+        .div_ceil(MAX_SPEED_WORKGROUP)
+        .clamp(1, MAX_SPEED_MAX_GROUPS);
+    let cube_dim = CubeDim::new_1d(MAX_SPEED_WORKGROUP);
+    let cube_count = CubeCount::Static(n_groups, 1, 1);
+
+    unsafe {
+        max_speed_sq_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+            BufferArg::from_raw_parts(out_handle.clone(), 1),
+        );
+    }
+
+    if HostStaging::sync(client).is_err() {
+        return f32::NAN;
+    }
+    let Ok(bits_vec) = HostStaging::read_typed::<u32>(client, out_handle) else {
+        return f32::NAN;
+    };
+    let Some(&bits) = bits_vec.first() else {
+        return f32::NAN;
+    };
+    if (bits & 0x7F80_0000) == 0x7F80_0000 || (bits & 0x8000_0000) != 0 {
+        f32::NAN
+    } else {
+        f32::from_bits(bits)
+    }
+}
+
+#[inline]
+fn decode_fi_host(fi_bytes: &[u8], idx: usize, fp16s: bool) -> f64 {
+    if fp16s {
+        let off = 2 * idx;
+        let bits = u16::from_le_bytes([fi_bytes[off], fi_bytes[off + 1]]);
+        decode_fp16s(f16::from_bits(bits)) as f64
+    } else {
+        let off = 4 * idx;
+        f32::from_le_bytes([
+            fi_bytes[off],
+            fi_bytes[off + 1],
+            fi_bytes[off + 2],
+            fi_bytes[off + 3],
+        ]) as f64
+    }
+}
+
+/// Exact `f64` host diagnostic sum for `BUDGET` (`lbm/PROTOCOL.md`, `omp_ibm.cl::omp_pool`):
+/// returns `[fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz]`.
+///
+/// Assumes `rho` and `u` already hold the current Guo-corrected macroscopic fields from
+/// [`launch_update_fields`] at step `t`.
+pub fn host_compute_pool_budget(
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi_bytes: &[u8],
+    flags: &[u32],
+    rho: &[f32],
+    u: &[f32],
+    _f_field: &[f32],
+) -> [f64; 8] {
+    let n_cells = cfg.cells();
+    let q = cfg.q();
+    let elem_bytes = if cfg.fp16s { 2 } else { 4 };
+    assert_eq!(fi_bytes.len(), q * n_cells * elem_bytes, "fi_bytes length mismatch");
+    assert_eq!(flags.len(), n_cells, "flags length mismatch");
+    assert_eq!(rho.len(), n_cells, "rho length mismatch");
+    assert_eq!(u.len(), 3 * n_cells, "u length mismatch");
+
+    let nx = cfg.nx as i32;
+    let ny = cfg.ny as i32;
+    let nz = cfg.nz as i32;
+    let nx_u = cfg.nx as usize;
+    let ny_u = cfg.ny as usize;
+    let c = cfg.lattice.velocities();
+    let w = cfg.lattice.weights();
+    let parity = (t & 1) != 0;
+
+    let mut fluid_mass = 0.0_f64;
+    let mut fluid_px = 0.0_f64;
+    let mut fluid_py = 0.0_f64;
+    let mut fluid_pz = 0.0_f64;
+    let mut pool_mass = 0.0_f64;
+    let mut pool_px = 0.0_f64;
+    let mut pool_py = 0.0_f64;
+    let mut pool_pz = 0.0_f64;
+
+    let mut j = [0usize; D3Q27_Q];
+
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let n = ((z as usize) * ny_u + (y as usize)) * nx_u + (x as usize);
+                let fc = flags[n];
+                let fluid = is_fluid_or_ms(fc);
+                let solid = is_solid(fc);
+                if !fluid && !solid {
+                    continue;
+                }
+
+                for i in 0..q {
+                    let jx = (x + c[i][0]).rem_euclid(nx) as usize;
+                    let jy = (y + c[i][1]).rem_euclid(ny) as usize;
+                    let jz = (z + c[i][2]).rem_euclid(nz) as usize;
+                    j[i] = (jz * ny_u + jy) * nx_u + jx;
+                }
+
+                if fluid {
+                    let r = rho[n] as f64;
+                    fluid_mass += r;
+                    fluid_px += r * (u[n] as f64);
+                    fluid_py += r * (u[n_cells + n] as f64);
+                    fluid_pz += r * (u[2 * n_cells + n] as f64);
+
+                    for i in 0..q {
+                        let src_cell = j[load_neighbor_idx(i)];
+                        let slot = esoteric_slot(i, parity);
+                        let f_sh = decode_fi_host(fi_bytes, slot * n_cells + src_cell, cfg.fp16s);
+                        let mut f = f_sh + (w[i] as f64);
+                        if i > 0 {
+                            let s = j[opposite(i)];
+                            if is_solid(flags[s]) {
+                                let cu = (c[i][0] as f64) * (u[s] as f64)
+                                    + (c[i][1] as f64) * (u[n_cells + s] as f64)
+                                    + (c[i][2] as f64) * (u[2 * n_cells + s] as f64);
+                                f += 6.0 * (w[i] as f64) * cu;
+                            }
+                        }
+                        pool_mass += f;
+                        pool_px += (c[i][0] as f64) * f;
+                        pool_py += (c[i][1] as f64) * f;
+                        pool_pz += (c[i][2] as f64) * f;
+                    }
+                } else {
+                    let uwx = u[n] as f64;
+                    let uwy = u[n_cells + n] as f64;
+                    let uwz = u[2 * n_cells + n] as f64;
+                    for i in 1..q {
+                        let s = j[opposite(i)];
+                        if !is_fluid_or_ms(flags[s]) {
+                            continue;
+                        }
+                        let src_cell = j[load_neighbor_idx(i)];
+                        let slot = esoteric_slot(i, parity);
+                        let f_sh = decode_fi_host(fi_bytes, slot * n_cells + src_cell, cfg.fp16s);
+                        let cx = c[i][0] as f64;
+                        let cy = c[i][1] as f64;
+                        let cz = c[i][2] as f64;
+                        let cu = cx * uwx + cy * uwy + cz * uwz;
+                        let fo = f_sh + (w[i] as f64) - 6.0 * (w[i] as f64) * cu;
+                        pool_mass += fo;
+                        pool_px -= cx * fo;
+                        pool_py -= cy * fo;
+                        pool_pz -= cz * fo;
+                    }
+                }
+            }
+        }
+    }
+
+    [
+        fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fp16s::encode_fp16s;
+    use crate::lattice::{D2Q9_Q, D3Q19_Q};
+
+    #[test]
+    fn esoteric_pull_slot_bijection() {
+        for q in [D2Q9_Q, D3Q19_Q, D3Q27_Q] {
+            for parity in [false, true] {
+                let mut seen = vec![false; q];
+                for i in 0..q {
+                    let s = esoteric_slot(i, parity);
+                    assert!(s < q);
+                    assert!(!seen[s], "duplicate slot {s} for q={q}, parity={parity}");
+                    seen[s] = true;
+                    // Load at `parity` must read the same slot stored at `!parity` by neighbor.
+                    let opp = opposite(i);
+                    let store_s = esoteric_slot(opp, parity);
+                    assert!(store_s < q);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compute_max_speed_host_skips_solid_and_equil_and_propagates_nan() {
+        let flags = [CELL_FLUID, TYPE_S, TYPE_E, TYPE_MS];
+        let rho = [1.0, 1.0, 1.0, 1.0];
+        let u = [
+            0.03, 0.99, 0.50, 0.00, // ux
+            0.04, 0.00, 0.00, 0.00, // uy
+            0.00, 0.00, 0.00, 0.02, // uz
+        ];
+        let max_u = compute_max_speed_host(&rho, &u, &flags);
+        assert!((max_u - 0.05).abs() < 1e-7, "got {max_u}");
+
+        let rho_nan = [1.0, 1.0, f32::NAN, f32::INFINITY];
+        assert!(compute_max_speed_host(&rho_nan, &u, &flags).is_nan());
+    }
+
+    #[test]
+    fn pool_budget_matches_rest_equilibrium_fp32_and_fp16s() {
+        let cfg_f32 = CoreLaunchCfg {
+            lattice: LatticeKind::D2Q9,
+            fp16s: false,
+            les: false,
+            nx: 4,
+            ny: 4,
+            nz: 1,
+            tau0: 0.8,
+            f_vol: [0.0; 3],
+        };
+        let n_cells = cfg_f32.cells();
+        let flags = vec![CELL_FLUID; n_cells];
+        let rho = vec![1.0_f32; n_cells];
+        let u = vec![0.0_f32; 3 * n_cells];
+        let f_field = vec![0.0_f32; 3 * n_cells];
+
+        let fi_f32 = vec![0_u8; D2Q9_Q * n_cells * 4];
+        let b1 = host_compute_pool_budget(cfg_f32, 0, &fi_f32, &flags, &rho, &u, &f_field);
+        assert!((b1[0] - 16.0).abs() < 1e-12);
+        assert!((b1[4] - 16.0).abs() < 1e-12);
+        assert!(b1[1].abs() < 1e-12 && b1[5].abs() < 1e-12);
+
+        let mut cfg_f16 = cfg_f32;
+        cfg_f16.fp16s = true;
+        let zero_h = encode_fp16s(0.0).to_bits().to_le_bytes();
+        let mut fi_f16 = Vec::with_capacity(D2Q9_Q * n_cells * 2);
+        for _ in 0..(D2Q9_Q * n_cells) {
+            fi_f16.extend_from_slice(&zero_h);
+        }
+        let b2 = host_compute_pool_budget(cfg_f16, 1, &fi_f16, &flags, &rho, &u, &f_field);
+        assert!((b2[0] - 16.0).abs() < 1e-12);
+        assert!((b2[4] - 16.0).abs() < 1e-12);
+    }
+}

@@ -79,16 +79,23 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
             .map(|v| v as u32)
             .unwrap_or(0);
 
-            let max_grid_x = unsafe {
-                cudarc::driver::result::device::get_attribute(
-                    cu_dev,
-                    cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
-                )
-            }
-            .ok()
-            .filter(|&v| v > 0)
-            .map(|v| v as u32)
-            .unwrap_or(65535);
+            let query_grid_dim = |attr| -> u32 {
+                unsafe { cudarc::driver::result::device::get_attribute(cu_dev, attr) }
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .map(|v| v as u32)
+                    .unwrap_or(65535)
+            };
+            let max_grid_x = query_grid_dim(
+                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+            );
+            let max_grid_y = query_grid_dim(
+                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y,
+            );
+            let max_grid_z = query_grid_dim(
+                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z,
+            );
+            let max_workgroups_per_dim = max_grid_x.min(max_grid_y).min(max_grid_z);
 
             // Query total memory via `cuMemGetInfo` (binding primary ctx transiently via
             // `CudaContext::new`), falling back to `cuDeviceTotalMem_v2` if context creation fails.
@@ -112,7 +119,7 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
                     shader_float32_atomic: true,
                     max_storage_buffer_binding_size: mem_bytes,
                     max_buffer_size: mem_bytes,
-                    max_workgroups_per_dim: max_grid_x,
+                    max_workgroups_per_dim,
                 },
                 wgpu_selector: None,
             });
@@ -125,83 +132,92 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
 }
 
 fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
 
-    // Track per-(wgpu::Backend, wgpu::DeviceType) ordinal so each `WgpuDevice` selector
-    // matches `cubecl-wgpu`'s `select_from_adapter_list` indexing on that graphics API.
-    let mut type_counts: HashMap<(wgpu::Backend, wgpu::DeviceType), usize> = HashMap::new();
+        // Track per-(wgpu::Backend, wgpu::DeviceType) ordinal so each `WgpuDevice` selector
+        // matches `cubecl-wgpu`'s `select_from_adapter_list` indexing on that graphics API.
+        let mut type_counts: HashMap<(wgpu::Backend, wgpu::DeviceType), usize> = HashMap::new();
 
-    for (wgpu_idx, adapter) in adapters.iter().enumerate() {
-        let info = adapter.get_info();
-        let Some(wgpu_backend) = map_wgpu_backend(info.backend) else {
-            continue;
-        };
+        for (wgpu_idx, adapter) in adapters.iter().enumerate() {
+            let info = adapter.get_info();
+            let Some(wgpu_backend) = map_wgpu_backend(info.backend) else {
+                continue;
+            };
 
-        let type_ord = {
-            let entry = type_counts
-                .entry((info.backend, info.device_type))
-                .or_insert(0);
-            let cur = *entry;
-            *entry += 1;
-            cur
-        };
+            let type_ord = {
+                let entry = type_counts
+                    .entry((info.backend, info.device_type))
+                    .or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
 
-        let wgpu_kind = match info.device_type {
-            wgpu::DeviceType::DiscreteGpu => WgpuDeviceKind::DiscreteGpu(type_ord),
-            wgpu::DeviceType::IntegratedGpu => WgpuDeviceKind::IntegratedGpu(type_ord),
-            wgpu::DeviceType::VirtualGpu => WgpuDeviceKind::VirtualGpu(type_ord),
-            wgpu::DeviceType::Cpu => WgpuDeviceKind::Cpu,
-            wgpu::DeviceType::Other => WgpuDeviceKind::Other(type_ord),
-        };
+            let wgpu_kind = match info.device_type {
+                wgpu::DeviceType::DiscreteGpu => WgpuDeviceKind::DiscreteGpu(type_ord),
+                wgpu::DeviceType::IntegratedGpu => WgpuDeviceKind::IntegratedGpu(type_ord),
+                wgpu::DeviceType::VirtualGpu => WgpuDeviceKind::VirtualGpu(type_ord),
+                wgpu::DeviceType::Cpu => WgpuDeviceKind::Cpu,
+                wgpu::DeviceType::Other => WgpuDeviceKind::Other(type_ord),
+            };
 
-        let features = adapter.features();
-        let limits = adapter.limits();
+            let features = adapter.features();
+            let limits = adapter.limits();
 
-        let is_gpu = matches!(
-            info.device_type,
-            wgpu::DeviceType::DiscreteGpu
-                | wgpu::DeviceType::IntegratedGpu
-                | wgpu::DeviceType::VirtualGpu
-        );
+            let is_gpu = matches!(
+                info.device_type,
+                wgpu::DeviceType::DiscreteGpu
+                    | wgpu::DeviceType::IntegratedGpu
+                    | wgpu::DeviceType::VirtualGpu
+            );
 
-        let backend = if info.device_type == wgpu::DeviceType::Cpu {
-            BackendKind::Cpu
-        } else {
-            match info.backend {
-                wgpu::Backend::Metal => BackendKind::Metal,
-                wgpu::Backend::Vulkan => BackendKind::Vulkan,
-                wgpu::Backend::Dx12 => BackendKind::Dx12,
-                wgpu::Backend::Gl => BackendKind::Gl,
-                wgpu::Backend::BrowserWebGpu | wgpu::Backend::Noop => BackendKind::Other,
-            }
-        };
+            let backend = if info.device_type == wgpu::DeviceType::Cpu {
+                BackendKind::Cpu
+            } else {
+                match info.backend {
+                    wgpu::Backend::Metal => BackendKind::Metal,
+                    wgpu::Backend::Vulkan => BackendKind::Vulkan,
+                    wgpu::Backend::Dx12 => BackendKind::Dx12,
+                    wgpu::Backend::Gl => BackendKind::Gl,
+                    wgpu::Backend::BrowserWebGpu | wgpu::Backend::Noop => BackendKind::Other,
+                }
+            };
 
-        let memory_mb = query_wgpu_vram_mb(adapter, &limits);
-        let name = sanitize_device_name(if info.name.trim().is_empty() {
-            "wgpu Adapter"
-        } else {
-            &info.name
-        });
+            let memory_mb = query_wgpu_vram_mb(adapter, &limits);
+            let name = sanitize_device_name(if info.name.trim().is_empty() {
+                "wgpu Adapter"
+            } else {
+                &info.name
+            });
 
-        out.push(DeviceInfo {
-            id: 0,
-            runtime: RuntimeKind::Wgpu,
-            backend,
-            runtime_index: wgpu_idx,
-            memory_mb,
-            compute_units: 0,
-            is_gpu,
-            name,
-            capabilities: DeviceCapabilities {
-                shader_f16: features.contains(wgpu::Features::SHADER_F16),
-                shader_float32_atomic: features.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC),
-                max_storage_buffer_binding_size: u64::from(limits.max_storage_buffer_binding_size),
-                max_buffer_size: limits.max_buffer_size,
-                max_workgroups_per_dim: limits.max_compute_workgroups_per_dimension,
-            },
-            wgpu_selector: Some((wgpu_kind, wgpu_backend)),
-        });
+            out.push(DeviceInfo {
+                id: 0,
+                runtime: RuntimeKind::Wgpu,
+                backend,
+                runtime_index: wgpu_idx,
+                memory_mb,
+                compute_units: 0,
+                is_gpu,
+                name,
+                capabilities: DeviceCapabilities {
+                    shader_f16: features.contains(wgpu::Features::SHADER_F16),
+                    shader_float32_atomic: features.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC),
+                    max_storage_buffer_binding_size: u64::from(
+                        limits.max_storage_buffer_binding_size,
+                    ),
+                    max_buffer_size: limits.max_buffer_size,
+                    max_workgroups_per_dim: limits.max_compute_workgroups_per_dimension,
+                },
+                wgpu_selector: Some((wgpu_kind, wgpu_backend)),
+            });
+        }
+    }));
+
+    if result.is_err() {
+        eprintln!("omp-lbm: wgpu enumeration caught unexpected driver/ICD panic");
     }
 }
 

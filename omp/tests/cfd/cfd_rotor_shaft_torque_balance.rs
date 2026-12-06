@@ -13,7 +13,8 @@
 //! Tolerances: the balances are checked against the total impulse τ·t_end (2 % for the impulse, 3 % for the energy
 //! relative to ∫τω dt): the sampled integrals use the trapezoid rule on 0.01 s outputs and the aerodynamic torque is
 //! applied to the shaft one study step after it is computed (0.05 % of the run); 3 % on the steady torque balance (as
-//! in `cfd_motor_drives_rotor`, the lattice's torque fluctuates at the percent level), 1e-6 on P = Q ω.
+//! in `cfd_motor_drives_rotor`, the lattice's torque fluctuates at the percent level), 1e-6 on P = Q ω using the
+//! rotor's own speed channel (evaluated at the same pre-Chrono step instant as torque and power).
 //! Skipped without the FluidX3D helper or an OpenCL device.
 
 use crate::common::*;
@@ -44,16 +45,22 @@ fn rotor_shaft_torque_balance() {
     p.study.out_dt = 0.01;
     let r = run(&p, 0);
     let w = channel(&r, "Rotor", "speed");
+    let w_prop = channel(&r, "Prop", "speed");
     let q = channel(&r, "Prop", "torque");
     let pw = channel(&r, "Prop", "power");
     let t = &r.time;
     let k_end = t.len() - 1;
     assert!(w[k_end] > 100.0, "the rotor did not spin up: {} rad/s", w[k_end]);
     assert!(w[k_end] < 7000.0 * std::f64::consts::TAU / 60.0, "the rotor ran past its rpm_max: {} rad/s", w[k_end]);
-    // power = torque × speed
+    // power = torque × speed (rotor speed channel matches pre-step load evaluation), and tracks Chrono shaft speed within one step
     for k in 0..=k_end {
-        assert!((pw[k] - q[k] * w[k]).abs() <= 1e-6 * (1.0 + pw[k].abs()), "t = {} s: power {} W vs Q·ω = {} W", t[k], pw[k], q[k] * w[k]);
+        let om = w_prop[k] * std::f64::consts::PI / 30.0;
+        assert!((pw[k] - q[k] * om).abs() <= 1e-6 * (1.0 + pw[k].abs()), "t = {} s: power {} W vs Q·ω = {} W", t[k], pw[k], q[k] * om);
+        if k >= 1 {
+            assert!((w[k] - om).abs() <= (TORQUE / J) * p.study.dt * 1.1 + 1e-6 * (1.0 + w[k].abs()), "t = {} s: shaft ω {} vs rotor ω {}", t[k], w[k], om);
+        }
     }
+    assert!(rel(w_prop[k_end] * std::f64::consts::PI / 30.0, w[k_end]) < 1e-3, "steady rotor ω {} vs shaft ω {}", w_prop[k_end] * std::f64::consts::PI / 30.0, w[k_end]);
     let trapz = |y: &dyn Fn(usize) -> f64| (1..=k_end).map(|k| 0.5 * (y(k) + y(k - 1)) * (t[k] - t[k - 1])).sum::<f64>();
     // angular impulse
     let int_q = trapz(&|k| q[k]);

@@ -165,6 +165,26 @@ impl HaloExchanger {
         )
     }
 
+    /// Additively merges 1-component `f32` halo contributions (`+=`, e.g., VOF `dm_redist`) into
+    /// neighbor owner interior boundary planes and zeroes sender halos sequentially along `X -> Y -> Z`.
+    pub fn merge_and_zero_f32_halo(
+        &mut self,
+        clients: &[Client],
+        grid: &DomainGrid,
+        handles: &[Handle],
+        width: u32,
+    ) -> Result<(), String> {
+        self.exchange_slab_inner(
+            clients,
+            grid,
+            handles,
+            1,
+            width,
+            SlabMode::F32MergeAddZero,
+            "merge_and_zero_f32_halo",
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exchange_ddf_inner<F>(
         &mut self,

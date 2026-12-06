@@ -146,6 +146,20 @@ pub fn reduce_ibm_enclosed(per_domain: &[(f64, [f64; 3], [f64; 3])]) -> (f64, [f
     (vol, p, l)
 }
 
+/// Deterministically reduces `(liquid_volume, liquid_mass, interface_area)` across sub-domains
+/// in `0..S-1` order in `f64`.
+pub fn reduce_fs_metrics(per_domain: &[(f64, f64, f64)]) -> (f64, f64, f64) {
+    let mut vol = 0.0_f64;
+    let mut mass = 0.0_f64;
+    let mut area = 0.0_f64;
+    for &(dv, dm, da) in per_domain {
+        vol += dv;
+        mass += dm;
+        area += da;
+    }
+    (vol, mass, area)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +225,10 @@ mod tests {
         assert_eq!(
             reduce_ibm_enclosed(&[(10.0, [1.0, 2.0, 3.0], [0.5, 0.5, 0.5]), (5.0, [-1.0, 1.0, 0.0], [0.5, -0.5, 0.0])]),
             (15.0, [0.0, 3.0, 3.0], [1.0, 0.0, 0.5])
+        );
+        assert_eq!(
+            reduce_fs_metrics(&[(12.5, 12.4, 3.2), (7.5, 7.6, 2.8)]),
+            (20.0, 20.0, 6.0)
         );
     }
 }

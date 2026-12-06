@@ -17,10 +17,10 @@ use crate::domain::decomp::{
 use crate::domain::exchanger::HaloExchanger;
 use crate::domain::halo::HaloPlan;
 use crate::domain::reduce::{
-    reduce_budget_vals, reduce_chem, reduce_heat, reduce_ibm_enclosed, reduce_ibm_force_torque,
-    reduce_max_speed, reduce_obj_forces, reduce_scal, reduce_trange,
+    reduce_budget_vals, reduce_chem, reduce_fs_metrics, reduce_heat, reduce_ibm_enclosed,
+    reduce_ibm_force_torque, reduce_max_speed, reduce_obj_forces, reduce_scal, reduce_trange,
 };
-use crate::flags::{TYPE_BO, TYPE_E, TYPE_S, is_fluid_or_ms, is_solid};
+use crate::flags::{FS_GAS, FS_INTERFACE, FS_MASK, TYPE_BO, TYPE_E, TYPE_S, is_fluid_or_ms, is_solid};
 use crate::fp16s::decode_fp16s_bits;
 use crate::gpu::DeviceCapabilities;
 use crate::gpu::devices::DeviceInfo;
@@ -31,6 +31,9 @@ use crate::host::ibm::{
     IbmSet, IbmState, collect_set_averages, enclosed_points_and_box, marker_pose_and_area_normal,
 };
 use crate::host::objects::{LbmObject, arm, coords};
+use crate::host::particles::{
+    ParticleSet, ParticlesState, gather_particles_to_global, partition_particles, periodic_mask_for,
+};
 use crate::host::react::{CH_MAX_REACTIONS, ReactState};
 use crate::host::save::SavedDeviceSnapshot;
 use crate::host::scalars::ScalarsState;
@@ -43,6 +46,11 @@ use crate::kernels::core::{
     launch_stream_collide_ext_sub, launch_update_fields_ext_sub, launch_vforce_delta,
     load_neighbor_idx,
 };
+use crate::kernels::freesurf::{
+    eval_fs_metrics_sub, launch_fs_convert_mark_sub, launch_fs_curvature_sub, launch_fs_finalize_sub,
+    launch_fs_mass_exchange_sub, launch_fs_mass_redist_sub, launch_fs_repair_demote_and_init_sub,
+    launch_fs_repair_flags_sub, launch_fs_stream_collide_sub,
+};
 use crate::kernels::omp_ibm::{
     IbmKinematicsCfg, launch_ibm_enclosed_sub, launch_ibm_force_sub, launch_ibm_spread_sub,
 };
@@ -53,6 +61,10 @@ use crate::kernels::omp_scalars::{
 use crate::kernels::omp_thermal::{
     launch_add_heat, launch_moving_heat, launch_pool_thermal, launch_shell_step, launch_trefill,
     launch_wall_dv_thermal,
+};
+use crate::kernels::particles::{
+    ParticleGpuBuffers, ParticlesLaunchCfg, launch_particles_advect_passive,
+    launch_particles_couple_stokes, launch_particles_remove_forces,
 };
 use crate::kernels::thermal::{
     ThermalLaunchCfg, launch_stream_collide_thermal_sub, launch_thermal_apply_boundary_equil,
@@ -131,6 +143,24 @@ pub struct SubRestAccumulator {
     pub total_cells: u32,
 }
 
+/// Per-subdomain free-surface VOF GPU buffers (`fs=1`).
+pub struct SubFsGpu {
+    pub mass: Handle,
+    pub phi: Handle,
+    pub kappa: Handle,
+    pub fs_mark: Handle,
+    pub dm_redist: Handle,
+}
+
+/// Per-subdomain Lagrangian particle partition and GPU buffers (`PSEED`).
+pub struct SubParticleGpu {
+    pub np: u32,
+    pub coord_offset: [f32; 3],
+    pub orig_indices: Vec<u32>,
+    pub buffers: ParticleGpuBuffers,
+    pub migrated_flag: Handle,
+}
+
 /// Complete GPU state allocated for one Cartesian sub-domain.
 pub struct SubDomainGpu {
     pub spec: SubDomainSpec,
@@ -152,10 +182,12 @@ pub struct SubDomainGpu {
     pub gi: Option<Handle>,
     pub t_buf: Option<Handle>,
     pub t_frozen: Option<Handle>,
+    pub fs: Option<SubFsGpu>,
     pub shells: BTreeMap<u16, SubShellGpu>,
     pub sc: Option<SubScalarsGpu>,
     pub ch: Option<SubReactGpu>,
     pub ibms: BTreeMap<(i32, [i32; 3]), SubIbmGpu>,
+    pub particles: BTreeMap<u16, SubParticleGpu>,
     pub rest_acc: Option<SubRestAccumulator>,
 }
 
@@ -170,11 +202,23 @@ pub struct SavedSubIbm {
     pub mf: Vec<f32>,
 }
 
+/// Saved Lagrangian particle partition state for one `id` (`SAVE`/`RESTORE`).
+#[derive(Clone, Debug)]
+pub struct SavedSubParticles {
+    pub np: u32,
+    pub coord_offset: [f32; 3],
+    pub orig_indices: Vec<u32>,
+    pub pv: Vec<f32>,
+    pub old_fj: Vec<f32>,
+    pub active: Vec<u32>,
+}
+
 /// Captured checkpoint snapshot for one sub-domain (`SAVE`/`RESTORE`).
 #[derive(Clone, Debug)]
 pub struct SubSavedBuffers {
     pub snapshot: SavedDeviceSnapshot,
     pub ibms: BTreeMap<(i32, [i32; 3]), SavedSubIbm>,
+    pub particles: BTreeMap<u16, SavedSubParticles>,
 }
 
 /// Multi-GPU and intra-GPU runtime orchestrating `S > 1` Cartesian sub-domains.
@@ -197,11 +241,13 @@ pub fn closed_outer_mask_for(
 ) -> u32 {
     let mut mask = 0_u32;
     for ax in 0..3 {
-        if grid.split[ax] > 1 && faces[ax * 2].kind != FaceType::Periodic {
-            if spec.origin[ax] == 0 {
+        if grid.split[ax] > 1 {
+            if spec.origin[ax] == 0 && faces[2 * ax].kind != FaceType::Periodic {
                 mask |= 1_u32 << (2 * ax);
             }
-            if spec.origin[ax] + spec.interior[ax] == grid.global[ax] {
+            if spec.origin[ax] + spec.interior[ax] == grid.global[ax]
+                && faces[2 * ax + 1].kind != FaceType::Periodic
+            {
                 mask |= 1_u32 << (2 * ax + 1);
             }
         }
@@ -358,6 +404,7 @@ impl MultiDomainRuntime {
         u: &[f32],
         host_f_field: &[f32],
         t_buf_host: &[f32],
+        fs_init: Option<(&[f32], &[f32])>,
     ) -> Result<Self, String> {
         let g_dims = [cfg.nx, cfg.ny, cfg.nz];
         let q = cfg.lattice.q();
@@ -395,6 +442,12 @@ impl MultiDomainRuntime {
             } else {
                 Vec::new()
             };
+            let fs_pads = fs_init.map(|(h_phi, h_mass)| {
+                (
+                    extract_interior_slice(h_phi, g_dims, spec, 1, 0.0_f32),
+                    extract_interior_slice(h_mass, g_dims, spec, 1, 0.0_f32),
+                )
+            });
 
             let sub_gpu = catch_unwind(AssertUnwindSafe(|| {
                 let fi = client.empty(fi_bytes);
@@ -411,6 +464,17 @@ impl MultiDomainRuntime {
                 } else {
                     (None, None, None)
                 };
+                let fs = fs_pads.as_ref().map(|(phi_pad, mass_pad)| {
+                    let z_f32 = vec![0.0_f32; n_pad];
+                    let z_u32 = vec![0_u32; n_pad];
+                    SubFsGpu {
+                        mass: HostStaging::upload_slice(client, mass_pad),
+                        phi: HostStaging::upload_slice(client, phi_pad),
+                        kappa: HostStaging::upload_slice(client, &z_f32),
+                        fs_mark: HostStaging::upload_slice(client, &z_u32),
+                        dm_redist: HostStaging::upload_slice(client, &z_f32),
+                    }
+                });
                 let ccfg = CoreLaunchCfg {
                     nx: spec.padded[0],
                     ny: spec.padded[1],
@@ -445,10 +509,12 @@ impl MultiDomainRuntime {
                     gi,
                     t_buf,
                     t_frozen,
+                    fs,
                     shells: BTreeMap::new(),
                     sc: None,
                     ch: None,
                     ibms: BTreeMap::new(),
+                    particles: BTreeMap::new(),
                     rest_acc: None,
                 }
             }))
@@ -478,6 +544,10 @@ impl MultiDomainRuntime {
         if thermal {
             rt.swap_t_buf_halo(clients, h)?;
             rt.copy_t_buf_to_t_frozen(clients)?;
+        }
+        if fs_init.is_some() {
+            rt.swap_fs_phi_halo(clients, h)?;
+            rt.swap_fs_mass_halo(clients, 1)?;
         }
 
         for sub in &rt.subs {
@@ -527,46 +597,48 @@ impl MultiDomainRuntime {
         }
         rt.swap_flags_halo(clients, h)?;
 
-        for sub in &rt.subs {
-            let client = &clients[sub.spec.device_slot];
-            let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
-            if thermal {
-                if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
-                    let t_fr = if has_moving_thermal {
-                        sub.t_frozen.as_ref()
-                    } else {
-                        None
-                    };
-                    run_kernel("launch_thermal_update_t_sub", || {
-                        launch_thermal_update_t_sub(
-                            client,
-                            tcfg,
-                            0,
-                            gi,
-                            &sub.flags,
-                            th,
-                            t_fr,
-                            &sub.u,
-                            sub.ibox,
-                        );
-                    })?;
+        if fs_init.is_none() {
+            for sub in &rt.subs {
+                let client = &clients[sub.spec.device_slot];
+                let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
+                        let t_fr = if has_moving_thermal {
+                            sub.t_frozen.as_ref()
+                        } else {
+                            None
+                        };
+                        run_kernel("launch_thermal_update_t_sub", || {
+                            launch_thermal_update_t_sub(
+                                client,
+                                tcfg,
+                                0,
+                                gi,
+                                &sub.flags,
+                                th,
+                                t_fr,
+                                &sub.u,
+                                sub.ibox,
+                            );
+                        })?;
+                    }
                 }
+                let th_param = sub.t_buf.as_ref().map(|buf| (buf, beta));
+                run_kernel("launch_update_fields_ext_sub", || {
+                    launch_update_fields_ext_sub(
+                        client,
+                        sub.ccfg,
+                        0,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.rho,
+                        &sub.u,
+                        &sub.f_field,
+                        th_param,
+                        sub.ibox,
+                    );
+                })?;
             }
-            let th_param = sub.t_buf.as_ref().map(|buf| (buf, beta));
-            run_kernel("launch_update_fields_ext_sub", || {
-                launch_update_fields_ext_sub(
-                    client,
-                    sub.ccfg,
-                    0,
-                    &sub.fi,
-                    &sub.flags,
-                    &sub.rho,
-                    &sub.u,
-                    &sub.f_field,
-                    th_param,
-                    sub.ibox,
-                );
-            })?;
         }
         rt.swap_rho_halo(clients, 1)?;
         rt.swap_u_halo(clients, 1)?;
@@ -587,6 +659,7 @@ impl MultiDomainRuntime {
         devices: &[DeviceInfo],
         scalars: &ScalarsState,
         thermal: bool,
+        fs: bool,
     ) -> StartInfo {
         let mut total_bytes: u64 = 0;
         let mut domains = Vec::with_capacity(self.subs.len());
@@ -609,12 +682,14 @@ impl MultiDomainRuntime {
             } else {
                 0
             };
+            let fs_bytes = if fs { 20 * n_pad } else { 0 };
             let sc_bytes = if scalars.is_on() {
                 (scalars.device_bytes_per_cell() as u64) * n_pad
             } else {
                 0
             };
-            let sub_bytes = fi_bytes + n_pad * 4 + n_pad * 4 + 2 * vec3_bytes + th_bytes + sc_bytes;
+            let sub_bytes =
+                fi_bytes + n_pad * 4 + n_pad * 4 + 2 * vec3_bytes + th_bytes + fs_bytes + sc_bytes;
             total_bytes += sub_bytes;
             let dev = &devices[sub.spec.device_slot];
             domains.push(StartDomainInfo {
@@ -745,6 +820,57 @@ impl MultiDomainRuntime {
         Ok(())
     }
 
+    pub fn swap_fs_phi_halo(&mut self, clients: &[Client], width: u32) -> Result<(), String> {
+        let w = width.min(self.grid.halo_width);
+        if w == 0 {
+            return Ok(());
+        }
+        let handles: Vec<Handle> = self
+            .subs
+            .iter()
+            .filter_map(|s| s.fs.as_ref().map(|fs| fs.phi.clone()))
+            .collect();
+        if handles.len() == self.subs.len() {
+            self.exchanger
+                .exchange_f32_slab(clients, &self.grid, &handles, 1, w)?;
+        }
+        Ok(())
+    }
+
+    pub fn swap_fs_mass_halo(&mut self, clients: &[Client], width: u32) -> Result<(), String> {
+        let w = width.min(self.grid.halo_width);
+        if w == 0 {
+            return Ok(());
+        }
+        let handles: Vec<Handle> = self
+            .subs
+            .iter()
+            .filter_map(|s| s.fs.as_ref().map(|fs| fs.mass.clone()))
+            .collect();
+        if handles.len() == self.subs.len() {
+            self.exchanger
+                .exchange_f32_slab(clients, &self.grid, &handles, 1, w)?;
+        }
+        Ok(())
+    }
+
+    pub fn swap_fs_mark_halo(&mut self, clients: &[Client], width: u32) -> Result<(), String> {
+        let w = width.min(self.grid.halo_width);
+        if w == 0 {
+            return Ok(());
+        }
+        let handles: Vec<Handle> = self
+            .subs
+            .iter()
+            .filter_map(|s| s.fs.as_ref().map(|fs| fs.fs_mark.clone()))
+            .collect();
+        if handles.len() == self.subs.len() {
+            self.exchanger
+                .exchange_u32_slab(clients, &self.grid, &handles, w)?;
+        }
+        Ok(())
+    }
+
     pub fn swap_ddf_halos(
         &mut self,
         clients: &[Client],
@@ -861,6 +987,196 @@ impl MultiDomainRuntime {
             }
         }
         self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, thermal, t_cur + 1)
+    }
+
+    /// Runs one complete 8-step Volume-of-Fluid free-surface update + halo sweeps at `t_cur`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_freesurf_and_exchange(
+        &mut self,
+        clients: &[Client],
+        caps: &[DeviceCapabilities],
+        cfg: CoreLaunchCfg,
+        sigma: f32,
+        t_cur: u64,
+    ) -> Result<(), String> {
+        let h = self.grid.halo_width;
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let fs = sub.fs.as_ref().expect("fs buffers");
+            let mut sub_cfg = sub.ccfg;
+            sub_cfg.f_vol = cfg.f_vol;
+            if sigma > 0.0 {
+                run_kernel("launch_fs_curvature_sub", || {
+                    launch_fs_curvature_sub(client, sub_cfg, &sub.flags, &fs.phi, &fs.kappa, sub.ibox);
+                })?;
+            }
+            run_kernel("launch_fs_mass_exchange_sub", || {
+                launch_fs_mass_exchange_sub(
+                    client,
+                    sub_cfg,
+                    t_cur,
+                    &sub.fi,
+                    &sub.flags,
+                    &fs.phi,
+                    &fs.mass,
+                    sub.ibox,
+                );
+            })?;
+            run_kernel("launch_fs_stream_collide_sub", || {
+                launch_fs_stream_collide_sub(
+                    client,
+                    sub_cfg,
+                    t_cur,
+                    sigma,
+                    &sub.fi,
+                    &sub.flags,
+                    &sub.rho,
+                    &sub.u,
+                    &sub.f_field,
+                    &fs.kappa,
+                    sub.ibox,
+                );
+            })?;
+        }
+        self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, false, t_cur + 1)?;
+        self.swap_rho_halo(clients, 1)?;
+        self.swap_u_halo(clients, 1)?;
+
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let fs = sub.fs.as_ref().expect("fs buffers");
+            run_kernel("launch_fs_convert_mark_sub", || {
+                launch_fs_convert_mark_sub(
+                    client,
+                    sub.ccfg,
+                    &sub.flags,
+                    &fs.mass,
+                    &sub.rho,
+                    &fs.fs_mark,
+                    sub.ibox,
+                );
+            })?;
+        }
+        self.swap_fs_mark_halo(clients, 1)?;
+
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let fs = sub.fs.as_ref().expect("fs buffers");
+            run_kernel("launch_fs_repair_flags_sub", || {
+                launch_fs_repair_flags_sub(
+                    client,
+                    sub.ccfg,
+                    &sub.flags,
+                    &fs.mass,
+                    &fs.phi,
+                    &fs.fs_mark,
+                    sub.ibox,
+                );
+            })?;
+        }
+        self.swap_flags_halo(clients, 1)?;
+        self.swap_fs_mass_halo(clients, 1)?;
+        self.swap_fs_phi_halo(clients, 1)?;
+        self.swap_fs_mark_halo(clients, 1)?;
+
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let fs = sub.fs.as_ref().expect("fs buffers");
+            run_kernel("launch_fs_repair_demote_and_init_sub", || {
+                launch_fs_repair_demote_and_init_sub(
+                    client,
+                    sub.ccfg,
+                    t_cur,
+                    &sub.fi,
+                    &sub.flags,
+                    &sub.rho,
+                    &sub.u,
+                    &fs.mass,
+                    &fs.phi,
+                    &fs.fs_mark,
+                    sub.ibox,
+                );
+            })?;
+        }
+        self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, false, t_cur + 1)?;
+        self.swap_flags_halo(clients, h)?;
+        self.swap_fs_mass_halo(clients, 1)?;
+        self.swap_fs_phi_halo(clients, 1)?;
+        self.swap_fs_mark_halo(clients, h)?;
+        self.swap_rho_halo(clients, 1)?;
+        self.swap_u_halo(clients, 1)?;
+
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
+            let fs = sub.fs.as_ref().expect("fs buffers");
+            run_kernel("launch_fs_mass_redist_sub", || {
+                launch_fs_mass_redist_sub(
+                    client,
+                    sub.ccfg,
+                    native_atomics,
+                    &sub.flags,
+                    &fs.phi,
+                    &fs.mass,
+                    &sub.rho,
+                    &fs.fs_mark,
+                    &fs.dm_redist,
+                    sub.ibox,
+                );
+            })?;
+        }
+        let dm_hs: Vec<Handle> = self
+            .subs
+            .iter()
+            .filter_map(|s| s.fs.as_ref().map(|fs| fs.dm_redist.clone()))
+            .collect();
+        self.exchanger
+            .merge_and_zero_f32_halo(clients, &self.grid, &dm_hs, h)?;
+
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let fs = sub.fs.as_ref().expect("fs buffers");
+            run_kernel("launch_fs_finalize_sub", || {
+                launch_fs_finalize_sub(
+                    client,
+                    sub.ccfg,
+                    &sub.fi,
+                    &sub.flags,
+                    &fs.mass,
+                    &fs.phi,
+                    &sub.rho,
+                    &sub.u,
+                    &fs.fs_mark,
+                    &fs.dm_redist,
+                    sub.ibox,
+                );
+            })?;
+        }
+        self.swap_fs_phi_halo(clients, h)?;
+        self.swap_flags_halo(clients, h)?;
+        self.swap_rho_halo(clients, 1)?;
+        self.swap_u_halo(clients, 1)?;
+        Ok(())
+    }
+
+    /// Computes global `(liquid_volume, liquid_mass, interface_area)` in deterministic `0..S-1` order.
+    pub fn fs_eval_metrics(&self, clients: &[Client]) -> Result<(f64, f64, f64), String> {
+        let mut per_dom = Vec::with_capacity(self.subs.len());
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let fs = sub.fs.as_ref().expect("fs buffers");
+            let m = eval_fs_metrics_sub(
+                client,
+                sub.ccfg,
+                &sub.flags,
+                &fs.phi,
+                &sub.rho,
+                &fs.mass,
+                sub.ibox,
+            )?;
+            per_dom.push(m);
+        }
+        Ok(reduce_fs_metrics(&per_dom))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1012,6 +1328,7 @@ impl MultiDomainRuntime {
             Some(&mut u_glob),
             thermal.then_some(t_glob.as_mut_slice()),
             None,
+            None,
         )?;
         Ok((rho_glob, u_glob, t_glob))
     }
@@ -1135,6 +1452,7 @@ impl MultiDomainRuntime {
         self.sync_all_clients(clients)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stitch_field_slices(
         &self,
         clients: &[Client],
@@ -1144,6 +1462,7 @@ impl MultiDomainRuntime {
         mut dst_u: Option<&mut [f32]>,
         mut dst_t: Option<&mut [f32]>,
         mut dst_sc: Option<(&mut [f32], usize, usize)>,
+        mut dst_phi: Option<&mut [f32]>,
     ) -> Result<(), String> {
         if let Some(ref mut out) = dst_flags {
             let handles: Vec<Handle> = self.subs.iter().map(|s| s.flags.clone()).collect();
@@ -1192,6 +1511,19 @@ impl MultiDomainRuntime {
                 }
             }
         }
+        if let Some(ref mut out) = dst_phi {
+            let handles: Vec<Handle> = self
+                .subs
+                .iter()
+                .filter_map(|s| s.fs.as_ref().map(|fs| fs.phi.clone()))
+                .collect();
+            if handles.len() == self.subs.len() {
+                let raw = self.read_handles_batched(clients, &handles)?;
+                for (sub, bytes) in self.subs.iter().zip(raw.iter()) {
+                    scatter_interior_into(f32::from_bytes(bytes), &sub.spec, out, g_dims, 1);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1201,6 +1533,7 @@ impl MultiDomainRuntime {
         clients: &[Client],
         cfg: CoreLaunchCfg,
         thermal: bool,
+        fs: bool,
         scalars: &ScalarsState,
         probe_cells: &[u32],
         probes_dirty: &mut bool,
@@ -1322,6 +1655,7 @@ impl MultiDomainRuntime {
         let mut host_u = None;
         let mut host_t = None;
         let mut host_sc = None;
+        let mut host_phi = None;
         let (heat, trange) = if field == 1 {
             let mut fg = vec![0_u32; n_global];
             let mut rg = vec![0.0_f32; n_global];
@@ -1337,6 +1671,11 @@ impl MultiDomainRuntime {
             } else {
                 Vec::new()
             };
+            let mut pg = if fs {
+                vec![0.0_f32; n_global]
+            } else {
+                Vec::new()
+            };
             self.stitch_field_slices(
                 clients,
                 g_dims,
@@ -1347,6 +1686,7 @@ impl MultiDomainRuntime {
                 scalars
                     .is_on()
                     .then_some((sg.as_mut_slice(), scalars.cur_buf, nsc)),
+                fs.then_some(pg.as_mut_slice()),
             )?;
             let (h, tr) = if thermal {
                 compute_heat_and_trange(&fg, &tg, true, is_3d && read_umax)
@@ -1361,6 +1701,9 @@ impl MultiDomainRuntime {
             }
             if scalars.is_on() {
                 host_sc = Some(sg);
+            }
+            if fs {
+                host_phi = Some(pg);
             }
             (h, tr)
         } else if thermal && is_3d && read_umax {
@@ -1454,6 +1797,7 @@ impl MultiDomainRuntime {
             host_u,
             host_t,
             host_sc,
+            host_phi,
         })
     }
 
@@ -1512,22 +1856,25 @@ impl MultiDomainRuntime {
         alpha: f32,
         beta: f32,
         thermal: bool,
+        fs: bool,
         has_moving_thermal: bool,
         thermal_state: &ThermalState,
         scalars: &ScalarsState,
         t: u64,
     ) -> Result<(Vec<f64>, Option<Vec<f64>>), String> {
-        self.post_step_update(
-            clients,
-            cfg,
-            alpha,
-            beta,
-            thermal,
-            has_moving_thermal,
-            t,
-            thermal,
-            true,
-        )?;
+        if !fs {
+            self.post_step_update(
+                clients,
+                cfg,
+                alpha,
+                beta,
+                thermal,
+                has_moving_thermal,
+                t,
+                thermal,
+                true,
+            )?;
+        }
         self.swap_flags_halo(clients, 1)?;
         self.sync_all_clients(clients)?;
 
@@ -1539,9 +1886,20 @@ impl MultiDomainRuntime {
         let raw_fl = self.read_handles_batched(clients, &fl_hs)?;
         let raw_rh = self.read_handles_batched(clients, &rh_hs)?;
         let raw_u = self.read_handles_batched(clients, &u_hs)?;
+        let raw_mass = if fs {
+            let m_hs: Vec<Handle> = self
+                .subs
+                .iter()
+                .filter_map(|s| s.fs.as_ref().map(|fs_g| fs_g.mass.clone()))
+                .collect();
+            self.read_handles_batched(clients, &m_hs)?
+        } else {
+            Vec::new()
+        };
 
         let mut per_dom_hydro = Vec::with_capacity(self.subs.len());
         for (sid, sub) in self.subs.iter().enumerate() {
+            let mass_slice = fs.then(|| f32::from_bytes(&raw_mass[sid]));
             let h = compute_pool_budget_sub(
                 sub.ccfg,
                 sub.ibox,
@@ -1550,6 +1908,7 @@ impl MultiDomainRuntime {
                 u32::from_bytes(&raw_fl[sid]),
                 f32::from_bytes(&raw_rh[sid]),
                 f32::from_bytes(&raw_u[sid]),
+                mass_slice,
             );
             per_dom_hydro.push(h.to_vec());
         }
@@ -4141,6 +4500,300 @@ impl MultiDomainRuntime {
         Ok(reduce_ibm_enclosed(&per_dom))
     }
 
+    // ---- Lagrangian Particles (`PSEED`, `PREMOVE`, `PART`) ------------------------------------
+
+    pub fn part_alloc_gpu(
+        &mut self,
+        clients: &[Client],
+        faces: &[FaceConfig; 6],
+        set: &mut ParticleSet,
+    ) -> Result<(), String> {
+        let id = set.id;
+        let bins = partition_particles(&self.grid, faces, set);
+        for (sid, bin) in bins.into_iter().enumerate() {
+            let sub = &mut self.subs[sid];
+            sub.particles.remove(&id);
+            if bin.orig_indices.is_empty() {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            let buffers = ParticleGpuBuffers::upload(client, &bin.pv, &bin.old_fj, &bin.active);
+            let migrated_flag = HostStaging::upload_slice(client, &[0_u32; 1]);
+            sub.particles.insert(
+                id,
+                SubParticleGpu {
+                    np: bin.orig_indices.len() as u32,
+                    coord_offset: bin.coord_offset,
+                    orig_indices: bin.orig_indices,
+                    buffers,
+                    migrated_flag,
+                },
+            );
+        }
+        set.allocated = true;
+        Ok(())
+    }
+
+    pub fn part_remove_gpu(
+        &mut self,
+        clients: &[Client],
+        caps: &[DeviceCapabilities],
+        faces: &[FaceConfig; 6],
+        id: u16,
+        coupled: bool,
+    ) -> Result<(), String> {
+        let mut any_removed = false;
+        let pmask = periodic_mask_for(faces);
+        let split_mask = self.split_mask;
+        let halo_w = self.grid.halo_width;
+        for sub in &mut self.subs {
+            let Some(sp) = sub.particles.remove(&id) else {
+                continue;
+            };
+            if coupled && sp.np > 0 {
+                any_removed = true;
+                let client = &clients[sub.spec.device_slot];
+                let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
+                let pcfg = ParticlesLaunchCfg {
+                    np: sp.np,
+                    nx: sub.ccfg.nx,
+                    ny: sub.ccfg.ny,
+                    nz: sub.ccfg.nz,
+                    rho_p: 1.0,
+                    diameter: 0.25,
+                    restitution: 1.0,
+                    g_lat: [0.0; 3],
+                    nu_lat: 0.1,
+                    fs_enabled: false,
+                    split_mask,
+                    periodic_mask: pmask,
+                    closed_outer_mask: closed_outer_mask_for(&self.grid, &sub.spec, faces),
+                    halo_w,
+                    ibox: sub.ibox,
+                };
+                run_kernel("launch_particles_remove_forces(sub)", || {
+                    launch_particles_remove_forces(
+                        client,
+                        pcfg,
+                        native_atomics,
+                        &sub.flags,
+                        &sub.f_field,
+                        &sp.buffers.old_fj,
+                        true,
+                    );
+                })?;
+            }
+        }
+        if any_removed {
+            let f_hs: Vec<Handle> = self.subs.iter().map(|s| s.f_field.clone()).collect();
+            let part_w = halo_w.min(2);
+            self.exchanger
+                .merge_and_zero_f_field_halo(clients, &self.grid, &f_hs, part_w)?;
+            self.sync_all_clients(clients)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn part_step_all(
+        &mut self,
+        clients: &[Client],
+        caps: &[DeviceCapabilities],
+        cfg: CoreLaunchCfg,
+        alpha: f32,
+        beta: f32,
+        thermal: bool,
+        fs: bool,
+        has_moving_thermal: bool,
+        t_now: u64,
+        faces: &[FaceConfig; 6],
+        particles: &mut ParticlesState,
+    ) -> Result<(), String> {
+        if particles.is_empty() {
+            return Ok(());
+        }
+        if !fs {
+            self.post_step_update(
+                clients,
+                cfg,
+                alpha,
+                beta,
+                thermal,
+                has_moving_thermal,
+                t_now,
+                false,
+                true,
+            )?;
+        }
+        let part_w = self.grid.halo_width.min(2);
+        self.swap_flags_halo(clients, part_w)?;
+        self.swap_rho_halo(clients, part_w)?;
+        self.swap_u_halo(clients, part_w)?;
+
+        let pmask = periodic_mask_for(faces);
+        let split_mask = self.split_mask;
+        let halo_w = self.grid.halo_width;
+        let nu_lat = (cfg.tau0 - 0.5_f32) / 3.0_f32;
+        let zero_u32 = [0_u32; 1];
+
+        let ids: Vec<u16> = particles.sets.keys().copied().collect();
+        for id in ids {
+            let (np_total, coupled, rho_p, d, e, allocated) = {
+                let s = &particles.sets[&id];
+                (s.n, s.mode.is_coupled(), s.rho_p, s.d, s.e, s.allocated)
+            };
+            if !allocated || np_total == 0 {
+                continue;
+            }
+            let mut stepped_subs = Vec::new();
+            for (sid, sub) in self.subs.iter().enumerate() {
+                let Some(sp) = sub.particles.get(&id) else {
+                    continue;
+                };
+                if sp.np == 0 {
+                    continue;
+                }
+                let client = &clients[sub.spec.device_slot];
+                HostStaging::write_bytes(client, &sp.migrated_flag, bytemuck::cast_slice(&zero_u32));
+                let pcfg = ParticlesLaunchCfg {
+                    np: sp.np,
+                    nx: sub.ccfg.nx,
+                    ny: sub.ccfg.ny,
+                    nz: sub.ccfg.nz,
+                    rho_p,
+                    diameter: d,
+                    restitution: e,
+                    g_lat: cfg.f_vol,
+                    nu_lat,
+                    fs_enabled: fs,
+                    split_mask,
+                    periodic_mask: pmask,
+                    closed_outer_mask: closed_outer_mask_for(&self.grid, &sub.spec, faces),
+                    halo_w,
+                    ibox: sub.ibox,
+                };
+                if coupled {
+                    let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
+                    run_kernel("launch_particles_couple_stokes(sub)", || {
+                        launch_particles_couple_stokes(
+                            client,
+                            pcfg,
+                            native_atomics,
+                            &sub.rho,
+                            &sub.u,
+                            &sub.flags,
+                            &sub.f_field,
+                            &sp.buffers.pv,
+                            &sp.buffers.old_fj,
+                            &sp.buffers.active,
+                            &sp.migrated_flag,
+                        );
+                    })?;
+                } else {
+                    run_kernel("launch_particles_advect_passive(sub)", || {
+                        launch_particles_advect_passive(
+                            client,
+                            pcfg,
+                            &sub.u,
+                            &sub.flags,
+                            &sp.buffers.pv,
+                            &sp.buffers.active,
+                            &sp.migrated_flag,
+                        );
+                    })?;
+                }
+                stepped_subs.push(sid);
+            }
+
+            if coupled && !stepped_subs.is_empty() {
+                let f_hs: Vec<Handle> = self.subs.iter().map(|s| s.f_field.clone()).collect();
+                self.exchanger
+                    .merge_and_zero_f_field_halo(clients, &self.grid, &f_hs, part_w)?;
+            }
+
+            let mut any_migrated = false;
+            if !stepped_subs.is_empty() {
+                let mut by_slot: BTreeMap<usize, Vec<Handle>> = BTreeMap::new();
+                for &sid in &stepped_subs {
+                    let sub = &self.subs[sid];
+                    let sp = &sub.particles[&id];
+                    by_slot
+                        .entry(sub.spec.device_slot)
+                        .or_default()
+                        .push(sp.migrated_flag.clone());
+                }
+                for (slot, handles) in by_slot {
+                    let raw = HostStaging::read_many_sync(&clients[slot], handles)?;
+                    for bytes in raw {
+                        if u32::from_bytes(&bytes).first().copied().unwrap_or(0) != 0 {
+                            any_migrated = true;
+                        }
+                    }
+                }
+            }
+
+            if any_migrated {
+                self.part_gather_one(clients, faces, particles.sets.get_mut(&id).unwrap())?;
+                let set = particles.sets.get_mut(&id).unwrap();
+                self.part_alloc_gpu(clients, faces, set)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn part_gather_one(
+        &self,
+        clients: &[Client],
+        faces: &[FaceConfig; 6],
+        set: &mut ParticleSet,
+    ) -> Result<(), String> {
+        let mut collected = Vec::new();
+        for sub in &self.subs {
+            let Some(sp) = sub.particles.get(&set.id) else {
+                continue;
+            };
+            if sp.np == 0 {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            let (pv_loc, fj_loc, act_loc) = sp.buffers.read_all(client)?;
+            collected.push((
+                sp.orig_indices.as_slice(),
+                sp.coord_offset,
+                pv_loc,
+                fj_loc,
+                act_loc,
+            ));
+        }
+        let (pv, old_fj, active) = gather_particles_to_global(
+            &self.grid,
+            faces,
+            set.n,
+            collected.iter().map(|(idx, off, pv, fj, act)| {
+                (*idx, *off, pv.as_slice(), fj.as_slice(), act.as_slice())
+            }),
+        )?;
+        set.pv = pv;
+        set.old_fj = old_fj;
+        set.active = active;
+        Ok(())
+    }
+
+    pub fn part_collect_all(
+        &self,
+        clients: &[Client],
+        faces: &[FaceConfig; 6],
+        particles: &mut ParticlesState,
+    ) -> Result<(), String> {
+        for set in particles.sets.values_mut() {
+            if !set.allocated || set.n == 0 {
+                continue;
+            }
+            self.part_gather_one(clients, faces, set)?;
+        }
+        Ok(())
+    }
+
     // ---- SAVE / RESTORE -----------------------------------------------------------------------
 
     pub fn capture_save(&mut self, clients: &[Client]) -> Result<usize, String> {
@@ -4174,7 +4827,26 @@ impl MultiDomainRuntime {
                     },
                 );
             }
-            out.push(SubSavedBuffers { snapshot, ibms });
+            let mut particles = BTreeMap::new();
+            for (&pid, sp) in &sub.particles {
+                let (pv, old_fj, active) = sp.buffers.read_all(client)?;
+                particles.insert(
+                    pid,
+                    SavedSubParticles {
+                        np: sp.np,
+                        coord_offset: sp.coord_offset,
+                        orig_indices: sp.orig_indices.clone(),
+                        pv,
+                        old_fj,
+                        active,
+                    },
+                );
+            }
+            out.push(SubSavedBuffers {
+                snapshot,
+                ibms,
+                particles,
+            });
         }
         self.saved_subs = Some(out);
         Ok(total_bytes)
@@ -4238,6 +4910,50 @@ impl MultiDomainRuntime {
                     );
                 }
             }
+            sub.particles
+                .retain(|pid, sp| sb.particles.get(pid).is_some_and(|s| s.np == sp.np));
+            for (&pid, s_part) in &sb.particles {
+                if let Some(sp) = sub.particles.get_mut(&pid) {
+                    sp.coord_offset = s_part.coord_offset;
+                    sp.orig_indices = s_part.orig_indices.clone();
+                    HostStaging::write_bytes(
+                        client,
+                        &sp.buffers.pv,
+                        bytemuck::cast_slice(&s_part.pv),
+                    );
+                    HostStaging::write_bytes(
+                        client,
+                        &sp.buffers.old_fj,
+                        bytemuck::cast_slice(&s_part.old_fj),
+                    );
+                    HostStaging::write_bytes(
+                        client,
+                        &sp.buffers.active,
+                        bytemuck::cast_slice(&s_part.active),
+                    );
+                    HostStaging::write_bytes(
+                        client,
+                        &sp.migrated_flag,
+                        bytemuck::cast_slice(&[0_u32; 1]),
+                    );
+                } else {
+                    sub.particles.insert(
+                        pid,
+                        SubParticleGpu {
+                            np: s_part.np,
+                            coord_offset: s_part.coord_offset,
+                            orig_indices: s_part.orig_indices.clone(),
+                            buffers: ParticleGpuBuffers::upload(
+                                client,
+                                &s_part.pv,
+                                &s_part.old_fj,
+                                &s_part.active,
+                            ),
+                            migrated_flag: HostStaging::upload_slice(client, &[0_u32; 1]),
+                        },
+                    );
+                }
+            }
         }
         for s in ibm.sets.values_mut() {
             s.nsum = 0;
@@ -4270,6 +4986,7 @@ pub struct StepDiagResult {
     pub host_u: Option<Vec<f32>>,
     pub host_t: Option<Vec<f32>>,
     pub host_sc: Option<Vec<f32>>,
+    pub host_phi: Option<Vec<f32>>,
 }
 
 #[inline]
@@ -4435,6 +5152,7 @@ fn opposite_dir(i: usize) -> usize {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_pool_budget_sub(
     cfg: CoreLaunchCfg,
     ibox: InteriorBox,
@@ -4443,6 +5161,7 @@ fn compute_pool_budget_sub(
     flags: &[u32],
     rho: &[f32],
     u: &[f32],
+    fs_mass: Option<&[f32]>,
 ) -> [f64; 8] {
     let n_cells = cfg.cells();
     let q = cfg.q();
@@ -4473,6 +5192,28 @@ fn compute_pool_budget_sub(
                 let fluid = is_fluid_or_ms(fc);
                 let solid = is_solid(fc);
                 if !fluid && !solid {
+                    continue;
+                }
+                if let Some(mass) = fs_mass {
+                    if !fluid || (fc & FS_MASK) == FS_GAS {
+                        continue;
+                    }
+                    let m_cell = if (fc & FS_MASK) == FS_INTERFACE {
+                        mass[n] as f64
+                    } else {
+                        rho[n] as f64
+                    };
+                    let px = m_cell * (u[n] as f64);
+                    let py = m_cell * (u[n_cells + n] as f64);
+                    let pz = m_cell * (u[2 * n_cells + n] as f64);
+                    fluid_mass += m_cell;
+                    fluid_px += px;
+                    fluid_py += py;
+                    fluid_pz += pz;
+                    pool_mass += m_cell;
+                    pool_px += px;
+                    pool_py += py;
+                    pool_pz += pz;
                     continue;
                 }
                 for i in 0..q {

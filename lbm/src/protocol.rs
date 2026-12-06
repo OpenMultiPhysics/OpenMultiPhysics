@@ -7,9 +7,6 @@ use crate::gpu::runtime::available_runtimes;
 use crate::host::engine::{LbmEngine, parse_i64};
 use crate::host::objects::ObjectGeomKind;
 
-/// Known v3 protocol commands deferred to Phase 7+.
-const PHASE7_PLUS_COMMANDS: &[&str] = &["FILL", "SURFTENS", "PSEED", "PREMOVE"];
-
 /// Runs the blocking Protocol v3 stdin/stdout command loop until `QUIT`, EOF, or error.
 ///
 /// Protocol and GPU errors emit `@@OMP ERR <message>` without exiting the process.
@@ -487,6 +484,15 @@ fn handle_command<R: BufRead, W: Write>(
                     if let Some((tmin, tmax)) = out.trange {
                         writeln!(writer, "@@OMP TRANGE {} {}", fmt_f64(tmin), fmt_f64(tmax))?;
                     }
+                    if let Some(fs) = &out.fs {
+                        writeln!(
+                            writer,
+                            "@@OMP FS {} {} {}",
+                            fmt_f64(fs.liquid_volume),
+                            fmt_f64(fs.liquid_mass),
+                            fmt_f64(fs.interface_area)
+                        )?;
+                    }
                     if let Some((sub_max, fl, fin)) = &out.scal {
                         write!(writer, "@@OMP SCAL {sub_max}")?;
                         for &x in fl {
@@ -558,6 +564,17 @@ fn handle_command<R: BufRead, W: Write>(
                             write_f32_le(writer, &ibm.mean)?;
                         }
                     }
+                    for part in &out.part {
+                        let bytes = part.data.len() * std::mem::size_of::<f32>();
+                        writeln!(
+                            writer,
+                            "@@OMP PART {} {} {bytes} {}",
+                            part.id, part.n_out, part.stride
+                        )?;
+                        if bytes > 0 {
+                            write_f32_le(writer, &part.data)?;
+                        }
+                    }
                     for (idx, p) in out.probes.iter().enumerate() {
                         write!(writer, "@@OMP P {idx}")?;
                         for &v in p {
@@ -601,39 +618,63 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
-        _ if PHASE7_PLUS_COMMANDS.contains(&cmd) => {
-            drain_unimplemented_payload(cmd, tokens, reader)?;
-            write_err(writer, &format!("{cmd}: not implemented yet (Phase 7+)"))?;
+        "FILL" => {
+            let geom = if tokens.len() >= 2 && tokens[1] == "mesh" {
+                read_mesh_or_poly_payload("FILL", "MESH", 9, reader)?
+            } else if tokens.len() >= 2 && tokens[1] == "poly" {
+                read_mesh_or_poly_payload("FILL", "POLY", 2, reader)?
+            } else {
+                Vec::new()
+            };
+            match engine.as_mut() {
+                None => write_err(writer, "FILL needs INIT first")?,
+                Some(eng) => match eng.set_fill(tokens, geom) {
+                    Ok(()) => writeln!(writer, "@@OMP END")?,
+                    Err(err) => write_err(writer, &err)?,
+                },
+            }
         }
+        "SURFTENS" => match engine.as_mut() {
+            None => write_err(writer, "SURFTENS needs INIT first")?,
+            Some(eng) => match eng.set_surftens(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "PSEED" => {
+            if tokens.len() < 3 {
+                return Err(FrameErr::Framing(
+                    "PSEED: expected PSEED id n mode rho_p [options] and a payload".to_string(),
+                ));
+            }
+            let Ok(n) = tokens[2].parse::<i64>() else {
+                return Err(FrameErr::Framing(format!("PSEED: bad count {}", tokens[2])));
+            };
+            if !(0..=100_000_000).contains(&n) {
+                return Err(FrameErr::Framing(format!("PSEED: bad count {}", tokens[2])));
+            }
+            let payload = read_f32_payload(reader, (n as usize) * 3)?;
+            match engine.as_mut() {
+                None => write_err(writer, "PSEED needs INIT first")?,
+                Some(eng) => match eng.set_pseed(tokens, payload) {
+                    Ok(()) => writeln!(writer, "@@OMP END")?,
+                    Err(err) => write_err(writer, &err)?,
+                },
+            }
+        }
+        "PREMOVE" => match engine.as_mut() {
+            None => write_err(writer, "PREMOVE needs INIT first")?,
+            Some(eng) => match eng.premove(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
         _ => {
             write_err(writer, &format!("unknown command {cmd}"))?;
         }
     }
 
     Ok(false)
-}
-
-fn drain_unimplemented_payload<R: BufRead>(
-    cmd: &str,
-    tokens: &[&str],
-    reader: &mut R,
-) -> Result<(), FrameErr> {
-    match cmd {
-        "FILL" if tokens.len() >= 2 && (tokens[1] == "mesh" || tokens[1] == "poly") => {
-            let keyword = if tokens[1] == "mesh" { "MESH" } else { "POLY" };
-            let stride = if tokens[1] == "mesh" { 9 } else { 2 };
-            let _ = read_mesh_or_poly_payload(cmd, keyword, stride, reader)?;
-        }
-        "PSEED" if tokens.len() >= 3 => {
-            if let Ok(n) = tokens[2].parse::<i64>() {
-                if (0..=100_000_000).contains(&n) {
-                    let _ = read_f32_payload(reader, (n as usize) * 3)?;
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 fn read_mesh_or_poly_payload<R: BufRead>(
@@ -775,8 +816,16 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn protocol_hello_phase7_and_unknown_errors() {
-        let input = b"HELLO\nTWALL 0 1.5\nFILL box 0 0 0 1 1 1\nOBJECT 0 mesh 0\nMESH 0\nBOGUS 1 2\nQUIT\n";
+    fn protocol_hello_phase7_commands_and_unknown_errors() {
+        let mut input = Vec::new();
+        input.extend_from_slice(
+            b"HELLO\nTWALL 0 1.5\nFILL box 0 0 0 1 1 1\nSURFTENS 0.01\nPSEED 0 1 passive 1.0\n",
+        );
+        for v in [1.0_f32, 2.0, 0.5] {
+            input.extend_from_slice(&v.to_le_bytes());
+        }
+        input.extend_from_slice(b"PREMOVE 0\nOBJECT 0 mesh 0\nMESH 0\nBOGUS 1 2\nQUIT\n");
+
         let mut out = Vec::new();
         run_loop(Cursor::new(&input[..]), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -790,10 +839,13 @@ mod tests {
         ));
         assert_eq!(lines[1], "@@OMP END");
         assert_eq!(lines[2], "@@OMP ERR TWALL needs INIT first");
-        assert_eq!(lines[3], "@@OMP ERR FILL: not implemented yet (Phase 7+)");
-        assert_eq!(lines[4], "@@OMP ERR OBJECT needs INIT first");
-        assert_eq!(lines[5], "@@OMP ERR unknown command BOGUS");
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[3], "@@OMP ERR FILL needs INIT first");
+        assert_eq!(lines[4], "@@OMP ERR SURFTENS needs INIT first");
+        assert_eq!(lines[5], "@@OMP ERR PSEED needs INIT first");
+        assert_eq!(lines[6], "@@OMP ERR PREMOVE needs INIT first");
+        assert_eq!(lines[7], "@@OMP ERR OBJECT needs INIT first");
+        assert_eq!(lines[8], "@@OMP ERR unknown command BOGUS");
+        assert_eq!(lines.len(), 9);
     }
 
     #[test]

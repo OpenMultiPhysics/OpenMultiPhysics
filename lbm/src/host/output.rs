@@ -129,6 +129,65 @@ pub fn build_field_payload(
     out
 }
 
+/// Computes the box-filtered non-solid mean fill fraction `\varphi` plane (`w * h` `f32`) for `FIELD`
+/// when `fs=1` (`0.0` in blocks that are all solid).
+pub fn build_field_phi_plane(
+    slice: &SliceConfig,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    flags: &[u32],
+    phi: &[f32],
+) -> Vec<f32> {
+    let (pa, pb, _) = plane_size(slice.axis, nx, ny, nz);
+    let (k, w, h) = (slice.index, slice.w, slice.h);
+    let mut out = vec![0.0_f32; (w as usize) * (h as usize)];
+    for j in 0..h {
+        let b0 = ((j as u64) * (pb as u64) / (h as u64)) as u32;
+        let b1 = (((j + 1) as u64) * (pb as u64) / (h as u64)) as u32;
+        for i in 0..w {
+            let a0 = ((i as u64) * (pa as u64) / (w as u64)) as u32;
+            let a1 = (((i + 1) as u64) * (pa as u64) / (w as u64)) as u32;
+            let mut sum = 0.0_f64;
+            let mut nf = 0_u64;
+            for b in b0..b1 {
+                for a in a0..a1 {
+                    let n = plane_cell(slice.axis, k, a, b, nx, ny);
+                    if !is_solid(flags[n]) {
+                        sum += phi[n] as f64;
+                        nf += 1;
+                    }
+                }
+            }
+            out[(j as usize) * (w as usize) + (i as usize)] = if nf > 0 {
+                (sum / (nf as f64)) as f32
+            } else {
+                0.0_f32
+            };
+        }
+    }
+    out
+}
+
+/// Builds `FIELD` payload (`6` standard planes, plus optional `phi` plane when `phi.is_some()`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_field_payload_with_phi(
+    slice: &SliceConfig,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    flags: &[u32],
+    rho: &[f32],
+    u: &[f32],
+    phi: Option<&[f32]>,
+) -> Vec<f32> {
+    let mut out = build_field_payload(slice, nx, ny, nz, flags, rho, u);
+    if let Some(p) = phi {
+        out.extend_from_slice(&build_field_phi_plane(slice, nx, ny, nz, flags, p));
+    }
+    out
+}
+
 /// Builds the 6-volume `VOLUME` payload (`u_x, u_y, u_z, rho, T, solid`), each volume `w * h * d`
 /// (`x` fastest, then `y`, then `z`), box-filtered identically to `omp/cfd/omp_fluidx3d.cpp:2038`.
 pub fn build_volume_payload(
@@ -207,6 +266,71 @@ pub fn build_volume_payload(
     out
 }
 
+/// Computes the box-filtered non-solid mean fill fraction `\varphi` volume (`w * h * d` `f32`) for
+/// `VOLUME` when `fs=1` (`0.0` in blocks that are all solid).
+pub fn build_volume_phi_volume(
+    vol: &VolumeConfig,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    flags: &[u32],
+    phi: &[f32],
+) -> Vec<f32> {
+    let (w, h, d) = (vol.w, vol.h, vol.d);
+    let mut out = vec![0.0_f32; (w as usize) * (h as usize) * (d as usize)];
+    for k in 0..d {
+        let z0 = ((k as u64) * (nz as u64) / (d as u64)) as u32;
+        let z1 = (((k + 1) as u64) * (nz as u64) / (d as u64)) as u32;
+        for j in 0..h {
+            let y0 = ((j as u64) * (ny as u64) / (h as u64)) as u32;
+            let y1 = (((j + 1) as u64) * (ny as u64) / (h as u64)) as u32;
+            for i in 0..w {
+                let x0 = ((i as u64) * (nx as u64) / (w as u64)) as u32;
+                let x1 = (((i + 1) as u64) * (nx as u64) / (w as u64)) as u32;
+                let mut sum = 0.0_f64;
+                let mut nf = 0_u64;
+                for z in z0..z1 {
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let n = cell_idx(x, y, z, nx, ny);
+                            if !is_solid(flags[n]) {
+                                sum += phi[n] as f64;
+                                nf += 1;
+                            }
+                        }
+                    }
+                }
+                let o = ((k as usize) * (h as usize) + (j as usize)) * (w as usize) + (i as usize);
+                out[o] = if nf > 0 {
+                    (sum / (nf as f64)) as f32
+                } else {
+                    0.0_f32
+                };
+            }
+        }
+    }
+    out
+}
+
+/// Builds `VOLUME` payload (`6` standard volumes, plus optional `phi` volume when `phi.is_some()`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_volume_payload_with_phi(
+    vol: &VolumeConfig,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    flags: &[u32],
+    rho: &[f32],
+    u: &[f32],
+    phi: Option<&[f32]>,
+) -> Vec<f32> {
+    let mut out = build_volume_payload(vol, nx, ny, nz, flags, rho, u);
+    if let Some(p) = phi {
+        out.extend_from_slice(&build_volume_phi_volume(vol, nx, ny, nz, flags, p));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +365,38 @@ mod tests {
         assert!((out[1] - 0.1).abs() < 1e-6);
         assert!((out[3 * 2 + 1] - 1.05).abs() < 1e-6);
         assert_eq!(out[5 * 2 + 1], 0.0);
+    }
+
+    #[test]
+    fn field_and_volume_phi_append_non_solid_mean_and_zero_all_solid() {
+        let (nx, ny, nz) = (4, 2, 1);
+        let n_cells = 8;
+        let mut flags = vec![CELL_FLUID; n_cells];
+        flags[0] = TYPE_S;
+        flags[1] = TYPE_S;
+        flags[4] = TYPE_S;
+        flags[5] = TYPE_S; // left 2x2 block all solid
+        flags[2] = TYPE_S; // mixed right block: one solid, three fluid
+        let rho = vec![1.0_f32; n_cells];
+        let u = vec![0.0_f32; 3 * n_cells];
+        let phi = vec![0.9, 0.9, 0.9, 0.8, 0.9, 0.9, 0.4, 0.6];
+
+        let slice = SliceConfig {
+            axis: 'z',
+            index: 0,
+            w: 2,
+            h: 1,
+        };
+        let out = build_field_payload_with_phi(&slice, nx, ny, nz, &flags, &rho, &u, Some(&phi));
+        assert_eq!(out.len(), 7 * 2);
+        assert_eq!(out[6 * 2], 0.0); // all-solid block -> 0.0
+        let expected_right = (0.8_f64 + 0.4 + 0.6) / 3.0;
+        assert!((out[6 * 2 + 1] as f64 - expected_right).abs() < 1e-6);
+
+        let vol = VolumeConfig { w: 2, h: 1, d: 1 };
+        let vout = build_volume_payload_with_phi(&vol, nx, ny, nz, &flags, &rho, &u, Some(&phi));
+        assert_eq!(vout.len(), 7 * 2);
+        assert_eq!(vout[6 * 2], 0.0);
+        assert!((vout[6 * 2 + 1] as f64 - expected_right).abs() < 1e-6);
     }
 }

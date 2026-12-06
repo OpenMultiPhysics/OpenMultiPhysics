@@ -15,16 +15,25 @@ use std::time::Instant;
 use cubecl::prelude::*;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S, is_fluid_or_ms};
+use crate::flags::{
+    CELL_FLUID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S,
+    is_fluid_or_ms,
+};
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s, encode_fp16s};
 use crate::gpu::devices::{DeviceInfo, enumerate_devices};
 use crate::gpu::memory::{init_client, refine_capabilities};
 use crate::gpu::runtime::available_runtimes;
 use crate::gpu::staging::HostStaging;
+use crate::host::freesurf::FreeSurfState;
 use crate::host::react::{CH_NT, cpu_react_cell};
 use crate::kernels::core::{
-    CoreLaunchCfg, compute_max_speed_host, host_compute_pool_budget, launch_init_equilibrium,
-    launch_max_speed_sq, launch_stream_collide, launch_update_fields,
+    CoreLaunchCfg, InteriorBox, compute_max_speed_host, host_compute_pool_budget,
+    launch_init_equilibrium, launch_max_speed_sq, launch_stream_collide, launch_update_fields,
+};
+use crate::kernels::freesurf::{
+    eval_fs_metrics, launch_fs_convert_mark, launch_fs_curvature, launch_fs_finalize,
+    launch_fs_mass_exchange, launch_fs_mass_redist, launch_fs_repair_demote_and_init,
+    launch_fs_repair_flags, launch_fs_stream_collide,
 };
 use crate::kernels::halo::check_halo_phase6;
 use crate::kernels::omp_ibm::{
@@ -35,6 +44,9 @@ use crate::kernels::omp_scalars::{
     ScalarsLaunchCfg, launch_sc_bflux, launch_sc_mass, launch_sc_set, launch_sc_step,
 };
 use crate::kernels::omp_thermal::check_omp_thermal_phase5;
+use crate::kernels::particles::{
+    ParticlesLaunchCfg, launch_particles_advect_passive, launch_particles_couple_stokes,
+};
 use crate::kernels::thermal::{ThermalLaunchCfg, check_thermal_phase5, launch_thermal_init_equil};
 use crate::kernels::voxel::{
     launch_add_mass, launch_force_cells, launch_pool_cells, launch_refill, launch_set_u_cells,
@@ -232,6 +244,9 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
     let halo_summary = check_halo_phase6(&client)
         .map_err(|e| format!("device {} halo_phase6: {e}", dev.id))?;
     println!("  [PASS] halo_phase6: {halo_summary}");
+
+    check_freesurf_phase7(&client, dev, caps.shader_float32_atomic)?;
+    check_particles_phase7(&client, dev, caps.shader_float32_atomic)?;
 
     Ok(())
 }
@@ -1471,6 +1486,365 @@ fn check_react_phase5(
     println!(
         "  [PASS] omp_react_phase5: burned_nt={:.6}, burned_th={:.6}, cpu_ref={expected_total:.6}",
         acc_nt_out[0], acc_th_out[0]
+    );
+    Ok(())
+}
+
+fn check_freesurf_phase7(
+    client: &Client,
+    dev: &DeviceInfo,
+    native_f32_atomic: bool,
+) -> Result<(), String> {
+    let (nx, ny, nz) = (40_u32, 40_u32, 1_u32);
+    let n_cells = (nx * ny * nz) as usize;
+    let r = 10.0_f32;
+    let sigma = 0.005_f32;
+    let cfg = CoreLaunchCfg {
+        lattice: LatticeKind::D2Q9,
+        fp16s: false,
+        les: false,
+        nx,
+        ny,
+        nz,
+        tau0: 0.8_f32,
+        f_vol: [0.0; 3],
+    };
+
+    let n_verts = 64_u32;
+    let mut verts = Vec::with_capacity((n_verts as usize) * 2);
+    for k in 0..n_verts {
+        let th = std::f32::consts::TAU * (k as f32) / (n_verts as f32);
+        verts.push(20.0 + r * th.cos());
+        verts.push(20.0 + r * th.sin());
+    }
+    let mut fs_state = FreeSurfState::new(true);
+    fs_state.add_poly(verts, nz, false)?;
+    fs_state.set_sigma(sigma)?;
+
+    let mut flags_host = vec![CELL_FLUID; n_cells];
+    let mut rho_host = vec![1.0_f32; n_cells];
+    let mut u_host = vec![0.0_f32; 3 * n_cells];
+    let (phi_host, mass_host) = fs_state.finalize_initial_fields(
+        nx,
+        ny,
+        nz,
+        LatticeKind::D2Q9,
+        &mut flags_host,
+        &mut rho_host,
+        &mut u_host,
+    );
+
+    let fi = client.empty(cfg.q() * n_cells * std::mem::size_of::<f32>());
+    let flags = HostStaging::upload_slice(client, &flags_host);
+    let rho = HostStaging::upload_slice(client, &rho_host);
+    let u = HostStaging::upload_slice(client, &u_host);
+    let f_field = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_cells]);
+    let phi = HostStaging::upload_slice(client, &phi_host);
+    let mass = HostStaging::upload_slice(client, &mass_host);
+    let kappa = HostStaging::upload_slice(client, &vec![0.0_f32; n_cells]);
+    let fs_mark = HostStaging::upload_slice(client, &vec![0_u32; n_cells]);
+    let dm_redist = HostStaging::upload_slice(client, &vec![0.0_f32; n_cells]);
+
+    launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+    HostStaging::sync(client)?;
+    let (_vol0, mass0, _area0) = eval_fs_metrics(client, cfg, &flags, &phi, &rho, &mass)?;
+
+    for t in 0_u64..120_u64 {
+        launch_fs_curvature(client, cfg, &flags, &phi, &kappa);
+        launch_fs_mass_exchange(client, cfg, t, &fi, &flags, &phi, &mass);
+        launch_fs_stream_collide(client, cfg, t, sigma, &fi, &flags, &rho, &u, &f_field, &kappa);
+        launch_fs_convert_mark(client, cfg, &flags, &mass, &rho, &fs_mark);
+        launch_fs_repair_flags(client, cfg, &flags, &mass, &phi, &fs_mark);
+        launch_fs_repair_demote_and_init(client, cfg, t, &fi, &flags, &rho, &u, &mass, &phi, &fs_mark);
+        launch_fs_mass_redist(
+            client,
+            cfg,
+            native_f32_atomic,
+            &flags,
+            &phi,
+            &mass,
+            &rho,
+            &fs_mark,
+            &dm_redist,
+        );
+        launch_fs_finalize(client, cfg, &fi, &flags, &mass, &phi, &rho, &u, &fs_mark, &dm_redist);
+    }
+    HostStaging::sync(client)?;
+
+    let (_vol1, mass1, _area1) = eval_fs_metrics(client, cfg, &flags, &phi, &rho, &mass)?;
+    let mass_err = (mass1 - mass0).abs() / mass0.max(1.0);
+    if mass_err >= 1.0e-5 {
+        return Err(format!(
+            "device {} freesurf_phase7 mass conservation err={mass_err:.3e} >= 1e-5",
+            dev.id
+        ));
+    }
+
+    let fl_out: Vec<u32> = HostStaging::read_typed(client, flags)?;
+    let rho_out: Vec<f32> = HostStaging::read_typed(client, rho)?;
+    let mut sum_rho = 0.0_f64;
+    let mut cnt_fluid = 0_u64;
+    for y in 0..ny as i32 {
+        for x in 0..nx as i32 {
+            let n = (y as usize) * (nx as usize) + (x as usize);
+            if (fl_out[n] & FS_MASK) == FS_FLUID {
+                sum_rho += rho_out[n] as f64;
+                cnt_fluid += 1;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nb = ((y + dy).rem_euclid(ny as i32) as usize) * (nx as usize)
+                            + ((x + dx).rem_euclid(nx as i32) as usize);
+                        if (fl_out[nb] & FS_MASK) == FS_GAS {
+                            return Err(format!(
+                                "device {} freesurf_phase7 violated 1-cell barrier at ({x},{y})",
+                                dev.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let delta_p = if cnt_fluid > 0 {
+        (sum_rho / (cnt_fluid as f64) - 1.0) / 3.0
+    } else {
+        0.0
+    };
+    if !(delta_p > 0.0) {
+        return Err(format!(
+            "device {} freesurf_phase7 non-positive Laplace delta_p={delta_p:.3e}",
+            dev.id
+        ));
+    }
+    println!(
+        "  [PASS] freesurf_phase7: droplet R={r}, mass_err={mass_err:.3e}, delta_p={delta_p:.6} (expected ~{:.6})",
+        (sigma as f64) / (r as f64)
+    );
+
+    // Also compile and smoke-check 3D VOF (`dim2 = false`) on a 24^3 droplet.
+    let (nx3, ny3, nz3) = (24_u32, 24_u32, 24_u32);
+    let n3 = (nx3 * ny3 * nz3) as usize;
+    let r3 = 6.0_f32;
+    let cfg3 = CoreLaunchCfg {
+        lattice: LatticeKind::D3Q19,
+        fp16s: false,
+        les: false,
+        nx: nx3,
+        ny: ny3,
+        nz: nz3,
+        tau0: 0.8_f32,
+        f_vol: [0.0; 3],
+    };
+    let mut fl3 = vec![CELL_FLUID | FS_GAS; n3];
+    let mut phi3_host = vec![0.0_f32; n3];
+    for z in 0..nz3 {
+        for y in 0..ny3 {
+            for x in 0..nx3 {
+                let dx = (x as f32) + 0.5 - 12.0;
+                let dy = (y as f32) + 0.5 - 12.0;
+                let dz = (z as f32) + 0.5 - 12.0;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let val = (r3 + 0.5 - dist).clamp(0.0, 1.0);
+                let idx = ((z * ny3 + y) * nx3 + x) as usize;
+                phi3_host[idx] = val;
+                fl3[idx] = if val >= 1.0 - 1.0e-5 {
+                    CELL_FLUID | FS_FLUID
+                } else if val <= 1.0e-5 {
+                    CELL_FLUID | FS_GAS
+                } else {
+                    CELL_FLUID | FS_INTERFACE
+                };
+            }
+        }
+    }
+    // Enforce 1-cell FS_INTERFACE barrier across D3Q19 links.
+    let fl3_snap = fl3.clone();
+    for z in 0..nz3 as i32 {
+        for y in 0..ny3 as i32 {
+            for x in 0..nx3 as i32 {
+                let idx = ((z as usize * ny3 as usize + y as usize) * nx3 as usize) + x as usize;
+                if (fl3_snap[idx] & FS_MASK) == FS_FLUID {
+                    let mut touches_gas = false;
+                    for dz in -1_i32..=1 {
+                        for dy in -1_i32..=1 {
+                            for dx in -1_i32..=1 {
+                                if dx.abs() + dy.abs() + dz.abs() == 1 || dx.abs() + dy.abs() + dz.abs() == 2 {
+                                    let xx = (x + dx).rem_euclid(nx3 as i32) as usize;
+                                    let yy = (y + dy).rem_euclid(ny3 as i32) as usize;
+                                    let zz = (z + dz).rem_euclid(nz3 as i32) as usize;
+                                    let nb = (zz * ny3 as usize + yy) * nx3 as usize + xx;
+                                    if (fl3_snap[nb] & FS_MASK) == FS_GAS {
+                                        touches_gas = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if touches_gas {
+                        fl3[idx] = CELL_FLUID | FS_INTERFACE;
+                        phi3_host[idx] = 1.0;
+                    }
+                }
+            }
+        }
+    }
+    let mass3_host = phi3_host.clone();
+    let fi3 = client.empty(cfg3.q() * n3 * std::mem::size_of::<f32>());
+    let flags3 = HostStaging::upload_slice(client, &fl3);
+    let rho3 = HostStaging::upload_slice(client, &vec![1.0_f32; n3]);
+    let u3 = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n3]);
+    let f3 = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n3]);
+    let phi3 = HostStaging::upload_slice(client, &phi3_host);
+    let mass3 = HostStaging::upload_slice(client, &mass3_host);
+    let kappa3 = HostStaging::upload_slice(client, &vec![0.0_f32; n3]);
+    let mark3 = HostStaging::upload_slice(client, &vec![0_u32; n3]);
+    let dm3 = HostStaging::upload_slice(client, &vec![0.0_f32; n3]);
+    launch_init_equilibrium(client, cfg3, &fi3, &flags3, &rho3, &u3);
+    HostStaging::sync(client)?;
+    let (_v3_0, m3_0, _) = eval_fs_metrics(client, cfg3, &flags3, &phi3, &rho3, &mass3)?;
+    for t in 0_u64..8_u64 {
+        launch_fs_curvature(client, cfg3, &flags3, &phi3, &kappa3);
+        launch_fs_mass_exchange(client, cfg3, t, &fi3, &flags3, &phi3, &mass3);
+        launch_fs_stream_collide(client, cfg3, t, sigma, &fi3, &flags3, &rho3, &u3, &f3, &kappa3);
+        launch_fs_convert_mark(client, cfg3, &flags3, &mass3, &rho3, &mark3);
+        launch_fs_repair_flags(client, cfg3, &flags3, &mass3, &phi3, &mark3);
+        launch_fs_repair_demote_and_init(client, cfg3, t, &fi3, &flags3, &rho3, &u3, &mass3, &phi3, &mark3);
+        launch_fs_mass_redist(client, cfg3, native_f32_atomic, &flags3, &phi3, &mass3, &rho3, &mark3, &dm3);
+        launch_fs_finalize(client, cfg3, &fi3, &flags3, &mass3, &phi3, &rho3, &u3, &mark3, &dm3);
+    }
+    HostStaging::sync(client)?;
+    let (_v3_1, m3_1, _) = eval_fs_metrics(client, cfg3, &flags3, &phi3, &rho3, &mass3)?;
+    let err3 = (m3_1 - m3_0).abs() / m3_0.max(1.0);
+    if err3 >= 1.0e-5 {
+        return Err(format!(
+            "device {} freesurf_phase7(3D) mass conservation err={err3:.3e} >= 1e-5",
+            dev.id
+        ));
+    }
+    println!("  [PASS] freesurf_phase7(3D): D3Q19 droplet R={r3}, mass_err={err3:.3e}");
+    Ok(())
+}
+
+fn check_particles_phase7(
+    client: &Client,
+    dev: &DeviceInfo,
+    native_f32_atomic: bool,
+) -> Result<(), String> {
+    let (nx, ny, nz) = (16_u32, 16_u32, 1_u32);
+    let n_cells = (nx * ny * nz) as usize;
+    let flags = HostStaging::upload_slice(client, &vec![CELL_FLUID; n_cells]);
+    let rho = HostStaging::upload_slice(client, &vec![1.0_f32; n_cells]);
+    let mig = HostStaging::upload_slice(client, &[0_u32; 1]);
+
+    // 1. Passive Poiseuille tracer check.
+    let mut u_host = vec![0.0_f32; 3 * n_cells];
+    let u_max_p = 0.05_f32;
+    let yc = 7.5_f32;
+    for y in 0..ny {
+        let eta = ((y as f32) + 0.5 - yc) / 7.5_f32;
+        let ux = u_max_p * (1.0_f32 - eta * eta);
+        for x in 0..nx {
+            u_host[(y * nx + x) as usize] = ux;
+        }
+    }
+    let u_pass = HostStaging::upload_slice(client, &u_host);
+    let pv_pass = HostStaging::upload_slice(client, &[2.0_f32, yc, 0.5, 0.0, 0.0, 0.0]);
+    let act_pass = HostStaging::upload_slice(client, &[1_u32]);
+    let pcfg_pass = ParticlesLaunchCfg {
+        np: 1,
+        nx,
+        ny,
+        nz,
+        rho_p: 1.0,
+        diameter: 0.25,
+        restitution: 1.0,
+        g_lat: [0.0; 3],
+        nu_lat: 0.1,
+        fs_enabled: false,
+        split_mask: 0,
+        periodic_mask: 7,
+        closed_outer_mask: 0,
+        halo_w: 0,
+        ibox: InteriorBox::full(nx, ny, nz),
+    };
+    for _ in 0..40 {
+        launch_particles_advect_passive(client, pcfg_pass, &u_pass, &flags, &pv_pass, &act_pass, &mig);
+    }
+    HostStaging::sync(client)?;
+    let pv_p_out: Vec<f32> = HostStaging::read_typed(client, pv_pass)?;
+    let act_p_out: Vec<u32> = HostStaging::read_typed(client, act_pass)?;
+    // Cell y=7 has center y+0.5 = 7.5 = yc, so `part_sample` (`floor(7.5 - 0.5) = 7`, `fry = 0`) samples `u_max_p`.
+    let expected_x = 2.0_f32 + 40.0_f32 * u_max_p;
+    let tracer_err = (pv_p_out[0] - expected_x).abs();
+    if act_p_out[0] != 1 || tracer_err > 1.0e-4 {
+        return Err(format!(
+            "device {} particles_phase7 passive tracer err={tracer_err:.3e} (got={}, exp={expected_x})",
+            dev.id, pv_p_out[0]
+        ));
+    }
+
+    // 2. Two-way coupled settling impulse balance check (`J + m_p*dV == (rho_p - 1)*V_p*g`).
+    let rho_p = 2.5_f32;
+    let d = 0.25_f32;
+    let nu = 0.1_f32;
+    let g = [0.0_f32, -2.0e-4_f32, 0.0_f32];
+    let u_zero = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_cells]);
+    let f_field = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_cells]);
+    let pv_cpl = HostStaging::upload_slice(client, &[8.0_f32, 8.0, 0.5, 0.0, 0.0, 0.0]);
+    let old_fj = HostStaging::upload_slice(client, &[0.0_f32; 6]);
+    let act_cpl = HostStaging::upload_slice(client, &[1_u32]);
+    let pcfg_cpl = ParticlesLaunchCfg {
+        np: 1,
+        nx,
+        ny,
+        nz,
+        rho_p,
+        diameter: d,
+        restitution: 1.0,
+        g_lat: g,
+        nu_lat: nu,
+        fs_enabled: false,
+        split_mask: 0,
+        periodic_mask: 7,
+        closed_outer_mask: 0,
+        halo_w: 0,
+        ibox: InteriorBox::full(nx, ny, nz),
+    };
+    launch_particles_couple_stokes(
+        client,
+        pcfg_cpl,
+        native_f32_atomic,
+        &rho,
+        &u_zero,
+        &flags,
+        &f_field,
+        &pv_cpl,
+        &old_fj,
+        &act_cpl,
+        &mig,
+    );
+    HostStaging::sync(client)?;
+    let pv_c_out: Vec<f32> = HostStaging::read_typed(client, pv_cpl)?;
+    let fj_out: Vec<f32> = HostStaging::read_typed(client, old_fj)?;
+    let ff_out: Vec<f32> = HostStaging::read_typed(client, f_field)?;
+    let sum_fy: f64 = ff_out[n_cells..2 * n_cells].iter().map(|&v| v as f64).sum();
+    let vp = (std::f64::consts::PI / 6.0) * (d as f64).powi(3);
+    let mp = (rho_p as f64) * vp;
+    let lhs = (fj_out[1] as f64) + mp * (pv_c_out[4] as f64);
+    let rhs = ((rho_p as f64) - 1.0) * vp * (g[1] as f64);
+    let bal_err = (lhs - rhs).abs();
+    let spread_err = (sum_fy - (fj_out[1] as f64)).abs();
+    if bal_err > 1.0e-7 || spread_err > 1.0e-6 {
+        return Err(format!(
+            "device {} particles_phase7 impulse balance err={bal_err:.3e}, spread_err={spread_err:.3e}",
+            dev.id
+        ));
+    }
+    println!(
+        "  [PASS] particles_phase7: passive_err={tracer_err:.3e}, impulse_err={bal_err:.3e}, spread_err={spread_err:.3e}"
     );
     Ok(())
 }

@@ -2,9 +2,11 @@
 //! and box-filtered slice/volume outputs.
 
 pub mod engine;
+pub mod freesurf;
 pub mod ibm;
 pub mod objects;
 pub mod output;
+pub mod particles;
 pub mod probes;
 pub mod react;
 pub mod save;

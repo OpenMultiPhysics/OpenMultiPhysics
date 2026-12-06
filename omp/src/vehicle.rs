@@ -444,14 +444,16 @@ fn defs_main() -> Vec<CompDef> {
             also: &[],
             icon: "⛰",
             chrono: "RigidTerrain / SCMTerrain",
-            description: "Terrain for a vehicle: flat rigid ground, box patch, OBJ mesh, BMP height map or deformable soil from the soil contact model (SCM, Bekker–Wong / Janosi).",
+            description: "Terrain for a vehicle: flat rigid ground, box patch, rigid mesh (from file or bound 3D Geometry Asset), BMP height map or deformable soil from the soil contact model (SCM, Bekker–Wong / Janosi).",
             interfaces: vec![interface("vehicle", Domain::Vehicle, false, Side::Top)],
             params: vec![
                 choice("type", "Terrain type", "Main", TERRAINS, "Flat rigid"),
-                num("length", "Length", "Main", "m", 200.0),
-                num("width", "Width", "Main", "m", 200.0),
-                num("height", "Surface height", "Main", "m", 0.0),
-                file("file", "Mesh / height map file", "Main", "terrain", &["obj", "bmp", "png"]).when("type", &["Rigid mesh (OBJ)", "Height map (BMP)"]),
+                num("length", "Length", "Main", "m", 200.0).when("type", &["Flat rigid", "Rigid box patch", "Height map (BMP)", "SCM deformable soil"]),
+                num("width", "Width", "Main", "m", 200.0).when("type", &["Flat rigid", "Rigid box patch", "Height map (BMP)", "SCM deformable soil"]),
+                num("height", "Surface height", "Main", "m", 0.0).when("type", &["Flat rigid", "Rigid box patch", "Height map (BMP)", "SCM deformable soil"]),
+                file("file", "Mesh / height map file", "Main", "terrain", &["obj", "bmp", "png"])
+                    .when("type", &["Rigid mesh (OBJ)", "Height map (BMP)"])
+                    .help("Optional for Rigid mesh when a 3D Geometry Asset is bound to this terrain"),
                 num("hmax", "Height map max. height", "Main", "m", 1.0).when("type", &["Height map (BMP)"]),
                 num("friction", "Friction coefficient", "Contact", "-", 0.9),
                 num("restitution", "Restitution", "Contact", "-", 0.01),
@@ -668,6 +670,17 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
         _ => "assembled".into(),
     };
     cx.vehicle_viz.push(VehicleViz { name: name.to_string(), model, tracked, wheels, chassis: chassis_box });
+    if cx.interactive {
+        let index = cx.live_vehicles.len();
+        cx.live_vehicles.push(crate::realtime::LiveVehicle {
+            index,
+            vehicle_id: v,
+            comp_id: comp.id,
+            comp_name: comp.name.clone(),
+            has_driver: false,
+            is_tracked: tracked,
+        });
+    }
     let _ = Anchor { body: chassis, local: [0.0; 3] };
     Ok(vec![("chassis".into(), Target::Body(chassis)), ("systems".into(), Target::Vehicle(v))])
 }
@@ -675,8 +688,87 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
 pub(crate) fn connect(cx: &mut Ctx, kind: &str, p: &P, v: i32, with_terrain: &mut Vec<i32>) -> Result<(), String> {
     match kind {
         "vehicle_terrain" => {
-            let ty = idx(TERRAINS, &p.choice("type")) as i32;
-            let mut par = vec![p.num("length")?, p.num("width")?, p.num("height")?, p.num("friction")?, p.num("restitution")?, p.num("young")?];
+            let mut ty = idx(TERRAINS, &p.choice("type")) as i32;
+            let mut length = p.num("length")?;
+            let mut width = p.num("width")?;
+            let mut height = p.num("height")?;
+            let mut file = p.text("file");
+            let mut vis_lx = length;
+            let mut vis_ly = width;
+
+            if let Some(gr) = &p.comp.geom {
+                let asset = p
+                    .project
+                    .geometry(gr.asset_id)
+                    .ok_or_else(|| format!("references missing Geometry Asset #{}", gr.asset_id))?;
+                let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+                if ty == 3 {
+                    if file.is_empty() {
+                        for f in asset.features.iter().filter(|f| f.enabled) {
+                            if let crate::geom::GeomOp::SurfaceImport { src } = &f.shape {
+                                file = crate::geom::eval::materialize_import_file(src)?;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let outcome = crate::geom::eval::eval_asset(asset, &env, Some(&p.project.geometries))?;
+                    let prev = &outcome.preview;
+                    if !prev.verts.is_empty() {
+                        let mut lo = [f64::INFINITY; 3];
+                        let mut hi = [f64::NEG_INFINITY; 3];
+                        for q in &prev.verts {
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(q[k]);
+                                hi[k] = hi[k].max(q[k]);
+                            }
+                        }
+                        let span_x = (hi[0] - lo[0]).max(0.1);
+                        let span_y = (hi[1] - lo[1]).max(0.1);
+                        let enabled: Vec<_> = asset.features.iter().filter(|f| f.enabled).collect();
+                        let is_centered_box = enabled.len() == 1
+                            && enabled[0].op == crate::geom::BoolOpOrMod::Union
+                            && match &enabled[0].shape {
+                                crate::geom::GeomOp::Box { center, rot_deg, .. } => {
+                                    let c = crate::geom::eval_v3(center, &env, "m").ok();
+                                    let r = crate::geom::eval_v3(rot_deg, &env, "deg").ok();
+                                    match (c, r) {
+                                        (Some(c), Some(r)) => {
+                                            c[0].abs() < 1e-6
+                                                && c[1].abs() < 1e-6
+                                                && (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() < 1e-12
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                                _ => false,
+                            }
+                            && (lo[0].abs() - hi[0].abs()).abs() < 1e-6
+                            && (lo[1].abs() - hi[1].abs()).abs() < 1e-6;
+                        if ty == 2 || ((ty == 0 || ty == 1) && !is_centered_box && !prev.tris.is_empty()) {
+                            let obj_path = match outcome.brep_obj_path.clone() {
+                                Some(path) => path,
+                                None => crate::geom::eval::write_cached_obj(&prev.verts, &prev.tris, &prev.face_ids)?,
+                            };
+                            ty = 2;
+                            file = obj_path;
+                            length = span_x;
+                            width = span_y;
+                            height = 0.0;
+                            vis_lx = 2.0 * lo[0].abs().max(hi[0].abs()).max(0.5);
+                            vis_ly = 2.0 * lo[1].abs().max(hi[1].abs()).max(0.5);
+                        } else {
+                            length = span_x;
+                            width = span_y;
+                            height = hi[2];
+                            vis_lx = length;
+                            vis_ly = width;
+                        }
+                    }
+                }
+            }
+
+            let mut par = vec![length, width, height, p.num("friction")?, p.num("restitution")?, p.num("young")?];
             if ty == 3 {
                 par.push(p.num("hmax")?);
             }
@@ -685,11 +777,11 @@ pub(crate) fn connect(cx: &mut Ctx, kind: &str, p: &P, v: i32, with_terrain: &mu
                     par.push(p.num(k)?);
                 }
             }
-            if (ty == 2 || ty == 3) && p.text("file").is_empty() {
-                return Err("choose a terrain mesh / height map file".into());
+            if (ty == 2 || ty == 3) && file.is_empty() {
+                return Err("choose a terrain mesh / height map file or bind a 3D Geometry Asset".into());
             }
-            cx.sim.terrain_add(v, ty, &p.text("file"), &par)?;
-            terrain_visual(cx, p.comp.id, v, ty, par[0], par[1], par[2], if ty == 4 { p.num("resolution")? } else { 0.0 });
+            cx.sim.terrain_add(v, ty, &file, &par)?;
+            terrain_visual(cx, p.comp.id, v, ty, vis_lx, vis_ly, height, if ty == 4 { p.num("resolution")? } else { 0.0 });
             if !with_terrain.contains(&v) {
                 with_terrain.push(v);
             }
@@ -715,6 +807,11 @@ pub(crate) fn connect(cx: &mut Ctx, kind: &str, p: &P, v: i32, with_terrain: &mu
             }
         }
         _ => {
+            if cx.interactive
+                && let Some(lv) = cx.live_vehicles.iter_mut().find(|lv| lv.vehicle_id == v)
+            {
+                lv.has_driver = true;
+            }
             // the driver's commands as the vehicle receives them
             let name = p.comp.name.clone();
             for (k, label) in [(13, "throttle"), (14, "steering"), (15, "braking")] {

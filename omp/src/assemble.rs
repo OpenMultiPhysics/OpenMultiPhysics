@@ -14,7 +14,7 @@
 //!   temperatures and heat loads come from boundary-condition components.
 
 use crate::chrono::{BodySpec, FrameRef, Sim};
-use crate::fe::{self, ElemShape, MeshParams, PartDim};
+use crate::fe::{self, ElemShape, PartDim};
 use crate::library::{self, Domain};
 use crate::model::{FnSpec, Project, Value};
 use std::collections::HashMap;
@@ -87,6 +87,8 @@ pub enum Probe {
     Cfd(usize),
     /// output of the refrigerant loops (index into their output vector)
     Refrig(usize),
+    /// output of the magnetics solver (index into `MagRuntime::out`)
+    Mag(usize),
     /// output of the valvetrain dynamics: shared output buffer of the valvetrain and the index into it
     Vt(Arc<std::sync::Mutex<Vec<f64>>>, usize),
     /// a constant (parameter of a boundary condition)
@@ -258,10 +260,16 @@ pub struct Built {
     pub cfd: Option<crate::cfd::link::CfdRt>,
     /// refrigerant loops (`ref_*` components), coupled to the thermal network and Chrono shafts
     pub refrig: Option<crate::refrig::link::RefRt>,
+    /// magnetics solver (0D reluctance networks and 2D/axi/3D magnetic FE domains)
+    pub mag: Option<crate::mag::link::MagRuntime>,
     /// valvetrains (`vt_*` components): cams, followers, springs and valves, coupled to Chrono shafts and the gas network
     pub valvetrain: Option<crate::valvetrain::link::VtRt>,
     /// control blocks (`ctl_*` components) sampling channels and driving inputs of the other solvers
     pub control: Option<crate::control::CtlRt>,
+    /// vehicles registered for interactive real-time driving (populated only by [`assemble_interactive`])
+    pub live_vehicles: Vec<crate::realtime::LiveVehicle>,
+    /// actuator / motor / load controls registered for interactive real-time driving (populated only by [`assemble_interactive`])
+    pub live_controls: Vec<crate::realtime::LiveControl>,
 }
 
 /// A deformable terrain, sampled in tiles (see `run::TerrainTile`) within `reach` of a vehicle body.
@@ -490,6 +498,7 @@ pub struct Ctx {
     /// them, per (body, axis in the body frame ×1e6)
     pub(crate) frame_interfaces: HashMap<(u32, String), FrameRef>,
     reaction_shafts: HashMap<(i32, [i64; 3]), i32>,
+    reaction_shafts_trans: HashMap<(i32, [i64; 3]), i32>,
     max_body: i32,
     mp_solids: Vec<i32>,
     stress_parts: Vec<(i32, usize)>,
@@ -502,10 +511,17 @@ pub struct Ctx {
     pts: Vec<[f64; 3]>,
     body_half: HashMap<i32, [f64; 3]>,
     body_shape: HashMap<i32, (u8, [f64; 3])>,
+    /// local anchors of named geometry interfaces on rigid bodies / floors: (comp_id, iface_name) -> (local_pos, optional_local_axis)
+    body_iface_anchors: HashMap<(u32, String), ([f64; 3], Option<[f64; 3]>)>,
+    /// world anchors inherited by connectors wired to a named geometry interface: (connector_comp_id, connector_iface_name) -> (world_pos, optional_world_axis)
+    connector_anchors: HashMap<(u32, String), ([f64; 3], Option<[f64; 3]>)>,
     aux: HashMap<usize, i32>,
     resolved: Vec<(u32, String, [f64; 3])>,
     analyses: Vec<AnalysisReq>,
     pub vehicles: Vec<i32>,
+    pub(crate) interactive: bool,
+    pub(crate) live_vehicles: Vec<crate::realtime::LiveVehicle>,
+    pub(crate) live_controls: Vec<crate::realtime::LiveControl>,
 }
 
 impl Ctx {
@@ -536,6 +552,80 @@ impl Ctx {
         if *f == (FnSpec::Const { v: none }) { Ok(-1) } else { self.func(f) }
     }
 
+    /// Function id for an interactive-controllable attribute. When `self.interactive` is false,
+    /// behaves identically to [`Self::func_of`]. When true, wraps the base function in a live
+    /// override function (`omp_function_wrap_live`) and registers a [`crate::realtime::LiveControl`].
+    #[allow(clippy::too_many_arguments)]
+    fn func_live(
+        &mut self,
+        project: &Project,
+        comp_id: u32,
+        comp_name: &str,
+        comp_kind: &str,
+        key: &str,
+        label: &str,
+        unit: &str,
+        default_min: f64,
+        default_max: f64,
+        is_position: bool,
+        f: &FnSpec,
+    ) -> Result<i32, String> {
+        let base_id = self.func_of(project, comp_name, key, f)?;
+        if !self.interactive {
+            return Ok(base_id);
+        }
+        let live_id = self.sim.function_wrap_live(base_id)?;
+        let (initial, min, max) = fn_live_bounds(f, project.study.t_end, default_min, default_max);
+        let id = self.live_controls.len();
+        self.live_controls.push(crate::realtime::LiveControl {
+            id,
+            comp_id,
+            comp_name: comp_name.to_string(),
+            comp_kind: comp_kind.to_string(),
+            label: label.to_string(),
+            unit: unit.to_string(),
+            min,
+            max,
+            initial,
+            target: crate::realtime::ControlTarget::ChronoFn(live_id),
+            is_position,
+        });
+        Ok(live_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_live_control(
+        &mut self,
+        comp_id: u32,
+        comp_name: &str,
+        comp_kind: &str,
+        label: &str,
+        unit: &str,
+        min: f64,
+        max: f64,
+        initial: f64,
+        target: crate::realtime::ControlTarget,
+        is_position: bool,
+    ) {
+        let id = self.live_controls.len();
+        let initial = if initial.is_finite() { initial } else { 0.0 };
+        let min = if min.is_finite() { min } else { -1.0 };
+        let max = if max.is_finite() && max > min { max } else { min + 1.0 };
+        self.live_controls.push(crate::realtime::LiveControl {
+            id,
+            comp_id,
+            comp_name: comp_name.to_string(),
+            comp_kind: comp_kind.to_string(),
+            label: label.to_string(),
+            unit: unit.to_string(),
+            min,
+            max,
+            initial,
+            target,
+            is_position,
+        });
+    }
+
     /// The ground shaft, if one was created.
     pub(crate) fn ground_shaft_id(&self) -> Option<i32> {
         self.ground_shaft
@@ -563,6 +653,25 @@ impl Ctx {
         let s = self.sim.shaft_add(1e-6, 0.0, 0.0, false)?;
         self.sim.shaft_body_add(0, s, b, a, [0.0; 3])?;
         self.reaction_shafts.insert(key, s);
+        Ok(s)
+    }
+
+    /// Translational counterpart of [`Self::reaction_shaft`] (`ChShaftBodyTranslation`, `mode = 1`):
+    /// applies the equal-and-opposite linear reaction force onto `interface`'s body along `axis`.
+    pub(crate) fn reaction_shaft_translation(&mut self, comp: u32, interface: &str, axis: [f64; 3]) -> Result<i32, String> {
+        let Some(b) = self.housing_body(comp, interface) else { return self.ground_shaft() };
+        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        if l < 1e-12 {
+            return Err("the shaft axis in the housing frame must not be zero".into());
+        }
+        let a = axis.map(|x| x / l);
+        let key = (b, a.map(|x| (x * 1e6).round() as i64));
+        if let Some(s) = self.reaction_shafts_trans.get(&key) {
+            return Ok(*s);
+        }
+        let s = self.sim.shaft_add(1e-6, 0.0, 0.0, false)?;
+        self.sim.shaft_body_add(1, s, b, a, [0.0; 3])?;
+        self.reaction_shafts_trans.insert(key, s);
         Ok(s)
     }
 
@@ -806,15 +915,267 @@ impl Ctx {
     }
 }
 
-fn body_shape_code(s: &str) -> i32 {
-    match s {
-        "Sphere" => 1,
-        "Cylinder" => 2,
-        "Ellipsoid" => 3,
-        "Convex hull (points file)" => 4,
-        "Mesh (OBJ)" => 5,
-        "Point mass" => 6,
-        _ => 0,
+/// Returns `true` when `c` is a rigid body bound to a single unmodified axis-aligned `Box`
+/// centered at `[0, 0, 0]` (assembled as an exact analytic `ChBodyEasyBox`).
+fn is_single_origin_box(project: &Project, c: &crate::model::Component, case: usize) -> bool {
+    let Some(gr) = &c.geom else { return false };
+    let Some(asset) = project.geometry(gr.asset_id) else { return false };
+    let env = crate::geom::eval::case_env(&project.cases, case);
+    matches!(
+        asset.single_primitive(&env),
+        Ok(Some(crate::geom::eval::EvaluatedPrimitive::Box { center, rot_deg, .. }))
+            if norm(center) < 1e-12 && norm(rot_deg) < 1e-12
+    )
+}
+
+fn outcome_bbox(outcome: &crate::geom::eval::EvalOutcome, default_lo: [f64; 3], default_hi: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in &outcome.preview.verts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    if !lo[0].is_finite() {
+        for (_, s) in &outcome.regions_3d {
+            let bb = s.bbox();
+            if bb.is_valid() {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(bb.lo[k]);
+                    hi[k] = hi[k].max(bb.hi[k]);
+                }
+            }
+        }
+    }
+    if lo[0].is_finite() { (lo, hi) } else { (default_lo, default_hi) }
+}
+
+fn transform_aabb(lo: [f64; 3], hi: [f64; 3], pos: [f64; 3], quat: [f64; 4]) -> ([f64; 3], [f64; 3]) {
+    let mut wlo = [f64::INFINITY; 3];
+    let mut whi = [f64::NEG_INFINITY; 3];
+    for sx in [lo[0], hi[0]] {
+        for sy in [lo[1], hi[1]] {
+            for sz in [lo[2], hi[2]] {
+                let w = add(pos, qrot(quat, [sx, sy, sz]));
+                for k in 0..3 {
+                    wlo[k] = wlo[k].min(w[k]);
+                    whi[k] = whi[k].max(w[k]);
+                }
+            }
+        }
+    }
+    (wlo, whi)
+}
+
+fn selector_bbox_local(
+    sel: &crate::geom::GeomSelector,
+    asset: &crate::geom::GeometryAsset,
+    outcome: &crate::geom::eval::EvalOutcome,
+    pad: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    use crate::geom::GeomSelector;
+    match sel {
+        GeomSelector::Box { min, max } => Some((*min, *max)),
+        GeomSelector::Sphere { center, radius } => Some((
+            [center[0] - radius, center[1] - radius, center[2] - radius],
+            [center[0] + radius, center[1] + radius, center[2] + radius],
+        )),
+        GeomSelector::Paint { pts, radius } if !pts.is_empty() => {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in pts {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k] - radius);
+                    hi[k] = hi[k].max(p[k] + radius);
+                }
+            }
+            Some((lo, hi))
+        }
+        GeomSelector::Nearest { point } | GeomSelector::Tangent { seed: point, .. } => Some((
+            [point[0] - pad, point[1] - pad, point[2] - pad],
+            [point[0] + pad, point[1] + pad, point[2] + pad],
+        )),
+        GeomSelector::Plane { point, normal, tol } => {
+            let n = {
+                let l = norm(*normal);
+                if l > 1e-12 { scale(*normal, 1.0 / l) } else { [0.0, 0.0, 1.0] }
+            };
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for &v in &outcome.preview.verts {
+                if dot3(sub(v, *point), n).abs() <= *tol + pad {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(v[k] - pad);
+                        hi[k] = hi[k].max(v[k] + pad);
+                    }
+                }
+            }
+            if lo[0].is_finite() {
+                Some((lo, hi))
+            } else {
+                Some(([point[0] - 1e3, point[1] - 1e3, point[2] - tol], [point[0] + 1e3, point[1] + 1e3, point[2] + tol]))
+            }
+        }
+        GeomSelector::Region { name } => {
+            let rid = asset.region_index(Some(name))?;
+            outcome.regions_3d.iter().find(|(r, _)| *r == rid).map(|(_, s)| {
+                let bb = s.bbox();
+                (bb.lo, bb.hi)
+            })
+        }
+        GeomSelector::CadFace { face, .. } => {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for (t, &fid) in outcome.preview.tris.iter().zip(&outcome.preview.face_ids) {
+                if fid == *face {
+                    for &vi in t {
+                        let v = outcome.preview.verts[vi as usize];
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(v[k] - pad);
+                            hi[k] = hi[k].max(v[k] + pad);
+                        }
+                    }
+                }
+            }
+            lo[0].is_finite().then_some((lo, hi))
+        }
+        GeomSelector::CadVertex { vertex, .. } => outcome.preview.vertices.get(*vertex as usize).map(|v| (
+            [v[0] - pad, v[1] - pad, v[2] - pad],
+            [v[0] + pad, v[1] + pad, v[2] + pad],
+        )),
+        GeomSelector::All => Some(([-1e9; 3], [1e9; 3])),
+        _ => None,
+    }
+}
+
+fn resolve_geom_iface_anchor(
+    iface: &crate::geom::GeomInterfaceDef,
+    preview: Option<&crate::geom::PreviewMesh>,
+) -> Option<([f64; 3], Option<[f64; 3]>)> {
+    use crate::geom::GeomSelector;
+    let sel = iface.selectors.first()?;
+    match sel {
+        GeomSelector::Nearest { point } | GeomSelector::Tangent { seed: point, .. } => Some((*point, iface.frame_axis)),
+        GeomSelector::Sphere { center, .. } => Some((*center, iface.frame_axis)),
+        GeomSelector::Paint { pts, .. } if !pts.is_empty() => {
+            let acc = pts.iter().fold([0.0; 3], |a, &p| add(a, p));
+            Some((scale(acc, 1.0 / pts.len() as f64), iface.frame_axis))
+        }
+        GeomSelector::Box { min, max } => Some((
+            [0.5 * (min[0] + max[0]), 0.5 * (min[1] + max[1]), 0.5 * (min[2] + max[2])],
+            iface.frame_axis,
+        )),
+        GeomSelector::Plane { point, normal, tol } => {
+            let pos = if let Some(prev) = preview {
+                let l = norm(*normal);
+                let n = if l > 1e-12 { scale(*normal, 1.0 / l) } else { [0.0, 0.0, 1.0] };
+                let mut acc = [0.0; 3];
+                let mut cnt = 0usize;
+                for &v in &prev.verts {
+                    if dot3(sub(v, *point), n).abs() <= *tol {
+                        acc = add(acc, v);
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 { scale(acc, 1.0 / cnt as f64) } else { *point }
+            } else {
+                *point
+            };
+            Some((pos, iface.frame_axis.or(Some(*normal))))
+        }
+        GeomSelector::CadVertex { vertex, .. } => preview
+            .and_then(|p| p.vertices.get(*vertex as usize).copied())
+            .map(|pt| (pt, iface.frame_axis)),
+        GeomSelector::CadEdge { edge, .. } => {
+            let prev = preview?;
+            let mut acc = [0.0; 3];
+            let mut cnt = 0usize;
+            for (seg, &eid) in prev.edge_segs.iter().zip(&prev.edge_ids) {
+                if eid == *edge {
+                    acc = add(acc, scale(add(prev.edge_pts[seg[0] as usize], prev.edge_pts[seg[1] as usize]), 0.5));
+                    cnt += 1;
+                }
+            }
+            (cnt > 0).then(|| (scale(acc, 1.0 / cnt as f64), iface.frame_axis))
+        }
+        GeomSelector::CadFace { face, .. } => {
+            let prev = preview?;
+            let mut area_sum = 0.0;
+            let mut cen_acc = [0.0; 3];
+            let mut nrm_acc = [0.0; 3];
+            for (t, &fid) in prev.tris.iter().zip(&prev.face_ids) {
+                if fid == *face {
+                    let a = prev.verts[t[0] as usize];
+                    let b = prev.verts[t[1] as usize];
+                    let c = prev.verts[t[2] as usize];
+                    let cr = cross(sub(b, a), sub(c, a));
+                    let da = 0.5 * norm(cr);
+                    let tri_c = scale(add(add(a, b), c), 1.0 / 3.0);
+                    cen_acc = add(cen_acc, scale(tri_c, da));
+                    nrm_acc = add(nrm_acc, scale(cr, 0.5));
+                    area_sum += da;
+                }
+            }
+            if area_sum > 1e-18 {
+                let nlen = norm(nrm_acc);
+                let ax = iface.frame_axis.or_else(|| (nlen > 1e-12).then(|| scale(nrm_acc, 1.0 / nlen)));
+                Some((scale(cen_acc, 1.0 / area_sum), ax))
+            } else {
+                None
+            }
+        }
+        GeomSelector::All => preview.map(|p| (p.props.centroid, iface.frame_axis)),
+        _ => None,
+    }
+}
+
+/// Evaluates the fill bounding box `[lo, hi]` and cached evaluation bundle
+/// from a component's bound `GeometryAsset`, falling back to `(default_lo, default_hi)` if unbound.
+fn geom_fill_bounds(
+    project: &Project,
+    comp: &crate::model::Component,
+    case: usize,
+    default_lo: [f64; 3],
+    default_hi: [f64; 3],
+) -> Result<([f64; 3], [f64; 3], Option<Arc<crate::geom::eval::EvalOutcome>>), String> {
+    let Some(gr) = &comp.geom else {
+        return Ok((default_lo, default_hi, None));
+    };
+    let asset = project
+        .geometry(gr.asset_id)
+        .ok_or_else(|| format!("{}: references missing Geometry Asset #{}", comp.name, gr.asset_id))?;
+    let env = crate::geom::eval::case_env(&project.cases, case);
+    let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&project.geometries))?;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in &outcome.preview.verts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    if !lo[0].is_finite() {
+        for (_, s) in &outcome.regions_3d {
+            let bb = s.bbox();
+            if bb.is_valid() {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(bb.lo[k]);
+                    hi[k] = hi[k].max(bb.hi[k]);
+                }
+            }
+        }
+    }
+    if !lo[0].is_finite() {
+        lo = default_lo;
+        hi = default_hi;
+    }
+    Ok((lo, hi, Some(outcome)))
+}
+
+fn filter_centers_by_geom(centers: &mut Vec<[f64; 3]>, regions: &[(u32, crate::fe::geom::Solid)]) {
+    if !regions.is_empty() {
+        centers.retain(|&pt| regions.iter().any(|(_, s)| s.sdf(pt) <= 0.0));
     }
 }
 
@@ -894,7 +1255,8 @@ pub fn needs_linearized_euler(project: &Project) -> Option<&'static str> {
 }
 
 fn joint_limited(c: &crate::model::Component) -> bool {
-    matches!(c.kind.as_str(), "revolute" | "prismatic") && matches!(c.params.get("limits"), Some(crate::model::Value::Bool(true)))
+    c.kind == "clearance_joint"
+        || (matches!(c.kind.as_str(), "revolute" | "prismatic") && matches!(c.params.get("limits"), Some(crate::model::Value::Bool(true))))
 }
 
 /// Whether the project can run on a Chrono::Multicore system: Ok(number of colliding bodies) or
@@ -923,10 +1285,6 @@ pub fn multicore_compatible(project: &Project) -> Result<usize, String> {
             "floor" => colliders += 1,
             "body" if matches!(c.params.get("collide"), Some(crate::model::Value::Bool(true))) => colliders += 1,
             "granular" => {
-                let v = |k: &str| match c.params.get(k) {
-                    Some(crate::model::Value::Vec3(v)) => Some(*v),
-                    _ => None,
-                };
                 let num = |k: &str, d: f64| match c.params.get(k) {
                     Some(crate::model::Value::Num(v)) => *v,
                     _ => d,
@@ -935,7 +1293,13 @@ pub fn multicore_compatible(project: &Project) -> Result<usize, String> {
                     Some(crate::model::Value::Int(i)) => (*i).max(0) as usize,
                     _ => 8,
                 };
-                colliders += granular_centers(v("lo").unwrap_or([-0.2, -0.2, 0.0]), v("hi").unwrap_or([0.2, 0.2, 0.4]), num("radius", 0.02), layers, 1).len();
+                let (lo, hi, outcome) = geom_fill_bounds(project, c, 0, [-0.2, -0.2, 0.0], [0.2, 0.2, 0.4])
+                    .unwrap_or(([-0.2, -0.2, 0.0], [0.2, 0.2, 0.4], None));
+                let mut centers = granular_centers(lo, hi, num("radius", 0.02), layers, 1);
+                if let Some(ref o) = outcome {
+                    filter_centers_by_geom(&mut centers, &o.regions_3d);
+                }
+                colliders += centers.len();
             }
             _ => {}
         }
@@ -962,12 +1326,11 @@ pub fn use_multicore(project: &Project) -> bool {
 /// True when curved collision shapes can touch the boxes of the model (a collide-enabled body that is not a box, FE contact
 /// surfaces, particles, vehicles): slender boxes then collide as compounds of short segments (single-precision GJK against
 /// curved shapes loses accuracy on long shapes; box-box contact is exact at any aspect ratio and needs no split).
-fn curved_contacts(project: &Project) -> bool {
+fn curved_contacts(project: &Project, case: usize) -> bool {
     project.components.iter().any(|c| match c.kind.as_str() {
         "body" => {
             let on = matches!(c.params.get("collide"), Some(Value::Bool(true)));
-            let boxy = matches!(c.params.get("shape"), None) || matches!(c.params.get("shape"), Some(Value::Choice(s)) if s == "Box");
-            on && !boxy
+            on && c.geom.is_some() && !is_single_origin_box(project, c, case)
         }
         "particle_cloud" | "granular" | "peri_solid" => true,
         k if crate::vehicle::is_vehicle(k) => true,
@@ -978,6 +1341,15 @@ fn curved_contacts(project: &Project) -> bool {
 
 /// Builds the Chrono system for case `case` of the project.
 pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
+    assemble_impl(project, case, false)
+}
+
+/// Builds the Chrono system with live-overridable controls and vehicle inputs for real-time simulation.
+pub fn assemble_interactive(project: &Project, case: usize) -> Result<Built, String> {
+    assemble_impl(project, case, true)
+}
+
+fn assemble_impl(project: &Project, case: usize, interactive: bool) -> Result<Built, String> {
     // One assembly at a time (see run::assembly_lock): Chrono keeps the default collision envelope and margin as
     // process-wide values that every system constructor resets and every new collision shape reads, so two models
     // assembled at the same time (cases or tests running in parallel threads) could take each other's settings.
@@ -998,7 +1370,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
     // after the system is created (its constructor resets the defaults to those of its contact method) and before any
     // collision shape is created (Chrono::Vehicle models create theirs when they are initialized, later)
     crate::chrono::set_collision_envelope(project.study.collision_envelope, project.study.collision_margin);
-    sim.set_collision_split(curved_contacts(project));
+    sim.set_collision_split(curved_contacts(project, case));
     if multicore {
         // SMC: no envelope; NSC: a small one so contacts are found before they penetrate
         let env = if project.study.collision_envelope > 0.0 { project.study.collision_envelope } else if nsc { 0.005 } else { 0.0 };
@@ -1020,6 +1392,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         ground_shaft: None,
         frame_interfaces: HashMap::new(),
         reaction_shafts: HashMap::new(),
+        reaction_shafts_trans: HashMap::new(),
         max_body: -1,
         mp_solids: vec![],
         stress_parts: vec![],
@@ -1030,10 +1403,15 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         pts: vec![],
         body_half: HashMap::new(),
         body_shape: HashMap::new(),
+        body_iface_anchors: HashMap::new(),
+        connector_anchors: HashMap::new(),
         aux: HashMap::new(),
         resolved: vec![],
         analyses: vec![],
         vehicles: vec![],
+        interactive,
+        live_vehicles: vec![],
+        live_controls: vec![],
     };
     let mut targets: HashMap<(u32, String), Target> = HashMap::new();
     if multicore {
@@ -1068,24 +1446,146 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
             }
             "ground" => out.push(("frame".into(), Target::Ground)),
             "floor" => {
-                let h = p.num("height")?;
-                let s = p.num("size")?;
-                let id = cx.sim.body_add(&BodySpec {
-                    shape: 0,
-                    dims: [2.0 * s, 2.0 * s, 0.2],
-                    pos: [0.0, 0.0, h - 0.1],
+                let (friction, restitution, young, rolling_friction, spinning_friction) = (
+                    p.num("friction")?,
+                    p.num("restitution")?,
+                    p.num("young")?,
+                    p.num("rolling_friction")?,
+                    p.num("spinning_friction")?,
+                );
+                let mut spec = BodySpec {
                     fixed: true,
                     collide: true,
-                    friction: p.num("friction")?,
-                    restitution: p.num("restitution")?,
-                    young: p.num("young")?,
-                    rolling_friction: p.num("rolling_friction")?,
-                    spinning_friction: p.num("spinning_friction")?,
+                    friction,
+                    restitution,
+                    young,
+                    rolling_friction,
+                    spinning_friction,
                     ..Default::default()
-                })?;
+                };
+                let mut floor_vis: Option<Visual> = None;
+                let mut mesh_vis: Option<(Arc<TriSurf>, [f64; 3])> = None;
+                let mut extra_ifaces: Vec<(String, ([f64; 3], Option<[f64; 3]>))> = Vec::new();
+                let mut asset_iface_names: Vec<String> = Vec::new();
+
+                if let Some(gr) = &comp.geom {
+                    let asset = p
+                        .project
+                        .geometry(gr.asset_id)
+                        .ok_or_else(|| format!("{name}: references missing Geometry Asset #{}", gr.asset_id))?;
+                    let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+                    let mut fast_box = None;
+                    if asset.dim == crate::geom::GeomDim::D3
+                        && let Some(crate::geom::eval::EvaluatedPrimitive::Box { center, size, rot_deg }) = asset.single_primitive(&env)?
+                        && norm(rot_deg) < 1e-12
+                    {
+                        fast_box = Some((center, size));
+                    }
+                    let mut preview_opt = None;
+                    if let Some((ctr, sz)) = fast_box {
+                        spec.shape = 0;
+                        spec.dims = sz;
+                        spec.pos = ctr;
+                        floor_vis = Some(Visual::Floor {
+                            height: ctr[2] + 0.5 * sz[2],
+                            size: 0.5 * sz[0].max(sz[1]),
+                        });
+                    } else {
+                        let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&p.project.geometries))?;
+                        let prev = &outcome.preview;
+                        let mut lo = [f64::INFINITY; 3];
+                        let mut hi = [f64::NEG_INFINITY; 3];
+                        for v in &prev.verts {
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(v[k]);
+                                hi[k] = hi[k].max(v[k]);
+                            }
+                        }
+                        if asset.dim == crate::geom::GeomDim::D2 || prev.tris.is_empty() {
+                            if !lo[0].is_finite() {
+                                lo = [-5.0, -5.0, -0.2];
+                                hi = [5.0, 5.0, 0.0];
+                            }
+                            let wx = (hi[0] - lo[0]).max(0.1);
+                            let wy = (hi[1] - lo[1]).max(0.1);
+                            spec.shape = 0;
+                            spec.dims = [wx, wy, 0.2];
+                            spec.pos = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), hi[2] - 0.1];
+                            floor_vis = Some(Visual::Floor {
+                                height: hi[2],
+                                size: 0.5 * wx.max(wy),
+                            });
+                        } else {
+                            let obj_path = match outcome.brep_obj_path.clone() {
+                                Some(path) => path,
+                                None => crate::geom::eval::write_cached_obj(&prev.verts, &prev.tris, &prev.face_ids)?,
+                            };
+                            spec.shape = 5;
+                            spec.path = obj_path;
+                            spec.dims = [1.0, 0.0, 0.0];
+                            spec.pos = [0.0; 3];
+                            let ext = prev.verts.iter().flat_map(|q| q.iter()).fold(0.0f64, |m, x| m.max(x.abs()));
+                            let surf = Arc::new(TriSurf {
+                                verts: prev.verts.iter().map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]).collect(),
+                                tris: prev.tris.clone(),
+                            });
+                            mesh_vis = Some((surf, [ext * 0.6, 0.0, 0.0]));
+                        }
+                        preview_opt = Some(outcome.preview.clone());
+                    }
+                    for iface in &asset.interfaces {
+                        asset_iface_names.push(iface.name.clone());
+                        if iface.name != "frame" {
+                            if preview_opt.is_none()
+                                && iface.selectors.iter().any(|s| matches!(
+                                    s,
+                                    crate::geom::GeomSelector::CadFace { .. }
+                                        | crate::geom::GeomSelector::CadEdge { .. }
+                                        | crate::geom::GeomSelector::CadVertex { .. }
+                                        | crate::geom::GeomSelector::Plane { .. }
+                                        | crate::geom::GeomSelector::All
+                                ))
+                            {
+                                preview_opt = crate::geom::eval::eval_preview(asset, &env, Some(&p.project.geometries)).ok();
+                            }
+                            if let Some(anc) = resolve_geom_iface_anchor(iface, preview_opt.as_ref()) {
+                                let local_anc = sub(anc.0, spec.pos);
+                                extra_ifaces.push((iface.name.clone(), (local_anc, anc.1)));
+                            }
+                        }
+                    }
+                } else {
+                    spec.shape = 0;
+                    spec.dims = [10.0, 10.0, 0.2];
+                    spec.pos = [0.0, 0.0, -0.1];
+                    floor_vis = Some(Visual::Floor { height: 0.0, size: 5.0 });
+                }
+
+                let id = cx.sim.body_add(&spec)?;
                 cx.note_body(id);
                 out.push(("frame".into(), Target::Body(id)));
-                cx.visuals.push(Visual::Floor { height: h, size: s });
+                for iname in asset_iface_names {
+                    if iname != "frame" {
+                        out.push((iname, Target::Body(id)));
+                    }
+                }
+                for (iname, anc) in extra_ifaces {
+                    cx.body_iface_anchors.insert((comp.id, iname), anc);
+                }
+                if let Some(fv) = floor_vis {
+                    cx.visuals.push(fv);
+                } else if let Some((surf, vdims)) = mesh_vis {
+                    cx.visuals.push(Visual::Body {
+                        id,
+                        comp: comp.id,
+                        shape: 4,
+                        dims: vdims,
+                        offset: [0.0; 3],
+                        color: [190, 194, 200],
+                        name: name.into(),
+                        surf: Some(surf),
+                    });
+                }
                 // contact force the bodies resting on the floor exert on it
                 for (k, l) in ["x", "y", "z"].iter().enumerate() {
                     cx.ch(name, &format!("contact force {l}"), "N", Probe::BodyExt(id, 3 + k));
@@ -1094,24 +1594,81 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
             }
             "peri_solid" => {
                 let mat = PERI_MATERIALS.iter().position(|m| *m == p.choice("material")).unwrap_or(0) as i32;
-                let shape = if p.choice("shape") == "Sphere" { 1 } else { 0 };
-                let size = if shape == 1 { [p.num("radius")?, 0.0, 0.0] } else { p.vec3("size")? };
                 let pos = p.vec3("pos")?;
+                let quat = euler_quat(p.vec3("rot")?);
                 let mp = [p.num("E")?, p.num("damping")?, p.num("max_stretch")?, p.num("nu")?, p.num("k")?, p.num("r")?, p.num("viscosity")?, p.num("pstiff")?];
-                // a Fixed Support wired to the region interface clamps the particles inside the region box
-                let supported = project.connections.iter().any(|c| {
-                    let other = if c.a.comp == comp.id && c.a.interface == "region" { Some(c.b.comp) } else if c.b.comp == comp.id && c.b.interface == "region" { Some(c.a.comp) } else { None };
-                    other.and_then(|o| project.comp(o)).map(|o| o.kind == "fixed_support").unwrap_or(false)
-                });
-                let fix = if supported { Some((p.vec3("region_lo")?, p.vec3("region_hi")?)) } else { None };
                 let spacing = p.num("spacing")?;
-                let id = cx.sim.peri_add(mat, &mp, shape, size, pos, euler_quat(p.vec3("rot")?), spacing, p.num("density")?, p.num("horizon")?, p.num("collision")?, fix, p.vec3("vel")?, p.num("friction")?, p.num("young")?, p.boolean("gravity"))?;
+
+                let (shape, size, world_pos, world_quat, fix) = if let Some(gr) = &comp.geom {
+                    let asset = p
+                        .project
+                        .geometry(gr.asset_id)
+                        .ok_or_else(|| format!("{name}: references missing Geometry Asset #{}", gr.asset_id))?;
+                    let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+                    let mut outcome_opt: Option<Arc<crate::geom::eval::EvalOutcome>> = None;
+                    let (sh, sz, local_c, local_q) = match asset.single_primitive(&env)? {
+                        Some(crate::geom::eval::EvaluatedPrimitive::Sphere { center, radius }) => {
+                            (1, [radius, 0.0, 0.0], center, [1.0, 0.0, 0.0, 0.0])
+                        }
+                        Some(crate::geom::eval::EvaluatedPrimitive::Box { center, size, rot_deg }) => {
+                            (0, size, center, euler_quat(rot_deg))
+                        }
+                        _ => {
+                            let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&p.project.geometries))?;
+                            let (lo, hi) = outcome_bbox(&outcome, [-1.5, -0.75, -1.5], [1.5, 0.75, 1.5]);
+                            outcome_opt = Some(outcome);
+                            cx.log.push(format!("{name}: Chrono::Peridynamics currently seeds box/sphere domains; using Geometry Asset bounding box"));
+                            (0, [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], scale(add(lo, hi), 0.5), [1.0, 0.0, 0.0, 0.0])
+                        }
+                    };
+
+                    // Resolve any Fixed Support wired to a Geometry Interface on `peri_solid`
+                    let fixed_ifaces: Vec<String> = project
+                        .connections
+                        .iter()
+                        .filter_map(|c| {
+                            let (iname, other) = if c.a.comp == comp.id {
+                                (c.a.interface.clone(), c.b.comp)
+                            } else if c.b.comp == comp.id {
+                                (c.b.interface.clone(), c.a.comp)
+                            } else {
+                                return None;
+                            };
+                            project.comp(other).filter(|o| o.kind == "fixed_support").map(|_| iname)
+                        })
+                        .collect();
+                    let mut fix_box: Option<([f64; 3], [f64; 3])> = None;
+                    for iname in fixed_ifaces {
+                        if let Some(iface) = asset.interfaces.iter().find(|i| i.name == iname) {
+                            for sel in &iface.selectors {
+                                if outcome_opt.is_none() {
+                                    outcome_opt = Some(crate::geom::eval::eval_asset_cached(asset, &env, Some(&p.project.geometries))?);
+                                }
+                                if let Some((slo, shi)) = selector_bbox_local(sel, asset, outcome_opt.as_ref().unwrap(), spacing) {
+                                    let (wlo, whi) = transform_aabb(slo, shi, pos, quat);
+                                    fix_box = Some(match fix_box {
+                                        None => (wlo, whi),
+                                        Some((alo, ahi)) => (
+                                            [alo[0].min(wlo[0]), alo[1].min(wlo[1]), alo[2].min(wlo[2])],
+                                            [ahi[0].max(whi[0]), ahi[1].max(whi[1]), ahi[2].max(whi[2])],
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    (sh, sz, add(pos, qrot(quat, local_c)), qmul(quat, local_q), fix_box)
+                } else {
+                    (0, [3.0, 1.5, 3.0], pos, quat, None)
+                };
+
+                let id = cx.sim.peri_add(mat, &mp, shape, size, world_pos, world_quat, spacing, p.num("density")?, p.num("horizon")?, p.num("collision")?, fix, p.vec3("vel")?, p.num("friction")?, p.num("young")?, p.boolean("gravity"))?;
                 let n = cx.sim.peri_nodes(id).len();
                 cx.log.push(format!("{name}: {n} peridynamic nodes (spacing {spacing} m)"));
                 cx.clouds.push((-(id + 1), n));
                 let ext = if shape == 1 { [size[0]; 3] } else { [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0] };
-                cx.pts.push([pos[0] - ext[0], pos[1] - ext[1], pos[2] - ext[2]]);
-                cx.pts.push([pos[0] + ext[0], pos[1] + ext[1], pos[2] + ext[2]]);
+                cx.pts.push([world_pos[0] - ext[0], world_pos[1] - ext[1], world_pos[2] - ext[2]]);
+                cx.pts.push([world_pos[0] + ext[0], world_pos[1] + ext[1], world_pos[2] + ext[2]]);
                 cx.visuals.push(Visual::Particles { comp: comp.id, cloud: cx.clouds.len() - 1, radius: spacing * 0.45, color: palette(comp.id as usize), name: name.into() });
                 for (k, (l, u)) in [("nodes", "-"), ("bonds", "-"), ("broken bonds", "-"), ("mean node speed", "m/s"), ("max. node speed", "m/s"), ("broken bond fraction", "-")].iter().enumerate() {
                     cx.ch(name, l, u, Probe::Peri(id, k));
@@ -1120,22 +1677,27 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
             "particle_cloud" => {
                 let n = p.int("n")?.clamp(1, 100_000);
                 let r = p.num("radius")?;
-                let cloud = cx.sim.particles_add(n, p.vec3("lo")?, p.vec3("hi")?, r, p.num("density")?, p.num("friction")?, p.num("young")?, p.int("seed")?, p.num("rolling_friction")?, p.num("spinning_friction")?)?;
+                let (lo, hi, _) = geom_fill_bounds(project, comp, case, [-0.2, -0.2, 0.3], [0.2, 0.2, 0.8])?;
+                let cloud = cx.sim.particles_add(n, lo, hi, r, p.num("density")?, p.num("friction")?, p.num("young")?, p.int("seed")?, p.num("rolling_friction")?, p.num("spinning_friction")?)?;
                 cx.clouds.push((cloud, n as usize));
-                cx.pts.push(p.vec3("lo")?);
-                cx.pts.push(p.vec3("hi")?);
+                cx.pts.push(lo);
+                cx.pts.push(hi);
                 cx.visuals.push(Visual::Particles { comp: comp.id, cloud: cx.clouds.len() - 1, radius: r, color: palette(comp.id as usize), name: name.into() });
             }
             "granular" => {
-                let (lo, hi, r) = (p.vec3("lo")?, p.vec3("hi")?, p.num("radius")?);
+                let r = p.num("radius")?;
                 if r <= 0.0 {
                     return Err(format!("{name}: the sphere radius must be positive"));
                 }
+                let (lo, hi, outcome) = geom_fill_bounds(project, comp, case, [-0.2, -0.2, 0.0], [0.2, 0.2, 0.4])?;
                 let (friction, restitution, young) = (p.num("friction")?, p.num("restitution")?, p.num("young")?);
                 let (rolling_friction, spinning_friction) = (p.num("rolling_friction")?, p.num("spinning_friction")?);
-                let centers = granular_centers(lo, hi, r, p.int("layers")?.max(0) as usize, p.int("seed")? as u64);
+                let mut centers = granular_centers(lo, hi, r, p.int("layers")?.max(0) as usize, p.int("seed")? as u64);
+                if let Some(ref o) = outcome {
+                    filter_centers_by_geom(&mut centers, &o.regions_3d);
+                }
                 if centers.is_empty() {
-                    return Err(format!("{name}: the fill box is smaller than one sphere"));
+                    return Err(format!("{name}: the fill volume is smaller than one sphere"));
                 }
                 if p.boolean("bin") {
                     // floor below the fill box and four walls around it (fixed, contact enabled)
@@ -1176,241 +1738,287 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
             "conveyor" => {
                 let pos = p.vec3("pos")?;
                 let q = euler_quat(p.vec3("rot")?);
-                let (lx, ly, lz) = (p.num("lx")?, p.num("ly")?, p.num("lz")?);
-                cx.sim.conveyor_add(pos, q, lx, ly, lz, p.num("speed")?, p.num("friction")?)?;
+                let (lo, hi, _) = geom_fill_bounds(project, comp, case, [-1.0, -0.025, -0.25], [1.0, 0.025, 0.25])?;
+                let (lx, ly, lz) = ((hi[0] - lo[0]).max(1e-6), (hi[1] - lo[1]).max(1e-6), (hi[2] - lo[2]).max(1e-6));
+                let local_c = scale(add(lo, hi), 0.5);
+                let world_pos = add(pos, qrot(q, local_c));
+                cx.sim.conveyor_add(world_pos, q, lx, ly, lz, p.num("speed")?, p.num("friction")?)?;
                 cx.ch(name, "belt speed", "m/s", Probe::Value(p.num("speed")?));
                 // the belt itself is fixed: wiring to it is like wiring to ground
                 out.push(("frame".into(), Target::Ground));
-                let id = cx.sim.body_add(&BodySpec { shape: 0, dims: [lx, ly, lz], pos, quat: q, fixed: true, ..Default::default() })?;
+                if let Some(gr) = &comp.geom
+                    && let Some(asset) = p.project.geometry(gr.asset_id)
+                {
+                    for iface in &asset.interfaces {
+                        if iface.name != "frame" {
+                            out.push((iface.name.clone(), Target::Ground));
+                        }
+                    }
+                }
+                let id = cx.sim.body_add(&BodySpec { shape: 0, dims: [lx, ly, lz], pos: world_pos, quat: q, fixed: true, ..Default::default() })?;
                 cx.note_body(id);
                 cx.visuals.push(Visual::Body { id, comp: comp.id, shape: 0, dims: [lx, ly, lz], offset: [0.0; 3], color: [90, 90, 100], name: name.into(), surf: None });
             }
             "body" => {
-                let shape = body_shape_code(&p.choice("shape"));
                 let pos = p.vec3("pos")?;
                 let quat = euler_quat(p.vec3("rot")?);
-                let mut spec = BodySpec { shape, pos, quat, vel: p.vec3("vel")?, angvel: p.vec3("angvel")?, ..Default::default() };
-                let (vshape, vdims, half): (u8, [f64; 3], [f64; 3]);
+                let mass_mode_str = p.choice("mass_mode");
+                let mut spec = BodySpec {
+                    pos,
+                    quat,
+                    vel: p.vec3("vel")?,
+                    angvel: p.vec3("angvel")?,
+                    collide: p.boolean("collide"),
+                    friction: p.num("friction")?,
+                    restitution: p.num("restitution")?,
+                    young: p.num("young")?,
+                    rolling_friction: p.num("rolling_friction")?,
+                    spinning_friction: p.num("spinning_friction")?,
+                    fixed: p.boolean("fixed"),
+                    ..Default::default()
+                };
+                let (mut vshape, mut vdims, mut half): (u8, [f64; 3], [f64; 3]);
                 let mut surf = None;
-                match shape {
-                    0 => {
-                        let s = p.vec3("size")?;
-                        spec.dims = s;
-                        (vshape, vdims, half) = (0, s, scale(s, 0.5));
-                    }
-                    1 => {
-                        let r = p.num("radius")?;
-                        spec.dims = [r, 0.0, 0.0];
-                        (vshape, vdims, half) = (1, [r, 0.0, 0.0], [r; 3]);
-                    }
-                    2 => {
-                        let (r, l) = (p.num("radius")?, p.num("length")?);
-                        let ax = match p.choice("cyl_axis").as_str() {
-                            "X" => 0.0,
-                            "Y" => 1.0,
-                            _ => 2.0,
-                        };
-                        spec.dims = [r, l, ax];
-                        let mut h = [r; 3];
-                        h[ax as usize] = l * 0.5;
-                        (vshape, vdims, half) = (2, [r, l, ax], h);
-                    }
-                    3 => {
-                        let s = p.vec3("semi")?;
-                        spec.dims = s;
-                        (vshape, vdims, half) = (3, s, s);
-                    }
-                    4 | 5 => {
-                        let path = p.text("file");
-                        if path.is_empty() {
-                            return Err(format!("{name}: choose a geometry file"));
+                let mut set_com: Option<[f64; 3]> = None;
+                let mut extra_ifaces: Vec<(String, ([f64; 3], Option<[f64; 3]>))> = Vec::new();
+                let mut asset_iface_names: Vec<String> = Vec::new();
+
+                match comp.geom.as_ref().filter(|_| mass_mode_str != "Point mass") {
+                    None => {
+                        if comp.geom.is_none() && matches!(mass_mode_str.as_str(), "From density" | "Given mass (scaled inertia)") {
+                            return Err(format!("{name}: mass mode '{mass_mode_str}' requires a bound 3D Geometry Asset"));
                         }
-                        let sc = p.num("file_scale")?;
-                        let (v, t) = if shape == 4 {
-                            let pts = fe::io::read_points(&path)?;
-                            spec.pts = pts.iter().flat_map(|q| [q[0] * sc, q[1] * sc, q[2] * sc]).collect();
-                            (pts.iter().map(|q| [q[0] * sc, q[1] * sc, q[2] * sc]).collect::<Vec<_>>(), vec![])
+                        spec.shape = 6;
+                        spec.mass_mode = 2;
+                        spec.mass = p.num("mass")?;
+                        if mass_mode_str == "Point mass" {
+                            spec.inertia = [1e-3, 1e-3, 1e-3, 0.0, 0.0, 0.0];
                         } else {
-                            // Chrono reads OBJ: STL and CAD files are converted first
-                            spec.path = fe::io::surface_as_obj(&path).map_err(|e| format!("{name}: {e}"))?;
-                            spec.dims = [sc, 0.0, 0.0];
-                            let (v, t) = fe::io::read_surface(&path)?;
-                            (v.iter().map(|q| [q[0] * sc, q[1] * sc, q[2] * sc]).collect(), t)
+                            let i1 = p.vec3("inertia")?;
+                            let i2 = p.vec3("inertia_xy")?;
+                            spec.inertia = [i1[0], i1[1], i1[2], i2[0], i2[1], i2[2]];
+                        }
+                        (vshape, vdims, half) = (5, [0.02, 0.0, 0.0], [0.0; 3]);
+                        if let Some(gr) = &comp.geom
+                            && let Some(asset) = p.project.geometry(gr.asset_id)
+                        {
+                            for iface in &asset.interfaces {
+                                asset_iface_names.push(iface.name.clone());
+                            }
+                        }
+                    }
+                    Some(gr) => {
+                        let asset = p
+                        .project
+                        .geometry(gr.asset_id)
+                        .ok_or_else(|| format!("{name}: references missing Geometry Asset #{}", gr.asset_id))?;
+                    if asset.dim != crate::geom::GeomDim::D3 {
+                        return Err(format!("{name}: Geometry Asset '{}' must be 3D", asset.name));
+                    }
+                    let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+                    if !asset.features.iter().any(|f| f.enabled) {
+                        return Err(format!("{name}: Geometry Asset '{}' has no enabled features", asset.name));
+                    }
+
+                    let custom_com = if mass_mode_str == "Given mass, COM and inertia" {
+                        Some(p.vec3("com")?)
+                    } else {
+                        None
+                    };
+                    let allow_primitive = custom_com.is_none_or(|c| norm(c) < 1e-12);
+                    let mut matched_primitive = false;
+                    let mut preview_opt: Option<crate::geom::PreviewMesh> = None;
+                    (vshape, vdims, half) = (0, [0.0; 3], [0.0; 3]);
+
+                    if allow_primitive
+                        && let Some(prim) = asset.single_primitive(&env)?
+                    {
+                        match prim {
+                            crate::geom::eval::EvaluatedPrimitive::PointsCsv { path } => {
+                                let pts = fe::io::read_points(&path)?;
+                                let mut h = [0.0f64; 3];
+                                for q in &pts {
+                                    for k in 0..3 {
+                                        h[k] = h[k].max(q[k].abs());
+                                    }
+                                }
+                                let ext = h[0].max(h[1]).max(h[2]);
+                                spec.shape = 4;
+                                spec.pts = pts.into_iter().flat_map(|q| q).collect();
+                                (vshape, vdims, half) = (1, [ext * 0.6, 0.0, 0.0], h);
+                                matched_primitive = true;
+                            }
+                            crate::geom::eval::EvaluatedPrimitive::Box { center, size, rot_deg } => {
+                                if norm(center) < 1e-12 && norm(rot_deg) < 1e-12 {
+                                    spec.shape = 0;
+                                    spec.dims = size;
+                                    (vshape, vdims, half) = (0, size, scale(size, 0.5));
+                                    matched_primitive = true;
+                                }
+                            }
+                            crate::geom::eval::EvaluatedPrimitive::Sphere { center, radius } => {
+                                if norm(center) < 1e-12 {
+                                    spec.shape = 1;
+                                    spec.dims = [radius, 0.0, 0.0];
+                                    (vshape, vdims, half) = (1, [radius, 0.0, 0.0], [radius; 3]);
+                                    matched_primitive = true;
+                                }
+                            }
+                            crate::geom::eval::EvaluatedPrimitive::Cylinder { a, b, radius } => {
+                                let mid = scale(add(a, b), 0.5);
+                                let d = sub(b, a);
+                                let len = norm(d);
+                                if norm(mid) < 1e-12 && len > 1e-12 {
+                                    let ax = if (d[0].abs() / len) > 1.0 - 1e-9 {
+                                        Some(0.0)
+                                    } else if (d[1].abs() / len) > 1.0 - 1e-9 {
+                                        Some(1.0)
+                                    } else if (d[2].abs() / len) > 1.0 - 1e-9 {
+                                        Some(2.0)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(ax) = ax {
+                                        spec.shape = 2;
+                                        spec.dims = [radius, len, ax];
+                                        let mut h = [radius; 3];
+                                        h[ax as usize] = 0.5 * len;
+                                        (vshape, vdims, half) = (2, [radius, len, ax], h);
+                                        matched_primitive = true;
+                                    }
+                                }
+                            }
+                            crate::geom::eval::EvaluatedPrimitive::Ellipsoid { center, semi, rot_deg } => {
+                                if norm(center) < 1e-12 && norm(rot_deg) < 1e-12 {
+                                    spec.shape = 3;
+                                    spec.dims = semi;
+                                    (vshape, vdims, half) = (3, semi, semi);
+                                    matched_primitive = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if matched_primitive {
+                        spec.mass_mode = match mass_mode_str.as_str() {
+                            "Given mass (scaled inertia)" => 1,
+                            "Given mass and inertia" | "Given mass, COM and inertia" => 2,
+                            _ => 0,
                         };
+                        spec.density = p.num("density")?;
+                        spec.mass = p.num("mass")?;
+                        let i1 = p.vec3("inertia")?;
+                        let i2 = p.vec3("inertia_xy")?;
+                        spec.inertia = [i1[0], i1[1], i1[2], i2[0], i2[1], i2[2]];
+                    } else {
+                        let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&p.project.geometries))?;
+                        let prev = &outcome.preview;
+                        if prev.verts.is_empty() || prev.tris.is_empty() {
+                            return Err(format!("{name}: Geometry Asset '{}' produced an empty surface mesh", asset.name));
+                        }
+                        let obj_path = match outcome.brep_obj_path.clone() {
+                            Some(path) => path,
+                            None => crate::geom::eval::write_cached_obj(&prev.verts, &prev.tris, &prev.face_ids)?,
+                        };
+                        spec.shape = 5;
+                        spec.path = obj_path;
+                        spec.dims = [1.0, 0.0, 0.0];
                         let mut h = [0.0f64; 3];
-                        for q in &v {
+                        for q in &prev.verts {
                             for k in 0..3 {
                                 h[k] = h[k].max(q[k].abs());
                             }
                         }
-                        if !t.is_empty() {
-                            surf = Some(Arc::new(TriSurf { verts: v.iter().map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]).collect(), tris: t }));
-                        }
                         let ext = h[0].max(h[1]).max(h[2]);
-                        (vshape, vdims, half) = (if surf.is_some() { 4 } else { 1 }, [ext * 0.6, 0.0, 0.0], h);
+                        surf = Some(Arc::new(TriSurf {
+                            verts: prev.verts.iter().map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]).collect(),
+                            tris: prev.tris.clone(),
+                        }));
+                        (vshape, vdims, half) = (4, [ext * 0.6, 0.0, 0.0], h);
+
+                        spec.density = p.num("density")?;
+                        spec.mass = p.num("mass")?;
+                        let i1 = p.vec3("inertia")?;
+                        let i2 = p.vec3("inertia_xy")?;
+                        spec.inertia = [i1[0], i1[1], i1[2], i2[0], i2[1], i2[2]];
+                        match mass_mode_str.as_str() {
+                            "Given mass (scaled inertia)" => {
+                                if let Some(mp) = crate::geom::sync::derive_mass_props(prev, 1.0) {
+                                    let sc = spec.mass / mp.volume;
+                                    spec.mass_mode = 2;
+                                    spec.inertia = mp.inertia.map(|v| v * sc);
+                                    set_com = Some(mp.centroid);
+                                } else {
+                                    spec.mass_mode = 1;
+                                }
+                            }
+                            "Given mass and inertia" => {
+                                spec.mass_mode = 2;
+                            }
+                            "Given mass, COM and inertia" => {
+                                spec.mass_mode = 3;
+                                set_com = custom_com;
+                            }
+                            _ => {
+                                if let Some(mp) = crate::geom::sync::derive_mass_props(prev, spec.density) {
+                                    spec.mass_mode = 2;
+                                    spec.mass = mp.mass;
+                                    spec.inertia = mp.inertia;
+                                    set_com = Some(mp.centroid);
+                                } else {
+                                    spec.mass_mode = 0;
+                                }
+                            }
+                        }
+                        preview_opt = Some(outcome.preview.clone());
                     }
-                    _ => {
-                        spec.dims = [0.0; 3];
-                        (vshape, vdims, half) = (5, [0.02, 0.0, 0.0], [0.0; 3]);
+
+                    for iface in &asset.interfaces {
+                        asset_iface_names.push(iface.name.clone());
+                        if iface.name != "frame" {
+                            if preview_opt.is_none()
+                                && iface.selectors.iter().any(|s| matches!(
+                                    s,
+                                    crate::geom::GeomSelector::CadFace { .. }
+                                        | crate::geom::GeomSelector::CadEdge { .. }
+                                        | crate::geom::GeomSelector::CadVertex { .. }
+                                        | crate::geom::GeomSelector::Plane { .. }
+                                        | crate::geom::GeomSelector::All
+                                ))
+                            {
+                                preview_opt = crate::geom::eval::eval_preview(asset, &env, Some(&p.project.geometries)).ok();
+                            }
+                            if let Some(anc) = resolve_geom_iface_anchor(iface, preview_opt.as_ref()) {
+                                extra_ifaces.push((iface.name.clone(), anc));
+                            }
+                        }
+                    }
                     }
                 }
-                // an optional visual mesh replaces the drawn primitive (the collision shape is unchanged)
-                let (mut surf, mut vshape, mut vdims) = (surf, vshape, vdims);
-                let vis = if shape < 4 { p.text("vis_file") } else { String::new() };
-                if !vis.is_empty() {
-                    let (v, t) = fe::io::read_surface(&vis).map_err(|e| format!("{name}: {e}"))?;
-                    let ext = v.iter().flat_map(|q| q.iter()).fold(0.0f64, |m, x| m.max(x.abs()));
-                    surf = Some(Arc::new(TriSurf { verts: v.iter().map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]).collect(), tris: t }));
-                    (vshape, vdims) = (4, [ext * 0.6, 0.0, 0.0]);
-                }
-                spec.mass_mode = match p.choice("mass_mode").as_str() {
-                    "Given mass (scaled inertia)" => 1,
-                    "Given mass and inertia" => 2,
-                    "Given mass, COM and inertia" => 3,
-                    _ => 0,
-                };
-                if shape == 6 {
-                    spec.mass_mode = 2;
-                }
-                spec.density = p.num("density")?;
-                spec.mass = p.num("mass")?;
-                let i1 = p.vec3("inertia")?;
-                let i2 = p.vec3("inertia_xy")?;
-                spec.inertia = [i1[0], i1[1], i1[2], i2[0], i2[1], i2[2]];
-                spec.collide = p.boolean("collide");
-                spec.friction = p.num("friction")?;
-                spec.restitution = p.num("restitution")?;
-                spec.young = p.num("young")?;
-                spec.rolling_friction = p.num("rolling_friction")?;
-                spec.spinning_friction = p.num("spinning_friction")?;
-                spec.fixed = p.boolean("fixed");
+
                 let id = cx.sim.body_add(&spec).map_err(|e| format!("{name}: {e}"))?;
-                if spec.mass_mode == 3 {
-                    cx.sim.body_set_com(id, p.vec3("com")?).map_err(|e| format!("{name}: {e}"))?;
+                if let Some(com) = set_com
+                    && spec.shape == 5
+                {
+                    cx.sim.body_set_com(id, com).map_err(|e| format!("{name}: {e}"))?;
                 }
                 cx.note_body(id);
                 cx.pts.push(pos);
                 cx.body_half.insert(id, half);
                 cx.body_shape.insert(id, (vshape, vdims));
                 out.push(("frame".into(), Target::Body(id)));
+                for iname in asset_iface_names {
+                    if iname != "frame" {
+                        out.push((iname, Target::Body(id)));
+                    }
+                }
+                for (iname, anc) in extra_ifaces {
+                    cx.body_iface_anchors.insert((comp.id, iname), anc);
+                }
                 let color = palette(comp.id as usize);
                 cx.visuals.push(Visual::Body { id, comp: comp.id, shape: vshape, dims: vdims, offset: [0.0; 3], color, name: name.into(), surf });
                 cx.body_channels(name, id);
-            }
-            "beam" | "cable" => {
-                let mesh = cx.sim.mesh_add(true)?;
-                let a = p.vec3("a")?;
-                let b = p.vec3("b")?;
-                let nel = p.int("nel")?.max(1);
-                let (first, n) = if def.kind == "beam" {
-                    let circ = p.choice("section") == "Circular";
-                    let mat = [p.num("E")?, p.num("nu")?, p.num("rho")?, if circ { 1.0 } else { 0.0 }, p.num("wy")?, p.num("wz")?, p.num("alpha")?, p.num("beta")?];
-                    cx.sim.beam_add(mesh, nel, a, b, p.vec3("ydir")?, mat)?
-                } else {
-                    cx.sim.cable_add(mesh, nel, a, b, [p.num("E")?, p.num("rho")?, p.num("d")?, p.num("damping")?])?
-                };
-                let rot = def.kind == "beam";
-                cx.pts.push(a);
-                cx.pts.push(b);
-                out.push(("end A".into(), Target::Node(first, rot)));
-                out.push(("end B".into(), Target::Node(first + n - 1, rot)));
-                let nodes: Vec<i32> = (first..first + n).collect();
-                let pos: Vec<[f64; 3]> = nodes.iter().map(|i| {
-                    let q = cx.sim.node_get(*i);
-                    [q[0], q[1], q[2]]
-                }).collect();
-                let mut set = node_set(format!("{name}:all nodes"), nodes.clone(), pos, None, rot, false, false);
-                set.part_dim = 1;
-                set.segs = nodes.windows(2).map(|w| [w[0], w[1]]).collect();
-                set.section = Some(if def.kind == "beam" {
-                    (p.choice("section") == "Circular", p.num("wy")?, p.num("wz")?, p.vec3("ydir")?)
-                } else {
-                    (true, p.num("d")?, p.num("d")?, [0.0, 1.0, 0.0])
-                });
-                out.push(("all nodes".into(), Target::Set(Arc::new(set))));
-                let lines: Vec<[u32; 2]> = (0..n as u32 - 1).map(|i| [i, i + 1]).collect();
-                cx.visuals.push(Visual::Mesh {
-                    comp: comp.id,
-                    src: crate::assemble::NodeSrc::Global,
-                    nodes: Arc::new(nodes),
-                    tris: Arc::new(vec![]),
-                    tri_elem: Arc::new(vec![]),
-                    lines: Arc::new(lines),
-                    color: if rot { [90, 200, 110] } else { [230, 200, 80] },
-                    name: name.into(),
-                    stress: None,
-                    scalar: false,
-                    efield: None,
-                });
-                cx.node_disp_channels(name, "end B", first + n - 1);
-                cx.node_disp_channels(name, "mid-span", first + n / 2);
-                builder_section_channels(&mut cx, name, def.kind == "cable");
-            }
-            "plate" => {
-                let mesh = cx.sim.mesh_add(true)?;
-                let o = p.vec3("origin")?;
-                let (lx, ly) = (p.num("lx")?, p.num("ly")?);
-                let (nx, ny) = (p.int("nx")?.max(1), p.int("ny")?.max(1));
-                let mat = [p.num("t")?, p.num("E")?, p.num("nu")?, p.num("rho")?, p.num("damping")?];
-                let (first, _) = cx.sim.plate_add(mesh, o, lx, ly, nx, ny, mat)?;
-                // the plate's elements are the last registered part (element k = i·ny + j, like the visual quads)
-                cx.stress_parts.push((cx.sim.part_count() - 1, (nx * ny) as usize));
-                let plate_stress = cx.stress_parts.len() - 1;
-                cx.pts.push(o);
-                cx.pts.push([o[0] + lx, o[1] + ly, o[2]]);
-                let id = |i: i32, j: i32| first + i * (ny + 1) + j;
-                let loc = |i: i32, j: i32| (i * (ny + 1) + j) as u32;
-                let posf = |i: i32, j: i32| [o[0] + lx * i as f64 / nx as f64, o[1] + ly * j as f64 / ny as f64, o[2]];
-                let edges: [(&str, Vec<(i32, i32)>); 4] = [
-                    ("edge x0", (0..=ny).map(|j| (0, j)).collect()),
-                    ("edge x1", (0..=ny).map(|j| (nx, j)).collect()),
-                    ("edge y0", (0..=nx).map(|i| (i, 0)).collect()),
-                    ("edge y1", (0..=nx).map(|i| (i, ny)).collect()),
-                ];
-                for (interface, ij) in edges {
-                    let mut set = node_set(format!("{name}:{interface}"), ij.iter().map(|(i, j)| id(*i, *j)).collect(), ij.iter().map(|(i, j)| posf(*i, *j)).collect(), None, true, false, false);
-                    set.part_dim = 2;
-                    out.push((interface.into(), Target::Set(Arc::new(set))));
-                }
-                // whole surface: facets = elements (normal +Z)
-                let mut all = vec![];
-                let mut allp = vec![];
-                for i in 0..=nx {
-                    for j in 0..=ny {
-                        all.push(id(i, j));
-                        allp.push(posf(i, j));
-                    }
-                }
-                let mut surf = node_set(format!("{name}:surface"), all.clone(), allp, None, true, false, false);
-                surf.part_dim = 2;
-                surf.section = Some((false, p.num("t")?, 0.0, [0.0; 3]));
-                let da = lx / nx as f64 * ly / ny as f64;
-                let mut tris = vec![];
-                for i in 0..nx {
-                    for j in 0..ny {
-                        surf.facets.push((vec![id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)], [0.0, 0.0, da]));
-                        tris.push([loc(i, j), loc(i + 1, j), loc(i + 1, j + 1)]);
-                        tris.push([loc(i, j), loc(i + 1, j + 1), loc(i, j + 1)]);
-                    }
-                }
-                out.push(("surface".into(), Target::Set(Arc::new(surf))));
-                let ne = tris.len() as u32 / 2;
-                cx.visuals.push(Visual::Mesh {
-                    comp: comp.id,
-                    src: NodeSrc::Global,
-                    nodes: Arc::new(all),
-                    tri_elem: Arc::new((0..ne).flat_map(|e| [e, e]).collect()),
-                    tris: Arc::new(tris),
-                    lines: Arc::new(vec![]),
-                    color: [150, 180, 210],
-                    name: name.into(),
-                    stress: Some(plate_stress),
-                    scalar: false,
-                    efield: None,
-                });
-                cx.node_disp_channels(name, "center", id(nx / 2, ny / 2));
-                cx.node_disp_channels(name, "corner (x1,y1)", id(nx, ny));
-                stress_channels(&mut cx, name, plate_stress);
             }
             "fe_line" | "fe_shell" | "fe_solid" => {
                 out = fe_part(&mut cx, comp, &p).map_err(|e| format!("{name}: {e}"))?;
@@ -1479,7 +2087,7 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         let label = |i: usize| plabel(&all_interfaces[i]);
         match dom {
             // acoustic models are not Chrono items: they are read by the WBM analysis
-            Domain::Acoustic | Domain::Electric | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant | Domain::Valvetrain => {}
+            Domain::Acoustic | Domain::Electric | Domain::Magnetic | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant | Domain::Valvetrain => {}
             Domain::Mech => {
                 let primary = owners
                     .iter()
@@ -1547,6 +2155,26 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
                 };
                 for i in connectors {
                     refs.insert(key(i), r.clone());
+                }
+                if let Some((_, Target::Body(b))) = &primary {
+                    let mut owner_world_anchor: Option<([f64; 3], Option<[f64; 3]>)> = None;
+                    for (oi, _) in &owners {
+                        let ok = key(*oi);
+                        if let Some((lpos, lax)) = cx.body_iface_anchors.get(&ok).copied() {
+                            let s = cx.sim.body_get(*b);
+                            let bpos = [s[0], s[1], s[2]];
+                            let bquat = [s[3], s[4], s[5], s[6]];
+                            owner_world_anchor = Some((add(bpos, qrot(bquat, lpos)), lax.map(|ax| qrot(bquat, ax))));
+                            break;
+                        }
+                    }
+                    if let Some(anc) = owner_world_anchor {
+                        for i in &g {
+                            if !targets.contains_key(&key(*i)) {
+                                cx.connector_anchors.insert(key(*i), anc);
+                            }
+                        }
+                    }
                 }
             }
             Domain::Shaft => {
@@ -1631,9 +2259,38 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
     let cfd = crate::cfd::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &set_interfaces, &mut thermal)?;
     // refrigerant loops, coupled to the thermal network (heat exchanger and sensor interfaces) and the compressor shafts
     let refrig = crate::refrig::link::build(&mut cx, project, case, &shaft_interfaces, &mut thermal)?;
+    // magnetics solver (0D reluctance + 2D/axi/3D FEA), coupled to circuits, Chrono shafts/bodies/FEA, and thermal
+    let mut mag = crate::mag::link::build(
+        &mut cx,
+        project,
+        case,
+        &shaft_interfaces,
+        &mech_interfaces,
+        &set_interfaces,
+        &mut thermal,
+        &circuit,
+        circuit.as_ref().map(|r| r.mag_ports.as_slice()).unwrap_or(&[]),
+    )?;
+    if let Some(m) = mag.as_mut() {
+        m.push_forces_to_chrono(&mut cx.sim)?;
+    }
     // control blocks (PID) across the solvers
     let control = crate::control::build(&mut cx, project, case)?;
-    if (cfd.is_some() || refrig.is_some() || valvetrain.is_some()) && cx.max_body < 0 {
+    if cx.interactive {
+        register_domain_live_controls(
+            &mut cx,
+            project,
+            case,
+            circuit.as_ref(),
+            control.as_ref(),
+            gas.as_ref(),
+            thermal.as_ref(),
+            refrig.as_ref(),
+            valvetrain.as_ref(),
+            cfd.as_ref(),
+        );
+    }
+    if (cfd.is_some() || refrig.is_some() || valvetrain.is_some() || mag.is_some()) && cx.max_body < 0 {
         // keeps the Chrono clock running for a model without bodies
         cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
     }
@@ -1677,8 +2334,11 @@ pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
         gas,
         cfd,
         refrig,
+        mag,
         valvetrain,
         control,
+        live_vehicles: cx.live_vehicles,
+        live_controls: cx.live_controls,
     })
 }
 
@@ -1733,23 +2393,29 @@ fn section_channels(cx: &mut Ctx, name: &str, pid: i32, code: i32) {
     }
 }
 
-/// Section resultant channels of the simple beam / cable kinds: their elements are the last registered part.
-fn builder_section_channels(cx: &mut Ctx, name: &str, cable: bool) {
-    let pid = cx.sim.part_count() - 1;
-    if pid >= 0 {
-        section_channels(cx, name, pid, if cable { 6 } else { 0 });
-    }
-}
-
 fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(String, Target)>, String> {
     let name = comp.name.as_str();
-    let part = comp.fe.clone().ok_or("the part has no geometry")?;
+    let gr = comp.geom.as_ref().ok_or("the part has no bound Geometry Asset")?;
+    let asset = p
+        .project
+        .geometry(gr.asset_id)
+        .ok_or_else(|| format!("references missing Geometry Asset #{}", gr.asset_id))?;
+    let expected_dim = match comp.kind.as_str() {
+        "fe_line" => crate::geom::GeomDim::D1,
+        "fe_shell" => crate::geom::GeomDim::D2,
+        _ => crate::geom::GeomDim::D3,
+    };
+    if asset.dim != expected_dim {
+        return Err(format!("Geometry Asset '{}' is {} which does not match {}", asset.name, asset.dim.name(), comp.kind));
+    }
+    let part_dim = asset.dim.to_part_dim();
+
     let label = p.choice("element");
     let info = fe::elem_info(&label).ok_or_else(|| format!("unknown element type '{label}'"))?;
-    if info.dim != part.dim {
+    if info.dim != part_dim {
         return Err(format!("element type '{label}' does not match the part dimension"));
     }
-    let physics = if part.dim == PartDim::Solid { p.choice("physics") } else { "Elastic (corotational / ANCF)".into() };
+    let physics = if part_dim == PartDim::Solid { p.choice("physics") } else { "Elastic (corotational / ANCF)".into() };
     let mp_mode = match physics.as_str() {
         "Thermal (multiphysics)" => Some(0),
         "Thermo-elastic (multiphysics)" => Some(1),
@@ -1770,13 +2436,106 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
     if !scalar && code == 47 {
         return Err("Tetra 4_P is a scalar-field element: choose a 'Scalar field' physics".into());
     }
-    let mpar = MeshParams { shape, size: p.num("size")?, min_size: p.num("min_size")?, growth: p.num("growth")? };
-    let mut mesh = fe::mesh(&part, &mpar)?;
+
+    let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+    let mut spec = asset.effective_mesh_spec();
+    if !spec.enabled {
+        return Err(format!("meshing is disabled on Geometry Asset '{}'", asset.name));
+    }
+    let target_shape = if mp_mode.is_some() || scalar { shape.linear() } else { shape };
+    if let Some(orig) = &asset.mesh_spec
+        && orig.shape != target_shape
+    {
+        cx.log.push(format!(
+            "{name}: Geometry Asset '{}' MeshSpec shape ({:?}) differs from component element '{label}' ({:?}); meshing with {:?}",
+            asset.name, orig.shape, target_shape, target_shape
+        ));
+    }
+    spec.shape = target_shape;
+
+    let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&p.project.geometries))?;
+    let full_mesh = crate::geom::mesh::mesh_asset_with_spec(
+        asset,
+        &spec,
+        &env,
+        Some(&p.project.geometries),
+        None,
+    )?;
     // hexahedra that are invalid at a Gauss point (det J ≤ 0) would give a wrong stiffness and mass: stop (the model check reports
     // the same from the latest mesh)
-    if let Some(w) = mesh.warnings.iter().find(|w| w.starts_with("invalid hexahedra")) {
+    if let Some(w) = full_mesh.warnings.iter().find(|w| w.starts_with("invalid hexahedra")) {
         return Err(format!("{name}: mesh: {w}"));
     }
+
+    let mut resolved = crate::geom::mesh::resolve_interfaces(
+        &full_mesh,
+        asset,
+        Some(&outcome.preview),
+    )?;
+
+    let mut mesh = full_mesh;
+    if let Some(ref reg_name) = gr.region
+        && !reg_name.trim().is_empty()
+    {
+        let rid = asset
+            .region_index(Some(reg_name))
+            .ok_or_else(|| format!("region '{}' not found on Geometry Asset '{}'", reg_name, asset.name))?;
+        let needs_filter = mesh.regions_present().len() > 1
+            || (0..mesh.elems.len()).any(|ei| mesh.elem_region_of(ei) != rid);
+        if needs_filter {
+            let mut old_to_new = vec![u32::MAX; mesh.nodes.len()];
+            let mut new_nodes = Vec::new();
+            let mut new_elems = Vec::new();
+            for (ei, e) in mesh.elems.iter().enumerate() {
+                if mesh.elem_region_of(ei) == rid {
+                    let mut ne = Vec::with_capacity(e.len());
+                    for &n in e {
+                        let ni = n as usize;
+                        if old_to_new[ni] == u32::MAX {
+                            old_to_new[ni] = new_nodes.len() as u32;
+                            new_nodes.push(mesh.nodes[ni]);
+                        }
+                        ne.push(old_to_new[ni]);
+                    }
+                    new_elems.push(ne);
+                }
+            }
+            if new_elems.is_empty() {
+                return Err(format!("region '{}' contains no elements", reg_name));
+            }
+            let n_elems = new_elems.len();
+            let mut sub = fe::Mesh {
+                nodes: new_nodes,
+                elems: new_elems,
+                shape: mesh.shape,
+                elem_region: vec![rid; n_elems],
+                warnings: mesh.warnings.clone(),
+                ..Default::default()
+            };
+            sub.finalize();
+            let nc = sub.shape.linear().faces().first().map(|f| f.len()).unwrap_or(1).max(1);
+            for ri in &mut resolved {
+                let mut mapped_nodes: Vec<u32> = ri
+                    .nodes
+                    .iter()
+                    .filter_map(|&n| old_to_new.get(n as usize).copied().filter(|&x| x != u32::MAX))
+                    .collect();
+                mapped_nodes.sort_unstable();
+                mapped_nodes.dedup();
+                let nset: std::collections::HashSet<u32> = mapped_nodes.iter().copied().collect();
+                let mut mapped_facets = Vec::new();
+                for (fi, f) in sub.bfaces.iter().enumerate() {
+                    if f.nodes[..nc].iter().all(|n| nset.contains(n)) {
+                        mapped_facets.push(fi);
+                    }
+                }
+                ri.nodes = mapped_nodes;
+                ri.facets = mapped_facets;
+            }
+            mesh = Arc::new(sub);
+        }
+    }
+
     if code == 24 {
         let mut m = (*mesh).clone();
         if bst_parallel_diagonals(&mut m) > 0 {
@@ -1817,13 +2576,14 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
             conn.extend(e.iter().map(|x| *x as i32));
         }
     }
-    // connection areas
-    // nodes and boundary facets of each area (facets: whole facets of the surface patches it covers)
-    let area_sel: Vec<(Vec<u32>, Vec<usize>)> = part.areas.iter().map(|a| mesh.select_area(a, part.dim)).collect();
-    let area_nodes: Vec<Vec<u32>> = area_sel.iter().map(|s| s.0.clone()).collect();
-    for (a, n) in part.areas.iter().zip(&area_nodes) {
-        if n.is_empty() {
-            cx.log.push(format!("{name}: connection area '{}' contains no nodes", a.name));
+    // geometry interfaces (nodes and boundary/region-interface facets)
+    let rb_facets = mesh.region_boundary_facets();
+    for ri in &resolved {
+        for w in &ri.unmapped_overrides {
+            cx.log.push(format!("{name}: interface '{}': {w}", ri.name));
+        }
+        if ri.nodes.is_empty() {
+            cx.log.push(format!("{name}: geometry interface '{}' contains no nodes", ri.name));
         }
     }
     let reduce = p.boolean("reduce") && mp_mode.is_none() && !scalar;
@@ -1833,11 +2593,13 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
     }
     let gravity = p.boolean("gravity");
     let mut boundary = vec![0i32; mesh.nodes.len()];
-    for n in area_nodes.iter().flatten() {
-        boundary[*n as usize] = 1;
+    for ri in &resolved {
+        for &n in &ri.nodes {
+            boundary[n as usize] = 1;
+        }
     }
     // material vector
-    let mat: Vec<f64> = match part.dim {
+    let mat: Vec<f64> = match part_dim {
         PartDim::Line => {
             let y = p.vec3("ydir")?;
             if label.starts_with("ANCF beam") && p.choice("section") == "Circular" {
@@ -1921,16 +2683,16 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
     } else {
         let mesh_id = if reduce {
             let method = if p.choice("reduction") == "Herting" { 1 } else { 0 };
-            if area_nodes.iter().all(|a| a.is_empty()) {
-                return Err("modal reduction needs at least one connection area (boundary nodes)".into());
+            if resolved.iter().all(|ri| ri.nodes.is_empty()) {
+                return Err("modal reduction needs at least one geometry interface (boundary nodes)".into());
             }
             cx.log.push(format!("{name}: reduced with Chrono::Modal ({} modes, {})", p.int("n_modes")?, p.choice("reduction")));
-            cx.sim.mesh_add_modal(gravity, p.int("n_modes")?, method, 0.0, if part.dim == PartDim::Solid { p.num("beta")? } else { 0.0 })?
+            cx.sim.mesh_add_modal(gravity, p.int("n_modes")?, method, 0.0, if part_dim == PartDim::Solid { p.num("beta")? } else { 0.0 })?
         } else {
             cx.sim.mesh_add(gravity)?
         };
         let (first, n, pid) = cx.sim.fe_part_add(mesh_id, code, &xyz, Some(&dirs), if reduce { Some(&boundary) } else { None }, &conn, npe, &mat)?;
-        if part.dim == PartDim::Line {
+        if part_dim == PartDim::Line {
             let v0 = p.vec3("vel")?;
             if v0 != [0.0; 3] {
                 cx.sim.nodes_set_vel(first, n, v0)?;
@@ -1992,7 +2754,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
     let thermal = mp_mode.map(|m| m <= 1).unwrap_or(false) || (scalar && !physics.contains("electro"));
     // per-node volume shares (scalar heat sources)
     let mut node_vol = vec![0.0; mesh.nodes.len()];
-    if part.dim == PartDim::Solid {
+    if part_dim == PartDim::Solid {
         for e in &mesh.elems {
             let q = |k: usize| mesh.nodes[e[k] as usize];
             let v = match shape.linear() {
@@ -2008,24 +2770,24 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         }
     }
     let mut out = vec![];
-    for ((a, nodes), (_, area_facets)) in part.areas.iter().zip(&area_nodes).zip(&area_sel) {
-        let ids: Vec<i32> = nodes.iter().map(|n| gid[*n as usize]).collect();
+    for ri in &resolved {
+        let ids: Vec<i32> = ri.nodes.iter().map(|n| gid[*n as usize]).collect();
         if ids.len() == 1 && mp.is_none() && !scalar {
-            out.push((a.name.clone(), Target::Node(ids[0], rot)));
+            out.push((ri.name.clone(), Target::Node(ids[0], rot)));
             continue;
         }
-        let pos: Vec<[f64; 3]> = nodes.iter().map(|n| mesh.nodes[*n as usize]).collect();
-        let mut s = node_set(format!("{name}:{}", a.name), ids, pos, mp, rot, scalar, thermal);
-        s.node_vol = nodes.iter().map(|n| node_vol[*n as usize]).collect();
-        s.part_dim = match part.dim {
+        let pos: Vec<[f64; 3]> = ri.nodes.iter().map(|n| mesh.nodes[*n as usize]).collect();
+        let mut s = node_set(format!("{name}:{}", ri.name), ids, pos, mp, rot, scalar, thermal);
+        s.node_vol = ri.nodes.iter().map(|n| node_vol[*n as usize]).collect();
+        s.part_dim = match part_dim {
             PartDim::Line => 1,
             PartDim::Shell => 2,
             PartDim::Solid => 3,
         };
-        let set: std::collections::HashSet<u32> = nodes.iter().copied().collect();
-        match part.dim {
+        let set: std::collections::HashSet<u32> = ri.nodes.iter().copied().collect();
+        match part_dim {
             PartDim::Solid => {
-                for f in area_facets.iter().map(|i| &mesh.bfaces[*i]) {
+                for f in ri.facets.iter().filter_map(|i| rb_facets.get(*i)) {
                     s.facets.push((f.nodes.iter().map(|n| gid[*n as usize]).collect(), mesh.facet_area(f)));
                     let nc = if shape.linear() == ElemShape::Tet4 { 3 } else { 4 };
                     s.facet_elems.push((f.elem as i32, f.nodes[..nc].iter().map(|n| *n as i32).collect()));
@@ -2061,11 +2823,11 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
                 };
             }
         }
-        out.push((a.name.clone(), Target::Set(Arc::new(s))));
+        out.push((ri.name.clone(), Target::Set(Arc::new(s))));
     }
     // visual
     let mut tri_elem = vec![];
-    match part.dim {
+    match part_dim {
         PartDim::Solid => {
             for f in &mesh.bfaces {
                 let k = if shape.linear() == ElemShape::Tet4 { 1 } else { 2 };
@@ -2084,7 +2846,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P) -> Result<Vec<(S
         }
         PartDim::Line => {}
     }
-    let color = match part.dim {
+    let color = match part_dim {
         PartDim::Line => [90, 200, 110],
         PartDim::Shell => [150, 180, 210],
         PartDim::Solid => [170, 170, 200],
@@ -2179,15 +2941,28 @@ fn attach(cx: &mut Ctx, primary: FrameRef, t: &Target) -> Result<(), String> {
 }
 
 /// Location (and axis) of a joint-like connector between frames a and b.
-fn resolve_location(cx: &mut Ctx, p: &P, a: FrameRef, b: FrameRef, default_axis: [f64; 3]) -> Result<([f64; 3], [f64; 3]), String> {
+fn resolve_location(cx: &mut Ctx, p: &P, iface_a: &str, iface_b: &str, a: FrameRef, b: FrameRef, default_axis: [f64; 3]) -> Result<([f64; 3], [f64; 3]), String> {
     let ea = cx.extent(a);
     let eb = cx.extent(b);
     let mode = p.choice("loc_mode");
+    let anc_a = cx.connector_anchors.get(&(p.comp.id, iface_a.to_string())).copied();
+    let anc_b = cx.connector_anchors.get(&(p.comp.id, iface_b.to_string())).copied();
     let pos = match mode.as_str() {
         "Absolute" => p.vec3("pos")?,
         "Relative to A" => add(ea.pos, qrot(ea.quat, p.vec3("offset")?)),
         "Relative to B" => add(eb.pos, qrot(eb.quat, p.vec3("offset")?)),
-        _ => auto_location(a, b, &ea, &eb),
+        "Interface" => match (anc_a, anc_b) {
+            (Some((pa, _)), Some((pb, _))) => scale(add(pa, pb), 0.5),
+            (Some((pa, _)), None) => pa,
+            (None, Some((pb, _))) => pb,
+            (None, None) => auto_location(a, b, &ea, &eb),
+        },
+        _ => match (anc_a, anc_b) {
+            (Some((pa, _)), Some((pb, _))) => scale(add(pa, pb), 0.5),
+            (Some((pa, _)), None) => pa,
+            (None, Some((pb, _))) => pb,
+            (None, None) => auto_location(a, b, &ea, &eb),
+        },
     };
     let axis = if p.comp.params.contains_key("axis") || library::def(&p.comp.kind).and_then(|d| d.param("axis")).is_some() {
         let ax = p.vec3("axis")?;
@@ -2197,7 +2972,7 @@ fn resolve_location(cx: &mut Ctx, p: &P, a: FrameRef, b: FrameRef, default_axis:
             _ => ax,
         }
     } else {
-        default_axis
+        anc_a.and_then(|(_, ax)| ax).or_else(|| anc_b.and_then(|(_, ax)| ax)).unwrap_or(default_axis)
     };
     Ok((pos, axis))
 }
@@ -2343,10 +3118,10 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
         }
         "joint_brake" | "clearance_joint" => {
             let (a, b) = (frame(cx, "A")?, frame(cx, "B")?);
-            let (pos, axis) = resolve_location(cx, p, a, b, [0.0, 0.0, 1.0])?;
+            let (pos, axis) = resolve_location(cx, p, "A", "B", a, b, [0.0, 0.0, 1.0])?;
             let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
             let id = if def.kind == "joint_brake" {
-                let f = cx.func(&p.func("modulation"))?;
+                let f = cx.func_live(p.project, comp.id, name, def.kind, "modulation", "Brake", "-", 0.0, 1.0, false, &p.func("modulation"))?;
                 cx.sim.lock_link_add(0, ia, ib, pos, pos, axis, &[p.num("tmax")?, p.num("stick")?], f, &[])?
             } else {
                 cx.sim.lock_link_add(1, ia, ib, pos, pos, axis, &[p.num("clearance")?, p.num("diameter")?, p.num("friction")?, p.num("restitution")?], -1, &[])?
@@ -2363,7 +3138,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             let (fa, fb) = (frame(cx, "A")?, frame(cx, "B")?);
             let (pa, pb) = two_points(cx, p, fa, fb)?;
             let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
-            let f = cx.func(&p.func("fn"))?;
+            let f = cx.func_live(p.project, comp.id, name, def.kind, "fn", "Displacement", "m", -1.0, 1.0, true, &p.func("fn"))?;
             let id = cx.sim.lock_link_add(2, ia, ib, pa, pb, [0.0, 0.0, 1.0], &[p.num("offset")?], f, &[])?;
             cx.reaction_channels(name, id, true);
             if let (Some(a), Some(b)) = (cx.anchor(FrameRef::Body(ia), pa), cx.anchor(FrameRef::Body(ib), pb)) {
@@ -2379,7 +3154,11 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             }
             let (ia, ib) = (body(cx, "A (follower)")?, body(cx, "B (curve)")?);
             let pa = p.vec3("pa")?;
-            let (ty, f) = if def.kind == "point_spline" { (3, -1) } else { (4, cx.func(&p.func("fn"))?) };
+            let (ty, f) = if def.kind == "point_spline" {
+                (3, -1)
+            } else {
+                (4, cx.func_live(p.project, comp.id, name, def.kind, "fn", "Trajectory s(t)", "-", 0.0, 1.0, true, &p.func("fn"))?)
+            };
             let id = cx.sim.lock_link_add(ty, ia, ib, pa, pa, [0.0, 0.0, 1.0], &[], f, &pts)?;
             cx.reaction_channels(name, id, true);
             for w in pts.windows(2) {
@@ -2400,7 +3179,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             let lin = def.kind == "motor_driveline_lin";
             let (pa, pb) = if lin { ("slider", "guide") } else { ("rotor", "stator") };
             let (a, b) = (frame(cx, pa)?, frame(cx, pb)?);
-            let (pos, axis) = resolve_location(cx, p, a, b, if lin { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] })?;
+            let (pos, axis) = resolve_location(cx, p, pa, pb, a, b, if lin { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] })?;
             let (s1, s2, s3) = if lin {
                 (shaft("slider shaft").unwrap_or(-1), shaft("guide shaft").unwrap_or(-1), shaft("guide rot. shaft").unwrap_or(-1))
             } else {
@@ -2484,7 +3263,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
     };
     if let Some(jt) = joint_type {
         let (a, b) = (frame(cx, "A")?, frame(cx, "B")?);
-        let (pos, axis) = resolve_location(cx, p, a, b, [0.0, 0.0, 1.0])?;
+        let (pos, axis) = resolve_location(cx, p, "A", "B", a, b, [0.0, 0.0, 1.0])?;
         let extra: Vec<f64> = match jt {
             10 => vec![p.num("distance")?],
             16 => ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|k| p.boolean(k) as i32 as f64).collect(),
@@ -2537,7 +3316,11 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             let (pa, pb) = two_points(cx, p, fa, fb)?;
             let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
             let f = p.func("force");
-            let fid = cx.func_or(&f, 0.0)?;
+            let fid = if f != (FnSpec::Const { v: 0.0 }) || crate::control::drives(p.project, name, "force") {
+                cx.func_live(p.project, comp.id, name, def.kind, "force", "Actuator force", "N", -100.0, 100.0, false, &f)?
+            } else {
+                cx.func_or(&f, 0.0)?
+            };
             let fd = if p.choice("law") == "Nonlinear table" { cx.func(&p.func("f_defl"))? } else { -1 };
             let id = cx.sim.tsda_add(ia, ib, pa, pb, p.num("k")?, p.num("c")?, p.num("l0")?, fid, fd)?;
             cx.ch(name, "length", "m", Probe::Item(id, 0));
@@ -2552,13 +3335,17 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
         }
         "rsda" | "bushing" | "screw" => {
             let (fa, fb) = (frame(cx, "A")?, frame(cx, "B")?);
-            let (pos, axis) = resolve_location(cx, p, fa, fb, [0.0, 0.0, 1.0])?;
+            let (pos, axis) = resolve_location(cx, p, "A", "B", fa, fb, [0.0, 0.0, 1.0])?;
             let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
             cx.resolved.push((comp.id, "location".into(), pos));
             match def.kind {
                 "rsda" => {
                     let f = p.func("torque");
-                    let fid = cx.func_or(&f, 0.0)?;
+                    let fid = if f != (FnSpec::Const { v: 0.0 }) || crate::control::drives(p.project, name, "torque") {
+                        cx.func_live(p.project, comp.id, name, def.kind, "torque", "Actuator torque", "N·m", -50.0, 50.0, false, &f)?
+                    } else {
+                        cx.func_or(&f, 0.0)?
+                    };
                     let id = cx.sim.rsda_add(ia, ib, pos, axis, p.num("k")?, p.num("c")?, p.num("angle0")?, fid)?;
                     cx.ch(name, "angle", "rad", Probe::Item(id, 0));
                     cx.ch(name, "angular rate", "rad/s", Probe::Item(id, 1));
@@ -2625,10 +3412,18 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                 "Speed" => 1,
                 _ => 2,
             };
-            let fid = cx.func_of(p.project, name, "fn", &p.func("fn"))?;
+            let (lbl, unit, dmin, dmax, is_pos) = match (rot, mode) {
+                (true, 0) => ("Angle", "rad", -std::f64::consts::PI, std::f64::consts::PI, true),
+                (true, 1) => ("Speed", "rad/s", -10.0, 10.0, false),
+                (true, _) => ("Torque", "N·m", -50.0, 50.0, false),
+                (false, 0) => ("Position", "m", -1.0, 1.0, true),
+                (false, 1) => ("Speed", "m/s", -2.0, 2.0, false),
+                (false, _) => ("Force", "N", -100.0, 100.0, false),
+            };
+            let fid = cx.func_live(p.project, comp.id, name, def.kind, "fn", lbl, unit, dmin, dmax, is_pos, &p.func("fn"))?;
             let (pa, pb) = if rot { ("rotor", "stator") } else { ("slider", "guide") };
             let (a, b) = (frame(cx, pa)?, frame(cx, pb)?);
-            let (pos, axis) = resolve_location(cx, p, a, b, [0.0, 0.0, 1.0])?;
+            let (pos, axis) = resolve_location(cx, p, pa, pb, a, b, [0.0, 0.0, 1.0])?;
             let guide = match p.choice("guide").as_str() {
                 "Cylindrical" => 1,
                 "Free" => if rot { 2 } else { 1 },
@@ -2661,7 +3456,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             let (fa, fb) = (frame(cx, "A")?, frame(cx, "B")?);
             let (pa, pb) = two_points(cx, p, fa, fb)?;
             let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
-            let fid = cx.func(&p.func("input"))?;
+            let fid = cx.func_live(p.project, comp.id, name, def.kind, "input", "Valve command", "-", -1.0, 1.0, false, &p.func("input"))?;
             let prm = [p.num("p_pump")?, p.num("p_tank")?, p.num("l1")?, p.num("l2")?, p.num("p1")?, p.num("p2")?, p.num("f0")?, p.num("piston_d")?, p.num("rod_d")?];
             if prm[7] <= 0.0 || prm[8] < 0.0 || prm[8] >= prm[7] {
                 return Err(format!("{name}: the rod diameter must be smaller than the piston diameter (both positive)"));
@@ -2720,7 +3515,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                     cx.ch(name, "relative speed", "rad/s", Probe::Item(id, 1));
                 }
                 "applied_torque" => {
-                    let f = cx.func_of(p.project, name, "torque", &p.func("torque"))?;
+                    let f = cx.func_live(p.project, comp.id, name, k, "torque", "Applied torque", "N·m", -50.0, 50.0, false, &p.func("torque"))?;
                     let id = cx.sim.shaft_couple_add(11, sh("shaft"), gs, -1, &[], f, -1)?;
                     cx.ch(name, "applied torque", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "shaft speed", "rad/s", Probe::Shaft(sh("shaft"), 1));
@@ -2733,7 +3528,8 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                     cx.ch(name, "torque on output", "N·m", Probe::Item(id, 1));
                 }
                 "clutch" | "brake" => {
-                    let f = cx.func(&p.func("modulation"))?;
+                    let lbl = if k == "clutch" { "Clutch" } else { "Brake" };
+                    let f = cx.func_live(p.project, comp.id, name, k, "modulation", lbl, "-", 0.0, 1.0, false, &p.func("modulation"))?;
                     let (a, b) = if k == "clutch" { (sh("A"), sh("B")) } else { (sh("shaft"), gs) };
                     let id = cx.sim.shaft_couple_add(2, a, b, -1, &[p.num("tmax")?], f, -1)?;
                     cx.ch(name, "transmitted torque", "N·m", Probe::Item(id, 0));
@@ -2742,12 +3538,12 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                     cx.ch(name, "dissipated power", "W", Probe::Item(id, 3));
                 }
                 "motor_speed" | "motor_angle" | "torque_source" => {
-                    let (ty, key) = match k {
-                        "motor_speed" => (3, "speed"),
-                        "motor_angle" => (4, "angle"),
-                        _ => (5, "torque"),
+                    let (ty, key, lbl, unit, dmin, dmax, is_pos) = match k {
+                        "motor_speed" => (3, "speed", "Speed", "rad/s", -50.0, 50.0, false),
+                        "motor_angle" => (4, "angle", "Angle", "rad", -std::f64::consts::PI, std::f64::consts::PI, true),
+                        _ => (5, "torque", "Torque", "N·m", -50.0, 50.0, false),
                     };
-                    let f = cx.func_of(p.project, name, key, &p.func(key))?;
+                    let f = cx.func_live(p.project, comp.id, name, k, key, lbl, unit, dmin, dmax, is_pos, &p.func(key))?;
                     let id = cx.sim.shaft_couple_add(ty, sh("out"), sh("stator"), -1, &[], f, -1)?;
                     cx.ch(name, "motor torque", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "relative angle", "rad", Probe::Item(id, 1));
@@ -2756,7 +3552,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                 }
                 "engine" => {
                     let f1 = cx.func(&p.func("curve"))?;
-                    let f2 = cx.func(&p.func("throttle"))?;
+                    let f2 = cx.func_live(p.project, comp.id, name, k, "throttle", "Throttle", "-", 0.0, 1.0, false, &p.func("throttle"))?;
                     let id = cx.sim.shaft_couple_add(6, sh("crank"), sh("block"), -1, &[], f1, f2)?;
                     cx.ch(name, "engine torque", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "engine speed", "rad/s", Probe::Item(id, 1));
@@ -2989,10 +3785,25 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             }
         }
         "prescribed_motion" => {
-            let fx = cx.func_or(&p.func("x"), 0.0)?;
-            let fy = cx.func_or(&p.func("y"), 0.0)?;
-            let fz = cx.func_or(&p.func("z"), 0.0)?;
-            let fa = cx.func_or(&p.func("angle"), 0.0)?;
+            let (spec_x, spec_y, spec_z, spec_a) = (p.func("x"), p.func("y"), p.func("z"), p.func("angle"));
+            let all_zero = spec_x == (FnSpec::Const { v: 0.0 })
+                && spec_y == (FnSpec::Const { v: 0.0 })
+                && spec_z == (FnSpec::Const { v: 0.0 })
+                && spec_a == (FnSpec::Const { v: 0.0 });
+            let mut motion_fn = |key: &str, lbl: &str, unit: &str, dmin: f64, dmax: f64, spec: &FnSpec| -> Result<i32, String> {
+                if !cx.interactive {
+                    return cx.func_or(spec, 0.0);
+                }
+                if all_zero || *spec != (FnSpec::Const { v: 0.0 }) {
+                    cx.func_live(p.project, comp.id, name, kind, key, lbl, unit, dmin, dmax, true, spec)
+                } else {
+                    Ok(-1)
+                }
+            };
+            let fx = motion_fn("x", "Displacement X", "m", -1.0, 1.0, &spec_x)?;
+            let fy = motion_fn("y", "Displacement Y", "m", -1.0, 1.0, &spec_y)?;
+            let fz = motion_fn("z", "Displacement Z", "m", -1.0, 1.0, &spec_z)?;
+            let fa = motion_fn("angle", "Rotation angle", "rad", -std::f64::consts::PI, std::f64::consts::PI, &spec_a)?;
             let b = match r {
                 Ref::Frame(FrameRef::Body(b)) => *b,
                 Ref::Frame(FrameRef::Ground) => return Err("is connected to ground only: wire it to a body or FE part (a support or load on ground does nothing)".into()),
@@ -3016,30 +3827,36 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             };
             let id = cx.sim.motion_add(b, fx, fy, fz, p.vec3("axis")?, fa)?;
             // imposed displacement / rotation and their rates, then the reaction of the imposed motion
-            for (k, (l, key)) in [("x", "x"), ("y", "y"), ("z", "z")].iter().enumerate() {
-                let f = cx.func(&p.func(key))?;
+            for ((l, key), fid) in [("x", "x"), ("y", "y"), ("z", "z")].iter().zip([fx, fy, fz]) {
+                let f = if fid >= 0 { fid } else { cx.func(&p.func(key))? };
                 cx.ch(name, &format!("imposed displacement {l}"), "m", Probe::Func(f, 1.0));
                 cx.ch(name, &format!("imposed velocity {l}"), "m/s", Probe::FuncDer(f, 1.0));
-                let _ = k;
             }
-            let fa_ch = cx.func(&p.func("angle"))?;
+            let fa_ch = if fa >= 0 { fa } else { cx.func(&spec_a)? };
             cx.ch(name, "imposed rotation angle", "rad", Probe::Func(fa_ch, 1.0));
             cx.ch(name, "imposed angular velocity", "rad/s", Probe::FuncDer(fa_ch, 1.0));
             cx.reaction_channels(name, id, false);
         }
         "force" => {
             let torque = p.choice("type") == "Moment";
-            let comps: Vec<([f64; 3], FnSpec)> = if p.choice("mode").starts_with("Components") {
-                vec![([1.0, 0.0, 0.0], p.func("fx")), ([0.0, 1.0, 0.0], p.func("fy")), ([0.0, 0.0, 1.0], p.func("fz"))]
+            let comp_mode = p.choice("mode").starts_with("Components");
+            let comps: Vec<([f64; 3], FnSpec, &str)> = if comp_mode {
+                vec![([1.0, 0.0, 0.0], p.func("fx"), "fx"), ([0.0, 1.0, 0.0], p.func("fy"), "fy"), ([0.0, 0.0, 1.0], p.func("fz"), "fz")]
             } else {
-                vec![(p.vec3("dir")?, p.func("fn"))]
+                vec![(p.vec3("dir")?, p.func("fn"), "fn")]
             };
             let unit = if torque { "N·m" } else { "N" };
-            for (k, (d, f)) in comps.iter().enumerate() {
+            let (dmin, dmax) = if torque { (-50.0, 50.0) } else { (-100.0, 100.0) };
+            for (k, (d, f, key)) in comps.iter().enumerate() {
                 if *f == (FnSpec::Const { v: 0.0 }) && comps.len() > 1 {
                     continue;
                 }
-                let fid = cx.func(f)?;
+                let ctrl_lbl = if comps.len() > 1 {
+                    format!("{} {}", if torque { "Moment" } else { "Force" }, ["X", "Y", "Z"][k])
+                } else {
+                    if torque { "Moment" } else { "Force" }.to_string()
+                };
+                let fid = cx.func_live(p.project, comp.id, name, kind, key, &ctrl_lbl, unit, dmin, dmax, false, f)?;
                 let mag = norm(*d);
                 let lbl = if comps.len() > 1 { format!("applied {} {}", if torque { "moment" } else { "force" }, ["x", "y", "z"][k]) } else { format!("applied {}", if torque { "moment" } else { "force" }) };
                 cx.ch(name, &lbl, unit, Probe::Func(fid, mag));
@@ -3123,7 +3940,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             if s.facets.is_empty() {
                 return Err(format!("{} has no boundary faces / shell elements to load", s.label));
             }
-            let fid = cx.func(&p.func("fn"))?;
+            let fid = cx.func_live(p.project, comp.id, name, kind, "fn", "Pressure scale", "-", 0.0, 2.0, false, &p.func("fn"))?;
             let pr = p.num("p")? * if p.boolean("flip") { -1.0 } else { 1.0 };
             let mut total = [0.0; 3];
             let mut acc: HashMap<i32, [f64; 3]> = HashMap::new();
@@ -3179,7 +3996,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             }
             match (kind, s.mp, s.scalar) {
                 ("temperature_bc", Some(m), _) => {
-                    let f = cx.func(&p.func("T"))?;
+                    let f = cx.func_live(p.project, comp.id, name, kind, "T", "Temperature", "K", 200.0, 500.0, false, &p.func("T"))?;
                     cx.sim.mp_nodes_bc(m, &s.nodes, 1, 1.0, f)?;
                     // imposed temperature, resulting surface temperature and the heat flow the boundary feeds into the part
                     cx.ch(name, "imposed temperature", "K", Probe::Func(f, 1.0));
@@ -3189,7 +4006,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                     cx.ch(name, "heat flow into part", "W", Probe::Monitor(mon, 0));
                 }
                 ("temperature_bc", None, true) => {
-                    let f = cx.func(&p.func("T"))?;
+                    let f = cx.func_live(p.project, comp.id, name, kind, "T", "Temperature", "K", 200.0, 500.0, false, &p.func("T"))?;
                     for n in &s.nodes {
                         cx.sim.node_scalar_bc(*n, true, 1.0, f)?;
                     }
@@ -3197,12 +4014,12 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                     cx.ch(name, "surface temperature (mean)", "K", Probe::Field(Arc::new(s.nodes.clone()), 2));
                 }
                 ("heat_flux_bc" | "convection_bc" | "radiation_bc", Some(m), _) => {
-                    let (ty, key, par) = match kind {
-                        "heat_flux_bc" => (2, "q", vec![]),
-                        "convection_bc" => (3, "Tinf", vec![p.num("h")?]),
-                        _ => (5, "Tenv", vec![p.num("emissivity")?]),
+                    let (ty, key, lbl, unit, dmin, dmax, par) = match kind {
+                        "heat_flux_bc" => (2, "q", "Heat flux", "W/m²", -10_000.0, 10_000.0, vec![]),
+                        "convection_bc" => (3, "Tinf", "Fluid temperature", "K", 200.0, 500.0, vec![p.num("h")?]),
+                        _ => (5, "Tenv", "Environment temp", "K", 200.0, 500.0, vec![p.num("emissivity")?]),
                     };
-                    let f = cx.func(&p.func(key))?;
+                    let f = cx.func_live(p.project, comp.id, name, kind, key, lbl, unit, dmin, dmax, false, &p.func(key))?;
                     if s.facet_elems.is_empty() {
                         return Err(format!("{} has no boundary faces", s.label));
                     }
@@ -3230,7 +4047,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                 }
                 ("heat_flux_bc", None, true) => {
                     // lumped nodal heat input q·A/n
-                    let f = cx.func(&p.func("q"))?;
+                    let f = cx.func_live(p.project, comp.id, name, kind, "q", "Heat flux", "W/m²", -10_000.0, 10_000.0, false, &p.func("q"))?;
                     let mut acc: HashMap<i32, f64> = HashMap::new();
                     for (nodes, a) in &s.facets {
                         for n in nodes {
@@ -3246,7 +4063,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                     cx.ch(name, "surface temperature (mean)", "K", Probe::Field(Arc::new(s.nodes.clone()), 2));
                 }
                 ("heat_source", Some(m), _) => {
-                    let f = cx.func(&p.func("q"))?;
+                    let f = cx.func_live(p.project, comp.id, name, kind, "q", "Heat generation", "W/m³", 0.0, 1e6, false, &p.func("q"))?;
                     cx.sim.mp_volume_bc(m, &s.elems, f)?;
                     let vol = cx.sim.mp_volume(m, &s.elems);
                     cx.ch(name, "applied heat generation", "W/m³", Probe::Func(f, 1.0));
@@ -3254,7 +4071,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                     cx.ch(name, "heated volume", "m³", Probe::Value(vol));
                 }
                 ("heat_source", None, true) => {
-                    let f = cx.func(&p.func("q"))?;
+                    let f = cx.func_live(p.project, comp.id, name, kind, "q", "Heat generation", "W/m³", 0.0, 1e6, false, &p.func("q"))?;
                     for (n, v) in s.nodes.iter().zip(&s.node_vol) {
                         cx.sim.node_scalar_bc(*n, false, *v, f)?;
                     }
@@ -3396,6 +4213,8 @@ pub struct EvalCache {
     pub cfd: Vec<f64>,
     /// refrigerant loop outputs of the sample (filled from `Built::refrig`)
     pub refrig: Vec<f64>,
+    /// magnetics solver outputs of the sample (filled from `Built::mag`)
+    pub mag: Vec<f64>,
     mp: HashMap<i32, Vec<f64>>,
     stress: HashMap<i32, Vec<f64>>,
     energy: Option<[f64; 4]>,
@@ -3453,6 +4272,7 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
         Probe::Gas(i) => cache.gas.get(*i).copied().unwrap_or(0.0),
         Probe::Cfd(i) => cache.cfd.get(*i).copied().unwrap_or(0.0),
         Probe::Refrig(i) => cache.refrig.get(*i).copied().unwrap_or(0.0),
+        Probe::Mag(i) => cache.mag.get(*i).copied().unwrap_or(0.0),
         Probe::Vt(buf, i) => buf.lock().map(|b| b.get(*i).copied().unwrap_or(0.0)).unwrap_or(0.0),
         Probe::Body(id, k) => {
             let s = sim.body_get(*id);
@@ -3706,4 +4526,804 @@ fn point_tri_dist(x: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Computes `(initial, min, max)` slider bounds for a live-controllable `FnSpec` by sampling
+/// across `0..=t_end` and inspecting analytic function extrema (`Table`, `Step`, `Sine`, `Pulse`, etc.).
+fn fn_live_bounds(f: &FnSpec, t_end: f64, default_min: f64, default_max: f64) -> (f64, f64, f64) {
+    let initial = {
+        let v = f.eval(0.0);
+        if v.is_finite() { v } else { 0.0 }
+    };
+    let mut lo = initial;
+    let mut hi = initial;
+    let mut note = |v: f64| {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    };
+    let span_t = if t_end.is_finite() && t_end > 0.0 { t_end } else { 1.0 };
+    for i in 0..=64 {
+        note(f.eval(span_t * (i as f64) / 64.0));
+    }
+    match f {
+        FnSpec::Const { v } => note(*v),
+        FnSpec::Ramp { y0, slope } => {
+            note(*y0);
+            note(y0 + slope * span_t);
+        }
+        FnSpec::Sine { amp, offset, .. } => {
+            note(offset - amp.abs());
+            note(offset + amp.abs());
+        }
+        FnSpec::Step { y0, y1, .. } => {
+            note(*y0);
+            note(*y1);
+        }
+        FnSpec::Pulse { value, .. } => {
+            note(0.0);
+            note(*value);
+        }
+        FnSpec::Table { pts } => {
+            for pt in pts {
+                note(pt[1]);
+            }
+        }
+        FnSpec::File { pts, scale, .. } => {
+            for pt in pts {
+                note(pt[1] * scale);
+            }
+        }
+        FnSpec::Poly { .. } => {}
+    }
+    scale_live_bounds(initial, lo, hi, default_min, default_max)
+}
+
+fn wave_live_bounds(w: &crate::circuit::waveform::Waveform, t_end: f64, default_min: f64, default_max: f64) -> (f64, f64, f64) {
+    use crate::circuit::waveform::Waveform;
+    match w {
+        Waveform::Func(f) => fn_live_bounds(f, t_end, default_min, default_max),
+        Waveform::Dc(v) => scale_live_bounds(*v, *v, *v, default_min, default_max),
+        Waveform::Sine { amp, offset, .. } => {
+            let init = w.eval(0.0);
+            scale_live_bounds(init, offset - amp.abs(), offset + amp.abs(), default_min, default_max)
+        }
+        Waveform::Pulse { v1, v2, .. } => scale_live_bounds(*v1, v1.min(*v2), v1.max(*v2), default_min, default_max),
+        Waveform::Pwm { lo, hi, .. } => scale_live_bounds(*lo, lo.min(*hi), lo.max(*hi), default_min, default_max),
+    }
+}
+
+fn scale_live_bounds(initial: f64, lo: f64, hi: f64, default_min: f64, default_max: f64) -> (f64, f64, f64) {
+    let initial = if initial.is_finite() { initial } else { 0.0 };
+    let lo = if lo.is_finite() { lo } else { initial };
+    let hi = if hi.is_finite() { hi } else { initial };
+    let (mut min, mut max) = (default_min, default_max);
+    let is_bounded = (default_min == 0.0 && (default_max == 1.0 || default_max == 100.0 || default_max == 5.0 || default_max == 2.0))
+        || (default_min == -1.0 && default_max == 1.0);
+    if is_bounded {
+        min = min.min(lo);
+        max = max.max(hi);
+    } else {
+        let peak = lo.abs().max(hi.abs());
+        if peak > 1e-12 {
+            let span = (2.0 * peak).max(default_max.abs());
+            if default_min < 0.0 {
+                min = min.min(-span);
+                max = max.max(span);
+            } else {
+                min = min.min(lo);
+                max = max.max(span);
+            }
+        }
+    }
+    min = min.min(initial);
+    max = max.max(initial);
+    if max <= min {
+        max = min + 1.0;
+    }
+    (initial, min, max)
+}
+
+/// Registers real-time interactive [`crate::realtime::LiveControl`] entries for all controllable
+/// non-Chrono domain components (electrical drives, converters, sources, standalone machines,
+/// PID controllers, gas/ECU elements, thermal networks, refrigeration loops, valvetrains, and CFD).
+#[allow(clippy::too_many_arguments)]
+fn register_domain_live_controls(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    circuit: Option<&crate::circuit::link::Runtime>,
+    control: Option<&crate::control::CtlRt>,
+    gas: Option<&crate::gas::link::GasRt>,
+    thermal: Option<&crate::thermal_net::Runtime>,
+    refrig: Option<&crate::refrig::link::RefRt>,
+    valvetrain: Option<&crate::valvetrain::link::VtRt>,
+    cfd: Option<&crate::cfd::link::CfdRt>,
+) {
+    use crate::circuit::control::CtrlKind;
+    use crate::circuit::engine::Kind as CircuitKind;
+    use crate::gas::net::FlowKind;
+    use crate::realtime::ControlTarget;
+
+    let t_end = project.study.t_end;
+
+    // 1. Electrical drive & converter controllers (highest priority in electromechanical systems like hoists/drives)
+    if let Some(rt) = circuit {
+        for c in &project.components {
+            let p = P { comp: c, project, case };
+            match c.kind.as_str() {
+                "el_foc" => {
+                    if let Some(ctrl) = rt.circuit.ctrls.iter().find(|k| k.comp == c.name) {
+                        if let CtrlKind::Foc(f) = &ctrl.kind {
+                            let (lbl, unit, dmin, dmax) = if f.torque_mode {
+                                ("Torque reference", "N·m", -50.0, 50.0)
+                            } else {
+                                ("Speed reference", "rpm", -1500.0, 1500.0)
+                            };
+                            let (init, min, max) = fn_live_bounds(&f.speed_ref, t_end, dmin, dmax);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                lbl,
+                                unit,
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitCtrl { comp: c.name.clone(), field: "ref".into() },
+                                false,
+                            );
+                            let en_fn = p.func("enable");
+                            let (init, min, max) = fn_live_bounds(&en_fn, t_end, 0.0, 1.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Drive enable",
+                                "-",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitCtrl { comp: c.name.clone(), field: "enable".into() },
+                                false,
+                            );
+                        }
+                    }
+                }
+                "el_dc_ctrl" => {
+                    if let Some(ctrl) = rt.circuit.ctrls.iter().find(|k| k.comp == c.name) {
+                        if let CtrlKind::Dc(d) = &ctrl.kind {
+                            let (init, min, max) = fn_live_bounds(&d.speed_ref, t_end, -1500.0, 1500.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Speed reference",
+                                "rpm",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitCtrl { comp: c.name.clone(), field: "ref".into() },
+                                false,
+                            );
+                            let en_fn = p.func("enable");
+                            let (init, min, max) = fn_live_bounds(&en_fn, t_end, 0.0, 1.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Drive enable",
+                                "-",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitCtrl { comp: c.name.clone(), field: "enable".into() },
+                                false,
+                            );
+                        }
+                    }
+                }
+                "el_vhz" => {
+                    if let Some(ctrl) = rt.circuit.ctrls.iter().find(|k| k.comp == c.name) {
+                        if let CtrlKind::Vhz(v) = &ctrl.kind {
+                            let (init, min, max) = fn_live_bounds(&v.f_ref, t_end, -100.0, 100.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Frequency reference",
+                                "Hz",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitCtrl { comp: c.name.clone(), field: "f_ref".into() },
+                                false,
+                            );
+                            let en_fn = p.func("enable");
+                            let (init, min, max) = fn_live_bounds(&en_fn, t_end, 0.0, 1.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Drive enable",
+                                "-",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitCtrl { comp: c.name.clone(), field: "enable".into() },
+                                false,
+                            );
+                        }
+                    }
+                }
+                "el_afe_ctrl" => {
+                    if let Some(ctrl) = rt.circuit.ctrls.iter().find(|k| k.comp == c.name) {
+                        if let CtrlKind::Afe(a) = &ctrl.kind {
+                            let (init, min, max) = fn_live_bounds(&a.vdc_ref, t_end, 0.0, 1000.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "DC link reference",
+                                "V",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitCtrl { comp: c.name.clone(), field: "ref".into() },
+                                false,
+                            );
+                        }
+                    }
+                }
+                "el_dab_ctrl" => {
+                    if let Some(ctrl) = rt.circuit.ctrls.iter().find(|k| k.comp == c.name) {
+                        if let CtrlKind::Dab(d) = &ctrl.kind {
+                            let (init, min, max) = fn_live_bounds(&d.vref, t_end, 0.0, 1000.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Output voltage ref",
+                                "V",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitCtrl { comp: c.name.clone(), field: "ref".into() },
+                                false,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. PID controller setpoints
+    if let Some(ctl) = control {
+        for c in project.components.iter().filter(|c| c.kind == "ctl_pid") {
+            let p = P { comp: c, project, case };
+            let unit = ctl.meas_unit(&cx.channels, &c.name);
+            let (init, min, max) = fn_live_bounds(&p.func("sp"), t_end, -100.0, 100.0);
+            cx.push_live_control(
+                c.id,
+                &c.name,
+                &c.kind,
+                "Setpoint",
+                &unit,
+                min,
+                max,
+                init,
+                ControlTarget::PidSetpoint { comp: c.name.clone() },
+                false,
+            );
+        }
+    }
+
+    // 3. Gas dynamics & IC engine controls
+    if let Some(g) = gas {
+        for c in &project.components {
+            let p = P { comp: c, project, case };
+            match c.kind.as_str() {
+                "gas_ecu" => {
+                    if let Some(e) = g.net.ecus.iter().find(|e| e.comp == c.name) {
+                        let (init, min, max) = fn_live_bounds(&e.pedal, t_end, 0.0, 100.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Accelerator pedal",
+                            "%",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::Gas { comp: c.name.clone(), key: "pedal".into() },
+                            false,
+                        );
+                    }
+                }
+                "gas_throttle" => {
+                    if let Some(FlowKind::Throttle(th)) = g.net.flows.iter().find(|f| f.comp == c.name).map(|f| &f.kind) {
+                        if let Some(pos) = &th.pos {
+                            let (init, min, max) = fn_live_bounds(pos, t_end, 0.0, 100.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Throttle position",
+                                "%",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::Gas { comp: c.name.clone(), key: "pos".into() },
+                                false,
+                            );
+                        }
+                    }
+                }
+                "gas_valve" => {
+                    if let Some(FlowKind::Valve { f, cam: None, .. }) = g.net.flows.iter().find(|f| f.comp == c.name).map(|f| &f.kind) {
+                        let (init, min, max) = fn_live_bounds(f, t_end, 0.0, 1.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Valve opening",
+                            "-",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::Gas { comp: c.name.clone(), key: "f".into() },
+                            false,
+                        );
+                    }
+                }
+                "gas_orifice" => {
+                    if let Some(FlowKind::Orifice { open, .. }) = g.net.flows.iter().find(|f| f.comp == c.name).map(|f| &f.kind) {
+                        let (init, min, max) = fn_live_bounds(open, t_end, 0.0, 1.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Orifice opening",
+                            "-",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::Gas { comp: c.name.clone(), key: "open".into() },
+                            false,
+                        );
+                    }
+                }
+                "gas_injector" => {
+                    if let Some(FlowKind::Injector { flow, .. }) = g.net.flows.iter().find(|f| f.comp == c.name).map(|f| &f.kind) {
+                        let (init, min, max) = fn_live_bounds(flow, t_end, 0.0, 0.1);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Injection flow",
+                            "kg/s",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::Gas { comp: c.name.clone(), key: "flow".into() },
+                            false,
+                        );
+                    }
+                }
+                "gas_source" => {
+                    if let Some(FlowKind::Source { q }) = g.net.flows.iter().find(|f| f.comp == c.name).map(|f| &f.kind) {
+                        let _ = p;
+                        let (init, min, max) = fn_live_bounds(q, t_end, -0.1, 0.1);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Source flow",
+                            "m³/s",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::Gas { comp: c.name.clone(), key: "q".into() },
+                            false,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 4. Refrigeration loop controls
+    if let Some(r) = refrig {
+        for c in &project.components {
+            let p = P { comp: c, project, case };
+            match c.kind.as_str() {
+                "ref_compressor" if r.has_live_input(&c.name, "rpm") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("rpm"), t_end, 0.0, 6000.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Compressor speed",
+                        "rpm",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Refrig { comp: c.name.clone(), key: "rpm".into() },
+                        false,
+                    );
+                }
+                "ref_valve" if r.has_live_input(&c.name, "opening") => {
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Valve opening",
+                        "-",
+                        0.0,
+                        5.0,
+                        1.0,
+                        ControlTarget::Refrig { comp: c.name.clone(), key: "opening".into() },
+                        false,
+                    );
+                }
+                "ref_evaporator" | "ref_condenser" if r.has_live_input(&c.name, "fan") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("fan"), t_end, 0.0, 1.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Fan speed",
+                        "-",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Refrig { comp: c.name.clone(), key: "fan".into() },
+                        false,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 5. Lumped thermal network controls
+    if let Some(th) = thermal {
+        for c in &project.components {
+            let p = P { comp: c, project, case };
+            match c.kind.as_str() {
+                "th_heat_source" if th.has_live_input(&c.name, "P") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("P"), t_end, -1000.0, 1000.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Heat flow",
+                        "W",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Thermal { comp: c.name.clone(), key: "P".into() },
+                        false,
+                    );
+                }
+                "th_flow" if th.has_live_input(&c.name, "speed") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("speed"), t_end, 0.0, 1.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Pump / fan speed",
+                        "-",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Thermal { comp: c.name.clone(), key: "speed".into() },
+                        false,
+                    );
+                }
+                "th_temperature" if th.has_live_input(&c.name, "T") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("T"), t_end, 200.0, 500.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Temperature",
+                        "K",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Thermal { comp: c.name.clone(), key: "T".into() },
+                        false,
+                    );
+                }
+                "th_convection" if th.has_live_input(&c.name, "h") => {
+                    let h0 = p.num("h").unwrap_or(10.0);
+                    let (init, min, max) = scale_live_bounds(h0, h0, h0, 0.0, 500.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Convection h",
+                        "W/(m²·K)",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Thermal { comp: c.name.clone(), key: "h".into() },
+                        false,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 6. Electrical sources, open-loop converters, standalone machine loads & PV panels
+    if let Some(rt) = circuit {
+        for c in &project.components {
+            let p = P { comp: c, project, case };
+            match c.kind.as_str() {
+                "el_vsource" => {
+                    if let Some(CircuitKind::V(s)) = rt.circuit.elems.iter().find(|e| e.comp == c.name).map(|e| &e.kind) {
+                        let (init, min, max) = wave_live_bounds(&s.wave, t_end, -100.0, 100.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Voltage",
+                            "V",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::CircuitSource { comp: c.name.clone() },
+                            false,
+                        );
+                    }
+                }
+                "el_isource" => {
+                    if let Some(CircuitKind::I(s)) = rt.circuit.elems.iter().find(|e| e.comp == c.name).map(|e| &e.kind) {
+                        let (init, min, max) = wave_live_bounds(&s.wave, t_end, -10.0, 10.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Current",
+                            "A",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::CircuitSource { comp: c.name.clone() },
+                            false,
+                        );
+                    }
+                }
+                "el_pwm" => {
+                    if rt.circuit.elems.iter().any(|e| e.comp == c.name) {
+                        let (init, min, max) = fn_live_bounds(&p.func("duty"), t_end, 0.0, 1.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "PWM duty",
+                            "-",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::CircuitPwmDuty { comp: c.name.clone() },
+                            false,
+                        );
+                    }
+                }
+                "el_half_bridge" => {
+                    if rt.conv_legs.contains_key(&c.name) {
+                        let (init, min, max) = fn_live_bounds(&p.func("duty"), t_end, 0.0, 1.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Duty ratio",
+                            "-",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::CircuitConv { comp: c.name.clone(), field: "duty".into() },
+                            false,
+                        );
+                    }
+                }
+                "el_hbridge" => {
+                    if let Some(leg_ids) = rt.conv_legs.get(&c.name) {
+                        let is_phase = leg_ids.first().is_some_and(|&li| rt.circuit.legs[li].phase_fn.is_some());
+                        if is_phase {
+                            let (init, min, max) = fn_live_bounds(&p.func("shift"), t_end, -180.0, 180.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Phase shift",
+                                "deg",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitConv { comp: c.name.clone(), field: "shift".into() },
+                                false,
+                            );
+                        } else {
+                            let (init, min, max) = fn_live_bounds(&p.func("duty"), t_end, 0.0, 1.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                "Duty ratio",
+                                "-",
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitConv { comp: c.name.clone(), field: "duty".into() },
+                                false,
+                            );
+                        }
+                    }
+                }
+                "el_inverter3" => {
+                    if rt.conv_legs.contains_key(&c.name) {
+                        let f0 = p.num("f_out").unwrap_or(50.0);
+                        let (init, min, max) = scale_live_bounds(f0, f0, f0, -200.0, 200.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Output frequency",
+                            "Hz",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::CircuitConv { comp: c.name.clone(), field: "f_out".into() },
+                            false,
+                        );
+                        let m0 = p.num("m").unwrap_or(0.8).clamp(0.0, 1.15);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Modulation index",
+                            "-",
+                            0.0,
+                            1.15,
+                            m0,
+                            ControlTarget::CircuitConv { comp: c.name.clone(), field: "m".into() },
+                            false,
+                        );
+                    }
+                }
+                "el_pmsm" | "el_induction" | "el_dc_motor" | "el_voice_coil" => {
+                    if let Some(elem) = rt.circuit.elems.iter().find(|e| e.comp == c.name) {
+                        let mech_load = match &elem.kind {
+                            CircuitKind::Pmsm(m) if !m.mech.ext => Some((&m.mech.load, "Load torque", "N·m")),
+                            CircuitKind::Im(m) if !m.mech.ext => Some((&m.mech.load, "Load torque", "N·m")),
+                            CircuitKind::Dcm(m) if !m.mech.ext => Some((
+                                &m.mech.load,
+                                if m.linear { "External force" } else { "Load torque" },
+                                if m.linear { "N" } else { "N·m" },
+                            )),
+                            _ => None,
+                        };
+                        if let Some((load, lbl, unit)) = mech_load {
+                            let (init, min, max) = fn_live_bounds(load, t_end, -50.0, 50.0);
+                            cx.push_live_control(
+                                c.id,
+                                &c.name,
+                                &c.kind,
+                                lbl,
+                                unit,
+                                min,
+                                max,
+                                init,
+                                ControlTarget::CircuitLoad { comp: c.name.clone() },
+                                false,
+                            );
+                        }
+                    }
+                }
+                "el_pv" => {
+                    if let Some(CircuitKind::Pv(pv)) = rt.circuit.elems.iter().find(|e| e.comp == c.name).map(|e| &e.kind) {
+                        let (init, min, max) = fn_live_bounds(&pv.irr, t_end, 0.0, 1200.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Irradiance",
+                            "W/m²",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::CircuitLoad { comp: c.name.clone() },
+                            false,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 7. Valvetrain speed-function drives
+    if let Some(vt) = valvetrain {
+        for c in project.components.iter().filter(|c| matches!(c.kind.as_str(), "vt_cam" | "vt_actuator")) {
+            if vt.has_live_rpm(&c.name) {
+                let p = P { comp: c, project, case };
+                let (init, min, max) = fn_live_bounds(&p.func("rpm"), t_end, 0.0, 8000.0);
+                cx.push_live_control(
+                    c.id,
+                    &c.name,
+                    &c.kind,
+                    "Speed",
+                    "rpm",
+                    min,
+                    max,
+                    init,
+                    ControlTarget::Valvetrain { comp: c.name.clone() },
+                    false,
+                );
+            }
+        }
+    }
+
+    // 8. CFD domain / rotor / inlet controls
+    if let Some(cfd) = cfd {
+        for c in &project.components {
+            let p = P { comp: c, project, case };
+            match c.kind.as_str() {
+                "cfd_domain" if cfd.has_live_input(&c.name, "u_inf") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("u_inf"), t_end, 0.0, 50.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Free-stream speed",
+                        "m/s",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Cfd { comp: c.name.clone(), key: "u_inf".into() },
+                        false,
+                    );
+                }
+                "cfd_rotor" if cfd.has_live_input(&c.name, "rpm") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("rpm"), t_end, -6000.0, 6000.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Rotor speed",
+                        "rpm",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Cfd { comp: c.name.clone(), key: "rpm".into() },
+                        false,
+                    );
+                }
+                "cfd_inlet" if cfd.has_live_input(&c.name, "flow") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("flow"), t_end, 0.0, 1.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Inlet flow",
+                        "kg/s",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Cfd { comp: c.name.clone(), key: "flow".into() },
+                        false,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 }

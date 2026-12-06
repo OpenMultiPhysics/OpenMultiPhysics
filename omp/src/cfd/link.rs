@@ -10,7 +10,7 @@
 
 use super::acoustic;
 use super::coupling;
-use super::defs::{detailed, fluid_props, is_cfd, BCS, COUPLINGS, DIMS, FACES, FSI_MODES, HEAT_MODES, INLET, OPENINGS, ROTOR_MODELS, SHAPES};
+use super::defs::{detailed, fluid_props, is_cfd, BCS, BODY_SOURCES, COUPLINGS, DIMS, FACES, FSI_MODES, HEAT_MODES, INLET, OPENINGS, ROTOR_MODELS};
 use super::fsi::{self, mass_props, Anchor, Flex, FlexKind, Markers};
 use super::geom::{self, add, cross, dot, norm, qaxis, qconj, qmul, qrot, scale, sub, unit, Tri, V3};
 use super::helper::{self, Helper, Reply};
@@ -67,7 +67,7 @@ enum HeatMode {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Corr {
+pub(super) enum Corr {
     Sphere,
     Cylinder,
     Plate,
@@ -436,6 +436,28 @@ struct Dom {
     saved: Option<DomSaved>,
 }
 
+/// Per-object state mutated during a strong-FSI sub-iteration.
+struct ObjSaved {
+    f_app: V3,
+    tq_app: V3,
+    flex_loads: Option<(Vec<V3>, Vec<V3>)>,
+    ibm_state: Option<(Option<(V3, V3)>, Option<(V3, V3)>, V3, V3)>,
+    heat_pending: f64,
+    cpl_q: f64,
+    cpl_g: f64,
+    cpl_tf: f64,
+    cpl_dt: f64,
+    t_prev: f64,
+    t_wall: f64,
+    tw_ramp: (f64, f64),
+    q_heat: f64,
+    q_fluid: f64,
+    h: f64,
+    stiff_warned: bool,
+    rest: Option<(V3, [f64; 4])>,
+    rotor: Option<(f64, f64)>,
+}
+
 /// What a domain changes in a call beyond the lattice, kept at the start of a strongly coupled step.
 struct DomSaved {
     steps: u64,
@@ -445,8 +467,8 @@ struct DomSaved {
     /// values of the save, so the resend guards must forget what the iterations sent
     last_ff: V3,
     last_gf: V3,
-    /// enclosed fluid of every object's closed marker set at the save (`IbmObj::enc_prev`, in the order of `objs`)
-    enc_prev: Vec<Option<(V3, V3)>>,
+    /// per-object coupling, thermal, resting-pose and rotor state at the save (in the order of `objs`)
+    objs: Vec<ObjSaved>,
 }
 
 /// Reactions of the transported species in a lattice and what they did in the last step.
@@ -580,6 +602,7 @@ pub struct CfdRt {
     comb: acoustic::Combined,
     /// strong fluid–structure coupling of the domains (None: staggered)
     strong: Option<Strong>,
+    saved_fn: HashMap<(String, String), FnSpec>,
 }
 
 /// Floor of the residual scale of the strong coupling, as a fraction of the reference speed per interface component.
@@ -599,6 +622,509 @@ struct Strong {
     unconverged: usize,
     steps: usize,
     iters: usize,
+}
+
+fn connected_comp_iface(project: &Project, comp: u32, iface: &str) -> Option<(u32, String)> {
+    project.connections.iter().find_map(|c| {
+        if c.a.comp == comp && c.a.interface == iface {
+            Some((c.b.comp, c.b.interface.clone()))
+        } else if c.b.comp == comp && c.b.interface == iface {
+            Some((c.a.comp, c.a.interface.clone()))
+        } else {
+            None
+        }
+    })
+}
+
+/// Center and extent `[dx, dy, dz]` of a `cfd_domain` from its bound `GeometryAsset`
+/// (or legacy `center`/`size` params if unbound).
+pub(super) fn domain_bounds(project: &Project, case: usize, d: &crate::model::Component, dim3: bool) -> Result<(V3, V3), String> {
+    if let Some(gr) = &d.geom {
+        let asset = project
+            .geometry(gr.asset_id)
+            .ok_or_else(|| format!("{}: Geometry Asset #{} not found", d.name, gr.asset_id))?;
+        let env = crate::geom::eval::case_env(&project.cases, case);
+        let depth_or = |dz: f64| -> f64 {
+            if dim3 {
+                dz
+            } else if asset.dim == crate::geom::GeomDim::D2 || d.params.contains_key("depth") {
+                P { comp: d, project, case }.num("depth").unwrap_or(1.0)
+            } else if dz > 0.0 {
+                dz
+            } else {
+                P { comp: d, project, case }.num("depth").unwrap_or(1.0)
+            }
+        };
+        match asset.single_primitive(&env)? {
+            Some(crate::geom::eval::EvaluatedPrimitive::Box { center, size, rot_deg })
+                if rot_deg.iter().all(|a| a.abs() < 1e-12) =>
+            {
+                return Ok((center, [size[0], size[1], depth_or(size[2])]));
+            }
+            Some(crate::geom::eval::EvaluatedPrimitive::Sphere { center, radius }) => {
+                let d2 = 2.0 * radius;
+                return Ok((center, [d2, d2, depth_or(d2)]));
+            }
+            Some(crate::geom::eval::EvaluatedPrimitive::Rect { center, size, angle_deg })
+                if angle_deg.abs() < 1e-12 && !dim3 && asset.plane == crate::fe::Plane::default() =>
+            {
+                return Ok(([center[0], center[1], 0.0], [size[0], size[1], depth_or(0.0)]));
+            }
+            Some(crate::geom::eval::EvaluatedPrimitive::Circle { center, radius })
+                if !dim3 && asset.plane == crate::fe::Plane::default() =>
+            {
+                let d2 = 2.0 * radius;
+                return Ok(([center[0], center[1], 0.0], [d2, d2, depth_or(0.0)]));
+            }
+            _ => {}
+        }
+        let preview = crate::geom::eval::eval_preview(asset, &env, Some(&project.geometries))?;
+        let pts = if !preview.verts.is_empty() { &preview.verts } else { &preview.edge_pts };
+        if !pts.is_empty() {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in pts {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            let center = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+            let size = [hi[0] - lo[0], hi[1] - lo[1], depth_or(hi[2] - lo[2])];
+            return Ok((center, size));
+        }
+    }
+    if d.params.contains_key("size") {
+        let dp = P { comp: d, project, case };
+        let mut sz = dp.vec3("size")?;
+        if !dim3 && d.params.contains_key("depth") {
+            sz[2] = dp.num("depth").unwrap_or(sz[2]);
+        }
+        return Ok((dp.vec3("center").unwrap_or([0.0; 3]), sz));
+    }
+    Err(format!("{}: bind a Geometry Asset to define the CFD domain box", d.name))
+}
+
+/// Converts a `GeometryAsset` into a 3D triangle mesh (when `dim3`) or a 2D closed polygon outline
+/// (when `!dim3`), plus an optional `(Corr, l_char)` hint for forced-convection correlations.
+pub(super) fn asset_to_cfd_geom(
+    project: &Project,
+    case: usize,
+    asset: &crate::geom::GeometryAsset,
+    dim3: bool,
+    tilt_q: Option<[f64; 4]>,
+) -> Result<(Vec<Tri>, Vec<[f64; 2]>, Option<(Corr, f64)>), String> {
+    use crate::geom::GeomDim;
+    use crate::geom::eval::EvaluatedPrimitive;
+    let env = crate::geom::eval::case_env(&project.cases, case);
+    let single = asset.single_primitive(&env)?;
+    let corr_hint = match &single {
+        Some(EvaluatedPrimitive::Sphere { radius, .. }) => {
+            Some((if dim3 { Corr::Sphere } else { Corr::Cylinder }, 2.0 * radius))
+        }
+        Some(EvaluatedPrimitive::Cylinder { radius, .. } | EvaluatedPrimitive::Circle { radius, .. }) => {
+            Some((Corr::Cylinder, 2.0 * radius))
+        }
+        _ => None,
+    };
+    if dim3 {
+        match single {
+            Some(EvaluatedPrimitive::Box { center, size, rot_deg }) => {
+                let q = euler_quat(rot_deg);
+                let m = geom::box_mesh(size)
+                    .into_iter()
+                    .map(|t| t.map(|p| add(center, qrot(q, p))))
+                    .collect();
+                return Ok((m, vec![], corr_hint));
+            }
+            Some(EvaluatedPrimitive::Sphere { center, radius }) => {
+                let m = geom::sphere_mesh(radius, 24)
+                    .into_iter()
+                    .map(|t| t.map(|p| add(center, p)))
+                    .collect();
+                return Ok((m, vec![], corr_hint));
+            }
+            Some(EvaluatedPrimitive::Cylinder { a, b, radius }) => {
+                let ax = sub(b, a);
+                let len = norm(ax);
+                if len > 1e-12 {
+                    let ctr = scale(add(a, b), 0.5);
+                    let q = geom::q_from_z(ax);
+                    let m = geom::cylinder_mesh(radius, len, 48)
+                        .into_iter()
+                        .map(|t| t.map(|p| add(ctr, qrot(q, p))))
+                        .collect();
+                    return Ok((m, vec![], corr_hint));
+                }
+            }
+            _ => {}
+        }
+        let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&project.geometries))?;
+        let v = &outcome.preview.verts;
+        let mesh: Vec<Tri> = outcome
+            .preview
+            .tris
+            .iter()
+            .map(|t| [v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]])
+            .collect();
+        return Ok((mesh, vec![], corr_hint));
+    }
+
+    // 2D domain: exact 2D region rings if 2D asset, else convex hull of projected 3D vertices
+    let map_2d = |p: [f64; 2]| -> [f64; 2] {
+        let w = if asset.plane == crate::fe::Plane::default() {
+            [p[0], p[1], 0.0]
+        } else {
+            asset.plane.to_world(p)
+        };
+        let r = match tilt_q {
+            Some(qt) => qrot(qt, w),
+            None => w,
+        };
+        [r[0], r[1]]
+    };
+    // Single union Circle uses 96 segments before region(auto_tol()) (50-gon has 0.26% area deficit).
+    if asset.dim == GeomDim::D2
+        && let Some(EvaluatedPrimitive::Circle { center, radius }) = single
+    {
+        let poly: Vec<[f64; 2]> = geom::circle(radius, 96)
+            .into_iter()
+            .map(|p| map_2d([center[0] + p[0], center[1] + p[1]]))
+            .collect();
+        return Ok((vec![], poly, corr_hint));
+    }
+    let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&project.geometries))?;
+    if asset.dim == GeomDim::D2
+        && let Some(ref g2) = outcome.geom2d
+    {
+        let tol = g2.auto_tol();
+        let rings = g2.region(tol);
+        if let Some(ring) = rings.into_iter().find(|r| crate::geom2d::ring_area(r) > 0.0) {
+            let poly: Vec<[f64; 2]> = if asset.plane == crate::fe::Plane::default() && tilt_q.is_none() {
+                ring
+            } else {
+                ring.into_iter().map(map_2d).collect()
+            };
+            return Ok((vec![], poly, corr_hint));
+        }
+    }
+    let pts: Vec<[f64; 2]> = outcome
+        .preview
+        .verts
+        .iter()
+        .map(|p| {
+            let r = match tilt_q {
+                Some(qt) => qrot(qt, *p),
+                None => *p,
+            };
+            [r[0], r[1]]
+        })
+        .collect();
+    let poly = geom::convex_hull(pts);
+    Ok((vec![], poly, corr_hint))
+}
+
+#[derive(Clone)]
+pub(super) enum InletOpening {
+    AllFace,
+    Rect { u: f64, v: f64, hw: f64, hh: f64 },
+    Circle { u: f64, v: f64, r: f64 },
+    Polys { rings: Vec<Vec<[f64; 2]>> },
+    Selectors { sels: Vec<crate::geom::GeomSelector> },
+    Box3D { lo: V3, hi: V3 },
+}
+
+pub(super) struct InletSpec {
+    pub fi: usize,
+    pub label: String,
+    pub opening: InletOpening,
+}
+
+impl InletSpec {
+    pub fn contains_uv(&self, u: f64, v: f64, p3: V3, dim3: bool) -> bool {
+        match &self.opening {
+            InletOpening::AllFace => true,
+            InletOpening::Rect { u: cu, v: cv, hw, hh } => (u - cu).abs() <= *hw && (!dim3 || (v - cv).abs() <= *hh),
+            InletOpening::Circle { u: cu, v: cv, r } => {
+                if dim3 {
+                    (u - cu).hypot(v - cv) <= *r
+                } else {
+                    (u - cu).abs() <= *r
+                }
+            }
+            InletOpening::Polys { rings } => {
+                if dim3 {
+                    crate::geom2d::point_in_region([u, v], rings)
+                } else {
+                    let (mut umin, mut umax) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for r in rings {
+                        for p in r {
+                            umin = umin.min(p[0]);
+                            umax = umax.max(p[0]);
+                        }
+                    }
+                    u >= umin && u <= umax
+                }
+            }
+            InletOpening::Selectors { sels } => sels.iter().any(|s| match s {
+                crate::geom::GeomSelector::Box { min, max } => (0..3).all(|k| p3[k] >= min[k] && p3[k] <= max[k]),
+                crate::geom::GeomSelector::Sphere { center, radius } => {
+                    norm(sub(p3, *center)) <= *radius
+                }
+                _ => false,
+            }),
+            InletOpening::Box3D { lo, hi } => {
+                let (b0, b1) = match self.fi / 2 {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    _ => (0, 1),
+                };
+                u >= lo[b0] && u <= hi[b0] && (!dim3 || (v >= lo[b1] && v <= hi[b1]))
+            }
+        }
+    }
+
+    pub fn center_uv(&self, lo: V3, bsize: V3) -> (f64, f64) {
+        let (b0, b1) = match self.fi / 2 {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        match &self.opening {
+            InletOpening::Rect { u, v, .. } | InletOpening::Circle { u, v, .. } => (*u, *v),
+            InletOpening::Polys { rings } => {
+                let (mut u0, mut u1, mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                for r in rings {
+                    for p in r {
+                        u0 = u0.min(p[0]);
+                        u1 = u1.max(p[0]);
+                        v0 = v0.min(p[1]);
+                        v1 = v1.max(p[1]);
+                    }
+                }
+                if u0.is_finite() { (0.5 * (u0 + u1), 0.5 * (v0 + v1)) } else { (lo[b0] + 0.5 * bsize[b0], lo[b1] + 0.5 * bsize[b1]) }
+            }
+            InletOpening::Box3D { lo: blo, hi: bhi } => (0.5 * (blo[b0] + bhi[b0]), 0.5 * (blo[b1] + bhi[b1])),
+            _ => (lo[b0] + 0.5 * bsize[b0], lo[b1] + 0.5 * bsize[b1]),
+        }
+    }
+
+    pub fn area(&self, bsize: V3, dim3: bool, span: f64) -> f64 {
+        let (b0, b1) = match self.fi / 2 {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        match &self.opening {
+            InletOpening::AllFace => bsize[b0] * if dim3 { bsize[b1] } else { span },
+            InletOpening::Rect { hw, hh, .. } => (2.0 * hw) * if dim3 { 2.0 * hh } else { span },
+            InletOpening::Circle { r, .. } => if dim3 { PI * r * r } else { 2.0 * r * span },
+            InletOpening::Polys { rings } => {
+                if dim3 {
+                    rings.iter().map(|r| crate::geom2d::ring_area(r)).sum::<f64>().abs()
+                } else {
+                    let (mut u0, mut u1) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for r in rings {
+                        for p in r {
+                            u0 = u0.min(p[0]);
+                            u1 = u1.max(p[0]);
+                        }
+                    }
+                    (u1 - u0).max(0.0) * span
+                }
+            }
+            InletOpening::Box3D { lo, hi } => (hi[b0] - lo[b0]).abs() * if dim3 { (hi[b1] - lo[b1]).abs() } else { span },
+            InletOpening::Selectors { .. } => bsize[b0] * if dim3 { bsize[b1] } else { span },
+        }
+    }
+}
+
+pub(super) fn inlet_spec(
+    project: &Project,
+    case: usize,
+    dom_comp: &crate::model::Component,
+    inlet_comp: &crate::model::Component,
+    lo: V3,
+    bsize: V3,
+    dim3: bool,
+) -> Result<InletSpec, String> {
+    use crate::geom::{GeomDim, GeomSelector};
+    use crate::geom::eval::EvaluatedPrimitive;
+    let (_, dom_iface) = connected_comp_iface(project, inlet_comp.id, "domain")
+        .ok_or_else(|| format!("{}: not wired to a CFD domain", inlet_comp.name))?;
+    let dom_asset = dom_comp.geom.as_ref().and_then(|g| project.geometry(g.asset_id));
+    let dom_idef = dom_asset.and_then(|a| a.interfaces.iter().find(|i| i.name == dom_iface));
+    let mp = P { comp: inlet_comp, project, case };
+
+    let fi: usize = if let Some(idef) = dom_idef {
+        if let Some((point, normal)) = idef.selectors.iter().find_map(|s| match s {
+            GeomSelector::Plane { point, normal, .. } => Some((*point, *normal)),
+            _ => None,
+        }) {
+            let ax = if normal[0].abs() >= normal[1].abs() && normal[0].abs() >= normal[2].abs() {
+                0
+            } else if normal[1].abs() >= normal[2].abs() {
+                1
+            } else {
+                2
+            };
+            let hi_side = (point[ax] - lo[ax]) > 0.5 * bsize[ax];
+            2 * ax + usize::from(hi_side)
+        } else {
+            match idef.name.as_str() {
+                "face x0" | "x min" => 0,
+                "face x1" | "x max" => 1,
+                "face y0" | "y min" => 2,
+                "face y1" | "y max" => 3,
+                "face z0" | "z min" => 4,
+                "face z1" | "z max" => 5,
+                _ => {
+                    let pt = idef.selectors.iter().find_map(|s| match s {
+                        GeomSelector::Box { min, max } => Some(scale(add(*min, *max), 0.5)),
+                        GeomSelector::Sphere { center, .. } | GeomSelector::Nearest { point: center } => Some(*center),
+                        _ => None,
+                    });
+                    let Some(pt) = pt else {
+                        return Err(format!("{}: cannot determine domain box face for interface '{}'", inlet_comp.name, dom_iface));
+                    };
+                    let mut best = (0usize, f64::INFINITY);
+                    for k in 0..(if dim3 { 3 } else { 2 }) {
+                        let d0 = (pt[k] - lo[k]).abs();
+                        let d1 = (pt[k] - (lo[k] + bsize[k])).abs();
+                        if d0 < best.1 {
+                            best = (2 * k, d0);
+                        }
+                        if d1 < best.1 {
+                            best = (2 * k + 1, d1);
+                        }
+                    }
+                    best.0
+                }
+            }
+        }
+    } else if inlet_comp.params.contains_key("face") {
+        let f = mp.choice("face");
+        FACES.iter().position(|x| *x == f).unwrap_or(2)
+    } else if dom_iface != "objects" {
+        match dom_iface.as_str() {
+            "face x0" | "x min" => 0,
+            "face x1" | "x max" => 1,
+            "face y0" | "y min" => 2,
+            "face y1" | "y max" => 3,
+            "face z0" | "z min" => 4,
+            "face z1" | "z max" => 5,
+            _ => return Err(format!("{}: wire 'domain' to a face interface on {}", inlet_comp.name, dom_comp.name)),
+        }
+    } else {
+        return Err(format!("{}: wire 'domain' to a face interface on {} (e.g. 'face y0')", inlet_comp.name, dom_comp.name));
+    };
+
+    let (b0, b1) = match fi / 2 {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let label = dom_idef
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| FACES.get(fi).copied().unwrap_or("face").to_string());
+
+    let opening = if let Some(gr) = &inlet_comp.geom {
+        let asset = project
+            .geometry(gr.asset_id)
+            .ok_or_else(|| format!("{}: Geometry Asset #{} not found", inlet_comp.name, gr.asset_id))?;
+        let env = crate::geom::eval::case_env(&project.cases, case);
+        if asset.dim == GeomDim::D2 && asset.plane == crate::fe::Plane::default() {
+            match asset.single_primitive(&env)? {
+                Some(EvaluatedPrimitive::Circle { center, radius }) => {
+                    if dim3 {
+                        InletOpening::Circle { u: center[0], v: center[1], r: radius }
+                    } else {
+                        InletOpening::Circle { u: center[b0], v: 0.0, r: radius }
+                    }
+                }
+                Some(EvaluatedPrimitive::Rect { center, size, angle_deg }) if angle_deg.abs() < 1e-9 => {
+                    if dim3 {
+                        InletOpening::Rect { u: center[0], v: center[1], hw: 0.5 * size[0], hh: 0.5 * size[1] }
+                    } else {
+                        InletOpening::Rect { u: center[b0], v: 0.0, hw: 0.5 * size[b0], hh: 0.0 }
+                    }
+                }
+                _ => {
+                    let out = crate::geom::eval::eval_asset_cached(asset, &env, Some(&project.geometries))?;
+                    let g2 = out.geom2d.as_ref().ok_or_else(|| format!("{}: 2D opening geometry invalid", inlet_comp.name))?;
+                    let rings = g2.region(g2.auto_tol());
+                    let rings = if dim3 {
+                        rings
+                    } else {
+                        rings.into_iter().map(|ring| ring.into_iter().map(|p| [p[b0], 0.0]).collect()).collect()
+                    };
+                    InletOpening::Polys { rings }
+                }
+            }
+        } else if asset.dim == GeomDim::D2 {
+            let out = crate::geom::eval::eval_asset_cached(asset, &env, Some(&project.geometries))?;
+            let g2 = out.geom2d.as_ref().ok_or_else(|| format!("{}: 2D opening geometry invalid", inlet_comp.name))?;
+            let rings: Vec<Vec<[f64; 2]>> = if asset.plane == crate::fe::Plane::default() {
+                let raw = g2.region(g2.auto_tol());
+                if dim3 {
+                    raw
+                } else {
+                    raw.into_iter().map(|ring| ring.into_iter().map(|p| [p[b0], 0.0]).collect()).collect()
+                }
+            } else {
+                g2.region(g2.auto_tol())
+                    .into_iter()
+                    .map(|ring| {
+                        ring.into_iter()
+                            .map(|p| {
+                                let w = asset.plane.to_world(p);
+                                [w[b0], w[b1]]
+                            })
+                            .collect()
+                    })
+                    .collect()
+            };
+            InletOpening::Polys { rings }
+        } else {
+            let preview = crate::geom::eval::eval_preview(asset, &env, Some(&project.geometries))?;
+            let pts = if !preview.verts.is_empty() { &preview.verts } else { &preview.edge_pts };
+            let mut blo = [f64::INFINITY; 3];
+            let mut bhi = [f64::NEG_INFINITY; 3];
+            for p in pts {
+                for k in 0..3 {
+                    blo[k] = blo[k].min(p[k]);
+                    bhi[k] = bhi[k].max(p[k]);
+                }
+            }
+            InletOpening::Box3D { lo: blo, hi: bhi }
+        }
+    } else if let Some(idef) = dom_idef
+        && idef.selectors.iter().any(|s| matches!(s, GeomSelector::Box { .. } | GeomSelector::Sphere { .. }))
+    {
+        let sels: Vec<_> = idef
+            .selectors
+            .iter()
+            .filter(|s| matches!(s, GeomSelector::Box { .. } | GeomSelector::Sphere { .. }))
+            .cloned()
+            .collect();
+        InletOpening::Selectors { sels }
+    } else if inlet_comp.params.contains_key("shape") || inlet_comp.params.contains_key("pos") {
+        let pos = mp.vec3("pos").unwrap_or([0.0; 3]);
+        if mp.choice("shape") == OPENINGS[1] {
+            InletOpening::Circle { u: pos[b0], v: pos[b1], r: 0.5 * mp.num("diameter").unwrap_or(0.02) }
+        } else {
+            InletOpening::Rect {
+                u: pos[b0],
+                v: pos[b1],
+                hw: 0.5 * mp.num("width").unwrap_or(0.02),
+                hh: 0.5 * mp.num("height").unwrap_or(0.02),
+            }
+        }
+    } else {
+        InletOpening::AllFace
+    };
+
+    Ok(InletSpec { fi, label, opening })
 }
 
 fn connected_domain(project: &Project, comp: u32) -> Vec<u32> {
@@ -775,9 +1301,10 @@ fn temperature_range(
             }
         }
     }
-    // the ambient mixture burnt completely (a provisional table: its heat release does not depend on the scale)
+    // the ambient mixture (and any fuel-bearing unwired inlet mixed with ambient) burnt completely
+    // (a provisional table: its heat release does not depend on the scale)
     if REACTIONS[1..].contains(&dp.choice("reaction").as_str()) {
-        let dta = (|| -> Result<f64, String> {
+        let dta = (|| -> Result<(f64, Vec<(String, f64)>), String> {
             let mut names: Vec<String> = dp.text("species").split([',', ';', ' ']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             let s0 = species_set(project, case, dp, &names)?;
             let fuels = react::fuels(&s0.mech, &dp.text("r_fuels"), &s0.idx)?;
@@ -786,11 +1313,53 @@ fn temperature_range(
             let s = species_set(project, case, dp, &names)?;
             let su = crate::gas::link::setup(project, case)?;
             let tab = react::Table::build(&s.mech, &s.idx, &fuels, &s.y_amb, s.w_rest, react::Rate { mult: 1.0, ea: None }, t0, cp, 1.0, true, su.p_amb, 1.0, 1.0)?;
-            Ok(tab.dt_ad(&s.pick(&s.y_amb)))
+            let y_amb = s.pick(&s.y_amb);
+            let dt_amb = tab.dt_ad(&y_amb);
+            let mut dt_inlets = vec![];
+            for m in members {
+                if m.kind != INLET || super::defs::inlet_gas_wired(project, m.id) {
+                    continue;
+                }
+                let mp = P { comp: m, project, case };
+                let x = mp.text("x_in");
+                if x.trim().is_empty() {
+                    continue;
+                }
+                let Ok(y_own) = s.mech.y_of_x(&x) else { continue };
+                let y_in = s.pick(&y_own);
+                let f_t = mp.func("T");
+                let mut t_hi = t0;
+                for i in 0..=ns {
+                    t_hi = t_hi.max(f_t.eval(at(i)));
+                }
+                // Check pure inlet (f = 1) and the stoichiometric mixture fraction with ambient for each reaction step
+                let mut fracs = vec![1.0];
+                for st in &tab.steps {
+                    let denom = (y_in[st.i_f] - y_amb[st.i_f]) - (y_in[st.i_o] - y_amb[st.i_o]) / st.s_o;
+                    if denom.abs() > 1e-12 {
+                        let f_st = (y_amb[st.i_o] / st.s_o - y_amb[st.i_f]) / denom;
+                        if f_st > 0.0 && f_st < 1.0 {
+                            fracs.push(f_st);
+                        }
+                    }
+                }
+                let mut best = 0.0f64;
+                for f in fracs {
+                    let y_mix: Vec<f64> = y_amb.iter().zip(&y_in).map(|(a, b)| a + f * (b - a)).collect();
+                    best = best.max((f * (t_hi - t0) + tab.dt_ad(&y_mix)).abs());
+                }
+                if best > 0.0 {
+                    dt_inlets.push((m.name.clone(), best));
+                }
+            }
+            Ok((dt_amb, dt_inlets))
         })();
         // errors are reported where the reactions are set up
-        if let Ok(v) = dta {
+        if let Ok((v, dt_inlets)) = dta {
             bump(v, &|| "the burning ambient mixture".to_string());
+            for (iname, dv) in dt_inlets {
+                bump(dv, &|| format!("the burning gas of {iname}"));
+            }
         }
     }
     Ok((dt_max, from, unknown))
@@ -821,7 +1390,7 @@ pub(crate) fn build(
     let st = &project.study;
     let g = st.gravity;
     let gs = cx.ground_shaft_id();
-    let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![], comb: Default::default(), strong: None };
+    let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![], comb: Default::default(), strong: None, saved_fn: HashMap::new() };
     // strong coupling: one sub-iteration loop runs every domain of the model, so the largest 'Coupling iterations' and
     // the smallest tolerance of the domains that ask for it apply to all of them (and so do its limits)
     let mut fsi_iter = 1usize;
@@ -840,7 +1409,7 @@ pub(crate) fn build(
         let name = d.name.clone();
         let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
         let dim3 = dp.choice("dim") == DIMS[1];
-        let size = dp.vec3("size")?;
+        let (center_in, size) = domain_bounds(project, case, d, dim3).map_err(ctx)?;
         if size[0] <= 0.0 || size[1] <= 0.0 || (dim3 && size[2] <= 0.0) {
             return Err(ctx("the box size must be positive".into()));
         }
@@ -886,7 +1455,7 @@ pub(crate) fn build(
                         fmt(raised),
                         fmt(dt_max)
                     ));
-                    (raised, ts)
+                    (raised, dt_max)
                 } else {
                     (ts, ts)
                 }
@@ -954,14 +1523,13 @@ pub(crate) fn build(
             }
             // the jets of inlets with their own mass flow, ṁ/(ρ·A) at the opening (inlets fed by the gas network: their flow
             // is not known before the run)
+            let dom_lo = sub(center_in, scale([n[0] as f64 * dx, n[1] as f64 * dx, n[2] as f64 * dx], 0.5));
+            let dom_bsize = [n[0] as f64 * dx, n[1] as f64 * dx, n[2] as f64 * dx];
             for m in members.iter().filter(|c| c.kind == INLET && !super::defs::inlet_gas_wired(project, c.id)) {
                 let mp = P { comp: m, project, case };
-                let area = if mp.choice("shape") == OPENINGS[0] {
-                    mp.num("width")?.abs() * if dim3 { mp.num("height")?.abs() } else { span }
-                } else {
-                    let dia = mp.num("diameter")?.abs();
-                    if dim3 { 0.25 * PI * dia * dia } else { dia * span }
-                };
+                let area = inlet_spec(project, case, d, m, dom_lo, dom_bsize, dim3)
+                    .map(|sp| sp.area(dom_bsize, dim3, span))
+                    .unwrap_or(dx * dx);
                 // the opening has at least one cell
                 let area = area.max(dx * dx * if dim3 { 1.0 } else { span / dx });
                 let f = mp.func("flow");
@@ -1013,7 +1581,6 @@ pub(crate) fn build(
             ));
         }
         let follow = mech_interfaces.get(&(d.id, "follow".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
-        let center_in = dp.vec3("center")?;
         let (center, follow) = match follow {
             Some(b) => {
                 let s = cx.sim.body_get(b);
@@ -1283,8 +1850,11 @@ pub(crate) fn build(
             match m.kind.as_str() {
                 k if k == INLET => {
                     // the opening: cells of the face inside the shape, `depth` layers of source cells behind it
-                    let face = mp.choice("face");
-                    let fi = FACES.iter().position(|f| *f == face).unwrap_or(2);
+                    // evaluate in unshifted domain-asset coordinates (undoing `follow` body shift)
+                    let bsize = [n[0] as f64 * dx, n[1] as f64 * dx, n[2] as f64 * dx];
+                    let lo_asset = sub(center_in, scale(bsize, 0.5));
+                    let spec = inlet_spec(project, case, d, m, lo_asset, bsize, dim3).map_err(mctx)?;
+                    let fi = spec.fi;
                     let a = fi / 2;
                     if !dim3 && a == 2 {
                         return Err(mctx("a 2D domain has no z faces: put the inlet on an x or y face".into()));
@@ -1295,34 +1865,34 @@ pub(crate) fn build(
                         1 => (0, 2),
                         _ => (0, 1),
                     };
-                    let c = scale(sub(mp.vec3("pos")?, lo), 1.0 / dx);
                     let depth = mp.int("depth")?.clamp(1, 4) as usize;
                     if depth + 2 > n[a] {
                         return Err(mctx("the box is too thin for the source layers behind the opening".into()));
                     }
-                    let circle = mp.choice("shape") == OPENINGS[1];
-                    let (hw, hh, r) = (0.5 * mp.num("width")? / dx, 0.5 * mp.num("height")? / dx, 0.5 * mp.num("diameter")? / dx);
+                    let face_coord = if hi_side { lo_asset[a] + bsize[a] } else { lo_asset[a] };
                     let n1 = if dim3 { n[b1] } else { 1 };
                     let mut cells_f: Vec<(usize, usize)> = vec![];
                     for j1 in 0..n1 {
                         for j0 in 0..n[b0] {
-                            let (x0, x1) = (j0 as f64 + 0.5, j1 as f64 + 0.5);
-                            let inside = if circle {
-                                if dim3 { (x0 - c[b0]).hypot(x1 - c[b1]) <= r } else { (x0 - c[b0]).abs() <= r }
-                            } else {
-                                (x0 - c[b0]).abs() <= hw && (!dim3 || (x1 - c[b1]).abs() <= hh)
-                            };
-                            if inside {
+                            let u = lo_asset[b0] + (j0 as f64 + 0.5) * dx;
+                            let v = lo_asset[b1] + (j1 as f64 + 0.5) * dx;
+                            let mut p3 = [0.0; 3];
+                            p3[a] = face_coord;
+                            p3[b0] = u;
+                            p3[b1] = v;
+                            if spec.contains_uv(u, v, p3, dim3) {
                                 cells_f.push((j0, j1));
                             }
                         }
                     }
                     if cells_f.is_empty() {
-                        let j0 = (c[b0].floor().max(0.0) as usize).min(n[b0] - 1);
-                        let j1 = if dim3 { (c[b1].floor().max(0.0) as usize).min(n[b1] - 1) } else { 0 };
+                        let (cu, cv) = spec.center_uv(lo_asset, bsize);
+                        let j0 = (((cu - lo_asset[b0]) / dx).floor().max(0.0) as usize).min(n[b0] - 1);
+                        let j1 = if dim3 { (((cv - lo_asset[b1]) / dx).floor().max(0.0) as usize).min(n[b1] - 1) } else { 0 };
                         cells_f.push((j0, j1));
                         cx.log.push(format!("{mname}: warning: the opening is smaller than a cell ({} m): one cell is used", fmt(dx)));
                     }
+                    let face = &spec.label;
                     let at = |l: usize| if hi_side { (n[a] - 1 - l) as f64 + 0.5 } else { l as f64 + 0.5 };
                     let mut points: Vec<f32> = Vec::with_capacity(3 * depth * cells_f.len());
                     let mut mid = [0.0; 3];
@@ -1402,7 +1972,7 @@ pub(crate) fn build(
                         Some(b) => Src::Body(b),
                         None => Src::Fixed,
                     };
-                    let off = mp.vec3("pos")?;
+                    let off = if rotor_kind { mp.vec3("pos")? } else { [0.0; 3] };
                     let (body_pos, body_q) = match src {
                         Src::Body(b) => {
                             let s = cx.sim.body_get(b);
@@ -1527,7 +2097,14 @@ pub(crate) fn build(
                         }
                         if ibm_rotor {
                             // thin blades need no thickening: the markers force the fluid on both faces
-                            mesh = geom::propeller(blades, dia, mp.num("hub")?, c_root, c_tip, pitch, tc, ccw, 0.0);
+                            if let Some(gr) = &m.geom {
+                                let asset = project
+                                    .geometry(gr.asset_id)
+                                    .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
+                                mesh = asset_to_cfd_geom(project, case, asset, true, None).map_err(mctx)?.0;
+                            } else {
+                                mesh = geom::propeller(blades, dia, mp.num("hub")?, c_root, c_tip, pitch, tc, ccw, 0.0);
+                            }
                             let h = mp.num("spacing")?.clamp(0.2, 2.0) * dx;
                             let mk = fsi::rigid_mesh(&mesh, h);
                             if c_tip.min(c_root) / dx < 4.0 {
@@ -1539,7 +2116,14 @@ pub(crate) fn build(
                             let mode = (if mp.boolean("wall_model") { 1 } else { 0 }) | if v > 0.0 && ibmp { 4 } else { 0 };
                             obj.ibm = Some(IbmObj { force: vec![[0.0; 3]; mk.len()], press_m: vec![0.0; mk.len()], m: mk, mode, vol: (v > 0.0).then_some((v, c, j)), prev: None, f_enc: [0.0; 3], t_enc: [0.0; 3], up: ([0.0; 3], [0.0; 3]), enc_prev: None, press: vec![], p_range: (0.0, 0.0), viz: None });
                         } else if !actuator {
-                            mesh = geom::propeller(blades, dia, mp.num("hub")?, c_root, c_tip, pitch, tc, ccw, t_min);
+                            if let Some(gr) = &m.geom {
+                                let asset = project
+                                    .geometry(gr.asset_id)
+                                    .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
+                                mesh = asset_to_cfd_geom(project, case, asset, true, None).map_err(mctx)?.0;
+                            } else {
+                                mesh = geom::propeller(blades, dia, mp.num("hub")?, c_root, c_tip, pitch, tc, ccw, t_min);
+                            }
                             if dia / dx < 100.0 {
                                 cx.log.push(format!("{mname}: warning: only {} cells across the rotor diameter: resolved blades need ≥ 100 for meaningful loads (use the actuator disk on coarser lattices)", fmt(dia / dx)));
                             }
@@ -1584,43 +2168,71 @@ pub(crate) fn build(
                             tonal: Default::default(),
                         });
                     } else {
-                        obj.q_off = euler_quat(mp.vec3("rot")?);
-                        let shape = mp.choice("shape");
                         let wired_body = match src {
                             Src::Body(b) => Some(b),
                             Src::Fixed => None,
                         };
                         let det = body_detailed(&mp);
                         let h_mk = mp.num("spacing")?.clamp(0.2, 2.0) * dx;
-                        match shape.as_str() {
-                            _ if flex_set.is_some() => {
-                                let set = flex_set.as_ref().unwrap();
-                                let states = cx.sim.nodes_state(&set.nodes);
-                                let fx = Flex::new(set, &states).map_err(mctx)?;
-                                if shape != SHAPES[0] {
-                                    cx.log.push(format!("{mname}: the geometry is the surface of the wired FE part ('{shape}' is ignored)"));
-                                }
-                                obj.q_off = [1.0, 0.0, 0.0, 0.0];
-                                obj.off = [0.0; 3];
-                                // closed shape in the reference configuration: voxelized (simplified) and for the reference quantities
-                                if dim3 {
-                                    mesh = fx.closed_mesh(2.0 * dx);
-                                } else {
-                                    poly = fx.outline(2.0 * dx, center[2]).map_err(mctx)?;
-                                    if fx.kind != FlexKind::Line {
-                                        cx.log.push(format!("{mname}: 2D: the cross-section of '{}' with the plane z = {} m", fx.label, fmt(center[2])));
-                                    }
-                                }
-                                let kind = match fx.kind {
-                                    FlexKind::Solid => "solid",
-                                    FlexKind::Shell => "shell",
-                                    FlexKind::Line => "line",
-                                };
-                                cx.log.push(format!("{mname}: flexible FE {kind} surface '{}' ({} nodes, {} {}), {} coupling", fx.label, fx.nodes.len(), if fx.kind == FlexKind::Line { fx.segs.len() } else { fx.tris.len() }, if fx.kind == FlexKind::Line { "line elements" } else { "surface triangles" }, if det { "detailed (element-wise)" } else { "simplified (rigid voxelized shape, resultant spread over the nodes)" }));
-                                obj.flex = Some(fx);
+                        let use_own_geom = mp.choice("source") == BODY_SOURCES[1]
+                            || (!m.params.contains_key("source") && m.geom.is_some());
+                        if let Some(set) = flex_set.as_ref() {
+                            let states = cx.sim.nodes_state(&set.nodes);
+                            let fx = Flex::new(set, &states).map_err(mctx)?;
+                            if mp.choice("source") == BODY_SOURCES[1] {
+                                cx.log.push(format!("{mname}: the geometry is the surface of the wired FE part ('Geometry asset' is ignored)"));
                             }
-                            s if s == SHAPES[0] => {
-                                let Some(b) = wired_body else { return Err(mctx("'Shape of the wired body' needs a rigid body wired to the body interface".into())) };
+                            obj.q_off = [1.0, 0.0, 0.0, 0.0];
+                            obj.off = [0.0; 3];
+                            // closed shape in the reference configuration: voxelized (simplified) and for the reference quantities
+                            if dim3 {
+                                mesh = fx.closed_mesh(2.0 * dx);
+                            } else {
+                                poly = fx.outline(2.0 * dx, center[2]).map_err(mctx)?;
+                                if fx.kind != FlexKind::Line {
+                                    cx.log.push(format!("{mname}: 2D: the cross-section of '{}' with the plane z = {} m", fx.label, fmt(center[2])));
+                                }
+                            }
+                            let kind = match fx.kind {
+                                FlexKind::Solid => "solid",
+                                FlexKind::Shell => "shell",
+                                FlexKind::Line => "line",
+                            };
+                            cx.log.push(format!("{mname}: flexible FE {kind} surface '{}' ({} nodes, {} {}), {} coupling", fx.label, fx.nodes.len(), if fx.kind == FlexKind::Line { fx.segs.len() } else { fx.tris.len() }, if fx.kind == FlexKind::Line { "line elements" } else { "surface triangles" }, if det { "detailed (element-wise)" } else { "simplified (rigid voxelized shape, resultant spread over the nodes)" }));
+                            obj.flex = Some(fx);
+                        } else if use_own_geom {
+                            let gr = m
+                                .geom
+                                .as_ref()
+                                .ok_or_else(|| mctx("'Geometry asset' selected: bind a Geometry Asset to this component".into()))?;
+                            let asset = project
+                                .geometry(gr.asset_id)
+                                .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
+                            let (m3, p2, corr_hint) = asset_to_cfd_geom(project, case, asset, dim3, None).map_err(mctx)?;
+                            mesh = m3;
+                            poly = p2;
+                            if let Some((corr, lc)) = corr_hint {
+                                obj.corr = corr;
+                                obj.l_char = lc;
+                            }
+                        } else {
+                            let Some(b) = wired_body else {
+                                return Err(mctx("'Wired body' needs a rigid body or FE part wired to the 'body' interface".into()));
+                            };
+                            let wired_comp = connected_comp_iface(project, m.id, "body").and_then(|(cid, _)| project.comp(cid));
+                            if let Some(bc) = wired_comp
+                                && let Some(gr) = &bc.geom
+                                && let Some(asset) = project.geometry(gr.asset_id)
+                            {
+                                let qt = (!dim3).then(|| qmul(qaxis([0.0, 0.0, 1.0], -yaw(body_q)), body_q));
+                                let (m3, p2, corr_hint) = asset_to_cfd_geom(project, case, asset, dim3, qt).map_err(mctx)?;
+                                mesh = m3;
+                                poly = p2;
+                                if let Some((corr, lc)) = corr_hint {
+                                    obj.corr = corr;
+                                    obj.l_char = lc;
+                                }
+                            } else {
                                 let (v, t, _) = cx.sim.body_visual(b);
                                 if t.is_empty() {
                                     return Err(mctx("the wired body has no visualization shape to take the geometry from".into()));
@@ -1629,49 +2241,12 @@ pub(crate) fn build(
                                 if dim3 {
                                     mesh = t.iter().map(|tr| [vv[tr[0] as usize], vv[tr[1] as usize], vv[tr[2] as usize]]).collect();
                                 } else {
-                                    // outline in the x–y plane at the body's present tilt (yaw removed: it is the pose)
                                     let qt = qmul(qaxis([0.0, 0.0, 1.0], -yaw(body_q)), body_q);
                                     poly = geom::convex_hull(vv.iter().map(|p| {
                                         let r = qrot(qt, *p);
                                         [r[0], r[1]]
                                     }).collect());
                                 }
-                            }
-                            s if s == SHAPES[1] => {
-                                let sz = mp.vec3("size")?;
-                                if dim3 { mesh = geom::box_mesh(sz) } else { poly = geom::rect(sz[0], sz[1]) }
-                            }
-                            s if s == SHAPES[2] => {
-                                let r = mp.num("radius")?;
-                                obj.corr = if dim3 { Corr::Sphere } else { Corr::Cylinder };
-                                obj.l_char = 2.0 * r;
-                                if dim3 { mesh = geom::sphere_mesh(r, 24) } else { poly = geom::circle(r, 96) }
-                            }
-                            s if s == SHAPES[3] => {
-                                let r = mp.num("radius")?;
-                                obj.corr = Corr::Cylinder;
-                                obj.l_char = 2.0 * r;
-                                if dim3 { mesh = geom::cylinder_mesh(r, mp.num("length")?, 48) } else { poly = geom::circle(r, 96) }
-                            }
-                            s if s == SHAPES[4] => {
-                                let p = geom::naca4(&mp.text("naca"), mp.num("chord")?, 60).map_err(mctx)?;
-                                if dim3 { mesh = geom::extrude(&p, mp.num("span")?) } else { poly = p }
-                            }
-                            s if s == SHAPES[5] => {
-                                let path = mp.text("file");
-                                if path.trim().is_empty() {
-                                    return Err(mctx("choose an STL file".into()));
-                                }
-                                let m3 = geom::read_stl(&path, mp.num("scale")?).map_err(mctx)?;
-                                if dim3 {
-                                    mesh = m3;
-                                } else {
-                                    poly = geom::convex_hull(m3.iter().flat_map(|t| t.iter().map(|p| [p[0], p[1]])).collect());
-                                }
-                            }
-                            _ => {
-                                let p = geom::parse_poly(&mp.text("points")).map_err(mctx)?;
-                                if dim3 { mesh = geom::extrude(&p, size[2] + 4.0 * dx) } else { poly = p }
                             }
                         }
                         // reference quantities at the initial orientation
@@ -1717,10 +2292,6 @@ pub(crate) fn build(
                                     let (v, c) = if !dim3 {
                                         let (a, c) = geom::poly_area_centroid(&poly);
                                         (a * span, [c[0], c[1], 0.0])
-                                    } else if shape == SHAPES[6] {
-                                        // the voxelized prism overshoots the box: displace the part inside
-                                        let p = geom::parse_poly(&mp.text("points")).map_err(mctx)?;
-                                        geom::volume_centroid(&geom::extrude(&p, size[2]))
                                     } else {
                                         geom::volume_centroid(&mesh)
                                     };
@@ -1994,7 +2565,9 @@ pub(crate) fn build(
                             ..Default::default()
                         },
                         None => {
-                            let wired_shape = mp.choice("shape") == SHAPES[0] || obj.flex.is_some();
+                            let wired_shape = !(mp.choice("source") == BODY_SOURCES[1]
+                                || (!m.params.contains_key("source") && m.geom.is_some()))
+                                || obj.flex.is_some();
                             let m3: Vec<Tri> = if wired_shape {
                                 vec![]
                             } else if dim3 {
@@ -2239,7 +2812,30 @@ impl Dom {
             p_mean: self.probes.iter().map(|p| p.p_mean).collect(),
             last_ff: self.last_ff,
             last_gf: self.last_gf,
-            enc_prev: self.objs.iter().map(|o| o.ibm.as_ref().and_then(|ib| ib.enc_prev)).collect(),
+            objs: self
+                .objs
+                .iter()
+                .map(|o| ObjSaved {
+                    f_app: o.f_app,
+                    tq_app: o.tq_app,
+                    flex_loads: o.flex.as_ref().map(|fx| (fx.f_nodes.clone(), fx.t_nodes.clone())),
+                    ibm_state: o.ibm.as_ref().map(|ib| (ib.enc_prev, ib.prev, ib.f_enc, ib.t_enc)),
+                    heat_pending: o.heat_pending,
+                    cpl_q: o.cpl_q,
+                    cpl_g: o.cpl_g,
+                    cpl_tf: o.cpl_tf,
+                    cpl_dt: o.cpl_dt,
+                    t_prev: o.t_prev,
+                    t_wall: o.t_wall,
+                    tw_ramp: o.tw_ramp,
+                    q_heat: o.q_heat,
+                    q_fluid: o.q_fluid,
+                    h: o.h,
+                    stiff_warned: o.stiff_warned,
+                    rest: o.rest,
+                    rotor: o.rotor.as_ref().map(|r| (r.angle, r.omega)),
+                })
+                .collect(),
         });
         Ok(())
     }
@@ -2255,9 +2851,35 @@ impl Dom {
             for (p, m) in self.probes.iter_mut().zip(&s.p_mean) {
                 p.p_mean = *m;
             }
-            for (o, e) in self.objs.iter_mut().zip(&s.enc_prev) {
-                if let Some(ib) = o.ibm.as_mut() {
-                    ib.enc_prev = *e;
+            for (o, os) in self.objs.iter_mut().zip(&s.objs) {
+                o.f_app = os.f_app;
+                o.tq_app = os.tq_app;
+                if let (Some(fx), Some((fnodes, tnodes))) = (o.flex.as_mut(), &os.flex_loads) {
+                    fx.f_nodes.clone_from(fnodes);
+                    fx.t_nodes.clone_from(tnodes);
+                }
+                if let (Some(ib), Some((enc_prev, prev, f_enc, t_enc))) = (o.ibm.as_mut(), os.ibm_state) {
+                    ib.enc_prev = enc_prev;
+                    ib.prev = prev;
+                    ib.f_enc = f_enc;
+                    ib.t_enc = t_enc;
+                }
+                o.heat_pending = os.heat_pending;
+                o.cpl_q = os.cpl_q;
+                o.cpl_g = os.cpl_g;
+                o.cpl_tf = os.cpl_tf;
+                o.cpl_dt = os.cpl_dt;
+                o.t_prev = os.t_prev;
+                o.t_wall = os.t_wall;
+                o.tw_ramp = os.tw_ramp;
+                o.q_heat = os.q_heat;
+                o.q_fluid = os.q_fluid;
+                o.h = os.h;
+                o.stiff_warned = os.stiff_warned;
+                o.rest = os.rest;
+                if let (Some(r), Some((angle, omega))) = (o.rotor.as_mut(), os.rotor) {
+                    r.angle = angle;
+                    r.omega = omega;
                 }
             }
         }
@@ -2903,7 +3525,8 @@ impl Dom {
         }
         // nothing non-finite may reach Chrono or the thermal network
         let bad = |tag: &str| r.all(tag).iter().any(|f| f.iter().skip(1).any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
-        if bad("F") || bad("IBMT") || bad("IBMP") || bad("P") {
+        let bad_trange = r.all("TRANGE").iter().any(|f| f.iter().any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
+        if bad("F") || bad("IBMT") || bad("IBMP") || bad("P") || bad_trange {
             return Err(ctx(format!("the lattice diverged at t = {} s (non-finite loads or probe values): use more cells, a smaller lattice velocity, a smaller Run Setup step or the strong coupling ('Coupling iterations' > 1 on the domain) for light bodies", fmt(t0 + dt))));
         }
         // scales
@@ -3438,10 +4061,20 @@ impl Dom {
             let sp = (s[1] * s[1] + s[2] * s[2] + s[3] * s[3]).sqrt();
             p.vals = [s[1], s[2], s[3], sp, s[0], s[0] - *mean, s[4]];
         }
-        // the temperature the 3D thermal lattice holds at the probes, against its FP16 range
-        let t_probe: Vec<(f64, String)> = if self.thermal && self.dim3 { self.probes.iter().map(|p| (p.vals[6], p.comp.clone())).collect() } else { vec![] };
-        for (t, c) in t_probe {
-            self.t_guard(t, &format!("the fluid temperature at {c}")).map_err(ctx)?;
+        // the temperature the 3D thermal lattice holds globally (TRANGE) and at the probes, against its FP16 range
+        if self.thermal && self.dim3 {
+            if let Some(f) = r.first("TRANGE")
+                && let (Some(tlo), Some(thi)) = (f.first().and_then(|x| x.parse::<f64>().ok()), f.get(1).and_then(|x| x.parse::<f64>().ok()))
+            {
+                let t_min = self.t0 + (tlo - 1.0) * self.t_span;
+                let t_max = self.t0 + (thi - 1.0) * self.t_span;
+                self.t_guard(t_max, "the peak fluid temperature").map_err(ctx)?;
+                self.t_guard(t_min, "the minimum fluid temperature").map_err(ctx)?;
+            }
+            let t_probe: Vec<(f64, String)> = self.probes.iter().map(|p| (p.vals[6], p.comp.clone())).collect();
+            for (t, c) in t_probe {
+                self.t_guard(t, &format!("the fluid temperature at {c}")).map_err(ctx)?;
+            }
         }
         for i in 0..self.probes.len() {
             if let Some(j) = self.probes[i].reference {
@@ -3527,6 +4160,74 @@ impl Dom {
 }
 
 impl CfdRt {
+    /// Whether `comp` has a live-controllable input `key` in the assembled CFD runtime.
+    pub(crate) fn has_live_input(&self, comp: &str, key: &str) -> bool {
+        match key {
+            "u_inf" => self.domains.iter().any(|d| d.comp == comp && d.has_ff),
+            "rpm" => self.domains.iter().any(|d| d.objs.iter().any(|o| o.comp == comp && o.rotor.as_ref().is_some_and(|r| r.shaft.is_none()))),
+            "flow" => self.domains.iter().any(|d| d.inlets.iter().any(|i| i.comp == comp && !i.gas)),
+            _ => false,
+        }
+    }
+
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a CFD domain / rotor / inlet.
+    pub fn set_live(&mut self, comp: &str, key: &str, val: Option<f64>) {
+        let lk = (comp.to_string(), key.to_string());
+        match key {
+            "u_inf" => {
+                for d in self.domains.iter_mut().filter(|d| d.comp == comp) {
+                    match val {
+                        Some(v) => {
+                            self.saved_fn.entry(lk.clone()).or_insert_with(|| d.u_inf.clone());
+                            d.u_inf = FnSpec::Const { v };
+                        }
+                        None => {
+                            if let Some(orig) = self.saved_fn.remove(&lk) {
+                                d.u_inf = orig;
+                            }
+                        }
+                    }
+                }
+            }
+            "rpm" => {
+                for d in self.domains.iter_mut() {
+                    for o in d.objs.iter_mut().filter(|o| o.comp == comp) {
+                        if let Some(r) = o.rotor.as_mut().filter(|r| r.shaft.is_none()) {
+                            match val {
+                                Some(v) => {
+                                    self.saved_fn.entry(lk.clone()).or_insert_with(|| r.rpm.clone());
+                                    r.rpm = FnSpec::Const { v };
+                                }
+                                None => {
+                                    if let Some(orig) = self.saved_fn.remove(&lk) {
+                                        r.rpm = orig;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "flow" => {
+                for d in self.domains.iter_mut() {
+                    for inl in d.inlets.iter_mut().filter(|i| i.comp == comp && !i.gas) {
+                        match val {
+                            Some(v) => {
+                                self.saved_fn.entry(lk.clone()).or_insert_with(|| inl.flow.clone());
+                                inl.flow = FnSpec::Const { v: v.max(0.0) };
+                            }
+                            None => {
+                                if let Some(orig) = self.saved_fn.remove(&lk) {
+                                    inl.flow = orig;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     /// Channel names, units and present values, in a fixed order.
     fn values(&self) -> Vec<(String, String, &'static str, f64)> {
         let mut v = vec![];
@@ -4070,8 +4771,8 @@ pub(crate) fn lattice_demand(project: &Project, case: usize) -> (f64, Vec<(i32, 
     let mut explicit = vec![];
     for c in project.components.iter().filter(|c| c.kind == "cfd_domain") {
         let dp = P { comp: c, project, case };
-        let (Ok(size), Ok(cells)) = (dp.vec3("size"), dp.int("cells")) else { continue };
         let dim3 = dp.choice("dim") == DIMS[1];
+        let (Ok((_, size)), Ok(cells)) = (domain_bounds(project, case, c, dim3), dp.int("cells")) else { continue };
         let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
         let dx = longest / cells.max(8) as f64;
         let n = |s: f64| (s / dx).round().max(4.0);
@@ -4115,7 +4816,7 @@ fn peers_are_shell(p: &Project, id: u32) -> bool {
         } else {
             return false;
         };
-        p.comp(other).is_some_and(|c| matches!(c.kind.as_str(), "fe_shell" | "plate"))
+        p.comp(other).is_some_and(|c| c.kind == "fe_shell")
     })
 }
 
@@ -4160,7 +4861,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     Some(devs) => {
                         // lattice memory: DDFs, density, velocity, flags and force field (+ temperature DDFs and field)
                         let dp = P { comp: c, project: p, case: 0 };
-                        if let (Ok(size), Ok(cells)) = (dp.vec3("size"), dp.int("cells")) {
+                        if let (Ok((_, size)), Ok(cells)) = (domain_bounds(p, 0, c, dim3), dp.int("cells")) {
                             let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
                             let dx = longest / cells.max(8) as f64;
                             let n = |s: f64| (s / dx).round().max(4.0);
@@ -4191,6 +4892,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             // the free stream against faces that do not let it through, and a free stream that reverses
             let dp = P { comp: c, project: p, case: 0 };
+            let mut u_inf_peak = 0.0_f64;
             if let Ok(dir) = dp.vec3("dir") {
                 let dir = if dim3 { unit(dir) } else { unit([dir[0], dir[1], 0.0]) };
                 let u_inf = dp.func("u_inf");
@@ -4201,7 +4903,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     lo = lo.min(u);
                     hi = hi.max(u);
                 }
-                if lo.abs().max(hi.abs()) > 1e-12 {
+                u_inf_peak = lo.abs().max(hi.abs());
+                if u_inf_peak > 1e-12 {
                     for (k, key, axis) in [(0, "bc_x", "x"), (1, "bc_y", "y"), (2, "bc_z", "z")] {
                         if (k == 2 && !dim3) || dir[k].abs() < 1e-6 {
                             continue;
@@ -4227,6 +4930,88 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 fmt(hi)
                             ),
                         );
+                    }
+                }
+            }
+            if p.study.kind == StudyKind::Transient {
+                let u_lat_raw = dp.num("u_lat").unwrap_or(0.1);
+                if u_lat_raw > 0.15 + 1e-12 {
+                    let ma = u_lat_raw * 3.0_f64.sqrt();
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "lattice velocity u_lat = {} (lattice Mach number ≈ {}) exceeds 0.15: incompressible LBM suffers artificial compressibility errors scaling as Ma² (and instability above ~0.25). Lower 'Lattice velocity of the reference speed' to ≤ 0.10–0.15",
+                            fmt(u_lat_raw),
+                            fmt(ma)
+                        ),
+                    );
+                }
+                let members: Vec<&crate::model::Component> = p
+                    .components
+                    .iter()
+                    .filter(|m| is_cfd(&m.kind) && m.kind != "cfd_domain" && connected_domain(p, m.id).contains(&c.id))
+                    .collect();
+                let u_ref_given = dp.num("u_ref").ok().filter(|v| *v > 0.0);
+                let has_other_speed_src = members.iter().any(|m| matches!(m.kind.as_str(), "cfd_rotor" | "cfd_inlet"))
+                    || (thermal && dp.boolean("buoyancy"));
+                let u_ref_known = u_ref_given.or_else(|| (!has_other_speed_src && u_inf_peak > 1e-12).then_some(u_inf_peak));
+                if let (Some(u_ref), Ok((_, size)), Ok(cells)) = (u_ref_known, domain_bounds(p, 0, c, dim3), dp.int("cells")) {
+                    let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
+                    let dx = longest / cells.max(8) as f64;
+                    let props = fluid_props(&dp.choice("fluid")).or_else(|| {
+                        Some([
+                            dp.num("rho").ok()?,
+                            dp.num("nu").ok()?,
+                            dp.num("k").ok()?,
+                            dp.num("cp").ok()?,
+                            dp.num("beta").ok()?,
+                        ])
+                    });
+                    if let Some([rho, nu, k, cp, _]) = props
+                        && rho > 0.0
+                        && nu > 0.0
+                        && dx > 0.0
+                    {
+                        let u_lat = u_lat_raw.clamp(1e-4, 0.3);
+                        let dt_lbm = u_lat * dx / u_ref;
+                        let nu_lat = nu * dt_lbm / (dx * dx);
+                        let tau = 3.0 * nu_lat + 0.5;
+                        if tau > 1.2 {
+                            warn(
+                                out,
+                                c.id,
+                                format!(
+                                    "lattice relaxation time τ = {} is large: single-relaxation-time bounce-back walls shift into the fluid and underestimate wall shear and drag (about −13 % at τ = 1.5); use a smaller lattice velocity (τ ≈ 0.93 is best)",
+                                    fmt(tau)
+                                ),
+                            );
+                        }
+                        if !dim3 && tau - 0.5 < 0.01 {
+                            warn(
+                                out,
+                                c.id,
+                                format!(
+                                    "lattice relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may oscillate or diverge; use more cells or a smaller lattice velocity",
+                                    fmt(tau),
+                                    fmt(u_lat / nu_lat)
+                                ),
+                            );
+                        }
+                        if thermal && k > 0.0 && cp > 0.0 {
+                            let alpha_lat = (k / (rho * cp)) * dt_lbm / (dx * dx);
+                            if 4.0 * alpha_lat < 0.005 {
+                                warn(
+                                    out,
+                                    c.id,
+                                    format!(
+                                        "thermal relaxation time τ_T = {} is close to 0.5 (lattice thermal diffusivity {}, no subgrid thermal diffusivity): the temperature field may oscillate or diverge; use more cells, a smaller lattice velocity or a smaller reference speed",
+                                        fmt(4.0 * alpha_lat + 0.5),
+                                        fmt(alpha_lat)
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -4282,12 +5067,15 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let dim3 = get(d, "dim") == DIMS[1];
         match c.kind.as_str() {
             k if k == INLET => {
-                let face = get(c, "face");
-                let fi = FACES.iter().position(|f| *f == face).unwrap_or(2);
-                if !dim3 && fi >= 4 {
-                    err(out, c.id, "a 2D CFD domain has no z faces: put the inlet on an x or y face".into());
-                } else if get(d, ["bc_x", "bc_y", "bc_z"][fi / 2]) != BCS[2] {
-                    warn(out, c.id, format!("the {face} of {} is not a no-slip wall: part of the gas leaves through it at once (set that face to '{}')", d.name, BCS[2]));
+                if let Ok((center, size)) = domain_bounds(p, 0, d, dim3) {
+                    let lo = sub(center, scale(size, 0.5));
+                    if let Ok(sp) = inlet_spec(p, 0, d, c, lo, size, dim3) {
+                        if !dim3 && sp.fi >= 4 {
+                            err(out, c.id, "a 2D CFD domain has no z faces: put the inlet on an x or y face".into());
+                        } else if get(d, ["bc_x", "bc_y", "bc_z"][sp.fi / 2]) != BCS[2] {
+                            warn(out, c.id, format!("the {} of {} is not a no-slip wall: part of the gas leaves through it at once (set that face to '{}')", sp.label, d.name, BCS[2]));
+                        }
+                    }
                 }
                 if get(d, "thermal") != "true" && get(d, "passive_t") != "true" {
                     warn(out, c.id, format!("{} carries no temperature field: the enthalpy of the gas is not carried (switch on 'Heat transfer and buoyancy' or 'Passive temperature field')", d.name));
@@ -4299,7 +5087,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 // across the diameter: torque ≈ 20× the actuator-disk / blade-element value)
                 if get(c, "model") == ROTOR_MODELS[1] && get(d, "fsi") != FSI_MODES[2] {
                     let (dp, mp) = (P { comp: d, project: p, case: 0 }, P { comp: c, project: p, case: 0 });
-                    if let (Ok(size), Ok(cells), Ok(dia), Ok(cr), Ok(ct)) = (dp.vec3("size"), dp.int("cells"), mp.num("diameter"), mp.num("chord_root"), mp.num("chord_tip")) {
+                    if let (Ok((_, size)), Ok(cells), Ok(dia), Ok(cr), Ok(ct)) = (domain_bounds(p, 0, d, dim3), dp.int("cells"), mp.num("diameter"), mp.num("chord_root"), mp.num("chord_tip")) {
                         let longest = size[0].max(size[1]).max(size[2]);
                         let dx = longest / cells.max(8) as f64;
                         let (nd, nc) = (dia / dx, cr.min(ct) / dx);
@@ -4325,11 +5113,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             "cfd_body" => {
-                if get(c, "shape") == SHAPES[0] && !wired(c.id, "body") {
-                    err(out, c.id, "'Shape of the wired body' needs a rigid body wired to the body interface".into());
+                let use_own = get(c, "source") == BODY_SOURCES[1] || (!c.params.contains_key("source") && c.geom.is_some());
+                if !use_own && !wired(c.id, "body") {
+                    err(out, c.id, "'Wired body' needs a rigid body or FE part wired to the 'body' interface".into());
                 }
-                if get(c, "shape") == SHAPES[5] && get(c, "file").trim().is_empty() {
-                    err(out, c.id, "choose an STL file".into());
+                if use_own && c.geom.is_none() {
+                    err(out, c.id, "'Geometry asset' needs a Geometry Asset bound to this component".into());
                 }
                 if get(c, "heat") == HEAT_MODES[2] && get(d, "thermal") != "true" {
                     err(out, c.id, format!("resolved heat transfer needs 'Heat transfer and buoyancy' on in {}", d.name));
@@ -4347,36 +5136,29 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         ),
                     );
                 }
-                // a box, sphere or cylinder at a fixed place (body unwired, box not following a body) that reaches out of
-                // the box (bodies on a wired body: the run log checks their initial pose)
-                if !wired(c.id, "body") && !wired(d.id, "follow") {
-                    let (cp, dp) = (P { comp: c, project: p, case: 0 }, P { comp: d, project: p, case: 0 });
-                    let shape = get(c, "shape");
-                    if let (Ok(pos), Ok(rot), Ok(center), Ok(size)) = (cp.vec3("pos"), cp.vec3("rot"), dp.vec3("center"), dp.vec3("size")) {
-                        let q = euler_quat(rot);
-                        let col = |j: usize| qrot(q, [(j == 0) as i32 as f64, (j == 1) as i32 as f64, (j == 2) as i32 as f64]);
-                        // half extent along every world axis
-                        let ext: Option<V3> = if shape == SHAPES[1] {
-                            cp.vec3("size").ok().map(|s| {
-                                let (a, b, e) = (col(0), col(1), col(2));
-                                [0, 1, 2].map(|k| 0.5 * (a[k].abs() * s[0] + b[k].abs() * s[1] + e[k].abs() * s[2]))
-                            })
-                        } else if shape == SHAPES[2] {
-                            cp.num("radius").ok().map(|r| [r; 3])
-                        } else if shape == SHAPES[3] {
-                            match (cp.num("radius"), cp.num("length")) {
-                                (Ok(r), Ok(l)) => {
-                                    let ax = col(2);
-                                    Some([0, 1, 2].map(|k| 0.5 * l * ax[k].abs() + r * (1.0 - ax[k] * ax[k]).max(0.0).sqrt()))
+                // a fixed geometry (body unwired, box not following a body) that reaches out of the box
+                if !wired(c.id, "body")
+                    && !wired(d.id, "follow")
+                    && let Some(gr) = &c.geom
+                    && let Some(asset) = p.geometry(gr.asset_id)
+                    && let Ok((center, size)) = domain_bounds(p, 0, d, dim3)
+                {
+                    let env0 = crate::geom::eval::case_env(&p.cases, 0);
+                    if let Ok(prev) = crate::geom::eval::eval_preview(asset, &env0, Some(&p.geometries)) {
+                        let pts = if !prev.verts.is_empty() { &prev.verts } else { &prev.edge_pts };
+                        if !pts.is_empty() {
+                            let mut blo = [f64::INFINITY; 3];
+                            let mut bhi = [f64::NEG_INFINITY; 3];
+                            for q in pts {
+                                for k in 0..3 {
+                                    blo[k] = blo[k].min(q[k]);
+                                    bhi[k] = bhi[k].max(q[k]);
                                 }
-                                _ => None,
                             }
-                        } else {
-                            None
-                        };
-                        if let Some(e) = ext {
                             let nd = if dim3 { 3 } else { 2 };
-                            let over = (0..nd).map(|k| ((pos[k] + e[k]) - (center[k] + 0.5 * size[k])).max((center[k] - 0.5 * size[k]) - (pos[k] - e[k]))).fold(0.0f64, f64::max);
+                            let over = (0..nd)
+                                .map(|k| (bhi[k] - (center[k] + 0.5 * size[k])).max((center[k] - 0.5 * size[k]) - blo[k]))
+                                .fold(0.0f64, f64::max);
                             if over > 1e-9 {
                                 warn(
                                     out,
@@ -4413,15 +5195,15 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     })
                     .filter_map(|id| p.comp(id))
                     .collect();
-                for fe in peers.iter().filter(|x| matches!(x.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid" | "beam" | "cable" | "plate")) {
-                    if !dim3 && matches!(fe.kind.as_str(), "fe_shell" | "fe_solid" | "plate") {
+                for fe in peers.iter().filter(|x| matches!(x.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")) {
+                    if !dim3 && matches!(fe.kind.as_str(), "fe_shell" | "fe_solid") {
                         warn(out, c.id, format!("2D CFD domain: {} is coupled through its cross-section with the plane z = box center z (it must cross that plane)", fe.name));
                     }
                     if fe.kind == "fe_solid" && get(fe, "physics") != crate::library::PHYSICS_3D[0] {
                         err(out, c.id, format!("{}: CFD fluid loads need the 'Elastic (corotational / ANCF)' physics", fe.name));
                     }
-                    if get(c, "shape") != SHAPES[0] {
-                        warn(out, c.id, format!("the geometry is the surface of {} (the shape '{}' is ignored)", fe.name, get(c, "shape")));
+                    if get(c, "source") == BODY_SOURCES[1] {
+                        warn(out, c.id, format!("the geometry is the surface of {} ('Geometry asset' is ignored)", fe.name));
                     }
                     if !det {
                         warn(out, c.id, format!("{} is coupled with the simplified coupling (rigid voxelized shape, resultant loads): choose the detailed coupling for element-wise fluid loads", fe.name));

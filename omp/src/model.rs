@@ -316,8 +316,10 @@ impl FnSpec {
     }
 }
 
-/// Smallest time step / sampling time / output interval accepted anywhere [s].
+/// Smallest time step / sampling time / output interval accepted for mechanical Chrono studies [s].
 pub const MIN_TIME_STEP: f64 = 1e-8;
+/// Smallest time step / sampling time / output interval accepted for pure electrical/circuit studies [s].
+pub const MIN_CIRCUIT_STEP: f64 = 1e-15;
 
 /// Parses a number the way users type it: plain decimals, scientific notation (`1e-6`, `2.5E-8`,
 /// `1e+3`) and the written-out forms `1x10^-6` / `1×10^-6` / `1*10^-6`. Whitespace and a unicode
@@ -403,9 +405,9 @@ pub struct Component {
     pub params: BTreeMap<String, Value>,
     #[serde(default)]
     pub note: String,
-    /// Geometry, mesh settings and connection areas of a finite element part.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fe: Option<crate::fe::FePart>,
+    /// Legacy inline FE geometry (Format ≤ 2); deserialized for [`crate::migrate`] and cleared on upgrade.
+    #[serde(rename = "fe", default, skip_serializing)]
+    pub legacy_fe: Option<crate::fe::FePart>,
     /// interfaces moved by the user on the model map: side of the box and order along it (0..1)
     #[serde(default, rename = "interface_places", alias = "port_places", skip_serializing_if = "BTreeMap::is_empty")]
     pub interface_places: BTreeMap<String, InterfacePlace>,
@@ -429,6 +431,12 @@ pub struct Component {
     /// the interfaces of its block. `params` then hold the values of the exposed parameters of the definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub: Option<crate::subassembly::SubRef>,
+    /// Geometry asset bound to this component and cached interfaces projected from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geom: Option<crate::geom::GeomRef>,
+    /// Optional multi-region magnetic material/excitation specification (JSON fallback when no GeometryAsset is bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mag_regions: Option<String>,
 }
 
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -522,16 +530,19 @@ pub enum StudyKind {
     Modal,
     /// steady-state response to harmonic (periodic) loads over a frequency sweep
     Frequency,
+    /// DC parametric sweep of a source or component attribute (with optional nested secondary sweep)
+    DcSweep,
 }
 
 impl StudyKind {
-    pub const ALL: [StudyKind; 4] = [StudyKind::Transient, StudyKind::Static, StudyKind::Modal, StudyKind::Frequency];
+    pub const ALL: [StudyKind; 5] = [StudyKind::Transient, StudyKind::Static, StudyKind::Modal, StudyKind::Frequency, StudyKind::DcSweep];
     pub fn name(self) -> &'static str {
         match self {
             StudyKind::Transient => "Transient (time domain)",
             StudyKind::Static => "Static equilibrium",
             StudyKind::Modal => "Modal analysis (Chrono::Modal)",
             StudyKind::Frequency => "Steady State (Frequency Domain)",
+            StudyKind::DcSweep => "DC sweep",
         }
     }
     /// Short name used in attribute visibility conditions ("@study").
@@ -541,6 +552,41 @@ impl StudyKind {
             StudyKind::Static => "Static",
             StudyKind::Modal => "Modal",
             StudyKind::Frequency => "Frequency",
+            StudyKind::DcSweep => "DcSweep",
+        }
+    }
+}
+
+/// Settings for [`StudyKind::DcSweep`]: primary sweep over a component attribute or case parameter
+/// (plus optional nested secondary parameter family).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DcSweepSettings {
+    pub primary_comp: String,
+    pub primary_attr: String,
+    pub start: f64,
+    pub stop: f64,
+    pub steps: usize,
+    pub log: bool,
+    pub secondary_enabled: bool,
+    pub secondary_comp: String,
+    pub secondary_attr: String,
+    pub secondary_values: Vec<f64>,
+}
+
+impl Default for DcSweepSettings {
+    fn default() -> Self {
+        DcSweepSettings {
+            primary_comp: String::new(),
+            primary_attr: "dc".into(),
+            start: 0.0,
+            stop: 1.8,
+            steps: 91,
+            log: false,
+            secondary_enabled: false,
+            secondary_comp: String::new(),
+            secondary_attr: "dc".into(),
+            secondary_values: vec![0.6, 0.9, 1.2, 1.5, 1.8],
         }
     }
 }
@@ -752,6 +798,18 @@ pub struct CircuitSettings {
     pub dc_init: bool,
     /// ambient temperature of the self-heating models [°C]
     pub t_amb: f64,
+    /// unknown-count threshold at or above which `faer` sparse LU replaces dense LU
+    pub sparse_threshold: usize,
+    /// enable Gmin / source-stepping / pseudo-transient continuation fallback in `dc_op`
+    pub continuation: bool,
+    /// enable Newton non-convergence snapshot rollback and step-halving in transient runs
+    pub step_halving: bool,
+    /// default logic rail supply voltage when gates use internal rails [V]
+    pub logic_vdd_default: f64,
+    /// default normalized low-input threshold `V_IL / (V_DD - V_SS)`
+    pub logic_vil_frac: f64,
+    /// default normalized high-input threshold `V_IH / (V_DD - V_SS)`
+    pub logic_vih_frac: f64,
 }
 
 impl Default for CircuitSettings {
@@ -772,6 +830,12 @@ impl Default for CircuitSettings {
             abstol: 1e-9,
             dc_init: false,
             t_amb: 25.0,
+            sparse_threshold: 40,
+            continuation: true,
+            step_halving: true,
+            logic_vdd_default: 1.8,
+            logic_vil_frac: 0.3,
+            logic_vih_frac: 0.7,
         }
     }
 }
@@ -896,6 +960,9 @@ pub struct Study {
     /// electrical circuit engine settings (models with `el_*` components)
     #[serde(default)]
     pub circuit: CircuitSettings,
+    /// DC parametric sweep settings (`StudyKind::DcSweep`)
+    #[serde(default)]
+    pub dc_sweep: DcSweepSettings,
     /// chemistry study settings (models with `chem_*` components)
     #[serde(default)]
     pub chem: ChemSettings,
@@ -968,6 +1035,7 @@ impl Default for Study {
             freq_log: false,
             loss_factor: loss_default(),
             circuit: CircuitSettings::default(),
+            dc_sweep: DcSweepSettings::default(),
             chem: ChemSettings::default(),
             units: BTreeMap::new(),
         }
@@ -1015,6 +1083,42 @@ impl CaseSetup {
     /// Lookup of the parameters for case `case`: value as typed in the Case Setup and the unit text.
     pub fn lookup(&self, case: usize) -> impl Fn(&str) -> Option<(f64, String)> + '_ {
         move |n: &str| self.params.iter().find(|p| p.name == n).and_then(|p| p.values.get(case).map(|v| (*v, p.unit.clone())))
+    }
+    /// Returns a single-case `CaseSetup` containing `base_case` (clamped or empty fallback) as case 0
+    /// with all `overrides` applied, without mutating `self`.
+    pub fn with_overrides(&self, base_case: usize, overrides: &[(String, f64)]) -> CaseSetup {
+        let (case0, idx) = if self.cases.is_empty() {
+            (Case { name: "Case 1".into(), active: true }, 0)
+        } else {
+            let idx = base_case.min(self.cases.len() - 1);
+            (self.cases[idx].clone(), idx)
+        };
+        let mut params: Vec<CaseParam> = self
+            .params
+            .iter()
+            .map(|p| {
+                let v = p.values.get(idx).or_else(|| p.values.last()).copied().unwrap_or(0.0);
+                CaseParam {
+                    name: p.name.clone(),
+                    unit: p.unit.clone(),
+                    description: p.description.clone(),
+                    values: vec![v],
+                }
+            })
+            .collect();
+        for (name, val) in overrides {
+            if let Some(existing) = params.iter_mut().find(|p| p.name == *name) {
+                existing.values[0] = *val;
+            } else {
+                params.push(CaseParam {
+                    name: name.clone(),
+                    unit: String::new(),
+                    description: String::new(),
+                    values: vec![*val],
+                });
+            }
+        }
+        CaseSetup { cases: vec![case0], params }
     }
     /// Value of an attribute written `[text]`: a case parameter name, or an expression over case
     /// parameters with units (see [`crate::expr`]), e.g. `-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)` or
@@ -1128,10 +1232,23 @@ pub struct Project {
     /// (`crate::subassembly::rooted`).
     #[serde(skip)]
     pub nav: Vec<crate::subassembly::Frame>,
+    /// Shared 1D / 2D / 3D geometry assets referenced by components (see [`crate::geom`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geometries: Vec<crate::geom::GeometryAsset>,
+    #[serde(default = "one_u32")]
+    pub next_geom_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt: Option<crate::opt::schema::OptSetup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mc: Option<crate::opt::schema::McSetup>,
 }
 
-/// Current version of the model format (see [`Project::format`] and `migrate`). 2: subassemblies.
-pub const FORMAT: u32 = 2;
+fn one_u32() -> u32 {
+    1
+}
+
+/// Current version of the model format (see [`Project::format`] and `migrate`). 3: shared geometry assets.
+pub const FORMAT: u32 = 3;
 
 impl Default for Project {
     fn default() -> Self {
@@ -1147,8 +1264,64 @@ impl Default for Project {
             format: FORMAT,
             subs: vec![],
             nav: vec![],
+            geometries: vec![],
+            next_geom_id: 1,
+            opt: None,
+            mc: None,
         }
     }
+}
+
+/// Summary of side effects returned by [`Project::remove_geometry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveGeometryReport {
+    pub name: String,
+    pub unbound_components: usize,
+    pub affected_assets: usize,
+    pub pruned_connections: usize,
+}
+
+/// Summary of where a [`crate::geom::GeometryAsset`] is currently referenced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeometryUsage {
+    pub components: Vec<(u32, String)>,
+    pub profile_assets: Vec<(u32, String)>,
+    pub connection_count: usize,
+}
+
+fn feats_reference_profile(feats: &[crate::geom::GeomFeature], target_id: u32) -> bool {
+    feats.iter().any(|f| match &f.shape {
+        crate::geom::GeomOp::Extrude2D { profile, .. }
+        | crate::geom::GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+            crate::geom::ExtrudeTarget::Profile { asset_id, .. } => *asset_id == target_id,
+            crate::geom::ExtrudeTarget::Inline { features } => feats_reference_profile(features, target_id),
+        },
+        _ => false,
+    })
+}
+
+fn scrub_feats_profile(feats: &mut [crate::geom::GeomFeature], target_id: u32) -> bool {
+    let mut changed = false;
+    for f in feats {
+        match &mut f.shape {
+            crate::geom::GeomOp::Extrude2D { profile, .. }
+            | crate::geom::GeomOp::Revolve2D { profile, .. } => {
+                let is_target = matches!(
+                    profile.as_ref(),
+                    crate::geom::ExtrudeTarget::Profile { asset_id, .. } if *asset_id == target_id
+                );
+                if is_target {
+                    f.enabled = false;
+                    *profile = Box::new(crate::geom::ExtrudeTarget::Inline { features: Vec::new() });
+                    changed = true;
+                } else if let crate::geom::ExtrudeTarget::Inline { features } = profile.as_mut() {
+                    changed |= scrub_feats_profile(features, target_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
 }
 
 impl Project {
@@ -1159,7 +1332,184 @@ impl Project {
         self.components.iter_mut().find(|c| c.id == id)
     }
 
-    /// Adds a component of `kind` with library defaults; returns its id.
+    /// Returns a geometry asset name not already used in `self.geometries`, appending `" 2"`, `" 3"`, … if needed.
+    pub fn unique_geometry_name(&self, base: &str) -> String {
+        let trimmed = base.trim();
+        let stem = if trimmed.is_empty() { "Geometry" } else { trimmed };
+        if !self.geometries.iter().any(|g| g.name == stem) {
+            return stem.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{stem} {n}");
+            if !self.geometries.iter().any(|g| g.name == cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    /// Adds a shared [`GeometryAsset`] to the project, assigning a unique project-local ID and unique name, and returns the ID.
+    pub fn add_geometry(&mut self, mut asset: crate::geom::GeometryAsset) -> u32 {
+        while self.next_geom_id == 0 || self.geometries.iter().any(|g| g.id == self.next_geom_id) {
+            self.next_geom_id = self.next_geom_id.saturating_add(1).max(1);
+        }
+        let id = self.next_geom_id;
+        self.next_geom_id += 1;
+        asset.id = id;
+        let base = if asset.name.trim().is_empty() {
+            format!("Geometry-{id}")
+        } else {
+            asset.name.trim().to_string()
+        };
+        asset.name = self.unique_geometry_name(&base);
+        self.geometries.push(asset);
+        id
+    }
+
+    pub fn geometry(&self, id: u32) -> Option<&crate::geom::GeometryAsset> {
+        self.geometries.iter().find(|g| g.id == id)
+    }
+
+    pub fn geometry_mut(&mut self, id: u32) -> Option<&mut crate::geom::GeometryAsset> {
+        self.geometries.iter_mut().find(|g| g.id == id)
+    }
+
+    /// Reports components, other assets (via `ExtrudeTarget::Profile`), and geometry-interface connections using `asset_id`.
+    pub fn geometry_usage(&self, asset_id: u32) -> GeometryUsage {
+        let open: std::collections::BTreeSet<&str> = self.nav.iter().map(|f| f.def.as_str()).collect();
+        let mut components = Vec::new();
+        let mut connection_count = 0usize;
+
+        let mut scan_scope = |comps: &[Component], conns: &[Connection]| {
+            let mut bound_static: BTreeMap<u32, std::collections::BTreeSet<String>> = BTreeMap::new();
+            for c in comps {
+                if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+                    components.push((c.id, c.name.clone()));
+                    let static_names = crate::library::def(&c.kind)
+                        .map(|d| d.interfaces.iter().map(|i| i.name.clone()).collect())
+                        .unwrap_or_default();
+                    bound_static.insert(c.id, static_names);
+                }
+            }
+            if !bound_static.is_empty() {
+                for cn in conns {
+                    let touches = [&cn.a, &cn.b].iter().any(|r| {
+                        bound_static
+                            .get(&r.comp)
+                            .is_some_and(|static_names| !static_names.contains(&r.interface))
+                    });
+                    if touches {
+                        connection_count += 1;
+                    }
+                }
+            }
+        };
+
+        scan_scope(&self.components, &self.connections);
+        for f in &self.nav {
+            scan_scope(&f.components, &f.connections);
+        }
+        for d in &self.subs {
+            if !open.contains(d.name.as_str()) {
+                scan_scope(&d.components, &d.connections);
+            }
+        }
+
+        let profile_assets = self
+            .geometries
+            .iter()
+            .filter(|g| g.id != asset_id && feats_reference_profile(&g.features, asset_id))
+            .map(|g| (g.id, g.name.clone()))
+            .collect();
+
+        GeometryUsage { components, profile_assets, connection_count }
+    }
+
+    /// Removes geometry asset `asset_id`, unbinding components across all levels, scrubbing `ExtrudeTarget::Profile`
+    /// references on remaining assets, and pruning any resulting dangling geometry connections.
+    pub fn remove_geometry(&mut self, asset_id: u32) -> Option<RemoveGeometryReport> {
+        let name = self.geometry(asset_id)?.name.clone();
+        let open: std::collections::BTreeSet<String> = self.nav.iter().map(|f| f.def.clone()).collect();
+        let mut unbound_components = 0usize;
+
+        for c in &mut self.components {
+            if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+                c.geom = None;
+                unbound_components += 1;
+            }
+        }
+        for f in &mut self.nav {
+            for c in &mut f.components {
+                if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+                    c.geom = None;
+                    unbound_components += 1;
+                }
+            }
+        }
+        for d in &mut self.subs {
+            let count_this = !open.contains(&d.name);
+            for c in &mut d.components {
+                if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
+                    c.geom = None;
+                    if count_this {
+                        unbound_components += 1;
+                    }
+                }
+            }
+        }
+
+        let mut affected_assets = 0usize;
+        for g in &mut self.geometries {
+            if g.id != asset_id && scrub_feats_profile(&mut g.features, asset_id) {
+                affected_assets += 1;
+            }
+        }
+        self.geometries.retain(|g| g.id != asset_id);
+        let pruned_connections = crate::geom::sync::prune_dangling_geom_connections(self);
+
+        Some(RemoveGeometryReport { name, unbound_components, affected_assets, pruned_connections })
+    }
+
+    fn is_geometry_referenced(&self, asset_id: u32) -> bool {
+        let open: std::collections::BTreeSet<&str> = self.nav.iter().map(|f| f.def.as_str()).collect();
+        if self.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id)) {
+            return true;
+        }
+        if self.nav.iter().any(|f| f.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id))) {
+            return true;
+        }
+        if self.subs.iter().any(|d| !open.contains(d.name.as_str()) && d.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id))) {
+            return true;
+        }
+        self.geometries.iter().any(|g| g.id != asset_id && feats_reference_profile(&g.features, asset_id))
+    }
+
+    /// Binds component `comp_id` to geometry `asset_id` (optionally scoped to `region` / `profile`) and refreshes
+    /// cached geometry interfaces for that component.
+    pub fn bind_geometry(
+        &mut self,
+        comp_id: u32,
+        asset_id: u32,
+        region: Option<String>,
+        profile: Option<String>,
+    ) {
+        let Project { geometries, components, .. } = self;
+        if let Some(c) = components.iter_mut().find(|c| c.id == comp_id) {
+            let mut gr = crate::geom::GeomRef {
+                asset_id,
+                region,
+                profile,
+                interfaces: Vec::new(),
+            };
+            if let Some(asset) = geometries.iter().find(|g| g.id == asset_id) {
+                crate::geom::sync::sync_geom_ref(asset, &c.kind, &c.params, &mut gr);
+            }
+            c.geom = Some(gr);
+        }
+    }
+
+    /// Adds a component of `kind` with library defaults (and a default [`GeometryAsset`] when applicable); returns its id.
     pub fn add(&mut self, kind: &str, pos: [f32; 2]) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
@@ -1174,17 +1524,41 @@ impl Project {
             n += 1;
         };
         let params = def.map(|d| d.params.iter().map(|p| (p.key.to_string(), p.default.clone())).collect()).unwrap_or_default();
-        let fe = crate::fe::FePart::default_for(kind);
-        self.components.push(Component { id, kind: kind.into(), name, pos, params, note: String::new(), fe, interface_places: BTreeMap::new(), size: None, image: None, units: BTreeMap::new(), fn_exprs: BTreeMap::new(), sub: None });
+        self.components.push(Component {
+            id,
+            kind: kind.into(),
+            name: name.clone(),
+            pos,
+            params,
+            note: String::new(),
+            legacy_fe: None,
+            interface_places: BTreeMap::new(),
+            size: None,
+            image: None,
+            units: BTreeMap::new(),
+            fn_exprs: BTreeMap::new(),
+            sub: None,
+            geom: None,
+            mag_regions: None,
+        });
+        if let Some((mut asset, profile)) = crate::geom::convert::default_asset_for(kind) {
+            asset.name = format!("{name} Geometry");
+            let aid = self.add_geometry(asset);
+            self.bind_geometry(id, aid, None, profile);
+        }
         id
     }
 
     pub fn remove(&mut self, id: u32) {
+        let orphan_candidate = self.comp(id).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
         self.components.retain(|c| c.id != id);
         self.connections.retain(|c| c.a.comp != id && c.b.comp != id);
         // ports and exposed parameters of the open subassembly that referred to the component
         if !self.nav.is_empty() {
             crate::subassembly::scrub_component(self, id);
+        }
+        if let Some(aid) = orphan_candidate && !self.is_geometry_referenced(aid) {
+            self.geometries.retain(|g| g.id != aid);
         }
     }
 
@@ -1260,6 +1634,61 @@ impl Project {
         for sp in self.subs.iter().flat_map(|d| d.params.iter()) {
             if let Value::Param(n) = &sp.default {
                 add(n);
+            }
+        }
+        let collect_profile_ids = |seed: Vec<u32>| -> std::collections::BTreeSet<u32> {
+            fn walk_feats(feats: &[crate::geom::GeomFeature], stack: &mut Vec<u32>) {
+                for f in feats {
+                    match &f.shape {
+                        crate::geom::GeomOp::Extrude2D { profile, .. }
+                        | crate::geom::GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+                            crate::geom::ExtrudeTarget::Profile { asset_id, .. } => stack.push(*asset_id),
+                            crate::geom::ExtrudeTarget::Inline { features } => walk_feats(features, stack),
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            let mut reached = std::collections::BTreeSet::new();
+            let mut stack = seed;
+            while let Some(aid) = stack.pop() {
+                if !reached.insert(aid) {
+                    continue;
+                }
+                if let Some(a) = self.geometry(aid) {
+                    walk_feats(&a.features, &mut stack);
+                }
+            }
+            reached
+        };
+        let sub_assets: Vec<(std::collections::BTreeSet<u32>, Vec<&str>)> = self
+            .subs
+            .iter()
+            .map(|d| {
+                let active_comps: &[Component] = match self.nav.iter().position(|f| f.def == d.name) {
+                    Some(idx) if idx + 1 < self.nav.len() => &self.nav[idx + 1].components,
+                    Some(_) => &self.components,
+                    None => &d.components,
+                };
+                let seeds: Vec<u32> = active_comps
+                    .iter()
+                    .filter_map(|c| c.geom.as_ref().map(|g| g.asset_id))
+                    .collect();
+                let ids = collect_profile_ids(seeds);
+                let names: Vec<&str> = d.params.iter().map(|sp| sp.name.as_str()).collect();
+                (ids, names)
+            })
+            .collect();
+        for asset in &self.geometries {
+            let sub_names: Vec<&str> = sub_assets
+                .iter()
+                .filter(|(ids, _)| ids.contains(&asset.id))
+                .flat_map(|(_, names)| names.iter().copied())
+                .collect();
+            for name in crate::geom::eval::referenced_params_with_assets(asset, Some(&self.geometries)) {
+                if !sub_names.contains(&name.as_str()) {
+                    v.push(name);
+                }
             }
         }
         v.sort();

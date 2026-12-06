@@ -4,10 +4,15 @@
 //! done by Chrono.
 
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_double, c_int};
+use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
 
 #[repr(C)]
 struct OmpSys {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct OmpCadMesh {
     _private: [u8; 0],
 }
 
@@ -36,6 +41,8 @@ unsafe extern "C" {
     fn omp_monitor_add(s: *mut OmpSys, kind: c_int, id: c_int, nodes: *const c_int, n: c_int) -> c_int;
     fn omp_monitor_get(s: *mut OmpSys, mon: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_function_set_const(s: *mut OmpSys, f: c_int, v: c_double);
+    fn omp_function_wrap_live(s: *mut OmpSys, base_fn: c_int) -> c_int;
+    fn omp_function_set_override(s: *mut OmpSys, f: c_int, enable: c_int, v: c_double, dv: c_double);
     fn omp_body_add(
         s: *mut OmpSys,
         shape: c_int,
@@ -139,6 +146,43 @@ unsafe extern "C" {
     fn omp_cad_error() -> *const std::os::raw::c_char;
     fn omp_cad_load(path: *const std::os::raw::c_char, deflection: c_double, nv: *mut c_int, nt: *mut c_int) -> c_int;
     fn omp_cad_get(verts: *mut c_double, tris: *mut c_int);
+    fn omp_cad_free(handle: i64);
+    fn omp_cad_free_buf(ptr: *mut c_void);
+    fn omp_cad_from_file(path: *const c_char) -> i64;
+    fn omp_cad_from_brep(data: *const u8, len: c_int) -> i64;
+    fn omp_cad_to_brep(handle: i64, out_buf: *mut *mut u8, out_len: *mut c_int) -> c_int;
+    fn omp_cad_box(center: D, size: D, rot_deg: D) -> i64;
+    fn omp_cad_sphere(center: D, r: c_double) -> i64;
+    fn omp_cad_cylinder(a: D, b: D, r: c_double) -> i64;
+    fn omp_cad_cone(a: D, b: D, ra: c_double, rb: c_double) -> i64;
+    fn omp_cad_torus(center: D, axis: D, major: c_double, minor: c_double) -> i64;
+    fn omp_cad_prism(poly2d: D, npts: c_int, origin: D, rot_deg: D, dir: D) -> i64;
+    fn omp_cad_revol(poly2d: D, npts: c_int, origin: D, rot_deg: D, axis_origin: D, axis_dir: D, angle_deg: c_double) -> i64;
+    fn omp_cad_transform(handle: i64, translate: D, rot_deg: D, scale: c_double) -> i64;
+    fn omp_cad_boolean(a: i64, b: i64, op: c_int) -> i64;
+    fn omp_cad_fillet(handle: i64, edge_ids: *const c_uint, n_edges: c_int, radius: c_double) -> i64;
+    fn omp_cad_chamfer(handle: i64, edge_ids: *const c_uint, n_edges: c_int, dist: c_double) -> i64;
+    fn omp_cad_tessellate(
+        handle: i64,
+        deflection: c_double,
+        nv: *mut c_int,
+        nt: *mut c_int,
+        nep: *mut c_int,
+        nes: *mut c_int,
+        nvert: *mut c_int,
+    ) -> *mut OmpCadMesh;
+    fn omp_cad_mesh_get(
+        mesh: *const OmpCadMesh,
+        verts: *mut c_double,
+        tris: *mut c_uint,
+        face_ids: *mut c_uint,
+        edge_pts: *mut c_double,
+        edge_segs: *mut c_uint,
+        edge_ids: *mut c_uint,
+        vertices: *mut c_double,
+    );
+    fn omp_cad_mesh_free(mesh: *mut OmpCadMesh);
+    fn omp_cad_mass_props(handle: i64, volume: *mut c_double, area: *mut c_double, centroid: *mut c_double, inertia: *mut c_double) -> c_int;
     fn omp_body_visual(s: *mut OmpSys, body: c_int, verts: *mut c_double, maxv: c_int, tris: *mut c_int, maxt: c_int, rgb: *mut f32, nv: *mut c_int, nt: *mut c_int) -> c_int;
     fn omp_mp_contact(s: *mut OmpSys, solid: c_int, ty: c_int, radius: c_double, friction: c_double, young: c_double, restitution: c_double, rolling: c_double, spinning: c_double) -> c_int;
     fn omp_fe_part_stress(s: *mut OmpSys, part: c_int, out: *mut c_double, max: c_int) -> c_int;
@@ -191,6 +235,8 @@ unsafe extern "C" {
     fn omp_vehicle_get(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_vehicle_wheels(s: *mut OmpSys, vehicle: c_int) -> c_int;
     fn omp_vehicle_set_aero(s: *mut OmpSys, vehicle: c_int, cd: c_double, area: c_double, rho: c_double) -> c_int;
+    fn omp_vehicle_set_inputs(s: *mut OmpSys, vehicle: c_int, enable: c_int, throttle: c_double, steering: c_double, braking: c_double) -> c_int;
+    fn omp_vehicle_set_drive_mode(s: *mut OmpSys, vehicle: c_int, mode: c_int) -> c_int;
     fn omp_vehicle_has_converter(s: *mut OmpSys, vehicle: c_int) -> c_int;
     fn omp_vehicle_wheel_info(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max_wheels: c_int) -> c_int;
     fn omp_vehicle_parts(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max: c_int) -> c_int;
@@ -449,6 +495,17 @@ impl Sim {
     /// New value of a constant function created with kind 0 (read by loads at their next pre-step).
     pub fn function_set_const(&mut self, f: i32, v: f64) {
         unsafe { omp_function_set_const(self.p, f, v) }
+    }
+
+    /// Wraps an existing function (or constant 0 when `base_fn < 0`) in a live-overridable function.
+    pub fn function_wrap_live(&mut self, base_fn: i32) -> R<i32> {
+        let r = unsafe { omp_function_wrap_live(self.p, base_fn) };
+        self.check(r)
+    }
+
+    /// Enables or disables the live override value and first derivative on a function created with [`Self::function_wrap_live`].
+    pub fn function_set_override(&mut self, fn_id: i32, enable: bool, value: f64, deriv: f64) {
+        unsafe { omp_function_set_override(self.p, fn_id, enable as c_int, value, deriv) }
     }
 
     pub fn body_add(&mut self, b: &BodySpec) -> R<i32> {
@@ -883,7 +940,6 @@ impl Sim {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn mp_contact(&mut self, solid: i32, ty: i32, radius: f64, friction: f64, young: f64, restitution: f64, rolling: f64, spinning: f64) -> R<()> {
         let r = unsafe { omp_mp_contact(self.p, solid, ty, radius, friction, young, restitution, rolling, spinning) };
         self.check(r).map(|_| ())
@@ -1192,6 +1248,19 @@ impl Sim {
         self.check(r).map(|_| ())
     }
 
+    /// Enables or disables live manual driver inputs (throttle in `[0, 1]`, steering in `[-1, 1]`, braking in `[0, 1]`).
+    pub fn vehicle_set_inputs(&mut self, vehicle: i32, enable: bool, throttle: f64, steering: f64, braking: f64) -> R<()> {
+        let r = unsafe { omp_vehicle_set_inputs(self.p, vehicle, enable as c_int, throttle, steering, braking) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Sets the drive mode of an automatic transmission (`0` = Forward, `1` = Neutral, `2` = Reverse).
+    /// Returns `Ok(true)` if applied, `Ok(false)` if the transmission is manual / not automatic.
+    pub fn vehicle_set_drive_mode(&mut self, vehicle: i32, mode: i32) -> R<bool> {
+        let r = unsafe { omp_vehicle_set_drive_mode(self.p, vehicle, mode) };
+        self.check(r).map(|code| code == 0)
+    }
+
     /// Whether the vehicle's transmission is an automatic one with a torque converter.
     pub fn vehicle_has_converter(&mut self, vehicle: i32) -> bool {
         unsafe { omp_vehicle_has_converter(self.p, vehicle) != 0 }
@@ -1251,6 +1320,222 @@ pub fn cad_load(path: &str, deflection: f64) -> Result<(Vec<[f64; 3]>, Vec<[u32;
     let mut t = vec![0i32; nt as usize * 3];
     unsafe { omp_cad_get(v.as_mut_ptr(), t.as_mut_ptr()) };
     Ok((v.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(), t.chunks(3).map(|c| [c[0] as u32, c[1] as u32, c[2] as u32]).collect()))
+}
+
+/// Handle-based OpenCASCADE B-rep CAD kernel wrapper.
+pub mod cad {
+    use super::{
+        CStr, CString, c_int, c_uint, omp_cad_boolean, omp_cad_box, omp_cad_chamfer, omp_cad_cone,
+        omp_cad_cylinder, omp_cad_error, omp_cad_fillet, omp_cad_free, omp_cad_free_buf,
+        omp_cad_from_brep, omp_cad_from_file, omp_cad_mass_props, omp_cad_mesh_free,
+        omp_cad_mesh_get, omp_cad_prism, omp_cad_revol, omp_cad_sphere, omp_cad_tessellate,
+        omp_cad_to_brep, omp_cad_torus, omp_cad_transform,
+    };
+
+    #[repr(i32)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CadBoolOp {
+        Fuse = 0,
+        Cut = 1,
+        Common = 2,
+        Partition = 3,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct CadTessellation {
+        pub verts: Vec<[f64; 3]>,
+        pub tris: Vec<[u32; 3]>,
+        pub face_ids: Vec<u32>,
+        pub edge_pts: Vec<[f64; 3]>,
+        pub edge_segs: Vec<[u32; 2]>,
+        pub edge_ids: Vec<u32>,
+        pub vertices: Vec<[f64; 3]>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct CadMassProps {
+        pub volume: f64,
+        pub area: f64,
+        pub centroid: [f64; 3],
+        pub inertia: [f64; 6], // [Ixx, Iyy, Izz, Ixy, Ixz, Iyz] about centroid, unit density
+    }
+
+    pub struct CadShape(i64);
+
+    // SAFETY: The C++ side guards the handle registry with a mutex, tessellation with a mutex,
+    // and stores error messages in thread_local storage.
+    unsafe impl Send for CadShape {}
+    unsafe impl Sync for CadShape {}
+
+    impl Drop for CadShape {
+        fn drop(&mut self) {
+            unsafe { omp_cad_free(self.0) };
+        }
+    }
+
+    fn last_error() -> String {
+        unsafe { CStr::from_ptr(omp_cad_error()) }.to_string_lossy().into_owned()
+    }
+
+    fn wrap_handle(h: i64) -> Result<CadShape, String> {
+        if h > 0 {
+            Ok(CadShape(h))
+        } else {
+            let msg = last_error();
+            Err(if msg.is_empty() { "OpenCASCADE operation failed".to_string() } else { msg })
+        }
+    }
+
+    impl CadShape {
+        pub fn from_file(path: &str) -> Result<Self, String> {
+            let c = CString::new(path).map_err(|e| e.to_string())?;
+            wrap_handle(unsafe { omp_cad_from_file(c.as_ptr()) })
+        }
+
+        pub fn from_brep_bytes(data: &[u8]) -> Result<Self, String> {
+            let len = c_int::try_from(data.len()).map_err(|_| "BREP buffer too large".to_string())?;
+            let ptr = if data.is_empty() { std::ptr::null() } else { data.as_ptr() };
+            wrap_handle(unsafe { omp_cad_from_brep(ptr, len) })
+        }
+
+        pub fn to_brep_bytes(&self) -> Result<Vec<u8>, String> {
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len: c_int = 0;
+            let rc = unsafe { omp_cad_to_brep(self.0, &mut ptr, &mut len) };
+            if rc != 0 {
+                return Err(last_error());
+            }
+            let out = if ptr.is_null() || len <= 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec()
+            };
+            if !ptr.is_null() {
+                unsafe { omp_cad_free_buf(ptr.cast()) };
+            }
+            Ok(out)
+        }
+
+        pub fn make_box(center: [f64; 3], size: [f64; 3], rot_deg: [f64; 3]) -> Result<Self, String> {
+            wrap_handle(unsafe { omp_cad_box(center.as_ptr(), size.as_ptr(), rot_deg.as_ptr()) })
+        }
+
+        pub fn make_sphere(center: [f64; 3], r: f64) -> Result<Self, String> {
+            wrap_handle(unsafe { omp_cad_sphere(center.as_ptr(), r) })
+        }
+
+        pub fn make_cylinder(a: [f64; 3], b: [f64; 3], r: f64) -> Result<Self, String> {
+            wrap_handle(unsafe { omp_cad_cylinder(a.as_ptr(), b.as_ptr(), r) })
+        }
+
+        pub fn make_cone(a: [f64; 3], b: [f64; 3], ra: f64, rb: f64) -> Result<Self, String> {
+            wrap_handle(unsafe { omp_cad_cone(a.as_ptr(), b.as_ptr(), ra, rb) })
+        }
+
+        pub fn make_torus(center: [f64; 3], axis: [f64; 3], major: f64, minor: f64) -> Result<Self, String> {
+            wrap_handle(unsafe { omp_cad_torus(center.as_ptr(), axis.as_ptr(), major, minor) })
+        }
+
+        pub fn make_prism(poly2d: &[[f64; 2]], origin: [f64; 3], rot_deg: [f64; 3], dir: [f64; 3]) -> Result<Self, String> {
+            let npts = c_int::try_from(poly2d.len()).map_err(|_| "polygon too large".to_string())?;
+            let ptr = if poly2d.is_empty() { std::ptr::null() } else { poly2d.as_ptr().cast::<f64>() };
+            wrap_handle(unsafe { omp_cad_prism(ptr, npts, origin.as_ptr(), rot_deg.as_ptr(), dir.as_ptr()) })
+        }
+
+        pub fn make_revol(
+            poly2d: &[[f64; 2]],
+            origin: [f64; 3],
+            rot_deg: [f64; 3],
+            axis_origin: [f64; 3],
+            axis_dir: [f64; 3],
+            angle_deg: f64,
+        ) -> Result<Self, String> {
+            let npts = c_int::try_from(poly2d.len()).map_err(|_| "polygon too large".to_string())?;
+            let ptr = if poly2d.is_empty() { std::ptr::null() } else { poly2d.as_ptr().cast::<f64>() };
+            wrap_handle(unsafe {
+                omp_cad_revol(
+                    ptr,
+                    npts,
+                    origin.as_ptr(),
+                    rot_deg.as_ptr(),
+                    axis_origin.as_ptr(),
+                    axis_dir.as_ptr(),
+                    angle_deg,
+                )
+            })
+        }
+
+        pub fn transformed(&self, translate: [f64; 3], rot_deg: [f64; 3], scale: f64) -> Result<Self, String> {
+            wrap_handle(unsafe { omp_cad_transform(self.0, translate.as_ptr(), rot_deg.as_ptr(), scale) })
+        }
+
+        pub fn boolean(&self, other: &Self, op: CadBoolOp) -> Result<Self, String> {
+            wrap_handle(unsafe { omp_cad_boolean(self.0, other.0, op as c_int) })
+        }
+
+        pub fn fillet(&self, edge_ids: &[u32], radius: f64) -> Result<Self, String> {
+            let n = c_int::try_from(edge_ids.len()).map_err(|_| "too many edges".to_string())?;
+            let ptr = if edge_ids.is_empty() { std::ptr::null() } else { edge_ids.as_ptr().cast::<c_uint>() };
+            wrap_handle(unsafe { omp_cad_fillet(self.0, ptr, n, radius) })
+        }
+
+        pub fn chamfer(&self, edge_ids: &[u32], dist: f64) -> Result<Self, String> {
+            let n = c_int::try_from(edge_ids.len()).map_err(|_| "too many edges".to_string())?;
+            let ptr = if edge_ids.is_empty() { std::ptr::null() } else { edge_ids.as_ptr().cast::<c_uint>() };
+            wrap_handle(unsafe { omp_cad_chamfer(self.0, ptr, n, dist) })
+        }
+
+        pub fn tessellate(&self, deflection: f64) -> Result<CadTessellation, String> {
+            let (mut nv, mut nt, mut nep, mut nes, mut nvert) = (0, 0, 0, 0, 0);
+            let mesh = unsafe { omp_cad_tessellate(self.0, deflection, &mut nv, &mut nt, &mut nep, &mut nes, &mut nvert) };
+            if mesh.is_null() {
+                return Err(last_error());
+            }
+            let mut v = vec![0.0; nv.max(0) as usize * 3];
+            let mut t = vec![0u32; nt.max(0) as usize * 3];
+            let mut fids = vec![0u32; nt.max(0) as usize];
+            let mut ep = vec![0.0; nep.max(0) as usize * 3];
+            let mut es = vec![0u32; nes.max(0) as usize * 2];
+            let mut eids = vec![0u32; nes.max(0) as usize];
+            let mut verts = vec![0.0; nvert.max(0) as usize * 3];
+            unsafe {
+                omp_cad_mesh_get(
+                    mesh,
+                    v.as_mut_ptr(),
+                    t.as_mut_ptr(),
+                    fids.as_mut_ptr(),
+                    ep.as_mut_ptr(),
+                    es.as_mut_ptr(),
+                    eids.as_mut_ptr(),
+                    verts.as_mut_ptr(),
+                );
+                omp_cad_mesh_free(mesh);
+            }
+            Ok(CadTessellation {
+                verts: v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                tris: t.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                face_ids: fids,
+                edge_pts: ep.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                edge_segs: es.chunks_exact(2).map(|c| [c[0], c[1]]).collect(),
+                edge_ids: eids,
+                vertices: verts.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+            })
+        }
+
+        pub fn mass_props(&self) -> Result<CadMassProps, String> {
+            let mut volume = 0.0;
+            let mut area = 0.0;
+            let mut centroid = [0.0; 3];
+            let mut inertia = [0.0; 6];
+            let rc = unsafe {
+                omp_cad_mass_props(self.0, &mut volume, &mut area, centroid.as_mut_ptr(), inertia.as_mut_ptr())
+            };
+            if rc != 0 {
+                return Err(last_error());
+            }
+            Ok(CadMassProps { volume, area, centroid, inertia })
+        }
+    }
 }
 
 /// True when the linear solver kind of `Sim::set_solver` is compiled in (PardisoMKL = 6,

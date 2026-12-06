@@ -19,6 +19,10 @@ rayon = "1"
 wbm = { path = "../wbm" }
 ureq = { version = "3", features = ["json"] }
 serde_yaml = "0.9"
+faer = "0.24"
+rand = "0.9"
+rand_chacha = "0.9"
+rand_distr = "0.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

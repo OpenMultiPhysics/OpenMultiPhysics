@@ -93,7 +93,6 @@ fn wbm_object(kind: &str) -> &'static str {
         "ac_block" => "WBM: bounded convex subdomain (box, hexahedron or polygon cell)",
         "ac_baffle" => "WBM: rigid baffle plane (semi-unbounded subdomains, image sources)",
         "ac_level" => "WBM: extra unbounded level (multi-level wave function expansion)",
-        "ac_cutout" => "WBM: box removed from the meshed obstacles of a hybrid FE–WB region",
         _ => "WBM: wave function model",
     }
 }
@@ -118,46 +117,26 @@ pub const PARTITION_SECTORS: &str = "Sectors around the obstacle (2D)";
 pub const LEVELS_AUTO: &str = "Automatic";
 pub const LEVELS_MULTI: &str = "One level per obstacle (multi-level WBM)";
 
-/// Obstacle shapes.
-pub const SHAPE_CIRCLE: &str = "Circle / sphere";
-pub const SHAPE_BOX: &str = "Rectangle / box";
-pub const SHAPE_NGON: &str = "Regular polygon (2D)";
-pub const SHAPE_POLY: &str = "Polygon (vertex list, 2D)";
-
-/// Block shapes.
-pub const BLOCK_BOX: &str = "Box";
-pub const BLOCK_HEX: &str = "Hexahedron (8 corners, 3D)";
-pub const BLOCK_POLY: &str = "Polygon outline (2D)";
-
-/// Parts of a boundary an Acoustic Wall acts on: the six faces of a box, the six faces of a hexahedron
-/// (by its corner numbers; corners 1–4 and 5–8 are the two quadrilateral loops), the edges of a polygon
-/// and a strip of a baffle.
-pub const WALL_FACES: &[&str] = &["x min", "x max", "y min", "y max", "z min", "z max", "hex 1-2-3-4", "hex 5-6-7-8", "hex 1-2-6-5", "hex 2-3-7-6", "hex 3-4-8-7", "hex 4-1-5-8", "Polygon edges (2D)", "Baffle strip (2D)"];
-pub const FACE_EDGES: &str = "Polygon edges (2D)";
-pub const FACE_STRIP: &str = "Baffle strip (2D)";
-
 fn acoustic_defs() -> Vec<CompDef> {
     let dom = || vec![interface("domain", Domain::Acoustic, false, Side::Top)];
-    // parts with a boundary that Acoustic Walls are wired to
+    // baffle has a walls interface for 2D baffle strips
     let dom_walls = || vec![interface("domain", Domain::Acoustic, false, Side::Top), interface("walls", Domain::Acoustic, true, Side::Bottom)];
     vec![
         ac(
             "ac_domain",
             "Acoustic Fluid Domain",
             "≋",
-            "Fluid region of a wave based acoustic model: unbounded (radiation / scattering; truncated by a circle or sphere with outgoing waves outside, optionally with a finite element near field around meshed obstacles) or bounded (a rectangular / box cavity, or blocks / a polygon outline). Obstacles, walls, blocks, a baffle, sources, incident waves, CFD rotors (their 'acoustic' interface) and microphones are wired to its boundaries interface; the Acoustics (WBM) analysis is wired there too.",
+            "Fluid region of a wave based acoustic model: unbounded (radiation / scattering; truncated by a circle or sphere with outgoing waves outside, optionally with a finite element near field around meshed obstacles) or bounded (a cavity defined by its bound Geometry Asset or wired Acoustic Blocks). Obstacles, walls, blocks, a baffle, sources, incident waves, CFD rotors (their 'acoustic' interface) and microphones are wired to its boundaries interface (or to projected face/edge interfaces for cavity walls); the Acoustics (WBM) analysis is wired there too.",
             vec![interface("boundaries", Domain::Acoustic, true, Side::Bottom)],
             vec![
                 choice("adim", "Dimension", "Main", &["2D", "3D"], "2D"),
-                choice("region", "Region", "Main", REGIONS, REGION_UNBOUNDED).help("Unbounded: free space around the obstacles. Unbounded with FE near field: 3D hybrid FE–WB model, the obstacles are meshed with finite elements inside a core box and coupled to the outgoing waves on the truncation sphere. Bounded: a cavity (box, blocks or polygon outline)."),
+                choice("region", "Region", "Main", REGIONS, REGION_UNBOUNDED).help("Unbounded: free space around the obstacles. Unbounded with FE near field: 3D hybrid FE–WB model, the obstacles are meshed with finite elements inside a core box and coupled to the outgoing waves on the truncation sphere. Bounded: a cavity (Geometry Asset on the domain or wired Acoustic Blocks)."),
                 vec3("center", "Center", "Main", "m", [0.0; 3]).when("region", UNBOUNDED),
                 num("radius", "Truncation radius (0: automatic)", "Main", "m", 0.0).when("region", UNBOUNDED).help("circle / sphere around the obstacles; outgoing wave functions outside"),
                 crate::library::int("segments", "Truncation circle segments (2D)", "Main", 24).when("region", &[REGION_UNBOUNDED]).help("the fluid inside the truncation circle is partitioned into convex subdomains bounded by this many arcs"),
                 choice("partition", "Partition of the near field (2D)", "Main", &[PARTITION_AUTO, PARTITION_SECTORS], PARTITION_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: ear clipping and merging into convex subdomains. Sectors: the thesis' partition into one sector per obstacle edge (one convex obstacle containing the center)"),
                 num("span", "Largest sector angle", "Main", "deg", 30.0).when("partition", &[PARTITION_SECTORS]).help("sectors spanning more are subdivided; also used for the sectors around each obstacle of a multi-level model"),
                 choice("levels", "Levels", "Main", &[LEVELS_AUTO, LEVELS_MULTI], LEVELS_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: one truncation around all obstacles (3D spheres are always separate levels). One level per obstacle: every obstacle (and every Transparent Level) has its own truncation circle / sphere and outgoing expansion; the field between them is the superposition (multi-level WBM, no partitioning of the space in between)."),
-                vec3("lo", "Cavity min. corner", "Main", "m", [0.0; 3]).when("region", &[REGION_CAVITY]).help("used when no Acoustic Block is wired"),
-                vec3("hi", "Cavity max. corner", "Main", "m", [1.0, 1.0, 1.0]).when("region", &[REGION_CAVITY]),
                 vec3("fe_core", "FE core half extents", "FE near field", "m", [0.5, 0.5, 0.5]).when("region", &[REGION_FE]).help("half sizes of the voxel core box around the center that is meshed with finite elements"),
                 num("fe_h", "FE element size", "FE near field", "m", 0.05).when("region", &[REGION_FE]),
                 crate::library::int("fe_layers", "Element layers to the truncation sphere", "FE near field", 4).when("region", &[REGION_FE]),
@@ -170,18 +149,11 @@ fn acoustic_defs() -> Vec<CompDef> {
             "ac_obstacle",
             "Acoustic Obstacle",
             "●",
-            "A scatterer or radiator in the fluid: circle, rectangle, regular polygon or polygon with a vertex list (2D), sphere or box (3D), with a boundary condition on its surface. Edges of a polygon can get their own condition from Acoustic Walls wired to its walls interface. In a hybrid FE–WB domain spheres and boxes are meshed with finite elements.",
-            dom_walls(),
+            "A scatterer or radiator in the fluid whose shape comes from its bound Geometry Asset, with a boundary condition on its surface. Acoustic Walls wired to projected face/edge interfaces on its Geometry Asset override individual faces or edges. In a hybrid FE–WB domain obstacles (including boolean cut-outs) are meshed with finite elements.",
+            dom(),
             {
                 let mut p = vec![
-                    choice("shape", "Shape", "Geometry", &[SHAPE_CIRCLE, SHAPE_BOX, SHAPE_NGON, SHAPE_POLY], SHAPE_CIRCLE),
-                    vec3("center", "Center", "Geometry", "m", [0.0; 3]),
-                    num("radius", "Radius", "Geometry", "m", 0.5).when("shape", &[SHAPE_CIRCLE, SHAPE_NGON]),
-                    vec3("size", "Size", "Geometry", "m", [0.5, 0.5, 0.5]).when("shape", &[SHAPE_BOX]),
-                    crate::library::int("sides", "Number of sides", "Geometry", 6).when("shape", &[SHAPE_NGON]),
-                    num("phase", "Rotation", "Geometry", "deg", 0.0).when("shape", &[SHAPE_NGON]),
-                    text("vertices", "Vertices (x y; x y; …)", "Geometry", "-0.25 -0.25; 0.25 -0.25; 0.25 0.25; -0.25 0.25").when("shape", &[SHAPE_POLY]).help("corners of the polygon relative to the center, in order around the boundary (edge i runs from vertex i to vertex i+1, the last edge closes the polygon); the polygon may be non-convex"),
-                    num("truncation", "Level truncation radius (0: automatic)", "Geometry", "m", 0.0).when("shape", &[SHAPE_BOX, SHAPE_NGON, SHAPE_POLY]).help("multi-level model: radius of this obstacle's own truncation circle around its center (the fluid between obstacle and circle is partitioned into sectors)"),
+                    num("truncation", "Level truncation radius (0: automatic)", "Geometry", "m", 0.0).help("multi-level model: radius of this obstacle's own truncation circle around its center (the fluid between obstacle and circle is partitioned into sectors)"),
                 ];
                 p.extend(bc_params("Boundary"));
                 p
@@ -191,15 +163,12 @@ fn acoustic_defs() -> Vec<CompDef> {
             "ac_wall",
             "Acoustic Wall",
             "▕",
-            "Boundary condition on a part of a boundary: a face of a cavity box or block, an edge of a polygon (cavity outline or obstacle), or a strip of a baffle (a piston or an absorbing panel). Wire it to the part it acts on; parts without one are rigid.",
+            "Boundary condition on a part of a boundary: wire it to a projected Face/Line interface of an Acoustic Fluid Domain (cavity), Acoustic Obstacle or Acoustic Block, or to the walls interface of an Acoustic Baffle (for a 2D strip); parts without one are rigid (or take the obstacle's base condition).",
             dom(),
             {
                 let mut p = vec![
-                    choice("face", "Wall", "Main", WALL_FACES, "x max").help("Box faces: x min … z max (box cavity, Acoustic Block, 3D). hex 1-2-3-4 … hex 4-1-5-8: faces of a hexahedron block by corner numbers. Polygon edges: edges of an obstacle polygon or of a polygon cavity outline. Baffle strip: a part of the baffle plane."),
-                    crate::library::int("edge", "First edge (polygon)", "Main", 1).when("face", &[FACE_EDGES]).help("edge i runs from vertex i to vertex i+1 (counting from 1)"),
-                    crate::library::int("edge_last", "Last edge (0: only the first)", "Main", 0).when("face", &[FACE_EDGES]),
-                    num("s0", "Strip start", "Main", "m", -0.5).when("face", &[FACE_STRIP]).help("x (2D) coordinate along the baffle where the strip begins"),
-                    num("s1", "Strip end", "Main", "m", 0.5).when("face", &[FACE_STRIP]),
+                    num("s0", "Baffle strip start (2D)", "Baffle strip", "m", -0.5).help("x (2D) coordinate along the wired Acoustic Baffle where the strip begins"),
+                    num("s1", "Baffle strip end (2D)", "Baffle strip", "m", 0.5).help("x (2D) coordinate along the wired Acoustic Baffle where the strip ends"),
                 ];
                 p.extend(bc_params("Main"));
                 p
@@ -209,21 +178,15 @@ fn acoustic_defs() -> Vec<CompDef> {
             "ac_block",
             "Acoustic Block",
             "▭",
-            "Bounded cell of a cavity model: a box or a convex hexahedron (3D) or the outline of a polygon cavity (2D, may be non-convex). Touching blocks are coupled through matching faces (box faces are split where they only partly touch). Acoustic Walls wired to its walls interface set the conditions on its faces or edges; the others are rigid.",
-            dom_walls(),
-            vec![
-                choice("shape", "Shape", "Geometry", &[BLOCK_BOX, BLOCK_HEX, BLOCK_POLY], BLOCK_BOX),
-                vec3("lo", "Min. corner", "Geometry", "m", [0.0; 3]).when("shape", &[BLOCK_BOX]),
-                vec3("hi", "Max. corner", "Geometry", "m", [1.0, 1.0, 1.0]).when("shape", &[BLOCK_BOX]),
-                text("corners", "Corners (x y z; … 8 points)", "Geometry", "0 0 0; 1 0 0; 1 0 1; 0 0 1; 0 1 0; 1 1 0; 1 1 1; 0 1 1").when("shape", &[BLOCK_HEX]).help("corners 1–4 form the first quadrilateral loop and 5–8 the second one, corner i+4 lying above corner i (as in a box with the loops at y = 0 and y = 1); faces coinciding with a face of another hexahedron become coupling interfaces"),
-                text("vertices", "Vertices (x y; x y; …)", "Geometry", "0 0; 1 0; 1 1; 0 1").when("shape", &[BLOCK_POLY]).help("corners of the cavity outline in order (edge i runs from vertex i to vertex i+1)"),
-            ],
+            "Bounded cell of a cavity model whose geometry comes from its bound Geometry Asset (box, hexahedron, polygon outline, or multi-region partition). Touching blocks are coupled through matching faces (box faces are split where they only partly touch). Acoustic Walls wired to its projected face/edge interfaces set their boundary conditions; the others are rigid.",
+            dom(),
+            vec![],
         ),
         ac(
             "ac_baffle",
             "Acoustic Baffle",
             "▬",
-            "Infinite rigid baffle plane (y = offset in 2D, z = offset in 3D) with the fluid above it: semi-unbounded domain, sources and incident waves are reflected (image method), obstacles stand on it, strips of it can vibrate (Acoustic Wall on a baffle strip). With a slit width the baffle has an opening and the fluid below it is part of the model (diffraction through a slit, 2D).",
+            "Infinite rigid baffle plane (y = offset in 2D, z = offset in 3D) with the fluid above it: semi-unbounded domain, sources and incident waves are reflected (image method), obstacles stand on it, strips of it can vibrate (Acoustic Wall wired to its walls interface). With a slit width the baffle has an opening and the fluid below it is part of the model (diffraction through a slit, 2D).",
             dom_walls(),
             vec![
                 num("offset", "Baffle position", "Main", "m", 0.0).help("y (2D) or z (3D) coordinate of the baffle plane; the center of the Acoustic Fluid Domain lies on it"),
@@ -237,14 +200,6 @@ fn acoustic_defs() -> Vec<CompDef> {
             "Extra unbounded level of a multi-level model (2D): a disc of fluid with its own outgoing wave expansion that does not disturb the field. The field of the other levels must be unchanged by it (validation of the multi-level coupling).",
             dom(),
             vec![vec3("center", "Center", "Geometry", "m", [1.0, 0.0, 0.0]), num("radius", "Radius", "Geometry", "m", 0.4)],
-        ),
-        ac(
-            "ac_cutout",
-            "Mesh Cut-out",
-            "◰",
-            "Box removed from the finite element meshed obstacles of a hybrid FE–WB domain (a missing octant, a cavity in a solid): the fluid fills it and the meshed surface around it gets the obstacles' condition.",
-            dom(),
-            vec![vec3("center", "Center", "Geometry", "m", [0.3, 0.3, 0.3]), vec3("size", "Size", "Geometry", "m", [0.6, 0.6, 0.6])],
         ),
         ac(
             "ac_source",
@@ -1319,14 +1274,22 @@ fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
 /// Runs the Acoustics (WBM) analysis `comp_id`. `rad` is what its 'body' interface is connected to,
 /// with the vibration computed by the study.
 pub fn run(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Option<&TransientSignals>, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(Vec<Spectrum>, Option<FieldResult>), String> {
+    run_with_options(project, case, comp_id, rad, tr, true, cancel, progress)
+}
+
+/// [`run`] with an explicit `store_fields` switch; when `false`, 3D pressure field grids are not
+/// evaluated or stored while spectra are still computed.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_options(project: &Project, case: usize, comp_id: u32, rad: Radiator, tr: Option<&TransientSignals>, store_fields: bool, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(Vec<Spectrum>, Option<FieldResult>), String> {
     let c = project.comp(comp_id).ok_or("component not found")?;
     let p = crate::assemble::P { comp: c, project, case };
     // models saved before "store_fields" kept no fields with field_freqs = 0
-    let store = match (c.params.get("store_fields"), c.params.get("field_freqs")) {
-        (Some(Value::Bool(b)), _) => *b,
-        (None, Some(Value::Int(0))) => false,
-        _ => true,
-    };
+    let store = store_fields
+        && match (c.params.get("store_fields"), c.params.get("field_freqs")) {
+            (Some(Value::Bool(b)), _) => *b,
+            (None, Some(Value::Int(0))) => false,
+            _ => true,
+        };
     let res = p.num("field_res").unwrap_or(80.0).max(4.0) as usize;
     let mut field = None;
     let mode = p.choice("mode");

@@ -102,9 +102,25 @@ project's issue tracker.
 ## Rust libraries and fonts
 
 The executables are built from open source Rust crates under permissive licenses (mostly MIT or
-Apache License 2.0), among them egui / eframe, egui_plot, rfd, serde, serde_json, image, rayon, faer,
-flate2, num-complex and ureq. licenses/rust/ in a package lists every crate with its license text;
-in the repository run: python3 scripts/collect_licenses.py --rust-only --out <folder>.
+Apache License 2.0), among them egui / eframe, egui_plot, rfd, serde, serde_json, image, rayon, faer
+(MIT License — used for sparse linear algebra in circuit MNA and magnetics FEM/MMNA), flate2,
+num-complex (MIT License — used for complex AC and time-harmonic phasor solvers) and ureq.
+`licenses/rust/` in a package lists every crate with its license text; in the repository run:
+`python3 scripts/collect_licenses.py --rust-only --out <folder>`.
+
+Zero GPLv3 or other copyleft source code or data is bundled in `omp` or its executables (`omp`,
+`omp-cli`, `omp-mcp`):
+
+* All built-in power semiconductor (`el_mosfet`, `el_igbt`, `el_diode`), logic/analog MOSFET
+  (`el_nmos`, `el_pmos`), BJT (`el_npn`, `el_pnp`), and magnetic core / permanent-magnet presets are
+  clean-room generic order-of-magnitude textbook parameters authored under OpenMultiPhysics's MIT
+  License (not copied from manufacturer datasheets or third-party copyleft databases).
+* The `omp-device/v1` semiconductor JSON import schema (`omp/src/circuit/devices.rs`) is an open
+  MIT-licensed schema.
+* `scripts/import_tdb.py` is an optional, unbundled standalone user utility using only the Python
+  standard library; it is not linked into or shipped inside `omp` binaries, imports no
+  `transistordatabase` or GPL code, and converts a user's locally exported JSON file into
+  `omp-device/v1` JSON on demand.
 
 The user interface uses the fonts bundled with egui: Ubuntu Light (Ubuntu Font Licence 1.0), Noto
 Emoji (SIL Open Font License 1.1), Hack (MIT and Bitstream Vera licenses) and emoji-icon-font (MIT)
@@ -117,9 +133,21 @@ Emoji (SIL Open Font License 1.1), Hack (MIT and Bitstream Vera licenses) and em
   unbounded acoustic problems", PhD thesis, KU Leuven, 2010.
 * Circuit, semiconductor and drive models follow the approaches of PESLite
   (https://github.com/lonaparte/PESLite), transistordatabase
-  (https://github.com/upb-lea/transistordatabase) and motulator
+  (https://github.com/upb-lea/transistordatabase — methodology reference only; zero GPLv3 code or
+  database files are bundled, with clean-room MIT presets, `omp-device/v1` JSON import, and the
+  optional standalone `scripts/import_tdb.py` converter) and motulator
   (https://github.com/Aalto-Electric-Drives/motulator); the circuit calculators follow
-  https://ajengineering.github.io/circuit-calcs/calc.html
+  https://ajengineering.github.io/circuit-calcs/calc.html. Compact transistor models follow Enz,
+  Krummenacher and Vittoz (EKV v2.6 MOSFET, Analog Integr. Circuits Signal Process. 8, 1995) and
+  Gummel and Poon (Bell Syst. Tech. J. 49, 1970).
+* Magnetics solvers and material/loss models: F. N. Fritsch and R. E. Carlson (1980, monotone PCHIP
+  $B(H)$ interpolation); C. P. Steinmetz (1892) and K. Venkatachalam et al., PESC 2002 (iGSE);
+  G. Bertotti, IEEE Trans. Magn. 24 (1988); D. C. Jiles and D. L. Atherton, J. Magn. Magn. Mater.
+  61 (1986); A. Arkkio (1987, air-gap torque); J.-L. Coulomb and G. Meunier, IEEE Trans. Magn. 20
+  (1984, virtual work); O. Biro and K. Preis, IEEE Trans. Magn. 25 (1989) and J. B. Manges and Z. J.
+  Cendes, IEEE Trans. Magn. 31 (1995, tree-cotree gauge and $H(\mathrm{curl})$ $\mathbf{A}$–$V$
+  edge elements); J. D. Hanson and S. P. Hirshman, Phys. Plasmas 9 (2002, Biot–Savart straight
+  segments).
 * The Nami scooter example and its meshes are a port of https://github.com/keonjoe/Nami-Simulator
 * Gas dynamics and engines: J. B. Heywood, "Internal Combustion Engine Fundamentals"; E. F. Toro,
   "Riemann Solvers and Numerical Methods for Fluid Dynamics"; Moore and Greitzer (compressor surge);

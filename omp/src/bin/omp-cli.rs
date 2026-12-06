@@ -1,4 +1,7 @@
 //! Headless runner: `omp-cli list`, `omp-cli run <demo number | demo id | model.json> [--case N]`,
+//! `omp-cli doe <model.json|demo_id> [--out <file.ompr>] [--json]`,
+//! `omp-cli opt <model.json|demo_id> [--out <file.ompr>] [--json]`,
+//! `omp-cli mc <model.json|demo_id> [--out <file.ompr>] [--json]`,
 //! `omp-cli info [--require-cantera] [--require-fluidx3d]` (library versions), `omp-cli cfd-devices` (OpenCL devices of the CFD helper), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
 //! `run … --save out.ompr` writes the model together with its results; `omp-cli show out.ompr`
 //! summarizes a saved model with results.
@@ -9,21 +12,61 @@
 
 use omp::demos::demos;
 use omp::model::{Project, StudyKind};
+use omp::opt::{EvalStatus, McMsg, MonteCarloResult, OptMsg, OptimizationResult};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-fn load(arg: &str) -> Result<Project, String> {
+struct LoadedModel {
+    project: Project,
+    results: Vec<omp::run::CaseResult>,
+    opt_result: Option<OptimizationResult>,
+    mc_result: Option<MonteCarloResult>,
+}
+
+fn migrate_and_warn(p: &mut Project) {
+    let forward = p.format > omp::model::FORMAT;
+    for m in omp::migrate::migrate(p) {
+        if forward {
+            eprintln!("{m}");
+        } else {
+            eprintln!("migrated: {m}");
+        }
+    }
+}
+
+fn load_full(arg: &str) -> Result<LoadedModel, String> {
+    if Path::new(arg).is_file() {
+        let (mut p, results, opt_result, mc_result) = omp::run::load_file_full(Path::new(arg))?;
+        migrate_and_warn(&mut p);
+        return Ok(LoadedModel { project: p, results, opt_result, mc_result });
+    }
     if let Ok(i) = arg.parse::<usize>() {
         let d = demos();
-        return d.get(i).map(|d| (d.build)()).ok_or_else(|| format!("no demo {i}"));
+        return d
+            .get(i)
+            .map(|d| LoadedModel {
+                project: (d.build)(),
+                results: Vec::new(),
+                opt_result: None,
+                mc_result: None,
+            })
+            .ok_or_else(|| format!("no demo {i}"));
     }
     if let Some(d) = demos().into_iter().find(|d| d.id == arg) {
-        return Ok((d.build)());
+        return Ok(LoadedModel {
+            project: (d.build)(),
+            results: Vec::new(),
+            opt_result: None,
+            mc_result: None,
+        });
     }
-    let (mut p, _) = omp::run::load_file(std::path::Path::new(arg))?;
-    for m in omp::migrate::migrate(&mut p) {
-        eprintln!("migrated: {m}");
-    }
-    Ok(p)
+    let (mut p, results, opt_result, mc_result) = omp::run::load_file_full(Path::new(arg))?;
+    migrate_and_warn(&mut p);
+    Ok(LoadedModel { project: p, results, opt_result, mc_result })
+}
+
+fn load(arg: &str) -> Result<Project, String> {
+    load_full(arg).map(|m| m.project)
 }
 
 /// Runs `cases` of `p` (at the same time where the cores allow, see `omp::run::CasePlan`), handing the log
@@ -57,6 +100,9 @@ usage: omp-cli <command> [arguments]
   cfd-devices                            OpenCL devices the CFD helper sees
   check <example | model.json>           model check: errors and warnings (exit code 2 on errors)
   run <example | model.json> [--case N] [--save out.ompr]   run the active cases and print the results
+  doe <model.json|demo_id> [--out <file.ompr>] [--json]     run Design of Experiments sampling
+  opt <model.json|demo_id> [--out <file.ompr>] [--json]     run parametric optimization
+  mc <model.json|demo_id> [--out <file.ompr>] [--json]      run Monte Carlo uncertainty quantification
   show <saved.ompr>                      summarize a saved model with results
   export <example> <file.json>           write an example as a model file
   visuals <example | model.json>         assembly diagnostics (visual entities, joint locations)
@@ -68,14 +114,245 @@ fn usage_text() -> String {
     USAGE.replace("%PHYSICS%", &omp::library::Physics::ALL.iter().map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", "))
 }
 
-/// Loads the example / model named on the command line, or says why not and exits.
-fn load_or_exit(arg: Option<&String>) -> Project {
+/// Loads the example / model named on the command line (preserving any stored results), or says why not and exits.
+fn load_full_or_exit(arg: Option<&String>) -> LoadedModel {
     let a = arg.map(|s| s.as_str()).unwrap_or("0");
-    load(a).unwrap_or_else(|e| {
-        let hint = if std::path::Path::new(a).exists() || a.parse::<usize>().is_ok() { "" } else { " (an example number or id from `omp-cli list`, or a model file)" };
+    load_full(a).unwrap_or_else(|e| {
+        let hint = if Path::new(a).exists() || a.parse::<usize>().is_ok() { "" } else { " (an example number or id from `omp-cli list`, or a model file)" };
         eprintln!("error: cannot load '{a}': {e}{hint}");
         std::process::exit(1)
     })
+}
+
+/// Loads the example / model named on the command line, or says why not and exits.
+fn load_or_exit(arg: Option<&String>) -> Project {
+    load_full_or_exit(arg).project
+}
+
+struct StudyCliArgs {
+    target: String,
+    out_path: Option<String>,
+    json: bool,
+}
+
+fn parse_study_args(cmd: &str, args: &[String]) -> StudyCliArgs {
+    let mut target: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut json = false;
+    let mut i = 2;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--json" {
+            json = true;
+        } else if a == "--out" {
+            let Some(v) = args.get(i + 1) else {
+                eprintln!("error: --out needs a file name");
+                std::process::exit(1);
+            };
+            out_path = Some(v.clone());
+            i += 1;
+        } else if a.starts_with('-') {
+            eprintln!("error: unknown option '{a}' for `{cmd}`");
+            std::process::exit(1);
+        } else if target.is_none() {
+            target = Some(a.clone());
+        } else {
+            eprintln!("error: unexpected argument '{a}'");
+            std::process::exit(1);
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        eprintln!("usage: omp-cli {cmd} <model.json|demo_id> [--out <file.ompr>] [--json]");
+        std::process::exit(1);
+    };
+    StudyCliArgs { target, out_path, json }
+}
+
+fn validate_study_or_exit(p: &Project, json_mode: bool) {
+    let issues = omp::subassembly::validate(p);
+    let mut has_err = false;
+    for iss in &issues {
+        if iss.error {
+            has_err = true;
+            eprintln!("ERROR   {}", iss.text(p));
+        } else if !json_mode {
+            eprintln!("warning {}", iss.text(p));
+        }
+    }
+    if has_err {
+        std::process::exit(2);
+    }
+}
+
+fn run_opt_study(p: &Project, is_doe: bool, json_mode: bool) -> OptimizationResult {
+    let cancel = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let res = std::thread::scope(|s| {
+        let cancel = &cancel;
+        let handle = s.spawn(move || {
+            if is_doe {
+                omp::opt::run_doe(p, cancel, Some(&tx))
+            } else {
+                omp::opt::run_optimization(p, cancel, Some(&tx))
+            }
+        });
+        for msg in rx {
+            if !json_mode
+                && let OptMsg::Progress { done, total, best, stage } = msg
+            {
+                let best_s = best.map(|b| format!(" | best = {b:.6e}")).unwrap_or_default();
+                println!("   [{stage}] {done}/{total}{best_s}");
+            }
+        }
+        handle.join().unwrap_or_else(|_| Err("optimization thread panicked".into()))
+    });
+    res.unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
+}
+
+fn run_mc_study(p: &Project, json_mode: bool) -> MonteCarloResult {
+    let cancel = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let res = std::thread::scope(|s| {
+        let cancel = &cancel;
+        let handle = s.spawn(move || omp::opt::run_monte_carlo(p, cancel, Some(&tx)));
+        for msg in rx {
+            if !json_mode
+                && let McMsg::Progress { done, total, stage } = msg
+            {
+                println!("   [{stage}] {done}/{total}");
+            }
+        }
+        handle.join().unwrap_or_else(|_| Err("Monte Carlo thread panicked".into()))
+    });
+    res.unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
+}
+
+fn print_opt_summary(title: &str, res: &OptimizationResult) {
+    let ok_count = res.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
+    let feas_count = res.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible).count();
+    let fail_count = res.candidates.len().saturating_sub(ok_count);
+    println!("== {title} | method: {} | {:.2} s wall", res.method_used, res.wall_time);
+    println!("   evaluations: {} total ({ok_count} ok, {fail_count} failed), {feas_count} feasible, {} Pareto", res.candidates.len(), res.pareto_indices.len());
+    if let Some(reason) = &res.stopped_reason {
+        println!("   stopped early: {reason}");
+    }
+    if let Some(idx) = res.best_index
+        && let Some(best) = res.candidates.get(idx)
+    {
+        let status = if best.feasible {
+            "feasible".to_string()
+        } else {
+            format!("infeasible, max_violation = {:.4e}", best.max_violation)
+        };
+        println!("   best candidate #{} ({status}):", best.id);
+        for (i, &val) in best.params.iter().enumerate() {
+            let name = res.var_names.get(i).map(|s| s.as_str()).unwrap_or("var");
+            let unit = res.var_units.get(i).map(|s| s.as_str()).unwrap_or("");
+            if unit.is_empty() {
+                println!("      param  {name:<24} = {val:.6e}");
+            } else {
+                println!("      param  {name:<24} = {val:.6e} {unit}");
+            }
+        }
+        for (i, &val) in best.objectives.iter().enumerate() {
+            let name = res.obj_names.get(i).map(|s| s.as_str()).unwrap_or("obj");
+            let unit = res.obj_units.get(i).map(|s| s.as_str()).unwrap_or("");
+            if unit.is_empty() {
+                println!("      obj    {name:<24} = {val:.6e}");
+            } else {
+                println!("      obj    {name:<24} = {val:.6e} {unit}");
+            }
+        }
+        for (i, &val) in best.constraints.iter().enumerate() {
+            let name = res.con_names.get(i).map(|s| s.as_str()).unwrap_or("con");
+            println!("      con    {name:<24} = {val:+.6e} (margin <= 0)");
+        }
+    } else {
+        println!("   best candidate: none");
+    }
+    if !res.surrogate_diag.is_empty() {
+        println!("   surrogate diagnostics:");
+        for d in &res.surrogate_diag {
+            let warn = d.warning.as_deref().map(|w| format!(" [{w}]")).unwrap_or_default();
+            println!("      {:<24} ({:?}, n={}): Q2_LOO = {:.4}, NRMSE = {:.4}{warn}", d.output_name, d.kind, d.n_train, d.q2_loo, d.nrmse);
+        }
+    }
+}
+
+fn print_mc_summary(title: &str, res: &MonteCarloResult) {
+    println!("== {title} | Monte Carlo UQ | {:.2} s wall", res.wall_time);
+    println!(
+        "   samples: {} total ({} feasible, {} failed)",
+        res.samples_x.len(),
+        res.n_feasible,
+        res.n_failed
+    );
+    println!(
+        "   Pf = {:.4}% ({:.4e}), 95% CI [{:.4}%, {:.4}%], reliability beta = {:.4}",
+        res.pf * 100.0,
+        res.pf,
+        res.pf_ci95[0] * 100.0,
+        res.pf_ci95[1] * 100.0,
+        res.reliability_beta
+    );
+    if let Some(pf_p) = res.pf_pessimistic {
+        println!("   Pf (pessimistic, counting failed runs) = {:.4}% ({:.4e})", pf_p * 100.0, pf_p);
+    }
+    if let Some(reason) = &res.stopped_reason {
+        println!("   stopped early: {reason}");
+    }
+    for s in &res.stats {
+        let unit_s = if s.unit.is_empty() { String::new() } else { format!(" [{}]", s.unit) };
+        println!("   output {}{unit_s} (n={}):", s.name, s.n);
+        println!("      mean = {:.6e} +/- {:.6e} (skew = {:.3}, kurt = {:.3})", s.mean, s.std, s.skewness, s.excess_kurtosis);
+        println!(
+            "      quantiles: min={:.4e}  P5={:.4e}  P50={:.4e}  P95={:.4e}  max={:.4e}",
+            s.min, s.p5, s.p50, s.p95, s.max
+        );
+        if s.lsl.is_some() || s.usl.is_some() || s.cp.is_some() || s.cpk.is_some() {
+            let lsl = s.lsl.map(|v| format!("{v:.4e}")).unwrap_or_else(|| "-".into());
+            let usl = s.usl.map(|v| format!("{v:.4e}")).unwrap_or_else(|| "-".into());
+            let cp = s.cp.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into());
+            let cpk = s.cpk.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into());
+            println!("      capability: LSL={lsl}, USL={usl}, Cp={cp}, Cpk={cpk}");
+        }
+        if !s.sensitivities.is_empty() {
+            let mut ranked: Vec<_> = s.sensitivities.iter().collect();
+            ranked.sort_by(|a, b| {
+                b.sobol_total
+                    .abs()
+                    .total_cmp(&a.sobol_total.abs())
+                    .then_with(|| b.pearson_r.abs().total_cmp(&a.pearson_r.abs()))
+            });
+            println!("      sensitivity ranking:");
+            for (rank, v) in ranked.iter().enumerate() {
+                println!(
+                    "        {:>2}. {:<20} S_i={:+.4}  S_Ti={:.4}  r={:+.4}  rho={:+.4}  PRCC={:+.4}",
+                    rank + 1,
+                    v.var_name,
+                    v.sobol_first,
+                    v.sobol_total,
+                    v.pearson_r,
+                    v.spearman_rho,
+                    v.prcc
+                );
+            }
+        }
+    }
+    if !res.surrogate_diag.is_empty() {
+        println!("   surrogate diagnostics:");
+        for d in &res.surrogate_diag {
+            let warn = d.warning.as_deref().map(|w| format!(" [{w}]")).unwrap_or_default();
+            println!("      {:<24} ({:?}, n={}): Q2_LOO = {:.4}, NRMSE = {:.4}{warn}", d.output_name, d.kind, d.n_train, d.q2_loo, d.nrmse);
+        }
+    }
 }
 
 fn main() {
@@ -202,13 +479,14 @@ fn main() {
             }
         }
         Some("run") => {
-            let p = match load(args.get(2).map(|s| s.as_str()).unwrap_or("0")) {
-                Ok(p) => p,
+            let loaded = match load_full(args.get(2).map(|s| s.as_str()).unwrap_or("0")) {
+                Ok(m) => m,
                 Err(e) => {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }
             };
+            let p = loaded.project;
             let cases: Vec<usize> = if let Some(i) = args.iter().position(|a| a == "--case") {
                 match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
                     Some(c) if c < p.cases.cases.len() => vec![c],
@@ -276,14 +554,93 @@ fn main() {
                     eprintln!("error: --save needs a file name");
                     std::process::exit(1);
                 };
-                let path = std::path::Path::new(file);
-                match omp::run::save_file(path, &p, Some(&all)) {
+                let path = Path::new(file);
+                match omp::run::save_file_full(path, &p, Some(&all), loaded.opt_result.as_ref(), loaded.mc_result.as_ref()) {
                     Ok(()) => println!("saved model with {} result case(s) to {}", all.len(), path.display()),
                     Err(e) => eprintln!("save failed: {e}"),
                 }
             }
             if failed {
                 std::process::exit(2);
+            }
+        }
+        Some(cmd @ ("doe" | "opt")) => {
+            let is_doe = cmd == "doe";
+            let cli = parse_study_args(cmd, &args);
+            let loaded = load_full_or_exit(Some(&cli.target));
+            let p = &loaded.project;
+            validate_study_or_exit(p, cli.json);
+            if p.opt.is_none() {
+                eprintln!("error: model '{}' has no optimization/DOE setup (`opt` is not configured)", p.name);
+                std::process::exit(1);
+            }
+            if !cli.json {
+                println!("== {} ({})", p.name, if is_doe { "DOE" } else { "Optimization" });
+            }
+            let opt_res = run_opt_study(p, is_doe, cli.json);
+            if let Some(out_path) = &cli.out_path {
+                let existing_results = (!loaded.results.is_empty()).then_some(loaded.results.as_slice());
+                if let Err(e) = omp::run::save_file_full(
+                    Path::new(out_path),
+                    p,
+                    existing_results,
+                    Some(&opt_res),
+                    loaded.mc_result.as_ref(),
+                ) {
+                    eprintln!("error: failed to save '{}': {e}", out_path);
+                    std::process::exit(1);
+                }
+                if !cli.json {
+                    println!("saved model and {} results to {out_path}", if is_doe { "DOE" } else { "optimization" });
+                }
+            }
+            if cli.json {
+                let s = serde_json::to_string(&opt_res).unwrap_or_else(|e| {
+                    eprintln!("error: cannot serialize optimization result: {e}");
+                    std::process::exit(1);
+                });
+                println!("{s}");
+            } else {
+                print_opt_summary(&p.name, &opt_res);
+            }
+        }
+        Some("mc") => {
+            let cli = parse_study_args("mc", &args);
+            let loaded = load_full_or_exit(Some(&cli.target));
+            let p = &loaded.project;
+            validate_study_or_exit(p, cli.json);
+            if p.mc.is_none() {
+                eprintln!("error: model '{}' has no Monte Carlo setup (`mc` is not configured)", p.name);
+                std::process::exit(1);
+            }
+            if !cli.json {
+                println!("== {} (Monte Carlo)", p.name);
+            }
+            let mc_res = run_mc_study(p, cli.json);
+            if let Some(out_path) = &cli.out_path {
+                let existing_results = (!loaded.results.is_empty()).then_some(loaded.results.as_slice());
+                if let Err(e) = omp::run::save_file_full(
+                    Path::new(out_path),
+                    p,
+                    existing_results,
+                    loaded.opt_result.as_ref(),
+                    Some(&mc_res),
+                ) {
+                    eprintln!("error: failed to save '{}': {e}", out_path);
+                    std::process::exit(1);
+                }
+                if !cli.json {
+                    println!("saved model and Monte Carlo results to {out_path}");
+                }
+            }
+            if cli.json {
+                let s = serde_json::to_string(&mc_res).unwrap_or_else(|e| {
+                    eprintln!("error: cannot serialize Monte Carlo result: {e}");
+                    std::process::exit(1);
+                });
+                println!("{s}");
+            } else {
+                print_mc_summary(&p.name, &mc_res);
             }
         }
         Some("audio") => {
@@ -313,7 +670,8 @@ fn main() {
             };
             let out = args.get(3).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from);
             let mut set = omp::audio::Settings::default();
-            if let Some(v) = num("--seconds") {
+            let explicit_seconds = num("--seconds");
+            if let Some(v) = explicit_seconds {
                 set.seconds = v;
             }
             if let Some(v) = num("--speed") {
@@ -368,7 +726,11 @@ fn main() {
                             let _ = std::fs::create_dir_all(dir);
                             let stem = if multi { format!("{}_{}", r.case_name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"), omp::audio::file_stem(&s)) } else { omp::audio::file_stem(&s) };
                             let path = dir.join(format!("{stem}.wav"));
-                            match omp::audio::render(r, &s, &set).and_then(|c| omp::audio::write_wav(&path, &c).map(|_| c)) {
+                            let mut src_set = set.clone();
+                            if explicit_seconds.is_none() && !s.is_spectrum() && s.duration > 0.0 {
+                                src_set.seconds = s.duration;
+                            }
+                            match omp::audio::render(r, &s, &src_set).and_then(|c| omp::audio::write_wav(&path, &c).map(|_| c)) {
                                 Ok(c) => println!("wrote {} ({} s): {}{}", path.display(), omp::model::fmt_num(c.seconds()), c.note, if c.clipped { " [clipped]" } else { "" }),
                                 Err(e) => eprintln!("{}: {e}", s.label()),
                             }
@@ -382,11 +744,17 @@ fn main() {
                 std::process::exit(2);
             }
         }
-        Some("show") => match omp::run::load_file(std::path::Path::new(args.get(2).map(|s| s.as_str()).unwrap_or(""))) {
-            Ok((p, r)) => {
+        Some("show") => match omp::run::load_file_full(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or(""))) {
+            Ok((p, r, opt_res, mc_res)) => {
                 println!("{}: {} components, {} result case(s)", p.name, p.components.len(), r.len());
                 for c in &r {
                     println!("  {}: {} channels, {} samples, {} frames, {} modes, {} spectra, {} visuals", c.case_name, c.channels.len(), c.time.len(), c.frames.len(), c.modes.len(), c.spectra.len(), c.visuals.len());
+                }
+                if let Some(opt) = &opt_res {
+                    print_opt_summary("optimization/DOE", opt);
+                }
+                if let Some(mc) = &mc_res {
+                    print_mc_summary("Monte Carlo", mc);
                 }
             }
             Err(e) => {

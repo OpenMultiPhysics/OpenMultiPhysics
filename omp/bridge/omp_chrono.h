@@ -17,6 +17,8 @@
 #ifndef OMP_CHRONO_H
 #define OMP_CHRONO_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -70,6 +72,10 @@ double omp_function_der(OmpSys* s, int fn, double t);
 // Sets the value of a constant function (kind 0) between steps: loads that read it pick the new
 // value up in their next pre-step update (co-simulation with the lumped thermal network).
 void omp_function_set_const(OmpSys* s, int fn, double v);
+// Wraps an existing function (or constant 0 if base_fn < 0) in a live-overridable function.
+int omp_function_wrap_live(OmpSys* s, int base_fn);
+// Enables or disables the live override on a function created with omp_function_wrap_live (value v and first derivative dv).
+void omp_function_set_override(OmpSys* s, int fn, int enable, double v, double dv);
 
 // ---- rigid bodies -------------------------------------------------------------
 // shape 0 box [lx, ly, lz]; 1 sphere [r]; 2 cylinder [r, length, axis 0/1/2];
@@ -136,8 +142,8 @@ int omp_bushing_add(OmpSys* s, int type, int ia, int ib, const double pos[3], co
 // 3D couplings between bodies: type 0 gear (ChLinkLockGear) p = [ra, rb, epicyclic, alpha, beta],
 //      1 pulley (ChLinkLockPulley) p = [ra, rb], 2 screw (ChLinkLockScrew) p = [pitch],
 //      3 rack-pinion (ChLinkMateRackPinion) p = [radius, alpha, rack dir x, y, z]
-// For gear/pulley `axis` is the shaft axis in both body frames; for screw/rack `pos`/`axis`
-// are absolute.
+// For gear/pulley `axis` is the shaft axis in body A's frame (the same physical direction is
+// transformed into body B's frame); for screw/rack `pos`/`axis` are absolute.
 int omp_coupling3d_add(OmpSys* s, int type, int ia, int ib, const double pos[3], const double axis[3],
                        const double* p, int np);
 // ChLinkMotorRotation{Angle=0, Speed=1, Torque=2}; ChLinkMotorLinear{Position=0, Speed=1, Force=2}
@@ -376,6 +382,11 @@ int omp_vehicle_chassis(OmpSys* s, int vehicle);
 //      brake torque, driveline torque on the spindle
 // Chassis aerodynamic drag 0.5 * rho * Cd * A * v^2 along the chassis x axis (off when cd <= 0)
 int omp_vehicle_set_aero(OmpSys* s, int vehicle, double cd, double area, double rho);
+// Enables or disables live manual driver inputs (throttle 0..1, steering -1..1, braking 0..1).
+int omp_vehicle_set_inputs(OmpSys* s, int vehicle, int enable, double throttle, double steering, double braking);
+// Sets the drive mode of an automatic transmission: 0 = Forward, 1 = Neutral, 2 = Reverse.
+// Returns 0 if applied, 1 if manual / not automatic, -1 on invalid vehicle id.
+int omp_vehicle_set_drive_mode(OmpSys* s, int vehicle, int mode);
 // 1 when the transmission is an automatic one with a torque converter
 int omp_vehicle_has_converter(OmpSys* s, int vehicle);
 int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max);
@@ -393,13 +404,43 @@ int omp_terrain_heights(OmpSys* s, int vehicle, double x0, double y0, double dx,
 
 // Triangulated visualization assets of a body (Chrono visual model: meshes, model files,
 // primitives) in the body reference frame. Call with null buffers to get the sizes.
-// CAD import (OpenCASCADE): omp_cad_available() is 1 when compiled with OpenCASCADE.
-// omp_cad_load triangulates a STEP / IGES / BREP file (metres; chord deflection in m) and
-// returns the sizes; omp_cad_get copies vertices (3 per vertex) and triangles (3 indices).
+// CAD import & B-rep kernel (OpenCASCADE): omp_cad_available() is 1 when compiled with OpenCASCADE.
+// Legacy helpers: omp_cad_load triangulates a STEP / IGES / BREP file (metres; chord deflection in m)
+// and returns the sizes; omp_cad_get copies vertices (3 per vertex) and triangles (3 indices).
 int omp_cad_available(void);
 const char* omp_cad_error(void);
 int omp_cad_load(const char* path, double deflection, int* nv, int* nt);
 void omp_cad_get(double* verts, int* tris);
+
+// Handle-based B-rep CAD API (handles > 0; <= 0 indicates error, see omp_cad_error).
+// Thread-safe via internal registry mutex and thread-local error strings.
+typedef struct OmpCadMesh OmpCadMesh;
+void omp_cad_free(int64_t handle);
+void omp_cad_free_buf(void* ptr);
+int64_t omp_cad_from_file(const char* path);
+int64_t omp_cad_from_brep(const unsigned char* data, int len);
+int omp_cad_to_brep(int64_t handle, unsigned char** out_buf, int* out_len);
+int64_t omp_cad_box(const double center[3], const double size[3], const double rot_deg[3]);
+int64_t omp_cad_sphere(const double center[3], double r);
+int64_t omp_cad_cylinder(const double a[3], const double b[3], double r);
+int64_t omp_cad_cone(const double a[3], const double b[3], double ra, double rb);
+int64_t omp_cad_torus(const double center[3], const double axis[3], double major, double minor);
+int64_t omp_cad_prism(const double* poly2d, int npts, const double origin[3], const double rot_deg[3], const double dir[3]);
+int64_t omp_cad_revol(const double* poly2d, int npts, const double origin[3], const double rot_deg[3],
+                      const double axis_origin[3], const double axis_dir[3], double angle_deg);
+int64_t omp_cad_transform(int64_t handle, const double translate[3], const double rot_deg[3], double scale);
+// op: 0 = Fuse, 1 = Cut, 2 = Common, 3 = Partition (general fuse / conformal split)
+int64_t omp_cad_boolean(int64_t a, int64_t b, int op);
+int64_t omp_cad_fillet(int64_t handle, const unsigned int* edge_ids, int n_edges, double radius);
+int64_t omp_cad_chamfer(int64_t handle, const unsigned int* edge_ids, int n_edges, double dist);
+OmpCadMesh* omp_cad_tessellate(int64_t handle, double deflection,
+                               int* nv, int* nt, int* nep, int* nes, int* nvert);
+void omp_cad_mesh_get(const OmpCadMesh* mesh,
+                      double* verts, unsigned int* tris, unsigned int* face_ids,
+                      double* edge_pts, unsigned int* edge_segs, unsigned int* edge_ids,
+                      double* vertices);
+void omp_cad_mesh_free(OmpCadMesh* mesh);
+int omp_cad_mass_props(int64_t handle, double* volume, double* area, double centroid[3], double inertia[6]);
 
 // More Chrono classes. Lock links: 0 ChLinkLockBrake (p: Tmax, sticking; fn: command), 1
 // ChLinkLockClearance (clearance, diameter, friction, restitution), 2 ChLinkLockLinActuator

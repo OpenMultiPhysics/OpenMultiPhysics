@@ -69,10 +69,12 @@ pub enum Cat {
     Refrigeration,
     /// valvetrains: cams, followers, pushrods, rockers, springs, hydraulic lost motion and camless actuators (`vt_*`)
     Valvetrain,
+    /// magnetics: 0D reluctance networks, 2D/axi and 3D magnetic FEA (`mag_*`)
+    Magnetic,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 13] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Thermal, Cat::Gas, Cat::Valvetrain, Cat::Refrigeration, Cat::Chemistry, Cat::Cfd];
+    pub const ALL: [Cat; 14] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Magnetic, Cat::Thermal, Cat::Gas, Cat::Valvetrain, Cat::Refrigeration, Cat::Chemistry, Cat::Cfd];
     pub fn name(self) -> &'static str {
         match self {
             Cat::Rigid => "Rigid bodies",
@@ -82,6 +84,7 @@ impl Cat {
             Cat::Analysis => "Additional analysis",
             Cat::Vehicle => "Vehicle (Chrono::Vehicle)",
             Cat::Electric => "Electrical circuits, power electronics, drives",
+            Cat::Magnetic => "Magnetics (0D reluctance, 2D / 3D FEA)",
             Cat::Thermal => "Heat transfer (lumped thermal network)",
             Cat::Gas => "Gas dynamics, combustion & engines (Cantera)",
             Cat::Chemistry => "Chemistry (Cantera)",
@@ -105,6 +108,8 @@ pub enum Domain {
     Acoustic,
     /// electrical pin (circuit node)
     Electric,
+    /// magnetic flux / FE domain interface (`mag_*`)
+    Magnetic,
     /// control signal bundle between a controller, a converter and a machine
     Signal,
     /// heat interface of the lumped thermal network (also wires to painted surfaces of thermal FE parts)
@@ -127,6 +132,7 @@ impl Domain {
             Domain::Vehicle => "vehicle system",
             Domain::Acoustic => "acoustic model (WBM)",
             Domain::Electric => "electrical pin",
+            Domain::Magnetic => "magnetic flux",
             Domain::Signal => "control signal",
             Domain::Heat => "heat",
             Domain::Gas => "gas flow",
@@ -142,6 +148,7 @@ impl Domain {
             Domain::Vehicle => [110, 210, 150],
             Domain::Acoustic => [200, 130, 255],
             Domain::Electric => [240, 90, 90],
+            Domain::Magnetic => [75, 195, 180],
             Domain::Signal => [150, 150, 160],
             Domain::Heat => [255, 120, 40],
             Domain::Gas => [80, 200, 220],
@@ -184,9 +191,6 @@ pub enum ParamKind {
     Text,
     /// file path: (description, extensions)
     File(&'static str, &'static [&'static str]),
-    /// 2D geometry ([`crate::geom2d::Geom2D`]) stored as JSON text in a `Value::Text`; open profiles
-    /// are read back by name (`Geom2D::profile`)
-    Geom2D,
 }
 
 #[derive(Clone, Debug)]
@@ -320,10 +324,6 @@ pub fn text(key: &'static str, label: &'static str, group: &'static str, v: &str
 }
 pub fn file(key: &'static str, label: &'static str, group: &'static str, desc: &'static str, ext: &'static [&'static str]) -> ParamDef {
     pd(key, label, group, ParamKind::File(desc, ext), Value::Text(String::new()))
-}
-/// 2D geometry attribute: `json` is the default [`crate::geom2d::Geom2D`] as JSON text (empty: no geometry).
-pub fn geom2d(key: &'static str, label: &'static str, group: &'static str, json: &str) -> ParamDef {
-    pd(key, label, group, ParamKind::Geom2D, Value::Text(json.into()))
 }
 
 pub const FACES: [&str; 6] = ["x0", "x1", "y0", "y1", "z0", "z1"];
@@ -521,8 +521,6 @@ fn more_chrono() -> Vec<CompDef> {
             interfaces: vec![],
             params: vec![
                 int("n", "Number of particles", "Main", 200),
-                vec3("lo", "Box min. corner", "Main", "m", [-0.2, -0.2, 0.3]).help("Particles fill the box on a lattice (spacing 2.3 radii) from this corner upwards."),
-                vec3("hi", "Box max. corner", "Main", "m", [0.2, 0.2, 0.8]),
                 num("radius", "Particle radius", "Main", "m", 0.01),
                 num("density", "Density", "Main", "kg/m³", 2500.0),
                 num("friction", "Friction coefficient", "Contact", "-", 0.4),
@@ -543,17 +541,15 @@ fn more_chrono() -> Vec<CompDef> {
             description: "A bed of identical rigid spheres generated on a lattice in a box, optionally inside a walled bin. Each sphere is its own rigid body. Run large granular models with Multicore in Run Setup, which adds parallel collision detection.",
             interfaces: vec![],
             params: vec![
-                vec3("lo", "Fill box min. corner", "Main", "m", [-0.2, -0.2, 0.0]).help("Spheres fill the box layer by layer from this corner upwards, on a lattice of spacing 2.02 radii (slightly jittered)."),
-                vec3("hi", "Fill box max. corner", "Main", "m", [0.2, 0.2, 0.4]),
                 num("radius", "Sphere radius", "Main", "m", 0.02),
-                int("layers", "Max. number of layers", "Main", 8).help("caps the number of layers (0: as many as fit in the box)"),
+                int("layers", "Max. number of layers", "Main", 8).help("caps the number of layers (0: as many as fit in the fill volume)"),
                 num("density", "Density", "Main", "kg/m³", 2000.0),
                 num("friction", "Friction coefficient", "Contact", "-", 0.4),
                 num("restitution", "Restitution", "Contact", "-", 0.1),
                 num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 2e6),
                 num("rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0).help(ROLLING_HELP),
                 num("spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0).help(SPINNING_HELP),
-                boolean("bin", "Walled bin", "Container", true).help("adds a fixed floor and four walls around the fill box"),
+                boolean("bin", "Walled bin", "Container", true).help("adds a fixed floor and four walls around the fill volume"),
                 num("bin_height", "Wall height", "Container", "m", 0.5),
                 int("seed", "Random seed", "Main", 1).help("seed of the small random offsets that break the lattice symmetry"),
             ],
@@ -624,17 +620,12 @@ fn more_chrono() -> Vec<CompDef> {
                     num("pstiff", "Pressure stiffness", "Material", "m²/s²", 2500.0).when("material", &["Liquid (ChMatterPeriLiquid)"]),
                     num("density", "Density", "Material", "kg/m³", 1000.0),
                     boolean("gravity", "Gravity (self weight)", "Material", true).help("The gravity of the Run Setup acts on the particles. Off: this solid or liquid is weightless."),
-                    choice("shape", "Shape", "Geometry", &["Box", "Sphere"], "Box"),
-                    vec3("size", "Box size", "Geometry", "m", [3.0, 1.5, 3.0]).when("shape", &["Box"]),
-                    num("radius", "Sphere radius", "Geometry", "m", 1.0).when("shape", &["Sphere"]),
-                    vec3("pos", "Center", "Geometry", "m", [0.0; 3]),
-                    vec3("rot", "Orientation (Euler XYZ)", "Geometry", "deg", [0.0; 3]),
+                    vec3("pos", "Position", "Placement", "m", [0.0; 3]),
+                    vec3("rot", "Orientation (Euler XYZ)", "Placement", "deg", [0.0; 3]),
                     num("spacing", "Particle spacing", "Discretization", "m", 0.2).help("lattice step h of the particles"),
                     num("horizon", "Horizon (× spacing)", "Discretization", "-", 1.6).help("bonds connect particles closer than horizon × spacing"),
                     num("collision", "Collision radius (× spacing)", "Discretization", "-", 0.4).help("radius of the contact spheres of the boundary particles"),
                     vec3("vel", "Initial velocity", "Initial state", "m/s", [0.0; 3]),
-                    vec3("region_lo", "Region box min.", "Connection region", "m", [-10.0, -10.0, -10.0]).help("particles inside this box form the 'region' interface (e.g. clamped by a Fixed Support)"),
-                    vec3("region_hi", "Region box max.", "Connection region", "m", [-1.3, 10.0, 10.0]),
                     num("friction", "Contact friction", "Contact", "-", 0.2),
                     num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 1e7),
                 ]
@@ -716,14 +707,6 @@ const PH_MECH_MP: &[&str] = &["Thermo-elastic (multiphysics)", "Hyperelastic Neo
 const PH_HAS_E: &[&str] = &["Elastic (corotational / ANCF)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)"];
 const PH_THERMAL: &[&str] = &["Thermal (multiphysics)", "Thermo-elastic (multiphysics)", "Scalar field: heat conduction (Tetra 4_P)"];
 
-fn mesh_params(size: f64) -> Vec<ParamDef> {
-    vec![
-        num("size", "Element size", "Mesh", "m", size).help("maximum element edge length"),
-        num("min_size", "Minimum size", "Mesh", "m", size).help("smallest elements, near the boundary (tetrahedra, triangles, graded lines)"),
-        num("growth", "Growth rate", "Mesh", "-", 1.3).help("size ratio between neighbouring elements away from the boundary"),
-    ]
-}
-
 /// Help of the rolling / spinning friction coefficients of contact materials (ChContactMaterial::SetRollingFriction /
 /// SetSpinningFriction; both are lengths).
 const ROLLING_HELP: &str = "Rolling friction coefficient μ_r, a length (typical 1e-4 … 1e-3 m): the contact resists rolling with a torque of up to μ_r × normal force (a sphere rolling on a plane decelerates at 5·μ_r·g/(7·R)). 0 = off. A contact pair uses the smaller coefficient of its two surfaces, so both need a nonzero value.";
@@ -774,7 +757,6 @@ fn fe_parts() -> Vec<CompDef> {
         pd("element", "Element type", "Elements", ParamKind::DynChoice(elems_1d), Value::Choice("Euler beam".into())),
         int("order", "B-spline order", "Elements", 3).when("element", &["IGA beam (Cosserat rod)"]),
     ];
-    p.extend(mesh_params(0.1));
     p.extend(vec![
         choice("section", "Section", "Section", &["Rectangular", "Circular"], "Rectangular").when("element", BEAMS),
         num("wy", "Width Y (or diameter)", "Section", "m", 0.02).when("element", BEAMS),
@@ -822,7 +804,6 @@ fn fe_parts() -> Vec<CompDef> {
     });
     // ------------------------------------------------------------------ 2D part
     let mut p = vec![pd("element", "Element type", "Elements", ParamKind::DynChoice(elems_2d), Value::Choice("Reissner shell (4-node)".into()))];
-    p.extend(mesh_params(0.05));
     p.extend(vec![
         num("t", "Thickness", "Section", "m", 0.005),
         num("fiber", "Fiber angle", "Section", "deg", 0.0).when("material", &["Orthotropic"]),
@@ -859,7 +840,6 @@ fn fe_parts() -> Vec<CompDef> {
         choice("physics", "Physics", "Elements", PHYSICS_3D, "Elastic (corotational / ANCF)"),
         pd("element", "Element type", "Elements", ParamKind::DynChoice(elems_3d), Value::Choice("Tetra 4 (corotational)".into())),
     ];
-    p.extend(mesh_params(0.02));
     p.extend(vec![
         num("E", "Young's modulus", "Material", "Pa", 2.1e11).when("physics", PH_HAS_E),
         num("nu", "Poisson ratio", "Material", "-", 0.3).when("physics", PH_HAS_E),
@@ -1204,82 +1184,6 @@ fn build_library() -> Vec<CompDef> {
             interfaces: vec![interface("shaft", Shaft, false, Left), interface("body", Mech, false, Right)],
             params: vec![vec3("axis", "Direction (body frame)", "Main", "-", [1.0, 0.0, 0.0]), vec3("pos", "Point (body frame)", "Main", "m", [0.0; 3])],
         },
-        // ================================================================== 1D (parametric)
-        CompDef {
-            kind: "beam",
-            name: "Straight Euler Beam",
-            dim: Dim::D1,
-            cat: Cat::Flexible,
-            also: &[],
-            icon: "━",
-            chrono: "ChElementBeamEuler (ChBuilderBeamEuler)",
-            description: "Straight beam of corotational Euler-Bernoulli elements between two points, defined by parameters. See FE Line Part for other elements and geometries.",
-            interfaces: vec![interface("end A", Mech, true, Left), interface("end B", Mech, true, Right), interface("all nodes", Mech, true, Bottom)],
-            params: vec![
-                vec3("a", "End A position", "Geometry", "m", [0.0, 0.0, 0.0]),
-                vec3("b", "End B position", "Geometry", "m", [1.0, 0.0, 0.0]),
-                vec3("ydir", "Section Y direction", "Geometry", "-", [0.0, 1.0, 0.0]),
-                int("nel", "Number of elements", "Geometry", 10),
-                choice("section", "Section", "Section", &["Rectangular", "Circular"], "Rectangular"),
-                num("wy", "Width Y (or diameter)", "Section", "m", 0.02),
-                num("wz", "Width Z", "Section", "m", 0.02).when("section", &["Rectangular"]),
-                num("E", "Young's modulus", "Material", "Pa", 2.1e11),
-                num("nu", "Poisson ratio", "Material", "-", 0.3),
-                num("rho", "Density", "Material", "kg/m³", 7800.0),
-                num("alpha", "Rayleigh α (mass)", "Material", "1/s", 0.0),
-                num("beta", "Rayleigh β (stiffness)", "Material", "s", 1e-4),
-            ],
-        },
-        CompDef {
-            kind: "cable",
-            name: "Straight ANCF Cable",
-            dim: Dim::D1,
-            cat: Cat::Flexible,
-            also: &[],
-            icon: "∿",
-            chrono: "ChElementCableANCF (ChBuilderCableANCF)",
-            description: "Slender cable with bending stiffness, built from gradient-deficient absolute nodal coordinate formulation (ANCF) elements. Ends attach to bodies (pinned) or ground.",
-            interfaces: vec![interface("end A", Mech, true, Left), interface("end B", Mech, true, Right), interface("all nodes", Mech, true, Bottom)],
-            params: vec![
-                vec3("a", "End A position", "Geometry", "m", [0.0, 0.0, 0.0]),
-                vec3("b", "End B position", "Geometry", "m", [1.0, 0.0, 0.0]),
-                int("nel", "Number of elements", "Geometry", 15),
-                num("d", "Diameter", "Section", "m", 0.01),
-                num("E", "Young's modulus", "Material", "Pa", 1e9),
-                num("rho", "Density", "Material", "kg/m³", 1500.0),
-                num("damping", "Rayleigh β (stiffness)", "Material", "s", 1e-3),
-            ],
-        },
-        // ================================================================== 2D (parametric)
-        CompDef {
-            kind: "plate",
-            name: "Rectangular Shell Plate",
-            dim: Dim::D2,
-            cat: Cat::Flexible,
-            also: &[],
-            icon: "▭",
-            chrono: "ChElementShellReissner4",
-            description: "Rectangular Reissner-Mindlin shell plate in the XY plane, defined by parameters. Edges and the whole surface are interfaces for supports and loads.",
-            interfaces: vec![
-                interface("edge x0", Mech, true, Left),
-                interface("edge x1", Mech, true, Right),
-                interface("edge y0", Mech, true, Bottom),
-                interface("edge y1", Mech, true, Top),
-                interface("surface", Mech, true, Bottom),
-            ],
-            params: vec![
-                vec3("origin", "Corner position", "Geometry", "m", [0.0; 3]),
-                num("lx", "Length X", "Geometry", "m", 1.0),
-                num("ly", "Length Y", "Geometry", "m", 0.5),
-                int("nx", "Elements along X", "Geometry", 12),
-                int("ny", "Elements along Y", "Geometry", 6),
-                num("t", "Thickness", "Section", "m", 0.005),
-                num("E", "Young's modulus", "Material", "Pa", 7e10),
-                num("nu", "Poisson ratio", "Material", "-", 0.33),
-                num("rho", "Density", "Material", "kg/m³", 2700.0),
-                num("damping", "Rayleigh β", "Material", "s", 0.0),
-            ],
-        },
         // ================================================================== 3D rigid
         CompDef {
             kind: "body",
@@ -1288,23 +1192,14 @@ fn build_library() -> Vec<CompDef> {
             cat: Cat::Rigid,
             also: &[],
             icon: "■",
-            chrono: "ChBodyEasy{Box,Sphere,Cylinder,Ellipsoid,ConvexHull,Mesh} / ChBody",
-            description: "Rigid body. Mass and inertia come from the shape and density, from the shape scaled to a given mass, or are given explicitly.",
+            chrono: "ChBody / GeometryAsset mass properties & collision",
+            description: "Rigid body bound to a 3D Geometry Asset (or a Point mass when unbound). Mass and inertia come from the asset volume and density, from the asset scaled to a given mass, or are given explicitly.",
             interfaces: vec![interface("frame", Mech, true, Right)],
             params: vec![
-                choice("shape", "Shape", "Shape", &["Box", "Sphere", "Cylinder", "Ellipsoid", "Convex hull (points file)", "Mesh (OBJ)", "Point mass"], "Box"),
-                vec3("size", "Size (lx, ly, lz)", "Shape", "m", [0.2, 0.2, 0.2]).when("shape", &["Box"]),
-                num("radius", "Radius", "Shape", "m", 0.1).when("shape", &["Sphere", "Cylinder"]),
-                num("length", "Length", "Shape", "m", 0.2).when("shape", &["Cylinder"]),
-                choice("cyl_axis", "Cylinder axis (body frame)", "Shape", &["X", "Y", "Z"], "Z").when("shape", &["Cylinder"]),
-                vec3("semi", "Semi-axes", "Shape", "m", [0.2, 0.1, 0.1]).when("shape", &["Ellipsoid"]),
-                file("file", "Geometry file", "Shape", "geometry", &["obj", "stl", "step", "stp", "iges", "igs", "brep", "csv", "txt", "dat"]).when("shape", &["Convex hull (points file)", "Mesh (OBJ)"]),
-                num("file_scale", "File scale", "Shape", "-", 1.0).when("shape", &["Convex hull (points file)", "Mesh (OBJ)"]),
-                file("vis_file", "Visual mesh (optional)", "Shape", "visual geometry", &["obj", "stl"]).when("shape", &["Box", "Sphere", "Cylinder", "Ellipsoid"]),
-                choice("mass_mode", "Mass properties", "Mass", &["From density", "Given mass (scaled inertia)", "Given mass and inertia", "Given mass, COM and inertia"], "From density"),
+                choice("mass_mode", "Mass properties", "Mass", &["From density", "Given mass (scaled inertia)", "Given mass and inertia", "Given mass, COM and inertia", "Point mass"], "From density"),
                 num("density", "Density", "Mass", "kg/m³", 1000.0).when("mass_mode", &["From density"]),
-                num("mass", "Mass", "Mass", "kg", 1.0).when("mass_mode", &["Given mass (scaled inertia)", "Given mass and inertia", "Given mass, COM and inertia"]),
-                vec3("com", "Center of mass (reference frame)", "Mass", "m", [0.0; 3]).when("mass_mode", &["Given mass, COM and inertia"]).when("shape", &["Mesh (OBJ)"]),
+                num("mass", "Mass", "Mass", "kg", 1.0).when("mass_mode", &["Given mass (scaled inertia)", "Given mass and inertia", "Given mass, COM and inertia", "Point mass"]),
+                vec3("com", "Center of mass (reference frame)", "Mass", "m", [0.0; 3]).when("mass_mode", &["Given mass, COM and inertia"]),
                 vec3("inertia", "Inertia Ixx, Iyy, Izz (about COM)", "Mass", "kg·m²", [0.01, 0.01, 0.01]).when("mass_mode", &["Given mass and inertia", "Given mass, COM and inertia"]),
                 vec3("inertia_xy", "Products Ixy, Ixz, Iyz", "Mass", "kg·m²", [0.0; 3]).when("mass_mode", &["Given mass and inertia", "Given mass, COM and inertia"]),
                 vec3("pos", "Position", "Placement", "m", [0.0; 3]),
@@ -1339,12 +1234,10 @@ fn build_library() -> Vec<CompDef> {
             cat: Cat::Boundary,
             also: &[],
             icon: "≡",
-            chrono: "ChBodyEasyBox (fixed, collision)",
-            description: "Fixed horizontal slab for smooth contact (SMC) with contact-enabled bodies. Its top surface sits at the given height.",
+            chrono: "ChBody (fixed, collision)",
+            description: "Fixed contact surface/slab backed by a 2D/3D Geometry Asset for smooth or complementarity contact with contact-enabled bodies.",
             interfaces: vec![interface("frame", Mech, true, Top)],
             params: vec![
-                num("height", "Top surface height (Z)", "Main", "m", 0.0),
-                num("size", "Half extent", "Main", "m", 5.0),
                 num("friction", "Friction coefficient", "Main", "-", 0.4),
                 num("restitution", "Restitution", "Main", "-", 0.5),
                 num("young", "Contact stiffness (Young's modulus)", "Main", "Pa", 2e7),
@@ -1360,14 +1253,11 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "⇶",
             chrono: "ChConveyor",
-            description: "Fixed conveyor belt: contact-enabled bodies on its surface are transported at the belt speed.",
+            description: "Fixed conveyor belt backed by a 3D Geometry Asset: contact-enabled bodies on its surface are transported at the belt speed.",
             interfaces: vec![interface("frame", Mech, true, Top)],
             params: vec![
                 vec3("pos", "Center", "Main", "m", [0.0; 3]),
                 vec3("rot", "Orientation (Euler XYZ)", "Main", "deg", [0.0; 3]),
-                num("lx", "Length", "Main", "m", 2.0),
-                num("ly", "Thickness", "Main", "m", 0.05),
-                num("lz", "Width", "Main", "m", 0.5),
                 num("speed", "Belt speed", "Main", "m/s", 0.5),
                 num("friction", "Friction coefficient", "Main", "-", 0.6),
             ],
@@ -1859,7 +1749,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[Dim::D3],
             icon: "σ",
             chrono: "ChElementBeamIGA::GetStressN / GetStressM",
-            description: "Peak axial-plus-bending stress |N/A ± M_z·c/I| over all elements of all isogeometric analysis (IGA) beam parts (FE Line Part, IGA beam). N and M_z are the cut force and the moment about the section z axis at the first Gauss point of each element. A, c and I are the part's stress-recovery section data. Needs no connections.",
+            description: "Peak axial-plus-bending stress |N/A ± M_z·c/I| over all elements of all isogeometric analysis (IGA) beam parts (FE Line Part, IGA beam). N and M_z are the cut axial force and the moment about the section z axis recovered by nodal equilibrium section cuts across all control points (including both beam ends). A, c and I are the part's stress-recovery section data. Needs no connections.",
             interfaces: vec![],
             params: vec![num("t_skip", "Ignore until", "Main", "s", 0.0).help("Initial transient (settling) during which the stress is reported as zero.")],
         },
@@ -1868,6 +1758,7 @@ fn build_library() -> Vec<CompDef> {
     v.extend(more_chrono());
     v.extend(crate::wbm_link::defs());
     v.extend(crate::circuit::defs());
+    v.extend(crate::mag::defs::defs());
     v.extend(crate::thermal_net::defs());
     v.extend(crate::control::defs());
     v.extend(crate::gas::defs());
@@ -1896,17 +1787,25 @@ pub fn def(kind: &str) -> Option<&'static CompDef> {
     library().iter().find(|d| d.kind == kind)
 }
 
-/// All interfaces of a placed component: the library interfaces plus one owner interface per connection
-/// area of a finite element part.
+/// All interfaces of a placed component: the library interfaces plus geometry-projected interfaces
+/// (from [`GeomRef::interfaces`], with safe fallback to [`Component::legacy_fe`] pre-migration).
 pub fn interfaces_of(c: &Component) -> Vec<InterfaceDef> {
     if c.sub.is_some() {
         return crate::subassembly::interfaces(c);
     }
     let mut v = def(&c.kind).map(|d| d.interfaces.clone()).unwrap_or_default();
-    if let Some(fe) = &c.fe {
+    if let Some(g) = &c.geom {
+        for iface in &g.interfaces {
+            if !v.iter().any(|x| x.name == iface.name) {
+                v.push(iface.clone());
+            }
+        }
+    } else if let Some(fe) = &c.legacy_fe {
         let sides = [Side::Left, Side::Right, Side::Bottom, Side::Top];
         for (i, a) in fe.areas.iter().enumerate() {
-            v.push(interface(&a.name, Domain::Mech, true, sides[i % 4]));
+            if !v.iter().any(|x| x.name == a.name) {
+                v.push(interface(&a.name, Domain::Mech, true, sides[i % 4]));
+            }
         }
     }
     v
@@ -1967,13 +1866,14 @@ pub enum Physics {
     Chemistry,
     Electric,
     Fluids,
+    Magnetic,
     Mechanics,
     Thermal,
 }
 
 impl Physics {
     /// Alphabetical.
-    pub const ALL: [Physics; 7] = [Physics::Acoustics, Physics::Cfd, Physics::Chemistry, Physics::Electric, Physics::Fluids, Physics::Mechanics, Physics::Thermal];
+    pub const ALL: [Physics; 8] = [Physics::Acoustics, Physics::Cfd, Physics::Chemistry, Physics::Electric, Physics::Fluids, Physics::Magnetic, Physics::Mechanics, Physics::Thermal];
     pub fn name(self) -> &'static str {
         match self {
             Physics::Acoustics => "Acoustics",
@@ -1981,6 +1881,7 @@ impl Physics {
             Physics::Electric => "Electrical",
             Physics::Cfd => "CFD (Lattice Boltzmann)",
             Physics::Fluids => "Fluids & combustion",
+            Physics::Magnetic => "Magnetics",
             Physics::Mechanics => "Mechanics",
             Physics::Thermal => "Thermal",
         }
@@ -2000,6 +1901,7 @@ impl Physics {
             Physics::Electric => "⚡",
             Physics::Cfd => "🌀",
             Physics::Fluids => "🔥",
+            Physics::Magnetic => "🧲",
             Physics::Mechanics => "⚙",
             Physics::Thermal => "🌡",
         }
@@ -2012,7 +1914,7 @@ const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_b
 /// Physics libraries other than Chrono that compute components. The `chrono` text of such a
 /// component starts with "<library>: " followed by the primary object of that library
 /// (e.g. "Cantera: IdealGasReactor"); a text without such a prefix names a Chrono object.
-pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "FluidX3D", "Gas network", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
+pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "FluidX3D", "Gas network", "Magnetics solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
 
 /// Splits a `chrono` text into (library, object).
 pub fn split_physics_ref(text: &'static str) -> (&'static str, &'static str) {
@@ -2123,16 +2025,34 @@ impl CompDef {
         if k == "fe_solid" {
             return vec![Physics::Electric, Physics::Mechanics, Physics::Thermal];
         }
+        if crate::mag::is_magnetic(k) {
+            let mut v = vec![Physics::Magnetic];
+            if self.interfaces.iter().any(|p| p.domain == Domain::Electric) {
+                v.push(Physics::Electric);
+            }
+            if self.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
+                v.push(Physics::Mechanics);
+            }
+            if self.interfaces.iter().any(|p| p.domain == Domain::Heat) {
+                v.push(Physics::Thermal);
+            }
+            v.sort();
+            return v;
+        }
         if k.starts_with("el_") {
             let mech = self.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Vehicle));
             let heat = self.interfaces.iter().any(|p| p.domain == Domain::Heat);
             let mut v = vec![Physics::Electric];
+            if matches!(k, "el_saturable_inductor" | "el_solenoid") {
+                v.push(Physics::Magnetic);
+            }
             if mech {
                 v.push(Physics::Mechanics);
             }
             if heat {
                 v.push(Physics::Thermal);
             }
+            v.sort();
             return v;
         }
         vec![Physics::Mechanics]

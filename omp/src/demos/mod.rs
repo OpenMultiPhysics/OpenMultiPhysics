@@ -1,7 +1,8 @@
 //! Example models: one file per example, registered in [`demos`]. Most are interfaces of the
 //! Project Chrono demo programs (named in `Demo::chrono`) built from library components.
 
-use crate::fe::{Area, BoolOp, FePart, Feature, PartDim, Plane, Selector, Shape};
+use crate::fe::ElemShape;
+use crate::geom::{BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, MeshSpec, ParamNum, v2_num, v3_num};
 use crate::model::{FnSpec, Note, Project, Value};
 
 pub struct Demo {
@@ -66,6 +67,7 @@ demos! {
     beams_iga: "1D", "FEA beams", "IGA Cosserat rod: curved beam", "demo_FEA_beamsIGA";
     beams_ancf: "1D", "FEA beams", "ANCF 3333 and 3243 beams", "demo_FEA_beamsANCF";
     beams_static: "1D", "FEA beams", "Timoshenko cantilever: static deflection", "demo_FEA_beams_static";
+    mc_beam_stress_reliability: "1D", "FEA beams", "Cantilever beam reliability: FEA Monte Carlo and Sobol indices", "";
     beams_rotor: "1D", "FEA beams", "Rotating Timoshenko blade (rotor)", "demo_FEA_beams_rotor";
     cable_mass: "1D", "FEA beams", "Hanging cable with a mass", "demo_FEA_cables";
     cables_sparse_direct: "1D", "FEA beams", "Hanging cable with Pardiso MKL / Apple Accelerate", "demo_FEA_cablesMKL";
@@ -97,10 +99,14 @@ demos! {
     spring: "3D", "Springs", "Linear and nonlinear spring-dampers", "demo_MBS_spring";
     rot_spring: "3D", "Springs", "Rotational spring-damper", "demo_MBS_rot_spring";
     spring_mass_cases: "3D", "Springs", "Spring-mass oscillator (3 cases)", "";
+    opt_spring_mass_tuning: "3D", "Springs", "Spring-mass tuning: natural frequency and critical damping", "";
     vibration_absorber: "3D", "Frequency response", "Tuned vibration absorber (frequency response)", "";
     suspension: "3D", "Springs", "Quarter-car suspension over a bump", "demo_MBS_suspension";
+    pinn_suspension_mc_uq: "3D", "Springs", "Quarter-car suspension ride UQ with a PINN surrogate", "";
+    mc_suspension_ride_uq: "3D", "Springs", "Quarter-car suspension ride UQ: correlated Monte Carlo and PCE surrogate", "";
     imposed_motion: "3D", "Mechanisms", "Imposed motion from a CSV-like table", "demo_MBS_imposed_motion";
     earthquake: "3D", "Mechanisms", "Earthquake shaking of a frame", "demo_MBS_earthquake";
+    opt_solenoid_force_mass: "0D+3D", "Mechanisms", "Solenoid actuator optimization: net plunger force versus mass", "";
     bouncing_balls: "3D", "Contact", "Bouncing balls (SMC contact)", "demo_MBS_collisionSMC";
     collision_nsc: "3D", "Contact", "Bouncing balls (NSC contact)", "demo_MBS_collisionNSC";
     feeder: "3D", "Contact", "Vibratory feeder: parts hop along a shaken tray", "";
@@ -149,12 +155,14 @@ demos! {
     subassembly_rc_bank: "0D", "Electrical circuits", "Subassemblies: bank of three RC branches (analytic check)", "";
     el_rlc_step: "0D", "Electrical circuits", "RLC step response (underdamped)", "";
     el_rlc_ac: "0D", "Electrical circuits", "RLC filter: AC sweep (Bode, impedance)", "";
+    pinn_rlc_filter_opt: "0D", "Electrical circuits", "RLC low-pass filter tuning with a PINN surrogate", "";
     el_buck: "0D", "Electrical circuits", "Buck converter with MOSFET / diode losses", "";
     el_boost: "0D", "Electrical circuits", "Boost converter", "";
     el_inverter_rl: "0D", "Electrical circuits", "Three-phase inverter with RL load", "";
     el_rectifier: "0D", "Electrical circuits", "Bridge rectifier with capacitor filter", "";
     el_ev_charger: "0D", "Electrical circuits", "EV DC fast charger: active front end and dual active bridge (150–1000 V)", "";
     el_ev_charger_step: "0D", "Electrical circuits", "EV DC fast charger: output voltage setpoint steps (150–1000 V)", "";
+    opt_ev_charger_dab: "0D", "Electrical circuits", "EV fast charger (75 kW DAB): efficiency versus AC harmonics (Pareto)", "";
     el_induction_vhz: "0D", "Electrical drives", "Induction motor V/Hz start-up", "";
     el_pmsm_foc: "0D+3D", "Electrical drives", "PMSM with FOC driving a Chrono flywheel", "";
     el_dc_motor_arm: "0D+3D", "Electrical drives", "DC motor lifting a Chrono arm (H-bridge, PI control)", "";
@@ -170,6 +178,7 @@ demos! {
     el_dc_motor_thermal: "0D", "Electrical drives", "DC motor winding heating under a duty cycle", "";
     el_induction_thermal: "0D", "Electrical drives", "Induction motor start-up: winding heating", "";
     th_resistor_heatsink: "0D", "Heat transfer", "Power resistor on a heat sink (conduction, convection, radiation)", "";
+    pinn_heatsink_thermal_opt: "0D", "Heat transfer", "Heat sink sizing with a PINN surrogate: junction temperature versus area", "";
     th_fe_heatsink_plate: "0D+3D", "Heat transfer", "Resistor heating an FE heat-sink plate (lumped ↔ FE coupling)", "";
     th_ev_cable_cooling: "0D", "Heat transfer", "Liquid-cooled EV charging cable: oil loop, pump, radiator, pin heating", "";
     el_ev_battery_thermal: "0D", "Heat transfer", "EV battery module: drive-cycle heating and PID-controlled liquid cooling", "";
@@ -182,12 +191,31 @@ demos! {
     el_loudspeaker_radiation: "0D+3D", "Acoustics (WBM)", "Loudspeaker in a baffle: amplifier to radiated sound", "";
     el_sallen_key_ac: "0D", "Electrical circuits", "Sallen–Key active low-pass: AC sweep", "";
     el_bridge_dc: "0D", "Electrical circuits", "Wheatstone bridge and diode: DC operating point", "";
+    el_cmos_inverter: "0D", "Semiconductors", "CMOS inverter: DC voltage transfer characteristic", "";
+    el_cmos_logic_gates: "0D", "Semiconductors", "CMOS logic gates: truth table, propagation delay and rail current", "";
+    el_ring_oscillator: "0D", "Semiconductors", "CMOS ring oscillator: 5-stage GHz limit cycle", "";
+    el_sram_6t: "0D", "Semiconductors", "6T CMOS SRAM cell: read stability and write flip", "";
+    el_cmos_adder_4bit: "0D", "Semiconductors", "4-bit CMOS ripple-carry adder (hierarchical subassemblies)", "";
+    el_cmos_die_thermal: "0D+3D", "Semiconductors", "CMOS ring oscillator on 3D FE silicon die with CFD heatsink cooling", "";
+    el_logic_gate_driver: "0D", "Semiconductors", "Mixed-signal gate driver: Schmitt, dead-time logic and BJT totem-pole", "";
+    el_bjt_diff_pair: "0D", "Semiconductors", "BJT differential pair: tanh transfer and Bode response", "";
+    opt_cmos_inverter_delay_power: "0D", "Semiconductors", "Electro-thermal MOSFET inverter: switching delay versus power (Pareto)", "";
+    mc_tolerance_stackup_circuit_thermal: "0D", "Electrical circuits", "Electro-thermal tolerance stack-up: correlated Monte Carlo and Sobol indices", "";
+    mag_c_core_reluctance: "0D", "Magnetics", "Saturable C-core with air gap (0D reluctance network)", "";
+    mag_solenoid_actuator: "0D+3D", "Magnetics", "Solenoid actuator: plunger pull-in and 3D guide", "";
+    mag_transformer_eddy: "2D", "Magnetics", "E-core transformer: skin depth and eddy-current loss (2D MQS)", "";
+    mag_pm_dipole_force: "2D+3D", "Magnetics", "Permanent magnet dipole attraction (2D + 3D mechanics)", "";
+    mag_induction_heating: "2D", "Magnetics", "Induction heating of a cylindrical billet (2D axi MQS)", "";
+    mag_motor_torque_vib: "0D+2D+3D", "Magnetics", "SPM motor (4-pole / 6-slot): sliding-band torque and vibro-acoustics", "";
+    mag_helmholtz_3d: "3D", "Magnetics", "Helmholtz coil pair: uniform 3D axial field (scalar φ_r + Biot–Savart)", "";
     gas_shock_tube: "1D", "Gas dynamics", "Sod shock tube (exact Riemann solution)", "";
     gas_organ_pipe: "1D", "Gas dynamics", "Closed tube acoustic resonance (organ pipe)", "";
     gas_helmholtz: "0D+1D", "Gas dynamics", "Helmholtz resonator ringing", "";
     gas_blowdown: "0D", "Gas dynamics", "Tank blowdown through a choked orifice", "";
+    mc_gas_blowdown_uncertainty: "0D", "Gas dynamics", "Gas tank blowdown: correlated Monte Carlo uncertainty and Sobol indices", "";
     gas_cv_ignition: "0D", "Combustion", "Constant-volume ignition (Cantera kinetics)", "";
     gas_muffler_tl: "1D", "Exhaust acoustics", "Expansion chamber muffler: transmission loss", "";
+    pinn_muffler_acoustic_opt: "1D", "Exhaust acoustics", "Expansion chamber muffler tuning with a PINN surrogate", "";
     gas_exhaust_tl: "1D", "Exhaust acoustics", "Exhaust system: muffler, resonator, tail pipe noise", "";
     gas_engine_single: "0D+1D", "Engines", "Single-cylinder SI engine: gas exchange, combustion, exhaust noise", "";
     vt_ohv_pushrod: "0D", "Engines", "OHV pushrod valvetrain: valve float on a speed ramp", "";
@@ -198,6 +226,7 @@ demos! {
     gas_engine_i4_ecu: "0D+1D", "Engines", "Inline-four with ECU: throttle, port injection, spark plugs (tip-in and rev)", "";
     gas_engine_v8_ecu: "0D+1D", "Engines", "Cross-plane V8 with ECU: dual exhaust burble and throttle blip", "";
     gas_spark_sweep: "0D+1D", "Engines", "Spark timing sweep: MBT, peak pressure and knock (cases)", "";
+    opt_gas_spark_timing: "0D+1D", "Engines", "Spark timing and mixture optimization: MBT under knock and pressure limits", "";
     gas_engine_3d: "0D+3D", "Engines", "Engine slider-crank in 3D: gas force on a Chrono piston", "";
     gas_hcci: "0D", "Engines", "HCCI engine with detailed Cantera chemistry", "";
     gas_engine_cooling: "0D+1D", "Engines", "Engine cooling system: cylinder wall heat, coolant loop and radiator", "";
@@ -206,10 +235,13 @@ demos! {
     gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2–air)", "";
     gas_pulse_detonation: "1D", "Propulsion", "Pulse detonation tube", "";
     rocket_nozzle: "1D", "Propulsion", "Rocket nozzle: H2/O2 bell, start-up, chemistry and shock position (cases)", "";
+    opt_nozzle_contour_shape: "1D", "Propulsion", "Rocket nozzle expansion ratio optimization at sea level", "";
     rocket_nozzle_2d: "0D+2D", "Propulsion", "Rocket nozzle 2D axisymmetric: H2/O2 bell start-up with shifting-equilibrium chemistry", "";
     rocket_nozzle_gimbal_3d: "0D+3D", "Propulsion", "Gimballed rocket nozzle in 3D: side load from a cross flow", "";
     ref_fridge_r134a: "0D", "Refrigeration", "Household refrigerator (R-134a): capillary tube, thermostat cycling", "";
     ref_co2_heat_pump: "0D", "Refrigeration", "Transcritical CO2 heat pump water heater: optimum gas cooler pressure (cases)", "";
+    opt_co2_heat_pump_cop: "0D", "Refrigeration", "Transcritical CO2 heat pump: optimal gas cooler pressure", "";
+    mc_heat_pump_cop_uq: "0D", "Refrigeration", "Transcritical CO2 heat pump: correlated Monte Carlo COP uncertainty", "";
     ref_cascade_freezer: "0D", "Refrigeration", "CO2 / R-134a cascade freezer: cold store pull-down", "";
     ref_cold_room: "0D", "Refrigeration", "Cold room at −20 °C: R-134a condensing unit, pull-down and door openings", "";
     ref_ecompressor_ac: "0D", "Refrigeration", "Electric A/C compressor: DC motor, shaft and R-134a cycle cooling a cabin", "";
@@ -229,6 +261,7 @@ demos! {
     cfd_chem_thermal_explosion_3d: "0D+3D", "Reactive heat transfer", "Thermal explosion of hydrogen–air in a heated vessel: the cooling flow decides ignition", "";
     cfd_chem_plug_flow_2d: "2D", "Reactive heat transfer", "Hydrogen oxidation in a hot-air channel: conversion vs. Damköhler number (reactions in the lattice)", "";
     cfd_propeller: "0D+3D", "Propellers and rotors", "Propeller thrust stand: thrust, torque, figure of merit, rotor noise (FW-H and wave based)", "";
+    opt_cfd_propeller_surrogate: "0D+3D", "Propellers and rotors", "Propeller blade and RPM optimization: GP surrogate screening", "";
     cfd_drone: "0D+3D", "Propellers and rotors", "Electric quadcopter take-off: battery, ESCs, PMSMs, propellers, motor cooling", "";
     chem_flame_temperature: "0D", "Equilibrium", "Adiabatic flame temperature and equilibrium composition (CH4–air)", "";
     chem_air_dissociation: "0D", "Equilibrium", "Dissociation of air at high temperature", "";
@@ -371,6 +404,9 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
             k if crate::control::is_control(k) => {}
             k if k.starts_with("el_") => {
                 set.insert(Physics::Electric);
+                if matches!(k, "el_saturable_inductor" | "el_solenoid") {
+                    set.insert(Physics::Magnetic);
+                }
                 // self-heating switched on (junction models that are on by default do not count)
                 if matches!(c.params.get("thermal"), Some(Value::Bool(true))) && matches!(def.param("thermal").map(|d| &d.default), Some(Value::Bool(false))) {
                     set.insert(Physics::Thermal);
@@ -542,47 +578,193 @@ impl B {
         self.con(s, "to", c, interface);
         s
     }
-    pub fn set_fe(&mut self, c: u32, part: FePart) {
-        if let Some(comp) = self.p.comp_mut(c) {
-            comp.fe = Some(part);
+    /// Adds a [`GeometryAsset`] to the project and returns its ID.
+    pub fn add_geom(&mut self, asset: GeometryAsset) -> u32 {
+        self.p.add_geometry(asset)
+    }
+
+    /// Binds component `comp_id` to an existing `GeometryAsset` (`asset_id`), pruning any orphaned auto-default asset.
+    pub fn bind_geom(&mut self, comp_id: u32, asset_id: u32) {
+        self.bind_geom_ext(comp_id, asset_id, None, None);
+    }
+
+    /// Binds component `comp_id` to an existing `GeometryAsset` with optional multi-region tag and 2D open profile name.
+    pub fn bind_geom_ext(&mut self, comp_id: u32, asset_id: u32, region: Option<&str>, profile: Option<&str>) {
+        let prev = self.p.comp(comp_id).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
+        self.p.bind_geometry(comp_id, asset_id, region.map(str::to_string), profile.map(str::to_string));
+        if let Some(old_id) = prev
+            && old_id != asset_id
+        {
+            let still_used = self.p.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == old_id));
+            if !still_used {
+                self.p.geometries.retain(|a| a.id != old_id);
+            }
+        }
+    }
+
+    /// Adds `asset` to the project, binds it to `comp_id`, syncs interfaces, and returns the new asset ID.
+    pub fn set_geom(&mut self, comp_id: u32, asset: GeometryAsset) -> u32 {
+        let id = self.add_geom(asset);
+        self.bind_geom(comp_id, id);
+        id
+    }
+
+    /// Adds `asset` with explicit Step 2 mesh settings, binds it to `comp_id`, and returns the new asset ID.
+    pub fn set_geom_mesh(&mut self, comp_id: u32, mut asset: GeometryAsset, shape: ElemShape, size: f64, min_size: f64, growth: f64) -> u32 {
+        asset.mesh_spec = Some(MeshSpec { enabled: true, shape, size, min_size, growth, ..Default::default() });
+        self.set_geom(comp_id, asset)
+    }
+
+    /// Updates Step 2 mesh sizing on the `GeometryAsset` currently bound to `comp_id`.
+    pub fn set_geom_size(&mut self, comp_id: u32, size: f64, min_size: f64, growth: f64) {
+        let Some(aid) = self.p.comp(comp_id).and_then(|c| c.geom.as_ref().map(|g| g.asset_id)) else { return };
+        if let Some(a) = self.p.geometry_mut(aid) {
+            let spec = a.mesh_spec.get_or_insert_with(MeshSpec::default);
+            spec.enabled = true;
+            spec.size = size;
+            spec.min_size = min_size;
+            spec.growth = growth;
         }
     }
 }
 
-pub fn union(shape: Shape) -> Feature {
-    Feature { op: BoolOp::Union, shape }
+pub fn geom_union(shape: GeomOp) -> GeomFeature {
+    GeomFeature { id: 0, name: String::new(), enabled: true, op: BoolOpOrMod::Union, region: None, shape }
 }
-pub fn subtract(shape: Shape) -> Feature {
-    Feature { op: BoolOp::Subtract, shape }
+
+pub fn geom_sub(shape: GeomOp) -> GeomFeature {
+    GeomFeature { id: 0, name: String::new(), enabled: true, op: BoolOpOrMod::Subtract, region: None, shape }
 }
-pub fn plane_area(name: &str, point: [f64; 3], normal: [f64; 3]) -> Area {
-    Area { name: name.into(), sel: vec![Selector::Plane { point, normal, tol: 1e-6 }], surface_only: true }
+
+pub fn geom_inter(shape: GeomOp) -> GeomFeature {
+    GeomFeature { id: 0, name: String::new(), enabled: true, op: BoolOpOrMod::Intersect, region: None, shape }
 }
-pub fn near_area(name: &str, point: [f64; 3]) -> Area {
-    Area { name: name.into(), sel: vec![Selector::Nearest { point }], surface_only: true }
+
+pub fn geom_iface(name: &str, entity_kind: GeomEntityKind, sel: GeomSelector) -> GeomInterfaceDef {
+    GeomInterfaceDef { name: name.into(), entity_kind, selectors: vec![sel], surface_only: true, frame_axis: None, default_domain: None }
 }
-pub fn box_area(name: &str, min: [f64; 3], max: [f64; 3]) -> Area {
-    Area { name: name.into(), sel: vec![Selector::Box { min, max }], surface_only: true }
+
+pub fn plane_iface(name: &str, point: [f64; 3], normal: [f64; 3]) -> GeomInterfaceDef {
+    geom_iface(name, GeomEntityKind::Face, GeomSelector::Plane { point, normal, tol: 1e-6 })
 }
-pub fn all_area(name: &str) -> Area {
-    Area { name: name.into(), sel: vec![Selector::All], surface_only: false }
+
+pub fn near_iface(name: &str, point: [f64; 3]) -> GeomInterfaceDef {
+    geom_iface(name, GeomEntityKind::Point, GeomSelector::Nearest { point })
 }
-/// Solid box part [lo, hi] with areas.
-pub fn solid_box(lo: [f64; 3], hi: [f64; 3], areas: Vec<Area>) -> FePart {
+
+pub fn box_iface(name: &str, min: [f64; 3], max: [f64; 3]) -> GeomInterfaceDef {
+    geom_iface(name, GeomEntityKind::Face, GeomSelector::Box { min, max })
+}
+
+pub fn all_iface(name: &str) -> GeomInterfaceDef {
+    GeomInterfaceDef { name: name.into(), entity_kind: GeomEntityKind::Volume, selectors: vec![GeomSelector::All], surface_only: false, frame_axis: None, default_domain: None }
+}
+
+pub fn point_iface(name: &str, pt: [f64; 3], axis: Option<[f64; 3]>) -> GeomInterfaceDef {
+    GeomInterfaceDef { name: name.into(), entity_kind: GeomEntityKind::Point, selectors: vec![GeomSelector::Nearest { point: pt }], surface_only: true, frame_axis: axis, default_domain: None }
+}
+
+pub fn cad_face_iface(name: &str, feature: u32, face: u32) -> GeomInterfaceDef {
+    geom_iface(name, GeomEntityKind::Face, GeomSelector::CadFace { feature, face })
+}
+
+/// 3D solid box `[lo, hi]` with named interfaces and Step 2 mesh size.
+pub fn solid_box_asset(lo: [f64; 3], hi: [f64; 3], ifaces: Vec<GeomInterfaceDef>, size: f64) -> GeometryAsset {
     let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
-    let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    FePart { dim: PartDim::Solid, features: vec![union(Shape::Box { center, size, rot: [0.0; 3] })], plane: Plane::default(), areas }
+    let sz = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    GeometryAsset {
+        name: "SolidBox".into(),
+        dim: GeomDim::D3,
+        features: vec![geom_union(GeomOp::Box { center: v3_num(center), size: v3_num(sz), rot_deg: v3_num([0.0; 3]) })],
+        interfaces: ifaces,
+        mesh_spec: Some(MeshSpec { enabled: true, shape: ElemShape::Tet4, size, min_size: size, growth: 1.3, ..Default::default() }),
+        ..Default::default()
+    }
 }
-/// Line part along a polyline with end areas "end A" / "end B".
-pub fn line(pts: Vec<[f64; 3]>, mut areas: Vec<Area>) -> FePart {
+
+/// 1D polyline part with `"end A"` and `"end B"` interfaces plus Step 2 mesh size.
+pub fn line_asset(pts: Vec<[f64; 3]>, mut ifaces: Vec<GeomInterfaceDef>, size: f64) -> GeometryAsset {
     let (a, z) = (pts[0], pts[pts.len() - 1]);
-    let mut v = vec![near_area("end A", a), near_area("end B", z)];
-    v.append(&mut areas);
-    let shape = if pts.len() == 2 { Shape::Line { a, b: z } } else { Shape::Polyline { pts } };
-    FePart { dim: PartDim::Line, features: vec![union(shape)], plane: Plane::default(), areas: v }
+    let mut v = vec![near_iface("end A", a), near_iface("end B", z)];
+    v.append(&mut ifaces);
+    let shape = if pts.len() == 2 {
+        GeomOp::Line { a: v3_num(a), b: v3_num(z) }
+    } else {
+        GeomOp::Polyline { pts: pts.into_iter().map(v3_num).collect(), closed: false }
+    };
+    GeometryAsset {
+        name: "Line".into(),
+        dim: GeomDim::D1,
+        features: vec![geom_union(shape)],
+        interfaces: v,
+        mesh_spec: Some(MeshSpec { enabled: true, shape: ElemShape::Seg2, size, min_size: size, growth: 1.3, ..Default::default() }),
+        ..Default::default()
+    }
 }
-/// Planar shell from shapes in the XY plane.
-pub fn shell(features: Vec<Feature>, areas: Vec<Area>) -> FePart {
-    FePart { dim: PartDim::Shell, features, plane: Plane::default(), areas }
+
+/// 2D planar shell in the XY plane with named interfaces and Step 2 mesh size.
+pub fn shell_asset(features: Vec<GeomFeature>, ifaces: Vec<GeomInterfaceDef>, size: f64) -> GeometryAsset {
+    GeometryAsset {
+        name: "Shell".into(),
+        dim: GeomDim::D2,
+        features,
+        interfaces: ifaces,
+        mesh_spec: Some(MeshSpec { enabled: true, shape: ElemShape::Quad4, size, min_size: size, growth: 1.3, ..Default::default() }),
+        ..Default::default()
+    }
+}
+
+pub fn box_asset(name: &str, center: [f64; 3], size: [f64; 3], rot: [f64; 3]) -> GeometryAsset {
+    let mut a = crate::geom::convert::box3d(name, center, size, rot);
+    a.mesh_spec = None;
+    a
+}
+
+pub fn sphere_asset(name: &str, center: [f64; 3], r: f64) -> GeometryAsset {
+    let mut a = crate::geom::convert::sphere(name, center, r);
+    a.mesh_spec = None;
+    a
+}
+
+pub fn cyl_asset(name: &str, a: [f64; 3], b: [f64; 3], r: f64) -> GeometryAsset {
+    let mut asset = crate::geom::convert::cylinder(name, a, b, r);
+    asset.mesh_spec = None;
+    asset
+}
+
+pub fn cone_asset(name: &str, a: [f64; 3], b: [f64; 3], ra: f64, rb: f64) -> GeometryAsset {
+    let mut asset = crate::geom::convert::cone(name, a, b, ra, rb);
+    asset.mesh_spec = None;
+    asset
+}
+
+pub fn rect_asset(name: &str, center: [f64; 2], size: [f64; 2], angle: f64) -> GeometryAsset {
+    let mut a = crate::geom::convert::rect2d(name, center, size, angle);
+    a.mesh_spec = None;
+    a
+}
+
+pub fn circle_asset(name: &str, center: [f64; 2], r: f64) -> GeometryAsset {
+    let mut a = crate::geom::convert::circle2d(name, center, r);
+    a.mesh_spec = None;
+    a
+}
+
+pub fn poly_asset(name: &str, pts: Vec<[f64; 2]>) -> GeometryAsset {
+    let mut a = crate::geom::convert::polygon2d(name, &pts);
+    a.mesh_spec = None;
+    a
+}
+
+pub fn pnum(v: f64) -> ParamNum {
+    ParamNum::num(v)
+}
+
+pub fn pv2(v: [f64; 2]) -> [ParamNum; 2] {
+    v2_num(v)
+}
+
+pub fn pv3(v: [f64; 3]) -> [ParamNum; 3] {
+    v3_num(v)
 }
 

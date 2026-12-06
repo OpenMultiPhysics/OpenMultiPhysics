@@ -69,6 +69,9 @@ pub const TARGETS: &[(&str, &str, &str)] = &[
     ("motor_speed", "speed", "shaft speed motor: relative speed output − stator [rad/s]"),
     ("torque_source", "torque", "shaft torque source: torque on the output shaft against the stator [N·m]"),
     ("applied_torque", "torque", "torque applied to a single shaft [N·m]"),
+    ("mag_mmf", "i_src", "0D magnetics winding current [A] (when p/n open)"),
+    ("mag_mmf", "mmf", "0D magnetics imposed MMF [A·turns]"),
+    ("mag_winding", "i_src", "FE winding current [A] (when p/n open)"),
 ];
 
 pub const ACTIONS: &[&str] = &["Direct (more output raises the measurement)", "Reverse (more output lowers the measurement)"];
@@ -137,6 +140,8 @@ enum Tgt {
     Gas,
     /// set-point function of a Chrono motor or shaft torque
     Chrono,
+    /// magnetics winding / MMF source
+    Magnetic,
     None,
 }
 
@@ -191,6 +196,39 @@ struct Pid {
 /// The control blocks of a model.
 pub struct CtlRt {
     pids: Vec<Pid>,
+    saved_sp: std::collections::HashMap<String, FnSpec>,
+}
+
+impl CtlRt {
+    /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a PID controller's setpoint.
+    pub fn set_live_sp(&mut self, comp: &str, val: Option<f64>) {
+        for p in self.pids.iter_mut().filter(|p| p.comp == comp) {
+            match val {
+                Some(v) => {
+                    self.saved_sp.entry(comp.to_string()).or_insert_with(|| p.sp.clone());
+                    p.sp = FnSpec::Const { v };
+                }
+                None => {
+                    if let Some(orig) = self.saved_sp.remove(comp) {
+                        p.sp = orig;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Infers the engineering unit of a PID controller's setpoint from its measured channel (empty if unresolved).
+    pub(crate) fn meas_unit(&self, channels: &[crate::assemble::Channel], comp: &str) -> String {
+        let Some(pid) = self.pids.iter().find(|p| p.comp == comp) else { return String::new() };
+        let Some((mc, ch_name)) = split(&pid.meas) else { return String::new() };
+        let lc = ch_name.to_lowercase();
+        channels
+            .iter()
+            .find(|c| c.comp == mc && c.name == ch_name)
+            .or_else(|| channels.iter().find(|c| c.comp == mc && c.name.to_lowercase().contains(&lc)))
+            .map(|c| c.unit.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Splits 'Component | rest'.
@@ -241,6 +279,7 @@ fn target_of(project: &Project, s: &str) -> Result<Tgt, String> {
         "ref_valve" => Tgt::Valve,
         "gas_orifice" | "gas_valve" | "gas_throttle" => Tgt::Gas,
         "el_foc" | "el_dc_ctrl" | "el_vhz" => Tgt::Drive,
+        "mag_mmf" | "mag_winding" => Tgt::Magnetic,
         "motor_rot" | "motor_lin" | "motor_speed" | "torque_source" | "applied_torque" => Tgt::Chrono,
         _ => Tgt::Source,
     })
@@ -350,7 +389,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
     if !cyclic.is_empty() {
         cx.log.push(format!("warning: the controllers {} measure each other's channels in a loop: they cannot be ordered, so one of them sees the previous sample of the other (one step of delay)", cyclic.join(", ")));
     }
-    Ok(Some(CtlRt { pids }))
+    Ok(Some(CtlRt { pids, saved_sp: std::collections::HashMap::new() }))
 }
 
 /// Orders the controllers so that every controller comes after the ones whose channels it measures (stable:
@@ -471,6 +510,9 @@ impl CtlRt {
         if let Some(r) = &b.refrig {
             cache.refrig = r.out.clone();
         }
+        if let Some(m) = &b.mag {
+            cache.mag = m.out.clone();
+        }
         for c in self.pids.iter_mut() {
             if c.meas.trim().is_empty() {
                 continue;
@@ -483,7 +525,14 @@ impl CtlRt {
                     i
                 }
             };
-            if t + 1e-12 >= c.next {
+            // Scale sampling-boundary tolerance with time and sampling period (consistent with Circuit::time_tol),
+            // capped at 1e-6 * ts so floating-point drift at large t never misses a sample or skips a period.
+            let tol = if c.ts > 0.0 {
+                (1e-9 * t.abs().max(c.ts)).min(1e-6 * c.ts)
+            } else {
+                1e-9 * t.abs().max(1e-3)
+            };
+            if t + tol >= c.next {
                 let y = eval_probe(&mut b.sim, &mut cache, &b.channels[ch].probe);
                 let r = c.sp.eval(t);
                 if !(y.is_finite() && r.is_finite()) {
@@ -548,7 +597,7 @@ impl CtlRt {
                 // next sampling instant on the grid of the sampling time (a step grid coarser than ts samples at every step)
                 c.next = if c.ts > 0.0 {
                     let mut nx = c.next + c.ts;
-                    while nx <= t + 1e-12 {
+                    while nx <= t + tol {
                         nx += c.ts;
                     }
                     nx
@@ -565,6 +614,7 @@ impl CtlRt {
                     Tgt::Compressor => b.refrig.as_mut().is_some_and(|r| r.set_speed(&comp, u)),
                     Tgt::Valve => b.refrig.as_mut().is_some_and(|r| r.set_opening(&comp, u)),
                     Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(&comp, &key, u)),
+                    Tgt::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(&comp, &key, u)),
                     Tgt::Chrono => {
                         b.sim.function_set_const(c.fid, u);
                         true

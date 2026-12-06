@@ -1064,12 +1064,22 @@ impl Doc {
             self.messages.push((false, "a save is already in progress for this model".into()));
             return SaveOutcome::CancelledOrFailed;
         }
-        let is_ompr = |p: &std::path::Path| p.extension().is_some_and(|e| e == "ompr");
+        let is_ompr = |p: &std::path::Path| {
+            p.extension().is_some_and(|e| {
+                e.eq_ignore_ascii_case("ompr")
+                    || e.eq_ignore_ascii_case("vtkhdf")
+                    || e.eq_ignore_ascii_case("h5")
+                    || e.eq_ignore_ascii_case("hdf5")
+            })
+        };
         let first = self.path.is_none();
         let path = if as_new || first || (with_results && !self.path.as_deref().is_some_and(is_ompr)) {
             let base = self.project.name.replace(' ', "_");
             if with_results {
-                rfd::FileDialog::new().add_filter("Model with results", &["ompr"]).set_file_name(format!("{base}.ompr")).save_file()
+                rfd::FileDialog::new()
+                    .add_filter("Model with results (HDF5 / VTKHDF)", &["ompr", "vtkhdf", "h5", "hdf5"])
+                    .set_file_name(format!("{base}.ompr"))
+                    .save_file()
             } else {
                 rfd::FileDialog::new().add_filter("OpenMultiPhysics model", &["omp.json", "json"]).set_file_name(format!("{base}.omp.json")).save_file()
             }

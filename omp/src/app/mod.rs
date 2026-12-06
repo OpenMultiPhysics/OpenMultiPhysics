@@ -423,7 +423,11 @@ impl OmpApp {
     }
 
     fn open_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("OpenMultiPhysics model", &["json", "ompr"]).add_filter("Model with results", &["ompr"]).pick_file() {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("OpenMultiPhysics model", &["json", "ompr", "vtkhdf", "h5", "hdf5"])
+            .add_filter("Model with results (HDF5)", &["ompr", "vtkhdf", "h5", "hdf5"])
+            .pick_file()
+        {
             self.open_path(path);
         }
     }

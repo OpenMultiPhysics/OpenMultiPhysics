@@ -331,8 +331,31 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"query": st("search words"), "physics": st(&format!("only examples of this physics: {}", physics_words())), "limit": int("most results (default 25)")}), &[])),
         t("load_example", Replaces, "Open a built-in example model (replaces the open model; the app can undo it).", obj(json!({"name": st("example id, number or part of its name (list_examples)")}), &["name"])),
         t("new_model", Replaces, "Start an empty model.", obj(json!({"name": st("model name")}), &[])),
-        t("open_model", Files, "Open a model file (.json or .ompr, with results if it has any); replaces the open model.", obj(json!({"path": st("file path")}), &["path"])),
-        t("save_model", Files, "Save the model to a .json file, or to a .ompr file together with the last results (with_results).", obj(json!({"path": st("file path (default: the file the model came from)"), "with_results": bo("store the results too (.ompr)")}), &[])),
+        t("open_model", Files, "Open a model file (.json, .ompr, .vtkhdf, .h5, or .hdf5, with results if it has any); replaces the open model.", obj(json!({"path": st("file path")}), &["path"])),
+        t("save_model", Files, "Save the model to a .json file, or to a compressed HDF5/VTKHDF .ompr file together with the last results (with_results).", obj(json!({"path": st("file path (default: the file the model came from)"), "with_results": bo("store the results too (.ompr)")}), &[])),
+        t("export_results", Files, "Export simulation results or circuit netlists directly to disk in scientific / EDA formats without truncation: CSV time-series / curves / spectra ('csv'), VTK UnstructuredGrid for ParaView / PyVista ('vtu'), compressed VTKHDF 2.1 HDF5 ('hdf5' / 'vtkhdf', .vtkhdf/.h5/.hdf5), Touchstone v1.1 RF/SI/PI network parameters ('touchstone', .s1p/.s2p), or standard SPICE3 netlist ('spice', .cir; does not require running the study first).",
+            obj(json!({
+                "path": st("destination file path (extension .csv, .vtu, .pvd, .vtkhdf, .h5, .hdf5, .s1p, .s2p, or .cir)"),
+                "format": st("export format: 'csv', 'vtu', 'hdf5', 'touchstone', or 'spice' (optional: inferred from path extension)"),
+                "case": int("case index (CSV default: all cases; VTU / Touchstone / SPICE default: 0)"),
+                "channels": json!({"type": "array", "items": {"type": "string"}, "description": "CSV: optional channel/curve/spectrum name filters"}),
+                "source": st("VTU: spatial field source ('auto', 'fe', 'mag3d', 'mag2d', 'cfd', 'field')"),
+                "frame": int("VTU: frame or frequency index (default: last frame, or 0 for complex fields)"),
+                "domain": st("VTU: optional component / domain name filter"),
+                "all_frames": bo("VTU: export all frames as <stem>_NNNN.vtu plus a ParaView .pvd collection (default false)"),
+                "z0": nu("Touchstone: reference impedance Z0 in Ohms (default 50)"),
+                "param": st("Touchstone: network parameter kind ('S', 'Z', or 'Y', default 'S')"),
+                "ts_format": st("Touchstone: complex data format ('RI', 'MA', or 'DB', default 'RI')"),
+                "freq_unit": st("Touchstone: frequency unit ('HZ', 'KHZ', 'MHZ', or 'GHZ', default 'HZ')"),
+                "ports": int("Touchstone: 1 (.s1p) or 2 (.s2p) (default: inferred from extension or probes)"),
+                "probe": st("Touchstone: Port 1 impedance probe or response channel name"),
+                "port2_probe": st("Touchstone: Port 2 impedance probe name (2-port mode)"),
+                "s21_channel": st("Touchstone: forward transfer channel for S21 (2-port mode)"),
+                "ref_channel": st("Touchstone: reference denominator channel so H = out / ref"),
+                "reciprocal": bo("Touchstone: assume S12 = S21 in 2-port mode (default false)"),
+                "include_analysis": bo("SPICE: emit .OP/.TRAN/.AC/.DC study directive (default true)"),
+                "include_node_map": bo("SPICE: emit node-connectivity header comments (default true)")
+            }), &["path"])),
         t("list_geometries", ReadOnly, "List every shared GeometryAsset in the model (id, name, dimension, feature summary, regions, interfaces, meshing settings, and which components bind each asset). Use get_geometry for all features, selector details, and node IDs.",
             obj(json!({}), &[])),
         t("get_geometry", ReadOnly, "Inspect a GeometryAsset in full: every feature (#id, op, name, enabled, region, parameters), regions, interfaces (selectors and node overrides), MeshSpec, bound components, and optional mesh node IDs and [x, y, z] m coordinates (with optional near/radius spatial filter for add_nodes/remove_nodes).",
@@ -917,6 +940,7 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         }
         "open_model" => open_model(c, a),
         "save_model" => save_model(c, a),
+        "export_results" => export_results(c, a),
         "list_geometries" => Ok(geom_tools::list_geometries(c.project)),
         "get_geometry" => geom_tools::get_geometry(c.project, a),
         "create_geometry" => geom_tools::create_geometry(c.project, a),
@@ -2634,8 +2658,8 @@ fn checked_path(a: &Json, default: Option<&PathBuf>, write: bool) -> Result<Path
         None => default.cloned().ok_or("give a 'path' (the model has no file yet)")?,
     };
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if ext != "json" && ext != "ompr" {
-        return Err(format!("model files end in .json or .ompr (got '{}')", path.display()));
+    if !matches!(ext.as_str(), "json" | "ompr" | "vtkhdf" | "h5" | "hdf5") {
+        return Err(format!("model files end in .json, .ompr, .vtkhdf, .h5, or .hdf5 (got '{}')", path.display()));
     }
     if write && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) && !parent.is_dir() {
         return Err(format!("folder {} does not exist", parent.display()));
@@ -2690,7 +2714,12 @@ fn save_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
     if with && path.extension().is_some_and(|e| e == "json") {
         path.set_extension("ompr");
     }
-    let ompr = path.extension().is_some_and(|e| e == "ompr");
+    let ompr = path.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("ompr")
+            || e.eq_ignore_ascii_case("vtkhdf")
+            || e.eq_ignore_ascii_case("h5")
+            || e.eq_ignore_ascii_case("hdf5")
+    });
     let res = (ompr && !c.results.is_empty() && *c.results_name == c.project.name).then_some(&c.results[..]);
     let opt_r = if ompr { c.opt_result.as_ref() } else { None };
     let mc_r = if ompr { c.mc_result.as_ref() } else { None };
@@ -2784,6 +2813,105 @@ fn get_mag_field_summary(c: &Ctx, a: &Json) -> Result<String, String> {
     } else {
         serde_json::to_string_pretty(&summaries).map_err(|e| e.to_string())
     }
+}
+
+fn export_results(c: &Ctx, a: &Json) -> Result<String, String> {
+    use crate::export::{
+        self, CsvOptions, ExportFormat, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit,
+        TouchstoneOptions, TouchstoneParam, VtkOptions, VtkSource,
+    };
+
+    let raw_path = s_arg(a, "path").ok_or("give a destination 'path'")?;
+    let path = PathBuf::from(raw_path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        return Err(format!("folder {} does not exist", parent.display()));
+    }
+
+    let fmt = match s_arg(a, "format") {
+        Some(f) => ExportFormat::parse(f)
+            .ok_or_else(|| format!("unknown export format '{f}' (use csv, vtu, hdf5, touchstone, or spice)"))?,
+        None => ExportFormat::from_path(&path)
+            .ok_or_else(|| format!("cannot infer export format from '{}'; specify 'format' (csv, vtu, hdf5, touchstone, spice)", path.display()))?,
+    };
+    let case = u_arg(a, "case")?;
+
+    let summary = match fmt {
+        ExportFormat::Csv => {
+            let channels = arg(a, "channels")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty());
+            let opts = CsvOptions { channels, ..Default::default() };
+            export::export_csv(&path, c.results, case, &opts)?
+        }
+        ExportFormat::Vtu | ExportFormat::VtkHdf => {
+            let r = export::select_case(c.results, case)?;
+            let source = match s_arg(a, "source") {
+                Some(s) => VtkSource::parse(s)
+                    .ok_or_else(|| format!("unknown VTK source '{s}' (use auto, fe, mag3d, mag2d, cfd, or field)"))?,
+                None => VtkSource::Auto,
+            };
+            let opts = VtkOptions {
+                source,
+                frame: u_arg(a, "frame")?,
+                domain: s_arg(a, "domain").map(str::to_string),
+                all_frames: b_arg(a, "all_frames")?.unwrap_or(false),
+            };
+            if fmt == ExportFormat::VtkHdf {
+                export::export_vtkhdf(&path, r, &opts)?
+            } else {
+                export::export_vtk(&path, r, &opts)?
+            }
+        }
+        ExportFormat::Touchstone => {
+            let r = export::select_case(c.results, case)?;
+            let mut opts = TouchstoneOptions::default();
+            if let Some(z0) = f_arg(a, "z0")? {
+                opts.z0 = z0;
+            }
+            if let Some(p) = s_arg(a, "param") {
+                opts.param = TouchstoneParam::parse(p)
+                    .ok_or_else(|| format!("unknown Touchstone param '{p}' (use S, Z, or Y)"))?;
+            }
+            if let Some(f) = s_arg(a, "ts_format") {
+                opts.format = TouchstoneFormat::parse(f)
+                    .ok_or_else(|| format!("unknown Touchstone format '{f}' (use RI, MA, or DB)"))?;
+            }
+            if let Some(u) = s_arg(a, "freq_unit") {
+                opts.freq_unit = TouchstoneFreqUnit::parse(u)
+                    .ok_or_else(|| format!("unknown Touchstone freq_unit '{u}' (use HZ, KHZ, MHZ, or GHZ)"))?;
+            }
+            opts.ports = u_arg(a, "ports")?;
+            opts.probe = s_arg(a, "probe").map(str::to_string);
+            opts.port2_probe = s_arg(a, "port2_probe").map(str::to_string);
+            opts.s21_channel = s_arg(a, "s21_channel").map(str::to_string);
+            opts.ref_channel = s_arg(a, "ref_channel").map(str::to_string);
+            opts.reciprocal = b_arg(a, "reciprocal")?.unwrap_or(false);
+            export::export_touchstone(&path, r, &opts)?
+        }
+        ExportFormat::Spice => {
+            let opts = SpiceOptions {
+                case: case.unwrap_or(0),
+                include_analysis: b_arg(a, "include_analysis")?.unwrap_or(true),
+                include_node_map: b_arg(a, "include_node_map")?.unwrap_or(true),
+            };
+            export::export_spice(&path, c.project, &opts)?
+        }
+    };
+
+    let extra = if summary.extra_files.is_empty() {
+        String::new()
+    } else {
+        format!(" (+ {} frame file(s))", summary.extra_files.len())
+    };
+    Ok(format!(
+        "exported {} ({} bytes): {}{extra}",
+        summary.path.display(),
+        summary.bytes,
+        summary.note
+    ))
 }
 
 /// Runs the active cases (or `cases`) on a copy of the model on worker threads; the results go

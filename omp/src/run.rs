@@ -2819,22 +2819,88 @@ pub struct SavedModel {
 
 pub const RESULTS_FORMAT: &str = "omp-model-with-results-1";
 
-/// Saves `project`; with results the file is gzip-compressed JSON (`.ompr`), otherwise plain
-/// JSON of the model.
-pub fn save_file(path: &std::path::Path, project: &Project, results: Option<&[CaseResult]>) -> Result<(), String> {
-    save_file_full(path, project, results, None, None)
+/// Borrowed view of [`CaseResult`] with `time` and `data` cleared so HDF5 metadata JSON never duplicates
+/// binary numeric arrays.
+#[derive(serde::Serialize)]
+struct CaseMetaRef<'a> {
+    case: usize,
+    case_name: &'a str,
+    kind: StudyKind,
+    channels: &'a [ChannelMeta],
+    time: &'a [f64],
+    data: &'a [Vec<f64>],
+    frames: &'a [Snapshot],
+    modes: &'a [Mode],
+    spectra: &'a [Spectrum],
+    visuals: &'a [Visual],
+    arrows: &'a [assemble::ArrowMeta],
+    fields: &'a [crate::wbm_link::FieldResult],
+    metrics: &'a [(String, String, f64, String)],
+    size: f64,
+    log: &'a [String],
+    error: &'a Option<String>,
+    wall_time: f64,
+    n_coords: (usize, usize, usize),
+    field_name: &'a str,
+    harmonics: &'a [Harmonic],
+    flow: &'a Option<crate::gas::viz::FlowLayout>,
+    flow_frames: &'a [crate::gas::viz::FlowFrame],
+    audio: &'a [crate::audio::Track],
+    curves: &'a [Curve],
+    pathways: &'a [crate::chem::PathGraph],
+    circ: &'a Option<crate::circuit::viz::CircuitViz>,
+    mech: &'a Option<crate::mechviz::MechViz>,
+    therm: &'a Option<crate::thermviz::ThermViz>,
+    vehicles: &'a [crate::vehicle::VehicleViz],
+    cfd: &'a Option<crate::cfd::viz::CfdViz>,
+    nozzle_fields: &'a [crate::gas::nozzle_fv::FieldViz],
+    mag: &'a Option<crate::mag::viz::MagViz>,
+    mag_3d: &'a Option<crate::mag::viz::Mag3dViz>,
 }
 
-/// Borrowed view of [`SavedModel`] for zero-clone serialization.
-#[derive(serde::Serialize)]
-struct SavedModelRef<'a> {
-    format: &'static str,
-    project: &'a Project,
-    results: &'a [CaseResult],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    opt_result: Option<&'a crate::opt::schema::OptimizationResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mc_result: Option<&'a crate::opt::schema::MonteCarloResult>,
+pub(crate) fn serialize_case_meta_json(r: &CaseResult) -> Result<Vec<u8>, String> {
+    let m = CaseMetaRef {
+        case: r.case,
+        case_name: &r.case_name,
+        kind: r.kind,
+        channels: &r.channels,
+        time: &[],
+        data: &[],
+        frames: &r.frames,
+        modes: &r.modes,
+        spectra: &r.spectra,
+        visuals: &r.visuals,
+        arrows: &r.arrows,
+        fields: &r.fields,
+        metrics: &r.metrics,
+        size: r.size,
+        log: &r.log,
+        error: &r.error,
+        wall_time: r.wall_time,
+        n_coords: r.n_coords,
+        field_name: &r.field_name,
+        harmonics: &r.harmonics,
+        flow: &r.flow,
+        flow_frames: &r.flow_frames,
+        audio: &r.audio,
+        curves: &r.curves,
+        pathways: &r.pathways,
+        circ: &r.circ,
+        mech: &r.mech,
+        therm: &r.therm,
+        vehicles: &r.vehicles,
+        cfd: &r.cfd,
+        nozzle_fields: &r.nozzle_fields,
+        mag: &r.mag,
+        mag_3d: &r.mag_3d,
+    };
+    serde_json::to_vec(&m).map_err(|e| format!("serialize case meta: {e}"))
+}
+
+/// Saves `project`; with results the file is compressed HDF5 / VTKHDF (`.ompr` / `.vtkhdf` / `.h5`),
+/// otherwise plain JSON of the model.
+pub fn save_file(path: &std::path::Path, project: &Project, results: Option<&[CaseResult]>) -> Result<(), String> {
+    save_file_full(path, project, results, None, None)
 }
 
 /// Saves `project` along with optional case, optimization, and Monte Carlo results.
@@ -2845,10 +2911,6 @@ pub fn save_file_full(
     opt_result: Option<&crate::opt::schema::OptimizationResult>,
     mc_result: Option<&crate::opt::schema::MonteCarloResult>,
 ) -> Result<(), String> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
     // an open subassembly is written back first: files hold the whole model
     let project = project.rooted();
     let project: &Project = &project;
@@ -2856,44 +2918,11 @@ pub fn save_file_full(
         let s = serde_json::to_string_pretty(project).map_err(|e| e.to_string())?;
         std::fs::write(path, s).map_err(|e| e.to_string())
     } else {
-        let m = SavedModelRef {
-            format: RESULTS_FORMAT,
-            project,
-            results: results.unwrap_or(&[]),
-            opt_result,
-            mc_result,
-        };
-        // Write to a sibling temporary file and atomically rename on completion so an interrupted
-        // or failed save never corrupts an existing .ompr file.
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("model.ompr");
-        let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-        let write_res: Result<(), String> = (|| {
-            let f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            // Buffer both sides of GzEncoder: serde_json emits millions of tiny writes, and
-            // batching them into 256 KiB chunks before deflate avoids per-token zlib overhead.
-            let gz = flate2::write::GzEncoder::new(
-                std::io::BufWriter::with_capacity(256 * 1024, f),
-                flate2::Compression::fast(),
-            );
-            let mut bw = std::io::BufWriter::with_capacity(256 * 1024, gz);
-            serde_json::to_writer(&mut bw, &m).map_err(|e| e.to_string())?;
-            let gz = bw.into_inner().map_err(|e| e.into_error().to_string())?;
-            gz.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        Ok(())
+        crate::hdf5::save_ompr_hdf5(path, project, results.unwrap_or(&[]), opt_result, mc_result)
     }
 }
 
-/// Opens a model file: plain model JSON, or a model with results (gzip or plain JSON).
+/// Opens a model file: plain model JSON, compressed HDF5 `.ompr`, or legacy gzip JSON `.ompr`.
 pub fn load_file(path: &std::path::Path) -> Result<(Project, Vec<CaseResult>), String> {
     let (p, results, _, _) = load_file_full(path)?;
     Ok((p, results))
@@ -2905,6 +2934,9 @@ pub fn load_file_full(
 ) -> Result<(Project, Vec<CaseResult>, Option<crate::opt::schema::OptimizationResult>, Option<crate::opt::schema::MonteCarloResult>), String> {
     use std::io::Read;
     let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    if crate::hdf5::is_hdf5_bytes(&raw) {
+        return crate::hdf5::load_ompr_hdf5(&raw);
+    }
     let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
         let mut out = vec![];
         flate2::read::GzDecoder::new(&raw[..]).read_to_end(&mut out).map_err(|e| format!("corrupt compressed file: {e}"))?;

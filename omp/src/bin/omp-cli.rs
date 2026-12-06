@@ -2,8 +2,8 @@
 //! `omp-cli doe <model.json|demo_id> [--out <file.ompr>] [--json]`,
 //! `omp-cli opt <model.json|demo_id> [--out <file.ompr>] [--json]`,
 //! `omp-cli mc <model.json|demo_id> [--out <file.ompr>] [--json]`,
-//! `omp-cli info [--require-cantera] [--require-lbm]` (library versions), `omp-cli cfd-devices` (compute devices of `omp-lbm`), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export <demo> <file.json>`.
-//! `run … --save out.ompr` writes the model together with its results; `omp-cli show out.ompr`
+//! `omp-cli info [--require-cantera] [--require-lbm]` (library versions), `omp-cli cfd-devices` (compute devices of `omp-lbm`), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export [--format csv|vtu|hdf5|touchstone|spice|json] --input <model.json|results.ompr|demo> --output <path> [--case N]`.
+//! `run … --save out.ompr [--export out.csv]` writes the model/results and optionally runs scientific/EDA export; `omp-cli show out.ompr`
 //! summarizes a saved model with results.
 //! `omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S]
 //! [--speed X] [--from T] [--excitation impulse|white|pink|sweep|harmonic] [--f0 HZ] [--rate HZ]
@@ -11,6 +11,10 @@
 //! it is a saved result file); without an output folder it lists the audio sources.
 
 use omp::demos::demos;
+use omp::export::{
+    self, CsvOptions, ExportFormat, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit,
+    TouchstoneOptions, TouchstoneParam, VtkOptions, VtkSource,
+};
 use omp::model::{Project, StudyKind};
 use omp::opt::{EvalStatus, McMsg, MonteCarloResult, OptMsg, OptimizationResult};
 use std::path::Path;
@@ -99,12 +103,15 @@ usage: omp-cli <command> [arguments]
   licenses                               license of OpenMultiPhysics, third-party notices and acknowledgements
   cfd-devices                            compute devices omp-lbm sees (CUDA / wgpu)
   check <example | model.json>           model check: errors and warnings (exit code 2 on errors)
-  run <example | model.json> [--case N] [--save out.ompr]   run the active cases and print the results
+  run <example | model.json> [--case N] [--save out.ompr] [--export <path>] [--export-format <fmt>]
+                                         run the active cases, print results, and optionally save / export
   doe <model.json|demo_id> [--out <file.ompr>] [--json]     run Design of Experiments sampling
   opt <model.json|demo_id> [--out <file.ompr>] [--json]     run parametric optimization
   mc <model.json|demo_id> [--out <file.ompr>] [--json]      run Monte Carlo uncertainty quantification
   show <saved.ompr>                      summarize a saved model with results
-  export <example> <file.json>           write an example as a model file
+  export <example | model.json> <file.json>                 write a model as JSON (legacy shorthand)
+  export [--format csv|vtu|hdf5|touchstone|spice|json] --input <model|results.ompr> --output <path> [--case N] [options]
+                                         headless scientific & EDA export (CSV, VTK .vtu, VTKHDF .vtkhdf/.h5, Touchstone .s1p/.s2p, SPICE .cir)
   visuals <example | model.json>         assembly diagnostics (visual entities, joint locations)
   audio <saved.ompr | example | model.json> [out_dir] [options]   WAV clips of acoustic results (see the README)
 
@@ -133,6 +140,266 @@ struct StudyCliArgs {
     target: String,
     out_path: Option<String>,
     json: bool,
+}
+
+struct ExportCliArgs {
+    input: String,
+    output: String,
+    format: Option<String>,
+    case: Option<usize>,
+    force_run: bool,
+    no_run: bool,
+    csv: CsvOptions,
+    vtk: VtkOptions,
+    touchstone: TouchstoneOptions,
+    spice: SpiceOptions,
+}
+
+fn export_usage() -> &'static str {
+    "usage: omp-cli export [--format csv|vtu|hdf5|touchstone|spice|json] --input <model.json|results.ompr|demo> --output <path> [--case N] [options]\n\
+     \n\
+     Positional shorthand: omp-cli export <input> <output> [--format <fmt>] [options]\n\
+     \n\
+     Common options:\n\
+       --format <csv|vtu|hdf5|touchstone|spice|json>  export format (inferred from --output extension when omitted)\n\
+       --input <path|demo>                        model .json, saved .ompr, or example id/number\n\
+       --output <path>                            destination file path\n\
+       --case <N>                                 case index (CSV default: all cases; VTU/HDF5/Touchstone/SPICE default: 0)\n\
+       --run / --no-run                           force running study / forbid auto-run when input has no stored results\n\
+     CSV options:\n\
+       --channels <a,b,...>                       comma-separated channel/curve/spectrum filter (repeatable)\n\
+       --no-metrics --no-modes --no-curves --no-spectra --no-comments\n\
+     VTK (.vtu) / VTKHDF (.vtkhdf, .h5, .hdf5) options:\n\
+       --source <auto|fe|mag3d|mag2d|cfd|field>   spatial field source (default: auto)\n\
+       --frame <N>                                frame / frequency index (default: last frame for .vtu, or all frames for .vtkhdf)\n\
+       --domain <name>                            filter by component/domain name\n\
+       --all-frames                               export all frames (.vtu + ParaView .pvd collection; .vtkhdf embeds /VTKHDF/Steps)\n\
+     Touchstone (.s1p/.s2p) options:\n\
+       --z0 <ohms>                                reference impedance Z0 [Ohm] (default: 50)\n\
+       --param <S|Z|Y>                            network parameter type (default: S)\n\
+       --ts-format <RI|MA|DB>                     complex data format (default: RI)\n\
+       --freq-unit <HZ|KHZ|MHZ|GHZ>               frequency unit (default: HZ)\n\
+       --ports <1|2>                              port count (default: auto or from .s1p/.s2p extension)\n\
+       --probe <name> --port2 <name>              Port 1 / Port 2 probe or channel selector\n\
+       --s21 <name> --ref <name>                  forward transfer channel and optional denominator reference\n\
+       --reciprocal                               set S12 = S21 in 2-port mode\n\
+     SPICE (.cir) options:\n\
+       --no-analysis --no-node-map                omit .OP/.TRAN/.AC/.DC cards or node-map header comments"
+}
+
+fn parse_export_args(args: &[String]) -> ExportCliArgs {
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut format: Option<String> = None;
+    let mut case: Option<usize> = None;
+    let mut force_run = false;
+    let mut no_run = false;
+    let mut csv = CsvOptions::default();
+    let mut vtk = VtkOptions::default();
+    let mut touchstone = TouchstoneOptions::default();
+    let mut spice = SpiceOptions::default();
+    let mut chan_filters: Vec<String> = vec![];
+
+    let need_val = |args: &[String], i: usize, flag: &str| -> String {
+        args.get(i + 1).cloned().unwrap_or_else(|| {
+            eprintln!("error: {flag} requires a value");
+            std::process::exit(1);
+        })
+    };
+
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--format" | "-f" => {
+                format = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--input" | "-i" => {
+                input = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--output" | "-o" => {
+                output = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--case" => {
+                let v = need_val(args, i, a);
+                case = Some(v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: --case expects a non-negative integer (got '{v}')");
+                    std::process::exit(1);
+                }));
+                i += 1;
+            }
+            "--run" => force_run = true,
+            "--no-run" => no_run = true,
+            "--channels" => {
+                let v = need_val(args, i, a);
+                for part in v.split(',') {
+                    let s = part.trim();
+                    if !s.is_empty() {
+                        chan_filters.push(s.to_string());
+                    }
+                }
+                i += 1;
+            }
+            "--no-metrics" => csv.include_metrics = false,
+            "--no-modes" => csv.include_modes = false,
+            "--no-curves" => csv.include_curves = false,
+            "--no-spectra" => csv.include_spectra = false,
+            "--no-comments" => csv.include_header_comments = false,
+            "--source" => {
+                let v = need_val(args, i, a);
+                vtk.source = VtkSource::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: unknown --source '{v}' (use auto, fe, mag3d, mag2d, cfd, field)");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--frame" => {
+                let v = need_val(args, i, a);
+                vtk.frame = Some(v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: --frame expects a non-negative integer (got '{v}')");
+                    std::process::exit(1);
+                }));
+                i += 1;
+            }
+            "--domain" => {
+                vtk.domain = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--all-frames" => vtk.all_frames = true,
+            "--z0" => {
+                let v = need_val(args, i, a);
+                touchstone.z0 = v.parse::<f64>().unwrap_or_else(|_| {
+                    eprintln!("error: --z0 expects a number in Ohms (got '{v}')");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--param" => {
+                let v = need_val(args, i, a);
+                touchstone.param = TouchstoneParam::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: unknown --param '{v}' (use S, Z, or Y)");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--ts-format" => {
+                let v = need_val(args, i, a);
+                touchstone.format = TouchstoneFormat::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: unknown --ts-format '{v}' (use RI, MA, or DB)");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--freq-unit" => {
+                let v = need_val(args, i, a);
+                touchstone.freq_unit = TouchstoneFreqUnit::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: unknown --freq-unit '{v}' (use HZ, KHZ, MHZ, or GHZ)");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--ports" => {
+                let v = need_val(args, i, a);
+                touchstone.ports = Some(v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: --ports expects 1 or 2 (got '{v}')");
+                    std::process::exit(1);
+                }));
+                i += 1;
+            }
+            "--probe" => {
+                touchstone.probe = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--port2" => {
+                touchstone.port2_probe = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--s21" => {
+                touchstone.s21_channel = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--ref" => {
+                touchstone.ref_channel = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--reciprocal" => touchstone.reciprocal = true,
+            "--no-analysis" => spice.include_analysis = false,
+            "--no-node-map" => spice.include_node_map = false,
+            x if x.starts_with('-') => {
+                eprintln!("error: unknown option '{x}' for `export`\n\n{}", export_usage());
+                std::process::exit(1);
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_string());
+                } else if output.is_none() {
+                    output = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument '{pos}'\n\n{}", export_usage());
+                    std::process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if !chan_filters.is_empty() {
+        csv.channels = Some(chan_filters);
+    }
+    if let Some(c) = case {
+        spice.case = c;
+    }
+
+    let (Some(input), Some(output)) = (input, output) else {
+        eprintln!("{}", export_usage());
+        std::process::exit(1);
+    };
+
+    ExportCliArgs {
+        input,
+        output,
+        format,
+        case,
+        force_run,
+        no_run,
+        csv,
+        vtk,
+        touchstone,
+        spice,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_export_dispatch(
+    fmt: ExportFormat,
+    out_path: &Path,
+    project: &Project,
+    results: &[omp::run::CaseResult],
+    case: Option<usize>,
+    csv: &CsvOptions,
+    vtk: &VtkOptions,
+    touchstone: &TouchstoneOptions,
+    spice: &SpiceOptions,
+) -> Result<export::ExportSummary, String> {
+    match fmt {
+        ExportFormat::Csv => export::export_csv(out_path, results, case, csv),
+        ExportFormat::Vtu => {
+            let r = export::select_case(results, case)?;
+            export::export_vtk(out_path, r, vtk)
+        }
+        ExportFormat::VtkHdf => {
+            let r = export::select_case(results, case)?;
+            export::export_vtkhdf(out_path, r, vtk)
+        }
+        ExportFormat::Touchstone => {
+            let r = export::select_case(results, case)?;
+            export::export_touchstone(out_path, r, touchstone)
+        }
+        ExportFormat::Spice => export::export_spice(out_path, project, spice),
+    }
 }
 
 fn parse_study_args(cmd: &str, args: &[String]) -> StudyCliArgs {
@@ -360,6 +627,10 @@ fn main() {
     wbm::sparse::init_runtime();   // before MKL loads: Intel OpenMP busy-wait
     omp::platform::preload();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "export") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", export_usage());
+        return;
+    }
     // `help` only as the command, so that an option value spelled "help" (e.g. `--source help`) is not taken for it
     if args.get(1).is_some_and(|a| a == "help") || args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         println!("{}", usage_text());
@@ -469,18 +740,87 @@ fn main() {
             }
         }
         Some("export") => {
-            let (Some(from), Some(to)) = (args.get(2), args.get(3)) else {
-                eprintln!("usage: omp-cli export <example | model.json> <file.json>");
-                std::process::exit(1);
+            let cli = parse_export_args(&args);
+            let out_path = Path::new(&cli.output);
+            let is_json = match cli.format.as_deref() {
+                Some(f) => f.trim().eq_ignore_ascii_case("json"),
+                None => out_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")),
             };
-            let p = load_or_exit(Some(from));
-            let text = serde_json::to_string_pretty(&p).unwrap_or_else(|e| {
-                eprintln!("error: cannot serialize the model: {e}");
-                std::process::exit(1)
-            });
-            if let Err(e) = std::fs::write(to, text) {
-                eprintln!("error: cannot write {to}: {e}");
-                std::process::exit(1);
+            if is_json {
+                let p = load_or_exit(Some(&cli.input));
+                let text = serde_json::to_string_pretty(&p).unwrap_or_else(|e| {
+                    eprintln!("error: cannot serialize the model: {e}");
+                    std::process::exit(1)
+                });
+                if let Err(e) = std::fs::write(out_path, text) {
+                    eprintln!("error: cannot write {}: {e}", out_path.display());
+                    std::process::exit(1);
+                }
+                return;
+            }
+            let fmt = match cli.format.as_deref() {
+                Some(f) => ExportFormat::parse(f).unwrap_or_else(|| {
+                    eprintln!("error: unknown export format '{f}' (use csv, vtu, hdf5, touchstone, spice, or json)");
+                    std::process::exit(1);
+                }),
+                None => ExportFormat::from_path(out_path).unwrap_or_else(|| {
+                    eprintln!(
+                        "error: cannot infer export format from '{}'; pass --format csv|vtu|hdf5|touchstone|spice|json",
+                        out_path.display()
+                    );
+                    std::process::exit(1);
+                }),
+            };
+            let loaded = load_full_or_exit(Some(&cli.input));
+            let p = loaded.project;
+            let mut results = loaded.results;
+            if fmt.needs_results() && (cli.force_run || results.is_empty()) {
+                if cli.no_run && results.is_empty() {
+                    eprintln!(
+                        "error: '{}' contains no stored results and --no-run was passed (run the study first or pass an .ompr file)",
+                        cli.input
+                    );
+                    std::process::exit(1);
+                }
+                let cases: Vec<usize> = match cli.case {
+                    Some(c) if c < p.cases.cases.len() => vec![c],
+                    Some(_) => {
+                        eprintln!("error: --case needs a case number 0..{}", p.cases.cases.len().saturating_sub(1));
+                        std::process::exit(1);
+                    }
+                    None => (0..p.cases.cases.len()).filter(|i| p.cases.cases[*i].active).collect(),
+                };
+                if results.is_empty() {
+                    eprintln!("no stored results in '{}'; running study ({} case(s))...", cli.input, cases.len());
+                }
+                results = run_cases_collect(&p, &cases, |_, _| {});
+                for r in &results {
+                    if let Some(e) = &r.error {
+                        eprintln!("warning: case '{}' reported error: {e}", r.case_name);
+                    }
+                }
+            }
+            match run_export_dispatch(
+                fmt,
+                out_path,
+                &p,
+                &results,
+                cli.case,
+                &cli.csv,
+                &cli.vtk,
+                &cli.touchstone,
+                &cli.spice,
+            ) {
+                Ok(sum) => {
+                    println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note);
+                    if !sum.extra_files.is_empty() {
+                        println!("  + {} frame file(s)", sum.extra_files.len());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: export failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         Some("run") => {
@@ -563,6 +903,48 @@ fn main() {
                 match omp::run::save_file_full(path, &p, Some(&all), loaded.opt_result.as_ref(), loaded.mc_result.as_ref()) {
                     Ok(()) => println!("saved model with {} result case(s) to {}", all.len(), path.display()),
                     Err(e) => eprintln!("save failed: {e}"),
+                }
+            }
+            let explicit_export_fmt = args.iter().position(|a| a == "--export-format").and_then(|i| args.get(i + 1)).cloned();
+            let run_case_opt = args.iter().position(|a| a == "--case").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
+            for (idx, a) in args.iter().enumerate() {
+                if a == "--export" {
+                    let Some(file) = args.get(idx + 1) else {
+                        eprintln!("error: --export needs a file path");
+                        std::process::exit(1);
+                    };
+                    let out_path = Path::new(file);
+                    let fmt = match explicit_export_fmt.as_deref() {
+                        Some(f) => ExportFormat::parse(f).unwrap_or_else(|| {
+                            eprintln!("error: unknown --export-format '{f}' (use csv, vtu, hdf5, touchstone, or spice)");
+                            std::process::exit(1);
+                        }),
+                        None => ExportFormat::from_path(out_path).unwrap_or_else(|| {
+                            eprintln!(
+                                "error: cannot infer export format from '{}'; pass --export-format csv|vtu|hdf5|touchstone|spice",
+                                out_path.display()
+                            );
+                            std::process::exit(1);
+                        }),
+                    };
+                    let spice_opts = SpiceOptions { case: run_case_opt.unwrap_or(0), ..Default::default() };
+                    match run_export_dispatch(
+                        fmt,
+                        out_path,
+                        &p,
+                        &all,
+                        run_case_opt,
+                        &CsvOptions::default(),
+                        &VtkOptions::default(),
+                        &TouchstoneOptions::default(),
+                        &spice_opts,
+                    ) {
+                        Ok(sum) => println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note),
+                        Err(e) => {
+                            eprintln!("export failed ({}): {e}", out_path.display());
+                            failed = true;
+                        }
+                    }
                 }
             }
             if failed {

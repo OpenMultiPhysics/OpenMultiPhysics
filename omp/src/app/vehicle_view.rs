@@ -334,6 +334,8 @@ impl VehicleView {
         self.refocus = self.sel.is_some() && self.sel != self.focus;
         self.focus = self.sel;
         ui.label(RichText::new(format!("{} — {}", v.name, v.model)).strong());
+        let is_zero = |ch: &str| c.idx.get(ch).and_then(|i| r.data.get(*i)).is_some_and(|d| viewkit::is_near_zero_slice(d));
+        let mut zero_nodes: Vec<(Node, String, Vec<(String, String)>)> = vec![];
         ui.label(RichText::new("Subsystems").small().weak());
         for (s, sub) in SUBSYSTEMS.iter().enumerate() {
             // the wheel quantities are listed per wheel below
@@ -344,7 +346,13 @@ impl VehicleView {
             if qs.is_empty() {
                 continue;
             }
-            self.node(ui, r, &c, Node::Sub(s), sub, &qs);
+            let (zero_qs, nz_qs): (Vec<_>, Vec<_>) = qs.into_iter().partition(|(_, ch)| is_zero(ch));
+            if !zero_qs.is_empty() {
+                zero_nodes.push((Node::Sub(s), (*sub).to_string(), zero_qs));
+            }
+            if !nz_qs.is_empty() {
+                self.node(ui, r, &c, Node::Sub(s), sub, &nz_qs);
+            }
         }
         if !v.wheels.is_empty() {
             ui.add_space(4.0);
@@ -353,19 +361,39 @@ impl VehicleView {
                 let qs = node_qtys(&v, &c, Node::Wheel(wi));
                 let title = format!("{}{}", w.label, if c.steered.get(wi) == Some(&true) { " · steered" } else { "" });
                 let title = if c.driven.get(wi) == Some(&true) { format!("{title} · driven") } else { title };
-                self.node(ui, r, &c, Node::Wheel(wi), &title, &qs);
+                let (zero_qs, nz_qs): (Vec<_>, Vec<_>) = qs.into_iter().partition(|(_, ch)| is_zero(ch));
+                let has_zero = !zero_qs.is_empty();
+                if has_zero {
+                    zero_nodes.push((Node::Wheel(wi), title.clone(), zero_qs));
+                }
+                if !nz_qs.is_empty() || !has_zero {
+                    self.node(ui, r, &c, Node::Wheel(wi), &title, &nz_qs);
+                }
             }
         }
         let terr_qs = node_qtys(&v, &c, Node::Terrain);
         if !terr_qs.is_empty() {
-            ui.add_space(4.0);
             let title = if c.has_sinkage { "Soil & terrain (SCM)" } else { "Terrain" };
-            self.node(ui, r, &c, Node::Terrain, title, &terr_qs);
+            let (zero_qs, nz_qs): (Vec<_>, Vec<_>) = terr_qs.into_iter().partition(|(_, ch)| is_zero(ch));
+            if !zero_qs.is_empty() {
+                zero_nodes.push((Node::Terrain, title.to_string(), zero_qs));
+            }
+            if !nz_qs.is_empty() {
+                ui.add_space(4.0);
+                self.node(ui, r, &c, Node::Terrain, title, &nz_qs);
+            }
         }
         let perf_qs = node_qtys(&v, &c, Node::Perf);
-        if !perf_qs.is_empty() || !c.kpis.is_empty() {
+        let (perf_zero, perf_nz): (Vec<_>, Vec<_>) = perf_qs.into_iter().partition(|(_, ch)| is_zero(ch));
+        let perf_has_zero = !perf_zero.is_empty();
+        if perf_has_zero {
+            zero_nodes.push((Node::Perf, "Performance (metrics)".to_string(), perf_zero));
+        }
+        if !perf_nz.is_empty() || !c.kpis.is_empty() {
             ui.add_space(4.0);
-            self.node(ui, r, &c, Node::Perf, "Performance (metrics)", &perf_qs);
+            if !perf_nz.is_empty() || !perf_has_zero {
+                self.node(ui, r, &c, Node::Perf, "Performance (metrics)", &perf_nz);
+            }
             if !c.kpis.is_empty() {
                 let ctx = ui.ctx().clone();
                 egui::Grid::new(("veh_kpi_tree", self.veh)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
@@ -378,6 +406,43 @@ impl VehicleView {
                 });
             }
         }
+        if !zero_nodes.is_empty() {
+            let total: usize = zero_nodes.iter().map(|(_, _, qs)| qs.len()).sum();
+            let nsel: usize = zero_nodes.iter().map(|(_, _, qs)| qs.iter().filter(|(_, ch)| self.is_on(ch)).count()).sum();
+            let hdr = if nsel > 0 { format!("Zero value  ({nsel}/{total})") } else { format!("Zero value  ({total})") };
+            ui.add_space(4.0);
+            let resp = egui::CollapsingHeader::new(RichText::new(hdr).strong().weak())
+                .id_salt(("veh_zero_value", self.veh))
+                .default_open(nsel > 0)
+                .show(ui, |ui| {
+                    let has_sub = zero_nodes.iter().any(|(n, _, _)| matches!(n, Node::Sub(_)));
+                    let has_wheel = zero_nodes.iter().any(|(n, _, _)| matches!(n, Node::Wheel(_)));
+                    if has_sub {
+                        ui.label(RichText::new("Subsystems").small().weak());
+                        for (node, title, qs) in zero_nodes.iter().filter(|(n, _, _)| matches!(n, Node::Sub(_))) {
+                            self.node_with_salt(ui, r, &c, *node, title, qs, "veh_node_zero");
+                        }
+                    }
+                    if has_wheel {
+                        if has_sub {
+                            ui.add_space(4.0);
+                        }
+                        ui.label(RichText::new("Wheels").small().weak());
+                        for (node, title, qs) in zero_nodes.iter().filter(|(n, _, _)| matches!(n, Node::Wheel(_))) {
+                            self.node_with_salt(ui, r, &c, *node, title, qs, "veh_node_zero");
+                        }
+                    }
+                    let mut extra_spaced = false;
+                    for (node, title, qs) in zero_nodes.iter().filter(|(n, _, _)| matches!(n, Node::Terrain | Node::Perf)) {
+                        if (has_sub || has_wheel) && !extra_spaced {
+                            ui.add_space(4.0);
+                            extra_spaced = true;
+                        }
+                        self.node_with_salt(ui, r, &c, *node, title, qs, "veh_node_zero");
+                    }
+                });
+            resp.header_response.on_hover_text(viewkit::ZERO_VALUE_HOVER);
+        }
         self.cache = Some(c);
         ui.separator();
         ui.label(
@@ -389,9 +454,14 @@ impl VehicleView {
 
     /// One node of the tree: a collapsible header (click selects it) with the check boxes of its quantities.
     fn node(&mut self, ui: &mut egui::Ui, r: &CaseResult, c: &Cache, node: Node, title: &str, qs: &[(String, String)]) {
+        self.node_with_salt(ui, r, c, node, title, qs, "veh_node");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn node_with_salt(&mut self, ui: &mut egui::Ui, r: &CaseResult, c: &Cache, node: Node, title: &str, qs: &[(String, String)], salt: &str) {
         let n = qs.iter().filter(|(_, ch)| self.is_on(ch)).count();
         let selected = self.sel == Some(node);
-        let id = ui.make_persistent_id(("veh_node", self.veh, format!("{node:?}")));
+        let id = ui.make_persistent_id((salt, self.veh, format!("{node:?}")));
         let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, n > 0);
         if self.refocus {
             st.set_open(selected);

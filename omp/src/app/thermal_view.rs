@@ -341,10 +341,14 @@ impl ThermView {
             self.qs.ensure_defaults(ci, &qtys(r, tv, ci));
         }
         self.qs.track(self.sel);
+        self.qs.begin_tree(tv.temp.len().max(r.time.len()));
         for (i, g) in l.comps.iter().enumerate() {
             if self.qs.node(ui, i, &format!("{} — {}", g.name, g.kind), self.sel == Some(i), &|| qtys(r, tv, i)) {
                 self.sel = Some(i);
             }
+        }
+        if let Some(ci) = self.qs.zero_section(ui) {
+            self.sel = Some(ci);
         }
         ui.separator();
         ui.label(
@@ -1407,6 +1411,10 @@ fn qtys(r: &CaseResult, tv: &ThermViz, ci: usize) -> Vec<Qty> {
     }
     for q in out.iter_mut().take(2) {
         q.primary = true;
+    }
+    for q in &mut out {
+        let pts = series(r, tv, ci, &q.key);
+        q.near_zero = viewkit::is_near_zero_iter(pts.iter().map(|p| p[1]));
     }
     out
 }

@@ -892,24 +892,73 @@ pub fn pal(i: usize) -> Color32 {
     PAL[i % PAL.len()]
 }
 
+/// Tolerance below which a quantity's samples are considered identically zero ("Zero value").
+pub const NEAR_ZERO_TOL: f64 = 1e-9;
+
+/// Standard hover text for the "Zero value" group across all results viewers.
+pub const ZERO_VALUE_HOVER: &str = "Quantities whose values are zero or within 1e-9 of zero";
+
+/// Returns true when `vals` has at least one finite sample and every finite sample satisfies
+/// `|v| <= NEAR_ZERO_TOL` (1e-9). Empty slices return `false`.
+pub fn is_near_zero(vals: &[f64]) -> bool {
+    is_near_zero_slice(vals)
+}
+
+/// Returns true when `vals` has at least one finite sample and every finite sample satisfies
+/// `|v| <= NEAR_ZERO_TOL` (1e-9). Empty slices return `false`.
+pub fn is_near_zero_slice(vals: &[f64]) -> bool {
+    let mut any = false;
+    for &v in vals {
+        if v.is_finite() {
+            any = true;
+            if v.abs() > NEAR_ZERO_TOL {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+/// Iterator variant of [`is_near_zero_slice`].
+pub fn is_near_zero_iter(vals: impl IntoIterator<Item = f64>) -> bool {
+    let mut any = false;
+    for v in vals {
+        if v.is_finite() {
+            any = true;
+            if v.abs() > NEAR_ZERO_TOL {
+                return false;
+            }
+        }
+    }
+    any
+}
+
 /// A quantity a component offers for the plots: `key` identifies it for the viewer's data lookup,
-/// `unit` is the native unit of its data; `primary` quantities are checked when the component is first selected.
+/// `unit` is the native unit of its data; `primary` quantities are checked when the component is first selected;
+/// `near_zero` places the quantity under the "Zero value" group when all samples are within `1e-9` of 0.
 #[derive(Clone, Debug)]
 pub struct Qty {
     pub key: String,
     pub name: String,
     pub unit: String,
     pub primary: bool,
+    pub near_zero: bool,
 }
 
 impl Qty {
     pub fn new(key: impl Into<String>, name: impl Into<String>, unit: impl Into<String>) -> Qty {
-        Qty { key: key.into(), name: name.into(), unit: unit.into(), primary: false }
+        Qty { key: key.into(), name: name.into(), unit: unit.into(), primary: false, near_zero: false }
     }
 
     /// Marks the quantity as one of the defaults of its component.
     pub fn primary(mut self) -> Qty {
         self.primary = true;
+        self
+    }
+
+    /// Marks whether all samples of this quantity are zero / within `1e-9` of zero.
+    pub fn near_zero(mut self, z: bool) -> Qty {
+        self.near_zero = z;
         self
     }
 }
@@ -924,12 +973,28 @@ pub struct QSel {
     focus: Option<usize>,
     /// the selection changed this frame: the selected node opens, all the others close
     refocus: bool,
+    /// per-component quantity list (including `near_zero` flags) cached across frames
+    qty_cache: HashMap<usize, Vec<Qty>>,
+    /// sample count for which `qty_cache` was populated
+    cache_len: usize,
+    /// near-zero quantities collected during the current frame's `node()` calls, rendered by `zero_section()`
+    pending_zero: Vec<(usize, String, bool, Vec<Qty>)>,
 }
 
 impl QSel {
     /// Forgets everything (new results: component indices change).
     pub fn reset(&mut self) {
         *self = QSel::default();
+    }
+
+    /// Call before iterating component `node()`s for a frame. Invalidates cached `near_zero` flags if
+    /// the sample count changed (e.g. during a live run) and clears the frame's collected zero-quantity nodes.
+    pub fn begin_tree(&mut self, n_samples: usize) {
+        if self.cache_len != n_samples {
+            self.qty_cache.clear();
+            self.cache_len = n_samples;
+        }
+        self.pending_zero.clear();
     }
 
     pub fn is_on(&self, ci: usize, key: &str) -> bool {
@@ -966,15 +1031,22 @@ impl QSel {
         self.on.is_empty()
     }
 
-    /// Checks the primary quantities (at most two) of component `ci` the first time it is selected.
+    /// Checks the primary quantities (at most two, preferring non-zero ones) of component `ci` the first time it is selected.
     pub fn ensure_defaults(&mut self, ci: usize, qs: &[Qty]) {
         if self.defaulted.contains(&ci) {
             return;
         }
         self.defaulted.push(ci);
         if self.count(ci) == 0 {
-            for q in qs.iter().filter(|q| q.primary).take(2) {
+            let mut picked = 0;
+            for q in qs.iter().filter(|q| q.primary && !q.near_zero).take(2) {
                 self.on.push((ci, q.key.clone()));
+                picked += 1;
+            }
+            if picked == 0 {
+                for q in qs.iter().filter(|q| q.primary).take(2) {
+                    self.on.push((ci, q.key.clone()));
+                }
             }
         }
     }
@@ -987,12 +1059,20 @@ impl QSel {
     }
 
     /// One component node of the tree: a collapsible header (click selects the component, the number of
-    /// checked quantities is appended) with the check boxes of its quantities. The node starts open when
-    /// quantities are checked; when the selection changes (see [`QSel::track`]) it opens if it is the
-    /// selected component and closes otherwise. `qty` is only evaluated while the node is open. Returns
-    /// true when the header was clicked.
+    /// checked quantities is appended) with the check boxes of its non-zero quantities. Near-zero quantities
+    /// are deferred to [`QSel::zero_section`]. Returns true when the header was clicked.
     pub fn node(&mut self, ui: &mut egui::Ui, ci: usize, title: &str, selected: bool, qty: &dyn Fn() -> Vec<Qty>) -> bool {
-        let n = self.count(ci);
+        let qs = self.qty_cache.entry(ci).or_insert_with(qty).clone();
+        let (zero, nonzero): (Vec<Qty>, Vec<Qty>) = qs.into_iter().partition(|q| q.near_zero);
+        let has_zero = !zero.is_empty();
+        if has_zero {
+            self.pending_zero.push((ci, title.to_string(), selected, zero));
+        }
+        // If every quantity of this component is near-zero, show it only under "Zero value".
+        if nonzero.is_empty() && has_zero {
+            return false;
+        }
+        let n = nonzero.iter().filter(|q| self.is_on(ci, &q.key)).count();
         let id = ui.make_persistent_id(("qnode", ci));
         let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, n > 0 || selected);
         if self.refocus {
@@ -1004,7 +1084,7 @@ impl QSel {
             clicked = ui.selectable_label(selected, text).on_hover_text("Click to select; the arrow lists the quantities").clicked();
         })
         .body(|ui| {
-            for q in qty() {
+            for q in &nonzero {
                 let mut on = self.is_on(ci, &q.key);
                 let label = if q.unit.is_empty() || q.unit == "-" { q.name.clone() } else { format!("{} [{}]", q.name, q.unit) };
                 if ui.checkbox(&mut on, label).changed() {
@@ -1016,6 +1096,54 @@ impl QSel {
             ui.ctx().request_repaint();
         }
         clicked
+    }
+
+    /// Renders the collapsible "Zero value" section at the bottom of a `QSel` tree for all
+    /// near-zero quantities collected during the current frame, nested by component.
+    /// Returns `Some(ci)` if a component header inside the section was clicked.
+    pub fn zero_section(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+        let items = std::mem::take(&mut self.pending_zero);
+        if items.is_empty() {
+            return None;
+        }
+        let total: usize = items.iter().map(|(_, _, _, qs)| qs.len()).sum();
+        let nsel: usize = items.iter().map(|(ci, _, _, qs)| qs.iter().filter(|q| self.is_on(*ci, &q.key)).count()).sum();
+        let hdr = if nsel > 0 { format!("Zero value  ({nsel}/{total})") } else { format!("Zero value  ({total})") };
+        let mut picked = None;
+        ui.add_space(4.0);
+        let resp = egui::CollapsingHeader::new(egui::RichText::new(hdr).strong().weak())
+            .id_salt("qsel_zero_value")
+            .default_open(nsel > 0)
+            .show(ui, |ui| {
+                for (ci, title, selected, qs) in &items {
+                    let n = qs.iter().filter(|q| self.is_on(*ci, &q.key)).count();
+                    let id = ui.make_persistent_id(("qnode_zero", *ci));
+                    let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, n > 0 || *selected);
+                    if self.refocus {
+                        st.set_open(*selected);
+                    }
+                    let mut clicked = false;
+                    let text = if n > 0 { format!("{title}  ({n})") } else { title.clone() };
+                    st.show_header(ui, |ui| {
+                        clicked = ui.selectable_label(*selected, text).on_hover_text("Click to select; all listed quantities are zero or within 1e-9 of zero").clicked();
+                    })
+                    .body(|ui| {
+                        for q in qs {
+                            let mut on = self.is_on(*ci, &q.key);
+                            let label = if q.unit.is_empty() || q.unit == "-" { q.name.clone() } else { format!("{} [{}]", q.name, q.unit) };
+                            if ui.checkbox(&mut on, label).changed() {
+                                self.set(*ci, &q.key, on);
+                            }
+                        }
+                    });
+                    if clicked {
+                        picked = Some(*ci);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+        resp.header_response.on_hover_text(ZERO_VALUE_HOVER);
+        picked
     }
 }
 

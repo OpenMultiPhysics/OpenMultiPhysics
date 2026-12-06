@@ -626,8 +626,24 @@ impl EngineView {
         v
     }
 
+    fn plot_is_near_zero(c: &Cache, p: Pl) -> bool {
+        match p {
+            Pl::Pv | Pl::Pressure => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.p.iter().map(|&v| v as f64))),
+            Pl::Temperature => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.t.iter().map(|&v| v as f64))),
+            Pl::Heat => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.hr.iter().map(|&v| v as f64))),
+            Pl::Burn => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.xb.iter().map(|&v| v as f64))),
+            Pl::Valves => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.li.iter().chain(&d.le).map(|&v| v as f64))),
+            Pl::Torque => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.torque.iter().map(|pt| pt[1]))),
+            Pl::Speed => viewkit::is_near_zero_iter(c.rpm.iter().map(|pt| pt[1])),
+            Pl::PerCycle => viewkit::is_near_zero_iter(
+                c.cyls.iter().flat_map(|d| d.cycles.iter().filter_map(|y| y.st.as_ref()).flat_map(|s| [s.imep, s.pmax])),
+            ),
+        }
+    }
+
     /// Settings in the tree on the left.
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        self.ensure(r.case, r);
         let names = Self::names(r);
         if self.sel.len() != names.len() {
             self.sel = (0..names.len()).map(|i| i == 0).collect();
@@ -657,11 +673,12 @@ impl EngineView {
         });
         ui.checkbox(&mut self.others, "other cycles faded behind").on_hover_text("Every complete cycle of the shown cylinders as a faint curve: cycle-to-cycle variation and the transient of the run");
         ui.separator();
+        let zero_flags: [bool; 9] = std::array::from_fn(|i| self.cache.as_ref().is_some_and(|c| Self::plot_is_near_zero(c, PLOTS[i])));
         ui.horizontal(|ui| {
             ui.label(RichText::new("Plots").strong());
             if ui.small_button("primary").clicked() {
                 for (i, p) in PLOTS.iter().enumerate() {
-                    self.plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque);
+                    self.plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque) && !zero_flags[i];
                 }
             }
             if ui.small_button("all").clicked() {
@@ -669,7 +686,25 @@ impl EngineView {
             }
         });
         for (i, p) in PLOTS.iter().enumerate() {
-            ui.checkbox(&mut self.plots[i], p.name());
+            if !zero_flags[i] {
+                ui.checkbox(&mut self.plots[i], p.name());
+            }
+        }
+        let z_indices: Vec<usize> = (0..PLOTS.len()).filter(|&i| zero_flags[i]).collect();
+        if !z_indices.is_empty() {
+            let z_total = z_indices.len();
+            let z_nsel = z_indices.iter().filter(|&&i| self.plots[i]).count();
+            let hdr = if z_nsel > 0 { format!("Zero value  ({z_nsel}/{z_total})") } else { format!("Zero value  ({z_total})") };
+            ui.add_space(4.0);
+            let resp = egui::CollapsingHeader::new(RichText::new(hdr).strong().weak())
+                .id_salt("engine_zero_value")
+                .default_open(z_nsel > 0)
+                .show(ui, |ui| {
+                    for i in z_indices {
+                        ui.checkbox(&mut self.plots[i], PLOTS[i].name());
+                    }
+                });
+            resp.header_response.on_hover_text(viewkit::ZERO_VALUE_HOVER);
         }
         ui.separator();
         ui.label(RichText::new("Display").strong());

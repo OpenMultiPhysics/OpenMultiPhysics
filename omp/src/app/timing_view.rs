@@ -517,9 +517,24 @@ impl TimingView {
         }
 
         let sigs = collect_signals(r);
+        let is_zero = |idx: usize| r.data.get(idx).is_some_and(|d| viewkit::is_near_zero_slice(d));
         for s in &sigs {
-            if s.is_logic && s.is_voltage && self.sel_sigs.len() < 12 {
+            if s.is_logic && s.is_voltage && !is_zero(s.idx) && self.sel_sigs.len() < 12 {
                 self.sel_sigs.insert(s.idx);
+            }
+        }
+        if self.sel_sigs.is_empty() {
+            for s in &sigs {
+                if s.is_logic && s.is_voltage && self.sel_sigs.len() < 12 {
+                    self.sel_sigs.insert(s.idx);
+                }
+            }
+        }
+        if self.sel_sigs.is_empty() {
+            for s in &sigs {
+                if s.is_logic && !is_zero(s.idx) && self.sel_sigs.len() < 8 {
+                    self.sel_sigs.insert(s.idx);
+                }
             }
         }
         if self.sel_sigs.is_empty() {
@@ -607,13 +622,21 @@ impl TimingView {
             ui.separator();
         }
 
+        let is_zero = |idx: usize| r.data.get(idx).is_some_and(|d| viewkit::is_near_zero_slice(d));
         ui.horizontal(|ui| {
             ui.label(RichText::new("Signals").strong());
             if ui.small_button("logic").on_hover_text("Select logic voltage signals").clicked() {
                 self.sel_sigs.clear();
                 for s in &sigs {
-                    if s.is_logic && s.is_voltage {
+                    if s.is_logic && s.is_voltage && !is_zero(s.idx) {
                         self.sel_sigs.insert(s.idx);
+                    }
+                }
+                if self.sel_sigs.is_empty() {
+                    for s in &sigs {
+                        if s.is_logic && s.is_voltage {
+                            self.sel_sigs.insert(s.idx);
+                        }
                     }
                 }
             }
@@ -621,10 +644,11 @@ impl TimingView {
                 self.sel_sigs.clear();
             }
         });
-        for s in &sigs {
-            if !self.show_analog && !s.is_logic {
-                continue;
-            }
+        let (zero_sigs, nz_sigs): (Vec<&SigInfo>, Vec<&SigInfo>) = sigs
+            .iter()
+            .filter(|s| self.show_analog || s.is_logic)
+            .partition(|s| is_zero(s.idx));
+        for s in &nz_sigs {
             let mut on = self.sel_sigs.contains(&s.idx);
             if ui.checkbox(&mut on, format!("{} [{}]", s.label, s.unit)).changed() {
                 if on {
@@ -633,6 +657,28 @@ impl TimingView {
                     self.sel_sigs.remove(&s.idx);
                 }
             }
+        }
+        if !zero_sigs.is_empty() {
+            let z_total = zero_sigs.len();
+            let z_nsel = zero_sigs.iter().filter(|s| self.sel_sigs.contains(&s.idx)).count();
+            let hdr = if z_nsel > 0 { format!("Zero value  ({z_nsel}/{z_total})") } else { format!("Zero value  ({z_total})") };
+            ui.add_space(4.0);
+            let resp = egui::CollapsingHeader::new(RichText::new(hdr).strong().weak())
+                .id_salt("timing_zero_value")
+                .default_open(z_nsel > 0)
+                .show(ui, |ui| {
+                    for s in &zero_sigs {
+                        let mut on = self.sel_sigs.contains(&s.idx);
+                        if ui.checkbox(&mut on, format!("{} [{}]", s.label, s.unit)).changed() {
+                            if on {
+                                self.sel_sigs.insert(s.idx);
+                            } else {
+                                self.sel_sigs.remove(&s.idx);
+                            }
+                        }
+                    }
+                });
+            resp.header_response.on_hover_text(viewkit::ZERO_VALUE_HOVER);
         }
 
         if let Some(m) = meta && !m.violations.is_empty() {

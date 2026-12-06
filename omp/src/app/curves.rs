@@ -226,12 +226,106 @@ impl CurveView {
         self.snm_curve_b = v_curves.get(1).cloned().or_else(|| self.snm_curve_a.clone());
     }
 
+    fn render_curve_groups(
+        ui: &mut egui::Ui,
+        sel: &mut BTreeSet<(String, String)>,
+        comps: &[&str],
+        items_all: &[(&str, &str, &str)],
+        id_prefix: &str,
+    ) {
+        for &c in comps {
+            let items: Vec<_> = items_all.iter().filter(|a| a.0 == c).copied().collect();
+            if items.is_empty() {
+                continue;
+            }
+            let nsel = items.iter().filter(|a| sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
+            let title = if nsel > 0 { format!("{c}  ({nsel})") } else { c.to_string() };
+            egui::CollapsingHeader::new(title).id_salt(format!("{id_prefix}{c}")).default_open(true).show(ui, |ui| {
+                // Group by family base name when multiple DC sweep family curves exist
+                let mut bases: Vec<(&str, &str)> = vec![];
+                for a in &items {
+                    let b = (family_base(a.1).0, a.2);
+                    if !bases.contains(&b) {
+                        bases.push(b);
+                    }
+                }
+                for (base, unit) in bases {
+                    let members: Vec<_> = items.iter().filter(|a| family_base(a.1).0 == base && a.2 == unit).copied().collect();
+                    if members.len() == 1 && family_base(members[0].1).1.is_none() {
+                        let a = members[0];
+                        let k = (a.0.to_string(), a.1.to_string());
+                        let mut on = sel.contains(&k);
+                        let lbl = if a.2.is_empty() || a.2 == "-" { a.1.to_string() } else { format!("{} [{}]", a.1, a.2) };
+                        if ui.checkbox(&mut on, lbl).changed() {
+                            if on {
+                                sel.insert(k);
+                            } else {
+                                sel.remove(&k);
+                            }
+                        }
+                    } else {
+                        let m_sel = members.iter().filter(|a| sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
+                        let mut fam_on = m_sel == members.len();
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut fam_on, "").changed() {
+                                for a in &members {
+                                    let k = (a.0.to_string(), a.1.to_string());
+                                    if fam_on {
+                                        sel.insert(k);
+                                    } else {
+                                        sel.remove(&k);
+                                    }
+                                }
+                            }
+                            let hdr = if unit.is_empty() || unit == "-" {
+                                format!("{base} ({m_sel}/{})", members.len())
+                            } else {
+                                format!("{base} [{unit}] ({m_sel}/{})", members.len())
+                            };
+                            egui::CollapsingHeader::new(hdr)
+                                .id_salt(format!("{id_prefix}fam_{c}_{base}_{unit}"))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for a in &members {
+                                        let k = (a.0.to_string(), a.1.to_string());
+                                        let mut on = sel.contains(&k);
+                                        let lbl = family_base(a.1).1.unwrap_or(a.1);
+                                        if ui.checkbox(&mut on, lbl).changed() {
+                                            if on {
+                                                sel.insert(k);
+                                            } else {
+                                                sel.remove(&k);
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                }
+            });
+        }
+    }
+
     /// Curves of all cases grouped by component (and DC-sweep family), with check boxes choosing the plotted ones.
     pub fn tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         let mut all: Vec<(&str, &str, &str)> = vec![];
+        // (any_finite, any_nonzero) across all cases
+        let mut curve_stats: HashMap<(&str, &str), (bool, bool)> = HashMap::new();
         for c in results.iter().flat_map(|r| r.curves.iter()) {
             if !all.iter().any(|a| a.0 == c.comp && a.1 == c.name) {
                 all.push((&c.comp, &c.name, &c.unit));
+            }
+            let entry = curve_stats.entry((c.comp.as_str(), c.name.as_str())).or_insert((false, false));
+            if !entry.1 {
+                for &v in &c.y {
+                    if v.is_finite() {
+                        entry.0 = true;
+                        if v.abs() > viewkit::NEAR_ZERO_TOL {
+                            entry.1 = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
         let f = self.filter.to_lowercase();
@@ -252,77 +346,28 @@ impl CurveView {
                 comps.push(a.0);
             }
         }
+        let mut nz: Vec<(&str, &str, &str)> = vec![];
+        let mut zr: Vec<(&str, &str, &str)> = vec![];
+        for &a in all.iter().filter(|a| hit(a)) {
+            if curve_stats.get(&(a.0, a.1)).is_some_and(|&(any_finite, any_nonzero)| any_finite && !any_nonzero) {
+                zr.push(a);
+            } else {
+                nz.push(a);
+            }
+        }
         egui::ScrollArea::vertical().id_salt("curve_tree").show(ui, |ui| {
-            for c in comps {
-                let items: Vec<_> = all.iter().filter(|a| a.0 == c && hit(a)).copied().collect();
-                if items.is_empty() {
-                    continue;
-                }
-                let nsel = items.iter().filter(|a| self.sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
-                let title = if nsel > 0 { format!("{c}  ({nsel})") } else { c.to_string() };
-                egui::CollapsingHeader::new(title).id_salt(format!("curve_{c}")).default_open(true).show(ui, |ui| {
-                    // Group by family base name when multiple DC sweep family curves exist
-                    let mut bases: Vec<(&str, &str)> = vec![];
-                    for a in &items {
-                        let b = (family_base(a.1).0, a.2);
-                        if !bases.contains(&b) {
-                            bases.push(b);
-                        }
-                    }
-                    for (base, unit) in bases {
-                        let members: Vec<_> = items.iter().filter(|a| family_base(a.1).0 == base && a.2 == unit).copied().collect();
-                        if members.len() == 1 && family_base(members[0].1).1.is_none() {
-                            let a = members[0];
-                            let k = (a.0.to_string(), a.1.to_string());
-                            let mut on = self.sel.contains(&k);
-                            let lbl = if a.2.is_empty() || a.2 == "-" { a.1.to_string() } else { format!("{} [{}]", a.1, a.2) };
-                            if ui.checkbox(&mut on, lbl).changed() {
-                                if on {
-                                    self.sel.insert(k);
-                                } else {
-                                    self.sel.remove(&k);
-                                }
-                            }
-                        } else {
-                            let m_sel = members.iter().filter(|a| self.sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
-                            let mut fam_on = m_sel == members.len();
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut fam_on, "").changed() {
-                                    for a in &members {
-                                        let k = (a.0.to_string(), a.1.to_string());
-                                        if fam_on {
-                                            self.sel.insert(k);
-                                        } else {
-                                            self.sel.remove(&k);
-                                        }
-                                    }
-                                }
-                                let hdr = if unit.is_empty() || unit == "-" {
-                                    format!("{base} ({m_sel}/{})", members.len())
-                                } else {
-                                    format!("{base} [{unit}] ({m_sel}/{})", members.len())
-                                };
-                                egui::CollapsingHeader::new(hdr)
-                                    .id_salt(format!("curve_fam_{c}_{base}_{unit}"))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        for a in &members {
-                                            let k = (a.0.to_string(), a.1.to_string());
-                                            let mut on = self.sel.contains(&k);
-                                            let lbl = family_base(a.1).1.unwrap_or(a.1);
-                                            if ui.checkbox(&mut on, lbl).changed() {
-                                                if on {
-                                                    self.sel.insert(k);
-                                                } else {
-                                                    self.sel.remove(&k);
-                                                }
-                                            }
-                                        }
-                                    });
-                            });
-                        }
-                    }
-                });
+            Self::render_curve_groups(ui, &mut self.sel, &comps, &nz, "curve_");
+            if !zr.is_empty() {
+                let z_nsel = zr.iter().filter(|a| self.sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
+                let z_title = if z_nsel > 0 { format!("Zero value  ({z_nsel}/{})", zr.len()) } else { format!("Zero value  ({})", zr.len()) };
+                ui.add_space(4.0);
+                let resp = egui::CollapsingHeader::new(RichText::new(z_title).strong().weak())
+                    .id_salt("curve_zero_value")
+                    .default_open(z_nsel > 0 || !f.is_empty())
+                    .show(ui, |ui| {
+                        Self::render_curve_groups(ui, &mut self.sel, &comps, &zr, "curve_zero_");
+                    });
+                resp.header_response.on_hover_text(viewkit::ZERO_VALUE_HOVER);
             }
         });
     }

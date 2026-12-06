@@ -881,75 +881,131 @@ impl ResultsView {
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
         let mut all_ch: Vec<(&str, &str, &str)> = vec![];
         let mut seen_ch: BTreeSet<(String, String)> = BTreeSet::new();
+        // (any_finite, any_nonzero) across all enabled cases
+        let mut ch_stats: HashMap<(&str, &str), (bool, bool)> = HashMap::new();
         for (ci, r) in results.iter().enumerate() {
             if !self.case_on[ci] {
                 continue;
             }
-            for ch in &r.channels {
+            for (k, ch) in r.channels.iter().enumerate() {
                 if seen_ch.insert((ch.comp.clone(), ch.name.clone())) {
                     all_ch.push((ch.comp.as_str(), ch.name.as_str(), ch.unit.as_str()));
+                }
+                let entry = ch_stats.entry((ch.comp.as_str(), ch.name.as_str())).or_insert((false, false));
+                if !entry.1
+                    && let Some(vals) = r.data.get(k)
+                {
+                    for &v in vals {
+                        if v.is_finite() {
+                            entry.0 = true;
+                            if v.abs() > viewkit::NEAR_ZERO_TOL {
+                                entry.1 = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
         let n_all_ch = all_ch.len();
         let f = self.filter.clone();
         // (group title, hover text, members as (component, name, unit)), groups in a fixed order of quantity types
-        let mut groups: Vec<(String, String, Vec<(&str, &str, &str)>)> = vec![];
+        type ChGroup<'a> = (String, String, Vec<(&'a str, &'a str, &'a str)>);
+        let mut nonzero_groups: Vec<ChGroup<'_>> = vec![];
+        let mut zero_groups: Vec<ChGroup<'_>> = vec![];
         for (comp, name, unit) in all_ch.into_iter().filter(|(comp, name, unit)| matches_filter(&f, &[comp, name, unit, quantity_group(name, unit)])) {
+            let is_zero = ch_stats.get(&(comp, name)).is_some_and(|&(any_finite, any_nonzero)| any_finite && !any_nonzero);
+            let target = if is_zero { &mut zero_groups } else { &mut nonzero_groups };
             let title = if self.by_type { quantity_group(name, unit).to_string() } else { comp.to_string() };
-            match groups.iter_mut().find(|g| g.0 == title) {
+            match target.iter_mut().find(|g| g.0 == title) {
                 Some(g) => g.2.push((comp, name, unit)),
-                None => groups.push((title, String::new(), vec![(comp, name, unit)])),
+                None => target.push((title, String::new(), vec![(comp, name, unit)])),
             }
         }
-        if self.by_type {
-            groups.sort_by_key(|g| (QUANTITY_GROUPS.iter().position(|q| *q == g.0).unwrap_or(QUANTITY_GROUPS.len()), g.0.clone()));
-            for g in groups.iter_mut() {
-                g.2.sort();
+        let sort_groups = |groups: &mut Vec<ChGroup<'_>>, by_type: bool| {
+            if by_type {
+                groups.sort_by_key(|g| (QUANTITY_GROUPS.iter().position(|q| *q == g.0).unwrap_or(QUANTITY_GROUPS.len()), g.0.clone()));
+                for g in groups.iter_mut() {
+                    g.2.sort();
+                }
+            } else {
+                groups.sort_by(|a, b| a.0.cmp(&b.0));
             }
-        } else {
-            groups.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        let total: usize = groups.iter().map(|g| g.2.len()).sum();
+        };
+        sort_groups(&mut nonzero_groups, self.by_type);
+        sort_groups(&mut zero_groups, self.by_type);
+        let zero_total: usize = zero_groups.iter().map(|g| g.2.len()).sum();
+        let total: usize = nonzero_groups.iter().map(|g| g.2.len()).sum::<usize>() + zero_total;
         let nsel_all = self.selected.len();
         ui.label(RichText::new(format!("{nsel_all} of {n_all_ch} shown")).small().weak());
         let by_type = self.by_type;
+        let render_group = |ui: &mut egui::Ui, selected: &mut BTreeSet<(String, String)>, id_tag: &'static str, title: &str, members: &[(&str, &str, &str)]| {
+            let keys: Vec<(String, String)> = members.iter().map(|m| (m.0.to_string(), m.1.to_string())).collect();
+            let nsel = keys.iter().filter(|k| selected.contains(*k)).count();
+            let all = nsel == keys.len();
+            let id = ui.make_persistent_id((id_tag, by_type, title));
+            let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !f.is_empty());
+            let head = state.show_header(ui, |ui| {
+                let mut on = all;
+                let text = if nsel > 0 { format!("{title}  ({nsel}/{})", keys.len()) } else { format!("{title}  ({})", keys.len()) };
+                let resp = ui.add(egui::Checkbox::new(&mut on, RichText::new(text).strong()).indeterminate(nsel > 0 && !all)).on_hover_text(if by_type { "Show / hide every quantity of this type; the arrow lists them one by one" } else { "Show / hide every quantity of this component; the arrow lists them one by one" });
+                if resp.changed() {
+                    if on {
+                        selected.extend(keys.iter().cloned());
+                    } else {
+                        for k in &keys {
+                            selected.remove(k);
+                        }
+                    }
+                }
+            });
+            head.body(|ui| {
+                for (comp, name, unit) in members {
+                    let key = (comp.to_string(), name.to_string());
+                    let mut on = selected.contains(&key);
+                    let label = if by_type { format!("{comp}: {name} [{unit}]") } else { format!("{name} [{unit}]") };
+                    if ui.checkbox(&mut on, label).changed() {
+                        if on {
+                            selected.insert(key);
+                        } else {
+                            selected.remove(&key);
+                        }
+                    }
+                }
+            });
+        };
         egui::ScrollArea::vertical().show(ui, |ui| {
             if total == 0 {
                 ui.label(RichText::new("No quantity matches the filter.").weak());
             }
-            for (title, _, members) in &groups {
-                let keys: Vec<(String, String)> = members.iter().map(|m| (m.0.to_string(), m.1.to_string())).collect();
-                let nsel = keys.iter().filter(|k| self.selected.contains(*k)).count();
-                let all = nsel == keys.len();
-                let id = ui.make_persistent_id(("tree_group", by_type, title));
-                let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !f.is_empty());
+            for (title, _, members) in &nonzero_groups {
+                render_group(ui, &mut self.selected, "tree_group", title, members);
+            }
+            if !zero_groups.is_empty() {
+                let zero_keys: Vec<(String, String)> = zero_groups.iter().flat_map(|g| g.2.iter().map(|m| (m.0.to_string(), m.1.to_string()))).collect();
+                let zero_nsel = zero_keys.iter().filter(|k| self.selected.contains(*k)).count();
+                let zero_all = zero_nsel == zero_keys.len();
+                let id = ui.make_persistent_id(("tree_zero_group", by_type));
+                let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !f.is_empty() || zero_nsel > 0);
                 let head = state.show_header(ui, |ui| {
-                    let mut on = all;
-                    let text = if nsel > 0 { format!("{title}  ({nsel}/{})", keys.len()) } else { format!("{title}  ({})", keys.len()) };
-                    let resp = ui.add(egui::Checkbox::new(&mut on, RichText::new(text).strong()).indeterminate(nsel > 0 && !all)).on_hover_text(if by_type { "Show / hide every quantity of this type; the arrow lists them one by one" } else { "Show / hide every quantity of this component; the arrow lists them one by one" });
+                    let mut on = zero_all;
+                    let text = if zero_nsel > 0 { format!("Zero value  ({zero_nsel}/{zero_total})") } else { format!("Zero value  ({zero_total})") };
+                    let resp = ui
+                        .add(egui::Checkbox::new(&mut on, RichText::new(text).strong().weak()).indeterminate(zero_nsel > 0 && !zero_all))
+                        .on_hover_text(viewkit::ZERO_VALUE_HOVER);
                     if resp.changed() {
                         if on {
-                            self.selected.extend(keys.iter().cloned());
+                            self.selected.extend(zero_keys.iter().cloned());
                         } else {
-                            for k in &keys {
+                            for k in &zero_keys {
                                 self.selected.remove(k);
                             }
                         }
                     }
                 });
                 head.body(|ui| {
-                    for (comp, name, unit) in members {
-                        let key = (comp.to_string(), name.to_string());
-                        let mut on = self.selected.contains(&key);
-                        let label = if by_type { format!("{comp}: {name} [{unit}]") } else { format!("{name} [{unit}]") };
-                        if ui.checkbox(&mut on, label).changed() {
-                            if on {
-                                self.selected.insert(key);
-                            } else {
-                                self.selected.remove(&key);
-                            }
-                        }
+                    for (title, _, members) in &zero_groups {
+                        render_group(ui, &mut self.selected, "tree_zero_sub", title, members);
                     }
                 });
             }
@@ -962,6 +1018,27 @@ impl ResultsView {
         for s in results.iter().flat_map(|r| r.spectra.iter()) {
             if !all.iter().any(|a| a.0 == s.comp && a.1 == s.name) {
                 all.push((&s.comp, &s.name, &s.unit));
+            }
+        }
+        // (any_finite, any_nonzero) across all enabled cases
+        let mut spec_stats: HashMap<(&str, &str), (bool, bool)> = HashMap::new();
+        for (ci, r) in results.iter().enumerate() {
+            if !self.case_on.get(ci).copied().unwrap_or(true) {
+                continue;
+            }
+            for s in &r.spectra {
+                let entry = spec_stats.entry((s.comp.as_str(), s.name.as_str())).or_insert((false, false));
+                if !entry.1 {
+                    for &v in &s.data {
+                        if v.is_finite() {
+                            entry.0 = true;
+                            if v.abs() > viewkit::NEAR_ZERO_TOL {
+                                entry.1 = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
         let f = self.filter.to_lowercase();
@@ -982,27 +1059,51 @@ impl ResultsView {
                 comps.push(a.0);
             }
         }
-        egui::ScrollArea::vertical().id_salt("spec_tree").show(ui, |ui| {
-            for c in comps {
-                let items: Vec<_> = all.iter().filter(|a| a.0 == c && hit(a)).collect();
+        let mut nz: Vec<(&str, &str, &str)> = vec![];
+        let mut zr: Vec<(&str, &str, &str)> = vec![];
+        for &a in all.iter().filter(|a| hit(a)) {
+            if spec_stats.get(&(a.0, a.1)).is_some_and(|&(any_finite, any_nonzero)| any_finite && !any_nonzero) {
+                zr.push(a);
+            } else {
+                nz.push(a);
+            }
+        }
+        let render_spec_comps = |ui: &mut egui::Ui, spec_sel: &mut BTreeSet<(String, String)>, items_all: &[(&str, &str, &str)], id_prefix: &str| {
+            for &c in &comps {
+                let items: Vec<_> = items_all.iter().filter(|a| a.0 == c).copied().collect();
                 if items.is_empty() {
                     continue;
                 }
-                let nsel = items.iter().filter(|a| self.spec_sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
+                let nsel = items.iter().filter(|a| spec_sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
                 let title = if nsel > 0 { format!("{c}  ({nsel})") } else { c.to_string() };
-                egui::CollapsingHeader::new(title).id_salt(format!("spec_{c}")).default_open(nsel > 0 || !f.is_empty()).show(ui, |ui| {
+                egui::CollapsingHeader::new(title).id_salt(format!("{id_prefix}{c}")).default_open(nsel > 0 || !f.is_empty()).show(ui, |ui| {
                     for a in items {
                         let key = (a.0.to_string(), a.1.to_string());
-                        let mut on = self.spec_sel.contains(&key);
+                        let mut on = spec_sel.contains(&key);
                         if ui.checkbox(&mut on, format!("{} [{}]", a.1, a.2)).changed() {
                             if on {
-                                self.spec_sel.insert(key);
+                                spec_sel.insert(key);
                             } else {
-                                self.spec_sel.remove(&key);
+                                spec_sel.remove(&key);
                             }
                         }
                     }
                 });
+            }
+        };
+        egui::ScrollArea::vertical().id_salt("spec_tree").show(ui, |ui| {
+            render_spec_comps(ui, &mut self.spec_sel, &nz, "spec_");
+            if !zr.is_empty() {
+                let z_nsel = zr.iter().filter(|a| self.spec_sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
+                let z_title = if z_nsel > 0 { format!("Zero value  ({z_nsel}/{})", zr.len()) } else { format!("Zero value  ({})", zr.len()) };
+                ui.add_space(4.0);
+                let resp = egui::CollapsingHeader::new(RichText::new(z_title).strong().weak())
+                    .id_salt("spec_zero_value")
+                    .default_open(z_nsel > 0 || !f.is_empty())
+                    .show(ui, |ui| {
+                        render_spec_comps(ui, &mut self.spec_sel, &zr, "spec_zero_");
+                    });
+                resp.header_response.on_hover_text(viewkit::ZERO_VALUE_HOVER);
             }
         });
     }

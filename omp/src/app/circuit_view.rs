@@ -257,6 +257,10 @@ fn qtys(r: &CaseResult, circ: &CircuitViz, ci: usize) -> Vec<Qty> {
             }
         }
     }
+    for q in &mut out {
+        let pts = series(r, circ, ci, &q.key);
+        q.near_zero = viewkit::is_near_zero_iter(pts.iter().map(|p| p[1]));
+    }
     out
 }
 
@@ -300,6 +304,10 @@ fn ac_qtys(r: &CaseResult, circ: &CircuitViz, ci: usize) -> Vec<Qty> {
     }
     if is_zprobe && !has_z_sp {
         out.push(Qty::new("z", "impedance V/I", "Ω").primary());
+    }
+    for q in &mut out {
+        let pts = ac_series(r, circ, ci, &q.key);
+        q.near_zero = viewkit::is_near_zero_iter(pts.iter().map(|p| p[0].hypot(p[1])));
     }
     out
 }
@@ -518,6 +526,7 @@ impl CircuitView {
         ui.separator();
         ui.label(RichText::new("Components").strong());
         self.sync(r, c);
+        self.qs.begin_tree(if c.frames.is_empty() { c.ac.len() } else { c.frames.len() }.max(r.time.len()));
         for (i, g) in c.layout.comps.iter().enumerate() {
             if g.kind == "el_ground" {
                 continue;
@@ -528,6 +537,9 @@ impl CircuitView {
             if self.qs.node(ui, i, &txt, selected, &|| if ac { ac_qtys(r, c, i) } else { qtys(r, c, i) }) {
                 self.sel = Some(i);
             }
+        }
+        if let Some(ci) = self.qs.zero_section(ui) {
+            self.sel = Some(ci);
         }
         ui.separator();
         ui.label(RichText::new("Wire and node colors show the voltage against ground; dots show the current. Hover for values, click a component (or open its node) and tick quantities to plot them, drag to pan, scroll to zoom.").small().weak());

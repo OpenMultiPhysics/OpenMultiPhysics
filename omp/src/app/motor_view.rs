@@ -81,6 +81,7 @@ impl MotorView {
             self.qs.ensure_defaults(self.sel, &qs);
         }
         self.qs.track(Some(self.sel));
+        self.qs.begin_tree(c.frames.len().max(r.time.len()));
         for (i, m) in c.machines.iter().enumerate() {
             let kind = match m.kind.as_str() {
                 "pmsm" => "PMSM",
@@ -91,6 +92,9 @@ impl MotorView {
             if self.qs.node(ui, i, &format!("{} — {kind}{drive}", m.comp), self.sel == i, &|| qtys(c, i, m)) {
                 self.sel = i;
             }
+        }
+        if let Some(ci) = self.qs.zero_section(ui) {
+            self.sel = ci;
         }
         ui.separator();
         ui.label(RichText::new("Display").strong());
@@ -741,7 +745,6 @@ impl MotorView {
 /// Quantities of machine `mi`: speed and torque (the defaults), currents, voltages, flux, duty ratios,
 /// DC link, powers, temperature and the controller references.
 fn qtys(circ: &omp::circuit::viz::CircuitViz, mi: usize, m: &MotorGeo) -> Vec<Qty> {
-    let _ = mi;
     let dc = m.kind == "dcm";
     let ctrl = !m.ctrl.is_empty();
     let mut q = vec![
@@ -818,6 +821,13 @@ fn qtys(circ: &omp::circuit::viz::CircuitViz, mi: usize, m: &MotorGeo) -> Vec<Qt
     q.push(Qty::new("eta", "efficiency η", "%"));
     if circ.motor_frames.iter().any(|f| f.m.get(mi).is_some_and(|s| s.temp.is_some())) {
         q.push(Qty::new("temp", "winding temperature", "°C"));
+    }
+    let im_ac = m.kind == "im"
+        && circ.motor_frames.iter().any(|f| f.m.get(mi).is_some_and(|s| (s.vabc[0] as f64).abs() > viewkit::NEAR_ZERO_TOL || (s.iabc[0] as f64).abs() > viewkit::NEAR_ZERO_TOL));
+    let im_fs_hint = if im_ac { 50.0 } else { 0.0 };
+    for item in &mut q {
+        let pts = mseries(circ, mi, &item.key, im_fs_hint);
+        item.near_zero = viewkit::is_near_zero_iter(pts.iter().map(|p| p[1]));
     }
     q
 }

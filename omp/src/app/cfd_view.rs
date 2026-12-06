@@ -488,9 +488,11 @@ fn qtys(r: &CaseResult, comp: &str) -> Vec<Qty> {
     let mut v: Vec<Qty> = r
         .channels
         .iter()
-        .filter(|c| c.comp == comp)
-        .map(|c| {
-            let q = Qty::new(c.name.clone(), c.name.clone(), c.unit.clone());
+        .enumerate()
+        .filter(|(_, c)| c.comp == comp)
+        .map(|(idx, c)| {
+            let nz = r.data.get(idx).is_some_and(|d| viewkit::is_near_zero_slice(d));
+            let q = Qty::new(c.name.clone(), c.name.clone(), c.unit.clone()).near_zero(nz);
             if PRIMARY.contains(&c.name.as_str()) || c.name.ends_with(" conversion") { q.primary() } else { q }
         })
         .collect();
@@ -563,6 +565,8 @@ impl CfdView {
                 self.tex = None;
                 self.contour = None;
                 self.cam.fitted = false;
+                self.qs.reset();
+                self.sel = None;
             }
         }
         self.domain = self.domain.min(c.domains.len().saturating_sub(1));
@@ -660,6 +664,7 @@ impl CfdView {
             let comp = if ci == dom_ci { &d.comp } else { &d.objects[ci] };
             self.qs.ensure_defaults(ci, &qtys(r, comp));
         }
+        self.qs.begin_tree(r.time.len());
         self.qs.track(self.sel);
         if !qtys(r, &d.comp).is_empty()
             && self.qs.node(ui, dom_ci, &format!("{} (domain)", d.comp), self.sel == Some(dom_ci), &|| qtys(r, &d.comp))
@@ -670,6 +675,9 @@ impl CfdView {
             if self.qs.node(ui, i, o, self.sel == Some(i), &|| qtys(r, o)) {
                 self.sel = if self.sel == Some(i) { None } else { Some(i) };
             }
+        }
+        if let Some(ci) = self.qs.zero_section(ui) {
+            self.sel = if self.sel == Some(ci) { None } else { Some(ci) };
         }
         ui.separator();
         ui.label(

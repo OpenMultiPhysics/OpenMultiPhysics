@@ -459,6 +459,7 @@ impl FlowView {
             self.qs.ensure_defaults(ci, &qtys(r, l, ci));
         }
         self.qs.track(self.sel_index(l));
+        self.qs.begin_tree(r.flow_frames.len().max(r.time.len()));
         let sel = self.sel_index(l);
         for (i, p) in l.pipes.iter().enumerate() {
             let txt = format!("{} — {} m, {} cells", p.comp, fmt2(p.len), p.n);
@@ -507,6 +508,9 @@ impl FlowView {
                 self.pipe = None;
                 self.comp = None;
             }
+        }
+        if let Some(ci) = self.qs.zero_section(ui) {
+            self.select_index(l, ci);
         }
         ui.separator();
         ui.label(RichText::new("Drag to pan, scroll / pinch to zoom, click a pipe, vessel, cylinder or flow element (or open its node) and tick quantities to plot them; hover for values.").small().weak());
@@ -1388,6 +1392,27 @@ impl FlowView {
         }
     }
 
+    /// Inverse of [`Self::sel_index`]: selects the pipe / vessel / flow element / ECU / microphone for `ci`.
+    fn select_index(&mut self, l: &FlowLayout, ci: usize) {
+        let (np, nv, nf) = (l.pipes.len(), l.vols.len(), l.flows.len());
+        self.pipe = None;
+        self.comp = None;
+        self.extra_comp = None;
+        if ci < np {
+            self.pipe = Some(ci);
+            self.xt = None;
+            self.detail_cam.fitted = false;
+        } else if ci < np + nv {
+            self.comp = Some((true, ci - np));
+        } else if ci < np + nv + nf {
+            self.comp = Some((false, ci - np - nv));
+        } else if ci < np + nv + nf + l.ecus.len() {
+            self.extra_comp = Some((false, ci - np - nv - nf));
+        } else if ci < np + nv + nf + l.ecus.len() + l.mics.len() {
+            self.extra_comp = Some((true, ci - np - nv - nf - l.ecus.len()));
+        }
+    }
+
     /// The checked quantities (traces, or value table and bars of a single state) and, for a selected
     /// pipe, the profile along it and its x–t diagram (tabs when both exist).
     fn bottom_panel(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize, h: f32, range: (f32, f32)) {
@@ -1773,6 +1798,10 @@ fn qtys(r: &CaseResult, l: &FlowLayout, ci: usize) -> Vec<Qty> {
         if q.is_empty() {
             q.push(Qty::new("mic", "sound pressure", "Pa").primary());
         }
+    }
+    for item in &mut q {
+        let pts = series(r, l, &r.flow_frames, ci, &item.key);
+        item.near_zero = viewkit::is_near_zero_iter(pts.iter().map(|p| p[1]));
     }
     q
 }

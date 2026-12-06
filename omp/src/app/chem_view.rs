@@ -727,17 +727,17 @@ impl ChemView {
         self.path_cam.fitted = false;
     }
 
-    /// The species to draw out of `peaks` (name, largest value; sorted by it, largest first): the `top_n` that match
-    /// the search and are not hidden, plus the pinned ones, in the order of `peaks`.
-    fn select(&self, peaks: &[(String, f64)]) -> Vec<String> {
+    /// The species to draw out of `peaks` (name, largest value, near-zero; sorted by peak, largest first):
+    /// the `top_n` non-zero ones that match the search and are not hidden, plus the pinned ones, in the order of `peaks`.
+    fn select(&self, peaks: &[(String, f64, bool)]) -> Vec<String> {
         let f = self.search.trim().to_lowercase();
         let mut out: Vec<String> = peaks
             .iter()
-            .filter(|(n, _)| (f.is_empty() || n.to_lowercase().contains(&f)) && !self.hidden.contains(n) && !(self.no_inert && is_inert(n) && !self.pinned.contains(n)))
+            .filter(|(n, _, nz)| !*nz && (f.is_empty() || n.to_lowercase().contains(&f)) && !self.hidden.contains(n) && !(self.no_inert && is_inert(n) && !self.pinned.contains(n)))
             .take(self.top_n)
             .map(|p| p.0.clone())
             .collect();
-        for (n, _) in peaks {
+        for (n, _, _) in peaks {
             if self.pinned.contains(n) && !out.contains(n) {
                 out.push(n.clone());
             }
@@ -746,29 +746,45 @@ impl ChemView {
         out
     }
 
-    /// Species of the shown reactor with their largest value over the enabled cases, largest first.
-    fn peaks_reactor(&self, results: &[CaseResult], on: &[bool], mass: bool) -> Vec<(String, f64)> {
-        let mut m: BTreeMap<String, f64> = BTreeMap::new();
+    /// Species of the shown reactor with their largest value and near-zero status over the enabled cases, largest first.
+    fn peaks_reactor(&self, results: &[CaseResult], on: &[bool], mass: bool) -> Vec<(String, f64, bool)> {
+        let mut m: BTreeMap<String, (f64, bool, bool)> = BTreeMap::new();
         for (_, r) in enabled(results, on) {
             let Some(x) = rx(r, &self.comp) else { continue };
             for k in 0..x.sp.len() {
                 if let Some(v) = x.vals(k, mass) {
-                    let e = m.entry(x.sp[k].name.to_string()).or_insert(f64::NEG_INFINITY);
-                    *e = e.max(finite_max(v));
+                    let e = m.entry(x.sp[k].name.to_string()).or_insert((f64::NEG_INFINITY, false, false));
+                    for &val in v {
+                        if val.is_finite() {
+                            e.0 = e.0.max(val);
+                            e.1 = true;
+                            if val.abs() > viewkit::NEAR_ZERO_TOL {
+                                e.2 = true;
+                            }
+                        }
+                    }
                 }
             }
         }
         sorted(m)
     }
 
-    /// Species curves of the enabled cases (all components, or one) with their largest value.
-    fn peaks_sweep(&self, results: &[CaseResult], on: &[bool], comp: Option<&str>) -> Vec<(String, f64)> {
-        let mut m: BTreeMap<String, f64> = BTreeMap::new();
+    /// Species curves of the enabled cases (all components, or one) with their largest value and near-zero status.
+    fn peaks_sweep(&self, results: &[CaseResult], on: &[bool], comp: Option<&str>) -> Vec<(String, f64, bool)> {
+        let mut m: BTreeMap<String, (f64, bool, bool)> = BTreeMap::new();
         for (_, r) in enabled(results, on) {
             for c in r.curves.iter().filter(|c| is_chem_curve(r, c) && comp.is_none_or(|k| c.comp == k) && is_species_curve(c)) {
                 if let Some((_, s)) = species_name(&c.name) {
-                    let e = m.entry(s.to_string()).or_insert(f64::NEG_INFINITY);
-                    *e = e.max(finite_max(&c.y));
+                    let e = m.entry(s.to_string()).or_insert((f64::NEG_INFINITY, false, false));
+                    for &val in &c.y {
+                        if val.is_finite() {
+                            e.0 = e.0.max(val);
+                            e.1 = true;
+                            if val.abs() > viewkit::NEAR_ZERO_TOL {
+                                e.2 = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -804,13 +820,17 @@ impl ChemView {
             }
         });
         let f = self.search.trim().to_lowercase();
+        let (zero_sp, nz_sp): (Vec<&(String, f64, bool)>, Vec<&(String, f64, bool)>) = peaks
+            .iter()
+            .filter(|(n, _, _)| f.is_empty() || n.to_lowercase().contains(&f))
+            .partition(|(_, _, nz)| *nz);
         egui::ScrollArea::vertical().id_salt("chem_species").show(ui, |ui| {
-            for (n, peak) in peaks.iter().filter(|(n, _)| f.is_empty() || n.to_lowercase().contains(&f)) {
+            let mut render_row = |ui: &mut egui::Ui, n: &String, peak: f64| {
                 let mut on = plotted.contains(n);
                 let was = on;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut on, n);
-                    ui.label(RichText::new(fmt2(*peak)).small().weak());
+                    ui.label(RichText::new(fmt2(peak)).small().weak());
                 });
                 if on != was {
                     if on {
@@ -821,6 +841,24 @@ impl ChemView {
                         self.hidden.insert(n.clone());
                     }
                 }
+            };
+            for (n, peak, _) in &nz_sp {
+                render_row(ui, n, *peak);
+            }
+            if !zero_sp.is_empty() {
+                let z_total = zero_sp.len();
+                let z_nsel = zero_sp.iter().filter(|(n, _, _)| plotted.contains(n)).count();
+                let hdr = if z_nsel > 0 { format!("Zero value  ({z_nsel}/{z_total})") } else { format!("Zero value  ({z_total})") };
+                ui.add_space(4.0);
+                let resp = egui::CollapsingHeader::new(RichText::new(hdr).strong().weak())
+                    .id_salt("chem_zero_value")
+                    .default_open(z_nsel > 0 || !f.is_empty())
+                    .show(ui, |ui| {
+                        for (n, peak, _) in &zero_sp {
+                            render_row(ui, n, *peak);
+                        }
+                    });
+                resp.header_response.on_hover_text(viewkit::ZERO_VALUE_HOVER);
             }
         });
     }
@@ -841,8 +879,12 @@ impl ChemView {
     }
 }
 
-fn sorted(m: BTreeMap<String, f64>) -> Vec<(String, f64)> {
-    let mut v: Vec<(String, f64)> = m.into_iter().filter(|(_, x)| x.is_finite()).collect();
+fn sorted(m: BTreeMap<String, (f64, bool, bool)>) -> Vec<(String, f64, bool)> {
+    let mut v: Vec<(String, f64, bool)> = m
+        .into_iter()
+        .filter(|(_, (x, _, _))| x.is_finite())
+        .map(|(n, (x, any_finite, any_nonzero))| (n, x, any_finite && !any_nonzero))
+        .collect();
     v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
     v
 }

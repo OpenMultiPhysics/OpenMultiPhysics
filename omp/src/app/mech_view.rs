@@ -172,10 +172,14 @@ impl MechView {
             self.qs.ensure_defaults(ci, &qtys(r, m, ci, freq));
         }
         self.qs.track(self.sel);
+        self.qs.begin_tree(m.energy.len().max(r.time.len()).max(r.spectra.first().map_or(0, |s| s.data.len())));
         for (i, g) in m.layout.comps.iter().enumerate().filter(|(_, g)| g.role != "ground") {
             if self.qs.node(ui, i, &format!("{} — {}", g.name, g.kind), self.sel == Some(i), &|| qtys(r, m, i, freq)) {
                 self.sel = Some(i);
             }
+        }
+        if let Some(ci) = self.qs.zero_section(ui) {
+            self.sel = Some(ci);
         }
         ui.separator();
         ui.label(
@@ -1333,6 +1337,17 @@ fn qtys(r: &CaseResult, mv: &MechViz, ci: usize, freq: bool) -> Vec<Qty> {
     }
     for q in out.iter_mut().take(2) {
         q.primary = true;
+    }
+    for q in &mut out {
+        q.near_zero = if freq {
+            freq_series(r, g, &q.key).is_some_and(|(_, z)| viewkit::is_near_zero_iter(z.iter().map(|p| p[0].hypot(p[1]))))
+        } else if q.key == "@power" {
+            viewkit::is_near_zero_iter(mv.power.iter().take(r.time.len()).map(|row| row.get(ci).copied().unwrap_or(0.0) as f64))
+        } else if let Some(idx) = g.ch.iter().find(|x| x.0 == q.key).map(|x| x.1) {
+            r.data.get(idx).is_some_and(|d| viewkit::is_near_zero_slice(d))
+        } else {
+            false
+        };
     }
     out
 }

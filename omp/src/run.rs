@@ -926,6 +926,11 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
             lg.say(format!("warning: {}", w.text(project)));
         }
     }
+    // resolve any parameterized dropdown (choice) attributes for this case so every downstream solver
+    // and helper sees the concrete Value::Choice selected for `case`
+    let resolved_choices = project.resolve_choice_params(case);
+    let project: &Project = resolved_choices.as_ref();
+    res.field_name = scalar_field_name(project);
     // chemistry studies (chem_*): Cantera sweeps and reactors, no Chrono system needed
     if crate::chem::has_chem(project) {
         lg.say("chemistry studies (Cantera thermodynamics, equilibrium, transport, kinetics) …".into());

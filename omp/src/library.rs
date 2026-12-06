@@ -193,6 +193,21 @@ pub enum ParamKind {
     File(&'static str, &'static [&'static str]),
 }
 
+impl ParamKind {
+    /// Options of a dropdown (`Choice` / `DynChoice`) attribute, or `None` for other kinds.
+    pub fn choice_options(&self) -> Option<Vec<&'static str>> {
+        match self {
+            ParamKind::Choice(o) => Some(o.to_vec()),
+            ParamKind::DynChoice(f) => Some(f()),
+            _ => None,
+        }
+    }
+
+    pub fn is_choice(&self) -> bool {
+        matches!(self, ParamKind::Choice(_) | ParamKind::DynChoice(_))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ParamDef {
     pub key: &'static str,
@@ -231,21 +246,49 @@ impl ParamDef {
     /// study instead of time histories). An attribute that does not apply itself counts with its
     /// default value in the conditions of the attributes depending on it.
     pub fn visible_in(&self, comp: &Component, study: Option<crate::model::StudyKind>) -> bool {
+        self.visible_in_cases(comp, study, None)
+    }
+
+    /// Like [`ParamDef::visible_in`], but resolves parameterized dropdown conditions (`Value::Param`)
+    /// against `cases`: if any active case selects an option matching the condition (or the parameter
+    /// is not yet defined), the dependent attribute is considered visible.
+    pub fn visible_in_cases(&self, comp: &Component, study: Option<crate::model::StudyKind>, cases: Option<&crate::model::CaseSetup>) -> bool {
         let test = |c: &Option<(&'static str, &'static [&'static str])>| -> bool {
             match c {
                 None => true,
                 Some(("@study", vals)) => study.is_none_or(|s| vals.contains(&s.key())),
                 Some((k, vals)) => {
                     let pd = def(&comp.kind).and_then(|d| d.param(k)).filter(|p| p.key != self.key);
-                    let applies = pd.is_none_or(|p| p.visible_in(comp, study));
+                    let applies = pd.is_none_or(|p| p.visible_in_cases(comp, study, cases));
                     let v = if applies { comp.params.get(*k).cloned().or_else(|| pd.map(|p| p.default.clone())) } else { pd.map(|p| p.default.clone()) };
-                    let s = match v {
-                        Some(Value::Choice(s)) | Some(Value::Text(s)) => s,
-                        Some(Value::Bool(b)) => b.to_string(),
-                        Some(other) => other.display(),
-                        None => String::new(),
-                    };
-                    vals.iter().any(|x| *x == s)
+                    match v {
+                        Some(Value::Choice(s)) | Some(Value::Text(s)) => vals.iter().any(|x| *x == s),
+                        Some(Value::Bool(b)) => {
+                            let s = b.to_string();
+                            vals.iter().any(|x| *x == s)
+                        }
+                        Some(Value::Param(pname)) if pd.is_some_and(|p| p.kind.is_choice()) => {
+                            let Some(cs) = cases else {
+                                return true;
+                            };
+                            let Some(cp) = cs.choice_params.iter().find(|cp| cp.name == pname.trim()) else {
+                                return true;
+                            };
+                            let active: Vec<usize> = cs.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| i).collect();
+                            let indices: Vec<usize> = if active.is_empty() { (0..cp.values.len()).collect() } else { active };
+                            indices.iter().any(|&ci| {
+                                cp.values
+                                    .get(ci)
+                                    .or_else(|| cp.values.last())
+                                    .is_some_and(|s| vals.iter().any(|x| *x == s))
+                            })
+                        }
+                        Some(other) => {
+                            let s = other.display();
+                            vals.iter().any(|x| *x == s)
+                        }
+                        None => vals.iter().any(|x| x.is_empty()),
+                    }
                 }
             }
         };

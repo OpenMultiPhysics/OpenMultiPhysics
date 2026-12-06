@@ -390,6 +390,12 @@ impl<'a> P<'a> {
         }
         match self.get(key) {
             Value::Choice(s) | Value::Text(s) => s,
+            Value::Param(name) => self
+                .project
+                .cases
+                .choice_value(name.trim(), self.case)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("[{name}]")),
             other => other.display(),
         }
     }

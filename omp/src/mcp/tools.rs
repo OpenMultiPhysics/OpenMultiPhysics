@@ -851,9 +851,14 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         "set_case_param" => set_case_param(c.project, a),
         "remove_case_param" => {
             let n = s_arg(a, "name").unwrap_or("");
-            let len = c.project.cases.params.len();
+            let len = c.project.cases.params.len() + c.project.cases.choice_params.len();
             c.project.cases.params.retain(|p| p.name != n);
-            if c.project.cases.params.len() == len { Err(format!("no case parameter '{n}'")) } else { Ok(format!("removed case parameter {n}")) }
+            c.project.cases.choice_params.retain(|p| p.name != n);
+            if c.project.cases.params.len() + c.project.cases.choice_params.len() == len {
+                Err(format!("no case parameter '{n}'"))
+            } else {
+                Ok(format!("removed case parameter {n}"))
+            }
         }
         "update_case" => {
             let i = u_arg(a, "case")?.unwrap_or(0);
@@ -1117,6 +1122,9 @@ fn model_summary(c: &Ctx) -> String {
     for cp in &p.cases.params {
         s += &format!("  case param {}{}: {}\n", cp.name, if cp.unit.is_empty() { String::new() } else { format!(" [{}]", cp.unit) }, cp.values.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(", "));
     }
+    for cp in &p.cases.choice_params {
+        s += &format!("  case choice param {}: {}\n", cp.name, cp.values.iter().map(|v| format!("\"{v}\"")).collect::<Vec<_>>().join(", "));
+    }
     let folded = summary::folded_default_assets(p);
     s += "components (id name [kind] changed attributes):\n";
     for comp in p.components.iter().take(150) {
@@ -1209,7 +1217,7 @@ fn get_component(c: &Ctx, a: &Json) -> Result<String, String> {
     if let Some(d) = def {
         for pd in &d.params {
             let v = comp.params.get(pd.key).unwrap_or(&pd.default);
-            let vis = pd.visible_in(comp, Some(p.study.kind));
+            let vis = pd.visible_in_cases(comp, Some(p.study.kind), Some(&p.cases));
             s += &format!("  {} = {}{}\n", pd.key, show(v), if vis { "" } else { "   (inactive under the current settings)" });
         }
     } else {
@@ -1530,8 +1538,10 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
         // an attribute text can be an expression: every parameter it names must exist
         if let Value::Param(n) = v {
             let whole = n.trim().to_string();
-            if p.cases.params.iter().any(|x| x.name == whole) {
+            if p.cases.has_param(&whole) {
                 // a defined name taken as it is
+            } else if pd.kind.is_choice() {
+                undefined.push(whole);
             } else {
                 undefined.extend(omp_expr_names(n).into_iter().filter(|u| !p.cases.params.iter().any(|x| &x.name == u)));
             }
@@ -1555,7 +1565,7 @@ fn set_params(p: &mut Project, id: u32, m: &Map<String, Json>) -> Result<String,
     }
     let mut s = format!("{}: set {}", comp.name, items.join(", "));
     for (pd, _) in &vals {
-        if !pd.visible_in(comp, Some(kind)) {
+        if !pd.visible_in_cases(comp, Some(kind), Some(&p.cases)) {
             let cond = |d: &Option<(&'static str, &'static [&'static str])>| d.map(|(k, v)| format!("{k} = {}", v.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(" or ")));
             let need: Vec<String> = [cond(&pd.show), cond(&pd.show2)].into_iter().flatten().filter(|c| !c.starts_with('@')).collect();
             notes.push(format!(
@@ -2406,6 +2416,83 @@ fn set_case_param(p: &mut Project, a: &Json) -> Result<String, String> {
     let name = s_arg(a, "name").unwrap_or("").trim().to_string();
     if name.is_empty() || name.contains(['[', ']', ',']) {
         return Err("a parameter name is plain text without brackets or commas".into());
+    }
+    let is_choice = arg(a, "options").is_some()
+        || arg(a, "value").is_some_and(|v| v.is_string())
+        || arg(a, "values").and_then(|v| v.as_array()).is_some_and(|arr| arr.iter().any(|x| x.is_string()))
+        || p.cases.choice_params.iter().any(|x| x.name == name);
+    if is_choice {
+        let str_values: Option<Vec<String>> = match arg(a, "values") {
+            Some(v) => Some(
+                v.as_array()
+                    .ok_or("'values' must be a list of option strings")?
+                    .iter()
+                    .map(|x| x.as_str().map(|s| s.to_string()).ok_or("'values' must be strings for a choice parameter"))
+                    .collect::<Result<_, _>>()?,
+            ),
+            None => None,
+        };
+        let single_str = s_arg(a, "value").map(|s| s.to_string());
+        let opts_arg: Option<Vec<String>> = match arg(a, "options") {
+            Some(v) => Some(
+                v.as_array()
+                    .ok_or("'options' must be a list of strings")?
+                    .iter()
+                    .map(|x| x.as_str().map(|s| s.to_string()).ok_or("'options' must be strings"))
+                    .collect::<Result<_, _>>()?,
+            ),
+            None => None,
+        };
+        let ncase = p.cases.cases.len();
+        let new_vals: Option<Vec<String>> = match (str_values, single_str) {
+            (Some(v), _) if v.is_empty() => return Err("'values' is empty".into()),
+            (Some(v), _) if v.len() == 1 => Some(vec![v[0].clone(); ncase]),
+            (Some(v), _) if v.len() < ncase => return Err(format!("{} values for {ncase} cases: give one per case (or a single 'value')", v.len())),
+            (Some(v), _) => {
+                while p.cases.cases.len() < v.len() {
+                    p.cases.add_case();
+                }
+                Some(v)
+            }
+            (None, Some(x)) => Some(vec![x; ncase]),
+            (None, None) => None,
+        };
+        let mut opts = opts_arg.unwrap_or_default();
+        if opts.is_empty() {
+            if let Some(site) = p.choice_param_sites().into_iter().find(|s| s.param_name == name) {
+                opts = site.options;
+            } else if let Some(vals) = &new_vals {
+                for v in vals {
+                    if !opts.contains(v) {
+                        opts.push(v.clone());
+                    }
+                }
+            }
+        }
+        let init = new_vals.as_ref().and_then(|v| v.first().cloned()).or_else(|| opts.first().cloned()).unwrap_or_default();
+        if !p.cases.choice_params.iter().any(|x| x.name == name) {
+            if p.cases.params.iter().any(|x| x.name == name) {
+                return Err(format!("'{name}' is already defined as a numeric case parameter (remove it first to redefine as a choice parameter)"));
+            }
+            p.cases.add_choice_param(&name, opts.clone(), &init);
+        }
+        let n = p.cases.cases.len();
+        let cp = p.cases.choice_params.iter_mut().find(|x| x.name == name).ok_or("choice parameter not created")?;
+        if !opts.is_empty() {
+            cp.options = opts;
+        }
+        if let Some(v) = new_vals {
+            cp.values = v;
+        }
+        let fallback = cp.values.last().cloned().or_else(|| cp.options.first().cloned()).unwrap_or_default();
+        cp.values.resize(n, fallback);
+        if let Some(d) = s_arg(a, "description") {
+            cp.description = d.to_string();
+        }
+        return Ok(format!(
+            "case choice param {name} = [{}] over {n} case(s)",
+            cp.values.iter().map(|v| format!("\"{v}\"")).collect::<Vec<_>>().join(", ")
+        ));
     }
     let values: Option<Vec<f64>> = match arg(a, "values") {
         Some(v) => Some(v.as_array().ok_or("'values' must be a list of numbers")?.iter().map(|x| num_of(x).ok_or("'values' must be numbers")).collect::<Result<_, _>>()?),

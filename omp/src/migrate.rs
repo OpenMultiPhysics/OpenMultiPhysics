@@ -2514,6 +2514,16 @@ pub(crate) fn migrate_subfile(f: &mut crate::subassembly::SubFile) -> Vec<String
                 values: vec![cp.value],
             })
             .collect(),
+        choice_params: f
+            .choice_case_params
+            .iter()
+            .map(|cp| crate::model::ChoiceCaseParam {
+                name: cp.name.clone(),
+                description: cp.description.clone(),
+                options: cp.options.clone(),
+                values: vec![cp.value.clone()],
+            })
+            .collect(),
     };
     let next_geom_id = f
         .geometries

@@ -76,6 +76,7 @@ fn geom_cache_invalidates_on_case_sweep() {
             description: "bar length".into(),
             values: vec![0.4, 0.8],
         }],
+        choice_params: vec![],
     };
 
     let bar = GeometryAsset {
@@ -332,6 +333,7 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
             description: "profile width".into(),
             values: vec![0.2, 0.5],
         }],
+        choice_params: vec![],
     };
     let env_a = case_env(&cases, 0);
     let env_b = case_env(&cases, 1);

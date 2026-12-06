@@ -457,62 +457,72 @@ enum OptPromote {
 
 /// Editor for one attribute; returns true when changed.
 /// `disp` is the display unit chosen for this attribute (empty = the definition's unit).
-/// A case parameter to create when an attribute is turned into one: (name, value, unit, promote).
-type NewParam = (String, f64, String, OptPromote);
+/// A case parameter to create when an attribute is turned into one.
+enum NewParam {
+    Num(String, f64, String, OptPromote),
+    Choice(String, Vec<String>, String),
+}
 
 fn apply_new_params(project: &mut Project, new_params: Vec<NewParam>) {
-    for (n, v, unit, promote) in new_params {
-        project.cases.add_param(&n, v);
-        let valid_unit = if !unit.is_empty() && omp::units::parse_unit(&unit).is_ok() {
-            unit
-        } else {
-            String::new()
-        };
-        // the new parameter takes the attribute's unit when that is a unit the unit check understands
-        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
-            && p.unit.is_empty()
-            && !valid_unit.is_empty()
-        {
-            p.unit = valid_unit.clone();
-        }
-        let case_unit = project
-            .cases
-            .params
-            .iter()
-            .find(|p| p.name == n)
-            .map(|p| p.unit.clone())
-            .unwrap_or(valid_unit);
-        match promote {
-            OptPromote::CaseOnly => {}
-            OptPromote::DesignVar => {
-                let opt = project.opt.get_or_insert_with(OptSetup::default);
-                if !opt.vars.iter().any(|dv| dv.param == n) {
-                    let (lo, hi) = if v > 0.0 {
-                        (0.5 * v, 1.5 * v)
-                    } else if v < 0.0 {
-                        (1.5 * v, 0.5 * v)
-                    } else {
-                        (0.0, 1.0)
-                    };
-                    opt.vars.push(DesignVar {
-                        param: n,
-                        kind: VarKind::Continuous { lo, hi, log_scale: false },
-                        unit: case_unit,
-                        initial: Some(v),
-                    });
-                }
+    for np in new_params {
+        match np {
+            NewParam::Choice(n, options, initial) => {
+                project.cases.add_choice_param(&n, options, &initial);
             }
-            OptPromote::UncertainVar => {
-                let mc = project.mc.get_or_insert_with(McSetup::default);
-                if !mc.vars.iter().any(|uv| uv.param == n) {
-                    mc.vars.push(UncertainVar {
-                        param: n,
-                        unit: case_unit,
-                        dist: Distribution::Normal {
-                            mean: v,
-                            std: (0.05 * v.abs()).max(1e-3),
-                        },
-                    });
+            NewParam::Num(n, v, unit, promote) => {
+                project.cases.add_param(&n, v);
+                let valid_unit = if !unit.is_empty() && omp::units::parse_unit(&unit).is_ok() {
+                    unit
+                } else {
+                    String::new()
+                };
+                // the new parameter takes the attribute's unit when that is a unit the unit check understands
+                if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
+                    && p.unit.is_empty()
+                    && !valid_unit.is_empty()
+                {
+                    p.unit = valid_unit.clone();
+                }
+                let case_unit = project
+                    .cases
+                    .params
+                    .iter()
+                    .find(|p| p.name == n)
+                    .map(|p| p.unit.clone())
+                    .unwrap_or(valid_unit);
+                match promote {
+                    OptPromote::CaseOnly => {}
+                    OptPromote::DesignVar => {
+                        let opt = project.opt.get_or_insert_with(OptSetup::default);
+                        if !opt.vars.iter().any(|dv| dv.param == n) {
+                            let (lo, hi) = if v > 0.0 {
+                                (0.5 * v, 1.5 * v)
+                            } else if v < 0.0 {
+                                (1.5 * v, 0.5 * v)
+                            } else {
+                                (0.0, 1.0)
+                            };
+                            opt.vars.push(DesignVar {
+                                param: n,
+                                kind: VarKind::Continuous { lo, hi, log_scale: false },
+                                unit: case_unit,
+                                initial: Some(v),
+                            });
+                        }
+                    }
+                    OptPromote::UncertainVar => {
+                        let mc = project.mc.get_or_insert_with(McSetup::default);
+                        if !mc.vars.iter().any(|uv| uv.param == n) {
+                            mc.vars.push(UncertainVar {
+                                param: n,
+                                unit: case_unit,
+                                dist: Distribution::Normal {
+                                    mean: v,
+                                    std: (0.05 * v.abs()).max(1e-3),
+                                },
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -544,12 +554,12 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                             let cur_val = ex.cases.value(&pname, ex.case).unwrap_or(0.0);
                             ui.menu_button("▾", |ui| {
                                 if ui.button("Promote to Optimization Variable (DesignVar)").clicked() {
-                                    project_params.push((pname.clone(), cur_val, unit.to_string(), OptPromote::DesignVar));
+                                    project_params.push(NewParam::Num(pname.clone(), cur_val, unit.to_string(), OptPromote::DesignVar));
                                     changed = true;
                                     ui.close();
                                 }
                                 if ui.button("Promote to Uncertain Variable (UncertainVar)").clicked() {
-                                    project_params.push((pname.clone(), cur_val, unit.to_string(), OptPromote::UncertainVar));
+                                    project_params.push(NewParam::Num(pname.clone(), cur_val, unit.to_string(), OptPromote::UncertainVar));
                                     changed = true;
                                     ui.close();
                                 }
@@ -610,7 +620,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                             set_fx = true;
                         }
                         if let Some(promo) = promote_pick {
-                            project_params.push((base_name.clone(), cur_val, unit.to_string(), promo));
+                            project_params.push(NewParam::Num(base_name.clone(), cur_val, unit.to_string(), promo));
                             *val = Value::Param(base_name);
                             changed = true;
                         } else if set_fx {
@@ -678,7 +688,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                                 let mut parts = Vec::with_capacity(3);
                                 for (k, ax) in axes.iter().enumerate() {
                                     let pn = format!("{base_name}_{ax}");
-                                    project_params.push((pn.clone(), v[k], unit.to_string(), OptPromote::DesignVar));
+                                    project_params.push(NewParam::Num(pn.clone(), v[k], unit.to_string(), OptPromote::DesignVar));
                                     parts.push(pn);
                                 }
                                 *val = Value::Param(parts.join("; "));
@@ -690,7 +700,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                                 let mut parts = Vec::with_capacity(3);
                                 for (k, ax) in axes.iter().enumerate() {
                                     let pn = format!("{base_name}_{ax}");
-                                    project_params.push((pn.clone(), v[k], unit.to_string(), OptPromote::UncertainVar));
+                                    project_params.push(NewParam::Num(pn.clone(), v[k], unit.to_string(), OptPromote::UncertainVar));
                                     parts.push(pn);
                                 }
                                 *val = Value::Param(parts.join("; "));
@@ -710,7 +720,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                         }
                         if ui.button("Promote X, Y, Z to Optimization (DesignVar)").clicked() {
                             for (k, ax) in ["x", "y", "z"].iter().enumerate() {
-                                project_params.push((format!("{base_name}_{ax}"), v[k], unit.to_string(), OptPromote::DesignVar));
+                                project_params.push(NewParam::Num(format!("{base_name}_{ax}"), v[k], unit.to_string(), OptPromote::DesignVar));
                             }
                             *val = Value::Param(format!("{base_name}_x; {base_name}_y; {base_name}_z"));
                             changed = true;
@@ -718,7 +728,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                         }
                         if ui.button("Promote X, Y, Z to Monte Carlo (UncertainVar)").clicked() {
                             for (k, ax) in ["x", "y", "z"].iter().enumerate() {
-                                project_params.push((format!("{base_name}_{ax}"), v[k], unit.to_string(), OptPromote::UncertainVar));
+                                project_params.push(NewParam::Num(format!("{base_name}_{ax}"), v[k], unit.to_string(), OptPromote::UncertainVar));
                             }
                             *val = Value::Param(format!("{base_name}_x; {base_name}_y; {base_name}_z"));
                             changed = true;
@@ -728,7 +738,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                         for (k, ax) in ["x", "y", "z"].iter().enumerate() {
                             if ui.button(format!("Promote {ax} only to DesignVar")).clicked() {
                                 let pn = format!("{base_name}_{ax}");
-                                project_params.push((pn.clone(), v[k], unit.to_string(), OptPromote::DesignVar));
+                                project_params.push(NewParam::Num(pn.clone(), v[k], unit.to_string(), OptPromote::DesignVar));
                                 let mut s = [v[0].to_string(), v[1].to_string(), v[2].to_string()];
                                 s[k] = pn;
                                 *val = Value::Param(s.join("; "));
@@ -750,23 +760,117 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
             }
         }
         ParamKind::Choice(_) | ParamKind::DynChoice(_) => {
-            let opts: Vec<&str> = match kind {
-                ParamKind::Choice(o) => o.to_vec(),
-                ParamKind::DynChoice(f) => f(),
-                _ => vec![],
-            };
-            let cur = match val {
-                Value::Choice(s) | Value::Text(s) => s.clone(),
-                _ => opts.first().map(|s| s.to_string()).unwrap_or_default(),
-            };
-            egui::ComboBox::from_id_salt(id).selected_text(&cur).width(220.0).show_ui(ui, |ui| {
-                for o in opts.iter() {
-                    if ui.selectable_label(cur == *o, *o).clicked() {
-                        *val = Value::Choice(o.to_string());
+            let opts: Vec<&str> = kind.choice_options().unwrap_or_default();
+            let dark = ui.visuals().dark_mode;
+            if let Value::Param(name) = val {
+                let mut revert_to: Option<String> = None;
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("[");
+                        changed |= ui.add(egui::TextEdit::singleline(name).desired_width(150.0).hint_text("choice parameter")).changed();
+                        ui.label("]");
+                        if !ex.cases.choice_params.is_empty() {
+                            ui.menu_button("▾", |ui| {
+                                for cp in &ex.cases.choice_params {
+                                    if ui.button(&cp.name).clicked() {
+                                        *name = cp.name.clone();
+                                        changed = true;
+                                        ui.close();
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Pick an existing dropdown parameter from Case Setup");
+                        }
+                        if ui.small_button("#").on_hover_text("Use a fixed dropdown choice").clicked() {
+                            let fallback = ex
+                                .cases
+                                .choice_value(name.trim(), ex.case)
+                                .filter(|s| opts.iter().any(|o| o == s))
+                                .map(|s| s.to_string())
+                                .or_else(|| match default_val {
+                                    Value::Choice(s) => Some(s.clone()),
+                                    _ => None,
+                                })
+                                .or_else(|| opts.first().map(|s| s.to_string()))
+                                .unwrap_or_default();
+                            revert_to = Some(fallback);
+                        }
+                    });
+                    let pname = name.trim();
+                    if pname.is_empty() {
+                        ui.label(RichText::new("empty parameter name").small().color(verdict_color(dark, Verdict::Syntax)));
+                    } else if let Some(chosen) = ex.cases.choice_value(pname, ex.case) {
+                        if opts.iter().any(|o| *o == chosen) {
+                            ui.label(RichText::new(format!("= {chosen}")).small().color(verdict_color(dark, Verdict::Ok)));
+                        } else {
+                            ui.label(RichText::new(format!("= '{chosen}' (not a valid option)")).small().color(verdict_color(dark, Verdict::Mismatch)));
+                        }
+                    } else if ex.cases.params.iter().any(|p| p.name == pname) {
+                        ui.label(RichText::new("numeric parameter (expected a dropdown parameter)").small().color(verdict_color(dark, Verdict::Mismatch)));
+                    } else {
+                        ui.label(RichText::new("not defined in Case Setup").small().color(verdict_color(dark, Verdict::Unknown)));
+                    }
+                });
+                if let Some(fixed) = revert_to {
+                    *val = Value::Choice(fixed);
+                    changed = true;
+                }
+            } else {
+                let cur = match val {
+                    Value::Choice(s) | Value::Text(s) => s.clone(),
+                    _ => opts.first().map(|s| s.to_string()).unwrap_or_default(),
+                };
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt(id).selected_text(&cur).width(220.0).show_ui(ui, |ui| {
+                        for o in opts.iter() {
+                            if ui.selectable_label(cur == *o, *o).clicked() {
+                                *val = Value::Choice(o.to_string());
+                                changed = true;
+                            }
+                        }
+                    });
+                    let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
+                    let mut make_param_name: Option<String> = None;
+                    let mut bind_existing: Option<String> = None;
+                    if ui.small_button("[ ]").on_hover_text("Make this dropdown a case-setup parameter").clicked() {
+                        let mut cand = base_name.clone();
+                        if ex.cases.params.iter().any(|p| p.name == cand) {
+                            cand = format!("{base_name}_choice");
+                        }
+                        make_param_name = Some(cand);
+                    }
+                    if !ex.cases.choice_params.is_empty() {
+                        ui.menu_button("▾", |ui| {
+                            if ui.button("Make Case Parameter").clicked() {
+                                let mut cand = base_name.clone();
+                                if ex.cases.params.iter().any(|p| p.name == cand) {
+                                    cand = format!("{base_name}_choice");
+                                }
+                                make_param_name = Some(cand);
+                                ui.close();
+                            }
+                            ui.separator();
+                            for cp in &ex.cases.choice_params {
+                                if ui.button(format!("Use [{}]", cp.name)).clicked() {
+                                    bind_existing = Some(cp.name.clone());
+                                    ui.close();
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Create or bind a case-setup dropdown parameter");
+                    }
+                    if let Some(pname) = make_param_name {
+                        project_params.push(NewParam::Choice(pname.clone(), opts.iter().map(|s| s.to_string()).collect(), cur.clone()));
+                        *val = Value::Param(pname);
+                        changed = true;
+                    } else if let Some(pname) = bind_existing {
+                        *val = Value::Param(pname);
                         changed = true;
                     }
-                }
-            });
+                });
+            }
         }
         ParamKind::Text => {
             let mut s = match &*val {
@@ -1151,7 +1255,7 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     }
     changed |= component_geometry_section(ui, project, &mut comp, ctx);
     for group in def.groups() {
-        let visible: Vec<&library::ParamDef> = def.params.iter().filter(|p| p.group == group && p.visible_in(&comp, Some(project.study.kind))).collect();
+        let visible: Vec<&library::ParamDef> = def.params.iter().filter(|p| p.group == group && p.visible_in_cases(&comp, Some(project.study.kind), Some(&project.cases))).collect();
         if visible.is_empty() {
             continue;
         }
@@ -2344,8 +2448,14 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
     );
     ui.add_space(6.0);
     let ncase = project.cases.cases.len();
+    let choice_site_opts: BTreeMap<String, Vec<String>> = project
+        .choice_param_sites()
+        .into_iter()
+        .map(|s| (s.param_name, s.options))
+        .collect();
     let mut remove_case = None;
     let mut remove_param = None;
+    let mut remove_choice_param = None;
     {
         let mut defaults = vec![130.0, 92.0, 180.0];
         let mut mins = vec![84.0, 64.0, 80.0];
@@ -2379,7 +2489,7 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                         col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, true);
 
                         table_cell(ui, widths[1], row_h, |ui| {
-                            ui.label(RichText::new("Unit").strong()).on_hover_text("The unit the values of the parameter are given in");
+                            ui.label(RichText::new("Unit / Type").strong()).on_hover_text("Unit of a numeric parameter, or Choice for a dropdown parameter");
                         });
                         col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, true);
 
@@ -2454,6 +2564,97 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                         });
                     });
             }
+            let num_rows = cs.params.len();
+            // Dropdown (choice) parameter rows
+            for (cpi, cp) in cs.choice_params.iter_mut().enumerate() {
+                let fill = if (num_rows + cpi) % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                let fallback_opts = choice_site_opts.get(&cp.name);
+                egui::Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(4, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(total_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let w0 = widths[0];
+                            table_cell(ui, w0, row_h, |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if ui.small_button("×").on_hover_text("Remove dropdown parameter").clicked() {
+                                    remove_choice_param = Some(cpi);
+                                }
+                                changed |= ui.add(egui::TextEdit::singleline(&mut cp.name).desired_width((w0 - 26.0).max(36.0))).changed();
+                            });
+                            col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                            let w1 = widths[1];
+                            table_cell(ui, w1, row_h, |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.label(RichText::new("Choice").small().weak())
+                                    .on_hover_text(if cp.options.is_empty() {
+                                        "Dropdown choice parameter".to_string()
+                                    } else {
+                                        format!("Options: {}", cp.options.join(", "))
+                                    });
+                                ui.menu_button("✎", |ui| {
+                                    ui.label(RichText::new("Options (one per line):").small().strong());
+                                    let mut text = cp.options.join("\n");
+                                    if ui.add(egui::TextEdit::multiline(&mut text).desired_rows(5).desired_width(220.0)).changed() {
+                                        cp.options = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                                        changed = true;
+                                    }
+                                    if let Some(mopts) = fallback_opts
+                                        && ui.button("Sync options from component").clicked()
+                                    {
+                                        cp.options = mopts.clone();
+                                        changed = true;
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Edit dropdown options");
+                            });
+                            col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                            let w2 = widths[2];
+                            table_cell(ui, w2, row_h, |ui| {
+                                changed |= ui.add(egui::TextEdit::singleline(&mut cp.description).desired_width((w2 - 6.0).max(36.0))).changed();
+                            });
+                            col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                            let eff_opts: &[String] = if !cp.options.is_empty() {
+                                &cp.options
+                            } else if let Some(mopts) = fallback_opts {
+                                mopts
+                            } else {
+                                &[]
+                            };
+                            let default_val = cp.values.last().cloned().or_else(|| eff_opts.first().cloned()).unwrap_or_default();
+                            cp.values.resize(ncase, default_val);
+                            for (i, v) in cp.values.iter_mut().enumerate() {
+                                let ci = 3 + i;
+                                let cw = widths[ci];
+                                table_cell(ui, cw, row_h, |ui| {
+                                    if eff_opts.is_empty() {
+                                        changed |= ui.add(egui::TextEdit::singleline(v).desired_width((cw - 6.0).max(48.0))).changed();
+                                    } else {
+                                        egui::ComboBox::from_id_salt(("case_choice_val", cpi, i))
+                                            .selected_text(v.as_str())
+                                            .width((cw - 8.0).max(52.0))
+                                            .show_ui(ui, |ui| {
+                                                for o in eff_opts {
+                                                    if ui.selectable_label(v == o, o).clicked() {
+                                                        *v = o.clone();
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                    }
+                                });
+                                col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, false);
+                            }
+                        });
+                    });
+            }
         });
         ui.data_mut(|d| d.insert_temp(widths_id, widths));
     }
@@ -2463,6 +2664,10 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
     }
     if let Some(i) = remove_param {
         project.cases.params.remove(i);
+        changed = true;
+    }
+    if let Some(i) = remove_choice_param {
+        project.cases.choice_params.remove(i);
         changed = true;
     }
     ui.add_space(8.0);
@@ -2487,20 +2692,115 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
         }
     });
     ui.data_mut(|d| d.insert_temp(unit_id, new_unit));
+
+    // Add dropdown (choice) parameter from a component on the map or custom options
+    let choice_name_id = egui::Id::unique("case_new_choice_name");
+    let choice_opts_id = egui::Id::unique("case_new_choice_opts");
+    let mut new_choice_name: String = ui.data_mut(|d| d.get_temp::<String>(choice_name_id)).unwrap_or_default();
+    let mut new_choice_opts: String = ui.data_mut(|d| d.get_temp::<String>(choice_opts_id)).unwrap_or_default();
+    let mut bind_comp_choice: Option<(u32, String, String, Vec<String>, String)> = None;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.menu_button("+ Add dropdown from component ▾", |ui| {
+            let mut any = false;
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for comp in &project.components {
+                    let Some(def) = library::def(&comp.kind) else { continue };
+                    let dropdowns: Vec<&library::ParamDef> = def
+                        .params
+                        .iter()
+                        .filter(|p| p.kind.is_choice() && p.visible_in_cases(comp, Some(project.study.kind), Some(&project.cases)))
+                        .collect();
+                    if dropdowns.is_empty() {
+                        continue;
+                    }
+                    any = true;
+                    ui.label(RichText::new(&comp.name).small().strong());
+                    for pd in dropdowns {
+                        let opts: Vec<String> = pd.kind.choice_options().unwrap_or_default().into_iter().map(|s| s.to_string()).collect();
+                        let cur = match comp.params.get(pd.key) {
+                            Some(Value::Choice(s)) | Some(Value::Text(s)) => s.clone(),
+                            Some(Value::Param(p)) => format!("[{p}]"),
+                            _ => pd.default.display(),
+                        };
+                        let already = matches!(comp.params.get(pd.key), Some(Value::Param(_)));
+                        let lbl = if already {
+                            format!("  {} = {} (parameterized)", pd.label, cur)
+                        } else {
+                            format!("  {} ({})", pd.label, cur)
+                        };
+                        if ui.button(lbl).clicked() {
+                            let base = format!("{}_{}", comp.name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "_"), pd.key);
+                            let mut pname = base.clone();
+                            let mut suffix = 2usize;
+                            while project.cases.has_param(&pname) {
+                                pname = format!("{base}_{suffix}");
+                                suffix += 1;
+                            }
+                            let init = if already {
+                                opts.first().cloned().unwrap_or_default()
+                            } else {
+                                cur.clone()
+                            };
+                            bind_comp_choice = Some((comp.id, pd.key.to_string(), pname, opts, init));
+                            ui.close();
+                        }
+                    }
+                }
+                if !any {
+                    ui.label(RichText::new("No components with dropdown options on the map").small().weak());
+                }
+            });
+        })
+        .response
+        .on_hover_text("Create a Case Setup dropdown parameter from any component's dropdown menu attribute and bind it");
+        ui.separator();
+        ui.add(egui::TextEdit::singleline(&mut new_choice_name).hint_text("dropdown name").desired_width(110.0));
+        ui.add(egui::TextEdit::singleline(&mut new_choice_opts).hint_text("options: A, B, C").desired_width(160.0));
+        if ui.button("+ Add dropdown").clicked() && !new_choice_name.trim().is_empty() {
+            let opts: Vec<String> = new_choice_opts
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let init = opts.first().cloned().unwrap_or_default();
+            project.cases.add_choice_param(new_choice_name.trim(), opts, &init);
+            new_choice_name.clear();
+            new_choice_opts.clear();
+            changed = true;
+        }
+    });
+    if let Some((cid, key, pname, opts, init)) = bind_comp_choice {
+        project.cases.add_choice_param(&pname, opts, &init);
+        if let Some(c) = project.comp_mut(cid) {
+            c.params.insert(key, Value::Param(pname));
+        }
+        changed = true;
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(choice_name_id, new_choice_name);
+        d.insert_temp(choice_opts_id, new_choice_opts);
+    });
+
     let refs = project.referenced_params();
-    let missing: Vec<String> = refs.iter().filter(|r| !project.cases.params.iter().any(|p| &p.name == *r)).cloned().collect();
+    let missing: Vec<String> = refs.iter().filter(|r| !project.cases.has_param(r)).cloned().collect();
     if !missing.is_empty() {
         ui.add_space(6.0);
         let dark = ui.visuals().dark_mode;
         ui.colored_label(verdict_color(dark, Verdict::Unknown), format!("Referenced on the map but not defined: {}", missing.iter().map(|s| format!("[{s}]")).collect::<Vec<_>>().join(", ")));
         if ui.button("Define them").clicked() {
-            // a parameter used on its own takes the unit of the attribute that uses it
+            // a parameter used on its own takes the unit or dropdown options of the attribute that uses it
             let sites = project.expr_sites();
+            let csites = project.choice_param_sites();
             for m in missing {
-                let unit = sites.iter().find(|s| s.text.trim() == m).map(|s| s.unit.clone()).filter(|u| !u.is_empty() && omp::units::parse_unit(u).is_ok()).unwrap_or_default();
-                project.cases.add_param(&m, 0.0);
-                if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == m) {
-                    p.unit = unit;
+                if let Some(cs) = csites.iter().find(|s| s.param_name == m) {
+                    project.cases.add_choice_param(&m, cs.options.clone(), &cs.default_val);
+                } else {
+                    let unit = sites.iter().find(|s| s.text.trim() == m).map(|s| s.unit.clone()).filter(|u| !u.is_empty() && omp::units::parse_unit(u).is_ok()).unwrap_or_default();
+                    project.cases.add_param(&m, 0.0);
+                    if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == m) {
+                        p.unit = unit;
+                    }
                 }
             }
             changed = true;

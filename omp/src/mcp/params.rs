@@ -376,11 +376,18 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
         }
         ParamKind::Bool => bool_of(v).map(Value::Bool).ok_or_else(|| bad("true or false")),
         ParamKind::Choice(_) | ParamKind::DynChoice(_) => {
+            if let Some(p) = param_ref(v) {
+                let name = p.trim();
+                if name.is_empty() {
+                    return Err(format!("'{key}': empty case parameter name"));
+                }
+                return Ok(Value::Param(name.to_string()));
+            }
             let s = match v {
                 Json::String(s) => s.clone(),
                 Json::Bool(b) => b.to_string(),
                 Json::Number(n) => n.to_string(),
-                _ => return Err(bad("one of the options")),
+                _ => return Err(bad("one of the options or a \"[case_param]\" reference")),
             };
             let opts = options(&def.kind);
             match_choice(&opts, &s).map(Value::Choice).map_err(|e| format!("'{key}': {e}"))

@@ -31,7 +31,7 @@
 //! running use [`rooted`] (all levels written back).
 
 use crate::library::{self, InterfaceDef, ParamKind, Side};
-use crate::model::{CaseParam, Component, Connection, InterfaceRef, Note, Project, Value};
+use crate::model::{CaseParam, ChoiceCaseParam, Component, Connection, InterfaceRef, Note, Project, Value};
 use crate::validate::Issue;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -1208,7 +1208,12 @@ fn target_value(p: &Project, t: &SubTarget) -> Result<(Value, Option<&'static Pa
 }
 
 fn same_variant(a: &Value, b: &Value) -> bool {
-    std::mem::discriminant(a) == std::mem::discriminant(b) || matches!((a, b), (Value::Num(_) | Value::Param(_), Value::Num(_) | Value::Param(_)))
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+        || matches!(
+            (a, b),
+            (Value::Num(_) | Value::Param(_), Value::Num(_) | Value::Param(_))
+                | (Value::Choice(_) | Value::Param(_), Value::Choice(_) | Value::Param(_))
+        )
 }
 
 /// Exposes attribute `key` of component `comp` (open level) as a parameter of the open definition. Several attributes
@@ -1638,6 +1643,17 @@ pub struct FileCaseParam {
     pub value: f64,
 }
 
+/// A dropdown (choice) case parameter a definition refers to (stored with the file).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileChoiceCaseParam {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    pub value: String,
+}
+
 /// A subassembly on its own: the definition, the definitions it nests, and bundled geometry assets.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubFile {
@@ -1652,13 +1668,15 @@ pub struct SubFile {
     #[serde(default)]
     pub case_params: Vec<FileCaseParam>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_case_params: Vec<FileChoiceCaseParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub geometries: Vec<crate::geom::GeometryAsset>,
 }
 
-fn param_names(v: &Value, fn_exprs: &BTreeMap<String, String>, cases: &[CaseParam], out: &mut BTreeSet<String>) {
+fn param_names(v: &Value, fn_exprs: &BTreeMap<String, String>, cases: &crate::model::CaseSetup, out: &mut BTreeSet<String>) {
     let mut add = |text: &str| {
         let t = text.trim();
-        if cases.iter().any(|x| x.name == t) {
+        if cases.has_param(t) {
             out.insert(t.to_string());
         } else {
             out.extend(crate::model::expr_params(text));
@@ -1727,9 +1745,9 @@ pub fn export_def(p: &Project, name: &str) -> Result<SubFile, String> {
         let sub_param_names: BTreeSet<&str> = d.params.iter().map(|sp| sp.name.as_str()).collect();
         for c in &d.components {
             for v in c.params.values() {
-                param_names(v, &BTreeMap::new(), &root.cases.params, &mut names);
+                param_names(v, &BTreeMap::new(), &root.cases, &mut names);
             }
-            param_names(&Value::Num(0.0), &c.fn_exprs, &root.cases.params, &mut names);
+            param_names(&Value::Num(0.0), &c.fn_exprs, &root.cases, &mut names);
             if let Some(gr) = &c.geom
                 && let Some(asset) = root.geometry(gr.asset_id)
             {
@@ -1741,7 +1759,7 @@ pub fn export_def(p: &Project, name: &str) -> Result<SubFile, String> {
             }
         }
         for sp in &d.params {
-            param_names(&sp.default, &BTreeMap::new(), &root.cases.params, &mut names);
+            param_names(&sp.default, &BTreeMap::new(), &root.cases, &mut names);
         }
     }
     for asset in &geometries {
@@ -1758,12 +1776,25 @@ pub fn export_def(p: &Project, name: &str) -> Result<SubFile, String> {
         .filter(|x| names.contains(&x.name))
         .map(|x| FileCaseParam { name: x.name.clone(), unit: x.unit.clone(), description: x.description.clone(), value: x.values.first().copied().unwrap_or(0.0) })
         .collect();
+    let choice_case_params = root
+        .cases
+        .choice_params
+        .iter()
+        .filter(|x| names.contains(&x.name))
+        .map(|x| FileChoiceCaseParam {
+            name: x.name.clone(),
+            description: x.description.clone(),
+            options: x.options.clone(),
+            value: x.values.first().cloned().unwrap_or_default(),
+        })
+        .collect();
     Ok(SubFile {
         format: FILE_FORMAT.into(),
         model_format: crate::model::FORMAT,
         main: name.to_string(),
         defs,
         case_params,
+        choice_case_params,
         geometries,
     })
 }
@@ -1876,9 +1907,15 @@ pub fn import(p: &mut Project, mut f: SubFile) -> Result<String, String> {
         }
     }
     for cp in f.case_params {
-        if !p.cases.params.iter().any(|x| x.name == cp.name) {
+        if !p.cases.has_param(&cp.name) {
             let n = p.cases.cases.len();
             p.cases.params.push(CaseParam { name: cp.name, unit: cp.unit, description: cp.description, values: vec![cp.value; n] });
+        }
+    }
+    for cp in f.choice_case_params {
+        if !p.cases.has_param(&cp.name) {
+            let n = p.cases.cases.len();
+            p.cases.choice_params.push(ChoiceCaseParam { name: cp.name, description: cp.description, options: cp.options, values: vec![cp.value; n] });
         }
     }
     crate::geom::sync::sync_geometries(p);

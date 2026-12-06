@@ -1057,6 +1057,18 @@ pub struct CaseParam {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChoiceCaseParam {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// allowed dropdown options (from the component attribute or custom-defined)
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// one selected option per case
+    pub values: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Case {
     pub name: String,
     pub active: bool,
@@ -1068,17 +1080,32 @@ pub struct Case {
 pub struct CaseSetup {
     pub cases: Vec<Case>,
     pub params: Vec<CaseParam>,
+    /// dropdown / choice parameters: each case selects one option string
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_params: Vec<ChoiceCaseParam>,
 }
 
 impl Default for CaseSetup {
     fn default() -> Self {
-        CaseSetup { cases: vec![Case { name: "Case 1".into(), active: true }], params: vec![] }
+        CaseSetup { cases: vec![Case { name: "Case 1".into(), active: true }], params: vec![], choice_params: vec![] }
     }
 }
 
 impl CaseSetup {
     pub fn value(&self, name: &str, case: usize) -> Option<f64> {
         self.params.iter().find(|p| p.name == name).and_then(|p| p.values.get(case).copied())
+    }
+    /// Selected dropdown option of choice parameter `name` for `case`.
+    pub fn choice_value(&self, name: &str, case: usize) -> Option<&str> {
+        self.choice_params
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.values.get(case).or_else(|| p.values.last()))
+            .map(|s| s.as_str())
+    }
+    /// Whether `name` is defined as either a numeric or dropdown choice case parameter.
+    pub fn has_param(&self, name: &str) -> bool {
+        self.params.iter().any(|p| p.name == name) || self.choice_params.iter().any(|p| p.name == name)
     }
     /// Lookup of the parameters for case `case`: value as typed in the Case Setup and the unit text.
     pub fn lookup(&self, case: usize) -> impl Fn(&str) -> Option<(f64, String)> + '_ {
@@ -1106,6 +1133,19 @@ impl CaseSetup {
                 }
             })
             .collect();
+        let choice_params: Vec<ChoiceCaseParam> = self
+            .choice_params
+            .iter()
+            .map(|p| {
+                let v = p.values.get(idx).or_else(|| p.values.last()).cloned().unwrap_or_default();
+                ChoiceCaseParam {
+                    name: p.name.clone(),
+                    description: p.description.clone(),
+                    options: p.options.clone(),
+                    values: vec![v],
+                }
+            })
+            .collect();
         for (name, val) in overrides {
             if let Some(existing) = params.iter_mut().find(|p| p.name == *name) {
                 existing.values[0] = *val;
@@ -1118,7 +1158,7 @@ impl CaseSetup {
                 });
             }
         }
-        CaseSetup { cases: vec![case0], params }
+        CaseSetup { cases: vec![case0], params, choice_params }
     }
     /// Value of an attribute written `[text]`: a case parameter name, or an expression over case
     /// parameters with units (see [`crate::expr`]), e.g. `-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)` or
@@ -1145,6 +1185,10 @@ impl CaseSetup {
             let last = p.values.last().copied().unwrap_or(0.0);
             p.values.push(last);
         }
+        for p in &mut self.choice_params {
+            let last = p.values.last().cloned().or_else(|| p.options.first().cloned()).unwrap_or_default();
+            p.values.push(last);
+        }
     }
     pub fn remove_case(&mut self, i: usize) {
         if self.cases.len() <= 1 || i >= self.cases.len() {
@@ -1156,12 +1200,35 @@ impl CaseSetup {
                 p.values.remove(i);
             }
         }
+        for p in &mut self.choice_params {
+            if i < p.values.len() {
+                p.values.remove(i);
+            }
+        }
     }
     pub fn add_param(&mut self, name: &str, value: f64) {
-        if self.params.iter().any(|p| p.name == name) {
+        if self.has_param(name) {
             return;
         }
         self.params.push(CaseParam { name: name.into(), unit: String::new(), description: String::new(), values: vec![value; self.cases.len()] });
+    }
+    /// Adds a dropdown choice parameter (no-op if a parameter with `name` already exists).
+    pub fn add_choice_param(&mut self, name: &str, options: Vec<String>, initial: &str) {
+        if self.has_param(name) {
+            return;
+        }
+        let val = if initial.is_empty() {
+            options.first().cloned().unwrap_or_default()
+        } else {
+            initial.to_string()
+        };
+        let n = self.cases.len().max(1);
+        self.choice_params.push(ChoiceCaseParam {
+            name: name.into(),
+            description: String::new(),
+            options,
+            values: vec![val; n],
+        });
     }
 }
 
@@ -1613,7 +1680,7 @@ impl Project {
         let mut add = |text: &str| {
             let t = text.trim();
             // a defined parameter name is taken as it is, anything else as an expression
-            if self.cases.params.iter().any(|x| x.name == t) {
+            if self.cases.has_param(t) {
                 v.push(t.to_string());
             } else {
                 v.extend(expr_params(text));
@@ -1720,13 +1787,21 @@ impl Project {
         Ok(out)
     }
 
-    /// Every attribute text of the model that is an expression: `[...]` attributes and parameterized function
-    /// fields, with the unit each is checked against.
+    /// Every numeric attribute text of the model that is an expression: `[...]` attributes and parameterized function
+    /// fields, with the unit each is checked against. Parameterized dropdown (`Choice` / `DynChoice`) attributes
+    /// are returned by [`Project::choice_param_sites`] instead.
     pub fn expr_sites(&self) -> Vec<ExprSite> {
         let mut out = vec![];
         for c in &self.components {
             for (key, v) in &c.params {
                 if let Value::Param(text) = v {
+                    let is_choice = match &c.sub {
+                        Some(r) => crate::subassembly::param_kind(self, &r.def, key).is_some_and(|k| k.is_choice()),
+                        None => crate::library::def(&c.kind).and_then(|d| d.param(key)).is_some_and(|p| p.kind.is_choice()),
+                    };
+                    if is_choice {
+                        continue;
+                    }
                     // the exposed parameter of a subassembly instance has the unit of the attribute it is tied to
                     let unit = match &c.sub {
                         Some(r) => crate::subassembly::param_kind(self, &r.def, key).map(crate::subassembly::kind_unit).unwrap_or_default(),
@@ -1786,6 +1861,74 @@ impl Project {
         }
         out
     }
+
+    /// Every dropdown (`Choice` / `DynChoice`) attribute on the model map that is bound to a case parameter (`Value::Param`).
+    pub fn choice_param_sites(&self) -> Vec<ChoiceParamSite> {
+        let mut out = vec![];
+        for c in &self.components {
+            for (key, v) in &c.params {
+                if let Value::Param(param_name) = v {
+                    let opts = match &c.sub {
+                        Some(r) => crate::subassembly::param_kind(self, &r.def, key).and_then(|k| k.choice_options()),
+                        None => crate::library::def(&c.kind).and_then(|d| d.param(key)).and_then(|p| p.kind.choice_options()),
+                    };
+                    if let Some(opts) = opts {
+                        let default_val = match &c.sub {
+                            Some(r) => self.subs.iter().find(|d| d.name == r.def).and_then(|d| d.params.iter().find(|sp| sp.name == *key)).map(|sp| sp.default.display()).unwrap_or_default(),
+                            None => crate::library::def(&c.kind).and_then(|d| d.param(key)).map(|p| p.default.display()).unwrap_or_default(),
+                        };
+                        out.push(ChoiceParamSite {
+                            comp: c.id,
+                            comp_name: c.name.clone(),
+                            key: key.clone(),
+                            param_name: param_name.trim().to_string(),
+                            options: opts.into_iter().map(|s| s.to_string()).collect(),
+                            default_val,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns a view of `self` with every parameterized dropdown (`Choice` / `DynChoice` holding `Value::Param`)
+    /// resolved to `Value::Choice` for `case`. Borrows `self` without cloning when no dropdowns are parameterized.
+    pub fn resolve_choice_params(&self, case: usize) -> std::borrow::Cow<'_, Project> {
+        let has_any = self.components.iter().any(|c| {
+            c.params.iter().any(|(key, v)| {
+                matches!(v, Value::Param(_))
+                    && crate::library::def(&c.kind).and_then(|d| d.param(key)).is_some_and(|p| p.kind.is_choice())
+            })
+        });
+        if !has_any {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut p = self.clone();
+        for c in &mut p.components {
+            let Some(def) = crate::library::def(&c.kind) else { continue };
+            for (key, v) in &mut c.params {
+                if let Value::Param(pname) = v
+                    && def.param(key).is_some_and(|pd| pd.kind.is_choice())
+                    && let Some(chosen) = self.cases.choice_value(pname.trim(), case)
+                {
+                    *v = Value::Choice(chosen.to_string());
+                }
+            }
+        }
+        std::borrow::Cow::Owned(p)
+    }
+}
+
+/// One dropdown attribute bound to a case parameter ([`Project::choice_param_sites`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceParamSite {
+    pub comp: u32,
+    pub comp_name: String,
+    pub key: String,
+    pub param_name: String,
+    pub options: Vec<String>,
+    pub default_val: String,
 }
 
 /// One attribute text that is an expression of case parameters ([`Project::expr_sites`]).

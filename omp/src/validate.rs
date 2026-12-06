@@ -1164,6 +1164,60 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     if crate::subassembly::needs_flatten(p) {
         return crate::subassembly::validate(p);
     }
+    let choice_sites = p.choice_param_sites();
+    if choice_sites.is_empty() {
+        return validate_inner(p);
+    }
+    let active_cases = active_case_indices(p);
+    let mut out = vec![];
+    for site in &choice_sites {
+        let pname = site.param_name.trim();
+        if pname.is_empty() {
+            out.push(Issue {
+                error: true,
+                comp: Some(site.comp),
+                conn: None,
+                msg: format!("'{}': empty case parameter name", site.key),
+            });
+        } else if let Some(cp) = p.cases.choice_params.iter().find(|cp| cp.name == pname) {
+            for &ci in &active_cases {
+                let chosen = cp.values.get(ci).or_else(|| cp.values.last()).map(|s| s.as_str()).unwrap_or("");
+                if !site.options.iter().any(|o| o == chosen) {
+                    let mut msg = format!("'{}': [{pname}] = '{chosen}' is not a valid option", site.key);
+                    if active_cases.len() > 1 {
+                        msg.push_str(&format!(" (case {})", ci + 1));
+                    }
+                    out.push(Issue { error: true, comp: Some(site.comp), conn: None, msg });
+                }
+            }
+        } else if p.cases.params.iter().any(|cp| cp.name == pname) {
+            out.push(Issue {
+                error: true,
+                comp: Some(site.comp),
+                conn: None,
+                msg: format!("'{}': [{pname}] is a numeric case parameter, but this attribute requires a dropdown (choice) parameter in Case Setup", site.key),
+            });
+        } else {
+            // undefined choice parameter: report once (same format as numeric parameters)
+            let msg = format!("case parameter [{pname}] is used but not defined in the Case Setup");
+            if !out.iter().any(|o| o.comp.is_none() && o.msg == msg) {
+                out.push(Issue { error: true, comp: None, conn: None, msg });
+            }
+        }
+    }
+    // validate the rest of the model with choices resolved for each active case
+    for &ci in &active_cases {
+        let resolved = p.resolve_choice_params(ci);
+        for iss in validate_inner(resolved.as_ref()) {
+            if !out.iter().any(|o| o.error == iss.error && o.comp == iss.comp && o.conn == iss.conn && o.msg == iss.msg) {
+                out.push(iss);
+            }
+        }
+    }
+    out
+}
+
+fn validate_inner(p: &Project) -> Vec<Issue> {
     let mut out = vec![];
     let err = |out: &mut Vec<Issue>, c: Option<u32>, m: String| out.push(Issue { error: true, comp: c, conn: None, msg: m });
     let warn = |out: &mut Vec<Issue>, c: Option<u32>, m: String| out.push(Issue { error: false, comp: c, conn: None, msg: m });
@@ -2171,7 +2225,7 @@ pub fn validate(p: &Project) -> Vec<Issue> {
     crate::mag::link::validate(p, &mut out);
     crate::chem::check(p, &mut out);
     for r in all_referenced_params(p) {
-        if !p.cases.params.iter().any(|x| x.name == r) {
+        if !p.cases.has_param(&r) {
             err(&mut out, None, format!("case parameter [{r}] is used but not defined in the Case Setup"));
         }
     }

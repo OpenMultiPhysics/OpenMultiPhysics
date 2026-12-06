@@ -714,13 +714,19 @@ impl Recorder {
             comps.push(CompRec { name: c.name.clone(), kind: c.kind.clone(), pins: rec_pins, elems: elems_of.get(c.name.as_str()).cloned().unwrap_or_default(), main });
         }
         // wires along the connections
+        let map_paths = crate::demos::layout_flow::conn_paths(project);
         let mut ewires: Vec<(usize, usize, usize)> = vec![];
-        for con in &project.connections {
+        for (ci, con) in project.connections.iter().enumerate() {
             let ka = (con.a.comp, con.a.interface.clone());
             let kb = (con.b.comp, con.b.interface.clone());
             let (Some(&(ca, ga, ta)), Some(&(cb, gb, tb))) = (pin_of.get(&ka), pin_of.get(&kb)) else { continue };
             let (Some(&(posa, dira)), Some(&(posb, dirb))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else { continue };
-            let pts = if con.pts.is_empty() {
+            let pts = if (con.auto_sides || con.ends.is_some())
+                && let Some((mp, _, _)) = map_paths.get(ci).and_then(|o| o.as_ref())
+                && mp.len() >= 2
+            {
+                mp.clone()
+            } else if con.pts.is_empty() {
                 route(posa, dira, posb, dirb)
             } else {
                 let mut p = vec![posa];

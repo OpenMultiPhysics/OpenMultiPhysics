@@ -251,11 +251,17 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
     if layout.comps.is_empty() {
         return None;
     }
-    for con in &project.connections {
+    let map_paths = crate::demos::layout_flow::conn_paths(project);
+    for (ci, con) in project.connections.iter().enumerate() {
         let ka = (con.a.comp, con.a.interface.clone());
         let kb = (con.b.comp, con.b.interface.clone());
         let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else { continue };
-        let pts = if con.pts.is_empty() {
+        let pts = if (con.auto_sides || con.ends.is_some())
+            && let Some((mp, _, _)) = map_paths.get(ci).and_then(|o| o.as_ref())
+            && mp.len() >= 2
+        {
+            mp.clone()
+        } else if con.pts.is_empty() {
             route(pa, da, pb, db)
         } else {
             let mut v = vec![pa];
